@@ -6,25 +6,26 @@ import {
   providerSourceKey,
   resolveCatalogModels,
 } from "../provider/model-catalog";
-import { formatTokens } from "../format";
-import type { ThemeMode } from "../settings";
+import { formatTokens, relativeTime } from "../format";
+import { acpOptionLabel, acpOptionValueLabel } from "../harness";
+import type { SettingsSection, ThemeMode } from "../settings";
 import {
   IconAlertCircle,
   IconCheck,
   IconCheckCircle,
-  IconLayers,
+  IconCopy,
+  IconHarnessAntigravity,
+  IconHarnessClaude,
   IconRefresh,
   IconSearch,
   IconSettings,
-  IconShieldQuestion,
   IconSliders,
   IconSparkles,
   IconX,
 } from "./Icons";
 import { PermissionModeIcon } from "./PermissionModeIcon";
 import { PillMenu, type PillOption } from "./PillMenu";
-
-type SettingsSection = "general" | "appearance" | "provider" | "guard";
+import { SHORTCUTS, shortcutLabel } from "./shortcuts";
 
 const MODE_LABELS: Record<UiMode, string> = {
   default: "必要时询问",
@@ -79,8 +80,8 @@ const SECTIONS: {
   {
     id: "general",
     label: "通用",
-    subtitle: "配置新会话的默认权限、模型与思考深度",
-    keywords: "通用 general 权限 模式 模型 思考 强度 建议 default mode model effort prompt suggestion",
+    subtitle: "配置运行环境与快捷键",
+    keywords: "通用 默认运行环境 跟随最近 快捷键 general harness keyboard shortcut",
     icon: (active) => <IconSliders size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
@@ -91,18 +92,18 @@ const SECTIONS: {
     icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
-    id: "provider",
-    label: "模型来源",
-    subtitle: "查看或管理官方登录与第三方模型端点配置",
-    keywords: "模型 来源 官方 自配置 provider base url api key settings",
-    icon: (active) => <IconLayers size={15} className={active ? "text-ink" : "text-muted"} />,
+    id: "claude",
+    label: "Claude",
+    subtitle: "经 ClaudeGuard 启动的 Claude CLI",
+    keywords: "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型与路由 管理模型来源配置 网关与状态 ClaudeGuard 连接状态 出口与租约 Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
+    icon: (active) => <IconHarnessClaude size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
-    id: "guard",
-    label: "网关与状态",
-    subtitle: "查看 ClaudeGuard 本地守卫网关连接与运行状态",
-    keywords: "网关 守卫 状态 claudeguard guard 出口 租约 cli",
-    icon: (active) => <IconShieldQuestion size={15} className={active ? "text-ink" : "text-muted"} />,
+    id: "antigravity",
+    label: "Antigravity",
+    subtitle: "Helm 只是 Antigravity 自带运行环境的界面：不代理请求，不经过 ClaudeGuard，网络设置沿用你的终端环境",
+    keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 不支持的功能 会话分叉与回退 侧边聊天 模型来源配置 额度显示 AI 生成提交信息 install version login model mode",
+    icon: (active) => <IconHarnessAntigravity size={15} className={active ? "text-ink" : "text-muted"} />,
   },
 ];
 
@@ -221,11 +222,16 @@ export function SettingsPopover() {
   const provider = useApp((state) => state.provider);
   const guard = useApp((state) => state.guard);
   const cliVersion = useApp((state) => state.cliVersion);
-  const { updateSettings, setSettingsOpen, openProvider, refreshGuard, refreshCliVersion } = useApp.getState();
+  const initialSection = useApp((state) => state.settingsSection);
+  const status = useApp((state) => state.harnessStatuses.antigravity);
+  const catalog = useApp((state) => state.harnessCatalog.antigravity);
+  const defaults = useApp((state) => state.acpDefaults.antigravity);
+  const { updateSettings, setSettingsOpen, openProvider, refreshGuard, refreshCliVersion, refreshHarnessStatus, setAcpDefault } = useApp.getState();
 
-  const [section, setSection] = useState<SettingsSection>("general");
+  const [section, setSection] = useState<SettingsSection>(initialSection);
   const [search, setSearch] = useState("");
   const [refreshingGuard, setRefreshingGuard] = useState(false);
+  useEffect(() => setSection(initialSection), [initialSection]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -273,10 +279,13 @@ export function SettingsPopover() {
       (item) =>
         item.label.toLowerCase().includes(q) ||
         item.subtitle.toLowerCase().includes(q) ||
-        item.keywords.toLowerCase().includes(q),
+        item.keywords.toLowerCase().includes(q) ||
+        (item.id === "general" && SHORTCUTS.some((shortcut) => `${shortcut.description} ${shortcutLabel(shortcut.id)}`.toLowerCase().includes(q))) ||
+        (item.id === "antigravity" && (catalog?.configOptions ?? []).some((option) =>
+          `${option.name} ${option.id} ${acpOptionLabel(option)} ${option.options.map((value) => `${value.name} ${value.value}`).join(" ")}`.toLowerCase().includes(q))),
     );
     return matched.length > 0 ? matched : SECTIONS;
-  }, [search]);
+  }, [search, catalog]);
 
   useEffect(() => {
     if (!visibleSections.some((s) => s.id === section)) {
@@ -333,24 +342,32 @@ export function SettingsPopover() {
             )}
           </div>
 
-          <div className="px-2 pb-1 pt-1 text-[11px] font-medium text-subtle">设置</div>
           <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
-            {visibleSections.map((item) => {
+            {visibleSections.map((item, index) => {
               const active = item.id === section;
+              const harnessGroup = item.id === "claude" || item.id === "antigravity";
+              const previous = visibleSections[index - 1];
+              const previousHarness = previous && (previous.id === "claude" || previous.id === "antigravity");
               return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setSection(item.id)}
-                  className={`flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
-                    active
-                      ? "bg-active font-medium text-ink"
-                      : "text-muted hover:bg-hover hover:text-ink"
-                  }`}
-                >
-                  {item.icon(active)}
-                  <span className="truncate">{item.label}</span>
-                </button>
+                <div key={item.id}>
+                  {(!previous || harnessGroup !== previousHarness) && (
+                    <div className="px-2 pb-1 pt-2 text-[11px] font-medium text-subtle">
+                      {harnessGroup ? "运行环境" : "设置"}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSection(item.id)}
+                    className={`flex w-full items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                      active
+                        ? "bg-active font-medium text-ink"
+                        : "text-muted hover:bg-hover hover:text-ink"
+                    }`}
+                  >
+                    {item.icon(active)}
+                    <span className="truncate">{item.label}</span>
+                  </button>
+                </div>
               );
             })}
           </nav>
@@ -399,6 +416,21 @@ export function SettingsPopover() {
                       </div>
                     }
                   />
+                  <SettingRow title="快捷键" control={
+                    <div className="flex max-w-[320px] flex-wrap justify-end gap-x-3 gap-y-1.5">
+                      {SHORTCUTS.map((shortcut) => <span key={shortcut.id} className="flex items-center gap-1.5 text-[11.5px] text-muted">
+                        {shortcut.description} <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink">{shortcutLabel(shortcut.id)}</kbd>
+                      </span>)}
+                    </div>
+                  } />
+                </SettingCard>
+              </div>
+            )}
+
+            {section === "claude" && (
+              <div className="space-y-4">
+                <h3 className="text-[13px] font-medium text-muted">新会话默认值</h3>
+                <SettingCard>
                   <SettingRow
                     title="默认权限模式"
                     description={
@@ -458,9 +490,6 @@ export function SettingsPopover() {
                       </select>
                     }
                   />
-                </SettingCard>
-
-                <SettingCard>
                   <div className="px-4 py-3.5">
                     <div className="text-[13.5px] font-medium text-ink">默认思考强度</div>
                     <div className="mt-0.5 text-[12px] text-muted">
@@ -486,9 +515,6 @@ export function SettingsPopover() {
                       })}
                     </div>
                   </div>
-                </SettingCard>
-
-                <SettingCard>
                   <SettingRow
                     title="回合后提示建议"
                     description="每轮回复结束后显示预测的下一步指令建议"
@@ -546,8 +572,9 @@ export function SettingsPopover() {
               </div>
             )}
 
-            {section === "provider" && (
+            {section === "claude" && (
               <div className="space-y-4">
+                <h3 className="pt-4 text-[13px] font-medium text-muted">模型来源</h3>
                 <SettingCard>
                   <SettingRow
                     title="当前模型来源"
@@ -623,8 +650,9 @@ export function SettingsPopover() {
               </div>
             )}
 
-            {section === "guard" && (
+            {section === "claude" && (
               <div className="space-y-4">
+                <h3 className="pt-4 text-[13px] font-medium text-muted">网关与状态</h3>
                 <SettingCard>
                   <SettingRow
                     title="ClaudeGuard 连接状态"
@@ -708,6 +736,76 @@ export function SettingsPopover() {
                     }
                   />
                 </SettingCard>
+              </div>
+            )}
+            {section === "antigravity" && (
+              <div className="space-y-4">
+                <h3 className="text-[13px] font-medium text-muted">状态</h3>
+                <SettingCard>
+                  <SettingRow
+                    title="安装状态"
+                    description={status?.installed === false ? "未找到 agy，请先安装 Antigravity CLI 并完成登录" : undefined}
+                    control={
+                      <div className="flex items-center gap-3 text-[12px] text-muted">
+                        <span>{status ? status.installed ? "已安装" : "未安装" : "检测中"}</span>
+                        <button type="button" onClick={() => void refreshHarnessStatus()} className="rounded-md px-2 py-1 text-ink hover:bg-hover">
+                          重新检测
+                        </button>
+                      </div>
+                    }
+                  />
+                  <SettingRow title="版本" control={<span className="font-mono text-[12px] text-muted">{status?.version ?? "--"}</span>} />
+                  <SettingRow
+                    title="二进制路径"
+                    control={<span title={status?.binPath ?? ""} className="block max-w-[280px] truncate font-mono text-[12px] text-muted">{status?.binPath ?? "--"}</span>}
+                  />
+                  <SettingRow
+                    title="登录"
+                    control={
+                      <div className="flex items-center gap-2 text-[12px] text-muted">
+                        <span>在终端运行 agy 完成登录</span>
+                        <button
+                          type="button"
+                          title="复制 agy"
+                          aria-label="复制 agy"
+                          onClick={() => void navigator.clipboard.writeText("agy")
+                            .then(() => useApp.getState().showToast("已复制 agy"))
+                            .catch(() => useApp.getState().showToast("复制失败", "error"))}
+                          className="rounded-md p-1 text-muted hover:bg-hover hover:text-ink"
+                        >
+                          <IconCopy size={14} />
+                        </button>
+                      </div>
+                    }
+                  />
+                </SettingCard>
+                <h3 className="text-[13px] font-medium text-muted">新会话默认值</h3>
+                <SettingCard>
+                  {(catalog?.configOptions.length ?? 0) === 0 ? (
+                    <div className="px-4 py-3.5 text-[12px] text-muted">发送第一条 Antigravity 消息后，这里可以设置默认模型与模式</div>
+                  ) : catalog!.configOptions.map((option) => (
+                    <SettingRow
+                      key={option.id}
+                      title={acpOptionLabel(option)}
+                      control={
+                        <select value={defaults?.[option.id] ?? ""} onChange={(event) => setAcpDefault("antigravity", option.id, event.target.value || null)} className={selectClass}>
+                          <option value="">跟随 Antigravity 默认</option>
+                          {defaults?.[option.id] && !option.options.some((value) => value.value === defaults[option.id]) && (
+                            <option value={defaults[option.id]}>{defaults[option.id]}</option>
+                          )}
+                          {option.options.map((value) => (
+                            <option key={value.value} value={value.value}>{acpOptionValueLabel(option, value.value)}</option>
+                          ))}
+                        </select>
+                      }
+                    />
+                  ))}
+                </SettingCard>
+                {catalog && <div className="text-[11.5px] text-subtle">模型列表更新于 {relativeTime(catalog.updatedAtMs)}</div>}
+                <h3 className="text-[13px] font-medium text-muted">不支持的功能</h3>
+                <ul className="list-inside list-disc space-y-1 text-[12px] text-muted">
+                  {["会话分叉与回退", "侧边聊天", "模型来源配置", "额度显示", "AI 生成提交信息"].map((item) => <li key={item}>{item}</li>)}
+                </ul>
               </div>
             )}
           </div>

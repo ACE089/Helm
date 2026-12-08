@@ -7,6 +7,7 @@ export interface PillOption {
   description?: string;
   icon?: ReactNode;
   warn?: boolean;
+  disabled?: boolean;
 }
 
 export function PillMenu({
@@ -91,6 +92,7 @@ export function PillMenu({
                 key={option.value}
                 type="button"
                 role="menuitemradio"
+                disabled={option.disabled}
                 aria-checked={active}
                 onClick={() => {
                   onChange(option.value);
@@ -102,7 +104,7 @@ export function PillMenu({
                     : "items-start justify-between gap-2.5 px-2.5 py-1.5"
                 } rounded-lg text-left transition-colors hover:bg-hover ${
                   active ? "bg-hover/70" : ""
-                } ${option.warn ? "text-warn" : "text-ink"}`}
+                } ${option.warn ? "text-warn" : "text-ink"} disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent`}
               >
                 {hasIcons && (
                   <span

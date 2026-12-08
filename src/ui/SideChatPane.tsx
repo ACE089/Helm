@@ -26,10 +26,12 @@ export function SideChatView({
   tab,
   threadId,
   fullscreen = false,
+  autoFullscreen = false,
 }: {
   tab: TabState;
   threadId?: string;
   fullscreen?: boolean;
+  autoFullscreen?: boolean;
 }) {
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const guard = useApp((state) => state.guard);
@@ -87,6 +89,7 @@ export function SideChatView({
   };
 
   const handleBodyDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (autoFullscreen) return;
     const target = event.target as HTMLElement | null;
     if (!target) return;
     if (target.closest("[data-sidechat-interactive], button, textarea, input, a, pre, code")) {
@@ -114,7 +117,7 @@ export function SideChatView({
               <IconSideChat size={18} className="text-subtle" />
               <p className="text-[13px] text-muted">在不打断主对话的情况下随时提问</p>
               <p className="text-[11.5px] text-subtle">
-                {fullscreen ? "双击空白处或点击右上角退出全屏视图" : "双击顶栏或空白处可切换全屏视图"}
+                {autoFullscreen ? "窗口过窄，工作台已切换为全屏视图" : fullscreen ? "双击空白处或点击右上角退出全屏视图" : "双击顶栏或空白处可切换全屏视图"}
               </p>
             </div>
           ) : (

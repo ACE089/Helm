@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { bridge } from "./bridge";
 import { useApp, type TabState } from "./app-store";
 import { isAcp } from "./harness";
@@ -14,6 +14,10 @@ import { RightWorkbenchPane } from "./ui/RightWorkbenchPane";
 import { SettingsPopover } from "./ui/SettingsPopover";
 import { WorktreeDialogHost } from "./ui/WorktreeDialog";
 import { Sidebar } from "./ui/Sidebar";
+import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
+import { matchShortcut } from "./ui/shortcuts";
+
+const MAIN_MIN = 420;
 
 export default function App() {
   const boot = useApp((state) => state.boot);
@@ -30,6 +34,29 @@ export default function App() {
   useEffect(() => {
     void boot();
   }, [boot]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
+      const shortcut = matchShortcut(event, mac);
+      if (!shortcut) return;
+      event.preventDefault();
+      const state = useApp.getState();
+      switch (shortcut.id) {
+        case "new-chat": void startPrimaryNewChat(); break;
+        case "sidebar": state.toggleSidebarCollapsed(); break;
+        case "workbench": if (state.activeTabId) state.toggleRightPanel(state.activeTabId); break;
+        case "settings": state.setSettingsOpen(true); break;
+        case "search":
+          if (state.workspace.sidebarCollapsed) state.toggleSidebarCollapsed();
+          requestAnimationFrame(() => document.querySelector<HTMLInputElement>("[data-session-search]")?.focus());
+          break;
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
 
   useEffect(() => {
     let unlistenDrop: (() => void) | undefined;
@@ -140,8 +167,23 @@ function ChatPane({
   const canLaunch = useApp((state) => state.guard?.canLaunch === true);
   const providerApplied = useApp((state) => state.provider?.activeProfileId != null);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
+  const storedWidth = useApp((state) => state.workspace.rightPanelWidth);
   const rightPanelOpen = rightPanel?.open === true;
-  const rightPanelFullscreen = rightPanelOpen && rightPanel?.fullscreen === true;
+  const paneRef = useRef<HTMLDivElement>(null);
+  const [paneWidth, setPaneWidth] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const pane = paneRef.current;
+    if (!pane) return;
+    const update = () => setPaneWidth(pane.getBoundingClientRect().width);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(pane);
+    return () => observer.disconnect();
+  }, []);
+  const autoFullscreen = rightPanelOpen && paneWidth !== null && paneWidth - MAIN_MIN < 340;
+  const rightPanelFullscreen = rightPanelOpen && (rightPanel?.fullscreen === true || autoFullscreen);
+  const maxWidth = Math.max(340, (paneWidth ?? storedWidth + MAIN_MIN) - MAIN_MIN);
+  const effectiveWidth = Math.max(340, Math.min(storedWidth, maxWidth));
 
   const showAuth =
     !isAcp(tab.harness) &&
@@ -161,21 +203,19 @@ function ChatPane({
     </div>
   );
 
-  if (rightPanelFullscreen) {
-    return (
-      <div className="flex h-full min-h-0 flex-col">
-        <RightWorkbenchPane tab={tab} fullscreen mainChatSlot={mainChatBody} />
-      </div>
-    );
-  }
-
   return (
-    <div className="flex h-full min-h-0">
-      <div className="flex min-w-0 flex-1 flex-col">
-        <Header tab={tab} />
-        {mainChatBody}
-      </div>
-      {rightPanelOpen && <RightWorkbenchPane tab={tab} fullscreen={false} />}
+    <div ref={paneRef} className="flex h-full min-h-0 min-w-0">
+      {rightPanelFullscreen ? (
+        <RightWorkbenchPane tab={tab} fullscreen autoFullscreen={autoFullscreen && !rightPanel?.fullscreen} mainChatSlot={mainChatBody} />
+      ) : (
+        <>
+          <div className="flex min-w-0 flex-1 flex-col">
+            <Header tab={tab} />
+            {mainChatBody}
+          </div>
+          {rightPanelOpen && <RightWorkbenchPane tab={tab} width={effectiveWidth} maxWidth={maxWidth} />}
+        </>
+      )}
     </div>
   );
 }

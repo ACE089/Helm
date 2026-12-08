@@ -16,6 +16,7 @@ import {
 } from "./Icons";
 import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
+import { shortcutLabel } from "./shortcuts";
 import { startColumnDrag } from "./column-drag";
 
 interface LauncherEntry {
@@ -56,10 +57,16 @@ export function RightWorkbenchPane({
   tab,
   fullscreen = false,
   mainChatSlot,
+  width,
+  maxWidth = 340,
+  autoFullscreen = false,
 }: {
   tab: TabState;
   fullscreen?: boolean;
   mainChatSlot?: ReactNode;
+  width?: number;
+  maxWidth?: number;
+  autoFullscreen?: boolean;
 }) {
   const guard = useApp((state) => state.guard);
   const leaseRemaining = useLeaseRemaining(guard);
@@ -101,15 +108,15 @@ export function RightWorkbenchPane({
 
   const handleHeaderDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
-    if (target?.closest("button")) return;
+    if (autoFullscreen || target?.closest("button")) return;
     toggleRightPanelFullscreen(tab.id);
   };
 
   const handleResizeMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (fullscreen) return;
-    const maxAllowed = Math.max(340, Math.floor(window.innerWidth * 0.65));
+    const maxAllowed = Math.max(340, maxWidth);
     startColumnDrag(event, {
-      startWidth: Math.max(340, Math.min(rightPanelWidth, maxAllowed)),
+      startWidth: Math.max(340, Math.min(width ?? rightPanelWidth, maxAllowed)),
       direction: -1,
       min: 340,
       max: maxAllowed,
@@ -126,7 +133,7 @@ export function RightWorkbenchPane({
     });
   };
 
-  const effectiveWidth = dragWidth ?? rightPanelWidth;
+  const effectiveWidth = Math.min(maxWidth, dragWidth ?? width ?? rightPanelWidth);
 
   return (
     <aside
@@ -136,13 +143,12 @@ export function RightWorkbenchPane({
           ? undefined
           : {
               width: `${effectiveWidth}px`,
-              maxWidth: "65vw",
               minWidth: "340px",
             }
       }
       className={
         fullscreen
-          ? "relative flex h-full min-h-0 flex-1 flex-col bg-canvas"
+          ? "relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas"
           : "relative flex h-full min-h-0 shrink-0 flex-col border-l border-line bg-canvas"
       }
     >
@@ -177,7 +183,7 @@ export function RightWorkbenchPane({
           <button
             type="button"
             onClick={() => toggleSidebarCollapsed()}
-            title="展开侧边栏"
+            title={`展开侧边栏 (${shortcutLabel("sidebar")})`}
             aria-label="展开侧边栏"
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
@@ -197,14 +203,14 @@ export function RightWorkbenchPane({
                 role="tab"
                 tabIndex={0}
                 aria-selected={fullscreenMainActive}
-                onClick={() => selectFullscreenMain(tab.id)}
+                onClick={() => selectFullscreenMain(tab.id, autoFullscreen)}
                 onKeyDown={(event) => {
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
-                    selectFullscreenMain(tab.id);
+                    selectFullscreenMain(tab.id, autoFullscreen);
                   }
                 }}
-                title={`主会话 · ${mainTitle}（双击退出全屏）`}
+                title={`主会话 · ${mainTitle}${autoFullscreen ? "" : "（双击退出全屏）"}`}
                 className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12.5px] transition-colors ${
                   fullscreenMainActive
                     ? "bg-active font-medium text-ink"
@@ -288,17 +294,17 @@ export function RightWorkbenchPane({
 
         {/* Right Controls */}
         {fullscreen ? (
-          <div className="flex shrink-0 items-center gap-2">
-            {isAcp(tab.harness) ? <span className="px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
+          <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
+            {isAcp(tab.harness) ? <span className="min-w-0 truncate px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
               : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
             <button
               type="button"
-              onClick={() => setRightPanelFullscreen(false, tab.id)}
-              title="退出全屏视图（也可双击标签栏切换）"
+              onClick={() => autoFullscreen ? toggleRightPanel(tab.id) : setRightPanelFullscreen(false, tab.id)}
+              title={autoFullscreen ? `收起右侧工作台 (${shortcutLabel("workbench")})` : "退出全屏视图（也可双击标签栏切换）"}
               className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconMinimize size={13.5} />
-              <span>退出全屏</span>
+              <span>{autoFullscreen ? "收起工作台" : "退出全屏"}</span>
             </button>
           </div>
         ) : (
@@ -315,7 +321,7 @@ export function RightWorkbenchPane({
             <button
               type="button"
               onClick={() => toggleRightPanel(tab.id)}
-              title="收起右侧工作台"
+              title={`收起右侧工作台 (${shortcutLabel("workbench")})`}
               aria-label="收起右侧工作台"
               className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
@@ -344,13 +350,14 @@ export function RightWorkbenchPane({
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
           onCancel={() => closeRightTab(activeTab.id, tab.id)}
-          onToggleFullscreen={() => toggleRightPanelFullscreen(tab.id)}
+          onToggleFullscreen={() => { if (!autoFullscreen) toggleRightPanelFullscreen(tab.id); }}
         />
       ) : (
         <SideChatView
           tab={tab}
           threadId={activeTab?.threadId}
           fullscreen={fullscreen}
+          autoFullscreen={autoFullscreen}
         />
       )}
     </aside>

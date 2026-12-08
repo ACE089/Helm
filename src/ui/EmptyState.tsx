@@ -6,6 +6,7 @@ import { Composer } from "./Composer";
 import { GuardPill, useLeaseRemaining } from "./GuardPill";
 import { IconSidebar } from "./Icons";
 import { WorkspacePicker, collectKnownProjects } from "./WorkspacePicker";
+import { shortcutLabel } from "./shortcuts";
 
 const HELM_SPOKE_ANGLES = [0, 60, 120, 180, 240, 300] as const;
 
@@ -94,7 +95,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
             <button
               type="button"
               onClick={() => toggleSidebarCollapsed()}
-              title="展开侧边栏"
+              title={`展开侧边栏 (${shortcutLabel("sidebar")})`}
               aria-label="展开侧边栏"
               className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >

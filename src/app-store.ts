@@ -59,6 +59,7 @@ import {
   type HarnessCatalog,
   type RecentModelPref,
   type Settings,
+  type SettingsSection,
   type SidebarSort,
   type SidebarTab,
   type SidebarView,
@@ -190,6 +191,7 @@ export interface AppState {
   rateLimits: Record<string, RateLimitWindow>;
   recentProjects: string[];
   settingsOpen: boolean;
+  settingsSection: SettingsSection;
   provider: ProviderState | null;
   providerOpen: boolean;
   providerView: "restore" | null;
@@ -205,6 +207,7 @@ export interface AppState {
   refreshHarnessStatus: () => Promise<void>;
   setHarness: (harness: HarnessId) => void;
   setAcpConfig: (configId: string, value: string) => Promise<void>;
+  setAcpDefault: (harness: HarnessId, configId: string, value: string | null) => void;
   respondAcp: (requestId: string, optionId: string | null) => Promise<void>;
   refreshExtensions: (cwd?: string | null) => Promise<void>;
   checkAuth: (cwd: string) => Promise<void>;
@@ -245,7 +248,7 @@ export interface AppState {
   setEffort: (effort: string | null) => Promise<void>;
   respond: (requestId: string, decision: PermissionDecision, remember: boolean) => Promise<void>;
   updateSettings: (patch: Partial<Settings>) => void;
-  setSettingsOpen: (open: boolean) => void;
+  setSettingsOpen: (open: boolean, section?: SettingsSection) => void;
   notify: (text: string, level?: "info" | "warn" | "error") => void;
   showToast: (text: string, level?: "info" | "warn" | "error") => void;
   dismissToast: () => void;
@@ -272,7 +275,7 @@ export interface AppState {
   closeRightTab: (rightTabId: string, tabId?: string) => void;
   setRightPanelFullscreen: (fullscreen: boolean, tabId?: string) => void;
   toggleRightPanelFullscreen: (tabId?: string) => void;
-  selectFullscreenMain: (tabId?: string) => void;
+  selectFullscreenMain: (tabId?: string, preserveFullscreen?: boolean) => void;
   setRightPanelWidth: (width: number) => void;
   setReviewListWidth: (width: number) => void;
   setReviewDiffMode: (mode: "unified" | "split") => void;
@@ -1195,6 +1198,7 @@ export const useApp = create<AppState>((set, get) => {
     rateLimits: loadRateLimits(),
     recentProjects: initialRecentProjects,
     settingsOpen: false,
+    settingsSection: "general",
     provider: null,
     providerOpen: false,
     providerView: null,
@@ -1311,6 +1315,21 @@ export const useApp = create<AppState>((set, get) => {
       const update = (t: TabState): TabState => ({ ...t, harness, acpConfig: { ...(state.acpDefaults[harness] ?? {}) }, chat: { ...t.chat, harness, acp: undefined } });
       if (state.activeTabId) set((s) => withTab(s, state.activeTabId!, update));
       else set((s) => ({ welcomeTab: update(s.welcomeTab) }));
+    },
+
+    setAcpDefault: (harness, configId, value) => {
+      set((state) => {
+        const values = { ...state.acpDefaults[harness] };
+        if (value === null) delete values[configId];
+        else values[configId] = value;
+        const acpDefaults = { ...state.acpDefaults, [harness]: values };
+        saveAcpDefaults(acpDefaults);
+        if (state.welcomeTab.harness !== harness) return { acpDefaults };
+        const acpConfig = { ...state.welcomeTab.acpConfig };
+        if (value === null) delete acpConfig[configId];
+        else acpConfig[configId] = value;
+        return { acpDefaults, welcomeTab: { ...state.welcomeTab, acpConfig } };
+      });
     },
 
     setAcpConfig: async (configId, value) => {
@@ -2263,8 +2282,8 @@ export const useApp = create<AppState>((set, get) => {
       if (patch.theme) applyTheme(patch.theme);
     },
 
-    setSettingsOpen: (open) => {
-      set({ settingsOpen: open });
+    setSettingsOpen: (open, section) => {
+      set({ settingsOpen: open, ...(open ? { settingsSection: section ?? "general" } : {}) });
       if (open) void get().refreshHarnessStatus();
     },
 
@@ -3025,18 +3044,18 @@ export const useApp = create<AppState>((set, get) => {
       get().setRightPanelFullscreen(!(current?.open && current?.fullscreen), mainId);
     },
 
-    selectFullscreenMain: (tabId) => {
+    selectFullscreenMain: (tabId, preserveFullscreen = false) => {
       const mainId = tabId ?? get().activeTabId;
       if (!mainId || !get().tabs[mainId]) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) => {
           const ready = ensureRightPanelHasTab(sidePanel, rightPanel);
           return {
-            sidePanel: { ...ready.sidePanel, open: true, fullscreen: true },
+            sidePanel: { ...ready.sidePanel, open: true, fullscreen: preserveFullscreen ? ready.sidePanel.fullscreen : true },
             rightPanel: {
               ...ready.rightPanel,
               open: true,
-              fullscreen: true,
+              fullscreen: preserveFullscreen ? ready.rightPanel.fullscreen : true,
               fullscreenMainActive: true,
             },
           };

@@ -13,21 +13,21 @@ export function useLeaseRemaining(guard: GuardStatus | null): number {
 export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null; leaseRemaining: number }) {
   if (!guard) {
     return (
-      <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
-        <span className="h-1.5 w-1.5 rounded-full bg-subtle" />
-        <span>检查 ClaudeGuard…</span>
+      <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
+        <span className="truncate">检查 ClaudeGuard…</span>
       </span>
     );
   }
   if (!guard.reachable) {
     return (
-      <span className="inline-flex items-center gap-2 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
-        <span className="h-1.5 w-1.5 rounded-full bg-subtle" />
-        <span>ClaudeGuard 未运行</span>
+      <span className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
+        <span className="truncate">ClaudeGuard 未运行</span>
         <button
           type="button"
           onClick={() => void bridge.openGuardApp()}
-          className="rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+          className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
         >
           打开 ClaudeGuard
         </button>
@@ -37,18 +37,18 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
   if (!guard.gateOpen) {
     return (
       <span
-        className="inline-flex items-center gap-1.5 rounded-full border border-danger/30 bg-danger/10 px-2.5 py-1 font-mono text-[11.5px] text-danger"
+        className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-danger/30 bg-danger/10 px-2.5 py-1 font-mono text-[11.5px] text-danger"
         title={guard.reason ?? undefined}
       >
-        <span className="h-1.5 w-1.5 rounded-full bg-danger" />
-        <span>闸门关闭{guard.reason ? ` · ${guard.reason}` : ""}</span>
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
+        <span className="truncate">闸门关闭{guard.reason ? ` · ${guard.reason}` : ""}</span>
       </span>
     );
   }
   return (
-    <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-ok">
-      <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-      <span>
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-ok">
+      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
+      <span className="truncate">
         已放行 · {guard.exitCountry ?? "--"} · {leaseRemaining}s
       </span>
     </span>

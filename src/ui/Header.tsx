@@ -5,6 +5,7 @@ import { harnessLabel, isAcp } from "../harness";
 import { extractChangedFiles } from "./ChangesDrawer";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { IconGitBranch, IconPanelRight, IconSidebar } from "./Icons";
+import { shortcutLabel } from "./shortcuts";
 
 export function Header({ tab }: { tab: TabState }) {
   const guard = useApp((state) => state.guard);
@@ -49,7 +50,7 @@ export function Header({ tab }: { tab: TabState }) {
         <button
           type="button"
           onClick={() => toggleSidebarCollapsed()}
-          title="展开侧边栏"
+          title={`展开侧边栏 (${shortcutLabel("sidebar")})`}
           aria-label="展开侧边栏"
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
         >
@@ -58,17 +59,17 @@ export function Header({ tab }: { tab: TabState }) {
       )}
 
       <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="shrink-0 text-[13px] text-muted">{projectLabel}</span>
+        <span className="min-w-0 max-w-[140px] truncate text-[13px] text-muted" title={projectLabel}>{projectLabel}</span>
         <span className="text-subtle">/</span>
         <span className="min-w-0 truncate text-[14px] font-medium text-ink">{title}</span>
 
         {space && (
           <span
             title={`分支 ${space.branch} · ${space.path}`}
-            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 font-mono text-[11px] font-medium text-ok"
+            className="inline-flex min-w-0 max-w-[120px] items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 font-mono text-[11px] font-medium text-ok"
           >
-            <IconGitBranch size={11} />
-            <span>{space.name}</span>
+            <IconGitBranch size={11} className="shrink-0" />
+            <span className="truncate">{space.name}</span>
           </span>
         )}
 
@@ -90,9 +91,9 @@ export function Header({ tab }: { tab: TabState }) {
         ) : null}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2">
+      <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
         {isAcp(tab.harness) ? (
-          <span className="rounded-full px-2 py-0.5 text-[11px] text-muted">
+          <span className="min-w-0 truncate rounded-full px-2 py-0.5 text-[11px] text-muted">
             {harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}
           </span>
         ) : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
@@ -100,10 +101,10 @@ export function Header({ tab }: { tab: TabState }) {
           <button
             type="button"
             onClick={() => toggleRightPanel(tab.id)}
-            title="打开右侧工作台（侧边聊天 / 改动 Review）"
+            title={`打开右侧工作台 (${shortcutLabel("workbench")})`}
             aria-label="右侧工作台"
             aria-pressed={false}
-            className={`relative flex h-7 items-center justify-center gap-1.5 rounded-md text-muted transition-colors hover:bg-hover hover:text-ink ${
+            className={`relative flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md text-muted transition-colors hover:bg-hover hover:text-ink ${
               changedCount > 0 ? "px-2" : "w-7"
             }`}
           >

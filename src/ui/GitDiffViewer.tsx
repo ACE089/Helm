@@ -46,12 +46,16 @@ function SplitCell({
   const background = cell.kind === "del" ? "bg-danger/10" : cell.kind === "add" ? "bg-ok/10" : cell.kind === "empty" ? "bg-surface/45" : "";
   return (
     <div className={`flex ${wrap ? "min-w-0" : "h-[18px] min-w-full border-b border-line/35 last:border-b-0"} ${background} ${className}`}>
-      <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
-        {cell.lineNum ?? ""}
-      </span>
-      <span className={`w-4 shrink-0 select-none text-center ${cell.kind === "del" || cell.kind === "add" ? color : "text-subtle"}`}>
-        {cell.kind === "del" ? "−" : cell.kind === "add" ? "+" : " "}
-      </span>
+      <div className={`shrink-0 ${wrap ? "" : "sticky left-0 z-10 bg-canvas"}`}>
+        <div className={`flex h-full ${wrap ? "" : background}`}>
+          <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+            {cell.lineNum ?? ""}
+          </span>
+          <span className={`w-4 shrink-0 select-none text-center ${cell.kind === "del" || cell.kind === "add" ? color : "text-subtle"}`}>
+            {cell.kind === "del" ? "−" : cell.kind === "add" ? "+" : " "}
+          </span>
+        </div>
+      </div>
       <span className={`flex-1 select-text pr-2 ${wrap ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${color}`}>
         {cell.text}
       </span>
@@ -412,7 +416,7 @@ export function GitDiffViewer({
               aria-pressed={diffWrap}
               title="自动换行"
               aria-label="自动换行"
-              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${diffWrap ? "text-ink" : "text-muted"}`}
+              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${diffWrap ? "bg-active text-ink" : "text-muted"}`}
             >
               <IconWrapText size={14} />
             </button>
@@ -509,15 +513,19 @@ export function GitDiffViewer({
                               key={`${hunkIdx}-u-${lineIdx}`}
                               className={`flex min-h-[18px] items-stretch ${rowBg}`}
                             >
-                              <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
-                                {line.oldLine ?? ""}
-                              </span>
-                              <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
-                                {line.newLine ?? ""}
-                              </span>
-                              <span className={`w-5 shrink-0 select-none text-center ${signColor}`}>
-                                {sign}
-                              </span>
+                              <div className={`shrink-0 ${diffWrap ? "" : "sticky left-0 z-10 bg-canvas"}`}>
+                                <div className={`flex h-full ${diffWrap ? "" : rowBg}`}>
+                                  <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+                                    {line.oldLine ?? ""}
+                                  </span>
+                                  <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+                                    {line.newLine ?? ""}
+                                  </span>
+                                  <span className={`w-5 shrink-0 select-none text-center ${signColor}`}>
+                                    {sign}
+                                  </span>
+                                </div>
+                              </div>
                               <span className={`select-text pr-3 ${diffWrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${textColor}`}>
                                 {line.text}
                               </span>

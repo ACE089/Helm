@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { bridge } from "../bridge";
 import type { SessionSummary } from "../bridge/types";
 import { useApp, type TabState } from "../app-store";
-import { harnessLabel, isAcp, type HarnessId } from "../harness";
+import { isAcp, type HarnessId } from "../harness";
 import { relativeTime } from "../format";
 import type { SidebarSort, SidebarTab, SidebarView, WorkspaceMeta } from "../settings";
 import { nestWorktreeSpaces } from "../worktree/worktree-form";
@@ -31,6 +31,8 @@ import {
   IconX,
 } from "./Icons";
 import { useNow } from "./use-now";
+import { shortcutLabel } from "./shortcuts";
+import { startPrimaryNewChat } from "./sidebar-new-chat";
 
 type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
 
@@ -193,7 +195,7 @@ function StatusIndicator({ status }: { status: EntryStatus }) {
   return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-transparent" />;
 }
 
-function ProviderFooterRow() {
+function ProviderFooterRow({ guardText, guardDot }: { guardText: string; guardDot: string }) {
   const provider = useApp((state) => state.provider);
   const { openProvider } = useApp.getState();
   const active = provider?.activeProfileId
@@ -206,8 +208,12 @@ function ProviderFooterRow() {
         onClick={() => openProvider()}
         className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] text-muted transition-colors group-hover/prov:text-ink"
       >
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${active ? "bg-warn" : "bg-muted/70"}`} />
-        <span className="truncate">{active ? `自配置 · ${active.name}` : "模型来源 · 官方登录"}</span>
+        <IconHarnessClaude size={14} className="shrink-0" />
+        <span className="shrink-0">Claude</span>
+        <span className="truncate">· {active?.name ?? "官方登录"}</span>
+        <span className="shrink-0">·</span>
+        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${guardDot}`} />
+        <span className="truncate">{guardText}</span>
       </button>
       {active && (
         <button
@@ -425,7 +431,7 @@ export function Sidebar() {
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
   const activeTabId = useApp((state) => state.activeTabId);
-  const welcomeHarness = useApp((state) => state.welcomeTab.harness);
+  const antigravityStatus = useApp((state) => state.harnessStatuses.antigravity);
   const guard = useApp((state) => state.guard);
   const recentProjects = useApp((state) => state.recentProjects);
   const workspace = useApp((state) => state.workspace);
@@ -475,8 +481,6 @@ export function Sidebar() {
     [sessions, tabValues, workspace],
   );
   const showHarness = new Set(allEntries.map((entry) => entry.harness)).size > 1;
-  const currentHarness = activeTabId ? tabs[activeTabId]?.harness ?? welcomeHarness : welcomeHarness;
-
   const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
   const allProjects = useMemo(() => {
     const seen = new Set<string>();
@@ -490,8 +494,15 @@ export function Sidebar() {
     for (const cwd of workspace.managedProjects) push(cwd);
     for (const cwd of recentProjects) push(cwd);
     for (const entry of allEntries) push(entry.cwd);
-    return list;
-  }, [activeCwd, workspace.managedProjects, recentProjects, allEntries]);
+    for (const space of workspace.worktreeSpaces) { push(space.parentCwd); push(space.path); }
+    const spaces = new Map(workspace.worktreeSpaces.map((space) => [space.path, space]));
+    return list.filter((cwd) => !spaces.has(cwd)).flatMap((cwd) =>
+      [cwd, ...list.filter((path) => spaces.get(path)?.parentCwd === cwd)]);
+  }, [activeCwd, workspace.managedProjects, recentProjects, allEntries, workspace.worktreeSpaces]);
+  const projectLabel = (cwd: string) => {
+    const space = workspace.worktreeSpaces.find((item) => item.path === cwd);
+    return space ? `${projectNameOf(space.parentCwd)} / ${space.name}` : projectNameOf(cwd);
+  };
 
   const filter = query.trim().toLowerCase();
   const matchesFilter = (entry: Entry) =>
@@ -637,9 +648,9 @@ export function Sidebar() {
   const filteredProjects = useMemo(
     () =>
       allProjects.filter(
-        (cwd) => !filter || projectNameOf(cwd).toLowerCase().includes(filter) || cwd.toLowerCase().includes(filter),
+        (cwd) => !filter || projectLabel(cwd).toLowerCase().includes(filter) || cwd.toLowerCase().includes(filter),
       ),
-    [allProjects, filter],
+    [allProjects, filter, workspace.worktreeSpaces],
   );
 
   useEffect(() => {
@@ -731,15 +742,6 @@ export function Sidebar() {
     if (cwd) {
       addProject(cwd);
       newChat(cwd);
-    }
-  };
-
-  const handlePrimaryNewChat = () => {
-    const target = activeCwd ?? allProjects[0];
-    if (target) {
-      newChat(target);
-    } else {
-      void chooseFolderForChat();
     }
   };
 
@@ -871,7 +873,7 @@ export function Sidebar() {
         <button
           type="button"
           onClick={toggleSidebarCollapsed}
-          title="收起侧边栏"
+          title={`收起侧边栏 (${shortcutLabel("sidebar")})`}
           aria-label="收起侧边栏"
           className="flex h-7 w-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
         >
@@ -885,7 +887,8 @@ export function Sidebar() {
           <div className="group/new flex items-center rounded-[8px] transition-colors hover:bg-hover">
             <button
               type="button"
-              onClick={handlePrimaryNewChat}
+              onClick={() => void startPrimaryNewChat()}
+              title={`新建会话 (${shortcutLabel("new-chat")})`}
               className="flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left text-[13px] font-medium text-ink/90 transition-colors group-hover/new:text-ink"
             >
               <IconPlus size={14.5} className="shrink-0 text-muted transition-colors group-hover/new:text-ink" />
@@ -905,39 +908,7 @@ export function Sidebar() {
           </div>
           {newMenuOpen && (
             <div className="popover-panel absolute left-0 right-0 top-full z-20 mt-1.5 flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1">
-              {activeCwd && (
-                <div className="group/item flex items-center gap-1 rounded-[7px] transition-colors hover:bg-hover">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      newChat(activeCwd);
-                    }}
-                    className="flex min-w-0 flex-1 flex-col items-start px-2.5 py-1.5 text-left"
-                  >
-                    <span className="text-[12.5px] font-medium text-ink">
-                      当前项目 · {projectNameOf(activeCwd)}
-                    </span>
-                    <span className="max-w-full truncate font-mono text-[10.5px] text-muted">{activeCwd}</span>
-                  </button>
-                  {!spacePaths.has(activeCwd) && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNewMenuOpen(false);
-                        openWorktreeDialog(activeCwd);
-                      }}
-                      title={`在 ${projectNameOf(activeCwd)} 新建 Worktree 空间`}
-                      aria-label={`在 ${projectNameOf(activeCwd)} 新建 Worktree 空间`}
-                      className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
-                    >
-                      <IconGitBranch size={13} />
-                    </button>
-                  )}
-                </div>
-              )}
               {allProjects
-                .filter((cwd) => cwd !== activeCwd)
                 .map((cwd) => (
                   <div
                     key={cwd}
@@ -951,7 +922,10 @@ export function Sidebar() {
                       }}
                       className="flex min-w-0 flex-1 flex-col items-start px-2.5 py-1.5 text-left"
                     >
-                      <span className="text-[12.5px] text-ink">{projectNameOf(cwd)}</span>
+                      <span className="flex max-w-full items-center gap-1.5 text-[12.5px] text-ink">
+                        {spacePaths.has(cwd) ? <IconGitBranch size={13} className="shrink-0 text-muted" /> : <IconFolder size={13} className="shrink-0 text-muted" />}
+                        <span className="truncate">{cwd === activeCwd ? "当前项目 · " : ""}{projectLabel(cwd)}</span>
+                      </span>
                       <span className="max-w-full truncate font-mono text-[10.5px] text-muted">{cwd}</span>
                     </button>
                     {!spacePaths.has(cwd) && (
@@ -987,6 +961,8 @@ export function Sidebar() {
         <div className="group/search flex items-center rounded-[8px] px-2.5 py-1.5 text-muted transition-colors hover:bg-hover focus-within:bg-hover">
           <IconSearch size={14} className="shrink-0 text-muted transition-colors group-hover/search:text-ink group-focus-within/search:text-ink" />
           <input
+            data-session-search
+            title={`搜索会话 (${shortcutLabel("search")})`}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             placeholder="搜索"
@@ -1155,11 +1131,11 @@ export function Sidebar() {
                     key={cwd}
                     className="group flex items-center gap-2 rounded-[8px] px-2.5 py-2 transition-colors hover:bg-hover"
                   >
-                    <IconFolder size={14.5} className="shrink-0 text-muted" />
+                    {spacePaths.has(cwd) ? <IconGitBranch size={14.5} className="shrink-0 text-muted" /> : <IconFolder size={14.5} className="shrink-0 text-muted" />}
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-1.5">
                         <span className="truncate text-[13px] font-medium text-ink">
-                          {projectNameOf(cwd)}
+                          {projectLabel(cwd)}
                         </span>
                         <span className="shrink-0 font-mono text-[11px] text-subtle">
                           {count}
@@ -1583,16 +1559,17 @@ export function Sidebar() {
 
       {/* Bottom footer */}
       <div className="flex flex-col gap-0.5 border-t border-line/60 px-2 py-2">
-        {!isAcp(currentHarness) && <ProviderFooterRow />}
+        <ProviderFooterRow guardText={guardText} guardDot={guardDot} />
+        <button type="button" onClick={() => setSettingsOpen(true, "antigravity")} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink">
+          <IconHarnessAntigravity size={14} className="shrink-0" />
+          <span>Antigravity</span>
+          <span className="truncate">· {antigravityStatus ? antigravityStatus.installed ? antigravityStatus.version ?? "已安装" : "未安装" : "检测中"}</span>
+        </button>
         <div className="flex items-center justify-between gap-1">
-          {isAcp(currentHarness) ? <span className="px-2 py-1.5 text-[12px] text-muted">{harnessLabel(currentHarness)}</span> : <span className="flex min-w-0 items-center gap-2 px-2 py-1.5 text-[12px] text-muted">
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${guardDot}`} />
-            <span className="truncate">{guardText}</span>
-          </span>}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            title="设置"
+            title={`设置 (${shortcutLabel("settings")})`}
             aria-label="设置"
             className="flex shrink-0 items-center gap-1.5 rounded-[8px] px-2 py-1.5 text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink"
           >

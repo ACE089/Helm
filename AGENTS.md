@@ -1,7 +1,6 @@
 # Helm — agent notes
 
-macOS desktop chat GUI for the official `claude` CLI, routed through the ClaudeGuard gateway
-(`127.0.0.1:17900` API, `127.0.0.1:17899` proxy). Tauri 2 + React 19 + TypeScript + Vite 8 + Tailwind 4 + Zustand 5.
+macOS desktop GUI for agent harnesses: Claude CLI via ClaudeGuard (`127.0.0.1:17900` API, `127.0.0.1:17899` proxy) and Antigravity via ACP. Tauri 2 + React 19 + TypeScript + Vite 8 + Tailwind 4 + Zustand 5.
 
 ## Hard rules
 
@@ -31,6 +30,8 @@ macOS desktop chat GUI for the official `claude` CLI, routed through the ClaudeG
   borderless and transparent until hovered (`text-muted transition-colors hover:bg-hover hover:text-ink`),
   matching the left sidebar toggle. Reserve visible borders/fills for inputs, primary CTAs, active segmented
   tabs, or explicit hover/active states.
+- Keyboard shortcuts are defined once in `src/ui/shortcuts.ts` and shared by the listener and settings.
+- Keep the main chat at least 420px wide; use the fullscreen workbench layout when there is insufficient room.
 
 ## Commands
 

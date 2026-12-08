@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../bridge/mock";
 import type { Bridge, SessionSummary } from "../bridge/types";
-import { saveAcpDefaults } from "../settings";
+import { loadAcpDefaults, saveAcpDefaults } from "../settings";
 
 const mockBridge = createMockBridge("guard-down");
 
@@ -73,5 +73,32 @@ describe("ACP resumed sessions", () => {
       expect(tab.chat.items.some((item) => item.kind === "turn_end")).toBe(true);
     }, { timeout: 2000 });
     await useApp.getState().stopProcess(tabId);
+  });
+
+  it("persists and clears defaults for new chats without changing an existing session", () => {
+    const existing = useApp.getState().tabs[useApp.getState().activeTabId!];
+    useApp.setState({ activeTabId: null });
+    useApp.getState().setHarness("antigravity");
+    useApp.getState().setAcpDefault("antigravity", "model", "gemini-neon");
+    expect(loadAcpDefaults().antigravity?.model).toBe("gemini-neon");
+    expect(useApp.getState().welcomeTab.acpConfig.model).toBe("gemini-neon");
+    expect(useApp.getState().tabs[existing.id].acpConfig).toEqual({});
+
+    useApp.getState().setAcpDefault("antigravity", "model", null);
+    expect(loadAcpDefaults().antigravity).toEqual({ mode: "plan", thought_level: "low" });
+    expect(useApp.getState().welcomeTab.acpConfig.model).toBeUndefined();
+    useApp.getState().newChat("/Users/demo/another");
+    const newTab = useApp.getState().tabs[useApp.getState().activeTabId!];
+    expect(newTab.acpConfig).toEqual({ mode: "plan", thought_level: "low" });
+  });
+
+  it("can select the main tab in automatic fullscreen without changing the fullscreen flag", () => {
+    const tabId = useApp.getState().activeTabId!;
+    useApp.getState().toggleRightPanel(tabId);
+    expect(useApp.getState().rightPanels[tabId].fullscreen).toBe(false);
+    useApp.getState().selectFullscreenMain(tabId, true);
+    expect(useApp.getState().rightPanels[tabId]).toMatchObject({ fullscreen: false, fullscreenMainActive: true });
+    useApp.getState().selectFullscreenMain(tabId);
+    expect(useApp.getState().rightPanels[tabId]).toMatchObject({ fullscreen: true, fullscreenMainActive: true });
   });
 });

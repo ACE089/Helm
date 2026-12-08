@@ -15,7 +15,7 @@ import {
   type UiMode,
 } from "../bridge";
 import { useApp, type TabState } from "../app-store";
-import { HARNESSES, harnessLabel, isAcp, type HarnessId } from "../harness";
+import { HARNESSES, acpOptionValueLabel, harnessLabel, isAcp, type HarnessId } from "../harness";
 import type { AcpConfigOption } from "../bridge/types";
 import { isUntouchedNewChat } from "../provider/model-catalog";
 import { resolveCatalogModels } from "../provider/model-catalog";
@@ -677,14 +677,9 @@ function QueuedPromptsDock({
 }
 
 function AcpOptionPill({ option, value, onChange }: { option: AcpConfigOption; value: string; onChange: (value: string) => void }) {
-  const category = option.category ?? option.id;
-  const labels: Record<string, Record<string, string>> = {
-    mode: { default: "询问", "accept-edits": "自动接受编辑", auto: "自动", plan: "计划" },
-    thought_level: { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最大" },
-  };
   const options = option.options.map((item) => ({
     value: item.value,
-    label: labels[category]?.[item.value] ?? item.name,
+    label: acpOptionValueLabel(option, item.value),
     ...(item.description ? { description: item.description } : {}),
   }));
   return <PillMenu label={options.find((item) => item.value === value)?.label ?? value}
@@ -704,6 +699,7 @@ export function Composer({
   const provider = useApp((state) => state.provider);
   const extensions = useApp((state) => state.extensions);
   const harnessCatalog = useApp((state) => state.harnessCatalog);
+  const harnessStatuses = useApp((state) => state.harnessStatuses);
   const {
     send,
     stop,
@@ -2135,7 +2131,8 @@ export function Composer({
                 icon={acpTab ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />}
                 label={harnessLabel(tab.harness)}
                 value={tab.harness}
-                options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: h.id === "claude" ? <IconHarnessClaude size={14} /> : <IconHarnessAntigravity size={14} /> }))}
+                options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: h.id === "claude" ? <IconHarnessClaude size={14} /> : <IconHarnessAntigravity size={14} />,
+                  ...(h.id === "antigravity" && harnessStatuses.antigravity?.installed === false ? { disabled: true, description: "未安装" } : {}) }))}
                 onChange={(value) => setHarness(value as HarnessId)}
               />
             ) : (

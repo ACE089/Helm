@@ -89,6 +89,7 @@ export function saveAcpDefaults(defaults: AcpDefaults): void {
 }
 
 export type SidebarTab = "active" | "archived" | "projects";
+export type SettingsSection = "general" | "appearance" | "claude" | "antigravity";
 export type SidebarView = "grouped" | "flat";
 export type SidebarSort = "recent" | "manual";
 
