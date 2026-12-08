@@ -14,6 +14,7 @@ import {
   toggleEffortTier,
   type EffortTiers,
 } from "../provider/capabilities";
+import { parseContextWindow } from "../provider/context-window";
 import { DiffView } from "./DiffView";
 import { IconCheck, IconChevronDown, IconPlus, IconX } from "./Icons";
 
@@ -52,6 +53,7 @@ interface FormFields {
   effortLevel: string;
   modelCapabilities: string;
   apiTimeoutMs: string;
+  contextWindow: string;
   route: ProviderRoute;
 }
 
@@ -102,6 +104,7 @@ function fieldsOf(profile: ProviderProfile | null): FormFields {
     effortLevel: profile?.effortLevel ?? "",
     modelCapabilities: profile?.modelCapabilities ?? "",
     apiTimeoutMs: profile?.apiTimeoutMs != null ? String(profile.apiTimeoutMs) : "",
+    contextWindow: profile?.contextWindow != null ? String(profile.contextWindow) : "",
     route: profile?.route ?? "residential",
   };
 }
@@ -120,6 +123,7 @@ function isDirty(fields: FormFields, profile: ProviderProfile | null): boolean {
     (fields.effortLevel.trim() || null) !== profile.effortLevel ||
     (fields.modelCapabilities.trim() || null) !== profile.modelCapabilities ||
     fields.apiTimeoutMs.trim() !== (profile.apiTimeoutMs != null ? String(profile.apiTimeoutMs) : "") ||
+    fields.contextWindow.trim() !== (profile.contextWindow != null ? String(profile.contextWindow) : "") ||
     fields.route !== profile.route
   );
 }
@@ -137,7 +141,12 @@ function parseTimeoutMs(raw: string): { ok: true; value: number | null } | { ok:
   return { ok: true, value };
 }
 
-function toInput(fields: FormFields, id: string | null, apiTimeoutMs: number | null): ProviderProfileInput {
+function toInput(
+  fields: FormFields,
+  id: string | null,
+  apiTimeoutMs: number | null,
+  contextWindow: number | null,
+): ProviderProfileInput {
   const opt = (s: string) => (s.trim() ? s.trim() : null);
   return {
     id,
@@ -152,6 +161,7 @@ function toInput(fields: FormFields, id: string | null, apiTimeoutMs: number | n
     effortLevel: opt(fields.effortLevel),
     modelCapabilities: opt(fields.modelCapabilities),
     apiTimeoutMs,
+    contextWindow,
     route: fields.route,
   };
 }
@@ -216,9 +226,16 @@ function ProfileForm({
       onError(parsedTimeout.error);
       return null;
     }
+    const parsedContextWindow = parseContextWindow(fields.contextWindow);
+    if (!parsedContextWindow.ok) {
+      onError(parsedContextWindow.error);
+      return null;
+    }
     try {
       const before = new Set((useApp.getState().provider?.profiles ?? []).map((p) => p.id));
-      const state = await saveProfile(toInput(fields, effectiveId, parsedTimeout.value));
+      const state = await saveProfile(
+        toInput(fields, effectiveId, parsedTimeout.value, parsedContextWindow.value),
+      );
       const id = effectiveId ?? state.profiles.find((p) => !before.has(p.id))?.id ?? null;
       if (id && id !== effectiveId) setSavedId(id);
       return id;
@@ -351,7 +368,19 @@ function ProfileForm({
               placeholder="留空用默认，如 3000000"
             />
           </Field>
+          <Field label="上下文长度（tokens）">
+            <input
+              inputMode="numeric"
+              className={inputClass}
+              value={fields.contextWindow}
+              onChange={(e) => set({ contextWindow: e.target.value })}
+              placeholder="留空用默认，如 200k 或 1m"
+            />
+          </Field>
         </div>
+        <p className="text-[11.5px] leading-relaxed text-muted">
+          告诉 Claude Code 该模型的真实上下文窗口，并按它触发自动压缩；同时作为上下文占用显示的上限。
+        </p>
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12.5px] text-muted">支持的思考档位</span>

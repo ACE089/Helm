@@ -179,6 +179,7 @@ export interface ProviderProfile {
   effortLevel: string | null;
   modelCapabilities: string | null;
   apiTimeoutMs: number | null;
+  contextWindow: number | null;
   route: ProviderRoute;
 }
 
@@ -195,6 +196,7 @@ export interface ProviderProfileInput {
   effortLevel: string | null;
   modelCapabilities: string | null;
   apiTimeoutMs: number | null;
+  contextWindow: number | null;
   route: ProviderRoute;
 }
 

@@ -246,13 +246,7 @@ function SessionOperationDiff({
   );
 }
 
-function SessionChangesView({
-  files,
-  compactJavaPaths,
-}: {
-  files: ChangedFileSummary[];
-  compactJavaPaths: boolean;
-}) {
+function SessionChangesView({ files }: { files: ChangedFileSummary[] }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   const totals = useMemo(
@@ -321,7 +315,7 @@ function SessionChangesView({
       <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-3 py-3">
         {files.map((file, index) => {
           const open = isExpanded(file.filePath, index);
-          const formatted = formatDisplayPath(file.relPath, compactJavaPaths);
+          const formatted = formatDisplayPath(file.relPath);
 
           return (
             <div
@@ -342,11 +336,6 @@ function SessionChangesView({
                     <span className="truncate font-mono text-[12.5px] font-medium text-ink">
                       {formatted.fileName}
                     </span>
-                    {formatted.sourceTag && (
-                      <span className="shrink-0 rounded border border-line bg-surface-2 px-1 py-px font-mono text-[9.5px] text-muted">
-                        {formatted.sourceTag}
-                      </span>
-                    )}
                     {file.operations.length > 1 && (
                       <span className="shrink-0 rounded bg-surface-2 px-1 py-px font-mono text-[10px] text-muted">
                         ×{file.operations.length}
@@ -359,9 +348,11 @@ function SessionChangesView({
                       </span>
                     )}
                   </div>
-                  {(formatted.moduleName || formatted.compactDir) && (
-                    <div className="truncate font-mono text-[10.5px] text-subtle">
-                      {formatted.moduleName ? `${formatted.moduleName} · ` : ""}
+                  {formatted.compactDir && (
+                    <div
+                      className="truncate font-mono text-[10.5px] text-subtle"
+                      title={formatted.fullDir}
+                    >
                       {formatted.compactDir}
                     </div>
                   )}
@@ -394,24 +385,19 @@ function SessionChangesView({
 
 function FileChangeRow({
   item,
-  compactJavaPaths,
   selected,
   checked,
   onSelect,
   onToggleCheck,
 }: {
   item: UnifiedRepoFile;
-  compactJavaPaths: boolean;
   selected: boolean;
   checked: boolean;
   onSelect: () => void;
   onToggleCheck: () => void;
 }) {
   const { file, hasStaged, additions, deletions } = item;
-  const formatted = useMemo(
-    () => formatDisplayPath(file.path, compactJavaPaths),
-    [file.path, compactJavaPaths],
-  );
+  const formatted = useMemo(() => formatDisplayPath(file.path), [file.path]);
 
   return (
     <div
@@ -447,20 +433,17 @@ function FileChangeRow({
             <span className="truncate font-mono text-[12px] font-medium text-ink">
               {formatted.fileName}
             </span>
-            {formatted.sourceTag && (
-              <span className="shrink-0 rounded border border-line bg-surface-2 px-1 py-px font-mono text-[9.5px] leading-none text-muted">
-                {formatted.sourceTag}
-              </span>
-            )}
             {hasStaged && (
               <span className="shrink-0 rounded border border-ok/30 bg-ok/10 px-1 py-px font-mono text-[9.5px] leading-none text-ok">
                 已暂存
               </span>
             )}
           </div>
-          {(formatted.moduleName || formatted.compactDir) && (
-            <div className="truncate font-mono text-[10px] text-subtle">
-              {formatted.moduleName ? `${formatted.moduleName} · ` : ""}
+          {formatted.compactDir && (
+            <div
+              className="truncate font-mono text-[10px] text-subtle"
+              title={formatted.fullDir}
+            >
               {formatted.compactDir}
             </div>
           )}
@@ -487,10 +470,9 @@ function FileChangeRow({
 }
 
 export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneProps) {
-  const compactJavaPaths = useApp((s) => s.workspace.reviewCompactJavaPaths);
   const guard = useApp((s) => s.guard);
   const canLaunch = Boolean(guard?.canLaunch);
-  const { setReviewCompactJavaPaths, showToast, generateCommitMessage } = useApp.getState();
+  const { showToast, generateCommitMessage } = useApp.getState();
 
   const [mode, setMode] = useState<ReviewMode>("git");
   const [panelWidth, setPanelWidth] = useState(0);
@@ -1067,7 +1049,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="过滤文件 / 类名 / 仓库…"
+              placeholder="过滤文件 / 路径 / 仓库…"
               className="h-7 w-full rounded-md border border-line bg-surface-2 pl-6.5 pr-6 text-[11.5px] text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
             />
             {searchQuery && (
@@ -1094,20 +1076,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
             }`}
           >
             仅变更
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setReviewCompactJavaPaths(!compactJavaPaths)}
-            aria-pressed={compactJavaPaths}
-            title="折叠 Java/Maven 包路径"
-            className={`h-7 shrink-0 rounded-md border px-2 text-[11px] font-medium transition-colors ${
-              compactJavaPaths
-                ? "border-blue/35 bg-blue-soft text-blue"
-                : "border-line bg-surface-2 text-muted hover:bg-hover hover:text-ink"
-            }`}
-          >
-            Java 路径
           </button>
         </div>
       </div>
@@ -1281,7 +1249,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                               <FileChangeRow
                                 key={item.path}
                                 item={item}
-                                compactJavaPaths={compactJavaPaths}
                                 selected={
                                   selectedTarget?.repo.relPath === repo.relPath &&
                                   selectedTarget?.file.path === item.path
@@ -1462,7 +1429,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
 
       {/* Main Body */}
       {mode === "session" ? (
-        <SessionChangesView files={sessionFiles} compactJavaPaths={compactJavaPaths} />
+        <SessionChangesView files={sessionFiles} />
       ) : isWide ? (
         <div className="flex min-h-0 flex-1">
           {renderGitTree()}
@@ -1472,7 +1439,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                 cwd={tab.cwd}
                 repo={selectedTarget.repo}
                 file={selectedTarget.file}
-                compactJavaPaths={compactJavaPaths}
                 isWide
                 onAfterMutate={() => void refreshGit()}
                 tabId={tab.id}
@@ -1502,7 +1468,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
           cwd={tab.cwd}
           repo={selectedTarget.repo}
           file={selectedTarget.file}
-          compactJavaPaths={compactJavaPaths}
           isWide={false}
           showBackButton
           onBack={() => setCompactShowDiff(false)}

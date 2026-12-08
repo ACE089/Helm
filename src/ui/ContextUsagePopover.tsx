@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from "react";
 import { useApp, type TabState } from "../app-store";
 import type { RateLimitWindow } from "../chat/types";
 import { formatTokens } from "../format";
+import { activeProviderProfile } from "../provider/model-catalog";
 import { useNow } from "./use-now";
 
 function formatResetCountdown(resetsAtMs: number | undefined, now: number): string | null {
@@ -103,13 +104,14 @@ export function ContextUsageTrigger({
 
   const contextUsage = tab.chat.contextUsage;
   const sessionUsage = tab.chat.sessionUsage;
+  const activeProfile = activeProviderProfile(provider);
 
   const instructionsTokens =
     (contextUsage?.cacheReadTokens ?? 0) + (contextUsage?.cacheCreationTokens ?? 0);
   const conversationTokens =
     (contextUsage?.inputTokens ?? 0) + (contextUsage?.outputTokens ?? 0);
   const usedTokens = instructionsTokens + conversationTokens;
-  const contextLimit = contextUsage?.contextWindow ?? 200_000;
+  const contextLimit = activeProfile?.contextWindow ?? contextUsage?.contextWindow ?? 200_000;
   const freeTokens = Math.max(0, contextLimit - usedTokens);
   const usedPct = contextLimit > 0 ? Math.min(100, Math.round((usedTokens / contextLimit) * 100)) : 0;
 
@@ -125,10 +127,6 @@ export function ContextUsageTrigger({
   const triggerOffset = triggerCirc * (1 - triggerRatio);
   const triggerStroke =
     triggerRatio > 0.9 ? "var(--danger)" : triggerRatio > 0.75 ? "var(--warn)" : "var(--ink)";
-
-  const activeProfile = provider?.activeProfileId
-    ? provider.profiles.find((p) => p.id === provider.activeProfileId) ?? null
-    : null;
 
   const sortedLimits = useMemo<RateLimitWindow[]>(() => {
     return Object.values(rateLimits).sort((a, b) => {

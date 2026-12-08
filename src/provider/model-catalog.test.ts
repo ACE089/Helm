@@ -39,6 +39,7 @@ function makeProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile 
     effortLevel: null,
     modelCapabilities: null,
     apiTimeoutMs: null,
+    contextWindow: null,
     route: "direct",
     ...overrides,
   };
@@ -92,11 +93,11 @@ describe("settings persistence helpers", () => {
 
     localStorage.setItem(
       "claude-helm.workspace-meta",
-      JSON.stringify({ rightPanelWidth: 180, reviewCompactJavaPaths: false }),
+      JSON.stringify({ rightPanelWidth: 180, sidebarCollapsed: true }),
     );
     expect(loadWorkspaceMeta()).toMatchObject({
       rightPanelWidth: 320,
-      reviewCompactJavaPaths: false,
+      sidebarCollapsed: true,
     });
 
     localStorage.setItem(
@@ -105,7 +106,7 @@ describe("settings persistence helpers", () => {
     );
     expect(loadWorkspaceMeta()).toMatchObject({
       rightPanelWidth: 460,
-      reviewCompactJavaPaths: true,
+      sidebarCollapsed: false,
     });
   });
 

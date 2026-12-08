@@ -6,6 +6,7 @@ import {
   providerSourceKey,
   resolveCatalogModels,
 } from "../provider/model-catalog";
+import { formatTokens } from "../format";
 import type { ThemeMode } from "../settings";
 import {
   IconAlertCircle,
@@ -356,7 +357,7 @@ export function SettingsPopover() {
 
           <div className="flex items-center gap-2 px-2.5 pt-2 text-[11.5px] text-subtle">
             <IconSettings size={13} />
-            <span>Claude Helm · v0.1.0</span>
+            <span>Helm · v0.1.0</span>
           </div>
         </div>
 
@@ -563,7 +564,7 @@ export function SettingsPopover() {
                       title="映射模型与路由"
                       description={`主模型 ${activeProfile.model} · 路由 ${
                         activeProfile.route === "direct" ? "直连网关" : "家宽出口"
-                      }`}
+                      }${activeProfile.contextWindow != null ? ` · 上下文 ${formatTokens(activeProfile.contextWindow)}` : ""}`}
                       control={
                         <button
                           type="button"

@@ -148,7 +148,7 @@ pub fn run() {
     ]);
     let app = builder
         .build(tauri::generate_context!())
-        .expect("error while building Claude Helm");
+        .expect("error while building Helm");
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {

@@ -21,6 +21,8 @@ const ENV_SET_KEYS: &[&str] = &[
     "CLAUDE_CODE_EFFORT_LEVEL",
     "CLAUDE_CODE_MODEL_CAPABILITIES",
     "API_TIMEOUT_MS",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
 ];
 
 const VALID_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
@@ -80,6 +82,8 @@ pub struct StoredProfile {
     pub model_capabilities: Option<String>,
     #[serde(default)]
     pub api_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
     pub route: ProviderRoute,
 }
 
@@ -100,6 +104,7 @@ pub struct ProviderProfile {
     pub effort_level: Option<String>,
     pub model_capabilities: Option<String>,
     pub api_timeout_ms: Option<u64>,
+    pub context_window: Option<u64>,
     pub route: ProviderRoute,
 }
 
@@ -121,6 +126,8 @@ pub struct ProfileInput {
     pub model_capabilities: Option<String>,
     #[serde(default)]
     pub api_timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
     pub route: ProviderRoute,
 }
 
@@ -356,6 +363,14 @@ pub fn validate_input(input: &ProfileInput, existing: Option<&StoredProfile>) ->
             ));
         }
     }
+    if let Some(tokens) = input.context_window {
+        if !(16_000..=10_000_000).contains(&tokens) {
+            return Err(ProviderError::new(
+                "bad_request",
+                "上下文长度需在 16000 到 10000000 tokens 之间",
+            ));
+        }
+    }
     Ok(StoredProfile {
         id: existing.map(|p| p.id.clone()).unwrap_or_else(new_profile_id),
         name: name.to_string(),
@@ -369,6 +384,7 @@ pub fn validate_input(input: &ProfileInput, existing: Option<&StoredProfile>) ->
         effort_level,
         model_capabilities,
         api_timeout_ms: input.api_timeout_ms,
+        context_window: input.context_window,
         route: input.route,
     })
 }
@@ -390,6 +406,7 @@ pub fn public_profile(profile: &StoredProfile) -> ProviderProfile {
         effort_level: profile.effort_level.clone(),
         model_capabilities: profile.model_capabilities.clone(),
         api_timeout_ms: profile.api_timeout_ms,
+        context_window: profile.context_window,
         route: profile.route,
     }
 }
@@ -494,6 +511,17 @@ pub fn plan_apply(
     set_opt("CLAUDE_CODE_EFFORT_LEVEL", profile.effort_level.clone());
     set_opt("CLAUDE_CODE_MODEL_CAPABILITIES", profile.model_capabilities.clone());
     set_opt("API_TIMEOUT_MS", profile.api_timeout_ms.map(|ms| ms.to_string()));
+    set_opt(
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+        profile.context_window.map(|tokens| tokens.to_string()),
+    );
+    set_opt(
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        profile
+            .context_window
+            .filter(|tokens| *tokens >= 100_000)
+            .map(|tokens| tokens.to_string()),
+    );
     for key in ENV_DROP_KEYS {
         env.remove(*key);
     }
@@ -527,6 +555,11 @@ fn expected_env(profile: &StoredProfile, key: &str) -> Option<String> {
         "CLAUDE_CODE_EFFORT_LEVEL" => profile.effort_level.clone(),
         "CLAUDE_CODE_MODEL_CAPABILITIES" => profile.model_capabilities.clone(),
         "API_TIMEOUT_MS" => profile.api_timeout_ms.map(|ms| ms.to_string()),
+        "CLAUDE_CODE_MAX_CONTEXT_TOKENS" => profile.context_window.map(|tokens| tokens.to_string()),
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW" => profile
+            .context_window
+            .filter(|tokens| *tokens >= 100_000)
+            .map(|tokens| tokens.to_string()),
         _ => None,
     }
 }
@@ -1015,6 +1048,7 @@ mod tests {
             effort_level: None,
             model_capabilities: None,
             api_timeout_ms: None,
+            context_window: None,
             route: ProviderRoute::Direct,
         }
     }
@@ -1289,6 +1323,7 @@ mod tests {
             effort_level: None,
             model_capabilities: None,
             api_timeout_ms: None,
+            context_window: None,
             route: ProviderRoute::Direct,
         };
         assert!(validate_input(&input(None, "https://x.com", "m"), None).is_err());
@@ -1522,6 +1557,7 @@ mod tests {
         assert_eq!(loaded[0].effort_level, None);
         assert_eq!(loaded[0].model_capabilities, None);
         assert_eq!(loaded[0].api_timeout_ms, None);
+        assert_eq!(loaded[0].context_window, None);
     }
 
     #[test]
@@ -1577,6 +1613,73 @@ mod tests {
     }
 
     #[test]
+    fn context_window_apply_switch_and_restore() {
+        let store = store("context-window");
+        write_settings(&store, FIXTURE);
+        let mut p1 = profile("ctx");
+        p1.context_window = Some(1_000_000);
+        apply(&store, &p1);
+
+        let after = read_settings(&store).unwrap();
+        let parsed = serde_json::from_str::<Value>(&after).unwrap();
+        assert_eq!(parsed["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000");
+        assert_eq!(parsed["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
+
+        let diff = diff_lines(FIXTURE, &after);
+        assert!(diff.iter().any(|l| l.op == "+" && l.text.contains("\"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"1000000\"")));
+        assert!(diff.iter().any(|l| l.op == "+" && l.text.contains("\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"1000000\"")));
+        assert!(drift_keys(Some(&after), &p1).is_empty());
+
+        // below the 100k auto-compact floor only the declared window is written
+        let mut p2 = profile("ctx-small");
+        p2.context_window = Some(64_000);
+        apply(&store, &p2);
+        let switched = serde_json::from_str::<Value>(&read_settings(&store).unwrap()).unwrap();
+        assert_eq!(switched["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "64000");
+        assert!(switched["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
+
+        // a profile without the field removes both keys
+        let p3 = profile("plain");
+        apply(&store, &p3);
+        let cleared = serde_json::from_str::<Value>(&read_settings(&store).unwrap()).unwrap();
+        assert!(cleared["env"].get("CLAUDE_CODE_MAX_CONTEXT_TOKENS").is_none());
+        assert!(cleared["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
+
+        restore(&store);
+        assert_eq!(read_settings(&store).as_deref(), Some(FIXTURE));
+    }
+
+    #[test]
+    fn validate_context_window() {
+        let make = |context_window: Option<u64>| ProfileInput {
+            id: None,
+            name: "Kimi".to_string(),
+            base_url: "https://api.kimi.com/coding".to_string(),
+            api_key: Some("sk-test".to_string()),
+            model: "kimi-for-coding".to_string(),
+            opus_model: None,
+            sonnet_model: None,
+            haiku_model: None,
+            subagent_model: None,
+            effort_level: None,
+            model_capabilities: None,
+            api_timeout_ms: None,
+            context_window,
+            route: ProviderRoute::Direct,
+        };
+
+        assert_eq!(validate_input(&make(Some(16_000)), None).unwrap().context_window, Some(16_000));
+        assert_eq!(validate_input(&make(Some(10_000_000)), None).unwrap().context_window, Some(10_000_000));
+        assert_eq!(validate_input(&make(None), None).unwrap().context_window, None);
+
+        for bad in [15_999, 10_000_001] {
+            let err = validate_input(&make(Some(bad)), None).unwrap_err();
+            assert_eq!(err.code, "bad_request");
+            assert_eq!(err.message, "上下文长度需在 16000 到 10000000 tokens 之间");
+        }
+    }
+
+    #[test]
     fn validate_thinking_and_timeout_fields() {
         let make = |effort: Option<&str>, caps: Option<&str>, timeout: Option<u64>| ProfileInput {
             id: None,
@@ -1591,6 +1694,7 @@ mod tests {
             effort_level: effort.map(str::to_string),
             model_capabilities: caps.map(str::to_string),
             api_timeout_ms: timeout,
+            context_window: None,
             route: ProviderRoute::Direct,
         };
 

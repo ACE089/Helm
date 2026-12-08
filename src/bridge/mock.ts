@@ -100,6 +100,7 @@ const sampleProfile: ProviderProfile = {
   effortLevel: null,
   modelCapabilities: null,
   apiTimeoutMs: null,
+  contextWindow: null,
   route: "direct",
 };
 
@@ -124,6 +125,12 @@ function settingsChangeFor(profile: ProviderProfile): FileChange {
   }
   if (profile.apiTimeoutMs != null) {
     lines.push({ op: "+", text: `    "API_TIMEOUT_MS": "${profile.apiTimeoutMs}"` });
+  }
+  if (profile.contextWindow != null) {
+    lines.push({ op: "+", text: `    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "${profile.contextWindow}"` });
+    if (profile.contextWindow >= 100_000) {
+      lines.push({ op: "+", text: `    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "${profile.contextWindow}"` });
+    }
   }
   return {
     path: "~/.claude/settings.json",
@@ -295,10 +302,94 @@ function createInitialMockRepos(): MockGitRepo[] {
       behind: 0,
       entries: [
         {
-          path: "order-service/src/main/java/com/acme/order/service/OrderValidator.java",
+          path: "order-service/src/order/validator.ts",
           oldPath: null,
           status: "added",
           staged: true,
+          additions: 12,
+          deletions: 0,
+          hunks: [
+            {
+              header: "@@ -0,0 +1,12 @@",
+              sectionHeading: "",
+              oldStart: 0,
+              oldCount: 0,
+              newStart: 1,
+              newCount: 12,
+              lines: [
+                { type: "add", oldLine: null, newLine: 1, text: 'import type { OrderRequest } from "./types";' },
+                { type: "add", oldLine: null, newLine: 2, text: "" },
+                { type: "add", oldLine: null, newLine: 3, text: "export class OrderValidationError extends Error {}" },
+                { type: "add", oldLine: null, newLine: 4, text: "" },
+                { type: "add", oldLine: null, newLine: 5, text: "export function validateOrderRequest(req: OrderRequest): void {" },
+                { type: "add", oldLine: null, newLine: 6, text: "  if (req.amountCents <= 0) {" },
+                { type: "add", oldLine: null, newLine: 7, text: '    throw new OrderValidationError("amount must be positive");' },
+                { type: "add", oldLine: null, newLine: 8, text: "  }" },
+                { type: "add", oldLine: null, newLine: 9, text: "  if (!req.currency) {" },
+                { type: "add", oldLine: null, newLine: 10, text: '    throw new OrderValidationError("currency is required");' },
+                { type: "add", oldLine: null, newLine: 11, text: "  }" },
+                { type: "add", oldLine: null, newLine: 12, text: "}" },
+              ],
+            },
+          ],
+          rawSnippet: [
+            "+++ b/order-service/src/order/validator.ts",
+            "@@ -0,0 +1,12 @@",
+            '+import type { OrderRequest } from "./types";',
+            "+export class OrderValidationError extends Error {}",
+            "+export function validateOrderRequest(req: OrderRequest): void {",
+            '+    throw new OrderValidationError("amount must be positive");',
+            "+}",
+          ].join("\n"),
+        },
+        {
+          path: "order-service/src/order/placement.ts",
+          oldPath: null,
+          status: "modified",
+          staged: false,
+          additions: 4,
+          deletions: 4,
+          hunks: [
+            {
+              header: "@@ -42,7 +42,7 @@ export async function placeOrder",
+              sectionHeading: "export async function placeOrder",
+              oldStart: 42,
+              oldCount: 7,
+              newStart: 42,
+              newCount: 7,
+              lines: [
+                { type: "context", oldLine: 42, newLine: 42, text: "export async function placeOrder(req: OrderRequest): Promise<OrderReceipt> {" },
+                { type: "del", oldLine: 43, newLine: null, text: "  if (!req) {" },
+                { type: "del", oldLine: 44, newLine: null, text: "    return OrderReceipt.invalid();" },
+                { type: "del", oldLine: 45, newLine: null, text: "  }" },
+                { type: "add", oldLine: null, newLine: 43, text: "  validateOrderRequest(req);" },
+                { type: "add", oldLine: null, newLine: 44, text: "  const idemKey = idempotencyKey(req);" },
+                { type: "add", oldLine: null, newLine: 45, text: "  logger.info(`reserved inventory for ${idemKey}`);" },
+                { type: "del", oldLine: 46, newLine: null, text: "  const reservation = await inventoryClient.reserve(req.items);" },
+                { type: "add", oldLine: null, newLine: 46, text: "  const reservation = await inventoryClient.reserve(req.items, idemKey);" },
+                { type: "context", oldLine: 47, newLine: 47, text: "  return ledger.record(req, reservation);" },
+                { type: "context", oldLine: 48, newLine: 48, text: "}" },
+              ],
+            },
+          ],
+          rawSnippet: [
+            "@@ -42,7 +42,7 @@ export async function placeOrder",
+            "-  if (!req) {",
+            "-    return OrderReceipt.invalid();",
+            "-  }",
+            "+  validateOrderRequest(req);",
+            "+  const idemKey = idempotencyKey(req);",
+            "+  logger.info(`reserved inventory for ${idemKey}`);",
+            "-  const reservation = await inventoryClient.reserve(req.items);",
+            "+  const reservation = await inventoryClient.reserve(req.items, idemKey);",
+          ].join("\n"),
+        },
+        {
+          path: "order-service/tests/placement.test.ts",
+          oldPath: null,
+          status: "untracked",
+          wasUntracked: true,
+          staged: false,
           additions: 10,
           deletions: 0,
           hunks: [
@@ -310,101 +401,29 @@ function createInitialMockRepos(): MockGitRepo[] {
               newStart: 1,
               newCount: 10,
               lines: [
-                { type: "add", oldLine: null, newLine: 1, text: "package com.acme.order.service;" },
-                { type: "add", oldLine: null, newLine: 2, text: "" },
-                { type: "add", oldLine: null, newLine: 3, text: "import com.acme.order.model.OrderRequest;" },
-                { type: "add", oldLine: null, newLine: 4, text: "" },
-                { type: "add", oldLine: null, newLine: 5, text: "public final class OrderValidator {" },
-                { type: "add", oldLine: null, newLine: 6, text: "  public void validate(OrderRequest req) {" },
-                { type: "add", oldLine: null, newLine: 7, text: '    if (req.amountCents() <= 0) throw new IllegalArgumentException("amount");' },
-                { type: "add", oldLine: null, newLine: 8, text: '    if (req.currency() == null) throw new IllegalArgumentException("currency");' },
-                { type: "add", oldLine: null, newLine: 9, text: "  }" },
-                { type: "add", oldLine: null, newLine: 10, text: "}" },
+                { type: "add", oldLine: null, newLine: 1, text: 'import { describe, expect, it } from "vitest";' },
+                { type: "add", oldLine: null, newLine: 2, text: 'import { placeOrder } from "../src/order/placement";' },
+                { type: "add", oldLine: null, newLine: 3, text: "" },
+                { type: "add", oldLine: null, newLine: 4, text: 'describe("placeOrder", () => {' },
+                { type: "add", oldLine: null, newLine: 5, text: '  it("rejects orders with non-positive amounts", async () => {' },
+                { type: "add", oldLine: null, newLine: 6, text: "    await expect(placeOrder({ amountCents: 0 }, {} as never)).rejects.toThrow(" },
+                { type: "add", oldLine: null, newLine: 7, text: '      "amount must be positive",' },
+                { type: "add", oldLine: null, newLine: 8, text: "    );" },
+                { type: "add", oldLine: null, newLine: 9, text: "  });" },
+                { type: "add", oldLine: null, newLine: 10, text: "});" },
               ],
             },
           ],
           rawSnippet: [
-            "+++ b/order-service/src/main/java/com/acme/order/service/OrderValidator.java",
-            "@@ -0,0 +1,10 @@",
-            "+package com.acme.order.service;",
-            "+public final class OrderValidator {",
-            '+  if (req.amountCents() <= 0) throw new IllegalArgumentException("amount");',
-            "+}",
-          ].join("\n"),
-        },
-        {
-          path: "order-service/src/main/java/com/acme/order/service/OrderPlacementService.java",
-          oldPath: null,
-          status: "modified",
-          staged: false,
-          additions: 6,
-          deletions: 3,
-          hunks: [
-            {
-              header: "@@ -42,8 +42,11 @@ public class OrderPlacementService {",
-              sectionHeading: "public class OrderPlacementService {",
-              oldStart: 42,
-              oldCount: 8,
-              newStart: 42,
-              newCount: 11,
-              lines: [
-                { type: "context", oldLine: 42, newLine: 42, text: "  public OrderReceipt placeOrder(OrderRequest req) {" },
-                { type: "del", oldLine: 43, newLine: null, text: "    if (req == null) {" },
-                { type: "del", oldLine: 44, newLine: null, text: "      return OrderReceipt.invalid();" },
-                { type: "del", oldLine: 45, newLine: null, text: "    }" },
-                { type: "add", oldLine: null, newLine: 43, text: "    Objects.requireNonNull(req, \"req must not be null\");" },
-                { type: "add", oldLine: null, newLine: 44, text: "    validator.validate(req);" },
-                { type: "add", oldLine: null, newLine: 45, text: "    var idemKey = idempotencyKey(req);" },
-                { type: "context", oldLine: 46, newLine: 46, text: "    var reservation = inventoryClient.reserve(req.items());" },
-                { type: "add", oldLine: null, newLine: 47, text: "    log.info(\"Reserved inventory for {}\", idemKey);" },
-                { type: "context", oldLine: 47, newLine: 48, text: "    return ledger.record(req, reservation);" },
-                { type: "context", oldLine: 48, newLine: 49, text: "  }" },
-              ],
-            },
-          ],
-          rawSnippet: [
-            "@@ -42,8 +42,11 @@ public class OrderPlacementService {",
-            "-    if (req == null) {",
-            "-      return OrderReceipt.invalid();",
-            "-    }",
-            '+    Objects.requireNonNull(req, "req must not be null");',
-            "+    validator.validate(req);",
-            "+    var idemKey = idempotencyKey(req);",
-            '+    log.info("Reserved inventory for {}", idemKey);',
-          ].join("\n"),
-        },
-        {
-          path: "order-service/src/test/java/com/acme/order/service/OrderPlacementServiceTest.java",
-          oldPath: null,
-          status: "untracked",
-          wasUntracked: true,
-          staged: false,
-          additions: 7,
-          deletions: 0,
-          hunks: [
-            {
-              header: "@@ -0,0 +1,7 @@",
-              sectionHeading: "",
-              oldStart: 0,
-              oldCount: 0,
-              newStart: 1,
-              newCount: 7,
-              lines: [
-                { type: "add", oldLine: null, newLine: 1, text: "package com.acme.order.service;" },
-                { type: "add", oldLine: null, newLine: 2, text: "" },
-                { type: "add", oldLine: null, newLine: 3, text: "import org.junit.jupiter.api.Test;" },
-                { type: "add", oldLine: null, newLine: 4, text: "" },
-                { type: "add", oldLine: null, newLine: 5, text: "class OrderPlacementServiceTest {" },
-                { type: "add", oldLine: null, newLine: 6, text: "  @Test void rejectsNonPositiveAmount() {}" },
-                { type: "add", oldLine: null, newLine: 7, text: "}" },
-              ],
-            },
-          ],
-          rawSnippet: [
-            "+package com.acme.order.service;",
-            "+class OrderPlacementServiceTest {",
-            "+  @Test void rejectsNonPositiveAmount() {}",
-            "+}",
+            '+import { describe, expect, it } from "vitest";',
+            '+import { placeOrder } from "../src/order/placement";',
+            '+describe("placeOrder", () => {',
+            '+  it("rejects orders with non-positive amounts", async () => {',
+            "+    await expect(placeOrder({ amountCents: 0 }, {} as never)).rejects.toThrow(",
+            '+      "amount must be positive",',
+            "+    );",
+            "+  });",
+            "+});",
           ].join("\n"),
         },
       ],
@@ -419,39 +438,47 @@ function createInitialMockRepos(): MockGitRepo[] {
       behind: 1,
       entries: [
         {
-          path: "gateway-adapter/src/main/java/com/acme/payment/adapter/StripeRefundClient.java",
+          path: "gateway-adapter/internal/refund/client.go",
           oldPath: null,
           status: "modified",
           staged: false,
-          additions: 4,
+          additions: 5,
           deletions: 2,
           hunks: [
             {
-              header: "@@ -88,6 +88,8 @@ public class StripeRefundClient {",
-              sectionHeading: "public class StripeRefundClient {",
+              header: "@@ -88,5 +88,8 @@ func (c *Client) Refund",
+              sectionHeading: "func (c *Client) Refund",
               oldStart: 88,
-              oldCount: 6,
+              oldCount: 5,
               newStart: 88,
               newCount: 8,
               lines: [
-                { type: "context", oldLine: 88, newLine: 88, text: "  public RefundResult refund(String chargeId, long amountCents) {" },
-                { type: "del", oldLine: 89, newLine: null, text: "    return http.post(\"/v1/refunds\", Map.of(\"charge\", chargeId));" },
-                { type: "del", oldLine: 90, newLine: null, text: "  }" },
-                { type: "add", oldLine: null, newLine: 89, text: "    var payload = Map.of(\"charge\", chargeId, \"amount\", amountCents);" },
-                { type: "add", oldLine: null, newLine: 90, text: "    return retryPolicy.execute(() -> http.post(\"/v1/refunds\", payload));" },
-                { type: "add", oldLine: null, newLine: 91, text: "  }" },
+                { type: "context", oldLine: 88, newLine: 88, text: "func (c *Client) Refund(chargeID string, amountCents int64) (*Refund, error) {" },
+                { type: "del", oldLine: 89, newLine: null, text: '\treturn c.http.Post("/v1/refunds", map[string]string{"charge": chargeID})' },
+                { type: "del", oldLine: 90, newLine: null, text: "}" },
+                { type: "add", oldLine: null, newLine: 89, text: '\tpayload := map[string]any{"charge": chargeID, "amount": amountCents}' },
+                { type: "add", oldLine: null, newLine: 90, text: "\treturn c.retryPolicy.Do(func() (*Refund, error) {" },
+                { type: "add", oldLine: null, newLine: 91, text: '\t\treturn c.http.Post("/v1/refunds", payload)' },
+                { type: "add", oldLine: null, newLine: 92, text: "\t})" },
+                { type: "add", oldLine: null, newLine: 93, text: "}" },
+                { type: "context", oldLine: 91, newLine: 94, text: "" },
+                { type: "context", oldLine: 92, newLine: 95, text: "func (c *Client) Get(chargeID string) (*Charge, error) {" },
               ],
             },
           ],
           rawSnippet: [
-            "@@ -88,6 +88,8 @@ public class StripeRefundClient {",
-            '-    return http.post("/v1/refunds", Map.of("charge", chargeId));',
-            '+    var payload = Map.of("charge", chargeId, "amount", amountCents);',
-            '+    return retryPolicy.execute(() -> http.post("/v1/refunds", payload));',
+            "@@ -88,5 +88,8 @@ func (c *Client) Refund",
+            '-\treturn c.http.Post("/v1/refunds", map[string]string{"charge": chargeID})',
+            "-}",
+            '+\tpayload := map[string]any{"charge": chargeID, "amount": amountCents}',
+            "+\treturn c.retryPolicy.Do(func() (*Refund, error) {",
+            '+\t\treturn c.http.Post("/v1/refunds", payload)',
+            "+\t})",
+            "+}",
           ].join("\n"),
         },
         {
-          path: "gateway-adapter/src/main/resources/application-prod.yml",
+          path: "gateway-adapter/config/application-prod.yml",
           oldPath: null,
           status: "modified",
           staged: false,
@@ -1287,29 +1314,29 @@ export function createMockBridge(scenario: string): Bridge {
     const has = (suffix: string) => filePaths.some((p) => p.endsWith(suffix));
 
     if (repoName === "order-core") {
-      const hasValidator = has("OrderValidator.java");
-      const hasService = has("OrderPlacementService.java");
-      const hasTest = has("OrderPlacementServiceTest.java");
+      const hasValidator = has("src/order/validator.ts");
+      const hasService = has("src/order/placement.ts");
+      const hasTest = has("tests/placement.test.ts");
       if (hasValidator && hasService && hasTest) {
         return [
           "feat(order): add order validation and placement test coverage",
           "",
-          "- add OrderValidator to enforce positive amount and currency checks",
-          "- integrate validator and idempotency logging in OrderPlacementService",
+          "- add validateOrderRequest to enforce positive amount and currency checks",
+          "- integrate validator and idempotency logging in placeOrder",
           "- add unit test for rejecting non-positive order amounts",
         ].join("\n");
       }
       if (hasValidator && hasService) {
-        return "feat(order): validate order requests with OrderValidator in placement flow";
+        return "feat(order): validate order requests with the new validator in the placement flow";
       }
       if (hasValidator && hasTest) {
-        return "feat(order): add OrderValidator and validation unit tests";
+        return "feat(order): add order validator and validation unit tests";
       }
       if (hasService && hasTest) {
-        return "refactor(order): wire validator into OrderPlacementService with test coverage";
+        return "refactor(order): wire validator into placeOrder with test coverage";
       }
       if (hasValidator) {
-        return "feat(order): add OrderValidator for amount and currency validation";
+        return "feat(order): add order validator for amount and currency validation";
       }
       if (hasService) {
         return "refactor(order): validate order requests and log inventory reservation";
@@ -1320,7 +1347,7 @@ export function createMockBridge(scenario: string): Bridge {
     }
 
     if (repoName === "payment-gateway") {
-      const hasClient = has("StripeRefundClient.java");
+      const hasClient = has("internal/refund/client.go");
       const hasConfig = has("application-prod.yml");
       if (hasClient && hasConfig) {
         return "fix(payment): pass refund amount with retries and raise Stripe timeout";
@@ -1530,6 +1557,7 @@ export function createMockBridge(scenario: string): Bridge {
       effortLevel: input.effortLevel?.trim().toLowerCase() || null,
       modelCapabilities: input.modelCapabilities?.trim() || null,
       apiTimeoutMs: input.apiTimeoutMs ?? null,
+      contextWindow: input.contextWindow ?? null,
       route: input.route,
     };
   };

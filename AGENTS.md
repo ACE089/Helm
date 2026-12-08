@@ -1,4 +1,4 @@
-# Claude Helm — agent notes
+# Helm — agent notes
 
 macOS desktop chat GUI for the official `claude` CLI, routed through the ClaudeGuard gateway
 (`127.0.0.1:17900` API, `127.0.0.1:17899` proxy). Tauri 2 + React 19 + TypeScript + Vite 8 + Tailwind 4 + Zustand 5.
@@ -39,7 +39,7 @@ pnpm dev                       # Vite on http://127.0.0.1:1420 (browser preview:
 pnpm typecheck                 # tsc --noEmit
 pnpm test                      # vitest: chat reducer on recorded mock output + history fixtures
 pnpm build                     # tsc + vite build -> dist/
-pnpm tauri build               # release .app (ad-hoc signed): src-tauri/target/release/bundle/macos/Claude Helm.app
+pnpm tauri build               # release .app (ad-hoc signed): src-tauri/target/release/bundle/macos/Helm.app
 
 cd src-tauri
 cargo test                     # unit tests + tests/session_mock.rs (SessionManager against scripts/mock-claude.mjs)
@@ -55,7 +55,7 @@ the frontend asks `selftest_plan`; when `CLAUDE_HELM_SELFTEST=1` it runs the rea
 `launchctl setenv` (then `unsetenv`), e.g.
 `pnpm tauri build --debug`, then set `CLAUDE_HELM_SELFTEST=1`, `CLAUDE_HELM_CLI=<abs>/scripts/mock-claude.mjs`,
 `CLAUDE_HELM_SELFTEST_CWD`, `CLAUDE_HELM_SELFTEST_PROMPT` ("run the probe please" → Bash; "hello auth" → auth
-scenario), and `open -g "src-tauri/target/debug/bundle/macos/Claude Helm.app"`. Uses the mock CLI only.
+scenario), and `open -g "src-tauri/target/debug/bundle/macos/Helm.app"`. Uses the mock CLI only.
 
 Re-recording the mock fixtures (after changing `scripts/mock-claude.mjs`): the recorder lives outside the repo; it
 spawns the mock with `--permission-mode default --model sonnet`, sends `initialize` then one prompt, answers each
@@ -74,7 +74,8 @@ spawns the mock with `--permission-mode default --model sonnet`, sends `initiali
 - `src-tauri/src/provider.rs` — model-source profiles (`~/Library/Application Support/local.claudehelm.desktop/
   provider/{profiles,applied}.json`, 0600): pure `plan_apply`/`plan_restore`/`diff_lines` core, validation,
   `ProviderStore` IO. Commands orchestrate the Guard grants (`provider_*` in `commands.rs`, serialized by a
-  mutex on `AppState`).
+  mutex on `AppState`). Managed env keys include the context-window pair
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS` / `CLAUDE_CODE_AUTO_COMPACT_WINDOW`.
 - `src-tauri/src/external_links.rs` — http/https check; claude.ai, claude.com, anthropic.com and subdomains return
   `guard_required` (the UI copies the link instead of opening the unproxied browser).
 - `src-tauri/src/selftest.rs` — debug-only self-test commands (see Commands).
@@ -89,7 +90,7 @@ spawns the mock with `--permission-mode default --model sonnet`, sends `initiali
   GitHub-style red/green diff.
 - `integration/` — the ClaudeGuard changes: `claude-guard-cli-env.patch` + `guard-engine.mjs.orig`,
   `claude-guard-direct-domains.patch` (the `directDomains` allowlist the `direct` route writes to), and
-  `claude-guard-helm-rename.patch` (the launcher strings for the rename to Claude Helm).
+  `claude-guard-helm-rename.patch` (the launcher strings for the earlier rename to Claude Helm; ClaudeGuard still uses that name).
 
 ## Protocol facts
 

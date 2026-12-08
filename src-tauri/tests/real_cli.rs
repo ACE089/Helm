@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use claude_helm_lib::cli_env::{build_child_env, spawn_cli};
-use claude_helm_lib::guard::GuardClient;
-use claude_helm_lib::protocol::initialize_request;
+use helm_lib::cli_env::{build_child_env, spawn_cli};
+use helm_lib::guard::GuardClient;
+use helm_lib::protocol::initialize_request;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 

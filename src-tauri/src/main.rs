@@ -1,3 +1,3 @@
 fn main() {
-    claude_helm_lib::run()
+    helm_lib::run()
 }

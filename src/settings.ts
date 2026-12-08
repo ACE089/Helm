@@ -34,7 +34,6 @@ export interface WorkspaceMeta {
   manualOrder: string[];
   sidebarCollapsed: boolean;
   rightPanelWidth: number;
-  reviewCompactJavaPaths: boolean;
 }
 
 export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
@@ -49,7 +48,6 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   manualOrder: [],
   sidebarCollapsed: false,
   rightPanelWidth: 460,
-  reviewCompactJavaPaths: true,
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -111,10 +109,6 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
         typeof parsed.rightPanelWidth === "number" && Number.isFinite(parsed.rightPanelWidth)
           ? Math.max(320, parsed.rightPanelWidth)
           : DEFAULT_WORKSPACE_META.rightPanelWidth,
-      reviewCompactJavaPaths:
-        typeof parsed.reviewCompactJavaPaths === "boolean"
-          ? parsed.reviewCompactJavaPaths
-          : DEFAULT_WORKSPACE_META.reviewCompactJavaPaths,
     };
   } catch {
     return DEFAULT_WORKSPACE_META;

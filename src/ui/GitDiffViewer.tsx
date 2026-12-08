@@ -22,7 +22,6 @@ export interface GitDiffViewerProps {
   cwd: string;
   repo: RepoSummary;
   file: RepoFileChange;
-  compactJavaPaths: boolean;
   isWide: boolean;
   showBackButton?: boolean;
   onBack?: () => void;
@@ -47,7 +46,6 @@ export function GitDiffViewer({
   cwd,
   repo,
   file,
-  compactJavaPaths,
   isWide,
   showBackButton,
   onBack,
@@ -66,10 +64,7 @@ export function GitDiffViewer({
   const [error, setError] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<GitFileDiff | null>(null);
 
-  const formatted = useMemo(
-    () => formatDisplayPath(file.path, compactJavaPaths),
-    [file.path, compactJavaPaths],
-  );
+  const formatted = useMemo(() => formatDisplayPath(file.path), [file.path]);
 
   // Reset inline discard confirmation whenever target changes.
   useEffect(() => {
@@ -195,11 +190,6 @@ export function GitDiffViewer({
                 >
                   {formatted.fileName}
                 </span>
-                {formatted.sourceTag && (
-                  <span className="shrink-0 rounded border border-line bg-surface-2 px-1.5 py-px font-mono text-[10px] font-medium text-muted">
-                    {formatted.sourceTag}
-                  </span>
-                )}
                 <span
                   className={`shrink-0 rounded px-1.5 py-px font-mono text-[10px] font-medium ${
                     file.staged
@@ -218,7 +208,6 @@ export function GitDiffViewer({
                 className="mt-0.5 truncate font-mono text-[11px] text-subtle"
               >
                 {repo.name}
-                {formatted.moduleName ? ` / ${formatted.moduleName}` : ""}
                 {formatted.compactDir ? ` · ${formatted.compactDir}` : ""}
               </div>
             </div>

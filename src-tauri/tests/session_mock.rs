@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use claude_helm_lib::protocol::{ImageInput, SessionEvent, UiMode};
-use claude_helm_lib::session::{Decision, EventSink, SessionManager, StartArgs};
+use helm_lib::protocol::{ImageInput, SessionEvent, UiMode};
+use helm_lib::session::{Decision, EventSink, SessionManager, StartArgs};
 use serde_json::Value;
 
 type Log = Arc<Mutex<Vec<(String, SessionEvent)>>>;

@@ -526,13 +526,13 @@ describe("generateCommitMessage ephemeral btw session", () => {
       branch: "feat/order-validation",
       files: [
         {
-          path: "order-service/src/main/java/com/acme/order/service/OrderValidator.java",
+          path: "order-service/src/order/validator.ts",
           status: "added",
           hasStaged: true,
           hasUnstaged: false,
-          additions: 10,
+          additions: 12,
           deletions: 0,
-          diffSnippet: "+public final class OrderValidator {}",
+          diffSnippet: "+export function validateOrderRequest() {}",
         },
       ],
     });
@@ -541,7 +541,7 @@ describe("generateCommitMessage ephemeral btw session", () => {
       cwd: "/Users/demo/workspace/order-core",
       prompt,
     });
-    expect(msg).toBe("feat(order): add OrderValidator for amount and currency validation");
+    expect(msg).toBe("feat(order): add order validator for amount and currency validation");
     expect(useApp.getState().sideChats).toEqual({});
     expect(useApp.getState().sessions).toEqual([]);
   });

@@ -1,5 +1,5 @@
 {
-  "name": "claude-helm",
+  "name": "helm",
   "private": true,
   "version": "0.1.0",
   "type": "module",

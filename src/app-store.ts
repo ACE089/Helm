@@ -245,7 +245,6 @@ export interface AppState {
   toggleRightPanelFullscreen: (tabId?: string) => void;
   selectFullscreenMain: (tabId?: string) => void;
   setRightPanelWidth: (width: number) => void;
-  setReviewCompactJavaPaths: (compact: boolean) => void;
   insertTextIntoMainDraft: (text: string, tabId?: string) => void;
   generateCommitMessage: (params: GenerateCommitMessageParams) => Promise<string>;
 
@@ -2768,10 +2767,6 @@ export const useApp = create<AppState>((set, get) => {
     setRightPanelWidth: (width) => {
       const clamped = Math.round(Math.max(340, Math.min(920, width)));
       updateWorkspace((w) => ({ ...w, rightPanelWidth: clamped }));
-    },
-
-    setReviewCompactJavaPaths: (compact) => {
-      updateWorkspace((w) => ({ ...w, reviewCompactJavaPaths: compact }));
     },
 
     insertTextIntoMainDraft: (text, tabId) => {
