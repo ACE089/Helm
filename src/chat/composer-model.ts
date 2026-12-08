@@ -1,0 +1,274 @@
+import type { ImagePayload, UiMode } from "../bridge/types";
+import type { UserImage } from "./types";
+
+export type AttachmentKind = "image" | "video" | "code" | "doc" | "file";
+
+export interface AttachmentItem {
+  id: string;
+  kind: AttachmentKind;
+  index: number;
+  name: string;
+  path?: string;
+  size?: number;
+  mediaType?: string;
+  data?: string;
+}
+
+export type DraftSegment =
+  | { type: "text"; text: string }
+  | {
+      type: "mention";
+      attachmentId: string;
+      label: string;
+      path?: string;
+      kind: AttachmentKind;
+    };
+
+export function attachmentDisplayLabel(item: AttachmentItem): string {
+  if (item.kind === "image") return `图片 ${item.index}`;
+  if (item.kind === "video") return `视频 ${item.index}`;
+  return item.name;
+}
+
+export function textToSegments(text: string): DraftSegment[] {
+  return text ? [{ type: "text", text }] : [];
+}
+
+export function segmentsToPlainText(segments: DraftSegment[]): string {
+  return segments
+    .map((segment) => (segment.type === "text" ? segment.text : `@${segment.label}`))
+    .join("");
+}
+
+function formatRelativeOrFullPath(path: string, cwd: string): string {
+  const cleanCwd = cwd.endsWith("/") && cwd.length > 1 ? cwd.slice(0, -1) : cwd;
+  if (cleanCwd && path.startsWith(`${cleanCwd}/`)) {
+    return path.slice(cleanCwd.length + 1);
+  }
+  return path;
+}
+
+function formatPathToken(path: string, cwd: string): string {
+  const relOrFull = formatRelativeOrFullPath(path, cwd);
+  return /\s/.test(relOrFull) ? `@"${relOrFull}"` : `@${relOrFull}`;
+}
+
+function formatMentionForPrompt(
+  segment: Extract<DraftSegment, { type: "mention" }>,
+  attachment: AttachmentItem | undefined,
+  cwd: string,
+): string {
+  const path = attachment?.path ?? segment.path;
+  if (path) {
+    return formatPathToken(path, cwd);
+  }
+  const kind = attachment?.kind ?? segment.kind;
+  if (kind === "image") {
+    const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+    return `[${label}]`;
+  }
+  const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+  return `[${label}]`;
+}
+
+function formatUnreferencedAttachment(attachment: AttachmentItem, cwd: string): string {
+  if (attachment.path) {
+    return formatPathToken(attachment.path, cwd);
+  }
+  return `[${attachmentDisplayLabel(attachment)}]`;
+}
+
+export function serializeDraftForSend(
+  segments: DraftSegment[],
+  attachments: AttachmentItem[],
+  cwd: string,
+): { text: string; images: ImagePayload[]; displayText: string } {
+  const byId = new Map<string, AttachmentItem>();
+  for (const attachment of attachments) {
+    byId.set(attachment.id, attachment);
+  }
+
+  const mentionedIds = new Set<string>();
+  const promptParts: string[] = [];
+  const displayParts: string[] = [];
+
+  for (const segment of segments) {
+    if (segment.type === "text") {
+      promptParts.push(segment.text);
+      displayParts.push(segment.text);
+    } else {
+      mentionedIds.add(segment.attachmentId);
+      const attachment = byId.get(segment.attachmentId);
+      promptParts.push(formatMentionForPrompt(segment, attachment, cwd));
+      const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+      displayParts.push(`@${label}`);
+    }
+  }
+
+  const unreferencedNonImages: string[] = [];
+  const images: ImagePayload[] = [];
+  const seenImages = new Set<string>();
+
+  for (const attachment of attachments) {
+    if (attachment.kind === "image") {
+      if (attachment.mediaType && attachment.data) {
+        if (!seenImages.has(attachment.id)) {
+          seenImages.add(attachment.id);
+          images.push({ mediaType: attachment.mediaType, data: attachment.data });
+        }
+      } else if (!mentionedIds.has(attachment.id) && attachment.path) {
+        unreferencedNonImages.push(formatUnreferencedAttachment(attachment, cwd));
+      }
+      continue;
+    }
+
+    if (!mentionedIds.has(attachment.id)) {
+      unreferencedNonImages.push(formatUnreferencedAttachment(attachment, cwd));
+    }
+  }
+
+  const bodyText = promptParts.join("").trim();
+  const headerText = unreferencedNonImages.join(" ").trim();
+  const text = headerText ? (bodyText ? `${headerText}\n\n${bodyText}` : headerText) : bodyText;
+  const displayText = displayParts.join("").trim();
+
+  return { text, images, displayText };
+}
+
+export function attachmentsToUserImages(attachments: AttachmentItem[]): UserImage[] {
+  const images: UserImage[] = [];
+  for (const item of attachments) {
+    if (item.kind === "image" && item.mediaType && item.data) {
+      images.push({ id: item.id, mediaType: item.mediaType, data: item.data });
+    }
+  }
+  return images;
+}
+
+export function imagesToAttachments(images: UserImage[]): AttachmentItem[] {
+  return images.map((image, idx) => ({
+    id: image.id,
+    kind: "image",
+    index: idx + 1,
+    name: `图片 ${idx + 1}`,
+    mediaType: image.mediaType,
+    data: image.data,
+  }));
+}
+
+export function normalizeAttachments(
+  existing: AttachmentItem[],
+  incoming: AttachmentItem[],
+): AttachmentItem[] {
+  const maxByKind: Record<AttachmentKind, number> = {
+    image: 0,
+    video: 0,
+    code: 0,
+    doc: 0,
+    file: 0,
+  };
+  for (const item of existing) {
+    if (item.index > maxByKind[item.kind]) {
+      maxByKind[item.kind] = item.index;
+    }
+  }
+  const existingIds = new Set(existing.map((item) => item.id));
+  const appended: AttachmentItem[] = [];
+  for (const item of incoming) {
+    if (existingIds.has(item.id)) continue;
+    existingIds.add(item.id);
+    const nextIndex = maxByKind[item.kind] + 1;
+    maxByKind[item.kind] = nextIndex;
+    appended.push({ ...item, index: nextIndex });
+  }
+  return [...existing, ...appended];
+}
+
+export interface EditingQueueTarget {
+  index: number;
+  original: string;
+}
+
+export type ComposerSubmitMode = "send" | "queue" | "images_unsupported" | "disabled";
+
+export function appendQueuedPrompt(queue: string[], text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return queue;
+  return [...queue, trimmed];
+}
+
+export function editQueuedPrompt(queue: string[], index: number, text: string): string[] {
+  if (index < 0 || index >= queue.length) return queue;
+  const trimmed = text.trim();
+  if (!trimmed) {
+    return queue.filter((_, i) => i !== index);
+  }
+  const next = queue.slice();
+  next[index] = trimmed;
+  return next;
+}
+
+export function removeQueuedPromptAt(queue: string[], index: number): string[] {
+  if (index < 0 || index >= queue.length) return queue;
+  return queue.filter((_, i) => i !== index);
+}
+
+export function takeQueuedPromptAt(
+  queue: string[],
+  index: number,
+): { prompt: string; rest: string[] } | null {
+  if (index < 0 || index >= queue.length) return null;
+  return {
+    prompt: queue[index],
+    rest: queue.filter((_, i) => i !== index),
+  };
+}
+
+export function reconcileEditingQueueIndex(
+  editing: EditingQueueTarget | null,
+  queue: string[],
+): EditingQueueTarget | null {
+  if (!editing) return null;
+  if (editing.index >= 0 && editing.index < queue.length && queue[editing.index] === editing.original) {
+    return editing;
+  }
+  if (editing.index > 0 && queue[editing.index - 1] === editing.original) {
+    return { index: editing.index - 1, original: editing.original };
+  }
+  return null;
+}
+
+export function resolveComposerSubmitMode(params: {
+  running: boolean;
+  blocked: boolean;
+  canLaunch: boolean;
+  hasDraft: boolean;
+  hasAttachments: boolean;
+  hasImages: boolean;
+  isBtw: boolean;
+}): ComposerSubmitMode {
+  const { running, blocked, canLaunch, hasDraft, hasAttachments, hasImages, isBtw } = params;
+  if (isBtw && canLaunch) {
+    return "send";
+  }
+  if (!canLaunch) {
+    return "disabled";
+  }
+  if (running) {
+    if (hasImages) return "images_unsupported";
+    return hasDraft || hasAttachments ? "queue" : "disabled";
+  }
+  if (blocked) {
+    return "disabled";
+  }
+  return hasDraft || hasAttachments || hasImages ? "send" : "disabled";
+}
+
+export function resolveComposerPermissionMode(params: {
+  mode: UiMode;
+  cliMode: UiMode;
+  live: boolean;
+}): UiMode {
+  if (params.mode === "bypass") return "bypass";
+  return params.live ? params.cliMode : params.mode;
+}

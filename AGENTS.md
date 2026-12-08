@@ -1,0 +1,141 @@
+# Claude Helm — agent notes
+
+macOS desktop chat GUI for the official `claude` CLI, routed through the ClaudeGuard gateway
+(`127.0.0.1:17900` API, `127.0.0.1:17899` proxy). Tauri 2 + React 19 + TypeScript + Vite 8 + Tailwind 4 + Zustand 5.
+
+## Hard rules
+
+- Every `claude` process is spawned only through `cli_env::cli_command` / `spawn_cli`: `env_clear()` and the
+  Guard-provided env. No other spawn path exists. Do not add one.
+- Never run `claude` except `--help` / `--version` / the ignored real handshake test. Do not send user messages to
+  the real CLI, do not log in, do not use third-party provider keys.
+- The app adds no env vars of its own. The child env is an allowlist (`HOME USER LOGNAME SHELL TMPDIR SSH_AUTH_SOCK`)
+  plus `PATH` plus every entry of Guard's `env`.
+- `cli_command` refuses (`guard_rejected`) when the env lacks a non-empty `HTTP_PROXY` and `HTTPS_PROXY`.
+- A host-initiated stop sets `stopped_by_host` on that process: its later events (including `exit`) are never
+  delivered, so a restarted tab with the same id is not affected.
+- The Guard env map never reaches the frontend. `canLaunch = reachable && gateOpen`; sends are refused when the
+  cached status is not `canLaunch`.
+- `--dangerously-skip-permissions` is never passed. UI mode `bypass` = CLI `default` + backend auto-allow flag.
+- `provider.rs` is the only writer of `~/.claude/settings.json`: it touches only the managed env keys and
+  `apiKeyHelper`, and rollback is key-wise from `applied.json`'s `beforeText`. API keys live only in the 0600
+  `profiles.json` and are never serialized to the frontend.
+- The app still adds no env vars to the child: a model-source profile reaches the CLI only through its own
+  `~/.claude/settings.json` `env` block, so terminals get it too.
+
+## UI conventions
+
+- Toolbar, header, and inline icon-only buttons (sidebar/panel toggles, refresh, pull/push, copy, back, close)
+  MUST NOT render a persistent border or filled box (`border border-line bg-surface-2`) at rest; keep them
+  borderless and transparent until hovered (`text-muted transition-colors hover:bg-hover hover:text-ink`),
+  matching the left sidebar toggle. Reserve visible borders/fills for inputs, primary CTAs, active segmented
+  tabs, or explicit hover/active states.
+
+## Commands
+
+```sh
+pnpm install
+pnpm dev                       # Vite on http://127.0.0.1:1420 (browser preview: add ?scenario=default|edit|ask|plan|auth|gate-closed|guard-down|empty|history|provider)
+pnpm typecheck                 # tsc --noEmit
+pnpm test                      # vitest: chat reducer on recorded mock output + history fixtures
+pnpm build                     # tsc + vite build -> dist/
+pnpm tauri build               # release .app (ad-hoc signed): src-tauri/target/release/bundle/macos/Claude Helm.app
+
+cd src-tauri
+cargo test                     # unit tests + tests/session_mock.rs (SessionManager against scripts/mock-claude.mjs)
+cargo test -- --ignored real_cli_handshake --nocapture   # real claude, Guard env, initialize only (needs Guard running with gate open)
+```
+
+Debug builds only: `CLAUDE_HELM_CLI=/path/to/exe` overrides the CLI binary (release ignores it).
+
+Native self-test (debug bundle only, the commands `selftest_plan`/`selftest_report` do not exist in release):
+the frontend asks `selftest_plan`; when `CLAUDE_HELM_SELFTEST=1` it runs the real store and bridge (guard → sessions
+→ new chat → send → allow the permission → wait for `turn_end`) and writes the JSON report to
+`CLAUDE_HELM_SELFTEST_OUT` (default `/tmp/claude-helm-selftest.json`). Env vars for a LaunchServices launch go through
+`launchctl setenv` (then `unsetenv`), e.g.
+`pnpm tauri build --debug`, then set `CLAUDE_HELM_SELFTEST=1`, `CLAUDE_HELM_CLI=<abs>/scripts/mock-claude.mjs`,
+`CLAUDE_HELM_SELFTEST_CWD`, `CLAUDE_HELM_SELFTEST_PROMPT` ("run the probe please" → Bash; "hello auth" → auth
+scenario), and `open -g "src-tauri/target/debug/bundle/macos/Claude Helm.app"`. Uses the mock CLI only.
+
+Re-recording the mock fixtures (after changing `scripts/mock-claude.mjs`): the recorder lives outside the repo; it
+spawns the mock with `--permission-mode default --model sonnet`, sends `initialize` then one prompt, answers each
+`can_use_tool` with allow, and writes stdout to `src/fixtures/mock-claude/<scenario>.ndjson`.
+
+## Layout
+
+- `src-tauri/src/cli_env.rs` — child env allowlist, login-shell PATH (markers, 5 s timeout), the single spawn helper.
+- `src-tauri/src/protocol.rs` — spawn args, user/control builders, routing of CLI stdout, `SessionEvent` (serde tags).
+- `src-tauri/src/session.rs` — `SessionManager`: per-tab process, stdout reader (1 MB buffer), permission routing,
+  stop (SIGTERM, SIGKILL after 2 s), `stop_all` on app exit.
+- `src-tauri/src/history.rs` — `~/.claude/projects/*/*.jsonl` listing and loading (path must stay inside the root).
+- `src-tauri/src/guard.rs` — ClaudeGuard HTTP client (no proxy, token read per call), 3 s poller in `lib.rs`.
+  `GuardStatus` carries no exit IP (only country and lease). `domain_lists`/`set_domain_list` read and write
+  the `chainDomains`/`directDomains` allowlists for model profiles.
+- `src-tauri/src/provider.rs` — model-source profiles (`~/Library/Application Support/local.claudehelm.desktop/
+  provider/{profiles,applied}.json`, 0600): pure `plan_apply`/`plan_restore`/`diff_lines` core, validation,
+  `ProviderStore` IO. Commands orchestrate the Guard grants (`provider_*` in `commands.rs`, serialized by a
+  mutex on `AppState`).
+- `src-tauri/src/external_links.rs` — http/https check; claude.ai, claude.com, anthropic.com and subdomains return
+  `guard_required` (the UI copies the link instead of opening the unproxied browser).
+- `src-tauri/src/selftest.rs` — debug-only self-test commands (see Commands).
+- `src-tauri/src/commands.rs`, `project_files.rs` — Tauri commands; errors carry `{code, message}`.
+- `src/bridge/` — typed bridge: `tauri.ts` (real), `mock.ts` (DEV-only browser replay, never in the prod bundle).
+- `src/chat/reducer.ts` — pure reducer (the correctness core), `tool-summary.ts`, `types.ts`.
+- `src/app-store.ts` — Zustand store: tabs, live-process cap (4, LRU idle stop), events flushed once per frame.
+  Provider apply/restore stop every live tab first (sessions resume on the next send).
+- `src/provider/diff-rows.ts` — turns `FileChange` lines (always oriented "without our config → with it") into
+  display rows for the apply or restore direction.
+- `src/ui/` — layout components; `ProviderPanel.tsx` + `DiffView.tsx` are the model-source modal and the
+  GitHub-style red/green diff.
+- `integration/` — the ClaudeGuard changes: `claude-guard-cli-env.patch` + `guard-engine.mjs.orig`,
+  `claude-guard-direct-domains.patch` (the `directDomains` allowlist the `direct` route writes to), and
+  `claude-guard-helm-rename.patch` (the launcher strings for the rename to Claude Helm).
+
+## Protocol facts
+
+Verified against the real CLI 2.1.337 (initialize handshake only, no login):
+
+- Spawn args accepted: `--input-format stream-json --output-format stream-json --verbose --include-partial-messages
+  --replay-user-messages --permission-prompt-tool stdio --permission-mode <mode>` (+ `--model`, `--effort`, `--resume`,
+  `--forward-subagent-text`, `--prompt-suggestions`, `--worktree [name]`, `--disable-slash-commands`,
+  `--strict-mcp-config`, `--name <title>`).
+- First stdin line `{"type":"control_request","request_id":"init-1","request":{"subtype":"initialize"}}` gets a
+  `control_response` with `models[]` (5 entries), `commands[]` (62 entries), `account`, `current_permission_mode`.
+  `system/init` follows the first user turn, not the handshake (ordering from the recorded not-logged-in capture).
+- Permission modes supported: `default`, `auto` (official safety classifier), `acceptEdits`, `plan` (plus UI `bypass`
+  mapped to CLI `default` + backend auto-allow).
+- Additional Tauri commands: `cli_version` (runs `claude --version` via `cli_command` with Guard env) and
+  `rename_session` (appends `custom-title` entry to the session JSONL inside `projects_root`).
+- Not logged in: `assistant` with top-level `error:"authentication_failed"`, `is_api_error_message:true`, text
+  `Not logged in · Please run /login`, then `result` with `is_error:true`.
+- Settled from the lead's probes earlier today (not re-run here): `set_permission_mode` (default|acceptEdits|plan|auto
+  succeed; `bypassPermissions` rejected unless launched in bypass), `set_model`, `interrupt` (`still_queued`),
+  unknown subtype → error envelope.
+
+Implemented but NOT verifiable without a login (follow TOKENICODE / SDK semantics; check before relying on them):
+
+- `stream_event` partials (`message_start`, `content_block_start/delta/stop`, `message_delta`, `message_stop`).
+- `control_request` `can_use_tool` (`tool_name`, `input`, `tool_use_id`, `description`, …) and our reply
+  `{"type":"control_response","response":{"subtype":"success","request_id","response":{"behavior":"allow","updatedInput","toolUseID"}}}`
+  or `{"behavior":"deny","message"}`.
+- `control_cancel_request {request_id}`.
+- AskUserQuestion answered by allow with `updatedInput = {...input, answers: {[question]: "label" | "a, b"}}`.
+- ExitPlanMode answered by allow (approve) or deny + message (keep planning).
+- `hook_callback` → success `{}`; any other unknown `control_request` subtype → error envelope (never a fake allow).
+- `result` fields `duration_ms`, `total_cost_usd`, `usage` (incl. `cache_read_input_tokens`,
+  `cache_creation_input_tokens`), `is_error`, `terminal_reason` (`interrupted` is assumed).
+- `claude auth status` (no flags) prints JSON with `loggedIn` and `authMethod` (lead ran it today through the Guard env).
+  `cli_auth_status` checks the fresh Guard payload's gate first, then parses stdout.
+- Whether the CLI honours `settings.json` `env` (`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / model tiers)
+  through Guard's proxy has not been run against a real endpoint.
+- Mock-only scenarios (`scripts/mock-claude.mjs`) imitate all of the above; they prove the app's routing, not the CLI's.
+
+## Known limits
+
+- Phase 1: no file panel, no concurrent sends during a turn (send is disabled while running or while a permission
+  request is pending).
+- Block and tool statuses: `streaming | running | done | error | denied | interrupted`. `interrupted` (「未完成」) is
+  used for tools with no result when history loads or the process exits; `error` when a live turn ends with them
+  unresolved. Unknown stream block types become a hidden `other` block (indices stay dense).
+- Effort change restarts the process with `--resume` on the next send.
+- The browser preview replays recorded mock turns; it cannot exercise the real Guard or CLI.

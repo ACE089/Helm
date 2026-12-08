@@ -1,0 +1,2 @@
+{"type":"system","subtype":"init","cwd":"/Users/demo/app","sessionId":"no-prompt"}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":"hidden"},"sessionId":"no-prompt","cwd":"/Users/demo/app"}

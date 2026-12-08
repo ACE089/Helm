@@ -1,0 +1,138 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open } from "@tauri-apps/plugin-dialog";
+import type {
+  AuthStatus,
+  Bridge,
+  ExtensionsSnapshot,
+  FileMeta,
+  GitActionResult,
+  GitCommitResult,
+  GitFileDiff,
+  GitSyncResult,
+  GuardStatus,
+  ImagePayload,
+  LoadedSession,
+  PermissionDecision,
+  ProjectFileImage,
+  ProviderPreview,
+  ProviderProfileInput,
+  ProviderResult,
+  ProviderState,
+  RewoundSession,
+  SessionEventPayload,
+  SessionSummary,
+  StartSessionArgs,
+  UiMode,
+  WorkspaceGitSnapshot,
+} from "./types";
+
+export function createTauriBridge(): Bridge {
+  return {
+    guardStatus: () => invoke<GuardStatus>("guard_status"),
+    openGuardApp: () => invoke("open_guard_app"),
+    guardLoginTerminal: (cwd) => invoke("guard_login_terminal", { cwd }),
+    cliAuthStatus: (cwd) => invoke<AuthStatus>("cli_auth_status", { cwd }),
+    cliVersion: (cwd) => invoke<string | null>("cli_version", { cwd }),
+    startSession: (args: StartSessionArgs) =>
+      invoke("start_session", {
+        tabId: args.tabId,
+        cwd: args.cwd,
+        model: args.model,
+        effort: args.effort,
+        mode: args.mode,
+        resumeSessionId: args.resumeSessionId,
+        forkSession: args.forkSession ?? false,
+        noSessionPersistence: args.noSessionPersistence ?? false,
+        disableTools: args.disableTools ?? false,
+        forwardSubagentText: args.forwardSubagentText ?? false,
+        promptSuggestions: args.promptSuggestions ?? false,
+        disableSlashCommands: args.disableSlashCommands ?? false,
+        strictMcpConfig: args.strictMcpConfig ?? false,
+        sessionName: args.sessionName ?? null,
+        worktree: args.worktree ?? null,
+      }),
+    sendUserMessage: (tabId, text, images: ImagePayload[]) =>
+      invoke("send_user_message", { tabId, text, images }),
+    respondPermission: (tabId, requestId, decision: PermissionDecision, rememberTool) =>
+      invoke("respond_permission", { tabId, requestId, decision, rememberTool }),
+    setPermissionMode: (tabId, mode: UiMode) => invoke("set_permission_mode", { tabId, mode }),
+    setModel: (tabId, model) => invoke("set_model", { tabId, model }),
+    interrupt: (tabId) => invoke<string>("interrupt", { tabId }),
+    stopSession: (tabId) => invoke("stop_session", { tabId }),
+    listSessions: () => invoke<SessionSummary[]>("list_sessions"),
+    loadSession: (path) => invoke<LoadedSession>("load_session", { path }),
+    forkSession: (sessionId, targetUuid) => invoke<LoadedSession>("fork_session", { sessionId, targetUuid }),
+    rewindSession: (sessionId, targetUuid, userTurnIndex) =>
+      invoke<RewoundSession>("rewind_session", { sessionId, targetUuid, userTurnIndex }),
+    renameSession: (sessionId, title) => invoke("rename_session", { sessionId, title }),
+    deleteSession: (sessionId) => invoke<boolean>("delete_session", { sessionId }),
+    listExtensions: (cwd) => invoke<ExtensionsSnapshot>("list_extensions", { cwd }),
+    inspectFile: (path) => invoke<FileMeta>("inspect_file", { path }),
+    listProjectFiles: (cwd, query) => invoke<string[]>("list_project_files", { cwd, query }),
+    readImageFile: (path) => invoke<ProjectFileImage>("read_image_file", { path }),
+    openExternal: (url) => invoke("open_external", { url }),
+    pickDirectory: async () => {
+      const picked = await open({ directory: true, multiple: false });
+      return typeof picked === "string" ? picked : null;
+    },
+    pickFiles: async () => {
+      const picked = await open({ multiple: true, directory: false });
+      if (Array.isArray(picked)) return picked;
+      return typeof picked === "string" ? [picked] : [];
+    },
+    providerState: () => invoke<ProviderState>("provider_state"),
+    providerSaveProfile: (input: ProviderProfileInput) => invoke<ProviderState>("provider_save_profile", { input }),
+    providerDeleteProfile: (id: string) => invoke<ProviderState>("provider_delete_profile", { id }),
+    providerPreview: (profileId: string | null) => invoke<ProviderPreview>("provider_preview", { profileId }),
+    providerApply: (profileId: string) => invoke<ProviderResult>("provider_apply", { profileId }),
+    providerRestore: () => invoke<ProviderResult>("provider_restore"),
+    gitWorkspaceSnapshot: (cwd: string, maxDepth?: number) =>
+      invoke<WorkspaceGitSnapshot>("git_workspace_snapshot", { cwd, maxDepth: maxDepth ?? null }),
+    gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean) =>
+      invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked }),
+    gitFileAction: (
+      cwd: string,
+      repoRelPath: string,
+      action: "stage" | "unstage" | "discard" | "stageAll" | "unstageAll",
+      filePath?: string,
+      untracked?: boolean,
+    ) =>
+      invoke<GitActionResult>("git_file_action", {
+        cwd,
+        repoRelPath,
+        action,
+        filePath: filePath ?? null,
+        untracked: untracked ?? null,
+      }),
+    gitCommit: (
+      cwd: string,
+      repoRelPath: string,
+      message: string,
+      stageAllIfEmpty?: boolean,
+      files?: string[],
+    ) =>
+      invoke<GitCommitResult>("git_commit", {
+        cwd,
+        repoRelPath,
+        message,
+        stageAllIfEmpty: stageAllIfEmpty ?? false,
+        files: files ?? null,
+      }),
+    gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
+      invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action }),
+    onSessionEvent: (handler) =>
+      listen<SessionEventPayload>("session-event", (event) => handler(event.payload)),
+    onGuardStatus: (handler) => listen<GuardStatus>("guard-status", (event) => handler(event.payload)),
+    onFileDrop: (handler) =>
+      getCurrentWebview().onDragDropEvent((event) => {
+        if (event.payload.type === "drop") handler(event.payload.paths);
+      }),
+    onFileDragState: (handler) =>
+      getCurrentWebview().onDragDropEvent((event) => {
+        if (event.payload.type === "enter" || event.payload.type === "over") handler(true);
+        else if (event.payload.type === "leave" || event.payload.type === "drop") handler(false);
+      }),
+  };
+}

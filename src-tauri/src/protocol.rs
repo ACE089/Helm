@@ -1,0 +1,527 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const INIT_REQUEST_ID: &str = "init-1";
+pub const TOOLS_NEEDING_HUMAN: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum UiMode {
+    Default,
+    Auto,
+    AcceptEdits,
+    Plan,
+    Bypass,
+}
+
+impl UiMode {
+    pub fn cli_mode(self) -> &'static str {
+        match self {
+            UiMode::Default | UiMode::Bypass => "default",
+            UiMode::Auto => "auto",
+            UiMode::AcceptEdits => "acceptEdits",
+            UiMode::Plan => "plan",
+        }
+    }
+}
+
+pub fn validate_worktree_name(raw: &str) -> Result<Option<&str>, &'static str> {
+    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+        return Err("Worktree 名称不能包含换行符或空字符");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
+        return Err("Worktree 名称不能包含路径分隔符或 ..");
+    }
+    if trimmed.starts_with('-') {
+        return Err("Worktree 名称不能以 - 开头");
+    }
+    Ok(Some(trimmed))
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SpawnOptions<'a> {
+    pub mode: Option<UiMode>,
+    pub model: Option<&'a str>,
+    pub effort: Option<&'a str>,
+    pub resume_session_id: Option<&'a str>,
+    pub fork_session: bool,
+    pub no_session_persistence: bool,
+    pub disable_tools: bool,
+    pub forward_subagent_text: bool,
+    pub prompt_suggestions: bool,
+    pub disable_slash_commands: bool,
+    pub strict_mcp_config: bool,
+    pub session_name: Option<&'a str>,
+    pub worktree: Option<&'a str>,
+}
+
+pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
+    let mode = options.mode.unwrap_or(UiMode::Default);
+    let mut args: Vec<String> = [
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--verbose",
+        "--include-partial-messages",
+        "--replay-user-messages",
+        "--permission-prompt-tool",
+        "stdio",
+        "--permission-mode",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    args.push(mode.cli_mode().to_string());
+    if let Some(model) = options.model {
+        args.extend(["--model".to_string(), model.to_string()]);
+    }
+    if let Some(effort) = options.effort {
+        args.extend(["--effort".to_string(), effort.to_string()]);
+    }
+    if let Some(session) = options.resume_session_id {
+        args.extend(["--resume".to_string(), session.to_string()]);
+        if options.fork_session {
+            args.push("--fork-session".to_string());
+        }
+    }
+    if options.no_session_persistence {
+        args.push("--no-session-persistence".to_string());
+    }
+    if options.disable_tools {
+        args.extend(["--tools".to_string(), String::new()]);
+    }
+    if options.forward_subagent_text {
+        args.push("--forward-subagent-text".to_string());
+    }
+    if options.prompt_suggestions {
+        args.push("--prompt-suggestions".to_string());
+    }
+    if options.disable_slash_commands {
+        args.push("--disable-slash-commands".to_string());
+    }
+    if options.strict_mcp_config {
+        args.push("--strict-mcp-config".to_string());
+    }
+    if let Some(name) = options.session_name {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            args.extend(["--name".to_string(), trimmed.to_string()]);
+        }
+    }
+    if let Some(worktree) = options.worktree {
+        match validate_worktree_name(worktree) {
+            Ok(None) => args.push("--worktree".to_string()),
+            Ok(Some(name)) => args.extend(["--worktree".to_string(), name.to_string()]),
+            Err(_) => {}
+        }
+    }
+    args
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInput {
+    pub media_type: String,
+    pub data: String,
+}
+
+pub fn initialize_request() -> Value {
+    control_request(INIT_REQUEST_ID, json!({ "subtype": "initialize" }))
+}
+
+pub fn user_message(text: &str, images: &[ImageInput]) -> Value {
+    let content = if images.is_empty() {
+        Value::String(text.to_string())
+    } else {
+        let mut blocks = Vec::new();
+        if !text.is_empty() {
+            blocks.push(json!({ "type": "text", "text": text }));
+        }
+        blocks.extend(images.iter().map(|image| {
+            json!({
+                "type": "image",
+                "source": { "type": "base64", "media_type": image.media_type, "data": image.data }
+            })
+        }));
+        Value::Array(blocks)
+    };
+    json!({ "type": "user", "message": { "role": "user", "content": content } })
+}
+
+pub fn control_request(request_id: &str, request: Value) -> Value {
+    json!({ "type": "control_request", "request_id": request_id, "request": request })
+}
+
+pub fn set_permission_mode(request_id: &str, mode: UiMode) -> Value {
+    control_request(
+        request_id,
+        json!({ "subtype": "set_permission_mode", "mode": mode.cli_mode() }),
+    )
+}
+
+pub fn set_model(request_id: &str, model: Option<&str>) -> Value {
+    let mut request = json!({ "subtype": "set_model" });
+    if let Some(model) = model {
+        request["model"] = json!(model);
+    }
+    control_request(request_id, request)
+}
+
+pub fn interrupt(request_id: &str) -> Value {
+    control_request(request_id, json!({ "subtype": "interrupt" }))
+}
+
+pub fn allow_response(
+    request_id: &str,
+    updated_input: &Value,
+    tool_use_id: &str,
+    updated_permissions: Option<&Value>,
+) -> Value {
+    let mut response = json!({
+        "behavior": "allow",
+        "updatedInput": updated_input,
+        "toolUseID": tool_use_id,
+    });
+    if let Some(perms) = updated_permissions.filter(|v| !v.is_null()) {
+        response["updatedPermissions"] = perms.clone();
+    }
+    success_response(request_id, response)
+}
+
+pub fn deny_response(request_id: &str, message: &str, interrupt: bool) -> Value {
+    let mut response = json!({ "behavior": "deny", "message": message });
+    if interrupt {
+        response["interrupt"] = json!(true);
+    }
+    success_response(request_id, response)
+}
+
+pub fn success_response(request_id: &str, response: Value) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "success", "request_id": request_id, "response": response }
+    })
+}
+
+pub fn error_response(request_id: &str, error: &str) -> Value {
+    json!({
+        "type": "control_response",
+        "response": { "subtype": "error", "request_id": request_id, "error": error }
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PermissionRequest {
+    pub request_id: String,
+    pub tool_name: String,
+    pub input: Value,
+    pub tool_use_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_reason: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub permission_suggestions: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all_fields = "camelCase")]
+pub enum SessionEvent {
+    #[serde(rename = "cli")]
+    Cli { value: Value },
+    #[serde(rename = "init")]
+    Init { response: Value },
+    #[serde(rename = "permission_request")]
+    PermissionRequest(PermissionRequest),
+    #[serde(rename = "permission_cancelled")]
+    PermissionCancelled { request_id: String },
+    #[serde(rename = "control_error")]
+    ControlError {
+        request_id: Option<String>,
+        error: String,
+    },
+    #[serde(rename = "stderr")]
+    Stderr { line: String },
+    #[serde(rename = "exit")]
+    Exit { code: Option<i32> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Routed {
+    ToolPermission(PermissionRequest),
+    HookCallback { request_id: String },
+    UnsupportedControl { request_id: String, subtype: String },
+    Cancel { request_id: String },
+    InitResponse(Value),
+    ControlError { request_id: Option<String>, error: String },
+    Cli,
+}
+
+pub fn classify(message: &Value) -> Routed {
+    match message.get("type").and_then(Value::as_str) {
+        Some("control_request") => classify_control_request(message),
+        Some("control_cancel_request") => Routed::Cancel {
+            request_id: str_field(message, "request_id"),
+        },
+        Some("control_response") => classify_control_response(message),
+        _ => Routed::Cli,
+    }
+}
+
+fn classify_control_request(message: &Value) -> Routed {
+    let request_id = str_field(message, "request_id");
+    let request = message.get("request").cloned().unwrap_or(Value::Null);
+    let subtype = str_field(&request, "subtype");
+    match subtype.as_str() {
+        "can_use_tool" => Routed::ToolPermission(PermissionRequest {
+            request_id,
+            tool_name: str_field(&request, "tool_name"),
+            input: request.get("input").cloned().unwrap_or_else(|| json!({})),
+            tool_use_id: str_field(&request, "tool_use_id"),
+            description: opt_string(&request, "description"),
+            decision_reason: request.get("decision_reason").cloned(),
+            permission_suggestions: request.get("permission_suggestions").cloned(),
+            agent_id: opt_string(&request, "agent_id"),
+        }),
+        "hook_callback" => Routed::HookCallback { request_id },
+        _ => Routed::UnsupportedControl { request_id, subtype },
+    }
+}
+
+fn classify_control_response(message: &Value) -> Routed {
+    let response = message.get("response").cloned().unwrap_or(Value::Null);
+    let request_id = opt_string(&response, "request_id");
+    if response.get("subtype").and_then(Value::as_str) == Some("error") {
+        return Routed::ControlError {
+            request_id,
+            error: str_field(&response, "error"),
+        };
+    }
+    if request_id.as_deref() == Some(INIT_REQUEST_ID) {
+        return Routed::InitResponse(response.get("response").cloned().unwrap_or(Value::Null));
+    }
+    Routed::Cli
+}
+
+fn str_field(value: &Value, key: &str) -> String {
+    value.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
+}
+
+fn opt_string(value: &Value, key: &str) -> Option<String> {
+    value.get(key).and_then(Value::as_str).map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spawn_args_use_stdio_permission_tool_and_no_bypass_flag() {
+        let args = spawn_args(&SpawnOptions {
+            mode: Some(UiMode::Bypass),
+            model: Some("sonnet"),
+            effort: Some("high"),
+            resume_session_id: Some("abc"),
+            ..Default::default()
+        });
+        let joined = args.join(" ");
+        assert!(joined.contains("--permission-prompt-tool stdio"));
+        assert!(joined.contains("--permission-mode default"));
+        assert!(joined.contains("--model sonnet --effort high --resume abc"));
+        assert!(!joined.contains("--fork-session"));
+        assert!(!joined.contains("--no-session-persistence"));
+        assert!(!joined.contains("--tools"));
+        assert!(!joined.contains("dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn spawn_args_support_fork_ephemeral_and_disabled_tools() {
+        let with_resume = spawn_args(&SpawnOptions {
+            resume_session_id: Some("sess-1"),
+            fork_session: true,
+            no_session_persistence: true,
+            disable_tools: true,
+            ..Default::default()
+        });
+        assert!(with_resume.contains(&"--fork-session".to_string()));
+        assert!(with_resume.contains(&"--no-session-persistence".to_string()));
+        let tools_pos = with_resume.iter().position(|arg| arg == "--tools").unwrap();
+        assert_eq!(with_resume[tools_pos + 1], "");
+        assert!(!with_resume.iter().any(|arg| arg.contains("dangerously-skip-permissions")));
+
+        let without_resume = spawn_args(&SpawnOptions {
+            resume_session_id: None,
+            fork_session: true,
+            no_session_persistence: false,
+            disable_tools: false,
+            ..Default::default()
+        });
+        assert!(!without_resume.contains(&"--fork-session".to_string()));
+        assert!(!without_resume.contains(&"--no-session-persistence".to_string()));
+        assert!(!without_resume.contains(&"--tools".to_string()));
+        assert!(!without_resume.iter().any(|arg| arg.contains("dangerously-skip-permissions")));
+    }
+
+    #[test]
+    fn bypass_is_sent_to_cli_as_default_mode() {
+        assert_eq!(UiMode::Bypass.cli_mode(), "default");
+        assert_eq!(UiMode::Auto.cli_mode(), "auto");
+        assert_eq!(UiMode::AcceptEdits.cli_mode(), "acceptEdits");
+        assert_eq!(UiMode::Plan.cli_mode(), "plan");
+        assert_eq!(serde_json::from_str::<UiMode>("\"auto\"").unwrap(), UiMode::Auto);
+        assert_eq!(serde_json::to_string(&UiMode::Auto).unwrap(), "\"auto\"");
+    }
+
+    #[test]
+    fn spawn_args_support_cli_2_1_337_flags_and_worktree_validation() {
+        let args = spawn_args(&SpawnOptions {
+            mode: Some(UiMode::Auto),
+            forward_subagent_text: true,
+            prompt_suggestions: true,
+            disable_slash_commands: true,
+            strict_mcp_config: true,
+            session_name: Some("  Feature Refactor  "),
+            worktree: Some("  feat-branch  "),
+            ..Default::default()
+        });
+        let mode_pos = args.iter().position(|a| a == "--permission-mode").unwrap();
+        assert_eq!(args[mode_pos + 1], "auto");
+        assert!(args.contains(&"--forward-subagent-text".to_string()));
+        assert!(args.contains(&"--prompt-suggestions".to_string()));
+        assert!(args.contains(&"--disable-slash-commands".to_string()));
+        assert!(args.contains(&"--strict-mcp-config".to_string()));
+        let name_pos = args.iter().position(|a| a == "--name").unwrap();
+        assert_eq!(args[name_pos + 1], "Feature Refactor");
+        let wt_pos = args.iter().position(|a| a == "--worktree").unwrap();
+        assert_eq!(args[wt_pos + 1], "feat-branch");
+        assert!(!args.iter().any(|a| a.contains("dangerously-skip-permissions")));
+
+        // Empty worktree string -> bare --worktree; whitespace session_name -> omitted
+        let bare = spawn_args(&SpawnOptions {
+            session_name: Some("   "),
+            worktree: Some("   "),
+            ..Default::default()
+        });
+        assert!(!bare.contains(&"--name".to_string()));
+        let wt_idx = bare.iter().position(|a| a == "--worktree").unwrap();
+        assert_eq!(wt_idx, bare.len() - 1);
+
+        // Worktree validation rejects traversal, slashes, newlines, nulls, leading dashes
+        assert_eq!(validate_worktree_name(""), Ok(None));
+        assert_eq!(validate_worktree_name("   "), Ok(None));
+        assert_eq!(validate_worktree_name("my-wt_1"), Ok(Some("my-wt_1")));
+        assert!(validate_worktree_name("../escape").is_err());
+        assert!(validate_worktree_name("a/b").is_err());
+        assert!(validate_worktree_name("a\\b").is_err());
+        assert!(validate_worktree_name("line1\nline2").is_err());
+        assert!(validate_worktree_name("bad\0name").is_err());
+        assert!(validate_worktree_name("--flag").is_err());
+    }
+
+    #[test]
+    fn allow_response_includes_updated_permissions_only_when_present() {
+        let plain = allow_response("r1", &json!({"command": "ls"}), "tu1", None);
+        let resp = &plain["response"]["response"];
+        assert_eq!(resp["behavior"], "allow");
+        assert_eq!(resp["toolUseID"], "tu1");
+        assert!(resp.get("updatedPermissions").is_none());
+
+        let perms = json!([{"type": "addRules", "behavior": "allow", "destination": "session"}]);
+        let with_perms = allow_response("r2", &json!({"command": "ls"}), "tu2", Some(&perms));
+        assert_eq!(with_perms["response"]["response"]["updatedPermissions"], perms);
+    }
+
+    #[test]
+    fn deny_response_sets_interrupt_flag_only_when_requested() {
+        let plain = deny_response("r1", "no", false);
+        assert_eq!(plain["response"]["response"]["behavior"], "deny");
+        assert_eq!(plain["response"]["response"]["message"], "no");
+        assert!(plain["response"]["response"].get("interrupt").is_none());
+
+        let interrupting = deny_response("r2", "steer", true);
+        assert_eq!(interrupting["response"]["response"]["behavior"], "deny");
+        assert_eq!(interrupting["response"]["response"]["message"], "steer");
+        assert_eq!(interrupting["response"]["response"]["interrupt"], true);
+    }
+
+    #[test]
+    fn text_and_image_user_message_puts_text_block_first() {
+        let image = ImageInput { media_type: "image/png".into(), data: "AAAA".into() };
+        let msg = user_message("look", &[image]);
+        let blocks = msg["message"]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    }
+
+    #[test]
+    fn plain_user_message_uses_string_content() {
+        let msg = user_message("hi", &[]);
+        assert_eq!(msg["message"]["content"], "hi");
+    }
+
+    #[test]
+    fn can_use_tool_is_routed_as_permission_request() {
+        let msg = json!({"type":"control_request","request_id":"r1","request":{
+            "subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},
+            "tool_use_id":"tu1","description":"list"}});
+        match classify(&msg) {
+            Routed::ToolPermission(req) => {
+                assert_eq!(req.tool_name, "Bash");
+                assert_eq!(req.tool_use_id, "tu1");
+                assert_eq!(req.description.as_deref(), Some("list"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_control_subtype_gets_error_not_allow() {
+        let msg = json!({"type":"control_request","request_id":"r2","request":{"subtype":"mcp_message"}});
+        assert_eq!(
+            classify(&msg),
+            Routed::UnsupportedControl { request_id: "r2".into(), subtype: "mcp_message".into() }
+        );
+    }
+
+    #[test]
+    fn init_success_and_errors_route_to_their_events() {
+        let ok = json!({"type":"control_response","response":{"subtype":"success","request_id":"init-1","response":{"models":[]}}});
+        assert!(matches!(classify(&ok), Routed::InitResponse(_)));
+        let err = json!({"type":"control_response","response":{"subtype":"error","request_id":"sp-1","error":"nope"}});
+        assert_eq!(
+            classify(&err),
+            Routed::ControlError { request_id: Some("sp-1".into()), error: "nope".into() }
+        );
+    }
+
+    #[test]
+    fn stream_lines_are_passed_through_as_cli() {
+        let msg = json!({"type":"stream_event","event":{"type":"message_start"}});
+        assert_eq!(classify(&msg), Routed::Cli);
+    }
+
+    #[test]
+    fn permission_event_serializes_with_kind_and_camel_case() {
+        let event = SessionEvent::PermissionRequest(PermissionRequest {
+            request_id: "r".into(),
+            tool_name: "Edit".into(),
+            input: json!({}),
+            tool_use_id: "t".into(),
+            description: None,
+            decision_reason: None,
+            permission_suggestions: None,
+            agent_id: None,
+        });
+        let value = serde_json::to_value(&event).unwrap();
+        assert_eq!(value["kind"], "permission_request");
+        assert_eq!(value["toolName"], "Edit");
+        assert_eq!(value["toolUseId"], "t");
+    }
+}

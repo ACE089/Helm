@@ -1,0 +1,560 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  Bridge,
+  GitFileDiff,
+  GuardStatus,
+  PermissionDecision,
+  SessionEventPayload,
+  StartSessionArgs,
+} from "../bridge/types";
+import { createMockBridge } from "../bridge/mock";
+import {
+  buildCommitMessagePrompt,
+  formatGitFileDiffSnippet,
+  normalizeGeneratedCommitMessage,
+  truncateDiffSnippet,
+  type CommitFileContext,
+} from "./commit-message";
+
+let activeBridge: Bridge = createMockBridge("default");
+
+vi.mock("../bridge", () => ({
+  bridge: new Proxy({} as Bridge, {
+    get(_target, prop) {
+      return activeBridge[prop as keyof Bridge];
+    },
+  }),
+}));
+
+import { isAbortError, useApp } from "../app-store";
+
+function makeDiff(overrides: Partial<GitFileDiff> = {}): GitFileDiff {
+  return {
+    repoRelPath: ".",
+    filePath: "src/app.ts",
+    workspaceRelPath: "src/app.ts",
+    staged: false,
+    hunks: [],
+    additions: 1,
+    deletions: 0,
+    firstChangedLine: 1,
+    isBinary: false,
+    isTruncated: false,
+    rawSnippet: "",
+    ...overrides,
+  };
+}
+
+describe("formatGitFileDiffSnippet", () => {
+  it("prefers trimmed rawSnippet when available", () => {
+    const diff = makeDiff({
+      rawSnippet: "  @@ -1,2 +1,3 @@\r\n+const ok = true;\r\n  ",
+    });
+    expect(formatGitFileDiffSnippet(diff)).toBe("@@ -1,2 +1,3 @@\n+const ok = true;");
+  });
+
+  it("reconstructs unified lines from hunks when rawSnippet is empty", () => {
+    const diff = makeDiff({
+      rawSnippet: "",
+      hunks: [
+        {
+          header: "@@ -10,3 +10,3 @@",
+          sectionHeading: "",
+          oldStart: 10,
+          oldCount: 3,
+          newStart: 10,
+          newCount: 3,
+          lines: [
+            { type: "context", oldLine: 10, newLine: 10, text: "const x = 1;" },
+            { type: "del", oldLine: 11, newLine: null, text: "return x;" },
+            { type: "add", oldLine: null, newLine: 11, text: "return x + 1;" },
+          ],
+        },
+      ],
+    });
+    expect(formatGitFileDiffSnippet(diff)).toBe(
+      "@@ -10,3 +10,3 @@\n const x = 1;\n-return x;\n+return x + 1;",
+    );
+  });
+
+  it("returns empty string for binary diffs", () => {
+    const diff = makeDiff({ isBinary: true, rawSnippet: "Binary files differ" });
+    expect(formatGitFileDiffSnippet(diff)).toBe("");
+  });
+});
+
+describe("truncateDiffSnippet", () => {
+  it("returns unchanged text when within budget", () => {
+    expect(truncateDiffSnippet("line1\r\nline2", 100)).toEqual({
+      text: "line1\nline2",
+      truncated: false,
+    });
+  });
+
+  it("cuts cleanly on a newline boundary past 60% of the budget", () => {
+    const lines = [
+      "+alpha line 00001",
+      "+bravo line 00002",
+      "+charlie line 003",
+      "+delta line 00004",
+      "+echo line 000005",
+    ].join("\n");
+    const res = truncateDiffSnippet(lines, 75);
+    expect(res.truncated).toBe(true);
+    expect(res.text.endsWith("\n... (truncated)")).toBe(true);
+    expect(res.text.length).toBeLessThanOrEqual(75);
+    expect(res.text).toContain("+alpha line 00001");
+    expect(res.text).not.toContain("+echo line 000005");
+  });
+
+  it("handles zero budget gracefully", () => {
+    expect(truncateDiffSnippet("abc", 0)).toEqual({ text: "", truncated: true });
+    expect(truncateDiffSnippet("   ", 0)).toEqual({ text: "", truncated: false });
+  });
+});
+
+describe("buildCommitMessagePrompt", () => {
+  it("includes repo metadata, full file summary, and diff excerpts", () => {
+    const files: CommitFileContext[] = [
+      {
+        path: "src/validator.ts",
+        status: "added",
+        hasStaged: true,
+        hasUnstaged: false,
+        additions: 12,
+        deletions: 0,
+        diffSnippet: "+export function validate() { return true; }",
+      },
+      {
+        path: "src/new-name.ts",
+        oldPath: "src/old-name.ts",
+        status: "renamed",
+        hasStaged: true,
+        hasUnstaged: true,
+        additions: 3,
+        deletions: 1,
+        diffSnippet: "-old\n+new",
+      },
+      {
+        path: "assets/logo.png",
+        status: "added",
+        hasStaged: false,
+        hasUnstaged: true,
+        additions: null,
+        deletions: null,
+        isBinary: true,
+      },
+    ];
+
+    const prompt = buildCommitMessagePrompt({
+      repoName: "order-core",
+      branch: "feat/order-validation",
+      files,
+    });
+
+    expect(prompt).toContain("Repository: order-core");
+    expect(prompt).toContain("Branch: feat/order-validation");
+    expect(prompt).toContain("Selected files (3):");
+    expect(prompt).toContain("- [A] src/validator.ts (+12) [staged]");
+    expect(prompt).toContain(
+      "- [R] src/old-name.ts -> src/new-name.ts (+3 -1) [staged+unstaged]",
+    );
+    expect(prompt).toContain("- [A] assets/logo.png [binary]");
+    expect(prompt).toContain("### src/validator.ts\n+export function validate() { return true; }");
+    expect(prompt).toContain("### src/new-name.ts\n-old\n+new");
+    expect(prompt).not.toContain("### assets/logo.png");
+    expect(prompt).toContain("Output ONLY the raw commit message text");
+  });
+
+  it("enforces per-file and total diff character budgets while keeping full file list", () => {
+    const files: CommitFileContext[] = Array.from({ length: 5 }, (_, idx) => ({
+      path: `src/file-${idx + 1}.ts`,
+      status: "modified",
+      hasStaged: false,
+      hasUnstaged: true,
+      additions: 20,
+      deletions: 5,
+      diffSnippet: `+${"x".repeat(400)}`,
+    }));
+
+    const prompt = buildCommitMessagePrompt({
+      repoName: "demo",
+      branch: "main",
+      files,
+      maxFileDiffChars: 140,
+      maxTotalDiffChars: 280,
+    });
+
+    // All 5 files appear in summary list
+    for (let i = 1; i <= 5; i += 1) {
+      expect(prompt).toContain(`- [M] src/file-${i}.ts (+20 -5)`);
+    }
+    // Diff excerpts are capped and remaining files reported as omitted
+    expect(prompt).toContain("### src/file-1.ts");
+    expect(prompt).toContain("... (truncated)");
+    expect(prompt).toContain("omitted due to length limit");
+    expect(prompt).not.toContain("### src/file-5.ts");
+  });
+});
+
+describe("normalizeGeneratedCommitMessage", () => {
+  it("keeps clean single-line and multi-line conventional commits intact", () => {
+    expect(
+      normalizeGeneratedCommitMessage("  feat(review): add AI commit message button  "),
+    ).toBe("feat(review): add AI commit message button");
+
+    const multi = [
+      "feat(order): add request validation",
+      "",
+      "- add OrderValidator for amount and currency",
+      "- wire validation into OrderPlacementService",
+    ].join("\n");
+    expect(normalizeGeneratedCommitMessage(`\n${multi}\n`)).toBe(multi);
+  });
+
+  it("unwraps markdown code fences with or without language labels", () => {
+    expect(
+      normalizeGeneratedCommitMessage("```text\nfix(git): handle untracked files\n```"),
+    ).toBe("fix(git): handle untracked files");
+
+    expect(
+      normalizeGeneratedCommitMessage("```\nchore: bump deps\n\n- update vitest\n```"),
+    ).toBe("chore: bump deps\n\n- update vitest");
+  });
+
+  it("strips English and Chinese preambles and inline prefixes", () => {
+    expect(
+      normalizeGeneratedCommitMessage(
+        "Here is a suggested commit message:\n\n```gitcommit\nfeat(ui): add hover table copy menu\n```",
+      ),
+    ).toBe("feat(ui): add hover table copy menu");
+
+    expect(
+      normalizeGeneratedCommitMessage("Commit message: fix(store): clean up ephemeral session"),
+    ).toBe("fix(store): clean up ephemeral session");
+
+    expect(
+      normalizeGeneratedCommitMessage("提交信息：\n\nfeat(git): 支持临时后台会话生成提交信息"),
+    ).toBe("feat(git): 支持临时后台会话生成提交信息");
+
+    expect(
+      normalizeGeneratedCommitMessage("建议提交信息：refactor(review): simplify diff batching"),
+    ).toBe("refactor(review): simplify diff batching");
+  });
+
+  it("unwraps outer matching quotes without breaking interior inline backticks", () => {
+    expect(
+      normalizeGeneratedCommitMessage('"fix(parser): handle `null` values cleanly"'),
+    ).toBe("fix(parser): handle `null` values cleanly");
+
+    expect(
+      normalizeGeneratedCommitMessage("`chore: tidy formatting`"),
+    ).toBe("chore: tidy formatting");
+
+    expect(
+      normalizeGeneratedCommitMessage("`foo` and `bar` updated"),
+    ).toBe("`foo` and `bar` updated");
+
+    expect(
+      normalizeGeneratedCommitMessage("“feat(git): 自动生成提交信息”"),
+    ).toBe("feat(git): 自动生成提交信息");
+  });
+
+  it("collapses excess blank lines, trims line tails, and handles empty input", () => {
+    expect(
+      normalizeGeneratedCommitMessage("feat: subject   \r\n\r\n\r\n\r\n- item 1  \r\n"),
+    ).toBe("feat: subject\n\n- item 1");
+    expect(normalizeGeneratedCommitMessage("   \n\t  ")).toBe("");
+  });
+});
+
+const OPEN_GUARD: GuardStatus = {
+  reachable: true,
+  gateOpen: true,
+  gateCode: "open",
+  reason: null,
+  paused: false,
+  exitCountry: "US",
+  timezone: "America/Chicago",
+  leaseRemainingSec: 120,
+  leaseDurationSec: 120,
+  guardVersion: "2.1.0",
+  claudeBin: "/usr/local/bin/claude",
+  canLaunch: true,
+};
+
+function makeSpyBridge(
+  onSend: (
+    tabId: string,
+    text: string,
+    emit: (payload: SessionEventPayload) => void,
+  ) => void | Promise<void>,
+) {
+  const handlers = new Set<(payload: SessionEventPayload) => void>();
+  const startedArgs: StartSessionArgs[] = [];
+  const stoppedTabIds: string[] = [];
+  const deletedSessionIds: string[] = [];
+  const permissionReplies: {
+    tabId: string;
+    requestId: string;
+    decision: PermissionDecision;
+  }[] = [];
+
+  const emit = (payload: SessionEventPayload) => {
+    for (const h of handlers) h(payload);
+  };
+
+  const base = createMockBridge("default");
+  const spyBridge: Bridge = {
+    ...base,
+    onSessionEvent: async (handler) => {
+      handlers.add(handler);
+      return () => handlers.delete(handler);
+    },
+    startSession: async (args) => {
+      startedArgs.push(args);
+      emit({
+        tabId: args.tabId,
+        event: { kind: "init", response: { current_permission_mode: args.mode } },
+      });
+    },
+    sendUserMessage: async (tabId, text) => {
+      void onSend(tabId, text, emit);
+    },
+    respondPermission: async (tabId, requestId, decision) => {
+      permissionReplies.push({ tabId, requestId, decision });
+    },
+    stopSession: async (tabId) => {
+      stoppedTabIds.push(tabId);
+      emit({ tabId, event: { kind: "exit", code: 0 } });
+    },
+    deleteSession: async (sessionId) => {
+      deletedSessionIds.push(sessionId);
+      return true;
+    },
+  };
+
+  return { spyBridge, startedArgs, stoppedTabIds, deletedSessionIds, permissionReplies, handlers };
+}
+
+describe("generateCommitMessage ephemeral btw session", () => {
+  afterEach(() => {
+    activeBridge = createMockBridge("default");
+    useApp.setState({
+      guard: null,
+      tabs: {},
+      sideChats: {},
+      rightPanels: {},
+      sessions: [],
+      activeTabId: null,
+    });
+  });
+
+  it("refuses cleanly when Guard cannot launch", async () => {
+    const spy = makeSpyBridge(() => undefined);
+    activeBridge = spy.spyBridge;
+    useApp.setState({ guard: { ...OPEN_GUARD, gateOpen: false, canLaunch: false, reason: "gate closed" } });
+
+    await expect(
+      useApp.getState().generateCommitMessage({
+        cwd: "/repo",
+        prompt: "diff",
+      }),
+    ).rejects.toThrow(/Guard 闸门未开放/);
+    expect(spy.startedArgs).toHaveLength(0);
+  });
+
+  it("runs a hidden ephemeral session, auto-denies tools, normalizes output, and cleans up process & session", async () => {
+    const spy = makeSpyBridge((tabId, _text, emit) => {
+      queueMicrotask(() => {
+        emit({
+          tabId,
+          event: {
+            kind: "cli",
+            value: { type: "system", subtype: "init", session_id: "ephemeral-sid-1" },
+          },
+        });
+        emit({
+          tabId,
+          event: {
+            kind: "permission_request",
+            requestId: "req-1",
+            toolName: "Bash",
+            input: { command: "git status" },
+            toolUseId: "toolu_1",
+          },
+        });
+        emit({
+          tabId,
+          event: {
+            kind: "cli",
+            value: {
+              type: "assistant",
+              message: {
+                id: "msg-1",
+                role: "assistant",
+                content: [{ type: "text", text: "```text\nfeat(review): add hidden commit generator\n```" }],
+              },
+            },
+          },
+        });
+        emit({
+          tabId,
+          event: {
+            kind: "cli",
+            value: {
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              session_id: "ephemeral-sid-1",
+              duration_ms: 120,
+              total_cost_usd: 0,
+              usage: { input_tokens: 10, output_tokens: 8 },
+              result: "",
+            },
+          },
+        });
+      });
+    });
+    activeBridge = spy.spyBridge;
+    useApp.setState({ guard: OPEN_GUARD, tabs: {}, sideChats: {}, rightPanels: {}, sessions: [] });
+
+    const msg = await useApp.getState().generateCommitMessage({
+      cwd: "/repo",
+      prompt: "Generate commit message",
+      model: "sonnet",
+    });
+
+    expect(msg).toBe("feat(review): add hidden commit generator");
+    expect(spy.startedArgs).toHaveLength(1);
+    const [args] = spy.startedArgs;
+    expect(args.tabId.startsWith("btw:commit-gen:")).toBe(true);
+    expect(args.mode).toBe("plan");
+    expect(args.noSessionPersistence).toBe(true);
+    expect(args.disableTools).toBe(true);
+    expect(args.disableSlashCommands).toBe(true);
+    expect(args.strictMcpConfig).toBe(true);
+    expect(args.resumeSessionId).toBeNull();
+    expect(args.model).toBe("sonnet");
+    expect(args.effort).toBe("low");
+
+    // Permission request was automatically denied
+    expect(spy.permissionReplies).toHaveLength(1);
+    expect(spy.permissionReplies[0].decision.behavior).toBe("deny");
+
+    // Process stopped, observed session deleted, event listener detached
+    expect(spy.stoppedTabIds).toEqual([args.tabId]);
+    expect(spy.deletedSessionIds).toEqual(["ephemeral-sid-1"]);
+    expect(spy.handlers.size).toBe(0);
+
+    // Zero side-effects on tabs, sideChats, rightPanels, or sidebar sessions
+    const after = useApp.getState();
+    expect(after.tabs).toEqual({});
+    expect(after.sideChats).toEqual({});
+    expect(after.rightPanels).toEqual({});
+    expect(after.sessions).toEqual([]);
+  });
+
+  it("omits effort for models that do not support low effort (e.g. haiku)", async () => {
+    const spy = makeSpyBridge((tabId, _text, emit) => {
+      queueMicrotask(() => {
+        emit({
+          tabId,
+          event: {
+            kind: "cli",
+            value: {
+              type: "result",
+              subtype: "success",
+              is_error: false,
+              result: "chore: quick update",
+            },
+          },
+        });
+      });
+    });
+    activeBridge = spy.spyBridge;
+    useApp.setState({ guard: OPEN_GUARD });
+
+    const msg = await useApp.getState().generateCommitMessage({
+      cwd: "/repo",
+      prompt: "diff",
+      model: "haiku",
+    });
+    expect(msg).toBe("chore: quick update");
+    expect(spy.startedArgs[0].model).toBe("haiku");
+    expect(spy.startedArgs[0].effort).toBeNull();
+  });
+
+  it("aborts cleanly and stops/deletes the ephemeral session on cancel", async () => {
+    const controller = new AbortController();
+    const spy = makeSpyBridge((tabId, _text, emit) => {
+      emit({
+        tabId,
+        event: {
+          kind: "cli",
+          value: { type: "system", subtype: "init", session_id: "ephemeral-abort-sid" },
+        },
+      });
+      setTimeout(() => controller.abort(), 10);
+    });
+    activeBridge = spy.spyBridge;
+    useApp.setState({ guard: OPEN_GUARD });
+
+    let caught: unknown = null;
+    try {
+      await useApp.getState().generateCommitMessage({
+        cwd: "/repo",
+        prompt: "diff",
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isAbortError(caught)).toBe(true);
+    expect(spy.stoppedTabIds).toHaveLength(1);
+    expect(spy.deletedSessionIds).toEqual(["ephemeral-abort-sid"]);
+    expect(spy.handlers.size).toBe(0);
+  });
+
+  it("works end-to-end against createMockBridge for browser preview", async () => {
+    activeBridge = createMockBridge("default");
+    useApp.setState({ guard: OPEN_GUARD, tabs: {}, sideChats: {}, rightPanels: {}, sessions: [] });
+
+    const prompt = buildCommitMessagePrompt({
+      repoName: "order-core",
+      branch: "feat/order-validation",
+      files: [
+        {
+          path: "order-service/src/main/java/com/acme/order/service/OrderValidator.java",
+          status: "added",
+          hasStaged: true,
+          hasUnstaged: false,
+          additions: 10,
+          deletions: 0,
+          diffSnippet: "+public final class OrderValidator {}",
+        },
+      ],
+    });
+
+    const msg = await useApp.getState().generateCommitMessage({
+      cwd: "/Users/demo/workspace/order-core",
+      prompt,
+    });
+    expect(msg).toBe("feat(order): add OrderValidator for amount and currency validation");
+    expect(useApp.getState().sideChats).toEqual({});
+    expect(useApp.getState().sessions).toEqual([]);
+  });
+
+  it("surfaces clean auth error in auth scenario", async () => {
+    activeBridge = createMockBridge("auth");
+    useApp.setState({ guard: OPEN_GUARD });
+
+    await expect(
+      useApp.getState().generateCommitMessage({
+        cwd: "/Users/demo/workspace/order-core",
+        prompt: "Repository: order-core",
+      }),
+    ).rejects.toThrow(/未登录/);
+  });
+});

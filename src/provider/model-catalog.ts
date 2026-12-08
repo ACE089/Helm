@@ -1,0 +1,203 @@
+import type {
+  InitResponse,
+  ModelInfo,
+  ProviderProfile,
+  ProviderState,
+} from "../bridge/types";
+import type { CachedModelInit, RecentModelPref, Settings } from "../settings";
+import { extractKnownTiers, parseCapabilities } from "./capabilities";
+
+const VALID_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"] as const;
+const VALID_EFFORT_SET = new Set<string>(VALID_EFFORT_ORDER);
+
+export const OFFICIAL_FALLBACK_MODELS: ModelInfo[] = [
+  {
+    value: "default",
+    displayName: "Default",
+    supportedEffortLevels: ["low", "medium", "high", "max"],
+  },
+  {
+    value: "opus",
+    displayName: "Opus",
+    supportedEffortLevels: ["low", "medium", "high", "max"],
+  },
+  {
+    value: "sonnet",
+    displayName: "Sonnet",
+    supportedEffortLevels: ["low", "medium", "high", "max"],
+  },
+  {
+    value: "haiku",
+    displayName: "Haiku",
+    supportedEffortLevels: [],
+  },
+  {
+    value: "fable",
+    displayName: "Fable",
+    supportedEffortLevels: ["low", "medium", "high", "max"],
+  },
+];
+
+export function providerSourceKey(provider: ProviderState | null): string {
+  return provider?.activeProfileId ? `profile:${provider.activeProfileId}` : "official";
+}
+
+export function activeProviderProfile(provider: ProviderState | null): ProviderProfile | null {
+  if (!provider?.activeProfileId) return null;
+  return provider.profiles.find((profile) => profile.id === provider.activeProfileId) ?? null;
+}
+
+export function providerConfigFingerprint(provider: ProviderState | null): string {
+  const active = activeProviderProfile(provider);
+  if (!active) return "official";
+  return JSON.stringify([
+    active.id,
+    active.model,
+    active.opusModel ?? "",
+    active.sonnetModel ?? "",
+    active.haikuModel ?? "",
+    active.effortLevel ?? "",
+    active.modelCapabilities ?? "",
+  ]);
+}
+
+function deriveSupportedEffortLevels(profile: ProviderProfile): string[] {
+  const parsed = parseCapabilities(profile.modelCapabilities);
+  const tiers = parsed.kind === "tiers" ? parsed.tiers : extractKnownTiers(parsed.raw);
+  const supported = new Set<string>();
+  if (tiers.basic) {
+    supported.add("low");
+    supported.add("medium");
+    supported.add("high");
+  }
+  if (tiers.xhigh) {
+    supported.add("xhigh");
+  }
+  if (tiers.max) {
+    supported.add("max");
+  }
+  const profileEffort = profile.effortLevel?.trim();
+  if (profileEffort && VALID_EFFORT_SET.has(profileEffort)) {
+    supported.add(profileEffort);
+  }
+  return VALID_EFFORT_ORDER.filter((level) => supported.has(level));
+}
+
+export function deriveModelsFromProfile(profile: ProviderProfile): ModelInfo[] {
+  const effortLevels = deriveSupportedEffortLevels(profile);
+  const fallbackModel = profile.model;
+  return [
+    {
+      value: "default",
+      displayName: "Default (recommended)",
+      description: `Use the default model (currently ${fallbackModel})`,
+      supportedEffortLevels: [...effortLevels],
+    },
+    {
+      value: "opus",
+      displayName: profile.opusModel?.trim() || fallbackModel,
+      description: "Custom Opus model",
+      supportedEffortLevels: [...effortLevels],
+    },
+    {
+      value: "sonnet",
+      displayName: profile.sonnetModel?.trim() || fallbackModel,
+      description: "Custom Sonnet model",
+      supportedEffortLevels: [...effortLevels],
+    },
+    {
+      value: "haiku",
+      displayName: profile.haikuModel?.trim() || fallbackModel,
+      description: "Custom Haiku model",
+      supportedEffortLevels: [...effortLevels],
+    },
+  ];
+}
+
+export function resolveCatalogModels(args: {
+  tabInit?: InitResponse | null;
+  lastInit?: InitResponse | null;
+  initModelCache: Record<string, CachedModelInit>;
+  provider: ProviderState | null;
+}): ModelInfo[] {
+  if (args.tabInit?.models?.length) {
+    return args.tabInit.models;
+  }
+
+  const sourceKey = providerSourceKey(args.provider);
+  const cached = args.initModelCache[sourceKey];
+  if (
+    cached &&
+    cached.fingerprint === providerConfigFingerprint(args.provider) &&
+    cached.models.length > 0
+  ) {
+    return cached.models;
+  }
+
+  const activeProfile = activeProviderProfile(args.provider);
+  if (activeProfile) {
+    return deriveModelsFromProfile(activeProfile);
+  }
+
+  if (!activeProfile && args.lastInit?.models?.length) {
+    return args.lastInit.models;
+  }
+
+  return OFFICIAL_FALLBACK_MODELS;
+}
+
+export function isUntouchedNewChat(tab: {
+  live: boolean;
+  chat: { sessionId?: string; items: unknown[] };
+}): boolean {
+  return !tab.live && !tab.chat.sessionId && tab.chat.items.length === 0;
+}
+
+export function resolveNewChatModelAndEffort(args: {
+  settings: Settings;
+  recentModelPrefs: Record<string, RecentModelPref>;
+  provider: ProviderState | null;
+  models: ModelInfo[];
+}): { model: string | null; effort: string | null } {
+  const sourceKey = providerSourceKey(args.provider);
+  const recent = args.recentModelPrefs[sourceKey];
+
+  let resolvedModel: string | null = null;
+  if (args.settings.defaultModel !== null && args.settings.defaultModel !== "") {
+    if (args.settings.defaultModel === "default") {
+      resolvedModel = null;
+    } else if (args.models.some((item) => item.value === args.settings.defaultModel)) {
+      resolvedModel = args.settings.defaultModel;
+    }
+  } else {
+    const recentModel = recent?.model ?? null;
+    if (
+      recentModel &&
+      recentModel !== "default" &&
+      args.models.some((item) => item.value === recentModel)
+    ) {
+      resolvedModel = recentModel;
+    }
+  }
+
+  const selectedEntry =
+    args.models.find((item) => item.value === (resolvedModel ?? "default")) ?? args.models[0];
+  const supportedEfforts = selectedEntry?.supportedEffortLevels ?? [];
+
+  let resolvedEffort: string | null = null;
+  if (args.settings.defaultEffort !== null && args.settings.defaultEffort !== "") {
+    if (
+      args.settings.defaultEffort !== "default" &&
+      supportedEfforts.includes(args.settings.defaultEffort)
+    ) {
+      resolvedEffort = args.settings.defaultEffort;
+    }
+  } else {
+    const recentEffort = recent?.effort ?? null;
+    if (recentEffort && supportedEfforts.includes(recentEffort)) {
+      resolvedEffort = recentEffort;
+    }
+  }
+
+  return { model: resolvedModel, effort: resolvedEffort };
+}

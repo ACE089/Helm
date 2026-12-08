@@ -1,0 +1,493 @@
+import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useApp, type RightWorkbenchTab, type TabState } from "../app-store";
+import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
+import {
+  IconFileDiff,
+  IconMaximize,
+  IconMinimize,
+  IconPanelRight,
+  IconPlus,
+  IconSearch,
+  IconSideChat,
+  IconSidebar,
+  IconSparkles,
+  IconX,
+} from "./Icons";
+import { ReviewPane } from "./ReviewPane";
+import { SideChatView } from "./SideChatPane";
+
+interface LauncherEntry {
+  kind: "review" | "side_chat";
+  title: string;
+  subtitle: string;
+  keywords: string;
+}
+
+const LAUNCHER_ENTRIES: LauncherEntry[] = [
+  {
+    kind: "review",
+    title: "改动 / Review",
+    subtitle: "查看多仓库 Git 状态与逐行 Diff，或本会话文件改动",
+    keywords: "改动 review git diff changes 代码 审查 多仓库",
+  },
+  {
+    kind: "side_chat",
+    title: "侧边聊天",
+    subtitle: "在不打断主对话的情况下开启独立 /btw 对话",
+    keywords: "侧边聊天 side chat btw 提问 副对话",
+  },
+];
+
+function tabIcon(kind: RightWorkbenchTab["kind"]) {
+  switch (kind) {
+    case "review":
+      return <IconFileDiff size={13} className="shrink-0 opacity-80" />;
+    case "launcher":
+      return <IconSparkles size={13} className="shrink-0 opacity-80" />;
+    case "side_chat":
+    default:
+      return <IconSideChat size={13} className="shrink-0 opacity-80" />;
+  }
+}
+
+export function RightWorkbenchPane({
+  tab,
+  fullscreen = false,
+  mainChatSlot,
+}: {
+  tab: TabState;
+  fullscreen?: boolean;
+  mainChatSlot?: ReactNode;
+}) {
+  const guard = useApp((state) => state.guard);
+  const leaseRemaining = useLeaseRemaining(guard);
+  const rightPanel = useApp((state) => state.rightPanels[tab.id]);
+  const sideChat = useApp((state) => state.sideChats[tab.id]);
+  const rightPanelWidth = useApp((state) => state.workspace.rightPanelWidth);
+  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
+  const sessionAliases = useApp((state) => state.workspace.sessionAliases);
+
+  const {
+    toggleRightPanel,
+    openRightLauncher,
+    chooseLauncherEntry,
+    selectRightTab,
+    closeRightTab,
+    setRightPanelFullscreen,
+    toggleRightPanelFullscreen,
+    selectFullscreenMain,
+    setRightPanelWidth,
+    toggleSidebarCollapsed,
+  } = useApp.getState();
+
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const dragWidthRef = useRef<number | null>(null);
+
+  const tabs = rightPanel?.tabs ?? [];
+  const activeTab =
+    tabs.find((item) => item.id === rightPanel?.activeId) ?? tabs[0] ?? null;
+  const fullscreenMainActive = Boolean(fullscreen && rightPanel?.fullscreenMainActive);
+
+  const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
+  const sessionKey = tab.chat.sessionId ?? tab.id;
+  const mainTitle =
+    sessionAliases[sessionKey] ??
+    tab.title ??
+    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
+  const mainRunning = tab.chat.status === "running" || tab.chat.status === "starting";
+  const mainPending = tab.chat.pending.length > 0;
+
+  const handleHeaderDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("button")) return;
+    toggleRightPanelFullscreen(tab.id);
+  };
+
+  const handleResizeMouseDown = (event: MouseEvent<HTMLDivElement>) => {
+    if (fullscreen) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startWidth = rightPanelWidth;
+    const maxAllowed = Math.max(340, Math.min(920, Math.floor(window.innerWidth * 0.65)));
+
+    const onMove = (moveEvent: globalThis.MouseEvent) => {
+      const delta = startX - moveEvent.clientX;
+      const next = Math.round(Math.max(340, Math.min(maxAllowed, startWidth + delta)));
+      dragWidthRef.current = next;
+      setDragWidth(next);
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+      const committed = dragWidthRef.current;
+      dragWidthRef.current = null;
+      setDragWidth(null);
+      if (committed !== null) {
+        setRightPanelWidth(committed);
+      }
+    };
+
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const effectiveWidth = dragWidth ?? rightPanelWidth;
+
+  return (
+    <aside
+      aria-label="右侧工作台"
+      style={
+        fullscreen
+          ? undefined
+          : {
+              width: `${effectiveWidth}px`,
+              maxWidth: "65vw",
+              minWidth: "340px",
+            }
+      }
+      className={
+        fullscreen
+          ? "relative flex h-full min-h-0 flex-1 flex-col bg-canvas"
+          : "relative flex h-full min-h-0 shrink-0 flex-col border-l border-line bg-canvas"
+      }
+    >
+      {!fullscreen && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整右侧工作台宽度"
+          onMouseDown={handleResizeMouseDown}
+          className="group absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize"
+        >
+          <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
+        </div>
+      )}
+
+      {/* Top Bar */}
+      <div
+        onDoubleClick={handleHeaderDoubleClick}
+        className={`relative flex h-12 shrink-0 items-center gap-1.5 border-b border-line/70 px-3 ${
+          fullscreen && sidebarCollapsed ? "pl-[76px]" : ""
+        }`}
+      >
+        {fullscreen && sidebarCollapsed && (
+          <button
+            type="button"
+            onClick={() => toggleSidebarCollapsed()}
+            title="展开侧边栏"
+            aria-label="展开侧边栏"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconSidebar size={16} />
+          </button>
+        )}
+
+        {/* Multi-tab Strip */}
+        <div
+          role="tablist"
+          aria-label="右侧工作台标签"
+          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
+        >
+          {fullscreen && (
+            <>
+              <div
+                role="tab"
+                tabIndex={0}
+                aria-selected={fullscreenMainActive}
+                onClick={() => selectFullscreenMain(tab.id)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    selectFullscreenMain(tab.id);
+                  }
+                }}
+                title={`主会话 · ${mainTitle}（双击退出全屏）`}
+                className={`flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12.5px] transition-colors ${
+                  fullscreenMainActive
+                    ? "bg-active font-medium text-ink"
+                    : "text-muted hover:bg-hover hover:text-ink"
+                }`}
+              >
+                <IconSideChat size={13} className="shrink-0 opacity-80" />
+                <span className="max-w-[160px] truncate">{mainTitle}</span>
+                {mainPending ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label="待确认" />
+                ) : mainRunning ? (
+                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                ) : null}
+              </div>
+              <div className="mx-0.5 h-4 w-px shrink-0 bg-line/80" aria-hidden="true" />
+            </>
+          )}
+
+          {tabs.map((rt) => {
+            const isActive = !fullscreenMainActive && rt.id === activeTab?.id;
+            const thread =
+              rt.kind === "side_chat" && rt.threadId
+                ? sideChat?.threads.find((t) => t.id === rt.threadId)
+                : undefined;
+            const threadRunning =
+              thread?.chat.status === "running" || thread?.chat.status === "starting";
+
+            return (
+              <div
+                key={rt.id}
+                role="tab"
+                tabIndex={0}
+                aria-selected={isActive}
+                onClick={() => selectRightTab(rt.id, tab.id)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" || event.key === " ") {
+                    event.preventDefault();
+                    selectRightTab(rt.id, tab.id);
+                  }
+                }}
+                title={rt.title}
+                className={`group flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12.5px] transition-colors ${
+                  isActive
+                    ? "bg-active font-medium text-ink"
+                    : "text-muted hover:bg-hover hover:text-ink"
+                }`}
+              >
+                {tabIcon(rt.kind)}
+                <span className="max-w-[140px] truncate">{rt.title}</span>
+                {threadRunning && (
+                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                )}
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    closeRightTab(rt.id, tab.id);
+                  }}
+                  onDoubleClick={(event) => event.stopPropagation()}
+                  title="关闭标签"
+                  aria-label={`关闭 ${rt.title}`}
+                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink ${
+                    isActive ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
+                  }`}
+                >
+                  <IconX size={12} />
+                </button>
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => openRightLauncher(tab.id)}
+            title="新建标签"
+            aria-label="新建标签"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconPlus size={14} />
+          </button>
+        </div>
+
+        {/* Right Controls */}
+        {fullscreen ? (
+          <div className="flex shrink-0 items-center gap-2">
+            <GuardPill guard={guard} leaseRemaining={leaseRemaining} />
+            <button
+              type="button"
+              onClick={() => setRightPanelFullscreen(false, tab.id)}
+              title="退出全屏视图（也可双击标签栏切换）"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconMinimize size={13.5} />
+              <span>退出全屏</span>
+            </button>
+          </div>
+        ) : (
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={() => toggleRightPanelFullscreen(tab.id)}
+              title="全屏视图（也可双击标签栏切换）"
+              aria-label="全屏视图"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconMaximize size={14} />
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleRightPanel(tab.id)}
+              title="收起右侧工作台"
+              aria-label="收起右侧工作台"
+              className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconPanelRight size={15} />
+            </button>
+          </div>
+        )}
+
+        {fullscreen && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
+      </div>
+
+      {/* Body */}
+      {fullscreen && fullscreenMainActive && mainChatSlot ? (
+        mainChatSlot
+      ) : activeTab?.kind === "review" ? (
+        <ReviewPane
+          tab={tab}
+          fullscreen={fullscreen}
+          onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+        />
+      ) : activeTab?.kind === "launcher" ? (
+        <LauncherView
+          tabId={tab.id}
+          launcherTabId={activeTab.id}
+          fullscreen={fullscreen}
+          onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
+          onCancel={() => closeRightTab(activeTab.id, tab.id)}
+          onToggleFullscreen={() => toggleRightPanelFullscreen(tab.id)}
+        />
+      ) : (
+        <SideChatView
+          tab={tab}
+          threadId={activeTab?.threadId}
+          fullscreen={fullscreen}
+        />
+      )}
+    </aside>
+  );
+}
+
+function LauncherView({
+  tabId,
+  launcherTabId,
+  fullscreen,
+  onChoose,
+  onCancel,
+  onToggleFullscreen,
+}: {
+  tabId: string;
+  launcherTabId: string;
+  fullscreen: boolean;
+  onChoose: (kind: "review" | "side_chat") => void;
+  onCancel: () => void;
+  onToggleFullscreen: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setQuery("");
+    setSelectedIndex(0);
+    inputRef.current?.focus();
+  }, [tabId, launcherTabId]);
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return LAUNCHER_ENTRIES;
+    return LAUNCHER_ENTRIES.filter(
+      (entry) =>
+        entry.title.toLowerCase().includes(q) ||
+        entry.subtitle.toLowerCase().includes(q) ||
+        entry.keywords.toLowerCase().includes(q),
+    );
+  }, [query]);
+
+  useEffect(() => {
+    if (selectedIndex >= filtered.length) {
+      setSelectedIndex(Math.max(0, filtered.length - 1));
+    }
+  }, [filtered.length, selectedIndex]);
+
+  const handleBlankDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, button, [role='option']")) return;
+    onToggleFullscreen();
+  };
+
+  return (
+    <div
+      onDoubleClick={handleBlankDoubleClick}
+      className="flex min-h-0 flex-1 flex-col items-center justify-center px-6 py-8"
+    >
+      <div
+        className={`w-full rounded-[14px] border border-line bg-surface/60 p-3 shadow-sm ${
+          fullscreen ? "max-w-[520px]" : "max-w-[400px]"
+        }`}
+      >
+        <div className="flex items-center gap-2 rounded-[10px] border border-line bg-canvas px-3 py-2">
+          <IconSearch size={14} className="shrink-0 text-muted" />
+          <input
+            ref={inputRef}
+            type="text"
+            autoFocus
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value);
+              setSelectedIndex(0);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                if (filtered.length > 0) {
+                  setSelectedIndex((prev) => (prev + 1) % filtered.length);
+                }
+              } else if (event.key === "ArrowUp") {
+                event.preventDefault();
+                if (filtered.length > 0) {
+                  setSelectedIndex((prev) => (prev - 1 + filtered.length) % filtered.length);
+                }
+              } else if (event.key === "Enter") {
+                event.preventDefault();
+                const target = filtered[selectedIndex] ?? filtered[0];
+                if (target) onChoose(target.kind);
+              } else if (event.key === "Escape") {
+                event.preventDefault();
+                onCancel();
+              }
+            }}
+            placeholder="搜索功能或打开新标签…"
+            className="w-full bg-transparent text-[13px] text-ink outline-none placeholder:text-subtle"
+          />
+        </div>
+
+        <div className="mt-2.5 flex flex-col gap-1" role="listbox" aria-label="新建工作台标签选项">
+          {filtered.length === 0 ? (
+            <div className="px-3 py-4 text-center text-[12.5px] text-muted">
+              未找到匹配的工作台功能
+            </div>
+          ) : (
+            filtered.map((entry, idx) => {
+              const active = idx === selectedIndex;
+              return (
+                <button
+                  key={entry.kind}
+                  type="button"
+                  role="option"
+                  aria-selected={active}
+                  onMouseEnter={() => setSelectedIndex(idx)}
+                  onClick={() => onChoose(entry.kind)}
+                  className={`flex w-full items-start gap-3 rounded-[10px] px-3 py-2.5 text-left transition-colors ${
+                    active ? "bg-active text-ink" : "text-ink hover:bg-hover"
+                  }`}
+                >
+                  <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-line bg-canvas text-muted">
+                    {entry.kind === "review" ? (
+                      <IconFileDiff size={15} />
+                    ) : (
+                      <IconSideChat size={15} />
+                    )}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-[13px] font-medium text-ink">
+                      {entry.title}
+                    </span>
+                    <span className="mt-0.5 block text-[11.5px] leading-[1.45] text-muted">
+                      {entry.subtitle}
+                    </span>
+                  </span>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,29 @@
+--- a/engine/guard-engine.mjs
++++ b/engine/guard-engine.mjs
+@@ -2794,7 +2794,7 @@
+       if (!gate.open) {
+         return sendJson(res, 409, {
+           ok: false,
+-          error: `守卫闸门未开放（${maskIpInText(gate.reason)}），已阻止 Claude TUI 启动 CLI 会话以防泄露。`,
++          error: `守卫闸门未开放（${maskIpInText(gate.reason)}），已阻止 Claude Helm 启动 CLI 会话以防泄露。`,
+           gate: { ...gate, reason: maskIpInText(gate.reason) }
+         });
+       }
+@@ -2802,14 +2802,14 @@
+         action: "allowed",
+         category: "claude-tcp",
+         source: "guard-launcher",
+-        clientId: "claude-tui",
++        clientId: "claude-helm",
+         client: body.client,
+         protocol: "stream-json",
+         target: body.workDir,
+         attemptedRoute: `127.0.0.1:${GUARD_PROXY_PORT} → 独立核心`,
+         actualRoute: `${config.chainGroupName} → ${config.residentialNodeName}`,
+-        rule: "Launcher:ClaudeTUI",
+-        reason: `已通过守卫网关 127.0.0.1:${GUARD_PROXY_PORT} 为 Claude TUI 启动 CLI 会话（目录：${body.workDir}${body.resume ? `，恢复会话 ${body.resume}` : ""}）。`
++        rule: "Launcher:ClaudeHelm",
++        reason: `已通过守卫网关 127.0.0.1:${GUARD_PROXY_PORT} 为 Claude Helm 启动 CLI 会话（目录：${body.workDir}${body.resume ? `，恢复会话 ${body.resume}` : ""}）。`
+       });
+       return sendJson(res, 200, buildCliEnvPayload());
+     } catch (e) {

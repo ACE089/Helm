@@ -1,0 +1,703 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { bridge, type UiMode } from "../bridge";
+import { useApp } from "../app-store";
+import {
+  activeProviderProfile,
+  providerSourceKey,
+  resolveCatalogModels,
+} from "../provider/model-catalog";
+import type { ThemeMode } from "../settings";
+import {
+  IconAlertCircle,
+  IconCheck,
+  IconCheckCircle,
+  IconLayers,
+  IconRefresh,
+  IconSearch,
+  IconSettings,
+  IconShieldQuestion,
+  IconSliders,
+  IconSparkles,
+  IconX,
+} from "./Icons";
+import { PermissionModeIcon } from "./PermissionModeIcon";
+import { PillMenu, type PillOption } from "./PillMenu";
+
+type SettingsSection = "general" | "appearance" | "provider" | "guard";
+
+const MODE_LABELS: Record<UiMode, string> = {
+  default: "必要时询问",
+  auto: "自动模式",
+  acceptEdits: "自动编辑",
+  plan: "计划模式",
+  bypass: "全放行",
+};
+
+const MODE_OPTIONS: { value: UiMode; label: string; desc: string; warn?: boolean }[] = [
+  { value: "default", label: "必要时询问", desc: "执行修改或命令前弹窗确认" },
+  { value: "auto", label: "自动模式", desc: "由官方安全分类器自动评估并放行常规操作" },
+  { value: "acceptEdits", label: "自动编辑", desc: "自动允许文件编辑，命令仍需确认" },
+  { value: "plan", label: "计划模式", desc: "只读分析并先制定执行计划" },
+  { value: "bypass", label: "全放行", desc: "除人工问答外自动允许工具调用", warn: true },
+];
+
+const MODE_PILL_OPTIONS: PillOption[] = MODE_OPTIONS.map((option) => ({
+  value: option.value,
+  label: option.label,
+  description: option.desc,
+  warn: option.warn,
+  icon: <PermissionModeIcon mode={option.value} size={16} />,
+}));
+
+const EFFORT_LABELS: Record<string, string> = {
+  default: "固定默认",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最大",
+};
+
+const EFFORT_OPTIONS: { value: string; label: string }[] = [
+  { value: "", label: "跟随最近新会话" },
+  { value: "default", label: "固定为默认" },
+  { value: "low", label: "低" },
+  { value: "medium", label: "中" },
+  { value: "high", label: "高" },
+  { value: "xhigh", label: "超高" },
+  { value: "max", label: "最大" },
+];
+
+const SECTIONS: {
+  id: SettingsSection;
+  label: string;
+  subtitle: string;
+  keywords: string;
+  icon: (active: boolean) => ReactNode;
+}[] = [
+  {
+    id: "general",
+    label: "通用",
+    subtitle: "配置新会话的默认权限、模型与思考深度",
+    keywords: "通用 general 权限 模式 模型 思考 强度 建议 default mode model effort prompt suggestion",
+    icon: (active) => <IconSliders size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+  {
+    id: "appearance",
+    label: "外观",
+    subtitle: "选择界面主题风格，实时预览并立即生效",
+    keywords: "外观 主题 深色 浅色 跟随系统 theme appearance dark light system",
+    icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+  {
+    id: "provider",
+    label: "模型来源",
+    subtitle: "查看或管理官方登录与第三方模型端点配置",
+    keywords: "模型 来源 官方 自配置 provider base url api key settings",
+    icon: (active) => <IconLayers size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+  {
+    id: "guard",
+    label: "网关与状态",
+    subtitle: "查看 ClaudeGuard 本地守卫网关连接与运行状态",
+    keywords: "网关 守卫 状态 claudeguard guard 出口 租约 cli",
+    icon: (active) => <IconShieldQuestion size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+];
+
+function SettingCard({ children }: { children: ReactNode }) {
+  return (
+    <div className="divide-y divide-line rounded-[12px] border border-line bg-surface/50">
+      {children}
+    </div>
+  );
+}
+
+function SettingRow({
+  title,
+  description,
+  control,
+}: {
+  title: string;
+  description?: string;
+  control: ReactNode;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-4 px-4 py-3.5">
+      <div className="min-w-0 flex-1">
+        <div className="text-[13.5px] font-medium text-ink">{title}</div>
+        {description && <div className="mt-0.5 text-[12px] text-muted">{description}</div>}
+      </div>
+      <div className="shrink-0">{control}</div>
+    </div>
+  );
+}
+
+function ThemePreviewCard({
+  mode,
+  title,
+  description,
+  selected,
+  onSelect,
+}: {
+  mode: ThemeMode;
+  title: string;
+  description: string;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onSelect}
+      className={`group flex flex-col overflow-hidden rounded-[12px] border text-left transition-all ${
+        selected
+          ? "border-blue bg-blue-soft/30 ring-1 ring-blue/40"
+          : "border-line bg-surface/50 hover:border-line-strong hover:bg-hover"
+      }`}
+    >
+      {/* Mini UI wireframe preview */}
+      <div className="relative h-20 w-full overflow-hidden border-b border-line/70 p-2.5">
+        {mode === "light" && (
+          <div className="flex h-full w-full overflow-hidden rounded-[7px] border border-black/10 bg-white">
+            <div className="w-1/3 border-r border-black/8 bg-[#f5f5f7] p-1.5">
+              <div className="h-1.5 w-8 rounded-full bg-black/20" />
+              <div className="mt-1.5 h-1.5 w-10 rounded-full bg-black/10" />
+              <div className="mt-1 h-1.5 w-7 rounded-full bg-black/10" />
+            </div>
+            <div className="flex flex-1 flex-col justify-between p-2">
+              <div className="ml-auto h-2.5 w-12 rounded-md bg-[#eef0f3]" />
+              <div className="h-3 w-full rounded-md border border-black/10 bg-white" />
+            </div>
+          </div>
+        )}
+        {mode === "dark" && (
+          <div className="flex h-full w-full overflow-hidden rounded-[7px] border border-white/10 bg-[#141416]">
+            <div className="w-1/3 border-r border-white/8 bg-[#1b1b1e] p-1.5">
+              <div className="h-1.5 w-8 rounded-full bg-white/25" />
+              <div className="mt-1.5 h-1.5 w-10 rounded-full bg-white/12" />
+              <div className="mt-1 h-1.5 w-7 rounded-full bg-white/12" />
+            </div>
+            <div className="flex flex-1 flex-col justify-between p-2">
+              <div className="ml-auto h-2.5 w-12 rounded-md bg-[#26262a]" />
+              <div className="h-3 w-full rounded-md border border-white/12 bg-[#222226]" />
+            </div>
+          </div>
+        )}
+        {mode === "system" && (
+          <div className="relative flex h-full w-full overflow-hidden rounded-[7px] border border-line-strong">
+            <div className="flex w-1/2 flex-col justify-between bg-white p-2">
+              <div className="h-1.5 w-7 rounded-full bg-black/20" />
+              <div className="h-2.5 w-full rounded bg-[#f0f1f4]" />
+            </div>
+            <div className="flex w-1/2 flex-col justify-between bg-[#141416] p-2">
+              <div className="ml-auto h-1.5 w-7 rounded-full bg-white/25" />
+              <div className="h-2.5 w-full rounded bg-[#26262a]" />
+            </div>
+          </div>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="text-[13px] font-medium text-ink">{title}</div>
+          <div className="truncate text-[11.5px] text-muted">{description}</div>
+        </div>
+        {selected && (
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-blue text-white">
+            <IconCheck size={12} />
+          </span>
+        )}
+      </div>
+    </button>
+  );
+}
+
+export function SettingsPopover() {
+  const settings = useApp((state) => state.settings);
+  const lastInit = useApp((state) => state.lastInit);
+  const initModelCache = useApp((state) => state.initModelCache);
+  const recentModelPrefs = useApp((state) => state.recentModelPrefs);
+  const provider = useApp((state) => state.provider);
+  const guard = useApp((state) => state.guard);
+  const cliVersion = useApp((state) => state.cliVersion);
+  const { updateSettings, setSettingsOpen, openProvider, refreshGuard, refreshCliVersion } = useApp.getState();
+
+  const [section, setSection] = useState<SettingsSection>("general");
+  const [search, setSearch] = useState("");
+  const [refreshingGuard, setRefreshingGuard] = useState(false);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setSettingsOpen(false);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [setSettingsOpen]);
+
+  const activeProfile = activeProviderProfile(provider);
+  const sourceKey = providerSourceKey(provider);
+  const recentPref = recentModelPrefs[sourceKey];
+
+  const catalogModels = useMemo(
+    () => resolveCatalogModels({ lastInit, initModelCache, provider }),
+    [lastInit, initModelCache, provider],
+  );
+
+  const modelOptions = useMemo(
+    () => [
+      { value: "", label: "跟随最近新会话使用（自动记忆）" },
+      { value: "default", label: "固定为默认（CLI / 配置决定）" },
+      ...catalogModels
+        .filter((model) => model.value !== "default")
+        .map((model) => ({
+          value: model.value,
+          label: model.description ? `${model.displayName} · ${model.value}` : model.displayName,
+        })),
+    ],
+    [catalogModels],
+  );
+
+  const sourceLabel = activeProfile ? `自配置「${activeProfile.name}」` : "官方登录";
+  const rememberedModelLabel = recentPref?.model
+    ? (catalogModels.find((m) => m.value === recentPref.model)?.displayName ?? recentPref.model)
+    : "默认";
+  const rememberedEffortLabel = recentPref?.effort
+    ? (EFFORT_LABELS[recentPref.effort] ?? recentPref.effort)
+    : "默认";
+
+  const visibleSections = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return SECTIONS;
+    const matched = SECTIONS.filter(
+      (item) =>
+        item.label.toLowerCase().includes(q) ||
+        item.subtitle.toLowerCase().includes(q) ||
+        item.keywords.toLowerCase().includes(q),
+    );
+    return matched.length > 0 ? matched : SECTIONS;
+  }, [search]);
+
+  useEffect(() => {
+    if (!visibleSections.some((s) => s.id === section)) {
+      setSection(visibleSections[0].id);
+    }
+  }, [visibleSections, section]);
+
+  const activeMeta = SECTIONS.find((s) => s.id === section) ?? SECTIONS[0];
+
+  const handleRefreshGuard = async () => {
+    setRefreshingGuard(true);
+    try {
+      await refreshGuard();
+      await refreshCliVersion();
+    } finally {
+      setRefreshingGuard(false);
+    }
+  };
+
+  const selectClass =
+    "rounded-[8px] border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none transition-colors hover:border-line-strong";
+
+  return (
+    <div
+      className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      onMouseDown={() => setSettingsOpen(false)}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="设置"
+        onMouseDown={(event) => event.stopPropagation()}
+        className="flex h-[min(560px,84vh)] w-[min(780px,92vw)] overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl"
+      >
+        {/* Left Navigation Sidebar */}
+        <div className="flex w-[204px] shrink-0 flex-col border-r border-line/70 bg-surface p-3">
+          <div className="mb-2.5 flex items-center rounded-[8px] bg-hover/80 px-2.5 py-1.5 text-muted focus-within:bg-active/70">
+            <IconSearch size={13.5} className="shrink-0 text-muted" />
+            <input
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              placeholder="搜索设置"
+              className="min-w-0 flex-1 bg-transparent pl-2 text-[12.5px] text-ink outline-none placeholder:text-muted"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label="清除搜索"
+                className="ml-1 text-muted hover:text-ink"
+              >
+                <IconX size={12} />
+              </button>
+            )}
+          </div>
+
+          <div className="px-2 pb-1 pt-1 text-[11px] font-medium text-subtle">设置</div>
+          <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
+            {visibleSections.map((item) => {
+              const active = item.id === section;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setSection(item.id)}
+                  className={`flex items-center gap-2.5 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${
+                    active
+                      ? "bg-active font-medium text-ink"
+                      : "text-muted hover:bg-hover hover:text-ink"
+                  }`}
+                >
+                  {item.icon(active)}
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex items-center gap-2 px-2.5 pt-2 text-[11.5px] text-subtle">
+            <IconSettings size={13} />
+            <span>Claude Helm · v0.1.0</span>
+          </div>
+        </div>
+
+        {/* Right Content Area */}
+        <div className="flex min-w-0 flex-1 flex-col bg-canvas">
+          <div className="flex shrink-0 items-start justify-between gap-4 px-7 pb-4 pt-6">
+            <div className="min-w-0">
+              <h2 className="text-[18px] font-semibold tracking-tight text-ink">
+                {activeMeta.label}
+              </h2>
+              <p className="mt-0.5 text-[12.5px] text-muted">{activeMeta.subtitle}</p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(false)}
+              title="关闭 (Esc)"
+              aria-label="关闭设置"
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconX size={16} />
+            </button>
+          </div>
+
+          <div className="min-h-0 flex-1 overflow-y-auto px-7 pb-7">
+            {section === "general" && (
+              <div className="space-y-4">
+                <SettingCard>
+                  <SettingRow
+                    title="默认权限模式"
+                    description={
+                      MODE_OPTIONS.find((m) => m.value === settings.defaultMode)?.desc ??
+                      "新建会话时应用的工具执行权限策略"
+                    }
+                    control={
+                      <PillMenu
+                        icon={
+                          <PermissionModeIcon
+                            mode={settings.defaultMode}
+                            size={14}
+                            className={
+                              settings.defaultMode === "bypass"
+                                ? "text-warn"
+                                : settings.defaultMode === "plan"
+                                  ? "text-blue"
+                                  : "text-ink/75"
+                            }
+                          />
+                        }
+                        label={MODE_LABELS[settings.defaultMode]}
+                        value={settings.defaultMode}
+                        options={MODE_PILL_OPTIONS}
+                        warn={settings.defaultMode === "bypass"}
+                        align="right"
+                        placement="bottom"
+                        triggerClassName={`inline-flex items-center gap-2 rounded-[8px] border border-line bg-canvas px-3 py-1.5 text-[13px] outline-none transition-colors hover:border-line-strong hover:bg-hover ${
+                          settings.defaultMode === "bypass" ? "text-warn" : "text-ink"
+                        }`}
+                        onChange={(value) => updateSettings({ defaultMode: value as UiMode })}
+                      />
+                    }
+                  />
+                  <SettingRow
+                    title="默认模型"
+                    description={
+                      settings.defaultModel === null
+                        ? recentPref
+                          ? `当前「${sourceLabel}」最近记忆：${rememberedModelLabel} · 思考 ${rememberedEffortLabel}`
+                          : `将自动记忆「${sourceLabel}」最近在新会话中选择的模型（当前尚未记录）`
+                        : `新建对话时固定预选的模型档位（当前「${sourceLabel}」记忆：${rememberedModelLabel} · 思考 ${rememberedEffortLabel}）`
+                    }
+                    control={
+                      <select
+                        value={settings.defaultModel ?? ""}
+                        onChange={(event) =>
+                          updateSettings({ defaultModel: event.target.value || null })
+                        }
+                        className={selectClass}
+                      >
+                        {modelOptions.map((option) => (
+                          <option key={option.value} value={option.value}>
+                            {option.label}
+                          </option>
+                        ))}
+                      </select>
+                    }
+                  />
+                </SettingCard>
+
+                <SettingCard>
+                  <div className="px-4 py-3.5">
+                    <div className="text-[13.5px] font-medium text-ink">默认思考强度</div>
+                    <div className="mt-0.5 text-[12px] text-muted">
+                      控制新会话默认启用多深度的推理链（需所选模型支持）
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-1.5">
+                      {EFFORT_OPTIONS.map((opt) => {
+                        const active = (settings.defaultEffort ?? "") === opt.value;
+                        return (
+                          <button
+                            key={opt.value || "default"}
+                            type="button"
+                            onClick={() => updateSettings({ defaultEffort: opt.value || null })}
+                            className={`rounded-[8px] border px-3 py-1.5 text-[12.5px] transition-colors ${
+                              active
+                                ? "border-blue bg-blue-soft font-medium text-blue"
+                                : "border-line bg-canvas text-muted hover:bg-hover hover:text-ink"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </SettingCard>
+
+                <SettingCard>
+                  <SettingRow
+                    title="回合后提示建议"
+                    description="每轮回复结束后显示预测的下一步指令建议"
+                    control={
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.promptSuggestions}
+                        onClick={() =>
+                          updateSettings({ promptSuggestions: !settings.promptSuggestions })
+                        }
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          settings.promptSuggestions
+                            ? "border-blue bg-blue"
+                            : "border-line-strong bg-hover"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                            settings.promptSuggestions ? "translate-x-[18px]" : "translate-x-[2px]"
+                          }`}
+                        />
+                      </button>
+                    }
+                  />
+                </SettingCard>
+              </div>
+            )}
+
+            {section === "appearance" && (
+              <div className="space-y-4">
+                <div className="grid grid-cols-3 gap-3">
+                  <ThemePreviewCard
+                    mode="system"
+                    title="跟随系统"
+                    description="自动适配 macOS 外观"
+                    selected={settings.theme === "system"}
+                    onSelect={() => updateSettings({ theme: "system" })}
+                  />
+                  <ThemePreviewCard
+                    mode="light"
+                    title="浅色"
+                    description="明亮简洁的日间界面"
+                    selected={settings.theme === "light"}
+                    onSelect={() => updateSettings({ theme: "light" })}
+                  />
+                  <ThemePreviewCard
+                    mode="dark"
+                    title="深色"
+                    description="专注低眩光夜间界面"
+                    selected={settings.theme === "dark"}
+                    onSelect={() => updateSettings({ theme: "dark" })}
+                  />
+                </div>
+              </div>
+            )}
+
+            {section === "provider" && (
+              <div className="space-y-4">
+                <SettingCard>
+                  <SettingRow
+                    title="当前模型来源"
+                    description={
+                      activeProfile
+                        ? `正在使用自配置「${activeProfile.name}」· ${activeProfile.baseUrl}`
+                        : "当前使用官方 claude.ai 登录，未写入第三方配置"
+                    }
+                    control={
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11.5px] ${
+                          activeProfile
+                            ? "bg-warn/15 text-warn"
+                            : "bg-ok/15 text-ok"
+                        }`}
+                      >
+                        <span
+                          className={`h-1.5 w-1.5 rounded-full ${
+                            activeProfile ? "bg-warn" : "bg-ok"
+                          }`}
+                        />
+                        {activeProfile ? activeProfile.name : "官方登录"}
+                      </span>
+                    }
+                  />
+                  {activeProfile && (
+                    <SettingRow
+                      title="映射模型与路由"
+                      description={`主模型 ${activeProfile.model} · 路由 ${
+                        activeProfile.route === "direct" ? "直连网关" : "家宽出口"
+                      }`}
+                      control={
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSettingsOpen(false);
+                            openProvider("restore");
+                          }}
+                          className="rounded-[8px] border border-line px-3 py-1.5 text-[12.5px] text-ink transition-colors hover:bg-hover"
+                        >
+                          恢复官方登录
+                        </button>
+                      }
+                    />
+                  )}
+                  <SettingRow
+                    title="管理模型来源配置"
+                    description="新增、编辑、预览 ~/.claude/settings.json 变更或切换自定义端点"
+                    control={
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsOpen(false);
+                          openProvider();
+                        }}
+                        className="rounded-[8px] bg-accent px-3.5 py-1.5 text-[12.5px] font-medium text-accent-ink transition-opacity hover:opacity-90"
+                      >
+                        打开配置管理
+                      </button>
+                    }
+                  />
+                </SettingCard>
+
+                {provider && provider.drift.length > 0 && (
+                  <div className="flex items-start gap-2.5 rounded-[12px] border border-warn/30 bg-warn/10 px-4 py-3 text-[12.5px] text-warn">
+                    <IconAlertCircle size={16} className="mt-0.5 shrink-0" />
+                    <div>
+                      检测到 <code className="font-mono">~/.claude/settings.json</code> 中的{" "}
+                      {provider.drift.join("、")} 与当前配置不一致，建议在配置管理中重新应用或恢复。
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {section === "guard" && (
+              <div className="space-y-4">
+                <SettingCard>
+                  <SettingRow
+                    title="ClaudeGuard 连接状态"
+                    description={
+                      !guard
+                        ? "正在检测本地守卫服务"
+                        : !guard.reachable
+                          ? "未检测到运行中的 ClaudeGuard"
+                          : guard.gateOpen
+                            ? guard.reason ?? "闸门开放，允许启动会话"
+                            : guard.reason ?? "闸门关闭，已拦截会话启动"
+                    }
+                    control={
+                      <span
+                        className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11.5px] ${
+                          guard?.canLaunch
+                            ? "bg-ok/15 text-ok"
+                            : guard?.reachable
+                              ? "bg-danger/15 text-danger"
+                              : "bg-hover text-muted"
+                        }`}
+                      >
+                        {guard?.canLaunch ? (
+                          <IconCheckCircle size={13} />
+                        ) : (
+                          <IconAlertCircle size={13} />
+                        )}
+                        {!guard
+                          ? "检查中"
+                          : !guard.reachable
+                            ? "未运行"
+                            : guard.gateOpen
+                              ? "已放行"
+                              : "已关闭"}
+                      </span>
+                    }
+                  />
+                  <SettingRow
+                    title="出口与租约"
+                    description={
+                      guard?.reachable
+                        ? `出口国家/地区：${guard.exitCountry ?? "--"} · 时区：${guard.timezone ?? "--"}`
+                        : "连接 ClaudeGuard 后显示出口与安全租约信息"
+                    }
+                    control={
+                      <span className="font-mono text-[12px] text-muted">
+                        {guard?.gateOpen
+                          ? `剩余 ${guard.leaseRemainingSec}s / ${guard.leaseDurationSec}s`
+                          : "--"}
+                      </span>
+                    }
+                  />
+                  <SettingRow
+                    title="Claude CLI 路径与版本"
+                    description={guard?.claudeBin ?? "等待 ClaudeGuard 报告 CLI 路径"}
+                    control={
+                      <div className="flex items-center gap-2">
+                        <span className="rounded-full bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+                          {cliVersion ?? "未检测到版本"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={refreshingGuard}
+                          onClick={() => void handleRefreshGuard()}
+                          className="inline-flex items-center gap-1.5 rounded-[8px] border border-line px-2.5 py-1.5 text-[12.5px] text-ink transition-colors hover:bg-hover"
+                        >
+                          <IconRefresh
+                            size={13}
+                            className={refreshingGuard ? "animate-spin" : ""}
+                          />
+                          <span>刷新</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void bridge.openGuardApp()}
+                          className="rounded-[8px] border border-line px-3 py-1.5 text-[12.5px] text-ink transition-colors hover:bg-hover"
+                        >
+                          打开 ClaudeGuard
+                        </button>
+                      </div>
+                    }
+                  />
+                </SettingCard>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

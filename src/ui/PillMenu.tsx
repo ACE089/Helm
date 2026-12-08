@@ -1,0 +1,140 @@
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { IconCheck, IconChevronDown } from "./Icons";
+
+export interface PillOption {
+  value: string;
+  label: string;
+  description?: string;
+  icon?: ReactNode;
+  warn?: boolean;
+}
+
+export function PillMenu({
+  label,
+  options,
+  value,
+  onChange,
+  warn = false,
+  icon,
+  align = "left",
+  placement = "top",
+  triggerClassName,
+}: {
+  label: string;
+  options: PillOption[];
+  value: string;
+  onChange: (value: string) => void;
+  warn?: boolean;
+  icon?: ReactNode;
+  align?: "left" | "right";
+  placement?: "top" | "bottom";
+  triggerClassName?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const hasDescriptions = options.some((option) => Boolean(option.description));
+  const hasIcons = options.some((option) => Boolean(option.icon));
+  const menuWidthClass = hasDescriptions
+    ? hasIcons
+      ? "min-w-[316px] max-w-[calc(100vw-24px)]"
+      : "min-w-[236px]"
+    : "min-w-[164px]";
+  const placementClass = placement === "bottom" ? "top-full mt-1.5" : "bottom-full mb-1.5";
+  const defaultTriggerClass = `inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[12.5px] transition-colors hover:bg-hover ${
+    warn ? "text-warn" : "text-muted hover:text-ink"
+  }`;
+
+  return (
+    <div ref={rootRef} className="relative min-w-0">
+      <button
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((prev) => !prev)}
+        className={triggerClassName ?? defaultTriggerClass}
+      >
+        {icon && <span className="inline-flex shrink-0 items-center">{icon}</span>}
+        <span className="truncate">{label}</span>
+        <IconChevronDown size={13} className="shrink-0 opacity-70" />
+      </button>
+      {open && (
+        <div
+          role="menu"
+          className={`popover-panel absolute ${placementClass} ${
+            align === "right" ? "right-0" : "left-0"
+          } z-30 ${menuWidthClass} p-1`}
+        >
+          {options.map((option) => {
+            const active = option.value === value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="menuitemradio"
+                aria-checked={active}
+                onClick={() => {
+                  onChange(option.value);
+                  setOpen(false);
+                }}
+                className={`flex w-full ${
+                  hasIcons
+                    ? "items-center gap-2.5 px-2.5 py-2"
+                    : "items-start justify-between gap-2.5 px-2.5 py-1.5"
+                } rounded-lg text-left transition-colors hover:bg-hover ${
+                  active ? "bg-hover/70" : ""
+                } ${option.warn ? "text-warn" : "text-ink"}`}
+              >
+                {hasIcons && (
+                  <span
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center ${
+                      option.warn ? "text-warn" : active ? "text-ink" : "text-ink/75"
+                    }`}
+                  >
+                    {option.icon}
+                  </span>
+                )}
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-medium leading-snug">{option.label}</div>
+                  {option.description && (
+                    <div className="mt-0.5 text-[11.5px] leading-snug text-muted">
+                      {option.description}
+                    </div>
+                  )}
+                </div>
+                {hasIcons ? (
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                    {active && (
+                      <IconCheck size={14} className={option.warn ? "text-warn" : "text-ink"} />
+                    )}
+                  </span>
+                ) : (
+                  active && <IconCheck size={14} className="mt-0.5 shrink-0 text-ink" />
+                )}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

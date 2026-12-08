@@ -1,0 +1,1494 @@
+import { describe, expect, it } from "vitest";
+import defaultTurn from "../fixtures/mock-claude/default.ndjson?raw";
+import askTurn from "../fixtures/mock-claude/ask.ndjson?raw";
+import authTurn from "../fixtures/mock-claude/auth.ndjson?raw";
+import editTurn from "../fixtures/mock-claude/edit.ndjson?raw";
+import planTurn from "../fixtures/mock-claude/plan.ndjson?raw";
+import titledHistory from "../../src-tauri/tests/fixtures/history/projects/-Users-demo-app/titled.jsonl?raw";
+import untitledHistory from "../../src-tauri/tests/fixtures/history/projects/-Users-demo-app/untitled.jsonl?raw";
+import type { SessionEvent } from "../bridge/types";
+import { createChatState, parseRateLimitEvent, reduceChat, toUiMode, type ChatEvent } from "./reducer";
+import { toolSummary } from "./tool-summary";
+import type { ChatState, Item } from "./types";
+
+type Message = Record<string, any>;
+
+function parse(raw: string): Message[] {
+  return raw
+    .split("\n")
+    .filter((line) => line.trim())
+    .map((line) => JSON.parse(line) as Message);
+}
+
+// Same mapping the Rust session router applies to CLI stdout.
+function toEvents(messages: Message[]): ChatEvent[] {
+  return messages.map((message): ChatEvent => {
+    if (message.type === "control_response" && message.response.request_id === "init-1") {
+      return { kind: "init", response: message.response.response };
+    }
+    if (message.type === "control_request" && message.request.subtype === "can_use_tool") {
+      return {
+        kind: "permission_request",
+        requestId: message.request_id,
+        toolName: message.request.tool_name,
+        input: message.request.input,
+        toolUseId: message.request.tool_use_id,
+        description: message.request.description ?? null,
+      };
+    }
+    return { kind: "cli", value: message };
+  });
+}
+
+// Replays a recorded turn, answering each permission request the way the UI would.
+function replayTurn(raw: string, now = 1_000): ChatState {
+  let state = createChatState({ cwd: "/Users/demo/app" });
+  for (const event of toEvents(parse(raw))) {
+    state = reduceChat(state, event, now);
+    if (event.kind === "permission_request") {
+      state = reduceChat(state, { kind: "local_resolve", requestId: event.requestId }, now);
+    }
+  }
+  return state;
+}
+
+function toolBlocks(items: Item[]) {
+  return items.flatMap((item) => (item.kind === "assistant" ? item.blocks : [])).filter((block) => block.kind === "tool");
+}
+
+describe("recorded mock turns", () => {
+  it("builds thinking, text, tool and final text from the default scenario", () => {
+    const state = replayTurn(defaultTurn);
+    const assistant = state.items.filter((item) => item.kind === "assistant");
+    const kinds = assistant.flatMap((item) => (item.kind === "assistant" ? item.blocks.map((block) => block.kind) : []));
+    expect(kinds).toEqual(["thinking", "text", "tool", "text"]);
+    const thinking = assistant[0].kind === "assistant" ? assistant[0].blocks[0] : null;
+    expect(thinking).toMatchObject({ kind: "thinking", done: true, text: "Let me check the shell. A quick echo will do." });
+    expect(state.init?.models?.length).toBeGreaterThan(0);
+  });
+
+  it("attaches the tool result to its tool block and ends the turn idle", () => {
+    const state = replayTurn(defaultTurn);
+    const [tool] = toolBlocks(state.items);
+    expect(tool).toMatchObject({
+      kind: "tool",
+      name: "Bash",
+      input: { command: "echo probe-ok", description: "Echo probe" },
+      status: "done",
+      result: { text: "probe-ok\n", isError: false },
+    });
+    expect(state.status).toBe("idle");
+    expect(state.pending).toEqual([]);
+    const turnEnd = state.items[state.items.length - 1];
+    expect(turnEnd).toMatchObject({ kind: "turn_end", isError: false, inputTokens: 120, outputTokens: 45 });
+  });
+
+  it("collects the Edit input from the streamed JSON and marks it done", () => {
+    const [tool] = toolBlocks(replayTurn(editTurn).items);
+    expect(tool).toMatchObject({
+      name: "Edit",
+      input: { file_path: "src/a.ts", old_string: "const a = 1", new_string: "const a = 2" },
+      status: "done",
+    });
+  });
+
+  it("keeps AskUserQuestion answers in the tool result", () => {
+    const [tool] = toolBlocks(replayTurn(askTurn).items);
+    expect(tool.name).toBe("AskUserQuestion");
+    expect(tool.status).toBe("done");
+    expect(tool.result?.text).toContain("Postgres");
+  });
+
+  it("tracks the plan approval as a mode change in the status line", () => {
+    const state = replayTurn(planTurn);
+    expect(state.cliMode).toBe("acceptEdits");
+    expect(toolBlocks(state.items)[0]).toMatchObject({ name: "ExitPlanMode", status: "done" });
+  });
+
+  it("flags authentication failure without rendering the login message as a reply", () => {
+    const state = replayTurn(authTurn);
+    expect(state.authRequired).toBe(true);
+    expect(state.items.some((item) => item.kind === "assistant")).toBe(false);
+    expect(state.items[state.items.length - 1]).toMatchObject({ kind: "turn_end", isError: true });
+  });
+});
+
+describe("routing rules", () => {
+  it("ignores stream events that belong to a sub-agent", () => {
+    const start = reduceChat(createChatState(), { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m1" } } } }, 0);
+    const child = reduceChat(start, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: "toolu_1", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "child" } } } }, 0);
+    expect(child).toBe(start);
+  });
+
+  it("counts sub-agent assistant messages on the parent tool block", () => {
+    let state = reduceChat(createChatState(), { kind: "cli", value: { type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_task", name: "Task", input: { description: "scan" } }] } } }, 0);
+    state = reduceChat(state, { kind: "cli", value: { type: "assistant", parent_tool_use_id: "toolu_task", message: { id: "sub1", content: [{ type: "text", text: "x" }] } } }, 0);
+    state = reduceChat(state, { kind: "cli", value: { type: "assistant", parent_tool_use_id: "toolu_task", message: { id: "sub2", content: [{ type: "text", text: "y" }] } } }, 0);
+    expect(toolBlocks(state.items)[0]).toMatchObject({ name: "Task", childCount: 2 });
+  });
+
+  it("marks running tools as errors when a non-interrupted turn ends, and as interrupted when interrupted", () => {
+    let normalEnd = reduceChat(createChatState(), { kind: "cli", value: { type: "assistant", message: { id: "m1", content: [{ type: "tool_use", id: "toolu_1", name: "Bash", input: { command: "sleep 99" } }] } } }, 0);
+    normalEnd = reduceChat(normalEnd, { kind: "cli", value: { type: "result", is_error: false, duration_ms: 10, total_cost_usd: 0, usage: {}, terminal_reason: "completed" } }, 0);
+    expect(toolBlocks(normalEnd.items)[0]).toMatchObject({ status: "error" });
+
+    let interruptedEnd = reduceChat(createChatState(), { kind: "cli", value: { type: "assistant", message: { id: "m2", content: [{ type: "tool_use", id: "toolu_2", name: "Bash", input: { command: "sleep 99" } }] } } }, 0);
+    interruptedEnd = reduceChat(interruptedEnd, { kind: "cli", value: { type: "result", is_error: false, duration_ms: 10, total_cost_usd: 0, usage: {}, terminal_reason: "interrupted" } }, 0);
+    expect(toolBlocks(interruptedEnd.items)[0]).toMatchObject({ status: "interrupted" });
+    expect(interruptedEnd.items.at(-1)).toMatchObject({ kind: "turn_end", isError: false, interrupted: true });
+  });
+
+  it("removes a permission request once the CLI cancels it", () => {
+    const request: SessionEvent = {
+      kind: "permission_request",
+      requestId: "perm-9",
+      toolName: "Bash",
+      input: { command: "ls" },
+      toolUseId: "toolu_9",
+    };
+    let state = reduceChat(createChatState(), request, 0);
+    expect(state.pending.map((p) => p.requestId)).toEqual(["perm-9"]);
+    state = reduceChat(state, { kind: "permission_cancelled", requestId: "perm-9" }, 0);
+    expect(state.pending).toEqual([]);
+  });
+
+  it("reports an unexpected exit once and not after a deliberate stop", () => {
+    const running = createChatState({ status: "running" });
+    const unexpected = reduceChat(running, { kind: "exit", code: 1 }, 0);
+    expect(unexpected.items.at(-1)).toMatchObject({ kind: "notice", level: "warn" });
+    const deliberate = reduceChat(reduceChat(running, { kind: "local_status", status: "exited" }, 0), { kind: "exit", code: 0 }, 0);
+    expect(deliberate.items).toEqual([]);
+  });
+});
+
+describe("history fixtures", () => {
+  function loadHistory(raw: string) {
+    return reduceChat(
+      createChatState(),
+      { kind: "local_history", sessionId: "fixture", cwd: "/Users/demo/app", truncated: false, lines: parse(raw) },
+      0,
+    );
+  }
+
+  it("shows only visible user and assistant turns", () => {
+    const state = loadHistory(titledHistory);
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "assistant"]);
+    expect(state.items[0]).toMatchObject({ kind: "user", text: "Refactor the build config" });
+    expect(JSON.stringify(state.items)).not.toContain("sub-agent prompt");
+    expect(JSON.stringify(state.items)).not.toContain("system-reminder");
+  });
+
+  it("hides command wrappers and keeps the real prompt with its image", () => {
+    const state = loadHistory(untitledHistory);
+    const users = state.items.filter((item) => item.kind === "user");
+    expect(users).toHaveLength(1);
+    expect(users[0]).toMatchObject({ text: "list the failing tests please" });
+    expect(users[0].kind === "user" && users[0].images[0]).toMatchObject({ mediaType: "image/png", data: "AAAA" });
+  });
+});
+
+describe("robustness", () => {
+  it("keeps block indices dense when the CLI streams an unknown block type", () => {
+    const events: ChatEvent[] = [
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m9" } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "redacted_thinking", data: "x" } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "hi" } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 2, content_block: { type: "tool_use", id: "toolu_r", name: "Bash", input: {} } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 2, delta: { type: "input_json_delta", partial_json: "{\"command\":\"ls\"}" } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 2 } } },
+      { kind: "cli", value: { type: "assistant", message: { id: "m9", content: [{ type: "tool_use", id: "toolu_r", name: "Bash", input: { command: "ls -la" } }] } } },
+    ];
+    const state = events.reduce((acc, event) => reduceChat(acc, event, 0), createChatState());
+    const assistant = state.items[0];
+    expect(assistant.kind === "assistant" && assistant.blocks.map((block) => block.kind)).toEqual(["other", "text", "tool"]);
+    expect(toolBlocks(state.items)[0]).toMatchObject({ id: "toolu_r", input: { command: "ls -la" } });
+  });
+
+  it("keeps the same item references for items a result does not change", () => {
+    const before = replayTurn(defaultTurn);
+    const first = before.items[0];
+    const after = reduceChat(before, { kind: "cli", value: { type: "result", is_error: false, duration_ms: 1, total_cost_usd: 0, usage: {} } }, 0);
+    expect(after.items[0]).toBe(first);
+  });
+
+  it("settles unfinished tools from history as interrupted, not as errors", () => {
+    const lines = [
+      { type: "assistant", message: { id: "h1", content: [{ type: "tool_use", id: "toolu_h", name: "Bash", input: { command: "sleep 9" } }] } },
+    ];
+    const state = reduceChat(createChatState(), { kind: "local_history", sessionId: "h", cwd: "/", truncated: false, lines }, 0);
+    expect(toolBlocks(state.items)[0]).toMatchObject({ status: "interrupted" });
+  });
+
+  it("does not invent a thinking duration for history", () => {
+    const lines = [{ type: "assistant", message: { id: "h2", content: [{ type: "thinking", thinking: "hmm" }] } }];
+    const state = reduceChat(createChatState(), { kind: "local_history", sessionId: "h", cwd: "/", truncated: false, lines }, 0);
+    const block = state.items[0].kind === "assistant" ? state.items[0].blocks[0] : null;
+    expect(block).toMatchObject({ kind: "thinking", done: true });
+    expect(block && "durationMs" in block ? block.durationMs : undefined).toBeUndefined();
+  });
+
+  it("attaches uuid from isReplay onto unmatched local_user, ignores duplicate uuid, and appends new stdin-injected isReplay user messages", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "first", images: [] }, 100);
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          isReplay: true,
+          uuid: "u-replay-1",
+          timestamp: "2026-12-01T10:00:05Z",
+          message: { role: "user", content: "first" },
+        },
+      },
+      200,
+    );
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({ kind: "user", text: "first", uuid: "u-replay-1" });
+
+    // Replaying the exact same uuid does not duplicate
+    const dup = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          isReplay: true,
+          uuid: "u-replay-1",
+          message: { role: "user", content: "first" },
+        },
+      },
+      250,
+    );
+    expect(dup.items).toHaveLength(1);
+    expect(dup.items[0]).toMatchObject({ uuid: "u-replay-1" });
+
+    // A new isReplay message with a distinct uuid and no unmatched local_user (stdin-injected) appends cleanly
+    const injected = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          isReplay: true,
+          uuid: "u-replay-injected",
+          message: { role: "user", content: "injected guidance" },
+        },
+      },
+      300,
+    );
+    expect(injected.items).toHaveLength(2);
+    expect(injected.items[1]).toMatchObject({
+      kind: "user",
+      text: "injected guidance",
+      uuid: "u-replay-injected",
+      timestamp: 300,
+    });
+    expect(injected.status).toBe("running");
+  });
+
+  it("captures uuid and timestamp on streamed and non-streamed assistant items", () => {
+    let state = reduceChat(
+      createChatState(),
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m_stream" } } } },
+      10,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          uuid: "a-stream-1",
+          timestamp: "2026-12-01T10:00:10Z",
+          message: { id: "m_stream", content: [{ type: "text", text: "ok" }] },
+        },
+      },
+      20,
+    );
+    expect(state.items[0]).toMatchObject({
+      kind: "assistant",
+      uuid: "a-stream-1",
+      timestamp: Date.parse("2026-12-01T10:00:10Z"),
+    });
+
+    const hist = reduceChat(
+      createChatState(),
+      {
+        kind: "local_history",
+        sessionId: "s1",
+        cwd: "/app",
+        truncated: false,
+        lines: parse(titledHistory),
+      },
+      0,
+    );
+    expect(hist.items[0]).toMatchObject({ kind: "user", uuid: "u1", timestamp: Date.parse("2026-12-01T10:00:01Z") });
+    expect(hist.items[1]).toMatchObject({ kind: "assistant", uuid: "a1", timestamp: Date.parse("2026-12-01T10:00:03Z") });
+  });
+
+  it("handles local_rewind by removing the target item and everything after it and updating sessionId", () => {
+    let state = createChatState({ sessionId: "sess-1" });
+    state = reduceChat(state, { kind: "local_user", text: "turn 1", images: [] }, 10);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "assistant", uuid: "a1", message: { id: "m1", content: [{ type: "text", text: "reply 1" }] } } },
+      20,
+    );
+    state = reduceChat(state, { kind: "local_user", text: "turn 2", images: [] }, 30);
+    state = reduceChat(
+      state,
+      {
+        kind: "permission_request",
+        requestId: "req-1",
+        toolName: "Bash",
+        input: { command: "ls" },
+        toolUseId: "tu-1",
+      },
+      40,
+    );
+
+    const turn2Item = state.items[2];
+    const rewound = reduceChat(state, { kind: "local_rewind", beforeItemId: turn2Item.id, sessionId: "rewound-1" }, 50);
+    expect(rewound.items).toHaveLength(2);
+    expect(rewound.items.map((i) => i.kind)).toEqual(["user", "assistant"]);
+    expect(rewound.pending).toEqual([]);
+    expect(rewound.status).toBe("idle");
+    expect(rewound.sessionId).toBe("rewound-1");
+
+    const turn1Item = rewound.items[0];
+    const rewoundToStart = reduceChat(rewound, { kind: "local_rewind", beforeItemId: turn1Item.id, sessionId: undefined }, 60);
+    expect(rewoundToStart.items).toEqual([]);
+    expect(rewoundToStart.sessionId).toBeUndefined();
+  });
+
+  it("tracks contextUsage from assistant and result modelUsage and accumulates sessionUsage", () => {
+    let state = createChatState();
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          message: {
+            id: "m1",
+            model: "claude-sonnet-4-5",
+            usage: {
+              input_tokens: 12000,
+              cache_read_input_tokens: 26800,
+              cache_creation_input_tokens: 1500,
+              output_tokens: 450,
+            },
+            content: [{ type: "text", text: "hi" }],
+          },
+        },
+      },
+      10,
+    );
+    expect(state.contextUsage).toEqual({
+      inputTokens: 12000,
+      cacheReadTokens: 26800,
+      cacheCreationTokens: 1500,
+      outputTokens: 450,
+      contextWindow: 200_000,
+      model: "claude-sonnet-4-5",
+    });
+
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: false,
+          duration_ms: 800,
+          total_cost_usd: 0.025,
+          usage: {
+            input_tokens: 12000,
+            cache_read_input_tokens: 26800,
+            cache_creation_input_tokens: 1500,
+            output_tokens: 450,
+          },
+          modelUsage: {
+            "claude-opus-4-6[1m]": { contextWindow: 1_000_000 },
+          },
+        },
+      },
+      20,
+    );
+    expect(state.contextUsage?.contextWindow).toBe(1_000_000);
+    expect(state.sessionUsage).toEqual({
+      totalCostUsd: 0.025,
+      inputTokens: 12000,
+      cacheTokens: 28300,
+      outputTokens: 450,
+      turns: 1,
+    });
+  });
+
+  it("parses rate_limit_info and rate_limits into RateLimitWindow entries", () => {
+    const single = parseRateLimitEvent(
+      {
+        type: "rate_limit_event",
+        rate_limit_info: {
+          rateLimitType: "five_hour",
+          utilization: 0.33,
+          resetsAt: 1796512000,
+          status: "allowed",
+        },
+      },
+      1000,
+    );
+    expect(single).toEqual([
+      {
+        key: "five_hour",
+        label: "5 小时额度",
+        group: "Claude 订阅额度",
+        usedPercent: 33,
+        resetsAtMs: 1796512000 * 1000,
+        status: "allowed",
+        updatedAtMs: 1000,
+      },
+    ]);
+
+    const multi = parseRateLimitEvent(
+      {
+        type: "rate_limit_event",
+        rate_limits: {
+          five_hour: { used_percentage: 23.5, resets_at: 1796512000 },
+          seven_day: { used_percentage: 41.2, resets_at: 1796857600 },
+        },
+      },
+      2000,
+    );
+    expect(multi).toHaveLength(2);
+    expect(multi[0]).toMatchObject({ key: "five_hour", usedPercent: 23.5 });
+    expect(multi[1]).toMatchObject({ key: "seven_day", label: "每周额度", usedPercent: 41.2 });
+  });
+});
+
+describe("P0 & P1 upgrades", () => {
+  it("does not overwrite single-step contextUsage with summed result.usage in multi-tool turns", () => {
+    let state = createChatState();
+    // Step 1
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          message: {
+            id: "m1",
+            model: "claude-sonnet-4-5",
+            usage: { input_tokens: 10_000, cache_read_input_tokens: 5_000, cache_creation_input_tokens: 500, output_tokens: 200 },
+            content: [{ type: "tool_use", id: "t1", name: "Read", input: { file_path: "a.ts" } }],
+          },
+        },
+      },
+      10,
+    );
+    // Step 2 (higher single-step context)
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          message: {
+            id: "m2",
+            model: "claude-sonnet-4-5",
+            usage: { input_tokens: 12_000, cache_read_input_tokens: 8_000, cache_creation_input_tokens: 0, output_tokens: 300 },
+            content: [{ type: "text", text: "done" }],
+          },
+        },
+      },
+      20,
+    );
+    // Result has summed usage across both steps
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: false,
+          duration_ms: 1200,
+          total_cost_usd: 0.05,
+          usage: { input_tokens: 22_000, cache_read_input_tokens: 13_000, cache_creation_input_tokens: 500, output_tokens: 500 },
+          modelUsage: { "claude-opus-4-6[1m]": { contextWindow: 1_000_000 } },
+        },
+      },
+      30,
+    );
+
+    expect(state.contextUsage).toEqual({
+      inputTokens: 12_000,
+      cacheReadTokens: 8_000,
+      cacheCreationTokens: 0,
+      outputTokens: 300,
+      contextWindow: 1_000_000,
+      model: "claude-opus-4-6[1m]",
+    });
+    expect(state.sessionUsage).toEqual({
+      totalCostUsd: 0.05,
+      inputTokens: 22_000,
+      cacheTokens: 13_500,
+      outputTokens: 500,
+      turns: 1,
+    });
+  });
+
+  it("falls back to result.usage for contextUsage only when no single-step usage was captured", () => {
+    const state = reduceChat(
+      createChatState(),
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: false,
+          duration_ms: 400,
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 3_000, cache_read_input_tokens: 1_000, cache_creation_input_tokens: 200, output_tokens: 150 },
+          modelUsage: { "claude-sonnet-4-5": { contextWindow: 200_000 } },
+        },
+      },
+      10,
+    );
+    expect(state.contextUsage).toEqual({
+      inputTokens: 3_000,
+      cacheReadTokens: 1_000,
+      cacheCreationTokens: 200,
+      outputTokens: 150,
+      contextWindow: 200_000,
+      model: "claude-sonnet-4-5",
+    });
+  });
+
+  it("preserves message_start input tokens when message_delta only reports output_tokens", () => {
+    let state = reduceChat(
+      createChatState(),
+      {
+        kind: "cli",
+        value: {
+          type: "stream_event",
+          parent_tool_use_id: null,
+          event: {
+            type: "message_start",
+            message: {
+              id: "m_delta",
+              model: "claude-sonnet-4-5",
+              usage: { input_tokens: 4_000, cache_read_input_tokens: 9_000, cache_creation_input_tokens: 100, output_tokens: 1 },
+            },
+          },
+        },
+      },
+      10,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "stream_event",
+          parent_tool_use_id: null,
+          event: {
+            type: "message_delta",
+            usage: { output_tokens: 420 },
+          },
+        },
+      },
+      20,
+    );
+    expect(state.contextUsage).toMatchObject({
+      inputTokens: 4_000,
+      cacheReadTokens: 9_000,
+      cacheCreationTokens: 100,
+      outputTokens: 420,
+    });
+  });
+
+  it("buffers last 12 stderr lines, clears on starting, and attaches detail only on non-zero exit", () => {
+    let state = createChatState({ status: "running" });
+    state = reduceChat(state, { kind: "stderr", line: "   " }, 1);
+    for (let i = 1; i <= 15; i += 1) {
+      state = reduceChat(state, { kind: "stderr", line: `  err-${i}  ` }, i);
+    }
+    expect(state.stderrTail).toHaveLength(12);
+    expect(state.stderrTail[0]).toBe("err-4");
+    expect(state.stderrTail[11]).toBe("err-15");
+
+    const crashed = reduceChat(state, { kind: "exit", code: 2 }, 20);
+    expect(crashed.items.at(-1)).toMatchObject({
+      kind: "notice",
+      level: "warn",
+      detail: state.stderrTail.join("\n"),
+    });
+
+    const cleanExit = reduceChat(state, { kind: "exit", code: 0 }, 20);
+    const cleanNotice = cleanExit.items.at(-1);
+    expect(cleanNotice && cleanNotice.kind === "notice" ? cleanNotice.detail : "missing").toBeUndefined();
+
+    const restarted = reduceChat(state, { kind: "local_status", status: "starting" }, 30);
+    expect(restarted.stderrTail).toEqual([]);
+  });
+
+  it("maps auto permission mode and preserves permission request metadata", () => {
+    expect(toUiMode("auto")).toBe("auto");
+    expect(toUiMode("acceptEdits")).toBe("acceptEdits");
+    expect(toUiMode("plan")).toBe("plan");
+    expect(toUiMode("manual")).toBe("default");
+    expect(toUiMode("default")).toBe("default");
+    expect(toUiMode("other")).toBe("default");
+
+    let state = reduceChat(createChatState(), { kind: "init", response: { current_permission_mode: "auto" } }, 0);
+    expect(state.cliMode).toBe("auto");
+
+    const suggestions = [{ type: "addRules", behavior: "allow", destination: "session", rules: [{ toolName: "Bash" }] }];
+    state = reduceChat(
+      state,
+      {
+        kind: "permission_request",
+        requestId: "p-meta",
+        toolName: "Bash",
+        input: { command: "rm -rf build" },
+        toolUseId: "tu-meta",
+        description: "Clean build",
+        decisionReason: { reason: "destructive command" },
+        permissionSuggestions: suggestions,
+        agentId: "agent-7",
+      },
+      10,
+    );
+    expect(state.pending[0]).toMatchObject({
+      requestId: "p-meta",
+      decisionReason: { reason: "destructive command" },
+      permissionSuggestions: suggestions,
+      agentId: "agent-7",
+    });
+  });
+
+  it("routes subagent stream events and assistant messages into parent tool subagentLog with deduplication and cap", () => {
+    let state = reduceChat(
+      createChatState(),
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          message: {
+            id: "m_parent",
+            content: [{ type: "tool_use", id: "toolu_agent", name: "Agent", input: { description: "inspect repo", subagent_type: "Explore" } }],
+          },
+        },
+      },
+      0,
+    );
+
+    // Stream thinking, tool, and text deltas
+    const streamEvents: ChatEvent[] = [
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: "toolu_agent", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Plan " } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: "toolu_agent", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "search" } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: "toolu_agent", event: { type: "content_block_start", index: 1, content_block: { type: "tool_use", id: "sub_t1", name: "Grep", input: {} } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: "toolu_agent", event: { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Found " } } } },
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: "toolu_agent", event: { type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "matches" } } } },
+    ];
+    for (const ev of streamEvents) state = reduceChat(state, ev, 10);
+
+    // Final assistant message for the same step enriches Grep and does not duplicate streamed text
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          parent_tool_use_id: "toolu_agent",
+          message: {
+            id: "sub_m1",
+            content: [
+              { type: "tool_use", id: "sub_t1", name: "Grep", input: { pattern: "reduceChat" } },
+              { type: "text", text: "Found matches" },
+            ],
+          },
+        },
+      },
+      20,
+    );
+
+    // Non-streamed second assistant step adds its tool and text
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          parent_tool_use_id: "toolu_agent",
+          message: {
+            id: "sub_m2",
+            content: [
+              { type: "tool_use", id: "sub_t2", name: "Read", input: { file_path: "src/chat/reducer.ts" } },
+              { type: "text", text: "Verified reducer" },
+            ],
+          },
+        },
+      },
+      30,
+    );
+
+    const [agentTool] = toolBlocks(state.items);
+    expect(agentTool.childCount).toBe(2);
+    expect(agentTool.subagentLog).toEqual([
+      { kind: "thinking", text: "Plan search" },
+      { kind: "tool", text: "Grep · reduceChat", toolName: "Grep" },
+      { kind: "text", text: "Found matches" },
+      { kind: "tool", text: "Read · src/chat/reducer.ts", toolName: "Read" },
+      { kind: "text", text: "Verified reducer" },
+    ]);
+
+    // Cap at 40 entries
+    for (let i = 0; i < 45; i += 1) {
+      state = reduceChat(
+        state,
+        {
+          kind: "cli",
+          value: {
+            type: "stream_event",
+            parent_tool_use_id: "toolu_agent",
+            event: { type: "content_block_start", index: 0, content_block: { type: "tool_use", id: `cap_${i}`, name: `Tool${i}` } },
+          },
+        },
+        40 + i,
+      );
+    }
+    const [cappedTool] = toolBlocks(state.items);
+    expect(cappedTool.subagentLog).toHaveLength(40);
+    expect(cappedTool.subagentLog?.at(-1)).toEqual({ kind: "tool", text: "Tool44", toolName: "Tool44" });
+  });
+
+  it("handles prompt_suggestion and clears it on local_user", () => {
+    let state = reduceChat(
+      createChatState(),
+      { kind: "cli", value: { type: "prompt_suggestion", suggestion: "  Run unit tests  " } },
+      10,
+    );
+    expect(state.promptSuggestion).toBe("Run unit tests");
+
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "prompt_suggestion", prompt: "Inspect build" } },
+      20,
+    );
+    expect(state.promptSuggestion).toBe("Inspect build");
+
+    state = reduceChat(state, { kind: "local_user", text: "Inspect build", images: [] }, 30);
+    expect(state.promptSuggestion).toBeNull();
+  });
+
+  it("handles compact_boundary system event by adding a divider notice and resetting contextUsage", () => {
+    let state = createChatState({
+      contextUsage: {
+        inputTokens: 150_000,
+        cacheReadTokens: 20_000,
+        cacheCreationTokens: 0,
+        outputTokens: 1_000,
+        contextWindow: 200_000,
+      },
+    });
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "system", subtype: "compact_boundary" } },
+      10,
+    );
+    expect(state.contextUsage).toBeUndefined();
+    expect(state.items.at(-1)).toMatchObject({
+      kind: "notice",
+      level: "info",
+      text: "上下文已压缩",
+      divider: true,
+    });
+  });
+
+  it("summarizes both Agent and Task tool blocks with childCount", () => {
+    const agentByDesc = toolSummary(
+      { kind: "tool", id: "a1", name: "Agent", input: { description: "搜索代码", subagent_type: "Explore" }, inputJson: "", status: "done", childCount: 3 },
+      "/app",
+    );
+    expect(agentByDesc).toBe("搜索代码 · 3 步");
+
+    const agentByType = toolSummary(
+      { kind: "tool", id: "a2", name: "Agent", input: { subagent_type: "Plan" }, inputJson: "", status: "running", childCount: 0 },
+      "/app",
+    );
+    expect(agentByType).toBe("Plan");
+
+    const taskByDesc = toolSummary(
+      { kind: "tool", id: "t1", name: "Task", input: { description: "分析日志" }, inputJson: "", status: "done", childCount: 2 },
+      "/app",
+    );
+    expect(taskByDesc).toBe("分析日志 · 2 步");
+  });
+});
+
+describe("interrupted / cancelled turns", () => {
+  it("converts live synthetic [Request interrupted by user] + error result into a single clean interrupted turn_end without a user bubble", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "你帮我来做吧", images: [] }, 100);
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          interruptedByCancel: true,
+          rowSource: "harness",
+          uuid: "cancel-1",
+          message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+        },
+      },
+      150,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          duration_ms: 420,
+          total_cost_usd: 0,
+          usage: {},
+          result: "",
+        },
+      },
+      200,
+    );
+
+    expect(state.status).toBe("idle");
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "turn_end"]);
+    expect(state.items[0]).toMatchObject({ kind: "user", text: "你帮我来做吧" });
+    expect(state.items[1]).toMatchObject({
+      kind: "turn_end",
+      isError: false,
+      interrupted: true,
+      durationMs: 420,
+      text: undefined,
+    });
+  });
+
+  it("handles interrupted turns after partial assistant text, thinking, and in-flight tools", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "运行测试", images: [] }, 100);
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m_part" } } },
+      },
+      110,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "先看看" } } },
+      },
+      115,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "我来运行测试" } } },
+      },
+      120,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          message: {
+            id: "m_part",
+            content: [{ type: "tool_use", id: "tu_bash", name: "Bash", input: { command: "pnpm test" } }],
+          },
+        },
+      },
+      125,
+    );
+    // CLI emits interrupted tool_result + synthetic text marker + error result
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          message: {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "tu_bash",
+                content: "[Request interrupted by user for tool use]",
+                is_error: true,
+              },
+              { type: "text", text: "[Request interrupted by user for tool use]" },
+            ],
+          },
+        },
+      },
+      140,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: true,
+          duration_ms: 850,
+          total_cost_usd: 0.002,
+          usage: { input_tokens: 50, output_tokens: 10 },
+          result: "",
+          terminal_reason: "aborted_tools",
+        },
+      },
+      150,
+    );
+
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "assistant", "turn_end"]);
+    const assistant = state.items[1];
+    expect(assistant.kind === "assistant" && assistant.blocks[0]).toMatchObject({ kind: "thinking", done: true });
+    expect(assistant.kind === "assistant" && assistant.blocks[1]).toMatchObject({ kind: "text", text: "我来运行测试" });
+    expect(toolBlocks(state.items)[0]).toMatchObject({
+      id: "tu_bash",
+      status: "interrupted",
+      result: { text: "[Request interrupted by user for tool use]", isError: false },
+    });
+    expect(state.items[2]).toMatchObject({
+      kind: "turn_end",
+      isError: false,
+      interrupted: true,
+      durationMs: 850,
+    });
+  });
+
+  it("handles local_interrupt when result lacks terminal_reason and synthetic user message, without misclassifying completed races", () => {
+    // Interrupt takes effect -> is_error: true with empty result becomes interrupted
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "hi", images: [] }, 10);
+    state = reduceChat(state, { kind: "local_interrupt", active: true }, 20);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "result", is_error: true, duration_ms: 300, total_cost_usd: 0, usage: {}, result: "" } },
+      30,
+    );
+    expect(state.interruptRequested).toBe(false);
+    expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", isError: false, interrupted: true });
+
+    // Next turn with a genuine error still reports isError: true
+    state = reduceChat(state, { kind: "local_user", text: "next", images: [] }, 40);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "result", is_error: true, duration_ms: 50, total_cost_usd: 0, usage: {}, result: "API Error: overloaded" } },
+      50,
+    );
+    expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", isError: true, text: "API Error: overloaded" });
+    expect((state.items.at(-1) as Extract<Item, { kind: "turn_end" }>).interrupted).toBeUndefined();
+
+    // Race: local_interrupt sent right as turn already completed normally
+    let raced = reduceChat(createChatState(), { kind: "local_user", text: "fast", images: [] }, 60);
+    raced = reduceChat(raced, { kind: "local_interrupt", active: true }, 65);
+    raced = reduceChat(
+      raced,
+      { kind: "cli", value: { type: "result", is_error: false, duration_ms: 100, total_cost_usd: 0, usage: {}, terminal_reason: "completed", result: "ok" } },
+      70,
+    );
+    expect(raced.interruptRequested).toBe(false);
+    expect(raced.items.at(-1)).toMatchObject({ kind: "turn_end", isError: false });
+    expect((raced.items.at(-1) as Extract<Item, { kind: "turn_end" }>).interrupted).toBeUndefined();
+  });
+
+  it("upgrades an error turn_end if the synthetic [Request interrupted by user] arrives after result", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "hello", images: [] }, 10);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "result", is_error: true, duration_ms: 120, total_cost_usd: 0, usage: {}, result: "" } },
+      20,
+    );
+    expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", isError: true });
+
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          interruptedByCancel: true,
+          message: { role: "user", content: "[Request interrupted by user]" },
+        },
+      },
+      25,
+    );
+    expect(state.items.map((i) => i.kind)).toEqual(["user", "turn_end"]);
+    expect(state.items[1]).toMatchObject({ kind: "turn_end", isError: false, interrupted: true, text: undefined });
+  });
+
+  it("does not let a replayed synthetic interrupt marker steal the real user message uuid", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "real prompt", images: [] }, 10);
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          isReplay: true,
+          uuid: "cancel-uuid",
+          message: { role: "user", content: "[Request interrupted by user]" },
+        },
+      },
+      20,
+    );
+    expect(state.items[0]).toMatchObject({ kind: "user", text: "real prompt" });
+    expect(state.items[0].kind === "user" ? state.items[0].uuid : undefined).toBeUndefined();
+    expect(state.items[1]).toMatchObject({ kind: "turn_end", isError: false, interrupted: true });
+  });
+
+  it("loads interrupted sessions from JSONL history without user bubbles and preserves subsequent steered/follow-up turns", () => {
+    const lines = [
+      { type: "user", uuid: "u1", message: { role: "user", content: "你帮我来做吧" } },
+      {
+        type: "user",
+        uuid: "c1",
+        interruptedByCancel: true,
+        rowSource: "harness",
+        message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user]" }] },
+      },
+      // Duplicate marker should not produce a second notice
+      {
+        type: "user",
+        uuid: "c2",
+        message: { role: "user", content: "[Request interrupted by user]" },
+      },
+      { type: "user", uuid: "u2", message: { role: "user", content: "改用方案 B" } },
+      {
+        type: "assistant",
+        uuid: "a2",
+        message: { id: "msg_2", content: [{ type: "text", text: "好的，按方案 B 处理。" }] },
+      },
+    ];
+    const state = reduceChat(
+      createChatState(),
+      { kind: "local_history", sessionId: "hist-int", cwd: "/app", truncated: false, lines },
+      0,
+    );
+
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "turn_end", "user", "assistant"]);
+    expect(state.items[0]).toMatchObject({ kind: "user", text: "你帮我来做吧", uuid: "u1" });
+    expect(state.items[1]).toMatchObject({ kind: "turn_end", isError: false, interrupted: true });
+    expect(state.items[2]).toMatchObject({ kind: "user", text: "改用方案 B", uuid: "u2" });
+    expect(state.items[3]).toMatchObject({ kind: "assistant", uuid: "a2" });
+  });
+
+  it("keeps real user prompts that merely mention [Request interrupted by user] in a sentence", () => {
+    const lines = [
+      {
+        type: "user",
+        uuid: "u-real",
+        message: { role: "user", content: "为什么界面会显示 [Request interrupted by user] 气泡？" },
+      },
+    ];
+    const state = reduceChat(
+      createChatState(),
+      { kind: "local_history", sessionId: "hist-mention", cwd: "/app", truncated: false, lines },
+      0,
+    );
+    expect(state.items).toHaveLength(1);
+    expect(state.items[0]).toMatchObject({
+      kind: "user",
+      text: "为什么界面会显示 [Request interrupted by user] 气泡？",
+    });
+  });
+
+  it("still marks genuine empty-text errors as isError when not interrupted", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "fail", images: [] }, 10);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "result", is_error: true, duration_ms: 50, total_cost_usd: 0, usage: {}, result: "", terminal_reason: "error" } },
+      20,
+    );
+    expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", isError: true, text: "" });
+    expect((state.items.at(-1) as Extract<Item, { kind: "turn_end" }>).interrupted).toBeUndefined();
+  });
+
+  it("handles manual cancel cleanly in both event orders and settles open thinking duration", () => {
+    // Order 1: synthetic [Request interrupted by user] arrives BEFORE result
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "思考一下", images: [] }, 1_000);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m_cancel_1" } } } },
+      1_100,
+    );
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } } },
+      1_200,
+    );
+    state = reduceChat(state, { kind: "local_interrupt", active: true }, 5_000);
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          interruptedByCancel: true,
+          message: { role: "user", content: "[Request interrupted by user]" },
+        },
+      },
+      5_200,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          duration_ms: 4_200,
+          total_cost_usd: 0,
+          usage: {},
+          result: "",
+          terminal_reason: "aborted_streaming",
+        },
+      },
+      5_300,
+    );
+
+    expect(state.status).toBe("idle");
+    expect(state.interruptRequested).toBe(false);
+    const assistant = state.items[1];
+    expect(assistant.kind === "assistant" && assistant.blocks[0]).toMatchObject({
+      kind: "thinking",
+      done: true,
+      durationMs: 4_000,
+    });
+    expect(state.items[2]).toMatchObject({
+      kind: "turn_end",
+      isError: false,
+      interrupted: true,
+    });
+
+    // Order 2: result arrives BEFORE synthetic [Request interrupted by user]
+    let order2 = reduceChat(createChatState(), { kind: "local_user", text: "继续分析", images: [] }, 1_000);
+    order2 = reduceChat(order2, { kind: "local_interrupt", active: true }, 2_000);
+    order2 = reduceChat(
+      order2,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          duration_ms: 1_000,
+          total_cost_usd: 0,
+          usage: {},
+          result: "",
+          terminal_reason: "aborted_streaming",
+        },
+      },
+      2_100,
+    );
+    order2 = reduceChat(
+      order2,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          interruptedByCancel: true,
+          message: { role: "user", content: "[Request interrupted by user]" },
+        },
+      },
+      2_150,
+    );
+    expect(order2.items.map((item) => item.kind)).toEqual(["user", "turn_end"]);
+    expect(order2.items[1]).toMatchObject({
+      kind: "turn_end",
+      isError: false,
+      interrupted: true,
+    });
+  });
+
+  it("absorbs a delayed [Request interrupted by user] arriving after a follow-up local_user without corrupting the live turn", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "第一问", images: [] }, 100);
+    state = reduceChat(state, { kind: "local_interrupt", active: true }, 200);
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          duration_ms: 150,
+          total_cost_usd: 0,
+          usage: {},
+          result: "",
+          terminal_reason: "aborted_streaming",
+        },
+      },
+      250,
+    );
+
+    // Follow-up Turn 2 starts immediately (status = "running", no uuid replay yet)
+    state = reduceChat(
+      state,
+      { kind: "local_user", text: "如果思考的差不多就直接动手吧", images: [], timestamp: 300 },
+      300,
+    );
+    expect(state.status).toBe("running");
+
+    // Delayed cancel marker from Turn 1 arrives AFTER Turn 2's local_user
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          interruptedByCancel: true,
+          message: { role: "user", content: "[Request interrupted by user]" },
+        },
+      },
+      320,
+    );
+
+    // Must remain running with Turn 2 user at the tail and NO synthetic turn_end appended after it
+    expect(state.status).toBe("running");
+    expect(state.syntheticInterruptedTurnEndId).toBeNull();
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "turn_end", "user"]);
+    expect(state.items[1]).toMatchObject({ kind: "turn_end", interrupted: true });
+    expect(state.items[2]).toMatchObject({ kind: "user", text: "如果思考的差不多就直接动手吧" });
+
+    // Turn 2 proceeds and finishes cleanly
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          isReplay: true,
+          uuid: "u2-replay",
+          message: { role: "user", content: "如果思考的差不多就直接动手吧" },
+        },
+      },
+      340,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          uuid: "a2",
+          message: { id: "m2", content: [{ type: "text", text: "好的，直接动手。" }] },
+        },
+      },
+      400,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: false,
+          duration_ms: 120,
+          total_cost_usd: 0.01,
+          usage: { input_tokens: 100, output_tokens: 20 },
+          terminal_reason: "completed",
+        },
+      },
+      450,
+    );
+    expect(state.status).toBe("idle");
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "turn_end", "user", "assistant", "turn_end"]);
+    expect(state.items[4]).toMatchObject({ kind: "turn_end", isError: false });
+    expect((state.items[4] as Extract<Item, { kind: "turn_end" }>).interrupted).toBeUndefined();
+  });
+
+  it("still records consecutive cancelled turns in history and live manual cancel of a new turn", () => {
+    const historyLines = [
+      { type: "user", uuid: "u1", message: { role: "user", content: "first" } },
+      { type: "user", uuid: "c1", interruptedByCancel: true, message: { role: "user", content: "[Request interrupted by user]" } },
+      { type: "user", uuid: "u2", message: { role: "user", content: "second" } },
+      { type: "user", uuid: "c2", interruptedByCancel: true, message: { role: "user", content: "[Request interrupted by user]" } },
+    ];
+    const hist = reduceChat(
+      createChatState(),
+      { kind: "local_history", sessionId: "h-double", cwd: "/app", truncated: false, lines: historyLines },
+      0,
+    );
+    expect(hist.items.map((item) => item.kind)).toEqual(["user", "turn_end", "user", "turn_end"]);
+
+    // Live manual Stop on Turn 2 right after Turn 1 was interrupted
+    let live = reduceChat(createChatState(), { kind: "local_user", text: "first", images: [] }, 10);
+    live = reduceChat(live, { kind: "local_interrupt", active: true }, 20);
+    live = reduceChat(
+      live,
+      { kind: "cli", value: { type: "result", is_error: true, duration_ms: 50, total_cost_usd: 0, usage: {}, result: "", terminal_reason: "interrupted" } },
+      30,
+    );
+    live = reduceChat(live, { kind: "local_user", text: "second", images: [] }, 40);
+    live = reduceChat(live, { kind: "local_interrupt", active: true }, 50);
+    live = reduceChat(
+      live,
+      { kind: "cli", value: { type: "user", interruptedByCancel: true, message: { role: "user", content: "[Request interrupted by user]" } } },
+      60,
+    );
+    expect(live.items.map((item) => item.kind)).toEqual(["user", "turn_end", "user", "turn_end"]);
+    expect(live.items[3]).toMatchObject({ kind: "turn_end", interrupted: true });
+  });
+
+  it("places mid-turn stdin-injected isReplay user messages at exact tool boundaries and post-result turns without interrupting", () => {
+    // 1) Mid-turn tool-boundary injection
+    let mid = reduceChat(createChatState(), { kind: "local_user", text: "运行探测脚本", images: [] }, 100);
+    mid = reduceChat(
+      mid,
+      { kind: "cli", value: { type: "user", isReplay: true, uuid: "u1", message: { role: "user", content: "运行探测脚本" } } },
+      110,
+    );
+    mid = reduceChat(
+      mid,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          uuid: "a1",
+          message: { id: "m1", content: [{ type: "tool_use", id: "tu1", name: "Bash", input: { command: "echo ok" } }] },
+        },
+      },
+      120,
+    );
+    mid = reduceChat(
+      mid,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu1", content: "ok\n", is_error: false }] },
+        },
+      },
+      130,
+    );
+    // CLI consumes stdin-injected message right at tool boundary (no prior local_user)
+    mid = reduceChat(
+      mid,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          isReplay: true,
+          uuid: "u2-injected",
+          message: { role: "user", content: "顺便只输出一行摘要" },
+        },
+      },
+      140,
+    );
+    expect(mid.status).toBe("running");
+    expect(mid.items.map((i) => i.kind)).toEqual(["user", "assistant", "user"]);
+    expect(mid.items[2]).toMatchObject({ kind: "user", text: "顺便只输出一行摘要", uuid: "u2-injected", timestamp: 140 });
+    expect(toolBlocks(mid.items)[0]).toMatchObject({ id: "tu1", status: "done" });
+
+    mid = reduceChat(
+      mid,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          uuid: "a2",
+          message: { id: "m2", content: [{ type: "text", text: "摘要：探测通过。" }] },
+        },
+      },
+      150,
+    );
+    mid = reduceChat(
+      mid,
+      {
+        kind: "cli",
+        value: { type: "result", is_error: false, duration_ms: 500, total_cost_usd: 0.01, usage: {}, terminal_reason: "completed" },
+      },
+      160,
+    );
+    expect(mid.status).toBe("idle");
+    expect(mid.items.map((i) => i.kind)).toEqual(["user", "assistant", "user", "assistant", "turn_end"]);
+    expect(mid.items[4]).toMatchObject({ kind: "turn_end", isError: false });
+    expect((mid.items[4] as Extract<Item, { kind: "turn_end" }>).interrupted).toBeUndefined();
+
+    // 2) Post-result native stdin queue (no-tool Turn 1 -> result1 -> replayed Turn 2 -> result2)
+    let post = reduceChat(createChatState(), { kind: "local_user", text: "第一轮分析", images: [] }, 100);
+    post = reduceChat(
+      post,
+      { kind: "cli", value: { type: "user", isReplay: true, uuid: "p1", message: { role: "user", content: "第一轮分析" } } },
+      110,
+    );
+    post = reduceChat(
+      post,
+      { kind: "cli", value: { type: "assistant", uuid: "pa1", message: { id: "pm1", content: [{ type: "text", text: "分析完成" }] } } },
+      200,
+    );
+    post = reduceChat(
+      post,
+      { kind: "cli", value: { type: "result", is_error: false, duration_ms: 900, total_cost_usd: 0.01, usage: {}, terminal_reason: "completed" } },
+      210,
+    );
+    expect(post.status).toBe("idle");
+
+    // CLI pulls buffered stdin message and emits isReplay for Turn 2
+    post = reduceChat(
+      post,
+      { kind: "cli", value: { type: "user", isReplay: true, uuid: "p2-stdin", message: { role: "user", content: "继续执行修复" } } },
+      220,
+    );
+    expect(post.status).toBe("running");
+    expect(post.items.at(-1)).toMatchObject({ kind: "user", text: "继续执行修复", uuid: "p2-stdin" });
+
+    post = reduceChat(
+      post,
+      { kind: "cli", value: { type: "assistant", uuid: "pa2", message: { id: "pm2", content: [{ type: "text", text: "已修复" }] } } },
+      300,
+    );
+    post = reduceChat(
+      post,
+      { kind: "cli", value: { type: "result", is_error: false, duration_ms: 300, total_cost_usd: 0.01, usage: {}, terminal_reason: "completed" } },
+      310,
+    );
+    expect(post.status).toBe("idle");
+    expect(post.items.map((i) => i.kind)).toEqual(["user", "assistant", "turn_end", "user", "assistant", "turn_end"]);
+  });
+
+  it("does not allow late stream_events to mutate an assistant from a previous turn across user or turn_end boundaries", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "Turn 1", images: [] }, 10);
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m1" } } } },
+      20,
+    );
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "hello" } } } },
+      25,
+    );
+    state = reduceChat(
+      state,
+      { kind: "cli", value: { type: "result", is_error: false, duration_ms: 50, total_cost_usd: 0, usage: {}, terminal_reason: "interrupted" } },
+      30,
+    );
+    state = reduceChat(state, { kind: "local_user", text: "Turn 2", images: [] }, 40);
+
+    // Late delta from Turn 1 arrives after Turn 2 started
+    const afterLate = reduceChat(
+      state,
+      { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: " STALE" } } } },
+      45,
+    );
+    const turn1Assistant = afterLate.items[1];
+    expect(turn1Assistant.kind === "assistant" && turn1Assistant.blocks[0]).toEqual({ kind: "text", text: "hello" });
+  });
+});

@@ -1,0 +1,66 @@
+import { bridge } from "../bridge";
+import type { GuardStatus } from "../bridge/types";
+import { useApp } from "../app-store";
+import { useNow } from "./use-now";
+
+export function useLeaseRemaining(guard: GuardStatus | null): number {
+  const now = useNow(1000);
+  const receivedAt = useApp((state) => state.guardReceivedAt);
+  if (!guard) return 0;
+  return Math.max(0, guard.leaseRemainingSec - Math.floor((now - receivedAt) / 1000));
+}
+
+export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null; leaseRemaining: number }) {
+  if (!guard) {
+    return (
+      <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+        <span className="h-1.5 w-1.5 rounded-full bg-subtle" />
+        <span>检查 ClaudeGuard…</span>
+      </span>
+    );
+  }
+  if (!guard.reachable) {
+    return (
+      <span className="inline-flex items-center gap-2 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+        <span className="h-1.5 w-1.5 rounded-full bg-subtle" />
+        <span>ClaudeGuard 未运行</span>
+        <button
+          type="button"
+          onClick={() => void bridge.openGuardApp()}
+          className="rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+        >
+          打开 ClaudeGuard
+        </button>
+      </span>
+    );
+  }
+  if (!guard.gateOpen) {
+    return (
+      <span
+        className="inline-flex items-center gap-1.5 rounded-full border border-danger/30 bg-danger/10 px-2.5 py-1 font-mono text-[11.5px] text-danger"
+        title={guard.reason ?? undefined}
+      >
+        <span className="h-1.5 w-1.5 rounded-full bg-danger" />
+        <span>闸门关闭{guard.reason ? ` · ${guard.reason}` : ""}</span>
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-ok">
+      <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+      <span>
+        已放行 · {guard.exitCountry ?? "--"} · {leaseRemaining}s
+      </span>
+    </span>
+  );
+}
+
+export function LeaseLine({ guard, leaseRemaining }: { guard: GuardStatus | null; leaseRemaining: number }) {
+  const duration = guard?.leaseDurationSec || 1;
+  const percent = guard?.gateOpen ? Math.min(100, (leaseRemaining / duration) * 100) : 0;
+  return (
+    <div className="absolute inset-x-0 bottom-0 h-[1.5px] bg-transparent">
+      <div className="h-full bg-ok/75 transition-[width] duration-1000 ease-linear" style={{ width: `${percent}%` }} />
+    </div>
+  );
+}

@@ -1,0 +1,3377 @@
+import { create } from "zustand";
+import { bridge } from "./bridge";
+import type {
+  ExtensionsSnapshot,
+  FileMeta,
+  GuardStatus,
+  InitResponse,
+  PermissionDecision,
+  ProviderProfileInput,
+  ProviderResult,
+  ProviderState,
+  SessionEventPayload,
+  SessionSummary,
+  UiMode,
+} from "./bridge/types";
+import {
+  appendQueuedPrompt,
+  attachmentsToUserImages,
+  editQueuedPrompt,
+  imagesToAttachments,
+  normalizeAttachments,
+  removeQueuedPromptAt,
+  segmentsToPlainText,
+  serializeDraftForSend,
+  takeQueuedPromptAt,
+  textToSegments,
+  type AttachmentItem,
+  type AttachmentKind,
+  type DraftSegment,
+} from "./chat/composer-model";
+import { createChatState, parseRateLimitEvent, reduceChat } from "./chat/reducer";
+import type { ChatState, Item, LocalAction, RateLimitWindow, UserImage } from "./chat/types";
+import {
+  applyTheme,
+  loadInitModelCache,
+  loadRateLimits,
+  loadRecentModelPrefs,
+  loadRecentProjects,
+  loadSettings,
+  loadWorkspaceMeta,
+  saveInitModelCache,
+  saveRateLimits,
+  saveRecentModelPrefs,
+  saveRecentProjects,
+  saveSettings,
+  saveWorkspaceMeta,
+  type CachedModelInit,
+  type RecentModelPref,
+  type Settings,
+  type SidebarSort,
+  type SidebarTab,
+  type SidebarView,
+  type WorkspaceMeta,
+} from "./settings";
+import {
+  isUntouchedNewChat,
+  providerConfigFingerprint,
+  providerSourceKey,
+  resolveCatalogModels,
+  resolveNewChatModelAndEffort,
+} from "./provider/model-catalog";
+import { normalizeGeneratedCommitMessage } from "./git/commit-message";
+
+const MAX_LIVE_PROCESSES = 4;
+const DEFAULT_PATH_NAME = "未选择文件夹";
+export const WELCOME_TAB_ID = "__welcome__";
+const BTW_PREFIX = "btw:";
+const COMMIT_GEN_PREFIX = "btw:commit-gen:";
+const DEFAULT_COMMIT_GEN_TIMEOUT_MS = 60_000;
+
+export interface GenerateCommitMessageParams {
+  cwd: string;
+  prompt: string;
+  model?: string | null;
+  tabId?: string | null;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || (error as { code?: unknown }).code === "aborted")
+  );
+}
+
+function createAbortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+export interface TabState {
+  id: string;
+  cwd: string;
+  projectName: string;
+  title: string | null;
+  mode: UiMode;
+  model: string | null;
+  effort: string | null;
+  modelTouched?: boolean;
+  effortTouched?: boolean;
+  worktree?: string | null;
+  queuedPrompts: string[];
+  injectedPrompts: string[];
+  startingPrompt: string | null;
+  live: boolean;
+  lastActiveAt: number;
+  draft: string;
+  segments: DraftSegment[];
+  attachments: AttachmentItem[];
+  images: UserImage[];
+  unread: boolean;
+  lastError: boolean;
+  chat: ChatState;
+}
+
+export interface SideChatThread {
+  id: string;
+  title: string;
+  live: boolean;
+  draft: string;
+  chat: ChatState;
+}
+
+export interface SideChatPanelState {
+  open: boolean;
+  fullscreen: boolean;
+  activeId: string;
+  threads: SideChatThread[];
+}
+
+export type RightWorkbenchTabKind = "side_chat" | "review" | "launcher";
+
+export interface RightWorkbenchTab {
+  id: string;
+  kind: RightWorkbenchTabKind;
+  title: string;
+  threadId?: string;
+}
+
+export interface RightPanelState {
+  open: boolean;
+  fullscreen: boolean;
+  fullscreenMainActive: boolean;
+  activeId: string;
+  tabs: RightWorkbenchTab[];
+}
+
+export interface ToastNotice {
+  id: number;
+  text: string;
+  level: "info" | "warn" | "error";
+}
+
+export interface AppState {
+  guard: GuardStatus | null;
+  guardReceivedAt: number;
+  cliVersion: string | null;
+  authLoggedIn: boolean | null;
+  sessions: SessionSummary[];
+  tabs: Record<string, TabState>;
+  welcomeTab: TabState;
+  sideChats: Record<string, SideChatPanelState>;
+  rightPanels: Record<string, RightPanelState>;
+  activeTabId: string | null;
+  lastInit: InitResponse | null;
+  initModelCache: Record<string, CachedModelInit>;
+  recentModelPrefs: Record<string, RecentModelPref>;
+  extensions: ExtensionsSnapshot | null;
+  settings: Settings;
+  workspace: WorkspaceMeta;
+  rateLimits: Record<string, RateLimitWindow>;
+  recentProjects: string[];
+  settingsOpen: boolean;
+  provider: ProviderState | null;
+  providerOpen: boolean;
+  providerView: "restore" | null;
+  toast: ToastNotice | null;
+  booted: boolean;
+
+  boot: () => Promise<void>;
+  refreshGuard: () => Promise<void>;
+  refreshCliVersion: (cwd?: string | null) => Promise<void>;
+  refreshSessions: () => Promise<void>;
+  refreshExtensions: (cwd?: string | null) => Promise<void>;
+  checkAuth: (cwd: string) => Promise<void>;
+  refreshProvider: () => Promise<void>;
+  openProvider: (view?: "restore") => void;
+  closeProvider: () => void;
+  saveProfile: (input: ProviderProfileInput) => Promise<ProviderState>;
+  deleteProfile: (id: string) => Promise<ProviderState>;
+  applyProvider: (id: string) => Promise<ProviderResult>;
+  restoreProvider: () => Promise<ProviderResult>;
+  newChat: (cwd: string, options?: { worktree?: string | null }) => void;
+  setWelcomeCwd: (cwd: string) => void;
+  openSession: (summary: SessionSummary) => Promise<void>;
+  selectTab: (tabId: string) => void;
+  setDraft: (text: string) => void;
+  setDraftSegments: (segments: DraftSegment[]) => void;
+  addImages: (images: UserImage[]) => void;
+  removeImage: (id: string) => void;
+  addAttachments: (items: AttachmentItem[]) => void;
+  addFilePaths: (paths: string[]) => Promise<void>;
+  removeAttachment: (id: string) => void;
+  enqueuePrompt: (text: string, tabId?: string) => void;
+  updateQueuedPrompt: (index: number, text: string, tabId?: string) => void;
+  removeQueuedPrompt: (index: number, tabId?: string) => void;
+  clearQueuedPrompts: (tabId?: string) => void;
+  steerPrompt: (text: string, tabId?: string) => Promise<void>;
+  sendQueuedNow: (index: number, tabId?: string) => Promise<void>;
+  send: () => Promise<void>;
+  stop: () => Promise<void>;
+  setMode: (mode: UiMode) => Promise<void>;
+  setModel: (model: string | null) => Promise<void>;
+  setEffort: (effort: string | null) => Promise<void>;
+  respond: (requestId: string, decision: PermissionDecision, remember: boolean) => Promise<void>;
+  updateSettings: (patch: Partial<Settings>) => void;
+  setSettingsOpen: (open: boolean) => void;
+  notify: (text: string, level?: "info" | "warn" | "error") => void;
+  showToast: (text: string, level?: "info" | "warn" | "error") => void;
+  dismissToast: () => void;
+  stopProcess: (tabId: string) => Promise<void>;
+
+  toggleSideChat: (tabId?: string) => void;
+  openSideChat: (tabId?: string) => void;
+  closeSideChat: (tabId?: string) => void;
+  setSideChatFullscreen: (fullscreen: boolean, tabId?: string) => void;
+  toggleSideChatFullscreen: (tabId?: string) => void;
+  createSideChatThread: (tabId?: string) => string | null;
+  selectSideChatThread: (threadId: string, tabId?: string) => void;
+  closeSideChatThread: (threadId: string, tabId?: string) => void;
+  setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
+  sendSideChat: (promptOverride?: string, tabId?: string, threadId?: string) => Promise<void>;
+  stopSideChat: (tabId?: string, threadId?: string) => Promise<void>;
+  clearSideChat: (tabId?: string, threadId?: string) => void;
+
+  toggleRightPanel: (tabId?: string) => void;
+  openRightLauncher: (tabId?: string) => void;
+  chooseLauncherEntry: (kind: "side_chat" | "review", tabId?: string, launcherTabId?: string) => void;
+  openReviewTab: (tabId?: string) => void;
+  selectRightTab: (rightTabId: string, tabId?: string) => void;
+  closeRightTab: (rightTabId: string, tabId?: string) => void;
+  setRightPanelFullscreen: (fullscreen: boolean, tabId?: string) => void;
+  toggleRightPanelFullscreen: (tabId?: string) => void;
+  selectFullscreenMain: (tabId?: string) => void;
+  setRightPanelWidth: (width: number) => void;
+  setReviewCompactJavaPaths: (compact: boolean) => void;
+  insertTextIntoMainDraft: (text: string, tabId?: string) => void;
+  generateCommitMessage: (params: GenerateCommitMessageParams) => Promise<string>;
+
+  forkFromMessage: (tabId: string, itemId: string | null) => Promise<void>;
+  recallMessage: (tabId: string, itemId: string) => Promise<void>;
+
+  togglePin: (key: string) => void;
+  toggleArchive: (key: string) => void;
+  deleteArchivedSession: (key: string) => Promise<boolean>;
+  deleteAllArchivedSessions: () => Promise<number>;
+  addProject: (cwd: string) => void;
+  removeProject: (cwd: string) => void;
+  renameSession: (key: string, title: string) => void;
+  setSidebarTab: (tab: SidebarTab) => void;
+  setSidebarView: (view: SidebarView) => void;
+  setSidebarSort: (sort: SidebarSort) => void;
+  toggleSidebarCollapsed: () => void;
+  toggleProjectCollapsed: (cwd: string) => void;
+  moveSessionOrder: (fromKey: string, toKey: string) => void;
+}
+
+let eventQueue: SessionEventPayload[] = [];
+let flushScheduled = false;
+let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let toastSeq = 0;
+let toastTimer: ReturnType<typeof setTimeout> | null = null;
+const activeEphemeralProcesses = new Set<string>();
+
+function normalizePromptMatch(text: string): string {
+  return text.replace(/\r\n/g, "\n").trim();
+}
+
+function restoreInjectedPromptsToQueue(tabId: string) {
+  useApp.setState((current) =>
+    withTab(current, tabId, (t) =>
+      t.injectedPrompts.length > 0
+        ? {
+            ...t,
+            queuedPrompts: [...t.injectedPrompts, ...t.queuedPrompts],
+            injectedPrompts: [],
+          }
+        : t,
+    ),
+  );
+}
+
+function scheduleFlush() {
+  if (flushScheduled) return;
+  flushScheduled = true;
+  if (document.visibilityState === "visible") {
+    requestAnimationFrame(flushEvents);
+  } else {
+    setTimeout(flushEvents, 16);
+  }
+}
+
+function flushEvents() {
+  const batch = eventQueue;
+  eventQueue = [];
+  flushScheduled = false;
+  if (batch.length === 0) return;
+  const now = Date.now();
+  let authOk = false;
+  let shouldRefreshSessions = false;
+  const queuedToSend: { tabId: string; prompt: string }[] = [];
+
+  useApp.setState((state) => {
+    const tabs = { ...state.tabs };
+    const sideChats = { ...state.sideChats };
+    let sideChatsChanged = false;
+    let lastInit = state.lastInit;
+    let initModelCache = state.initModelCache;
+    let initModelCacheChanged = false;
+    let nextRateLimits = state.rateLimits;
+    let rateLimitsChanged = false;
+
+    const recordInit = (response: InitResponse) => {
+      lastInit = response;
+      if (response.models?.length) {
+        const sourceKey = providerSourceKey(state.provider);
+        initModelCache = {
+          ...initModelCache,
+          [sourceKey]: {
+            fingerprint: providerConfigFingerprint(state.provider),
+            models: response.models,
+            updatedAtMs: now,
+          },
+        };
+        initModelCacheChanged = true;
+      }
+    };
+
+    for (const { tabId, event } of batch) {
+      if (isEphemeralProcessId(tabId)) continue;
+      if (event.kind === "cli") {
+        const parsedLimits = parseRateLimitEvent(event.value, now);
+        if (parsedLimits.length > 0) {
+          if (!rateLimitsChanged) {
+            nextRateLimits = { ...nextRateLimits };
+            rateLimitsChanged = true;
+          }
+          for (const win of parsedLimits) {
+            nextRateLimits[win.key] = win;
+          }
+        }
+      }
+
+      const parsedSide = parseSideChatProcessId(tabId);
+      if (parsedSide) {
+        const { mainId, threadId } = parsedSide;
+        const panel = sideChats[mainId];
+        if (!panel) continue;
+        const threadIdx = panel.threads.findIndex((t) => t.id === threadId);
+        if (threadIdx < 0) continue;
+        if (event.kind === "init") recordInit(event.response);
+        if (event.kind === "cli" && event.value.type === "result" && event.value.is_error !== true) authOk = true;
+        const thread = panel.threads[threadIdx];
+        const nextThreads = panel.threads.slice();
+        nextThreads[threadIdx] = {
+          ...thread,
+          chat: reduceChat(thread.chat, event, now),
+          live: event.kind === "exit" ? false : thread.live,
+        };
+        sideChats[mainId] = { ...panel, threads: nextThreads };
+        sideChatsChanged = true;
+        continue;
+      }
+
+      const tab = tabs[tabId];
+      if (!tab) continue;
+      if (event.kind === "init") recordInit(event.response);
+      const chat = reduceChat(tab.chat, event, now);
+      const lastItem = chat.items[chat.items.length - 1];
+      const turnEnd = lastItem?.kind === "turn_end" ? lastItem : null;
+      let nextUnread = tab.unread;
+      let nextLastError = tab.lastError;
+      if (event.kind === "cli" && event.value.type === "result") {
+        shouldRefreshSessions = true;
+        const isError = Boolean(turnEnd?.isError);
+        if (!isError && !turnEnd?.interrupted) authOk = true;
+        nextLastError = isError;
+        if (tabId !== state.activeTabId) nextUnread = true;
+      }
+      if (event.kind === "exit" && tab.live && event.code !== 0 && event.code !== null) {
+        nextLastError = true;
+      }
+      let nextQueuedPrompts = tab.queuedPrompts;
+      let nextInjectedPrompts = tab.injectedPrompts;
+      const appendedUser =
+        chat.items.length > tab.chat.items.length && lastItem?.kind === "user"
+          ? lastItem
+          : null;
+      if (appendedUser && nextInjectedPrompts.length > 0) {
+        const target = normalizePromptMatch(appendedUser.text);
+        const idx = nextInjectedPrompts.findIndex((p) => normalizePromptMatch(p) === target);
+        if (idx >= 0) {
+          nextInjectedPrompts = [
+            ...nextInjectedPrompts.slice(0, idx),
+            ...nextInjectedPrompts.slice(idx + 1),
+          ];
+        } else if (event.kind === "cli" && event.value.isReplay === true) {
+          nextInjectedPrompts = nextInjectedPrompts.slice(1);
+        }
+      }
+      if (event.kind === "cli" && event.value.type === "result") {
+        if (turnEnd?.interrupted || turnEnd?.isError) {
+          nextInjectedPrompts = [];
+        } else if (
+          nextInjectedPrompts.length === 0 &&
+          tab.queuedPrompts.length > 0 &&
+          tab.chat.pending.length === 0 &&
+          chat.pending.length === 0 &&
+          state.guard?.canLaunch
+        ) {
+          const [nextPrompt, ...restQueue] = tab.queuedPrompts;
+          nextQueuedPrompts = restQueue;
+          queuedToSend.push({ tabId, prompt: nextPrompt });
+        }
+      }
+      if (event.kind === "exit" && nextInjectedPrompts.length > 0) {
+        nextQueuedPrompts = [...nextInjectedPrompts, ...nextQueuedPrompts];
+        nextInjectedPrompts = [];
+      }
+      tabs[tabId] = {
+        ...tab,
+        chat,
+        queuedPrompts: nextQueuedPrompts,
+        injectedPrompts: nextInjectedPrompts,
+        live: event.kind === "exit" ? false : tab.live,
+        ...(event.kind === "exit" ? { startingPrompt: null } : {}),
+        unread: nextUnread,
+        lastError: nextLastError,
+      };
+    }
+
+    if (rateLimitsChanged) {
+      saveRateLimits(nextRateLimits);
+    }
+    if (initModelCacheChanged) {
+      saveInitModelCache(initModelCache);
+    }
+
+    return {
+      tabs,
+      ...(sideChatsChanged ? { sideChats } : {}),
+      ...(rateLimitsChanged ? { rateLimits: nextRateLimits } : {}),
+      ...(initModelCacheChanged ? { initModelCache } : {}),
+      lastInit,
+      ...(authOk ? { authLoggedIn: true } : {}),
+    };
+  });
+
+  if (shouldRefreshSessions) {
+    scheduleSessionRefresh();
+  }
+  for (const item of queuedToSend) {
+    void sendQueuedPrompt(item.tabId, item.prompt, true);
+  }
+}
+
+function scheduleSessionRefresh() {
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    void useApp.getState().refreshSessions();
+  }, 400);
+}
+
+function newTabId(): string {
+  return `tab-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function makeAttachmentId(prefix = "att"): string {
+  return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function projectNameOf(cwd: string): string {
+  const name = cwd.split("/").filter(Boolean).pop();
+  return name ?? DEFAULT_PATH_NAME;
+}
+
+function defaultNewChatModelAndEffort(state: {
+  lastInit: InitResponse | null;
+  initModelCache: Record<string, CachedModelInit>;
+  provider: ProviderState | null;
+  settings: Settings;
+  recentModelPrefs: Record<string, RecentModelPref>;
+}): { model: string | null; effort: string | null } {
+  const models = resolveCatalogModels({
+    lastInit: state.lastInit,
+    initModelCache: state.initModelCache,
+    provider: state.provider,
+  });
+  return resolveNewChatModelAndEffort({
+    settings: state.settings,
+    recentModelPrefs: state.recentModelPrefs,
+    provider: state.provider,
+    models,
+  });
+}
+
+function syncSingleUntouchedTab(
+  tab: TabState,
+  model: string | null,
+  effort: string | null,
+  forceResetTouched: boolean,
+): TabState | null {
+  if (!isUntouchedNewChat(tab)) return null;
+  if (!forceResetTouched && (tab.modelTouched || tab.effortTouched)) return null;
+  if (
+    tab.model !== model ||
+    tab.effort !== effort ||
+    (forceResetTouched && (tab.modelTouched || tab.effortTouched))
+  ) {
+    return {
+      ...tab,
+      model,
+      effort,
+      modelTouched: false,
+      effortTouched: false,
+    };
+  }
+  return null;
+}
+
+function syncUntouchedTabsForProvider(
+  state: AppState,
+  provider: ProviderState | null,
+  lastInit: InitResponse | null,
+  forceResetTouched: boolean,
+): { tabs?: Record<string, TabState>; welcomeTab?: TabState } {
+  const { model, effort } = defaultNewChatModelAndEffort({
+    lastInit,
+    initModelCache: state.initModelCache,
+    provider,
+    settings: state.settings,
+    recentModelPrefs: state.recentModelPrefs,
+  });
+  let tabsChanged = false;
+  const nextTabs: Record<string, TabState> = { ...state.tabs };
+  for (const [id, tab] of Object.entries(state.tabs)) {
+    const updated = syncSingleUntouchedTab(tab, model, effort, forceResetTouched);
+    if (updated) {
+      nextTabs[id] = updated;
+      tabsChanged = true;
+    }
+  }
+  const nextWelcome = syncSingleUntouchedTab(state.welcomeTab, model, effort, forceResetTouched);
+  return {
+    ...(tabsChanged ? { tabs: nextTabs } : {}),
+    ...(nextWelcome ? { welcomeTab: nextWelcome } : {}),
+  };
+}
+
+function resolveDefaultWelcomeCwd(
+  recentProjects: string[],
+  managedProjects: string[],
+  sessions: SessionSummary[],
+): string {
+  return recentProjects[0] ?? managedProjects[0] ?? sessions[0]?.cwd ?? "";
+}
+
+function makeTab(
+  overrides: Partial<TabState> & Pick<TabState, "id" | "cwd">,
+  settings: Settings,
+  defaults?: { model: string | null; effort: string | null },
+): TabState {
+  const mode = overrides.mode ?? settings.defaultMode;
+  return {
+    projectName: projectNameOf(overrides.cwd),
+    title: null,
+    mode,
+    model: defaults ? defaults.model : settings.defaultModel,
+    effort: defaults ? defaults.effort : settings.defaultEffort,
+    modelTouched: false,
+    effortTouched: false,
+    worktree: null,
+    queuedPrompts: [],
+    injectedPrompts: [],
+    startingPrompt: null,
+    live: false,
+    lastActiveAt: Date.now(),
+    draft: "",
+    segments: [],
+    attachments: [],
+    images: [],
+    unread: false,
+    lastError: false,
+    chat: createChatState({
+      cwd: overrides.cwd,
+      cliMode: mode === "bypass" ? "default" : mode,
+    }),
+    ...overrides,
+  };
+}
+
+function newCommitGenProcessId(): string {
+  return `${COMMIT_GEN_PREFIX}${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function isEphemeralProcessId(tabId: string): boolean {
+  return tabId.startsWith(COMMIT_GEN_PREFIX);
+}
+
+function extractFinalAssistantText(chat: ChatState): string {
+  for (let i = chat.items.length - 1; i >= 0; i -= 1) {
+    const item = chat.items[i];
+    if (item.kind !== "assistant") continue;
+    const texts = item.blocks
+      .filter((block): block is Extract<typeof block, { kind: "text" }> => block.kind === "text")
+      .map((block) => block.text)
+      .filter((text) => text.trim().length > 0);
+    if (texts.length > 0) {
+      return texts.join("\n").trim();
+    }
+  }
+  return "";
+}
+
+function newSideChatId(): string {
+  return `sc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function sideChatProcessId(mainId: string, threadId: string): string {
+  return `${BTW_PREFIX}${mainId}:${threadId}`;
+}
+
+function parseSideChatProcessId(tabId: string): { mainId: string; threadId: string } | null {
+  if (!tabId.startsWith(BTW_PREFIX) || isEphemeralProcessId(tabId)) return null;
+  const rest = tabId.slice(BTW_PREFIX.length);
+  const sep = rest.indexOf(":");
+  if (sep <= 0 || sep >= rest.length - 1) return null;
+  return { mainId: rest.slice(0, sep), threadId: rest.slice(sep + 1) };
+}
+
+function defaultSideChatTitle(index = 1): string {
+  return index <= 1 ? "侧边聊天" : `侧边聊天 ${index}`;
+}
+
+function isDefaultSideChatTitle(title: string): boolean {
+  return title === "侧边聊天" || /^侧边聊天 \d+$/.test(title);
+}
+
+function nextSideChatIndex(threads: SideChatThread[]): number {
+  const used = new Set(threads.map((t) => t.title));
+  if (!used.has("侧边聊天")) return 1;
+  let idx = 2;
+  while (used.has(`侧边聊天 ${idx}`)) idx += 1;
+  return idx;
+}
+
+function makeSideChatThread(cwd?: string, index = 1): SideChatThread {
+  return {
+    id: newSideChatId(),
+    title: defaultSideChatTitle(index),
+    live: false,
+    draft: "",
+    chat: createChatState(cwd ? { cwd } : {}),
+  };
+}
+
+function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> = {}): SideChatPanelState {
+  const first = makeSideChatThread(cwd, 1);
+  return {
+    open: false,
+    fullscreen: false,
+    activeId: first.id,
+    threads: [first],
+    ...overrides,
+  };
+}
+
+function ensurePanelHasThread(panel: SideChatPanelState, cwd?: string): SideChatPanelState {
+  if (panel.threads.length > 0) {
+    const validActive = panel.threads.some((t) => t.id === panel.activeId)
+      ? panel.activeId
+      : panel.threads[0].id;
+    return validActive === panel.activeId ? panel : { ...panel, activeId: validActive };
+  }
+  const first = makeSideChatThread(cwd, 1);
+  return { ...panel, threads: [first], activeId: first.id };
+}
+
+function withTab(state: AppState, tabId: string, patch: (tab: TabState) => TabState): Partial<AppState> {
+  const tab = state.tabs[tabId];
+  if (!tab) return {};
+  return { tabs: { ...state.tabs, [tabId]: patch(tab) } };
+}
+
+function withActiveOrWelcomeTab(state: AppState, patch: (tab: TabState) => TabState): Partial<AppState> {
+  if (state.activeTabId) {
+    return withTab(state, state.activeTabId, patch);
+  }
+  return { welcomeTab: patch(state.welcomeTab) };
+}
+
+function newRightTabId(prefix: "sc" | "rev" | "launch"): string {
+  return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+}
+
+function rightTabForThread(thread: SideChatThread): RightWorkbenchTab {
+  return {
+    id: `rt-${thread.id}`,
+    kind: "side_chat",
+    title: thread.title,
+    threadId: thread.id,
+  };
+}
+
+function ensurePanels(
+  state: AppState,
+  mainTabId: string,
+): { sidePanel: SideChatPanelState; rightPanel: RightPanelState; cwd?: string } {
+  const cwd = state.tabs[mainTabId]?.cwd;
+  let sidePanel = state.sideChats[mainTabId];
+  let rightPanel = state.rightPanels[mainTabId];
+
+  if (!sidePanel) {
+    sidePanel = {
+      open: rightPanel?.open ?? false,
+      fullscreen: rightPanel?.fullscreen ?? false,
+      activeId: "",
+      threads: [],
+    };
+  } else if (sidePanel.threads.length > 0) {
+    const validActive = sidePanel.threads.some((t) => t.id === sidePanel.activeId)
+      ? sidePanel.activeId
+      : sidePanel.threads[0].id;
+    if (validActive !== sidePanel.activeId) {
+      sidePanel = { ...sidePanel, activeId: validActive };
+    }
+  } else if (sidePanel.activeId !== "") {
+    sidePanel = { ...sidePanel, activeId: "" };
+  }
+
+  if (!rightPanel) {
+    const tabs = sidePanel.threads.map(rightTabForThread);
+    const activeRt = tabs.find((rt) => rt.threadId === sidePanel.activeId)?.id ?? tabs[0]?.id ?? "";
+    rightPanel = {
+      open: sidePanel.open,
+      fullscreen: sidePanel.fullscreen,
+      fullscreenMainActive: false,
+      activeId: activeRt,
+      tabs,
+    };
+  } else {
+    const normalizedActive =
+      rightPanel.tabs.length > 0 && !rightPanel.tabs.some((t) => t.id === rightPanel.activeId)
+        ? rightPanel.tabs[0].id
+        : rightPanel.activeId;
+    if (normalizedActive !== rightPanel.activeId || typeof rightPanel.fullscreenMainActive !== "boolean") {
+      rightPanel = {
+        ...rightPanel,
+        activeId: normalizedActive,
+        fullscreenMainActive: Boolean(rightPanel.fullscreenMainActive),
+      };
+    }
+  }
+
+  return { sidePanel, rightPanel, cwd };
+}
+
+function withPanels(
+  state: AppState,
+  mainTabId: string,
+  updater: (
+    sidePanel: SideChatPanelState,
+    rightPanel: RightPanelState,
+    cwd?: string,
+  ) => { sidePanel: SideChatPanelState; rightPanel: RightPanelState },
+): Partial<AppState> {
+  const initial = ensurePanels(state, mainTabId);
+  const next = updater(initial.sidePanel, initial.rightPanel, initial.cwd);
+  return {
+    sideChats: { ...state.sideChats, [mainTabId]: next.sidePanel },
+    rightPanels: { ...state.rightPanels, [mainTabId]: next.rightPanel },
+  };
+}
+
+function ensureRightPanelHasTab(
+  sidePanel: SideChatPanelState,
+  rightPanel: RightPanelState,
+): { sidePanel: SideChatPanelState; rightPanel: RightPanelState } {
+  if (rightPanel.tabs.length > 0) {
+    const activeId = rightPanel.tabs.some((t) => t.id === rightPanel.activeId)
+      ? rightPanel.activeId
+      : rightPanel.tabs[0].id;
+    return {
+      sidePanel,
+      rightPanel: activeId === rightPanel.activeId ? rightPanel : { ...rightPanel, activeId },
+    };
+  }
+  const launcherTab: RightWorkbenchTab = {
+    id: newRightTabId("launch"),
+    kind: "launcher",
+    title: "新建标签",
+  };
+  return {
+    sidePanel,
+    rightPanel: { ...rightPanel, activeId: launcherTab.id, tabs: [launcherTab] },
+  };
+}
+
+function withSideChatPanel(
+  state: AppState,
+  mainTabId: string,
+  patch: (panel: SideChatPanelState, cwd?: string) => SideChatPanelState,
+): Partial<AppState> {
+  const cwd = state.tabs[mainTabId]?.cwd;
+  const existing = state.sideChats[mainTabId] ?? makeSideChatPanel(cwd);
+  return { sideChats: { ...state.sideChats, [mainTabId]: patch(existing, cwd) } };
+}
+
+function withSideChatThread(
+  state: AppState,
+  mainTabId: string,
+  threadId: string | undefined,
+  patch: (thread: SideChatThread) => SideChatThread,
+): Partial<AppState> {
+  return withSideChatPanel(state, mainTabId, (panel, cwd) => {
+    const ready = ensurePanelHasThread(panel, cwd);
+    const targetId = threadId ?? ready.activeId;
+    const idx = ready.threads.findIndex((t) => t.id === targetId);
+    if (idx < 0) return ready;
+    const threads = ready.threads.slice();
+    threads[idx] = patch(threads[idx]);
+    return { ...ready, threads };
+  });
+}
+
+function dispatchLocal(tabId: string, action: LocalAction) {
+  useApp.setState((state) =>
+    withTab(state, tabId, (tab) => ({ ...tab, chat: reduceChat(tab.chat, action, Date.now()) })),
+  );
+}
+
+function dispatchSideChatLocal(mainTabId: string, threadId: string, action: LocalAction) {
+  useApp.setState((state) =>
+    withSideChatThread(state, mainTabId, threadId, (thread) => ({
+      ...thread,
+      chat: reduceChat(thread.chat, action, Date.now()),
+    })),
+  );
+}
+
+function notice(tabId: string, text: string, level: "info" | "warn" | "error" = "error") {
+  dispatchLocal(tabId, { kind: "local_notice", level, text });
+}
+
+function errorText(error: unknown): string {
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as { message: unknown }).message);
+  }
+  return String(error);
+}
+
+function liveTabs(state: AppState): TabState[] {
+  return Object.values(state.tabs).filter((tab) => tab.live);
+}
+
+function fallbackFileMeta(path: string): FileMeta {
+  const name = path.split("/").filter(Boolean).pop() ?? path;
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+  const imageMedia: Record<string, string> = {
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+  };
+  const isRaster = ext in imageMedia;
+  const fileKind: AttachmentKind =
+    isRaster || ["svg", "bmp", "ico"].includes(ext)
+      ? "image"
+      : ["mp4", "mov", "webm", "mkv", "avi", "m4v"].includes(ext)
+        ? "video"
+        : ["rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "c", "cpp", "h", "hpp", "css", "scss", "html", "json", "toml", "yaml", "yml", "sh", "zsh", "sql"].includes(ext)
+          ? "code"
+          : ["md", "mdx", "txt", "pdf", "doc", "docx", "csv", "log"].includes(ext)
+            ? "doc"
+            : "file";
+  return {
+    path,
+    name,
+    size: 0,
+    isImage: isRaster,
+    mediaType: imageMedia[ext] ?? null,
+    fileKind,
+  };
+}
+
+function firstUserTitle(tab: TabState): string | null {
+  const first = tab.chat.items.find((item) => item.kind === "user");
+  return first?.kind === "user" && first.text ? first.text.slice(0, 40) : null;
+}
+
+function settleClonedItems(items: Item[]): Item[] {
+  return items.map((item) => {
+    if (item.kind !== "assistant") return item;
+    return {
+      ...item,
+      blocks: item.blocks.map((block) => {
+        if (block.kind === "tool" && (block.status === "streaming" || block.status === "running")) {
+          return { ...block, status: "interrupted" as const };
+        }
+        if (block.kind === "thinking" && !block.done) {
+          return { ...block, done: true };
+        }
+        return block;
+      }),
+    };
+  });
+}
+
+function toggleInList(list: string[], key: string): string[] {
+  return list.includes(key) ? list.filter((item) => item !== key) : [...list, key];
+}
+
+export const useApp = create<AppState>((set, get) => {
+  const updateWorkspace = (updater: (prev: WorkspaceMeta) => WorkspaceMeta) => {
+    set((state) => {
+      const next = updater(state.workspace);
+      saveWorkspaceMeta(next);
+      return { workspace: next };
+    });
+  };
+
+  const deleteArchivedOne = async (key: string, silentSuccess: boolean): Promise<boolean> => {
+    const initial = get();
+    if (!initial.workspace.archivedIds.includes(key)) return false;
+
+    const matchingTab = Object.values(initial.tabs).find((t) => t.chat.sessionId === key || t.id === key);
+    const matchingSession = initial.sessions.find(
+      (s) => s.id === key || (matchingTab?.chat.sessionId !== undefined && s.id === matchingTab.chat.sessionId),
+    );
+
+    const hasLiveSideChat = matchingTab
+      ? Boolean(initial.sideChats[matchingTab.id]?.threads.some((t) => t.live))
+      : false;
+    if (matchingTab && (matchingTab.live || hasLiveSideChat)) {
+      await get().stopProcess(matchingTab.id);
+    }
+
+    const latestTab = matchingTab ? get().tabs[matchingTab.id] : undefined;
+    const sessionId = matchingSession?.id ?? latestTab?.chat.sessionId ?? matchingTab?.chat.sessionId ?? null;
+    if (sessionId) {
+      try {
+        await bridge.deleteSession(sessionId);
+      } catch (error) {
+        get().showToast(`删除会话失败：${errorText(error)}`, "error");
+        return false;
+      }
+    }
+
+    const keysToRemove = new Set<string>([key]);
+    if (matchingTab) keysToRemove.add(matchingTab.id);
+    if (sessionId) keysToRemove.add(sessionId);
+
+    set((state) => {
+      const nextTabs = { ...state.tabs };
+      const nextSideChats = { ...state.sideChats };
+      const nextRightPanels = { ...state.rightPanels };
+      if (matchingTab) {
+        delete nextTabs[matchingTab.id];
+        delete nextSideChats[matchingTab.id];
+        delete nextRightPanels[matchingTab.id];
+      }
+
+      const nextAliases = { ...state.workspace.sessionAliases };
+      for (const removeKey of keysToRemove) {
+        delete nextAliases[removeKey];
+      }
+      const nextWorkspace: WorkspaceMeta = {
+        ...state.workspace,
+        archivedIds: state.workspace.archivedIds.filter((k) => !keysToRemove.has(k)),
+        pinnedIds: state.workspace.pinnedIds.filter((k) => !keysToRemove.has(k)),
+        manualOrder: state.workspace.manualOrder.filter((k) => !keysToRemove.has(k)),
+        sessionAliases: nextAliases,
+      };
+      saveWorkspaceMeta(nextWorkspace);
+
+      let nextActiveTabId = state.activeTabId;
+      if (matchingTab && state.activeTabId === matchingTab.id) {
+        const archivedSet = new Set(nextWorkspace.archivedIds);
+        const candidates = Object.values(nextTabs)
+          .filter((t) => !archivedSet.has(t.id) && !(t.chat.sessionId && archivedSet.has(t.chat.sessionId)))
+          .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+        nextActiveTabId = candidates[0]?.id ?? null;
+      }
+
+      const nextSessions = sessionId
+        ? state.sessions.filter((s) => s.id !== sessionId)
+        : state.sessions;
+
+      return {
+        tabs: nextTabs,
+        sideChats: nextSideChats,
+        rightPanels: nextRightPanels,
+        activeTabId: nextActiveTabId,
+        sessions: nextSessions,
+        workspace: nextWorkspace,
+      };
+    });
+
+    if (!silentSuccess) {
+      get().showToast("已永久删除会话", "info");
+    }
+    return true;
+  };
+
+  const promoteWelcomeTab = (cwdOverride?: string): string | null => {
+    const state = get();
+    const welcome = state.welcomeTab;
+    const cwd = (cwdOverride ?? welcome.cwd).trim();
+    if (!cwd) return null;
+
+    const id = newTabId();
+    const now = Date.now();
+    const cliMode = welcome.mode === "bypass" ? "default" : welcome.mode;
+    const promotedTab: TabState = {
+      ...welcome,
+      id,
+      cwd,
+      projectName: projectNameOf(cwd),
+      lastActiveAt: now,
+      chat: {
+        ...welcome.chat,
+        cwd,
+        cliMode,
+      },
+    };
+    const nextDefaults = defaultNewChatModelAndEffort(state);
+    const resetWelcome = makeTab(
+      { id: WELCOME_TAB_ID, cwd },
+      state.settings,
+      nextDefaults,
+    );
+
+    set((prev) => ({
+      tabs: { ...prev.tabs, [id]: promotedTab },
+      activeTabId: id,
+      welcomeTab: resetWelcome,
+      recentProjects: rememberProject(prev.recentProjects, cwd),
+    }));
+    if (get().authLoggedIn === null && get().guard?.canLaunch) {
+      void get().checkAuth(cwd);
+    }
+    return id;
+  };
+
+  const initialSettings = loadSettings();
+  const initialWorkspace = loadWorkspaceMeta();
+  const initialRecentProjects = loadRecentProjects();
+  const initialInitModelCache = loadInitModelCache();
+  const initialRecentModelPrefs = loadRecentModelPrefs();
+  const initialWelcomeCwd = resolveDefaultWelcomeCwd(
+    initialRecentProjects,
+    initialWorkspace.managedProjects,
+    [],
+  );
+  const initialWelcomeDefaults = defaultNewChatModelAndEffort({
+    lastInit: null,
+    initModelCache: initialInitModelCache,
+    provider: null,
+    settings: initialSettings,
+    recentModelPrefs: initialRecentModelPrefs,
+  });
+
+  return {
+    guard: null,
+    guardReceivedAt: 0,
+    cliVersion: null,
+    authLoggedIn: null,
+    sessions: [],
+    tabs: {},
+    welcomeTab: makeTab(
+      { id: WELCOME_TAB_ID, cwd: initialWelcomeCwd },
+      initialSettings,
+      initialWelcomeDefaults,
+    ),
+    sideChats: {},
+    rightPanels: {},
+    activeTabId: null,
+    lastInit: null,
+    initModelCache: initialInitModelCache,
+    recentModelPrefs: initialRecentModelPrefs,
+    extensions: null,
+    settings: initialSettings,
+    workspace: initialWorkspace,
+    rateLimits: loadRateLimits(),
+    recentProjects: initialRecentProjects,
+    settingsOpen: false,
+    provider: null,
+    providerOpen: false,
+    providerView: null,
+    toast: null,
+    booted: false,
+
+    boot: async () => {
+      const { settings } = get();
+      applyTheme(settings.theme);
+      await bridge.onSessionEvent((payload) => {
+        if (isEphemeralProcessId(payload.tabId)) return;
+        eventQueue.push(payload);
+        scheduleFlush();
+      });
+      await bridge.onGuardStatus((status) => {
+        const shouldFetchVersion = status.reachable && get().cliVersion === null;
+        set({
+          guard: status,
+          guardReceivedAt: Date.now(),
+          ...(status.reachable ? {} : { cliVersion: null }),
+        });
+        if (shouldFetchVersion) void get().refreshCliVersion();
+      });
+      await get().refreshGuard();
+      await get().refreshSessions();
+      void get().refreshProvider();
+      void get().refreshExtensions();
+      set({ booted: true });
+    },
+
+    refreshGuard: async () => {
+      try {
+        const status = await bridge.guardStatus();
+        set({ guard: status, guardReceivedAt: Date.now() });
+        if (status.reachable) {
+          void get().refreshCliVersion();
+        } else {
+          set({ cliVersion: null });
+        }
+      } catch {
+        set({ guard: null, cliVersion: null });
+      }
+    },
+
+    refreshCliVersion: async (cwd) => {
+      if (!get().guard?.reachable) {
+        set({ cliVersion: null });
+        return;
+      }
+      const activeId = get().activeTabId;
+      const targetCwd =
+        cwd !== undefined
+          ? (cwd ?? "")
+          : (activeId
+              ? get().tabs[activeId]?.cwd ?? ""
+              : get().welcomeTab.cwd || get().recentProjects[0] || "");
+      try {
+        const version = await bridge.cliVersion(targetCwd);
+        set({ cliVersion: version });
+      } catch {
+        // preserve existing cliVersion on transient errors
+      }
+    },
+
+    refreshSessions: async () => {
+      try {
+        const sessions = await bridge.listSessions();
+        set((state) => {
+          const autoCwd = !state.welcomeTab.cwd
+            ? resolveDefaultWelcomeCwd(
+                state.recentProjects,
+                state.workspace.managedProjects,
+                sessions,
+              )
+            : "";
+          return {
+            sessions,
+            ...(autoCwd
+              ? {
+                  welcomeTab: {
+                    ...state.welcomeTab,
+                    cwd: autoCwd,
+                    projectName: projectNameOf(autoCwd),
+                    chat: { ...state.welcomeTab.chat, cwd: autoCwd },
+                  },
+                }
+              : {}),
+          };
+        });
+      } catch {
+        set({ sessions: [] });
+      }
+    },
+
+    refreshExtensions: async (cwd) => {
+      const targetCwd =
+        cwd !== undefined
+          ? cwd
+          : (get().activeTabId
+              ? get().tabs[get().activeTabId!]?.cwd ?? null
+              : get().welcomeTab.cwd || null);
+      try {
+        set({ extensions: await bridge.listExtensions(targetCwd) });
+      } catch {
+        // preserve existing extensions snapshot on transient errors
+      }
+    },
+
+    checkAuth: async (cwd) => {
+      try {
+        const status = await bridge.cliAuthStatus(cwd);
+        set({ authLoggedIn: status.loggedIn });
+      } catch {
+        set({ authLoggedIn: null });
+      }
+    },
+
+    refreshProvider: async () => {
+      try {
+        const provider = await bridge.providerState();
+        set((state) => {
+          const synced = syncUntouchedTabsForProvider(state, provider, state.lastInit, false);
+          return {
+            provider,
+            ...synced,
+          };
+        });
+      } catch {
+        set({ provider: null });
+      }
+    },
+
+    openProvider: (view) => {
+      set({ providerOpen: true, providerView: view ?? null });
+      void get().refreshProvider();
+    },
+
+    closeProvider: () => set({ providerOpen: false, providerView: null }),
+
+    saveProfile: async (input) => {
+      const provider = await bridge.providerSaveProfile(input);
+      set({ provider });
+      return provider;
+    },
+
+    deleteProfile: async (id) => {
+      const provider = await bridge.providerDeleteProfile(id);
+      set({ provider });
+      return provider;
+    },
+
+    applyProvider: async (id) => {
+      const stopped = await stopLiveTabs();
+      const result = await bridge.providerApply(id);
+      for (const tabId of stopped) {
+        notice(tabId, "模型来源已切换，下一条消息以新配置续接", "info");
+      }
+      set((state) => {
+        const synced = syncUntouchedTabsForProvider(state, result.state, null, true);
+        return {
+          provider: result.state,
+          authLoggedIn: null,
+          lastInit: null,
+          ...synced,
+        };
+      });
+      return result;
+    },
+
+    restoreProvider: async () => {
+      const stopped = await stopLiveTabs();
+      const result = await bridge.providerRestore();
+      for (const tabId of stopped) {
+        notice(tabId, "模型来源已切换，下一条消息以新配置续接", "info");
+      }
+      set((state) => {
+        const synced = syncUntouchedTabsForProvider(state, result.state, null, true);
+        return {
+          provider: result.state,
+          authLoggedIn: null,
+          lastInit: null,
+          ...synced,
+        };
+      });
+      return result;
+    },
+
+    newChat: (cwd, options) => {
+      const state = get();
+      const requestedWorktree = options?.worktree !== undefined ? options.worktree : null;
+      const isReusable = (tab: TabState): boolean =>
+        tab.cwd === cwd &&
+        (tab.worktree ?? null) === requestedWorktree &&
+        !state.workspace.archivedIds.includes(tab.id) &&
+        !tab.live &&
+        !tab.chat.sessionId &&
+        tab.chat.items.length === 0 &&
+        !tab.startingPrompt &&
+        tab.chat.status !== "starting" &&
+        tab.chat.status !== "running" &&
+        tab.injectedPrompts.length === 0 &&
+        !tab.draft.trim() &&
+        tab.attachments.length === 0 &&
+        tab.images.length === 0;
+
+      const activeCandidate = state.activeTabId ? state.tabs[state.activeTabId] : undefined;
+      const existing =
+        (activeCandidate && isReusable(activeCandidate) ? activeCandidate : undefined) ??
+        Object.values(state.tabs)
+          .filter(isReusable)
+          .sort((a, b) => b.lastActiveAt - a.lastActiveAt)[0];
+
+      if (existing) {
+        const now = Date.now();
+        set((prev) => ({
+          activeTabId: existing.id,
+          recentProjects: rememberProject(prev.recentProjects, cwd),
+          ...withTab(prev, existing.id, (t) => ({ ...t, lastActiveAt: now, unread: false })),
+          ...(prev.rightPanels[existing.id]?.fullscreen === true
+            ? withPanels(prev, existing.id, (sidePanel, rightPanel) => ({
+                sidePanel,
+                rightPanel: { ...rightPanel, fullscreenMainActive: true },
+              }))
+            : {}),
+        }));
+        void get().refreshExtensions(cwd);
+        if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+        return;
+      }
+
+      const id = newTabId();
+      const defaults = defaultNewChatModelAndEffort(state);
+      const tab = makeTab(
+        { id, cwd, worktree: requestedWorktree },
+        state.settings,
+        defaults,
+      );
+      set((prev) => ({
+        tabs: { ...prev.tabs, [id]: tab },
+        activeTabId: id,
+        recentProjects: rememberProject(prev.recentProjects, cwd),
+      }));
+      void get().refreshExtensions(cwd);
+      if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+    },
+
+    setWelcomeCwd: (cwd) => {
+      const clean = cwd.trim();
+      set((state) => ({
+        welcomeTab: {
+          ...state.welcomeTab,
+          cwd: clean,
+          projectName: projectNameOf(clean),
+          chat: { ...state.welcomeTab.chat, cwd: clean },
+        },
+      }));
+      void get().refreshExtensions(clean || null);
+    },
+
+    openSession: async (summary) => {
+      const existing = Object.values(get().tabs).find((tab) => tab.chat.sessionId === summary.id);
+      if (existing) {
+        get().selectTab(existing.id);
+        return;
+      }
+      if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(summary.cwd);
+      try {
+        const loaded = await bridge.loadSession(summary.path);
+        const id = newTabId();
+        const cwd = loaded.cwd || summary.cwd;
+        const state = get();
+        const defaults = defaultNewChatModelAndEffort(state);
+        const tab = makeTab({ id, cwd, title: summary.title }, state.settings, defaults);
+        const chat = reduceChat(
+          createChatState({ cwd }),
+          { kind: "local_history", sessionId: loaded.sessionId, cwd, truncated: loaded.truncated, lines: loaded.lines },
+          Date.now(),
+        );
+        set((state) => ({
+          tabs: { ...state.tabs, [id]: { ...tab, chat, lastActiveAt: Date.now() } },
+          activeTabId: id,
+          recentProjects: rememberProject(state.recentProjects, cwd),
+        }));
+        void get().refreshExtensions(cwd);
+      } catch (error) {
+        const id = get().activeTabId;
+        if (id) notice(id, `无法打开会话：${errorText(error)}`);
+      }
+    },
+
+    selectTab: (tabId) => {
+      const target = get().tabs[tabId];
+      set((state) => {
+        const isAlreadyActive = state.activeTabId === tabId;
+        const isFullscreen =
+          state.rightPanels[tabId]?.open === true && state.rightPanels[tabId]?.fullscreen === true;
+        return {
+          activeTabId: tabId,
+          ...withTab(state, tabId, (tab) => ({ ...tab, lastActiveAt: Date.now(), unread: false })),
+          ...(isAlreadyActive && isFullscreen
+            ? withPanels(state, tabId, (sidePanel, rightPanel) => ({
+                sidePanel,
+                rightPanel: { ...rightPanel, fullscreenMainActive: true },
+              }))
+            : {}),
+        };
+      });
+      if (target) void get().refreshExtensions(target.cwd);
+    },
+
+    setDraft: (text) => {
+      set((state) =>
+        withActiveOrWelcomeTab(state, (tab) => ({
+          ...tab,
+          draft: text,
+          segments: textToSegments(text),
+        })),
+      );
+    },
+
+    setDraftSegments: (segments) => {
+      set((state) =>
+        withActiveOrWelcomeTab(state, (tab) => ({
+          ...tab,
+          segments,
+          draft: segmentsToPlainText(segments),
+        })),
+      );
+    },
+
+    addImages: (images) => {
+      if (images.length === 0) return;
+      set((state) =>
+        withActiveOrWelcomeTab(state, (tab) => {
+          const incoming: AttachmentItem[] = images.map((img, idx) => ({
+            id: img.id,
+            kind: "image",
+            index: idx + 1,
+            name: `图片 ${idx + 1}`,
+            mediaType: img.mediaType,
+            data: img.data,
+          }));
+          const attachments = normalizeAttachments(tab.attachments, incoming);
+          return {
+            ...tab,
+            attachments,
+            images: attachmentsToUserImages(attachments),
+          };
+        }),
+      );
+    },
+
+    removeImage: (imageId) => {
+      get().removeAttachment(imageId);
+    },
+
+    addAttachments: (items) => {
+      if (items.length === 0) return;
+      set((state) =>
+        withActiveOrWelcomeTab(state, (tab) => {
+          const attachments = normalizeAttachments(tab.attachments, items);
+          return {
+            ...tab,
+            attachments,
+            images: attachmentsToUserImages(attachments),
+          };
+        }),
+      );
+    },
+
+    addFilePaths: async (paths) => {
+      if (paths.length === 0) return;
+      const built: AttachmentItem[] = [];
+      for (const path of paths) {
+        let meta: FileMeta;
+        try {
+          meta = await bridge.inspectFile(path);
+        } catch {
+          meta = fallbackFileMeta(path);
+        }
+        let mediaType = meta.mediaType ?? undefined;
+        let data: string | undefined;
+        if (meta.isImage) {
+          try {
+            const img = await bridge.readImageFile(path);
+            mediaType = img.mediaType;
+            data = img.data;
+          } catch {
+            // keep path-based image attachment when local bytes cannot be read (e.g. browser preview)
+          }
+        }
+        built.push({
+          id: makeAttachmentId(),
+          kind: meta.fileKind,
+          index: 1,
+          name: meta.name,
+          path: meta.path,
+          size: meta.size,
+          mediaType,
+          data,
+        });
+      }
+      get().addAttachments(built);
+    },
+
+    removeAttachment: (attachmentId) => {
+      set((state) =>
+        withActiveOrWelcomeTab(state, (tab) => {
+          const attachments = tab.attachments.filter((item) => item.id !== attachmentId);
+          const segments = tab.segments.filter(
+            (segment) => !(segment.type === "mention" && segment.attachmentId === attachmentId),
+          );
+          return {
+            ...tab,
+            attachments,
+            images: attachmentsToUserImages(attachments),
+            segments,
+            draft: segmentsToPlainText(segments),
+          };
+        }),
+      );
+    },
+
+    enqueuePrompt: (text, tabId) => {
+      const targetId = tabId ?? get().activeTabId;
+      const trimmed = text.trim();
+      if (!targetId || !trimmed) return;
+      set((state) =>
+        withTab(state, targetId, (tab) => ({
+          ...tab,
+          queuedPrompts: appendQueuedPrompt(tab.queuedPrompts, trimmed),
+        })),
+      );
+    },
+
+    updateQueuedPrompt: (index, text, tabId) => {
+      const targetId = tabId ?? get().activeTabId;
+      if (!targetId) return;
+      set((state) =>
+        withTab(state, targetId, (tab) => ({
+          ...tab,
+          queuedPrompts: editQueuedPrompt(tab.queuedPrompts, index, text),
+        })),
+      );
+    },
+
+    removeQueuedPrompt: (index, tabId) => {
+      const targetId = tabId ?? get().activeTabId;
+      if (!targetId) return;
+      set((state) =>
+        withTab(state, targetId, (tab) => ({
+          ...tab,
+          queuedPrompts: removeQueuedPromptAt(tab.queuedPrompts, index),
+        })),
+      );
+    },
+
+    clearQueuedPrompts: (tabId) => {
+      const targetId = tabId ?? get().activeTabId;
+      if (!targetId) return;
+      set((state) =>
+        withTab(state, targetId, (tab) => ({
+          ...tab,
+          queuedPrompts: [],
+        })),
+      );
+    },
+
+    steerPrompt: async (text, tabId) => {
+      flushEvents();
+      const targetId = tabId ?? get().activeTabId;
+      const trimmed = text.trim();
+      if (!targetId || !trimmed || !get().guard?.canLaunch) return;
+      const tab = get().tabs[targetId];
+      if (!tab) return;
+
+      const isBusy =
+        tab.chat.status === "running" ||
+        tab.chat.status === "starting" ||
+        tab.chat.pending.length > 0 ||
+        tab.injectedPrompts.length > 0;
+      if (!isBusy) {
+        await sendQueuedPrompt(targetId, trimmed, true);
+        return;
+      }
+
+      if (!tab.live) {
+        set((state) =>
+          withTab(state, targetId, (t) => ({
+            ...t,
+            queuedPrompts: [trimmed, ...t.queuedPrompts],
+          })),
+        );
+        return;
+      }
+
+      set((state) =>
+        withTab(state, targetId, (t) => ({
+          ...t,
+          injectedPrompts: [...t.injectedPrompts, trimmed],
+        })),
+      );
+      try {
+        await bridge.sendUserMessage(targetId, trimmed, []);
+        get().showToast("已发送至 Claude，将在当前步骤完成后生效", "info");
+      } catch (error) {
+        set((state) =>
+          withTab(state, targetId, (t) => {
+            const idx = t.injectedPrompts.lastIndexOf(trimmed);
+            const nextInjected =
+              idx >= 0
+                ? [...t.injectedPrompts.slice(0, idx), ...t.injectedPrompts.slice(idx + 1)]
+                : t.injectedPrompts;
+            return {
+              ...t,
+              injectedPrompts: nextInjected,
+              queuedPrompts: [trimmed, ...t.queuedPrompts],
+            };
+          }),
+        );
+        get().showToast(`无法发送消息：${errorText(error)}`, "error");
+      }
+    },
+
+    sendQueuedNow: async (index, tabId) => {
+      const targetId = tabId ?? get().activeTabId;
+      if (!targetId || !get().guard?.canLaunch) return;
+      const beforeFlush = get().tabs[targetId];
+      if (!beforeFlush) return;
+      const desiredPrompt = beforeFlush.queuedPrompts[index];
+      if (!desiredPrompt) return;
+
+      flushEvents();
+
+      const tab = get().tabs[targetId];
+      if (!tab) return;
+      const currentIndex =
+        tab.queuedPrompts[index] === desiredPrompt
+          ? index
+          : tab.queuedPrompts.indexOf(desiredPrompt);
+      if (currentIndex < 0) return;
+
+      const taken = takeQueuedPromptAt(tab.queuedPrompts, currentIndex);
+      if (!taken) return;
+      set((state) =>
+        withTab(state, targetId, (t) => ({
+          ...t,
+          queuedPrompts: removeQueuedPromptAt(t.queuedPrompts, currentIndex),
+        })),
+      );
+      await get().steerPrompt(taken.prompt, targetId);
+    },
+
+    send: async () => {
+      flushEvents();
+      let state = get();
+      let tabId = state.activeTabId;
+      if (!tabId) {
+        const welcome = state.welcomeTab;
+        const trimmedWelcome = welcome.draft.trim();
+        const isBtwWelcome = /^\/btw(?:\s|$)/.test(trimmedWelcome);
+        const previewPayload = serializeDraftForSend(
+          welcome.segments,
+          welcome.attachments,
+          welcome.cwd,
+        );
+        if (!isBtwWelcome && !previewPayload.text && previewPayload.images.length === 0) {
+          return;
+        }
+        if (!isBtwWelcome && !state.guard?.canLaunch) {
+          return;
+        }
+        let targetCwd = welcome.cwd;
+        if (!targetCwd) {
+          const picked = await bridge.pickDirectory();
+          if (!picked) {
+            get().showToast("请先选择一个项目文件夹", "warn");
+            return;
+          }
+          get().addProject(picked);
+          get().setWelcomeCwd(picked);
+          targetCwd = picked;
+        }
+        const promotedId = promoteWelcomeTab(targetCwd);
+        if (!promotedId) return;
+        state = get();
+        tabId = promotedId;
+      }
+      const tab = tabId ? state.tabs[tabId] : undefined;
+      if (!tab || !tabId) return;
+
+      const trimmedDraft = tab.draft.trim();
+      const btwMatch = trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
+      if (btwMatch) {
+        const queryText = (btwMatch[1] ?? "").trim();
+        set((current) => withTab(current, tabId, (t) => ({ ...t, draft: "", segments: [] })));
+        get().openSideChat(tabId);
+        if (queryText) {
+          if (get().guard?.canLaunch) {
+            await get().sendSideChat(queryText, tabId);
+          } else {
+            get().setSideChatDraft(queryText, tabId);
+          }
+        }
+        return;
+      }
+
+      const { text, images: payloadImages, displayText } = serializeDraftForSend(
+        tab.segments,
+        tab.attachments,
+        tab.cwd,
+      );
+      if (!text && payloadImages.length === 0) return;
+      if (!state.guard?.canLaunch) return;
+      if (
+        tab.chat.status === "running" ||
+        tab.chat.status === "starting" ||
+        tab.injectedPrompts.length > 0
+      ) {
+        if (text && payloadImages.length === 0) {
+          set((current) =>
+            withTab(current, tabId, (t) => ({
+              ...t,
+              draft: "",
+              segments: [],
+              attachments: [],
+              images: [],
+              queuedPrompts: appendQueuedPrompt(t.queuedPrompts, text),
+            })),
+          );
+        }
+        return;
+      }
+      if (tab.chat.pending.length > 0) return;
+
+      const prevDraft = tab.draft;
+      const prevSegments = tab.segments;
+      const prevAttachments = tab.attachments;
+      const prevImages = tab.images;
+      const localImages = attachmentsToUserImages(prevAttachments);
+
+      const optimisticPrompt = !tab.live ? (displayText || prevDraft.trim() || null) : null;
+
+      set((current) =>
+        withTab(current, tabId, (t) => ({
+          ...t,
+          draft: "",
+          segments: [],
+          attachments: [],
+          images: [],
+          lastError: false,
+          startingPrompt: optimisticPrompt,
+        })),
+      );
+
+      if (!tab.live) {
+        const started = await startLiveProcess(tabId);
+        if (!started) {
+          set((current) =>
+            withTab(current, tabId, (t) => ({
+              ...t,
+              draft: prevDraft,
+              segments: prevSegments,
+              attachments: prevAttachments,
+              images: prevImages,
+              startingPrompt: null,
+            })),
+          );
+          return;
+        }
+      }
+      const now = Date.now();
+      set((current) =>
+        withTab(current, tabId, (t) => ({
+          ...t,
+          startingPrompt: null,
+          lastActiveAt: now,
+          chat: reduceChat(
+            t.chat,
+            {
+              kind: "local_user",
+              text: displayText,
+              images: localImages.length > 0 ? localImages : prevImages,
+              ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
+              ...(prevSegments.length > 0 ? { segments: prevSegments } : {}),
+              timestamp: now,
+            },
+            now,
+          ),
+        })),
+      );
+      try {
+        await bridge.sendUserMessage(tabId, text, payloadImages);
+      } catch (error) {
+        notice(tabId, `消息未发出：${errorText(error)}`);
+        dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+        dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+      }
+    },
+
+    stop: async () => {
+      flushEvents();
+      const tabId = get().activeTabId;
+      if (!tabId) return;
+      const tab = get().tabs[tabId];
+      const hadInjected = Boolean(tab && tab.injectedPrompts.length > 0);
+      const isInterruptible = Boolean(
+        tab?.live &&
+          (tab.chat.status === "running" ||
+            tab.chat.status === "starting" ||
+            tab.chat.pending.length > 0 ||
+            hadInjected),
+      );
+      if (!isInterruptible) {
+        if (hadInjected) {
+          set((state) => withTab(state, tabId, (t) => ({ ...t, injectedPrompts: [] })));
+        }
+        dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+        return;
+      }
+      if (hadInjected && tab!.chat.status === "idle" && tab!.chat.pending.length === 0) {
+        set((state) => withTab(state, tabId, (t) => ({ ...t, injectedPrompts: [] })));
+      }
+      dispatchLocal(tabId, { kind: "local_interrupt", active: true });
+      try {
+        await bridge.interrupt(tabId);
+      } catch (error) {
+        dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+        notice(tabId, `无法中断：${errorText(error)}`);
+      }
+    },
+
+    setMode: async (mode) => {
+      const tabId = get().activeTabId;
+      if (!tabId) {
+        set((state) => ({
+          welcomeTab: {
+            ...state.welcomeTab,
+            mode,
+            chat: reduceChat(state.welcomeTab.chat, { kind: "local_mode", mode }, Date.now()),
+          },
+        }));
+        return;
+      }
+      const isLive = Boolean(get().tabs[tabId]?.live);
+      set((state) => withTab(state, tabId, (tab) => ({ ...tab, mode })));
+      if (!isLive) {
+        dispatchLocal(tabId, { kind: "local_mode", mode });
+        return;
+      }
+      try {
+        await bridge.setPermissionMode(tabId, mode);
+        dispatchLocal(tabId, { kind: "local_mode", mode });
+      } catch (error) {
+        notice(tabId, `无法切换权限模式：${errorText(error)}`);
+      }
+    },
+
+    setModel: async (model) => {
+      const tabId = get().activeTabId;
+      if (!tabId) {
+        set((state) => {
+          const currentTab = state.welcomeTab;
+          const nextTab: TabState = { ...currentTab, model, modelTouched: true };
+          const sourceKey = providerSourceKey(state.provider);
+          const recentModelPrefs = {
+            ...state.recentModelPrefs,
+            [sourceKey]: {
+              model,
+              effort: currentTab.effort,
+              updatedAtMs: Date.now(),
+            },
+          };
+          saveRecentModelPrefs(recentModelPrefs);
+          return { welcomeTab: nextTab, recentModelPrefs };
+        });
+        return;
+      }
+      set((state) => {
+        const currentTab = state.tabs[tabId];
+        if (!currentTab) return {};
+        const nextTab: TabState = { ...currentTab, model, modelTouched: true };
+        const tabs = { ...state.tabs, [tabId]: nextTab };
+        if (isUntouchedNewChat(currentTab)) {
+          const sourceKey = providerSourceKey(state.provider);
+          const recentModelPrefs = {
+            ...state.recentModelPrefs,
+            [sourceKey]: {
+              model,
+              effort: currentTab.effort,
+              updatedAtMs: Date.now(),
+            },
+          };
+          saveRecentModelPrefs(recentModelPrefs);
+          return { tabs, recentModelPrefs };
+        }
+        return { tabs };
+      });
+      if (get().tabs[tabId]?.live) {
+        try {
+          await bridge.setModel(tabId, model);
+        } catch (error) {
+          notice(tabId, `无法切换模型：${errorText(error)}`);
+        }
+      }
+    },
+
+    setEffort: async (effort) => {
+      const tabId = get().activeTabId;
+      if (!tabId) {
+        set((state) => {
+          const currentTab = state.welcomeTab;
+          const nextTab: TabState = { ...currentTab, effort, effortTouched: true };
+          const sourceKey = providerSourceKey(state.provider);
+          const recentModelPrefs = {
+            ...state.recentModelPrefs,
+            [sourceKey]: {
+              model: currentTab.model,
+              effort,
+              updatedAtMs: Date.now(),
+            },
+          };
+          saveRecentModelPrefs(recentModelPrefs);
+          return { welcomeTab: nextTab, recentModelPrefs };
+        });
+        return;
+      }
+      set((state) => {
+        const currentTab = state.tabs[tabId];
+        if (!currentTab) return {};
+        const nextTab: TabState = { ...currentTab, effort, effortTouched: true };
+        const tabs = { ...state.tabs, [tabId]: nextTab };
+        if (isUntouchedNewChat(currentTab)) {
+          const sourceKey = providerSourceKey(state.provider);
+          const recentModelPrefs = {
+            ...state.recentModelPrefs,
+            [sourceKey]: {
+              model: currentTab.model,
+              effort,
+              updatedAtMs: Date.now(),
+            },
+          };
+          saveRecentModelPrefs(recentModelPrefs);
+          return { tabs, recentModelPrefs };
+        }
+        return { tabs };
+      });
+      const tab = get().tabs[tabId];
+      if (tab?.live) {
+        dispatchLocal(tabId, { kind: "local_status", status: "exited" });
+        await bridge.stopSession(tabId);
+        set((state) =>
+          withTab(state, tabId, (t) => ({
+            ...t,
+            live: false,
+            queuedPrompts:
+              t.injectedPrompts.length > 0
+                ? [...t.injectedPrompts, ...t.queuedPrompts]
+                : t.queuedPrompts,
+            injectedPrompts: [],
+          })),
+        );
+        notice(tabId, "思考强度将在下一条消息生效（会话以 --resume 续接）", "info");
+      }
+    },
+
+    respond: async (requestId, decision, remember) => {
+      const tabId = get().activeTabId;
+      if (!tabId) return;
+      const request = get().tabs[tabId]?.chat.pending.find((item) => item.requestId === requestId);
+      try {
+        await bridge.respondPermission(tabId, requestId, decision, remember);
+        dispatchLocal(tabId, { kind: "local_resolve", requestId });
+        if (decision.behavior === "deny" && request) {
+          dispatchLocal(tabId, { kind: "local_denied", toolUseId: request.toolUseId });
+        }
+      } catch (error) {
+        notice(tabId, `无法回复权限请求：${errorText(error)}`);
+      }
+    },
+
+    updateSettings: (patch) => {
+      const next = { ...get().settings, ...patch };
+      saveSettings(next);
+      set({ settings: next });
+      if (patch.theme) applyTheme(patch.theme);
+    },
+
+    setSettingsOpen: (open) => set({ settingsOpen: open }),
+
+    notify: (text, level = "error") => {
+      const tabId = get().activeTabId;
+      if (tabId) notice(tabId, text, level);
+    },
+
+    showToast: (text, level = "info") => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      const id = ++toastSeq;
+      set({ toast: { id, text: trimmed, level } });
+      toastTimer = setTimeout(() => {
+        toastTimer = null;
+        set((state) => (state.toast?.id === id ? { toast: null } : {}));
+      }, 2600);
+    },
+
+    dismissToast: () => {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      set({ toast: null });
+    },
+
+    stopProcess: async (tabId) => {
+      const panel = get().sideChats[tabId];
+      if (panel) {
+        const liveThreads = panel.threads.filter((t) => t.live);
+        for (const thread of liveThreads) {
+          dispatchSideChatLocal(tabId, thread.id, { kind: "local_status", status: "exited" });
+          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...t, live: false })));
+          try {
+            await bridge.stopSession(sideChatProcessId(tabId, thread.id));
+          } catch {
+            // ignore secondary side-chat stop errors
+          }
+        }
+      }
+      if (!get().tabs[tabId]?.live) {
+        restoreInjectedPromptsToQueue(tabId);
+        return;
+      }
+      dispatchLocal(tabId, { kind: "local_status", status: "exited" });
+      set((state) =>
+        withTab(state, tabId, (tab) => ({
+          ...tab,
+          live: false,
+          startingPrompt: null,
+          queuedPrompts:
+            tab.injectedPrompts.length > 0
+              ? [...tab.injectedPrompts, ...tab.queuedPrompts]
+              : tab.queuedPrompts,
+          injectedPrompts: [],
+        })),
+      );
+      try {
+        await bridge.stopSession(tabId);
+      } catch (error) {
+        notice(tabId, `无法结束进程：${errorText(error)}`);
+      }
+    },
+
+    toggleSideChat: (tabId) => {
+      get().toggleRightPanel(tabId);
+    },
+
+    openSideChat: (tabId) => {
+      let mainId = tabId ?? get().activeTabId;
+      if (mainId === WELCOME_TAB_ID || !mainId) {
+        const promotedId = promoteWelcomeTab();
+        if (!promotedId) {
+          get().showToast("请先选择一个项目文件夹", "warn");
+          return;
+        }
+        mainId = promotedId;
+      }
+      const mainTab = mainId ? get().tabs[mainId] : undefined;
+      if (!mainId || !mainTab) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
+          const existingSideTab =
+            rightPanel.tabs.find((t) => t.id === rightPanel.activeId && t.kind === "side_chat") ??
+            rightPanel.tabs.find((t) => t.kind === "side_chat");
+          if (existingSideTab && existingSideTab.threadId) {
+            return {
+              sidePanel: { ...sidePanel, open: true, activeId: existingSideTab.threadId },
+              rightPanel: {
+                ...rightPanel,
+                open: true,
+                fullscreenMainActive: false,
+                activeId: existingSideTab.id,
+              },
+            };
+          }
+          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads));
+          const rt = rightTabForThread(thread);
+          const hasLoneLauncher =
+            rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
+          return {
+            sidePanel: {
+              ...sidePanel,
+              open: true,
+              activeId: thread.id,
+              threads: [...sidePanel.threads, thread],
+            },
+            rightPanel: {
+              ...rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: rt.id,
+              tabs: hasLoneLauncher ? [rt] : [...rightPanel.tabs, rt],
+            },
+          };
+        }),
+      );
+    },
+
+    closeSideChat: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => ({
+          sidePanel: { ...sidePanel, open: false, fullscreen: false },
+          rightPanel: {
+            ...rightPanel,
+            open: false,
+            fullscreen: false,
+            fullscreenMainActive: false,
+          },
+        })),
+      );
+    },
+
+    setSideChatFullscreen: (fullscreen, tabId) => {
+      get().setRightPanelFullscreen(fullscreen, tabId);
+    },
+
+    toggleSideChatFullscreen: (tabId) => {
+      get().toggleRightPanelFullscreen(tabId);
+    },
+
+    createSideChatThread: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      const mainTab = mainId ? get().tabs[mainId] : undefined;
+      if (!mainId || !mainTab) return null;
+      const existing = get().sideChats[mainId];
+      const existingThreads = existing ? existing.threads : [];
+      const thread = makeSideChatThread(mainTab.cwd, nextSideChatIndex(existingThreads));
+      const rt = rightTabForThread(thread);
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const hasLoneLauncher =
+            rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
+          return {
+            sidePanel: {
+              ...sidePanel,
+              open: true,
+              activeId: thread.id,
+              threads: [...sidePanel.threads, thread],
+            },
+            rightPanel: {
+              ...rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: rt.id,
+              tabs: hasLoneLauncher ? [rt] : [...rightPanel.tabs, rt],
+            },
+          };
+        }),
+      );
+      return thread.id;
+    },
+
+    selectSideChatThread: (threadId, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          if (!sidePanel.threads.some((t) => t.id === threadId)) {
+            return { sidePanel, rightPanel };
+          }
+          const matchingRt = rightPanel.tabs.find((t) => t.kind === "side_chat" && t.threadId === threadId);
+          return {
+            sidePanel: { ...sidePanel, activeId: threadId },
+            rightPanel: matchingRt
+              ? { ...rightPanel, fullscreenMainActive: false, activeId: matchingRt.id }
+              : rightPanel,
+          };
+        }),
+      );
+    },
+
+    closeSideChatThread: (threadId, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const panels = ensurePanels(get(), mainId);
+      const matchingRt = panels.rightPanel.tabs.find(
+        (t) => t.kind === "side_chat" && t.threadId === threadId,
+      );
+      if (matchingRt) {
+        get().closeRightTab(matchingRt.id, mainId);
+        return;
+      }
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const idx = panel.threads.findIndex((t) => t.id === threadId);
+      if (idx < 0) return;
+      const target = panel.threads[idx];
+      if (target.live) {
+        void bridge.stopSession(sideChatProcessId(mainId, threadId)).catch(() => undefined);
+      }
+      set((state) =>
+        withSideChatPanel(state, mainId, (current) => {
+          const removeIdx = current.threads.findIndex((t) => t.id === threadId);
+          if (removeIdx < 0) return current;
+          const remaining = current.threads.filter((t) => t.id !== threadId);
+          if (remaining.length === 0) {
+            return { ...current, open: false, fullscreen: false, activeId: "", threads: [] };
+          }
+          let nextActiveId = current.activeId;
+          if (current.activeId === threadId) {
+            const adjacentIdx = Math.min(removeIdx, remaining.length - 1);
+            nextActiveId = remaining[adjacentIdx].id;
+          }
+          return { ...current, activeId: nextActiveId, threads: remaining };
+        }),
+      );
+    },
+
+    setSideChatDraft: (text, tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) => withSideChatThread(state, mainId, threadId, (t) => ({ ...t, draft: text })));
+    },
+
+    sendSideChat: async (promptOverride, tabId, threadId) => {
+      const state = get();
+      const mainId = tabId ?? state.activeTabId;
+      const mainTab = mainId ? state.tabs[mainId] : undefined;
+      if (!mainId || !mainTab) return;
+
+      let panel = state.sideChats[mainId];
+      if (!panel || panel.threads.length === 0) {
+        const createdId = get().createSideChatThread(mainId);
+        if (!createdId) return;
+        panel = get().sideChats[mainId];
+      }
+      if (!panel) return;
+      const targetThread =
+        (threadId ? panel.threads.find((t) => t.id === threadId) : undefined) ??
+        panel.threads.find((t) => t.id === panel!.activeId) ??
+        panel.threads[0];
+      if (!targetThread) return;
+
+      const resolvedThreadId = targetThread.id;
+      const prompt = (promptOverride ?? targetThread.draft).trim();
+      if (!prompt) return;
+      if (!get().guard?.canLaunch) return;
+      if (targetThread.chat.status === "running" || targetThread.chat.status === "starting") return;
+
+      const prevDraft = targetThread.draft;
+      const prevTitle = targetThread.title;
+      const snippet = prompt.replace(/\s+/g, " ").trim().slice(0, 18);
+      const nextTitle = isDefaultSideChatTitle(targetThread.title) && snippet ? snippet : targetThread.title;
+
+      set((current) =>
+        withPanels(current, mainId, (sp, rp) => {
+          const nextThreads = sp.threads.map((t) =>
+            t.id === resolvedThreadId
+              ? {
+                  ...t,
+                  title: nextTitle,
+                  draft: promptOverride !== undefined ? t.draft : "",
+                }
+              : t,
+          );
+          const matchingRt = rp.tabs.find((rt) => rt.kind === "side_chat" && rt.threadId === resolvedThreadId);
+          const nextTabs = matchingRt
+            ? rp.tabs.map((rt) =>
+                rt.id === matchingRt.id ? { ...rt, title: nextTitle } : rt,
+              )
+            : [...rp.tabs, rightTabForThread({ ...targetThread, title: nextTitle })];
+          const activeRtId = matchingRt ? matchingRt.id : nextTabs[nextTabs.length - 1].id;
+          return {
+            sidePanel: {
+              ...sp,
+              open: true,
+              activeId: resolvedThreadId,
+              threads: nextThreads,
+            },
+            rightPanel: {
+              ...rp,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: activeRtId,
+              tabs: nextTabs,
+            },
+          };
+        }),
+      );
+
+      const btwTabId = sideChatProcessId(mainId, resolvedThreadId);
+      const latestThread = get().sideChats[mainId]?.threads.find((t) => t.id === resolvedThreadId);
+      if (!latestThread?.live) {
+        dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "starting" });
+        set((current) =>
+          withSideChatThread(current, mainId, resolvedThreadId, (t) => ({ ...t, live: true })),
+        );
+        try {
+          await bridge.startSession({
+            tabId: btwTabId,
+            cwd: mainTab.cwd,
+            model: mainTab.model === "default" ? null : mainTab.model,
+            effort: null,
+            mode: "default",
+            resumeSessionId: mainTab.chat.sessionId ?? null,
+            forkSession: Boolean(mainTab.chat.sessionId),
+            noSessionPersistence: true,
+            disableTools: true,
+            disableSlashCommands: true,
+            strictMcpConfig: true,
+            forwardSubagentText: false,
+            promptSuggestions: false,
+          });
+        } catch (error) {
+          set((current) =>
+            withPanels(current, mainId, (sp, rp) => ({
+              sidePanel: {
+                ...sp,
+                threads: sp.threads.map((t) =>
+                  t.id === resolvedThreadId
+                    ? {
+                        ...t,
+                        live: false,
+                        title: prevTitle,
+                        draft: promptOverride !== undefined ? t.draft : prevDraft,
+                      }
+                    : t,
+                ),
+              },
+              rightPanel: {
+                ...rp,
+                tabs: rp.tabs.map((rt) =>
+                  rt.kind === "side_chat" && rt.threadId === resolvedThreadId
+                    ? { ...rt, title: prevTitle }
+                    : rt,
+                ),
+              },
+            })),
+          );
+          dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
+          dispatchSideChatLocal(mainId, resolvedThreadId, {
+            kind: "local_notice",
+            level: "error",
+            text: startFailureText(error),
+          });
+          return;
+        }
+      }
+
+      dispatchSideChatLocal(mainId, resolvedThreadId, {
+        kind: "local_user",
+        text: prompt,
+        images: [],
+        timestamp: Date.now(),
+      });
+      try {
+        await bridge.sendUserMessage(btwTabId, prompt, []);
+      } catch (error) {
+        dispatchSideChatLocal(mainId, resolvedThreadId, {
+          kind: "local_notice",
+          level: "error",
+          text: `消息未发出：${errorText(error)}`,
+        });
+        dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
+      }
+    },
+
+    stopSideChat: async (tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const targetId = threadId ?? panel.activeId;
+      const thread = panel.threads.find((t) => t.id === targetId);
+      if (!thread?.live) return;
+      const btwTabId = sideChatProcessId(mainId, thread.id);
+      if (thread.chat.status === "running") {
+        dispatchSideChatLocal(mainId, thread.id, { kind: "local_interrupt", active: true });
+        try {
+          await bridge.interrupt(btwTabId);
+        } catch (error) {
+          dispatchSideChatLocal(mainId, thread.id, { kind: "local_interrupt", active: false });
+          dispatchSideChatLocal(mainId, thread.id, {
+            kind: "local_notice",
+            level: "error",
+            text: `无法中断：${errorText(error)}`,
+          });
+        }
+        return;
+      }
+      dispatchSideChatLocal(mainId, thread.id, { kind: "local_status", status: "exited" });
+      set((state) => withSideChatThread(state, mainId, thread.id, (t) => ({ ...t, live: false })));
+      try {
+        await bridge.stopSession(btwTabId);
+      } catch {
+        // ignore
+      }
+    },
+
+    clearSideChat: (tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId) return;
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const targetId = threadId ?? panel.activeId;
+      const idx = panel.threads.findIndex((t) => t.id === targetId);
+      if (idx < 0) return;
+      const target = panel.threads[idx];
+      const cwd = get().tabs[mainId]?.cwd;
+      const resetTitle = defaultSideChatTitle(idx + 1);
+      if (target.live) {
+        void bridge.stopSession(sideChatProcessId(mainId, target.id)).catch(() => undefined);
+      }
+      set((state) =>
+        withPanels(state, mainId, (sp, rp) => ({
+          sidePanel: {
+            ...sp,
+            threads: sp.threads.map((t) =>
+              t.id === target.id
+                ? {
+                    ...t,
+                    title: resetTitle,
+                    live: false,
+                    draft: "",
+                    chat: createChatState(cwd ? { cwd } : {}),
+                  }
+                : t,
+            ),
+          },
+          rightPanel: {
+            ...rp,
+            tabs: rp.tabs.map((rt) =>
+              rt.kind === "side_chat" && rt.threadId === target.id ? { ...rt, title: resetTitle } : rt,
+            ),
+          },
+        })),
+      );
+    },
+
+    toggleRightPanel: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          if (rightPanel.open) {
+            return {
+              sidePanel: { ...sidePanel, open: false, fullscreen: false },
+              rightPanel: {
+                ...rightPanel,
+                open: false,
+                fullscreen: false,
+                fullscreenMainActive: false,
+              },
+            };
+          }
+          const ready = ensureRightPanelHasTab(sidePanel, rightPanel);
+          return {
+            sidePanel: { ...ready.sidePanel, open: true },
+            rightPanel: { ...ready.rightPanel, open: true },
+          };
+        }),
+      );
+    },
+
+    openRightLauncher: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const existingLauncher = rightPanel.tabs.find((t) => t.kind === "launcher");
+          if (existingLauncher) {
+            return {
+              sidePanel: { ...sidePanel, open: true },
+              rightPanel: {
+                ...rightPanel,
+                open: true,
+                fullscreenMainActive: false,
+                activeId: existingLauncher.id,
+              },
+            };
+          }
+          const launcherTab: RightWorkbenchTab = {
+            id: newRightTabId("launch"),
+            kind: "launcher",
+            title: "新建标签",
+          };
+          return {
+            sidePanel: { ...sidePanel, open: true },
+            rightPanel: {
+              ...rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: launcherTab.id,
+              tabs: [...rightPanel.tabs, launcherTab],
+            },
+          };
+        }),
+      );
+    },
+
+    chooseLauncherEntry: (kind, tabId, launcherTabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      const mainTab = mainId ? get().tabs[mainId] : undefined;
+      if (!mainId || !mainTab) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
+          const targetLauncher =
+            (launcherTabId ? rightPanel.tabs.find((t) => t.id === launcherTabId) : undefined) ??
+            rightPanel.tabs.find((t) => t.id === rightPanel.activeId && t.kind === "launcher") ??
+            rightPanel.tabs.find((t) => t.kind === "launcher");
+
+          if (kind === "review") {
+            const existingReview = rightPanel.tabs.find((t) => t.kind === "review");
+            if (existingReview) {
+              const filteredTabs = targetLauncher
+                ? rightPanel.tabs.filter((t) => t.id !== targetLauncher.id)
+                : rightPanel.tabs;
+              return {
+                sidePanel: { ...sidePanel, open: true },
+                rightPanel: {
+                  ...rightPanel,
+                  open: true,
+                  fullscreenMainActive: false,
+                  activeId: existingReview.id,
+                  tabs: filteredTabs,
+                },
+              };
+            }
+            const reviewTab: RightWorkbenchTab = {
+              id: newRightTabId("rev"),
+              kind: "review",
+              title: "改动 Review",
+            };
+            const nextTabs = targetLauncher
+              ? rightPanel.tabs.map((t) => (t.id === targetLauncher.id ? reviewTab : t))
+              : [...rightPanel.tabs, reviewTab];
+            return {
+              sidePanel: { ...sidePanel, open: true },
+              rightPanel: {
+                ...rightPanel,
+                open: true,
+                fullscreenMainActive: false,
+                activeId: reviewTab.id,
+                tabs: nextTabs,
+              },
+            };
+          }
+
+          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads));
+          const sideTab = rightTabForThread(thread);
+          const nextTabs = targetLauncher
+            ? rightPanel.tabs.map((t) => (t.id === targetLauncher.id ? sideTab : t))
+            : [...rightPanel.tabs, sideTab];
+          return {
+            sidePanel: {
+              ...sidePanel,
+              open: true,
+              activeId: thread.id,
+              threads: [...sidePanel.threads, thread],
+            },
+            rightPanel: {
+              ...rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: sideTab.id,
+              tabs: nextTabs,
+            },
+          };
+        }),
+      );
+    },
+
+    openReviewTab: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const existing = rightPanel.tabs.find((t) => t.kind === "review");
+          if (existing) {
+            return {
+              sidePanel: { ...sidePanel, open: true },
+              rightPanel: {
+                ...rightPanel,
+                open: true,
+                fullscreenMainActive: false,
+                activeId: existing.id,
+              },
+            };
+          }
+          const reviewTab: RightWorkbenchTab = {
+            id: newRightTabId("rev"),
+            kind: "review",
+            title: "改动 Review",
+          };
+          const hasLoneLauncher =
+            rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
+          return {
+            sidePanel: { ...sidePanel, open: true },
+            rightPanel: {
+              ...rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: reviewTab.id,
+              tabs: hasLoneLauncher ? [reviewTab] : [...rightPanel.tabs, reviewTab],
+            },
+          };
+        }),
+      );
+    },
+
+    selectRightTab: (rightTabId, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const target = rightPanel.tabs.find((t) => t.id === rightTabId);
+          if (!target) return { sidePanel, rightPanel };
+          return {
+            sidePanel:
+              target.kind === "side_chat" && target.threadId
+                ? { ...sidePanel, activeId: target.threadId }
+                : sidePanel,
+            rightPanel: {
+              ...rightPanel,
+              fullscreenMainActive: false,
+              activeId: rightTabId,
+            },
+          };
+        }),
+      );
+    },
+
+    closeRightTab: (rightTabId, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      const current = ensurePanels(get(), mainId);
+      const targetTab = current.rightPanel.tabs.find((t) => t.id === rightTabId);
+      if (!targetTab) return;
+
+      if (targetTab.kind === "side_chat" && targetTab.threadId) {
+        const thread = current.sidePanel.threads.find((t) => t.id === targetTab.threadId);
+        if (thread?.live) {
+          void bridge.stopSession(sideChatProcessId(mainId, thread.id)).catch(() => undefined);
+        }
+      }
+
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const removeIdx = rightPanel.tabs.findIndex((t) => t.id === rightTabId);
+          if (removeIdx < 0) return { sidePanel, rightPanel };
+          const removed = rightPanel.tabs[removeIdx];
+          const remainingTabs = rightPanel.tabs.filter((t) => t.id !== rightTabId);
+
+          let nextThreads = sidePanel.threads;
+          if (removed.kind === "side_chat" && removed.threadId) {
+            nextThreads = sidePanel.threads.filter((t) => t.id !== removed.threadId);
+          }
+
+          if (remainingTabs.length === 0) {
+            return {
+              sidePanel: {
+                ...sidePanel,
+                open: false,
+                fullscreen: false,
+                activeId: nextThreads[0]?.id ?? "",
+                threads: nextThreads,
+              },
+              rightPanel: {
+                ...rightPanel,
+                open: false,
+                fullscreen: false,
+                fullscreenMainActive: false,
+                activeId: "",
+                tabs: [],
+              },
+            };
+          }
+
+          let nextRightActiveId = rightPanel.activeId;
+          let nextFullscreenMainActive = rightPanel.fullscreenMainActive;
+          if (rightPanel.activeId === rightTabId) {
+            const adjacentIdx = Math.min(removeIdx, remainingTabs.length - 1);
+            nextRightActiveId = remainingTabs[adjacentIdx].id;
+            nextFullscreenMainActive = false;
+          }
+          const nextRightActive = remainingTabs.find((t) => t.id === nextRightActiveId);
+          let nextSideActiveId = sidePanel.activeId;
+          if (nextRightActive?.kind === "side_chat" && nextRightActive.threadId) {
+            nextSideActiveId = nextRightActive.threadId;
+          } else if (!nextThreads.some((t) => t.id === nextSideActiveId)) {
+            nextSideActiveId = nextThreads[0]?.id ?? "";
+          }
+
+          return {
+            sidePanel: {
+              ...sidePanel,
+              activeId: nextSideActiveId,
+              threads: nextThreads,
+            },
+            rightPanel: {
+              ...rightPanel,
+              fullscreenMainActive: nextFullscreenMainActive,
+              activeId: nextRightActiveId,
+              tabs: remainingTabs,
+            },
+          };
+        }),
+      );
+    },
+
+    setRightPanelFullscreen: (fullscreen, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          if (fullscreen) {
+            const ready = ensureRightPanelHasTab(sidePanel, rightPanel);
+            return {
+              sidePanel: { ...ready.sidePanel, open: true, fullscreen: true },
+              rightPanel: {
+                ...ready.rightPanel,
+                open: true,
+                fullscreen: true,
+                fullscreenMainActive: false,
+              },
+            };
+          }
+          return {
+            sidePanel: { ...sidePanel, fullscreen: false },
+            rightPanel: { ...rightPanel, fullscreen: false, fullscreenMainActive: false },
+          };
+        }),
+      );
+    },
+
+    toggleRightPanelFullscreen: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      const current = get().rightPanels[mainId];
+      get().setRightPanelFullscreen(!(current?.open && current?.fullscreen), mainId);
+    },
+
+    selectFullscreenMain: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const ready = ensureRightPanelHasTab(sidePanel, rightPanel);
+          return {
+            sidePanel: { ...ready.sidePanel, open: true, fullscreen: true },
+            rightPanel: {
+              ...ready.rightPanel,
+              open: true,
+              fullscreen: true,
+              fullscreenMainActive: true,
+            },
+          };
+        }),
+      );
+    },
+
+    setRightPanelWidth: (width) => {
+      const clamped = Math.round(Math.max(340, Math.min(920, width)));
+      updateWorkspace((w) => ({ ...w, rightPanelWidth: clamped }));
+    },
+
+    setReviewCompactJavaPaths: (compact) => {
+      updateWorkspace((w) => ({ ...w, reviewCompactJavaPaths: compact }));
+    },
+
+    insertTextIntoMainDraft: (text, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !text) return;
+      set((state) =>
+        withTab(state, mainId, (tab) => {
+          const existingPlain = segmentsToPlainText(tab.segments);
+          const hasExisting = existingPlain.trim().length > 0;
+          const separator = !hasExisting
+            ? ""
+            : existingPlain.endsWith("\n\n")
+              ? ""
+              : existingPlain.endsWith("\n")
+                ? "\n"
+                : "\n\n";
+          const insertion = `${separator}${text}`;
+          const nextSegments: DraftSegment[] = [...tab.segments];
+          const last = nextSegments[nextSegments.length - 1];
+          if (last && last.type === "text") {
+            nextSegments[nextSegments.length - 1] = { type: "text", text: `${last.text}${insertion}` };
+          } else {
+            nextSegments.push({ type: "text", text: insertion });
+          }
+          return {
+            ...tab,
+            segments: nextSegments,
+            draft: segmentsToPlainText(nextSegments),
+          };
+        }),
+      );
+    },
+
+    generateCommitMessage: async (params) => {
+      const state = get();
+      if (!state.guard?.canLaunch) {
+        throw new Error(
+          state.guard?.reachable
+            ? `Guard 闸门未开放${state.guard.reason ? `：${state.guard.reason}` : ""}`
+            : "ClaudeGuard 未连接，无法生成提交信息",
+        );
+      }
+      if (params.signal?.aborted) {
+        throw createAbortError();
+      }
+
+      const tab = params.tabId ? state.tabs[params.tabId] : undefined;
+      const requestedModel = params.model !== undefined ? params.model : (tab?.model ?? null);
+      const normalizedModel = requestedModel === "default" ? null : requestedModel;
+      const models = resolveCatalogModels({
+        tabInit: tab?.chat.init,
+        lastInit: state.lastInit,
+        initModelCache: state.initModelCache,
+        provider: state.provider,
+      });
+      const modelEntry =
+        models.find((item) => item.value === (normalizedModel ?? "default")) ?? models[0];
+      const supportedEfforts = modelEntry?.supportedEffortLevels ?? [];
+      const effort = supportedEfforts.includes("low") ? "low" : null;
+
+      const ephemeralTabId = newCommitGenProcessId();
+      let localChat = createChatState({ cwd: params.cwd, cliMode: "plan" });
+      let observedSessionId: string | null = null;
+      let settled = false;
+      let startAttempted = false;
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+      let resolveTurn!: (rawText: string) => void;
+      let rejectTurn!: (err: unknown) => void;
+      const turnPromise = new Promise<string>((resolve, reject) => {
+        resolveTurn = resolve;
+        rejectTurn = reject;
+      });
+      // Prevent unhandled rejection if abort/timeout fires before awaiting turnPromise.
+      turnPromise.catch(() => undefined);
+
+      const finishResolve = (text: string) => {
+        if (settled) return;
+        settled = true;
+        resolveTurn(text);
+      };
+      const finishReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        rejectTurn(err);
+      };
+
+      const onAbort = () => {
+        finishReject(createAbortError());
+      };
+
+      const unlisten = await bridge.onSessionEvent((payload) => {
+        if (payload.tabId !== ephemeralTabId || settled) return;
+        const { event } = payload;
+
+        if (event.kind === "cli") {
+          const sid =
+            typeof event.value.session_id === "string"
+              ? event.value.session_id
+              : typeof event.value.sessionId === "string"
+                ? event.value.sessionId
+                : null;
+          if (sid) observedSessionId = sid;
+        }
+
+        if (event.kind === "permission_request") {
+          void bridge
+            .respondPermission(
+              ephemeralTabId,
+              event.requestId,
+              {
+                behavior: "deny",
+                message: "Commit message generation is text-only; use the provided diff only.",
+              },
+              false,
+            )
+            .catch(() => undefined);
+          return;
+        }
+
+        localChat = reduceChat(localChat, event, Date.now());
+        if (localChat.sessionId) {
+          observedSessionId = localChat.sessionId;
+        }
+
+        if (event.kind === "control_error") {
+          finishReject(new Error(event.error || "临时会话控制指令失败"));
+          return;
+        }
+
+        if (event.kind === "cli" && event.value.type === "result") {
+          if (localChat.authRequired) {
+            finishReject(new Error("Claude 未登录，请先在终端完成登录后再生成提交信息"));
+            return;
+          }
+          const resultText =
+            typeof event.value.result === "string" ? event.value.result.trim() : "";
+          const assistantText = extractFinalAssistantText(localChat);
+          if (event.value.is_error === true) {
+            const detail = resultText || assistantText || localChat.stderrTail.at(-1) || "模型返回错误";
+            finishReject(new Error(detail));
+            return;
+          }
+          const raw = assistantText || resultText;
+          if (!raw.trim()) {
+            finishReject(new Error("模型未返回可用的提交信息"));
+            return;
+          }
+          finishResolve(raw);
+          return;
+        }
+
+        if (event.kind === "exit") {
+          if (localChat.authRequired) {
+            finishReject(new Error("Claude 未登录，请先在终端完成登录后再生成提交信息"));
+            return;
+          }
+          const assistantText = extractFinalAssistantText(localChat);
+          if (event.code === 0 && assistantText) {
+            finishResolve(assistantText);
+            return;
+          }
+          const detail =
+            localChat.stderrTail.at(-1) ||
+            `临时生成会话异常退出（退出码 ${event.code ?? "未知"}）`;
+          finishReject(new Error(detail));
+        }
+      });
+
+      try {
+        params.signal?.addEventListener("abort", onAbort, { once: true });
+        if (params.signal?.aborted) {
+          throw createAbortError();
+        }
+
+        const timeoutMs = params.timeoutMs ?? DEFAULT_COMMIT_GEN_TIMEOUT_MS;
+        timeoutHandle = setTimeout(() => {
+          finishReject(new Error("生成提交信息超时，请重试"));
+        }, timeoutMs);
+
+        activeEphemeralProcesses.add(ephemeralTabId);
+        startAttempted = true;
+        await bridge.startSession({
+          tabId: ephemeralTabId,
+          cwd: params.cwd,
+          model: normalizedModel,
+          effort,
+          mode: "plan",
+          resumeSessionId: null,
+          noSessionPersistence: true,
+          disableTools: true,
+          disableSlashCommands: true,
+          strictMcpConfig: true,
+          forwardSubagentText: false,
+          promptSuggestions: false,
+        });
+
+        if (params.signal?.aborted) {
+          throw createAbortError();
+        }
+
+        await bridge.sendUserMessage(ephemeralTabId, params.prompt, []);
+        const rawText = await turnPromise;
+        const normalized = normalizeGeneratedCommitMessage(rawText);
+        if (!normalized) {
+          throw new Error("未能提取到有效的提交信息");
+        }
+        return normalized;
+      } catch (error) {
+        if (isAbortError(error)) {
+          throw error;
+        }
+        const code = (error as { code?: unknown } | null)?.code;
+        if (typeof code === "string") {
+          throw new Error(startFailureText(error));
+        }
+        throw error instanceof Error ? error : new Error(errorText(error));
+      } finally {
+        settled = true;
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+        }
+        params.signal?.removeEventListener("abort", onAbort);
+        unlisten();
+        activeEphemeralProcesses.delete(ephemeralTabId);
+        if (startAttempted) {
+          await bridge.stopSession(ephemeralTabId).catch(() => undefined);
+        }
+        if (observedSessionId) {
+          await bridge.deleteSession(observedSessionId).catch(() => undefined);
+        }
+      }
+    },
+
+    forkFromMessage: async (tabId, itemId) => {
+      const tab = get().tabs[tabId];
+      if (!tab) return;
+
+      let cutIndex = tab.chat.items.length;
+      let targetUuid: string | null = null;
+      if (itemId !== null) {
+        const idx = tab.chat.items.findIndex((item) => item.id === itemId);
+        if (idx < 0) return;
+        cutIndex = idx + 1;
+        const target = tab.chat.items[idx];
+        if (target.kind === "assistant" || target.kind === "user") {
+          targetUuid = target.uuid ?? null;
+        }
+      }
+
+      const baseTitle = tab.title ?? firstUserTitle(tab) ?? tab.projectName;
+      const forkTitle = `${baseTitle} (分叉)`;
+      const newId = newTabId();
+
+      if (tab.chat.sessionId) {
+        try {
+          const loaded = await bridge.forkSession(tab.chat.sessionId, targetUuid);
+          const cwd = loaded.cwd || tab.cwd;
+          const forkedTab = makeTab(
+            {
+              id: newId,
+              cwd,
+              title: forkTitle,
+              mode: tab.mode,
+              model: tab.model,
+              effort: tab.effort,
+            },
+            get().settings,
+          );
+          const chat = reduceChat(
+            createChatState({ cwd }),
+            {
+              kind: "local_history",
+              sessionId: loaded.sessionId,
+              cwd,
+              truncated: loaded.truncated,
+              lines: loaded.lines,
+            },
+            Date.now(),
+          );
+          set((state) => ({
+            tabs: { ...state.tabs, [newId]: { ...forkedTab, chat, lastActiveAt: Date.now() } },
+            activeTabId: newId,
+            recentProjects: rememberProject(state.recentProjects, cwd),
+          }));
+          scheduleSessionRefresh();
+          return;
+        } catch {
+          // Fall back to in-memory clone when session file is not yet persisted on disk
+        }
+      }
+
+      const clonedItems = settleClonedItems(tab.chat.items.slice(0, cutIndex));
+      const clonedChat = createChatState({
+        cwd: tab.cwd,
+        model: tab.model ?? tab.chat.model,
+        cliMode: tab.chat.cliMode,
+        init: tab.chat.init,
+        items: clonedItems,
+        seq: tab.chat.seq,
+      });
+      const forkedTab = makeTab(
+        {
+          id: newId,
+          cwd: tab.cwd,
+          title: forkTitle,
+          mode: tab.mode,
+          model: tab.model,
+          effort: tab.effort,
+          chat: clonedChat,
+        },
+        get().settings,
+      );
+      set((state) => ({
+        tabs: { ...state.tabs, [newId]: forkedTab },
+        activeTabId: newId,
+        recentProjects: rememberProject(state.recentProjects, tab.cwd),
+      }));
+      get().showToast("已从当前对话创建分叉会话", "info");
+    },
+
+    recallMessage: async (tabId, itemId) => {
+      const tab = get().tabs[tabId];
+      if (!tab) return;
+      const itemIndex = tab.chat.items.findIndex((item) => item.id === itemId);
+      if (itemIndex < 0) return;
+      const item = tab.chat.items[itemIndex];
+      if (item.kind !== "user") return;
+
+      const userTurnIndex = tab.chat.items.slice(0, itemIndex).filter((entry) => entry.kind === "user").length;
+      const hasLiveSideChat = Boolean(get().sideChats[tabId]?.threads.some((t) => t.live));
+      if (tab.live || hasLiveSideChat) {
+        await get().stopProcess(tabId);
+      }
+
+      let nextSessionId: string | undefined = tab.chat.sessionId;
+      if (tab.chat.sessionId) {
+        try {
+          const rewound = await bridge.rewindSession(tab.chat.sessionId, item.uuid ?? null, userTurnIndex);
+          nextSessionId = rewound.sessionId ?? undefined;
+        } catch {
+          nextSessionId = userTurnIndex === 0 ? undefined : tab.chat.sessionId;
+        }
+      }
+
+      dispatchLocal(tabId, { kind: "local_rewind", beforeItemId: itemId, sessionId: nextSessionId });
+
+      const restoredAttachments = item.attachments ?? imagesToAttachments(item.images);
+      const restoredSegments = item.segments ?? textToSegments(item.text);
+      const restoredDraft = segmentsToPlainText(restoredSegments);
+      const restoredImages = attachmentsToUserImages(restoredAttachments);
+
+      set((state) =>
+        withTab(state, tabId, (t) => ({
+          ...t,
+          draft: restoredDraft,
+          segments: restoredSegments,
+          attachments: restoredAttachments,
+          images: restoredImages,
+          lastError: false,
+        })),
+      );
+
+      get().showToast("已撤回消息并放回输入框，可编辑后重新发送", "info");
+      if (tab.chat.sessionId) {
+        scheduleSessionRefresh();
+      }
+    },
+
+    togglePin: (key) => updateWorkspace((w) => ({ ...w, pinnedIds: toggleInList(w.pinnedIds, key) })),
+
+    toggleArchive: (key) => updateWorkspace((w) => ({ ...w, archivedIds: toggleInList(w.archivedIds, key) })),
+
+    deleteArchivedSession: (key) => deleteArchivedOne(key, false),
+
+    deleteAllArchivedSessions: async () => {
+      const archived = [...get().workspace.archivedIds];
+      if (archived.length === 0) return 0;
+      let deleted = 0;
+      let failed = 0;
+      for (const key of archived) {
+        if (!get().workspace.archivedIds.includes(key)) continue;
+        const ok = await deleteArchivedOne(key, true);
+        if (ok) deleted += 1;
+        else failed += 1;
+      }
+      if (failed > 0 && deleted > 0) {
+        get().showToast(`已删除 ${deleted} 个已归档会话，${failed} 个删除失败`, "warn");
+      } else if (failed > 0) {
+        get().showToast(`清空已归档会话失败（${failed} 个未能删除）`, "warn");
+      } else if (deleted > 0) {
+        get().showToast(`已删除 ${deleted} 个已归档会话`, "info");
+      }
+      return deleted;
+    },
+
+    addProject: (cwd) =>
+      updateWorkspace((w) => ({
+        ...w,
+        managedProjects: w.managedProjects.includes(cwd) ? w.managedProjects : [...w.managedProjects, cwd],
+      })),
+
+    removeProject: (cwd) =>
+      updateWorkspace((w) => ({
+        ...w,
+        managedProjects: w.managedProjects.filter((item) => item !== cwd),
+      })),
+
+    renameSession: (key, title) => {
+      const trimmed = title.trim();
+      updateWorkspace((w) => {
+        const nextAliases = { ...w.sessionAliases };
+        if (trimmed) nextAliases[key] = trimmed;
+        else delete nextAliases[key];
+        return { ...w, sessionAliases: nextAliases };
+      });
+      const state = get();
+      const matchingTab = state.tabs[key] ?? Object.values(state.tabs).find((t) => t.chat.sessionId === key);
+      if (matchingTab) {
+        set((s) => withTab(s, matchingTab.id, (t) => ({ ...t, title: trimmed || null })));
+      }
+      const sessionId =
+        matchingTab?.chat.sessionId ??
+        (state.sessions.some((s) => s.id === key) ? key : (!key.startsWith("tab-") ? key : null));
+      if (sessionId && trimmed) {
+        void bridge.renameSession(sessionId, trimmed).then(() => {
+          scheduleSessionRefresh();
+        }).catch(() => undefined);
+      }
+    },
+
+    setSidebarTab: (sidebarTab) => updateWorkspace((w) => ({ ...w, sidebarTab })),
+
+    setSidebarView: (sidebarView) => updateWorkspace((w) => ({ ...w, sidebarView })),
+
+    setSidebarSort: (sidebarSort) => updateWorkspace((w) => ({ ...w, sidebarSort })),
+
+    toggleSidebarCollapsed: () => updateWorkspace((w) => ({ ...w, sidebarCollapsed: !w.sidebarCollapsed })),
+
+    toggleProjectCollapsed: (cwd) =>
+      updateWorkspace((w) => ({ ...w, collapsedProjects: toggleInList(w.collapsedProjects, cwd) })),
+
+    moveSessionOrder: (fromKey, toKey) => {
+      if (fromKey === toKey) return;
+      updateWorkspace((w) => {
+        const order = [...w.manualOrder];
+        if (!order.includes(fromKey)) order.push(fromKey);
+        if (!order.includes(toKey)) order.push(toKey);
+        const fromIndex = order.indexOf(fromKey);
+        const toIndex = order.indexOf(toKey);
+        if (fromIndex < 0 || toIndex < 0) return w;
+        order.splice(fromIndex, 1);
+        order.splice(toIndex, 0, fromKey);
+        return { ...w, manualOrder: order };
+      });
+    },
+  };
+});
+
+// Model-source switches stop every live claude; the sessions stay and resume on the next send.
+async function stopLiveTabs(): Promise<string[]> {
+  const state = useApp.getState();
+  const liveMain = liveTabs(state);
+  const stoppedIds = new Set(liveMain.map((tab) => tab.id));
+
+  for (const tab of liveMain) {
+    await state.stopProcess(tab.id);
+  }
+  for (const [mainId, panel] of Object.entries(state.sideChats)) {
+    if (!stoppedIds.has(mainId) && panel.threads.some((t) => t.live)) {
+      await state.stopProcess(mainId);
+    }
+  }
+  for (const ephemeralId of [...activeEphemeralProcesses]) {
+    await bridge.stopSession(ephemeralId).catch(() => undefined);
+  }
+  return liveMain.map((tab) => tab.id);
+}
+
+async function startLiveProcess(tabId: string): Promise<boolean> {
+  const state = useApp.getState();
+  const tab = state.tabs[tabId];
+  if (!tab) return false;
+  if (liveTabs(state).length >= MAX_LIVE_PROCESSES) {
+    const idle = liveTabs(state)
+      .filter((candidate) => candidate.id !== tabId && candidate.chat.status !== "running" && candidate.chat.status !== "starting")
+      .sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
+    if (!idle) {
+      notice(tabId, `已有 ${MAX_LIVE_PROCESSES} 个运行中的会话，请先停止其中一个`);
+      return false;
+    }
+    dispatchLocal(idle.id, { kind: "local_status", status: "exited" });
+    await bridge.stopSession(idle.id);
+    useApp.setState((s) => withTab(s, idle.id, (t) => ({ ...t, live: false })));
+  }
+  dispatchLocal(tabId, { kind: "local_mode", mode: tab.mode });
+  dispatchLocal(tabId, { kind: "local_status", status: "starting" });
+  useApp.setState((s) => withTab(s, tabId, (t) => ({ ...t, live: true })));
+  try {
+    await bridge.startSession({
+      tabId,
+      cwd: tab.cwd,
+      model: tab.model === "default" ? null : tab.model,
+      effort: tab.effort,
+      mode: tab.mode,
+      resumeSessionId: tab.chat.sessionId ?? null,
+      forwardSubagentText: true,
+      promptSuggestions: state.settings.promptSuggestions,
+      sessionName: tab.title,
+      worktree: tab.worktree ?? null,
+    });
+    return true;
+  } catch (error) {
+    restoreInjectedPromptsToQueue(tabId);
+    useApp.setState((s) => withTab(s, tabId, (t) => ({ ...t, live: false })));
+    dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+    dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+    notice(tabId, startFailureText(error));
+    return false;
+  }
+}
+
+function startFailureText(error: unknown): string {
+  const code = (error as { code?: string } | null)?.code;
+  if (code === "gate_closed") return `Guard 闸门关闭，未启动 Claude：${errorText(error)}`;
+  if (code === "guard_unreachable") return `ClaudeGuard 不可用，未启动 Claude：${errorText(error)}`;
+  if (code === "claude_not_found") return errorText(error);
+  return `无法启动 Claude：${errorText(error)}`;
+}
+
+function rememberProject(list: string[], cwd: string): string[] {
+  const next = [cwd, ...list.filter((item) => item !== cwd)].slice(0, 8);
+  saveRecentProjects(next);
+  return next;
+}
+
+async function sendQueuedPrompt(
+  tabId: string,
+  prompt: string,
+  restoreOnBusy = false,
+): Promise<void> {
+  const state = useApp.getState();
+  const tab = state.tabs[tabId];
+  if (!tab) return;
+  if (
+    !state.guard?.canLaunch ||
+    tab.chat.status === "running" ||
+    tab.chat.status === "starting" ||
+    tab.chat.pending.length > 0 ||
+    tab.injectedPrompts.length > 0
+  ) {
+    if (restoreOnBusy) {
+      useApp.setState((current) =>
+        withTab(current, tabId, (t) => ({
+          ...t,
+          queuedPrompts: [prompt, ...t.queuedPrompts],
+        })),
+      );
+    }
+    return;
+  }
+
+  if (!tab.live) {
+    useApp.setState((current) => withTab(current, tabId, (t) => ({ ...t, startingPrompt: prompt })));
+    const started = await startLiveProcess(tabId);
+    if (!started) {
+      useApp.setState((current) =>
+        withTab(current, tabId, (t) => ({
+          ...t,
+          startingPrompt: null,
+          queuedPrompts: [prompt, ...t.queuedPrompts],
+        })),
+      );
+      return;
+    }
+  }
+  const now = Date.now();
+  useApp.setState((current) =>
+    withTab(current, tabId, (t) => ({
+      ...t,
+      startingPrompt: null,
+      lastActiveAt: now,
+      lastError: false,
+      chat: reduceChat(
+        t.chat,
+        {
+          kind: "local_user",
+          text: prompt,
+          images: [],
+          timestamp: now,
+        },
+        now,
+      ),
+    })),
+  );
+  try {
+    await bridge.sendUserMessage(tabId, prompt, []);
+  } catch (error) {
+    notice(tabId, `排队消息未发出：${errorText(error)}`);
+    dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+    dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+  }
+}

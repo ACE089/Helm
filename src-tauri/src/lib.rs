@@ -1,0 +1,158 @@
+pub mod cli_env;
+pub mod extensions;
+pub mod git_ops;
+pub mod guard;
+pub mod history;
+pub mod protocol;
+pub mod provider;
+pub mod session;
+
+mod commands;
+mod external_links;
+mod project_files;
+#[cfg(debug_assertions)]
+mod selftest;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+use tauri::{AppHandle, Emitter, Manager, RunEvent};
+use tokio::sync::OnceCell;
+
+use commands::AppState;
+use guard::{fetch_status, GuardClient};
+use protocol::SessionEvent;
+use session::{EventSink, SessionManager};
+
+const GUARD_POLL_INTERVAL: Duration = Duration::from_secs(3);
+
+fn projects_root() -> std::path::PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".claude/projects")
+}
+
+fn spawn_guard_poller(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let mut last = None;
+        loop {
+            let guard = app.state::<AppState>().guard.clone();
+            let status = fetch_status(&guard).await;
+            *app.state::<AppState>().status.lock().unwrap() = Some(status.clone());
+            if last.as_ref() != Some(&status) {
+                let _ = app.emit("guard-status", &status);
+                last = Some(status);
+            }
+            tokio::time::sleep(GUARD_POLL_INTERVAL).await;
+        }
+    });
+}
+
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let sink: EventSink = Arc::new(move |tab_id: &str, event: SessionEvent| {
+                let _ = handle.emit("session-event", json!({ "tabId": tab_id, "event": event }));
+            });
+            let state = AppState {
+                guard: GuardClient::new(),
+                sessions: SessionManager::new(sink),
+                status: Mutex::new(None),
+                login_path: OnceCell::new(),
+                base_env: std::env::vars().collect::<HashMap<String, String>>(),
+                projects_root: projects_root(),
+                provider: provider::ProviderStore::production(),
+                provider_lock: tokio::sync::Mutex::new(()),
+            };
+            app.manage(state);
+            spawn_guard_poller(app.handle().clone());
+            Ok(())
+        });
+    #[cfg(debug_assertions)]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::guard_status,
+        commands::open_guard_app,
+        commands::guard_login_terminal,
+        commands::cli_auth_status,
+        commands::cli_version,
+        commands::start_session,
+        commands::send_user_message,
+        commands::respond_permission,
+        commands::set_permission_mode,
+        commands::set_model,
+        commands::interrupt,
+        commands::stop_session,
+        commands::list_sessions,
+        commands::load_session,
+        commands::fork_session,
+        commands::rewind_session,
+        commands::rename_session,
+        commands::delete_session,
+        commands::list_extensions,
+        commands::list_project_files,
+        commands::read_image_file,
+        commands::inspect_file,
+        commands::open_external,
+        commands::provider_state,
+        commands::provider_save_profile,
+        commands::provider_delete_profile,
+        commands::provider_preview,
+        commands::provider_apply,
+        commands::provider_restore,
+        commands::git_workspace_snapshot,
+        commands::git_file_diff,
+        commands::git_file_action,
+        commands::git_commit,
+        commands::git_sync,
+        selftest::selftest_plan,
+        selftest::selftest_report,
+    ]);
+    #[cfg(not(debug_assertions))]
+    let builder = builder.invoke_handler(tauri::generate_handler![
+        commands::guard_status,
+        commands::open_guard_app,
+        commands::guard_login_terminal,
+        commands::cli_auth_status,
+        commands::cli_version,
+        commands::start_session,
+        commands::send_user_message,
+        commands::respond_permission,
+        commands::set_permission_mode,
+        commands::set_model,
+        commands::interrupt,
+        commands::stop_session,
+        commands::list_sessions,
+        commands::load_session,
+        commands::fork_session,
+        commands::rewind_session,
+        commands::rename_session,
+        commands::delete_session,
+        commands::list_extensions,
+        commands::list_project_files,
+        commands::read_image_file,
+        commands::inspect_file,
+        commands::open_external,
+        commands::provider_state,
+        commands::provider_save_profile,
+        commands::provider_delete_profile,
+        commands::provider_preview,
+        commands::provider_apply,
+        commands::provider_restore,
+        commands::git_workspace_snapshot,
+        commands::git_file_diff,
+        commands::git_file_action,
+        commands::git_commit,
+        commands::git_sync,
+    ]);
+    let app = builder
+        .build(tauri::generate_context!())
+        .expect("error while building Claude Helm");
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event {
+            handle.state::<AppState>().sessions.stop_all();
+        }
+    });
+}

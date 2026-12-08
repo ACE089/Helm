@@ -1,0 +1,284 @@
+import { describe, expect, it } from "vitest";
+import {
+  appendQueuedPrompt,
+  attachmentDisplayLabel,
+  editQueuedPrompt,
+  normalizeAttachments,
+  reconcileEditingQueueIndex,
+  removeQueuedPromptAt,
+  resolveComposerPermissionMode,
+  resolveComposerSubmitMode,
+  segmentsToPlainText,
+  serializeDraftForSend,
+  takeQueuedPromptAt,
+  textToSegments,
+  type AttachmentItem,
+  type DraftSegment,
+} from "./composer-model";
+
+describe("composer-model", () => {
+  it("formats attachment display labels for image, video, and other kinds", () => {
+    expect(attachmentDisplayLabel({ id: "1", kind: "image", index: 1, name: "screenshot.png" })).toBe("图片 1");
+    expect(attachmentDisplayLabel({ id: "2", kind: "video", index: 2, name: "demo.mp4" })).toBe("视频 2");
+    expect(attachmentDisplayLabel({ id: "3", kind: "code", index: 1, name: "reducer.ts" })).toBe("reducer.ts");
+    expect(attachmentDisplayLabel({ id: "4", kind: "doc", index: 1, name: "README.md" })).toBe("README.md");
+    expect(attachmentDisplayLabel({ id: "5", kind: "file", index: 1, name: "archive.bin" })).toBe("archive.bin");
+  });
+
+  it("round-trips plain text to segments and back", () => {
+    expect(textToSegments("")).toEqual([]);
+    const segments = textToSegments("hello world");
+    expect(segments).toEqual([{ type: "text", text: "hello world" }]);
+    expect(segmentsToPlainText(segments)).toBe("hello world");
+  });
+
+  it("prepends unmentioned non-image attachments at the head without duplicating mentioned ones", () => {
+    const attachments: AttachmentItem[] = [
+      { id: "a1", kind: "code", index: 1, name: "reducer.ts", path: "/Users/demo/app/src/reducer.ts" },
+      { id: "a2", kind: "doc", index: 1, name: "notes.md", path: "/Users/other/notes.md" },
+    ];
+    const segments: DraftSegment[] = [
+      { type: "text", text: "Compare with " },
+      { type: "mention", attachmentId: "a2", label: "notes.md", path: "/Users/other/notes.md", kind: "doc" },
+      { type: "text", text: " please" },
+    ];
+    const result = serializeDraftForSend(segments, attachments, "/Users/demo/app");
+    expect(result.text).toBe("@src/reducer.ts\n\nCompare with @/Users/other/notes.md please");
+    expect(result.images).toEqual([]);
+    expect(result.displayText).toBe("Compare with @notes.md please");
+  });
+
+  it("places inline mentions at their exact positions without head duplication", () => {
+    const attachments: AttachmentItem[] = [
+      { id: "a1", kind: "code", index: 1, name: "app-store.ts", path: "/Users/demo/app/src/app-store.ts" },
+    ];
+    const segments: DraftSegment[] = [
+      { type: "text", text: "Look at " },
+      { type: "mention", attachmentId: "a1", label: "app-store.ts", kind: "code" },
+      { type: "text", text: " carefully." },
+    ];
+    const result = serializeDraftForSend(segments, attachments, "/Users/demo/app");
+    expect(result.text).toBe("Look at @src/app-store.ts carefully.");
+    expect(result.displayText).toBe("Look at @app-store.ts carefully.");
+  });
+
+  it("expands repeated mentions of the same attachment (e.g. 视频 1 x 3)", () => {
+    const attachments: AttachmentItem[] = [
+      { id: "v1", kind: "video", index: 1, name: "clip.mp4", path: "/Users/demo/app/media/clip.mp4" },
+    ];
+    const segments: DraftSegment[] = [
+      { type: "text", text: "First " },
+      { type: "mention", attachmentId: "v1", label: "视频 1", kind: "video" },
+      { type: "text", text: ", then " },
+      { type: "mention", attachmentId: "v1", label: "视频 1", kind: "video" },
+      { type: "text", text: ", finally " },
+      { type: "mention", attachmentId: "v1", label: "视频 1", kind: "video" },
+    ];
+    const result = serializeDraftForSend(segments, attachments, "/Users/demo/app");
+    expect(result.text).toBe("First @media/clip.mp4, then @media/clip.mp4, finally @media/clip.mp4");
+    expect(result.displayText).toBe("First @视频 1, then @视频 1, finally @视频 1");
+  });
+
+  it("handles mixed image and file attachments with deduplicated images", () => {
+    const attachments: AttachmentItem[] = [
+      { id: "img1", kind: "image", index: 1, name: "pasted.png", mediaType: "image/png", data: "AAA" },
+      { id: "img2", kind: "image", index: 2, name: "drop.jpg", path: "/Users/demo/app/assets/drop.jpg", mediaType: "image/jpeg", data: "BBB" },
+      { id: "doc1", kind: "doc", index: 1, name: "spec.md", path: "/Users/demo/app/docs/my spec.md" },
+    ];
+    const segments: DraftSegment[] = [
+      { type: "text", text: "Check " },
+      { type: "mention", attachmentId: "img1", label: "图片 1", kind: "image" },
+      { type: "text", text: " and " },
+      { type: "mention", attachmentId: "img1", label: "图片 1", kind: "image" },
+    ];
+    const result = serializeDraftForSend(segments, attachments, "/Users/demo/app");
+    expect(result.text).toBe('@"docs/my spec.md"\n\nCheck [图片 1] and [图片 1]');
+    expect(result.images).toEqual([
+      { mediaType: "image/png", data: "AAA" },
+      { mediaType: "image/jpeg", data: "BBB" },
+    ]);
+    expect(result.displayText).toBe("Check @图片 1 and @图片 1");
+  });
+
+  it("handles attachments without body text and mentions without paths", () => {
+    const attachments: AttachmentItem[] = [
+      { id: "f1", kind: "file", index: 1, name: "data.bin" },
+      { id: "f2", kind: "code", index: 1, name: "main.ts", path: "/Users/demo/app/src/main.ts" },
+    ];
+    const onlyUnmentioned = serializeDraftForSend([], attachments, "/Users/demo/app");
+    expect(onlyUnmentioned.text).toBe("[data.bin] @src/main.ts");
+    expect(onlyUnmentioned.displayText).toBe("");
+
+    const mentionedNoPath = serializeDraftForSend(
+      [{ type: "mention", attachmentId: "f1", label: "data.bin", kind: "file" }],
+      attachments,
+      "/Users/demo/app",
+    );
+    expect(mentionedNoPath.text).toBe("@src/main.ts\n\n[data.bin]");
+  });
+
+  it("normalizes sequential indices per attachment kind", () => {
+    const first = normalizeAttachments([], [
+      { id: "i1", kind: "image", index: 1, name: "a.png" },
+      { id: "v1", kind: "video", index: 1, name: "a.mp4" },
+      { id: "i2", kind: "image", index: 1, name: "b.png" },
+    ]);
+    expect(first.map((x) => `${x.kind}:${x.index}`)).toEqual(["image:1", "video:1", "image:2"]);
+    const second = normalizeAttachments(first, [
+      { id: "i2", kind: "image", index: 1, name: "b.png" }, // duplicate id ignored
+      { id: "i3", kind: "image", index: 1, name: "c.png" },
+    ]);
+    expect(second.map((x) => `${x.id}:${x.index}`)).toEqual(["i1:1", "v1:1", "i2:2", "i3:3"]);
+  });
+
+  it("appends, edits, removes, and takes queued prompts safely", () => {
+    const empty: string[] = [];
+    expect(appendQueuedPrompt(empty, "   ")).toBe(empty);
+
+    const q1 = appendQueuedPrompt(empty, "  第一条  ");
+    const q2 = appendQueuedPrompt(q1, "第二条");
+    expect(q2).toEqual(["第一条", "第二条"]);
+
+    expect(editQueuedPrompt(q2, 0, "  修改后的第一条 ")).toEqual(["修改后的第一条", "第二条"]);
+    expect(editQueuedPrompt(q2, 0, "   ")).toEqual(["第二条"]);
+    expect(editQueuedPrompt(q2, 5, "out of bounds")).toBe(q2);
+
+    expect(removeQueuedPromptAt(q2, 0)).toEqual(["第二条"]);
+    expect(removeQueuedPromptAt(q2, -1)).toBe(q2);
+
+    expect(takeQueuedPromptAt(q2, 1)).toEqual({ prompt: "第二条", rest: ["第一条"] });
+    expect(takeQueuedPromptAt(q2, 2)).toBeNull();
+  });
+
+  it("reconciles inline queue editing index when front item auto-drains", () => {
+    const editing = { index: 1, original: "第二条" };
+    expect(reconcileEditingQueueIndex(editing, ["第一条", "第二条", "第三条"])).toEqual(editing);
+    // Front item auto-sent while user was editing index 1 -> shifts cleanly to index 0
+    expect(reconcileEditingQueueIndex(editing, ["第二条", "第三条"])).toEqual({
+      index: 0,
+      original: "第二条",
+    });
+    // Target item disappeared completely -> cancels editing safely
+    expect(reconcileEditingQueueIndex(editing, ["第三条"])).toBeNull();
+    expect(reconcileEditingQueueIndex(null, ["第一条"])).toBeNull();
+  });
+
+  it("resolves composer submit mode cleanly for idle, running, blocked, btw, and image states", () => {
+    // Idle: normal send
+    expect(
+      resolveComposerSubmitMode({
+        running: false,
+        blocked: false,
+        canLaunch: true,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: false,
+      }),
+    ).toBe("send");
+
+    // Idle + blocked by permission: disabled
+    expect(
+      resolveComposerSubmitMode({
+        running: false,
+        blocked: true,
+        canLaunch: true,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: false,
+      }),
+    ).toBe("disabled");
+
+    // Running: default submits into queue (even when permission is pending so user can queue & steer)
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: false,
+        canLaunch: true,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: false,
+      }),
+    ).toBe("queue");
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: true,
+        canLaunch: true,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: false,
+      }),
+    ).toBe("queue");
+
+    // Running + empty: disabled
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: false,
+        canLaunch: true,
+        hasDraft: false,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: false,
+      }),
+    ).toBe("disabled");
+
+    // Running + images: explicit unsupported state so images are never silently dropped
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: false,
+        canLaunch: true,
+        hasDraft: true,
+        hasAttachments: true,
+        hasImages: true,
+        isBtw: false,
+      }),
+    ).toBe("images_unsupported");
+
+    // Running + /btw: still sends immediately to side chat
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: true,
+        canLaunch: true,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: true,
+      }),
+    ).toBe("send");
+
+    // Guard gate closed: disabled
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: false,
+        canLaunch: false,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: false,
+      }),
+    ).toBe("disabled");
+  });
+
+  it("resolves composer permission mode for non-live tabs, live CLI transitions, and bypass", () => {
+    // Non-live tab reflects selected tab.mode immediately even if chat.cliMode is still default
+    expect(resolveComposerPermissionMode({ mode: "plan", cliMode: "default", live: false })).toBe("plan");
+    expect(resolveComposerPermissionMode({ mode: "auto", cliMode: "default", live: false })).toBe("auto");
+    expect(resolveComposerPermissionMode({ mode: "acceptEdits", cliMode: "default", live: false })).toBe("acceptEdits");
+    expect(resolveComposerPermissionMode({ mode: "bypass", cliMode: "default", live: false })).toBe("bypass");
+
+    // Live tab tracks CLI-driven transitions (e.g. ExitPlanMode approval returning to default)
+    expect(resolveComposerPermissionMode({ mode: "plan", cliMode: "default", live: true })).toBe("default");
+    expect(resolveComposerPermissionMode({ mode: "auto", cliMode: "auto", live: true })).toBe("auto");
+
+    // UI bypass mode always stays bypass even though CLI runs in default + backend auto-allow
+    expect(resolveComposerPermissionMode({ mode: "bypass", cliMode: "default", live: true })).toBe("bypass");
+  });
+});

@@ -1,0 +1,125 @@
+import { useMemo } from "react";
+import type { TabState } from "../app-store";
+import { useApp } from "../app-store";
+import { extractChangedFiles } from "./ChangesDrawer";
+import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
+import { IconGitBranch, IconPanelRight, IconSidebar } from "./Icons";
+
+export function Header({ tab }: { tab: TabState }) {
+  const guard = useApp((state) => state.guard);
+  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
+  const sessionAliases = useApp((state) => state.workspace.sessionAliases);
+  const sideChat = useApp((state) => state.sideChats[tab.id]);
+  const rightPanel = useApp((state) => state.rightPanels[tab.id]);
+  const { toggleSidebarCollapsed, toggleRightPanel } = useApp.getState();
+
+  const leaseRemaining = useLeaseRemaining(guard);
+  const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
+  const sessionKey = tab.chat.sessionId ?? tab.id;
+  const alias = sessionAliases[sessionKey];
+  const title =
+    alias ??
+    tab.title ??
+    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
+
+  const isRunning = tab.chat.status === "running" || tab.chat.status === "starting";
+  const hasPending = tab.chat.pending.length > 0;
+  const rightPanelOpen = rightPanel?.open === true;
+  const sideChatRunning =
+    sideChat?.threads.some(
+      (thread) => thread.chat.status === "running" || thread.chat.status === "starting",
+    ) ?? false;
+  const changedCount = useMemo(
+    () => extractChangedFiles(tab.chat.items, tab.cwd).length,
+    [tab.chat.items, tab.cwd],
+  );
+  const worktreeLabel =
+    tab.worktree != null
+      ? tab.worktree.trim()
+        ? `Worktree · ${tab.worktree.trim()}`
+        : "Worktree"
+      : null;
+
+  return (
+    <header
+      data-tauri-drag-region
+      className={`relative flex h-12 shrink-0 items-center gap-3 border-b border-line/70 px-4 ${sidebarCollapsed ? "pl-[76px]" : ""}`}
+    >
+      {sidebarCollapsed && (
+        <button
+          type="button"
+          onClick={() => toggleSidebarCollapsed()}
+          title="展开侧边栏"
+          aria-label="展开侧边栏"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+        >
+          <IconSidebar size={16} />
+        </button>
+      )}
+
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="shrink-0 text-[13px] text-muted">{tab.projectName}</span>
+        <span className="text-subtle">/</span>
+        <span className="min-w-0 truncate text-[14px] font-medium text-ink">{title}</span>
+
+        {worktreeLabel && (
+          <span
+            title="运行在隔离 Git Worktree 中"
+            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 font-mono text-[11px] font-medium text-ok"
+          >
+            <IconGitBranch size={11} />
+            <span>{worktreeLabel}</span>
+          </span>
+        )}
+
+        {hasPending ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-warn/30 bg-warn/10 px-2 py-0.5 text-[11px] font-medium text-warn">
+            <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+            <span>待确认</span>
+          </span>
+        ) : isRunning ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 text-[11px] font-medium text-blue">
+            <span className="pulse-dot bg-blue" />
+            <span>运行中</span>
+          </span>
+        ) : tab.live ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
+            <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+            <span>已连接</span>
+          </span>
+        ) : null}
+      </div>
+
+      <div className="flex shrink-0 items-center gap-2">
+        <GuardPill guard={guard} leaseRemaining={leaseRemaining} />
+        {!rightPanelOpen && (
+          <button
+            type="button"
+            onClick={() => toggleRightPanel(tab.id)}
+            title="打开右侧工作台（侧边聊天 / 改动 Review）"
+            aria-label="右侧工作台"
+            aria-pressed={false}
+            className={`relative flex h-7 items-center justify-center gap-1.5 rounded-md text-muted transition-colors hover:bg-hover hover:text-ink ${
+              changedCount > 0 ? "px-2" : "w-7"
+            }`}
+          >
+            <IconPanelRight size={15} />
+            {changedCount > 0 && (
+              <span className="rounded-full bg-hover px-1 py-px font-mono text-[10px] leading-[13px] text-ink">
+                {changedCount}
+              </span>
+            )}
+            {sideChatRunning && (
+              <span
+                aria-label="侧边聊天运行中"
+                className="pulse-dot absolute right-0.5 top-0.5 bg-blue"
+              />
+            )}
+          </button>
+        )}
+      </div>
+
+      <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />
+    </header>
+  );
+}

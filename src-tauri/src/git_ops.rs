@@ -1,0 +1,2216 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::Serialize;
+use tokio::process::Command;
+use tokio::task::JoinSet;
+
+const MAX_DIFF_BYTES: usize = 250 * 1024;
+const MAX_SNIPPET_CHARS: usize = 4_000;
+const BINARY_CHECK_BYTES: usize = 8_192;
+const GIT_OP_TIMEOUT: Duration = Duration::from_secs(15);
+const GIT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+const IGNORED_DIRS: &[&str] = &[
+    ".git",
+    ".idea",
+    ".vscode",
+    ".gradle",
+    ".mvn",
+    ".settings",
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "out",
+    "bin",
+    "logs",
+    "tmp",
+    "temp",
+    "__pycache__",
+    ".venv",
+    "venv",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl GitError {
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            code: "bad_request",
+            message: message.into(),
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self {
+            code: "io",
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoFileChange {
+    pub path: String,
+    pub old_path: Option<String>,
+    pub workspace_rel_path: String,
+    pub status: String,
+    pub staged: bool,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoSummary {
+    pub rel_path: String,
+    pub name: String,
+    pub abs_path: String,
+    pub branch: String,
+    pub detached: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub staged: Vec<RepoFileChange>,
+    pub unstaged: Vec<RepoFileChange>,
+    pub total_changed: usize,
+    pub additions: u64,
+    pub deletions: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitSnapshot {
+    pub cwd: String,
+    pub repos: Vec<RepoSummary>,
+    pub total_changed_files: usize,
+    pub total_additions: u64,
+    pub total_deletions: u64,
+    pub scanned_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffLine {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffHunk {
+    pub header: String,
+    pub section_heading: String,
+    pub old_start: u32,
+    pub old_count: u32,
+    pub new_start: u32,
+    pub new_count: u32,
+    pub lines: Vec<GitDiffLine>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitFileDiff {
+    pub repo_rel_path: String,
+    pub file_path: String,
+    pub workspace_rel_path: String,
+    pub staged: bool,
+    pub hunks: Vec<GitDiffHunk>,
+    pub additions: u64,
+    pub deletions: u64,
+    pub first_changed_line: u32,
+    pub is_binary: bool,
+    pub is_truncated: bool,
+    pub raw_snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitActionResult {
+    pub ok: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitCommitResult {
+    pub ok: bool,
+    pub commit_hash: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitSyncResult {
+    pub ok: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredRepo {
+    pub rel_path: String,
+    pub name: String,
+    pub abs_path: PathBuf,
+}
+
+struct GitOutput {
+    stdout: Vec<u8>,
+    stderr: String,
+    exit_code: i32,
+}
+
+impl GitOutput {
+    fn stdout_lossy(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// Resolves the `git` binary from an optional login PATH, the process `PATH`, or common macOS
+/// locations, falling back to `"git"`.
+pub fn resolve_git_bin(login_path: Option<&str>) -> PathBuf {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(lp) = login_path {
+        search_dirs.extend(std::env::split_paths(lp));
+    }
+    if let Some(env_path) = std::env::var_os("PATH") {
+        search_dirs.extend(std::env::split_paths(&env_path));
+    }
+    for fallback in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"] {
+        search_dirs.push(PathBuf::from(fallback));
+    }
+
+    for dir in search_dirs {
+        let candidate = dir.join("git");
+        if is_executable_file(&candidate) {
+            return candidate;
+        }
+    }
+
+    PathBuf::from("git")
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+async fn run_git(
+    git_bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> GitOutput {
+    let mut cmd = Command::new(git_bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(timeout, cmd.output()).await {
+        Ok(Ok(output)) => GitOutput {
+            stdout: output.stdout,
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            exit_code: output.status.code().unwrap_or(if output.status.success() { 0 } else { 1 }),
+        },
+        Ok(Err(err)) => GitOutput {
+            stdout: Vec::new(),
+            stderr: err.to_string(),
+            exit_code: 1,
+        },
+        Err(_) => GitOutput {
+            stdout: Vec::new(),
+            stderr: format!("git 命令超时（{}s）", timeout.as_secs()),
+            exit_code: 124,
+        },
+    }
+}
+
+pub fn to_posix_path(value: &str) -> String {
+    value.replace('\\', "/")
+}
+
+pub fn join_workspace_rel_path(repo_rel_path: &str, file_path: &str) -> String {
+    let clean_file = to_posix_path(file_path);
+    let clean_file = clean_file.trim_start_matches("./");
+    if repo_rel_path == "." || repo_rel_path.is_empty() {
+        return clean_file.to_string();
+    }
+    let clean_repo = to_posix_path(repo_rel_path);
+    let clean_repo = clean_repo.trim_end_matches('/');
+    format!("{clean_repo}/{clean_file}")
+}
+
+fn validate_clean_rel_path(raw: &str, allow_empty_or_dot: bool) -> Result<PathBuf, GitError> {
+    if raw.contains('\0') {
+        return Err(GitError::bad_request(format!("非法路径: {raw}")));
+    }
+    if allow_empty_or_dot && (raw.is_empty() || raw == ".") {
+        return Ok(PathBuf::new());
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(GitError::bad_request(format!("不允许绝对路径: {raw}")));
+    }
+    let normalized = to_posix_path(raw);
+    let mut clean = PathBuf::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(GitError::bad_request(format!("路径越界: {raw}")));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        return Err(GitError::bad_request(format!("无效相对路径: {raw}")));
+    }
+    Ok(clean)
+}
+
+/// Resolves `repo_rel_path` strictly inside `workspace_cwd` and verifies canonical containment.
+pub fn resolve_repo_path(workspace_cwd: &Path, repo_rel_path: &str) -> Result<PathBuf, GitError> {
+    if !workspace_cwd.is_dir() {
+        return Err(GitError::bad_request("工作区目录不存在"));
+    }
+    let canon_root = std::fs::canonicalize(workspace_cwd)
+        .map_err(|e| GitError::io(format!("无法访问工作区目录: {e}")))?;
+
+    let clean_rel = validate_clean_rel_path(repo_rel_path, true)?;
+    if clean_rel.as_os_str().is_empty() {
+        return Ok(canon_root);
+    }
+
+    let candidate = canon_root.join(&clean_rel);
+    let canon_repo = std::fs::canonicalize(&candidate)
+        .map_err(|_| GitError::bad_request(format!("仓库路径不存在: {repo_rel_path}")))?;
+
+    if !canon_repo.starts_with(&canon_root) || !canon_repo.is_dir() {
+        return Err(GitError::bad_request(format!(
+            "仓库路径超出工作区范围: {repo_rel_path}"
+        )));
+    }
+    Ok(canon_repo)
+}
+
+/// Resolves `file_path` strictly inside `repo_abs_path`, handling untracked or deleted files
+/// by canonicalizing the deepest existing ancestor and verifying repository prefix containment.
+pub fn resolve_file_inside_repo(repo_abs_path: &Path, file_path: &str) -> Result<PathBuf, GitError> {
+    let canon_repo = std::fs::canonicalize(repo_abs_path)
+        .map_err(|e| GitError::io(format!("无法访问仓库目录: {e}")))?;
+    let clean_rel = validate_clean_rel_path(file_path, false)?;
+    let candidate = canon_repo.join(&clean_rel);
+
+    // Walk up until an existing ancestor is found, then canonicalize it and verify containment.
+    let mut probe = candidate.as_path();
+    loop {
+        if std::fs::symlink_metadata(probe).is_ok() {
+            // If probe is a symlink itself (not a deleted file), canonicalize the parent first
+            // when probe == candidate so tracked symlinks inside the repo remain addressable,
+            // while symlinks escaping the repo are caught if resolved for content reads.
+            let is_target_symlink = probe == candidate
+                && std::fs::symlink_metadata(probe)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false);
+            if is_target_symlink {
+                let parent = probe.parent().unwrap_or(&canon_repo);
+                let canon_parent = std::fs::canonicalize(parent)
+                    .map_err(|e| GitError::io(format!("无法验证文件路径: {e}")))?;
+                if !canon_parent.starts_with(&canon_repo) {
+                    return Err(GitError::bad_request(format!(
+                        "文件路径超出仓库范围: {file_path}"
+                    )));
+                }
+            } else {
+                let canon_probe = std::fs::canonicalize(probe)
+                    .map_err(|e| GitError::io(format!("无法验证文件路径: {e}")))?;
+                if !canon_probe.starts_with(&canon_repo) {
+                    return Err(GitError::bad_request(format!(
+                        "文件路径超出仓库范围: {file_path}"
+                    )));
+                }
+            }
+            break;
+        }
+        match probe.parent() {
+            Some(parent) => probe = parent,
+            None => {
+                return Err(GitError::bad_request(format!(
+                    "文件路径超出仓库范围: {file_path}"
+                )));
+            }
+        }
+    }
+
+    Ok(candidate)
+}
+
+fn is_ignored_dir_name(name: &str) -> bool {
+    name.starts_with('.') || IGNORED_DIRS.contains(&name)
+}
+
+/// Discovers Git repositories inside `workspace_cwd`.
+/// - If `workspace_cwd/.git` exists, returns it directly (`rel_path: "."`).
+/// - Otherwise scans subdirectories up to `max_depth` (clamped 1..=4), stopping descent inside
+///   discovered repositories and tracking canonicalized visited paths to prevent symlink loops.
+pub fn discover_repositories(
+    workspace_cwd: &Path,
+    max_depth: Option<u32>,
+) -> Result<Vec<DiscoveredRepo>, GitError> {
+    if !workspace_cwd.is_dir() {
+        return Err(GitError::bad_request("工作区目录不存在"));
+    }
+
+    let root_abs = std::fs::canonicalize(workspace_cwd)
+        .unwrap_or_else(|_| workspace_cwd.to_path_buf());
+    let root_name = workspace_cwd
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| workspace_cwd.to_string_lossy().into_owned());
+
+    if workspace_cwd.join(".git").exists() {
+        return Ok(vec![DiscoveredRepo {
+            rel_path: ".".to_string(),
+            name: root_name,
+            abs_path: workspace_cwd.to_path_buf(),
+        }]);
+    }
+
+    let clamped_depth = max_depth.unwrap_or(2).clamp(1, 4);
+    let mut results = Vec::new();
+    let mut visited_real_paths = HashSet::new();
+    let mut discovered_repo_real_paths = HashSet::new();
+
+    #[allow(clippy::too_many_arguments)]
+    fn walk(
+        root_abs: &Path,
+        current_dir: &Path,
+        current_rel: &str,
+        depth: u32,
+        max_depth: u32,
+        visited_real_paths: &mut HashSet<PathBuf>,
+        discovered_repo_real_paths: &mut HashSet<PathBuf>,
+        results: &mut Vec<DiscoveredRepo>,
+    ) {
+        if depth > max_depth {
+            return;
+        }
+        let Ok(real_dir) = std::fs::canonicalize(current_dir) else {
+            return;
+        };
+        if !visited_real_paths.insert(real_dir) {
+            return;
+        }
+
+        let Ok(entries) = std::fs::read_dir(current_dir) else {
+            return;
+        };
+
+        let mut child_dirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_ignored_dir_name(&name) {
+                    return None;
+                }
+                let path = entry.path();
+                if path.is_dir() {
+                    Some((name, path))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        child_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (name, child_abs) in child_dirs {
+            let rel_path = if current_rel.is_empty() {
+                name.clone()
+            } else {
+                format!("{current_rel}/{name}")
+            };
+
+            if child_abs.join(".git").exists() {
+                if let Ok(real_repo) = std::fs::canonicalize(&child_abs) {
+                    if !discovered_repo_real_paths.insert(real_repo) {
+                        continue;
+                    }
+                }
+                results.push(DiscoveredRepo {
+                    rel_path: to_posix_path(&rel_path),
+                    name,
+                    abs_path: child_abs,
+                });
+                continue;
+            }
+
+            if depth < max_depth {
+                walk(
+                    root_abs,
+                    &child_abs,
+                    &rel_path,
+                    depth + 1,
+                    max_depth,
+                    visited_real_paths,
+                    discovered_repo_real_paths,
+                    results,
+                );
+            }
+        }
+    }
+
+    walk(
+        &root_abs,
+        workspace_cwd,
+        "",
+        1,
+        clamped_depth,
+        &mut visited_real_paths,
+        &mut discovered_repo_real_paths,
+        &mut results,
+    );
+
+    results.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(results)
+}
+
+fn map_porcelain_char(code: char) -> &'static str {
+    match code {
+        'A' => "added",
+        'D' => "deleted",
+        'R' => "renamed",
+        'C' => "copied",
+        'U' => "conflicted",
+        _ => "modified",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NumstatEntry {
+    additions: Option<u64>,
+    deletions: Option<u64>,
+}
+
+fn parse_numstat(output: &[u8]) -> HashMap<String, NumstatEntry> {
+    let mut stats = HashMap::new();
+    let tokens: Vec<&[u8]> = output.split(|&b| b == 0).collect();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let entry_bytes = tokens[index];
+        index += 1;
+        if entry_bytes.is_empty() {
+            continue;
+        }
+        let entry = String::from_utf8_lossy(entry_bytes);
+        let parts: Vec<&str> = entry.splitn(3, '\t').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+
+        let additions = if parts[0] == "-" {
+            None
+        } else {
+            parts[0].parse::<u64>().ok()
+        };
+        let deletions = if parts[1] == "-" {
+            None
+        } else {
+            parts[1].parse::<u64>().ok()
+        };
+
+        let mut file_path = parts[2].to_string();
+        // In `git diff --numstat -z`, renames have an empty third field followed by two NUL-terminated paths.
+        if file_path.is_empty() {
+            let old_path = tokens
+                .get(index)
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            let new_path = tokens
+                .get(index + 1)
+                .map(|b| String::from_utf8_lossy(b).into_owned());
+            index += 2;
+            file_path = new_path.or(old_path).unwrap_or_default();
+        }
+
+        if !file_path.is_empty() {
+            stats.insert(
+                to_posix_path(&file_path),
+                NumstatEntry {
+                    additions,
+                    deletions,
+                },
+            );
+        }
+    }
+
+    stats
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedPorcelainStatus {
+    branch: String,
+    detached: bool,
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+    staged: Vec<RepoFileChange>,
+    unstaged: Vec<RepoFileChange>,
+}
+
+fn parse_branch_ab(record: &str) -> Option<(u32, u32)> {
+    let rest = record.strip_prefix("# branch.ab ")?;
+    let mut ahead = None;
+    let mut behind = None;
+    for part in rest.split_whitespace() {
+        if let Some(num) = part.strip_prefix('+') {
+            ahead = num.parse::<u32>().ok();
+        } else if let Some(num) = part.strip_prefix('-') {
+            behind = num.parse::<u32>().ok();
+        }
+    }
+    Some((ahead?, behind?))
+}
+
+fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcelainStatus {
+    let mut branch = "HEAD".to_string();
+    let mut detached = false;
+    let mut upstream: Option<String> = None;
+    let mut ahead: u32 = 0;
+    let mut behind: u32 = 0;
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+
+    let tokens: Vec<&[u8]> = output.split(|&b| b == 0).collect();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let record_bytes = tokens[index];
+        index += 1;
+        if record_bytes.is_empty() {
+            continue;
+        }
+        let record = String::from_utf8_lossy(record_bytes);
+
+        if let Some(val) = record.strip_prefix("# branch.head ") {
+            let trimmed = val.trim();
+            if trimmed == "(detached)" {
+                detached = true;
+                branch = "HEAD (detached)".to_string();
+            } else if !trimmed.is_empty() {
+                branch = trimmed.to_string();
+            }
+            continue;
+        }
+
+        if let Some(val) = record.strip_prefix("# branch.upstream ") {
+            let trimmed = val.trim();
+            upstream = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+            continue;
+        }
+
+        if let Some((a, b)) = parse_branch_ab(&record) {
+            ahead = a;
+            behind = b;
+            continue;
+        }
+
+        if record.starts_with("1 ") {
+            // Ordinary changed entry: 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+            let fields: Vec<&str> = record.splitn(9, ' ').collect();
+            let xy = fields.get(1).copied().unwrap_or("..");
+            let file_path = to_posix_path(fields.get(8).copied().unwrap_or(""));
+            let mut chars = xy.chars();
+            let x = chars.next().unwrap_or('.');
+            let y = chars.next().unwrap_or('.');
+            let workspace_rel_path = join_workspace_rel_path(repo_rel_path, &file_path);
+
+            if x != '.' {
+                staged.push(RepoFileChange {
+                    path: file_path.clone(),
+                    old_path: None,
+                    workspace_rel_path: workspace_rel_path.clone(),
+                    status: map_porcelain_char(x).to_string(),
+                    staged: true,
+                    additions: None,
+                    deletions: None,
+                });
+            }
+            if y != '.' {
+                unstaged.push(RepoFileChange {
+                    path: file_path,
+                    old_path: None,
+                    workspace_rel_path,
+                    status: map_porcelain_char(y).to_string(),
+                    staged: false,
+                    additions: None,
+                    deletions: None,
+                });
+            }
+            continue;
+        }
+
+        if record.starts_with("2 ") {
+            // Renamed/copied entry: 2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\0<origPath>
+            let fields: Vec<&str> = record.splitn(10, ' ').collect();
+            let xy = fields.get(1).copied().unwrap_or("..");
+            let file_path = to_posix_path(fields.get(9).copied().unwrap_or(""));
+            let old_path_raw = tokens
+                .get(index)
+                .map(|b| to_posix_path(&String::from_utf8_lossy(b)))
+                .unwrap_or_default();
+            index += 1;
+            let old_path = if old_path_raw.is_empty() {
+                None
+            } else {
+                Some(old_path_raw)
+            };
+            let mut chars = xy.chars();
+            let x = chars.next().unwrap_or('.');
+            let y = chars.next().unwrap_or('.');
+            let workspace_rel_path = join_workspace_rel_path(repo_rel_path, &file_path);
+
+            if x != '.' {
+                staged.push(RepoFileChange {
+                    path: file_path.clone(),
+                    old_path: old_path.clone(),
+                    workspace_rel_path: workspace_rel_path.clone(),
+                    status: map_porcelain_char(x).to_string(),
+                    staged: true,
+                    additions: None,
+                    deletions: None,
+                });
+            }
+            if y != '.' {
+                unstaged.push(RepoFileChange {
+                    path: file_path,
+                    old_path,
+                    workspace_rel_path,
+                    status: map_porcelain_char(y).to_string(),
+                    staged: false,
+                    additions: None,
+                    deletions: None,
+                });
+            }
+            continue;
+        }
+
+        if record.starts_with("u ") {
+            // Unmerged entry: u <xy> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+            let fields: Vec<&str> = record.splitn(11, ' ').collect();
+            let file_path = to_posix_path(fields.get(10).copied().unwrap_or(""));
+            unstaged.push(RepoFileChange {
+                path: file_path.clone(),
+                old_path: None,
+                workspace_rel_path: join_workspace_rel_path(repo_rel_path, &file_path),
+                status: "conflicted".to_string(),
+                staged: false,
+                additions: None,
+                deletions: None,
+            });
+            continue;
+        }
+
+        if let Some(rest) = record.strip_prefix("? ") {
+            let file_path = to_posix_path(rest);
+            unstaged.push(RepoFileChange {
+                path: file_path.clone(),
+                old_path: None,
+                workspace_rel_path: join_workspace_rel_path(repo_rel_path, &file_path),
+                status: "untracked".to_string(),
+                staged: false,
+                additions: None,
+                deletions: None,
+            });
+        }
+    }
+
+    ParsedPorcelainStatus {
+        branch,
+        detached,
+        upstream,
+        ahead,
+        behind,
+        staged,
+        unstaged,
+    }
+}
+
+async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary {
+    let (status_res, unstaged_stat_res, staged_stat_res) = tokio::join!(
+        run_git(
+            git_bin,
+            &repo.abs_path,
+            &["status", "--porcelain=v2", "--branch", "-uall", "-z"],
+            GIT_OP_TIMEOUT,
+        ),
+        run_git(
+            git_bin,
+            &repo.abs_path,
+            &["diff", "--numstat", "-z"],
+            GIT_OP_TIMEOUT,
+        ),
+        run_git(
+            git_bin,
+            &repo.abs_path,
+            &["diff", "--cached", "--numstat", "-z"],
+            GIT_OP_TIMEOUT,
+        ),
+    );
+
+    let abs_path_str = repo.abs_path.to_string_lossy().into_owned();
+    if status_res.exit_code != 0 {
+        let err = status_res.stderr.trim();
+        return RepoSummary {
+            rel_path: repo.rel_path,
+            name: repo.name,
+            abs_path: abs_path_str,
+            branch: "unknown".to_string(),
+            detached: false,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged: Vec::new(),
+            unstaged: Vec::new(),
+            total_changed: 0,
+            additions: 0,
+            deletions: 0,
+            error: Some(if err.is_empty() {
+                "无法读取 git status".to_string()
+            } else {
+                err.to_string()
+            }),
+        };
+    }
+
+    let parsed = parse_porcelain_v2_status(&status_res.stdout, &repo.rel_path);
+    let unstaged_stats = parse_numstat(&unstaged_stat_res.stdout);
+    let staged_stats = parse_numstat(&staged_stat_res.stdout);
+
+    let mut additions: u64 = 0;
+    let mut deletions: u64 = 0;
+
+    let mut staged: Vec<RepoFileChange> = parsed
+        .staged
+        .into_iter()
+        .map(|mut item| {
+            if let Some(stat) = staged_stats.get(&item.path) {
+                if let Some(a) = stat.additions {
+                    additions += a;
+                }
+                if let Some(d) = stat.deletions {
+                    deletions += d;
+                }
+                item.additions = stat.additions;
+                item.deletions = stat.deletions;
+            }
+            item
+        })
+        .collect();
+    staged.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut unstaged: Vec<RepoFileChange> = parsed
+        .unstaged
+        .into_iter()
+        .map(|mut item| {
+            if let Some(stat) = unstaged_stats.get(&item.path) {
+                if let Some(a) = stat.additions {
+                    additions += a;
+                }
+                if let Some(d) = stat.deletions {
+                    deletions += d;
+                }
+                item.additions = stat.additions;
+                item.deletions = stat.deletions;
+            }
+            item
+        })
+        .collect();
+    unstaged.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let mut unique_paths = HashSet::new();
+    for item in &staged {
+        unique_paths.insert(item.path.as_str());
+    }
+    for item in &unstaged {
+        unique_paths.insert(item.path.as_str());
+    }
+
+    RepoSummary {
+        rel_path: repo.rel_path,
+        name: repo.name,
+        abs_path: abs_path_str,
+        branch: parsed.branch,
+        detached: parsed.detached,
+        upstream: parsed.upstream,
+        ahead: parsed.ahead,
+        behind: parsed.behind,
+        total_changed: unique_paths.len(),
+        staged,
+        unstaged,
+        additions,
+        deletions,
+        error: None,
+    }
+}
+
+pub async fn read_workspace_git_snapshot(
+    git_bin: &Path,
+    cwd: &Path,
+    max_depth: Option<u32>,
+) -> Result<WorkspaceGitSnapshot, GitError> {
+    let discovered = discover_repositories(cwd, max_depth)?;
+    let mut set = JoinSet::new();
+    for repo in discovered {
+        let bin = git_bin.to_path_buf();
+        set.spawn(async move { read_repo_summary(&bin, repo).await });
+    }
+
+    let mut repos = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(summary) = res {
+            repos.push(summary);
+        }
+    }
+
+    repos.sort_by(|a, b| {
+        let a_active = a.total_changed > 0;
+        let b_active = b.total_changed > 0;
+        b_active
+            .cmp(&a_active)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.rel_path.cmp(&b.rel_path))
+    });
+
+    let mut total_changed_files = 0;
+    let mut total_additions = 0;
+    let mut total_deletions = 0;
+    for repo in &repos {
+        total_changed_files += repo.total_changed;
+        total_additions += repo.additions;
+        total_deletions += repo.deletions;
+    }
+
+    let scanned_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+
+    Ok(WorkspaceGitSnapshot {
+        cwd: cwd.to_string_lossy().into_owned(),
+        repos,
+        total_changed_files,
+        total_additions,
+        total_deletions,
+        scanned_at_ms,
+    })
+}
+
+fn parse_range_pair(part: &str) -> Option<(u32, u32)> {
+    if let Some((start, count)) = part.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((part.parse().ok()?, 1))
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32, String)> {
+    let after_prefix = line.strip_prefix("@@ -")?;
+    let close_idx = after_prefix.find(" @@")?;
+    let ranges = &after_prefix[..close_idx];
+    let trailing = &after_prefix[close_idx + 3..];
+    let (old_part, new_part) = ranges.split_once(" +")?;
+    let (old_start, old_count) = parse_range_pair(old_part)?;
+    let (new_start, new_count) = parse_range_pair(new_part)?;
+    let section_heading = trailing.strip_prefix(' ').unwrap_or(trailing).trim().to_string();
+    Some((old_start, old_count, new_start, new_count, section_heading))
+}
+
+struct ParsedDiff {
+    hunks: Vec<GitDiffHunk>,
+    additions: u64,
+    deletions: u64,
+    first_changed_line: u32,
+    is_binary: bool,
+}
+
+fn parse_unified_diff(raw_diff: &str) -> ParsedDiff {
+    if raw_diff.trim().is_empty() {
+        return ParsedDiff {
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            first_changed_line: 1,
+            is_binary: false,
+        };
+    }
+
+    let normalized = raw_diff.replace("\r\n", "\n");
+    let mut is_binary = false;
+    let mut hunks: Vec<GitDiffHunk> = Vec::new();
+    let mut old_cursor: u32 = 0;
+    let mut new_cursor: u32 = 0;
+    let mut additions: u64 = 0;
+    let mut deletions: u64 = 0;
+    let mut first_changed_line: Option<u32> = None;
+
+    for raw in normalized.split('\n') {
+        if raw.starts_with("Binary files ") || raw == "GIT binary patch" {
+            is_binary = true;
+            continue;
+        }
+
+        if let Some((old_start, old_count, new_start, new_count, section_heading)) =
+            parse_hunk_header(raw)
+        {
+            hunks.push(GitDiffHunk {
+                header: raw.to_string(),
+                section_heading,
+                old_start,
+                old_count,
+                new_start,
+                new_count,
+                lines: Vec::new(),
+            });
+            old_cursor = old_start;
+            new_cursor = new_start;
+            continue;
+        }
+
+        let Some(current) = hunks.last_mut() else {
+            continue;
+        };
+        if raw == "\\ No newline at end of file" {
+            continue;
+        }
+
+        if let Some(rest) = raw.strip_prefix('+') {
+            additions += 1;
+            if first_changed_line.is_none() {
+                first_changed_line = Some(new_cursor);
+            }
+            current.lines.push(GitDiffLine {
+                kind: "add".to_string(),
+                old_line: None,
+                new_line: Some(new_cursor),
+                text: rest.to_string(),
+            });
+            new_cursor += 1;
+        } else if let Some(rest) = raw.strip_prefix('-') {
+            deletions += 1;
+            if first_changed_line.is_none() {
+                first_changed_line = Some(new_cursor.max(1));
+            }
+            current.lines.push(GitDiffLine {
+                kind: "del".to_string(),
+                old_line: Some(old_cursor),
+                new_line: None,
+                text: rest.to_string(),
+            });
+            old_cursor += 1;
+        } else if let Some(rest) = raw.strip_prefix(' ') {
+            current.lines.push(GitDiffLine {
+                kind: "context".to_string(),
+                old_line: Some(old_cursor),
+                new_line: Some(new_cursor),
+                text: rest.to_string(),
+            });
+            old_cursor += 1;
+            new_cursor += 1;
+        }
+    }
+
+    let first_line = first_changed_line
+        .or_else(|| hunks.first().map(|h| h.new_start))
+        .unwrap_or(1);
+
+    ParsedDiff {
+        hunks,
+        additions,
+        deletions,
+        first_changed_line: first_line,
+        is_binary,
+    }
+}
+
+fn contains_nul_prefix(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_CHECK_BYTES).any(|&b| b == 0)
+}
+
+fn take_snippet(text: &str) -> String {
+    text.chars().take(MAX_SNIPPET_CHARS).collect()
+}
+
+pub async fn read_file_diff(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    file_path: &str,
+    staged: bool,
+    untracked: bool,
+) -> Result<GitFileDiff, GitError> {
+    let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+    let file_abs_path = resolve_file_inside_repo(&repo_abs_path, file_path)?;
+    let workspace_rel_path = join_workspace_rel_path(repo_rel_path, file_path);
+
+    if untracked && !staged {
+        // Guard against symlinks pointing outside the repository when reading directly from disk.
+        if let Ok(meta) = std::fs::symlink_metadata(&file_abs_path) {
+            if meta.file_type().is_symlink() {
+                let canon_target = std::fs::canonicalize(&file_abs_path)
+                    .map_err(|e| GitError::io(format!("无法读取符号链接目标: {e}")))?;
+                if !canon_target.starts_with(&repo_abs_path) {
+                    return Err(GitError::bad_request(format!(
+                        "符号链接指向仓库外部: {file_path}"
+                    )));
+                }
+            }
+        }
+
+        let Ok(buffer) = tokio::fs::read(&file_abs_path).await else {
+            return Ok(GitFileDiff {
+                repo_rel_path: repo_rel_path.to_string(),
+                file_path: file_path.to_string(),
+                workspace_rel_path,
+                staged: false,
+                hunks: Vec::new(),
+                additions: 0,
+                deletions: 0,
+                first_changed_line: 1,
+                is_binary: false,
+                is_truncated: false,
+                raw_snippet: String::new(),
+            });
+        };
+
+        if contains_nul_prefix(&buffer) {
+            return Ok(GitFileDiff {
+                repo_rel_path: repo_rel_path.to_string(),
+                file_path: file_path.to_string(),
+                workspace_rel_path,
+                staged: false,
+                hunks: Vec::new(),
+                additions: 0,
+                deletions: 0,
+                first_changed_line: 1,
+                is_binary: true,
+                is_truncated: false,
+                raw_snippet: String::new(),
+            });
+        }
+
+        let is_truncated = buffer.len() > MAX_DIFF_BYTES;
+        let bounded = &buffer[..buffer.len().min(MAX_DIFF_BYTES)];
+        let text = String::from_utf8_lossy(bounded).into_owned();
+        let normalized = text.replace("\r\n", "\n");
+        let content_lines: Vec<&str> = normalized.split('\n').collect();
+        let line_count = content_lines.len() as u64;
+        let hunk = GitDiffHunk {
+            header: format!("@@ -0,0 +1,{line_count} @@ (新文件)"),
+            section_heading: "新文件（未跟踪）".to_string(),
+            old_start: 0,
+            old_count: 0,
+            new_start: 1,
+            new_count: line_count as u32,
+            lines: content_lines
+                .into_iter()
+                .enumerate()
+                .map(|(idx, line)| GitDiffLine {
+                    kind: "add".to_string(),
+                    old_line: None,
+                    new_line: Some((idx + 1) as u32),
+                    text: line.to_string(),
+                })
+                .collect(),
+        };
+
+        return Ok(GitFileDiff {
+            repo_rel_path: repo_rel_path.to_string(),
+            file_path: file_path.to_string(),
+            workspace_rel_path,
+            staged: false,
+            hunks: vec![hunk],
+            additions: line_count,
+            deletions: 0,
+            first_changed_line: 1,
+            is_binary: false,
+            is_truncated,
+            raw_snippet: take_snippet(&text),
+        });
+    }
+
+    let args: Vec<&str> = if staged {
+        vec!["diff", "--cached", "--no-color", "--unified=3", "--", file_path]
+    } else {
+        vec!["diff", "--no-color", "--unified=3", "--", file_path]
+    };
+
+    let diff_res = run_git(git_bin, &repo_abs_path, &args, GIT_OP_TIMEOUT).await;
+    let raw_bytes = &diff_res.stdout;
+    let has_nul = contains_nul_prefix(raw_bytes);
+    let is_truncated = raw_bytes.len() > MAX_DIFF_BYTES;
+    let bounded_bytes = &raw_bytes[..raw_bytes.len().min(MAX_DIFF_BYTES)];
+    let bounded_raw = String::from_utf8_lossy(bounded_bytes).into_owned();
+    let parsed = parse_unified_diff(&bounded_raw);
+    let is_binary = has_nul || parsed.is_binary;
+
+    Ok(GitFileDiff {
+        repo_rel_path: repo_rel_path.to_string(),
+        file_path: file_path.to_string(),
+        workspace_rel_path,
+        staged,
+        hunks: if is_binary { Vec::new() } else { parsed.hunks },
+        additions: if is_binary { 0 } else { parsed.additions },
+        deletions: if is_binary { 0 } else { parsed.deletions },
+        first_changed_line: parsed.first_changed_line,
+        is_binary,
+        is_truncated,
+        raw_snippet: if is_binary {
+            String::new()
+        } else {
+            take_snippet(&bounded_raw)
+        },
+    })
+}
+
+async fn has_head_commit(git_bin: &Path, repo_abs_path: &Path) -> bool {
+    let res = run_git(
+        git_bin,
+        repo_abs_path,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    res.exit_code == 0
+}
+
+fn non_empty_error(res: &GitOutput, fallback: &str) -> String {
+    let stderr = res.stderr.trim();
+    if !stderr.is_empty() {
+        return stderr.to_string();
+    }
+    let stdout = res.stdout_lossy();
+    let stdout_trimmed = stdout.trim();
+    if !stdout_trimmed.is_empty() {
+        return stdout_trimmed.to_string();
+    }
+    fallback.to_string()
+}
+
+pub async fn perform_git_file_action(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    action: &str,
+    file_path: Option<&str>,
+    untracked: Option<bool>,
+) -> Result<GitActionResult, GitError> {
+    let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+
+    match action {
+        "stageAll" => {
+            let res = run_git(git_bin, &repo_abs_path, &["add", "-A"], GIT_OP_TIMEOUT).await;
+            return Ok(GitActionResult {
+                ok: res.exit_code == 0,
+                message: if res.exit_code == 0 {
+                    "已暂存全部改动".to_string()
+                } else {
+                    non_empty_error(&res, "暂存失败")
+                },
+            });
+        }
+        "unstageAll" => {
+            let res = run_git(git_bin, &repo_abs_path, &["reset", "HEAD"], GIT_OP_TIMEOUT).await;
+            if res.exit_code == 0 {
+                return Ok(GitActionResult {
+                    ok: true,
+                    message: "已取消全部暂存".to_string(),
+                });
+            }
+            if !has_head_commit(git_bin, &repo_abs_path).await {
+                let rm_res = run_git(
+                    git_bin,
+                    &repo_abs_path,
+                    &["rm", "--cached", "-r", "."],
+                    GIT_OP_TIMEOUT,
+                )
+                .await;
+                return Ok(GitActionResult {
+                    ok: rm_res.exit_code == 0,
+                    message: if rm_res.exit_code == 0 {
+                        "已取消全部暂存".to_string()
+                    } else {
+                        non_empty_error(&rm_res, "取消暂存失败")
+                    },
+                });
+            }
+            return Ok(GitActionResult {
+                ok: false,
+                message: non_empty_error(&res, "取消暂存失败"),
+            });
+        }
+        "stage" | "unstage" | "discard" => {}
+        other => {
+            return Err(GitError::bad_request(format!("不支持的文件操作: {other}")));
+        }
+    }
+
+    let Some(file_path) = file_path.filter(|p| !p.is_empty()) else {
+        return Ok(GitActionResult {
+            ok: false,
+            message: "缺少文件路径".to_string(),
+        });
+    };
+    resolve_file_inside_repo(&repo_abs_path, file_path)?;
+
+    match action {
+        "stage" => {
+            let res = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["add", "--", file_path],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+            Ok(GitActionResult {
+                ok: res.exit_code == 0,
+                message: if res.exit_code == 0 {
+                    format!("已暂存 {file_path}")
+                } else {
+                    non_empty_error(&res, "暂存失败")
+                },
+            })
+        }
+        "unstage" => {
+            let res = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["reset", "HEAD", "--", file_path],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+            if res.exit_code == 0 {
+                return Ok(GitActionResult {
+                    ok: true,
+                    message: format!("已取消暂存 {file_path}"),
+                });
+            }
+            if !has_head_commit(git_bin, &repo_abs_path).await {
+                let rm_res = run_git(
+                    git_bin,
+                    &repo_abs_path,
+                    &["rm", "--cached", "--", file_path],
+                    GIT_OP_TIMEOUT,
+                )
+                .await;
+                return Ok(GitActionResult {
+                    ok: rm_res.exit_code == 0,
+                    message: if rm_res.exit_code == 0 {
+                        format!("已取消暂存 {file_path}")
+                    } else {
+                        non_empty_error(&rm_res, "取消暂存失败")
+                    },
+                });
+            }
+            Ok(GitActionResult {
+                ok: false,
+                message: non_empty_error(&res, "取消暂存失败"),
+            })
+        }
+        "discard" => {
+            if untracked.unwrap_or(false) {
+                let res = run_git(
+                    git_bin,
+                    &repo_abs_path,
+                    &["clean", "-f", "--", file_path],
+                    GIT_OP_TIMEOUT,
+                )
+                .await;
+                Ok(GitActionResult {
+                    ok: res.exit_code == 0,
+                    message: if res.exit_code == 0 {
+                        format!("已删除未跟踪文件 {file_path}")
+                    } else {
+                        non_empty_error(&res, "删除失败")
+                    },
+                })
+            } else {
+                let res = run_git(
+                    git_bin,
+                    &repo_abs_path,
+                    &["checkout", "--", file_path],
+                    GIT_OP_TIMEOUT,
+                )
+                .await;
+                Ok(GitActionResult {
+                    ok: res.exit_code == 0,
+                    message: if res.exit_code == 0 {
+                        format!("已还原 {file_path}")
+                    } else {
+                        non_empty_error(&res, "还原失败")
+                    },
+                })
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+pub async fn perform_git_commit(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    message: &str,
+    stage_all_if_empty: Option<bool>,
+    files: Option<Vec<String>>,
+) -> Result<GitCommitResult, GitError> {
+    let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+    let trimmed_message = message.trim();
+    if trimmed_message.is_empty() {
+        return Ok(GitCommitResult {
+            ok: false,
+            commit_hash: None,
+            message: "提交信息不能为空".to_string(),
+        });
+    }
+
+    let commit_res = if let Some(raw_files) = files {
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        for item in raw_files {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            resolve_file_inside_repo(&repo_abs_path, trimmed)?;
+            let normalized = to_posix_path(trimmed).trim_start_matches("./").to_string();
+            if seen.insert(normalized.clone()) {
+                selected.push(normalized);
+            }
+        }
+        if selected.is_empty() {
+            return Ok(GitCommitResult {
+                ok: false,
+                commit_hash: None,
+                message: "请先勾选至少一个要提交的文件".to_string(),
+            });
+        }
+
+        if has_head_commit(git_bin, &repo_abs_path).await {
+            let mut add_args = vec!["add", "-A", "--"];
+            add_args.extend(selected.iter().map(String::as_str));
+            let add_res = run_git(git_bin, &repo_abs_path, &add_args, GIT_OP_TIMEOUT).await;
+            if add_res.exit_code != 0 {
+                return Ok(GitCommitResult {
+                    ok: false,
+                    commit_hash: None,
+                    message: non_empty_error(&add_res, "暂存勾选文件失败"),
+                });
+            }
+
+            let mut commit_args = vec!["commit", "-m", trimmed_message, "--"];
+            commit_args.extend(selected.iter().map(String::as_str));
+            run_git(git_bin, &repo_abs_path, &commit_args, GIT_OP_TIMEOUT).await
+        } else {
+            let staged_res = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["diff", "--cached", "--name-only", "-z"],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+            if staged_res.exit_code == 0 {
+                let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
+                let extra: Vec<String> = staged_res
+                    .stdout
+                    .split(|&b| b == 0)
+                    .filter(|b| !b.is_empty())
+                    .map(|b| to_posix_path(&String::from_utf8_lossy(b)))
+                    .filter(|p| !selected_set.contains(p.as_str()))
+                    .collect();
+                if !extra.is_empty() {
+                    let mut rm_args = vec!["rm", "--cached", "--"];
+                    rm_args.extend(extra.iter().map(String::as_str));
+                    let _ = run_git(git_bin, &repo_abs_path, &rm_args, GIT_OP_TIMEOUT).await;
+                }
+            }
+
+            let mut add_args = vec!["add", "-A", "--"];
+            add_args.extend(selected.iter().map(String::as_str));
+            let add_res = run_git(git_bin, &repo_abs_path, &add_args, GIT_OP_TIMEOUT).await;
+            if add_res.exit_code != 0 {
+                return Ok(GitCommitResult {
+                    ok: false,
+                    commit_hash: None,
+                    message: non_empty_error(&add_res, "暂存勾选文件失败"),
+                });
+            }
+
+            run_git(
+                git_bin,
+                &repo_abs_path,
+                &["commit", "-m", trimmed_message],
+                GIT_OP_TIMEOUT,
+            )
+            .await
+        }
+    } else {
+        if stage_all_if_empty.unwrap_or(false) {
+            let staged_check = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["diff", "--cached", "--name-only"],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+            if staged_check.exit_code == 0 && staged_check.stdout_lossy().trim().is_empty() {
+                let add_res = run_git(git_bin, &repo_abs_path, &["add", "-A"], GIT_OP_TIMEOUT).await;
+                if add_res.exit_code != 0 {
+                    return Ok(GitCommitResult {
+                        ok: false,
+                        commit_hash: None,
+                        message: non_empty_error(&add_res, "自动暂存失败"),
+                    });
+                }
+            }
+        }
+
+        run_git(
+            git_bin,
+            &repo_abs_path,
+            &["commit", "-m", trimmed_message],
+            GIT_OP_TIMEOUT,
+        )
+        .await
+    };
+
+    if commit_res.exit_code != 0 {
+        return Ok(GitCommitResult {
+            ok: false,
+            commit_hash: None,
+            message: non_empty_error(&commit_res, "提交失败"),
+        });
+    }
+
+    let hash_res = run_git(
+        git_bin,
+        &repo_abs_path,
+        &["rev-parse", "--short", "HEAD"],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    let commit_hash = if hash_res.exit_code == 0 {
+        let h = hash_res.stdout_lossy().trim().to_string();
+        if h.is_empty() {
+            None
+        } else {
+            Some(h)
+        }
+    } else {
+        None
+    };
+
+    Ok(GitCommitResult {
+        ok: true,
+        message: match &commit_hash {
+            Some(hash) => format!("提交成功 ({hash})"),
+            None => "提交成功".to_string(),
+        },
+        commit_hash,
+    })
+}
+
+fn combined_sync_output(res: &GitOutput, fallback: &str) -> String {
+    let stdout = res.stdout_lossy();
+    let stdout_trimmed = stdout.trim();
+    if !stdout_trimmed.is_empty() {
+        return stdout_trimmed.to_string();
+    }
+    let stderr_trimmed = res.stderr.trim();
+    if !stderr_trimmed.is_empty() {
+        return stderr_trimmed.to_string();
+    }
+    fallback.to_string()
+}
+
+pub async fn perform_git_sync(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    action: &str,
+) -> Result<GitSyncResult, GitError> {
+    let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+
+    match action {
+        "fetch" => {
+            let res = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["fetch", "--prune"],
+                GIT_SYNC_TIMEOUT,
+            )
+            .await;
+            let ok = res.exit_code == 0;
+            let fallback = if ok { "Fetch 完成" } else { "Fetch 失败" };
+            Ok(GitSyncResult {
+                ok,
+                output: combined_sync_output(&res, fallback),
+            })
+        }
+        "pull" => {
+            let res = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["pull", "--ff-only"],
+                GIT_SYNC_TIMEOUT,
+            )
+            .await;
+            let ok = res.exit_code == 0;
+            let fallback = if ok { "Pull 完成" } else { "Pull 失败" };
+            Ok(GitSyncResult {
+                ok,
+                output: combined_sync_output(&res, fallback),
+            })
+        }
+        "push" => {
+            let push_res = run_git(git_bin, &repo_abs_path, &["push"], GIT_SYNC_TIMEOUT).await;
+            if push_res.exit_code == 0 {
+                return Ok(GitSyncResult {
+                    ok: true,
+                    output: combined_sync_output(&push_res, "Push 完成"),
+                });
+            }
+
+            if push_res.stderr.contains("has no upstream branch")
+                || push_res.stderr.contains("no upstream configured")
+            {
+                let branch_res = run_git(
+                    git_bin,
+                    &repo_abs_path,
+                    &["rev-parse", "--abbrev-ref", "HEAD"],
+                    GIT_OP_TIMEOUT,
+                )
+                .await;
+                let branch_raw = branch_res.stdout_lossy();
+                let branch = branch_raw.trim();
+                if branch_res.exit_code == 0 && !branch.is_empty() && branch != "HEAD" {
+                    let upstream_push = run_git(
+                        git_bin,
+                        &repo_abs_path,
+                        &["push", "-u", "origin", branch],
+                        GIT_SYNC_TIMEOUT,
+                    )
+                    .await;
+                    let ok = upstream_push.exit_code == 0;
+                    let fallback = if ok {
+                        format!("已推送并关联 origin/{branch}")
+                    } else {
+                        "Push 失败".to_string()
+                    };
+                    return Ok(GitSyncResult {
+                        ok,
+                        output: combined_sync_output(&upstream_push, &fallback),
+                    });
+                }
+            }
+
+            Ok(GitSyncResult {
+                ok: false,
+                output: non_empty_error(&push_res, "Push 失败"),
+            })
+        }
+        other => Err(GitError::bad_request(format!("不支持的同步操作: {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::process::Command as StdCommand;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "claude-helm-git-ops-{}-{}-{}",
+                label,
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&path);
+            fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn git_sync_cmd(cwd: &Path, args: &[&str]) -> String {
+        let out = StdCommand::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("git command must run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {:?}: stdout={} stderr={}",
+            args,
+            cwd,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn init_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        git_sync_cmd(dir, &["init", "-b", "main"]);
+        git_sync_cmd(dir, &["config", "user.name", "Test User"]);
+        git_sync_cmd(dir, &["config", "user.email", "test@example.com"]);
+    }
+
+    #[test]
+    fn parse_porcelain_v2_handles_branches_renames_conflicts_and_untracked() {
+        let raw = b"# branch.oid abc123\0\
+            # branch.head feature/multi\0\
+            # branch.upstream origin/feature/multi\0\
+            # branch.ab +2 -1\0\
+            1 M. N... 100644 100644 100644 111 222 src/main file.rs\0\
+            1 .D N... 100644 100644 000000 111 222 deleted.txt\0\
+            2 R. N... 100644 100644 100644 111 222 R100 new/name.ts\0old/name.ts\0\
+            u UU N... 100644 100644 100644 100644 111 222 333 conflict.md\0\
+            ? untracked/file.txt\0";
+
+        let parsed = parse_porcelain_v2_status(raw, "services/order");
+        assert_eq!(parsed.branch, "feature/multi");
+        assert!(!parsed.detached);
+        assert_eq!(parsed.upstream.as_deref(), Some("origin/feature/multi"));
+        assert_eq!(parsed.ahead, 2);
+        assert_eq!(parsed.behind, 1);
+
+        assert_eq!(parsed.staged.len(), 2);
+        assert_eq!(parsed.staged[0].path, "src/main file.rs");
+        assert_eq!(parsed.staged[0].status, "modified");
+        assert_eq!(parsed.staged[0].workspace_rel_path, "services/order/src/main file.rs");
+        assert!(parsed.staged[0].staged);
+
+        assert_eq!(parsed.staged[1].path, "new/name.ts");
+        assert_eq!(parsed.staged[1].old_path.as_deref(), Some("old/name.ts"));
+        assert_eq!(parsed.staged[1].status, "renamed");
+
+        assert_eq!(parsed.unstaged.len(), 3);
+        assert_eq!(parsed.unstaged[0].path, "deleted.txt");
+        assert_eq!(parsed.unstaged[0].status, "deleted");
+        assert_eq!(parsed.unstaged[1].path, "conflict.md");
+        assert_eq!(parsed.unstaged[1].status, "conflicted");
+        assert_eq!(parsed.unstaged[2].path, "untracked/file.txt");
+        assert_eq!(parsed.unstaged[2].status, "untracked");
+    }
+
+    #[test]
+    fn parse_porcelain_v2_detached_head() {
+        let raw = b"# branch.oid deadbeef\0# branch.head (detached)\0";
+        let parsed = parse_porcelain_v2_status(raw, ".");
+        assert!(parsed.detached);
+        assert_eq!(parsed.branch, "HEAD (detached)");
+        assert_eq!(parsed.upstream, None);
+    }
+
+    #[test]
+    fn parse_numstat_handles_normal_binary_and_renames() {
+        let raw = b"10\t2\tsrc/app.ts\0-\t-\tassets/logo.png\05\t1\t\0old.rs\0new.rs\0";
+        let stats = parse_numstat(raw);
+        assert_eq!(
+            stats.get("src/app.ts"),
+            Some(&NumstatEntry {
+                additions: Some(10),
+                deletions: Some(2)
+            })
+        );
+        assert_eq!(
+            stats.get("assets/logo.png"),
+            Some(&NumstatEntry {
+                additions: None,
+                deletions: None
+            })
+        );
+        assert_eq!(
+            stats.get("new.rs"),
+            Some(&NumstatEntry {
+                additions: Some(5),
+                deletions: Some(1)
+            })
+        );
+    }
+
+    #[test]
+    fn parse_unified_diff_tracks_lines_headings_and_binary() {
+        let diff = "\
+diff --git a/foo.rs b/foo.rs
+index 111..222 100644
+--- a/foo.rs
++++ b/foo.rs
+@@ -10,4 +10,5 @@ fn demo()
+ line10
+-line11_old
++line11_new
++line12_added
+ line13
+\\ No newline at end of file
+";
+        let parsed = parse_unified_diff(diff);
+        assert!(!parsed.is_binary);
+        assert_eq!(parsed.additions, 2);
+        assert_eq!(parsed.deletions, 1);
+        assert_eq!(parsed.first_changed_line, 11);
+        assert_eq!(parsed.hunks.len(), 1);
+        let h = &parsed.hunks[0];
+        assert_eq!(h.section_heading, "fn demo()");
+        assert_eq!(h.old_start, 10);
+        assert_eq!(h.old_count, 4);
+        assert_eq!(h.new_start, 10);
+        assert_eq!(h.new_count, 5);
+        assert_eq!(h.lines.len(), 5);
+        assert_eq!(h.lines[1].kind, "del");
+        assert_eq!(h.lines[1].old_line, Some(11));
+        assert_eq!(h.lines[1].new_line, None);
+        assert_eq!(h.lines[2].kind, "add");
+        assert_eq!(h.lines[2].new_line, Some(11));
+        assert_eq!(h.lines[3].new_line, Some(12));
+        assert_eq!(h.lines[4].old_line, Some(12));
+        assert_eq!(h.lines[4].new_line, Some(13));
+
+        let bin = parse_unified_diff("Binary files a/img.png and b/img.png differ\n");
+        assert!(bin.is_binary);
+        assert!(bin.hunks.is_empty());
+    }
+
+    #[test]
+    fn path_containment_rejects_traversal_and_escapes() {
+        let root = TempDir::new("contain");
+        let outside = TempDir::new("outside");
+        let repo = root.path.join("repo-a");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(outside.path.join("secret.txt"), "secret").unwrap();
+
+        assert!(resolve_repo_path(&root.path, "../outside").is_err());
+        assert!(resolve_repo_path(&root.path, "/etc").is_err());
+        assert!(resolve_repo_path(&root.path, "repo-a").is_ok());
+
+        assert!(resolve_file_inside_repo(&repo, "../outside/secret.txt").is_err());
+        assert!(resolve_file_inside_repo(&repo, "/etc/passwd").is_err());
+        assert!(resolve_file_inside_repo(&repo, ".").is_err());
+        // Deleted or not-yet-created file inside valid subdir must be allowed.
+        assert!(resolve_file_inside_repo(&repo, "src/deleted.rs").is_ok());
+        assert!(resolve_file_inside_repo(&repo, "new-dir/new-file.rs").is_ok());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside.path, repo.join("link-out")).unwrap();
+            assert!(resolve_repo_path(&root.path, "repo-a/link-out").is_err());
+            assert!(resolve_file_inside_repo(&repo, "link-out/secret.txt").is_err());
+            assert!(resolve_file_inside_repo(&repo, "link-out/missing.txt").is_err());
+        }
+    }
+
+    #[test]
+    fn discover_repositories_handles_single_nested_ignored_and_symlinks() {
+        // Case 1: workspace itself is a git repo
+        let single = TempDir::new("single");
+        init_repo(&single.path);
+        fs::create_dir_all(single.path.join("nested-repo")).unwrap();
+        init_repo(&single.path.join("nested-repo"));
+        let found_single = discover_repositories(&single.path, Some(3)).unwrap();
+        assert_eq!(found_single.len(), 1);
+        assert_eq!(found_single[0].rel_path, ".");
+
+        // Case 2: multi-repo with depth, ignored dirs, nested stop, and symlink cycle
+        let multi = TempDir::new("multi");
+        init_repo(&multi.path.join("order-core"));
+        // Repo nested inside order-core must NOT be discovered (stop descending inside discovered repo)
+        init_repo(&multi.path.join("order-core/sub-module"));
+        // Depth 2 repo
+        init_repo(&multi.path.join("services/payment-gateway"));
+        // Depth 3 repo (excluded at default max_depth=2, included at max_depth=3)
+        init_repo(&multi.path.join("a/b/deep-repo"));
+        // Ignored dirs
+        init_repo(&multi.path.join("node_modules/pkg"));
+        init_repo(&multi.path.join("target/tmp-repo"));
+        init_repo(&multi.path.join(".hidden/repo"));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&multi.path, multi.path.join("services/loop")).unwrap();
+        }
+
+        let depth2 = discover_repositories(&multi.path, None).unwrap();
+        let rels2: Vec<&str> = depth2.iter().map(|r| r.rel_path.as_str()).collect();
+        assert_eq!(rels2, vec!["order-core", "services/payment-gateway"]);
+
+        let depth3 = discover_repositories(&multi.path, Some(3)).unwrap();
+        let rels3: Vec<&str> = depth3.iter().map(|r| r.rel_path.as_str()).collect();
+        assert_eq!(rels3, vec!["a/b/deep-repo", "order-core", "services/payment-gateway"]);
+    }
+
+    #[tokio::test]
+    async fn snapshot_diff_actions_and_unborn_head_work_end_to_end() {
+        let ws = TempDir::new("e2e");
+        let repo_a = ws.path.join("alpha-clean");
+        let repo_b = ws.path.join("beta-dirty");
+        init_repo(&repo_a);
+        init_repo(&repo_b);
+
+        // Initial commit in repo_a (stays clean)
+        fs::write(repo_a.join("README.md"), "alpha\n").unwrap();
+        git_sync_cmd(&repo_a, &["add", "README.md"]);
+        git_sync_cmd(&repo_a, &["commit", "-m", "init alpha"]);
+
+        // repo_b starts with unborn HEAD: stage a file and test unstage + unstageAll fallback
+        let git_bin = resolve_git_bin(None);
+        fs::write(repo_b.join("first.txt"), "one\n").unwrap();
+        fs::write(repo_b.join("second.txt"), "two\n").unwrap();
+
+        let stage_res = perform_git_file_action(
+            &git_bin,
+            &ws.path,
+            "beta-dirty",
+            "stage",
+            Some("first.txt"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(stage_res.ok, "{}", stage_res.message);
+
+        // Staged diff on unborn HEAD
+        let staged_diff = read_file_diff(&git_bin, &ws.path, "beta-dirty", "first.txt", true, false)
+            .await
+            .unwrap();
+        assert_eq!(staged_diff.additions, 1);
+        assert_eq!(staged_diff.hunks.len(), 1);
+
+        // Unstage single file on unborn HEAD (triggers git rm --cached fallback)
+        let unstage_res = perform_git_file_action(
+            &git_bin,
+            &ws.path,
+            "beta-dirty",
+            "unstage",
+            Some("first.txt"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(unstage_res.ok, "{}", unstage_res.message);
+
+        // Stage all then unstageAll on unborn HEAD
+        assert!(
+            perform_git_file_action(&git_bin, &ws.path, "beta-dirty", "stageAll", None, None)
+                .await
+                .unwrap()
+                .ok
+        );
+        assert!(
+            perform_git_file_action(&git_bin, &ws.path, "beta-dirty", "unstageAll", None, None)
+                .await
+                .unwrap()
+                .ok
+        );
+
+        // Commit with stage_all_if_empty = true
+        let commit_res = perform_git_commit(
+            &git_bin,
+            &ws.path,
+            "beta-dirty",
+            "initial beta commit",
+            Some(true),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(commit_res.ok, "{}", commit_res.message);
+        assert!(commit_res.commit_hash.is_some());
+
+        // Now modify first.txt, add untracked file, add binary untracked file
+        fs::write(repo_b.join("first.txt"), "one\ntwo\n").unwrap();
+        fs::write(repo_b.join("notes.txt"), "hello\nworld").unwrap();
+        fs::write(repo_b.join("blob.bin"), [0u8, 1, 2, 3]).unwrap();
+
+        let snap = read_workspace_git_snapshot(&git_bin, &ws.path, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(snap.repos.len(), 2);
+        // Dirty repo sorts first despite "beta" > "alpha"
+        assert_eq!(snap.repos[0].rel_path, "beta-dirty");
+        assert_eq!(snap.repos[0].total_changed, 3);
+        assert_eq!(snap.repos[1].rel_path, "alpha-clean");
+        assert_eq!(snap.repos[1].total_changed, 0);
+        assert_eq!(snap.total_changed_files, 3);
+
+        // Untracked text diff
+        let untracked_diff = read_file_diff(&git_bin, &ws.path, "beta-dirty", "notes.txt", false, true)
+            .await
+            .unwrap();
+        assert!(!untracked_diff.is_binary);
+        assert_eq!(untracked_diff.additions, 2);
+        assert_eq!(untracked_diff.hunks[0].section_heading, "新文件（未跟踪）");
+
+        // Untracked binary diff
+        let bin_diff = read_file_diff(&git_bin, &ws.path, "beta-dirty", "blob.bin", false, true)
+            .await
+            .unwrap();
+        assert!(bin_diff.is_binary);
+        assert!(bin_diff.hunks.is_empty());
+
+        // Tracked modified diff
+        let mod_diff = read_file_diff(&git_bin, &ws.path, "beta-dirty", "first.txt", false, false)
+            .await
+            .unwrap();
+        assert_eq!(mod_diff.additions, 1);
+        assert_eq!(mod_diff.deletions, 0);
+
+        // Discard tracked change & discard untracked file
+        assert!(
+            perform_git_file_action(
+                &git_bin,
+                &ws.path,
+                "beta-dirty",
+                "discard",
+                Some("first.txt"),
+                Some(false),
+            )
+            .await
+            .unwrap()
+            .ok
+        );
+        assert_eq!(fs::read_to_string(repo_b.join("first.txt")).unwrap(), "one\n");
+
+        assert!(
+            perform_git_file_action(
+                &git_bin,
+                &ws.path,
+                "beta-dirty",
+                "discard",
+                Some("notes.txt"),
+                Some(true),
+            )
+            .await
+            .unwrap()
+            .ok
+        );
+        assert!(!repo_b.join("notes.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn git_sync_fetch_pull_and_push_with_auto_upstream() {
+        let root = TempDir::new("sync");
+        let bare = root.path.join("origin.git");
+        let local1 = root.path.join("local1");
+        let local2 = root.path.join("local2");
+
+        fs::create_dir_all(&bare).unwrap();
+        git_sync_cmd(&bare, &["init", "--bare", "-b", "main"]);
+
+        init_repo(&local1);
+        git_sync_cmd(&local1, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        fs::write(local1.join("a.txt"), "v1\n").unwrap();
+        git_sync_cmd(&local1, &["add", "a.txt"]);
+        git_sync_cmd(&local1, &["commit", "-m", "v1"]);
+
+        // Push with no upstream configured yet -> auto-retries with `git push -u origin main`
+        let git_bin = resolve_git_bin(None);
+        let push_res = perform_git_sync(&git_bin, &root.path, "local1", "push")
+            .await
+            .unwrap();
+        assert!(push_res.ok, "{}", push_res.output);
+
+        // Clone into local2, commit in local1 and push, then fetch + pull in local2
+        git_sync_cmd(
+            &root.path,
+            &["clone", bare.to_str().unwrap(), local2.to_str().unwrap()],
+        );
+        git_sync_cmd(&local2, &["config", "user.name", "Test User"]);
+        git_sync_cmd(&local2, &["config", "user.email", "test@example.com"]);
+
+        fs::write(local1.join("a.txt"), "v2\n").unwrap();
+        git_sync_cmd(&local1, &["add", "a.txt"]);
+        git_sync_cmd(&local1, &["commit", "-m", "v2"]);
+        assert!(
+            perform_git_sync(&git_bin, &root.path, "local1", "push")
+                .await
+                .unwrap()
+                .ok
+        );
+
+        assert!(
+            perform_git_sync(&git_bin, &root.path, "local2", "fetch")
+                .await
+                .unwrap()
+                .ok
+        );
+        let pull_res = perform_git_sync(&git_bin, &root.path, "local2", "pull")
+            .await
+            .unwrap();
+        assert!(pull_res.ok, "{}", pull_res.output);
+        assert_eq!(fs::read_to_string(local2.join("a.txt")).unwrap(), "v2\n");
+    }
+
+    #[tokio::test]
+    async fn partial_commit_commits_only_selected_files_and_keeps_others_intact() {
+        let ws = TempDir::new("partial-commit");
+        let repo = ws.path.join("app");
+        init_repo(&repo);
+
+        fs::write(repo.join("mod_selected.txt"), "v1\n").unwrap();
+        fs::write(repo.join("mod_unchecked.txt"), "v1\n").unwrap();
+        fs::write(repo.join("prestaged_unrelated.txt"), "v1\n").unwrap();
+        git_sync_cmd(&repo, &["add", "-A"]);
+        git_sync_cmd(&repo, &["commit", "-m", "initial"]);
+
+        // Pre-stage an unrelated file that must stay staged in index (not committed).
+        fs::write(repo.join("prestaged_unrelated.txt"), "v2-staged\n").unwrap();
+        git_sync_cmd(&repo, &["add", "prestaged_unrelated.txt"]);
+
+        // Modify selected and unchecked files, plus add an untracked selected file.
+        fs::write(repo.join("mod_selected.txt"), "v2\n").unwrap();
+        fs::write(repo.join("mod_unchecked.txt"), "v2-unchecked\n").unwrap();
+        fs::write(repo.join("untracked_selected.txt"), "new-file\n").unwrap();
+
+        let git_bin = resolve_git_bin(None);
+        let res = perform_git_commit(
+            &git_bin,
+            &ws.path,
+            "app",
+            "partial commit",
+            Some(false),
+            Some(vec![
+                "mod_selected.txt".to_string(),
+                "untracked_selected.txt".to_string(),
+            ]),
+        )
+        .await
+        .unwrap();
+        assert!(res.ok, "{}", res.message);
+        assert!(res.commit_hash.is_some());
+
+        // HEAD commit contains only mod_selected.txt and untracked_selected.txt
+        let committed_files = git_sync_cmd(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]);
+        let committed_lines: Vec<&str> = committed_files.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(committed_lines, vec!["mod_selected.txt", "untracked_selected.txt"]);
+
+        // prestaged_unrelated.txt remains staged in index; mod_unchecked.txt remains unstaged
+        let snap = read_workspace_git_snapshot(&git_bin, &ws.path, Some(1))
+            .await
+            .unwrap();
+        let summary = &snap.repos[0];
+        assert_eq!(summary.staged.len(), 1);
+        assert_eq!(summary.staged[0].path, "prestaged_unrelated.txt");
+        assert_eq!(summary.unstaged.len(), 1);
+        assert_eq!(summary.unstaged[0].path, "mod_unchecked.txt");
+    }
+
+    #[tokio::test]
+    async fn partial_commit_on_unborn_repo_and_rejects_empty_or_traversal() {
+        let ws = TempDir::new("partial-unborn");
+        let repo = ws.path.join("fresh");
+        init_repo(&repo);
+
+        fs::write(repo.join("pick.txt"), "pick\n").unwrap();
+        fs::write(repo.join("pre_staged_skip.txt"), "skip\n").unwrap();
+        fs::write(repo.join("untracked_skip.txt"), "skip2\n").unwrap();
+        git_sync_cmd(&repo, &["add", "pre_staged_skip.txt"]);
+
+        let git_bin = resolve_git_bin(None);
+
+        // Empty selection after trimming returns ok: false
+        let empty_res = perform_git_commit(
+            &git_bin,
+            &ws.path,
+            "fresh",
+            "msg",
+            None,
+            Some(vec!["  ".to_string(), "".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert!(!empty_res.ok);
+        assert_eq!(empty_res.message, "请先勾选至少一个要提交的文件");
+
+        // Traversal inside files is rejected
+        let traversal = perform_git_commit(
+            &git_bin,
+            &ws.path,
+            "fresh",
+            "msg",
+            None,
+            Some(vec!["../escape.txt".to_string()]),
+        )
+        .await;
+        assert!(traversal.is_err());
+
+        // Partial commit on unborn HEAD commits only pick.txt
+        let res = perform_git_commit(
+            &git_bin,
+            &ws.path,
+            "fresh",
+            "initial partial",
+            None,
+            Some(vec!["pick.txt".to_string()]),
+        )
+        .await
+        .unwrap();
+        assert!(res.ok, "{}", res.message);
+
+        let committed = git_sync_cmd(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]);
+        let committed_lines: Vec<&str> = committed.lines().filter(|l| !l.is_empty()).collect();
+        assert_eq!(committed_lines, vec!["pick.txt"]);
+
+        let snap = read_workspace_git_snapshot(&git_bin, &ws.path, Some(1))
+            .await
+            .unwrap();
+        let summary = &snap.repos[0];
+        assert!(summary.staged.is_empty());
+        let unstaged_paths: Vec<&str> = summary.unstaged.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(unstaged_paths, vec!["pre_staged_skip.txt", "untracked_skip.txt"]);
+    }
+}

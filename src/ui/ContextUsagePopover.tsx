@@ -1,0 +1,336 @@
+import { useEffect, useMemo, useRef } from "react";
+import { useApp, type TabState } from "../app-store";
+import type { RateLimitWindow } from "../chat/types";
+import { formatTokens } from "../format";
+import { useNow } from "./use-now";
+
+function formatResetCountdown(resetsAtMs: number | undefined, now: number): string | null {
+  if (!resetsAtMs) return null;
+  const diffSec = Math.max(0, Math.floor((resetsAtMs - now) / 1000));
+  if (diffSec < 60) return "即将重置";
+  const totalMinutes = Math.floor(diffSec / 60);
+  const days = Math.floor(totalMinutes / (24 * 60));
+  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
+  const minutes = totalMinutes % 60;
+  if (days > 0) return `约 ${days}d ${hours}h 后重置`;
+  if (hours > 0) return `约 ${hours}h ${minutes}m 后重置`;
+  return `约 ${minutes}m 后重置`;
+}
+
+function ringColorForRemaining(leftPercent: number): string {
+  if (leftPercent <= 10) return "var(--danger)";
+  if (leftPercent <= 30) return "var(--warn)";
+  return "var(--ok)";
+}
+
+function QuotaDonut({ leftPercent }: { leftPercent: number }) {
+  const clamped = Math.max(0, Math.min(100, leftPercent));
+  const r = 7;
+  const circumference = 2 * Math.PI * r;
+  const offset = circumference * (1 - clamped / 100);
+  const stroke = ringColorForRemaining(clamped);
+
+  return (
+    <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" className="shrink-0">
+      <circle
+        cx="10"
+        cy="10"
+        r={r}
+        fill="none"
+        stroke="var(--line-strong)"
+        strokeWidth="2.2"
+      />
+      {clamped > 0 && (
+        <circle
+          cx="10"
+          cy="10"
+          r={r}
+          fill="none"
+          stroke={stroke}
+          strokeWidth="2.2"
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={offset}
+          transform="rotate(-90 10 10)"
+        />
+      )}
+    </svg>
+  );
+}
+
+const WINDOW_ORDER: Record<string, number> = {
+  seven_day: 0,
+  five_hour: 1,
+  seven_day_sonnet: 2,
+  seven_day_opus: 3,
+};
+
+export function ContextUsageTrigger({
+  tab,
+  open,
+  canCompact,
+  onToggle,
+  onClose,
+  onCompact,
+}: {
+  tab: TabState;
+  open: boolean;
+  canCompact: boolean;
+  onToggle: () => void;
+  onClose: () => void;
+  onCompact: () => void;
+}) {
+  const rateLimits = useApp((state) => state.rateLimits);
+  const provider = useApp((state) => state.provider);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const now = useNow(60_000);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) onClose();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, onClose]);
+
+  const contextUsage = tab.chat.contextUsage;
+  const sessionUsage = tab.chat.sessionUsage;
+
+  const instructionsTokens =
+    (contextUsage?.cacheReadTokens ?? 0) + (contextUsage?.cacheCreationTokens ?? 0);
+  const conversationTokens =
+    (contextUsage?.inputTokens ?? 0) + (contextUsage?.outputTokens ?? 0);
+  const usedTokens = instructionsTokens + conversationTokens;
+  const contextLimit = contextUsage?.contextWindow ?? 200_000;
+  const freeTokens = Math.max(0, contextLimit - usedTokens);
+  const usedPct = contextLimit > 0 ? Math.min(100, Math.round((usedTokens / contextLimit) * 100)) : 0;
+
+  const instBarPct = contextLimit > 0 ? Math.min(100, (instructionsTokens / contextLimit) * 100) : 0;
+  const convBarPct =
+    contextLimit > 0
+      ? Math.min(100 - instBarPct, (conversationTokens / contextLimit) * 100)
+      : 0;
+
+  const triggerR = 5.5;
+  const triggerCirc = 2 * Math.PI * triggerR;
+  const triggerRatio = contextLimit > 0 ? Math.min(1, usedTokens / contextLimit) : 0;
+  const triggerOffset = triggerCirc * (1 - triggerRatio);
+  const triggerStroke =
+    triggerRatio > 0.9 ? "var(--danger)" : triggerRatio > 0.75 ? "var(--warn)" : "var(--ink)";
+
+  const activeProfile = provider?.activeProfileId
+    ? provider.profiles.find((p) => p.id === provider.activeProfileId) ?? null
+    : null;
+
+  const sortedLimits = useMemo<RateLimitWindow[]>(() => {
+    return Object.values(rateLimits).sort((a, b) => {
+      const oa = WINDOW_ORDER[a.key] ?? 99;
+      const ob = WINDOW_ORDER[b.key] ?? 99;
+      if (oa !== ob) return oa - ob;
+      return a.label.localeCompare(b.label);
+    });
+  }, [rateLimits]);
+
+  return (
+    <div ref={rootRef} className="relative shrink-0">
+      <button
+        type="button"
+        onClick={onToggle}
+        title={
+          usedTokens > 0
+            ? `上下文窗口：${usedPct}% (${formatTokens(usedTokens)} / ${formatTokens(contextLimit)}) · 点击查看详情与额度`
+            : "上下文窗口与额度详情"
+        }
+        aria-label="上下文窗口与额度详情"
+        className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
+          open ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"
+        }`}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+          <circle
+            cx="8"
+            cy="8"
+            r={triggerR}
+            fill="none"
+            stroke="var(--line-strong)"
+            strokeWidth="2"
+          />
+          {triggerRatio > 0 && (
+            <circle
+              cx="8"
+              cy="8"
+              r={triggerR}
+              fill="none"
+              stroke={triggerStroke}
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeDasharray={triggerCirc}
+              strokeDashoffset={triggerOffset}
+              transform="rotate(-90 8 8)"
+            />
+          )}
+        </svg>
+      </button>
+
+      {open && (
+        <div className="popover-panel absolute bottom-full right-0 z-30 mb-2 w-[320px] overflow-hidden p-0">
+          {/* Section 1: Context Window */}
+          <div className="p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12.5px] font-medium text-muted">上下文窗口</span>
+              {canCompact && usedTokens > 0 && (
+                <button
+                  type="button"
+                  onClick={onCompact}
+                  className="rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-blue transition-colors hover:bg-blue-soft"
+                >
+                  压缩上下文
+                </button>
+              )}
+            </div>
+
+            <div className="mt-2 flex items-baseline justify-between gap-2">
+              <span className="text-[14px] font-semibold text-ink">{usedPct}% 已用</span>
+              <span className="font-mono text-[12px] text-muted">
+                {formatTokens(usedTokens)} / {formatTokens(contextLimit)} tokens
+              </span>
+            </div>
+
+            {/* Multi-segment bar */}
+            <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-hover">
+              {instBarPct > 0 && (
+                <div
+                  className="h-full bg-ink/85 transition-all"
+                  style={{ width: `${instBarPct}%` }}
+                />
+              )}
+              {convBarPct > 0 && (
+                <div
+                  className="h-full bg-muted transition-all"
+                  style={{ width: `${convBarPct}%` }}
+                />
+              )}
+            </div>
+
+            {/* 3 Breakdown Rows */}
+            <div className="mt-3 space-y-1.5 text-[12.5px]">
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-2 text-ink/90">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-ink/85" />
+                  <span>指令与缓存</span>
+                </span>
+                <span className="font-mono text-[12px] text-ink/90">
+                  {formatTokens(instructionsTokens)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-2 text-ink/90">
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-muted" />
+                  <span>对话与输出</span>
+                </span>
+                <span className="font-mono text-[12px] text-ink/90">
+                  {formatTokens(conversationTokens)}
+                </span>
+              </div>
+              <div className="flex items-center justify-between gap-3">
+                <span className="flex items-center gap-2 text-muted">
+                  <span className="h-2 w-2 shrink-0 rounded-full border border-line-strong bg-surface" />
+                  <span>剩余可用</span>
+                </span>
+                <span className="font-mono text-[12px] text-muted">
+                  {formatTokens(freeTokens)}
+                </span>
+              </div>
+            </div>
+
+            {sessionUsage.turns > 0 && (
+              <div className="mt-3 flex items-center justify-between border-t border-line/60 pt-2 text-[11.5px] text-muted">
+                <span>本会话累计 · {sessionUsage.turns} 轮</span>
+                <span className="font-mono">
+                  {sessionUsage.totalCostUsd > 0 ? `$${sessionUsage.totalCostUsd.toFixed(4)}` : `${formatTokens(sessionUsage.inputTokens + sessionUsage.cacheTokens + sessionUsage.outputTokens)} tok`}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Section 2: Usage / Quota */}
+          <div className="border-t border-line bg-surface/40 p-4">
+            <div className="text-[12.5px] font-medium text-muted">额度使用</div>
+
+            {activeProfile ? (
+              <div className="mt-2.5 space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[13px] font-medium text-ink">
+                    自配置 · {activeProfile.name}
+                  </span>
+                  <span className="rounded bg-warn/15 px-1.5 py-0.5 font-mono text-[11px] text-warn">
+                    第三方端点
+                  </span>
+                </div>
+                <div className="text-[12px] text-muted">
+                  当前会话已消耗{" "}
+                  <span className="font-mono text-ink">
+                    {formatTokens(
+                      sessionUsage.inputTokens + sessionUsage.cacheTokens + sessionUsage.outputTokens,
+                    )}
+                  </span>{" "}
+                  tokens
+                  {sessionUsage.totalCostUsd > 0 && (
+                    <span>（约 ${sessionUsage.totalCostUsd.toFixed(4)}）</span>
+                  )}
+                </div>
+                <div className="text-[11.5px] text-subtle">
+                  第三方端点的账户剩余额度请在对应服务商控制台查看
+                </div>
+              </div>
+            ) : sortedLimits.length > 0 ? (
+              <div className="mt-2.5 space-y-3">
+                <div className="text-[13px] font-semibold text-ink">Claude 订阅额度</div>
+                <div className="space-y-2.5">
+                  {sortedLimits.map((win) => {
+                    const leftPct = Math.max(0, Math.min(100, Math.round(100 - win.usedPercent)));
+                    const resetText = formatResetCountdown(win.resetsAtMs, now);
+                    const pctColor =
+                      leftPct <= 10
+                        ? "text-danger"
+                        : leftPct <= 30
+                          ? "text-warn"
+                          : "text-ink";
+                    return (
+                      <div key={win.key} className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="text-[13px] text-ink/90">{win.label}</div>
+                          {resetText && (
+                            <div className="text-[11.5px] text-muted">{resetText}</div>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center gap-2">
+                          <span className={`font-mono text-[12.5px] font-medium ${pctColor}`}>
+                            {leftPct}% 剩余
+                          </span>
+                          <QuotaDonut leftPercent={leftPct} />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : (
+              <div className="mt-2 text-[12px] text-subtle">
+                发送消息后由 Claude CLI 自动同步 5 小时与每周额度
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

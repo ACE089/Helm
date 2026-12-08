@@ -1,0 +1,3 @@
+{"type":"user","message":{"role":"user","content":"<command-name>/clear</command-name>"},"uuid":"c1","sessionId":"untitled","cwd":"/Users/demo/app"}
+{"type":"user","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAAA"}},{"type":"text","text":"list the failing tests please"}]},"uuid":"u2","sessionId":"untitled","cwd":"/Users/demo/app"}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},"uuid":"r1","sessionId":"untitled","cwd":"/Users/demo/app"}
