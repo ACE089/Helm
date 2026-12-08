@@ -19,7 +19,7 @@ use crate::git_ops::{
 use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
 use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
 use crate::project_files::{self, FileMeta, ImageFile};
-use crate::protocol::{validate_worktree_name, ImageInput, UiMode};
+use crate::protocol::{ImageInput, UiMode};
 use crate::provider::{
     decide_grant, guard_change, now_ms, parse_base_url, plan_apply, plan_restore, settings_change,
     validate_input, AppliedRecord, GrantDecision, GuardGrant, ParsedBaseUrl, ProfileInput,
@@ -27,6 +27,10 @@ use crate::provider::{
     StoredProfile, LIST_CHAIN, LIST_DIRECT,
 };
 use crate::session::{Decision, SessionError, SessionManager, StartArgs};
+use crate::worktree::{
+    self, WorktreeCandidates, WorktreeCreateArgs, WorktreeCreateResult, WorktreeRemoveArgs,
+    WorktreeRemoveResult, WorktreeRepoStatus,
+};
 
 const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(15);
 const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -255,13 +259,9 @@ pub async fn start_session(
     disable_slash_commands: Option<bool>,
     strict_mcp_config: Option<bool>,
     session_name: Option<String>,
-    worktree: Option<String>,
 ) -> Result<(), CommandError> {
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
-    }
-    if let Some(ref w) = worktree {
-        validate_worktree_name(w).map_err(|msg| CommandError::new("bad_request", msg))?;
     }
     let payload = state
         .guard
@@ -289,7 +289,6 @@ pub async fn start_session(
                 disable_slash_commands: disable_slash_commands.unwrap_or(false),
                 strict_mcp_config: strict_mcp_config.unwrap_or(false),
                 session_name,
-                worktree,
             },
             &env,
             Path::new(&bin),
@@ -881,6 +880,53 @@ pub async fn git_sync(
 ) -> Result<GitSyncResult, CommandError> {
     let git_bin = cached_git_bin(&state);
     git_ops::perform_git_sync(&git_bin, Path::new(&cwd), &repo_rel_path, &action)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn worktree_candidates(
+    state: State<'_, AppState>,
+    cwd: String,
+) -> Result<WorktreeCandidates, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    worktree::list_candidates(&git_bin, Path::new(&cwd))
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn worktree_create(
+    state: State<'_, AppState>,
+    args: WorktreeCreateArgs,
+) -> Result<WorktreeCreateResult, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    worktree::create(&git_bin, args)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn worktree_status(
+    state: State<'_, AppState>,
+    cwd: String,
+    name: String,
+    branch: String,
+    repos: Vec<String>,
+) -> Result<Vec<WorktreeRepoStatus>, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    worktree::status(&git_bin, Path::new(&cwd), &name, &branch, &repos)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn worktree_remove(
+    state: State<'_, AppState>,
+    args: WorktreeRemoveArgs,
+) -> Result<WorktreeRemoveResult, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    worktree::remove(&git_bin, args)
         .await
         .map_err(CommandError::from)
 }

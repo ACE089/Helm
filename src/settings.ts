@@ -22,6 +22,20 @@ export type SidebarTab = "active" | "archived" | "projects";
 export type SidebarView = "grouped" | "flat";
 export type SidebarSort = "recent" | "manual";
 
+export interface WorktreeSpace {
+  path: string;
+  parentCwd: string;
+  name: string;
+  branch: string;
+  repos: { relPath: string; baseRef: string }[];
+  createdAtMs: number;
+}
+
+export interface WorktreeDefaults {
+  baseRef: string;
+  repos: string[];
+}
+
 export interface WorkspaceMeta {
   pinnedIds: string[];
   archivedIds: string[];
@@ -34,6 +48,8 @@ export interface WorkspaceMeta {
   manualOrder: string[];
   sidebarCollapsed: boolean;
   rightPanelWidth: number;
+  worktreeSpaces: WorktreeSpace[];
+  worktreeDefaults: Record<string, WorktreeDefaults>;
 }
 
 export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
@@ -48,6 +64,8 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   manualOrder: [],
   sidebarCollapsed: false,
   rightPanelWidth: 460,
+  worktreeSpaces: [],
+  worktreeDefaults: {},
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -89,6 +107,59 @@ export function applyTheme(theme: ThemeMode): void {
   document.documentElement.dataset.theme = dark ? "dark" : "light";
 }
 
+function sanitizeWorktreeSpaces(raw: unknown): WorktreeSpace[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: WorktreeSpace[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const s = item as Partial<WorktreeSpace>;
+    if (
+      typeof s.path !== "string" ||
+      typeof s.parentCwd !== "string" ||
+      typeof s.name !== "string" ||
+      typeof s.branch !== "string" ||
+      !Array.isArray(s.repos) ||
+      seen.has(s.path)
+    ) {
+      continue;
+    }
+    const repos = s.repos
+      .filter(
+        (r): r is { relPath: string; baseRef: string } =>
+          Boolean(r) &&
+          typeof r === "object" &&
+          typeof (r as { relPath?: unknown }).relPath === "string" &&
+          typeof (r as { baseRef?: unknown }).baseRef === "string",
+      )
+      .map((r) => ({ relPath: r.relPath, baseRef: r.baseRef }));
+    seen.add(s.path);
+    out.push({
+      path: s.path,
+      parentCwd: s.parentCwd,
+      name: s.name,
+      branch: s.branch,
+      repos,
+      createdAtMs: typeof s.createdAtMs === "number" ? s.createdAtMs : 0,
+    });
+  }
+  return out;
+}
+
+function sanitizeWorktreeDefaults(raw: unknown): Record<string, WorktreeDefaults> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, WorktreeDefaults> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== "object") continue;
+    const d = value as Partial<WorktreeDefaults>;
+    out[key] = {
+      baseRef: typeof d.baseRef === "string" ? d.baseRef : "",
+      repos: Array.isArray(d.repos) ? d.repos.filter((r): r is string => typeof r === "string") : [],
+    };
+  }
+  return out;
+}
+
 export function loadWorkspaceMeta(): WorkspaceMeta {
   try {
     const raw = localStorage.getItem(WORKSPACE_META_KEY);
@@ -109,6 +180,8 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
         typeof parsed.rightPanelWidth === "number" && Number.isFinite(parsed.rightPanelWidth)
           ? Math.max(320, parsed.rightPanelWidth)
           : DEFAULT_WORKSPACE_META.rightPanelWidth,
+      worktreeSpaces: sanitizeWorktreeSpaces(parsed.worktreeSpaces),
+      worktreeDefaults: sanitizeWorktreeDefaults(parsed.worktreeDefaults),
     };
   } catch {
     return DEFAULT_WORKSPACE_META;

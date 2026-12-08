@@ -9,6 +9,7 @@ export function Header({ tab }: { tab: TabState }) {
   const guard = useApp((state) => state.guard);
   const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
+  const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
   const { toggleSidebarCollapsed, toggleRightPanel } = useApp.getState();
@@ -33,12 +34,10 @@ export function Header({ tab }: { tab: TabState }) {
     () => extractChangedFiles(tab.chat.items, tab.cwd).length,
     [tab.chat.items, tab.cwd],
   );
-  const worktreeLabel =
-    tab.worktree != null
-      ? tab.worktree.trim()
-        ? `Worktree · ${tab.worktree.trim()}`
-        : "Worktree"
-      : null;
+  const space = worktreeSpaces.find((s) => s.path === tab.cwd);
+  const projectLabel = space
+    ? (space.parentCwd.split("/").filter(Boolean).pop() ?? space.parentCwd)
+    : tab.projectName;
 
   return (
     <header
@@ -58,17 +57,17 @@ export function Header({ tab }: { tab: TabState }) {
       )}
 
       <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
-        <span className="shrink-0 text-[13px] text-muted">{tab.projectName}</span>
+        <span className="shrink-0 text-[13px] text-muted">{projectLabel}</span>
         <span className="text-subtle">/</span>
         <span className="min-w-0 truncate text-[14px] font-medium text-ink">{title}</span>
 
-        {worktreeLabel && (
+        {space && (
           <span
-            title="运行在隔离 Git Worktree 中"
+            title={`分支 ${space.branch} · ${space.path}`}
             className="inline-flex shrink-0 items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 font-mono text-[11px] font-medium text-ok"
           >
             <IconGitBranch size={11} />
-            <span>{worktreeLabel}</span>
+            <span>{space.name}</span>
           </span>
         )}
 

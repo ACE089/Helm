@@ -12,6 +12,8 @@ import type {
   SessionEventPayload,
   SessionSummary,
   UiMode,
+  WorktreeCreateArgs,
+  WorktreeCreateResult,
 } from "./bridge/types";
 import {
   appendQueuedPrompt,
@@ -50,6 +52,7 @@ import {
   type SidebarSort,
   type SidebarTab,
   type SidebarView,
+  type WorktreeSpace,
   type WorkspaceMeta,
 } from "./settings";
 import {
@@ -100,7 +103,6 @@ export interface TabState {
   effort: string | null;
   modelTouched?: boolean;
   effortTouched?: boolean;
-  worktree?: string | null;
   queuedPrompts: string[];
   injectedPrompts: string[];
   startingPrompt: string | null;
@@ -176,6 +178,8 @@ export interface AppState {
   provider: ProviderState | null;
   providerOpen: boolean;
   providerView: "restore" | null;
+  worktreeDialog: { cwd: string } | null;
+  worktreeRemoveTarget: WorktreeSpace | null;
   toast: ToastNotice | null;
   booted: boolean;
 
@@ -192,7 +196,13 @@ export interface AppState {
   deleteProfile: (id: string) => Promise<ProviderState>;
   applyProvider: (id: string) => Promise<ProviderResult>;
   restoreProvider: () => Promise<ProviderResult>;
-  newChat: (cwd: string, options?: { worktree?: string | null }) => void;
+  openWorktreeDialog: (cwd: string) => void;
+  closeWorktreeDialog: () => void;
+  openWorktreeRemoveDialog: (space: WorktreeSpace) => void;
+  closeWorktreeRemoveDialog: () => void;
+  createWorktreeSpace: (args: WorktreeCreateArgs, unifiedBaseRef: string) => Promise<WorktreeCreateResult>;
+  removeWorktreeSpace: (space: WorktreeSpace, opts: { deleteBranch: boolean; force: boolean }) => Promise<void>;
+  newChat: (cwd: string) => void;
   setWelcomeCwd: (cwd: string) => void;
   openSession: (summary: SessionSummary) => Promise<void>;
   selectTab: (tabId: string) => void;
@@ -581,7 +591,6 @@ function makeTab(
     effort: defaults ? defaults.effort : settings.defaultEffort,
     modelTouched: false,
     effortTouched: false,
-    worktree: null,
     queuedPrompts: [],
     injectedPrompts: [],
     startingPrompt: null,
@@ -1101,6 +1110,8 @@ export const useApp = create<AppState>((set, get) => {
     provider: null,
     providerOpen: false,
     providerView: null,
+    worktreeDialog: null,
+    worktreeRemoveTarget: null,
     toast: null,
     booted: false,
 
@@ -1285,12 +1296,10 @@ export const useApp = create<AppState>((set, get) => {
       return result;
     },
 
-    newChat: (cwd, options) => {
+    newChat: (cwd) => {
       const state = get();
-      const requestedWorktree = options?.worktree !== undefined ? options.worktree : null;
       const isReusable = (tab: TabState): boolean =>
         tab.cwd === cwd &&
-        (tab.worktree ?? null) === requestedWorktree &&
         !state.workspace.archivedIds.includes(tab.id) &&
         !tab.live &&
         !tab.chat.sessionId &&
@@ -1330,11 +1339,7 @@ export const useApp = create<AppState>((set, get) => {
 
       const id = newTabId();
       const defaults = defaultNewChatModelAndEffort(state);
-      const tab = makeTab(
-        { id, cwd, worktree: requestedWorktree },
-        state.settings,
-        defaults,
-      );
+      const tab = makeTab({ id, cwd }, state.settings, defaults);
       set((prev) => ({
         tabs: { ...prev.tabs, [id]: tab },
         activeTabId: id,
@@ -1342,6 +1347,103 @@ export const useApp = create<AppState>((set, get) => {
       }));
       void get().refreshExtensions(cwd);
       if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+    },
+
+    openWorktreeDialog: (cwd) => set({ worktreeDialog: { cwd } }),
+    closeWorktreeDialog: () => set({ worktreeDialog: null }),
+    openWorktreeRemoveDialog: (space) => set({ worktreeRemoveTarget: space }),
+    closeWorktreeRemoveDialog: () => set({ worktreeRemoveTarget: null }),
+
+    createWorktreeSpace: async (args, unifiedBaseRef) => {
+      const result = await bridge.worktreeCreate(args);
+      const space: WorktreeSpace = {
+        path: result.path,
+        parentCwd: args.cwd,
+        name: result.name,
+        branch: result.branch,
+        repos: result.repos.map((r) => ({ relPath: r.relPath, baseRef: r.baseRef })),
+        createdAtMs: Date.now(),
+      };
+      updateWorkspace((w) => ({
+        ...w,
+        worktreeSpaces: [...w.worktreeSpaces.filter((s) => s.path !== space.path), space],
+        worktreeDefaults: {
+          ...w.worktreeDefaults,
+          [args.cwd]: {
+            baseRef: unifiedBaseRef,
+            repos: args.repos.map((r) => r.relPath),
+          },
+        },
+      }));
+      set({ worktreeDialog: null });
+      get().newChat(result.path);
+      if (result.warnings.length > 0) {
+        get().showToast(result.warnings[0], "warn");
+      } else {
+        get().showToast(`已创建 Worktree 空间 ${result.name}`, "info");
+      }
+      return result;
+    },
+
+    removeWorktreeSpace: async (space, opts) => {
+      const state = get();
+      for (const tab of Object.values(state.tabs)) {
+        if (tab.cwd !== space.path) continue;
+        const hasLiveSide = state.sideChats[tab.id]?.threads.some((t) => t.live) ?? false;
+        if (tab.live || hasLiveSide) await get().stopProcess(tab.id);
+      }
+      const result = await bridge.worktreeRemove({
+        cwd: space.parentCwd,
+        name: space.name,
+        branch: space.branch,
+        repos: space.repos.map((r) => r.relPath),
+        deleteBranch: opts.deleteBranch,
+        force: opts.force,
+      });
+      const archivedSessionIds = state.sessions
+        .filter((s) => s.cwd === space.path)
+        .map((s) => s.id);
+      set((s) => {
+        const nextTabs = { ...s.tabs };
+        const nextSideChats = { ...s.sideChats };
+        const nextRightPanels = { ...s.rightPanels };
+        const droppedTabIds = new Set<string>();
+        for (const [id, tab] of Object.entries(nextTabs)) {
+          if (tab.cwd === space.path) {
+            delete nextTabs[id];
+            delete nextSideChats[id];
+            delete nextRightPanels[id];
+            droppedTabIds.add(id);
+          }
+        }
+        let nextActiveTabId = s.activeTabId;
+        if (nextActiveTabId && droppedTabIds.has(nextActiveTabId)) {
+          const archivedSet = new Set([...s.workspace.archivedIds, ...archivedSessionIds]);
+          const candidates = Object.values(nextTabs)
+            .filter((t) => !archivedSet.has(t.id) && !(t.chat.sessionId && archivedSet.has(t.chat.sessionId)))
+            .sort((a, b) => b.lastActiveAt - a.lastActiveAt);
+          nextActiveTabId = candidates[0]?.id ?? null;
+        }
+        const nextWorkspace: WorkspaceMeta = {
+          ...s.workspace,
+          worktreeSpaces: s.workspace.worktreeSpaces.filter((sp) => sp.path !== space.path),
+          archivedIds: [...new Set([...s.workspace.archivedIds, ...archivedSessionIds])],
+        };
+        saveWorkspaceMeta(nextWorkspace);
+        return {
+          tabs: nextTabs,
+          sideChats: nextSideChats,
+          rightPanels: nextRightPanels,
+          activeTabId: nextActiveTabId,
+          workspace: nextWorkspace,
+          worktreeRemoveTarget: null,
+        };
+      });
+      if (result.warnings.length > 0) {
+        get().showToast(result.warnings[0], "warn");
+      } else {
+        get().showToast(`已移除 Worktree 空间 ${space.name}`, "info");
+      }
     },
 
     setWelcomeCwd: (cwd) => {
@@ -3276,7 +3378,6 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
       forwardSubagentText: true,
       promptSuggestions: state.settings.promptSuggestions,
       sessionName: tab.title,
-      worktree: tab.worktree ?? null,
     });
     return true;
   } catch (error) {

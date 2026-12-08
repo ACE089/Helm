@@ -80,6 +80,9 @@ spawns the mock with `--permission-mode default --model sonnet`, sends `initiali
   `guard_required` (the UI copies the link instead of opening the unproxied browser).
 - `src-tauri/src/selftest.rs` — debug-only self-test commands (see Commands).
 - `src-tauri/src/commands.rs`, `project_files.rs` — Tauri commands; errors carry `{code, message}`.
+- `src-tauri/src/worktree.rs` — Helm-owned Git worktree "spaces" (`<project>/.worktree/<name>` via
+  `git worktree add`; per-repo checkouts under it for multi-repo projects), behind the `worktree_*`
+  commands and `src/ui/WorktreeDialog.tsx`. The app no longer passes `--worktree` to the CLI.
 - `src/bridge/` — typed bridge: `tauri.ts` (real), `mock.ts` (DEV-only browser replay, never in the prod bundle).
 - `src/chat/reducer.ts` — pure reducer (the correctness core), `tool-summary.ts`, `types.ts`.
 - `src/app-store.ts` — Zustand store: tabs, live-process cap (4, LRU idle stop), events flushed once per frame.

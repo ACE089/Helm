@@ -14,9 +14,8 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use crate::cli_env::spawn_cli;
 use crate::protocol::{
     allow_response, classify, deny_response, error_response, initialize_request, interrupt,
-    set_model, set_permission_mode, spawn_args, success_response, user_message,
-    validate_worktree_name, ImageInput, PermissionRequest, Routed, SessionEvent, SpawnOptions,
-    UiMode, TOOLS_NEEDING_HUMAN,
+    set_model, set_permission_mode, spawn_args, success_response, user_message, ImageInput,
+    PermissionRequest, Routed, SessionEvent, SpawnOptions, UiMode, TOOLS_NEEDING_HUMAN,
 };
 
 const STDOUT_BUFFER_BYTES: usize = 1024 * 1024;
@@ -54,7 +53,6 @@ pub struct StartArgs {
     pub disable_slash_commands: bool,
     pub strict_mcp_config: bool,
     pub session_name: Option<String>,
-    pub worktree: Option<String>,
 }
 
 #[derive(Debug)]
@@ -118,10 +116,6 @@ impl SessionManager {
         env: &HashMap<String, String>,
         claude_bin: &Path,
     ) -> Result<(), SessionError> {
-        if let Some(ref worktree) = args.worktree {
-            validate_worktree_name(worktree)
-                .map_err(|msg| SessionError::Refused(msg.to_string()))?;
-        }
         let argv = spawn_args(&SpawnOptions {
             mode: Some(args.mode),
             model: args.model.as_deref(),
@@ -135,7 +129,6 @@ impl SessionManager {
             disable_slash_commands: args.disable_slash_commands,
             strict_mcp_config: args.strict_mcp_config,
             session_name: args.session_name.as_deref(),
-            worktree: args.worktree.as_deref(),
         });
         let shared = {
             let mut tabs = self.tabs.lock().unwrap();

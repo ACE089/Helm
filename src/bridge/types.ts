@@ -65,7 +65,6 @@ export interface StartSessionArgs {
   disableSlashCommands?: boolean;
   strictMcpConfig?: boolean;
   sessionName?: string | null;
-  worktree?: string | null;
 }
 
 export interface SkillItem {
@@ -323,6 +322,74 @@ export interface GitSyncResult {
   output: string;
 }
 
+export interface WorktreeRepoInfo {
+  relPath: string;
+  name: string;
+  currentBranch: string;
+  defaultBase: string | null;
+  remoteBranches: string[];
+  localBranches: string[];
+  error: string | null;
+}
+
+export interface WorktreeCandidates {
+  cwd: string;
+  singleRepo: boolean;
+  repos: WorktreeRepoInfo[];
+  sharedEntries: string[];
+}
+
+export interface WorktreeRepoSelection {
+  relPath: string;
+  baseRef: string;
+}
+
+export interface WorktreeCreateArgs {
+  cwd: string;
+  name: string;
+  branch: string;
+  repos: WorktreeRepoSelection[];
+  fetch: boolean;
+  sharedEntries: string[];
+}
+
+export interface WorktreeCreatedRepo {
+  relPath: string;
+  baseRef: string;
+  head: string;
+}
+
+export interface WorktreeCreateResult {
+  path: string;
+  name: string;
+  branch: string;
+  repos: WorktreeCreatedRepo[];
+  linked: string[];
+  warnings: string[];
+}
+
+export interface WorktreeRepoStatus {
+  relPath: string;
+  exists: boolean;
+  changedFiles: number;
+  unpushedCommits: number;
+  error: string | null;
+}
+
+export interface WorktreeRemoveArgs {
+  cwd: string;
+  name: string;
+  branch: string;
+  repos: string[];
+  deleteBranch: boolean;
+  force: boolean;
+}
+
+export interface WorktreeRemoveResult {
+  removedDir: boolean;
+  warnings: string[];
+}
+
 export interface Bridge {
   guardStatus(): Promise<GuardStatus>;
   openGuardApp(): Promise<void>;
@@ -372,6 +439,10 @@ export interface Bridge {
     files?: string[],
   ): Promise<GitCommitResult>;
   gitSync(cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push"): Promise<GitSyncResult>;
+  worktreeCandidates(cwd: string): Promise<WorktreeCandidates>;
+  worktreeCreate(args: WorktreeCreateArgs): Promise<WorktreeCreateResult>;
+  worktreeStatus(cwd: string, name: string, branch: string, repos: string[]): Promise<WorktreeRepoStatus[]>;
+  worktreeRemove(args: WorktreeRemoveArgs): Promise<WorktreeRemoveResult>;
   onSessionEvent(handler: (payload: SessionEventPayload) => void): Promise<() => void>;
   onGuardStatus(handler: (status: GuardStatus) => void): Promise<() => void>;
   onFileDrop(handler: (paths: string[]) => void): Promise<() => void>;

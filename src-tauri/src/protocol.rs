@@ -25,23 +25,6 @@ impl UiMode {
     }
 }
 
-pub fn validate_worktree_name(raw: &str) -> Result<Option<&str>, &'static str> {
-    if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
-        return Err("Worktree 名称不能包含换行符或空字符");
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
-    }
-    if trimmed.contains("..") || trimmed.contains('/') || trimmed.contains('\\') {
-        return Err("Worktree 名称不能包含路径分隔符或 ..");
-    }
-    if trimmed.starts_with('-') {
-        return Err("Worktree 名称不能以 - 开头");
-    }
-    Ok(Some(trimmed))
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SpawnOptions<'a> {
     pub mode: Option<UiMode>,
@@ -56,7 +39,6 @@ pub struct SpawnOptions<'a> {
     pub disable_slash_commands: bool,
     pub strict_mcp_config: bool,
     pub session_name: Option<&'a str>,
-    pub worktree: Option<&'a str>,
 }
 
 pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
@@ -111,13 +93,6 @@ pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
             args.extend(["--name".to_string(), trimmed.to_string()]);
-        }
-    }
-    if let Some(worktree) = options.worktree {
-        match validate_worktree_name(worktree) {
-            Ok(None) => args.push("--worktree".to_string()),
-            Ok(Some(name)) => args.extend(["--worktree".to_string(), name.to_string()]),
-            Err(_) => {}
         }
     }
     args
@@ -380,7 +355,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_args_support_cli_2_1_337_flags_and_worktree_validation() {
+    fn spawn_args_support_cli_2_1_337_flags() {
         let args = spawn_args(&SpawnOptions {
             mode: Some(UiMode::Auto),
             forward_subagent_text: true,
@@ -388,7 +363,6 @@ mod tests {
             disable_slash_commands: true,
             strict_mcp_config: true,
             session_name: Some("  Feature Refactor  "),
-            worktree: Some("  feat-branch  "),
             ..Default::default()
         });
         let mode_pos = args.iter().position(|a| a == "--permission-mode").unwrap();
@@ -399,30 +373,15 @@ mod tests {
         assert!(args.contains(&"--strict-mcp-config".to_string()));
         let name_pos = args.iter().position(|a| a == "--name").unwrap();
         assert_eq!(args[name_pos + 1], "Feature Refactor");
-        let wt_pos = args.iter().position(|a| a == "--worktree").unwrap();
-        assert_eq!(args[wt_pos + 1], "feat-branch");
+        assert!(!args.iter().any(|a| a.contains("--worktree")));
         assert!(!args.iter().any(|a| a.contains("dangerously-skip-permissions")));
 
-        // Empty worktree string -> bare --worktree; whitespace session_name -> omitted
+        // Whitespace session_name -> omitted
         let bare = spawn_args(&SpawnOptions {
             session_name: Some("   "),
-            worktree: Some("   "),
             ..Default::default()
         });
         assert!(!bare.contains(&"--name".to_string()));
-        let wt_idx = bare.iter().position(|a| a == "--worktree").unwrap();
-        assert_eq!(wt_idx, bare.len() - 1);
-
-        // Worktree validation rejects traversal, slashes, newlines, nulls, leading dashes
-        assert_eq!(validate_worktree_name(""), Ok(None));
-        assert_eq!(validate_worktree_name("   "), Ok(None));
-        assert_eq!(validate_worktree_name("my-wt_1"), Ok(Some("my-wt_1")));
-        assert!(validate_worktree_name("../escape").is_err());
-        assert!(validate_worktree_name("a/b").is_err());
-        assert!(validate_worktree_name("a\\b").is_err());
-        assert!(validate_worktree_name("line1\nline2").is_err());
-        assert!(validate_worktree_name("bad\0name").is_err());
-        assert!(validate_worktree_name("--flag").is_err());
     }
 
     #[test]

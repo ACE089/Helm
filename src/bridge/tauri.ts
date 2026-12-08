@@ -25,6 +25,12 @@ import type {
   SessionSummary,
   StartSessionArgs,
   UiMode,
+  WorktreeCandidates,
+  WorktreeCreateArgs,
+  WorktreeCreateResult,
+  WorktreeRemoveArgs,
+  WorktreeRemoveResult,
+  WorktreeRepoStatus,
   WorkspaceGitSnapshot,
 } from "./types";
 
@@ -51,7 +57,6 @@ export function createTauriBridge(): Bridge {
         disableSlashCommands: args.disableSlashCommands ?? false,
         strictMcpConfig: args.strictMcpConfig ?? false,
         sessionName: args.sessionName ?? null,
-        worktree: args.worktree ?? null,
       }),
     sendUserMessage: (tabId, text, images: ImagePayload[]) =>
       invoke("send_user_message", { tabId, text, images }),
@@ -122,6 +127,11 @@ export function createTauriBridge(): Bridge {
       }),
     gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
       invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action }),
+    worktreeCandidates: (cwd: string) => invoke<WorktreeCandidates>("worktree_candidates", { cwd }),
+    worktreeCreate: (args: WorktreeCreateArgs) => invoke<WorktreeCreateResult>("worktree_create", { args }),
+    worktreeStatus: (cwd: string, name: string, branch: string, repos: string[]) =>
+      invoke<WorktreeRepoStatus[]>("worktree_status", { cwd, name, branch, repos }),
+    worktreeRemove: (args: WorktreeRemoveArgs) => invoke<WorktreeRemoveResult>("worktree_remove", { args }),
     onSessionEvent: (handler) =>
       listen<SessionEventPayload>("session-event", (event) => handler(event.payload)),
     onGuardStatus: (handler) => listen<GuardStatus>("guard-status", (event) => handler(event.payload)),

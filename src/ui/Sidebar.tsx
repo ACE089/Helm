@@ -4,6 +4,7 @@ import type { SessionSummary } from "../bridge/types";
 import { useApp, type TabState } from "../app-store";
 import { relativeTime } from "../format";
 import type { SidebarSort, SidebarTab, SidebarView, WorkspaceMeta } from "../settings";
+import { nestWorktreeSpaces } from "../worktree/worktree-form";
 import {
   IconArchive,
   IconCheck,
@@ -437,6 +438,8 @@ export function Sidebar() {
     toggleSidebarCollapsed,
     toggleProjectCollapsed,
     moveSessionOrder,
+    openWorktreeDialog,
+    openWorktreeRemoveDialog,
   } = useApp.getState();
 
   const [query, setQuery] = useState("");
@@ -556,6 +559,34 @@ export function Sidebar() {
   const flatArchivedEntries = useMemo(
     () => sortEntries(archivedEntries, workspace.sidebarSort, workspace.manualOrder),
     [archivedEntries, workspace.sidebarSort, workspace.manualOrder],
+  );
+
+  const spacePaths = useMemo(
+    () => new Set(workspace.worktreeSpaces.map((s) => s.path)),
+    [workspace.worktreeSpaces],
+  );
+  const visibleSpaces = useMemo(() => {
+    if (!filter) return workspace.worktreeSpaces;
+    const spaceCwdsWithEntries = new Set(
+      groupedActiveProjects.filter((g) => g.entries.length > 0).map((g) => g.cwd),
+    );
+    return workspace.worktreeSpaces.filter(
+      (s) =>
+        s.name.toLowerCase().includes(filter) ||
+        s.path.toLowerCase().includes(filter) ||
+        s.branch.toLowerCase().includes(filter) ||
+        spaceCwdsWithEntries.has(s.path),
+    );
+  }, [workspace.worktreeSpaces, filter, groupedActiveProjects]);
+  const nestedActiveProjects = useMemo(
+    () =>
+      nestWorktreeSpaces(groupedActiveProjects, visibleSpaces, (cwd) => ({
+        cwd,
+        projectName: projectNameOf(cwd),
+        time: 0,
+        entries: [],
+      })),
+    [groupedActiveProjects, visibleSpaces],
   );
 
   const groupedArchivedProjects = useMemo<ProjectGroup[]>(() => {
@@ -746,7 +777,7 @@ export function Sidebar() {
 
   const collapsedSet = new Set(workspace.collapsedProjects);
   const currentGroups =
-    workspace.sidebarTab === "archived" ? groupedArchivedProjects : groupedActiveProjects;
+    workspace.sidebarTab === "archived" ? groupedArchivedProjects : nestedActiveProjects;
   const anyCollapsed = currentGroups.some((g) => collapsedSet.has(g.cwd));
 
   const toggleAllGroups = () => {
@@ -874,18 +905,20 @@ export function Sidebar() {
                     </span>
                     <span className="max-w-full truncate font-mono text-[10.5px] text-muted">{activeCwd}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setNewMenuOpen(false);
-                      newChat(activeCwd, { worktree: "" });
-                    }}
-                    title={`在 ${projectNameOf(activeCwd)} 隔离 Git Worktree 中新建会话`}
-                    aria-label={`在 ${projectNameOf(activeCwd)} 隔离 Git Worktree 中新建会话`}
-                    className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
-                  >
-                    <IconGitBranch size={13} />
-                  </button>
+                  {!spacePaths.has(activeCwd) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNewMenuOpen(false);
+                        openWorktreeDialog(activeCwd);
+                      }}
+                      title={`在 ${projectNameOf(activeCwd)} 新建 Worktree 空间`}
+                      aria-label={`在 ${projectNameOf(activeCwd)} 新建 Worktree 空间`}
+                      className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
+                    >
+                      <IconGitBranch size={13} />
+                    </button>
+                  )}
                 </div>
               )}
               {allProjects
@@ -906,18 +939,20 @@ export function Sidebar() {
                       <span className="text-[12.5px] text-ink">{projectNameOf(cwd)}</span>
                       <span className="max-w-full truncate font-mono text-[10.5px] text-muted">{cwd}</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setNewMenuOpen(false);
-                        newChat(cwd, { worktree: "" });
-                      }}
-                      title={`在 ${projectNameOf(cwd)} 隔离 Git Worktree 中新建会话`}
-                      aria-label={`在 ${projectNameOf(cwd)} 隔离 Git Worktree 中新建会话`}
-                      className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:opacity-100"
-                    >
-                      <IconGitBranch size={13} />
-                    </button>
+                    {!spacePaths.has(cwd) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewMenuOpen(false);
+                          openWorktreeDialog(cwd);
+                        }}
+                        title={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
+                        aria-label={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
+                        className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:opacity-100"
+                      >
+                        <IconGitBranch size={13} />
+                      </button>
+                    )}
                   </div>
                 ))}
               {allProjects.length > 0 && <div className="my-0.5 border-t border-line" />}
@@ -1129,15 +1164,17 @@ export function Sidebar() {
                       >
                         <IconPlus size={13} />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => newChat(cwd, { worktree: "" })}
-                        title={`在 ${projectNameOf(cwd)} 隔离 Git Worktree 中新建会话`}
-                        aria-label={`在 ${projectNameOf(cwd)} 隔离 Git Worktree 中新建会话`}
-                        className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
-                      >
-                        <IconGitBranch size={12.5} />
-                      </button>
+                      {!spacePaths.has(cwd) && (
+                        <button
+                          type="button"
+                          onClick={() => openWorktreeDialog(cwd)}
+                          title={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
+                          aria-label={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
+                          className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
+                        >
+                          <IconGitBranch size={12.5} />
+                        </button>
+                      )}
                       {isManaged && (
                         <button
                           type="button"
@@ -1208,7 +1245,7 @@ export function Sidebar() {
               )}
             </>
           )
-        ) : flatActiveEntries.length === 0 && groupedActiveProjects.length === 0 ? (
+        ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-[12px] text-subtle">
             {filter ? "没有匹配的会话" : "点击上方「新建会话」开始"}
           </div>
@@ -1230,7 +1267,7 @@ export function Sidebar() {
               </div>
             )}
 
-            {groupedActiveProjects.map((group) => {
+            {nestedActiveProjects.map((group) => {
               const collapsed = collapsedSet.has(group.cwd);
               return (
                 <div key={group.cwd} className="mb-2.5">
@@ -1246,15 +1283,17 @@ export function Sidebar() {
                       <span className="truncate">{group.projectName}</span>
                     </button>
                     <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/hdr:opacity-100">
-                      <button
-                        type="button"
-                        onClick={() => newChat(group.cwd, { worktree: "" })}
-                        title={`在 ${group.projectName} 隔离 Git Worktree 中新建会话`}
-                        aria-label={`在 ${group.projectName} 隔离 Git Worktree 中新建会话`}
-                        className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ok"
-                      >
-                        <IconGitBranch size={11.5} />
-                      </button>
+                      {!spacePaths.has(group.cwd) && (
+                        <button
+                          type="button"
+                          onClick={() => openWorktreeDialog(group.cwd)}
+                          title={`在 ${group.projectName} 新建 Worktree 空间`}
+                          aria-label={`在 ${group.projectName} 新建 Worktree 空间`}
+                          className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ok"
+                        >
+                          <IconGitBranch size={11.5} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => newChat(group.cwd)}
@@ -1268,10 +1307,68 @@ export function Sidebar() {
                   </div>
                   {!collapsed && (
                     <div className="flex flex-col gap-0.5">
-                      {group.entries.length === 0 ? (
+                      {group.entries.length === 0 && group.spaces.length === 0 ? (
                         <div className="px-6 py-1 text-[11.5px] text-subtle">暂无会话</div>
                       ) : (
                         group.entries.map((entry) => renderEntryRow(entry, group.entries))
+                      )}
+                      {group.spaces.length > 0 && (
+                        <div className="ml-3 mt-0.5 flex flex-col gap-0.5 border-l border-line/60 pl-2">
+                          {group.spaces.map(({ space, group: spaceGroup }) => {
+                            const spaceCollapsed = collapsedSet.has(space.path);
+                            return (
+                              <div key={space.path}>
+                                <div className="group/shdr flex items-center justify-between px-1 py-0.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleProjectCollapsed(space.path)}
+                                    className="flex min-w-0 flex-1 items-center gap-1 text-left text-[11px] font-medium text-muted transition-colors hover:text-ink"
+                                    title={`分支 ${space.branch} · ${space.path}`}
+                                  >
+                                    {spaceCollapsed ? (
+                                      <IconChevronRight size={11} />
+                                    ) : (
+                                      <IconChevronDown size={11} />
+                                    )}
+                                    <IconGitBranch size={11} className="text-muted/80" />
+                                    <span className="truncate">{space.name}</span>
+                                  </button>
+                                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/shdr:opacity-100">
+                                    <button
+                                      type="button"
+                                      onClick={() => newChat(space.path)}
+                                      title={`在 ${space.name} 新建会话`}
+                                      aria-label={`在 ${space.name} 新建会话`}
+                                      className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                                    >
+                                      <IconPlus size={11} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => openWorktreeRemoveDialog(space)}
+                                      title={`移除 Worktree 空间 ${space.name}`}
+                                      aria-label={`移除 Worktree 空间 ${space.name}`}
+                                      className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-danger"
+                                    >
+                                      <IconTrash size={10.5} />
+                                    </button>
+                                  </div>
+                                </div>
+                                {!spaceCollapsed && (
+                                  <div className="flex flex-col gap-0.5">
+                                    {spaceGroup.entries.length === 0 ? (
+                                      <div className="px-5 py-1 text-[11px] text-subtle">暂无会话</div>
+                                    ) : (
+                                      spaceGroup.entries.map((entry) =>
+                                        renderEntryRow(entry, spaceGroup.entries),
+                                      )
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       )}
                     </div>
                   )}

@@ -28,6 +28,13 @@ import type {
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
+  WorktreeCandidates,
+  WorktreeCreateArgs,
+  WorktreeCreateResult,
+  WorktreeRemoveArgs,
+  WorktreeRemoveResult,
+  WorktreeRepoInfo,
+  WorktreeRepoStatus,
   WorkspaceGitSnapshot,
 } from "./types";
 
@@ -158,6 +165,38 @@ function parseLines(raw: string): Record<string, unknown>[] {
 
 function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const MOCK_WT_BRANCHES = [
+  "dev",
+  "main",
+  "release/2.4",
+  "release/2.3",
+  "release/2.2",
+  "feature/auth",
+  "feature/billing",
+  "feature/search",
+  "feature/notify",
+  "fix/leak",
+  "fix/crash",
+  "chore/deps",
+];
+
+function mockWorktreeRepos(): WorktreeRepoInfo[] {
+  return ["api-server", "web-console", "shared-lib", "worker", "docs"].map((name, i) => {
+    const hasDev = name !== "docs";
+    return {
+      relPath: name,
+      name,
+      currentBranch: i % 2 === 0 ? "main" : "dev",
+      defaultBase: hasDev ? "refs/remotes/origin/dev" : "refs/remotes/origin/main",
+      remoteBranches: MOCK_WT_BRANCHES.filter((b) => hasDev || b !== "dev").map(
+        (b) => `refs/remotes/origin/${b}`,
+      ),
+      localBranches: ["refs/heads/main", ...(hasDev ? ["refs/heads/dev"] : [])],
+      error: null,
+    };
+  });
 }
 
 const sampleExtensions: ExtensionsSnapshot = {
@@ -2042,6 +2081,43 @@ export function createMockBridge(scenario: string): Bridge {
         ok: true,
         output: pushed > 0 ? `To ${repo.upstream}\n   ${repo.branch} -> ${repo.branch}` : "Everything up-to-date",
       };
+    },
+    worktreeCandidates: async (cwd: string): Promise<WorktreeCandidates> => ({
+      cwd,
+      singleRepo: false,
+      repos: mockWorktreeRepos(),
+      sharedEntries: ["AGENTS.md", ".agents", ".claude"],
+    }),
+    worktreeCreate: async (args: WorktreeCreateArgs): Promise<WorktreeCreateResult> => {
+      await delay(600);
+      if (args.name === "demo-exists") {
+        throw { code: "bad_request", message: "空间 demo-exists 已存在" };
+      }
+      return {
+        path: `${args.cwd}/.worktree/${args.name}`,
+        name: args.name,
+        branch: args.branch,
+        repos: args.repos.map((r) => ({ relPath: r.relPath, baseRef: r.baseRef, head: "a1b2c3d" })),
+        linked: args.sharedEntries,
+        warnings: [],
+      };
+    },
+    worktreeStatus: async (
+      _cwd: string,
+      _name: string,
+      _branch: string,
+      repos: string[],
+    ): Promise<WorktreeRepoStatus[]> =>
+      repos.map((relPath) => ({
+        relPath,
+        exists: true,
+        changedFiles: relPath === "web-console" ? 2 : 0,
+        unpushedCommits: relPath === "api-server" ? 1 : 0,
+        error: null,
+      })),
+    worktreeRemove: async (_args: WorktreeRemoveArgs): Promise<WorktreeRemoveResult> => {
+      await delay(300);
+      return { removedDir: true, warnings: [] };
     },
   };
 }

@@ -68,7 +68,6 @@ impl Harness {
             disable_slash_commands: false,
             strict_mcp_config: false,
             session_name: None,
-            worktree: None,
         };
         self.manager
             .start(args, &env, &mock_path())
@@ -384,26 +383,6 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
     .map(|(k, v)| (k.to_string(), v))
     .collect();
 
-    // Invalid worktree name is refused before spawning
-    let bad = StartArgs {
-        tab_id: "tab-bad-wt".into(),
-        cwd: harness.cwd.clone(),
-        model: None,
-        effort: None,
-        mode: UiMode::Auto,
-        resume_session_id: None,
-        fork_session: false,
-        no_session_persistence: false,
-        disable_tools: false,
-        forward_subagent_text: false,
-        prompt_suggestions: false,
-        disable_slash_commands: false,
-        strict_mcp_config: false,
-        session_name: None,
-        worktree: Some("../escape".into()),
-    };
-    assert!(harness.manager.start(bad, &env, &mock_path()).await.is_err());
-
     let args = StartArgs {
         tab_id: "tab-337".into(),
         cwd: harness.cwd.clone(),
@@ -419,7 +398,6 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
         disable_slash_commands: true,
         strict_mcp_config: true,
         session_name: Some("My Named Session".into()),
-        worktree: Some("wt-feature".into()),
     };
     harness.manager.start(args, &env, &mock_path()).await.expect("starts");
     let SessionEvent::Init { response } = harness.wait_for("init", is_init).await else {
@@ -438,7 +416,7 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
     assert!(argv.contains(&"--disable-slash-commands"));
     assert!(argv.contains(&"--strict-mcp-config"));
     assert!(argv.windows(2).any(|w| w == ["--name", "My Named Session"]));
-    assert!(argv.windows(2).any(|w| w == ["--worktree", "wt-feature"]));
+    assert!(!argv.iter().any(|a| a.contains("--worktree")));
     assert!(argv.windows(2).any(|w| w == ["--permission-mode", "auto"]));
     assert!(!argv.iter().any(|a| a.contains("dangerously-skip-permissions")));
 

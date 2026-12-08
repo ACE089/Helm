@@ -11,6 +11,7 @@ import { PermissionDock } from "./ui/PermissionDock";
 import { ProviderPanel } from "./ui/ProviderPanel";
 import { RightWorkbenchPane } from "./ui/RightWorkbenchPane";
 import { SettingsPopover } from "./ui/SettingsPopover";
+import { WorktreeDialogHost } from "./ui/WorktreeDialog";
 import { Sidebar } from "./ui/Sidebar";
 
 export default function App() {
@@ -102,6 +103,7 @@ export default function App() {
       </main>
       {settingsOpen && <SettingsPopover />}
       {providerOpen && <ProviderPanel />}
+      <WorktreeDialogHost />
       {toast && (
         <button
           key={toast.id}

@@ -6,6 +6,7 @@ pub mod history;
 pub mod protocol;
 pub mod provider;
 pub mod session;
+pub mod worktree;
 
 mod commands;
 mod external_links;
@@ -106,6 +107,10 @@ pub fn run() {
         commands::git_file_action,
         commands::git_commit,
         commands::git_sync,
+        commands::worktree_candidates,
+        commands::worktree_create,
+        commands::worktree_status,
+        commands::worktree_remove,
         selftest::selftest_plan,
         selftest::selftest_report,
     ]);
@@ -145,6 +150,10 @@ pub fn run() {
         commands::git_file_action,
         commands::git_commit,
         commands::git_sync,
+        commands::worktree_candidates,
+        commands::worktree_create,
+        commands::worktree_status,
+        commands::worktree_remove,
     ]);
     let app = builder
         .build(tauri::generate_context!())

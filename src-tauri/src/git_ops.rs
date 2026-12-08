@@ -165,14 +165,14 @@ pub struct DiscoveredRepo {
     pub abs_path: PathBuf,
 }
 
-struct GitOutput {
-    stdout: Vec<u8>,
-    stderr: String,
-    exit_code: i32,
+pub(crate) struct GitOutput {
+    pub(crate) stdout: Vec<u8>,
+    pub(crate) stderr: String,
+    pub(crate) exit_code: i32,
 }
 
 impl GitOutput {
-    fn stdout_lossy(&self) -> String {
+    pub(crate) fn stdout_lossy(&self) -> String {
         String::from_utf8_lossy(&self.stdout).into_owned()
     }
 }
@@ -214,7 +214,7 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-async fn run_git(
+pub(crate) async fn run_git(
     git_bin: &Path,
     cwd: &Path,
     args: &[&str],
@@ -1652,7 +1652,7 @@ pub async fn perform_git_sync(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::process::Command as StdCommand;
@@ -1660,12 +1660,12 @@ mod tests {
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-    struct TempDir {
-        path: PathBuf,
+    pub(crate) struct TempDir {
+        pub(crate) path: PathBuf,
     }
 
     impl TempDir {
-        fn new(label: &str) -> Self {
+        pub(crate) fn new(label: &str) -> Self {
             let id = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
                 "claude-helm-git-ops-{}-{}-{}",
@@ -1685,7 +1685,7 @@ mod tests {
         }
     }
 
-    fn git_sync_cmd(cwd: &Path, args: &[&str]) -> String {
+    pub(crate) fn git_sync_cmd(cwd: &Path, args: &[&str]) -> String {
         let out = StdCommand::new("git")
             .args(args)
             .current_dir(cwd)
@@ -1703,7 +1703,7 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
-    fn init_repo(dir: &Path) {
+    pub(crate) fn init_repo(dir: &Path) {
         fs::create_dir_all(dir).unwrap();
         git_sync_cmd(dir, &["init", "-b", "main"]);
         git_sync_cmd(dir, &["config", "user.name", "Test User"]);
