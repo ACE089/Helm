@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { isImeComposing } from "./ime";
 import { bridge, type UiMode } from "../bridge";
 import { useApp } from "../app-store";
 import {
@@ -6,7 +7,8 @@ import {
   providerSourceKey,
   resolveCatalogModels,
 } from "../provider/model-catalog";
-import { formatTokens, relativeTime } from "../format";
+import { relativeTime } from "../format";
+import { formatTokenSetting } from "../provider/context-window";
 import { acpOptionLabel, acpOptionValueLabel } from "../harness";
 import type { SettingsSection, ThemeMode } from "../settings";
 import {
@@ -26,6 +28,8 @@ import {
 import { PermissionModeIcon } from "./PermissionModeIcon";
 import { PillMenu, type PillOption } from "./PillMenu";
 import { SHORTCUTS, shortcutLabel } from "./shortcuts";
+import { SettingSelect } from "./SettingSelect";
+import { QuotaRows } from "./QuotaRows";
 
 const MODE_LABELS: Record<UiMode, string> = {
   default: "必要时询问",
@@ -102,7 +106,7 @@ const SECTIONS: {
     id: "antigravity",
     label: "Antigravity",
     subtitle: "Helm 只是 Antigravity 自带运行环境的界面：不代理请求，不经过 ClaudeGuard，网络设置沿用你的终端环境",
-    keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 不支持的功能 会话分叉与回退 侧边聊天 模型来源配置 额度显示 AI 生成提交信息 install version login model mode",
+    keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 AI 生成提交信息 install version login model mode",
     icon: (active) => <IconHarnessAntigravity size={15} className={active ? "text-ink" : "text-muted"} />,
   },
 ];
@@ -120,8 +124,8 @@ function SettingRow({
   description,
   control,
 }: {
-  title: string;
-  description?: string;
+  title: ReactNode;
+  description?: ReactNode;
   control: ReactNode;
 }) {
   return (
@@ -226,15 +230,20 @@ export function SettingsPopover() {
   const status = useApp((state) => state.harnessStatuses.antigravity);
   const catalog = useApp((state) => state.harnessCatalog.antigravity);
   const defaults = useApp((state) => state.acpDefaults.antigravity);
+  const usage = useApp((state) => state.harnessUsage.antigravity);
   const { updateSettings, setSettingsOpen, openProvider, refreshGuard, refreshCliVersion, refreshHarnessStatus, setAcpDefault } = useApp.getState();
 
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [search, setSearch] = useState("");
   const [refreshingGuard, setRefreshingGuard] = useState(false);
   useEffect(() => setSection(initialSection), [initialSection]);
+  useEffect(() => {
+    if (section === "antigravity") void useApp.getState().refreshHarnessUsage("antigravity");
+  }, [section]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") setSettingsOpen(false);
     };
     document.addEventListener("keydown", onKeyDown);
@@ -304,9 +313,6 @@ export function SettingsPopover() {
       setRefreshingGuard(false);
     }
   };
-
-  const selectClass =
-    "rounded-[8px] border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none transition-colors hover:border-line-strong";
 
   return (
     <div
@@ -416,13 +422,14 @@ export function SettingsPopover() {
                       </div>
                     }
                   />
-                  <SettingRow title="快捷键" control={
-                    <div className="flex max-w-[320px] flex-wrap justify-end gap-x-3 gap-y-1.5">
-                      {SHORTCUTS.map((shortcut) => <span key={shortcut.id} className="flex items-center gap-1.5 text-[11.5px] text-muted">
-                        {shortcut.description} <kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink">{shortcutLabel(shortcut.id)}</kbd>
-                      </span>)}
-                    </div>
-                  } />
+                </SettingCard>
+                <h3 className="text-[13px] font-medium text-muted">快捷键</h3>
+                <SettingCard>
+                  <div className="grid grid-cols-2 gap-x-6 px-4 py-2">
+                    {SHORTCUTS.map((shortcut) => <div key={shortcut.id} className="flex h-9 items-center justify-between gap-2 text-[12px] text-muted">
+                      <span>{shortcut.description}</span><kbd className="rounded border border-line bg-canvas px-1.5 py-0.5 font-mono text-ink">{shortcutLabel(shortcut.id)}</kbd>
+                    </div>)}
+                  </div>
                 </SettingCard>
               </div>
             )}
@@ -458,7 +465,7 @@ export function SettingsPopover() {
                         warn={settings.defaultMode === "bypass"}
                         align="right"
                         placement="bottom"
-                        triggerClassName={`inline-flex items-center gap-2 rounded-[8px] border border-line bg-canvas px-3 py-1.5 text-[13px] outline-none transition-colors hover:border-line-strong hover:bg-hover ${
+                        triggerClassName={`inline-flex h-8 w-[220px] items-center justify-between gap-2 rounded-lg border border-line bg-canvas px-2.5 text-[12.5px] outline-none transition-colors hover:border-line-strong hover:bg-hover [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left ${
                           settings.defaultMode === "bypass" ? "text-warn" : "text-ink"
                         }`}
                         onChange={(value) => updateSettings({ defaultMode: value as UiMode })}
@@ -475,19 +482,11 @@ export function SettingsPopover() {
                         : `新建对话时固定预选的模型档位（当前「${sourceLabel}」记忆：${rememberedModelLabel} · 思考 ${rememberedEffortLabel}）`
                     }
                     control={
-                      <select
+                      <SettingSelect
                         value={settings.defaultModel ?? ""}
-                        onChange={(event) =>
-                          updateSettings({ defaultModel: event.target.value || null })
-                        }
-                        className={selectClass}
-                      >
-                        {modelOptions.map((option) => (
-                          <option key={option.value} value={option.value}>
-                            {option.label}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={(value) => updateSettings({ defaultModel: value || null })}
+                        options={modelOptions}
+                      />
                     }
                   />
                   <div className="px-4 py-3.5">
@@ -605,7 +604,7 @@ export function SettingsPopover() {
                       title="映射模型与路由"
                       description={`主模型 ${activeProfile.model} · 路由 ${
                         activeProfile.route === "direct" ? "直连网关" : "家宽出口"
-                      }${activeProfile.contextWindow != null ? ` · 上下文 ${formatTokens(activeProfile.contextWindow)}` : ""}`}
+                      }${activeProfile.contextWindow != null ? ` · 上下文 ${formatTokenSetting(activeProfile.contextWindow)}` : ""}${activeProfile.autoCompactWindow != null ? ` · 自动压缩 ${formatTokenSetting(activeProfile.autoCompactWindow)}` : ""}`}
                       control={
                         <button
                           type="button"
@@ -706,13 +705,18 @@ export function SettingsPopover() {
                     }
                   />
                   <SettingRow
-                    title="Claude CLI 路径与版本"
-                    description={guard?.claudeBin ?? "等待 ClaudeGuard 报告 CLI 路径"}
+                    title={<span className="whitespace-nowrap">Claude CLI 路径与版本</span>}
+                    description={<span className="flex min-w-0 items-center gap-1">
+                      <span className="shrink-0">{cliVersion ?? "未检测到版本"} ·</span>
+                      <span title={guard?.claudeBin ?? ""} className="flex min-w-0 font-mono">
+                        {guard?.claudeBin ? <>
+                          <span className="min-w-0 truncate">{guard.claudeBin.slice(0, guard.claudeBin.lastIndexOf("/") + 1)}</span>
+                          <span dir="rtl" className="min-w-0 max-w-[50%] shrink truncate">{guard.claudeBin.slice(guard.claudeBin.lastIndexOf("/") + 1)}</span>
+                        </> : "等待 ClaudeGuard 报告 CLI 路径"}
+                      </span>
+                    </span>}
                     control={
                       <div className="flex items-center gap-2">
-                        <span className="rounded-full bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
-                          {cliVersion ?? "未检测到版本"}
-                        </span>
                         <button
                           type="button"
                           disabled={refreshingGuard}
@@ -788,23 +792,27 @@ export function SettingsPopover() {
                       key={option.id}
                       title={acpOptionLabel(option)}
                       control={
-                        <select value={defaults?.[option.id] ?? ""} onChange={(event) => setAcpDefault("antigravity", option.id, event.target.value || null)} className={selectClass}>
-                          <option value="">跟随 Antigravity 默认</option>
-                          {defaults?.[option.id] && !option.options.some((value) => value.value === defaults[option.id]) && (
-                            <option value={defaults[option.id]}>{defaults[option.id]}</option>
-                          )}
-                          {option.options.map((value) => (
-                            <option key={value.value} value={value.value}>{acpOptionValueLabel(option, value.value)}</option>
-                          ))}
-                        </select>
+                        <SettingSelect value={defaults?.[option.id] ?? ""} onChange={(value) => setAcpDefault("antigravity", option.id, value || null)}
+                          options={[
+                            { value: "", label: "跟随 Antigravity 默认" },
+                            ...(defaults?.[option.id] && !option.options.some((value) => value.value === defaults[option.id])
+                              ? [{ value: defaults[option.id], label: defaults[option.id] }] : []),
+                            ...option.options.map((value) => ({ value: value.value, label: acpOptionValueLabel(option, value.value) })),
+                          ]} />
                       }
                     />
                   ))}
                 </SettingCard>
                 {catalog && <div className="text-[11.5px] text-subtle">模型列表更新于 {relativeTime(catalog.updatedAtMs)}</div>}
-                <h3 className="text-[13px] font-medium text-muted">不支持的功能</h3>
+                <h3 className="text-[13px] font-medium text-muted">额度</h3>
+                <SettingCard><div className="px-4 py-3.5">
+                  <div className="mb-2 flex justify-end"><button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void useApp.getState().refreshHarnessUsage("antigravity", true)} className="rounded-md p-1 text-muted hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button></div>
+                  {usage?.windows.length ? <QuotaRows windows={usage.windows} /> : null}
+                  {usage?.error ? <div className="text-[12px] text-danger">{usage.error}</div> : !usage ? <div className="text-[12px] text-subtle">打开额度面板后读取</div> : null}
+                </div></SettingCard>
+                <h3 className="text-[13px] font-medium text-muted">限制</h3>
                 <ul className="list-inside list-disc space-y-1 text-[12px] text-muted">
-                  {["会话分叉与回退", "侧边聊天", "模型来源配置", "额度显示", "AI 生成提交信息"].map((item) => <li key={item}>{item}</li>)}
+                  {["会话回退：Antigravity 只在自己的终端界面提供 /rewind，没有可供外部界面调用的接口", "分叉只能从会话末尾开始", "侧边聊天中的工具调用如需授权会被自动拒绝", "不使用模型来源配置", "不提供 AI 生成提交信息"].map((item) => <li key={item}>{item}</li>)}
                 </ul>
               </div>
             )}

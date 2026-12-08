@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode }
 import { useApp, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
+import { isImeComposing } from "./ime";
 import {
   IconFileDiff,
   IconMaximize,
@@ -205,6 +206,7 @@ export function RightWorkbenchPane({
                 aria-selected={fullscreenMainActive}
                 onClick={() => selectFullscreenMain(tab.id, autoFullscreen)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return;
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     selectFullscreenMain(tab.id, autoFullscreen);
@@ -246,6 +248,7 @@ export function RightWorkbenchPane({
                 aria-selected={isActive}
                 onClick={() => selectRightTab(rt.id, tab.id)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return;
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     selectRightTab(rt.id, tab.id);
@@ -345,7 +348,7 @@ export function RightWorkbenchPane({
       ) : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
-          allowSideChat={tab.harness === "claude"}
+          allowSideChat
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
@@ -437,6 +440,7 @@ function LauncherView({
               setSelectedIndex(0);
             }}
             onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
               if (event.key === "ArrowDown") {
                 event.preventDefault();
                 if (filtered.length > 0) {

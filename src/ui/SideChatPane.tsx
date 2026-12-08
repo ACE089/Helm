@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { useApp, type TabState } from "../app-store";
+import { isAcp } from "../harness";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { INTERRUPTED_TURN_LABEL, isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
 import { formatSeconds } from "../format";
-import { useImeGuard } from "./ime";
+import { isImeComposing, useImeGuard } from "./ime";
 import {
   IconAlertCircle,
   IconChevronDown,
@@ -55,7 +56,7 @@ export function SideChatView({
   const draft = activeThread?.draft ?? "";
   const status = activeThread?.chat.status ?? "idle";
   const running = status === "running" || status === "starting";
-  const canLaunch = guard?.canLaunch === true;
+  const canLaunch = isAcp(tab.harness) || guard?.canLaunch === true;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -370,6 +371,7 @@ export function SideChatPane({
                 aria-selected={isActive}
                 onClick={() => selectSideChatThread(thread.id, tab.id)}
                 onKeyDown={(event) => {
+                  if (isImeComposing(event)) return;
                   if (event.key === "Enter" || event.key === " ") {
                     event.preventDefault();
                     selectSideChatThread(thread.id, tab.id);

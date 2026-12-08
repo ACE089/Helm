@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { isImeComposing } from "./ime";
 import { IconCheck, IconChevronDown } from "./Icons";
+
+export const PILL_TRIGGER_CLASS = "inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-[12.5px]";
 
 export interface PillOption {
   value: string;
@@ -40,6 +43,7 @@ export function PillMenu({
       if (!rootRef.current?.contains(event.target as Node)) setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         setOpen(false);
@@ -61,7 +65,7 @@ export function PillMenu({
       : "min-w-[236px]"
     : "min-w-[164px]";
   const placementClass = placement === "bottom" ? "top-full mt-1.5" : "bottom-full mb-1.5";
-  const defaultTriggerClass = `inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[12.5px] transition-colors hover:bg-hover ${
+  const defaultTriggerClass = `${PILL_TRIGGER_CLASS} shrink-0 whitespace-nowrap transition-colors hover:bg-hover ${
     warn ? "text-warn" : "text-muted hover:text-ink"
   }`;
 

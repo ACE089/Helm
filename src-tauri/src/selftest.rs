@@ -11,6 +11,8 @@ pub struct SelfTestPlan {
     pub harness: String,
     pub timeout_ms: u64,
     pub reopen: bool,
+    pub extras: Vec<String>,
+    pub side_prompt: String,
 }
 
 #[tauri::command]
@@ -28,7 +30,11 @@ pub fn selftest_plan() -> Option<SelfTestPlan> {
         .and_then(|value| value.parse().ok())
         .unwrap_or(30_000);
     let reopen = std::env::var("CLAUDE_HELM_SELFTEST_REOPEN").ok().as_deref() == Some("1");
-    Some(SelfTestPlan { cwd, prompt, harness, timeout_ms, reopen })
+    let extras = std::env::var("CLAUDE_HELM_SELFTEST_EXTRAS").unwrap_or_default()
+        .split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_string).collect();
+    let side_prompt = std::env::var("CLAUDE_HELM_SELFTEST_SIDE_PROMPT")
+        .unwrap_or_else(|_| "Side question: reply with exactly one word: pong".into());
+    Some(SelfTestPlan { cwd, prompt, harness, timeout_ms, reopen, extras, side_prompt })
 }
 
 #[tauri::command]

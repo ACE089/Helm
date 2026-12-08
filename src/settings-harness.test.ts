@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { loadAcpDefaults, loadHarnessCatalog, loadRecentHarness, loadSettings, saveAcpDefaults, saveHarnessCatalog, saveRecentHarness } from "./settings";
+import { loadAcpDefaults, loadHarnessCatalog, loadRecentHarness, loadSettings, loadWorkspaceMeta, saveAcpDefaults, saveHarnessCatalog, saveRecentHarness, saveWorkspaceMeta } from "./settings";
 
 describe("harness persistence", () => {
   beforeEach(() => {
@@ -27,5 +27,23 @@ describe("harness persistence", () => {
     expect(loadHarnessCatalog()).toEqual(catalog);
     localStorage.setItem("claude-helm.harness-catalog", JSON.stringify({ antigravity: { configOptions: [{ id: 1 }], updatedAtMs: 1 } }));
     expect(loadHarnessCatalog()).toEqual({ antigravity: { configOptions: [], updatedAtMs: 1 } });
+  });
+
+  it("persists and clamps the sidebar width", () => {
+    expect(loadWorkspaceMeta().sidebarWidth).toBe(268);
+    saveWorkspaceMeta({ ...loadWorkspaceMeta(), sidebarWidth: 350 });
+    expect(loadWorkspaceMeta().sidebarWidth).toBe(350);
+    saveWorkspaceMeta({ ...loadWorkspaceMeta(), sidebarWidth: 900 });
+    expect(loadWorkspaceMeta().sidebarWidth).toBe(480);
+    saveWorkspaceMeta({ ...loadWorkspaceMeta(), sidebarWidth: 100 });
+    expect(loadWorkspaceMeta().sidebarWidth).toBe(220);
+  });
+
+  it("sanitizes the agent filter and side-session cleanup IDs", () => {
+    expect(loadWorkspaceMeta().sidebarHarnessFilter).toBe("all");
+    saveWorkspaceMeta({ ...loadWorkspaceMeta(), sidebarHarnessFilter: "antigravity", acpSideSessionIds: ["abc12345"] });
+    expect(loadWorkspaceMeta()).toMatchObject({ sidebarHarnessFilter: "antigravity", acpSideSessionIds: ["abc12345"] });
+    localStorage.setItem("claude-helm.workspace-meta", JSON.stringify({ sidebarHarnessFilter: "other", acpSideSessionIds: ["abc12345", 3] }));
+    expect(loadWorkspaceMeta()).toMatchObject({ sidebarHarnessFilter: "all", acpSideSessionIds: ["abc12345"] });
   });
 });

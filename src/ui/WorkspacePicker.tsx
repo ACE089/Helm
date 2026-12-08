@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { IconCheck, IconChevronDown, IconFolder, IconFolderPlus } from "./Icons";
+import { isImeComposing } from "./ime";
 
 export function projectFolderName(cwd: string): string {
   return cwd.split("/").filter(Boolean).pop() ?? cwd;
@@ -54,6 +55,7 @@ export function WorkspacePicker({
       }
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         setOpen(false);

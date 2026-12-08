@@ -170,6 +170,14 @@ export interface HarnessStatus {
   version: string | null;
 }
 
+export interface HarnessUsage {
+  groups: {
+    name: string;
+    description: string | null;
+    buckets: { id: string; name: string; window: string | null; remainingFraction: number; resetTime: string | null }[];
+  }[];
+}
+
 export interface SessionEventPayload {
   tabId: string;
   event: SessionEvent;
@@ -217,6 +225,7 @@ export interface ProviderProfile {
   modelCapabilities: string | null;
   apiTimeoutMs: number | null;
   contextWindow: number | null;
+  autoCompactWindow: number | null;
   route: ProviderRoute;
 }
 
@@ -234,6 +243,7 @@ export interface ProviderProfileInput {
   modelCapabilities: string | null;
   apiTimeoutMs: number | null;
   contextWindow: number | null;
+  autoCompactWindow: number | null;
   route: ProviderRoute;
 }
 
@@ -430,12 +440,16 @@ export interface WorktreeRemoveResult {
 
 export interface Bridge {
   harnessStatus(harness: string): Promise<HarnessStatus>;
-  acpStart(args: { tabId: string; harness: string; cwd: string; resumeSessionId: string | null; initialConfig: AcpConfigChoice[] }): Promise<void>;
+  acpStart(args: { tabId: string; harness: string; cwd: string; resumeSessionId: string | null; resumeWithoutReplay?: boolean; initialConfig: AcpConfigChoice[] }): Promise<void>;
   acpPrompt(tabId: string, text: string, images: ImagePayload[]): Promise<void>;
   acpRespondPermission(tabId: string, requestId: string, optionId: string | null): Promise<void>;
   acpSetConfig(tabId: string, configId: string, value: string): Promise<void>;
   acpCancel(tabId: string): Promise<void>;
+  acpStopWait(tabId: string): Promise<boolean>;
   acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
+  acpForkSession(harness: string, sessionId: string, cwd: string): Promise<string>;
+  harnessUsage(harness: string): Promise<HarnessUsage>;
+  acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
   guardStatus(): Promise<GuardStatus>;
   openGuardApp(): Promise<void>;
   guardLoginTerminal(cwd: string): Promise<void>;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseContextWindow } from "./context-window";
+import { formatTokenSetting, parseAutoCompactWindow, parseContextWindow } from "./context-window";
 
 describe("parseContextWindow", () => {
   it("returns null for empty input", () => {
@@ -39,5 +39,17 @@ describe("parseContextWindow", () => {
         error: "上下文长度格式不正确，可填 200000、200k 或 1m",
       });
     }
+  });
+});
+
+describe("parseAutoCompactWindow", () => {
+  it("accepts empty and token counts and rejects invalid and out of range values", () => {
+    expect(parseAutoCompactWindow("")).toEqual({ ok: true, value: null });
+    expect(parseAutoCompactWindow("600k")).toEqual({ ok: true, value: 600000 });
+    expect(parseAutoCompactWindow("1m")).toEqual({ ok: true, value: 1000000 });
+    expect(parseAutoCompactWindow("99999")).toEqual({ ok: false, error: "自动压缩长度需在 100000 到 10000000 tokens 之间" });
+    expect(parseAutoCompactWindow("oops")).toEqual({ ok: false, error: "自动压缩长度格式不正确，可填 200000、200k 或 1m" });
+    expect(formatTokenSetting(1_000_000)).toBe("1M");
+    expect(formatTokenSetting(600_000)).toBe("600k");
   });
 });

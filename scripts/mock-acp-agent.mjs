@@ -1,17 +1,22 @@
 #!/usr/bin/env node
 import readline from "node:readline";
+import { writeFileSync } from "node:fs";
 
 if (process.argv.includes("--version")) {
   process.stdout.write("mock agy 1.5.21\n");
   process.exit(0);
 }
 process.stderr.write(`env:${Object.keys(process.env).sort().join(",")}\n`);
+if (process.env.MOCK_ACP_DELAY_TERM === "1") {
+  process.on("SIGTERM", () => setTimeout(() => process.exit(0), 300));
+}
 const legacy = process.env.MOCK_ACP_LEGACY === "1";
 const startDelay = Number(process.env.MOCK_ACP_START_DELAY_MS || 0);
 const write = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const result = (id, value) => write({ id, result: value });
 const error = (id, code, message, data) => write({ id, error: { code, message, ...(data === undefined ? {} : { data }) } });
 let sessionId = "mock-session";
+let forkSource = null;
 let slowPrompt = null;
 const waiting = new Map();
 const configs = [
@@ -34,7 +39,10 @@ const finish = (id, stopReason = "end_turn") => result(id, { stopReason, usage }
 
 function prompt(id, params) {
   const text = (params.prompt || []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
-  if (text.includes("fail")) {
+  if (forkSource) {
+    chunk("agent_message_chunk", `fork-of:${forkSource}`);
+    finish(id);
+  } else if (text.includes("fail")) {
     error(id, -32603, "Internal error", "mock failure");
   } else if (text.includes("slow")) {
     chunk("agent_message_chunk", "waiting");
@@ -92,7 +100,21 @@ input.on("line", (line) => {
       error(id, -32602, "Invalid client capabilities or identity");
     }
     else result(id, { protocolVersion: 1, agentCapabilities: { loadSession: true, promptCapabilities: { image: true } }, agentInfo: { name: "mock-acy", version: "1.5.21" }, authMethods: [] });
-  } else if (method === "session/new" || method === "session/load") {
+  } else if (method === "session/fork") {
+    if (process.env.MOCK_ACP_PID_FILE) writeFileSync(process.env.MOCK_ACP_PID_FILE, String(process.pid));
+    const payload = `${Date.now()}-${Math.random()}::${params.sessionId}`;
+    sessionId = `fork-${BigInt(`0x${Buffer.from(payload).toString("hex")}`)}`;
+    result(id, sessionShape());
+  } else if (method === "session/close") {
+    if (process.env.MOCK_ACP_CLOSE_NO_RESPONSE !== "1") result(id, {});
+  } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
+    if (method === "session/resume") {
+      sessionId = params.sessionId;
+      if (sessionId.startsWith("fork-")) {
+        const hex = BigInt(sessionId.slice(5)).toString(16);
+        forkSource = Buffer.from(hex.length % 2 ? `0${hex}` : hex, "hex").toString().split("::").slice(1).join("::");
+      }
+    }
     if (method === "session/load") {
       sessionId = params.sessionId;
       chunk("user_message_chunk", "Earlier question");
@@ -102,6 +124,7 @@ input.on("line", (line) => {
     }
     const respond = () => {
       result(id, sessionShape());
+      if (process.env.MOCK_ACP_REPORT_PID === "1") update({ sessionUpdate: "mock_pid", pid: process.pid });
       if (method === "session/load") {
         update({ sessionUpdate: "usage_update", used: 10, size: 100 });
         update({ sessionUpdate: "session_info_update", title: "Earlier session" });

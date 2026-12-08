@@ -57,6 +57,7 @@ function HelmMark() {
 
 export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean }) {
   const guard = useApp((state) => state.guard);
+  const harnessStatuses = useApp((state) => state.harnessStatuses);
   const welcomeTab = useApp((state) => state.welcomeTab);
   const recentProjects = useApp((state) => state.recentProjects);
   const managedProjects = useApp((state) => state.workspace.managedProjects);
@@ -106,7 +107,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
         <div className="flex shrink-0 items-center">
           {isAcp(welcomeTab.harness) ? (
             <span className="rounded-full px-2 py-0.5 text-[11px] text-muted">
-              {harnessLabel(welcomeTab.harness)} {welcomeTab.chat.acp?.agentVersion ?? ""}
+              {harnessLabel(welcomeTab.harness)} {harnessStatuses[welcomeTab.harness]?.version ?? ""}
             </span>
           ) : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
         </div>

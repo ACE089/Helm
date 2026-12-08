@@ -1,8 +1,9 @@
 const CONTEXT_WINDOW_MIN = 16_000;
 const CONTEXT_WINDOW_MAX = 10_000_000;
 
-export function parseContextWindow(
+export function parseTokenCount(
   raw: string,
+  { min, max, label }: { min: number; max: number; label: string },
 ): { ok: true; value: number | null } | { ok: false; error: string } {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
@@ -13,14 +14,28 @@ export function parseContextWindow(
   } else {
     const suffixed = /^(\d+(?:\.\d+)?)([kKmM])$/.exec(trimmed);
     if (!suffixed) {
-      return { ok: false, error: "上下文长度格式不正确，可填 200000、200k 或 1m" };
+      return { ok: false, error: `${label}格式不正确，可填 200000、200k 或 1m` };
     }
     const multiplier = suffixed[2].toLowerCase() === "k" ? 1_000 : 1_000_000;
     value = Math.round(Number.parseFloat(suffixed[1]) * multiplier);
   }
 
-  if (!Number.isInteger(value) || value < CONTEXT_WINDOW_MIN || value > CONTEXT_WINDOW_MAX) {
-    return { ok: false, error: "上下文长度需在 16000 到 10000000 tokens 之间" };
+  if (!Number.isInteger(value) || value < min || value > max) {
+    return { ok: false, error: `${label}需在 ${min} 到 ${max} tokens 之间` };
   }
   return { ok: true, value };
+}
+
+export function parseContextWindow(raw: string) {
+  return parseTokenCount(raw, { min: CONTEXT_WINDOW_MIN, max: CONTEXT_WINDOW_MAX, label: "上下文长度" });
+}
+
+export function parseAutoCompactWindow(raw: string) {
+  return parseTokenCount(raw, { min: 100_000, max: CONTEXT_WINDOW_MAX, label: "自动压缩长度" });
+}
+
+export function formatTokenSetting(value: number): string {
+  if (value >= 1_000_000 && value % 1_000 === 0) return `${value / 1_000_000}M`;
+  if (value >= 1_000 && value % 1_000 === 0) return `${value / 1_000}k`;
+  return value.toLocaleString("en-US");
 }

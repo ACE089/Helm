@@ -10,6 +10,8 @@ export interface SelfTestPlan {
   harness: string;
   timeoutMs: number;
   reopen: boolean;
+  extras: string[];
+  sidePrompt: string;
 }
 
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -115,6 +117,100 @@ export async function runSelfTest(plan: SelfTestPlan): Promise<void> {
     report.cliMode = tab.chat.cliMode;
     report.ok = true;
 
+    if (tab.harness === "antigravity" && lastTurnEnd && !lastTurnEnd.isError && !lastTurnEnd.interrupted) {
+      const extras: Record<string, Record<string, unknown>> = {};
+      report.extras = extras;
+      let forkTabId: string | null = null;
+      for (const name of plan.extras) {
+        const details: Record<string, unknown> = { ok: false };
+        extras[name] = details;
+        let sideThreadId: string | undefined;
+        let sideClosed = false;
+        try {
+          if (name === "usage") {
+            await beforeDeadline(() => useApp.getState().refreshHarnessUsage(tab.harness, true), deadline, "timeout reading usage");
+            const usage = useApp.getState().harnessUsage[tab.harness];
+            if (!usage) throw new Error("usage unavailable");
+            Object.assign(details, { ok: !usage.error,
+              windows: usage.windows.map(({ key, group, label, usedPercent, resetsAtMs }) =>
+                ({ key, group, label, usedPercent, resetsAtMs: resetsAtMs ?? null })), error: usage.error ?? null });
+          } else if (name === "sidechat") {
+            const mainItemCount = useApp.getState().tabs[testTabId].chat.items.length;
+            details.mainItemCount = mainItemCount;
+            await beforeDeadline(() => useApp.getState().sendSideChat(plan.sidePrompt, testTabId), deadline, "timeout sending side chat");
+            let thread = useApp.getState().sideChats[testTabId]?.threads.find((item) => item.id === useApp.getState().sideChats[testTabId]?.activeId);
+            sideThreadId = thread?.id;
+            while (thread && !(thread.chat.status === "idle" && thread.chat.items.some((item) => item.kind === "turn_end"))) {
+              if (thread.chat.status === "exited") throw new Error("side chat exited before turn_end");
+              if (Date.now() >= deadline) throw new Error("timeout waiting for side chat");
+              await wait(100);
+              const panel = useApp.getState().sideChats[testTabId];
+              thread = panel?.threads.find((item) => item.id === panel.activeId);
+            }
+            if (!thread) throw new Error("side chat thread missing");
+            const forkSessionId = thread.acpSessionId ?? null;
+            Object.assign(details, {
+              threadItemKinds: thread.chat.items.map((item) => item.kind),
+              answer: itemReport(thread.chat.items).assistantText.slice(0, 200), forkSessionId,
+              mainItemCountAfter: useApp.getState().tabs[testTabId].chat.items.length,
+              recordedInMeta: forkSessionId !== null && useApp.getState().workspace.acpSideSessionIds.includes(forkSessionId),
+              listedInSidebar: useApp.getState().sessions.some((session) => session.id === forkSessionId),
+            });
+            if (!forkSessionId) throw new Error("side chat did not report a session id");
+            useApp.getState().closeSideChatThread(thread.id, testTabId);
+            sideClosed = true;
+            details.closed = true;
+            const closeDeadline = Date.now() + 10_000;
+            while (forkSessionId && useApp.getState().workspace.acpSideSessionIds.includes(forkSessionId)) {
+              if (Date.now() >= closeDeadline) {
+                details.metaAfterClose = useApp.getState().workspace.acpSideSessionIds;
+                throw new Error("timeout waiting for side chat cleanup");
+              }
+              await wait(100);
+            }
+            details.metaAfterClose = useApp.getState().workspace.acpSideSessionIds;
+            details.stillListedByAgent = (await beforeDeadline(
+              () => bridge.acpListSessions(tab.harness), Date.now() + plan.timeoutMs, "timeout listing after side chat close",
+            )).some((session) => session.sessionId === forkSessionId);
+            details.ok = true;
+          } else if (name === "fork") {
+            await beforeDeadline(() => useApp.getState().forkAcpSession(testTabId), deadline, "timeout forking session");
+            forkTabId = useApp.getState().activeTabId;
+            if (!forkTabId || forkTabId === testTabId) throw new Error("fork did not open a new tab");
+            for (;;) {
+              const fork = useApp.getState().tabs[forkTabId];
+              if (fork?.chat.status === "idle" && fork.chat.items.some((item) => item.kind === "user" || item.kind === "assistant")) {
+                const summary = itemReport(fork.chat.items);
+                Object.assign(details, { ok: true, newSessionId: fork.chat.sessionId ?? null,
+                  differsFromSource: fork.chat.sessionId !== tab.chat.sessionId,
+                  itemKinds: summary.itemKinds, userTexts: summary.userTexts, title: fork.title });
+                break;
+              }
+              if (!fork || fork.chat.status === "exited") throw new Error("fork session exited");
+              if (Date.now() >= deadline) throw new Error("timeout waiting for fork replay");
+              await wait(100);
+            }
+          } else if (name === "delete") {
+            const fork = forkTabId ? useApp.getState().tabs[forkTabId] : undefined;
+            const forkId = fork?.chat.sessionId;
+            if (!forkId || !extras.fork?.ok) throw new Error("fork did not run successfully");
+            if (!await beforeDeadline(() => useApp.getState().deleteArchivedSession(forkId), deadline, "timeout deleting fork")) {
+              throw new Error(useApp.getState().toast?.text ?? "unable to delete fork");
+            }
+            const listed = await beforeDeadline(() => bridge.acpListSessions(tab.harness), deadline, "timeout listing after delete");
+            Object.assign(details, { ok: true, deleted: true, stillListedByAgent: listed.some((session) => session.sessionId === forkId) });
+          } else throw new Error(`unknown extra: ${name}`);
+        } catch (error) {
+          if (name === "sidechat" && !sideClosed) {
+            const id = sideThreadId ?? useApp.getState().sideChats[testTabId]?.activeId;
+            if (id) useApp.getState().closeSideChatThread(id, testTabId);
+          }
+          details.ok = false;
+          details.error = error instanceof Error ? error.message : String(error);
+        }
+      }
+    }
+
     if (plan.reopen && lastTurnEnd && !lastTurnEnd.isError) {
       try {
         const sessionId = tab.chat.sessionId;
@@ -136,7 +232,9 @@ export async function runSelfTest(plan: SelfTestPlan): Promise<void> {
         report.listedTitle = selectedSummary.title;
         report.listedCwd = selectedSummary.cwd;
         const replayDeadline = Date.now() + plan.timeoutMs;
-        await beforeDeadline(() => useApp.getState().stopProcess(testTabId), replayDeadline, "timeout stopping session");
+        if (!await beforeDeadline(() => useApp.getState().stopProcess(testTabId), replayDeadline, "timeout stopping session")) {
+          throw new Error("session is still exiting");
+        }
         useApp.setState((state) => {
           const tabs = { ...state.tabs };
           const sideChats = { ...state.sideChats };

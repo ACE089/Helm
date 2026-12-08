@@ -13,7 +13,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::harness::AcpLaunch;
 use crate::protocol::{ImageInput, SessionEvent};
-use crate::session::{terminate_pid, terminate_pids, EventSink, SessionError};
+use crate::session::{process_exists, terminate_pid, terminate_pids, EventSink, SessionError};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,6 +27,7 @@ pub struct AcpStartArgs {
     pub tab_id: String,
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
+    pub resume_without_replay: bool,
     pub initial_config: Vec<AcpConfigChoice>,
 }
 
@@ -68,6 +69,7 @@ enum ReadyState {
 struct Shared {
     stdin: tokio::sync::Mutex<ChildStdin>,
     alive: AtomicBool,
+    exited: Arc<AtomicBool>,
     stopped: AtomicBool,
     in_flight: AtomicBool,
     next_id: AtomicU64,
@@ -150,16 +152,24 @@ impl Shared {
 
 pub struct AcpManager {
     tabs: Mutex<HashMap<String, Arc<Shared>>>,
+    stopping: Mutex<HashMap<String, (u32, Arc<AtomicBool>)>>,
     sink: EventSink,
 }
 
 impl AcpManager {
     pub fn new(sink: EventSink) -> Self {
-        Self { tabs: Mutex::new(HashMap::new()), sink }
+        Self { tabs: Mutex::new(HashMap::new()), stopping: Mutex::new(HashMap::new()), sink }
     }
 
     pub async fn start(&self, args: AcpStartArgs, launch: &AcpLaunch) -> Result<(), SessionError> {
         let mut tabs = self.tabs.lock().unwrap();
+        {
+            let mut stopping = self.stopping.lock().unwrap();
+            if let Some((pid, exited)) = stopping.get(&args.tab_id) {
+                if !exited.load(Ordering::SeqCst) && process_exists(*pid) { return Err(SessionError::AlreadyRunning); }
+                stopping.remove(&args.tab_id);
+            }
+        }
         if tabs.get(&args.tab_id).is_some_and(|tab| tab.alive.load(Ordering::SeqCst)) {
             return Err(SessionError::AlreadyRunning);
         }
@@ -169,7 +179,7 @@ impl AcpManager {
         let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
         let (ready, _) = watch::channel(ReadyState::Starting);
         let shared = Arc::new(Shared {
-            stdin: tokio::sync::Mutex::new(stdin), alive: AtomicBool::new(true),
+            stdin: tokio::sync::Mutex::new(stdin), alive: AtomicBool::new(true), exited: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false), in_flight: AtomicBool::new(false),
             next_id: AtomicU64::new(0), next_permission: AtomicU64::new(0),
             pending: Mutex::new(HashMap::new()), permissions: Mutex::new(HashMap::new()),
@@ -262,9 +272,31 @@ impl AcpManager {
             shared.stopped.store(true, Ordering::SeqCst);
             let was_alive = shared.alive.swap(false, Ordering::SeqCst);
             shared.ready.send_replace(ReadyState::Failed);
-            if was_alive {
-                if let Some(pid) = shared.pid { terminate_pid(pid); }
+            if let Some(pid) = shared.pid {
+                if was_alive || process_exists(pid) {
+                    self.stopping.lock().unwrap().insert(tab_id.to_string(), (pid, shared.exited.clone()));
+                    if !shared.exited.load(Ordering::SeqCst) { terminate_pid(pid); }
+                }
             }
+        }
+    }
+
+    pub async fn stop_and_wait(&self, tab_id: &str, timeout: Duration) -> bool {
+        self.stop(tab_id);
+        let stopped = self.stopping.lock().unwrap().get(tab_id).cloned();
+        let Some((pid, exited)) = stopped else { return true };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if exited.load(Ordering::SeqCst) || !process_exists(pid) {
+                let mut stopping = self.stopping.lock().unwrap();
+                if stopping.get(tab_id).is_some_and(|(current, flag)| *current == pid && Arc::ptr_eq(flag, &exited)) {
+                    stopping.remove(tab_id);
+                }
+                return true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline { return false; }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(50))).await;
         }
     }
 
@@ -279,6 +311,8 @@ impl AcpManager {
                 if let Some(pid) = tab.pid { pids.push(pid); }
             }
         }
+        pids.extend(self.stopping.lock().unwrap().drain().filter_map(|(_, (pid, exited))|
+            (!exited.load(Ordering::SeqCst)).then_some(pid)));
         terminate_pids(&pids);
     }
 }
@@ -310,9 +344,10 @@ async fn startup(shared: Arc<Shared>, args: AcpStartArgs) {
 
 async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcError> {
     let init = shared.request("initialize", initialize_params()).await?;
-    let loaded = args.resume_session_id.is_some();
+    let loaded = args.resume_session_id.is_some() && !args.resume_without_replay;
     let (method, params) = if let Some(id) = &args.resume_session_id {
-        ("session/load", json!({"sessionId":id,"cwd":args.cwd,"mcpServers":[]}))
+        (if args.resume_without_replay { "session/resume" } else { "session/load" },
+         json!({"sessionId":id,"cwd":args.cwd,"mcpServers":[]}))
     } else {
         ("session/new", json!({"cwd":args.cwd,"mcpServers":[]}))
     };
@@ -429,13 +464,38 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
     shared.alive.store(false, Ordering::SeqCst);
     shared.ready.send_replace(ReadyState::Failed);
     shared.pending.lock().unwrap().clear();
-    let code = child.wait().await.ok().and_then(|status| status.code());
+    let status = child.wait().await;
+    if status.is_ok() { shared.exited.store(true, Ordering::SeqCst); }
+    let code = status.ok().and_then(|status| status.code());
     shared.emit(SessionEvent::Exit { code });
 }
 
 pub async fn list_sessions(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {
     tokio::time::timeout(Duration::from_secs(20), list_sessions_inner(launch, cwd))
         .await.map_err(|_| SessionError::Io("读取会话列表超时".into()))?
+}
+
+pub async fn fork_session(launch: &AcpLaunch, cwd: &Path, session_id: &str) -> Result<String, SessionError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    tokio::time::timeout_at(deadline, async {
+        let mut child = spawn(launch, cwd)?;
+        let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
+        let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
+        tokio::spawn(async move { let _ = tokio::io::copy(&mut BufReader::new(stderr), &mut tokio::io::sink()).await; });
+        let mut lines = BufReader::new(stdout).lines();
+        list_request(&mut stdin, &mut lines, 1, "initialize", initialize_params()).await?;
+        let fork = list_request(&mut stdin, &mut lines, 2, "session/fork", json!({"sessionId":session_id,"cwd":cwd,"mcpServers":[]})).await?;
+        let id = fork.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty())
+            .ok_or_else(|| SessionError::Io("ACP 未返回会话 ID".into()))?.to_string();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let _ = tokio::time::timeout((remaining / 2).min(Duration::from_secs(1)),
+            list_request(&mut stdin, &mut lines, 3, "session/close", json!({"sessionId":id}))).await;
+        if child.kill().await.is_err() {
+            child.wait().await.map_err(|error| SessionError::Io(error.to_string()))?;
+        }
+        Ok(id)
+    }).await.map_err(|_| SessionError::Io("分叉会话超时".into()))?
 }
 
 async fn list_sessions_inner(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {

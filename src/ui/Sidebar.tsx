@@ -2,9 +2,9 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { bridge } from "../bridge";
 import type { SessionSummary } from "../bridge/types";
 import { useApp, type TabState } from "../app-store";
-import { isAcp, type HarnessId } from "../harness";
+import { harnessLabel, isAcp, type HarnessId } from "../harness";
 import { relativeTime } from "../format";
-import type { SidebarSort, SidebarTab, SidebarView, WorkspaceMeta } from "../settings";
+import { DEFAULT_WORKSPACE_META, type SidebarSort, type SidebarTab, type SidebarView, type WorkspaceMeta } from "../settings";
 import { nestWorktreeSpaces } from "../worktree/worktree-form";
 import {
   IconArchive,
@@ -33,6 +33,9 @@ import {
 import { useNow } from "./use-now";
 import { shortcutLabel } from "./shortcuts";
 import { startPrimaryNewChat } from "./sidebar-new-chat";
+import { startColumnDrag } from "./column-drag";
+import { isImeComposing } from "./ime";
+import { maxSidebarWidth } from "./sidebar-width";
 
 type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
 
@@ -309,6 +312,7 @@ function SessionRow({
         if (!editing) onSelect();
       }}
       onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
         if (editing) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
@@ -320,6 +324,7 @@ function SessionRow({
       } ${dragOver ? "ring-1 ring-blue/60 bg-blue-soft/30" : ""}`}
     >
       <StatusIndicator status={entry.status} />
+      {showHarness && (entry.harness === "claude" ? <IconHarnessClaude size={11} className="shrink-0 text-subtle" /> : <IconHarnessAntigravity size={11} className="shrink-0 text-subtle" />)}
 
       {editing ? (
         <input
@@ -331,6 +336,7 @@ function SessionRow({
             if (!cancelledRef.current) onCommitRename();
           }}
           onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
             event.stopPropagation();
             if (event.key === "Enter") {
               event.preventDefault();
@@ -411,8 +417,7 @@ function SessionRow({
           }`}
         >
           {entry.pinned && <IconPin size={11} className="text-muted/80" />}
-          {showHarness && (entry.harness === "claude" ? <IconHarnessClaude size={11} className="text-subtle" /> : <IconHarnessAntigravity size={11} className="text-subtle" />)}
-          {entry.time !== 0 && <span className="font-mono text-[11px] text-subtle">
+          {entry.time !== 0 && <span className="tabular-nums text-[11px] text-subtle">
             {relativeTime(entry.time, now)}
           </span>}
         </div>
@@ -452,6 +457,8 @@ export function Sidebar() {
     setSidebarTab,
     setSidebarView,
     setSidebarSort,
+    setSidebarWidth,
+    setSidebarHarnessFilter,
     toggleSidebarCollapsed,
     toggleProjectCollapsed,
     moveSessionOrder,
@@ -468,6 +475,15 @@ export function Sidebar() {
   const [draggingKey, setDraggingKey] = useState<string | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirm | null>(null);
   const [deleting, setDeleting] = useState(false);
+  const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
+  const sidebarWidth = Math.min(dragWidth ?? workspace.sidebarWidth, maxSidebarWidth(windowWidth));
+
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
 
   const newMenuRef = useRef<HTMLDivElement>(null);
   const viewMenuRef = useRef<HTMLDivElement>(null);
@@ -505,27 +521,27 @@ export function Sidebar() {
   };
 
   const filter = query.trim().toLowerCase();
+  const harnessFilter = workspace.sidebarHarnessFilter;
   const matchesFilter = (entry: Entry) =>
-    !filter ||
+    (harnessFilter === "all" || entry.harness === harnessFilter) && (!filter ||
     entry.title.toLowerCase().includes(filter) ||
     entry.projectName.toLowerCase().includes(filter) ||
-    entry.cwd.toLowerCase().includes(filter);
+    entry.cwd.toLowerCase().includes(filter));
 
   const activeEntries = useMemo(
     () => allEntries.filter((entry) => !entry.archived && matchesFilter(entry)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allEntries, filter],
+    [allEntries, filter, harnessFilter],
   );
   const archivedEntries = useMemo(
     () => allEntries.filter((entry) => entry.archived && matchesFilter(entry)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [allEntries, filter],
+    [allEntries, filter, harnessFilter],
   );
   const totalArchivedCount = useMemo(
-    () => allEntries.filter((entry) => entry.archived && !isAcp(entry.harness)).length,
+    () => allEntries.filter((entry) => entry.archived).length,
     [allEntries],
   );
-  const hasAcpArchived = allEntries.some((entry) => entry.archived && isAcp(entry.harness));
 
   const pinnedActiveEntries = useMemo(
     () => sortEntries(activeEntries.filter((e) => e.pinned), workspace.sidebarSort, workspace.manualOrder),
@@ -544,7 +560,7 @@ export function Sidebar() {
 
   const groupedActiveProjects = useMemo<ProjectGroup[]>(() => {
     const byCwd = new Map<string, ProjectGroup>();
-    if (!filter) {
+    if (!filter && harnessFilter === "all") {
       for (const cwd of workspace.managedProjects) {
         byCwd.set(cwd, {
           cwd,
@@ -565,7 +581,7 @@ export function Sidebar() {
       group.time = Math.max(group.time, entry.time);
       byCwd.set(entry.cwd, group);
     }
-    if (filter) {
+    if (filter && harnessFilter === "all") {
       for (const cwd of workspace.managedProjects) {
         const name = projectNameOf(cwd);
         if (!byCwd.has(cwd) && (name.toLowerCase().includes(filter) || cwd.toLowerCase().includes(filter))) {
@@ -579,7 +595,7 @@ export function Sidebar() {
         entries: sortEntries(group.entries, workspace.sidebarSort, workspace.manualOrder),
       }))
       .sort((a, b) => b.time - a.time);
-  }, [unpinnedActiveEntries, workspace.managedProjects, workspace.sidebarSort, workspace.manualOrder, filter]);
+  }, [unpinnedActiveEntries, workspace.managedProjects, workspace.sidebarSort, workspace.manualOrder, filter, harnessFilter]);
 
   const flatArchivedEntries = useMemo(
     () => sortEntries(archivedEntries, workspace.sidebarSort, workspace.manualOrder),
@@ -591,6 +607,10 @@ export function Sidebar() {
     [workspace.worktreeSpaces],
   );
   const visibleSpaces = useMemo(() => {
+    if (harnessFilter !== "all") {
+      const paths = new Set(groupedActiveProjects.filter((g) => g.entries.length > 0).map((g) => g.cwd));
+      return workspace.worktreeSpaces.filter((space) => paths.has(space.path));
+    }
     if (!filter) return workspace.worktreeSpaces;
     const spaceCwdsWithEntries = new Set(
       groupedActiveProjects.filter((g) => g.entries.length > 0).map((g) => g.cwd),
@@ -602,7 +622,7 @@ export function Sidebar() {
         s.branch.toLowerCase().includes(filter) ||
         spaceCwdsWithEntries.has(s.path),
     );
-  }, [workspace.worktreeSpaces, filter, groupedActiveProjects]);
+  }, [workspace.worktreeSpaces, filter, groupedActiveProjects, harnessFilter]);
   const nestedActiveProjects = useMemo(
     () =>
       nestWorktreeSpaces(groupedActiveProjects, visibleSpaces, (cwd) => ({
@@ -638,12 +658,12 @@ export function Sidebar() {
   const projectCountMap = useMemo(() => {
     const counts = new Map<string, number>();
     for (const entry of allEntries) {
-      if (!entry.archived) {
+      if (!entry.archived && (harnessFilter === "all" || entry.harness === harnessFilter)) {
         counts.set(entry.cwd, (counts.get(entry.cwd) ?? 0) + 1);
       }
     }
     return counts;
-  }, [allEntries]);
+  }, [allEntries, harnessFilter]);
 
   const filteredProjects = useMemo(
     () =>
@@ -659,6 +679,7 @@ export function Sidebar() {
       if (!newMenuRef.current?.contains(event.target as Node)) setNewMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") setNewMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
@@ -675,6 +696,7 @@ export function Sidebar() {
       if (!viewMenuRef.current?.contains(event.target as Node)) setViewMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") setViewMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
@@ -691,6 +713,7 @@ export function Sidebar() {
       if (!rowMenuRef.current?.contains(event.target as Node)) setRowMenu(null);
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") setRowMenu(null);
     };
     const onScroll = () => setRowMenu(null);
@@ -708,6 +731,7 @@ export function Sidebar() {
   useEffect(() => {
     if (!deleteConfirm) return;
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape" && !deleting) setDeleteConfirm(null);
     };
     document.addEventListener("keydown", onKey);
@@ -844,7 +868,7 @@ export function Sidebar() {
         onSelect={() => handleSelectEntry(entry)}
         onTogglePin={() => togglePin(entry.key)}
         onRequestDelete={
-          workspace.sidebarTab === "archived" && entry.archived && !isAcp(entry.harness)
+          workspace.sidebarTab === "archived" && entry.archived
             ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title })
             : undefined
         }
@@ -867,7 +891,7 @@ export function Sidebar() {
   };
 
   return (
-    <aside className="flex h-full w-[268px] shrink-0 flex-col border-r border-line/60 bg-surface">
+    <aside style={{ width: sidebarWidth }} className="relative flex h-full shrink-0 flex-col border-r border-line/60 bg-surface">
       {/* Top drag header */}
       <div data-tauri-drag-region className="flex h-10 shrink-0 items-center justify-end px-2.5">
         <button
@@ -1019,21 +1043,31 @@ export function Sidebar() {
             >
               <IconFolderPlus size={14} />
             </button>
-            {workspace.sidebarTab !== "projects" && (
               <div ref={viewMenuRef} className="relative">
                 <button
                   type="button"
                   onClick={() => setViewMenuOpen((open) => !open)}
                   title="视图与排序"
                   aria-label="视图与排序"
-                  className={`flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-hover hover:text-ink ${
+                  className={`relative flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-hover hover:text-ink ${
                     viewMenuOpen ? "bg-hover text-ink" : "text-muted"
                   }`}
                 >
                   <IconSliders size={13.5} />
+                  {harnessFilter !== "all" && <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-blue" />}
                 </button>
                 {viewMenuOpen && (
                   <div className="popover-panel absolute right-0 top-full z-20 mt-1.5 w-[176px] p-1.5">
+                    <div className="px-2 pb-1 pt-0.5 text-[11px] font-medium text-subtle">智能体</div>
+                    {(["all", "claude", "antigravity"] as const).map((id) => (
+                      <button key={id} type="button" onClick={() => { setSidebarHarnessFilter(id); setViewMenuOpen(false); }}
+                        className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover">
+                        {id === "claude" ? <IconHarnessClaude size={13.5} className="text-muted" /> : id === "antigravity" ? <IconHarnessAntigravity size={13.5} className="text-muted" /> : <span className="w-[13.5px]" />}
+                        <span className="flex-1">{id === "all" ? "全部" : harnessLabel(id)}</span>
+                        {harnessFilter === id && <IconCheck size={13} className="text-ink" />}
+                      </button>
+                    ))}
+                    <div className="my-1 border-t border-line" />
                     <div className="px-2 pb-1 pt-0.5 text-[11px] font-medium text-subtle">视图</div>
                     <button
                       type="button"
@@ -1100,13 +1134,18 @@ export function Sidebar() {
                   </div>
                 )}
               </div>
-            )}
           </div>
         </div>
       </div>
 
       {/* Main list area */}
       <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+        {harnessFilter !== "all" && <div className="mb-1 flex items-center px-1.5">
+          <span className="inline-flex items-center gap-1 rounded-full bg-active px-2 py-0.5 text-[11px] text-muted">
+            仅显示 {harnessLabel(harnessFilter)}
+            <button type="button" aria-label="显示全部智能体" onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
+          </span>
+        </div>}
         {workspace.sidebarTab === "projects" ? (
           <div className="flex flex-col gap-0.5">
             <button
@@ -1129,7 +1168,7 @@ export function Sidebar() {
                 return (
                   <div
                     key={cwd}
-                    className="group flex items-center gap-2 rounded-[8px] px-2.5 py-2 transition-colors hover:bg-hover"
+                    className="group relative flex items-center gap-2 rounded-[8px] px-2.5 py-2 transition-colors hover:bg-hover"
                   >
                     {spacePaths.has(cwd) ? <IconGitBranch size={14.5} className="shrink-0 text-muted" /> : <IconFolder size={14.5} className="shrink-0 text-muted" />}
                     <div className="min-w-0 flex-1">
@@ -1145,7 +1184,7 @@ export function Sidebar() {
                         {cwd}
                       </div>
                     </div>
-                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                    <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-[8px] bg-hover opacity-0 transition-opacity group-hover:opacity-100">
                       <button
                         type="button"
                         onClick={() => newChat(cwd)}
@@ -1186,7 +1225,7 @@ export function Sidebar() {
         ) : workspace.sidebarTab === "archived" ? (
           flatArchivedEntries.length === 0 ? (
             <div className="px-3 py-8 text-center text-[12px] text-subtle">
-              {filter ? "没有匹配的归档会话" : "暂无已归档会话"}
+              {harnessFilter !== "all" ? `没有 ${harnessLabel(harnessFilter)} 的会话` : filter ? "没有匹配的归档会话" : "暂无已归档会话"}
             </div>
           ) : (
             <>
@@ -1201,7 +1240,7 @@ export function Sidebar() {
                     className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:bg-danger/10 hover:text-danger"
                   >
                     <IconTrash size={11.5} />
-                    <span>{hasAcpArchived ? "清空已归档 Claude 会话" : "清空已归档"}</span>
+                    <span>清空已归档</span>
                   </button>
                 )}
               </div>
@@ -1238,7 +1277,7 @@ export function Sidebar() {
           )
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-[12px] text-subtle">
-            {filter ? "没有匹配的会话" : "点击上方「新建会话」开始"}
+            {harnessFilter !== "all" ? `没有 ${harnessLabel(harnessFilter)} 的会话` : filter ? "没有匹配的会话" : "点击上方「新建会话」开始"}
           </div>
         ) : workspace.sidebarView === "flat" ? (
           <div className="flex flex-col gap-0.5">
@@ -1401,7 +1440,7 @@ export function Sidebar() {
             <span>{rowMenu.entry.archived ? "取消归档" : "归档会话"}</span>
           </button>
 
-          {rowMenu.entry.archived && !isAcp(rowMenu.entry.harness) && (
+          {(rowMenu.entry.archived || isAcp(rowMenu.entry.harness)) && (
             <button
               type="button"
               onClick={() => {
@@ -1513,20 +1552,18 @@ export function Sidebar() {
             role="dialog"
             aria-modal="true"
             aria-label={
-              deleteConfirm.kind === "single" ? "永久删除会话" : hasAcpArchived ? "清空已归档 Claude 会话" : "清空全部已归档会话"
+              deleteConfirm.kind === "single" ? "永久删除会话" : "清空已归档"
             }
             onMouseDown={(event) => event.stopPropagation()}
             className="popover-panel flex w-[min(400px,92vw)] flex-col gap-3 rounded-[14px] p-5"
           >
             <h3 className="text-[15px] font-semibold text-ink">
-              {deleteConfirm.kind === "single" ? "永久删除会话？" : hasAcpArchived ? "清空已归档 Claude 会话？" : "清空全部已归档会话？"}
+              {deleteConfirm.kind === "single" ? "永久删除会话？" : "清空已归档？"}
             </h3>
             <p className="text-[13px] leading-[1.6] text-muted">
               {deleteConfirm.kind === "single"
                 ? `确定永久删除「${deleteConfirm.title}」吗？将同时删除本地会话记录文件，此操作无法恢复。`
-                : hasAcpArchived
-                  ? `确定永久删除 ${deleteConfirm.count} 个已归档 Claude 会话及其本地记录文件吗？此操作无法恢复。`
-                  : `确定永久删除全部 ${deleteConfirm.count} 个已归档会话及其本地记录文件吗？此操作无法恢复。`}
+                : `确定永久删除 ${deleteConfirm.count} 个可删除的已归档会话及其本地记录文件吗？无法删除的会话将保留。此操作无法恢复。`}
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button
@@ -1577,6 +1614,29 @@ export function Sidebar() {
             <span>设置</span>
           </button>
         </div>
+      </div>
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="调整侧边栏宽度"
+        onMouseDown={(event) => {
+          const max = maxSidebarWidth(window.innerWidth);
+          startColumnDrag(event, {
+            startWidth: sidebarWidth,
+            direction: 1,
+            min: Math.min(220, max),
+            max,
+            onChange: (width) => setDragWidth(width),
+            onEnd: (width, _overshoot, moved) => {
+              setDragWidth(null);
+              if (moved) setSidebarWidth(width);
+            },
+          });
+        }}
+        onDoubleClick={() => setSidebarWidth(DEFAULT_WORKSPACE_META.sidebarWidth)}
+        className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
+      >
+        <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
       </div>
     </aside>
   );

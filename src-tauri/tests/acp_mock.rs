@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use helm_lib::acp::{list_sessions, AcpConfigChoice, AcpManager, AcpStartArgs};
+use helm_lib::acp::{fork_session, list_sessions, AcpConfigChoice, AcpManager, AcpStartArgs};
 use helm_lib::harness::AcpLaunch;
 use helm_lib::protocol::SessionEvent;
 use helm_lib::session::{EventSink, SessionError};
@@ -41,6 +41,7 @@ impl Harness {
             tab_id: "tab".into(),
             cwd: std::env::temp_dir(),
             resume_session_id: resume.map(str::to_string),
+            resume_without_replay: false,
             initial_config,
         }, &self.launch).await.unwrap();
     }
@@ -65,6 +66,57 @@ impl Harness {
     }
 
     fn events(&self) -> Vec<SessionEvent> { self.log.lock().unwrap().clone() }
+}
+
+#[tokio::test]
+async fn fork_and_resume_without_replay() {
+    let h = Harness::new(&[]);
+    let fork = fork_session(&h.launch, &std::env::temp_dir(), "source-session").await.unwrap();
+    assert!(fork.starts_with("fork-"));
+    assert_ne!(fork, "source-session");
+    h.manager.start(AcpStartArgs {
+        tab_id: "tab".into(), cwd: std::env::temp_dir(), resume_session_id: Some(fork),
+        resume_without_replay: true, initial_config: vec![],
+    }, &h.launch).await.unwrap();
+    let (ready_index, ready) = h.ready().await;
+    assert!(matches!(ready, SessionEvent::AcpReady { loaded: false, .. }));
+    assert!(!h.events()[..ready_index].iter().any(|e| matches!(e, SessionEvent::AcpUpdate { .. })));
+    h.manager.prompt("tab", "hello", &[]).await.unwrap();
+    h.wait(ready_index, "fork answer", |e| matches!(e, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "fork-of:source-session")).await;
+}
+
+#[tokio::test]
+async fn fork_returns_id_if_close_does_not_respond() {
+    let h = Harness::new(&[("MOCK_ACP_CLOSE_NO_RESPONSE", "1")]);
+    let fork = fork_session(&h.launch, &std::env::temp_dir(), "source-session").await.unwrap();
+    assert!(fork.starts_with("fork-"));
+}
+
+#[tokio::test]
+async fn fork_process_has_exited_before_id_is_returned() {
+    let path = std::env::temp_dir().join(format!("helm-acp-fork-{}-{}.pid", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+    let h = Harness::new(&[("MOCK_ACP_PID_FILE", path.to_str().unwrap())]);
+    let fork = fork_session(&h.launch, &std::env::temp_dir(), "source-session").await.unwrap();
+    let pid = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(fork.starts_with("fork-"));
+    assert!(!std::process::Command::new("/bin/kill").args(["-0", &pid])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success());
+}
+
+#[tokio::test]
+async fn stop_and_wait_returns_after_process_exit() {
+    let h = Harness::new(&[("MOCK_ACP_REPORT_PID", "1"), ("MOCK_ACP_DELAY_TERM", "1")]);
+    h.start(None, vec![]).await;
+    let (_, SessionEvent::AcpUpdate { update }) = h.wait(0, "pid", |e| has_update(e, "mock_pid")).await else { unreachable!() };
+    let pid = update["pid"].as_u64().unwrap().to_string();
+    assert!(!h.manager.stop_and_wait("tab", Duration::ZERO).await);
+    assert!(h.manager.stop_and_wait("tab", Duration::from_secs(3)).await);
+    assert!(!std::process::Command::new("/bin/kill").args(["-0", &pid])
+        .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap().success());
+    assert!(h.manager.stop_and_wait("missing", Duration::from_secs(3)).await);
 }
 
 impl Drop for Harness {

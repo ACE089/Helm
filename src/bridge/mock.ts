@@ -111,7 +111,8 @@ const sampleProfile: ProviderProfile = {
   effortLevel: null,
   modelCapabilities: null,
   apiTimeoutMs: null,
-  contextWindow: null,
+  contextWindow: 1_000_000,
+  autoCompactWindow: 600_000,
   route: "direct",
 };
 
@@ -139,9 +140,9 @@ function settingsChangeFor(profile: ProviderProfile): FileChange {
   }
   if (profile.contextWindow != null) {
     lines.push({ op: "+", text: `    "CLAUDE_CODE_MAX_CONTEXT_TOKENS": "${profile.contextWindow}"` });
-    if (profile.contextWindow >= 100_000) {
-      lines.push({ op: "+", text: `    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "${profile.contextWindow}"` });
-    }
+  }
+  if (profile.autoCompactWindow != null) {
+    lines.push({ op: "+", text: `    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "${profile.autoCompactWindow}"` });
   }
   return {
     path: "~/.claude/settings.json",
@@ -593,6 +594,20 @@ export function createMockBridge(scenario: string): Bridge {
   };
   let mockControlSeq = 0;
   let sessions: SessionSummary[] = sampleSessions.map((item) => ({ ...item }));
+  let acpSessions = [
+    { sessionId: "agy-demo-1", cwd: "/Users/demo/app", title: "项目探索", updatedAt: new Date(Date.now() - 120_000).toISOString() as string | null },
+    { sessionId: "agy-demo-2", cwd: "/Users/demo/notes", title: "整理笔记", updatedAt: null },
+  ];
+  let acpForkSeq = 0;
+  const initialAcpHistory = [
+    { sessionUpdate: "user_message_chunk", content: { type: "text", text: "请概述这个项目" } },
+    { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先查看项目结构。" } },
+    { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "这是一个示例项目，可以继续提问。" } },
+  ];
+  const acpHistories = new Map<string, Record<string, unknown>[]>([
+    ["agy-demo-1", structuredClone(initialAcpHistory)],
+    ["agy-demo-2", structuredClone(initialAcpHistory)],
+  ]);
   const mockReposByCwd = new Map<string, MockGitRepo[]>();
 
   const getMockRepos = (cwd: string): MockGitRepo[] => {
@@ -663,6 +678,7 @@ export function createMockBridge(scenario: string): Bridge {
     config: AcpConfigOption[];
     generation: number;
     active: boolean;
+    sessionId: string;
     permission?: { id: string; resolve: (value: string | null) => void };
   }
   const acpRuns = new Map<string, MockAcpState>();
@@ -678,7 +694,13 @@ export function createMockBridge(scenario: string): Bridge {
       { value: "default", name: "Default" }, { value: "accept-edits", name: "Accept edits" }, { value: "auto", name: "Auto" }, { value: "plan", name: "Plan" },
     ] },
   ];
-  const acpUpdate = (tabId: string, update: Record<string, unknown>) => emit(tabId, { kind: "acp_update", update });
+  const acpUpdate = (tabId: string, update: Record<string, unknown>) => {
+    const state = acpRuns.get(tabId);
+    if (state?.active && ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(update.sessionUpdate))) {
+      acpHistories.get(state.sessionId)?.push(structuredClone(update));
+    }
+    emit(tabId, { kind: "acp_update", update });
+  };
   const acpChunk = (tabId: string, kind: string, text: string) => acpUpdate(tabId, { sessionUpdate: kind, content: { type: "text", text } });
 
   const guard: GuardStatus =
@@ -1626,8 +1648,31 @@ export function createMockBridge(scenario: string): Bridge {
       modelCapabilities: input.modelCapabilities?.trim() || null,
       apiTimeoutMs: input.apiTimeoutMs ?? null,
       contextWindow: input.contextWindow ?? null,
+      autoCompactWindow: input.autoCompactWindow ?? null,
       route: input.route,
     };
+  };
+
+  const stopMockSession = (tabId: string) => {
+    const acp = acpRuns.get(tabId);
+    if (acp) {
+      acp.generation += 1;
+      acp.permission?.resolve(null);
+      acpRuns.delete(tabId);
+    }
+    const state = running.get(tabId);
+    if (state) {
+      state.stopped = true;
+      for (const permId of [...state.pendingRequestIds]) {
+        state.pendingRequestIds.delete(permId);
+        permissionWaiters.delete(permId);
+      }
+    }
+    running.delete(tabId);
+    stdinQueues.delete(tabId);
+    tabTurnCounters.delete(tabId);
+    tabCwds.delete(tabId);
+    lastPrompts.delete(tabId);
   };
 
   return {
@@ -1637,17 +1682,20 @@ export function createMockBridge(scenario: string): Bridge {
         const choice = args.initialConfig.find((item) => item.configId === option.id && option.options.some((candidate) => candidate.value === item.value));
         return choice ? { ...option, currentValue: choice.value } : option;
       });
-      const state: MockAcpState = { ready: Promise.resolve(), config, generation: 0, active: false };
+      const sessionId = args.resumeSessionId ?? `agy-${args.tabId}`;
+      if (!acpHistories.has(sessionId)) acpHistories.set(sessionId, []);
+      const state: MockAcpState = { ready: Promise.resolve(), config, generation: 0, active: false, sessionId };
       acpRuns.set(args.tabId, state);
       state.ready = (async () => {
-        if (args.resumeSessionId) {
-          acpChunk(args.tabId, "user_message_chunk", "请概述这个项目");
-          acpChunk(args.tabId, "agent_thought_chunk", "先查看项目结构。");
-          acpChunk(args.tabId, "agent_message_chunk", "这是一个示例项目，可以继续提问。");
+        if (args.resumeSessionId && !args.resumeWithoutReplay) {
+          for (const update of acpHistories.get(sessionId) ?? []) acpUpdate(args.tabId, structuredClone(update));
         }
         await delay(300);
         if (acpRuns.get(args.tabId) !== state) return;
-        emit(args.tabId, { kind: "acp_ready", sessionId: args.resumeSessionId ?? `agy-${args.tabId}`, loaded: Boolean(args.resumeSessionId), agentName: "Antigravity", agentVersion: "1.5.21", configOptions: state.config, supportsImages: true });
+        if (!acpSessions.some((session) => session.sessionId === sessionId)) {
+          acpSessions.push({ sessionId, cwd: args.cwd, title: "新会话", updatedAt: new Date().toISOString() });
+        }
+        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: "Antigravity", agentVersion: "1.5.21", configOptions: state.config, supportsImages: true });
         acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: [
           { name: "goal", description: "设置目标" }, { name: "compact", description: "压缩上下文" }, { name: "plan", description: "规划任务" },
         ] });
@@ -1661,6 +1709,7 @@ export function createMockBridge(scenario: string): Bridge {
       if (acpRuns.get(tabId) !== state) throw { code: "not_running", message: "session is not running" };
       if (state.active) throw { code: "busy", message: "上一轮还在进行" };
       state.active = true;
+      acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text } });
       const generation = ++state.generation;
       const current = () => acpRuns.get(tabId) === state && state.generation === generation;
       void (async () => {
@@ -1721,10 +1770,34 @@ export function createMockBridge(scenario: string): Bridge {
         emit(tabId, { kind: "acp_turn_end", stopReason: "cancelled", usage: null });
       }
     },
-    acpListSessions: async () => [
-      { sessionId: "agy-demo-1", cwd: "/Users/demo/app", title: "项目探索", updatedAt: new Date(Date.now() - 120_000).toISOString() },
-      { sessionId: "agy-demo-2", cwd: "/Users/demo/notes", title: "整理笔记", updatedAt: null },
-    ],
+    acpStopWait: async (tabId) => {
+      stopMockSession(tabId);
+      return true;
+    },
+    acpListSessions: async () => acpSessions.map((session) => ({ ...session })),
+    acpForkSession: async (_harness, sessionId, cwd) => {
+      const source = acpSessions.find((session) => session.sessionId === sessionId);
+      const forkId = `agy-fork-${++acpForkSeq}`;
+      acpSessions.push({ sessionId: forkId, cwd, title: source?.title ?? "新会话", updatedAt: new Date().toISOString() });
+      acpHistories.set(forkId, structuredClone(acpHistories.get(sessionId) ?? []));
+      return forkId;
+    },
+    acpDeleteSessions: async (_harness, ids) => {
+      const before = acpSessions.length;
+      acpSessions = acpSessions.filter((session) => !ids.includes(session.sessionId));
+      for (const id of ids) acpHistories.delete(id);
+      return before - acpSessions.length;
+    },
+    harnessUsage: async () => ({ groups: [
+      { name: "Gemini Models", description: "Models within this group: Gemini 4 Neon, …", buckets: [
+        { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.2816830575466156, resetTime: "2026-12-13T08:09:08Z" },
+        { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 0.8173426389694214, resetTime: "2026-12-08T12:08:19Z" },
+      ] },
+      { name: "Claude and GPT models", description: null, buckets: [
+        { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.4667809009552002, resetTime: "2026-12-10T04:21:51Z" },
+        { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: "1970-01-01T00:00:00Z" },
+      ] },
+    ] }),
     guardStatus: async () => guard,
     openGuardApp: async () => undefined,
     guardLoginTerminal: async () => undefined,
@@ -1870,29 +1943,7 @@ export function createMockBridge(scenario: string): Bridge {
       })();
       return reqId;
     },
-    stopSession: async (tabId) => {
-      const acp = acpRuns.get(tabId);
-      if (acp) {
-        acp.generation += 1;
-        acp.permission?.resolve(null);
-        acpRuns.delete(tabId);
-        return;
-      }
-      const state = running.get(tabId);
-      if (state) {
-        state.stopped = true;
-        for (const permId of [...state.pendingRequestIds]) {
-          state.pendingRequestIds.delete(permId);
-          permissionWaiters.delete(permId);
-        }
-      }
-      running.delete(tabId);
-      stdinQueues.delete(tabId);
-      tabTurnCounters.delete(tabId);
-      tabCwds.delete(tabId);
-      lastPrompts.delete(tabId);
-      emit(tabId, { kind: "exit", code: 0 });
-    },
+    stopSession: async (tabId) => { stopMockSession(tabId); },
     listSessions: async () => (scenario === "empty" ? [] : sessions),
     loadSession: async (path) => {
       const summary = sessions.find((item) => item.path === path);

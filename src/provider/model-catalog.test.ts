@@ -40,6 +40,7 @@ function makeProfile(overrides: Partial<ProviderProfile> = {}): ProviderProfile 
     modelCapabilities: null,
     apiTimeoutMs: null,
     contextWindow: null,
+    autoCompactWindow: null,
     route: "direct",
     ...overrides,
   };

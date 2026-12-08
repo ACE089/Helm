@@ -84,6 +84,8 @@ pub struct StoredProfile {
     pub api_timeout_ms: Option<u64>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub auto_compact_window: Option<u64>,
     pub route: ProviderRoute,
 }
 
@@ -105,6 +107,7 @@ pub struct ProviderProfile {
     pub model_capabilities: Option<String>,
     pub api_timeout_ms: Option<u64>,
     pub context_window: Option<u64>,
+    pub auto_compact_window: Option<u64>,
     pub route: ProviderRoute,
 }
 
@@ -128,6 +131,8 @@ pub struct ProfileInput {
     pub api_timeout_ms: Option<u64>,
     #[serde(default)]
     pub context_window: Option<u64>,
+    #[serde(default)]
+    pub auto_compact_window: Option<u64>,
     pub route: ProviderRoute,
 }
 
@@ -371,6 +376,14 @@ pub fn validate_input(input: &ProfileInput, existing: Option<&StoredProfile>) ->
             ));
         }
     }
+    if let Some(tokens) = input.auto_compact_window {
+        if !(100_000..=10_000_000).contains(&tokens) {
+            return Err(ProviderError::new("bad_request", "自动压缩长度需在 100000 到 10000000 tokens 之间"));
+        }
+        if input.context_window.is_some_and(|window| tokens > window) {
+            return Err(ProviderError::new("bad_request", "自动压缩长度不能大于上下文长度"));
+        }
+    }
     Ok(StoredProfile {
         id: existing.map(|p| p.id.clone()).unwrap_or_else(new_profile_id),
         name: name.to_string(),
@@ -385,6 +398,7 @@ pub fn validate_input(input: &ProfileInput, existing: Option<&StoredProfile>) ->
         model_capabilities,
         api_timeout_ms: input.api_timeout_ms,
         context_window: input.context_window,
+        auto_compact_window: input.auto_compact_window,
         route: input.route,
     })
 }
@@ -407,6 +421,7 @@ pub fn public_profile(profile: &StoredProfile) -> ProviderProfile {
         model_capabilities: profile.model_capabilities.clone(),
         api_timeout_ms: profile.api_timeout_ms,
         context_window: profile.context_window,
+        auto_compact_window: profile.auto_compact_window,
         route: profile.route,
     }
 }
@@ -517,10 +532,7 @@ pub fn plan_apply(
     );
     set_opt(
         "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
-        profile
-            .context_window
-            .filter(|tokens| *tokens >= 100_000)
-            .map(|tokens| tokens.to_string()),
+        profile.auto_compact_window.map(|tokens| tokens.to_string()),
     );
     for key in ENV_DROP_KEYS {
         env.remove(*key);
@@ -556,10 +568,7 @@ fn expected_env(profile: &StoredProfile, key: &str) -> Option<String> {
         "CLAUDE_CODE_MODEL_CAPABILITIES" => profile.model_capabilities.clone(),
         "API_TIMEOUT_MS" => profile.api_timeout_ms.map(|ms| ms.to_string()),
         "CLAUDE_CODE_MAX_CONTEXT_TOKENS" => profile.context_window.map(|tokens| tokens.to_string()),
-        "CLAUDE_CODE_AUTO_COMPACT_WINDOW" => profile
-            .context_window
-            .filter(|tokens| *tokens >= 100_000)
-            .map(|tokens| tokens.to_string()),
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW" => profile.auto_compact_window.map(|tokens| tokens.to_string()),
         _ => None,
     }
 }
@@ -1049,6 +1058,7 @@ mod tests {
             model_capabilities: None,
             api_timeout_ms: None,
             context_window: None,
+            auto_compact_window: None,
             route: ProviderRoute::Direct,
         }
     }
@@ -1324,6 +1334,7 @@ mod tests {
             model_capabilities: None,
             api_timeout_ms: None,
             context_window: None,
+            auto_compact_window: None,
             route: ProviderRoute::Direct,
         };
         assert!(validate_input(&input(None, "https://x.com", "m"), None).is_err());
@@ -1558,6 +1569,7 @@ mod tests {
         assert_eq!(loaded[0].model_capabilities, None);
         assert_eq!(loaded[0].api_timeout_ms, None);
         assert_eq!(loaded[0].context_window, None);
+        assert_eq!(loaded[0].auto_compact_window, None);
     }
 
     #[test]
@@ -1620,14 +1632,22 @@ mod tests {
         p1.context_window = Some(1_000_000);
         apply(&store, &p1);
 
+        let initial = serde_json::from_str::<Value>(&read_settings(&store).unwrap()).unwrap();
+        assert!(initial["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
+        let old = r#"{"env":{"CLAUDE_CODE_AUTO_COMPACT_WINDOW":"500000"}}"#;
+        let plan = plan_apply(Some(old), None, &p1).unwrap();
+        let cleared_old = serde_json::from_str::<Value>(&plan.after).unwrap();
+        assert!(cleared_old["env"].get("CLAUDE_CODE_AUTO_COMPACT_WINDOW").is_none());
+        p1.auto_compact_window = Some(600_000);
+        apply(&store, &p1);
         let after = read_settings(&store).unwrap();
         let parsed = serde_json::from_str::<Value>(&after).unwrap();
         assert_eq!(parsed["env"]["CLAUDE_CODE_MAX_CONTEXT_TOKENS"], "1000000");
-        assert_eq!(parsed["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "1000000");
+        assert_eq!(parsed["env"]["CLAUDE_CODE_AUTO_COMPACT_WINDOW"], "600000");
 
         let diff = diff_lines(FIXTURE, &after);
         assert!(diff.iter().any(|l| l.op == "+" && l.text.contains("\"CLAUDE_CODE_MAX_CONTEXT_TOKENS\": \"1000000\"")));
-        assert!(diff.iter().any(|l| l.op == "+" && l.text.contains("\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"1000000\"")));
+        assert!(diff.iter().any(|l| l.op == "+" && l.text.contains("\"CLAUDE_CODE_AUTO_COMPACT_WINDOW\": \"600000\"")));
         assert!(drift_keys(Some(&after), &p1).is_empty());
 
         // below the 100k auto-compact floor only the declared window is written
@@ -1665,6 +1685,7 @@ mod tests {
             model_capabilities: None,
             api_timeout_ms: None,
             context_window,
+            auto_compact_window: None,
             route: ProviderRoute::Direct,
         };
 
@@ -1677,6 +1698,16 @@ mod tests {
             assert_eq!(err.code, "bad_request");
             assert_eq!(err.message, "上下文长度需在 16000 到 10000000 tokens 之间");
         }
+        let mut input = make(Some(1_000_000));
+        input.auto_compact_window = Some(99_999);
+        assert_eq!(validate_input(&input, None).unwrap_err().message, "自动压缩长度需在 100000 到 10000000 tokens 之间");
+        input.auto_compact_window = Some(10_000_001);
+        assert_eq!(validate_input(&input, None).unwrap_err().message, "自动压缩长度需在 100000 到 10000000 tokens 之间");
+        input.auto_compact_window = Some(1_000_001);
+        assert_eq!(validate_input(&input, None).unwrap_err().message, "自动压缩长度不能大于上下文长度");
+        input.context_window = None;
+        input.auto_compact_window = Some(600_000);
+        assert_eq!(validate_input(&input, None).unwrap().auto_compact_window, Some(600_000));
     }
 
     #[test]
@@ -1695,6 +1726,7 @@ mod tests {
             model_capabilities: caps.map(str::to_string),
             api_timeout_ms: timeout,
             context_window: None,
+            auto_compact_window: None,
             route: ProviderRoute::Direct,
         };
 

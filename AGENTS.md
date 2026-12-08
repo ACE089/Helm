@@ -56,8 +56,9 @@ Native self-test (debug bundle only; `selftest_plan`/`selftest_report` do not ex
 `CLAUDE_HELM_SELFTEST=1` runs the real store and bridge (new chat → send → allow permission → wait for `turn_end`)
 and writes JSON to `CLAUDE_HELM_SELFTEST_OUT` (default `/tmp/claude-helm-selftest.json`). Configure
 `CLAUDE_HELM_SELFTEST_CWD`, `CLAUDE_HELM_SELFTEST_PROMPT`, `CLAUDE_HELM_SELFTEST_HARNESS` (`claude`, default, or
-`antigravity`), `CLAUDE_HELM_SELFTEST_TIMEOUT_MS` (default 30000), and `CLAUDE_HELM_SELFTEST_REOPEN=1` to
-also list and reopen the session. The harness may use a mock or a real CLI; real-message tests require explicit
+`antigravity`), `CLAUDE_HELM_SELFTEST_TIMEOUT_MS` (default 30000), `CLAUDE_HELM_SELFTEST_REOPEN=1` to
+also list and reopen the session, `CLAUDE_HELM_SELFTEST_EXTRAS` (comma-separated `usage,sidechat,fork,delete`),
+and `CLAUDE_HELM_SELFTEST_SIDE_PROMPT` for the side-chat prompt. The harness may use a mock or a real CLI; real-message tests require explicit
 authorization. For a LaunchServices launch set env vars with `launchctl setenv` (then `unsetenv`), build with
 `pnpm tauri build --debug`, and use `open -g "src-tauri/target/debug/bundle/macos/Helm.app"`. To use the Claude
 mock set `CLAUDE_HELM_CLI=<abs>/scripts/mock-claude.mjs`; for the ACP mock use

@@ -16,6 +16,7 @@ import { WorktreeDialogHost } from "./ui/WorktreeDialog";
 import { Sidebar } from "./ui/Sidebar";
 import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
 import { matchShortcut } from "./ui/shortcuts";
+import { isImeComposing } from "./ui/ime";
 
 const MAIN_MIN = 420;
 
@@ -37,6 +38,7 @@ export default function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       const mac = /Mac|iPhone|iPad/.test(navigator.platform);
       if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
       const shortcut = matchShortcut(event, mac);
@@ -149,7 +151,7 @@ export default function App() {
           ) : (
             <IconCheckCircle size={14} className="shrink-0 text-ok" />
           )}
-          <span className="truncate">{toast.text}</span>
+          <span className="min-w-0 text-left">{toast.text}</span>
         </button>
       )}
     </div>

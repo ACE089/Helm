@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { isImeComposing } from "./ime";
 import { bridge } from "../bridge";
 import type {
   ProviderPreview,
@@ -14,7 +15,7 @@ import {
   toggleEffortTier,
   type EffortTiers,
 } from "../provider/capabilities";
-import { parseContextWindow } from "../provider/context-window";
+import { parseAutoCompactWindow, parseContextWindow } from "../provider/context-window";
 import { DiffView } from "./DiffView";
 import { IconCheck, IconChevronDown, IconPlus, IconX } from "./Icons";
 
@@ -54,6 +55,7 @@ interface FormFields {
   modelCapabilities: string;
   apiTimeoutMs: string;
   contextWindow: string;
+  autoCompactWindow: string;
   route: ProviderRoute;
 }
 
@@ -105,6 +107,7 @@ function fieldsOf(profile: ProviderProfile | null): FormFields {
     modelCapabilities: profile?.modelCapabilities ?? "",
     apiTimeoutMs: profile?.apiTimeoutMs != null ? String(profile.apiTimeoutMs) : "",
     contextWindow: profile?.contextWindow != null ? String(profile.contextWindow) : "",
+    autoCompactWindow: profile?.autoCompactWindow != null ? String(profile.autoCompactWindow) : "",
     route: profile?.route ?? "residential",
   };
 }
@@ -124,6 +127,7 @@ function isDirty(fields: FormFields, profile: ProviderProfile | null): boolean {
     (fields.modelCapabilities.trim() || null) !== profile.modelCapabilities ||
     fields.apiTimeoutMs.trim() !== (profile.apiTimeoutMs != null ? String(profile.apiTimeoutMs) : "") ||
     fields.contextWindow.trim() !== (profile.contextWindow != null ? String(profile.contextWindow) : "") ||
+    fields.autoCompactWindow.trim() !== (profile.autoCompactWindow != null ? String(profile.autoCompactWindow) : "") ||
     fields.route !== profile.route
   );
 }
@@ -146,6 +150,7 @@ function toInput(
   id: string | null,
   apiTimeoutMs: number | null,
   contextWindow: number | null,
+  autoCompactWindow: number | null,
 ): ProviderProfileInput {
   const opt = (s: string) => (s.trim() ? s.trim() : null);
   return {
@@ -162,6 +167,7 @@ function toInput(
     modelCapabilities: opt(fields.modelCapabilities),
     apiTimeoutMs,
     contextWindow,
+    autoCompactWindow,
     route: fields.route,
   };
 }
@@ -197,6 +203,11 @@ function ProfileForm({
   const dirty = isDirty(fields, profile);
   const effectiveId = profile?.id ?? savedId;
   const parsedCaps = parseCapabilities(fields.modelCapabilities);
+  const contextValue = parseContextWindow(fields.contextWindow);
+  const compactValue = parseAutoCompactWindow(fields.autoCompactWindow);
+  const compactError = !compactValue.ok ? compactValue.error :
+    contextValue.ok && contextValue.value !== null && compactValue.value !== null && compactValue.value > contextValue.value
+      ? "自动压缩长度不能大于上下文长度" : null;
 
   useEffect(() => {
     setFields(fieldsOf(profile));
@@ -231,10 +242,14 @@ function ProfileForm({
       onError(parsedContextWindow.error);
       return null;
     }
+    if (!compactValue.ok || compactError) {
+      onError(compactError);
+      return null;
+    }
     try {
       const before = new Set((useApp.getState().provider?.profiles ?? []).map((p) => p.id));
       const state = await saveProfile(
-        toInput(fields, effectiveId, parsedTimeout.value, parsedContextWindow.value),
+        toInput(fields, effectiveId, parsedTimeout.value, parsedContextWindow.value, compactValue.value),
       );
       const id = effectiveId ?? state.profiles.find((p) => !before.has(p.id))?.id ?? null;
       if (id && id !== effectiveId) setSavedId(id);
@@ -368,7 +383,7 @@ function ProfileForm({
               placeholder="留空用默认，如 3000000"
             />
           </Field>
-          <Field label="上下文长度（tokens）">
+          <div className="col-span-2"><Field label="上下文长度（tokens）">
             <input
               inputMode="numeric"
               className={inputClass}
@@ -376,11 +391,16 @@ function ProfileForm({
               onChange={(e) => set({ contextWindow: e.target.value })}
               placeholder="留空用默认，如 200k 或 1m"
             />
-          </Field>
+            <span className="text-[11.5px] leading-relaxed text-muted">告诉 Claude Code 该模型的真实上下文窗口，同时作为上下文占用显示的上限。</span>
+          </Field></div>
+          <div className="col-span-2"><Field label="自动压缩长度（tokens）">
+            <input inputMode="numeric" className={inputClass} value={fields.autoCompactWindow}
+              onChange={(e) => set({ autoCompactWindow: e.target.value })}
+              placeholder="留空则由 Claude Code 按上下文长度决定" />
+            <span className="text-[11.5px] leading-relaxed text-muted">对话达到这个长度时自动压缩，最小 100000，不能大于上下文长度。</span>
+            {compactError && <span className="text-[11.5px] text-danger">{compactError}</span>}
+          </Field></div>
         </div>
-        <p className="text-[11.5px] leading-relaxed text-muted">
-          告诉 Claude Code 该模型的真实上下文窗口，并按它触发自动压缩；同时作为上下文占用显示的上限。
-        </p>
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12.5px] text-muted">支持的思考档位</span>
@@ -612,6 +632,7 @@ export function ProviderPanel() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") closeProvider();
     };
     document.addEventListener("keydown", onKeyDown);

@@ -364,6 +364,8 @@ export function MessageList({ tab }: { tab: TabState }) {
   }, [displayEntries, tabRunning]);
 
   const lastEntry = displayEntries.length > 0 ? displayEntries[displayEntries.length - 1] : null;
+  const lastForkTurn = [...displayEntries].reverse().find((entry) => entry.kind === "assistant_turn" && !entry.isLive);
+  const lastForkTurnId = lastForkTurn?.kind === "assistant_turn" ? lastForkTurn.id : undefined;
   const hasLiveAssistantTurn = Boolean(
     lastEntry && lastEntry.kind === "assistant_turn" && lastEntry.isLive && !tab.startingPrompt,
   );
@@ -443,7 +445,9 @@ export function MessageList({ tab }: { tab: TabState }) {
                   key={entry.id}
                   group={entry}
                   tabId={tab.id}
-                  allowFork={tab.harness === "claude"}
+                  allowFork={tab.harness === "claude" || entry.id === lastForkTurnId}
+                  acpFork={tab.harness === "antigravity"}
+                  forkDisabled={tabRunning || !tab.chat.sessionId}
                   isLatestCompletedTurn={entry.id === lastCompletedTurnId}
                   turnActivity={entry.isLive ? turnActivity : null}
                   turnStartedAt={turnStartedAt}
@@ -643,6 +647,8 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
   tabId,
   allowFork,
+  acpFork,
+  forkDisabled,
   isLatestCompletedTurn,
   turnActivity,
   turnStartedAt,
@@ -650,11 +656,13 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group: AssistantTurnGroup;
   tabId: string;
   allowFork: boolean;
+  acpFork: boolean;
+  forkDisabled: boolean;
   isLatestCompletedTurn: boolean;
   turnActivity: TurnActivity | null;
   turnStartedAt: number;
 }) {
-  const { forkFromMessage } = useApp.getState();
+  const { forkFromMessage, forkAcpSession } = useApp.getState();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
 
   const hasSteps = group.processSteps.length > 0;
@@ -691,7 +699,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   const substantive = hasSubstantiveOutput(group);
   const showFooter =
     !group.isLive &&
-    (Boolean(errorText) || (group.lastAssistant !== null && (!isInterrupted || substantive)));
+    (Boolean(errorText) || (group.lastAssistant !== null && (!isInterrupted || substantive)) || (acpFork && allowFork));
   const isEmptySilentTurn =
     !group.isLive &&
     !showProcessHeader &&
@@ -836,18 +844,19 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       {showFooter && (
         <div
           className={`mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted transition-opacity ${
-            isLatestCompletedTurn || Boolean(errorText)
+            isLatestCompletedTurn || Boolean(errorText) || (acpFork && allowFork)
               ? "opacity-100"
               : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
           }`}
         >
           {copyText && <CopyButton text={copyText} title="复制回复" />}
-          {allowFork && group.lastAssistant && (
+          {allowFork && (acpFork || group.lastAssistant) && (
             <button
               type="button"
-              onClick={() => void forkFromMessage(tabId, group.lastAssistant!.id)}
-              title="从此处分叉"
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+              onClick={() => void (acpFork ? forkAcpSession(tabId) : forkFromMessage(tabId, group.lastAssistant!.id))}
+              disabled={acpFork && forkDisabled}
+              title={acpFork ? "从会话末尾分叉" : "从此处分叉"}
+              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
             >
               <IconFork size={13} />
               <span>分叉</span>

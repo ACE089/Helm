@@ -6,6 +6,7 @@ import {
   type ComponentPropsWithoutRef,
   type CSSProperties,
 } from "react";
+import { isImeComposing } from "./ime";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
@@ -186,6 +187,7 @@ function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
       }
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         setOpen(false);

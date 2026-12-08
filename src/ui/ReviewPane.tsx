@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isImeComposing } from "./ime";
 import { isAbortError, useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import type {
@@ -1349,6 +1350,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                             }))
                           }
                           onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
                             if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                               e.preventDefault();
                               void runCommit(repo, checkedPaths, false);

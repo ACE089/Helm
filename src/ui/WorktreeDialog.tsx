@@ -14,6 +14,7 @@ import {
   validateSpaceName,
 } from "../worktree/worktree-form";
 import { IconCheck, IconChevronDown, IconGitBranch, IconSearch, IconX } from "./Icons";
+import { isImeComposing } from "./ime";
 
 function errorText(error: unknown): string {
   if (error && typeof error === "object" && "message" in error) {
@@ -84,6 +85,7 @@ function BranchSelect({
       if (rootRef.current && !rootRef.current.contains(event.target as Node)) close();
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         event.stopPropagation();
         close();
@@ -156,6 +158,7 @@ function BranchSelect({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => {
+                if (isImeComposing(e)) return;
                 if (e.key === "Enter" && visible.length > 0) {
                   e.preventDefault();
                   pick(visible[0].ref);
@@ -229,6 +232,7 @@ function DialogShell({
 }) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape" && !busy) onClose();
     };
     document.addEventListener("keydown", onKey);
@@ -366,7 +370,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
           : null)
     : null;
 
-  const nameDisplay = name.trim() || "空间名";
+  const nameDisplay = name.trim() || "…";
   const branchDisplay = effectiveBranch.trim() || "分支名";
   const previewLines = resolutions.map((r) => {
     const target = single
@@ -427,7 +431,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
   };
 
   const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter" && !event.nativeEvent.isComposing && canCreate) {
+    if (event.key === "Enter" && !isImeComposing(event) && canCreate) {
       event.preventDefault();
       void doCreate();
     }
@@ -515,18 +519,24 @@ function CreateDialog({ cwd }: { cwd: string }) {
           <div className="flex flex-col gap-4">
             <div className="grid grid-cols-2 gap-3">
               <label className="flex min-w-0 flex-col gap-1">
-                <span className="text-[12px] text-muted">空间名称</span>
+                <span className="text-[12px] text-muted">
+                  空间名称 <span className="text-[11px] text-subtle">必填</span>
+                </span>
                 <input
                   autoFocus
+                  required
                   className={inputClass}
                   value={name}
                   disabled={busy}
                   onChange={(e) => setName(e.target.value)}
                   onKeyDown={onInputKeyDown}
-                  placeholder="task-a"
                 />
-                {nameError && (
+                {nameError ? (
                   <span className="text-[11.5px] text-danger">{nameError}</span>
+                ) : (
+                  <span className="truncate text-[11.5px] text-subtle" title="用作目录名与侧边栏里的空间名，例如这次任务的简称">
+                    用作目录名与侧边栏里的空间名，例如这次任务的简称
+                  </span>
                 )}
               </label>
               <label className="flex min-w-0 flex-col gap-1">
@@ -540,13 +550,13 @@ function CreateDialog({ cwd }: { cwd: string }) {
                     setBranch(e.target.value);
                   }}
                   onKeyDown={onInputKeyDown}
-                  placeholder="task-a"
+                  placeholder="默认与空间名称相同"
                 />
+                <span className="text-[11.5px] text-subtle">每个选中的仓库都会创建这个分支</span>
               </label>
             </div>
             <div className="font-mono text-[11.5px] text-subtle">
-              位置&nbsp;&nbsp;.worktree/{nameDisplay}
-              {single ? "" : "/"}
+              位置&nbsp;&nbsp;.worktree/{nameDisplay}/
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
@@ -672,7 +682,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
               </div>
             )}
 
-            {previewLines.length > 0 && (
+            {name.trim() && !nameError && previewLines.length > 0 && (
               <div className="rounded-[10px] border border-line/70 bg-surface-2 px-3 py-2 font-mono text-[11.5px] leading-[1.8] text-muted">
                 {previewLines.slice(0, 4).map((line, i) => (
                   <div key={i} className="truncate" title={line}>

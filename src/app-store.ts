@@ -136,6 +136,11 @@ export interface SideChatThread {
   live: boolean;
   draft: string;
   chat: ChatState;
+  acpSessionId?: string;
+  startToken?: number;
+  deniedToolIds?: string[];
+  acpReady?: boolean;
+  acpWaitingPrompt?: boolean;
 }
 
 export interface SideChatPanelState {
@@ -177,6 +182,7 @@ export interface AppState {
   harnessCatalog: HarnessCatalog;
   acpDefaults: AcpDefaults;
   harnessStatuses: Partial<Record<HarnessId, HarnessStatus>>;
+  harnessUsage: Partial<Record<HarnessId, { windows: RateLimitWindow[]; fetchedAtMs: number; error?: string }>>;
   tabs: Record<string, TabState>;
   welcomeTab: TabState;
   sideChats: Record<string, SideChatPanelState>;
@@ -205,6 +211,7 @@ export interface AppState {
   refreshCliVersion: (cwd?: string | null) => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshHarnessStatus: () => Promise<void>;
+  refreshHarnessUsage: (harness: HarnessId, force?: boolean) => Promise<void>;
   setHarness: (harness: HarnessId) => void;
   setAcpConfig: (configId: string, value: string) => Promise<void>;
   setAcpDefault: (harness: HarnessId, configId: string, value: string | null) => void;
@@ -252,7 +259,7 @@ export interface AppState {
   notify: (text: string, level?: "info" | "warn" | "error") => void;
   showToast: (text: string, level?: "info" | "warn" | "error") => void;
   dismissToast: () => void;
-  stopProcess: (tabId: string) => Promise<void>;
+  stopProcess: (tabId: string) => Promise<boolean>;
 
   toggleSideChat: (tabId?: string) => void;
   openSideChat: (tabId?: string) => void;
@@ -278,12 +285,15 @@ export interface AppState {
   selectFullscreenMain: (tabId?: string, preserveFullscreen?: boolean) => void;
   setRightPanelWidth: (width: number) => void;
   setReviewListWidth: (width: number) => void;
+  setSidebarWidth: (width: number) => void;
+  setSidebarHarnessFilter: (filter: "all" | HarnessId) => void;
   setReviewDiffMode: (mode: "unified" | "split") => void;
   setReviewDiffWrap: (wrap: boolean) => void;
   insertTextIntoMainDraft: (text: string, tabId?: string) => void;
   generateCommitMessage: (params: GenerateCommitMessageParams) => Promise<string>;
 
   forkFromMessage: (tabId: string, itemId: string | null) => Promise<void>;
+  forkAcpSession: (tabId: string) => Promise<void>;
   recallMessage: (tabId: string, itemId: string) => Promise<void>;
 
   togglePin: (key: string) => void;
@@ -307,6 +317,13 @@ let refreshTimer: ReturnType<typeof setTimeout> | null = null;
 let acpListTimer: ReturnType<typeof setTimeout> | null = null;
 let acpListLastRun = 0;
 let acpListInFlight = false;
+const usageInFlight = new Set<HarnessId>();
+const knownSideSessionIds = new Set<string>();
+const sideAttachInFlight = new Map<string, Promise<void>>();
+const sideStopInFlight = new Map<string, Promise<boolean>>();
+const sideStopFailed = new Set<string>();
+const sideDeleteInFlight = new Map<string, Promise<void>>();
+let sideStartSeq = 0;
 const previewAgy = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("scenario") === "agy";
 let recentHarness: HarnessId = previewAgy ? "antigravity" : loadRecentHarness();
 let toastSeq = 0;
@@ -317,11 +334,15 @@ function canLaunchTab(state: AppState, tab: TabState): boolean {
   return isAcp(tab.harness) || state.guard?.canLaunch === true;
 }
 
-function scheduleAcpList() {
+function scheduleAcpList(force = false) {
   if (!useApp.getState().harnessStatuses.antigravity?.installed) return;
-  const delay = Math.max(0, acpListLastRun + 15_000 - Date.now());
+  if (force && acpListTimer) {
+    clearTimeout(acpListTimer);
+    acpListTimer = null;
+  }
+  const delay = force ? 0 : Math.max(0, acpListLastRun + 15_000 - Date.now());
   if (acpListInFlight || delay > 0) {
-    if (!acpListTimer) acpListTimer = setTimeout(() => { acpListTimer = null; scheduleAcpList(); }, Math.max(delay, acpListInFlight ? 1000 : 1));
+    if (!acpListTimer) acpListTimer = setTimeout(() => { acpListTimer = null; scheduleAcpList(force); }, Math.max(delay, acpListInFlight ? 1000 : 1));
     return;
   }
   acpListLastRun = Date.now();
@@ -336,8 +357,69 @@ function scheduleAcpList() {
       return { id: session.sessionId, path: "", cwd, projectName: projectNameOf(cwd),
         title: session.title || "新会话", modifiedAtMs: parsed > 0 ? parsed : 0, harness: "antigravity" };
     });
-    useApp.setState((state) => ({ sessions: [...state.sessions.filter((s) => s.harness !== "antigravity"), ...converted] }));
+    useApp.setState((state) => ({ sessions: [...state.sessions.filter((s) => s.harness !== "antigravity"), ...converted.filter((s) => !knownSideSessionIds.has(s.id) && !state.workspace.acpSideSessionIds.includes(s.id))] }));
   }).catch(() => undefined).finally(() => { acpListInFlight = false; });
+}
+
+function rememberSideSession(id: string) {
+  knownSideSessionIds.add(id);
+  useApp.setState((state) => {
+    const workspace = { ...state.workspace, acpSideSessionIds: [...new Set([...state.workspace.acpSideSessionIds, id])] };
+    saveWorkspaceMeta(workspace);
+    return { workspace, sessions: state.sessions.filter((session) => session.harness !== "antigravity" || session.id !== id) };
+  });
+}
+
+async function deleteSideSession(harness: HarnessId, id: string) {
+  const existing = sideDeleteInFlight.get(id);
+  if (existing) return existing;
+  const deleting = (async () => {
+    try {
+      if (await bridge.acpDeleteSessions(harness, [id]) !== 1) return;
+      useApp.setState((state) => {
+        const workspace = { ...state.workspace, acpSideSessionIds: state.workspace.acpSideSessionIds.filter((item) => item !== id) };
+        saveWorkspaceMeta(workspace);
+        return { workspace };
+      });
+    } catch {
+      // Retain the ID for the next boot-time cleanup.
+    }
+  })();
+  sideDeleteInFlight.set(id, deleting);
+  try { await deleting; } finally {
+    if (sideDeleteInFlight.get(id) === deleting) sideDeleteInFlight.delete(id);
+  }
+}
+
+async function stopSideProcessAndWait(processId: string): Promise<boolean> {
+  const existing = sideStopInFlight.get(processId);
+  if (existing) return existing;
+  const stopping = bridge.acpStopWait(processId);
+  sideStopInFlight.set(processId, stopping);
+  try {
+    const stopped = await stopping;
+    if (stopped) sideStopFailed.delete(processId);
+    else sideStopFailed.add(processId);
+    return stopped;
+  } catch (error) {
+    sideStopFailed.add(processId);
+    throw error;
+  } finally {
+    if (sideStopInFlight.get(processId) === stopping) sideStopInFlight.delete(processId);
+  }
+}
+
+async function closeSideProcess(mainId: string, thread: SideChatThread, harness: HarnessId) {
+  const processId = sideChatProcessId(mainId, thread.id);
+  try {
+    if (isAcp(harness)) {
+      if (!await stopSideProcessAndWait(processId)) return;
+    } else await bridge.stopSession(processId);
+    await sideAttachInFlight.get(processId);
+  } catch { return; }
+  if (isAcp(harness) && thread.acpSessionId && useApp.getState().workspace.acpSideSessionIds.includes(thread.acpSessionId)) {
+    await deleteSideSession(harness, thread.acpSessionId);
+  }
 }
 
 function normalizePromptMatch(text: string): string {
@@ -378,6 +460,9 @@ function flushEvents() {
   let shouldRefreshSessions = false;
   let shouldRefreshAcpSessions = false;
   const queuedToSend: { tabId: string; prompt: string }[] = [];
+  const sideReady: { tabId: string; id: string; orphan: boolean }[] = [];
+  const sidePermissions: { tabId: string; requestId: string; optionId: string | null }[] = [];
+  const usageToRefresh = new Set<HarnessId>();
 
   useApp.setState((state) => {
     const tabs = { ...state.tabs };
@@ -426,16 +511,46 @@ function flushEvents() {
       if (parsedSide) {
         const { mainId, threadId } = parsedSide;
         const panel = sideChats[mainId];
-        if (!panel) continue;
-        const threadIdx = panel.threads.findIndex((t) => t.id === threadId);
-        if (threadIdx < 0) continue;
+        const threadIdx = panel?.threads.findIndex((t) => t.id === threadId) ?? -1;
+        if (event.kind === "acp_ready") {
+          const thread = threadIdx < 0 ? undefined : panel?.threads[threadIdx];
+          if (thread?.live || thread?.acpSessionId !== event.sessionId) {
+            sideReady.push({ tabId, id: event.sessionId, orphan: !thread?.live });
+          }
+        }
+        if (!panel || threadIdx < 0) continue;
         if (event.kind === "init") recordInit(event.response);
         if (event.kind === "cli" && event.value.type === "result" && event.value.is_error !== true) authOk = true;
         const thread = panel.threads[threadIdx];
+        if (!thread.live) continue;
+        if (event.kind === "acp_turn_end" && state.harnessUsage[thread.chat.harness] &&
+          now - state.harnessUsage[thread.chat.harness]!.fetchedAtMs > 300_000) usageToRefresh.add(thread.chat.harness);
         const nextThreads = panel.threads.slice();
+        let chat = reduceChat(thread.chat, event, now);
+        if (event.kind === "acp_ready" && thread.acpWaitingPrompt) chat = { ...chat, status: "running" };
+        let deniedToolIds = thread.deniedToolIds ?? [];
+        if (event.kind === "acp_permission") {
+          const options = Array.isArray(event.options) ? event.options : [];
+          const reject = options.find((option) => option && typeof option === "object" && "kind" in option && option.kind === "reject_once") as { optionId?: string } | undefined;
+          const pending = chat.pending.find((request) => request.requestId === event.requestId);
+          chat = reduceChat(chat, { kind: "local_resolve", requestId: event.requestId }, now);
+          if (pending?.toolUseId) {
+            deniedToolIds = [...new Set([...deniedToolIds, pending.toolUseId])];
+            chat = reduceChat(chat, { kind: "local_denied", toolUseId: pending.toolUseId }, now);
+          }
+          sidePermissions.push({ tabId, requestId: event.requestId, optionId: reject?.optionId ?? null });
+        }
+        if (event.kind === "acp_update" && event.update && typeof event.update === "object" &&
+          "toolCallId" in event.update && typeof event.update.toolCallId === "string" &&
+          deniedToolIds.includes(event.update.toolCallId)) {
+          chat = reduceChat(chat, { kind: "local_denied", toolUseId: event.update.toolCallId }, now);
+        }
         nextThreads[threadIdx] = {
           ...thread,
-          chat: reduceChat(thread.chat, event, now),
+          chat,
+          deniedToolIds,
+          ...(event.kind === "acp_ready" ? { acpSessionId: event.sessionId } : {}),
+          ...(event.kind === "acp_ready" ? { acpReady: true, acpWaitingPrompt: false } : {}),
           live: event.kind === "exit" ? false : thread.live,
         };
         sideChats[mainId] = { ...panel, threads: nextThreads };
@@ -468,6 +583,8 @@ function flushEvents() {
         const isError = Boolean(turnEnd?.isError);
         if (!isAcpEnd && !isError && !turnEnd?.interrupted) authOk = true;
         nextLastError = isError;
+        if (event.kind === "acp_turn_end" && state.harnessUsage[tab.harness] &&
+          now - state.harnessUsage[tab.harness]!.fetchedAtMs > 300_000) usageToRefresh.add(tab.harness);
         if (tabId !== state.activeTabId) nextUnread = true;
       }
       if (event.kind === "exit" && tab.live && event.code !== 0 && event.code !== null) {
@@ -553,6 +670,13 @@ function flushEvents() {
     scheduleSessionRefresh();
   }
   if (shouldRefreshAcpSessions) scheduleAcpList();
+  for (const item of sideReady) {
+    rememberSideSession(item.id);
+    if (item.orphan && !sideStopFailed.has(item.tabId)) void stopSideProcessAndWait(item.tabId)
+      .then((stopped) => stopped ? deleteSideSession("antigravity", item.id) : undefined).catch(() => undefined);
+  }
+  for (const item of sidePermissions) void bridge.acpRespondPermission(item.tabId, item.requestId, item.optionId).catch(() => undefined);
+  for (const harness of usageToRefresh) void useApp.getState().refreshHarnessUsage(harness, true);
   for (const item of queuedToSend) {
     void sendQueuedPrompt(item.tabId, item.prompt, true);
   }
@@ -752,18 +876,18 @@ function nextSideChatIndex(threads: SideChatThread[]): number {
   return idx;
 }
 
-function makeSideChatThread(cwd?: string, index = 1): SideChatThread {
+function makeSideChatThread(cwd?: string, index = 1, harness: HarnessId = "claude"): SideChatThread {
   return {
     id: newSideChatId(),
     title: defaultSideChatTitle(index),
     live: false,
     draft: "",
-    chat: createChatState(cwd ? { cwd } : {}),
+    chat: createChatState({ cwd, harness }),
   };
 }
 
-function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> = {}): SideChatPanelState {
-  const first = makeSideChatThread(cwd, 1);
+function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> = {}, harness: HarnessId = "claude"): SideChatPanelState {
+  const first = makeSideChatThread(cwd, 1, harness);
   return {
     open: false,
     fullscreen: false,
@@ -773,14 +897,14 @@ function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> 
   };
 }
 
-function ensurePanelHasThread(panel: SideChatPanelState, cwd?: string): SideChatPanelState {
+function ensurePanelHasThread(panel: SideChatPanelState, cwd?: string, harness: HarnessId = "claude"): SideChatPanelState {
   if (panel.threads.length > 0) {
     const validActive = panel.threads.some((t) => t.id === panel.activeId)
       ? panel.activeId
       : panel.threads[0].id;
     return validActive === panel.activeId ? panel : { ...panel, activeId: validActive };
   }
-  const first = makeSideChatThread(cwd, 1);
+  const first = makeSideChatThread(cwd, 1, harness);
   return { ...panel, threads: [first], activeId: first.id };
 }
 
@@ -910,7 +1034,7 @@ function withSideChatPanel(
   patch: (panel: SideChatPanelState, cwd?: string) => SideChatPanelState,
 ): Partial<AppState> {
   const cwd = state.tabs[mainTabId]?.cwd;
-  const existing = state.sideChats[mainTabId] ?? makeSideChatPanel(cwd);
+  const existing = state.sideChats[mainTabId] ?? makeSideChatPanel(cwd, {}, state.tabs[mainTabId]?.harness);
   return { sideChats: { ...state.sideChats, [mainTabId]: patch(existing, cwd) } };
 }
 
@@ -921,7 +1045,7 @@ function withSideChatThread(
   patch: (thread: SideChatThread) => SideChatThread,
 ): Partial<AppState> {
   return withSideChatPanel(state, mainTabId, (panel, cwd) => {
-    const ready = ensurePanelHasThread(panel, cwd);
+    const ready = ensurePanelHasThread(panel, cwd, state.tabs[mainTabId]?.harness);
     const targetId = threadId ?? ready.activeId;
     const idx = ready.threads.findIndex((t) => t.id === targetId);
     if (idx < 0) return ready;
@@ -1031,29 +1155,39 @@ export const useApp = create<AppState>((set, get) => {
 
   const deleteArchivedOne = async (key: string, silentSuccess: boolean): Promise<boolean> => {
     const initial = get();
-    if (!initial.workspace.archivedIds.includes(key)) return false;
 
     const matchingTab = Object.values(initial.tabs).find((t) => t.chat.sessionId === key || t.id === key);
     const matchingSession = initial.sessions.find(
       (s) => s.id === key || (matchingTab?.chat.sessionId !== undefined && s.id === matchingTab.chat.sessionId),
     );
-    if (matchingTab?.harness === "antigravity" || matchingSession?.harness === "antigravity") return false;
+    if (!initial.workspace.archivedIds.includes(key) && matchingTab?.harness !== "antigravity" && matchingSession?.harness !== "antigravity") return false;
+    const harness = matchingTab?.harness ?? matchingSession?.harness ?? "claude";
 
     const hasLiveSideChat = matchingTab
       ? Boolean(initial.sideChats[matchingTab.id]?.threads.some((t) => t.live))
       : false;
-    if (matchingTab && (matchingTab.live || hasLiveSideChat)) {
-      await get().stopProcess(matchingTab.id);
+    if (matchingTab && (isAcp(harness) || matchingTab.live || hasLiveSideChat)) {
+      if (!await get().stopProcess(matchingTab.id) && isAcp(harness)) {
+        get().showToast("会话仍在退出，请稍后再删", "error");
+        return false;
+      }
     }
-
     const latestTab = matchingTab ? get().tabs[matchingTab.id] : undefined;
     const sessionId = matchingSession?.id ?? latestTab?.chat.sessionId ?? matchingTab?.chat.sessionId ?? null;
     if (sessionId) {
       try {
-        await bridge.deleteSession(sessionId);
+        if (isAcp(harness)) {
+          if (await bridge.acpDeleteSessions(harness, [sessionId]) !== 1) throw new Error("未删除会话");
+          scheduleAcpList(true);
+        } else await bridge.deleteSession(sessionId);
       } catch (error) {
         get().showToast(`删除会话失败：${errorText(error)}`, "error");
         return false;
+      }
+    }
+    if (matchingTab && isAcp(harness)) {
+      for (const thread of get().sideChats[matchingTab.id]?.threads ?? []) {
+        if (thread.acpSessionId) await closeSideProcess(matchingTab.id, thread, harness);
       }
     }
 
@@ -1155,6 +1289,7 @@ export const useApp = create<AppState>((set, get) => {
 
   const initialSettings = previewAgy ? { ...loadSettings(), defaultHarness: "recent" as const } : loadSettings();
   const initialWorkspace = loadWorkspaceMeta();
+  for (const id of initialWorkspace.acpSideSessionIds) knownSideSessionIds.add(id);
   const initialRecentProjects = loadRecentProjects();
   const initialInitModelCache = loadInitModelCache();
   const initialRecentModelPrefs = loadRecentModelPrefs();
@@ -1180,6 +1315,7 @@ export const useApp = create<AppState>((set, get) => {
     harnessCatalog: loadHarnessCatalog(),
     acpDefaults: loadAcpDefaults(),
     harnessStatuses: {},
+    harnessUsage: {},
     tabs: {},
     welcomeTab: makeTab(
       { id: WELCOME_TAB_ID, cwd: initialWelcomeCwd },
@@ -1225,11 +1361,37 @@ export const useApp = create<AppState>((set, get) => {
         if (shouldFetchVersion) void get().refreshCliVersion();
       });
       void get().refreshHarnessStatus();
+      for (const id of get().workspace.acpSideSessionIds) void deleteSideSession("antigravity", id);
       await get().refreshGuard();
       await get().refreshSessions();
       void get().refreshProvider();
       void get().refreshExtensions();
       set({ booted: true });
+    },
+
+    refreshHarnessUsage: async (harness, force = false) => {
+      const previous = get().harnessUsage[harness];
+      if (!isAcp(harness) || usageInFlight.has(harness) ||
+        (!force && previous && Date.now() - previous.fetchedAtMs < 60_000)) return;
+      usageInFlight.add(harness);
+      try {
+        const usage = await bridge.harnessUsage(harness);
+        const now = Date.now();
+        const windows = usage.groups.flatMap((group) => group.buckets.map((bucket): RateLimitWindow => {
+          const reset = bucket.resetTime ? Date.parse(bucket.resetTime) : 0;
+          return { key: bucket.id, group: group.name,
+            label: bucket.window === "weekly" ? "每周额度" : bucket.window === "5h" ? "5 小时额度" : bucket.name,
+            usedPercent: Math.max(0, Math.min(100, (1 - bucket.remainingFraction) * 100)),
+            ...(reset > 0 ? { resetsAtMs: reset } : {}), updatedAtMs: now };
+        }));
+        set((state) => ({ harnessUsage: { ...state.harnessUsage, [harness]: { windows, fetchedAtMs: now } } }));
+      } catch (error) {
+        set((state) => ({ harnessUsage: { ...state.harnessUsage, [harness]: {
+          windows: state.harnessUsage[harness]?.windows ?? [], fetchedAtMs: Date.now(), error: errorText(error),
+        } } }));
+      } finally {
+        usageInFlight.delete(harness);
+      }
     },
 
     refreshGuard: async () => {
@@ -1562,7 +1724,12 @@ export const useApp = create<AppState>((set, get) => {
       for (const tab of Object.values(state.tabs)) {
         if (tab.cwd !== space.path) continue;
         const hasLiveSide = state.sideChats[tab.id]?.threads.some((t) => t.live) ?? false;
-        if (tab.live || hasLiveSide) await get().stopProcess(tab.id);
+        if (tab.live || hasLiveSide || isAcp(tab.harness)) {
+          if (!await get().stopProcess(tab.id) && isAcp(tab.harness)) {
+            get().showToast("会话仍在退出，请稍后再删", "error");
+            return;
+          }
+        }
       }
       const result = await bridge.worktreeRemove({
         cwd: space.parentCwd,
@@ -1572,6 +1739,12 @@ export const useApp = create<AppState>((set, get) => {
         deleteBranch: opts.deleteBranch,
         force: opts.force,
       });
+      for (const tab of Object.values(state.tabs)) {
+        if (tab.cwd !== space.path || !isAcp(tab.harness)) continue;
+        for (const thread of get().sideChats[tab.id]?.threads ?? []) {
+          if (thread.acpSessionId) await closeSideProcess(tab.id, thread, tab.harness);
+        }
+      }
       const archivedSessionIds = state.sessions
         .filter((s) => s.cwd === space.path)
         .map((s) => s.id);
@@ -1946,7 +2119,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!tabId) {
         const welcome = state.welcomeTab;
         const trimmedWelcome = welcome.draft.trim();
-        const isBtwWelcome = !isAcp(welcome.harness) && /^\/btw(?:\s|$)/.test(trimmedWelcome);
+        const isBtwWelcome = /^\/btw(?:\s|$)/.test(trimmedWelcome);
         const previewPayload = serializeDraftForSend(
           welcome.segments,
           welcome.attachments,
@@ -1978,18 +2151,22 @@ export const useApp = create<AppState>((set, get) => {
       if (!tab || !tabId) return;
 
       const trimmedDraft = tab.draft.trim();
-      const btwMatch = isAcp(tab.harness) ? null : trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
+      const btwMatch = trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
       if (btwMatch) {
         const queryText = (btwMatch[1] ?? "").trim();
         set((current) => withTab(current, tabId, (t) => ({ ...t, draft: "", segments: [] })));
         get().openSideChat(tabId);
         if (queryText) {
-          if (get().guard?.canLaunch) {
+          if (canLaunchTab(get(), tab)) {
             await get().sendSideChat(queryText, tabId);
           } else {
             get().setSideChatDraft(queryText, tabId);
           }
         }
+        return;
+      }
+      if (isAcp(tab.harness) && /^\/(?:usage|rewind|fork)(?:\s|$)/.test(trimmedDraft)) {
+        get().showToast("请使用 Helm 界面操作此功能", "warn");
         return;
       }
 
@@ -2316,22 +2493,29 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     stopProcess: async (tabId) => {
+      const acp = isAcp(get().tabs[tabId]?.harness ?? "claude");
+      let stopped = true;
       const panel = get().sideChats[tabId];
       if (panel) {
-        const liveThreads = panel.threads.filter((t) => t.live);
+        const liveThreads = panel.threads.filter((t) => t.live || (acp && t.acpSessionId));
         for (const thread of liveThreads) {
           dispatchSideChatLocal(tabId, thread.id, { kind: "local_status", status: "exited" });
-          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...t, live: false })));
+          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false })));
           try {
-            await bridge.stopSession(sideChatProcessId(tabId, thread.id));
+            const processId = sideChatProcessId(tabId, thread.id);
+            if (acp) {
+              if (!await stopSideProcessAndWait(processId)) stopped = false;
+              await sideAttachInFlight.get(processId);
+            } else await bridge.stopSession(processId);
           } catch {
+            stopped = false;
             // ignore secondary side-chat stop errors
           }
         }
       }
-      if (!get().tabs[tabId]?.live) {
+      if (!get().tabs[tabId]?.live && !acp) {
         restoreInjectedPromptsToQueue(tabId);
-        return;
+        return stopped;
       }
       dispatchLocal(tabId, { kind: "local_status", status: "exited" });
       set((state) =>
@@ -2347,10 +2531,14 @@ export const useApp = create<AppState>((set, get) => {
         })),
       );
       try {
-        await bridge.stopSession(tabId);
+        if (acp) {
+          if (!await bridge.acpStopWait(tabId)) stopped = false;
+        } else await bridge.stopSession(tabId);
       } catch (error) {
+        stopped = false;
         notice(tabId, `无法结束进程：${errorText(error)}`);
       }
+      return stopped;
     },
 
     toggleSideChat: (tabId) => {
@@ -2368,7 +2556,7 @@ export const useApp = create<AppState>((set, get) => {
         mainId = promotedId;
       }
       const mainTab = mainId ? get().tabs[mainId] : undefined;
-      if (!mainId || !mainTab || isAcp(mainTab.harness)) return;
+      if (!mainId || !mainTab) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
           const existingSideTab =
@@ -2385,7 +2573,7 @@ export const useApp = create<AppState>((set, get) => {
               },
             };
           }
-          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads));
+          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);
           const rt = rightTabForThread(thread);
           const hasLoneLauncher =
             rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
@@ -2438,7 +2626,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!mainId || !mainTab) return null;
       const existing = get().sideChats[mainId];
       const existingThreads = existing ? existing.threads : [];
-      const thread = makeSideChatThread(mainTab.cwd, nextSideChatIndex(existingThreads));
+      const thread = makeSideChatThread(mainTab.cwd, nextSideChatIndex(existingThreads), mainTab.harness);
       const rt = rightTabForThread(thread);
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) => {
@@ -2499,9 +2687,7 @@ export const useApp = create<AppState>((set, get) => {
       const idx = panel.threads.findIndex((t) => t.id === threadId);
       if (idx < 0) return;
       const target = panel.threads[idx];
-      if (target.live) {
-        void bridge.stopSession(sideChatProcessId(mainId, threadId)).catch(() => undefined);
-      }
+      if (target.live || target.acpSessionId) void closeSideProcess(mainId, target, get().tabs[mainId]?.harness ?? "claude");
       set((state) =>
         withSideChatPanel(state, mainId, (current) => {
           const removeIdx = current.threads.findIndex((t) => t.id === threadId);
@@ -2530,7 +2716,7 @@ export const useApp = create<AppState>((set, get) => {
       const state = get();
       const mainId = tabId ?? state.activeTabId;
       const mainTab = mainId ? state.tabs[mainId] : undefined;
-      if (!mainId || !mainTab || isAcp(mainTab.harness)) return;
+      if (!mainId || !mainTab) return;
 
       let panel = state.sideChats[mainId];
       if (!panel || panel.threads.length === 0) {
@@ -2548,7 +2734,11 @@ export const useApp = create<AppState>((set, get) => {
       const resolvedThreadId = targetThread.id;
       const prompt = (promptOverride ?? targetThread.draft).trim();
       if (!prompt) return;
-      if (!get().guard?.canLaunch) return;
+      if (!canLaunchTab(get(), mainTab)) return;
+      if (isAcp(mainTab.harness) && /^\/(?:btw|usage|rewind|fork)(?:\s|$)/.test(prompt)) {
+        get().showToast("请使用 Helm 界面操作此功能", "warn");
+        return;
+      }
       if (targetThread.chat.status === "running" || targetThread.chat.status === "starting") return;
 
       const prevDraft = targetThread.draft;
@@ -2595,12 +2785,49 @@ export const useApp = create<AppState>((set, get) => {
       const btwTabId = sideChatProcessId(mainId, resolvedThreadId);
       const latestThread = get().sideChats[mainId]?.threads.find((t) => t.id === resolvedThreadId);
       if (!latestThread?.live) {
+        const token = ++sideStartSeq;
+        const currentThread = () => get().sideChats[mainId]?.threads.find((t) => t.id === resolvedThreadId);
+        const stillStarting = () => currentThread()?.live === true && currentThread()?.startToken === token;
         dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "starting" });
         set((current) =>
-          withSideChatThread(current, mainId, resolvedThreadId, (t) => ({ ...t, live: true })),
+          withSideChatThread(current, mainId, resolvedThreadId, (t) => ({ ...t, live: true, startToken: token, acpReady: false })),
         );
         try {
-          await bridge.startSession({
+          if (isAcp(mainTab.harness)) {
+            const previousAttach = sideAttachInFlight.get(btwTabId);
+            if (previousAttach) {
+              await previousAttach.catch(() => undefined);
+              if (!stillStarting()) return;
+            }
+            let forkId = latestThread?.acpSessionId;
+            if (!forkId && mainTab.chat.sessionId) {
+              forkId = await bridge.acpForkSession(mainTab.harness, mainTab.chat.sessionId, mainTab.cwd);
+              rememberSideSession(forkId);
+              if (!stillStarting()) {
+                await deleteSideSession(mainTab.harness, forkId);
+                return;
+              }
+              set((current) => withSideChatThread(current, mainId, resolvedThreadId, (t) => ({ ...t, acpSessionId: forkId })));
+            }
+            if (!stillStarting()) return;
+            const attach = (async () => {
+              await bridge.acpStart({
+                tabId: btwTabId, harness: mainTab.harness, cwd: mainTab.cwd,
+                resumeSessionId: forkId ?? null, resumeWithoutReplay: Boolean(forkId),
+                initialConfig: Object.entries(mainTab.acpConfig).map(([configId, value]) => ({ configId, value })),
+              });
+              if (!stillStarting()) {
+                if (!currentThread() && sideStopFailed.has(btwTabId)) throw new Error("会话仍在退出，请稍后再删");
+                if (!await stopSideProcessAndWait(btwTabId)) throw new Error("会话仍在退出，请稍后再删");
+                if (!currentThread() && forkId) await deleteSideSession(mainTab.harness, forkId);
+              }
+            })();
+            sideAttachInFlight.set(btwTabId, attach);
+            try { await attach; } finally {
+              if (sideAttachInFlight.get(btwTabId) === attach) sideAttachInFlight.delete(btwTabId);
+            }
+            if (!stillStarting()) return;
+          } else await bridge.startSession({
             tabId: btwTabId,
             cwd: mainTab.cwd,
             model: mainTab.model === "default" ? null : mainTab.model,
@@ -2616,6 +2843,7 @@ export const useApp = create<AppState>((set, get) => {
             promptSuggestions: false,
           });
         } catch (error) {
+          if (!currentThread() || !stillStarting()) return;
           set((current) =>
             withPanels(current, mainId, (sp, rp) => ({
               sidePanel: {
@@ -2624,7 +2852,7 @@ export const useApp = create<AppState>((set, get) => {
                   t.id === resolvedThreadId
                     ? {
                         ...t,
-                        live: false,
+                        live: false, startToken: undefined,
                         title: prevTitle,
                         draft: promptOverride !== undefined ? t.draft : prevDraft,
                       }
@@ -2645,21 +2873,22 @@ export const useApp = create<AppState>((set, get) => {
           dispatchSideChatLocal(mainId, resolvedThreadId, {
             kind: "local_notice",
             level: "error",
-            text: startFailureText(error),
+            text: isAcp(mainTab.harness) ? `无法开启侧边聊天：${errorText(error)}` : startFailureText(error),
           });
           return;
         }
       }
 
-      dispatchSideChatLocal(mainId, resolvedThreadId, {
-        kind: "local_user",
-        text: prompt,
-        images: [],
-        timestamp: Date.now(),
-      });
+      set((current) => withSideChatThread(current, mainId, resolvedThreadId, (thread) => {
+        const chat = reduceChat(thread.chat, { kind: "local_user", text: prompt, images: [], timestamp: Date.now() }, Date.now());
+        const waiting = isAcp(mainTab.harness) && !thread.acpReady;
+        return { ...thread, acpWaitingPrompt: waiting, chat: waiting ? { ...chat, status: "starting" } : chat };
+      }));
       try {
-        await bridge.sendUserMessage(btwTabId, prompt, []);
+        if (isAcp(mainTab.harness)) await bridge.acpPrompt(btwTabId, prompt, []);
+        else await bridge.sendUserMessage(btwTabId, prompt, []);
       } catch (error) {
+        if (!get().sideChats[mainId]?.threads.some((thread) => thread.id === resolvedThreadId && thread.live)) return;
         dispatchSideChatLocal(mainId, resolvedThreadId, {
           kind: "local_notice",
           level: "error",
@@ -2678,10 +2907,11 @@ export const useApp = create<AppState>((set, get) => {
       const thread = panel.threads.find((t) => t.id === targetId);
       if (!thread?.live) return;
       const btwTabId = sideChatProcessId(mainId, thread.id);
-      if (thread.chat.status === "running") {
+      if (thread.chat.status === "running" && (!isAcp(get().tabs[mainId]?.harness ?? "claude") || thread.acpReady)) {
         dispatchSideChatLocal(mainId, thread.id, { kind: "local_interrupt", active: true });
         try {
-          await bridge.interrupt(btwTabId);
+          if (isAcp(get().tabs[mainId]?.harness ?? "claude")) await bridge.acpCancel(btwTabId);
+          else await bridge.interrupt(btwTabId);
         } catch (error) {
           dispatchSideChatLocal(mainId, thread.id, { kind: "local_interrupt", active: false });
           dispatchSideChatLocal(mainId, thread.id, {
@@ -2693,9 +2923,10 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
       dispatchSideChatLocal(mainId, thread.id, { kind: "local_status", status: "exited" });
-      set((state) => withSideChatThread(state, mainId, thread.id, (t) => ({ ...t, live: false })));
+      set((state) => withSideChatThread(state, mainId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false })));
       try {
-        await bridge.stopSession(btwTabId);
+        if (isAcp(get().tabs[mainId]?.harness ?? "claude")) await stopSideProcessAndWait(btwTabId);
+        else await bridge.stopSession(btwTabId);
       } catch {
         // ignore
       }
@@ -2712,9 +2943,7 @@ export const useApp = create<AppState>((set, get) => {
       const target = panel.threads[idx];
       const cwd = get().tabs[mainId]?.cwd;
       const resetTitle = defaultSideChatTitle(idx + 1);
-      if (target.live) {
-        void bridge.stopSession(sideChatProcessId(mainId, target.id)).catch(() => undefined);
-      }
+      if (target.live || target.acpSessionId) void closeSideProcess(mainId, target, get().tabs[mainId]?.harness ?? "claude");
       set((state) =>
         withPanels(state, mainId, (sp, rp) => ({
           sidePanel: {
@@ -2725,8 +2954,13 @@ export const useApp = create<AppState>((set, get) => {
                     ...t,
                     title: resetTitle,
                     live: false,
+                    acpSessionId: undefined,
+                    startToken: undefined,
+                    deniedToolIds: undefined,
+                    acpReady: false,
+                    acpWaitingPrompt: false,
                     draft: "",
-                    chat: createChatState(cwd ? { cwd } : {}),
+                    chat: createChatState({ cwd, harness: get().tabs[mainId]?.harness ?? "claude" }),
                   }
                 : t,
             ),
@@ -2805,7 +3039,7 @@ export const useApp = create<AppState>((set, get) => {
     chooseLauncherEntry: (kind, tabId, launcherTabId) => {
       const mainId = tabId ?? get().activeTabId;
       const mainTab = mainId ? get().tabs[mainId] : undefined;
-      if (!mainId || !mainTab || (kind === "side_chat" && isAcp(mainTab.harness))) return;
+      if (!mainId || !mainTab) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
           const targetLauncher =
@@ -2850,7 +3084,7 @@ export const useApp = create<AppState>((set, get) => {
             };
           }
 
-          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads));
+          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);
           const sideTab = rightTabForThread(thread);
           const nextTabs = targetLauncher
             ? rightPanel.tabs.map((t) => (t.id === targetLauncher.id ? sideTab : t))
@@ -2943,9 +3177,7 @@ export const useApp = create<AppState>((set, get) => {
 
       if (targetTab.kind === "side_chat" && targetTab.threadId) {
         const thread = current.sidePanel.threads.find((t) => t.id === targetTab.threadId);
-        if (thread?.live) {
-          void bridge.stopSession(sideChatProcessId(mainId, thread.id)).catch(() => undefined);
-        }
+        if (thread && (thread.live || thread.acpSessionId)) void closeSideProcess(mainId, thread, get().tabs[mainId].harness);
       }
 
       set((state) =>
@@ -3072,6 +3304,14 @@ export const useApp = create<AppState>((set, get) => {
       const clamped = Math.round(Math.max(220, Math.min(640, width)));
       updateWorkspace((w) => ({ ...w, reviewListWidth: clamped }));
     },
+
+    setSidebarWidth: (width) => {
+      if (!Number.isFinite(width)) return;
+      const clamped = Math.round(Math.max(220, Math.min(480, width)));
+      updateWorkspace((w) => ({ ...w, sidebarWidth: clamped }));
+    },
+
+    setSidebarHarnessFilter: (filter) => updateWorkspace((w) => ({ ...w, sidebarHarnessFilter: filter })),
 
     setReviewDiffMode: (mode) => {
       updateWorkspace((w) => ({ ...w, reviewDiffMode: mode }));
@@ -3315,6 +3555,22 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
+    forkAcpSession: async (tabId) => {
+      const tab = get().tabs[tabId];
+      if (!tab || !isAcp(tab.harness) || !tab.chat.sessionId ||
+        tab.chat.status === "running" || tab.chat.status === "starting") return;
+      try {
+        const id = await bridge.acpForkSession(tab.harness, tab.chat.sessionId, tab.cwd);
+        const title = `${tab.title ?? firstUserTitle(tab) ?? tab.projectName}（分叉）`;
+        await get().openSession({ harness: tab.harness, id, cwd: tab.cwd, path: "",
+          projectName: tab.projectName, title, modifiedAtMs: Date.now() });
+        get().renameSession(id, title);
+        scheduleAcpList(true);
+      } catch (error) {
+        notice(tabId, `无法分叉会话：${errorText(error)}`);
+      }
+    },
+
     forkFromMessage: async (tabId, itemId) => {
       const tab = get().tabs[tabId];
       if (!tab || isAcp(tab.harness)) return;
@@ -3463,18 +3719,23 @@ export const useApp = create<AppState>((set, get) => {
       if (archived.length === 0) return 0;
       let deleted = 0;
       let failed = 0;
+      let waitingForExit = false;
       for (const key of archived) {
         if (!get().workspace.archivedIds.includes(key)) continue;
         const current = get();
         const tab = Object.values(current.tabs).find((item) => item.id === key || item.chat.sessionId === key);
         const session = current.sessions.find((item) => item.id === key);
         if (!tab && !session) continue;
-        if (tab?.harness === "antigravity" || session?.harness === "antigravity") continue;
         const ok = await deleteArchivedOne(key, true);
         if (ok) deleted += 1;
-        else failed += 1;
+        else {
+          failed += 1;
+          if (get().toast?.text === "会话仍在退出，请稍后再删") waitingForExit = true;
+        }
       }
-      if (failed > 0 && deleted > 0) {
+      if (waitingForExit) {
+        get().showToast("会话仍在退出，请稍后再删", "error");
+      } else if (failed > 0 && deleted > 0) {
         get().showToast(`已删除 ${deleted} 个已归档会话，${failed} 个删除失败`, "warn");
       } else if (failed > 0) {
         get().showToast(`清空已归档会话失败（${failed} 个未能删除）`, "warn");
@@ -3642,6 +3903,10 @@ async function sendQueuedPrompt(
   const state = useApp.getState();
   const tab = state.tabs[tabId];
   if (!tab) return;
+  if (isAcp(tab.harness) && /^\/(?:btw|usage|rewind|fork)(?:\s|$)/.test(prompt.trim())) {
+    notice(tabId, "请使用 Helm 界面操作此功能", "warn");
+    return;
+  }
   if (
     !canLaunchTab(state, tab) ||
     tab.chat.status === "running" ||

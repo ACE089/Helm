@@ -31,7 +31,7 @@ import {
   type EditingQueueTarget,
 } from "../chat/composer-model";
 import { ContextUsageTrigger } from "./ContextUsagePopover";
-import { useImeGuard } from "./ime";
+import { isImeComposing, useImeGuard } from "./ime";
 import {
   IconArrowRight,
   IconAt,
@@ -62,7 +62,7 @@ import {
   PERMISSION_MODE_META,
   permissionModeTone,
 } from "./PermissionModeIcon";
-import { PillMenu, type PillOption } from "./PillMenu";
+import { PILL_TRIGGER_CLASS, PillMenu, type PillOption } from "./PillMenu";
 
 const MODE_OPTIONS: PillOption[] = PERMISSION_MODE_META.map((item) => ({
   ...item,
@@ -75,6 +75,13 @@ const EFFORT_LABELS: Record<string, string> = {
   high: "高",
   xhigh: "超高",
   max: "最大",
+};
+
+const ACP_PERMISSION_MODES: Record<string, UiMode> = {
+  default: "default",
+  "accept-edits": "acceptEdits",
+  auto: "auto",
+  plan: "plan",
 };
 
 const SCOPE_LABELS: Record<string, string> = {
@@ -682,8 +689,20 @@ function AcpOptionPill({ option, value, onChange }: { option: AcpConfigOption; v
     label: acpOptionValueLabel(option, item.value),
     ...(item.description ? { description: item.description } : {}),
   }));
-  return <PillMenu label={options.find((item) => item.value === value)?.label ?? value}
-    value={value} options={options} onChange={onChange} />;
+  const category = option.category ?? option.id;
+  const mode = category === "mode" && Object.hasOwn(ACP_PERMISSION_MODES, value)
+    ? ACP_PERMISSION_MODES[value]
+    : undefined;
+  const label = options.find((item) => item.value === value)?.label ?? value;
+  return (
+    <PillMenu
+      icon={mode ? <PermissionModeIcon mode={mode} size={14} /> : undefined}
+      label={category === "thought_level" ? `思考 · ${label}` : label}
+      value={value}
+      options={options}
+      onChange={onChange}
+    />
+  );
 }
 
 export function Composer({
@@ -831,6 +850,7 @@ export function Composer({
       }
     };
     const onKey = (event: globalThis.KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         setPlusOpen(false);
         setModelOpen(false);
@@ -915,7 +935,7 @@ export function Composer({
       all.push({ ...entry, name: normalized });
     };
 
-    if (!acpTab) addEntry({
+    addEntry({
       key: "builtin:btw",
       name: "btw",
       description: "侧边聊天 · 不污染主上下文",
@@ -1261,7 +1281,7 @@ export function Composer({
     }
   }, [addFilePaths]);
 
-  const isBtwDraft = !acpTab && /^\/btw(?:\s|$)/.test(tab.draft.trim());
+  const isBtwDraft = /^\/btw(?:\s|$)/.test(tab.draft.trim());
   const imagesUnsupported = acpTab && tab.chat.acp?.supportsImages === false && tab.images.length > 0;
   const submitMode = imagesUnsupported ? "images_unsupported" : resolveComposerSubmitMode({
     running,
@@ -1672,7 +1692,7 @@ export function Composer({
 
       {/* Main Kimi Code Composer Card */}
       <div
-        className={`composer-card relative px-3.5 pb-2.5 pt-3 ${
+        className={`composer-card relative px-3.5 pb-3.5 pt-3 ${
           isDragging
             ? "!border-dashed !border-blue bg-blue-soft/30 shadow-[0_0_0_3px_var(--blue-soft)]"
             : ""
@@ -1861,7 +1881,7 @@ export function Composer({
         {/* Bottom Toolbar (exact Kimi Code layout) */}
         <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           {/* Left Controls */}
-          <div className="flex min-w-0 items-center gap-1.5">
+          <div className="-ml-1.5 flex min-w-0 items-center gap-0.5">
             {/* Single circular + button */}
             <div ref={plusRootRef} className="relative shrink-0">
               <button
@@ -1879,7 +1899,7 @@ export function Composer({
                     void refreshExtensions(tab.cwd || null);
                   }
                 }}
-                className={`flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+                className={`flex h-7 w-7 items-center justify-center rounded-lg transition-colors ${
                   plusOpen
                     ? "bg-active text-ink"
                     : "text-muted hover:bg-hover hover:text-ink"
@@ -1967,6 +1987,7 @@ export function Composer({
                           <IconCheckCircle size={15} className="shrink-0 text-blue" />
                         )}
                       </button>
+                      </>}
 
                       <button
                         type="button"
@@ -1982,7 +2003,6 @@ export function Composer({
                           <div className="text-[11.5px] text-muted">/btw 不污染主上下文</div>
                         </div>
                       </button>
-                      </>}
                     </div>
                   )}
 
@@ -2136,7 +2156,7 @@ export function Composer({
                 onChange={(value) => setHarness(value as HarnessId)}
               />
             ) : (
-              <span title={`会话已绑定 ${harnessLabel(tab.harness)}，新建会话可切换`} className="inline-flex items-center gap-1.5 px-2 py-1 text-[12.5px] text-muted">
+              <span title={`会话已绑定 ${harnessLabel(tab.harness)}，新建会话可切换`} className={`${PILL_TRIGGER_CLASS} text-muted`}>
                 {acpTab ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />}
                 {harnessLabel(tab.harness)}
               </span>
@@ -2150,14 +2170,14 @@ export function Composer({
               value={modeValue}
               options={MODE_OPTIONS}
               warn={modeValue === "bypass"}
-              triggerClassName={`inline-flex min-w-0 max-w-[120px] items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[12.5px] transition-colors hover:bg-hover ${permissionModeTone(modeValue)}`}
+              triggerClassName={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[120px] whitespace-nowrap transition-colors hover:bg-hover ${permissionModeTone(modeValue)}`}
               onChange={(value) => void setMode(value as UiMode)}
             />
             )}
           </div>
 
           {/* Right Controls */}
-          <div className="ml-auto flex min-w-0 max-w-full items-center gap-1.5">
+          <div className="ml-auto flex min-w-0 max-w-full items-center gap-0.5">
             {/* Context Window & Usage Quota Popover */}
             <ContextUsageTrigger
               tab={tab}
@@ -2188,7 +2208,7 @@ export function Composer({
                   setPlusOpen(false);
                   setUsageOpen(false);
                 }}
-                className="inline-flex min-w-0 max-w-[140px] items-center gap-1.5 rounded-lg px-2 py-1 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                className={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[140px] text-muted transition-colors hover:bg-hover hover:text-ink`}
               >
                 <span className="truncate">{unifiedModelLabel}</span>
                 <IconChevronDown size={13} className="shrink-0 opacity-70" />
@@ -2269,7 +2289,7 @@ export function Composer({
             </div>}
 
             {/* Circular Send / Queue + Stop Controls */}
-            <div className="flex items-center gap-1.5">
+            <div className="ml-1.5 flex items-center gap-1.5">
               <button
                 type="button"
                 disabled={submitMode === "disabled" || submitMode === "images_unsupported"}

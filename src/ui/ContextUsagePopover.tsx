@@ -5,6 +5,9 @@ import { isAcp } from "../harness";
 import { formatTokens } from "../format";
 import { activeProviderProfile } from "../provider/model-catalog";
 import { useNow } from "./use-now";
+import { isImeComposing } from "./ime";
+import { IconRefresh } from "./Icons";
+import { QuotaRows } from "./QuotaRows";
 
 function formatResetCountdown(resetsAtMs: number | undefined, now: number): string | null {
   if (!resetsAtMs) return null;
@@ -84,8 +87,14 @@ export function ContextUsageTrigger({
 }) {
   const rateLimits = useApp((state) => state.rateLimits);
   const provider = useApp((state) => state.provider);
+  const harnessUsage = useApp((state) => state.harnessUsage[tab.harness]);
+  const refreshHarnessUsage = useApp((state) => state.refreshHarnessUsage);
   const rootRef = useRef<HTMLDivElement>(null);
   const now = useNow(60_000);
+
+  useEffect(() => {
+    if (open && isAcp(tab.harness)) void refreshHarnessUsage(tab.harness);
+  }, [open, tab.harness, refreshHarnessUsage]);
 
   useEffect(() => {
     if (!open) return;
@@ -93,6 +102,7 @@ export function ContextUsageTrigger({
       if (!rootRef.current?.contains(event.target as Node)) onClose();
     };
     const onKey = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
       if (event.key === "Escape") onClose();
     };
     document.addEventListener("mousedown", onDown);
@@ -204,7 +214,7 @@ export function ContextUsageTrigger({
             </div>
 
             {/* Multi-segment bar */}
-            <div className="mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-hover">
+            <div className="relative mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-hover">
               {instBarPct > 0 && (
                 <div
                   className="h-full bg-ink/85 transition-all"
@@ -217,7 +227,14 @@ export function ContextUsageTrigger({
                   style={{ width: `${convBarPct}%` }}
                 />
               )}
+              {!isAcp(tab.harness) && activeProfile?.autoCompactWindow != null && (
+                <div className="absolute inset-y-0 w-px -translate-x-1/2 bg-blue"
+                  style={{ left: `${Math.min(100, activeProfile.autoCompactWindow / contextLimit * 100)}%` }} />
+              )}
             </div>
+            {!isAcp(tab.harness) && activeProfile?.autoCompactWindow != null && (
+              <div className="mt-1 text-[11px] text-subtle">达到 {formatTokens(activeProfile.autoCompactWindow)} tokens 时自动压缩</div>
+            )}
 
             {/* 3 Breakdown Rows */}
             {!isAcp(tab.harness) && <div className="mt-3 space-y-1.5 text-[12.5px]">
@@ -324,9 +341,19 @@ export function ContextUsageTrigger({
               </div>
             ) : (
               <div className="mt-2 text-[12px] text-subtle">
-                发送消息后由 Claude CLI 自动同步 5 小时与每周额度
+                发送消息后自动同步额度
               </div>
             )}
+          </div>}
+          {isAcp(tab.harness) && <div className="border-t border-line bg-surface/40 p-4">
+            <div className="flex items-center justify-between">
+              <span className="text-[12.5px] font-medium text-muted">额度使用</span>
+              <button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void refreshHarnessUsage(tab.harness, true)}
+                className="rounded-md p-1 text-muted transition-colors hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button>
+            </div>
+            {harnessUsage?.windows.length ? <div className="mt-2.5"><QuotaRows windows={harnessUsage.windows} /></div> : null}
+            {harnessUsage?.error ? <div className="mt-2 text-[12px] text-danger">{harnessUsage.error}</div> :
+              !harnessUsage ? <div className="mt-2 text-[12px] text-subtle">打开额度面板后读取</div> : null}
           </div>}
         </div>
       )}

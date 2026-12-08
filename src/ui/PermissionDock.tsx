@@ -5,6 +5,7 @@ import type { PermissionRequest } from "../chat/types";
 import { diffCounts, lineDiff } from "../chat/tool-summary";
 import { IconCheck, IconShieldQuestion, IconX } from "./Icons";
 import { Markdown } from "./Markdown";
+import { isImeComposing } from "./ime";
 
 const OTHER = "__other__";
 
@@ -485,7 +486,7 @@ function Chip({
 function useDockKeys(allow: () => void, deny: () => void) {
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.isComposing) return;
+      if (event.defaultPrevented || isImeComposing(event)) return;
       const target = event.target as HTMLElement | null;
       const interactive = Boolean(
         target?.tagName === "INPUT" ||

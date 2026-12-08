@@ -5,10 +5,20 @@ const POST_COMPOSITION_GUARD_MS = 150;
 export interface ImeKeyEventLike {
   key: string;
   keyCode?: number;
+  isComposing?: boolean;
   nativeEvent: {
     isComposing?: boolean;
     keyCode?: number;
   };
+}
+
+export function isImeComposing(event: {
+  isComposing?: boolean;
+  keyCode?: number;
+  nativeEvent?: { isComposing?: boolean; keyCode?: number };
+}): boolean {
+  return event.isComposing === true || event.nativeEvent?.isComposing === true ||
+    event.keyCode === 229 || event.nativeEvent?.keyCode === 229;
 }
 
 export function useImeGuard() {
@@ -26,8 +36,7 @@ export function useImeGuard() {
 
   const isImeEvent = useCallback((event: ImeKeyEventLike): boolean => {
     if (isComposingRef.current) return true;
-    if (event.nativeEvent.isComposing) return true;
-    if (event.keyCode === 229 || event.nativeEvent.keyCode === 229) return true;
+    if (isImeComposing(event)) return true;
     if (event.key === "Process") return true;
     if (
       event.key === "Enter" &&

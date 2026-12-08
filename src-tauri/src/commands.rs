@@ -7,6 +7,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tauri::State;
+use tokio::io::AsyncReadExt;
 use tokio::sync::OnceCell;
 
 use crate::acp::{self, AcpConfigChoice, AcpManager, AcpSessionInfo, AcpStartArgs};
@@ -366,6 +367,12 @@ pub fn stop_session(state: State<'_, AppState>, tab_id: String) {
     state.acp.stop(&tab_id);
 }
 
+#[tauri::command]
+pub async fn acp_stop_wait(state: State<'_, AppState>, tab_id: String) -> Result<bool, CommandError> {
+    state.sessions.stop(&tab_id);
+    Ok(state.acp.stop_and_wait(&tab_id, Duration::from_secs(3)).await)
+}
+
 async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, CommandError> {
     let spec = harness::acp_harness(id).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let shell = state.base_env.get("SHELL").cloned().unwrap_or_else(|| "/bin/zsh".into());
@@ -438,12 +445,12 @@ pub async fn harness_status(state: State<'_, AppState>, harness: String) -> Resu
 }
 
 #[tauri::command]
-pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, initial_config: Vec<AcpConfigChoice>) -> Result<(), CommandError> {
+pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, resume_without_replay: Option<bool>, initial_config: Vec<AcpConfigChoice>) -> Result<(), CommandError> {
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
     let launch = acp_launch(&state, &harness).await?;
-    state.acp.start(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, initial_config }, &launch).await.map_err(CommandError::from)
+    state.acp.start(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, resume_without_replay: resume_without_replay.unwrap_or(false), initial_config }, &launch).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -472,6 +479,67 @@ pub async fn acp_list_sessions(state: State<'_, AppState>, harness: String) -> R
     let launch = acp_launch(&state, &harness).await?;
     let cwd = dirs::home_dir().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("/tmp"));
     acp::list_sessions(&launch, &cwd).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_fork_session(state: State<'_, AppState>, harness: String, session_id: String, cwd: String) -> Result<String, CommandError> {
+    if !Path::new(&cwd).is_dir() {
+        return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
+    }
+    let launch = acp_launch(&state, &harness).await?;
+    acp::fork_session(&launch, Path::new(&cwd), &session_id).await.map_err(CommandError::from)
+}
+
+fn first_output_line(stdout: &str, stderr: &str) -> String {
+    stdout.lines().chain(stderr.lines()).map(str::trim).find(|line| !line.is_empty())
+        .unwrap_or("无法读取额度").to_string()
+}
+
+async fn run_harness_command(launch: &AcpLaunch, args: &[&str]) -> (bool, String, String) {
+    let cwd = dirs::home_dir().filter(|path| path.is_dir()).unwrap_or_else(|| PathBuf::from("/tmp"));
+    let Ok(mut child) = tokio::process::Command::new(&launch.bin)
+        .args(args).current_dir(cwd).env_clear().envs(&launch.env)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped())
+        .kill_on_drop(true).spawn() else { return (false, String::new(), String::new()) };
+    let (Some(mut stdout), Some(mut stderr)) = (child.stdout.take(), child.stderr.take())
+        else { return (false, String::new(), String::new()) };
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        tokio::try_join!(child.wait(), stdout.read_to_end(&mut out), stderr.read_to_end(&mut err))
+    }).await;
+    let success = matches!(&result, Ok(Ok((status, _, _))) if status.success());
+    if !success { let _ = child.kill().await; }
+    (success, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+}
+
+#[tauri::command]
+pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Result<harness::HarnessUsage, CommandError> {
+    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let launch = acp_launch(&state, &harness).await?;
+    let (success, stdout, stderr) = run_harness_command(&launch, spec.usage_args).await;
+    if !success {
+        return Err(CommandError::new("usage_unavailable", first_output_line(&stdout, &stderr)));
+    }
+    harness::parse_usage_output(&stdout).map_err(|_| CommandError::new("usage_unavailable", first_output_line(&stdout, &stderr)))
+}
+
+#[tauri::command]
+pub async fn acp_delete_sessions(state: State<'_, AppState>, harness: String, session_ids: Vec<String>) -> Result<usize, CommandError> {
+    if session_ids.iter().any(|id| !harness::valid_session_id(id)) {
+        return Err(CommandError::new("bad_request", "无效的会话 ID"));
+    }
+    if session_ids.is_empty() { return Ok(0); }
+    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let launch = acp_launch(&state, &harness).await?;
+    let args: Vec<&str> = spec.delete_args.iter().copied().chain(session_ids.iter().map(String::as_str)).collect();
+    let (_, stdout, stderr) = run_harness_command(&launch, &args).await;
+    let combined = format!("{stdout}\n{stderr}");
+    if let Some(count) = harness::parse_deleted_count(&combined) { return Ok(count); }
+    let message = combined.lines().map(str::trim).find(|line| line.starts_with("Error:"))
+        .or_else(|| combined.lines().map(str::trim).find(|line| !line.is_empty()))
+        .unwrap_or("无法删除会话");
+    Err(CommandError::new("delete_failed", message))
 }
 
 #[tauri::command]

@@ -118,6 +118,9 @@ export interface WorkspaceMeta {
   sidebarSort: SidebarSort;
   manualOrder: string[];
   sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  sidebarHarnessFilter: "all" | HarnessId;
+  acpSideSessionIds: string[];
   rightPanelWidth: number;
   reviewListWidth: number;
   reviewDiffMode: "unified" | "split";
@@ -137,6 +140,9 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   sidebarSort: "recent",
   manualOrder: [],
   sidebarCollapsed: false,
+  sidebarWidth: 268,
+  sidebarHarnessFilter: "all",
+  acpSideSessionIds: [],
   rightPanelWidth: 460,
   reviewListWidth: 300,
   reviewDiffMode: "unified",
@@ -260,6 +266,15 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
       sidebarSort: parsed.sidebarSort === "manual" ? "manual" : "recent",
       manualOrder: Array.isArray(parsed.manualOrder) ? parsed.manualOrder : [],
       sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
+      sidebarWidth:
+        typeof parsed.sidebarWidth === "number" && Number.isFinite(parsed.sidebarWidth)
+          ? Math.max(220, Math.min(480, parsed.sidebarWidth))
+          : DEFAULT_WORKSPACE_META.sidebarWidth,
+      sidebarHarnessFilter: parsed.sidebarHarnessFilter === "claude" || parsed.sidebarHarnessFilter === "antigravity"
+        ? parsed.sidebarHarnessFilter : "all",
+      acpSideSessionIds: Array.isArray(parsed.acpSideSessionIds)
+        ? parsed.acpSideSessionIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [],
       rightPanelWidth:
         typeof parsed.rightPanelWidth === "number" && Number.isFinite(parsed.rightPanelWidth)
           ? Math.max(320, parsed.rightPanelWidth)
