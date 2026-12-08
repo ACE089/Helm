@@ -1,9 +1,9 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type { GitFileDiff, RepoFileChange, RepoSummary } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
-import { buildSplitDiffRows } from "../git/split-diff";
+import { buildSplitDiffRows, type SplitDiffCell, type SplitDiffRow } from "../git/split-diff";
 import {
   IconAlertCircle,
   IconArrowLeft,
@@ -16,6 +16,7 @@ import {
   IconSparkles,
   IconSquare,
   IconUndo,
+  IconWrapText,
 } from "./Icons";
 
 export interface GitDiffViewerProps {
@@ -32,7 +33,66 @@ export interface GitDiffViewerProps {
   onToggleIncludeInCommit?: () => void;
 }
 
-type DiffMode = "unified" | "split";
+function SplitCell({
+  cell,
+  wrap,
+  className = "",
+}: {
+  cell: SplitDiffCell<"context" | "del" | "add" | "empty">;
+  wrap: boolean;
+  className?: string;
+}) {
+  const color = cell.kind === "del" ? "text-danger" : cell.kind === "add" ? "text-ok" : "text-ink";
+  const background = cell.kind === "del" ? "bg-danger/10" : cell.kind === "add" ? "bg-ok/10" : cell.kind === "empty" ? "bg-surface/45" : "";
+  return (
+    <div className={`flex ${wrap ? "min-w-0" : "h-[18px] min-w-full border-b border-line/35 last:border-b-0"} ${background} ${className}`}>
+      <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+        {cell.lineNum ?? ""}
+      </span>
+      <span className={`w-4 shrink-0 select-none text-center ${cell.kind === "del" || cell.kind === "add" ? color : "text-subtle"}`}>
+        {cell.kind === "del" ? "−" : cell.kind === "add" ? "+" : " "}
+      </span>
+      <span className={`flex-1 select-text pr-2 ${wrap ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${color}`}>
+        {cell.text}
+      </span>
+    </div>
+  );
+}
+
+function SplitHunkPanes({ rows }: { rows: SplitDiffRow[] }) {
+  const leftRef = useRef<HTMLDivElement>(null);
+  const rightRef = useRef<HTMLDivElement>(null);
+  const pending = useRef<{ left: number | null; right: number | null }>({ left: null, right: null });
+
+  const syncScroll = (side: "left" | "right", source: HTMLDivElement) => {
+    const expected = pending.current[side];
+    pending.current[side] = null;
+    if (expected !== null && expected === source.scrollLeft) return;
+    const otherSide = side === "left" ? "right" : "left";
+    const target = otherSide === "left" ? leftRef.current : rightRef.current;
+    if (!target || target.scrollLeft === source.scrollLeft) return;
+    const previous = target.scrollLeft;
+    target.scrollLeft = source.scrollLeft;
+    if (target.scrollLeft !== previous) pending.current[otherSide] = target.scrollLeft;
+  };
+
+  return (
+    <div className="grid grid-cols-2 bg-canvas font-mono text-[11.5px] leading-[1.55]">
+      <div className="min-w-0 border-r border-line/70">
+        <div ref={leftRef} className="overflow-x-auto" onScroll={(event) => syncScroll("left", event.currentTarget)}>
+          <div className="w-max min-w-full">
+            {rows.map((row, index) => <SplitCell key={index} cell={row.left} wrap={false} />)}
+          </div>
+        </div>
+      </div>
+      <div ref={rightRef} className="min-w-0 overflow-x-auto" onScroll={(event) => syncScroll("right", event.currentTarget)}>
+        <div className="w-max min-w-full">
+          {rows.map((row, index) => <SplitCell key={index} cell={row.right} wrap={false} />)}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -55,9 +115,10 @@ export function GitDiffViewer({
   includedInCommit = true,
   onToggleIncludeInCommit,
 }: GitDiffViewerProps) {
-  const { insertTextIntoMainDraft, showToast } = useApp.getState();
+  const { insertTextIntoMainDraft, showToast, setReviewDiffMode, setReviewDiffWrap } = useApp.getState();
 
-  const [diffMode, setDiffMode] = useState<DiffMode>("unified");
+  const diffMode = useApp((state) => state.workspace.reviewDiffMode);
+  const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mutating, setMutating] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -165,7 +226,7 @@ export function GitDiffViewer({
   const showSplit = isWide && diffMode === "split";
 
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col bg-canvas">
+    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Sticky Header */}
       <div className="shrink-0 border-b border-line/80 bg-surface/50 px-3 py-2.5">
         <div className="flex items-start justify-between gap-2">
@@ -310,40 +371,52 @@ export function GitDiffViewer({
             )}
           </div>
 
-          {isWide && (
-            <div
-              role="group"
-              aria-label="Diff 视图模式"
-              className="inline-flex h-6 items-center rounded-md border border-line bg-surface-2 p-0.5"
+          <div className="flex items-center gap-1">
+            {isWide && (
+              <div
+                role="group"
+                aria-label="Diff 视图模式"
+                className="inline-flex h-6 items-center rounded-md border border-line bg-surface-2 p-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => setReviewDiffMode("unified")}
+                  aria-pressed={diffMode === "unified"}
+                  className={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
+                    diffMode === "unified"
+                      ? "bg-active text-ink"
+                      : "text-muted hover:text-ink"
+                  }`}
+                >
+                  <IconList size={11} />
+                  <span>Unified</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReviewDiffMode("split")}
+                  aria-pressed={diffMode === "split"}
+                  className={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
+                    diffMode === "split"
+                      ? "bg-active text-ink"
+                      : "text-muted hover:text-ink"
+                  }`}
+                >
+                  <IconColumns size={11} />
+                  <span>并排</span>
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setReviewDiffWrap(!diffWrap)}
+              aria-pressed={diffWrap}
+              title="自动换行"
+              aria-label="自动换行"
+              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${diffWrap ? "text-ink" : "text-muted"}`}
             >
-              <button
-                type="button"
-                onClick={() => setDiffMode("unified")}
-                aria-pressed={diffMode === "unified"}
-                className={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
-                  diffMode === "unified"
-                    ? "bg-active text-ink"
-                    : "text-muted hover:text-ink"
-                }`}
-              >
-                <IconList size={11} />
-                <span>Unified</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setDiffMode("split")}
-                aria-pressed={diffMode === "split"}
-                className={`inline-flex h-full items-center gap-1 rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
-                  diffMode === "split"
-                    ? "bg-active text-ink"
-                    : "text-muted hover:text-ink"
-                }`}
-              >
-                <IconColumns size={11} />
-                <span>并排</span>
-              </button>
-            </div>
-          )}
+              <IconWrapText size={14} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -395,76 +468,21 @@ export function GitDiffViewer({
                   </div>
 
                   {showSplit && splitRows ? (
-                    <div className="overflow-x-auto bg-canvas font-mono text-[11.5px] leading-[1.55]">
-                      <div className="min-w-[640px]">
-                        {splitRows.map((row, rowIdx) => {
-                          const leftBg =
-                            row.left.kind === "del"
-                              ? "bg-danger/10"
-                              : row.left.kind === "empty"
-                                ? "bg-surface/45"
-                                : "";
-                          const rightBg =
-                            row.right.kind === "add"
-                              ? "bg-ok/10"
-                              : row.right.kind === "empty"
-                                ? "bg-surface/45"
-                                : "";
-
-                          return (
-                            <div
-                              key={`${hunkIdx}-s-${rowIdx}`}
-                              className="grid min-h-[18px] grid-cols-2 border-b border-line/35 last:border-b-0"
-                            >
-                              {/* Left (old) cell */}
-                              <div className={`flex min-w-0 border-r border-line/70 ${leftBg}`}>
-                                <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
-                                  {row.left.lineNum ?? ""}
-                                </span>
-                                <span
-                                  className={`w-4 shrink-0 select-none text-center ${
-                                    row.left.kind === "del" ? "text-danger" : "text-subtle"
-                                  }`}
-                                >
-                                  {row.left.kind === "del" ? "−" : " "}
-                                </span>
-                                <span
-                                  className={`min-w-0 flex-1 select-text whitespace-pre pr-2 ${
-                                    row.left.kind === "del" ? "text-danger" : "text-ink"
-                                  }`}
-                                >
-                                  {row.left.text}
-                                </span>
-                              </div>
-
-                              {/* Right (new) cell */}
-                              <div className={`flex min-w-0 ${rightBg}`}>
-                                <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
-                                  {row.right.lineNum ?? ""}
-                                </span>
-                                <span
-                                  className={`w-4 shrink-0 select-none text-center ${
-                                    row.right.kind === "add" ? "text-ok" : "text-subtle"
-                                  }`}
-                                >
-                                  {row.right.kind === "add" ? "+" : " "}
-                                </span>
-                                <span
-                                  className={`min-w-0 flex-1 select-text whitespace-pre pr-2 ${
-                                    row.right.kind === "add" ? "text-ok" : "text-ink"
-                                  }`}
-                                >
-                                  {row.right.text}
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        })}
+                    diffWrap ? (
+                      <div className="bg-canvas font-mono text-[11.5px] leading-[1.55]">
+                        {splitRows.map((row, rowIdx) => (
+                          <div key={rowIdx} className="grid min-h-[18px] grid-cols-2 border-b border-line/35 last:border-b-0">
+                            <SplitCell cell={row.left} wrap className="border-r border-line/70" />
+                            <SplitCell cell={row.right} wrap />
+                          </div>
+                        ))}
                       </div>
-                    </div>
+                    ) : (
+                      <SplitHunkPanes rows={splitRows} />
+                    )
                   ) : (
-                    <div className="overflow-x-auto bg-canvas font-mono text-[11.5px] leading-[1.55]">
-                      <div className="min-w-full w-max">
+                    <div className={`${diffWrap ? "" : "overflow-x-auto"} bg-canvas font-mono text-[11.5px] leading-[1.55]`}>
+                      <div className={diffWrap ? "min-w-0" : "min-w-full w-max"}>
                         {hunk.lines.map((line, lineIdx) => {
                           const rowBg =
                             line.type === "add"
@@ -500,7 +518,7 @@ export function GitDiffViewer({
                               <span className={`w-5 shrink-0 select-none text-center ${signColor}`}>
                                 {sign}
                               </span>
-                              <span className={`select-text whitespace-pre pr-3 ${textColor}`}>
+                              <span className={`select-text pr-3 ${diffWrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${textColor}`}>
                                 {line.text}
                               </span>
                             </div>

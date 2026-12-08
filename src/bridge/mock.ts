@@ -330,6 +330,8 @@ interface MockGitRepo {
 }
 
 function createInitialMockRepos(): MockGitRepo[] {
+  const previousReservation = "  const reservation = await inventoryClient.reserve(req.items, { customerId: req.customerId, warehouseId: req.warehouseId, shippingAddress: req.shippingAddress, billingAddress: req.billingAddress, currency: req.currency, priority: req.priority, source: req.source });";
+  const nextReservation = "  const reservation = await inventoryClient.reserve(req.items, { customerId: req.customerId, warehouseId: req.warehouseId, shippingAddress: req.shippingAddress, billingAddress: req.billingAddress, currency: req.currency, priority: req.priority, source: req.source, idempotencyKey: idemKey });";
   return [
     {
       relPath: "order-core",
@@ -404,8 +406,8 @@ function createInitialMockRepos(): MockGitRepo[] {
                 { type: "add", oldLine: null, newLine: 43, text: "  validateOrderRequest(req);" },
                 { type: "add", oldLine: null, newLine: 44, text: "  const idemKey = idempotencyKey(req);" },
                 { type: "add", oldLine: null, newLine: 45, text: "  logger.info(`reserved inventory for ${idemKey}`);" },
-                { type: "del", oldLine: 46, newLine: null, text: "  const reservation = await inventoryClient.reserve(req.items);" },
-                { type: "add", oldLine: null, newLine: 46, text: "  const reservation = await inventoryClient.reserve(req.items, idemKey);" },
+                { type: "del", oldLine: 46, newLine: null, text: previousReservation },
+                { type: "add", oldLine: null, newLine: 46, text: nextReservation },
                 { type: "context", oldLine: 47, newLine: 47, text: "  return ledger.record(req, reservation);" },
                 { type: "context", oldLine: 48, newLine: 48, text: "}" },
               ],
@@ -419,8 +421,8 @@ function createInitialMockRepos(): MockGitRepo[] {
             "+  validateOrderRequest(req);",
             "+  const idemKey = idempotencyKey(req);",
             "+  logger.info(`reserved inventory for ${idemKey}`);",
-            "-  const reservation = await inventoryClient.reserve(req.items);",
-            "+  const reservation = await inventoryClient.reserve(req.items, idemKey);",
+            `-${previousReservation}`,
+            `+${nextReservation}`,
           ].join("\n"),
         },
         {

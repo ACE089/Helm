@@ -336,6 +336,17 @@ export function IconList(props: IconProps) {
   );
 }
 
+export function IconWrapText(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 6h18" />
+      <path d="M3 11h14a4 4 0 0 1 0 8h-4" />
+      <path d="m16 16-3 3 3 3" />
+      <path d="M3 16h5" />
+    </Svg>
+  );
+}
+
 export function IconLayers(props: IconProps) {
   return (
     <Svg {...props}>

@@ -255,6 +255,9 @@ export interface AppState {
   toggleRightPanelFullscreen: (tabId?: string) => void;
   selectFullscreenMain: (tabId?: string) => void;
   setRightPanelWidth: (width: number) => void;
+  setReviewListWidth: (width: number) => void;
+  setReviewDiffMode: (mode: "unified" | "split") => void;
+  setReviewDiffWrap: (wrap: boolean) => void;
   insertTextIntoMainDraft: (text: string, tabId?: string) => void;
   generateCommitMessage: (params: GenerateCommitMessageParams) => Promise<string>;
 
@@ -2867,8 +2870,21 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     setRightPanelWidth: (width) => {
-      const clamped = Math.round(Math.max(340, Math.min(920, width)));
+      const clamped = Math.round(Math.max(340, Math.min(4000, width)));
       updateWorkspace((w) => ({ ...w, rightPanelWidth: clamped }));
+    },
+
+    setReviewListWidth: (width) => {
+      const clamped = Math.round(Math.max(220, Math.min(640, width)));
+      updateWorkspace((w) => ({ ...w, reviewListWidth: clamped }));
+    },
+
+    setReviewDiffMode: (mode) => {
+      updateWorkspace((w) => ({ ...w, reviewDiffMode: mode }));
+    },
+
+    setReviewDiffWrap: (wrap) => {
+      updateWorkspace((w) => ({ ...w, reviewDiffWrap: wrap }));
     },
 
     insertTextIntoMainDraft: (text, tabId) => {

@@ -15,6 +15,7 @@ import {
 } from "./Icons";
 import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
+import { startColumnDrag } from "./column-drag";
 
 interface LauncherEntry {
   kind: "review" | "side_chat";
@@ -81,7 +82,7 @@ export function RightWorkbenchPane({
   } = useApp.getState();
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const dragWidthRef = useRef<number | null>(null);
+  const [snapPending, setSnapPending] = useState(false);
 
   const tabs = rightPanel?.tabs ?? [];
   const activeTab =
@@ -105,31 +106,23 @@ export function RightWorkbenchPane({
 
   const handleResizeMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (fullscreen) return;
-    event.preventDefault();
-    const startX = event.clientX;
-    const startWidth = rightPanelWidth;
-    const maxAllowed = Math.max(340, Math.min(920, Math.floor(window.innerWidth * 0.65)));
-
-    const onMove = (moveEvent: globalThis.MouseEvent) => {
-      const delta = startX - moveEvent.clientX;
-      const next = Math.round(Math.max(340, Math.min(maxAllowed, startWidth + delta)));
-      dragWidthRef.current = next;
-      setDragWidth(next);
-    };
-
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-      const committed = dragWidthRef.current;
-      dragWidthRef.current = null;
-      setDragWidth(null);
-      if (committed !== null) {
-        setRightPanelWidth(committed);
-      }
-    };
-
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    const maxAllowed = Math.max(340, Math.floor(window.innerWidth * 0.65));
+    startColumnDrag(event, {
+      startWidth: Math.max(340, Math.min(rightPanelWidth, maxAllowed)),
+      direction: -1,
+      min: 340,
+      max: maxAllowed,
+      onChange: (width, overshoot) => {
+        setDragWidth(width);
+        setSnapPending(overshoot >= 64);
+      },
+      onEnd: (width, overshoot, moved) => {
+        setDragWidth(null);
+        setSnapPending(false);
+        if (overshoot >= 64) setRightPanelFullscreen(true, tab.id);
+        else if (moved) setRightPanelWidth(width);
+      },
+    });
   };
 
   const effectiveWidth = dragWidth ?? rightPanelWidth;
@@ -157,10 +150,18 @@ export function RightWorkbenchPane({
           role="separator"
           aria-orientation="vertical"
           aria-label="调整右侧工作台宽度"
+          title="拖动调整宽度，拖到最左或双击进入全屏"
           onMouseDown={handleResizeMouseDown}
+          onDoubleClick={() => toggleRightPanelFullscreen(tab.id)}
           className="group absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize"
         >
-          <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
+          <div className={`mx-auto h-full transition-colors ${snapPending ? "w-0.5 bg-blue" : "w-px bg-transparent group-hover:bg-blue/60"}`} />
+        </div>
+      )}
+      {snapPending && (
+        <div className="popover-panel pointer-events-none absolute left-2 top-1/2 z-20 flex -translate-y-1/2 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] text-ink">
+          <IconMaximize size={12} />
+          松开进入全屏
         </div>
       )}
 

@@ -22,6 +22,7 @@ import {
   type FileEditOperation,
 } from "./ChangesDrawer";
 import { GitDiffViewer } from "./GitDiffViewer";
+import { startColumnDrag } from "./column-drag";
 import {
   IconAlertCircle,
   IconChevronDown,
@@ -471,11 +472,13 @@ function FileChangeRow({
 
 export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneProps) {
   const guard = useApp((s) => s.guard);
+  const reviewListWidth = useApp((s) => s.workspace.reviewListWidth);
   const canLaunch = Boolean(guard?.canLaunch);
-  const { showToast, generateCommitMessage } = useApp.getState();
+  const { showToast, generateCommitMessage, setReviewListWidth } = useApp.getState();
 
   const [mode, setMode] = useState<ReviewMode>("git");
   const [panelWidth, setPanelWidth] = useState(0);
+  const [dragListWidth, setDragListWidth] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
   const [snapshot, setSnapshot] = useState<WorkspaceGitSnapshot | null>(null);
@@ -561,6 +564,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
   }, []);
 
   const isWide = panelWidth >= WIDE_BREAKPOINT;
+  const listWidth = Math.min(dragListWidth ?? reviewListWidth, Math.max(220, panelWidth - 360));
 
   const refreshGit = useCallback(async () => {
     const targetCwd = activeCwdRef.current;
@@ -994,10 +998,33 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
 
   const renderGitTree = () => (
     <div
-      className={`flex min-h-0 flex-col bg-canvas ${
-        isWide ? "w-[300px] shrink-0 border-r border-line" : "flex-1"
+      style={isWide ? { width: listWidth } : undefined}
+      className={`relative flex min-h-0 flex-col bg-canvas ${
+        isWide ? "shrink-0 border-r border-line" : "flex-1"
       }`}
     >
+      {isWide && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整文件列表宽度"
+          onMouseDown={(event) => startColumnDrag(event, {
+            startWidth: listWidth,
+            direction: 1,
+            min: 220,
+            max: Math.max(220, Math.min(640, panelWidth - 360)),
+            onChange: (width) => setDragListWidth(width),
+            onEnd: (width, _overshoot, moved) => {
+              setDragListWidth(null);
+              if (moved) setReviewListWidth(width);
+            },
+          })}
+          onDoubleClick={() => setReviewListWidth(300)}
+          className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
+        >
+          <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
+        </div>
+      )}
       {/* Git Toolbar */}
       <div className="shrink-0 border-b border-line/70 px-3 py-2.5">
         <div className="flex items-center justify-between gap-2">

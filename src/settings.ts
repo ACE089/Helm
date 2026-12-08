@@ -48,6 +48,9 @@ export interface WorkspaceMeta {
   manualOrder: string[];
   sidebarCollapsed: boolean;
   rightPanelWidth: number;
+  reviewListWidth: number;
+  reviewDiffMode: "unified" | "split";
+  reviewDiffWrap: boolean;
   worktreeSpaces: WorktreeSpace[];
   worktreeDefaults: Record<string, WorktreeDefaults>;
 }
@@ -64,6 +67,9 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   manualOrder: [],
   sidebarCollapsed: false,
   rightPanelWidth: 460,
+  reviewListWidth: 300,
+  reviewDiffMode: "unified",
+  reviewDiffWrap: true,
   worktreeSpaces: [],
   worktreeDefaults: {},
 };
@@ -180,6 +186,15 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
         typeof parsed.rightPanelWidth === "number" && Number.isFinite(parsed.rightPanelWidth)
           ? Math.max(320, parsed.rightPanelWidth)
           : DEFAULT_WORKSPACE_META.rightPanelWidth,
+      reviewListWidth:
+        typeof parsed.reviewListWidth === "number" && Number.isFinite(parsed.reviewListWidth)
+          ? Math.max(220, Math.min(640, parsed.reviewListWidth))
+          : DEFAULT_WORKSPACE_META.reviewListWidth,
+      reviewDiffMode: parsed.reviewDiffMode === "split" ? "split" : "unified",
+      reviewDiffWrap:
+        typeof parsed.reviewDiffWrap === "boolean"
+          ? parsed.reviewDiffWrap
+          : DEFAULT_WORKSPACE_META.reviewDiffWrap,
       worktreeSpaces: sanitizeWorktreeSpaces(parsed.worktreeSpaces),
       worktreeDefaults: sanitizeWorktreeDefaults(parsed.worktreeDefaults),
     };
