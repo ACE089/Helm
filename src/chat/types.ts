@@ -1,4 +1,5 @@
-import type { ImagePayload, InitResponse, UiMode } from "../bridge/types";
+import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, UiMode } from "../bridge/types";
+import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
 
 export type ToolStatus = "streaming" | "running" | "done" | "error" | "denied" | "interrupted";
@@ -72,6 +73,7 @@ export interface PermissionRequest {
   decisionReason?: unknown;
   permissionSuggestions?: unknown;
   agentId?: string | null;
+  acpOptions?: { optionId: string; name: string; kind: string }[];
 }
 
 export type ChatStatus = "idle" | "starting" | "running" | "exited";
@@ -104,6 +106,8 @@ export interface RateLimitWindow {
 }
 
 export interface ChatState {
+  harness: HarnessId;
+  acp?: AcpChatState;
   items: Item[];
   status: ChatStatus;
   sessionId?: string;
@@ -123,7 +127,18 @@ export interface ChatState {
   seq: number;
 }
 
+export interface AcpChatState {
+  configOptions: AcpConfigOption[];
+  commands: CommandInfo[];
+  supportsImages: boolean;
+  agentName?: string;
+  agentVersion?: string;
+  title?: string;
+  replay?: { baseCount: number; items: Item[] };
+}
+
 export type LocalAction =
+  | { kind: "local_acp_replay" }
   | {
       kind: "local_user";
       text: string;

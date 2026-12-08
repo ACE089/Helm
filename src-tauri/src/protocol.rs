@@ -209,6 +209,18 @@ pub struct PermissionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
 pub enum SessionEvent {
+    #[serde(rename = "acp_ready")]
+    AcpReady { session_id: String, loaded: bool, agent_name: Option<String>, agent_version: Option<String>, config_options: Value, supports_images: bool },
+    #[serde(rename = "acp_update")]
+    AcpUpdate { update: Value },
+    #[serde(rename = "acp_config")]
+    AcpConfig { config_options: Value },
+    #[serde(rename = "acp_permission")]
+    AcpPermission { request_id: String, tool_call: Value, options: Value },
+    #[serde(rename = "acp_turn_end")]
+    AcpTurnEnd { stop_reason: String, usage: Option<Value> },
+    #[serde(rename = "acp_error")]
+    AcpError { during: String, code: Option<i64>, message: String, auth_required: bool },
     #[serde(rename = "cli")]
     Cli { value: Value },
     #[serde(rename = "init")]

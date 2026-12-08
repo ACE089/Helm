@@ -36,6 +36,13 @@ import type {
 
 export function createTauriBridge(): Bridge {
   return {
+    harnessStatus: (harness) => invoke("harness_status", { harness }),
+    acpStart: (args) => invoke("acp_start", { ...args }),
+    acpPrompt: (tabId, text, images) => invoke("acp_prompt", { tabId, text, images }),
+    acpRespondPermission: (tabId, requestId, optionId) => invoke("acp_respond_permission", { tabId, requestId, optionId }),
+    acpSetConfig: (tabId, configId, value) => invoke("acp_set_config", { tabId, configId, value }),
+    acpCancel: (tabId) => invoke("acp_cancel", { tabId }),
+    acpListSessions: (harness) => invoke("acp_list_sessions", { harness }),
     guardStatus: () => invoke<GuardStatus>("guard_status"),
     openGuardApp: () => invoke("open_guard_app"),
     guardLoginTerminal: (cwd) => invoke("guard_login_terminal", { cwd }),

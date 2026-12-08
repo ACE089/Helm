@@ -4,6 +4,7 @@ import type {
   ExtensionsSnapshot,
   FileMeta,
   GuardStatus,
+  HarnessStatus,
   InitResponse,
   PermissionDecision,
   ProviderProfileInput,
@@ -32,21 +33,30 @@ import {
 } from "./chat/composer-model";
 import { createChatState, parseRateLimitEvent, reduceChat } from "./chat/reducer";
 import type { ChatState, Item, LocalAction, RateLimitWindow, UserImage } from "./chat/types";
+import { harnessLabel, isAcp, type HarnessId } from "./harness";
 import {
   applyTheme,
   loadInitModelCache,
+  loadAcpDefaults,
+  loadHarnessCatalog,
+  loadRecentHarness,
   loadRateLimits,
   loadRecentModelPrefs,
   loadRecentProjects,
   loadSettings,
   loadWorkspaceMeta,
   saveInitModelCache,
+  saveAcpDefaults,
+  saveHarnessCatalog,
+  saveRecentHarness,
   saveRateLimits,
   saveRecentModelPrefs,
   saveRecentProjects,
   saveSettings,
   saveWorkspaceMeta,
   type CachedModelInit,
+  type AcpDefaults,
+  type HarnessCatalog,
   type RecentModelPref,
   type Settings,
   type SidebarSort,
@@ -95,6 +105,8 @@ function createAbortError(): Error {
 
 export interface TabState {
   id: string;
+  harness: HarnessId;
+  acpConfig: Record<string, string>;
   cwd: string;
   projectName: string;
   title: string | null;
@@ -161,6 +173,9 @@ export interface AppState {
   cliVersion: string | null;
   authLoggedIn: boolean | null;
   sessions: SessionSummary[];
+  harnessCatalog: HarnessCatalog;
+  acpDefaults: AcpDefaults;
+  harnessStatuses: Partial<Record<HarnessId, HarnessStatus>>;
   tabs: Record<string, TabState>;
   welcomeTab: TabState;
   sideChats: Record<string, SideChatPanelState>;
@@ -187,6 +202,10 @@ export interface AppState {
   refreshGuard: () => Promise<void>;
   refreshCliVersion: (cwd?: string | null) => Promise<void>;
   refreshSessions: () => Promise<void>;
+  refreshHarnessStatus: () => Promise<void>;
+  setHarness: (harness: HarnessId) => void;
+  setAcpConfig: (configId: string, value: string) => Promise<void>;
+  respondAcp: (requestId: string, optionId: string | null) => Promise<void>;
   refreshExtensions: (cwd?: string | null) => Promise<void>;
   checkAuth: (cwd: string) => Promise<void>;
   refreshProvider: () => Promise<void>;
@@ -282,9 +301,41 @@ export interface AppState {
 let eventQueue: SessionEventPayload[] = [];
 let flushScheduled = false;
 let refreshTimer: ReturnType<typeof setTimeout> | null = null;
+let acpListTimer: ReturnType<typeof setTimeout> | null = null;
+let acpListLastRun = 0;
+let acpListInFlight = false;
+const previewAgy = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("scenario") === "agy";
+let recentHarness: HarnessId = previewAgy ? "antigravity" : loadRecentHarness();
 let toastSeq = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const activeEphemeralProcesses = new Set<string>();
+
+function canLaunchTab(state: AppState, tab: TabState): boolean {
+  return isAcp(tab.harness) || state.guard?.canLaunch === true;
+}
+
+function scheduleAcpList() {
+  if (!useApp.getState().harnessStatuses.antigravity?.installed) return;
+  const delay = Math.max(0, acpListLastRun + 15_000 - Date.now());
+  if (acpListInFlight || delay > 0) {
+    if (!acpListTimer) acpListTimer = setTimeout(() => { acpListTimer = null; scheduleAcpList(); }, Math.max(delay, acpListInFlight ? 1000 : 1));
+    return;
+  }
+  acpListLastRun = Date.now();
+  acpListInFlight = true;
+  void bridge.acpListSessions("antigravity").then((sessions) => {
+    const converted: SessionSummary[] = sessions.map((session) => {
+      let cwd = session.cwd;
+      if (cwd.includes("%")) {
+        try { cwd = decodeURIComponent(cwd); } catch { /* keep undecoded */ }
+      }
+      const parsed = session.updatedAt ? Date.parse(session.updatedAt) : 0;
+      return { id: session.sessionId, path: "", cwd, projectName: projectNameOf(cwd),
+        title: session.title || "新会话", modifiedAtMs: parsed > 0 ? parsed : 0, harness: "antigravity" };
+    });
+    useApp.setState((state) => ({ sessions: [...state.sessions.filter((s) => s.harness !== "antigravity"), ...converted] }));
+  }).catch(() => undefined).finally(() => { acpListInFlight = false; });
+}
 
 function normalizePromptMatch(text: string): string {
   return text.replace(/\r\n/g, "\n").trim();
@@ -322,6 +373,7 @@ function flushEvents() {
   const now = Date.now();
   let authOk = false;
   let shouldRefreshSessions = false;
+  let shouldRefreshAcpSessions = false;
   const queuedToSend: { tabId: string; prompt: string }[] = [];
 
   useApp.setState((state) => {
@@ -333,6 +385,8 @@ function flushEvents() {
     let initModelCacheChanged = false;
     let nextRateLimits = state.rateLimits;
     let rateLimitsChanged = false;
+    let harnessCatalog = state.harnessCatalog;
+    let catalogChanged = false;
 
     const recordInit = (response: InitResponse) => {
       lastInit = response;
@@ -391,19 +445,32 @@ function flushEvents() {
       if (event.kind === "init") recordInit(event.response);
       const chat = reduceChat(tab.chat, event, now);
       const lastItem = chat.items[chat.items.length - 1];
-      const turnEnd = lastItem?.kind === "turn_end" ? lastItem : null;
+      const isAcpEnd = event.kind === "acp_turn_end" || (event.kind === "acp_error" && event.during === "prompt");
+      const turnEnd = isAcpEnd
+        ? [...chat.items].reverse().find((item) => item.kind === "turn_end") ?? null
+        : lastItem?.kind === "turn_end" ? lastItem : null;
+      if (isAcp(tab.harness) && (event.kind === "acp_ready" || event.kind === "acp_config" ||
+        (event.kind === "acp_update" && (event.update as { sessionUpdate?: string } | null)?.sessionUpdate === "config_option_update"))) {
+        if (chat.acp) {
+          harnessCatalog = { ...harnessCatalog, [tab.harness]: { configOptions: chat.acp.configOptions,
+            ...(chat.acp.agentVersion ? { agentVersion: chat.acp.agentVersion } : {}), updatedAtMs: now } };
+          catalogChanged = true;
+        }
+      }
       let nextUnread = tab.unread;
       let nextLastError = tab.lastError;
-      if (event.kind === "cli" && event.value.type === "result") {
-        shouldRefreshSessions = true;
+      if ((event.kind === "cli" && event.value.type === "result") || isAcpEnd) {
+        if (isAcpEnd) shouldRefreshAcpSessions = true;
+        else shouldRefreshSessions = true;
         const isError = Boolean(turnEnd?.isError);
-        if (!isError && !turnEnd?.interrupted) authOk = true;
+        if (!isAcpEnd && !isError && !turnEnd?.interrupted) authOk = true;
         nextLastError = isError;
         if (tabId !== state.activeTabId) nextUnread = true;
       }
       if (event.kind === "exit" && tab.live && event.code !== 0 && event.code !== null) {
         nextLastError = true;
       }
+      if (event.kind === "exit" && isAcp(tab.harness)) shouldRefreshAcpSessions = true;
       let nextQueuedPrompts = tab.queuedPrompts;
       let nextInjectedPrompts = tab.injectedPrompts;
       const appendedUser =
@@ -422,15 +489,21 @@ function flushEvents() {
           nextInjectedPrompts = nextInjectedPrompts.slice(1);
         }
       }
-      if (event.kind === "cli" && event.value.type === "result") {
+      if (event.kind === "acp_ready" && isAcp(tab.harness) && chat.status === "idle" && chat.pending.length === 0 &&
+        nextInjectedPrompts.length === 0 && nextQueuedPrompts.length > 0) {
+        const [nextPrompt, ...restQueue] = nextQueuedPrompts;
+        nextQueuedPrompts = restQueue;
+        queuedToSend.push({ tabId, prompt: nextPrompt });
+      }
+      if ((event.kind === "cli" && event.value.type === "result") || isAcpEnd) {
         if (turnEnd?.interrupted || turnEnd?.isError) {
           nextInjectedPrompts = [];
         } else if (
           nextInjectedPrompts.length === 0 &&
           tab.queuedPrompts.length > 0 &&
-          tab.chat.pending.length === 0 &&
+          (isAcpEnd || tab.chat.pending.length === 0) &&
           chat.pending.length === 0 &&
-          state.guard?.canLaunch
+          canLaunchTab(state, tab)
         ) {
           const [nextPrompt, ...restQueue] = tab.queuedPrompts;
           nextQueuedPrompts = restQueue;
@@ -444,6 +517,7 @@ function flushEvents() {
       tabs[tabId] = {
         ...tab,
         chat,
+        ...(chat.acp?.title && chat.acp.title !== tab.chat.acp?.title ? { title: chat.acp.title } : {}),
         queuedPrompts: nextQueuedPrompts,
         injectedPrompts: nextInjectedPrompts,
         live: event.kind === "exit" ? false : tab.live,
@@ -459,12 +533,14 @@ function flushEvents() {
     if (initModelCacheChanged) {
       saveInitModelCache(initModelCache);
     }
+    if (catalogChanged) saveHarnessCatalog(harnessCatalog);
 
     return {
       tabs,
       ...(sideChatsChanged ? { sideChats } : {}),
       ...(rateLimitsChanged ? { rateLimits: nextRateLimits } : {}),
       ...(initModelCacheChanged ? { initModelCache } : {}),
+      ...(catalogChanged ? { harnessCatalog } : {}),
       lastInit,
       ...(authOk ? { authLoggedIn: true } : {}),
     };
@@ -473,6 +549,7 @@ function flushEvents() {
   if (shouldRefreshSessions) {
     scheduleSessionRefresh();
   }
+  if (shouldRefreshAcpSessions) scheduleAcpList();
   for (const item of queuedToSend) {
     void sendQueuedPrompt(item.tabId, item.prompt, true);
   }
@@ -586,7 +663,10 @@ function makeTab(
   defaults?: { model: string | null; effort: string | null },
 ): TabState {
   const mode = overrides.mode ?? settings.defaultMode;
+  const harness = overrides.harness ?? (settings.defaultHarness === "recent" ? recentHarness : settings.defaultHarness);
   return {
+    harness,
+    acpConfig: { ...(loadAcpDefaults()[harness] ?? {}) },
     projectName: projectNameOf(overrides.cwd),
     title: null,
     mode,
@@ -607,6 +687,7 @@ function makeTab(
     lastError: false,
     chat: createChatState({
       cwd: overrides.cwd,
+      harness,
       cliMode: mode === "bypass" ? "default" : mode,
     }),
     ...overrides,
@@ -953,6 +1034,7 @@ export const useApp = create<AppState>((set, get) => {
     const matchingSession = initial.sessions.find(
       (s) => s.id === key || (matchingTab?.chat.sessionId !== undefined && s.id === matchingTab.chat.sessionId),
     );
+    if (matchingTab?.harness === "antigravity" || matchingSession?.harness === "antigravity") return false;
 
     const hasLiveSideChat = matchingTab
       ? Boolean(initial.sideChats[matchingTab.id]?.threads.some((t) => t.live))
@@ -1062,13 +1144,13 @@ export const useApp = create<AppState>((set, get) => {
       welcomeTab: resetWelcome,
       recentProjects: rememberProject(prev.recentProjects, cwd),
     }));
-    if (get().authLoggedIn === null && get().guard?.canLaunch) {
+    if (!isAcp(promotedTab.harness) && get().authLoggedIn === null && get().guard?.canLaunch) {
       void get().checkAuth(cwd);
     }
     return id;
   };
 
-  const initialSettings = loadSettings();
+  const initialSettings = previewAgy ? { ...loadSettings(), defaultHarness: "recent" as const } : loadSettings();
   const initialWorkspace = loadWorkspaceMeta();
   const initialRecentProjects = loadRecentProjects();
   const initialInitModelCache = loadInitModelCache();
@@ -1092,6 +1174,9 @@ export const useApp = create<AppState>((set, get) => {
     cliVersion: null,
     authLoggedIn: null,
     sessions: [],
+    harnessCatalog: loadHarnessCatalog(),
+    acpDefaults: loadAcpDefaults(),
+    harnessStatuses: {},
     tabs: {},
     welcomeTab: makeTab(
       { id: WELCOME_TAB_ID, cwd: initialWelcomeCwd },
@@ -1135,6 +1220,7 @@ export const useApp = create<AppState>((set, get) => {
         });
         if (shouldFetchVersion) void get().refreshCliVersion();
       });
+      void get().refreshHarnessStatus();
       await get().refreshGuard();
       await get().refreshSessions();
       void get().refreshProvider();
@@ -1178,7 +1264,7 @@ export const useApp = create<AppState>((set, get) => {
 
     refreshSessions: async () => {
       try {
-        const sessions = await bridge.listSessions();
+        const sessions = (await bridge.listSessions()).map((session) => ({ ...session, harness: "claude" as const }));
         set((state) => {
           const autoCwd = !state.welcomeTab.cwd
             ? resolveDefaultWelcomeCwd(
@@ -1188,7 +1274,7 @@ export const useApp = create<AppState>((set, get) => {
               )
             : "";
           return {
-            sessions,
+            sessions: [...sessions, ...state.sessions.filter((item) => item.harness === "antigravity")],
             ...(autoCwd
               ? {
                   welcomeTab: {
@@ -1202,7 +1288,70 @@ export const useApp = create<AppState>((set, get) => {
           };
         });
       } catch {
-        set({ sessions: [] });
+        set((state) => ({ sessions: state.sessions.filter((item) => item.harness === "antigravity") }));
+      }
+    },
+
+    refreshHarnessStatus: async () => {
+      try {
+        const status = await bridge.harnessStatus("antigravity");
+        set((state) => ({ harnessStatuses: { ...state.harnessStatuses, antigravity: status } }));
+        if (status.installed) scheduleAcpList();
+      } catch {
+        // Preserve the last successful status.
+      }
+    },
+
+    setHarness: (harness) => {
+      const state = get();
+      const tab = state.activeTabId ? state.tabs[state.activeTabId] : state.welcomeTab;
+      if (!tab || !isUntouchedNewChat(tab)) return;
+      recentHarness = harness;
+      saveRecentHarness(harness);
+      const update = (t: TabState): TabState => ({ ...t, harness, acpConfig: { ...(state.acpDefaults[harness] ?? {}) }, chat: { ...t.chat, harness, acp: undefined } });
+      if (state.activeTabId) set((s) => withTab(s, state.activeTabId!, update));
+      else set((s) => ({ welcomeTab: update(s.welcomeTab) }));
+    },
+
+    setAcpConfig: async (configId, value) => {
+      const state = get();
+      const tabId = state.activeTabId;
+      const tab = tabId ? state.tabs[tabId] : state.welcomeTab;
+      if (!tab || !isAcp(tab.harness)) return;
+      const previous = tab.acpConfig[configId];
+      const acpDefaults = { ...state.acpDefaults, [tab.harness]: { ...state.acpDefaults[tab.harness], [configId]: value } };
+      saveAcpDefaults(acpDefaults);
+      const update = (t: TabState): TabState => ({ ...t, acpConfig: { ...t.acpConfig, [configId]: value } });
+      if (tabId) set((s) => ({ ...withTab(s, tabId, update), acpDefaults }));
+      else set((s) => ({ welcomeTab: update(s.welcomeTab), acpDefaults }));
+      if (tabId && tab.live) {
+        try {
+          await bridge.acpSetConfig(tabId, configId, value);
+        } catch (error) {
+          set((s) => withTab(s, tabId, (t) => {
+            if (t.acpConfig[configId] !== value) return t;
+            const acpConfig = { ...t.acpConfig };
+            if (previous === undefined) delete acpConfig[configId];
+            else acpConfig[configId] = previous;
+            return { ...t, acpConfig };
+          }));
+          notice(tabId, `设置未生效：${errorText(error)}`, "warn");
+        }
+      }
+    },
+
+    respondAcp: async (requestId, optionId) => {
+      const tabId = get().activeTabId;
+      if (!tabId) return;
+      const request = get().tabs[tabId]?.chat.pending.find((item) => item.requestId === requestId);
+      try {
+        await bridge.acpRespondPermission(tabId, requestId, optionId);
+        dispatchLocal(tabId, { kind: "local_resolve", requestId });
+        if (request && (optionId === null || request.acpOptions?.find((o) => o.optionId === optionId)?.kind.startsWith("reject"))) {
+          dispatchLocal(tabId, { kind: "local_denied", toolUseId: request.toolUseId });
+        }
+      } catch (error) {
+        notice(tabId, `无法回复权限请求：${errorText(error)}`);
       }
     },
 
@@ -1303,6 +1452,7 @@ export const useApp = create<AppState>((set, get) => {
       const state = get();
       const isReusable = (tab: TabState): boolean =>
         tab.cwd === cwd &&
+        tab.harness === (state.settings.defaultHarness === "recent" ? recentHarness : state.settings.defaultHarness) &&
         !state.workspace.archivedIds.includes(tab.id) &&
         !tab.live &&
         !tab.chat.sessionId &&
@@ -1336,7 +1486,7 @@ export const useApp = create<AppState>((set, get) => {
             : {}),
         }));
         void get().refreshExtensions(cwd);
-        if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+        if (!isAcp(existing.harness) && get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
         return;
       }
 
@@ -1349,7 +1499,7 @@ export const useApp = create<AppState>((set, get) => {
         recentProjects: rememberProject(prev.recentProjects, cwd),
       }));
       void get().refreshExtensions(cwd);
-      if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+      if (!isAcp(tab.harness) && get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
     },
 
     openWorktreeDialog: (cwd) => set({ worktreeDialog: { cwd } }),
@@ -1463,9 +1613,18 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     openSession: async (summary) => {
-      const existing = Object.values(get().tabs).find((tab) => tab.chat.sessionId === summary.id);
+      const existing = Object.values(get().tabs).find((tab) => tab.chat.sessionId === summary.id && tab.harness === summary.harness);
       if (existing) {
         get().selectTab(existing.id);
+        return;
+      }
+      if (isAcp(summary.harness)) {
+        const id = newTabId();
+        const state = get();
+        const tab = makeTab({ id, cwd: summary.cwd, title: summary.title, harness: summary.harness, acpConfig: {},
+          chat: createChatState({ cwd: summary.cwd, sessionId: summary.id, harness: summary.harness }) }, state.settings);
+        set((s) => ({ tabs: { ...s.tabs, [id]: tab }, activeTabId: id, recentProjects: rememberProject(s.recentProjects, summary.cwd) }));
+        await startLiveProcess(id);
         return;
       }
       if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(summary.cwd);
@@ -1475,7 +1634,7 @@ export const useApp = create<AppState>((set, get) => {
         const cwd = loaded.cwd || summary.cwd;
         const state = get();
         const defaults = defaultNewChatModelAndEffort(state);
-        const tab = makeTab({ id, cwd, title: summary.title }, state.settings, defaults);
+        const tab = makeTab({ id, cwd, title: summary.title, harness: "claude" }, state.settings, defaults);
         const chat = reduceChat(
           createChatState({ cwd }),
           { kind: "local_history", sessionId: loaded.sessionId, cwd, truncated: loaded.truncated, lines: loaded.lines },
@@ -1675,9 +1834,9 @@ export const useApp = create<AppState>((set, get) => {
       flushEvents();
       const targetId = tabId ?? get().activeTabId;
       const trimmed = text.trim();
-      if (!targetId || !trimmed || !get().guard?.canLaunch) return;
+      if (!targetId || !trimmed) return;
       const tab = get().tabs[targetId];
-      if (!tab) return;
+      if (!tab || !canLaunchTab(get(), tab)) return;
 
       const isBusy =
         tab.chat.status === "running" ||
@@ -1686,6 +1845,11 @@ export const useApp = create<AppState>((set, get) => {
         tab.injectedPrompts.length > 0;
       if (!isBusy) {
         await sendQueuedPrompt(targetId, trimmed, true);
+        return;
+      }
+
+      if (isAcp(tab.harness)) {
+        set((state) => withTab(state, targetId, (t) => ({ ...t, queuedPrompts: [trimmed, ...t.queuedPrompts] })));
         return;
       }
 
@@ -1729,9 +1893,9 @@ export const useApp = create<AppState>((set, get) => {
 
     sendQueuedNow: async (index, tabId) => {
       const targetId = tabId ?? get().activeTabId;
-      if (!targetId || !get().guard?.canLaunch) return;
+      if (!targetId) return;
       const beforeFlush = get().tabs[targetId];
-      if (!beforeFlush) return;
+      if (!beforeFlush || !canLaunchTab(get(), beforeFlush)) return;
       const desiredPrompt = beforeFlush.queuedPrompts[index];
       if (!desiredPrompt) return;
 
@@ -1763,7 +1927,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!tabId) {
         const welcome = state.welcomeTab;
         const trimmedWelcome = welcome.draft.trim();
-        const isBtwWelcome = /^\/btw(?:\s|$)/.test(trimmedWelcome);
+        const isBtwWelcome = !isAcp(welcome.harness) && /^\/btw(?:\s|$)/.test(trimmedWelcome);
         const previewPayload = serializeDraftForSend(
           welcome.segments,
           welcome.attachments,
@@ -1772,7 +1936,7 @@ export const useApp = create<AppState>((set, get) => {
         if (!isBtwWelcome && !previewPayload.text && previewPayload.images.length === 0) {
           return;
         }
-        if (!isBtwWelcome && !state.guard?.canLaunch) {
+        if (!isBtwWelcome && !canLaunchTab(state, welcome)) {
           return;
         }
         let targetCwd = welcome.cwd;
@@ -1795,7 +1959,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!tab || !tabId) return;
 
       const trimmedDraft = tab.draft.trim();
-      const btwMatch = trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
+      const btwMatch = isAcp(tab.harness) ? null : trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
       if (btwMatch) {
         const queryText = (btwMatch[1] ?? "").trim();
         set((current) => withTab(current, tabId, (t) => ({ ...t, draft: "", segments: [] })));
@@ -1816,7 +1980,11 @@ export const useApp = create<AppState>((set, get) => {
         tab.cwd,
       );
       if (!text && payloadImages.length === 0) return;
-      if (!state.guard?.canLaunch) return;
+      if (!canLaunchTab(state, tab)) return;
+      if (isAcp(tab.harness) && tab.chat.acp?.supportsImages === false && payloadImages.length > 0) {
+        get().showToast("此运行环境不支持图片", "warn");
+        return;
+      }
       if (
         tab.chat.status === "running" ||
         tab.chat.status === "starting" ||
@@ -1895,9 +2063,12 @@ export const useApp = create<AppState>((set, get) => {
         })),
       );
       try {
-        await bridge.sendUserMessage(tabId, text, payloadImages);
+        if (isAcp(tab.harness)) await bridge.acpPrompt(tabId, text, payloadImages);
+        else await bridge.sendUserMessage(tabId, text, payloadImages);
       } catch (error) {
-        notice(tabId, `消息未发出：${errorText(error)}`);
+        if (!(isAcp(tab.harness) && (error as { code?: string })?.code === "not_running")) {
+          notice(tabId, `消息未发出：${errorText(error)}`);
+        }
         dispatchLocal(tabId, { kind: "local_interrupt", active: false });
         dispatchLocal(tabId, { kind: "local_status", status: "idle" });
       }
@@ -1928,7 +2099,8 @@ export const useApp = create<AppState>((set, get) => {
       }
       dispatchLocal(tabId, { kind: "local_interrupt", active: true });
       try {
-        await bridge.interrupt(tabId);
+        if (tab && isAcp(tab.harness)) await bridge.acpCancel(tabId);
+        else await bridge.interrupt(tabId);
       } catch (error) {
         dispatchLocal(tabId, { kind: "local_interrupt", active: false });
         notice(tabId, `无法中断：${errorText(error)}`);
@@ -2091,7 +2263,10 @@ export const useApp = create<AppState>((set, get) => {
       if (patch.theme) applyTheme(patch.theme);
     },
 
-    setSettingsOpen: (open) => set({ settingsOpen: open }),
+    setSettingsOpen: (open) => {
+      set({ settingsOpen: open });
+      if (open) void get().refreshHarnessStatus();
+    },
 
     notify: (text, level = "error") => {
       const tabId = get().activeTabId;
@@ -2174,7 +2349,7 @@ export const useApp = create<AppState>((set, get) => {
         mainId = promotedId;
       }
       const mainTab = mainId ? get().tabs[mainId] : undefined;
-      if (!mainId || !mainTab) return;
+      if (!mainId || !mainTab || isAcp(mainTab.harness)) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
           const existingSideTab =
@@ -2336,7 +2511,7 @@ export const useApp = create<AppState>((set, get) => {
       const state = get();
       const mainId = tabId ?? state.activeTabId;
       const mainTab = mainId ? state.tabs[mainId] : undefined;
-      if (!mainId || !mainTab) return;
+      if (!mainId || !mainTab || isAcp(mainTab.harness)) return;
 
       let panel = state.sideChats[mainId];
       if (!panel || panel.threads.length === 0) {
@@ -2611,7 +2786,7 @@ export const useApp = create<AppState>((set, get) => {
     chooseLauncherEntry: (kind, tabId, launcherTabId) => {
       const mainId = tabId ?? get().activeTabId;
       const mainTab = mainId ? get().tabs[mainId] : undefined;
-      if (!mainId || !mainTab) return;
+      if (!mainId || !mainTab || (kind === "side_chat" && isAcp(mainTab.harness))) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
           const targetLauncher =
@@ -2920,6 +3095,8 @@ export const useApp = create<AppState>((set, get) => {
 
     generateCommitMessage: async (params) => {
       const state = get();
+      const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
+      if (sourceTab && isAcp(sourceTab.harness)) throw new Error("此运行环境不支持生成提交信息");
       if (!state.guard?.canLaunch) {
         throw new Error(
           state.guard?.reachable
@@ -3121,7 +3298,7 @@ export const useApp = create<AppState>((set, get) => {
 
     forkFromMessage: async (tabId, itemId) => {
       const tab = get().tabs[tabId];
-      if (!tab) return;
+      if (!tab || isAcp(tab.harness)) return;
 
       let cutIndex = tab.chat.items.length;
       let targetUuid: string | null = null;
@@ -3146,6 +3323,7 @@ export const useApp = create<AppState>((set, get) => {
           const forkedTab = makeTab(
             {
               id: newId,
+              harness: "claude",
               cwd,
               title: forkTitle,
               mode: tab.mode,
@@ -3189,6 +3367,7 @@ export const useApp = create<AppState>((set, get) => {
       const forkedTab = makeTab(
         {
           id: newId,
+          harness: "claude",
           cwd: tab.cwd,
           title: forkTitle,
           mode: tab.mode,
@@ -3208,7 +3387,7 @@ export const useApp = create<AppState>((set, get) => {
 
     recallMessage: async (tabId, itemId) => {
       const tab = get().tabs[tabId];
-      if (!tab) return;
+      if (!tab || isAcp(tab.harness)) return;
       const itemIndex = tab.chat.items.findIndex((item) => item.id === itemId);
       if (itemIndex < 0) return;
       const item = tab.chat.items[itemIndex];
@@ -3267,6 +3446,11 @@ export const useApp = create<AppState>((set, get) => {
       let failed = 0;
       for (const key of archived) {
         if (!get().workspace.archivedIds.includes(key)) continue;
+        const current = get();
+        const tab = Object.values(current.tabs).find((item) => item.id === key || item.chat.sessionId === key);
+        const session = current.sessions.find((item) => item.id === key);
+        if (!tab && !session) continue;
+        if (tab?.harness === "antigravity" || session?.harness === "antigravity") continue;
         const ok = await deleteArchivedOne(key, true);
         if (ok) deleted += 1;
         else failed += 1;
@@ -3309,7 +3493,8 @@ export const useApp = create<AppState>((set, get) => {
       const sessionId =
         matchingTab?.chat.sessionId ??
         (state.sessions.some((s) => s.id === key) ? key : (!key.startsWith("tab-") ? key : null));
-      if (sessionId && trimmed) {
+      const harness = matchingTab?.harness ?? state.sessions.find((s) => s.id === sessionId)?.harness;
+      if (sessionId && trimmed && harness !== "antigravity") {
         void bridge.renameSession(sessionId, trimmed).then(() => {
           scheduleSessionRefresh();
         }).catch(() => undefined);
@@ -3347,14 +3532,14 @@ export const useApp = create<AppState>((set, get) => {
 // Model-source switches stop every live claude; the sessions stay and resume on the next send.
 async function stopLiveTabs(): Promise<string[]> {
   const state = useApp.getState();
-  const liveMain = liveTabs(state);
+  const liveMain = liveTabs(state).filter((tab) => !isAcp(tab.harness));
   const stoppedIds = new Set(liveMain.map((tab) => tab.id));
 
   for (const tab of liveMain) {
     await state.stopProcess(tab.id);
   }
   for (const [mainId, panel] of Object.entries(state.sideChats)) {
-    if (!stoppedIds.has(mainId) && panel.threads.some((t) => t.live)) {
+    if (!isAcp(state.tabs[mainId]?.harness ?? "claude") && !stoppedIds.has(mainId) && panel.threads.some((t) => t.live)) {
       await state.stopProcess(mainId);
     }
   }
@@ -3380,11 +3565,15 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
     await bridge.stopSession(idle.id);
     useApp.setState((s) => withTab(s, idle.id, (t) => ({ ...t, live: false })));
   }
-  dispatchLocal(tabId, { kind: "local_mode", mode: tab.mode });
+  if (isAcp(tab.harness) && tab.chat.sessionId) dispatchLocal(tabId, { kind: "local_acp_replay" });
+  if (!isAcp(tab.harness)) dispatchLocal(tabId, { kind: "local_mode", mode: tab.mode });
   dispatchLocal(tabId, { kind: "local_status", status: "starting" });
   useApp.setState((s) => withTab(s, tabId, (t) => ({ ...t, live: true })));
   try {
-    await bridge.startSession({
+    if (isAcp(tab.harness)) {
+      await bridge.acpStart({ tabId, harness: tab.harness, cwd: tab.cwd, resumeSessionId: tab.chat.sessionId ?? null,
+        initialConfig: Object.entries(tab.acpConfig).map(([configId, value]) => ({ configId, value })) });
+    } else await bridge.startSession({
       tabId,
       cwd: tab.cwd,
       model: tab.model === "default" ? null : tab.model,
@@ -3398,10 +3587,16 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
     return true;
   } catch (error) {
     restoreInjectedPromptsToQueue(tabId);
-    useApp.setState((s) => withTab(s, tabId, (t) => ({ ...t, live: false })));
+    useApp.setState((s) => withTab(s, tabId, (t) => {
+      if (!isAcp(t.harness) || !t.chat.acp?.replay) return { ...t, live: false };
+      const { replay: _replay, ...acp } = t.chat.acp;
+      return { ...t, live: false, chat: { ...t.chat, acp } };
+    }));
     dispatchLocal(tabId, { kind: "local_interrupt", active: false });
     dispatchLocal(tabId, { kind: "local_status", status: "idle" });
-    notice(tabId, startFailureText(error));
+    notice(tabId, isAcp(tab.harness)
+      ? ((error as { code?: string })?.code === "harness_missing" ? errorText(error) : `无法启动 ${harnessLabel(tab.harness)}：${errorText(error)}`)
+      : startFailureText(error));
     return false;
   }
 }
@@ -3429,7 +3624,7 @@ async function sendQueuedPrompt(
   const tab = state.tabs[tabId];
   if (!tab) return;
   if (
-    !state.guard?.canLaunch ||
+    !canLaunchTab(state, tab) ||
     tab.chat.status === "running" ||
     tab.chat.status === "starting" ||
     tab.chat.pending.length > 0 ||
@@ -3480,7 +3675,8 @@ async function sendQueuedPrompt(
     })),
   );
   try {
-    await bridge.sendUserMessage(tabId, prompt, []);
+    if (isAcp(tab.harness)) await bridge.acpPrompt(tabId, prompt, []);
+    else await bridge.sendUserMessage(tabId, prompt, []);
   } catch (error) {
     notice(tabId, `排队消息未发出：${errorText(error)}`);
     dispatchLocal(tabId, { kind: "local_interrupt", active: false });

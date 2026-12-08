@@ -28,6 +28,14 @@ function Svg({
   );
 }
 
+export function IconHarnessClaude(props: IconProps) {
+  return <Svg {...props}><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4" /></Svg>;
+}
+
+export function IconHarnessAntigravity(props: IconProps) {
+  return <Svg {...props}><path d="m4 18 8-8 8 8" /><circle cx="12" cy="5" r="1.4" /></Svg>;
+}
+
 export function IconPlus(props: IconProps) {
   return (
     <Svg {...props}>

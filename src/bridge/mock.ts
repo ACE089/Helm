@@ -5,6 +5,7 @@ import planTurn from "../fixtures/mock-claude/plan.ndjson?raw";
 import authTurn from "../fixtures/mock-claude/auth.ndjson?raw";
 import titledHistory from "../../src-tauri/tests/fixtures/history/projects/-Users-demo-app/titled.jsonl?raw";
 import type {
+  AcpConfigOption,
   AuthStatus,
   Bridge,
   ExtensionsSnapshot,
@@ -65,6 +66,7 @@ const openGuard: GuardStatus = {
 
 const sampleSessions: SessionSummary[] = [
   {
+    harness: "claude",
     id: "mock-a",
     path: "/mock/a.jsonl",
     cwd: "/Users/demo/claude-guard",
@@ -73,6 +75,7 @@ const sampleSessions: SessionSummary[] = [
     modifiedAtMs: Date.now() - 3 * 60_000,
   },
   {
+    harness: "claude",
     id: "titled",
     path: "/mock/titled.jsonl",
     cwd: "/Users/demo/app",
@@ -81,6 +84,7 @@ const sampleSessions: SessionSummary[] = [
     modifiedAtMs: Date.now() - 2 * 3600_000,
   },
   {
+    harness: "claude",
     id: "mock-c",
     path: "/mock/c.jsonl",
     cwd: "/Users/demo/notes",
@@ -653,6 +657,29 @@ export function createMockBridge(scenario: string): Bridge {
   const emit = (tabId: string, event: SessionEvent) => {
     for (const handler of sessionHandlers) handler({ tabId, event });
   };
+
+  interface MockAcpState {
+    ready: Promise<void>;
+    config: AcpConfigOption[];
+    generation: number;
+    active: boolean;
+    permission?: { id: string; resolve: (value: string | null) => void };
+  }
+  const acpRuns = new Map<string, MockAcpState>();
+  let acpPermissionSeq = 0;
+  const acpOptions = (): AcpConfigOption[] => [
+    { id: "model", name: "模型", category: "model", type: "select", currentValue: "gemini-neon", options: [
+      { value: "gemini-neon", name: "Gemini 4 Neon" }, { value: "gemini-carbon", name: "Gemini 4 Carbon" }, { value: "claude-sonnet", name: "Claude Sonnet 5.5" },
+    ] },
+    { id: "thought_level", name: "思考程度", category: "thought_level", type: "select", currentValue: "high", options: [
+      { value: "low", name: "Low" }, { value: "medium", name: "Medium" }, { value: "high", name: "High" }, { value: "xhigh", name: "Xhigh" },
+    ] },
+    { id: "mode", name: "模式", category: "mode", type: "select", currentValue: "default", options: [
+      { value: "default", name: "Default" }, { value: "accept-edits", name: "Accept edits" }, { value: "auto", name: "Auto" }, { value: "plan", name: "Plan" },
+    ] },
+  ];
+  const acpUpdate = (tabId: string, update: Record<string, unknown>) => emit(tabId, { kind: "acp_update", update });
+  const acpChunk = (tabId: string, kind: string, text: string) => acpUpdate(tabId, { sessionUpdate: kind, content: { type: "text", text } });
 
   const guard: GuardStatus =
     scenario === "guard-down"
@@ -1604,6 +1631,100 @@ export function createMockBridge(scenario: string): Bridge {
   };
 
   return {
+    harnessStatus: async (harness) => ({ id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" }),
+    acpStart: async (args) => {
+      const config = acpOptions().map((option) => {
+        const choice = args.initialConfig.find((item) => item.configId === option.id && option.options.some((candidate) => candidate.value === item.value));
+        return choice ? { ...option, currentValue: choice.value } : option;
+      });
+      const state: MockAcpState = { ready: Promise.resolve(), config, generation: 0, active: false };
+      acpRuns.set(args.tabId, state);
+      state.ready = (async () => {
+        if (args.resumeSessionId) {
+          acpChunk(args.tabId, "user_message_chunk", "请概述这个项目");
+          acpChunk(args.tabId, "agent_thought_chunk", "先查看项目结构。");
+          acpChunk(args.tabId, "agent_message_chunk", "这是一个示例项目，可以继续提问。");
+        }
+        await delay(300);
+        if (acpRuns.get(args.tabId) !== state) return;
+        emit(args.tabId, { kind: "acp_ready", sessionId: args.resumeSessionId ?? `agy-${args.tabId}`, loaded: Boolean(args.resumeSessionId), agentName: "Antigravity", agentVersion: "1.5.21", configOptions: state.config, supportsImages: true });
+        acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: [
+          { name: "goal", description: "设置目标" }, { name: "compact", description: "压缩上下文" }, { name: "plan", description: "规划任务" },
+        ] });
+        acpUpdate(args.tabId, { sessionUpdate: "usage_update", used: 0, size: 1048576 });
+      })();
+    },
+    acpPrompt: async (tabId, text) => {
+      const state = acpRuns.get(tabId);
+      if (!state) throw { code: "not_running", message: "session is not running" };
+      await state.ready;
+      if (acpRuns.get(tabId) !== state) throw { code: "not_running", message: "session is not running" };
+      if (state.active) throw { code: "busy", message: "上一轮还在进行" };
+      state.active = true;
+      const generation = ++state.generation;
+      const current = () => acpRuns.get(tabId) === state && state.generation === generation;
+      void (async () => {
+        acpChunk(tabId, "agent_thought_chunk", "让我想一想。");
+        await delay(130);
+        if (!current()) return;
+        acpChunk(tabId, "agent_message_chunk", "我会根据你的要求");
+        await delay(130);
+        if (!current()) return;
+        acpChunk(tabId, "agent_message_chunk", "处理这个任务。");
+        if (text.includes("edit") || text.includes("run")) {
+          const edit = text.includes("edit");
+          const call = edit
+            ? { toolCallId: `mock-tool-${generation}`, name: "write_file", kind: "edit", title: "更新示例文件", status: "in_progress", locations: [{ path: "/Users/demo/app/example.ts" }], rawInput: { Path: "/Users/demo/app/example.ts", Content: "export const ready = true;\n" }, content: [{ type: "diff", path: "/Users/demo/app/example.ts", newText: "export const ready = true;\n" }] }
+            : { toolCallId: `mock-tool-${generation}`, name: "run_command", kind: "execute", title: "查看项目", status: "in_progress", rawInput: { CommandLine: "ls -la", toolSummary: "查看项目文件" } };
+          acpUpdate(tabId, { sessionUpdate: "tool_call", ...call });
+          await delay(130);
+          if (!current()) return;
+          const requestId = `acp-perm-${++acpPermissionSeq}`;
+          const decision = new Promise<string | null>((resolve) => { state.permission = { id: requestId, resolve }; });
+          emit(tabId, { kind: "acp_permission", requestId, toolCall: call, options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ] });
+          const selected = await decision;
+          if (!current()) return;
+          acpUpdate(tabId, { sessionUpdate: "tool_call_update", ...call, status: selected === "allow" ? "completed" : "failed", rawOutput: selected === "allow" ? "完成" : "user denied permission" });
+        }
+        await delay(130);
+        if (!current()) return;
+        acpUpdate(tabId, { sessionUpdate: "usage_update", used: 12480, size: 1048576 });
+        state.active = false;
+        emit(tabId, { kind: "acp_turn_end", stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 45, cachedReadTokens: 0 } });
+      })();
+    },
+    acpRespondPermission: async (tabId, requestId, optionId) => {
+      const state = acpRuns.get(tabId);
+      if (!state?.permission || state.permission.id !== requestId) throw { code: "unknown_request", message: "请求不存在" };
+      state.permission.resolve(optionId);
+      delete state.permission;
+    },
+    acpSetConfig: async (tabId, configId, value) => {
+      const state = acpRuns.get(tabId);
+      if (!state) throw { code: "not_running", message: "session is not running" };
+      state.config = state.config.map((option) => option.id === configId ? { ...option, currentValue: value } : option);
+      emit(tabId, { kind: "acp_config", configOptions: state.config });
+    },
+    acpCancel: async (tabId) => {
+      const state = acpRuns.get(tabId);
+      if (!state) throw { code: "not_running", message: "session is not running" };
+      state.generation += 1;
+      if (state.permission) {
+        emit(tabId, { kind: "permission_cancelled", requestId: state.permission.id });
+        state.permission.resolve(null);
+        delete state.permission;
+      }
+      if (state.active) {
+        state.active = false;
+        emit(tabId, { kind: "acp_turn_end", stopReason: "cancelled", usage: null });
+      }
+    },
+    acpListSessions: async () => [
+      { sessionId: "agy-demo-1", cwd: "/Users/demo/app", title: "项目探索", updatedAt: new Date(Date.now() - 120_000).toISOString() },
+      { sessionId: "agy-demo-2", cwd: "/Users/demo/notes", title: "整理笔记", updatedAt: null },
+    ],
     guardStatus: async () => guard,
     openGuardApp: async () => undefined,
     guardLoginTerminal: async () => undefined,
@@ -1750,6 +1871,13 @@ export function createMockBridge(scenario: string): Bridge {
       return reqId;
     },
     stopSession: async (tabId) => {
+      const acp = acpRuns.get(tabId);
+      if (acp) {
+        acp.generation += 1;
+        acp.permission?.resolve(null);
+        acpRuns.delete(tabId);
+        return;
+      }
       const state = running.get(tabId);
       if (state) {
         state.stopped = true;

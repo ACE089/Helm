@@ -431,6 +431,7 @@ export function MessageList({ tab }: { tab: TabState }) {
                     item={entry.item}
                     tabId={tab.id}
                     tabRunning={tabRunning}
+                    allowRecall={tab.harness === "claude"}
                   />
                 );
               }
@@ -442,6 +443,7 @@ export function MessageList({ tab }: { tab: TabState }) {
                   key={entry.id}
                   group={entry}
                   tabId={tab.id}
+                  allowFork={tab.harness === "claude"}
                   isLatestCompletedTurn={entry.id === lastCompletedTurnId}
                   turnActivity={entry.isLive ? turnActivity : null}
                   turnStartedAt={turnStartedAt}
@@ -480,10 +482,12 @@ const UserItemView = memo(function UserItemView({
   item,
   tabId,
   tabRunning,
+  allowRecall,
 }: {
   item: Extract<Item, { kind: "user" }>;
   tabId: string;
   tabRunning: boolean;
+  allowRecall: boolean;
 }) {
   const { recallMessage } = useApp.getState();
   const imageIds = new Set(item.images.map((img) => img.id));
@@ -538,7 +542,7 @@ const UserItemView = memo(function UserItemView({
       <div className="flex items-center gap-1 text-[11.5px] text-muted opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
         {timeLabel && <span className="px-1 font-mono text-[11px] text-subtle">{timeLabel}</span>}
         {copyText && <CopyButton text={copyText} title="复制" />}
-        <button
+        {allowRecall && <button
           type="button"
           disabled={tabRunning}
           onClick={() => void recallMessage(tabId, item.id)}
@@ -547,7 +551,7 @@ const UserItemView = memo(function UserItemView({
           className="inline-flex items-center justify-center rounded-md px-1.5 py-1 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:hover:bg-transparent disabled:hover:text-muted"
         >
           <IconUndo size={13} />
-        </button>
+        </button>}
       </div>
     </div>
   );
@@ -638,12 +642,14 @@ function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
   tabId,
+  allowFork,
   isLatestCompletedTurn,
   turnActivity,
   turnStartedAt,
 }: {
   group: AssistantTurnGroup;
   tabId: string;
+  allowFork: boolean;
   isLatestCompletedTurn: boolean;
   turnActivity: TurnActivity | null;
   turnStartedAt: number;
@@ -836,7 +842,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
           }`}
         >
           {copyText && <CopyButton text={copyText} title="复制回复" />}
-          {group.lastAssistant && (
+          {allowFork && group.lastAssistant && (
             <button
               type="button"
               onClick={() => void forkFromMessage(tabId, group.lastAssistant!.id)}

@@ -242,17 +242,8 @@ impl SessionManager {
         let pids: Vec<u32> = tabs.iter().filter_map(|tab| tab.pid).collect();
         for tab in &tabs {
             tab.shared.stopped_by_host.store(true, Ordering::SeqCst);
-            if let Some(pid) = tab.pid {
-                signal(pid, "TERM");
-            }
         }
-        let deadline = Instant::now() + TERMINATE_GRACE;
-        while Instant::now() < deadline && pids.iter().any(|pid| process_exists(*pid)) {
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        for pid in pids.iter().filter(|pid| process_exists(**pid)) {
-            signal(*pid, "KILL");
-        }
+        terminate_pids(&pids);
     }
 
     fn live(&self, tab_id: &str) -> Result<Arc<TabShared>, SessionError> {
@@ -270,6 +261,10 @@ fn terminate(tab: &Tab) {
     let Some(pid) = tab.pid else {
         return;
     };
+    terminate_pid(pid);
+}
+
+pub(crate) fn terminate_pid(pid: u32) {
     signal(pid, "TERM");
     std::thread::spawn(move || {
         std::thread::sleep(TERMINATE_GRACE);
@@ -277,6 +272,19 @@ fn terminate(tab: &Tab) {
             signal(pid, "KILL");
         }
     });
+}
+
+pub(crate) fn terminate_pids(pids: &[u32]) {
+    for pid in pids {
+        signal(*pid, "TERM");
+    }
+    let deadline = Instant::now() + TERMINATE_GRACE;
+    while Instant::now() < deadline && pids.iter().any(|pid| process_exists(*pid)) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    for pid in pids.iter().filter(|pid| process_exists(**pid)) {
+        signal(*pid, "KILL");
+    }
 }
 
 fn guarded_sink(sink: EventSink, shared: Arc<TabShared>) -> EventSink {
@@ -376,7 +384,7 @@ async fn read_stderr(stderr: ChildStderr, tab_id: String, sink: EventSink) {
     }
 }
 
-fn signal(pid: u32, name: &str) -> bool {
+pub(crate) fn signal(pid: u32, name: &str) -> bool {
     std::process::Command::new("/bin/kill")
         .arg(format!("-{name}"))
         .arg(pid.to_string())
@@ -387,6 +395,6 @@ fn signal(pid: u32, name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn process_exists(pid: u32) -> bool {
+pub(crate) fn process_exists(pid: u32) -> bool {
     signal(pid, "0")
 }

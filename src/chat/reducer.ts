@@ -1,4 +1,6 @@
 import type { SessionEvent, UiMode } from "../bridge/types";
+import { harnessLabel } from "../harness";
+import { reduceAcpEvent } from "./acp-reducer";
 import type { Block, ChatState, ContextUsage, Item, LocalAction, RateLimitWindow, SessionUsage, SubagentEntry, UserImage } from "./types";
 
 export type ChatEvent = SessionEvent | LocalAction;
@@ -69,6 +71,7 @@ export const EMPTY_SESSION_USAGE: SessionUsage = {
 
 export function createChatState(overrides: Partial<ChatState> = {}): ChatState {
   return {
+    harness: "claude",
     items: [],
     status: "idle",
     cliMode: "default",
@@ -93,6 +96,15 @@ export function toUiMode(permissionMode: unknown): UiMode {
 
 export function reduceChat(state: ChatState, event: ChatEvent, now: number): ChatState {
   switch (event.kind) {
+    case "acp_ready":
+    case "acp_update":
+    case "acp_config":
+    case "acp_permission":
+    case "acp_turn_end":
+    case "acp_error":
+      return reduceAcpEvent(state, event, now);
+    case "local_acp_replay":
+      return reduceAcpEvent(state, event, now);
     case "cli":
       return reduceCliMessage(state, event.value, now);
     case "init":
@@ -142,11 +154,14 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
         syntheticInterruptedTurnEndId: null,
         items: settleItems(state.items, "interrupted", now),
       };
+      if (state.harness !== "claude" && (event.code === null || event.code === 0) && state.status !== "running") {
+        return exited;
+      }
       return appendItem(exited, (id) => ({
         kind: "notice",
         id,
         level: "warn",
-        text: `Claude 进程已退出（退出码 ${event.code ?? "未知"}）`,
+        text: `${harnessLabel(state.harness)} 进程已退出（退出码 ${event.code ?? "未知"}）`,
         ...(detail ? { detail } : {}),
       }));
     }

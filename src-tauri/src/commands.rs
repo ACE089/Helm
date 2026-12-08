@@ -9,7 +9,9 @@ use serde_json::Value;
 use tauri::State;
 use tokio::sync::OnceCell;
 
+use crate::acp::{self, AcpConfigChoice, AcpManager, AcpSessionInfo, AcpStartArgs};
 use crate::cli_env::{build_child_env, cli_command, effective_claude_bin, read_login_path};
+use crate::harness::{self, AcpLaunch};
 use crate::extensions::{self, ExtensionsSnapshot};
 use crate::external_links::{is_web_url, needs_guarded_browser};
 use crate::git_ops::{
@@ -39,8 +41,10 @@ const CLIENT_NAME: &str = "claude-helm";
 pub struct AppState {
     pub guard: GuardClient,
     pub sessions: SessionManager,
+    pub acp: AcpManager,
     pub status: Mutex<Option<GuardStatus>>,
     pub login_path: OnceCell<Option<String>>,
+    pub login_env: OnceCell<Option<HashMap<String, String>>>,
     pub base_env: HashMap<String, String>,
     pub projects_root: PathBuf,
     pub provider: ProviderStore,
@@ -359,6 +363,115 @@ pub async fn interrupt(state: State<'_, AppState>, tab_id: String) -> Result<Str
 #[tauri::command]
 pub fn stop_session(state: State<'_, AppState>, tab_id: String) {
     state.sessions.stop(&tab_id);
+    state.acp.stop(&tab_id);
+}
+
+async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, CommandError> {
+    let spec = harness::acp_harness(id).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let shell = state.base_env.get("SHELL").cloned().unwrap_or_else(|| "/bin/zsh".into());
+    let login = state.login_env.get_or_init(|| async { harness::read_login_env(&shell).await }).await;
+    let env = harness::user_env(&state.base_env, login.as_ref());
+    #[cfg(debug_assertions)]
+    let override_bin = std::env::var_os("HELM_ACP_BIN_ANTIGRAVITY").map(PathBuf::from);
+    #[cfg(not(debug_assertions))]
+    let override_bin: Option<PathBuf> = None;
+    let bin = match override_bin {
+        Some(path) if path.is_file() => Some(path),
+        Some(_) => None,
+        None => harness::find_in_path(spec.bin_name, env.get("PATH").map(String::as_str).unwrap_or("")),
+    }.ok_or_else(|| CommandError::new("harness_missing", spec.install_hint))?;
+    Ok(AcpLaunch { bin, args: spec.acp_args.iter().map(|s| s.to_string()).collect(), env })
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessStatus {
+    id: String,
+    label: String,
+    installed: bool,
+    bin_path: Option<String>,
+    version: Option<String>,
+}
+
+fn version_in_output(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_digit() { continue; }
+        let mut pos = start;
+        let mut valid = true;
+        for part in 0..3 {
+            let first = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() { pos += 1; }
+            if pos == first { valid = false; break; }
+            if part < 2 {
+                if bytes.get(pos) != Some(&b'.') { valid = false; break; }
+                pos += 1;
+            }
+        }
+        if valid {
+            while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() { pos += 1; }
+            return Some(String::from_utf8_lossy(&bytes[start..pos]).into_owned());
+        }
+    }
+    text.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+#[tauri::command]
+pub async fn harness_status(state: State<'_, AppState>, harness: String) -> Result<HarnessStatus, CommandError> {
+    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let launch = match acp_launch(&state, &harness).await {
+        Ok(launch) => launch,
+        Err(error) if error.code == "harness_missing" => {
+            return Ok(HarnessStatus { id: spec.id.into(), label: spec.label.into(), installed: false, bin_path: None, version: None });
+        }
+        Err(error) => return Err(error),
+    };
+    let result = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(&launch.bin)
+        .arg("--version").env_clear().envs(&launch.env).stdin(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true).output()).await;
+    let version = result.ok().and_then(Result::ok).filter(|o| o.status.success())
+        .and_then(|o| version_in_output(&String::from_utf8_lossy(&o.stdout)));
+    Ok(HarnessStatus {
+        id: spec.id.into(), label: spec.label.into(), installed: true,
+        bin_path: Some(launch.bin.to_string_lossy().into_owned()), version,
+    })
+}
+
+#[tauri::command]
+pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, initial_config: Vec<AcpConfigChoice>) -> Result<(), CommandError> {
+    if !Path::new(&cwd).is_dir() {
+        return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
+    }
+    let launch = acp_launch(&state, &harness).await?;
+    state.acp.start(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, initial_config }, &launch).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_prompt(state: State<'_, AppState>, tab_id: String, text: String, images: Vec<ImagePayload>) -> Result<(), CommandError> {
+    let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data }).collect();
+    state.acp.prompt(&tab_id, &text, &images).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_respond_permission(state: State<'_, AppState>, tab_id: String, request_id: String, option_id: Option<String>) -> Result<(), CommandError> {
+    state.acp.respond_permission(&tab_id, &request_id, option_id.as_deref()).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_set_config(state: State<'_, AppState>, tab_id: String, config_id: String, value: String) -> Result<(), CommandError> {
+    state.acp.set_config(&tab_id, &config_id, &value).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_cancel(state: State<'_, AppState>, tab_id: String) -> Result<(), CommandError> {
+    state.acp.cancel(&tab_id).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_list_sessions(state: State<'_, AppState>, harness: String) -> Result<Vec<AcpSessionInfo>, CommandError> {
+    let launch = acp_launch(&state, &harness).await?;
+    let cwd = dirs::home_dir().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("/tmp"));
+    acp::list_sessions(&launch, &cwd).await.map_err(CommandError::from)
 }
 
 #[tauri::command]

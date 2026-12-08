@@ -1,3 +1,5 @@
+import type { HarnessId } from "../harness";
+
 export type UiMode = "default" | "auto" | "acceptEdits" | "plan" | "bypass";
 
 export interface GuardStatus {
@@ -16,6 +18,7 @@ export interface GuardStatus {
 }
 
 export interface SessionSummary {
+  harness: HarnessId;
   id: string;
   path: string;
   cwd: string;
@@ -124,6 +127,12 @@ export interface PermissionRequestEvent {
 }
 
 export type SessionEvent =
+  | { kind: "acp_ready"; sessionId: string; loaded: boolean; agentName: string | null; agentVersion: string | null; configOptions: AcpConfigOption[]; supportsImages: boolean }
+  | { kind: "acp_update"; update: unknown }
+  | { kind: "acp_config"; configOptions: AcpConfigOption[] }
+  | { kind: "acp_permission"; requestId: string; toolCall: unknown; options: unknown }
+  | { kind: "acp_turn_end"; stopReason: string; usage: unknown | null }
+  | { kind: "acp_error"; during: "start" | "prompt" | "config"; code: number | null; message: string; authRequired: boolean }
   | { kind: "cli"; value: Record<string, unknown> }
   | { kind: "init"; response: InitResponse }
   | ({ kind: "permission_request" } & PermissionRequestEvent)
@@ -131,6 +140,35 @@ export type SessionEvent =
   | { kind: "control_error"; requestId: string | null; error: string }
   | { kind: "stderr"; line: string }
   | { kind: "exit"; code: number | null };
+
+export interface AcpConfigOption {
+  id: string;
+  name: string;
+  category?: string | null;
+  type?: string;
+  currentValue: string;
+  options: { value: string; name: string; description?: string | null }[];
+}
+
+export interface AcpConfigChoice {
+  configId: string;
+  value: string;
+}
+
+export interface AcpSessionInfo {
+  sessionId: string;
+  cwd: string;
+  title: string;
+  updatedAt: string | null;
+}
+
+export interface HarnessStatus {
+  id: string;
+  label: string;
+  installed: boolean;
+  binPath: string | null;
+  version: string | null;
+}
 
 export interface SessionEventPayload {
   tabId: string;
@@ -391,6 +429,13 @@ export interface WorktreeRemoveResult {
 }
 
 export interface Bridge {
+  harnessStatus(harness: string): Promise<HarnessStatus>;
+  acpStart(args: { tabId: string; harness: string; cwd: string; resumeSessionId: string | null; initialConfig: AcpConfigChoice[] }): Promise<void>;
+  acpPrompt(tabId: string, text: string, images: ImagePayload[]): Promise<void>;
+  acpRespondPermission(tabId: string, requestId: string, optionId: string | null): Promise<void>;
+  acpSetConfig(tabId: string, configId: string, value: string): Promise<void>;
+  acpCancel(tabId: string): Promise<void>;
+  acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
   guardStatus(): Promise<GuardStatus>;
   openGuardApp(): Promise<void>;
   guardLoginTerminal(cwd: string): Promise<void>;

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useApp, type RightWorkbenchTab, type TabState } from "../app-store";
+import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import {
   IconFileDiff,
@@ -288,7 +289,8 @@ export function RightWorkbenchPane({
         {/* Right Controls */}
         {fullscreen ? (
           <div className="flex shrink-0 items-center gap-2">
-            <GuardPill guard={guard} leaseRemaining={leaseRemaining} />
+            {isAcp(tab.harness) ? <span className="px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
+              : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
             <button
               type="button"
               onClick={() => setRightPanelFullscreen(false, tab.id)}
@@ -322,7 +324,7 @@ export function RightWorkbenchPane({
           </div>
         )}
 
-        {fullscreen && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
+        {fullscreen && !isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
       </div>
 
       {/* Body */}
@@ -337,6 +339,7 @@ export function RightWorkbenchPane({
       ) : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
+          allowSideChat={tab.harness === "claude"}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
@@ -356,6 +359,7 @@ export function RightWorkbenchPane({
 
 function LauncherView({
   tabId,
+  allowSideChat,
   launcherTabId,
   fullscreen,
   onChoose,
@@ -363,6 +367,7 @@ function LauncherView({
   onToggleFullscreen,
 }: {
   tabId: string;
+  allowSideChat: boolean;
   launcherTabId: string;
   fullscreen: boolean;
   onChoose: (kind: "review" | "side_chat") => void;
@@ -381,14 +386,15 @@ function LauncherView({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return LAUNCHER_ENTRIES;
-    return LAUNCHER_ENTRIES.filter(
+    const entries = allowSideChat ? LAUNCHER_ENTRIES : LAUNCHER_ENTRIES.filter((entry) => entry.kind !== "side_chat");
+    if (!q) return entries;
+    return entries.filter(
       (entry) =>
         entry.title.toLowerCase().includes(q) ||
         entry.subtitle.toLowerCase().includes(q) ||
         entry.keywords.toLowerCase().includes(q),
     );
-  }, [query]);
+  }, [query, allowSideChat]);
 
   useEffect(() => {
     if (selectedIndex >= filtered.length) {

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { bridge } from "../bridge";
 import type { SessionSummary } from "../bridge/types";
 import { useApp, type TabState } from "../app-store";
+import { harnessLabel, isAcp, type HarnessId } from "../harness";
 import { relativeTime } from "../format";
 import type { SidebarSort, SidebarTab, SidebarView, WorkspaceMeta } from "../settings";
 import { nestWorktreeSpaces } from "../worktree/worktree-form";
@@ -15,6 +16,8 @@ import {
   IconFolderPlus,
   IconFork,
   IconGitBranch,
+  IconHarnessClaude,
+  IconHarnessAntigravity,
   IconLayers,
   IconList,
   IconMoreHorizontal,
@@ -32,6 +35,7 @@ import { useNow } from "./use-now";
 type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
 
 interface Entry {
+  harness: HarnessId;
   key: string;
   title: string;
   cwd: string;
@@ -106,10 +110,11 @@ function buildEntries(
       "新会话";
     const status = resolveStatus(tab);
     const time =
-      tab && (status === "running" || status === "pending")
+      summary.modifiedAtMs === 0 ? 0 : tab && (status === "running" || status === "pending")
         ? Math.max(summary.modifiedAtMs, tab.lastActiveAt)
         : summary.modifiedAtMs;
     result.push({
+      harness: summary.harness,
       key,
       title,
       cwd: summary.cwd,
@@ -134,6 +139,7 @@ function buildEntries(
       firstUserText(tab) ??
       "新会话";
     result.push({
+      harness: tab.harness,
       key,
       title,
       cwd: tab.cwd,
@@ -158,6 +164,7 @@ function sortEntries(entries: Entry[], sort: SidebarSort, manualOrder: string[])
   const indexByKey = new Map<string, number>();
   manualOrder.forEach((key, idx) => indexByKey.set(key, idx));
   return [...entries].sort((a, b) => {
+    if ((a.time === 0) !== (b.time === 0)) return a.time === 0 ? 1 : -1;
     const ia = indexByKey.get(a.key);
     const ib = indexByKey.get(b.key);
     if (ia !== undefined && ib !== undefined) return ia - ib;
@@ -223,6 +230,7 @@ interface SessionRowProps {
   menuOpen: boolean;
   draggable: boolean;
   now: number;
+  showHarness: boolean;
   onSelect: () => void;
   onTogglePin: () => void;
   onRequestDelete?: () => void;
@@ -242,6 +250,7 @@ function SessionRow({
   menuOpen,
   draggable,
   now,
+  showHarness,
   onSelect,
   onTogglePin,
   onRequestDelete,
@@ -396,9 +405,10 @@ function SessionRow({
           }`}
         >
           {entry.pinned && <IconPin size={11} className="text-muted/80" />}
-          <span className="font-mono text-[11px] text-subtle">
+          {showHarness && (entry.harness === "claude" ? <IconHarnessClaude size={11} className="text-subtle" /> : <IconHarnessAntigravity size={11} className="text-subtle" />)}
+          {entry.time !== 0 && <span className="font-mono text-[11px] text-subtle">
             {relativeTime(entry.time, now)}
-          </span>
+          </span>}
         </div>
       )}
     </div>
@@ -415,6 +425,7 @@ export function Sidebar() {
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
   const activeTabId = useApp((state) => state.activeTabId);
+  const welcomeHarness = useApp((state) => state.welcomeTab.harness);
   const guard = useApp((state) => state.guard);
   const recentProjects = useApp((state) => state.recentProjects);
   const workspace = useApp((state) => state.workspace);
@@ -463,6 +474,8 @@ export function Sidebar() {
     () => buildEntries(sessions, tabValues, workspace),
     [sessions, tabValues, workspace],
   );
+  const showHarness = new Set(allEntries.map((entry) => entry.harness)).size > 1;
+  const currentHarness = activeTabId ? tabs[activeTabId]?.harness ?? welcomeHarness : welcomeHarness;
 
   const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
   const allProjects = useMemo(() => {
@@ -498,9 +511,10 @@ export function Sidebar() {
     [allEntries, filter],
   );
   const totalArchivedCount = useMemo(
-    () => allEntries.filter((entry) => entry.archived).length,
+    () => allEntries.filter((entry) => entry.archived && !isAcp(entry.harness)).length,
     [allEntries],
   );
+  const hasAcpArchived = allEntries.some((entry) => entry.archived && isAcp(entry.harness));
 
   const pinnedActiveEntries = useMemo(
     () => sortEntries(activeEntries.filter((e) => e.pinned), workspace.sidebarSort, workspace.manualOrder),
@@ -824,10 +838,11 @@ export function Sidebar() {
         menuOpen={rowMenu?.entry.key === entry.key}
         draggable={workspace.sidebarSort === "manual"}
         now={now}
+        showHarness={showHarness}
         onSelect={() => handleSelectEntry(entry)}
         onTogglePin={() => togglePin(entry.key)}
         onRequestDelete={
-          workspace.sidebarTab === "archived" && entry.archived
+          workspace.sidebarTab === "archived" && entry.archived && !isAcp(entry.harness)
             ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title })
             : undefined
         }
@@ -1210,7 +1225,7 @@ export function Sidebar() {
                     className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:bg-danger/10 hover:text-danger"
                   >
                     <IconTrash size={11.5} />
-                    <span>清空已归档</span>
+                    <span>{hasAcpArchived ? "清空已归档 Claude 会话" : "清空已归档"}</span>
                   </button>
                 )}
               </div>
@@ -1410,7 +1425,7 @@ export function Sidebar() {
             <span>{rowMenu.entry.archived ? "取消归档" : "归档会话"}</span>
           </button>
 
-          {rowMenu.entry.archived && (
+          {rowMenu.entry.archived && !isAcp(rowMenu.entry.harness) && (
             <button
               type="button"
               onClick={() => {
@@ -1438,7 +1453,7 @@ export function Sidebar() {
             <span>重命名</span>
           </button>
 
-          {rowMenu.entry.tabId && (
+          {rowMenu.entry.tabId && !isAcp(rowMenu.entry.harness) && (
             <button
               type="button"
               onClick={() => {
@@ -1522,18 +1537,20 @@ export function Sidebar() {
             role="dialog"
             aria-modal="true"
             aria-label={
-              deleteConfirm.kind === "single" ? "永久删除会话" : "清空全部已归档会话"
+              deleteConfirm.kind === "single" ? "永久删除会话" : hasAcpArchived ? "清空已归档 Claude 会话" : "清空全部已归档会话"
             }
             onMouseDown={(event) => event.stopPropagation()}
             className="popover-panel flex w-[min(400px,92vw)] flex-col gap-3 rounded-[14px] p-5"
           >
             <h3 className="text-[15px] font-semibold text-ink">
-              {deleteConfirm.kind === "single" ? "永久删除会话？" : "清空全部已归档会话？"}
+              {deleteConfirm.kind === "single" ? "永久删除会话？" : hasAcpArchived ? "清空已归档 Claude 会话？" : "清空全部已归档会话？"}
             </h3>
             <p className="text-[13px] leading-[1.6] text-muted">
               {deleteConfirm.kind === "single"
                 ? `确定永久删除「${deleteConfirm.title}」吗？将同时删除本地会话记录文件，此操作无法恢复。`
-                : `确定永久删除全部 ${deleteConfirm.count} 个已归档会话及其本地记录文件吗？此操作无法恢复。`}
+                : hasAcpArchived
+                  ? `确定永久删除 ${deleteConfirm.count} 个已归档 Claude 会话及其本地记录文件吗？此操作无法恢复。`
+                  : `确定永久删除全部 ${deleteConfirm.count} 个已归档会话及其本地记录文件吗？此操作无法恢复。`}
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button
@@ -1566,12 +1583,12 @@ export function Sidebar() {
 
       {/* Bottom footer */}
       <div className="flex flex-col gap-0.5 border-t border-line/60 px-2 py-2">
-        <ProviderFooterRow />
+        {!isAcp(currentHarness) && <ProviderFooterRow />}
         <div className="flex items-center justify-between gap-1">
-          <span className="flex min-w-0 items-center gap-2 px-2 py-1.5 text-[12px] text-muted">
+          {isAcp(currentHarness) ? <span className="px-2 py-1.5 text-[12px] text-muted">{harnessLabel(currentHarness)}</span> : <span className="flex min-w-0 items-center gap-2 px-2 py-1.5 text-[12px] text-muted">
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${guardDot}`} />
             <span className="truncate">{guardText}</span>
-          </span>
+          </span>}
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { bridge } from "./bridge";
 import { useApp, type TabState } from "./app-store";
+import { isAcp } from "./harness";
 import { AuthCard } from "./ui/AuthCard";
 import { Composer } from "./ui/Composer";
 import { EmptyState } from "./ui/EmptyState";
@@ -143,6 +144,7 @@ function ChatPane({
   const rightPanelFullscreen = rightPanelOpen && rightPanel?.fullscreen === true;
 
   const showAuth =
+    !isAcp(tab.harness) &&
     canLaunch &&
     (providerApplied
       ? tab.chat.authRequired

@@ -1,6 +1,7 @@
 import { useMemo } from "react";
 import type { TabState } from "../app-store";
 import { useApp } from "../app-store";
+import { harnessLabel, isAcp } from "../harness";
 import { extractChangedFiles } from "./ChangesDrawer";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { IconGitBranch, IconPanelRight, IconSidebar } from "./Icons";
@@ -90,7 +91,11 @@ export function Header({ tab }: { tab: TabState }) {
       </div>
 
       <div className="flex shrink-0 items-center gap-2">
-        <GuardPill guard={guard} leaseRemaining={leaseRemaining} />
+        {isAcp(tab.harness) ? (
+          <span className="rounded-full px-2 py-0.5 text-[11px] text-muted">
+            {harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}
+          </span>
+        ) : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
         {!rightPanelOpen && (
           <button
             type="button"
@@ -118,7 +123,7 @@ export function Header({ tab }: { tab: TabState }) {
         )}
       </div>
 
-      <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />
+      {!isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
     </header>
   );
 }

@@ -1,8 +1,10 @@
+pub mod acp;
 pub mod cli_env;
 pub mod extensions;
 pub mod git_ops;
 pub mod guard;
 pub mod history;
+pub mod harness;
 pub mod protocol;
 pub mod provider;
 pub mod session;
@@ -59,9 +61,11 @@ pub fn run() {
             });
             let state = AppState {
                 guard: GuardClient::new(),
-                sessions: SessionManager::new(sink),
+                sessions: SessionManager::new(sink.clone()),
+                acp: acp::AcpManager::new(sink),
                 status: Mutex::new(None),
                 login_path: OnceCell::new(),
+                login_env: OnceCell::new(),
                 base_env: std::env::vars().collect::<HashMap<String, String>>(),
                 projects_root: projects_root(),
                 provider: provider::ProviderStore::production(),
@@ -85,6 +89,13 @@ pub fn run() {
         commands::set_model,
         commands::interrupt,
         commands::stop_session,
+        commands::harness_status,
+        commands::acp_start,
+        commands::acp_prompt,
+        commands::acp_respond_permission,
+        commands::acp_set_config,
+        commands::acp_cancel,
+        commands::acp_list_sessions,
         commands::list_sessions,
         commands::load_session,
         commands::fork_session,
@@ -128,6 +139,13 @@ pub fn run() {
         commands::set_model,
         commands::interrupt,
         commands::stop_session,
+        commands::harness_status,
+        commands::acp_start,
+        commands::acp_prompt,
+        commands::acp_respond_permission,
+        commands::acp_set_config,
+        commands::acp_cancel,
+        commands::acp_list_sessions,
         commands::list_sessions,
         commands::load_session,
         commands::fork_session,
@@ -162,6 +180,7 @@ pub fn run() {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             handle.state::<AppState>().sessions.stop_all();
+            handle.state::<AppState>().acp.stop_all();
         }
     });
 }

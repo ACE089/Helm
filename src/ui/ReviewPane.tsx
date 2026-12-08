@@ -1297,7 +1297,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                           <span className="text-[10.5px] font-medium text-muted">
                             提交信息
                           </span>
-                          <button
+                          {tab.harness === "claude" && <button
                             type="button"
                             disabled={generateDisabled}
                             onClick={() => {
@@ -1330,7 +1330,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                                 <span>AI 生成</span>
                               </>
                             )}
-                          </button>
+                          </button>}
                         </div>
                         <textarea
                           ref={(el) => {

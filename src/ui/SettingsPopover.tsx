@@ -386,6 +386,20 @@ export function SettingsPopover() {
               <div className="space-y-4">
                 <SettingCard>
                   <SettingRow
+                    title="默认运行环境"
+                    description="新建会话时使用的运行环境"
+                    control={
+                      <div className="flex rounded-lg border border-line bg-canvas p-0.5">
+                        {([{ value: "recent", label: "跟随最近" }, { value: "claude", label: "Claude" }, { value: "antigravity", label: "Antigravity" }] as const).map((option) => (
+                          <button key={option.value} type="button" onClick={() => updateSettings({ defaultHarness: option.value })}
+                            className={`rounded-md px-2 py-1 text-[12px] transition-colors ${settings.defaultHarness === option.value ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}>
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  />
+                  <SettingRow
                     title="默认权限模式"
                     description={
                       MODE_OPTIONS.find((m) => m.value === settings.defaultMode)?.desc ??

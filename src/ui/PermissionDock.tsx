@@ -112,9 +112,46 @@ function formatSuggestionLabel(suggestion: unknown, fallbackToolName: string): s
 export function PermissionDock({ tab }: { tab: TabState }) {
   const request = tab.chat.pending[0];
   if (!request) return null;
+  if (request.acpOptions) return <AcpDock key={request.requestId} request={request} />;
   if (request.toolName === "AskUserQuestion") return <QuestionDock key={request.requestId} request={request} />;
   if (request.toolName === "ExitPlanMode") return <PlanDock key={request.requestId} request={request} />;
   return <ToolDock key={request.requestId} request={request} />;
+}
+
+function AcpDock({ request }: { request: PermissionRequest }) {
+  const respond = useApp((state) => state.respondAcp);
+  const options = request.acpOptions ?? [];
+  const allow = options.find((option) => option.kind === "allow_once");
+  const reject = options.find((option) => option.kind === "reject_once");
+  useDockKeys(
+    () => { if (allow) void respond(request.requestId, allow.optionId); },
+    () => { if (reject) void respond(request.requestId, reject.optionId); },
+  );
+  const labels: Record<string, string> = { allow_once: "允许", allow_always: "始终允许", reject_once: "拒绝", reject_always: "始终拒绝" };
+  const ordered = [...options].sort((a, b) => Number(!a.kind.startsWith("reject")) - Number(!b.kind.startsWith("reject")));
+  const input = request.input;
+  return (
+    <Frame title={`需要确认 · ${request.toolName}`}>
+      {request.toolName === "Bash" ? (
+        <div className="rounded-[10px] border border-line bg-canvas px-3 py-2 font-mono text-[12.5px] text-ink">$ {String(input.command ?? "")}</div>
+      ) : request.toolName === "Edit" || request.toolName === "Write" ? (
+        <DiffPreview oldText={String(input.old_string ?? "")} newText={String(input.new_string ?? input.content ?? "")} file={String(input.file_path ?? "")} />
+      ) : request.description ? <div className="text-[13.5px] text-muted">{request.description}</div> : null}
+      <div className="flex justify-end gap-2">
+        {ordered.map((option) => {
+          const primary = option === allow;
+          return <button key={option.optionId} type="button" onClick={() => void respond(request.requestId, option.optionId)}
+            className={primary
+              ? "inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
+              : "inline-flex items-center gap-1.5 rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"}>
+            <span>{labels[option.kind] ?? option.name}</span>
+            {option === allow && <span className="font-mono text-[11px] opacity-70">Enter</span>}
+            {option === reject && <span className="font-mono text-[11px] text-muted">Esc</span>}
+          </button>;
+        })}
+      </div>
+    </Frame>
+  );
 }
 
 function Frame({

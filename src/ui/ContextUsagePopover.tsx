@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import { useApp, type TabState } from "../app-store";
 import type { RateLimitWindow } from "../chat/types";
+import { isAcp } from "../harness";
 import { formatTokens } from "../format";
 import { activeProviderProfile } from "../provider/model-catalog";
 import { useNow } from "./use-now";
@@ -111,7 +112,7 @@ export function ContextUsageTrigger({
   const conversationTokens =
     (contextUsage?.inputTokens ?? 0) + (contextUsage?.outputTokens ?? 0);
   const usedTokens = instructionsTokens + conversationTokens;
-  const contextLimit = activeProfile?.contextWindow ?? contextUsage?.contextWindow ?? 200_000;
+  const contextLimit = (isAcp(tab.harness) ? contextUsage?.contextWindow : activeProfile?.contextWindow ?? contextUsage?.contextWindow) ?? 200_000;
   const freeTokens = Math.max(0, contextLimit - usedTokens);
   const usedPct = contextLimit > 0 ? Math.min(100, Math.round((usedTokens / contextLimit) * 100)) : 0;
 
@@ -219,7 +220,7 @@ export function ContextUsageTrigger({
             </div>
 
             {/* 3 Breakdown Rows */}
-            <div className="mt-3 space-y-1.5 text-[12.5px]">
+            {!isAcp(tab.harness) && <div className="mt-3 space-y-1.5 text-[12.5px]">
               <div className="flex items-center justify-between gap-3">
                 <span className="flex items-center gap-2 text-ink/90">
                   <span className="h-2 w-2 shrink-0 rounded-full bg-ink/85" />
@@ -247,7 +248,7 @@ export function ContextUsageTrigger({
                   {formatTokens(freeTokens)}
                 </span>
               </div>
-            </div>
+            </div>}
 
             {sessionUsage.turns > 0 && (
               <div className="mt-3 flex items-center justify-between border-t border-line/60 pt-2 text-[11.5px] text-muted">
@@ -260,7 +261,7 @@ export function ContextUsageTrigger({
           </div>
 
           {/* Section 2: Usage / Quota */}
-          <div className="border-t border-line bg-surface/40 p-4">
+          {!isAcp(tab.harness) && <div className="border-t border-line bg-surface/40 p-4">
             <div className="text-[12.5px] font-medium text-muted">额度使用</div>
 
             {activeProfile ? (
@@ -326,7 +327,7 @@ export function ContextUsageTrigger({
                 发送消息后由 Claude CLI 自动同步 5 小时与每周额度
               </div>
             )}
-          </div>
+          </div>}
         </div>
       )}
     </div>

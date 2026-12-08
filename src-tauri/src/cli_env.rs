@@ -53,7 +53,7 @@ fn is_unset(key: &str, guard: &GuardCliEnv) -> bool {
         || guard.unset_prefixes.iter().any(|prefix| key.starts_with(prefix))
 }
 
-fn build_path(home: Option<&str>, login_path: Option<&str>) -> String {
+pub(crate) fn build_path(home: Option<&str>, login_path: Option<&str>) -> String {
     let mut entries: Vec<String> = Vec::new();
     if let Some(home) = home {
         entries.push(format!("{home}/.local/bin"));

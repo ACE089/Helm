@@ -15,6 +15,9 @@ import {
   type UiMode,
 } from "../bridge";
 import { useApp, type TabState } from "../app-store";
+import { HARNESSES, harnessLabel, isAcp, type HarnessId } from "../harness";
+import type { AcpConfigOption } from "../bridge/types";
+import { isUntouchedNewChat } from "../provider/model-catalog";
 import { resolveCatalogModels } from "../provider/model-catalog";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import {
@@ -38,6 +41,8 @@ import {
   IconChevronRight,
   IconCopy,
   IconFile,
+  IconHarnessClaude,
+  IconHarnessAntigravity,
   IconImage,
   IconPaperclip,
   IconPencil,
@@ -671,6 +676,21 @@ function QueuedPromptsDock({
   );
 }
 
+function AcpOptionPill({ option, value, onChange }: { option: AcpConfigOption; value: string; onChange: (value: string) => void }) {
+  const category = option.category ?? option.id;
+  const labels: Record<string, Record<string, string>> = {
+    mode: { default: "询问", "accept-edits": "自动接受编辑", auto: "自动", plan: "计划" },
+    thought_level: { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最大" },
+  };
+  const options = option.options.map((item) => ({
+    value: item.value,
+    label: labels[category]?.[item.value] ?? item.name,
+    ...(item.description ? { description: item.description } : {}),
+  }));
+  return <PillMenu label={options.find((item) => item.value === value)?.label ?? value}
+    value={value} options={options} onChange={onChange} />;
+}
+
 export function Composer({
   tab,
   draggingOver = false,
@@ -683,6 +703,7 @@ export function Composer({
   const initModelCache = useApp((state) => state.initModelCache);
   const provider = useApp((state) => state.provider);
   const extensions = useApp((state) => state.extensions);
+  const harnessCatalog = useApp((state) => state.harnessCatalog);
   const {
     send,
     stop,
@@ -699,6 +720,8 @@ export function Composer({
     setMode,
     setModel,
     setEffort,
+    setHarness,
+    setAcpConfig,
   } = useApp.getState();
 
   const editorRef = useRef<HTMLDivElement>(null);
@@ -745,13 +768,21 @@ export function Composer({
   const activeModelValue = tab.model ?? "default";
   const model = models.find((item) => item.value === activeModelValue) ?? models[0];
   const effortLevels = model?.supportedEffortLevels ?? [];
-  const commands = useMemo(() => init?.commands ?? [], [init]);
+  const acpTab = isAcp(tab.harness);
+  const commands = useMemo(() => acpTab ? tab.chat.acp?.commands ?? [] : init?.commands ?? [], [acpTab, tab.chat.acp?.commands, init]);
+  const acpOptions = (tab.live ? tab.chat.acp?.configOptions : harnessCatalog[tab.harness]?.configOptions) ?? [];
+  const selectOptions = acpOptions.filter((option) => !option.type || option.type === "select");
+  const modeOption = selectOptions.find((option) => (option.category ?? option.id) === "mode");
+  const otherOptions = selectOptions.filter((option) => option !== modeOption).sort((a, b) => {
+    const priority = (option: AcpConfigOption) => ({ model: 0, thought_level: 1 } as Record<string, number>)[option.category ?? option.id] ?? 2;
+    return priority(a) - priority(b);
+  });
 
   const running =
     tab.chat.status === "running" ||
     tab.chat.status === "starting" ||
     tab.injectedPrompts.length > 0;
-  const canLaunch = guard?.canLaunch === true;
+  const canLaunch = acpTab || guard?.canLaunch === true;
   const blocked = tab.chat.pending.length > 0;
   const isDragging = draggingOver || localDragOver;
 
@@ -888,14 +919,14 @@ export function Composer({
       all.push({ ...entry, name: normalized });
     };
 
-    addEntry({
+    if (!acpTab) addEntry({
       key: "builtin:btw",
       name: "btw",
       description: "侧边聊天 · 不污染主上下文",
       badge: "内置",
     });
 
-    for (const skill of extensions?.skills ?? []) {
+    for (const skill of acpTab ? [] : extensions?.skills ?? []) {
       addEntry({
         key: `skill:${skill.scope}:${skill.slug}`,
         name: skill.slug,
@@ -928,7 +959,7 @@ export function Composer({
     });
 
     return filtered.slice(0, 14);
-  }, [trigger, extensions, commands]);
+  }, [trigger, extensions, commands, acpTab]);
 
   const activeSuggestionCount =
     trigger?.kind === "at"
@@ -1234,8 +1265,9 @@ export function Composer({
     }
   }, [addFilePaths]);
 
-  const isBtwDraft = /^\/btw(?:\s|$)/.test(tab.draft.trim());
-  const submitMode = resolveComposerSubmitMode({
+  const isBtwDraft = !acpTab && /^\/btw(?:\s|$)/.test(tab.draft.trim());
+  const imagesUnsupported = acpTab && tab.chat.acp?.supportsImages === false && tab.images.length > 0;
+  const submitMode = imagesUnsupported ? "images_unsupported" : resolveComposerSubmitMode({
     running,
     blocked,
     canLaunch,
@@ -1247,13 +1279,13 @@ export function Composer({
 
   const handleSubmit = useCallback(() => {
     if (submitMode === "images_unsupported") {
-      showToast("排队消息暂不支持图片，请等待当前回复完成后发送", "warn");
+      showToast(imagesUnsupported ? "此运行环境不支持图片" : "排队消息暂不支持图片，请等待当前回复完成后发送", "warn");
       return;
     }
     if (submitMode === "disabled") return;
     resetHistory();
     void send();
-  }, [submitMode, resetHistory, send, showToast]);
+  }, [submitMode, imagesUnsupported, resetHistory, send, showToast]);
 
   const handleAcceptSuggestion = useCallback(() => {
     const suggestion = tab.chat.promptSuggestion?.trim();
@@ -1304,6 +1336,7 @@ export function Composer({
       !event.shiftKey &&
       !running &&
       !blocked &&
+      !acpTab &&
       tab.chat.promptSuggestion &&
       !tab.draft.trim() &&
       tab.attachments.length === 0
@@ -1533,7 +1566,7 @@ export function Composer({
       />
 
       {/* Prompt suggestion chip */}
-      {tab.chat.promptSuggestion && !running && !blocked && (
+      {!acpTab && tab.chat.promptSuggestion && !running && !blocked && (
         <button
           type="button"
           onClick={handleAcceptSuggestion}
@@ -1846,7 +1879,7 @@ export function Composer({
                   setSkillQuery("");
                   setModelOpen(false);
                   setUsageOpen(false);
-                  if (next && !extensions) {
+                  if (next && !acpTab && !extensions) {
                     void refreshExtensions(tab.cwd || null);
                   }
                 }}
@@ -1875,6 +1908,7 @@ export function Composer({
                         </div>
                       </button>
 
+                      {!acpTab && <>
                       <button
                         type="button"
                         onClick={() => {
@@ -1952,6 +1986,7 @@ export function Composer({
                           <div className="text-[11.5px] text-muted">/btw 不污染主上下文</div>
                         </div>
                       </button>
+                      </>}
                     </div>
                   )}
 
@@ -2095,7 +2130,23 @@ export function Composer({
               )}
             </div>
 
-            {/* Permission Mode Trigger */}
+            {isUntouchedNewChat(tab) ? (
+              <PillMenu
+                icon={acpTab ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />}
+                label={harnessLabel(tab.harness)}
+                value={tab.harness}
+                options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: h.id === "claude" ? <IconHarnessClaude size={14} /> : <IconHarnessAntigravity size={14} /> }))}
+                onChange={(value) => setHarness(value as HarnessId)}
+              />
+            ) : (
+              <span title={`会话已绑定 ${harnessLabel(tab.harness)}，新建会话可切换`} className="inline-flex items-center gap-1.5 px-2 py-1 text-[12.5px] text-muted">
+                {acpTab ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />}
+                {harnessLabel(tab.harness)}
+              </span>
+            )}
+            {acpTab ? (modeOption ? (
+              <AcpOptionPill option={modeOption} value={tab.live ? modeOption.currentValue : tab.acpConfig[modeOption.id] ?? modeOption.currentValue} onChange={(value) => void setAcpConfig(modeOption.id, value)} />
+            ) : selectOptions.length === 0 ? <span className="text-[12px] text-subtle">首次发送后可选择模型与模式</span> : null) : (
             <PillMenu
               icon={<PermissionModeIcon mode={modeValue} size={14} />}
               label={modeLabel}
@@ -2105,6 +2156,7 @@ export function Composer({
               triggerClassName={`inline-flex min-w-0 max-w-[120px] items-center gap-1.5 whitespace-nowrap rounded-lg px-2 py-1 text-[12.5px] transition-colors hover:bg-hover ${permissionModeTone(modeValue)}`}
               onChange={(value) => void setMode(value as UiMode)}
             />
+            )}
           </div>
 
           {/* Right Controls */}
@@ -2113,7 +2165,7 @@ export function Composer({
             <ContextUsageTrigger
               tab={tab}
               open={usageOpen}
-              canCompact={!running && !blocked && canLaunch}
+              canCompact={!acpTab && !running && !blocked && canLaunch}
               onToggle={() => {
                 setUsageOpen((prev) => !prev);
                 setPlusOpen(false);
@@ -2128,7 +2180,9 @@ export function Composer({
             />
 
             {/* Unified Model · Effort Trigger */}
-            <div ref={modelRootRef} className="relative min-w-0">
+            {acpTab ? otherOptions.map((option) => (
+              <AcpOptionPill key={option.id} option={option} value={tab.live ? option.currentValue : tab.acpConfig[option.id] ?? option.currentValue} onChange={(value) => void setAcpConfig(option.id, value)} />
+            )) : <div ref={modelRootRef} className="relative min-w-0">
               <button
                 type="button"
                 title={unifiedModelLabel}
@@ -2215,7 +2269,7 @@ export function Composer({
                   )}
                 </div>
               )}
-            </div>
+            </div>}
 
             {/* Circular Send / Queue + Stop Controls */}
             <div className="flex items-center gap-1.5">
@@ -2226,7 +2280,7 @@ export function Composer({
                 aria-label={running && !isBtwDraft ? "加入排队" : "发送"}
                 title={
                   submitMode === "images_unsupported"
-                    ? "回复生成中暂不支持图片排队"
+                    ? imagesUnsupported ? "此运行环境不支持图片" : "回复生成中暂不支持图片排队"
                     : running && !isBtwDraft
                       ? "加入排队 (Enter)"
                       : "发送 (Enter)"

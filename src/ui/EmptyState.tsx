@@ -1,6 +1,7 @@
 import { useId, useMemo } from "react";
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
+import { harnessLabel, isAcp } from "../harness";
 import { Composer } from "./Composer";
 import { GuardPill, useLeaseRemaining } from "./GuardPill";
 import { IconSidebar } from "./Icons";
@@ -102,7 +103,11 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
           )}
         </div>
         <div className="flex shrink-0 items-center">
-          <GuardPill guard={guard} leaseRemaining={leaseRemaining} />
+          {isAcp(welcomeTab.harness) ? (
+            <span className="rounded-full px-2 py-0.5 text-[11px] text-muted">
+              {harnessLabel(welcomeTab.harness)} {welcomeTab.chat.acp?.agentVersion ?? ""}
+            </span>
+          ) : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
         </div>
       </div>
 

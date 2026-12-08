@@ -1,0 +1,192 @@
+import type { AcpConfigOption, SessionEvent } from "../bridge/types";
+import { harnessLabel } from "../harness";
+import { mapAcpToolCall } from "./acp-tool-mapping";
+import type { AcpChatState, Block, ChatState, Item, LocalAction, ToolStatus } from "./types";
+
+type AcpEvent = Extract<SessionEvent, { kind: `acp_${string}` }> | Extract<LocalAction, { kind: "local_acp_replay" }>;
+type Assistant = Extract<Item, { kind: "assistant" }>;
+type Tool = Extract<Block, { kind: "tool" }>;
+
+const emptyAcp = (): AcpChatState => ({ configOptions: [], commands: [], supportsImages: true });
+const object = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+
+function closeThinking(items: Item[], now: number, replay = false): Item[] {
+  return items.map((item) => item.kind !== "assistant" ? item : {
+    ...item,
+    blocks: item.blocks.map((block) => block.kind === "thinking" && !block.done
+      ? { ...block, done: true, ...(replay ? {} : { durationMs: Math.max(0, now - block.startedAt) }) } : block),
+  });
+}
+
+function settle(items: Item[], status: ToolStatus, now: number, replay = false): Item[] {
+  return closeThinking(items, now, replay).map((item) => item.kind !== "assistant" ? item : {
+    ...item,
+    blocks: item.blocks.map((block) => block.kind === "tool" && (block.status === "running" || block.status === "streaming")
+      ? { ...block, status } : block),
+  });
+}
+
+function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean): { items: Item[]; seq: number } {
+  const kind = update.sessionUpdate;
+  const content = object(update.content);
+  if (kind === "user_message_chunk") {
+    if (!replay || content.type !== "text" || typeof content.text !== "string") return { items, seq };
+    items = closeThinking(items, now, replay);
+    const last = items.at(-1);
+    if (last?.kind === "user") return { items: [...items.slice(0, -1), { ...last, text: last.text + content.text }], seq };
+    const id = `i${++seq}`;
+    return { items: [...items, { kind: "user", id, text: content.text, images: [] }], seq };
+  }
+  if (!["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
+  if ((kind === "agent_message_chunk" || kind === "agent_thought_chunk") && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
+  let next = kind === "agent_thought_chunk" ? items.slice() : closeThinking(items, now, replay);
+  const toolId = typeof update.toolCallId === "string" ? update.toolCallId : "";
+  if ((kind === "tool_call" || kind === "tool_call_update") && toolId) {
+    for (let i = next.length - 1; i >= 0; i--) {
+      const item = next[i];
+      if (item.kind === "user" || item.kind === "turn_end") break;
+      if (item.kind !== "assistant") continue;
+      const index = item.blocks.findIndex((block) => block.kind === "tool" && block.id === toolId);
+      if (index >= 0) {
+        const previous = item.blocks[index] as Tool;
+        const mapped = mapAcpToolCall(update, previous);
+        const blocks = item.blocks.slice();
+        blocks[index] = { ...previous, ...mapped, inputJson: JSON.stringify(mapped.input) };
+        next[i] = { ...item, blocks };
+        return { items: next, seq };
+      }
+    }
+  }
+  let index = -1;
+  for (let i = next.length - 1; i >= 0; i--) {
+    if (next[i].kind === "user" || next[i].kind === "turn_end") break;
+    if (next[i].kind === "assistant") { index = i; break; }
+  }
+  if (index < 0) {
+    const id = `i${++seq}`;
+    next.push({ kind: "assistant", id, messageId: id, blocks: [], streamed: true, ...(!replay ? { timestamp: now } : {}) });
+    index = next.length - 1;
+  }
+  const assistant = next[index] as Assistant;
+  const blocks = assistant.blocks.slice();
+  if (kind === "tool_call" || kind === "tool_call_update") {
+    if (!toolId) return { items, seq };
+    const mapped = mapAcpToolCall(update);
+    blocks.push({ kind: "tool", id: toolId, ...mapped, inputJson: JSON.stringify(mapped.input), childCount: 0 });
+  } else {
+    const blockKind = kind === "agent_message_chunk" ? "text" : "thinking";
+    const last = blocks.at(-1);
+    if (last?.kind === blockKind && (last.kind !== "thinking" || !last.done)) {
+      blocks[blocks.length - 1] = { ...last, text: last.text + content.text };
+    } else if (blockKind === "text") {
+      blocks.push({ kind: "text", text: content.text as string });
+    } else {
+      blocks.push({ kind: "thinking", text: content.text as string, done: false, startedAt: now });
+    }
+  }
+  next[index] = { ...assistant, blocks };
+  return { items: next, seq };
+}
+
+function applyContent(state: ChatState, update: Record<string, unknown>, now: number): ChatState {
+  const replay = state.acp?.replay;
+  const result = contentUpdate(replay?.items ?? state.items, state.seq, update, now, Boolean(replay));
+  if (replay) return { ...state, seq: result.seq, acp: { ...state.acp!, replay: { ...replay, items: result.items } } };
+  return { ...state, seq: result.seq, items: result.items };
+}
+
+function append(state: ChatState, build: (id: string) => Item): ChatState {
+  const seq = state.seq + 1;
+  return { ...state, seq, items: [...state.items, build(`i${seq}`)] };
+}
+
+export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): ChatState {
+  const acp = state.acp ?? emptyAcp();
+  switch (event.kind) {
+    case "local_acp_replay":
+      return { ...state, acp: { ...acp, replay: { baseCount: state.items.length, items: [] } } };
+    case "acp_ready": {
+      const { replay, ...rest } = acp;
+      return {
+        ...state, sessionId: event.sessionId,
+        status: state.status === "starting" ? "idle" : state.status,
+        items: replay ? [...settle(replay.items, "interrupted", now, true), ...state.items.slice(replay.baseCount)] : state.items,
+        acp: { ...rest, configOptions: event.configOptions, supportsImages: event.supportsImages,
+          ...(event.agentName ? { agentName: event.agentName } : {}),
+          ...(event.agentVersion ? { agentVersion: event.agentVersion } : {}) },
+      };
+    }
+    case "acp_config":
+      return { ...state, acp: { ...acp, configOptions: event.configOptions } };
+    case "acp_update": {
+      const update = object(event.update);
+      switch (update.sessionUpdate) {
+        case "agent_message_chunk":
+        case "agent_thought_chunk":
+        case "user_message_chunk":
+        case "tool_call":
+        case "tool_call_update":
+          return applyContent(state, update, now);
+        case "usage_update":
+          if (typeof update.used !== "number" || typeof update.size !== "number") return state;
+          return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
+        case "session_info_update":
+          return typeof update.title === "string" ? { ...state, acp: { ...acp, title: update.title } } : state;
+        case "available_commands_update":
+          return { ...state, acp: { ...acp, commands: Array.isArray(update.availableCommands) ? update.availableCommands.map(object).filter((item) => typeof item.name === "string").map((item) => ({ name: item.name as string, description: typeof item.description === "string" ? item.description : "" })) : [] } };
+        case "config_option_update":
+          return Array.isArray(update.configOptions) ? { ...state, acp: { ...acp, configOptions: update.configOptions as AcpConfigOption[] } } : state;
+        case "current_mode_update":
+          return typeof update.currentModeId === "string" ? { ...state, acp: { ...acp, configOptions: acp.configOptions.map((option) => option.category === "mode" ? { ...option, currentValue: update.currentModeId as string } : option) } } : state;
+        default:
+          return state;
+      }
+    }
+    case "acp_permission": {
+      if (state.pending.some((request) => request.requestId === event.requestId)) return state;
+      const call = object(event.toolCall);
+      const toolUseId = typeof call.toolCallId === "string" ? call.toolCallId : "";
+      const updated = applyContent(state, { ...call, sessionUpdate: "tool_call_update" }, now);
+      const items = updated.acp?.replay?.items ?? updated.items;
+      const tool = [...items].reverse().flatMap((item) => item.kind === "assistant" ? item.blocks : [])
+        .find((block): block is Tool => block.kind === "tool" && block.id === toolUseId);
+      const mapped = mapAcpToolCall(call, tool);
+      const acpOptions = Array.isArray(event.options) ? event.options.map(object).filter((option) =>
+        typeof option.optionId === "string" && typeof option.name === "string" && typeof option.kind === "string"
+      ).map((option) => ({ optionId: option.optionId as string, name: option.name as string, kind: option.kind as string })) : [];
+      return { ...updated, pending: [...updated.pending, { requestId: event.requestId, toolName: mapped.name,
+        input: mapped.input, toolUseId, description: typeof call.title === "string" ? call.title : undefined, acpOptions }] };
+    }
+    case "acp_turn_end": {
+      const usage = object(event.usage);
+      const inputTokens = typeof usage.inputTokens === "number" ? usage.inputTokens : 0;
+      const cacheTokens = typeof usage.cachedReadTokens === "number" ? usage.cachedReadTokens : 0;
+      const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
+      const lastUser = [...state.items].reverse().find((item) => item.kind === "user");
+      const interrupted = event.stopReason === "cancelled";
+      let next = append({ ...state, items: interrupted ? settle(state.items, "interrupted", now) : closeThinking(state.items, now),
+        pending: [], status: "idle", interruptRequested: false,
+        sessionUsage: { ...state.sessionUsage, inputTokens: state.sessionUsage.inputTokens + inputTokens,
+          cacheTokens: state.sessionUsage.cacheTokens + cacheTokens, outputTokens: state.sessionUsage.outputTokens + outputTokens,
+          turns: state.sessionUsage.turns + 1 } },
+      (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)),
+        costUsd: 0, inputTokens, cacheTokens, outputTokens, isError: false, interrupted }));
+      const message = ({ refusal: "模型拒绝了这次请求", max_tokens: "已达到输出长度上限", max_turn_requests: "已达到单轮请求上限" } as Record<string, string>)[event.stopReason];
+      if (message) next = append(next, (id) => ({ kind: "notice", id, level: "warn", text: message }));
+      return next;
+    }
+    case "acp_error":
+      if (event.during === "prompt") {
+        const lastUser = [...state.items].reverse().find((item) => item.kind === "user");
+        return append({ ...state, items: settle(state.items, "error", now), pending: [], status: "idle", interruptRequested: false },
+          (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)), costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: true, text: event.message }));
+      }
+      if (event.during === "start") {
+        const { replay: _replay, ...rest } = acp;
+        return append({ ...state, status: "idle", acp: rest }, (id) => ({ kind: "notice", id, level: "error",
+          text: event.authRequired ? `${harnessLabel(state.harness)} 尚未登录。请在终端运行 agy 完成登录后重新发送。` : `无法启动 ${harnessLabel(state.harness)}：${event.message}` }));
+      }
+      return append(state, (id) => ({ kind: "notice", id, level: "warn", text: `设置未生效：${event.message}` }));
+  }
+}

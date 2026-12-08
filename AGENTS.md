@@ -7,15 +7,16 @@ macOS desktop chat GUI for the official `claude` CLI, routed through the ClaudeG
 
 - Every `claude` process is spawned only through `cli_env::cli_command` / `spawn_cli`: `env_clear()` and the
   Guard-provided env. No other spawn path exists. Do not add one.
-- Never run `claude` except `--help` / `--version` / the ignored real handshake test. Do not send user messages to
-  the real CLI, do not log in, do not use third-party provider keys.
-- The app adds no env vars of its own. The child env is an allowlist (`HOME USER LOGNAME SHELL TMPDIR SSH_AUTH_SOCK`)
+- Real-message testing of `claude` is allowed. Do not log in or change the user's provider keys.
+- Antigravity is a thin ACP client: declare fs/terminal capabilities false, send prompts only from user sends,
+  never send background/automatic prompts or proxy agy for other features. ACP processes never receive Guard env.
+- The app adds no env vars of its own to Claude. Its child env is an allowlist (`HOME USER LOGNAME SHELL TMPDIR SSH_AUTH_SOCK`)
   plus `PATH` plus every entry of Guard's `env`.
 - `cli_command` refuses (`guard_rejected`) when the env lacks a non-empty `HTTP_PROXY` and `HTTPS_PROXY`.
 - A host-initiated stop sets `stopped_by_host` on that process: its later events (including `exit`) are never
   delivered, so a restarted tab with the same id is not affected.
-- The Guard env map never reaches the frontend. `canLaunch = reachable && gateOpen`; sends are refused when the
-  cached status is not `canLaunch`.
+- The Guard env map never reaches the frontend. For Claude, `canLaunch = reachable && gateOpen`; sends are refused
+  when the cached status is not `canLaunch`. Antigravity uses the user's environment instead.
 - `--dangerously-skip-permissions` is never passed. UI mode `bypass` = CLI `default` + backend auto-allow flag.
 - `provider.rs` is the only writer of `~/.claude/settings.json`: it touches only the managed env keys and
   `apiKeyHelper`, and rollback is key-wise from `applied.json`'s `beforeText`. API keys live only in the 0600
@@ -35,7 +36,7 @@ macOS desktop chat GUI for the official `claude` CLI, routed through the ClaudeG
 
 ```sh
 pnpm install
-pnpm dev                       # Vite on http://127.0.0.1:1420 (browser preview: add ?scenario=default|edit|ask|plan|auth|gate-closed|guard-down|empty|history|provider)
+pnpm dev                       # Vite on http://127.0.0.1:1420 (browser preview: add ?scenario=default|edit|ask|plan|auth|gate-closed|guard-down|empty|history|provider|agy)
 pnpm typecheck                 # tsc --noEmit
 pnpm test                      # vitest: chat reducer on recorded mock output + history fixtures
 pnpm build                     # tsc + vite build -> dist/
@@ -43,19 +44,23 @@ pnpm tauri build               # release .app (ad-hoc signed): src-tauri/target/
 
 cd src-tauri
 cargo test                     # unit tests + tests/session_mock.rs (SessionManager against scripts/mock-claude.mjs)
+cargo test --test acp_mock     # ACP mock agent integration
+cargo test --test real_agy -- --ignored --nocapture  # real agy; only with explicit authorization
 cargo test -- --ignored real_cli_handshake --nocapture   # real claude, Guard env, initialize only (needs Guard running with gate open)
 ```
 
 Debug builds only: `CLAUDE_HELM_CLI=/path/to/exe` overrides the CLI binary (release ignores it).
 
-Native self-test (debug bundle only, the commands `selftest_plan`/`selftest_report` do not exist in release):
-the frontend asks `selftest_plan`; when `CLAUDE_HELM_SELFTEST=1` it runs the real store and bridge (guard → sessions
-→ new chat → send → allow the permission → wait for `turn_end`) and writes the JSON report to
-`CLAUDE_HELM_SELFTEST_OUT` (default `/tmp/claude-helm-selftest.json`). Env vars for a LaunchServices launch go through
-`launchctl setenv` (then `unsetenv`), e.g.
-`pnpm tauri build --debug`, then set `CLAUDE_HELM_SELFTEST=1`, `CLAUDE_HELM_CLI=<abs>/scripts/mock-claude.mjs`,
-`CLAUDE_HELM_SELFTEST_CWD`, `CLAUDE_HELM_SELFTEST_PROMPT` ("run the probe please" → Bash; "hello auth" → auth
-scenario), and `open -g "src-tauri/target/debug/bundle/macos/Helm.app"`. Uses the mock CLI only.
+Native self-test (debug bundle only; `selftest_plan`/`selftest_report` do not exist in release):
+`CLAUDE_HELM_SELFTEST=1` runs the real store and bridge (new chat → send → allow permission → wait for `turn_end`)
+and writes JSON to `CLAUDE_HELM_SELFTEST_OUT` (default `/tmp/claude-helm-selftest.json`). Configure
+`CLAUDE_HELM_SELFTEST_CWD`, `CLAUDE_HELM_SELFTEST_PROMPT`, `CLAUDE_HELM_SELFTEST_HARNESS` (`claude`, default, or
+`antigravity`), `CLAUDE_HELM_SELFTEST_TIMEOUT_MS` (default 30000), and `CLAUDE_HELM_SELFTEST_REOPEN=1` to
+also list and reopen the session. The harness may use a mock or a real CLI; real-message tests require explicit
+authorization. For a LaunchServices launch set env vars with `launchctl setenv` (then `unsetenv`), build with
+`pnpm tauri build --debug`, and use `open -g "src-tauri/target/debug/bundle/macos/Helm.app"`. To use the Claude
+mock set `CLAUDE_HELM_CLI=<abs>/scripts/mock-claude.mjs`; for the ACP mock use
+`HELM_ACP_BIN_ANTIGRAVITY=<abs>/scripts/mock-acp-agent.mjs`.
 
 Re-recording the mock fixtures (after changing `scripts/mock-claude.mjs`): the recorder lives outside the repo; it
 spawns the mock with `--permission-mode default --model sonnet`, sends `initialize` then one prompt, answers each
@@ -67,6 +72,8 @@ spawns the mock with `--permission-mode default --model sonnet`, sends `initiali
 - `src-tauri/src/protocol.rs` — spawn args, user/control builders, routing of CLI stdout, `SessionEvent` (serde tags).
 - `src-tauri/src/session.rs` — `SessionManager`: per-tab process, stdout reader (1 MB buffer), permission routing,
   stop (SIGTERM, SIGKILL after 2 s), `stop_all` on app exit.
+- `src-tauri/src/acp.rs`, `harness.rs` — ACP JSON-RPC process manager and user-environment harness discovery.
+- `scripts/mock-acp-agent.mjs` — executable ACP mock for integration tests and development.
 - `src-tauri/src/history.rs` — `~/.claude/projects/*/*.jsonl` listing and loading (path must stay inside the root).
 - `src-tauri/src/guard.rs` — ClaudeGuard HTTP client (no proxy, token read per call), 3 s poller in `lib.rs`.
   `GuardStatus` carries no exit IP (only country and lease). `domain_lists`/`set_domain_list` read and write
@@ -85,6 +92,7 @@ spawns the mock with `--permission-mode default --model sonnet`, sends `initiali
   commands and `src/ui/WorktreeDialog.tsx`. The app no longer passes `--worktree` to the CLI.
 - `src/bridge/` — typed bridge: `tauri.ts` (real), `mock.ts` (DEV-only browser replay, never in the prod bundle).
 - `src/chat/reducer.ts` — pure reducer (the correctness core), `tool-summary.ts`, `types.ts`.
+- `src/chat/acp-reducer.ts`, `acp-tool-mapping.ts` — ACP event reduction and mapping to Helm's tool vocabulary.
 - `src/app-store.ts` — Zustand store: tabs, live-process cap (4, LRU idle stop), events flushed once per frame.
   Provider apply/restore stop every live tab first (sessions resume on the next send).
 - `src/provider/diff-rows.ts` — turns `FileChange` lines (always oriented "without our config → with it") into
