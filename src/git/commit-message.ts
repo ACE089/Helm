@@ -1,4 +1,4 @@
-import type { GitFileDiff, GitFileStatus } from "../bridge/types";
+import type { GitFileDiff, GitFileStatus, ModelInfo } from "../bridge/types";
 
 export const DEFAULT_MAX_TOTAL_DIFF_CHARS = 14_000;
 export const DEFAULT_MAX_FILE_DIFF_CHARS = 2_800;
@@ -162,6 +162,37 @@ export function buildCommitMessagePrompt(input: BuildCommitPromptInput): string 
   }
 
   return sections.join("\n");
+}
+
+export interface CommitGenModelChoice {
+  /** CLI `--model` value; null asks for the catalog default. */
+  model: string | null;
+  /** Effort for the one-off session; null when the model has no effort levels. */
+  effort: string | null;
+}
+
+const SMALL_TIER = "sonnet";
+const COMMIT_GEN_EFFORT = "low";
+
+/**
+ * Picks the model and effort for the one-off commit-message session. A commit message is a short
+ * mechanical summary, so it runs on the small tier whenever the catalog has one, whatever the tab
+ * is using, at the lowest effort that tier supports.
+ */
+export function resolveCommitGenModel(
+  models: readonly ModelInfo[],
+  fallback: string | null = null,
+): CommitGenModelChoice {
+  const entry =
+    models.find((item) => item.value === SMALL_TIER) ??
+    models.find((item) => item.value === (fallback ?? "default")) ??
+    models[0];
+  const value = entry?.value ?? "default";
+  const supported = entry?.supportedEffortLevels ?? [];
+  return {
+    model: value === "default" ? null : value,
+    effort: supported.includes(COMMIT_GEN_EFFORT) ? COMMIT_GEN_EFFORT : null,
+  };
 }
 
 const PREAMBLE_LINE_RE =

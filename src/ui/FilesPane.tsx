@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useApp, type TabState } from "../app-store";
+import { useApp, type FileRevealRequest, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import type { WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
@@ -7,13 +7,13 @@ import { startColumnDrag } from "./column-drag";
 import { isImeComposing, useImeGuard, type ImeKeyEventLike } from "./ime";
 import {
   IconAlertCircle,
-  IconArrowLeft,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
   IconCopy,
   IconFile,
   IconFolder,
+  IconFolderTree,
   IconImage,
   IconMaximize,
   IconRefresh,
@@ -26,6 +26,9 @@ import { highlightCodeLines } from "./syntax-highlight";
 
 export interface FilesPaneProps {
   tab: TabState;
+  workbenchTabId: string;
+  fileRevealRequest?: FileRevealRequest | null;
+  active: boolean;
   fullscreen: boolean;
   onRequestFullscreen?: () => void;
 }
@@ -424,7 +427,8 @@ export interface FileTreePanelProps {
   onCompositionStart: () => void;
   onCompositionEnd: () => void;
   isImeEvent?: (event: ImeKeyEventLike) => boolean;
-  onSelectEntry: (entry: WorkspaceFileEntry) => void;
+  onSelectEntry: (entry: WorkspaceFileEntry, mayOpenInNewTab?: boolean) => void;
+  onOpenEntryInTab?: (entry: WorkspaceFileEntry) => void;
   onStartResize?: (event: { clientX: number; preventDefault(): void }) => void;
   onResetTreeWidth?: () => void;
 }
@@ -458,6 +462,7 @@ export function FileTreePanel({
   onCompositionEnd,
   isImeEvent,
   onSelectEntry,
+  onOpenEntryInTab,
   onStartResize,
   onResetTreeWidth,
 }: FileTreePanelProps) {
@@ -640,8 +645,19 @@ export function FileTreePanel({
                     type="button"
                     role="option"
                     aria-selected={selected}
-                    title={entry.path}
-                    onClick={() => onSelectEntry(entry)}
+                    title={entry.isDir ? entry.path : `${entry.path}（双击在新标签打开）`}
+                    onClick={(event) => {
+                      if (entry.isDir || !onOpenEntryInTab) {
+                        onSelectEntry(entry);
+                      } else if (event.detail <= 1) {
+                        onSelectEntry(entry, event.detail === 1);
+                      }
+                    }}
+                    onDoubleClick={
+                      entry.isDir || !onOpenEntryInTab
+                        ? undefined
+                        : () => onOpenEntryInTab(entry)
+                    }
                     className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
                       selected
                         ? "bg-blue-soft/75 text-ink"
@@ -723,8 +739,19 @@ export function FileTreePanel({
                   aria-level={depth + 1}
                   aria-expanded={entry.isDir ? isExpanded : undefined}
                   aria-selected={selected}
-                  title={entry.path}
-                  onClick={() => onSelectEntry(entry)}
+                  title={entry.isDir ? entry.path : `${entry.path}（双击在新标签打开）`}
+                  onClick={(event) => {
+                    if (entry.isDir || !onOpenEntryInTab) {
+                      onSelectEntry(entry);
+                    } else if (event.detail <= 1) {
+                      onSelectEntry(entry, event.detail === 1);
+                    }
+                  }}
+                  onDoubleClick={
+                    entry.isDir || !onOpenEntryInTab
+                      ? undefined
+                      : () => onOpenEntryInTab(entry)
+                  }
                   style={{ paddingLeft: `${8 + depth * 14}px` }}
                   className={`flex w-full items-center gap-1.5 rounded-md pr-2 py-1 text-left transition-colors ${
                     selected
@@ -766,8 +793,8 @@ export interface FileViewerPanelProps {
   markdownPreview: boolean;
   copiedPath: boolean;
   highlightLines?: { start: number; end: number; seq: number } | null;
-  showBackButton?: boolean;
-  onBack?: () => void;
+  treeVisible?: boolean;
+  onToggleTree?: () => void;
   onOpenFullscreen?: () => void;
   onToggleWrap: () => void;
   onToggleMarkdownPreview: (preview: boolean) => void;
@@ -785,8 +812,8 @@ export function FileViewerPanel({
   markdownPreview,
   copiedPath,
   highlightLines,
-  showBackButton,
-  onBack,
+  treeVisible,
+  onToggleTree,
   onOpenFullscreen,
   onToggleWrap,
   onToggleMarkdownPreview,
@@ -847,15 +874,16 @@ export function FileViewerPanel({
       {/* Sticky File Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line/80 bg-surface/50 px-3 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {showBackButton && onBack && (
+          {onToggleTree && (
             <button
               type="button"
-              onClick={onBack}
-              title="返回文件列表"
-              aria-label="返回文件列表"
+              onClick={onToggleTree}
+              title={treeVisible ? "收起文件树" : "展开文件树"}
+              aria-label={treeVisible ? "收起文件树" : "展开文件树"}
+              aria-expanded={treeVisible}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
-              <IconArrowLeft size={14} />
+              <IconFolderTree size={14} />
             </button>
           )}
 
@@ -1116,8 +1144,14 @@ export function FileViewerPanel({
   );
 }
 
-export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPaneProps) {
-  const fileRevealRequest = useApp((s) => s.rightPanels[tab.id]?.fileRevealRequest ?? null);
+export function FilesPane({
+  tab,
+  workbenchTabId,
+  fileRevealRequest,
+  active,
+  fullscreen,
+  onRequestFullscreen,
+}: FilesPaneProps) {
   const { showToast } = useApp.getState();
 
   const rootRef = useRef<HTMLDivElement>(null);
@@ -1146,7 +1180,7 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
   const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [compactShowViewer, setCompactShowViewer] = useState(false);
+  const [compactTreeHidden, setCompactTreeHidden] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
   const [markdownPreview, setMarkdownPreview] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
@@ -1172,6 +1206,20 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
   const searchSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const clickPreviewRef = useRef<{
+    path: string;
+    previous: FileRevealRequest | null;
+    provisionalSeq: number | null;
+    content: WorkspaceFileContent | null;
+    highlight: typeof highlightLines;
+    markdown: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clickPreviewRef.current = null;
+    };
+  }, [active, tab.id, tab.cwd, workbenchTabId]);
 
   useEffect(() => {
     return () => {
@@ -1360,7 +1408,7 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
     setFileContent(null);
     setFileLoading(false);
     setFileError(null);
-    setCompactShowViewer(false);
+    setCompactTreeHidden(false);
     setMarkdownPreview(false);
     setHighlightLines(null);
 
@@ -1390,6 +1438,7 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
     [tab.chat.items],
   );
   const prevTurnEndRef = useRef(turnEndCount);
+  const pendingTurnRefreshRef = useRef(false);
 
   useEffect(() => {
     const prevTabId = prevTabIdRef.current;
@@ -1399,15 +1448,22 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
     prevStatusRef.current = tab.chat.status;
     prevTurnEndRef.current = turnEndCount;
 
-    if (prevTabId !== tab.id) return;
+    if (prevTabId !== tab.id) {
+      pendingTurnRefreshRef.current = false;
+      return;
+    }
 
     const wasRunning = prevStatus === "running" || prevStatus === "starting";
     const isNowIdle = tab.chat.status !== "running" && tab.chat.status !== "starting";
 
     if ((wasRunning && isNowIdle) || turnEndCount > prevTurnEnd) {
+      pendingTurnRefreshRef.current = true;
+    }
+    if (active && pendingTurnRefreshRef.current) {
+      pendingTurnRefreshRef.current = false;
       void refreshTree({ includeSelectedFile: true });
     }
-  }, [tab.id, tab.chat.status, turnEndCount, refreshTree]);
+  }, [tab.id, tab.chat.status, turnEndCount, refreshTree, active]);
 
   // Debounced workspace file search (IME-safe).
   const trimmedSearch = searchQuery.trim();
@@ -1481,8 +1537,9 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
   );
 
   const handleSelectEntry = useCallback(
-    (entry: WorkspaceFileEntry) => {
+    (entry: WorkspaceFileEntry, mayOpenInNewTab = false) => {
       if (entry.isDir) {
+        clickPreviewRef.current = null;
         if (isSearching) {
           setSearchQuery("");
           const dirsToOpen = [...ancestorDirPaths(entry.path), entry.path];
@@ -1504,12 +1561,56 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
         return;
       }
 
-      setSelectedPath(entry.path);
-      setHighlightLines(null);
-      if (!isWide) setCompactShowViewer(true);
-      void loadFile(entry.path);
+      const currentRequest =
+        useApp
+          .getState()
+          .rightPanels[tab.id]?.tabs.find((t) => t.kind === "files" && t.id === workbenchTabId)
+          ?.fileRevealRequest ?? null;
+      clickPreviewRef.current = mayOpenInNewTab
+        ? {
+            path: entry.path,
+            previous: currentRequest,
+            provisionalSeq: null,
+            content: fileContent,
+            highlight: highlightLines,
+            markdown: markdownPreview,
+          }
+        : null;
+
+      void useApp.getState().openFileInWorkbench(entry.path, {
+        tabId: tab.id,
+        rightTabId: workbenchTabId,
+        knownRelative: true,
+        fromTree: true,
+      });
+
+      const snapshot = clickPreviewRef.current;
+      const provisional =
+        useApp
+          .getState()
+          .rightPanels[tab.id]?.tabs.find((t) => t.kind === "files" && t.id === workbenchTabId)
+          ?.fileRevealRequest;
+      if (
+        snapshot?.path === entry.path &&
+        provisional?.fromTree &&
+        provisional.path === entry.path &&
+        provisional.seq !== currentRequest?.seq
+      ) {
+        snapshot.provisionalSeq = provisional.seq;
+      }
     },
-    [dirEntries, handleToggleDir, isSearching, isWide, loadDirectory, loadFile, tab.cwd],
+    [
+      dirEntries,
+      fileContent,
+      handleToggleDir,
+      highlightLines,
+      isSearching,
+      loadDirectory,
+      markdownPreview,
+      tab.cwd,
+      tab.id,
+      workbenchTabId,
+    ],
   );
 
   const revealFileInTree = useCallback(
@@ -1539,7 +1640,6 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
       if (opts?.openFile !== false) {
         selectedPathRef.current = normalized;
         setSelectedPath(normalized);
-        setCompactShowViewer(true);
         if (opts?.line !== undefined && opts.line > 0) {
           const seq = ++lineHighlightSeqRef.current;
           const end =
@@ -1569,12 +1669,21 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
     if (!fileRevealRequest || !tab.cwd) return;
     if (fileRevealRequest.seq === lastHandledRevealSeqRef.current) return;
     lastHandledRevealSeqRef.current = fileRevealRequest.seq;
-    void revealFileInTree(fileRevealRequest.path, {
-      line: fileRevealRequest.line,
-      endLine: fileRevealRequest.endLine,
-      openFile: true,
-    });
-  }, [fileRevealRequest, tab.cwd, revealFileInTree]);
+    if (fileRevealRequest.fromTree) {
+      const path = fileRevealRequest.path;
+      selectedPathRef.current = path;
+      setSelectedPath(path);
+      setHighlightLines(null);
+      void loadFile(path);
+    } else {
+      clickPreviewRef.current = null;
+      void revealFileInTree(fileRevealRequest.path, {
+        line: fileRevealRequest.line,
+        endLine: fileRevealRequest.endLine,
+        openFile: true,
+      });
+    }
+  }, [fileRevealRequest, tab.cwd, revealFileInTree, loadFile]);
 
   const handleLocateSelected = useCallback(() => {
     if (!selectedPath) return;
@@ -1609,6 +1718,56 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
     }
   }, [fileContent?.path, selectedPath, showToast]);
 
+  const handleOpenEntryInTab = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      if (entry.isDir) return;
+      const saved = clickPreviewRef.current;
+      clickPreviewRef.current = null;
+      const current = useApp
+        .getState()
+        .rightPanels[tab.id]?.tabs.find((t) => t.kind === "files" && t.id === workbenchTabId)
+        ?.fileRevealRequest;
+      const shouldRestoreSource =
+        saved?.path === entry.path && current?.fromTree && current.seq === saved.provisionalSeq
+          ? saved
+          : null;
+
+      if (shouldRestoreSource) {
+        const previousPath = shouldRestoreSource.previous?.path ?? null;
+        lastHandledRevealSeqRef.current = shouldRestoreSource.previous?.seq ?? 0;
+        fileSeqRef.current += 1;
+        selectedPathRef.current = previousPath;
+        setSelectedPath(previousPath);
+        setHighlightLines(shouldRestoreSource.highlight);
+        setFileError(null);
+        setFileLoading(false);
+        setFileContent(
+          shouldRestoreSource.content?.path === previousPath ? shouldRestoreSource.content : null,
+        );
+        setMarkdownPreview(shouldRestoreSource.markdown);
+        if (previousPath && shouldRestoreSource.content?.path !== previousPath) {
+          void loadFile(previousPath, { preserveExisting: true });
+        }
+      }
+
+      void useApp.getState().openFileInWorkbench(entry.path, {
+        tabId: tab.id,
+        rightTabId: workbenchTabId,
+        knownRelative: true,
+        newTab: true,
+        ...(shouldRestoreSource && current
+          ? {
+              restoreSourceFile: {
+                request: shouldRestoreSource.previous,
+                expectedSeq: current.seq,
+              },
+            }
+          : {}),
+      });
+    },
+    [loadFile, tab.id, workbenchTabId],
+  );
+
   const nodes = useMemo(
     () => buildVisibleTreeNodes(dirEntries, expandedDirs, loadingDirs, sortOrder),
     [dirEntries, expandedDirs, loadingDirs, sortOrder],
@@ -1619,13 +1778,7 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
     [expandedDirs],
   );
 
-  useEffect(() => {
-    if (!isWide && compactShowViewer && selectedPath === null) {
-      setCompactShowViewer(false);
-    }
-  }, [isWide, compactShowViewer, selectedPath]);
-
-  const showCompactViewer = !isWide && compactShowViewer && selectedPath !== null;
+  const showCompactTree = !compactTreeHidden || selectedPath === null;
 
   const treePanel = (
     <FileTreePanel
@@ -1663,6 +1816,7 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
       }}
       isImeEvent={imeGuard.isImeEvent}
       onSelectEntry={handleSelectEntry}
+      onOpenEntryInTab={handleOpenEntryInTab}
       onStartResize={
         isWide
           ? (event) =>
@@ -1693,8 +1847,8 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
       markdownPreview={markdownPreview}
       copiedPath={copiedPath}
       highlightLines={highlightLines}
-      showBackButton={!isWide}
-      onBack={() => setCompactShowViewer(false)}
+      treeVisible={showCompactTree}
+      onToggleTree={!isWide ? () => setCompactTreeHidden((prev) => !prev) : undefined}
       onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
       onToggleWrap={() => setWrapLines((prev) => !prev)}
       onToggleMarkdownPreview={setMarkdownPreview}
@@ -1711,10 +1865,15 @@ export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPanePro
           {treePanel}
           {viewerPanel}
         </div>
-      ) : showCompactViewer ? (
-        viewerPanel
       ) : (
-        treePanel
+        <>
+          {showCompactTree && (
+            <div className="flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line">
+              {treePanel}
+            </div>
+          )}
+          {viewerPanel}
+        </>
       )}
     </div>
   );

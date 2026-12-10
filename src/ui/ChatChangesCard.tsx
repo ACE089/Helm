@@ -11,8 +11,6 @@ export interface ChatChangesCardProps {
   tabId: string;
   /** Real captured turn record (when available); falls back to tool-derived `files` otherwise. */
   turnRecord?: TurnRecord | null;
-  /** Optional hook called right before opening Review so MessageList can save reading position. */
-  onBeforeJump?: () => void;
 }
 
 interface CardFileRow {
@@ -31,7 +29,6 @@ export function ChatChangesCard({
   files,
   tabId,
   turnRecord,
-  onBeforeJump,
 }: ChatChangesCardProps) {
   const [expanded, setExpanded] = useState(false);
   const { openReviewInWorkbench } = useApp.getState();
@@ -83,7 +80,6 @@ export function ChatChangesCard({
   if (rows.length === 0) return null;
 
   const openTurnReview = (filePath?: string) => {
-    onBeforeJump?.();
     openReviewInWorkbench({
       tabId,
       filePath,

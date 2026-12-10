@@ -53,6 +53,8 @@ pub struct StartArgs {
     pub disable_slash_commands: bool,
     pub strict_mcp_config: bool,
     pub session_name: Option<String>,
+    /// Keep `effort` even when settings.json sets `CLAUDE_CODE_EFFORT_LEVEL`.
+    pub pin_effort: bool,
 }
 
 #[derive(Debug)]
@@ -129,6 +131,7 @@ impl SessionManager {
             disable_slash_commands: args.disable_slash_commands,
             strict_mcp_config: args.strict_mcp_config,
             session_name: args.session_name.as_deref(),
+            pinned_effort: if args.pin_effort { args.effort.as_deref() } else { None },
         });
         let shared = {
             let mut tabs = self.tabs.lock().unwrap();

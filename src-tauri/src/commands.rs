@@ -32,7 +32,7 @@ use crate::provider::{
     StoredProfile, LIST_CHAIN, LIST_DIRECT,
 };
 use crate::review_ledger::{
-    self, HunkApplyResult, HunkPatchSpec, TreeDiffFiles, TreeFileDiff, TreeRestoreResult,
+    self, TreeDiffFiles, TreeFileDiff, TreeRestoreResult,
     WorkspaceTreeCapture,
 };
 use crate::session::{Decision, SessionError, SessionManager, StartArgs};
@@ -276,6 +276,7 @@ pub async fn start_session(
     disable_slash_commands: Option<bool>,
     strict_mcp_config: Option<bool>,
     session_name: Option<String>,
+    pin_effort: Option<bool>,
 ) -> Result<(), CommandError> {
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
@@ -306,6 +307,7 @@ pub async fn start_session(
                 disable_slash_commands: disable_slash_commands.unwrap_or(false),
                 strict_mcp_config: strict_mcp_config.unwrap_or(false),
                 session_name,
+                pin_effort: pin_effort.unwrap_or(false),
             },
             &env,
             Path::new(&bin),
@@ -1183,17 +1185,6 @@ pub async fn review_tree_file_diff(
     )
     .await
     .map_err(CommandError::from)
-}
-
-#[tauri::command]
-pub async fn review_apply_hunk(
-    cwd: String,
-    workspace_rel_path: String,
-    patch: HunkPatchSpec,
-) -> Result<HunkApplyResult, CommandError> {
-    review_ledger::apply_hunk(Path::new(&cwd), &workspace_rel_path, patch)
-        .await
-        .map_err(CommandError::from)
 }
 
 #[tauri::command]

@@ -1,31 +1,25 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
-import type { GitDiffHunk, GitFileDiff, RepoFileChange, RepoSummary } from "../bridge/types";
+import type { GitFileDiff, RepoFileChange, RepoSummary } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
 import { buildSplitDiffRows, type SplitDiffCell, type SplitDiffRow } from "../git/split-diff";
 import {
   attributeFileToTurns,
   attributeHunkToTurns,
-  buildRevertHunkPatch,
   computeDiffFingerprint,
   computeHunkFingerprints,
   getFileReadStatus,
   isHunkRead,
   normalizeReviewPath,
   useReviewStore,
-  type HunkOverlapInfo,
-  type HunkRevertRecord,
   type TurnAttribution,
   type TurnRecord,
 } from "../review/store";
 import {
   IconAlertCircle,
-  IconAlertTriangle,
   IconArrowLeft,
   IconCheck,
-  IconCheckCircle,
-  IconCircle,
   IconColumns,
   IconCopy,
   IconFileDiff,
@@ -39,7 +33,6 @@ import {
 import { highlightDiffHunkLines, highlightSplitDiffRows } from "./syntax-highlight";
 
 const EMPTY_TURNS: TurnRecord[] = [];
-const EMPTY_REVERTS: HunkRevertRecord[] = [];
 
 export interface GitDiffViewerProps {
   cwd: string;
@@ -55,14 +48,12 @@ export interface GitDiffViewerProps {
   tabId: string;
   /** Session key for review ledger lookups (provenance, read progress, hunk revert stack). */
   sessionKey?: string;
-  /** Optional custom diff loader (historical turns, AI-only baseline, since-last-review). */
+  /** Optional custom diff loader (historical turns or AI-only baseline). */
   loadDiff?: () => Promise<GitFileDiff | null>;
   /** Cache key that triggers reloading `loadDiff` when changed. */
   loadDiffKey?: string;
   /** True when viewing a historical turn snapshot (disables working-tree mutations). */
   readOnlySnapshot?: boolean;
-  /** Source turn index when viewing a specific historical turn. */
-  sourceTurnIndex?: number | null;
   /** Callback when user clicks a provenance pill to jump back to originating chat turn. */
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }
@@ -237,7 +228,6 @@ export function GitDiffViewer({
   loadDiff,
   loadDiffKey,
   readOnlySnapshot = false,
-  sourceTurnIndex = null,
   onJumpToTurn,
 }: GitDiffViewerProps) {
   const { showToast, setReviewDiffMode, setReviewDiffWrap, jumpToChatTurn } =
@@ -254,16 +244,6 @@ export function GitDiffViewer({
   const readEntry = useReviewStore(
     (s) => s.readProgressBySession[effectiveSessionKey]?.[normWsPath],
   );
-  const allSessionReverts =
-    useReviewStore((s) => s.hunkRevertsBySession[effectiveSessionKey]) ?? EMPTY_REVERTS;
-  const fileRevertStack = useMemo(
-    () =>
-      allSessionReverts.filter(
-        (r) => normalizeReviewPath(r.workspaceRelPath) === normWsPath,
-      ),
-    [allSessionReverts, normWsPath],
-  );
-
   const diffMode = useApp((state) => state.workspace.reviewDiffMode);
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
@@ -272,11 +252,6 @@ export function GitDiffViewer({
   const [error, setError] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<GitFileDiff | null>(null);
   const [copiedDiff, setCopiedDiff] = useState(false);
-  const [localReloadSeq, setLocalReloadSeq] = useState(0);
-  const [confirmRevertHunkIdx, setConfirmRevertHunkIdx] = useState<number | null>(null);
-  const [hunkOverlapWarning, setHunkOverlapWarning] = useState<HunkOverlapInfo | null>(null);
-  const [revertingHunkIdx, setRevertingHunkIdx] = useState<number | null>(null);
-  const [undoingRevert, setUndoingRevert] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadDiffRef = useRef(loadDiff);
   loadDiffRef.current = loadDiff;
@@ -292,8 +267,6 @@ export function GitDiffViewer({
   // Reset inline confirmations whenever target changes.
   useEffect(() => {
     setConfirmDiscard(false);
-    setConfirmRevertHunkIdx(null);
-    setHunkOverlapWarning(null);
   }, [cwd, repo.relPath, file.path, file.staged, loadDiffKey]);
 
   const isUntracked = file.status === "untracked";
@@ -336,7 +309,6 @@ export function GitDiffViewer({
     file.worktreeHash,
     isUntracked,
     loadDiffKey,
-    localReloadSeq,
   ]);
 
   const runDiscard = async () => {
@@ -376,70 +348,6 @@ export function GitDiffViewer({
       userItemId: attrib.userItemId,
       tabId,
     });
-  };
-
-  const handleStartHunkRevert = (hunkIdx: number, hunk: GitDiffHunk) => {
-    if (confirmRevertHunkIdx === hunkIdx) {
-      setConfirmRevertHunkIdx(null);
-      setHunkOverlapWarning(null);
-      return;
-    }
-    const overlap = useReviewStore.getState().checkHunkOverlap({
-      sessionKey: effectiveSessionKey,
-      workspaceRelPath: normWsPath,
-      hunk,
-      sourceTurnIndex,
-    });
-    setConfirmRevertHunkIdx(hunkIdx);
-    setHunkOverlapWarning(overlap);
-  };
-
-  const handleConfirmHunkRevert = async (hunkIdx: number, hunk: GitDiffHunk) => {
-    if (revertingHunkIdx !== null) return;
-    setRevertingHunkIdx(hunkIdx);
-    try {
-      const { result } = await useReviewStore.getState().revertHunk({
-        sessionKey: effectiveSessionKey,
-        cwd,
-        repoRelPath: repo.relPath,
-        workspaceRelPath: normWsPath,
-        hunk,
-      });
-      setConfirmRevertHunkIdx(null);
-      setHunkOverlapWarning(null);
-      if (result.ok) {
-        showToast("已回滚该代码块", "info");
-        setLocalReloadSeq((v) => v + 1);
-        onAfterMutate();
-      } else {
-        showToast(result.message || "按块回滚失败", "error");
-      }
-    } catch (err) {
-      showToast(`按块回滚失败：${formatError(err)}`, "error");
-    } finally {
-      setRevertingHunkIdx(null);
-    }
-  };
-
-  const handleUndoHunkRevert = async () => {
-    if (undoingRevert || fileRevertStack.length === 0) return;
-    setUndoingRevert(true);
-    try {
-      const { result } = await useReviewStore
-        .getState()
-        .undoLastHunkRevert(effectiveSessionKey, normWsPath);
-      if (result.ok) {
-        showToast("已撤销块回滚", "info");
-        setLocalReloadSeq((v) => v + 1);
-        onAfterMutate();
-      } else {
-        showToast(result.message || "撤销回滚失败", "error");
-      }
-    } catch (err) {
-      showToast(`撤销回滚失败：${formatError(err)}`, "error");
-    } finally {
-      setUndoingRevert(false);
-    }
   };
 
   const rawDiffText = useMemo(() => buildRawDiffText(diffData), [diffData]);
@@ -486,27 +394,6 @@ export function GitDiffViewer({
     [readOnlySnapshot, sessionTurns, normWsPath, diffData],
   );
 
-  const handleToggleFileRead = () => {
-    useReviewStore.getState().toggleFileRead({
-      sessionKey: effectiveSessionKey,
-      workspaceRelPath: normWsPath,
-      worktreeHash: file.worktreeHash,
-      diffFingerprint,
-      hunkFingerprints,
-    });
-  };
-
-  const handleToggleHunkRead = (fp: string) => {
-    useReviewStore.getState().toggleHunkRead({
-      sessionKey: effectiveSessionKey,
-      workspaceRelPath: normWsPath,
-      hunkFingerprint: fp,
-      worktreeHash: file.worktreeHash,
-      diffFingerprint,
-      allHunkFingerprints: hunkFingerprints,
-    });
-  };
-
   const hunkRenderData = useMemo(() => {
     if (!diffData || diffData.hunks.length === 0) return [];
     return diffData.hunks.map((hunk, idx) => {
@@ -515,11 +402,6 @@ export function GitDiffViewer({
         !readOnlySnapshot && sessionTurns.length > 0
           ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
           : [];
-      const canRevert =
-        !readOnlySnapshot &&
-        !file.staged &&
-        !isDeleted &&
-        buildRevertHunkPatch(hunk) !== null;
       if (showSplit) {
         const splitRows = buildSplitDiffRows(hunk);
         const splitHighlight = highlightSplitDiffRows(splitRows, file.path);
@@ -527,7 +409,6 @@ export function GitDiffViewer({
           hunk,
           fp,
           attributions,
-          canRevert,
           splitRows,
           splitHighlight,
           unifiedHighlight: null,
@@ -538,7 +419,6 @@ export function GitDiffViewer({
         hunk,
         fp,
         attributions,
-        canRevert,
         splitRows: null,
         splitHighlight: null,
         unifiedHighlight,
@@ -548,8 +428,6 @@ export function GitDiffViewer({
     diffData,
     showSplit,
     file.path,
-    file.staged,
-    isDeleted,
     hunkFingerprints,
     readOnlySnapshot,
     sessionTurns,
@@ -640,35 +518,6 @@ export function GitDiffViewer({
           </div>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              onClick={handleToggleFileRead}
-              aria-pressed={fileReadStatus === "read"}
-              title={
-                fileReadStatus === "read"
-                  ? "已读（点击标为未读）"
-                  : fileReadStatus === "stale_updated"
-                    ? "文件已更新（点击重新标为已读）"
-                    : "标为已读"
-              }
-              aria-label={fileReadStatus === "read" ? "标为未读" : "标为已读"}
-              className={`relative flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover ${
-                fileReadStatus === "read"
-                  ? "text-ok"
-                  : fileReadStatus === "stale_updated"
-                    ? "text-warn hover:text-ink"
-                    : "text-muted hover:text-ink"
-              }`}
-            >
-              {fileReadStatus === "read" ? (
-                <IconCheckCircle size={13.5} />
-              ) : (
-                <IconCircle size={13.5} />
-              )}
-              {fileReadStatus === "stale_updated" && (
-                <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-warn" />
-              )}
-            </button>
             {onJumpToFile && (
               <button
                 type="button"
@@ -746,20 +595,6 @@ export function GitDiffViewer({
                   取消
                 </button>
               </div>
-            )}
-            {!readOnlySnapshot && fileRevertStack.length > 0 && (
-              <button
-                type="button"
-                disabled={undoingRevert}
-                onClick={() => void handleUndoHunkRevert()}
-                title={`撤销最近一次块回滚（${fileRevertStack[fileRevertStack.length - 1]?.label ?? ""}）`}
-                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
-              >
-                <IconUndo size={12} />
-                <span>
-                  撤销回滚{fileRevertStack.length > 1 ? ` (${fileRevertStack.length})` : ""}
-                </span>
-              </button>
             )}
           </div>
 
@@ -857,17 +692,16 @@ export function GitDiffViewer({
 
             {hunkRenderData.map(
               (
-                { hunk, fp, attributions, canRevert, splitRows, splitHighlight, unifiedHighlight },
+                { hunk, fp, attributions, splitRows, splitHighlight, unifiedHighlight },
                 hunkIdx,
               ) => {
                 const sectionLabel = formatSectionHeading(hunk.sectionHeading);
-                const hunkRead = isHunkRead(readEntry, fp, {
-                  worktreeHash: file.worktreeHash,
-                  diffFingerprint,
-                });
-                const isConfirmingRevert = confirmRevertHunkIdx === hunkIdx;
-                const isReverting = revertingHunkIdx === hunkIdx;
-
+                const hunkRead =
+                  fileReadStatus !== "read" &&
+                  isHunkRead(readEntry, fp, {
+                    worktreeHash: file.worktreeHash,
+                    diffFingerprint,
+                  });
                 return (
                   <div
                     key={`${hunk.header}-${hunkIdx}`}
@@ -904,85 +738,7 @@ export function GitDiffViewer({
                         )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-1 font-sans">
-                        {canRevert &&
-                          (isConfirmingRevert ? (
-                            <span className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                disabled={isReverting}
-                                onClick={() => void handleConfirmHunkRevert(hunkIdx, hunk)}
-                                className="inline-flex h-5 items-center rounded border border-danger/35 bg-danger/10 px-1.5 text-[11px] font-medium text-danger transition-colors hover:bg-danger/15"
-                              >
-                                {isReverting ? "回滚中…" : "确认回滚"}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={isReverting}
-                                onClick={() => {
-                                  setConfirmRevertHunkIdx(null);
-                                  setHunkOverlapWarning(null);
-                                }}
-                                className="inline-flex h-5 items-center rounded px-1.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-ink"
-                              >
-                                取消
-                              </button>
-                            </span>
-                          ) : (
-                            <button
-                              type="button"
-                              disabled={revertingHunkIdx !== null}
-                              onClick={() => handleStartHunkRevert(hunkIdx, hunk)}
-                              title="回滚此差异块"
-                              className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-danger"
-                            >
-                              <IconUndo size={11} />
-                              <span>回滚此块</span>
-                            </button>
-                          ))}
-
-                        <button
-                          type="button"
-                          onClick={() => handleToggleHunkRead(fp)}
-                          aria-pressed={hunkRead}
-                          title={hunkRead ? "此块已读（点击标为未读）" : "标此块为已读"}
-                          aria-label={hunkRead ? "标此块为未读" : "标此块为已读"}
-                          className={`flex h-5 w-5 items-center justify-center rounded transition-colors hover:bg-hover ${
-                            hunkRead ? "text-ok" : "text-muted hover:text-ink"
-                          }`}
-                        >
-                          {hunkRead ? (
-                            <IconCheckCircle size={12.5} />
-                          ) : (
-                            <IconCircle size={12.5} />
-                          )}
-                        </button>
-                      </div>
                     </div>
-
-                    {isConfirmingRevert &&
-                      hunkOverlapWarning?.hasOverlap &&
-                      hunkOverlapWarning.warningText && (
-                        <div className="flex items-start gap-1.5 border-b border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
-                          <IconAlertTriangle size={12.5} className="mt-0.5 shrink-0" />
-                          <div className="min-w-0 flex-1 leading-[1.45]">
-                            <span>{hunkOverlapWarning.warningText}</span>
-                            {hunkOverlapWarning.overlappingTurns.length > 0 && (
-                              <span className="ml-1.5 font-mono text-[10.5px] opacity-85">
-                                （
-                                {hunkOverlapWarning.overlappingTurns
-                                  .map((t) =>
-                                    t.overlappingLines > 0
-                                      ? `第 ${t.turnIndex + 1} 轮 · ${t.overlappingLines} 行`
-                                      : `第 ${t.turnIndex + 1} 轮`,
-                                  )
-                                  .join("、")}
-                                ）
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                      )}
 
                   {showSplit && splitRows ? (
                     diffWrap ? (

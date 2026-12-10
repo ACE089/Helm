@@ -197,7 +197,7 @@ function ChatPane({
 
   const mainChatBody = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <MessageList tab={tab} />
+      <MessageList tab={tab} visible={!hideMainChat} />
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {showAuth && <AuthCard tab={tab} custom={providerApplied} />}
         <PermissionDock tab={tab} />

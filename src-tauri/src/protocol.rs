@@ -39,6 +39,8 @@ pub struct SpawnOptions<'a> {
     pub disable_slash_commands: bool,
     pub strict_mcp_config: bool,
     pub session_name: Option<&'a str>,
+    /// Effort level that must survive a `CLAUDE_CODE_EFFORT_LEVEL` entry in settings.json.
+    pub pinned_effort: Option<&'a str>,
 }
 
 pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
@@ -64,6 +66,14 @@ pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
     }
     if let Some(effort) = options.effort {
         args.extend(["--effort".to_string(), effort.to_string()]);
+    }
+    if let Some(effort) = options.pinned_effort {
+        // `--effort` loses to `CLAUDE_CODE_EFFORT_LEVEL` in ~/.claude/settings.json, which a
+        // model-source profile with a default thinking level writes. The same key in `--settings`
+        // wins instead, so this one process keeps the effort it was started with. Nothing on disk
+        // changes: `--settings` is read from the argument.
+        let settings = json!({ "env": { "CLAUDE_CODE_EFFORT_LEVEL": effort } });
+        args.extend(["--settings".to_string(), settings.to_string()]);
     }
     if let Some(session) = options.resume_session_id {
         args.extend(["--resume".to_string(), session.to_string()]);
@@ -325,7 +335,31 @@ mod tests {
         assert!(!joined.contains("--fork-session"));
         assert!(!joined.contains("--no-session-persistence"));
         assert!(!joined.contains("--tools"));
+        assert!(!joined.contains("--settings"));
         assert!(!joined.contains("dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn pinned_effort_is_passed_as_a_settings_argument() {
+        let pinned = spawn_args(&SpawnOptions {
+            mode: Some(UiMode::Default),
+            effort: Some("low"),
+            pinned_effort: Some("low"),
+            ..Default::default()
+        });
+        let pos = pinned.iter().position(|arg| arg == "--settings").unwrap();
+        assert_eq!(pinned[pos + 1], r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#);
+        // The JSON is one argument (it never reaches a shell) and nothing but the effort key is set.
+        assert_eq!(pinned.len(), pos + 2);
+        assert_eq!(pinned.iter().filter(|arg| *arg == "--settings").count(), 1);
+
+        let unpinned = spawn_args(&SpawnOptions {
+            mode: Some(UiMode::Default),
+            effort: Some("low"),
+            ..Default::default()
+        });
+        assert!(!unpinned.contains(&"--settings".to_string()));
+        assert!(!unpinned.iter().any(|arg| arg.contains("CLAUDE_CODE_EFFORT_LEVEL")));
     }
 
     #[test]

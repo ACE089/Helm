@@ -12,6 +12,7 @@ import {
   buildCommitMessagePrompt,
   formatGitFileDiffSnippet,
   normalizeGeneratedCommitMessage,
+  resolveCommitGenModel,
   truncateDiffSnippet,
   type CommitFileContext,
 } from "./commit-message";
@@ -197,6 +198,36 @@ describe("buildCommitMessagePrompt", () => {
   });
 });
 
+describe("resolveCommitGenModel", () => {
+  const sonnet = { value: "sonnet", displayName: "Sonnet", supportedEffortLevels: ["low", "high"] };
+
+  it("prefers the small tier at its lowest effort, whatever model is asked for", () => {
+    expect(resolveCommitGenModel([sonnet], "opus")).toEqual({ model: "sonnet", effort: "low" });
+    expect(resolveCommitGenModel([sonnet], null)).toEqual({ model: "sonnet", effort: "low" });
+    expect(resolveCommitGenModel([sonnet], "default")).toEqual({ model: "sonnet", effort: "low" });
+  });
+
+  it("falls back to the asked-for model when the catalog has no small tier", () => {
+    const haiku = { value: "haiku", displayName: "Haiku", supportedEffortLevels: [] };
+    expect(resolveCommitGenModel([haiku], "haiku")).toEqual({ model: "haiku", effort: null });
+    const opus = { value: "opus", displayName: "Opus", supportedEffortLevels: ["low"] };
+    expect(resolveCommitGenModel([opus], "opus")).toEqual({ model: "opus", effort: "low" });
+  });
+
+  it("asks for the catalog default when nothing more specific exists", () => {
+    const fallback = { value: "default", displayName: "Default", supportedEffortLevels: ["low"] };
+    expect(resolveCommitGenModel([fallback])).toEqual({ model: null, effort: "low" });
+    expect(resolveCommitGenModel([])).toEqual({ model: null, effort: null });
+  });
+
+  it("does not pin an effort the small tier does not support", () => {
+    expect(resolveCommitGenModel([{ value: "sonnet", displayName: "S", supportedEffortLevels: ["high"] }])).toEqual({
+      model: "sonnet",
+      effort: null,
+    });
+  });
+});
+
 describe("normalizeGeneratedCommitMessage", () => {
   it("keeps clean single-line and multi-line conventional commits intact", () => {
     expect(
@@ -347,6 +378,7 @@ describe("generateCommitMessage ephemeral btw session", () => {
       rightPanels: {},
       sessions: [],
       activeTabId: null,
+      lastInit: null,
     });
   });
 
@@ -429,7 +461,9 @@ describe("generateCommitMessage ephemeral btw session", () => {
     expect(spy.startedArgs).toHaveLength(1);
     const [args] = spy.startedArgs;
     expect(args.tabId.startsWith("btw:commit-gen:")).toBe(true);
-    expect(args.mode).toBe("plan");
+    // Not `plan`: with no tools, plan mode only makes the model deliberate instead of answering.
+    expect(args.mode).toBe("default");
+    // Nothing of the session is kept or can act: transcript, tools, slash commands, MCP servers.
     expect(args.noSessionPersistence).toBe(true);
     expect(args.disableTools).toBe(true);
     expect(args.disableSlashCommands).toBe(true);
@@ -437,6 +471,8 @@ describe("generateCommitMessage ephemeral btw session", () => {
     expect(args.resumeSessionId).toBeNull();
     expect(args.model).toBe("sonnet");
     expect(args.effort).toBe("low");
+    // `--effort low` alone is overridden by CLAUDE_CODE_EFFORT_LEVEL in settings.json.
+    expect(args.pinEffort).toBe(true);
 
     // Permission request was automatically denied
     expect(spy.permissionReplies).toHaveLength(1);
@@ -455,7 +491,26 @@ describe("generateCommitMessage ephemeral btw session", () => {
     expect(after.sessions).toEqual([]);
   });
 
-  it("omits effort for models that do not support low effort (e.g. haiku)", async () => {
+  it("uses the small tier even when the tab is on a larger model", async () => {
+    const spy = makeSpyBridge((tabId, _text, emit) => {
+      queueMicrotask(() => {
+        emit({
+          tabId,
+          event: { kind: "cli", value: { type: "result", subtype: "success", is_error: false, result: "chore: quick update" } },
+        });
+      });
+    });
+    // The tab's model is `opus`; the catalog also has a `sonnet` tier.
+    activeBridge = spy.spyBridge;
+    useApp.setState({ guard: OPEN_GUARD });
+
+    await useApp.getState().generateCommitMessage({ cwd: "/repo", prompt: "diff", model: "opus" });
+    expect(spy.startedArgs[0].model).toBe("sonnet");
+    expect(spy.startedArgs[0].effort).toBe("low");
+    expect(spy.startedArgs[0].pinEffort).toBe(true);
+  });
+
+  it("omits and does not pin effort for a catalog without a low-effort model", async () => {
     const spy = makeSpyBridge((tabId, _text, emit) => {
       queueMicrotask(() => {
         emit({
@@ -473,7 +528,11 @@ describe("generateCommitMessage ephemeral btw session", () => {
       });
     });
     activeBridge = spy.spyBridge;
-    useApp.setState({ guard: OPEN_GUARD });
+    // A catalog whose only tier is haiku, which has no effort levels.
+    useApp.setState({
+      guard: OPEN_GUARD,
+      lastInit: { models: [{ value: "haiku", displayName: "Haiku", supportedEffortLevels: [] }] },
+    });
 
     const msg = await useApp.getState().generateCommitMessage({
       cwd: "/repo",
@@ -483,6 +542,41 @@ describe("generateCommitMessage ephemeral btw session", () => {
     expect(msg).toBe("chore: quick update");
     expect(spy.startedArgs[0].model).toBe("haiku");
     expect(spy.startedArgs[0].effort).toBeNull();
+    expect(spy.startedArgs[0].pinEffort).toBe(false);
+  });
+
+  it("reports the CLI's automatic retries to the caller", async () => {
+    const spy = makeSpyBridge((tabId, _text, emit) => {
+      queueMicrotask(() => {
+        for (const attempt of [1, 2]) {
+          emit({
+            tabId,
+            event: {
+              kind: "cli",
+              value: { type: "system", subtype: "api_retry", attempt, error: "unknown" },
+            },
+          });
+        }
+        emit({
+          tabId,
+          event: {
+            kind: "cli",
+            value: { type: "result", subtype: "success", is_error: false, result: "fix: retry" },
+          },
+        });
+      });
+    });
+    activeBridge = spy.spyBridge;
+    useApp.setState({ guard: OPEN_GUARD });
+    const onRetry = vi.fn();
+
+    const msg = await useApp.getState().generateCommitMessage({
+      cwd: "/repo",
+      prompt: "diff",
+      onRetry,
+    });
+    expect(msg).toBe("fix: retry");
+    expect(onRetry.mock.calls).toEqual([[1], [2]]);
   });
 
   it("aborts cleanly and stops/deletes the ephemeral session on cancel", async () => {

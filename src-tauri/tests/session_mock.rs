@@ -68,6 +68,7 @@ impl Harness {
             disable_slash_commands: false,
             strict_mcp_config: false,
             session_name: None,
+            pin_effort: false,
         };
         self.manager
             .start(args, &env, &mock_path())
@@ -387,7 +388,7 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
         tab_id: "tab-337".into(),
         cwd: harness.cwd.clone(),
         model: None,
-        effort: None,
+        effort: Some("low".into()),
         mode: UiMode::Auto,
         resume_session_id: None,
         fork_session: false,
@@ -398,6 +399,7 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
         disable_slash_commands: true,
         strict_mcp_config: true,
         session_name: Some("My Named Session".into()),
+        pin_effort: true,
     };
     harness.manager.start(args, &env, &mock_path()).await.expect("starts");
     let SessionEvent::Init { response } = harness.wait_for("init", is_init).await else {
@@ -419,6 +421,11 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
     assert!(!argv.iter().any(|a| a.contains("--worktree")));
     assert!(argv.windows(2).any(|w| w == ["--permission-mode", "auto"]));
     assert!(!argv.iter().any(|a| a.contains("dangerously-skip-permissions")));
+    // A pinned effort reaches the CLI as one `--settings` argument.
+    assert!(argv.windows(2).any(|w| w == ["--effort", "low"]));
+    assert!(argv
+        .windows(2)
+        .any(|w| w == ["--settings", r#"{"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}"#]));
 
     harness.manager.stop("tab-337");
 }

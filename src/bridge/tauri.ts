@@ -21,8 +21,6 @@ import type {
   ProviderResult,
   ProviderState,
   RewoundSession,
-  HunkApplyResult,
-  HunkPatchSpec,
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
@@ -77,6 +75,7 @@ export function createTauriBridge(): Bridge {
         disableSlashCommands: args.disableSlashCommands ?? false,
         strictMcpConfig: args.strictMcpConfig ?? false,
         sessionName: args.sessionName ?? null,
+        pinEffort: args.pinEffort ?? false,
       }),
     sendUserMessage: (tabId, text, images: ImagePayload[]) =>
       invoke("send_user_message", { tabId, text, images }),
@@ -172,8 +171,6 @@ export function createTauriBridge(): Bridge {
         filePath,
         oldPath: oldPath ?? null,
       }),
-    reviewApplyHunk: (cwd: string, workspaceRelPath: string, patch: HunkPatchSpec) =>
-      invoke<HunkApplyResult>("review_apply_hunk", { cwd, workspaceRelPath, patch }),
     reviewRestoreTree: (
       cwd: string,
       repoRelPath: string,

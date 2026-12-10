@@ -68,6 +68,12 @@ export interface StartSessionArgs {
   disableSlashCommands?: boolean;
   strictMcpConfig?: boolean;
   sessionName?: string | null;
+  /**
+   * Keep `effort` even when ~/.claude/settings.json sets `CLAUDE_CODE_EFFORT_LEVEL` (written by a
+   * model-source profile with a default thinking level, which otherwise overrides `--effort`).
+   * For one-off sessions only; nothing on disk is changed.
+   */
+  pinEffort?: boolean;
 }
 
 export interface SkillItem {
@@ -453,28 +459,6 @@ export interface TreeFileDiff extends GitFileDiff {
   status: TreeDiffStatus;
 }
 
-/** Lines to replace in a working-tree file. Used to revert / re-apply one diff hunk. */
-export interface HunkPatchSpec {
-  /** Consecutive lines to find (exact match). */
-  find: string[];
-  /** What they are replaced with. */
-  replace: string[];
-  /** 1-based line in the current file where `find` is expected to start (best effort hint). */
-  hintLine?: number | null;
-}
-
-export type HunkApplyCode = "applied" | "not_found" | "ambiguous" | "binary" | "invalid" | "io_error";
-
-export interface HunkApplyResult {
-  ok: boolean;
-  code: HunkApplyCode;
-  message: string;
-  /** 1-based line in the updated file where `replace` starts (when applied). */
-  appliedAtLine: number | null;
-  /** For `not_found`: what the file currently contains around the expected position. */
-  nearby: { startLine: number; lines: string[] } | null;
-}
-
 export interface TreeRestoreResult {
   ok: boolean;
   message: string;
@@ -639,8 +623,6 @@ export interface Bridge {
     filePath: string,
     oldPath?: string | null,
   ): Promise<TreeFileDiff>;
-  /** Replace one run of lines in a working-tree file. Only the working file is written. */
-  reviewApplyHunk(cwd: string, workspaceRelPath: string, patch: HunkPatchSpec): Promise<HunkApplyResult>;
   /**
    * Put working files back to a captured tree. Working files only: the index, HEAD and refs stay as they are.
    * `files` limits the operation (null = every differing file). `excludedPaths` were never in the tree and are

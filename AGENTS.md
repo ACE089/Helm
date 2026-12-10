@@ -22,6 +22,10 @@ macOS desktop GUI for agent harnesses: Claude CLI via ClaudeGuard (`127.0.0.1:17
   `profiles.json` and are never serialized to the frontend.
 - The app still adds no env vars to the child: a model-source profile reaches the CLI only through its own
   `~/.claude/settings.json` `env` block, so terminals get it too.
+- One exception, for the one-off commit-message session only: it starts the CLI with
+  `--settings {"env":{"CLAUDE_CODE_EFFORT_LEVEL":"low"}}` (`pin_effort`), because a profile-level
+  `CLAUDE_CODE_EFFORT_LEVEL` in settings.json overrides `--effort`. The JSON is an argument, nothing is
+  written and the user's settings are never touched.
 
 ## UI conventions
 
@@ -95,6 +99,13 @@ spawns the mock with `--permission-mode default --model sonnet`, sends `initiali
 - `src/bridge/` — typed bridge: `tauri.ts` (real), `mock.ts` (DEV-only browser replay, never in the prod bundle).
 - `src/chat/reducer.ts` — pure reducer (the correctness core), `tool-summary.ts`, `types.ts`.
 - `src/chat/acp-reducer.ts`, `acp-tool-mapping.ts` — ACP event reduction and mapping to Helm's tool vocabulary.
+- `src/git/commit-message.ts`, `commit-gen.ts` — the one-off commit-message session: prompt building and
+  output cleaning; the drafts and in-flight generations, kept per tab and repo outside `ReviewPane` (the
+  pane unmounts whenever the workbench is collapsed or another workbench tab is selected, and a generation
+  must survive that); and the task that collects diff excerpts and calls `generateCommitMessage`. That
+  session runs in `default` mode on the `sonnet` tier with its effort pinned to low, with no tools, MCP
+  servers or slash commands, leaves no transcript (`--no-session-persistence`, plus `deleteSession` for a
+  session id it did observe), and gives up after 150 s because the CLI retries silently.
 - `src/app-store.ts` — Zustand store: tabs, live-process cap (4, LRU idle stop), events flushed once per frame.
   Provider apply/restore stop every live tab first (sessions resume on the next send).
 - `src/provider/diff-rows.ts` — turns `FileChange` lines (always oriented "without our config → with it") into
@@ -140,6 +151,15 @@ Implemented but NOT verifiable without a login (follow TOKENICODE / SDK semantic
   `cache_creation_input_tokens`), `is_error`, `terminal_reason` (`interrupted` is assumed).
 - `claude auth status` (no flags) prints JSON with `loggedIn` and `authMethod` (lead ran it today through the Guard env).
   `cli_auth_status` checks the fresh Guard payload's gate first, then parses stdout.
+- Against 2.1.337, read off the request body the CLI sends:
+  - `--effort` loses to `CLAUDE_CODE_EFFORT_LEVEL` in settings.json (flag `low`, env `max` → `effort: max`);
+    the same key in `--settings` wins over it.
+  - `--permission-mode plan` with `--tools ""` adds the plan workflow prompt (end the turn with
+    `ExitPlanMode`) while no tool exists, so the model deliberates instead of answering.
+  - With stream-json input, `--no-session-persistence` leaves nothing under `~/.claude/projects`; only the
+    pid files in `~/.claude/sessions` appear, and they go away on exit.
+  - MCP tools from `--mcp-config` remain available under `--tools ""`, and every call reaches the host as
+    `can_use_tool` before the server sees it. Not used yet.
 - Whether the CLI honours `settings.json` `env` (`ANTHROPIC_BASE_URL` / `ANTHROPIC_AUTH_TOKEN` / model tiers)
   through Guard's proxy has not been run against a real endpoint.
 - Mock-only scenarios (`scripts/mock-claude.mjs`) imitate all of the above; they prove the app's routing, not the CLI's.

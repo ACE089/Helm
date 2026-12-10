@@ -82,16 +82,23 @@ import {
   resolveCatalogModels,
   resolveNewChatModelAndEffort,
 } from "./provider/model-catalog";
-import { normalizeGeneratedCommitMessage } from "./git/commit-message";
+import { createAbortError, isAbortError } from "./abort-error";
+import { disposeCommitGen } from "./git/commit-gen";
+import { normalizeGeneratedCommitMessage, resolveCommitGenModel } from "./git/commit-message";
+import { formatDisplayPath } from "./git/path-format";
 import { resolveSessionKey, useReviewStore } from "./review/store";
 import { resolveWorkspaceFileRef } from "./ui/file-path-resolver";
+
+export { isAbortError };
 
 const MAX_LIVE_PROCESSES = 4;
 const DEFAULT_PATH_NAME = "未选择文件夹";
 export const WELCOME_TAB_ID = "__welcome__";
 const BTW_PREFIX = "btw:";
 const COMMIT_GEN_PREFIX = "btw:commit-gen:";
-const DEFAULT_COMMIT_GEN_TIMEOUT_MS = 60_000;
+// The CLI retries on its own (up to 10 times, with backoff) when the provider accepts a request
+// but never answers. A quiet wait is therefore normal; this is the ceiling for those retries.
+const DEFAULT_COMMIT_GEN_TIMEOUT_MS = 150_000;
 
 export interface GenerateCommitMessageParams {
   cwd: string;
@@ -100,19 +107,8 @@ export interface GenerateCommitMessageParams {
   tabId?: string | null;
   signal?: AbortSignal;
   timeoutMs?: number;
-}
-
-export function isAbortError(error: unknown): boolean {
-  return (
-    error instanceof Error &&
-    (error.name === "AbortError" || (error as { code?: unknown }).code === "aborted")
-  );
-}
-
-function createAbortError(): Error {
-  const err = new Error("Aborted");
-  err.name = "AbortError";
-  return err;
+  /** Called with the CLI's retry count each time it re-sends the request. */
+  onRetry?: (attempt: number) => void;
 }
 
 export interface TabState {
@@ -169,12 +165,14 @@ export interface RightWorkbenchTab {
   kind: RightWorkbenchTabKind;
   title: string;
   threadId?: string;
+  fileRevealRequest?: FileRevealRequest | null;
 }
 
 export interface FileRevealRequest {
   path: string;
   line?: number;
   endLine?: number;
+  fromTree?: boolean;
   seq: number;
 }
 
@@ -189,18 +187,8 @@ export interface ReviewRevealRequest {
   seq: number;
 }
 
-export interface ReadingBookmark {
-  tabId: string;
-  scrollTop: number;
-  anchorItemId?: string | null;
-  wasFullscreen?: boolean;
-  label?: string;
-  savedAtMs: number;
-}
-
 export interface ChatScrollRequest {
   tabId: string;
-  scrollTop?: number;
   anchorItemId?: string | null;
   turnIndex?: number | null;
   highlight?: boolean;
@@ -213,7 +201,6 @@ export interface RightPanelState {
   fullscreenMainActive: boolean;
   activeId: string;
   tabs: RightWorkbenchTab[];
-  fileRevealRequest?: FileRevealRequest | null;
   reviewRevealRequest?: ReviewRevealRequest | null;
 }
 
@@ -257,8 +244,6 @@ export interface AppState {
   forkingTabs: Record<string, string>;
   recallingTabs: Record<string, string>;
   switchingModeTabs: Record<string, boolean>;
-  readingBookmark: ReadingBookmark | null;
-  readingBookmarkStack: ReadingBookmark[];
   chatScrollRequest: ChatScrollRequest | null;
   toast: ToastNotice | null;
   booted: boolean;
@@ -343,9 +328,6 @@ export interface AppState {
     source?: ReviewRevealSource;
     scopeHint?: ReviewScopeHint;
   }) => void;
-  saveReadingPosition: (bookmark: Omit<ReadingBookmark, "savedAtMs">) => void;
-  returnToReadingPosition: () => void;
-  clearReadingPosition: () => void;
   clearChatScrollRequest: (seq?: number) => void;
   jumpToChatTurn: (opts: {
     sessionKey: string;
@@ -356,7 +338,16 @@ export interface AppState {
   openFilesTab: (tabId?: string) => void;
   openFileInWorkbench: (
     rawPath: string,
-    opts?: { tabId?: string; line?: number; endLine?: number; knownRelative?: boolean },
+    opts?: {
+      tabId?: string;
+      line?: number;
+      endLine?: number;
+      knownRelative?: boolean;
+      newTab?: boolean;
+      fromTree?: boolean;
+      rightTabId?: string;
+      restoreSourceFile?: { request: FileRevealRequest | null; expectedSeq: number };
+    },
   ) => Promise<boolean>;
   selectRightTab: (rightTabId: string, tabId?: string) => void;
   closeRightTab: (rightTabId: string, tabId?: string) => void;
@@ -418,7 +409,6 @@ let chatScrollSeq = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const activeEphemeralProcesses = new Set<string>();
 
-const MAX_READING_BOOKMARKS = 12;
 const SIDE_CLAUDE_INIT_TIMEOUT_MS = 8_000;
 const TURN_START_CAPTURE_WAIT_MS = 400;
 
@@ -1128,18 +1118,22 @@ function newRightTabId(prefix: "sc" | "rev" | "files" | "launch"): string {
   return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-const SINGLETON_RIGHT_TABS = {
+const WORKBENCH_TAB_DEFAULTS = {
   review: { prefix: "rev", title: "改动 Review" },
   files: { prefix: "files", title: "查看文件" },
 } as const;
 
-function openSingletonRightTab(
+function openWorkbenchTab(
   sidePanel: SideChatPanelState,
   rightPanel: RightPanelState,
   kind: "review" | "files",
   targetLauncher?: RightWorkbenchTab,
+  reuse = true,
 ): { sidePanel: SideChatPanelState; rightPanel: RightPanelState } {
-  const existing = rightPanel.tabs.find((t) => t.kind === kind);
+  const existing = reuse
+    ? rightPanel.tabs.find((t) => t.kind === kind && t.id === rightPanel.activeId) ??
+      rightPanel.tabs.find((t) => t.kind === kind)
+    : undefined;
   if (existing) {
     const nextTabs = targetLauncher
       ? rightPanel.tabs.filter((t) => t.id !== targetLauncher.id)
@@ -1155,7 +1149,7 @@ function openSingletonRightTab(
       },
     };
   }
-  const meta = SINGLETON_RIGHT_TABS[kind];
+  const meta = WORKBENCH_TAB_DEFAULTS[kind];
   const nextTab: RightWorkbenchTab = {
     id: newRightTabId(meta.prefix),
     kind,
@@ -1448,6 +1442,9 @@ export const useApp = create<AppState>((set, get) => {
     if (matchingTab) keysToRemove.add(matchingTab.id);
     if (sessionId) keysToRemove.add(sessionId);
 
+    // Commit drafts and generations outlive the Review pane, so they end with the tab itself.
+    if (matchingTab) disposeCommitGen(matchingTab.id);
+
     set((state) => {
       const nextTabs = { ...state.tabs };
       const nextSideChats = { ...state.sideChats };
@@ -1597,8 +1594,6 @@ export const useApp = create<AppState>((set, get) => {
     forkingTabs: {},
     recallingTabs: {},
     switchingModeTabs: {},
-    readingBookmark: null,
-    readingBookmarkStack: [],
     chatScrollRequest: null,
     toast: null,
     booted: false,
@@ -2288,6 +2283,9 @@ export const useApp = create<AppState>((set, get) => {
       const archivedSessionIds = state.sessions
         .filter((s) => s.cwd === space.path)
         .map((s) => s.id);
+      for (const tab of Object.values(state.tabs)) {
+        if (tab.cwd === space.path) disposeCommitGen(tab.id);
+      }
       set((s) => {
         const nextTabs = { ...s.tabs };
         const nextSideChats = { ...s.sideChats };
@@ -3652,7 +3650,7 @@ export const useApp = create<AppState>((set, get) => {
             rightPanel.tabs.find((t) => t.kind === "launcher");
 
           if (kind === "review") {
-            const opened = openSingletonRightTab(sidePanel, rightPanel, "review", targetLauncher);
+            const opened = openWorkbenchTab(sidePanel, rightPanel, "review", targetLauncher);
             return {
               ...opened,
               rightPanel: {
@@ -3666,7 +3664,7 @@ export const useApp = create<AppState>((set, get) => {
             };
           }
           if (kind === "files") {
-            return openSingletonRightTab(sidePanel, rightPanel, "files", targetLauncher);
+            return openWorkbenchTab(sidePanel, rightPanel, "files", targetLauncher, false);
           }
 
           const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);
@@ -3698,7 +3696,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!mainId || !get().tabs[mainId]) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) => {
-          const opened = openSingletonRightTab(sidePanel, rightPanel, "review");
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "review");
           return {
             ...opened,
             rightPanel: {
@@ -3724,7 +3722,7 @@ export const useApp = create<AppState>((set, get) => {
         (turnKey ? "turn" : source === "launcher" ? "all" : undefined);
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) => {
-          const opened = openSingletonRightTab(sidePanel, rightPanel, "review");
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "review");
           return {
             ...opened,
             rightPanel: {
@@ -3746,79 +3744,11 @@ export const useApp = create<AppState>((set, get) => {
       );
     },
 
-    saveReadingPosition: (bookmark) => {
-      const entry: ReadingBookmark = {
-        ...bookmark,
-        savedAtMs: Date.now(),
-      };
-      set((state) => {
-        const stack = [...state.readingBookmarkStack, entry].slice(-MAX_READING_BOOKMARKS);
-        return {
-          readingBookmarkStack: stack,
-          readingBookmark: entry,
-        };
-      });
-    },
-
-    clearReadingPosition: () => {
-      set({ readingBookmark: null, readingBookmarkStack: [] });
-    },
-
     clearChatScrollRequest: (seq) => {
       set((state) => {
         if (!state.chatScrollRequest) return {};
         if (seq !== undefined && state.chatScrollRequest.seq !== seq) return {};
         return { chatScrollRequest: null };
-      });
-    },
-
-    returnToReadingPosition: () => {
-      const state = get();
-      const stack = state.readingBookmarkStack;
-      const bookmark = stack[stack.length - 1] ?? state.readingBookmark;
-      if (!bookmark) return;
-
-      const remaining = stack.length > 0 ? stack.slice(0, -1) : [];
-      const nextTop = remaining[remaining.length - 1] ?? null;
-      const targetExists = Boolean(state.tabs[bookmark.tabId]);
-
-      if (!targetExists) {
-        set({ readingBookmarkStack: remaining, readingBookmark: nextTop });
-        return;
-      }
-
-      const seq = ++chatScrollSeq;
-      set((current) => {
-        const panel = current.rightPanels[bookmark.tabId];
-        const nextPanels =
-          panel && panel.open
-            ? withPanels(current, bookmark.tabId, (sidePanel, rightPanel) => {
-                const keepFullscreen = bookmark.wasFullscreen === true && rightPanel.fullscreen;
-                return {
-                  sidePanel: { ...sidePanel, fullscreen: keepFullscreen },
-                  rightPanel: {
-                    ...rightPanel,
-                    fullscreen: keepFullscreen,
-                    fullscreenMainActive: true,
-                  },
-                };
-              })
-            : {};
-
-        return {
-          activeTabId: bookmark.tabId,
-          readingBookmarkStack: remaining,
-          readingBookmark: nextTop,
-          chatScrollRequest: {
-            tabId: bookmark.tabId,
-            scrollTop: bookmark.scrollTop,
-            anchorItemId: bookmark.anchorItemId ?? null,
-            highlight: false,
-            seq,
-          },
-          ...withTab(current, bookmark.tabId, (tab) => ({ ...tab, lastActiveAt: Date.now(), unread: false })),
-          ...nextPanels,
-        };
       });
     },
 
@@ -3884,7 +3814,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!mainId || !get().tabs[mainId]) return;
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) =>
-          openSingletonRightTab(sidePanel, rightPanel, "files"),
+          openWorkbenchTab(sidePanel, rightPanel, "files"),
         ),
       );
     },
@@ -3896,6 +3826,7 @@ export const useApp = create<AppState>((set, get) => {
         get().showToast("当前会话未关联工作区目录", "warn");
         return false;
       }
+      const initialCwd = mainTab.cwd;
 
       let relPath: string | null = null;
       let line = opts?.line;
@@ -3918,6 +3849,15 @@ export const useApp = create<AppState>((set, get) => {
         }
       }
 
+      const current = get();
+      if (current.tabs[mainId]?.cwd !== initialCwd) return false;
+      if (
+        opts?.rightTabId &&
+        !current.rightPanels[mainId]?.tabs.some((t) => t.kind === "files" && t.id === opts.rightTabId)
+      ) {
+        return false;
+      }
+
       if (!relPath) {
         get().showToast(`工作区中未找到文件：${rawPath}`, "warn");
         return false;
@@ -3928,19 +3868,48 @@ export const useApp = create<AppState>((set, get) => {
         path: relPath,
         ...(line !== undefined ? { line } : {}),
         ...(endLine !== undefined ? { endLine } : {}),
+        ...(opts?.fromTree ? { fromTree: true } : {}),
         seq,
       };
 
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) => {
-          const opened = openSingletonRightTab(sidePanel, rightPanel, "files");
+          const opened =
+            opts?.rightTabId && !opts.newTab
+              ? { sidePanel, rightPanel }
+              : openWorkbenchTab(sidePanel, rightPanel, "files", undefined, !opts?.newTab);
+          const targetId = opts?.newTab
+            ? opened.rightPanel.activeId
+            : opts?.rightTabId ?? opened.rightPanel.activeId;
           return {
-            sidePanel: opened.sidePanel,
+            ...opened,
             rightPanel: {
               ...opened.rightPanel,
-              open: true,
-              fullscreenMainActive: false,
-              fileRevealRequest: request,
+              tabs: opened.rightPanel.tabs.map((rt) => {
+                if (
+                  opts?.newTab &&
+                  rt.id === opts.rightTabId &&
+                  opts.restoreSourceFile &&
+                  rt.fileRevealRequest?.fromTree &&
+                  rt.fileRevealRequest.seq === opts.restoreSourceFile.expectedSeq
+                ) {
+                  const prior = opts.restoreSourceFile.request;
+                  return {
+                    ...rt,
+                    title: prior
+                      ? formatDisplayPath(prior.path).fileName
+                      : WORKBENCH_TAB_DEFAULTS.files.title,
+                    fileRevealRequest: prior,
+                  };
+                }
+                return rt.id === targetId
+                  ? {
+                      ...rt,
+                      title: formatDisplayPath(request.path).fileName,
+                      fileRevealRequest: request,
+                    }
+                  : rt;
+              }),
             },
           };
         }),
@@ -4170,21 +4139,19 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       const tab = params.tabId ? state.tabs[params.tabId] : undefined;
-      const requestedModel = params.model !== undefined ? params.model : (tab?.model ?? null);
-      const normalizedModel = requestedModel === "default" ? null : requestedModel;
       const models = resolveCatalogModels({
         tabInit: tab?.chat.init,
         lastInit: state.lastInit,
         initModelCache: state.initModelCache,
         provider: state.provider,
       });
-      const modelEntry =
-        models.find((item) => item.value === (normalizedModel ?? "default")) ?? models[0];
-      const supportedEfforts = modelEntry?.supportedEffortLevels ?? [];
-      const effort = supportedEfforts.includes("low") ? "low" : null;
+      const { model, effort } = resolveCommitGenModel(
+        models,
+        params.model !== undefined ? params.model : (tab?.model ?? null),
+      );
 
       const ephemeralTabId = newCommitGenProcessId();
-      let localChat = createChatState({ cwd: params.cwd, cliMode: "plan" });
+      let localChat = createChatState({ cwd: params.cwd, cliMode: "default" });
       let observedSessionId: string | null = null;
       let settled = false;
       let startAttempted = false;
@@ -4226,6 +4193,14 @@ export const useApp = create<AppState>((set, get) => {
                 ? event.value.sessionId
                 : null;
           if (sid) observedSessionId = sid;
+          if (
+            params.onRetry &&
+            event.value.type === "system" &&
+            event.value.subtype === "api_retry" &&
+            typeof event.value.attempt === "number"
+          ) {
+            params.onRetry(event.value.attempt);
+          }
         }
 
         if (event.kind === "permission_request") {
@@ -4308,16 +4283,23 @@ export const useApp = create<AppState>((set, get) => {
         await bridge.startSession({
           tabId: ephemeralTabId,
           cwd: params.cwd,
-          model: normalizedModel,
+          model,
           effort,
-          mode: "plan",
+          // Not `plan`. Plan mode tells the model to end its turn with ExitPlanMode while
+          // `disableTools` has removed every tool, so it deliberates over that conflict instead of
+          // answering. With no tools there is nothing left for plan mode to restrict.
+          mode: "default",
           resumeSessionId: null,
+          // Nothing of this session is kept: no transcript on disk, no slash commands, no MCP
+          // servers, no tools, so it can only answer from the prompt.
           noSessionPersistence: true,
           disableTools: true,
           disableSlashCommands: true,
           strictMcpConfig: true,
           forwardSubagentText: false,
           promptSuggestions: false,
+          // `--effort` alone is overridden by a `CLAUDE_CODE_EFFORT_LEVEL` in settings.json.
+          pinEffort: effort !== null,
         });
 
         if (params.signal?.aborted) {

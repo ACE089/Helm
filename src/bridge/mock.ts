@@ -18,7 +18,6 @@ import type {
   GitFileStatus,
   GitSyncResult,
   GuardStatus,
-  HunkPatchSpec,
   InitResponse,
   PermissionDecision,
   ProviderProfile,
@@ -2887,30 +2886,6 @@ export function createMockBridge(scenario: string): Bridge {
       const after = mockTrees.get(target)?.get(filePath) ?? null;
       return buildMockTreeFileDiff(repoRelPath, target, filePath, oldPath ?? null, before, after);
     },
-    reviewApplyHunk: async (_cwd, workspaceRelPath, patch: HunkPatchSpec) => {
-      const key = workspaceRelPath.replace(/^\.?\//, "");
-      const current = mockWorktreeFiles.get(key);
-      if (current === undefined) {
-        return { ok: false, code: "io_error", message: `浏览器预览中没有文件 ${workspaceRelPath}`, appliedAtLine: null, nearby: null };
-      }
-      const eol = current.includes("\r\n") ? "\r\n" : "\n";
-      const lines = current.split(/\r?\n/);
-      const hit = findMockLineRun(lines, patch.find, patch.hintLine ?? null);
-      if (!hit) {
-        const start = Math.max(1, Math.min(lines.length, (patch.hintLine ?? 1) - 3));
-        return {
-          ok: false,
-          code: hit === null ? "not_found" : "ambiguous",
-          message: "当前文件中找不到这一块的原始内容",
-          appliedAtLine: null,
-          nearby: { startLine: start, lines: lines.slice(start - 1, start + 9) },
-        };
-      }
-      lines.splice(hit - 1, patch.find.length, ...patch.replace);
-      mockWorktreeFiles.set(key, lines.join(eol));
-      bumpMockRepoEntry(key);
-      return { ok: true, code: "applied", message: "已应用", appliedAtLine: hit, nearby: null };
-    },
     reviewRestoreTree: async (
       _cwd,
       repoRelPath,
@@ -2977,22 +2952,6 @@ function captureMockTree(repoRelPath: string): { relPath: string; head: string |
   return { relPath: repoRelPath, head: null, tree, excludedPaths: [] };
 }
 
-function findMockLineRun(lines: string[], find: string[], hintLine: number | null): number | null | undefined {
-  if (find.length === 0) return undefined;
-  const matchesAt = (index: number) => {
-    for (let offset = 0; offset < find.length; offset += 1) {
-      if (lines[index + offset] !== find[offset]) return false;
-    }
-    return true;
-  };
-  const hits: number[] = [];
-  for (let index = 0; index + find.length <= lines.length; index += 1) {
-    if (matchesAt(index)) hits.push(index + 1);
-  }
-  if (hits.length === 0) return undefined;
-  if (hits.length > 1) return hintLine && hits.includes(hintLine) ? hintLine : null;
-  return hits[0];
-}
 
 function bumpMockRepoEntry(_workspaceRelPath: string): void {
   // The mock git list is static; edits are visible in the diff views only.

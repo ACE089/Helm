@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isImeComposing } from "./ime";
-import { isAbortError, useApp, type TabState } from "../app-store";
+import { useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import type {
   GitFileDiff,
@@ -11,12 +11,14 @@ import type {
   WorkspaceGitSnapshot,
 } from "../bridge/types";
 import {
-  buildCommitMessagePrompt,
-  DEFAULT_MAX_DIFF_FILES,
-  DEFAULT_MAX_TOTAL_DIFF_CHARS,
-  formatGitFileDiffSnippet,
-  type CommitFileContext,
-} from "../git/commit-message";
+  cancelCommitGeneration,
+  cancelCommitGenerations,
+  setCommitDraft,
+  startCommitGeneration,
+  useCommitDrafts,
+  useCommitGenTasks,
+  useCommitFocusRequest,
+} from "../git/commit-gen";
 import { formatDisplayPath } from "../git/path-format";
 import {
   attributeFileToTurns,
@@ -26,7 +28,6 @@ import {
   resolveSessionKey,
   summarizeReadProgress,
   useReviewStore,
-  type BaselineDiffFile,
   type BaselineDiffSummary,
   type Checkpoint,
   type FileReadStatus,
@@ -49,20 +50,18 @@ import {
 } from "./FlatReviewFilesView";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { startColumnDrag } from "./column-drag";
+import { useClickIntent } from "./click-intent";
 import {
   IconAlertCircle,
   IconAlertTriangle,
   IconArrowLeft,
   IconCheck,
-  IconCheckCircle,
   IconChevronDown,
   IconChevronRight,
-  IconCircle,
   IconCloudDownload,
   IconCloudUpload,
   IconCopy,
   IconFileDiff,
-  IconFlag,
   IconFolderTree,
   IconGitBranch,
   IconHistory,
@@ -237,14 +236,14 @@ function mergeRepoFiles(repo: RepoSummary): UnifiedRepoFile[] {
   return [...byPath.values()];
 }
 
-function MasterCheckbox({
+function ReviewCheckbox({
   checked,
-  indeterminate,
+  indeterminate = false,
   onChange,
   label,
 }: {
   checked: boolean;
-  indeterminate: boolean;
+  indeterminate?: boolean;
   onChange: () => void;
   label: string;
 }) {
@@ -257,14 +256,19 @@ function MasterCheckbox({
   }, [indeterminate]);
 
   return (
-    <input
-      ref={ref}
-      type="checkbox"
-      checked={checked}
-      onChange={onChange}
-      aria-label={label}
-      className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-blue"
-    />
+    <span className="relative inline-flex shrink-0">
+      <input
+        ref={ref}
+        type="checkbox"
+        checked={checked}
+        onChange={onChange}
+        aria-label={label}
+        className="h-3.5 w-3.5 shrink-0 cursor-pointer appearance-none rounded-[4px] border border-line-strong bg-surface checked:border-blue checked:bg-blue indeterminate:border-blue indeterminate:bg-blue focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue"
+      />
+      <span aria-hidden="true" className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
+        {indeterminate ? <span className="h-0.5 w-2 rounded-full bg-current" /> : checked ? <IconCheck size={12} /> : null}
+      </span>
+    </span>
   );
 }
 
@@ -984,11 +988,9 @@ function FileChangeRow({
   readStatus,
   latestTurn,
   readOnly,
-  onClick,
   onOpenDiff,
   onJumpToFile,
   onToggleCheck,
-  onToggleRead,
   onJumpToTurn,
 }: {
   item: UnifiedRepoFile;
@@ -998,11 +1000,9 @@ function FileChangeRow({
   readStatus: FileReadStatus;
   latestTurn?: TurnAttribution | null;
   readOnly?: boolean;
-  onClick: () => void;
   onOpenDiff: () => void;
   onJumpToFile: () => void;
   onToggleCheck: () => void;
-  onToggleRead: () => void;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
   const { file, hasStaged, additions, deletions } = item;
@@ -1010,6 +1010,7 @@ function FileChangeRow({
   const isDeleted = file.status === "deleted";
   const isRead = readStatus === "read";
   const isUpdated = readStatus === "stale_updated";
+  const intent = useClickIntent();
   const [copiedPath, setCopiedPath] = useState(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -1034,60 +1035,45 @@ function FileChangeRow({
 
   return (
     <div
+      onClick={(event) => {
+        if (!readOnly && event.target === event.currentTarget) intent.single(file.path, event.detail, onToggleCheck);
+      }}
+      onDoubleClick={(event) => {
+        if (event.target === event.currentTarget) intent.double(file.path, onOpenDiff);
+      }}
       className={`group/frow flex items-center gap-1.5 rounded-md px-2 py-1 transition-all ${
         diffOpen
           ? "bg-blue-soft/75 text-ink"
           : focused
             ? "bg-active/65 text-ink"
             : "hover:bg-hover"
-      } ${isRead && !diffOpen ? "opacity-60 hover:opacity-95" : ""}`}
+      }`}
     >
       {!readOnly && (
-        <input
-          type="checkbox"
+        <ReviewCheckbox
           checked={checked}
           onChange={onToggleCheck}
-          onClick={(e) => e.stopPropagation()}
-          aria-label={`选择提交 ${file.path}`}
-          className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-blue"
+          label={`选择提交 ${file.path}`}
         />
       )}
 
       <button
         type="button"
-        onClick={(e) => {
-          e.stopPropagation();
-          onToggleRead();
+        onClick={(event) => {
+          if (event.detail === 0 && readOnly) onOpenDiff();
+          else if (!readOnly) intent.single(file.path, event.detail, onToggleCheck);
         }}
-        aria-pressed={isRead}
-        title={
-          isRead
-            ? "已读（点击标为未读）"
-            : isUpdated
-              ? "文件已更新（点击标为已读）"
-              : "标为已读"
-        }
-        aria-label={isRead ? `标 ${formatted.fileName} 为未读` : `标 ${formatted.fileName} 为已读`}
-        className={`relative flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded transition-colors hover:bg-active ${
-          isRead
-            ? "text-ok"
-            : isUpdated
-              ? "text-warn"
-              : "text-muted opacity-45 group-hover/frow:opacity-100 hover:text-ink"
+        onDoubleClick={() => intent.double(file.path, onOpenDiff)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") {
+            event.preventDefault();
+            intent.double(file.path, onOpenDiff);
+          }
+        }}
+        title={`${file.workspaceRelPath}（${readOnly ? "双击查看 Diff" : "单击勾选 · 双击查看 Diff"}）`}
+        className={`flex min-w-0 flex-1 cursor-pointer items-center gap-2 py-1 text-left ${
+          isRead ? "opacity-55 hover:opacity-90" : ""
         }`}
-      >
-        {isRead ? <IconCheckCircle size={12} /> : <IconCircle size={12} />}
-        {isUpdated && (
-          <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-warn" />
-        )}
-      </button>
-
-      <button
-        type="button"
-        onClick={onClick}
-        onDoubleClick={onOpenDiff}
-        title={`${file.workspaceRelPath}（双击查看 Diff）`}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left"
       >
         <span
           className={`w-3 shrink-0 text-center font-mono text-[11px] font-semibold ${statusColorClass(
@@ -1164,7 +1150,7 @@ function FileChangeRow({
           type="button"
           onClick={(e) => {
             e.stopPropagation();
-            onOpenDiff();
+            intent.double(file.path, onOpenDiff);
           }}
           title="查看 Diff（双击）"
           aria-label={`查看 ${formatted.fileName} Diff`}
@@ -1211,19 +1197,23 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
   const canLaunch = Boolean(guard?.canLaunch);
   const {
     showToast,
-    generateCommitMessage,
     setReviewListWidth,
     openFileInWorkbench,
     jumpToChatTurn,
     updateSettings,
   } = useApp.getState();
 
+  // Commit drafts and generations live outside this pane (`src/git/commit-gen.ts`), so collapsing
+  // the workbench or switching workbench tabs neither cancels a generation nor loses its result.
+  const commitDrafts = useCommitDrafts(tab.id);
+  const commitGenTasks = useCommitGenTasks(tab.id);
+  const focusRequest = useCommitFocusRequest(tab.id);
+
   const sessionKey = resolveSessionKey(tab);
   const sessionTurns = useReviewStore((s) => s.turnsBySession[sessionKey]) ?? EMPTY_TURNS;
   const explicitCheckpoints =
     useReviewStore((s) => s.checkpointsBySession[sessionKey]) ?? EMPTY_CHECKPOINTS;
   const readEntriesMap = useReviewStore((s) => s.readProgressBySession[sessionKey]);
-  const lastReviewed = useReviewStore((s) => s.lastReviewedBySession[sessionKey] ?? null);
   const allCheckpoints = useMemo(
     () => listSessionCheckpoints(explicitCheckpoints, sessionTurns),
     [explicitCheckpoints, sessionTurns],
@@ -1240,16 +1230,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
   const [turnMenuOpen, setTurnMenuOpen] = useState(false);
   const turnMenuRef = useRef<HTMLDivElement>(null);
 
-  const [sinceLastReview, setSinceLastReview] = useState(false);
   const [checkpointsOpen, setCheckpointsOpen] = useState(false);
   const [aiOnlySummary, setAiOnlySummary] = useState<BaselineDiffSummary | null>(null);
   const [aiOnlyResolved, setAiOnlyResolved] = useState(false);
-  const [sinceReviewSummary, setSinceReviewSummary] = useState<BaselineDiffSummary | null>(null);
   const [baselineLoading, setBaselineLoading] = useState(false);
   const [baselineRefreshSeq, setBaselineRefreshSeq] = useState(0);
-  const [markingBaseline, setMarkingBaseline] = useState(false);
-  const [justMarkedBaseline, setJustMarkedBaseline] = useState(false);
-  const markTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [flatReveal, setFlatReveal] = useState<{ key: string; seq: number } | null>(null);
   const [sessionReveal, setSessionReveal] = useState<{ path: string; seq: number } | null>(null);
@@ -1272,27 +1257,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
   const [focused, setFocused] = useState<SelectedTarget | null>(null);
   const [selected, setSelected] = useState<SelectedTarget | null>(null);
 
-  const [commitDrafts, setCommitDrafts] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState<{
     repo: string;
     kind: "pull" | "push" | "commit" | "commit_push";
   } | null>(null);
   const busyRepo = busyAction?.repo ?? null;
-  const [generatingRepos, setGeneratingRepos] = useState<Record<string, boolean>>({});
 
   const inFlightRef = useRef(false);
   const pendingRefreshRef = useRef(false);
   const activeCwdRef = useRef(tab.cwd);
   activeCwdRef.current = tab.cwd;
-  const genControllersRef = useRef<Map<string, AbortController>>(new Map());
-  const genSeqRef = useRef<Map<string, number>>(new Map());
   const commitTextareaRefs = useRef<Record<string, HTMLTextAreaElement | null>>({});
-
-  useEffect(() => {
-    return () => {
-      if (markTimerRef.current) clearTimeout(markTimerRef.current);
-    };
-  }, []);
 
   useEffect(() => {
     if (!turnMenuOpen) return;
@@ -1317,9 +1292,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     [activeTurnKey, sessionTurns],
   );
   const isHistoricalTurn = activeTurn !== null;
-  const effectiveSinceLastReview = !isHistoricalTurn && sinceLastReview;
-  const isCustomFilterView =
-    isHistoricalTurn || effectiveSinceLastReview || liveScope === "session";
+  const isCustomFilterView = isHistoricalTurn || liveScope === "session";
 
   const handleSelectLiveScope = useCallback(
     (next: LiveReviewScope) => {
@@ -1339,34 +1312,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     setSelected(null);
   }, []);
 
-  const cancelCommitMessageGen = useCallback(
-    (repoRelPath: string, notifyUser = false) => {
-      const existing = genControllersRef.current.get(repoRelPath);
-      if (!existing) return;
-      genSeqRef.current.set(repoRelPath, (genSeqRef.current.get(repoRelPath) ?? 0) + 1);
-      genControllersRef.current.delete(repoRelPath);
-      existing.abort();
-      setGeneratingRepos((prev) => {
-        if (!prev[repoRelPath]) return prev;
-        const next = { ...prev };
-        delete next[repoRelPath];
-        return next;
-      });
-      if (notifyUser) {
-        showToast("已取消生成提交信息", "info");
-      }
-    },
-    [showToast],
-  );
-
-  const cancelAllCommitMessageGens = useCallback(() => {
-    for (const [repoRelPath, controller] of genControllersRef.current.entries()) {
-      genSeqRef.current.set(repoRelPath, (genSeqRef.current.get(repoRelPath) ?? 0) + 1);
-      controller.abort();
-    }
-    genControllersRef.current.clear();
-    setGeneratingRepos({});
-  }, []);
+  // Put the caret at the end of a commit message once it arrives. Only a generation that finishes
+  // while this pane is mounted does so: reopening the pane must never pull focus from the chat.
+  const seenFocusSeqRef = useRef(focusRequest?.seq ?? -1);
+  useEffect(() => {
+    if (!focusRequest || seenFocusSeqRef.current === focusRequest.seq) return;
+    seenFocusSeqRef.current = focusRequest.seq;
+    const textarea = commitTextareaRefs.current[focusRequest.repoRelPath];
+    if (!textarea) return;
+    textarea.focus();
+    textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+  }, [focusRequest]);
 
   const sessionFiles = useMemo(
     () => extractChangedFiles(tab.chat.items, tab.cwd),
@@ -1483,7 +1439,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
       const entry = flatEntries.find((item) => item.key === matchedKey);
       lastHandledRevealSeqRef.current = reviewRevealRequest.seq;
       setActiveTurnKey(null);
-      setSinceLastReview(false);
       userChoseScopeRef.current = true;
       setLiveScope(reviewRevealRequest.scopeHint === "session" ? "session" : "all");
       if (entry) {
@@ -1582,15 +1537,20 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     }
   }, []);
 
-  // Refresh on mount / tab.cwd change and cancel any stale commit-message generation.
+  // Refresh on mount / tab.cwd change.
   // Only reset selection / historical turn state when switching tabs or cwds (not on initial mount,
   // so an incoming `reviewRevealRequest` with `turnKey` / `filePath` is preserved).
-  const prevTabScopeRef = useRef(`${tab.id}::${tab.cwd}`);
+  const prevTabIdRef = useRef(tab.id);
+  const prevCwdRef = useRef(tab.cwd);
   useEffect(() => {
-    const scopeKey = `${tab.id}::${tab.cwd}`;
-    if (prevTabScopeRef.current !== scopeKey) {
-      prevTabScopeRef.current = scopeKey;
-      cancelAllCommitMessageGens();
+    const previousTabId = prevTabIdRef.current;
+    const previousCwd = prevCwdRef.current;
+    prevTabIdRef.current = tab.id;
+    prevCwdRef.current = tab.cwd;
+    if (previousTabId !== tab.id || previousCwd !== tab.cwd) {
+      // A generation belongs to the tab, not to this pane. It survives the pane moving to another
+      // tab, and is cancelled only when the tab itself is pointed at another workspace.
+      if (previousTabId === tab.id) cancelCommitGenerations(tab.id);
       setFocused(null);
       setSelected(null);
       setActiveTurnKey(null);
@@ -1607,63 +1567,42 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
       }
     }
     void refreshGit();
-  }, [tab.cwd, tab.id, refreshGit, cancelAllCommitMessageGens]);
+  }, [tab.cwd, tab.id, refreshGit]);
 
   const refreshAll = useCallback(() => {
     void refreshGit();
     setBaselineRefreshSeq((v) => v + 1);
   }, [refreshGit]);
 
-  // Always compute session AI-only baseline diff in background (so `本会话 N` live count stays accurate),
-  // plus since-last-review delta when toggled on (顺位 7, 9, 11).
+  // Keep the session change count current even when another scope is visible.
   useEffect(() => {
     if (!tab.cwd) {
       setAiOnlySummary(null);
       setAiOnlyResolved(true);
-      setSinceReviewSummary(null);
+      setBaselineLoading(false);
       return;
     }
 
     let cancelled = false;
-    const needsVisibleLoading =
-      !isHistoricalTurn && (liveScope === "session" || effectiveSinceLastReview);
-    if (needsVisibleLoading) setBaselineLoading(true);
-
-    const tasks: Promise<void>[] = [
-      useReviewStore
-        .getState()
-        .computeAiOnlyDiff(tab.cwd, sessionKey)
-        .then((res) => {
-          if (!cancelled) {
-            setAiOnlySummary(res);
-            setAiOnlyResolved(true);
-          }
-        })
-        .catch(() => {
-          if (!cancelled) {
-            setAiOnlySummary(null);
-            setAiOnlyResolved(true);
-          }
-        }),
-    ];
-
-    if (effectiveSinceLastReview) {
-      tasks.push(
-        useReviewStore
-          .getState()
-          .computeSinceLastReview(tab.cwd, sessionKey)
-          .then((res) => {
-            if (!cancelled) setSinceReviewSummary(res);
-          })
-          .catch(() => {
-            if (!cancelled) setSinceReviewSummary(null);
-          }),
-      );
-    }
-
-    void Promise.all(tasks).finally(() => {
-      if (!cancelled) setBaselineLoading(false);
-    });
+    setBaselineLoading(!isHistoricalTurn && liveScope === "session");
+    void useReviewStore
+      .getState()
+      .computeAiOnlyDiff(tab.cwd, sessionKey)
+      .then((res) => {
+        if (!cancelled) {
+          setAiOnlySummary(res);
+          setAiOnlyResolved(true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setAiOnlySummary(null);
+          setAiOnlyResolved(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBaselineLoading(false);
+      });
 
     return () => {
       cancelled = true;
@@ -1673,39 +1612,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     tab.cwd,
     sessionKey,
     liveScope,
-    effectiveSinceLastReview,
     snapshot,
     sessionTurns,
     explicitCheckpoints,
-    lastReviewed,
     baselineRefreshSeq,
   ]);
-
-  const handleMarkReviewedBaseline = useCallback(async () => {
-    if (!tab.cwd || markingBaseline) return;
-    setMarkingBaseline(true);
-    try {
-      const snap = await useReviewStore
-        .getState()
-        .markReviewCheckpointNow(tab.cwd, sessionKey);
-      if (snap) {
-        setJustMarkedBaseline(true);
-        if (markTimerRef.current) clearTimeout(markTimerRef.current);
-        markTimerRef.current = setTimeout(() => setJustMarkedBaseline(false), 1800);
-        setBaselineRefreshSeq((v) => v + 1);
-        showToast("已标记当前状态为审查基线", "info");
-      } else {
-        showToast("当前目录未检测到 Git 仓库，无法标记审查基线", "warn");
-      }
-    } catch (err) {
-      showToast(`标记基线失败：${formatError(err)}`, "error");
-    } finally {
-      setMarkingBaseline(false);
-    }
-  }, [tab.cwd, sessionKey, markingBaseline, showToast]);
-
-  // Ensure in-flight ephemeral commit-message sessions are torn down on unmount.
-  useEffect(() => () => cancelAllCommitMessageGens(), [cancelAllCommitMessageGens]);
 
   // Refresh when chat status transitions out of running/starting or a turn ends.
   const prevStatusRef = useRef(tab.chat.status);
@@ -1834,7 +1745,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
 
   const useNonGitSessionFallback =
     !isHistoricalTurn &&
-    !effectiveSinceLastReview &&
     liveScope === "session" &&
     aiOnlySummary === null &&
     sessionFallbackSnapshotGroups.length === 0 &&
@@ -1874,7 +1784,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     }
   }, [snapshot, aiOnlyResolved, sessionScopeCount, allScopeCount, activeTurnKey]);
 
-  // Build unified repo groups for the active view (historical turn, since-last-review, session, or all Git).
+  // Build unified repo groups for the active view (historical turn, session, or all Git).
   const rawRepoGroups = useMemo<{ repo: RepoSummary; allFiles: UnifiedRepoFile[] }[]>(() => {
     const resolveRepo = (repoRelPath: string) =>
       snapshotRepoByRel.get(normalizeReviewPath(repoRelPath) || ".") ??
@@ -1907,51 +1817,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
           deletions: tf.deletions,
           loadDiff: () => useReviewStore.getState().loadTurnFileDiff(activeTurn, tf),
           loadDiffKey: `turn::${activeTurn.key}::${tf.repoRelPath}::${tf.path}`,
-        });
-      }
-      return [...byRepo.values()];
-    }
-
-    if (effectiveSinceLastReview) {
-      if (!lastReviewed) return [];
-      const base = sinceReviewSummary?.files ?? [];
-      const sourceFiles: BaselineDiffFile[] =
-        liveScope === "session"
-          ? base.filter((f) => {
-              const norm = normalizeReviewPath(f.workspaceRelPath);
-              if (sessionScopePathSet.has(norm)) return true;
-              return sessionTurns.some((t) =>
-                t.files.some((tf) => normalizeReviewPath(tf.workspaceRelPath) === norm),
-              );
-            })
-          : base;
-
-      const byRepo = new Map<string, { repo: RepoSummary; allFiles: UnifiedRepoFile[] }>();
-      for (const bf of sourceFiles) {
-        const key = normalizeReviewPath(bf.repoRelPath) || ".";
-        let group = byRepo.get(key);
-        if (!group) {
-          group = { repo: resolveRepo(bf.repoRelPath), allFiles: [] };
-          byRepo.set(key, group);
-        }
-        const fileChange: RepoFileChange = {
-          path: bf.path,
-          oldPath: bf.oldPath,
-          workspaceRelPath: bf.workspaceRelPath,
-          status: treeStatusToGitStatus(bf.status),
-          staged: false,
-          additions: bf.additions,
-          deletions: bf.deletions,
-          worktreeHash: liveHashByKey.get(`${bf.repoRelPath}::${bf.path}`) ?? null,
-        };
-        group.allFiles.push({
-          path: bf.path,
-          file: fileChange,
-          hasStaged: false,
-          additions: bf.additions,
-          deletions: bf.deletions,
-          loadDiff: () => useReviewStore.getState().loadBaselineFileDiff(tab.cwd, bf),
-          loadDiffKey: `base::${bf.baseTree}::${bf.targetTree}::${bf.repoRelPath}::${bf.path}`,
         });
       }
       return [...byRepo.values()];
@@ -1998,14 +1863,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
       .map((repo) => ({ repo, allFiles: mergeRepoFiles(repo) }));
   }, [
     activeTurn,
-    effectiveSinceLastReview,
     liveScope,
-    lastReviewed,
-    sinceReviewSummary,
     aiOnlySummary,
     sessionFallbackSnapshotGroups,
-    sessionScopePathSet,
-    sessionTurns,
     snapshot,
     onlyChangedRepos,
     snapshotRepoByRel,
@@ -2106,10 +1966,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
 
   const filterEmptyMessage = useMemo<string | undefined>(() => {
     if (activeTurn) return `第 ${activeTurn.turnIndex + 1} 轮未检测到文件改动`;
-    if (effectiveSinceLastReview) {
-      if (!lastReviewed) return "尚未设置已审基线，请先点击「标记已审基线」";
-      return `自上次审查（${formatClock(lastReviewed.markedAtMs)}）以来暂无新增改动`;
-    }
     if (liveScope === "session") {
       if (!aiOnlySummary && sessionTurns.length === 0 && sessionFiles.length === 0) {
         return "本会话暂无记录的文件改动";
@@ -2119,8 +1975,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     return undefined;
   }, [
     activeTurn,
-    effectiveSinceLastReview,
-    lastReviewed,
     liveScope,
     aiOnlySummary,
     sessionTurns.length,
@@ -2128,12 +1982,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
   ]);
 
   const filterEmptyAction = useMemo<{ label: string; onClick: () => void } | null>(() => {
-    if (effectiveSinceLastReview && !lastReviewed) {
-      return {
-        label: "将当前状态标为已审基线",
-        onClick: () => void handleMarkReviewedBaseline(),
-      };
-    }
     if (!isHistoricalTurn && liveScope === "session" && allScopeCount > 0) {
       return {
         label: `查看全部改动 (${allScopeCount})`,
@@ -2142,9 +1990,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     }
     return null;
   }, [
-    effectiveSinceLastReview,
-    lastReviewed,
-    handleMarkReviewedBaseline,
     isHistoricalTurn,
     liveScope,
     allScopeCount,
@@ -2242,19 +2087,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     setCollapsedRepos((prev) => ({ ...prev, [repoRelPath]: !prev[repoRelPath] }));
   };
 
-  const handleFocusFile = (repo: RepoSummary, file: RepoFileChange) => {
-    const next: SelectedTarget = {
-      repoRelPath: repo.relPath,
-      filePath: file.path,
-      staged: file.staged,
-    };
-    setFocused(next);
-    // If diff is already open in wide split mode, single-click switches the diff smoothly.
-    if (isWide && selected !== null) {
-      setSelected(next);
-    }
-  };
-
   const handleOpenDiff = (repo: RepoSummary, file: RepoFileChange) => {
     const next: SelectedTarget = {
       repoRelPath: repo.relPath,
@@ -2263,6 +2095,22 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     };
     setFocused(next);
     setSelected(next);
+    if (!isHistoricalTurn) {
+      const wsPath = file.workspaceRelPath || file.path;
+      const normPath = normalizeReviewPath(wsPath);
+      const store = useReviewStore.getState();
+      const readEntry = store.readProgressBySession[sessionKey]?.[normPath];
+      if (
+        getFileReadStatus(readEntry, { worktreeHash: file.worktreeHash }) !== "read"
+      ) {
+        store.markFileRead({
+          sessionKey,
+          workspaceRelPath: wsPath,
+          worktreeHash: file.worktreeHash,
+          read: true,
+        });
+      }
+    }
   };
 
   const handleCloseDiff = () => {
@@ -2277,7 +2125,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
     });
   };
 
-  const handleGenerateCommitMessage = async (
+  // Starts the generation and returns at once; `src/git/commit-gen.ts` owns the task from here.
+  const handleGenerateCommitMessage = (
     repo: RepoSummary,
     checkedFiles: UnifiedRepoFile[],
   ) => {
@@ -2295,161 +2144,41 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
       return;
     }
 
-    cancelCommitMessageGen(repo.relPath, false);
+    const stagedByPath = new Map(repo.staged.map((f) => [f.path, f]));
+    const unstagedByPath = new Map(repo.unstaged.map((f) => [f.path, f]));
 
-    const controller = new AbortController();
-    const seq = (genSeqRef.current.get(repo.relPath) ?? 0) + 1;
-    genSeqRef.current.set(repo.relPath, seq);
-    genControllersRef.current.set(repo.relPath, controller);
-    setGeneratingRepos((prev) => ({ ...prev, [repo.relPath]: true }));
-
-    const isStale = () =>
-      controller.signal.aborted ||
-      activeCwdRef.current !== requestCwd ||
-      genSeqRef.current.get(repo.relPath) !== seq;
-
-    try {
-      const stagedByPath = new Map(repo.staged.map((f) => [f.path, f]));
-      const unstagedByPath = new Map(repo.unstaged.map((f) => [f.path, f]));
-
-      const fileContexts: CommitFileContext[] = checkedFiles.map((item) => {
-        const stagedChange = stagedByPath.get(item.path);
-        const unstagedChange = unstagedByPath.get(item.path);
-        return {
-          path: item.path,
-          oldPath: stagedChange?.oldPath ?? unstagedChange?.oldPath ?? item.file.oldPath ?? null,
-          status: item.file.status,
-          hasStaged: Boolean(stagedChange),
-          hasUnstaged: Boolean(unstagedChange),
-          additions: item.additions,
-          deletions: item.deletions,
-        };
-      });
-
-      const maxFetchBudget = Math.ceil(DEFAULT_MAX_TOTAL_DIFF_CHARS * 1.25);
-      const fetchLimit = Math.min(fileContexts.length, DEFAULT_MAX_DIFF_FILES);
-      const batchSize = 6;
-      let collectedDiffChars = 0;
-
-      for (
-        let start = 0;
-        start < fetchLimit && collectedDiffChars < maxFetchBudget;
-        start += batchSize
-      ) {
-        if (isStale()) return;
-        const batchIndices: number[] = [];
-        for (let i = start; i < Math.min(start + batchSize, fetchLimit); i += 1) {
-          batchIndices.push(i);
-        }
-
-        const batchResults = await Promise.all(
-          batchIndices.map(async (idx) => {
-            const ctx = fileContexts[idx];
-            const stagedChange = stagedByPath.get(ctx.path);
-            const unstagedChange = unstagedByPath.get(ctx.path);
-            const parts: { label?: string; diff: GitFileDiff }[] = [];
-
-            if (stagedChange) {
-              try {
-                const diff = await bridge.gitFileDiff(
-                  requestCwd,
-                  repo.relPath,
-                  ctx.path,
-                  true,
-                  false,
-                );
-                parts.push({ label: unstagedChange ? "[staged]" : undefined, diff });
-              } catch {
-                // keep file in summary list even if diff read fails
-              }
-            }
-            if (unstagedChange) {
-              try {
-                const diff = await bridge.gitFileDiff(
-                  requestCwd,
-                  repo.relPath,
-                  ctx.path,
-                  false,
-                  unstagedChange.status === "untracked",
-                );
-                parts.push({ label: stagedChange ? "[unstaged]" : undefined, diff });
-              } catch {
-                // keep file in summary list even if diff read fails
-              }
-            }
-
-            const snippetParts = parts
-              .map(({ label, diff }) => {
-                const snippet = formatGitFileDiffSnippet(diff);
-                if (!snippet) return "";
-                return label ? `${label}\n${snippet}` : snippet;
-              })
-              .filter(Boolean);
-
-            return {
-              idx,
-              diffSnippet: snippetParts.join("\n\n"),
-              isBinary: parts.some(({ diff }) => diff.isBinary),
-              isTruncated: parts.some(({ diff }) => diff.isTruncated),
-            };
-          }),
-        );
-
-        for (const res of batchResults) {
-          const target = fileContexts[res.idx];
-          if (res.diffSnippet) {
-            target.diffSnippet = res.diffSnippet;
-            collectedDiffChars += res.diffSnippet.length;
-          }
-          if (res.isBinary) target.isBinary = true;
-          if (res.isTruncated) target.isTruncated = true;
-        }
-      }
-
-      if (isStale()) return;
-
-      const prompt = buildCommitMessagePrompt({
-        repoName: repo.name,
-        branch: repo.branch,
-        files: fileContexts,
-      });
-
-      const generated = await generateCommitMessage({
-        cwd: repo.absPath || requestCwd,
-        prompt,
-        model: tab.model,
+    startCommitGeneration(
+      {
         tabId: tab.id,
-        signal: controller.signal,
-      });
-
-      if (isStale()) return;
-
-      setCommitDrafts((prev) => ({
-        ...prev,
-        [repo.relPath]: generated,
-      }));
-
-      requestAnimationFrame(() => {
-        const textarea = commitTextareaRefs.current[repo.relPath];
-        if (!textarea) return;
-        textarea.focus();
-        const len = textarea.value.length;
-        textarea.setSelectionRange(len, len);
-      });
-    } catch (err) {
-      if (isStale() || isAbortError(err)) return;
-      showToast(`生成提交信息失败：${formatError(err)}`, "error");
-    } finally {
-      if (genSeqRef.current.get(repo.relPath) === seq) {
-        genControllersRef.current.delete(repo.relPath);
-        setGeneratingRepos((prev) => {
-          if (!prev[repo.relPath]) return prev;
-          const next = { ...prev };
-          delete next[repo.relPath];
-          return next;
-        });
-      }
-    }
+        cwd: requestCwd,
+        repo: {
+          relPath: repo.relPath,
+          name: repo.name,
+          absPath: repo.absPath,
+          branch: repo.branch,
+        },
+        files: checkedFiles.map((item) => {
+          const stagedChange = stagedByPath.get(item.path);
+          const unstagedChange = unstagedByPath.get(item.path);
+          return {
+            path: item.path,
+            oldPath: stagedChange?.oldPath ?? unstagedChange?.oldPath ?? item.file.oldPath ?? null,
+            status: item.file.status,
+            hasStaged: Boolean(stagedChange),
+            hasUnstaged: Boolean(unstagedChange),
+            additions: item.additions,
+            deletions: item.deletions,
+          };
+        }),
+      },
+      {
+        fetchFileDiff: (cwd, repoRelPath, filePath, staged, untracked) =>
+          bridge.gitFileDiff(cwd, repoRelPath, filePath, staged, untracked),
+        generate: (params) => useApp.getState().generateCommitMessage(params),
+        tabCwd: (tabId) => useApp.getState().tabs[tabId]?.cwd ?? null,
+        notify: (text, level) => useApp.getState().showToast(text, level),
+      },
+    );
   };
 
   const runCommit = async (
@@ -2459,7 +2188,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
   ) => {
     const message = (commitDrafts[repo.relPath] ?? "").trim();
     if (!tab.cwd || !message || checkedPaths.length === 0 || busyRepo) return;
-    cancelCommitMessageGen(repo.relPath, false);
+    cancelCommitGeneration(tab.id, repo.relPath);
     setBusyAction({ repo: repo.relPath, kind: andPush ? "commit_push" : "commit" });
     try {
       const res = await bridge.gitCommit(
@@ -2475,7 +2204,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
       }
 
       showToast(res.message, "info");
-      setCommitDrafts((prev) => ({ ...prev, [repo.relPath]: "" }));
+      setCommitDraft(tab.id, repo.relPath, "");
       setUncheckedByRepo((prev) => {
         const repoMap = prev[repo.relPath];
         if (!repoMap) return prev;
@@ -2558,13 +2287,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
             <span className="truncate font-medium text-ink">
               {isHistoricalTurn && activeTurn
                 ? `第 ${activeTurn.turnIndex + 1} 轮快照`
-                : effectiveSinceLastReview
-                  ? "自上次审查"
-                  : liveScope === "session"
-                    ? "本会话改动"
-                    : snapshot
-                      ? `${snapshot.repos.length} 个仓库`
-                      : "Git 仓库"}
+                : liveScope === "session"
+                  ? "本会话改动"
+                  : snapshot
+                    ? `${snapshot.repos.length} 个仓库`
+                    : "Git 仓库"}
             </span>
             {activeFileStats.files > 0 && (
               <span className="shrink-0 text-subtle">
@@ -2660,7 +2387,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
         ) : (!snapshot && !isHistoricalTurn) || (isCustomFilterView && !isHistoricalTurn && baselineLoading) ? (
           <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
-            <span>{isCustomFilterView ? "正在计算增量差异…" : "正在扫描工作区仓库…"}</span>
+            <span>{isCustomFilterView ? "正在计算本会话改动…" : "正在扫描工作区仓库…"}</span>
           </div>
         ) : repoEntries.length === 0 ? (
           <div className="flex h-44 flex-col items-center justify-center gap-2 px-4 text-center text-[12px] text-muted">
@@ -2674,11 +2401,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
             {filterEmptyAction && (
               <button
                 type="button"
-                disabled={effectiveSinceLastReview && !lastReviewed && markingBaseline}
                 onClick={filterEmptyAction.onClick}
                 className="inline-flex h-7 items-center gap-1 rounded-md px-2.5 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
               >
-                {effectiveSinceLastReview && !lastReviewed && <IconFlag size={12} />}
                 <span>{filterEmptyAction.label}</span>
               </button>
             )}
@@ -2693,7 +2418,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
               const isPushingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "push";
               const isCommittingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "commit";
               const isCommitPushingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "commit_push";
-              const isGeneratingRepo = generatingRepos[repo.relPath] === true;
+              const genTask = commitGenTasks[repo.relPath];
+              const isGeneratingRepo = genTask !== undefined;
+              const genRetrying = (genTask?.retries ?? 0) > 0;
               const checkedFiles = allFiles.filter((item) =>
                 isFileChecked(repo.relPath, item.path),
               );
@@ -2701,8 +2428,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
               const checkedCount = checkedFiles.length;
               const generateDisabled =
                 !isGeneratingRepo && (isRepoBusy || checkedCount === 0 || !canLaunch);
-              const generateTitle = isGeneratingRepo
-                ? "点击取消生成"
+              const generateTitle = genTask
+                ? genRetrying
+                  ? `模型服务响应慢，CLI 正在自动重试（已重试 ${genTask.retries} 次）· 点击取消`
+                  : "点击取消生成"
                 : isRepoBusy
                   ? "正在提交或同步，请稍候"
                   : checkedCount === 0
@@ -2826,7 +2555,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                           <div className="mb-1 flex items-center justify-between gap-2 px-2 py-0.5">
                             <div className="flex items-center gap-2">
                               {!isHistoricalTurn && (
-                                <MasterCheckbox
+                                <ReviewCheckbox
                                   checked={allVisibleChecked}
                                   indeterminate={someVisibleChecked && !allVisibleChecked}
                                   onChange={() =>
@@ -2860,7 +2589,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                               );
                               return (
                                 <FileChangeRow
-                                  key={item.path}
+                                  key={JSON.stringify([tab.id, activeTurn?.key ?? liveScope, item.path])}
                                   item={item}
                                   focused={
                                     focused?.repoRelPath === repo.relPath &&
@@ -2874,18 +2603,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                                   readStatus={readStatus}
                                   latestTurn={latestTurn}
                                   readOnly={isHistoricalTurn}
-                                  onClick={() => handleFocusFile(repo, item.file)}
                                   onOpenDiff={() => handleOpenDiff(repo, item.file)}
                                   onJumpToFile={() => handleJumpToWorkspaceFile(wsPath)}
                                   onToggleCheck={() =>
                                     toggleFileChecked(repo.relPath, item.path)
-                                  }
-                                  onToggleRead={() =>
-                                    useReviewStore.getState().toggleFileRead({
-                                      sessionKey,
-                                      workspaceRelPath: wsPath,
-                                      worktreeHash: item.file.worktreeHash,
-                                    })
                                   }
                                   onJumpToTurn={handleJumpToTurn}
                                 />
@@ -2898,7 +2619,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                       {/* Always-visible Commit Footer (live views only; allowed in 本会话 per 顺位 7 Q3) */}
                       {!isHistoricalTurn && (
                         <div className="border-t border-line/60 bg-surface-2/50 px-2.5 py-2">
-                        {liveScope === "session" && !effectiveSinceLastReview && otherWorkspaceDirtyCount > 0 && (
+                        {liveScope === "session" && otherWorkspaceDirtyCount > 0 && (
                           <div className="mb-1.5 flex items-start justify-between gap-2 text-[10.5px] leading-[1.4] text-muted">
                             <span className="min-w-0 flex-1">
                               当前仅含本会话改动，未包含其余 {otherWorkspaceDirtyCount} 个工作区改动
@@ -2921,9 +2642,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                             disabled={generateDisabled}
                             onClick={() => {
                               if (isGeneratingRepo) {
-                                cancelCommitMessageGen(repo.relPath, true);
+                                cancelCommitGeneration(tab.id, repo.relPath);
+                                showToast("已取消生成提交信息", "info");
                               } else {
-                                void handleGenerateCommitMessage(repo, checkedFiles);
+                                handleGenerateCommitMessage(repo, checkedFiles);
                               }
                             }}
                             title={generateTitle}
@@ -2941,7 +2663,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                             {isGeneratingRepo ? (
                               <>
                                 <span className="spinner !h-2.5 !w-2.5 !border-blue !border-t-transparent" />
-                                <span>生成中…</span>
+                                <span>{genRetrying ? `生成中…（重试 ${genTask.retries}）` : "生成中…"}</span>
                               </>
                             ) : (
                               <>
@@ -2962,10 +2684,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                           rows={textareaRows}
                           value={commitMsg}
                           onChange={(e) =>
-                            setCommitDrafts((prev) => ({
-                              ...prev,
-                              [repo.relPath]: e.target.value,
-                            }))
+                            setCommitDraft(tab.id, repo.relPath, e.target.value)
                           }
                           onKeyDown={(e) => {
                             if (isImeComposing(e)) return;
@@ -3232,7 +2951,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
         />
       )}
 
-      {/* Row 2: Historical Turn Context Strip (顺位 1) OR Since-Last-Review + Read Progress Strip (顺位 8 & 顺位 9) */}
+      {/* Historical turn context or repository read progress. */}
       {activeTurn ? (
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-blue/20 bg-blue-soft/30 px-3 py-1.5 text-[11.5px]">
           <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -3251,11 +2970,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
-            {sinceLastReview && (
-              <span className="mr-1 text-[10.5px] text-subtle" title="退出历史轮次后自动恢复">
-                增量过滤已暂停
-              </span>
-            )}
             {sessionTurns.length > 1 && (
               <div className="inline-flex items-center gap-0.5">
                 <button
@@ -3301,73 +3015,24 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
             </button>
           </div>
         </div>
-      ) : !useNonGitSessionFallback ? (
-        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line/60 bg-surface/35 px-3 py-1">
-          {/* 顺位 9: Since last review toggle + mark reviewed baseline */}
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              aria-pressed={sinceLastReview}
-              onClick={() => {
-                setSinceLastReview((v) => !v);
-                setSelected(null);
-              }}
-              title={
-                lastReviewed
-                  ? `仅看自上次审查（${formatClock(lastReviewed.markedAtMs)}）以来的新增改动`
-                  : "仅看自上次审查以来的新增改动"
-              }
-              className={`inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-colors ${
-                sinceLastReview
-                  ? "bg-blue-soft text-blue"
-                  : "text-muted hover:bg-hover hover:text-ink"
-              }`}
-            >
-              <span>自上次审查</span>
-              {lastReviewed && (
-                <span className="font-mono text-[10px] opacity-75">
-                  {formatClock(lastReviewed.markedAtMs)}
-                </span>
-              )}
-            </button>
-            <button
-              type="button"
-              disabled={!tab.cwd || markingBaseline}
-              onClick={() => void handleMarkReviewedBaseline()}
-              title={
-                lastReviewed
-                  ? `将当前工作区标为已审基线（上次：${formatClock(lastReviewed.markedAtMs)}）`
-                  : "将当前工作区标为已审基线"
-              }
-              className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-ink"
-            >
-              {justMarkedBaseline ? (
-                <IconCheck size={12} className="text-ok" />
-              ) : (
-                <IconFlag size={11.5} />
-              )}
-              <span>{justMarkedBaseline ? "已标记" : "标记已审基线"}</span>
-            </button>
-          </div>
-
+      ) : !useNonGitSessionFallback && reviewViewMode === "repo" && readSummary.totalCount > 0 ? (
+        <div className="flex shrink-0 items-center justify-end border-b border-line/60 bg-surface/35 px-3 py-1">
           {/* 顺位 8: Concise read progress (repo view; flat view displays it inline with file count) */}
-          {reviewViewMode !== "files" && readSummary.totalCount > 0 && (
-            <span
-              className="inline-flex items-center gap-1 font-mono text-[11px] text-muted"
-              title={
-                readSummary.updatedCount > 0
-                  ? `${readSummary.updatedCount} 个已读文件有新改动`
-                  : "文件已读进度"
-              }
-            >
-              <span>
-                已读 {readSummary.readCount}/{readSummary.totalCount}
-              </span>
-              {readSummary.updatedCount > 0 && (
-                <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-              )}
+          <span
+            className="inline-flex items-center gap-1 font-mono text-[11px] text-muted"
+            title={
+              readSummary.updatedCount > 0
+                ? `${readSummary.updatedCount} 个已读文件有新改动`
+                : "文件已读进度"
+            }
+          >
+            <span>
+              已读 {readSummary.readCount}/{readSummary.totalCount}
             </span>
-          )}
+            {readSummary.updatedCount > 0 && (
+              <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+            )}
+          </span>
         </div>
       ) : null}
 
@@ -3420,7 +3085,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
                 loadDiff={selectedTarget.loadDiff}
                 loadDiffKey={selectedTarget.loadDiffKey}
                 readOnlySnapshot={isHistoricalTurn}
-                sourceTurnIndex={activeTurn?.turnIndex ?? null}
                 onJumpToTurn={handleJumpToTurn}
               />
             </div>
@@ -3445,7 +3109,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
           loadDiff={selectedTarget.loadDiff}
           loadDiffKey={selectedTarget.loadDiffKey}
           readOnlySnapshot={isHistoricalTurn}
-          sourceTurnIndex={activeTurn?.turnIndex ?? null}
           onJumpToTurn={handleJumpToTurn}
         />
       ) : (

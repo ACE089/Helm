@@ -4,7 +4,6 @@ import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { isImeComposing } from "./ime";
 import {
-  IconCornerUpLeft,
   IconFile,
   IconFileDiff,
   IconMaximize,
@@ -95,7 +94,6 @@ export function RightWorkbenchPane({
   const rightPanelWidth = useApp((state) => state.workspace.rightPanelWidth);
   const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
-  const readingBookmark = useApp((state) => state.readingBookmark);
 
   const {
     toggleRightPanel,
@@ -108,7 +106,6 @@ export function RightWorkbenchPane({
     selectFullscreenMain,
     setRightPanelWidth,
     toggleSidebarCollapsed,
-    returnToReadingPosition,
   } = useApp.getState();
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
@@ -118,10 +115,6 @@ export function RightWorkbenchPane({
   const activeTab =
     tabs.find((item) => item.id === rightPanel?.activeId) ?? tabs[0] ?? null;
   const fullscreenMainActive = Boolean(fullscreen && rightPanel?.fullscreenMainActive);
-  const showReturnBookmark =
-    Boolean(readingBookmark) &&
-    (!fullscreenMainActive || readingBookmark?.tabId !== tab.id);
-
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = tab.chat.sessionId ?? tab.id;
   const mainTitle =
@@ -309,7 +302,7 @@ export function RightWorkbenchPane({
                     selectRightTab(rt.id, tab.id);
                   }
                 }}
-                title={rt.title}
+                title={rt.fileRevealRequest?.path ?? rt.title}
                 className={`group flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12.5px] transition-colors ${
                   isActive
                     ? "bg-active font-medium text-ink"
@@ -353,22 +346,6 @@ export function RightWorkbenchPane({
         {/* Right Controls */}
         {fullscreen ? (
           <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
-            {showReturnBookmark && (
-              <button
-                type="button"
-                onClick={() => returnToReadingPosition()}
-                title={
-                  readingBookmark?.label
-                    ? `返回刚才的阅读位置（${readingBookmark.label}）`
-                    : "返回刚才的阅读位置"
-                }
-                aria-label="返回阅读位置"
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
-              >
-                <IconCornerUpLeft size={13} />
-                <span>返回阅读位置</span>
-              </button>
-            )}
             {isAcp(tab.harness) ? <span className="min-w-0 truncate px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
               : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
             <button
@@ -383,22 +360,6 @@ export function RightWorkbenchPane({
           </div>
         ) : (
           <div className="flex shrink-0 items-center gap-0.5">
-            {showReturnBookmark && (
-              <button
-                type="button"
-                onClick={() => returnToReadingPosition()}
-                title={
-                  readingBookmark?.label
-                    ? `返回刚才的阅读位置（${readingBookmark.label}）`
-                    : "返回刚才的阅读位置"
-                }
-                aria-label="返回阅读位置"
-                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
-              >
-                <IconCornerUpLeft size={13} />
-                <span>返回阅读位置</span>
-              </button>
-            )}
             <button
               type="button"
               onClick={() => toggleRightPanelFullscreen(tab.id)}
@@ -432,13 +393,7 @@ export function RightWorkbenchPane({
           fullscreen={fullscreen}
           onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
         />
-      ) : activeTab?.kind === "files" ? (
-        <FilesPane
-          tab={tab}
-          fullscreen={fullscreen}
-          onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
-        />
-      ) : activeTab?.kind === "launcher" ? (
+      ) : activeTab?.kind === "files" ? null : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
           allowSideChat
@@ -446,7 +401,9 @@ export function RightWorkbenchPane({
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
           onCancel={() => closeRightTab(activeTab.id, tab.id)}
-          onToggleFullscreen={() => { if (!autoFullscreen) toggleRightPanelFullscreen(tab.id); }}
+          onToggleFullscreen={() => {
+            if (!autoFullscreen) toggleRightPanelFullscreen(tab.id);
+          }}
         />
       ) : (
         <SideChatView
@@ -456,6 +413,25 @@ export function RightWorkbenchPane({
           autoFullscreen={autoFullscreen}
         />
       )}
+      {tabs.filter((rt) => rt.kind === "files").map((rt) => {
+        const visible = !fullscreenMainActive && activeTab?.id === rt.id;
+        return (
+          <div
+            key={rt.id}
+            hidden={!visible}
+            className={visible ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+          >
+            <FilesPane
+              tab={tab}
+              workbenchTabId={rt.id}
+              fileRevealRequest={rt.fileRevealRequest}
+              active={visible}
+              fullscreen={fullscreen}
+              onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+            />
+          </div>
+        );
+      })}
     </aside>
   );
 }

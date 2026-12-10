@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
@@ -12,7 +12,6 @@ import { formatDisplayPath } from "../git/path-format";
 import {
   attributeFileToTurns,
   attributeHunkToTurns,
-  buildRevertHunkPatch,
   computeDiffFingerprint,
   computeHunkFingerprints,
   getFileReadStatus,
@@ -20,31 +19,24 @@ import {
   normalizeReviewPath,
   summarizeReadProgress,
   useReviewStore,
-  type HunkOverlapInfo,
-  type HunkRevertRecord,
   type TurnAttribution,
   type TurnRecord,
 } from "../review/store";
 import { FileTypeBadge } from "./FileTypeBadge";
 import {
-  IconAlertTriangle,
   IconCheck,
-  IconCheckCircle,
   IconChevronDown,
   IconChevronRight,
-  IconCircle,
   IconCopy,
   IconFileDiff,
   IconJumpToSource,
   IconRefresh,
   IconSearch,
-  IconUndo,
   IconX,
 } from "./Icons";
 import { highlightDiffHunkLines } from "./syntax-highlight";
 
 const EMPTY_TURNS: TurnRecord[] = [];
-const EMPTY_REVERTS: HunkRevertRecord[] = [];
 
 export interface FlatReviewEntry {
   key: string;
@@ -54,7 +46,7 @@ export interface FlatReviewEntry {
   dirPath: string;
   additions: number;
   deletions: number;
-  /** Optional custom diff loader (for AI-only, since-last-review, or historical turn diffs). */
+  /** Optional custom diff loader (for AI-only or historical turn diffs). */
   loadDiff?: () => Promise<GitFileDiff | null>;
   /** Cache key for `loadDiff`. */
   loadDiffKey?: string;
@@ -170,14 +162,6 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   attributions,
   onJumpToTurn,
   hunkRead,
-  onToggleHunkRead,
-  canRevert,
-  isConfirmingRevert,
-  isReverting,
-  overlapWarning,
-  onStartRevert,
-  onConfirmRevert,
-  onCancelRevert,
 }: {
   hunk: GitDiffHunk;
   prevHunk: GitDiffHunk | null;
@@ -186,14 +170,6 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   attributions: TurnAttribution[];
   onJumpToTurn?: (attrib: TurnAttribution) => void;
   hunkRead: boolean;
-  onToggleHunkRead?: () => void;
-  canRevert: boolean;
-  isConfirmingRevert: boolean;
-  isReverting: boolean;
-  overlapWarning: HunkOverlapInfo | null;
-  onStartRevert?: () => void;
-  onConfirmRevert?: () => void;
-  onCancelRevert?: () => void;
 }) {
   const highlighted = useMemo(
     () => highlightDiffHunkLines(hunk.lines, filePath),
@@ -206,8 +182,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
     return Math.max(0, hunk.newStart - prevEnd - 1);
   }, [hunk.newStart, prevHunk]);
 
-  const showHeaderStrip =
-    attributions.length > 0 || canRevert || Boolean(onToggleHunkRead) || Boolean(hunk.sectionHeading);
+  const showHeaderStrip = attributions.length > 0 || Boolean(hunk.sectionHeading);
 
   return (
     <div className={hunkRead ? "opacity-60 transition-opacity hover:opacity-95" : ""}>
@@ -248,63 +223,6 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
               </span>
             )}
           </div>
-
-          <div className="flex shrink-0 items-center gap-1 font-sans">
-            {canRevert &&
-              (isConfirmingRevert ? (
-                <span className="inline-flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={isReverting}
-                    onClick={onConfirmRevert}
-                    className="inline-flex h-5 items-center rounded border border-danger/35 bg-danger/10 px-1.5 text-[10.5px] font-medium text-danger transition-colors hover:bg-danger/15"
-                  >
-                    {isReverting ? "回滚中…" : "确认回滚"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isReverting}
-                    onClick={onCancelRevert}
-                    className="inline-flex h-5 items-center rounded px-1.5 text-[10.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    取消
-                  </button>
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  disabled={isReverting}
-                  onClick={onStartRevert}
-                  title="回滚此差异块"
-                  className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[10.5px] text-muted transition-colors hover:bg-hover hover:text-danger"
-                >
-                  <IconUndo size={11} />
-                  <span>回滚此块</span>
-                </button>
-              ))}
-
-            {onToggleHunkRead && (
-              <button
-                type="button"
-                onClick={onToggleHunkRead}
-                aria-pressed={hunkRead}
-                title={hunkRead ? "此块已读（点击标为未读）" : "标此块为已读"}
-                aria-label={hunkRead ? "标此块为未读" : "标此块为已读"}
-                className={`flex h-5 w-5 items-center justify-center rounded transition-colors hover:bg-hover ${
-                  hunkRead ? "text-ok" : "text-muted hover:text-ink"
-                }`}
-              >
-                {hunkRead ? <IconCheckCircle size={12} /> : <IconCircle size={12} />}
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
-      {isConfirmingRevert && overlapWarning?.hasOverlap && overlapWarning.warningText && (
-        <div className="flex items-start gap-1.5 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11px] text-warn">
-          <IconAlertTriangle size={12} className="mt-0.5 shrink-0" />
-          <span className="min-w-0 flex-1 leading-[1.45]">{overlapWarning.warningText}</span>
         </div>
       )}
 
@@ -359,33 +277,29 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   cwd,
   entry,
   refreshVersion,
+  scrollRootRef,
   onJumpToLine,
   sessionKey,
   readOnlySnapshot,
-  onAfterMutate,
   onJumpToTurn,
 }: {
   cwd: string;
   entry: FlatReviewEntry;
   refreshVersion: number;
+  scrollRootRef: RefObject<HTMLDivElement | null>;
   onJumpToLine: (line?: number) => void;
   sessionKey?: string;
   readOnlySnapshot?: boolean;
-  onAfterMutate?: () => void;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
-  const { showToast } = useApp.getState();
   const [diff, setDiff] = useState<GitFileDiff | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [localReloadSeq, setLocalReloadSeq] = useState(0);
-  const [confirmHunkIdx, setConfirmHunkIdx] = useState<number | null>(null);
-  const [overlapWarning, setOverlapWarning] = useState<HunkOverlapInfo | null>(null);
-  const [revertingIdx, setRevertingIdx] = useState<number | null>(null);
-  const [undoing, setUndoing] = useState(false);
 
   const loadDiffRef = useRef(entry.loadDiff);
   loadDiffRef.current = entry.loadDiff;
+  const endRef = useRef<HTMLDivElement>(null);
+  const wasAtEndRef = useRef(false);
 
   const normWsPath = useMemo(
     () => normalizeReviewPath(entry.file.workspaceRelPath || entry.file.path),
@@ -397,14 +311,6 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   const readEntry = useReviewStore((s) =>
     sessionKey ? s.readProgressBySession[sessionKey]?.[normWsPath] : undefined,
   );
-  const allReverts =
-    useReviewStore((s) => (sessionKey ? s.hunkRevertsBySession[sessionKey] : undefined)) ??
-    EMPTY_REVERTS;
-  const fileRevertStack = useMemo(
-    () => allReverts.filter((r) => normalizeReviewPath(r.workspaceRelPath) === normWsPath),
-    [allReverts, normWsPath],
-  );
-
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
@@ -443,11 +349,11 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     entry.file.path,
     entry.file.staged,
     entry.file.status,
+    entry.file.worktreeHash,
     entry.additions,
     entry.deletions,
     entry.loadDiffKey,
     refreshVersion,
-    localReloadSeq,
   ]);
 
   const hunkFingerprints = useMemo(
@@ -458,54 +364,38 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     () => (diff ? computeDiffFingerprint(diff) : null),
     [diff],
   );
+  const fileReadStatus = useMemo(
+    () =>
+      getFileReadStatus(readEntry, {
+        worktreeHash: entry.file.worktreeHash,
+        diffFingerprint,
+        hunkFingerprints,
+      }),
+    [readEntry, entry.file.worktreeHash, diffFingerprint, hunkFingerprints],
+  );
+  const endMarker = <div ref={endRef} aria-hidden="true" className="h-px" />;
 
-  const handleConfirmRevert = async (idx: number, hunk: GitDiffHunk) => {
-    if (!sessionKey || revertingIdx !== null) return;
-    setRevertingIdx(idx);
-    try {
-      const { result } = await useReviewStore.getState().revertHunk({
-        sessionKey,
-        cwd,
-        repoRelPath: entry.repo.relPath,
-        workspaceRelPath: normWsPath,
-        hunk,
-      });
-      setConfirmHunkIdx(null);
-      setOverlapWarning(null);
-      if (result.ok) {
-        showToast("已回滚该代码块", "info");
-        setLocalReloadSeq((v) => v + 1);
-        onAfterMutate?.();
-      } else {
-        showToast(result.message || "按块回滚失败", "error");
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setRevertingIdx(null);
-    }
-  };
-
-  const handleUndoRevert = async () => {
-    if (!sessionKey || undoing || fileRevertStack.length === 0) return;
-    setUndoing(true);
-    try {
-      const { result } = await useReviewStore
-        .getState()
-        .undoLastHunkRevert(sessionKey, normWsPath);
-      if (result.ok) {
-        showToast("已撤销块回滚", "info");
-        setLocalReloadSeq((v) => v + 1);
-        onAfterMutate?.();
-      } else {
-        showToast(result.message || "撤销回滚失败", "error");
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setUndoing(false);
-    }
-  };
+  useEffect(() => {
+    const root = scrollRootRef.current;
+    const end = endRef.current;
+    if (!root || !end || !sessionKey || readOnlySnapshot || loading || error || typeof IntersectionObserver === "undefined") return;
+    let observing = true;
+    const observer = new IntersectionObserver(([intersection]) => {
+      if (!observing || !intersection) return;
+      const wasAtEnd = wasAtEndRef.current;
+      wasAtEndRef.current = intersection.isIntersecting;
+      if (wasAtEnd || !intersection.isIntersecting) return;
+      const store = useReviewStore.getState();
+      const signature = { worktreeHash: entry.file.worktreeHash, diffFingerprint, hunkFingerprints };
+      if (getFileReadStatus(store.readProgressBySession[sessionKey]?.[normWsPath], signature) === "read") return;
+      store.markFileRead({ sessionKey, workspaceRelPath: normWsPath, read: true, ...signature });
+    }, { root });
+    observer.observe(end);
+    return () => {
+      observing = false;
+      observer.disconnect();
+    };
+  }, [scrollRootRef, sessionKey, readOnlySnapshot, loading, error, entry.file.worktreeHash, diffFingerprint, hunkFingerprints, normWsPath]);
 
   if (loading) {
     return (
@@ -528,6 +418,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     return (
       <div className="border-t border-line/50 bg-canvas px-4 py-2.5 text-[12px] text-subtle">
         {diff?.isBinary ? "二进制文件，无法显示行级 Diff" : "无行级差异"}
+        {endMarker}
       </div>
     );
   }
@@ -536,45 +427,25 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     return (
       <div className="border-t border-line/50 bg-canvas px-4 py-2.5 text-[12px] text-subtle">
         （无文本差异内容）
+        {endMarker}
       </div>
     );
   }
 
   return (
     <div className="border-t border-line/50">
-      {!readOnlySnapshot && fileRevertStack.length > 0 && (
-        <div className="flex items-center justify-between gap-2 border-b border-line/50 bg-surface/40 px-3 py-1 text-[11px]">
-          <span className="truncate text-muted">
-            已回滚 {fileRevertStack.length} 个代码块
-          </span>
-          <button
-            type="button"
-            disabled={undoing}
-            onClick={() => void handleUndoRevert()}
-            className="inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 font-medium text-blue transition-colors hover:bg-blue-soft"
-          >
-            <IconUndo size={11} />
-            <span>撤销回滚</span>
-          </button>
-        </div>
-      )}
-
       {diff.hunks.map((hunk, idx) => {
         const fp = hunkFingerprints[idx] ?? `flat-hunk-${idx}`;
-        const hunkRead = isHunkRead(readEntry, fp, {
-          worktreeHash: entry.file.worktreeHash,
-          diffFingerprint,
-        });
+        const hunkRead =
+          fileReadStatus !== "read" &&
+          isHunkRead(readEntry, fp, {
+            worktreeHash: entry.file.worktreeHash,
+            diffFingerprint,
+          });
         const attributions =
           !readOnlySnapshot && sessionTurns.length > 0
             ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
             : [];
-        const canRevert =
-          Boolean(sessionKey) &&
-          !readOnlySnapshot &&
-          !entry.file.staged &&
-          entry.file.status !== "deleted" &&
-          buildRevertHunkPatch(hunk) !== null;
 
         return (
           <FlatDiffHunkBlock
@@ -586,38 +457,6 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
             attributions={attributions}
             onJumpToTurn={onJumpToTurn}
             hunkRead={hunkRead}
-            onToggleHunkRead={
-              sessionKey
-                ? () =>
-                    useReviewStore.getState().toggleHunkRead({
-                      sessionKey,
-                      workspaceRelPath: normWsPath,
-                      hunkFingerprint: fp,
-                      worktreeHash: entry.file.worktreeHash,
-                      diffFingerprint,
-                      allHunkFingerprints: hunkFingerprints,
-                    })
-                : undefined
-            }
-            canRevert={canRevert}
-            isConfirmingRevert={confirmHunkIdx === idx}
-            isReverting={revertingIdx === idx}
-            overlapWarning={confirmHunkIdx === idx ? overlapWarning : null}
-            onStartRevert={() => {
-              if (!sessionKey) return;
-              const overlap = useReviewStore.getState().checkHunkOverlap({
-                sessionKey,
-                workspaceRelPath: normWsPath,
-                hunk,
-              });
-              setConfirmHunkIdx(idx);
-              setOverlapWarning(overlap);
-            }}
-            onConfirmRevert={() => void handleConfirmRevert(idx, hunk)}
-            onCancelRevert={() => {
-              setConfirmHunkIdx(null);
-              setOverlapWarning(null);
-            }}
           />
         );
       })}
@@ -626,6 +465,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
           内容较长，已截断部分 Diff
         </div>
       )}
+      {endMarker}
     </div>
   );
 });
@@ -716,6 +556,7 @@ export function FlatReviewFilesView({
   );
 
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const scrollRootRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const entries = useMemo(
@@ -921,7 +762,7 @@ export function FlatReviewFilesView({
       )}
 
       {/* Flat File Accordion Body */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scrollRootRef} className="min-h-0 flex-1 overflow-y-auto">
         {snapshotError ? (
           <div className="p-4 text-[12px] text-danger">{snapshotError}</div>
         ) : !snapshot && refreshing ? (
@@ -984,50 +825,15 @@ export function FlatReviewFilesView({
                       isOpen
                         ? "sticky top-0 z-10 border-b border-line/50 bg-canvas/95 backdrop-blur-xs"
                         : "hover:bg-hover/70"
-                    } ${isRead && !isOpen ? "opacity-60 hover:opacity-95" : ""}`}
+                    }`}
                   >
-                    {sessionKey && (
-                      <button
-                        type="button"
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          useReviewStore.getState().toggleFileRead({
-                            sessionKey,
-                            workspaceRelPath: wsPath,
-                            worktreeHash: entry.file.worktreeHash,
-                          });
-                        }}
-                        aria-pressed={isRead}
-                        title={
-                          isRead
-                            ? "已读（点击标为未读）"
-                            : isUpdated
-                              ? "文件已更新（点击重新标为已读）"
-                              : "标为已读"
-                        }
-                        aria-label={isRead ? `标 ${entry.fileName} 为未读` : `标 ${entry.fileName} 为已读`}
-                        className={`relative ml-2 flex h-5 w-5 shrink-0 items-center justify-center rounded transition-colors hover:bg-hover ${
-                          isRead
-                            ? "text-ok"
-                            : isUpdated
-                              ? "text-warn"
-                              : "text-muted opacity-55 group-hover/frow:opacity-100 hover:text-ink"
-                        }`}
-                      >
-                        {isRead ? <IconCheckCircle size={13} /> : <IconCircle size={13} />}
-                        {isUpdated && (
-                          <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-warn" />
-                        )}
-                      </button>
-                    )}
-
                     <button
                       type="button"
                       onClick={() => toggleRow(entry.key)}
                       aria-expanded={isOpen}
                       title={wsPath}
-                      className={`flex min-w-0 flex-1 items-center gap-2 py-2 text-left ${
-                        sessionKey ? "pl-1 pr-2" : "px-3"
+                      className={`flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left ${
+                        isRead ? "opacity-55 hover:opacity-90" : ""
                       }`}
                     >
                       <FileTypeBadge fileName={entry.fileName} />
@@ -1115,10 +921,10 @@ export function FlatReviewFilesView({
                       cwd={cwd}
                       entry={entry}
                       refreshVersion={refreshVersion}
+                      scrollRootRef={scrollRootRef}
                       onJumpToLine={(line) => onJumpToFile(wsPath, line)}
                       sessionKey={sessionKey}
                       readOnlySnapshot={readOnlySnapshot}
-                      onAfterMutate={onRefresh}
                       onJumpToTurn={handleTurnJump}
                     />
                   )}

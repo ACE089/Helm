@@ -441,17 +441,20 @@ describe("RightWorkbenchPane and app-store files tab integration", () => {
     expect(afterChoose.tabs[0].title).toBe("查看文件");
     expect(afterChoose.activeId).toBe(afterChoose.tabs[0].id);
 
-    // Open another launcher and pick "files" again -> focuses existing tab and removes launcher
+    // Open another launcher and pick "files" again -> creates a second blank files tab
     useApp.getState().openRightLauncher(tabId);
     expect(useApp.getState().rightPanels[tabId].tabs).toHaveLength(2);
     useApp.getState().chooseLauncherEntry("files", tabId);
     const afterReopen = useApp.getState().rightPanels[tabId];
-    expect(afterReopen.tabs).toHaveLength(1);
-    expect(afterReopen.tabs[0].kind).toBe("files");
-    expect(afterReopen.activeId).toBe(afterChoose.tabs[0].id);
+    expect(afterReopen.tabs).toHaveLength(2);
+    expect(afterReopen.tabs.every((t) => t.kind === "files")).toBe(true);
+    expect(afterReopen.tabs[0].id).not.toBe(afterReopen.tabs[1].id);
+    expect(afterReopen.activeId).not.toBe(afterChoose.tabs[0].id);
 
     // Also test openFilesTab when launcher isn't open
-    useApp.getState().closeRightTab(afterReopen.tabs[0].id, tabId);
+    for (const filesTab of [...afterReopen.tabs]) {
+      useApp.getState().closeRightTab(filesTab.id, tabId);
+    }
     expect(useApp.getState().rightPanels[tabId].tabs).toHaveLength(0);
     useApp.getState().openFilesTab(tabId);
     const afterDirectOpen = useApp.getState().rightPanels[tabId];
@@ -478,8 +481,143 @@ describe("RightWorkbenchPane and app-store files tab integration", () => {
     expect(panel.open).toBe(true);
     expect(panel.fullscreenMainActive).toBe(false);
     expect(panel.tabs.some((t) => t.kind === "files")).toBe(true);
-    expect(panel.fileRevealRequest?.path).toBe("src/App.tsx");
-    expect(panel.fileRevealRequest?.line).toBe(12);
-    expect(panel.fileRevealRequest?.endLine).toBe(15);
+    const activeFilesTab = panel.tabs.find((t) => t.id === panel.activeId);
+    expect(activeFilesTab?.kind).toBe("files");
+    expect(activeFilesTab?.fileRevealRequest?.path).toBe("src/App.tsx");
+    expect(activeFilesTab?.fileRevealRequest?.line).toBe(12);
+    expect(activeFilesTab?.fileRevealRequest?.endLine).toBe(15);
   });
+
+  it("keeps independent file previews when double-open creates a tab and single-open replaces the current one", async () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    useApp.getState().newChat("/Users/demo/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    expect(
+      await useApp.getState().openFileInWorkbench("src/App.tsx", {
+        tabId,
+        knownRelative: true,
+        fromTree: true,
+      }),
+    ).toBe(true);
+    let panel = useApp.getState().rightPanels[tabId];
+    const tabAId = panel.activeId;
+    expect(panel.tabs.find((t) => t.id === tabAId)).toMatchObject({
+      title: "App.tsx",
+      fileRevealRequest: expect.objectContaining({ path: "src/App.tsx" }),
+    });
+
+    expect(
+      await useApp.getState().openFileInWorkbench("src/index.ts", {
+        tabId,
+        rightTabId: tabAId,
+        knownRelative: true,
+        newTab: true,
+      }),
+    ).toBe(true);
+    panel = useApp.getState().rightPanels[tabId];
+    const tabBId = panel.activeId;
+    expect(tabBId).not.toBe(tabAId);
+    expect(panel.tabs).toHaveLength(2);
+    expect(panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest?.path).toBe("src/App.tsx");
+    expect(panel.tabs.find((t) => t.id === tabBId)).toMatchObject({
+      title: "index.ts",
+      fileRevealRequest: expect.objectContaining({ path: "src/index.ts" }),
+    });
+
+    expect(
+      await useApp.getState().openFileInWorkbench("package.json", {
+        tabId,
+        rightTabId: tabBId,
+        knownRelative: true,
+        fromTree: true,
+      }),
+    ).toBe(true);
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.activeId).toBe(tabBId);
+    expect(panel.tabs).toHaveLength(2);
+    expect(panel.tabs.find((t) => t.id === tabAId)).toMatchObject({
+      title: "App.tsx",
+      fileRevealRequest: expect.objectContaining({ path: "src/App.tsx" }),
+    });
+    expect(panel.tabs.find((t) => t.id === tabBId)).toMatchObject({
+      title: "package.json",
+      fileRevealRequest: expect.objectContaining({ path: "package.json", fromTree: true }),
+    });
+
+    useApp.getState().selectRightTab(tabAId, tabId);
+    expect(useApp.getState().rightPanels[tabId].activeId).toBe(tabAId);
+    expect(useApp.getState().rightPanels[tabId].tabs.find((t) => t.id === tabAId)?.fileRevealRequest?.path).toBe("src/App.tsx");
+
+    useApp.getState().closeRightTab(tabBId, tabId);
+    expect(
+      await useApp.getState().openFileInWorkbench("package.json", {
+        tabId,
+        rightTabId: tabBId,
+        knownRelative: true,
+        newTab: true,
+      }),
+    ).toBe(false);
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs).toHaveLength(1);
+    expect(panel.tabs[0]).toMatchObject({
+      id: tabAId,
+      title: "App.tsx",
+      fileRevealRequest: expect.objectContaining({ path: "src/App.tsx" }),
+    });
+  });
+
+  it("restores the source tab request atomically when a provisional click becomes a new-tab open", async () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    useApp.getState().newChat("/Users/demo/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    expect(
+      await useApp.getState().openFileInWorkbench("src/App.tsx", {
+        tabId,
+        knownRelative: true,
+      }),
+    ).toBe(true);
+    let panel = useApp.getState().rightPanels[tabId];
+    const tabAId = panel.activeId;
+    const originalRequest = panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest;
+    expect(originalRequest?.path).toBe("src/App.tsx");
+
+    expect(
+      await useApp.getState().openFileInWorkbench("package.json", {
+        tabId,
+        rightTabId: tabAId,
+        knownRelative: true,
+        fromTree: true,
+      }),
+    ).toBe(true);
+    panel = useApp.getState().rightPanels[tabId];
+    const provisional = panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest;
+    expect(provisional?.path).toBe("package.json");
+
+    expect(
+      await useApp.getState().openFileInWorkbench("package.json", {
+        tabId,
+        rightTabId: tabAId,
+        knownRelative: true,
+        newTab: true,
+        restoreSourceFile: {
+          request: originalRequest ?? null,
+          expectedSeq: provisional!.seq,
+        },
+      }),
+    ).toBe(true);
+
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs).toHaveLength(2);
+    expect(panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest).toEqual(originalRequest);
+    expect(panel.tabs.find((t) => t.id === tabAId)?.title).toBe("App.tsx");
+    const newTab = panel.tabs.find((t) => t.id === panel.activeId);
+    expect(newTab?.id).not.toBe(tabAId);
+    expect(newTab).toMatchObject({
+      title: "package.json",
+      fileRevealRequest: expect.objectContaining({ path: "package.json" }),
+    });
+  });
+
 });

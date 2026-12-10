@@ -1,20 +1,11 @@
 import type { Bridge, TreeDiffStatus, TreeRestoreResult } from "../bridge/types";
 import {
-  computeDiffFromBaseline,
   hasValidTree,
   joinWorkspaceRelPath,
   normalizeReviewPath,
   toRepoTreeRefs,
-  type BaselineDiffSummary,
 } from "./ledger";
 import type { Checkpoint, CheckpointKind, RepoTreeRef, TurnRecord } from "./types";
-
-export interface LastReviewedSnapshot {
-  sessionKey: string;
-  cwd: string;
-  markedAtMs: number;
-  repos: RepoTreeRef[];
-}
 
 export type UnifiedCheckpointKind = CheckpointKind | "turn_start";
 
@@ -107,14 +98,6 @@ export function listSessionCheckpoints(
 
   list.sort((a, b) => b.createdAtMs - a.createdAtMs);
   return list;
-}
-
-export async function computeSinceLastReviewDiff(
-  diffBridge: Pick<Bridge, "reviewTreeDiffFiles">,
-  cwd: string,
-  snapshot: LastReviewedSnapshot,
-): Promise<BaselineDiffSummary> {
-  return computeDiffFromBaseline(diffBridge, cwd, snapshot.repos, null);
 }
 
 function findRepoTree(repos: readonly RepoTreeRef[] | null | undefined, repoRelPath: string): string | null {

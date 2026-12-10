@@ -128,11 +128,9 @@ const InsideLinkContext = createContext(false);
 
 export interface MarkdownNavigationContextValue {
   tabId?: string;
-  onBeforeOpenWorkbench?: (anchorItemId?: string, label?: string) => void;
 }
 
 const MarkdownNavigationContext = createContext<MarkdownNavigationContextValue | null>(null);
-const MarkdownAnchorContext = createContext<string | undefined>(undefined);
 
 export function MarkdownNavigationProvider({
   value,
@@ -693,7 +691,6 @@ function FileCandidatePopover({
 function useFileReferenceOpener() {
   const pickerInstanceId = useId();
   const navCtx = useContext(MarkdownNavigationContext);
-  const anchorItemId = useContext(MarkdownAnchorContext);
   const [picker, setPicker] = useState<CandidatePickerState | null>(null);
   const triggerElRef = useRef<HTMLElement | null>(null);
 
@@ -721,7 +718,6 @@ function useFileReferenceOpener() {
       const targetLine = picker.line;
       const targetEndLine = picker.endLine;
       setPicker(null);
-      navCtx?.onBeforeOpenWorkbench?.(anchorItemId, candidate.fileName);
       void useApp.getState().openFileInWorkbench(candidate.relPath, {
         tabId: targetTabId,
         line: targetLine,
@@ -729,7 +725,7 @@ function useFileReferenceOpener() {
         knownRelative: true,
       });
     },
-    [anchorItemId, navCtx, picker],
+    [navCtx, picker],
   );
 
   const openFileRef = useCallback(
@@ -740,7 +736,6 @@ function useFileReferenceOpener() {
       const tab = targetTabId ? appState.tabs[targetTabId] : undefined;
 
       if (!targetTabId || !tab || !tab.cwd) {
-        navCtx?.onBeforeOpenWorkbench?.(anchorItemId, fileRef.rawPath);
         await appState.openFileInWorkbench(fileRef.rawPath, {
           tabId: targetTabId,
           line: fileRef.line,
@@ -764,7 +759,6 @@ function useFileReferenceOpener() {
 
       if (resolved.candidates.length === 1) {
         const only = resolved.candidates[0];
-        navCtx?.onBeforeOpenWorkbench?.(anchorItemId, only.fileName);
         await useApp.getState().openFileInWorkbench(only.relPath, {
           tabId: targetTabId,
           line: resolved.line,
@@ -791,14 +785,13 @@ function useFileReferenceOpener() {
         return;
       }
 
-      navCtx?.onBeforeOpenWorkbench?.(anchorItemId, fileRef.rawPath);
       await useApp.getState().openFileInWorkbench(fileRef.rawPath, {
         tabId: targetTabId,
         line: fileRef.line,
         endLine: fileRef.endLine,
       });
     },
-    [anchorItemId, navCtx, pickerInstanceId],
+    [navCtx, pickerInstanceId],
   );
 
   const pickerNode = useMemo(
@@ -954,25 +947,17 @@ const MARKDOWN_COMPONENTS: Components = {
   a: MarkdownLink,
 };
 
-export const Markdown = memo(function Markdown({
-  text,
-  anchorItemId,
-}: {
-  text: string;
-  anchorItemId?: string;
-}) {
+export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
-    <MarkdownAnchorContext.Provider value={anchorItemId}>
-      <div className="prose-chat min-w-0 select-text text-ink">
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkFilePaths]}
-          rehypePlugins={[rehypeHighlight]}
-          urlTransform={markdownUrlTransform}
-          components={MARKDOWN_COMPONENTS}
-        >
-          {text}
-        </ReactMarkdown>
-      </div>
-    </MarkdownAnchorContext.Provider>
+    <div className="prose-chat min-w-0 select-text text-ink">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm, remarkFilePaths]}
+        rehypePlugins={[rehypeHighlight]}
+        urlTransform={markdownUrlTransform}
+        components={MARKDOWN_COMPONENTS}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
   );
 });

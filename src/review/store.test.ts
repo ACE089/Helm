@@ -152,15 +152,7 @@ describe("useReviewStore end-to-end", () => {
     expect(attr.latestTurn?.turnIndex).toBe(0);
   });
 
-  it("supports per-hunk revert, undo stack, read progress invalidation, since-last-review, and restore with pre_restore checkpoint", async () => {
-    const applySpy = vi.spyOn(mockBridge, "reviewApplyHunk").mockResolvedValue({
-      ok: true,
-      code: "applied",
-      message: "ok",
-      appliedAtLine: 5,
-      nearby: null,
-    });
-
+  it("tracks read progress and restores with a pre_restore checkpoint", async () => {
     const hunk: GitDiffHunk = {
       header: "@@ -5,2 +5,3 @@",
       sectionHeading: "init()",
@@ -175,24 +167,7 @@ describe("useReviewStore end-to-end", () => {
       ],
     };
 
-    const reverted = await useReviewStore.getState().revertHunk({
-      sessionKey: "s-ops",
-      cwd: "/Users/demo/workspace",
-      repoRelPath: "web-console",
-      workspaceRelPath: "web-console/src/init.ts",
-      hunk,
-    });
-    expect(reverted.result.ok).toBe(true);
-    expect(reverted.record).not.toBeNull();
-    expect(useReviewStore.getState().getHunkRevertStack("s-ops", "web-console/src/init.ts")).toHaveLength(1);
-
-    const undone = await useReviewStore.getState().undoLastHunkRevert("s-ops", "web-console/src/init.ts");
-    expect(undone.result.ok).toBe(true);
-    expect(undone.undone?.id).toBe(reverted.record?.id);
-    expect(useReviewStore.getState().getHunkRevertStack("s-ops")).toHaveLength(0);
-    applySpy.mockRestore();
-
-    // Read progress toggle + invalidation
+    // Hunk read progress
     const fp = hunkFingerprint(hunk);
     expect(
       useReviewStore.getState().toggleHunkRead({
@@ -204,12 +179,6 @@ describe("useReviewStore end-to-end", () => {
       }),
     ).toBe(true);
     expect(useReviewStore.getState().readProgressBySession["s-ops"]?.["web-console/src/init.ts"]?.fileRead).toBe(true);
-
-    // Since-last-review checkpoint
-    const lastRev = await useReviewStore.getState().markReviewCheckpointNow("/Users/demo/workspace", "s-ops");
-    expect(lastRev).not.toBeNull();
-    const delta = await useReviewStore.getState().computeSinceLastReview("/Users/demo/workspace", "s-ops");
-    expect(delta).not.toBeNull();
 
     // Manual checkpoint + restore creates pre_restore checkpoint automatically
     const manualCp = await useReviewStore.getState().createManualCheckpoint("/Users/demo/workspace", "s-ops", "保存点 A");
@@ -226,19 +195,10 @@ describe("useReviewStore end-to-end", () => {
   });
 });
 
-describe("useApp reading bookmark, provenance jump, and side-chat init gate", () => {
-  it("saves and restores reading position across fullscreen workbench and jumps to provenance turns", async () => {
+describe("useApp scope reveal, fullscreen main selection, and side-chat init gate", () => {
+  it("tracks review reveal scopes and waits for explicit provenance jumps before scrolling chat", async () => {
     useApp.getState().newChat("/Users/demo/workspace");
     const tabId = useApp.getState().activeTabId!;
-
-    useApp.getState().saveReadingPosition({
-      tabId,
-      scrollTop: 420,
-      anchorItemId: "i5",
-      wasFullscreen: false,
-      label: "查看 App.tsx 前",
-    });
-    expect(useApp.getState().readingBookmark).toMatchObject({ tabId, scrollTop: 420, anchorItemId: "i5" });
 
     useApp.getState().openReviewInWorkbench({ tabId, filePath: "src/App.tsx", turnKey: `${tabId}#0` });
     expect(useApp.getState().rightPanels[tabId].reviewRevealRequest).toMatchObject({
@@ -262,18 +222,11 @@ describe("useApp reading bookmark, provenance jump, and side-chat init gate", ()
     useApp.getState().setRightPanelFullscreen(true, tabId);
     expect(useApp.getState().rightPanels[tabId].fullscreen).toBe(true);
 
-    useApp.getState().returnToReadingPosition();
-    expect(useApp.getState().readingBookmark).toBeNull();
-    expect(useApp.getState().rightPanels[tabId].fullscreen).toBe(false);
+    useApp.getState().selectFullscreenMain(tabId);
+    expect(useApp.getState().rightPanels[tabId].fullscreen).toBe(true);
     expect(useApp.getState().rightPanels[tabId].fullscreenMainActive).toBe(true);
-    expect(useApp.getState().chatScrollRequest).toMatchObject({
-      tabId,
-      scrollTop: 420,
-      anchorItemId: "i5",
-      highlight: false,
-    });
+    expect(useApp.getState().chatScrollRequest).toBeNull();
 
-    // Provenance jump brings back main chat and requests highlight
     useApp.getState().setRightPanelFullscreen(true, tabId);
     const jumped = await useApp.getState().jumpToChatTurn({
       sessionKey: tabId,

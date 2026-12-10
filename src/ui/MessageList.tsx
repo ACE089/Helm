@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
@@ -301,7 +301,7 @@ function HelmMark() {
   );
 }
 
-export function MessageList({ tab }: { tab: TabState }) {
+export function MessageList({ tab, visible = true }: { tab: TabState; visible?: boolean }) {
   const items = tab.chat.items;
   const isEmpty = items.length === 0 && !tab.startingPrompt && tab.chat.status !== "starting";
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -471,68 +471,31 @@ export function MessageList({ tab }: { tab: TabState }) {
       ? (coldStartTs ?? fallbackTurnStart)
       : (coldStartTs ?? anchorUserTs ?? fallbackTurnStart);
 
-  const captureReadingPosition = useCallback(
-    (anchorItemId?: string, label?: string) => {
-      const el = scrollRef.current;
-      const scrollTop = el ? Math.round(el.scrollTop) : (tabScrollMemory.get(tab.id)?.scrollTop ?? 0);
-      const panel = useApp.getState().rightPanels[tab.id];
-      useApp.getState().saveReadingPosition({
-        tabId: tab.id,
-        scrollTop,
-        anchorItemId: anchorItemId ?? null,
-        wasFullscreen: panel?.fullscreen === true,
-        label,
-      });
-    },
-    [tab.id],
-  );
-
-  const markdownNavValue = useMemo(
-    () => ({
-      tabId: tab.id,
-      onBeforeOpenWorkbench: captureReadingPosition,
-    }),
-    [captureReadingPosition, tab.id],
-  );
+  const markdownNavValue = useMemo(() => ({ tabId: tab.id }), [tab.id]);
 
   // Auto-follow bottom only when pinned to bottom and no explicit scroll request is pending.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || !atBottom || el.clientHeight <= 0) return;
+    if (!visible || !el || !atBottom || el.clientHeight <= 0) return;
     if (Date.now() < programmaticScrollUntilRef.current) return;
     if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
     el.scrollTop = el.scrollHeight;
-  }, [items, tab.id, tab.startingPrompt, turnActivity?.label, atBottom]);
+  }, [items, tab.id, tab.startingPrompt, turnActivity?.label, atBottom, visible]);
 
-  // Restore saved scroll position when switching tabs without snapping back to bottom.
-  useEffect(() => {
-    const pending = useApp.getState().chatScrollRequest;
-    if (pending && pending.tabId === tab.id) return;
-
+  useLayoutEffect(() => {
+    if (!visible || useApp.getState().chatScrollRequest?.tabId === tab.id) return;
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0) return;
     const saved = tabScrollMemory.get(tab.id);
-    if (saved && !saved.atBottom) {
-      setAtBottom(false);
-      const raf = requestAnimationFrame(() => {
-        const el = scrollRef.current;
-        if (!el || el.clientHeight <= 0) return;
-        programmaticScrollUntilRef.current = Date.now() + 200;
-        el.scrollTop = saved.scrollTop;
-      });
-      return () => cancelAnimationFrame(raf);
-    }
+    const pinned = saved?.atBottom ?? true;
+    programmaticScrollUntilRef.current = pinned ? 0 : Date.now() + 200;
+    el.scrollTop = pinned ? el.scrollHeight : saved?.scrollTop ?? 0;
+    setAtBottom(pinned);
+  }, [tab.id, visible]);
 
-    setAtBottom(true);
-    const raf = requestAnimationFrame(() => {
-      const el = scrollRef.current;
-      if (!el || el.clientHeight <= 0) return;
-      el.scrollTop = el.scrollHeight;
-    });
-    return () => cancelAnimationFrame(raf);
-  }, [tab.id]);
-
-  // Handle reading-position return (顺位 5) and provenance turn jump (顺位 4).
+  // Handle explicit provenance turn jumps.
   useEffect(() => {
-    if (!chatScrollRequest || chatScrollRequest.tabId !== tab.id) return;
+    if (!visible || !chatScrollRequest || chatScrollRequest.tabId !== tab.id) return;
 
     const req = chatScrollRequest;
     const raf = requestAnimationFrame(() => {
@@ -542,30 +505,22 @@ export function MessageList({ tab }: { tab: TabState }) {
       let targetTop: number | null = null;
       let matchedEl: HTMLElement | null = null;
 
-      if (typeof req.scrollTop === "number" && Number.isFinite(req.scrollTop) && !req.highlight) {
+      if (req.anchorItemId) {
+        matchedEl = el.querySelector<HTMLElement>(
+          `[data-chat-item-id="${escapeAttrValue(req.anchorItemId)}"]`,
+        );
+      }
+      if (!matchedEl && typeof req.turnIndex === "number") {
+        matchedEl = el.querySelector<HTMLElement>(
+          `[data-chat-turn-index="${req.turnIndex}"]`,
+        );
+      }
+      if (matchedEl) {
+        const elRect = el.getBoundingClientRect();
+        const targetRect = matchedEl.getBoundingClientRect();
+        const rawTop = targetRect.top - elRect.top + el.scrollTop - 28;
         const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-        targetTop = Math.max(0, Math.min(req.scrollTop, maxTop));
-      } else {
-        if (req.anchorItemId) {
-          matchedEl = el.querySelector<HTMLElement>(
-            `[data-chat-item-id="${escapeAttrValue(req.anchorItemId)}"]`,
-          );
-        }
-        if (!matchedEl && typeof req.turnIndex === "number") {
-          matchedEl = el.querySelector<HTMLElement>(
-            `[data-chat-turn-index="${req.turnIndex}"]`,
-          );
-        }
-        if (matchedEl) {
-          const elRect = el.getBoundingClientRect();
-          const targetRect = matchedEl.getBoundingClientRect();
-          const rawTop = targetRect.top - elRect.top + el.scrollTop - 28;
-          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          targetTop = Math.max(0, Math.min(rawTop, maxTop));
-        } else if (typeof req.scrollTop === "number" && Number.isFinite(req.scrollTop)) {
-          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          targetTop = Math.max(0, Math.min(req.scrollTop, maxTop));
-        }
+        targetTop = Math.max(0, Math.min(rawTop, maxTop));
       }
 
       if (targetTop !== null) {
@@ -593,7 +548,7 @@ export function MessageList({ tab }: { tab: TabState }) {
     });
 
     return () => cancelAnimationFrame(raf);
-  }, [chatScrollRequest, tab.id, displayEntries.length]);
+  }, [chatScrollRequest, tab.id, displayEntries.length, visible]);
 
   const forkingTarget = useApp((state) => state.forkingTabs[tab.id] ?? null);
   const recallingItemId = useApp((state) => state.recallingTabs[tab.id] ?? null);
@@ -621,7 +576,7 @@ export function MessageList({ tab }: { tab: TabState }) {
           }}
           onScroll={(event) => {
             const el = event.currentTarget;
-            if (el.clientHeight <= 0) return;
+            if (!visible || el.clientHeight <= 0) return;
             if (Date.now() < programmaticScrollUntilRef.current) return;
             const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD_PX;
             tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: nearBottom });
@@ -674,7 +629,6 @@ export function MessageList({ tab }: { tab: TabState }) {
                     turnIndex={turnIndex}
                     turnRecord={turnRecord}
                     highlighted={isHighlighted}
-                    onCaptureReadingPosition={captureReadingPosition}
                     tabId={tab.id}
                     cwd={tab.cwd}
                     allowFork={tab.harness === "claude" || entry.id === lastForkTurnId}
@@ -1023,7 +977,6 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   turnIndex,
   turnRecord,
   highlighted,
-  onCaptureReadingPosition,
   tabId,
   cwd,
   allowFork,
@@ -1038,7 +991,6 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   turnIndex: number | null;
   turnRecord: TurnRecord | null;
   highlighted: boolean;
-  onCaptureReadingPosition: (anchorItemId?: string, label?: string) => void;
   tabId: string;
   cwd: string;
   allowFork: boolean;
@@ -1198,7 +1150,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
                       step.isStreamLive ? "streaming-caret" : ""
                     }`}
                   >
-                    <Markdown text={step.block.text} anchorItemId={group.id} />
+                    <Markdown text={step.block.text} />
                   </div>
                 );
               }
@@ -1215,7 +1167,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               key={`${step.itemId}-final-${idx}`}
               className={`min-w-0 ${step.isStreamLive ? "streaming-caret" : ""}`}
             >
-              <Markdown text={step.block.text} anchorItemId={group.id} />
+              <Markdown text={step.block.text} />
             </div>
           ))}
         </div>
@@ -1246,12 +1198,6 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
           files={turnChangedFiles}
           tabId={tabId}
           turnRecord={turnRecord}
-          onBeforeJump={() =>
-            onCaptureReadingPosition(
-              group.id,
-              turnIndex !== null ? `第 ${turnIndex + 1} 轮改动` : "文件改动",
-            )
-          }
         />
       )}
 

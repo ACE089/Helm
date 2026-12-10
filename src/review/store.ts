@@ -1,26 +1,15 @@
 import { create } from "zustand";
 import { bridge } from "../bridge";
-import type { GitDiffHunk, GitFileDiff, HunkApplyResult, TreeFileDiff } from "../bridge/types";
+import type { GitDiffHunk, GitFileDiff, TreeFileDiff } from "../bridge/types";
 import {
   buildRestorePreview,
-  computeSinceLastReviewDiff,
   executeRestoreCheckpoint,
   listSessionCheckpoints,
-  type LastReviewedSnapshot,
   type RestoreExecutionResult,
   type RestorePreview,
   type UnifiedCheckpoint,
 } from "./checkpoints";
-import {
-  buildRevertHunkPatch,
-  buildUndoHunkPatch,
-  computeDiffFingerprint,
-  computeHunkFingerprints,
-  detectHunkOverlapWithLaterTurns,
-  hunkFingerprint,
-  makeHunkLabel,
-  type HunkOverlapInfo,
-} from "./hunk-ops";
+import { computeDiffFingerprint, computeHunkFingerprints, hunkFingerprint } from "./hunk-ops";
 import {
   computeDiffFromBaseline,
   computePromptHash,
@@ -58,29 +47,21 @@ import {
   type FileReadStatus,
   type ReadProgressSummary,
 } from "./read-progress";
-import type { Checkpoint, HunkRevertRecord, RepoTreeRef, TurnFile, TurnRecord } from "./types";
+import type { Checkpoint, RepoTreeRef, TurnFile, TurnRecord } from "./types";
 
 const TURNS_STORAGE_KEY = "claude-helm.review.turns";
 const CHECKPOINTS_STORAGE_KEY = "claude-helm.review.checkpoints";
 const READ_PROGRESS_STORAGE_KEY = "claude-helm.review.read-progress";
-const LAST_REVIEWED_STORAGE_KEY = "claude-helm.review.last-reviewed";
-const HUNK_REVERTS_STORAGE_KEY = "claude-helm.review.hunk-reverts";
 
 const MAX_CHECKPOINT_SESSIONS = 60;
 const MAX_CHECKPOINTS_PER_SESSION = 40;
 const MAX_READ_PROGRESS_SESSIONS = 80;
-const MAX_LAST_REVIEWED_SESSIONS = 80;
-const MAX_HUNK_REVERT_SESSIONS = 40;
-const MAX_HUNK_REVERTS_PER_SESSION = 50;
 
 export {
   attributeFileToTurns,
   attributeHunkToTurns,
-  buildRevertHunkPatch,
-  buildUndoHunkPatch,
   computeDiffFingerprint,
   computeHunkFingerprints,
-  detectHunkOverlapWithLaterTurns,
   getFileReadStatus,
   getSessionBaselineRepos,
   hunkFingerprint,
@@ -102,9 +83,6 @@ export type {
   FileProvenance,
   FileReadEntry,
   FileReadStatus,
-  HunkOverlapInfo,
-  HunkRevertRecord,
-  LastReviewedSnapshot,
   ReadProgressSummary,
   RepoTreeRef,
   RestoreExecutionResult,
@@ -119,8 +97,6 @@ export interface ReviewStoreState {
   turnsBySession: Record<string, TurnRecord[]>;
   checkpointsBySession: Record<string, Checkpoint[]>;
   readProgressBySession: Record<string, Record<string, FileReadEntry>>;
-  lastReviewedBySession: Record<string, LastReviewedSnapshot>;
-  hunkRevertsBySession: Record<string, HunkRevertRecord[]>;
 
   // Lifecycle (called by app-store.ts on turn start / turn end / sessionId assignment)
   beginTurnCapture: (params: {
@@ -147,31 +123,6 @@ export interface ReviewStoreState {
   ) => TurnRecord | null;
   getTurnByKey: (sessionKey: string, turnKey: string) => TurnRecord | null;
   loadTurnFileDiff: (turn: TurnRecord, file: TurnFile) => Promise<GitFileDiff | null>;
-
-  // 顺位 3: Per-hunk revert & undo + overlap detection
-  revertHunk: (params: {
-    sessionKey: string;
-    cwd: string;
-    repoRelPath: string;
-    workspaceRelPath: string;
-    hunk: GitDiffHunk;
-    label?: string;
-  }) => Promise<{ result: HunkApplyResult; record: HunkRevertRecord | null }>;
-  undoLastHunkRevert: (
-    sessionKey: string,
-    workspaceRelPath?: string,
-  ) => Promise<{ result: HunkApplyResult; undone: HunkRevertRecord | null }>;
-  undoHunkRevertById: (
-    sessionKey: string,
-    recordId: string,
-  ) => Promise<{ result: HunkApplyResult; undone: HunkRevertRecord | null }>;
-  getHunkRevertStack: (sessionKey: string, workspaceRelPath?: string) => HunkRevertRecord[];
-  checkHunkOverlap: (params: {
-    sessionKey: string;
-    workspaceRelPath: string;
-    hunk: GitDiffHunk;
-    sourceTurnIndex?: number | null;
-  }) => HunkOverlapInfo;
 
   // 顺位 4: Change provenance
   attributeHunk: (sessionKey: string, workspaceRelPath: string, hunk: GitDiffHunk) => TurnAttribution[];
@@ -215,11 +166,6 @@ export interface ReviewStoreState {
     allHunkFingerprints?: readonly string[];
   }) => boolean;
   clearSessionReadProgress: (sessionKey: string) => void;
-
-  // 顺位 9: Since-last-review delta
-  markReviewCheckpointNow: (cwd: string, sessionKey: string) => Promise<LastReviewedSnapshot | null>;
-  clearLastReviewed: (sessionKey: string) => void;
-  computeSinceLastReview: (cwd: string, sessionKey: string) => Promise<BaselineDiffSummary | null>;
 
   // 顺位 10: Session checkpoints & restore preview
   createManualCheckpoint: (
@@ -327,25 +273,6 @@ function persistReadProgress(
   safeWriteJson(READ_PROGRESS_STORAGE_KEY, pruned);
 }
 
-function persistLastReviewed(lastReviewedBySession: Record<string, LastReviewedSnapshot>): void {
-  const entries = Object.entries(lastReviewedBySession)
-    .sort((a, b) => b[1].markedAtMs - a[1].markedAtMs)
-    .slice(0, MAX_LAST_REVIEWED_SESSIONS);
-  safeWriteJson(LAST_REVIEWED_STORAGE_KEY, Object.fromEntries(entries));
-}
-
-function persistHunkReverts(hunkRevertsBySession: Record<string, HunkRevertRecord[]>): void {
-  const entries = Object.entries(hunkRevertsBySession)
-    .filter(([, list]) => list.length > 0)
-    .map(([sessionKey, list]) => {
-      const trimmed = list.slice(-MAX_HUNK_REVERTS_PER_SESSION);
-      const latest = trimmed[trimmed.length - 1]?.appliedAtMs ?? 0;
-      return { sessionKey, list: trimmed, latest };
-    })
-    .sort((a, b) => b.latest - a.latest)
-    .slice(0, MAX_HUNK_REVERT_SESSIONS);
-  safeWriteJson(HUNK_REVERTS_STORAGE_KEY, Object.fromEntries(entries.map((e) => [e.sessionKey, e.list])));
-}
 
 function makeId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -363,20 +290,11 @@ function loadInitialReadProgress(): Record<string, Record<string, FileReadEntry>
   return safeReadJson<Record<string, Record<string, FileReadEntry>>>(READ_PROGRESS_STORAGE_KEY, {});
 }
 
-function loadInitialLastReviewed(): Record<string, LastReviewedSnapshot> {
-  return safeReadJson<Record<string, LastReviewedSnapshot>>(LAST_REVIEWED_STORAGE_KEY, {});
-}
-
-function loadInitialHunkReverts(): Record<string, HunkRevertRecord[]> {
-  return safeReadJson<Record<string, HunkRevertRecord[]>>(HUNK_REVERTS_STORAGE_KEY, {});
-}
 
 export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   turnsBySession: loadInitialTurns(),
   checkpointsBySession: loadInitialCheckpoints(),
   readProgressBySession: loadInitialReadProgress(),
-  lastReviewedBySession: loadInitialLastReviewed(),
-  hunkRevertsBySession: loadInitialHunkReverts(),
 
   beginTurnCapture: async ({ sessionKey, cwd, turnIndex, userItemId, promptText, now }) => {
     if (!cwd || !sessionKey) return null;
@@ -583,42 +501,12 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         persistReadProgress(readProgressBySession);
       }
 
-      let lastReviewedBySession = state.lastReviewedBySession;
-      if (state.lastReviewedBySession[fromKey]) {
-        changed = true;
-        const fromSnap = { ...state.lastReviewedBySession[fromKey], sessionKey: toKey };
-        const existing = state.lastReviewedBySession[toKey];
-        lastReviewedBySession = {
-          ...state.lastReviewedBySession,
-          [toKey]: !existing || fromSnap.markedAtMs >= existing.markedAtMs ? fromSnap : existing,
-        };
-        delete lastReviewedBySession[fromKey];
-        persistLastReviewed(lastReviewedBySession);
-      }
-
-      let hunkRevertsBySession = state.hunkRevertsBySession;
-      if (state.hunkRevertsBySession[fromKey]) {
-        changed = true;
-        const fromReverts = state.hunkRevertsBySession[fromKey].map((r) => ({
-          ...r,
-          sessionKey: toKey,
-        }));
-        const existing = state.hunkRevertsBySession[toKey] ?? [];
-        hunkRevertsBySession = {
-          ...state.hunkRevertsBySession,
-          [toKey]: [...existing, ...fromReverts].sort((a, b) => a.appliedAtMs - b.appliedAtMs),
-        };
-        delete hunkRevertsBySession[fromKey];
-        persistHunkReverts(hunkRevertsBySession);
-      }
 
       if (!changed) return {};
       return {
         turnsBySession,
         checkpointsBySession,
         readProgressBySession,
-        lastReviewedBySession,
-        hunkRevertsBySession,
       };
     });
   },
@@ -665,144 +553,6 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     } catch {
       return null;
     }
-  },
-
-  revertHunk: async ({ sessionKey, cwd, repoRelPath, workspaceRelPath, hunk, label }) => {
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    const patch = buildRevertHunkPatch(hunk);
-    if (!patch) {
-      return {
-        result: {
-          ok: false,
-          code: "invalid",
-          message: "此差异块缺少可定位的上下文行，无法按块回滚",
-          appliedAtLine: null,
-          nearby: null,
-        },
-        record: null,
-      };
-    }
-
-    const result = await bridge.reviewApplyHunk(cwd, workspaceRelPath, patch);
-    if (!result.ok) {
-      return { result, record: null };
-    }
-
-    const record: HunkRevertRecord = {
-      id: makeId("hrev"),
-      sessionKey: resolvedKey,
-      cwd,
-      repoRelPath,
-      workspaceRelPath: normalizeReviewPath(workspaceRelPath),
-      patch,
-      appliedAtMs: Date.now(),
-      appliedAtLine: result.appliedAtLine,
-      label: label ?? makeHunkLabel(hunk),
-    };
-
-    set((state) => {
-      const prev = state.hunkRevertsBySession[resolvedKey] ?? [];
-      const next = [...prev, record].slice(-MAX_HUNK_REVERTS_PER_SESSION);
-      const hunkRevertsBySession = { ...state.hunkRevertsBySession, [resolvedKey]: next };
-      persistHunkReverts(hunkRevertsBySession);
-      return { hunkRevertsBySession };
-    });
-
-    return { result, record };
-  },
-
-  undoLastHunkRevert: async (sessionKey, workspaceRelPath) => {
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    const stack = get().hunkRevertsBySession[resolvedKey] ?? [];
-    const normFilter = workspaceRelPath ? normalizeReviewPath(workspaceRelPath) : null;
-
-    let target: HunkRevertRecord | undefined;
-    for (let i = stack.length - 1; i >= 0; i -= 1) {
-      if (!normFilter || normalizeReviewPath(stack[i].workspaceRelPath) === normFilter) {
-        target = stack[i];
-        break;
-      }
-    }
-
-    if (!target) {
-      return {
-        result: {
-          ok: false,
-          code: "not_found",
-          message: "没有可撤销的块回滚记录",
-          appliedAtLine: null,
-          nearby: null,
-        },
-        undone: null,
-      };
-    }
-
-    return get().undoHunkRevertById(resolvedKey, target.id);
-  },
-
-  undoHunkRevertById: async (sessionKey, recordId) => {
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    const stack = get().hunkRevertsBySession[resolvedKey] ?? [];
-    const target = stack.find((r) => r.id === recordId);
-    if (!target) {
-      return {
-        result: {
-          ok: false,
-          code: "not_found",
-          message: "未找到对应的回滚记录",
-          appliedAtLine: null,
-          nearby: null,
-        },
-        undone: null,
-      };
-    }
-
-    const undoPatch = buildUndoHunkPatch(target);
-    if (!undoPatch) {
-      return {
-        result: {
-          ok: false,
-          code: "invalid",
-          message: "此回滚移除了全部内容且无上下文行，无法直接撤销回滚",
-          appliedAtLine: null,
-          nearby: null,
-        },
-        undone: null,
-      };
-    }
-
-    const result = await bridge.reviewApplyHunk(target.cwd, target.workspaceRelPath, undoPatch);
-    if (!result.ok) {
-      return { result, undone: null };
-    }
-
-    set((state) => {
-      const next = (state.hunkRevertsBySession[resolvedKey] ?? []).filter((r) => r.id !== target.id);
-      const hunkRevertsBySession = { ...state.hunkRevertsBySession, [resolvedKey]: next };
-      if (next.length === 0) delete hunkRevertsBySession[resolvedKey];
-      persistHunkReverts(hunkRevertsBySession);
-      return { hunkRevertsBySession };
-    });
-
-    return { result, undone: target };
-  },
-
-  getHunkRevertStack: (sessionKey, workspaceRelPath) => {
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    const stack = get().hunkRevertsBySession[resolvedKey] ?? [];
-    if (!workspaceRelPath) return stack;
-    const norm = normalizeReviewPath(workspaceRelPath);
-    return stack.filter((r) => normalizeReviewPath(r.workspaceRelPath) === norm);
-  },
-
-  checkHunkOverlap: ({ sessionKey, workspaceRelPath, hunk, sourceTurnIndex }) => {
-    const turns = get().getSessionTurns(sessionKey);
-    return detectHunkOverlapWithLaterTurns({
-      workspaceRelPath,
-      hunk,
-      sourceTurnIndex,
-      turns,
-    });
   },
 
   attributeHunk: (sessionKey, workspaceRelPath, hunk) => {
@@ -927,51 +677,6 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     });
   },
 
-  markReviewCheckpointNow: async (cwd, sessionKey) => {
-    if (!cwd || !sessionKey) return null;
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    try {
-      const capture = await bridge.reviewCaptureTrees(cwd);
-      const repos = toRepoTreeRefs(capture);
-      if (!hasValidTree(repos)) return null;
-      const snapshot: LastReviewedSnapshot = {
-        sessionKey: resolvedKey,
-        cwd,
-        markedAtMs: capture.capturedAtMs || Date.now(),
-        repos,
-      };
-      set((state) => {
-        const lastReviewedBySession = {
-          ...state.lastReviewedBySession,
-          [resolvedKey]: snapshot,
-        };
-        persistLastReviewed(lastReviewedBySession);
-        return { lastReviewedBySession };
-      });
-      return snapshot;
-    } catch {
-      return null;
-    }
-  },
-
-  clearLastReviewed: (sessionKey) => {
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    set((state) => {
-      if (!(resolvedKey in state.lastReviewedBySession)) return {};
-      const lastReviewedBySession = { ...state.lastReviewedBySession };
-      delete lastReviewedBySession[resolvedKey];
-      persistLastReviewed(lastReviewedBySession);
-      return { lastReviewedBySession };
-    });
-  },
-
-  computeSinceLastReview: async (cwd, sessionKey) => {
-    const resolvedKey = resolveMigratedKey(sessionKey);
-    const snapshot = get().lastReviewedBySession[resolvedKey];
-    if (!snapshot || !hasValidTree(snapshot.repos)) return null;
-    return computeSinceLastReviewDiff(bridge, cwd, snapshot);
-  },
-
   createManualCheckpoint: async (cwd, sessionKey, label) => {
     if (!cwd || !sessionKey) return null;
     const resolvedKey = resolveMigratedKey(sessionKey);
@@ -1076,8 +781,6 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         localStorage.removeItem(TURNS_STORAGE_KEY);
         localStorage.removeItem(CHECKPOINTS_STORAGE_KEY);
         localStorage.removeItem(READ_PROGRESS_STORAGE_KEY);
-        localStorage.removeItem(LAST_REVIEWED_STORAGE_KEY);
-        localStorage.removeItem(HUNK_REVERTS_STORAGE_KEY);
       }
     } catch {
       // ignore
@@ -1086,8 +789,6 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       turnsBySession: {},
       checkpointsBySession: {},
       readProgressBySession: {},
-      lastReviewedBySession: {},
-      hunkRevertsBySession: {},
     });
   },
 }));

@@ -1,4 +1,4 @@
-import type { GitFileDiff, HunkPatchSpec, TreeDiffStatus } from "../bridge/types";
+import type { GitFileDiff, TreeDiffStatus } from "../bridge/types";
 
 /**
  * Review ledger: what each turn of a session really changed.
@@ -70,19 +70,4 @@ export interface Checkpoint {
   kind: CheckpointKind;
   createdAtMs: number;
   repos: RepoTreeRef[];
-}
-
-/** A hunk that was reverted (or re-applied) in a working file, so the action can be undone. */
-export interface HunkRevertRecord {
-  id: string;
-  sessionKey: string;
-  cwd: string;
-  repoRelPath: string;
-  workspaceRelPath: string;
-  /** The patch exactly as it was applied: `find` = lines present before, `replace` = lines written. */
-  patch: HunkPatchSpec;
-  appliedAtMs: number;
-  appliedAtLine: number | null;
-  /** Display label, e.g. the hunk header. */
-  label: string;
 }
