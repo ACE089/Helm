@@ -1,17 +1,35 @@
 import {
+  createContext,
   memo,
+  useCallback,
+  useContext,
   useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ComponentPropsWithoutRef,
   type CSSProperties,
+  type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { isImeComposing } from "./ime";
-import ReactMarkdown, { type Components } from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
+import { resolveSessionKey, useReviewStore } from "../review/store";
+import {
+  extractSessionFilePaths,
+  parseFileReference,
+  resolveWorkspaceFileCandidates,
+  splitPlainTextFileRefs,
+  type FileCandidate,
+  type ParsedFileRef,
+} from "./file-path-resolver";
+import { FileTypeBadge } from "./FileTypeBadge";
 import { IconCheck, IconCopy } from "./Icons";
 import {
   hastTableToMarkdown,
@@ -105,6 +123,97 @@ function IconShrinkHorizontal({ size = 14, className }: { size?: number; classNa
   );
 }
 
+const InsidePreContext = createContext(false);
+const InsideLinkContext = createContext(false);
+
+export interface MarkdownNavigationContextValue {
+  tabId?: string;
+  onBeforeOpenWorkbench?: (anchorItemId?: string, label?: string) => void;
+}
+
+const MarkdownNavigationContext = createContext<MarkdownNavigationContextValue | null>(null);
+const MarkdownAnchorContext = createContext<string | undefined>(undefined);
+
+export function MarkdownNavigationProvider({
+  value,
+  children,
+}: {
+  value: MarkdownNavigationContextValue;
+  children: ReactNode;
+}) {
+  return (
+    <MarkdownNavigationContext.Provider value={value}>
+      {children}
+    </MarkdownNavigationContext.Provider>
+  );
+}
+
+interface MdastNodeLike {
+  type: string;
+  value?: string;
+  url?: string;
+  children?: MdastNodeLike[];
+}
+
+const SKIP_AUTOLINK_PARENTS = new Set([
+  "link",
+  "linkReference",
+  "code",
+  "inlineCode",
+  "html",
+  "definition",
+  "image",
+  "imageReference",
+]);
+
+function remarkFilePaths() {
+  return (tree: MdastNodeLike) => {
+    const walk = (node: MdastNodeLike) => {
+      if (!Array.isArray(node.children) || SKIP_AUTOLINK_PARENTS.has(node.type)) return;
+
+      let changed = false;
+      const nextChildren: MdastNodeLike[] = [];
+
+      for (const child of node.children) {
+        if (child.type === "text" && typeof child.value === "string") {
+          const parts = splitPlainTextFileRefs(child.value);
+          if (parts.length > 1 || (parts.length === 1 && parts[0].kind === "file")) {
+            changed = true;
+            for (const part of parts) {
+              if (part.kind === "text") {
+                if (part.text) nextChildren.push({ type: "text", value: part.text });
+              } else {
+                nextChildren.push({
+                  type: "link",
+                  url: `helm-file://${encodeURIComponent(part.text)}`,
+                  children: [{ type: "text", value: part.text }],
+                });
+              }
+            }
+            continue;
+          }
+        }
+        walk(child);
+        nextChildren.push(child);
+      }
+
+      if (changed) {
+        node.children = nextChildren;
+      }
+    };
+
+    walk(tree);
+  };
+}
+
+function markdownUrlTransform(url: string): string {
+  const trimmed = url.trim();
+  if (/^(?:helm-file|file):\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return defaultUrlTransform(url);
+}
+
 function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -117,21 +226,23 @@ function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
   }, []);
 
   return (
-    <div className="group/code relative my-3 rounded-[10px] border border-line bg-canvas">
-      <button
-        type="button"
-        onClick={() => {
-          void writeClipboardText(text);
-          setCopied(true);
-          if (timerRef.current) clearTimeout(timerRef.current);
-          timerRef.current = setTimeout(() => setCopied(false), 1200);
-        }}
-        className="absolute right-2 top-2 rounded-md px-2 py-0.5 font-mono text-[11px] text-muted opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink"
-      >
-        {copied ? "已复制" : "复制"}
-      </button>
-      <pre className="overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.6]" {...props} />
-    </div>
+    <InsidePreContext.Provider value={true}>
+      <div className="group/code relative my-3 rounded-[10px] border border-line bg-canvas">
+        <button
+          type="button"
+          onClick={() => {
+            void writeClipboardText(text);
+            setCopied(true);
+            if (timerRef.current) clearTimeout(timerRef.current);
+            timerRef.current = setTimeout(() => setCopied(false), 1200);
+          }}
+          className="absolute right-2 top-2 rounded-md px-2 py-0.5 font-mono text-[11px] text-muted opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink"
+        >
+          {copied ? "已复制" : "复制"}
+        </button>
+        <pre className="overflow-x-auto p-3 font-mono text-[12.5px] leading-[1.6]" {...props} />
+      </div>
+    </InsidePreContext.Provider>
   );
 }
 
@@ -404,7 +515,371 @@ function openLink(href: string) {
   });
 }
 
+const FILE_PICKER_OPEN_EVENT = "helm:file-candidate-picker-open";
+const FILE_PICKER_ESTIMATED_WIDTH = 360;
+const FILE_PICKER_ESTIMATED_HEIGHT = 240;
+
+interface CandidatePickerState {
+  anchorRect: DOMRect;
+  fileName: string;
+  line?: number;
+  endLine?: number;
+  tabId: string;
+  candidates: FileCandidate[];
+}
+
+function formatLineSuffix(line?: number, endLine?: number): string {
+  if (!line) return "";
+  return endLine ? `:${line}-${endLine}` : `:${line}`;
+}
+
+function FileCandidatePopover({
+  picker,
+  onSelect,
+  onClose,
+}: {
+  picker: CandidatePickerState;
+  onSelect: (candidate: FileCandidate) => void;
+  onClose: () => void;
+}) {
+  const [activeIndex, setActiveIndex] = useState(0);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number }>(() => {
+    const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
+    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+    const left = Math.min(Math.max(12, picker.anchorRect.left), Math.max(12, vw - FILE_PICKER_ESTIMATED_WIDTH - 12));
+    const spaceBelow = vh - picker.anchorRect.bottom;
+    if (spaceBelow >= FILE_PICKER_ESTIMATED_HEIGHT + 16 || spaceBelow >= picker.anchorRect.top) {
+      return { left, top: picker.anchorRect.bottom + 6 };
+    }
+    return { left, bottom: vh - picker.anchorRect.top + 6 };
+  });
+
+  useLayoutEffect(() => {
+    const el = popoverRef.current;
+    if (!el || typeof window === "undefined") return;
+    const rect = el.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const left = Math.min(Math.max(12, picker.anchorRect.left), Math.max(12, vw - rect.width - 12));
+    const spaceBelow = vh - picker.anchorRect.bottom;
+    if (spaceBelow >= rect.height + 12 || spaceBelow >= picker.anchorRect.top) {
+      setCoords({ left, top: picker.anchorRect.bottom + 6 });
+    } else {
+      setCoords({ left, bottom: vh - picker.anchorRect.top + 6 });
+    }
+  }, [picker.anchorRect, picker.candidates.length]);
+
+  useEffect(() => {
+    setActiveIndex(0);
+  }, [picker]);
+
+  useEffect(() => {
+    const onMouseDown = (event: MouseEvent) => {
+      if (!popoverRef.current?.contains(event.target as Node)) {
+        onClose();
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setActiveIndex((prev) => (prev + 1) % picker.candidates.length);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setActiveIndex((prev) => (prev - 1 + picker.candidates.length) % picker.candidates.length);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const chosen = picker.candidates[activeIndex];
+        if (chosen) onSelect(chosen);
+      }
+    };
+    const onScroll = (event: Event) => {
+      if (popoverRef.current?.contains(event.target as Node)) return;
+      onClose();
+    };
+    const onResize = () => onClose();
+
+    document.addEventListener("mousedown", onMouseDown, true);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("scroll", onScroll, true);
+    window.addEventListener("resize", onResize);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown, true);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("scroll", onScroll, true);
+      window.removeEventListener("resize", onResize);
+    };
+  }, [activeIndex, onClose, onSelect, picker.candidates]);
+
+  const lineLabel = formatLineSuffix(picker.line, picker.endLine);
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      role="listbox"
+      aria-label={`选择要打开的 ${picker.fileName}`}
+      data-file-candidate-picker="true"
+      style={{
+        position: "fixed",
+        left: `${coords.left}px`,
+        top: coords.top !== undefined ? `${coords.top}px` : undefined,
+        bottom: coords.bottom !== undefined ? `${coords.bottom}px` : undefined,
+        zIndex: 60,
+      }}
+      className="popover-panel w-[min(380px,calc(100vw-24px))] overflow-hidden"
+    >
+      <div className="flex items-center justify-between gap-2 border-b border-line/70 px-3 py-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <FileTypeBadge fileName={picker.fileName} />
+          <span className="truncate text-[12.5px] font-medium text-ink">
+            {picker.fileName}
+            {lineLabel}
+          </span>
+        </div>
+        <span className="shrink-0 text-[11px] text-subtle">
+          {picker.candidates.length} 个同名文件
+        </span>
+      </div>
+
+      <div className="max-h-[260px] overflow-y-auto p-1">
+        {picker.candidates.map((cand, idx) => (
+          <button
+            key={cand.relPath}
+            type="button"
+            role="option"
+            aria-selected={idx === activeIndex}
+            onMouseEnter={() => setActiveIndex(idx)}
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              onSelect(cand);
+            }}
+            className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+              idx === activeIndex ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover"
+            }`}
+          >
+            <FileTypeBadge fileName={cand.fileName} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className="truncate font-mono text-[12px] font-medium text-ink"
+                  title={cand.relPath}
+                >
+                  {cand.dirPath || "根目录"}
+                </span>
+                {cand.inSession && (
+                  <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px text-[10px] font-medium text-blue">
+                    当前会话
+                  </span>
+                )}
+              </div>
+              <div className="truncate font-mono text-[11px] text-subtle">
+                {cand.relPath}
+              </div>
+            </div>
+          </button>
+        ))}
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+function useFileReferenceOpener() {
+  const pickerInstanceId = useId();
+  const navCtx = useContext(MarkdownNavigationContext);
+  const anchorItemId = useContext(MarkdownAnchorContext);
+  const [picker, setPicker] = useState<CandidatePickerState | null>(null);
+  const triggerElRef = useRef<HTMLElement | null>(null);
+
+  useEffect(() => {
+    if (!picker) return;
+    const onOtherOpen = (event: Event) => {
+      const detail = (event as CustomEvent<string>).detail;
+      if (detail !== pickerInstanceId) {
+        setPicker(null);
+      }
+    };
+    window.addEventListener(FILE_PICKER_OPEN_EVENT, onOtherOpen);
+    return () => window.removeEventListener(FILE_PICKER_OPEN_EVENT, onOtherOpen);
+  }, [picker, pickerInstanceId]);
+
+  const closePicker = useCallback(() => {
+    setPicker(null);
+    triggerElRef.current?.focus();
+  }, []);
+
+  const handleSelectCandidate = useCallback(
+    (candidate: FileCandidate) => {
+      if (!picker) return;
+      const targetTabId = picker.tabId;
+      const targetLine = picker.line;
+      const targetEndLine = picker.endLine;
+      setPicker(null);
+      navCtx?.onBeforeOpenWorkbench?.(anchorItemId, candidate.fileName);
+      void useApp.getState().openFileInWorkbench(candidate.relPath, {
+        tabId: targetTabId,
+        line: targetLine,
+        endLine: targetEndLine,
+        knownRelative: true,
+      });
+    },
+    [anchorItemId, navCtx, picker],
+  );
+
+  const openFileRef = useCallback(
+    async (fileRef: ParsedFileRef, anchorEl: HTMLElement | null) => {
+      triggerElRef.current = anchorEl;
+      const appState = useApp.getState();
+      const targetTabId = navCtx?.tabId ?? appState.activeTabId ?? undefined;
+      const tab = targetTabId ? appState.tabs[targetTabId] : undefined;
+
+      if (!targetTabId || !tab || !tab.cwd) {
+        navCtx?.onBeforeOpenWorkbench?.(anchorItemId, fileRef.rawPath);
+        await appState.openFileInWorkbench(fileRef.rawPath, {
+          tabId: targetTabId,
+          line: fileRef.line,
+          endLine: fileRef.endLine,
+        });
+        return;
+      }
+
+      const sessionKey = resolveSessionKey(tab);
+      const turnPaths = useReviewStore
+        .getState()
+        .getSessionTurns(sessionKey)
+        .flatMap((turn) => turn.files.map((f) => f.workspaceRelPath));
+      const sessionPaths = extractSessionFilePaths(tab.chat.items, tab.cwd, turnPaths);
+
+      const resolved = await resolveWorkspaceFileCandidates(bridge, tab.cwd, fileRef.rawPath, {
+        overrideLine: fileRef.line,
+        overrideEndLine: fileRef.endLine,
+        sessionPaths,
+      });
+
+      if (resolved.candidates.length === 1) {
+        const only = resolved.candidates[0];
+        navCtx?.onBeforeOpenWorkbench?.(anchorItemId, only.fileName);
+        await useApp.getState().openFileInWorkbench(only.relPath, {
+          tabId: targetTabId,
+          line: resolved.line,
+          endLine: resolved.endLine,
+          knownRelative: true,
+        });
+        return;
+      }
+
+      if (resolved.candidates.length > 1 && anchorEl) {
+        window.dispatchEvent(
+          new CustomEvent<string>(FILE_PICKER_OPEN_EVENT, { detail: pickerInstanceId }),
+        );
+        const fileName =
+          fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
+        setPicker({
+          anchorRect: anchorEl.getBoundingClientRect(),
+          fileName,
+          line: resolved.line,
+          endLine: resolved.endLine,
+          tabId: targetTabId,
+          candidates: resolved.candidates,
+        });
+        return;
+      }
+
+      navCtx?.onBeforeOpenWorkbench?.(anchorItemId, fileRef.rawPath);
+      await useApp.getState().openFileInWorkbench(fileRef.rawPath, {
+        tabId: targetTabId,
+        line: fileRef.line,
+        endLine: fileRef.endLine,
+      });
+    },
+    [anchorItemId, navCtx, pickerInstanceId],
+  );
+
+  const pickerNode = useMemo(
+    () =>
+      picker ? (
+        <FileCandidatePopover
+          picker={picker}
+          onSelect={handleSelectCandidate}
+          onClose={closePicker}
+        />
+      ) : null,
+    [closePicker, handleSelectCandidate, picker],
+  );
+
+  return { openFileRef, pickerNode };
+}
+
+function renderFileLinkChildren(badgeFileName: string, children: ReactNode): ReactNode {
+  if (typeof children === "string" && children.length > 0) {
+    // Glue the icon to a short leading prefix (up to first `/` or 14 chars, or whole short filename <= 28 chars)
+    // so the icon is never orphaned alone at the end of a wrapped line while long paths still wrap cleanly.
+    let splitAt = children.length;
+    if (children.length > 28) {
+      const firstSlash = children.indexOf("/");
+      if (firstSlash >= 0 && firstSlash < 18) {
+        splitAt = firstSlash + 1;
+      } else {
+        splitAt = 12;
+      }
+    }
+    const head = children.slice(0, splitAt);
+    const tail = children.slice(splitAt);
+    return (
+      <>
+        <span className="whitespace-nowrap">
+          <FileTypeBadge fileName={badgeFileName} inline />
+          {head}
+        </span>
+        {tail}
+      </>
+    );
+  }
+
+  return (
+    <>
+      <FileTypeBadge fileName={badgeFileName} inline />
+      {children}
+    </>
+  );
+}
+
 function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
+  const { openFileRef, pickerNode } = useFileReferenceOpener();
+  const fileRef = href
+    ? parseFileReference(href, { allowBareFilename: true, fromLinkHref: true })
+    : null;
+
+  if (fileRef) {
+    const lineLabel = formatLineSuffix(fileRef.line, fileRef.endLine);
+    const badgeFileName =
+      fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
+    return (
+      <>
+        <a
+          href={href}
+          title={`在右侧查看 ${fileRef.rawPath}${lineLabel}`}
+          className="chat-file-link"
+          onClick={(event) => {
+            event.preventDefault();
+            void openFileRef(fileRef, event.currentTarget);
+          }}
+        >
+          <InsideLinkContext.Provider value={true}>
+            {renderFileLinkChildren(badgeFileName, children)}
+          </InsideLinkContext.Provider>
+        </a>
+        {pickerNode}
+      </>
+    );
+  }
+
   return (
     <a
       href={href}
@@ -413,27 +888,91 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
         if (href) openLink(href);
       }}
     >
-      {children}
+      <InsideLinkContext.Provider value={true}>{children}</InsideLinkContext.Provider>
     </a>
+  );
+}
+
+function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRef<"code">) {
+  const insidePre = useContext(InsidePreContext);
+  const insideLink = useContext(InsideLinkContext);
+  const { openFileRef, pickerNode } = useFileReferenceOpener();
+
+  if (insidePre || insideLink) {
+    return (
+      <code className={className} {...props}>
+        {children}
+      </code>
+    );
+  }
+
+  const text = extractText(children).trim();
+  const fileRef = text ? parseFileReference(text, { allowBareFilename: true }) : null;
+  if (fileRef) {
+    const lineLabel = formatLineSuffix(fileRef.line, fileRef.endLine);
+    const badgeFileName =
+      fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
+    return (
+      <>
+        <code
+          role="button"
+          tabIndex={0}
+          title={`点击在右侧查看 ${fileRef.rawPath}${lineLabel}`}
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            void openFileRef(fileRef, event.currentTarget);
+          }}
+          onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              void openFileRef(fileRef, event.currentTarget);
+            }
+          }}
+          className="chat-file-link"
+          {...props}
+        >
+          {renderFileLinkChildren(badgeFileName, children)}
+        </code>
+        {pickerNode}
+      </>
+    );
+  }
+
+  return (
+    <code className={className} {...props}>
+      {children}
+    </code>
   );
 }
 
 const MARKDOWN_COMPONENTS: Components = {
   pre: CodeBlock,
+  code: MarkdownCode,
   table: TableBlock,
   a: MarkdownLink,
 };
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+export const Markdown = memo(function Markdown({
+  text,
+  anchorItemId,
+}: {
+  text: string;
+  anchorItemId?: string;
+}) {
   return (
-    <div className="prose-chat min-w-0 select-text text-ink">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        rehypePlugins={[rehypeHighlight]}
-        components={MARKDOWN_COMPONENTS}
-      >
-        {text}
-      </ReactMarkdown>
-    </div>
+    <MarkdownAnchorContext.Provider value={anchorItemId}>
+      <div className="prose-chat min-w-0 select-text text-ink">
+        <ReactMarkdown
+          remarkPlugins={[remarkGfm, remarkFilePaths]}
+          rehypePlugins={[rehypeHighlight]}
+          urlTransform={markdownUrlTransform}
+          components={MARKDOWN_COMPONENTS}
+        >
+          {text}
+        </ReactMarkdown>
+      </div>
+    </MarkdownAnchorContext.Provider>
   );
 });

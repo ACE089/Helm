@@ -25,7 +25,7 @@ async fn real_agy_answers_one_prompt() {
     std::fs::create_dir_all(&cwd).unwrap();
     manager
         .start(
-            AcpStartArgs { tab_id: "tab".into(), cwd, resume_session_id: None, resume_without_replay: false, initial_config: vec![] },
+            AcpStartArgs { tab_id: "tab".into(), cwd, resume_session_id: None, resume_without_replay: false, dangerously_skip_permissions: false, initial_config: vec![] },
             &launch,
         )
         .await

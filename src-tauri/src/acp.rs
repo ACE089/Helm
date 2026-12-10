@@ -28,6 +28,7 @@ pub struct AcpStartArgs {
     pub cwd: PathBuf,
     pub resume_session_id: Option<String>,
     pub resume_without_replay: bool,
+    pub dangerously_skip_permissions: bool,
     pub initial_config: Vec<AcpConfigChoice>,
 }
 
@@ -173,7 +174,7 @@ impl AcpManager {
         if tabs.get(&args.tab_id).is_some_and(|tab| tab.alive.load(Ordering::SeqCst)) {
             return Err(SessionError::AlreadyRunning);
         }
-        let mut child = spawn(launch, &args.cwd)?;
+        let mut child = spawn(launch, &args.cwd, args.dangerously_skip_permissions)?;
         let stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
         let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
@@ -317,8 +318,13 @@ impl AcpManager {
     }
 }
 
-fn spawn(launch: &AcpLaunch, cwd: &Path) -> Result<Child, SessionError> {
-    Command::new(&launch.bin).args(&launch.args).current_dir(cwd)
+fn spawn(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions: bool) -> Result<Child, SessionError> {
+    let mut cmd = Command::new(&launch.bin);
+    cmd.args(&launch.args);
+    if dangerously_skip_permissions {
+        cmd.arg("--dangerously-skip-permissions");
+    }
+    cmd.current_dir(cwd)
         .env_clear().envs(&launch.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .kill_on_drop(true).spawn()
         .map_err(|e| SessionError::Io(format!("无法启动 {}：{e}", launch.bin.display())))
@@ -478,7 +484,7 @@ pub async fn list_sessions(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSess
 pub async fn fork_session(launch: &AcpLaunch, cwd: &Path, session_id: &str) -> Result<String, SessionError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     tokio::time::timeout_at(deadline, async {
-        let mut child = spawn(launch, cwd)?;
+        let mut child = spawn(launch, cwd, false)?;
         let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
         let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
@@ -499,7 +505,7 @@ pub async fn fork_session(launch: &AcpLaunch, cwd: &Path, session_id: &str) -> R
 }
 
 async fn list_sessions_inner(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {
-    let mut child = spawn(launch, cwd)?;
+    let mut child = spawn(launch, cwd, false)?;
     let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
     let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
     let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;

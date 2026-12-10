@@ -11,14 +11,13 @@ import { MessageList } from "./ui/MessageList";
 import { PermissionDock } from "./ui/PermissionDock";
 import { ProviderPanel } from "./ui/ProviderPanel";
 import { RightWorkbenchPane } from "./ui/RightWorkbenchPane";
+import { computeSplitMaxWidth, RIGHT_PANEL_MIN, SPLIT_MAIN_MIN } from "./ui/right-panel-resize";
 import { SettingsPopover } from "./ui/SettingsPopover";
 import { WorktreeDialogHost } from "./ui/WorktreeDialog";
 import { Sidebar } from "./ui/Sidebar";
 import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
 import { matchShortcut } from "./ui/shortcuts";
 import { isImeComposing } from "./ui/ime";
-
-const MAIN_MIN = 420;
 
 export default function App() {
   const boot = useApp((state) => state.boot);
@@ -182,10 +181,12 @@ function ChatPane({
     observer.observe(pane);
     return () => observer.disconnect();
   }, []);
-  const autoFullscreen = rightPanelOpen && paneWidth !== null && paneWidth - MAIN_MIN < 340;
+  const autoFullscreen = rightPanelOpen && paneWidth !== null && paneWidth - SPLIT_MAIN_MIN < RIGHT_PANEL_MIN;
   const rightPanelFullscreen = rightPanelOpen && (rightPanel?.fullscreen === true || autoFullscreen);
-  const maxWidth = Math.max(340, (paneWidth ?? storedWidth + MAIN_MIN) - MAIN_MIN);
-  const effectiveWidth = Math.max(340, Math.min(storedWidth, maxWidth));
+  const fullscreenMainActive = rightPanelFullscreen && rightPanel?.fullscreenMainActive === true;
+  const hideMainChat = rightPanelFullscreen && !fullscreenMainActive;
+  const maxWidth = computeSplitMaxWidth(paneWidth, storedWidth);
+  const effectiveWidth = Math.max(RIGHT_PANEL_MIN, Math.min(storedWidth, maxWidth));
 
   const showAuth =
     !isAcp(tab.harness) &&
@@ -206,17 +207,32 @@ function ChatPane({
   );
 
   return (
-    <div ref={paneRef} className="flex h-full min-h-0 min-w-0">
-      {rightPanelFullscreen ? (
-        <RightWorkbenchPane tab={tab} fullscreen autoFullscreen={autoFullscreen && !rightPanel?.fullscreen} mainChatSlot={mainChatBody} />
-      ) : (
-        <>
-          <div className="flex min-w-0 flex-1 flex-col">
-            <Header tab={tab} />
-            {mainChatBody}
-          </div>
-          {rightPanelOpen && <RightWorkbenchPane tab={tab} width={effectiveWidth} maxWidth={maxWidth} />}
-        </>
+    <div ref={paneRef} className="relative isolate flex h-full min-h-0 min-w-0">
+      {/* Keep main chat mounted at a stable tree slot across split/fullscreen transitions
+          so MessageList retains its exact scrollTop and DOM state. */}
+      <div
+        aria-hidden={hideMainChat || undefined}
+        className={
+          rightPanelFullscreen
+            ? fullscreenMainActive
+              ? "absolute inset-x-0 bottom-0 top-12 z-10 flex min-w-0 flex-col overflow-hidden bg-canvas"
+              : "pointer-events-none invisible absolute inset-x-0 bottom-0 top-12 -z-10 flex min-w-0 flex-col overflow-hidden"
+            : "flex min-w-0 flex-1 flex-col overflow-hidden"
+        }
+      >
+        {!rightPanelFullscreen && <Header tab={tab} />}
+        {mainChatBody}
+      </div>
+      {rightPanelOpen && (
+        <RightWorkbenchPane
+          tab={tab}
+          fullscreen={rightPanelFullscreen}
+          autoFullscreen={rightPanelFullscreen && autoFullscreen && !rightPanel?.fullscreen}
+          mainChatSlot={rightPanelFullscreen ? <div className="min-h-0 flex-1" aria-hidden="true" /> : undefined}
+          width={rightPanelFullscreen ? undefined : effectiveWidth}
+          maxWidth={maxWidth}
+          paneWidth={paneWidth ?? undefined}
+        />
       )}
     </div>
   );

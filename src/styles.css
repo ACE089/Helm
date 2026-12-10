@@ -1,5 +1,48 @@
 @import "tailwindcss";
 
+/* Optical CJK harmonization: match PingFang SC / Hiragino Sans GB cap-height and medium weight to SF Pro Latin */
+@font-face {
+  font-family: "HelmCJK";
+  src:
+    local("PingFangSC-Regular"),
+    local("PingFang SC Regular"),
+    local("PingFang SC"),
+    local("HiraginoSansGB-W3"),
+    local("Hiragino Sans GB");
+  font-weight: 400;
+  font-style: normal;
+  size-adjust: 95%;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "HelmCJK";
+  src:
+    local("PingFangSC-Medium"),
+    local("PingFang SC Medium"),
+    local("PingFang SC"),
+    local("HiraginoSansGB-W6"),
+    local("Hiragino Sans GB");
+  font-weight: 500;
+  font-style: normal;
+  size-adjust: 95%;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
+@font-face {
+  font-family: "HelmCJK";
+  src:
+    local("PingFangSC-Semibold"),
+    local("PingFang SC Semibold"),
+    local("PingFangSC-Medium"),
+    local("HiraginoSansGB-W6"),
+    local("Hiragino Sans GB");
+  font-weight: 600 700;
+  font-style: normal;
+  size-adjust: 95%;
+  unicode-range: U+2E80-2EFF, U+3000-303F, U+3400-4DBF, U+4E00-9FFF, U+F900-FAFF, U+FF00-FFEF;
+}
+
 @theme inline {
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
@@ -21,7 +64,7 @@
   --color-ok: var(--ok);
   --color-warn: var(--warn);
   --color-danger: var(--danger);
-  --font-sans: -apple-system, "SF Pro Text", "PingFang SC", system-ui, sans-serif;
+  --font-sans: "HelmCJK", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, monospace;
 }
 
@@ -50,6 +93,18 @@
     --danger: #dc2626;
     --popover-shadow: 0 12px 32px rgb(17 24 39 / 0.12), 0 2px 6px rgb(17 24 39 / 0.06);
     --composer-shadow: 0 2px 10px rgb(17 24 39 / 0.04);
+    /* IntelliJ IDEA Light syntax palette */
+    --hl-keyword: #0033b3;
+    --hl-string: #067d17;
+    --hl-comment: #8c8c8c;
+    --hl-number: #1750eb;
+    --hl-meta: #9e880d;
+    --hl-function: #00627a;
+    --hl-type: #1b5c8a;
+    --hl-property: #871094;
+    --hl-attr: #174ad4;
+    --hl-tag: #0033b3;
+    --hl-symbol: #871094;
   }
 
   [data-theme="dark"] {
@@ -75,6 +130,18 @@
     --danger: #f87171;
     --popover-shadow: 0 14px 36px rgb(0 0 0 / 0.45), 0 2px 8px rgb(0 0 0 / 0.28);
     --composer-shadow: 0 4px 16px rgb(0 0 0 / 0.22);
+    /* IntelliJ IDEA Dark syntax palette */
+    --hl-keyword: #cf8e6d;
+    --hl-string: #6aab73;
+    --hl-comment: #7a7e85;
+    --hl-number: #2aacb8;
+    --hl-meta: #b3ae60;
+    --hl-function: #56a8f5;
+    --hl-type: #57aaf7;
+    --hl-property: #c77dbb;
+    --hl-attr: #c77dbb;
+    --hl-tag: #d5b778;
+    --hl-symbol: #2aacb8;
   }
 
   html,
@@ -89,8 +156,20 @@
     color: var(--ink);
     font-family: var(--font-sans);
     font-size: 14px;
-    -webkit-font-smoothing: antialiased;
+    font-optical-sizing: auto;
+    font-kerning: normal;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: auto;
     user-select: none;
+  }
+
+  [data-theme="dark"] body,
+  body[data-theme="dark"] {
+    -webkit-font-smoothing: antialiased;
+  }
+
+  :root[data-theme="dark"] body {
+    -webkit-font-smoothing: antialiased;
   }
 
   textarea,
@@ -165,12 +244,16 @@
     border: 1px solid var(--line-strong);
     border-radius: 12px;
     box-shadow: var(--popover-shadow);
+    animation: popover-enter 110ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   .mention-chip {
     display: inline-flex;
     align-items: center;
     gap: 3px;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
     padding: 0 6px;
     margin: 0 1px;
     border-radius: 6px;
@@ -326,30 +409,164 @@
   }
 
   .hljs-comment,
-  .hljs-quote {
-    color: var(--muted);
+  .hljs-quote,
+  .hljs-doctag {
+    color: var(--hl-comment);
+    font-style: italic;
   }
 
   .hljs-keyword,
   .hljs-selector-tag,
+  .hljs-type,
+  .hljs-built_in,
+  .hljs-literal {
+    color: var(--hl-keyword);
+  }
+
+  .hljs-keyword,
+  .hljs-selector-tag {
+    font-weight: 500;
+  }
+
   .hljs-title,
-  .hljs-name {
-    font-weight: 600;
+  .hljs-title\.function_,
+  .hljs-section {
+    color: var(--hl-function);
+  }
+
+  .hljs-title\.class_,
+  .hljs-title\.class_\.inherited__,
+  .hljs-class .hljs-title {
+    color: var(--hl-type);
+  }
+
+  .hljs-meta,
+  .hljs-meta .hljs-keyword,
+  .hljs-meta .hljs-string {
+    color: var(--hl-meta);
   }
 
   .hljs-string,
+  .hljs-regexp,
+  .hljs-template-tag {
+    color: var(--hl-string);
+  }
+
+  .hljs-number,
+  .hljs-selector-id {
+    color: var(--hl-number);
+  }
+
+  .hljs-property,
+  .hljs-variable\.constant_,
+  .hljs-variable\.language_,
+  .hljs-symbol,
+  .hljs-bullet,
+  .hljs-selector-class,
+  .hljs-selector-pseudo {
+    color: var(--hl-property);
+  }
+
+  .hljs-attr,
+  .hljs-attribute,
+  .hljs-selector-attr {
+    color: var(--hl-attr);
+  }
+
+  .hljs-tag,
+  .hljs-name {
+    color: var(--hl-tag);
+  }
+
+  .hljs-subst,
+  .hljs-template-variable,
+  .hljs-params {
+    color: var(--ink);
+  }
+
   .hljs-addition {
     color: var(--ok);
   }
 
-  .hljs-number,
-  .hljs-literal,
-  .hljs-attr {
-    color: var(--warn);
-  }
-
   .hljs-deletion {
     color: var(--danger);
+  }
+
+  .hljs-emphasis {
+    font-style: italic;
+  }
+
+  .hljs-strong {
+    font-weight: 600;
+  }
+
+  .prose-chat a.chat-file-link,
+  .prose-chat :not(pre) > code.chat-file-link,
+  .chat-file-link {
+    display: inline;
+    cursor: pointer;
+    border-radius: 5px;
+    padding: 1px 4px;
+    margin: 0 0.5px;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: 400;
+    color: color-mix(in srgb, var(--blue) 80%, var(--canvas));
+    background: transparent;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  [data-theme="dark"] .prose-chat a.chat-file-link,
+  [data-theme="dark"] .prose-chat :not(pre) > code.chat-file-link,
+  [data-theme="dark"] .chat-file-link {
+    color: color-mix(in srgb, var(--blue) 66%, var(--ink));
+  }
+
+  .prose-chat a.chat-file-link code {
+    background: transparent;
+    padding: 0;
+    border-radius: 0;
+    color: inherit;
+    font-family: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+  }
+
+  .prose-chat a.chat-file-link:hover,
+  .prose-chat :not(pre) > code.chat-file-link:hover,
+  .chat-file-link:hover {
+    color: var(--blue);
+    background: var(--blue-soft);
+    text-decoration: underline;
+    text-underline-offset: 3px;
+    text-decoration-color: color-mix(in srgb, var(--blue) 60%, transparent);
+  }
+
+  [data-theme="dark"] .prose-chat a.chat-file-link:hover,
+  [data-theme="dark"] .prose-chat :not(pre) > code.chat-file-link:hover,
+  [data-theme="dark"] .chat-file-link:hover {
+    color: color-mix(in srgb, var(--blue) 52%, var(--ink));
+    background: var(--blue-soft);
+  }
+
+  .prose-chat a.chat-file-link:focus-visible,
+  .prose-chat :not(pre) > code.chat-file-link:focus-visible,
+  .chat-file-link:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--blue) 55%, transparent);
+    outline-offset: 1px;
+  }
+
+  .chat-file-link-icon {
+    vertical-align: -0.17em;
+    margin-right: 0.28em;
+    user-select: none;
+  }
+
+  .chat-turn-highlight {
+    border-radius: 14px;
+    animation: chat-turn-highlight 1.8s ease-out;
   }
 
   .streaming-caret::after {
@@ -408,7 +625,9 @@
   }
 
   .turn-glyph,
-  .toast-enter {
+  .toast-enter,
+  .popover-panel,
+  .chat-turn-highlight {
     animation: none;
   }
 }
@@ -431,6 +650,17 @@
   50% {
     opacity: 0.35;
     transform: scale(0.86);
+  }
+}
+
+@keyframes popover-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
   }
 }
 
@@ -466,5 +696,16 @@
   50% {
     opacity: 0.45;
     transform: scale(0.85);
+  }
+}
+
+@keyframes chat-turn-highlight {
+  0% {
+    background: color-mix(in srgb, var(--blue) 14%, transparent);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--blue) 14%, transparent);
+  }
+  100% {
+    background: transparent;
+    box-shadow: 0 0 0 6px transparent;
   }
 }

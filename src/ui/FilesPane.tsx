@@ -1,0 +1,1721 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useApp, type TabState } from "../app-store";
+import { bridge } from "../bridge";
+import type { WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import { formatDisplayPath } from "../git/path-format";
+import { startColumnDrag } from "./column-drag";
+import { isImeComposing, useImeGuard, type ImeKeyEventLike } from "./ime";
+import {
+  IconAlertCircle,
+  IconArrowLeft,
+  IconCheck,
+  IconChevronDown,
+  IconChevronRight,
+  IconCopy,
+  IconFile,
+  IconFolder,
+  IconImage,
+  IconMaximize,
+  IconRefresh,
+  IconSearch,
+  IconWrapText,
+  IconX,
+} from "./Icons";
+import { Markdown } from "./Markdown";
+import { highlightCodeLines } from "./syntax-highlight";
+
+export interface FilesPaneProps {
+  tab: TabState;
+  fullscreen: boolean;
+  onRequestFullscreen?: () => void;
+}
+
+export type FileSortOrder = "asc" | "desc";
+
+export type VisibleTreeNode =
+  | {
+      kind: "entry";
+      entry: WorkspaceFileEntry;
+      depth: number;
+      isExpanded: boolean;
+      isLoading: boolean;
+    }
+  | {
+      kind: "empty";
+      parentPath: string;
+      depth: number;
+    };
+
+const WIDE_BREAKPOINT = 680;
+const DEFAULT_TREE_WIDTH = 260;
+const MIN_TREE_WIDTH = 180;
+const SEARCH_DEBOUNCE_MS = 180;
+
+function formatError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    return (err as { message: string }).message;
+  }
+  return String(err);
+}
+
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to execCommand fallback if Clipboard API rejects.
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.setAttribute("readonly", "");
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    textarea.style.pointerEvents = "none";
+    document.body.appendChild(textarea);
+    textarea.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(textarea);
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+function compareNames(a: string, b: string, sortOrder: FileSortOrder): number {
+  const dir = sortOrder === "asc" ? 1 : -1;
+  const cmp = a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  if (cmp !== 0) return cmp * dir;
+  if (a === b) return 0;
+  return (a < b ? -1 : 1) * dir;
+}
+
+/** Sort directory entries with directories grouped first and names ordered by `sortOrder`. */
+export function sortWorkspaceEntries(
+  entries: WorkspaceFileEntry[],
+  sortOrder: FileSortOrder,
+): WorkspaceFileEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return compareNames(a.name, b.name, sortOrder);
+  });
+}
+
+/** Sort flat search results with directories first and relative paths ordered by `sortOrder`. */
+export function sortSearchEntries(
+  entries: WorkspaceFileEntry[],
+  sortOrder: FileSortOrder,
+): WorkspaceFileEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return compareNames(a.path, b.path, sortOrder);
+  });
+}
+
+/** Flatten cached directory listings into visible tree rows according to expanded folders and sort order. */
+export function buildVisibleTreeNodes(
+  dirEntries: Record<string, WorkspaceFileEntry[]>,
+  expandedDirs: Record<string, boolean>,
+  loadingDirs: Record<string, boolean>,
+  sortOrder: FileSortOrder,
+): VisibleTreeNode[] {
+  const nodes: VisibleTreeNode[] = [];
+  const visited = new Set<string>();
+
+  const walk = (parentPath: string, depth: number) => {
+    if (visited.has(parentPath)) return;
+    visited.add(parentPath);
+
+    const children = dirEntries[parentPath];
+    if (!children) return;
+
+    const sorted = sortWorkspaceEntries(children, sortOrder);
+    for (const entry of sorted) {
+      const isExpanded = entry.isDir && expandedDirs[entry.path] === true;
+      const isLoading = entry.isDir && loadingDirs[entry.path] === true;
+      nodes.push({
+        kind: "entry",
+        entry,
+        depth,
+        isExpanded,
+        isLoading,
+      });
+
+      if (entry.isDir && isExpanded) {
+        const subChildren = dirEntries[entry.path];
+        if (subChildren) {
+          if (subChildren.length === 0 && !isLoading) {
+            nodes.push({ kind: "empty", parentPath: entry.path, depth: depth + 1 });
+          } else {
+            walk(entry.path, depth + 1);
+          }
+        }
+      }
+    }
+  };
+
+  walk("", 0);
+  return nodes;
+}
+
+/** Return ancestor relative directory paths for a workspace-relative path (e.g. "a/b/c.ts" -> ["a", "a/b"]). */
+export function ancestorDirPaths(relPath: string): string[] {
+  const normalized = relPath.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
+  if (!normalized) return [];
+  const parts = normalized.split("/").filter(Boolean);
+  const ancestors: string[] = [];
+  for (let i = 1; i < parts.length; i += 1) {
+    ancestors.push(parts.slice(0, i).join("/"));
+  }
+  return ancestors;
+}
+
+/** Return true if any segment of `relPath` starts with a dot. */
+export function hasHiddenSegment(relPath: string): boolean {
+  return relPath
+    .replaceAll("\\", "/")
+    .split("/")
+    .some((segment) => segment.startsWith("."));
+}
+
+/** Format byte counts as human-readable B / KB / MB strings. */
+export function formatFileSize(bytes: number | null | undefined): string {
+  if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) {
+    return "";
+  }
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) {
+    return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+}
+
+/** Split file text into display lines, ignoring a single trailing newline. */
+export function splitCodeLines(text: string): string[] {
+  if (text.length === 0) return [];
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+  return trimmed.split("\n");
+}
+
+/** Return true if a file should offer rendered Markdown preview. */
+export function isMarkdownFile(
+  file: Pick<WorkspaceFileContent, "name" | "path" | "language">,
+): boolean {
+  if (file.language?.toLowerCase() === "markdown") return true;
+  return /\.(md|mdx|markdown)$/i.test(file.name || file.path);
+}
+
+/** Split a workspace-relative path into directory breadcrumb segments and file name. */
+export function splitBreadcrumbs(relPath: string): { dirs: string[]; fileName: string } {
+  const normalized = relPath.replaceAll("\\", "/").replace(/^\/+/, "");
+  const parts = normalized.split("/").filter(Boolean);
+  if (parts.length === 0) return { dirs: [], fileName: "" };
+  return {
+    dirs: parts.slice(0, -1),
+    fileName: parts[parts.length - 1],
+  };
+}
+
+function isImageFileName(name: string): boolean {
+  return /\.(png|jpe?g|gif|webp|svg|ico|bmp)$/i.test(name);
+}
+
+function IconEye({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+    >
+      <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+      <circle cx="12" cy="12" r="3" />
+    </svg>
+  );
+}
+
+function IconEyeOff({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+    >
+      <path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" />
+      <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" />
+      <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" />
+      <path d="m2 2 20 20" />
+    </svg>
+  );
+}
+
+function IconCollapseAll({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+    >
+      <path d="m7 20 5-5 5 5" />
+      <path d="m7 4 5 5 5-5" />
+    </svg>
+  );
+}
+
+function IconFolderOpen({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+    >
+      <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
+    </svg>
+  );
+}
+
+function IconLocate({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+    >
+      <circle cx="12" cy="12" r="7" />
+      <circle cx="12" cy="12" r="2" fill="currentColor" stroke="none" />
+      <path d="M12 2v3" />
+      <path d="M12 19v3" />
+      <path d="M2 12h3" />
+      <path d="M19 12h3" />
+    </svg>
+  );
+}
+
+function fileIconColorClass(name: string): string {
+  const lower = name.toLowerCase();
+  const dot = lower.lastIndexOf(".");
+  const ext = dot > 0 ? lower.slice(dot + 1) : "";
+  switch (ext) {
+    case "ts":
+    case "tsx":
+    case "mts":
+    case "cts":
+      return "text-blue/80";
+    case "js":
+    case "jsx":
+    case "mjs":
+    case "cjs":
+      return "text-warn/85";
+    case "java":
+    case "kt":
+    case "kts":
+    case "rs":
+    case "swift":
+      return "text-[#d97757]";
+    case "go":
+    case "css":
+    case "scss":
+    case "less":
+      return "text-[#0891b2]";
+    case "py":
+    case "sh":
+    case "bash":
+    case "zsh":
+    case "vue":
+      return "text-ok/85";
+    case "json":
+    case "yaml":
+    case "yml":
+    case "toml":
+    case "xml":
+    case "properties":
+    case "ini":
+      return "text-[#9e880d]";
+    case "md":
+    case "mdx":
+      return "text-[#7c3aed]/80";
+    default:
+      return "text-muted";
+  }
+}
+
+function FileEntryIcon({ entry, expanded }: { entry: WorkspaceFileEntry; expanded?: boolean }) {
+  if (entry.isDir) {
+    return expanded ? (
+      <IconFolderOpen size={14} className="shrink-0 text-blue/85" />
+    ) : (
+      <IconFolder size={14} className="shrink-0 text-muted" />
+    );
+  }
+  if (isImageFileName(entry.name)) {
+    return <IconImage size={14} className="shrink-0 text-ok/80" />;
+  }
+  return <IconFile size={14} className={`shrink-0 ${fileIconColorClass(entry.name)}`} />;
+}
+
+export interface FileTreePanelProps {
+  cwd: string;
+  isWide: boolean;
+  treeWidth: number;
+  sortOrder: FileSortOrder;
+  showHidden: boolean;
+  searchQuery: string;
+  isSearching: boolean;
+  searchLoading: boolean;
+  searchError: string | null;
+  searchResults: WorkspaceFileEntry[];
+  rootLoading: boolean;
+  treeError: string | null;
+  nodes: VisibleTreeNode[];
+  expandedCount: number;
+  selectedPath: string | null;
+  refreshing: boolean;
+  onToggleSort: () => void;
+  onToggleHidden: () => void;
+  onCollapseAll: () => void;
+  onLocateSelected?: () => void;
+  onRefresh: () => void;
+  treeScrollSeq?: number;
+  onSearchChange: (value: string) => void;
+  onSearchClear: () => void;
+  onCompositionStart: () => void;
+  onCompositionEnd: () => void;
+  isImeEvent?: (event: ImeKeyEventLike) => boolean;
+  onSelectEntry: (entry: WorkspaceFileEntry) => void;
+  onStartResize?: (event: { clientX: number; preventDefault(): void }) => void;
+  onResetTreeWidth?: () => void;
+}
+
+export function FileTreePanel({
+  cwd,
+  isWide,
+  treeWidth,
+  sortOrder,
+  showHidden,
+  searchQuery,
+  isSearching,
+  searchLoading,
+  searchError,
+  searchResults,
+  rootLoading,
+  treeError,
+  nodes,
+  expandedCount,
+  selectedPath,
+  refreshing,
+  onToggleSort,
+  onToggleHidden,
+  onCollapseAll,
+  onLocateSelected,
+  onRefresh,
+  treeScrollSeq,
+  onSearchChange,
+  onSearchClear,
+  onCompositionStart,
+  onCompositionEnd,
+  isImeEvent,
+  onSelectEntry,
+  onStartResize,
+  onResetTreeWidth,
+}: FileTreePanelProps) {
+  const sortedSearchResults = useMemo(
+    () => sortSearchEntries(searchResults, sortOrder),
+    [searchResults, sortOrder],
+  );
+  const treeContainerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!treeScrollSeq || !selectedPath || isSearching) return;
+    const container = treeContainerRef.current;
+    if (!container) return;
+    const target = Array.from(container.querySelectorAll<HTMLElement>("[data-tree-path]")).find(
+      (el) => el.dataset.treePath === selectedPath,
+    );
+    target?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [treeScrollSeq, selectedPath, isSearching, nodes]);
+
+  return (
+    <div
+      style={isWide ? { width: treeWidth } : undefined}
+      className={`relative flex min-h-0 flex-col bg-canvas ${
+        isWide ? "shrink-0 border-r border-line" : "flex-1"
+      }`}
+    >
+      {isWide && onStartResize && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整文件树宽度"
+          onMouseDown={onStartResize}
+          onDoubleClick={onResetTreeWidth}
+          className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
+        >
+          <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
+        </div>
+      )}
+
+      {/* Header + Toolbar */}
+      <div className="shrink-0 border-b border-line/70 px-2.5 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onToggleSort}
+            title={
+              sortOrder === "asc"
+                ? "按名称升序（A-Z），点击切换降序"
+                : "按名称降序（Z-A），点击切换升序"
+            }
+            aria-label="切换文件排序"
+            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <span>名称</span>
+            <IconChevronDown
+              size={12}
+              className={`transition-transform ${sortOrder === "desc" ? "rotate-180" : ""}`}
+            />
+          </button>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {selectedPath && onLocateSelected && (
+              <button
+                type="button"
+                onClick={onLocateSelected}
+                title="在目录树中定位当前文件"
+                aria-label="定位当前文件"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconLocate size={13.5} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onToggleHidden}
+              aria-pressed={showHidden}
+              title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
+              aria-label={showHidden ? "隐藏点文件" : "显示隐藏文件"}
+              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
+                showHidden ? "bg-active text-ink" : "text-muted"
+              }`}
+            >
+              {showHidden ? <IconEye size={13.5} /> : <IconEyeOff size={13.5} />}
+            </button>
+            <button
+              type="button"
+              onClick={onCollapseAll}
+              disabled={isSearching || expandedCount === 0}
+              title="全部折叠"
+              aria-label="全部折叠"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconCollapseAll size={13.5} />
+            </button>
+            <button
+              type="button"
+              onClick={onRefresh}
+              disabled={!cwd || refreshing}
+              title="刷新目录与当前文件"
+              aria-label="刷新"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />
+            </button>
+          </div>
+        </div>
+
+        {/* Search Input */}
+        <div className="relative mt-2">
+          <IconSearch
+            size={12.5}
+            className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-subtle"
+          />
+          <input
+            type="text"
+            value={searchQuery}
+            onChange={(e) => onSearchChange(e.target.value)}
+            onCompositionStart={onCompositionStart}
+            onCompositionEnd={onCompositionEnd}
+            onKeyDown={(e) => {
+              if (isImeComposing(e) || isImeEvent?.(e)) return;
+              if (e.key === "Escape" && searchQuery) {
+                e.preventDefault();
+                onSearchClear();
+              } else if (e.key === "Enter" && isSearching && sortedSearchResults[0]) {
+                e.preventDefault();
+                onSelectEntry(sortedSearchResults[0]);
+              }
+            }}
+            placeholder="搜索文件"
+            aria-label="搜索文件"
+            className="h-7 w-full rounded-md border border-line bg-surface-2 pl-7 pr-6 text-[12px] text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={onSearchClear}
+              title="清空搜索"
+              aria-label="清空搜索"
+              className="absolute right-1.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-subtle transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconX size={11} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Tree / Search Results Body */}
+      <div ref={treeContainerRef} className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+        {!cwd ? (
+          <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
+            <IconFolder size={20} className="text-subtle" />
+            <span className="text-[12.5px] text-muted">请先选择工作区文件夹</span>
+          </div>
+        ) : isSearching ? (
+          searchLoading ? (
+            <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
+              <span className="spinner !h-3.5 !w-3.5" />
+              <span>正在搜索文件…</span>
+            </div>
+          ) : searchError ? (
+            <div className="m-1 flex items-start gap-2 rounded-lg border border-danger/30 bg-danger/10 p-2.5 text-[12px] text-danger">
+              <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">搜索失败：{searchError}</span>
+            </div>
+          ) : sortedSearchResults.length === 0 ? (
+            <div className="flex h-36 flex-col items-center justify-center gap-1.5 px-4 text-center text-[12px] text-muted">
+              <IconSearch size={18} className="text-subtle" />
+              <span>未找到匹配的文件</span>
+            </div>
+          ) : (
+            <div role="listbox" aria-label="文件搜索结果" className="flex flex-col gap-0.5">
+              {sortedSearchResults.map((entry) => {
+                const selected = !entry.isDir && selectedPath === entry.path;
+                const formatted = formatDisplayPath(entry.path);
+                const sizeLabel = entry.isDir ? "" : formatFileSize(entry.size);
+                return (
+                  <button
+                    key={entry.path}
+                    type="button"
+                    role="option"
+                    aria-selected={selected}
+                    title={entry.path}
+                    onClick={() => onSelectEntry(entry)}
+                    className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                      selected
+                        ? "bg-blue-soft/75 text-ink"
+                        : "text-ink hover:bg-hover"
+                    } ${entry.isHidden ? "opacity-75" : ""}`}
+                  >
+                    <FileEntryIcon entry={entry} />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate font-mono text-[12px] font-medium text-ink">
+                        {formatted.fileName}
+                      </div>
+                      {formatted.compactDir && (
+                        <div
+                          className="truncate font-mono text-[10.5px] text-subtle"
+                          title={formatted.fullDir}
+                        >
+                          {formatted.compactDir}
+                        </div>
+                      )}
+                    </div>
+                    {sizeLabel && (
+                      <span className="shrink-0 font-mono text-[10.5px] text-subtle">
+                        {sizeLabel}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )
+        ) : treeError ? (
+          <div className="m-1 flex flex-col gap-2 rounded-lg border border-danger/30 bg-danger/10 p-2.5 text-[12px] text-danger">
+            <div className="flex items-start gap-2">
+              <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">读取目录失败：{treeError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="self-start rounded-md px-2 py-1 text-[11px] font-medium text-danger transition-colors hover:bg-danger/15"
+            >
+              重试
+            </button>
+          </div>
+        ) : rootLoading && nodes.length === 0 ? (
+          <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
+            <span className="spinner !h-3.5 !w-3.5" />
+            <span>正在加载工作区文件…</span>
+          </div>
+        ) : nodes.length === 0 ? (
+          <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center text-[12px] text-muted">
+            <IconFolder size={20} className="text-subtle" />
+            <span>当前目录为空</span>
+          </div>
+        ) : (
+          <div role="tree" aria-label="工作区文件树" className="flex flex-col gap-0.5">
+            {nodes.map((node) => {
+              if (node.kind === "empty") {
+                return (
+                  <div
+                    key={`empty:${node.parentPath}`}
+                    style={{ paddingLeft: `${8 + node.depth * 14 + 20}px` }}
+                    className="py-1 text-[11.5px] italic text-subtle"
+                  >
+                    空文件夹
+                  </div>
+                );
+              }
+
+              const { entry, depth, isExpanded, isLoading } = node;
+              const selected = !entry.isDir && selectedPath === entry.path;
+
+              return (
+                <button
+                  key={entry.path}
+                  type="button"
+                  role="treeitem"
+                  data-tree-path={entry.path}
+                  aria-level={depth + 1}
+                  aria-expanded={entry.isDir ? isExpanded : undefined}
+                  aria-selected={selected}
+                  title={entry.path}
+                  onClick={() => onSelectEntry(entry)}
+                  style={{ paddingLeft: `${8 + depth * 14}px` }}
+                  className={`flex w-full items-center gap-1.5 rounded-md pr-2 py-1 text-left transition-colors ${
+                    selected
+                      ? "bg-blue-soft/75 text-ink"
+                      : "text-ink hover:bg-hover"
+                  } ${entry.isHidden ? "opacity-75" : ""}`}
+                >
+                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-muted">
+                    {entry.isDir ? (
+                      isLoading ? (
+                        <span className="spinner !h-2.5 !w-2.5" />
+                      ) : isExpanded ? (
+                        <IconChevronDown size={12} />
+                      ) : (
+                        <IconChevronRight size={12} />
+                      )
+                    ) : null}
+                  </span>
+                  <FileEntryIcon entry={entry} expanded={isExpanded} />
+                  <span className="min-w-0 flex-1 truncate text-[12.5px]">
+                    {entry.name}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export interface FileViewerPanelProps {
+  selectedPath: string | null;
+  fileContent: WorkspaceFileContent | null;
+  loading: boolean;
+  error: string | null;
+  wrapLines: boolean;
+  markdownPreview: boolean;
+  copiedPath: boolean;
+  highlightLines?: { start: number; end: number; seq: number } | null;
+  showBackButton?: boolean;
+  onBack?: () => void;
+  onOpenFullscreen?: () => void;
+  onToggleWrap: () => void;
+  onToggleMarkdownPreview: (preview: boolean) => void;
+  onCopyPath: () => void;
+  onSelectLine?: (line: number) => void;
+  onRetry?: () => void;
+}
+
+export function FileViewerPanel({
+  selectedPath,
+  fileContent,
+  loading,
+  error,
+  wrapLines,
+  markdownPreview,
+  copiedPath,
+  highlightLines,
+  showBackButton,
+  onBack,
+  onOpenFullscreen,
+  onToggleWrap,
+  onToggleMarkdownPreview,
+  onCopyPath,
+  onSelectLine,
+  onRetry,
+}: FileViewerPanelProps) {
+  const codeContainerRef = useRef<HTMLDivElement>(null);
+  const displayPath = fileContent?.path ?? selectedPath ?? "";
+  const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
+  const isMarkdown = fileContent ? isMarkdownFile(fileContent) : false;
+  const hasRasterImage = Boolean(
+    fileContent &&
+      fileContent.isImage &&
+      !fileContent.isBinary &&
+      fileContent.imageData &&
+      fileContent.mediaType,
+  );
+  const codeLines = useMemo(() => {
+    if (!fileContent || fileContent.content === null) return [];
+    return splitCodeLines(fileContent.content);
+  }, [fileContent]);
+
+  const highlightedLines = useMemo(() => {
+    if (!fileContent || codeLines.length === 0) return null;
+    return highlightCodeLines(codeLines, {
+      language: fileContent.language,
+      filePath: fileContent.path,
+    });
+  }, [codeLines, fileContent]);
+
+  useEffect(() => {
+    if (!highlightLines || !fileContent || fileContent.path !== selectedPath) return;
+    if (isMarkdown && markdownPreview) return;
+    const container = codeContainerRef.current;
+    if (!container) return;
+    const lineEl = container.querySelector<HTMLElement>(
+      `[data-line-number="${highlightLines.start}"]`,
+    );
+    lineEl?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [highlightLines, fileContent, selectedPath, isMarkdown, markdownPreview]);
+
+  const gutterDigits = Math.max(2, String(codeLines.length).length);
+  const gutterWidthClass =
+    gutterDigits >= 5 ? "w-14" : gutterDigits === 4 ? "w-12" : "w-10";
+
+  if (!selectedPath) {
+    return (
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2 bg-canvas px-6 text-center">
+        <IconFile size={24} className="text-subtle" />
+        <p className="text-[12.5px] text-muted">选择左侧文件查看内容</p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+      {/* Sticky File Header */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line/80 bg-surface/50 px-3 py-2">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {showBackButton && onBack && (
+            <button
+              type="button"
+              onClick={onBack}
+              title="返回文件列表"
+              aria-label="返回文件列表"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconArrowLeft size={14} />
+            </button>
+          )}
+
+          <div
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden font-mono text-[12px]"
+            title={displayPath}
+          >
+            {breadcrumbs.dirs.length > 0 && (
+              <>
+                <span className="min-w-0 truncate text-muted">
+                  {breadcrumbs.dirs.join(" / ")}
+                </span>
+                <span className="shrink-0 text-subtle">/</span>
+              </>
+            )}
+            <span
+              className={`min-w-0 truncate font-medium text-ink ${
+                breadcrumbs.dirs.length > 0 ? "max-w-[70%] shrink-0" : "flex-1"
+              }`}
+            >
+              {breadcrumbs.fileName || displayPath}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          {fileContent && (
+            <span className="hidden font-mono text-[11px] text-subtle sm:inline">
+              {formatFileSize(fileContent.size)}
+              {fileContent.language ? ` · ${fileContent.language}` : ""}
+            </span>
+          )}
+
+          {isMarkdown && fileContent?.content !== null && !fileContent?.isBinary && (
+            <div
+              role="group"
+              aria-label="Markdown 显示模式"
+              className="inline-flex h-6 items-center rounded-md border border-line bg-surface-2 p-0.5"
+            >
+              <button
+                type="button"
+                onClick={() => onToggleMarkdownPreview(false)}
+                aria-pressed={!markdownPreview}
+                className={`inline-flex h-full items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
+                  !markdownPreview ? "bg-active text-ink" : "text-muted hover:text-ink"
+                }`}
+              >
+                源码
+              </button>
+              <button
+                type="button"
+                onClick={() => onToggleMarkdownPreview(true)}
+                aria-pressed={markdownPreview}
+                className={`inline-flex h-full items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
+                  markdownPreview ? "bg-active text-ink" : "text-muted hover:text-ink"
+                }`}
+              >
+                预览
+              </button>
+            </div>
+          )}
+
+          {fileContent &&
+            fileContent.content !== null &&
+            !fileContent.isBinary &&
+            !(isMarkdown && markdownPreview) && (
+              <button
+                type="button"
+                onClick={onToggleWrap}
+                aria-pressed={wrapLines}
+                title="自动换行"
+                aria-label="自动换行"
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
+                  wrapLines ? "bg-active text-ink" : "text-muted"
+                }`}
+              >
+                <IconWrapText size={13.5} />
+              </button>
+            )}
+
+          <button
+            type="button"
+            onClick={onCopyPath}
+            title={copiedPath ? "已复制路径" : "复制相对路径"}
+            aria-label="复制路径"
+            className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            {copiedPath ? (
+              <IconCheck size={13} className="text-ok" />
+            ) : (
+              <IconCopy size={13} />
+            )}
+          </button>
+
+          {onOpenFullscreen && (
+            <button
+              type="button"
+              onClick={onOpenFullscreen}
+              title="全屏查看"
+              aria-label="全屏查看"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconMaximize size={13} />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Viewer Body */}
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        {loading && !fileContent ? (
+          <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-muted">
+            <span className="spinner !h-3.5 !w-3.5" />
+            <span>正在读取文件…</span>
+          </div>
+        ) : error ? (
+          <div className="p-3">
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-danger/30 bg-danger/10 p-3 text-[12.5px] text-danger">
+              <div className="flex min-w-0 items-start gap-2">
+                <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
+                <span className="min-w-0 break-words">读取文件失败：{error}</span>
+              </div>
+              {onRetry && (
+                <button
+                  type="button"
+                  onClick={onRetry}
+                  className="shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-danger transition-colors hover:bg-danger/15"
+                >
+                  重试
+                </button>
+              )}
+            </div>
+          </div>
+        ) : !fileContent ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+            <IconFile size={24} className="text-subtle" />
+            <p className="text-[12.5px] text-muted">选择左侧文件查看内容</p>
+          </div>
+        ) : hasRasterImage ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
+            <div className="flex max-h-full max-w-full flex-col items-center gap-2.5 rounded-xl border border-line bg-surface/60 p-4">
+              <img
+                src={`data:${fileContent.mediaType};base64,${fileContent.imageData}`}
+                alt={fileContent.name}
+                className="max-h-[70vh] max-w-full rounded object-contain"
+              />
+              <span className="font-mono text-[11px] text-muted">
+                {fileContent.name} · {formatFileSize(fileContent.size)}
+              </span>
+            </div>
+          </div>
+        ) : fileContent.isImage && fileContent.isBinary ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-muted">
+            <IconImage size={24} className="text-subtle" />
+            <span>
+              图片文件过大（{formatFileSize(fileContent.size)}），超出预览上限。
+            </span>
+          </div>
+        ) : fileContent.isBinary || fileContent.content === null ? (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-muted">
+            <IconFile size={24} className="text-subtle" />
+            <span>
+              二进制文件，不支持文本预览
+              {fileContent.size > 0 ? `（${formatFileSize(fileContent.size)}）` : ""}
+            </span>
+          </div>
+        ) : (
+          <div className="flex min-h-0 flex-1 flex-col">
+            {fileContent.truncated && (
+              <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn">
+                文件较大（{formatFileSize(fileContent.size)}），仅展示前段内容。
+              </div>
+            )}
+
+            {isMarkdown && markdownPreview ? (
+              <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
+                {fileContent.content.length === 0 ? (
+                  <p className="text-[12.5px] italic text-subtle">（空文件）</p>
+                ) : (
+                  <Markdown text={fileContent.content} />
+                )}
+              </div>
+            ) : codeLines.length === 0 ? (
+              <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
+                （空文件）
+              </div>
+            ) : (
+              <div
+                ref={codeContainerRef}
+                className={`hljs min-h-0 flex-1 ${
+                  wrapLines ? "overflow-y-auto" : "overflow-auto"
+                } bg-canvas py-2 font-mono text-[12px] leading-[1.6]`}
+              >
+                <div className={wrapLines ? "min-w-0" : "min-w-full w-max"}>
+                  {codeLines.map((line, idx) => {
+                    const lineNumber = idx + 1;
+                    const isHighlighted =
+                      highlightLines !== null &&
+                      highlightLines !== undefined &&
+                      lineNumber >= highlightLines.start &&
+                      lineNumber <= highlightLines.end;
+                    const htmlLine = highlightedLines?.[idx];
+
+                    return (
+                      <div
+                        key={idx}
+                        data-line-number={lineNumber}
+                        className={`flex min-h-[19px] items-stretch transition-colors ${
+                          isHighlighted
+                            ? "bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]"
+                            : "hover:bg-hover/40"
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onSelectLine?.(lineNumber)}
+                          title={`第 ${lineNumber} 行`}
+                          className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-[11px] tabular-nums transition-colors hover:text-ink ${
+                            isHighlighted
+                              ? "bg-blue-soft/40 font-medium text-blue"
+                              : "bg-canvas text-subtle"
+                          } ${wrapLines ? "" : "sticky left-0 z-10"}`}
+                        >
+                          {lineNumber}
+                        </button>
+                        {htmlLine !== undefined ? (
+                          <span
+                            className={`flex-1 select-text pl-3 pr-4 text-ink ${
+                              wrapLines
+                                ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]"
+                                : "whitespace-pre"
+                            }`}
+                            dangerouslySetInnerHTML={{
+                              __html: htmlLine.length > 0 ? htmlLine : "\u200B",
+                            }}
+                          />
+                        ) : (
+                          <span
+                            className={`flex-1 select-text pl-3 pr-4 text-ink ${
+                              wrapLines
+                                ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]"
+                                : "whitespace-pre"
+                            }`}
+                          >
+                            {line.length > 0 ? line : "\u200B"}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function FilesPane({ tab, fullscreen, onRequestFullscreen }: FilesPaneProps) {
+  const fileRevealRequest = useApp((s) => s.rightPanels[tab.id]?.fileRevealRequest ?? null);
+  const { showToast } = useApp.getState();
+
+  const rootRef = useRef<HTMLDivElement>(null);
+  const [panelWidth, setPanelWidth] = useState(0);
+  const [storedTreeWidth, setStoredTreeWidth] = useState(DEFAULT_TREE_WIDTH);
+  const [dragTreeWidth, setDragTreeWidth] = useState<number | null>(null);
+
+  const [sortOrder, setSortOrder] = useState<FileSortOrder>("asc");
+  const [showHidden, setShowHidden] = useState(false);
+
+  const [dirEntries, setDirEntries] = useState<Record<string, WorkspaceFileEntry[]>>({});
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
+  const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
+  const [rootLoading, setRootLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [treeError, setTreeError] = useState<string | null>(null);
+
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchResults, setSearchResults] = useState<WorkspaceFileEntry[]>([]);
+  const [searchLoading, setSearchLoading] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [isComposing, setIsComposing] = useState(false);
+  const imeGuard = useImeGuard();
+
+  const [selectedPath, setSelectedPath] = useState<string | null>(null);
+  const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
+  const [fileLoading, setFileLoading] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [compactShowViewer, setCompactShowViewer] = useState(false);
+  const [wrapLines, setWrapLines] = useState(false);
+  const [markdownPreview, setMarkdownPreview] = useState(false);
+  const [copiedPath, setCopiedPath] = useState(false);
+  const [highlightLines, setHighlightLines] = useState<{
+    start: number;
+    end: number;
+    seq: number;
+  } | null>(null);
+  const [treeScrollSeq, setTreeScrollSeq] = useState(0);
+
+  const activeCwdRef = useRef(tab.cwd);
+  activeCwdRef.current = tab.cwd;
+  const showHiddenRef = useRef(showHidden);
+  showHiddenRef.current = showHidden;
+  const expandedDirsRef = useRef(expandedDirs);
+  expandedDirsRef.current = expandedDirs;
+  const selectedPathRef = useRef(selectedPath);
+  selectedPathRef.current = selectedPath;
+  const lastHandledRevealSeqRef = useRef(0);
+  const lineHighlightSeqRef = useRef(0);
+
+  const treeGenRef = useRef(0);
+  const searchSeqRef = useRef(0);
+  const fileSeqRef = useRef(0);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Measure pane width for responsive split vs master-detail layout.
+  useEffect(() => {
+    const el = rootRef.current;
+    if (!el) return;
+
+    const update = (w: number) => {
+      const next = Math.round(w);
+      if (next > 0) setPanelWidth(next);
+    };
+
+    update(el.getBoundingClientRect().width);
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      for (const entry of entries) update(entry.contentRect.width);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  const isWide = panelWidth >= WIDE_BREAKPOINT;
+  const maxTreeWidth = Math.max(MIN_TREE_WIDTH, Math.min(520, panelWidth - 280));
+  const effectiveTreeWidth = Math.min(dragTreeWidth ?? storedTreeWidth, maxTreeWidth);
+
+  const loadDirectory = useCallback(
+    async (relDir: string, gen: number, targetCwd: string, hidden: boolean) => {
+      setLoadingDirs((prev) => ({ ...prev, [relDir]: true }));
+      try {
+        const entries = await bridge.listWorkspaceDir(targetCwd, relDir, hidden);
+        if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return null;
+        setDirEntries((prev) => ({ ...prev, [relDir]: entries }));
+        if (relDir === "") setTreeError(null);
+        return entries;
+      } catch (err) {
+        if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return null;
+        const msg = formatError(err);
+        if (relDir === "") {
+          setTreeError(msg);
+        } else {
+          showToast(`读取目录失败：${msg}`, "error");
+        }
+        return null;
+      } finally {
+        if (treeGenRef.current === gen && activeCwdRef.current === targetCwd) {
+          setLoadingDirs((prev) => {
+            if (!prev[relDir]) return prev;
+            const next = { ...prev };
+            delete next[relDir];
+            return next;
+          });
+        }
+      }
+    },
+    [showToast],
+  );
+
+  const loadFile = useCallback(
+    async (relPath: string, opts?: { preserveExisting?: boolean }) => {
+      const targetCwd = activeCwdRef.current;
+      if (!targetCwd) return;
+      const seq = ++fileSeqRef.current;
+      setFileLoading(true);
+      setFileError(null);
+      if (!opts?.preserveExisting) {
+        setFileContent(null);
+        setMarkdownPreview(false);
+      }
+
+      try {
+        const data = await bridge.readWorkspaceFile(targetCwd, relPath);
+        if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        setFileContent(data);
+        setFileError(null);
+      } catch (err) {
+        if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        setFileError(formatError(err));
+      } finally {
+        if (fileSeqRef.current === seq && activeCwdRef.current === targetCwd) {
+          setFileLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  const refreshTree = useCallback(
+    async (opts?: { includeSelectedFile?: boolean }) => {
+      const targetCwd = activeCwdRef.current;
+      const hidden = showHiddenRef.current;
+      const gen = ++treeGenRef.current;
+      if (!targetCwd) {
+        setDirEntries({});
+        setTreeError(null);
+        setRootLoading(false);
+        return;
+      }
+
+      setRefreshing(true);
+      setRootLoading(true);
+
+      const expandedList = Object.keys(expandedDirsRef.current).filter(
+        (dir) => expandedDirsRef.current[dir] && (hidden || !hasHiddenSegment(dir)),
+      );
+      if (!hidden) {
+        setExpandedDirs((prev) => {
+          let changed = false;
+          const next: Record<string, boolean> = {};
+          for (const [key, val] of Object.entries(prev)) {
+            if (val && !hasHiddenSegment(key)) {
+              next[key] = true;
+            } else if (val) {
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      }
+
+      const rootEntriesPromise = bridge
+        .listWorkspaceDir(targetCwd, "", hidden)
+        .then((entries) => {
+          if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
+          setDirEntries((prev) => ({ ...prev, "": entries }));
+          setTreeError(null);
+        })
+        .catch((err) => {
+          if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
+          setTreeError(formatError(err));
+        });
+
+      const subPromises = expandedList.map((dir) =>
+        bridge
+          .listWorkspaceDir(targetCwd, dir, hidden)
+          .then((entries) => {
+            if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
+            setDirEntries((prev) => ({ ...prev, [dir]: entries }));
+          })
+          .catch(() => {
+            if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
+            // Prune directories that no longer exist or became inaccessible.
+            setExpandedDirs((prev) => {
+              if (!prev[dir]) return prev;
+              const next = { ...prev };
+              delete next[dir];
+              return next;
+            });
+          }),
+      );
+
+      const tasks: Promise<unknown>[] = [rootEntriesPromise, ...subPromises];
+      if (opts?.includeSelectedFile && selectedPathRef.current) {
+        tasks.push(loadFile(selectedPathRef.current, { preserveExisting: true }));
+      }
+
+      await Promise.all(tasks);
+      if (treeGenRef.current === gen && activeCwdRef.current === targetCwd) {
+        setRootLoading(false);
+        setRefreshing(false);
+      }
+    },
+    [loadFile],
+  );
+
+  // Reset state and load root when workspace cwd changes.
+  useEffect(() => {
+    treeGenRef.current += 1;
+    searchSeqRef.current += 1;
+    fileSeqRef.current += 1;
+    expandedDirsRef.current = {};
+    selectedPathRef.current = null;
+    setDirEntries({});
+    setExpandedDirs({});
+    setLoadingDirs({});
+    setTreeError(null);
+    setSearchQuery("");
+    setSearchResults([]);
+    setSearchLoading(false);
+    setSearchError(null);
+    setSelectedPath(null);
+    setFileContent(null);
+    setFileLoading(false);
+    setFileError(null);
+    setCompactShowViewer(false);
+    setMarkdownPreview(false);
+    setHighlightLines(null);
+
+    if (tab.cwd) {
+      void refreshTree();
+    } else {
+      setRootLoading(false);
+      setRefreshing(false);
+    }
+  }, [tab.cwd, refreshTree]);
+
+  // Reload tree when showHidden changes (skip initial mount handled by cwd effect).
+  const prevShowHiddenRef = useRef(showHidden);
+  useEffect(() => {
+    if (prevShowHiddenRef.current === showHidden) return;
+    prevShowHiddenRef.current = showHidden;
+    if (tab.cwd) {
+      void refreshTree();
+    }
+  }, [showHidden, tab.cwd, refreshTree]);
+
+  // Refresh when a main-chat turn finishes so AI-created/edited files stay up to date.
+  const prevTabIdRef = useRef(tab.id);
+  const prevStatusRef = useRef(tab.chat.status);
+  const turnEndCount = useMemo(
+    () => tab.chat.items.filter((item) => item.kind === "turn_end").length,
+    [tab.chat.items],
+  );
+  const prevTurnEndRef = useRef(turnEndCount);
+
+  useEffect(() => {
+    const prevTabId = prevTabIdRef.current;
+    const prevStatus = prevStatusRef.current;
+    const prevTurnEnd = prevTurnEndRef.current;
+    prevTabIdRef.current = tab.id;
+    prevStatusRef.current = tab.chat.status;
+    prevTurnEndRef.current = turnEndCount;
+
+    if (prevTabId !== tab.id) return;
+
+    const wasRunning = prevStatus === "running" || prevStatus === "starting";
+    const isNowIdle = tab.chat.status !== "running" && tab.chat.status !== "starting";
+
+    if ((wasRunning && isNowIdle) || turnEndCount > prevTurnEnd) {
+      void refreshTree({ includeSelectedFile: true });
+    }
+  }, [tab.id, tab.chat.status, turnEndCount, refreshTree]);
+
+  // Debounced workspace file search (IME-safe).
+  const trimmedSearch = searchQuery.trim();
+  const isSearching = trimmedSearch.length > 0;
+
+  const runSearch = useCallback(
+    async (queryText: string, hidden: boolean) => {
+      const targetCwd = activeCwdRef.current;
+      if (!targetCwd || !queryText) {
+        setSearchResults([]);
+        setSearchError(null);
+        setSearchLoading(false);
+        return;
+      }
+
+      const seq = ++searchSeqRef.current;
+      setSearchLoading(true);
+      setSearchError(null);
+      try {
+        const results = await bridge.searchWorkspaceFiles(targetCwd, queryText, hidden);
+        if (searchSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        setSearchResults(results);
+        setSearchError(null);
+      } catch (err) {
+        if (searchSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        setSearchResults([]);
+        setSearchError(formatError(err));
+      } finally {
+        if (searchSeqRef.current === seq && activeCwdRef.current === targetCwd) {
+          setSearchLoading(false);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!tab.cwd || !trimmedSearch) {
+      searchSeqRef.current += 1;
+      setSearchResults([]);
+      setSearchError(null);
+      setSearchLoading(false);
+      return;
+    }
+    if (isComposing) return;
+
+    const timer = setTimeout(() => {
+      void runSearch(trimmedSearch, showHidden);
+    }, SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [tab.cwd, trimmedSearch, showHidden, isComposing, runSearch]);
+
+  const handleToggleDir = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      const currentlyExpanded = expandedDirsRef.current[entry.path] === true;
+      if (currentlyExpanded) {
+        setExpandedDirs((prev) => {
+          const next = { ...prev };
+          delete next[entry.path];
+          return next;
+        });
+        return;
+      }
+
+      setExpandedDirs((prev) => ({ ...prev, [entry.path]: true }));
+      if (!dirEntries[entry.path] && tab.cwd) {
+        void loadDirectory(entry.path, treeGenRef.current, tab.cwd, showHiddenRef.current);
+      }
+    },
+    [dirEntries, loadDirectory, tab.cwd],
+  );
+
+  const handleSelectEntry = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      if (entry.isDir) {
+        if (isSearching) {
+          setSearchQuery("");
+          const dirsToOpen = [...ancestorDirPaths(entry.path), entry.path];
+          setExpandedDirs((prev) => {
+            const next = { ...prev };
+            for (const dir of dirsToOpen) next[dir] = true;
+            return next;
+          });
+          if (tab.cwd) {
+            for (const dir of dirsToOpen) {
+              if (!dirEntries[dir]) {
+                void loadDirectory(dir, treeGenRef.current, tab.cwd, showHiddenRef.current);
+              }
+            }
+          }
+          return;
+        }
+        handleToggleDir(entry);
+        return;
+      }
+
+      setSelectedPath(entry.path);
+      setHighlightLines(null);
+      if (!isWide) setCompactShowViewer(true);
+      void loadFile(entry.path);
+    },
+    [dirEntries, handleToggleDir, isSearching, isWide, loadDirectory, loadFile, tab.cwd],
+  );
+
+  const revealFileInTree = useCallback(
+    async (relPath: string, opts?: { line?: number; endLine?: number; openFile?: boolean }) => {
+      const targetCwd = activeCwdRef.current;
+      if (!targetCwd || !relPath) return;
+
+      const normalized = relPath.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+      if (!normalized) return;
+
+      const needsHidden = hasHiddenSegment(normalized);
+      const effectiveHidden = needsHidden ? true : showHiddenRef.current;
+      if (needsHidden && !showHiddenRef.current) {
+        showHiddenRef.current = true;
+        setShowHidden(true);
+      }
+
+      setSearchQuery("");
+      const ancestors = ancestorDirPaths(normalized);
+      const nextExpanded: Record<string, boolean> = { ...expandedDirsRef.current };
+      for (const dir of ancestors) {
+        nextExpanded[dir] = true;
+      }
+      expandedDirsRef.current = nextExpanded;
+      setExpandedDirs(nextExpanded);
+
+      if (opts?.openFile !== false) {
+        selectedPathRef.current = normalized;
+        setSelectedPath(normalized);
+        setCompactShowViewer(true);
+        if (opts?.line !== undefined && opts.line > 0) {
+          const seq = ++lineHighlightSeqRef.current;
+          const end =
+            opts.endLine !== undefined && opts.endLine >= opts.line ? opts.endLine : opts.line;
+          setHighlightLines({ start: opts.line, end, seq });
+        } else {
+          setHighlightLines(null);
+        }
+        void loadFile(normalized, {
+          preserveExisting: fileContent?.path === normalized,
+        });
+      }
+
+      const gen = treeGenRef.current;
+      const dirsToLoad = ["", ...ancestors];
+      await Promise.all(
+        dirsToLoad.map((dir) => loadDirectory(dir, gen, targetCwd, effectiveHidden)),
+      );
+      if (activeCwdRef.current === targetCwd) {
+        setTreeScrollSeq((prev) => prev + 1);
+      }
+    },
+    [fileContent?.path, loadDirectory, loadFile],
+  );
+
+  useEffect(() => {
+    if (!fileRevealRequest || !tab.cwd) return;
+    if (fileRevealRequest.seq === lastHandledRevealSeqRef.current) return;
+    lastHandledRevealSeqRef.current = fileRevealRequest.seq;
+    void revealFileInTree(fileRevealRequest.path, {
+      line: fileRevealRequest.line,
+      endLine: fileRevealRequest.endLine,
+      openFile: true,
+    });
+  }, [fileRevealRequest, tab.cwd, revealFileInTree]);
+
+  const handleLocateSelected = useCallback(() => {
+    if (!selectedPath) return;
+    void revealFileInTree(selectedPath, { openFile: false });
+  }, [selectedPath, revealFileInTree]);
+
+  const handleSelectLine = useCallback((line: number) => {
+    const seq = ++lineHighlightSeqRef.current;
+    setHighlightLines((prev) =>
+      prev && prev.start === line && prev.end === line ? null : { start: line, end: line, seq },
+    );
+  }, []);
+
+  const handleRefresh = useCallback(() => {
+    void refreshTree({ includeSelectedFile: true });
+    if (trimmedSearch && tab.cwd) {
+      void runSearch(trimmedSearch, showHiddenRef.current);
+    }
+  }, [refreshTree, runSearch, tab.cwd, trimmedSearch]);
+
+  const handleCopyPath = useCallback(async () => {
+    const pathToCopy = fileContent?.path ?? selectedPath;
+    if (!pathToCopy) return;
+    const ok = await writeClipboardText(pathToCopy);
+    if (ok) {
+      setCopiedPath(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedPath(false), 1400);
+      showToast(`已复制 ${pathToCopy}`, "info");
+    } else {
+      showToast("复制路径失败", "error");
+    }
+  }, [fileContent?.path, selectedPath, showToast]);
+
+  const nodes = useMemo(
+    () => buildVisibleTreeNodes(dirEntries, expandedDirs, loadingDirs, sortOrder),
+    [dirEntries, expandedDirs, loadingDirs, sortOrder],
+  );
+
+  const expandedCount = useMemo(
+    () => Object.values(expandedDirs).filter(Boolean).length,
+    [expandedDirs],
+  );
+
+  useEffect(() => {
+    if (!isWide && compactShowViewer && selectedPath === null) {
+      setCompactShowViewer(false);
+    }
+  }, [isWide, compactShowViewer, selectedPath]);
+
+  const showCompactViewer = !isWide && compactShowViewer && selectedPath !== null;
+
+  const treePanel = (
+    <FileTreePanel
+      cwd={tab.cwd}
+      isWide={isWide}
+      treeWidth={effectiveTreeWidth}
+      sortOrder={sortOrder}
+      showHidden={showHidden}
+      searchQuery={searchQuery}
+      isSearching={isSearching}
+      searchLoading={searchLoading}
+      searchError={searchError}
+      searchResults={searchResults}
+      rootLoading={rootLoading}
+      treeError={treeError}
+      nodes={nodes}
+      expandedCount={expandedCount}
+      selectedPath={selectedPath}
+      refreshing={refreshing}
+      onToggleSort={() => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"))}
+      onToggleHidden={() => setShowHidden((prev) => !prev)}
+      onCollapseAll={() => setExpandedDirs({})}
+      onLocateSelected={handleLocateSelected}
+      onRefresh={handleRefresh}
+      treeScrollSeq={treeScrollSeq}
+      onSearchChange={setSearchQuery}
+      onSearchClear={() => setSearchQuery("")}
+      onCompositionStart={() => {
+        imeGuard.onCompositionStart();
+        setIsComposing(true);
+      }}
+      onCompositionEnd={() => {
+        imeGuard.onCompositionEnd();
+        setIsComposing(false);
+      }}
+      isImeEvent={imeGuard.isImeEvent}
+      onSelectEntry={handleSelectEntry}
+      onStartResize={
+        isWide
+          ? (event) =>
+              startColumnDrag(event, {
+                startWidth: effectiveTreeWidth,
+                direction: 1,
+                min: MIN_TREE_WIDTH,
+                max: maxTreeWidth,
+                onChange: (w) => setDragTreeWidth(w),
+                onEnd: (w, _overshoot, moved) => {
+                  setDragTreeWidth(null);
+                  if (moved) setStoredTreeWidth(w);
+                },
+              })
+          : undefined
+      }
+      onResetTreeWidth={() => setStoredTreeWidth(DEFAULT_TREE_WIDTH)}
+    />
+  );
+
+  const viewerPanel = (
+    <FileViewerPanel
+      selectedPath={selectedPath}
+      fileContent={fileContent}
+      loading={fileLoading}
+      error={fileError}
+      wrapLines={wrapLines}
+      markdownPreview={markdownPreview}
+      copiedPath={copiedPath}
+      highlightLines={highlightLines}
+      showBackButton={!isWide}
+      onBack={() => setCompactShowViewer(false)}
+      onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
+      onToggleWrap={() => setWrapLines((prev) => !prev)}
+      onToggleMarkdownPreview={setMarkdownPreview}
+      onCopyPath={() => void handleCopyPath()}
+      onSelectLine={handleSelectLine}
+      onRetry={selectedPath ? () => void loadFile(selectedPath) : undefined}
+    />
+  );
+
+  return (
+    <div ref={rootRef} className="flex h-full min-h-0 flex-1 flex-col bg-canvas">
+      {isWide ? (
+        <div className="flex min-h-0 flex-1">
+          {treePanel}
+          {viewerPanel}
+        </div>
+      ) : showCompactViewer ? (
+        viewerPanel
+      ) : (
+        treePanel
+      )}
+    </div>
+  );
+}

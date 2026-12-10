@@ -11,6 +11,7 @@ import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconCopy,
   IconEdit,
   IconFolder,
   IconFolderPlus,
@@ -42,6 +43,7 @@ type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
 interface Entry {
   harness: HarnessId;
   key: string;
+  sessionId: string | null;
   title: string;
   cwd: string;
   projectName: string;
@@ -121,6 +123,7 @@ function buildEntries(
     result.push({
       harness: summary.harness,
       key,
+      sessionId: summary.id || null,
       title,
       cwd: summary.cwd,
       projectName: summary.projectName || projectNameOf(summary.cwd),
@@ -146,6 +149,7 @@ function buildEntries(
     result.push({
       harness: tab.harness,
       key,
+      sessionId: tab.chat.sessionId ?? null,
       title,
       cwd: tab.cwd,
       projectName: tab.projectName || projectNameOf(tab.cwd),
@@ -241,9 +245,9 @@ interface SessionRowProps {
   now: number;
   showHarness: boolean;
   onSelect: () => void;
-  onTogglePin: () => void;
+  onToggleArchive: () => void;
   onRequestDelete?: () => void;
-  onOpenMenu: (rect: DOMRect) => void;
+  onOpenMenu: (rect: DOMRect, alignLeft?: boolean) => void;
   onEditChange: (value: string) => void;
   onCommitRename: () => void;
   onCancelRename: () => void;
@@ -261,7 +265,7 @@ function SessionRow({
   now,
   showHarness,
   onSelect,
-  onTogglePin,
+  onToggleArchive,
   onRequestDelete,
   onOpenMenu,
   onEditChange,
@@ -310,6 +314,11 @@ function SessionRow({
       }}
       onClick={() => {
         if (!editing) onSelect();
+      }}
+      onContextMenu={(event) => {
+        if (editing) return;
+        event.preventDefault();
+        onOpenMenu(new DOMRect(event.clientX, event.clientY, 0, 0), true);
       }}
       onKeyDown={(event) => {
         if (isImeComposing(event)) return;
@@ -369,17 +378,15 @@ function SessionRow({
         >
           <button
             type="button"
-            title={entry.pinned ? "取消置顶" : "置顶会话"}
-            aria-label={entry.pinned ? "取消置顶" : "置顶会话"}
+            title={entry.archived ? "取消归档" : "归档会话"}
+            aria-label={entry.archived ? "取消归档" : "归档会话"}
             onClick={(event) => {
               event.stopPropagation();
-              onTogglePin();
+              onToggleArchive();
             }}
-            className={`flex h-5 w-5 items-center justify-center rounded-[5px] transition-colors hover:bg-active ${
-              entry.pinned ? "text-ink" : "text-muted hover:text-ink"
-            }`}
+            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
           >
-            <IconPin size={12} />
+            <IconArchive size={12} />
           </button>
           {onRequestDelete && (
             <button
@@ -436,6 +443,7 @@ export function Sidebar() {
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
   const activeTabId = useApp((state) => state.activeTabId);
+  const forkingTabs = useApp((state) => state.forkingTabs);
   const antigravityStatus = useApp((state) => state.harnessStatuses.antigravity);
   const guard = useApp((state) => state.guard);
   const recentProjects = useApp((state) => state.recentProjects);
@@ -464,6 +472,7 @@ export function Sidebar() {
     moveSessionOrder,
     openWorktreeDialog,
     openWorktreeRemoveDialog,
+    showToast,
   } = useApp.getState();
 
   const [query, setQuery] = useState("");
@@ -526,7 +535,8 @@ export function Sidebar() {
     (harnessFilter === "all" || entry.harness === harnessFilter) && (!filter ||
     entry.title.toLowerCase().includes(filter) ||
     entry.projectName.toLowerCase().includes(filter) ||
-    entry.cwd.toLowerCase().includes(filter));
+    entry.cwd.toLowerCase().includes(filter) ||
+    (entry.sessionId?.toLowerCase().includes(filter) ?? false));
 
   const activeEntries = useMemo(
     () => allEntries.filter((entry) => !entry.archived && matchesFilter(entry)),
@@ -774,15 +784,16 @@ export function Sidebar() {
     else if (entry.summary) void openSession(entry.summary);
   };
 
-  const handleOpenRowMenu = (entry: Entry, siblings: Entry[], rect: DOMRect) => {
-    if (rowMenu?.entry.key === entry.key) {
+  const handleOpenRowMenu = (entry: Entry, siblings: Entry[], rect: DOMRect, alignLeft = false) => {
+    if (!alignLeft && rowMenu?.entry.key === entry.key) {
       setRowMenu(null);
       return;
     }
     const menuWidth = 172;
-    const estimatedHeight = 220;
+    const estimatedHeight = 256;
     const top = Math.min(rect.bottom + 4, window.innerHeight - estimatedHeight - 12);
-    const left = Math.min(Math.max(8, rect.right - menuWidth), window.innerWidth - menuWidth - 8);
+    const rawLeft = alignLeft ? rect.left : rect.right - menuWidth;
+    const left = Math.min(Math.max(8, rawLeft), window.innerWidth - menuWidth - 8);
     setRowMenu({ entry, siblings, top, left });
   };
 
@@ -866,13 +877,13 @@ export function Sidebar() {
         now={now}
         showHarness={showHarness}
         onSelect={() => handleSelectEntry(entry)}
-        onTogglePin={() => togglePin(entry.key)}
+        onToggleArchive={() => toggleArchive(entry.key)}
         onRequestDelete={
           workspace.sidebarTab === "archived" && entry.archived
             ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title })
             : undefined
         }
-        onOpenMenu={(rect) => handleOpenRowMenu(entry, siblings, rect)}
+        onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, siblings, rect, alignLeft)}
         onEditChange={setRenamingTitle}
         onCommitRename={() => {
           renameSession(entry.key, renamingTitle);
@@ -1419,18 +1430,6 @@ export function Sidebar() {
           <button
             type="button"
             onClick={() => {
-              togglePin(rowMenu.entry.key);
-              setRowMenu(null);
-            }}
-            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
-          >
-            <IconPin size={13.5} className="text-muted" />
-            <span>{rowMenu.entry.pinned ? "取消置顶" : "置顶会话"}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
               toggleArchive(rowMenu.entry.key);
               setRowMenu(null);
             }}
@@ -1438,6 +1437,18 @@ export function Sidebar() {
           >
             <IconArchive size={13.5} className="text-muted" />
             <span>{rowMenu.entry.archived ? "取消归档" : "归档会话"}</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              togglePin(rowMenu.entry.key);
+              setRowMenu(null);
+            }}
+            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+          >
+            <IconPin size={13.5} className="text-muted" />
+            <span>{rowMenu.entry.pinned ? "取消置顶" : "置顶会话"}</span>
           </button>
 
           {(rowMenu.entry.archived || isAcp(rowMenu.entry.harness)) && (
@@ -1468,9 +1479,30 @@ export function Sidebar() {
             <span>重命名</span>
           </button>
 
+          {rowMenu.entry.sessionId && (
+            <button
+              type="button"
+              title={rowMenu.entry.sessionId}
+              onClick={() => {
+                const sessionId = rowMenu.entry.sessionId;
+                setRowMenu(null);
+                if (!sessionId) return;
+                void navigator.clipboard
+                  .writeText(sessionId)
+                  .then(() => showToast("已复制会话 ID", "info"))
+                  .catch(() => showToast("复制会话 ID 失败", "error"));
+              }}
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            >
+              <IconCopy size={13.5} className="text-muted" />
+              <span>复制会话 ID</span>
+            </button>
+          )}
+
           {rowMenu.entry.tabId && !isAcp(rowMenu.entry.harness) && (
             <button
               type="button"
+              disabled={Boolean(forkingTabs[rowMenu.entry.tabId])}
               onClick={() => {
                 const tabId = rowMenu.entry.tabId;
                 setRowMenu(null);
@@ -1478,7 +1510,11 @@ export function Sidebar() {
               }}
               className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
             >
-              <IconFork size={13.5} className="text-muted" />
+              {forkingTabs[rowMenu.entry.tabId] ? (
+                <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
+              ) : (
+                <IconFork size={13.5} className="text-muted" />
+              )}
               <span>从此处分叉</span>
             </button>
           )}

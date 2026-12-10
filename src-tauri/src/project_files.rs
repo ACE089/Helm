@@ -1,12 +1,63 @@
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 
 const MAX_RESULTS: usize = 50;
+const MAX_SEARCH_RESULTS: usize = 200;
 const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_TEXT_BYTES: usize = 512 * 1024;
+const BINARY_CHECK_BYTES: usize = 8 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectFileError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ProjectFileError {
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            code: "bad_request",
+            message: message.into(),
+        }
+    }
+
+    pub fn io(message: impl Into<String>) -> Self {
+        Self {
+            code: "io",
+            message: message.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: Option<u64>,
+    pub is_hidden: bool,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileContent {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub is_binary: bool,
+    pub is_image: bool,
+    pub truncated: bool,
+    pub content: Option<String>,
+    pub media_type: Option<String>,
+    pub image_data: Option<String>,
+    pub language: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -111,9 +162,448 @@ pub fn inspect_file(path: &Path) -> Result<FileMeta, String> {
     })
 }
 
+fn to_posix_rel(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn canonicalize_cwd(cwd: &Path) -> Result<PathBuf, ProjectFileError> {
+    if cwd.as_os_str().is_empty() {
+        return Err(ProjectFileError::bad_request("工作区目录不能为空"));
+    }
+    let canon = fs::canonicalize(cwd).map_err(|_| {
+        ProjectFileError::bad_request(format!("工作区目录不存在: {}", cwd.display()))
+    })?;
+    if !canon.is_dir() {
+        return Err(ProjectFileError::bad_request(format!(
+            "工作区路径不是有效目录: {}",
+            cwd.display()
+        )));
+    }
+    Ok(canon)
+}
+
+fn validate_clean_rel_path(raw: &str, allow_empty: bool) -> Result<PathBuf, ProjectFileError> {
+    if raw.contains('\0') {
+        return Err(ProjectFileError::bad_request(format!("非法路径: {raw}")));
+    }
+    if allow_empty && (raw.is_empty() || raw == ".") {
+        return Ok(PathBuf::new());
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') {
+        return Err(ProjectFileError::bad_request(format!("不允许绝对路径: {raw}")));
+    }
+    let normalized = raw.replace('\\', "/");
+    let mut clean = PathBuf::new();
+    for component in Path::new(&normalized).components() {
+        match component {
+            Component::Normal(seg) => clean.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(ProjectFileError::bad_request(format!("路径越界: {raw}")));
+            }
+        }
+    }
+    if clean.as_os_str().is_empty() {
+        if allow_empty {
+            return Ok(PathBuf::new());
+        }
+        return Err(ProjectFileError::bad_request(format!("无效相对路径: {raw}")));
+    }
+    Ok(clean)
+}
+
+fn resolve_inside_cwd(
+    cwd: &Path,
+    raw_rel: &str,
+    allow_empty: bool,
+) -> Result<(PathBuf, PathBuf, PathBuf), ProjectFileError> {
+    let canon_cwd = canonicalize_cwd(cwd)?;
+    let clean_rel = validate_clean_rel_path(raw_rel, allow_empty)?;
+    let candidate = if clean_rel.as_os_str().is_empty() {
+        canon_cwd.clone()
+    } else {
+        canon_cwd.join(&clean_rel)
+    };
+    let canon_target = fs::canonicalize(&candidate).map_err(|err| match err.kind() {
+        std::io::ErrorKind::NotFound => {
+            ProjectFileError::bad_request(format!("路径不存在: {raw_rel}"))
+        }
+        _ => ProjectFileError::io(format!("无法访问路径 {raw_rel}: {err}")),
+    })?;
+    if !canon_target.starts_with(&canon_cwd) {
+        return Err(ProjectFileError::bad_request(format!(
+            "路径超出工作区范围: {raw_rel}"
+        )));
+    }
+    Ok((canon_cwd, clean_rel, canon_target))
+}
+
+fn infer_language(name: &str, ext: Option<&str>) -> Option<&'static str> {
+    match ext {
+        Some("ts" | "mts" | "cts") => Some("typescript"),
+        Some("tsx") => Some("tsx"),
+        Some("js" | "mjs" | "cjs") => Some("javascript"),
+        Some("jsx") => Some("jsx"),
+        Some("rs") => Some("rust"),
+        Some("py" | "pyi") => Some("python"),
+        Some("go") => Some("go"),
+        Some("java") => Some("java"),
+        Some("kt" | "kts") => Some("kotlin"),
+        Some("swift") => Some("swift"),
+        Some("c" | "h") => Some("c"),
+        Some("cc" | "cpp" | "cxx" | "hpp" | "hxx") => Some("cpp"),
+        Some("cs") => Some("csharp"),
+        Some("rb") => Some("ruby"),
+        Some("php") => Some("php"),
+        Some("json" | "jsonc" | "json5") => Some("json"),
+        Some("md" | "mdx") => Some("markdown"),
+        Some("css") => Some("css"),
+        Some("scss") => Some("scss"),
+        Some("less") => Some("less"),
+        Some("html" | "htm") => Some("html"),
+        Some("xml" | "svg" | "plist") => Some("xml"),
+        Some("toml") => Some("toml"),
+        Some("yaml" | "yml") => Some("yaml"),
+        Some("sh" | "bash" | "zsh") => Some("bash"),
+        Some("sql") => Some("sql"),
+        Some("graphql" | "gql") => Some("graphql"),
+        Some("diff" | "patch") => Some("diff"),
+        Some("ini" | "conf") => Some("ini"),
+        _ => match name.to_lowercase().as_str() {
+            "dockerfile" => Some("dockerfile"),
+            "makefile" | "gnumakefile" => Some("makefile"),
+            _ => None,
+        },
+    }
+}
+
+fn classify_entry_kind(
+    path: &Path,
+    ft: &fs::FileType,
+    canon_cwd: &Path,
+    read_file_size: bool,
+) -> Option<(bool, Option<u64>)> {
+    if ft.is_symlink() {
+        let canon_entry = fs::canonicalize(path).ok()?;
+        if !canon_entry.starts_with(canon_cwd) {
+            return None;
+        }
+        let meta = fs::metadata(&canon_entry).ok()?;
+        if meta.is_dir() {
+            Some((true, None))
+        } else if meta.is_file() {
+            Some((false, read_file_size.then_some(meta.len())))
+        } else {
+            None
+        }
+    } else if ft.is_dir() {
+        Some((true, None))
+    } else if ft.is_file() {
+        let size = if read_file_size {
+            fs::metadata(path).ok().map(|m| m.len())
+        } else {
+            None
+        };
+        Some((false, size))
+    } else {
+        None
+    }
+}
+
+pub fn list_workspace_dir(
+    cwd: &Path,
+    rel_dir: &str,
+    show_hidden: bool,
+) -> Result<Vec<WorkspaceFileEntry>, ProjectFileError> {
+    let (canon_cwd, clean_rel, canon_dir) = resolve_inside_cwd(cwd, rel_dir, true)?;
+    if !canon_dir.is_dir() {
+        return Err(ProjectFileError::bad_request(format!(
+            "目标路径不是有效目录: {rel_dir}"
+        )));
+    }
+    let clean_prefix = to_posix_rel(&clean_rel);
+    let read_dir = fs::read_dir(&canon_dir)
+        .map_err(|err| ProjectFileError::io(format!("读取目录失败: {err}")))?;
+
+    let mut entries = Vec::new();
+    for item in read_dir {
+        let Ok(entry) = item else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name == ".git" {
+            continue;
+        }
+        let is_hidden = name.starts_with('.');
+        if !show_hidden && is_hidden {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        let Some((is_dir, size)) = classify_entry_kind(&entry.path(), &ft, &canon_cwd, true) else {
+            continue;
+        };
+
+        let path = if clean_prefix.is_empty() {
+            name.clone()
+        } else {
+            format!("{clean_prefix}/{name}")
+        };
+        entries.push(WorkspaceFileEntry {
+            name,
+            path,
+            is_dir,
+            size,
+            is_hidden,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(entries)
+}
+
+pub fn search_workspace_files(
+    cwd: &Path,
+    query: &str,
+    show_hidden: bool,
+) -> Result<Vec<WorkspaceFileEntry>, ProjectFileError> {
+    let canon_cwd = canonicalize_cwd(cwd)?;
+    let needle = query.trim().to_lowercase();
+    let walker = ignore::WalkBuilder::new(&canon_cwd)
+        .standard_filters(true)
+        .hidden(!show_hidden)
+        .filter_entry(|entry| entry.depth() == 0 || entry.file_name().to_str() != Some(".git"))
+        .build();
+
+    struct SearchCandidate {
+        entry: WorkspaceFileEntry,
+        abs_path: PathBuf,
+        rank: (u8, bool, usize, String),
+    }
+
+    let mut candidates = Vec::new();
+    for dir_entry in walker.flatten().take(MAX_SCANNED_ENTRIES) {
+        if dir_entry.depth() == 0 {
+            continue;
+        }
+        let Some(ft) = dir_entry.file_type() else {
+            continue;
+        };
+        let Some((is_dir, _)) = classify_entry_kind(dir_entry.path(), &ft, &canon_cwd, false) else {
+            continue;
+        };
+
+        let Ok(rel) = dir_entry.path().strip_prefix(&canon_cwd) else {
+            continue;
+        };
+        let rel_str = to_posix_rel(rel);
+        if rel_str.is_empty() {
+            continue;
+        }
+        let rel_lower = rel_str.to_lowercase();
+        if !needle.is_empty() && !rel_lower.contains(&needle) {
+            continue;
+        }
+
+        let name = dir_entry.file_name().to_string_lossy().into_owned();
+        let name_lower = name.to_lowercase();
+        let is_hidden = rel_str.split('/').any(|seg| seg.starts_with('.'));
+        let match_tier = if needle.is_empty() || name_lower == needle {
+            0
+        } else if name_lower.starts_with(&needle) {
+            1
+        } else if name_lower.contains(&needle) {
+            2
+        } else {
+            3
+        };
+        let depth = rel_str.matches('/').count();
+        let rank = (match_tier, is_dir, depth, rel_lower);
+        candidates.push(SearchCandidate {
+            entry: WorkspaceFileEntry {
+                name,
+                path: rel_str,
+                is_dir,
+                size: None,
+                is_hidden,
+            },
+            abs_path: dir_entry.into_path(),
+            rank,
+        });
+    }
+
+    candidates.sort_by(|a, b| a.rank.cmp(&b.rank));
+    candidates.truncate(MAX_SEARCH_RESULTS);
+
+    let results = candidates
+        .into_iter()
+        .map(|mut candidate| {
+            if !candidate.entry.is_dir {
+                candidate.entry.size = fs::metadata(&candidate.abs_path).ok().map(|m| m.len());
+            }
+            candidate.entry
+        })
+        .collect();
+    Ok(results)
+}
+
+pub fn read_workspace_file(
+    cwd: &Path,
+    rel_path: &str,
+) -> Result<WorkspaceFileContent, ProjectFileError> {
+    let (_canon_cwd, clean_rel, canon_file) = resolve_inside_cwd(cwd, rel_path, false)?;
+    let path_meta = fs::metadata(&canon_file)
+        .map_err(|err| ProjectFileError::io(format!("读取文件元数据失败: {err}")))?;
+    if !path_meta.is_file() {
+        return Err(ProjectFileError::bad_request(format!(
+            "目标路径不是有效文件: {rel_path}"
+        )));
+    }
+
+    let rel_posix = to_posix_rel(&clean_rel);
+    let name = clean_rel
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_posix.clone());
+    let ext = Path::new(&name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_lowercase);
+
+    if let Some(mime) = image_media_type(ext.as_deref()) {
+        let size = path_meta.len();
+        if size <= MAX_IMAGE_BYTES {
+            let bytes = fs::read(&canon_file)
+                .map_err(|err| ProjectFileError::io(format!("读取图片失败: {err}")))?;
+            return Ok(WorkspaceFileContent {
+                path: rel_posix,
+                name,
+                size,
+                is_binary: false,
+                is_image: true,
+                truncated: false,
+                content: None,
+                media_type: Some(mime.to_string()),
+                image_data: Some(STANDARD.encode(bytes)),
+                language: None,
+            });
+        }
+        return Ok(WorkspaceFileContent {
+            path: rel_posix,
+            name,
+            size,
+            is_binary: true,
+            is_image: true,
+            truncated: false,
+            content: None,
+            media_type: Some(mime.to_string()),
+            image_data: None,
+            language: None,
+        });
+    }
+
+    let media_type = if ext.as_deref() == Some("svg") {
+        Some("image/svg+xml".to_string())
+    } else {
+        None
+    };
+    let language = infer_language(&name, ext.as_deref()).map(String::from);
+
+    let file = File::open(&canon_file)
+        .map_err(|err| ProjectFileError::io(format!("打开文件失败: {err}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|err| ProjectFileError::io(format!("读取文件元数据失败: {err}")))?;
+    if !meta.is_file() {
+        return Err(ProjectFileError::bad_request(format!(
+            "目标路径不是有效文件: {rel_path}"
+        )));
+    }
+    let size = meta.len();
+
+    let mut buf = Vec::with_capacity(size.min(MAX_TEXT_BYTES as u64) as usize);
+    file.take(MAX_TEXT_BYTES as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| ProjectFileError::io(format!("读取文件失败: {err}")))?;
+
+    let prefix_len = buf.len().min(BINARY_CHECK_BYTES);
+    if buf[..prefix_len].contains(&0) || buf[prefix_len..].contains(&0) {
+        return Ok(WorkspaceFileContent {
+            path: rel_posix,
+            name,
+            size,
+            is_binary: true,
+            is_image: false,
+            truncated: false,
+            content: None,
+            media_type,
+            image_data: None,
+            language: None,
+        });
+    }
+
+    let exceeds_limit = size > MAX_TEXT_BYTES as u64;
+    let (content, truncated) = match std::str::from_utf8(&buf) {
+        Ok(text) => (Some(text.to_string()), exceeds_limit),
+        Err(err) => {
+            if err.error_len().is_none() && size > buf.len() as u64 {
+                let valid = std::str::from_utf8(&buf[..err.valid_up_to()])
+                    .map_err(|e| ProjectFileError::io(e.to_string()))?;
+                (Some(valid.to_string()), true)
+            } else {
+                return Ok(WorkspaceFileContent {
+                    path: rel_posix,
+                    name,
+                    size,
+                    is_binary: true,
+                    is_image: false,
+                    truncated: false,
+                    content: None,
+                    media_type,
+                    image_data: None,
+                    language: None,
+                });
+            }
+        }
+    };
+
+    Ok(WorkspaceFileContent {
+        path: rel_posix,
+        name,
+        size,
+        is_binary: false,
+        is_image: false,
+        truncated,
+        content,
+        media_type,
+        image_data: None,
+        language,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_workspace(label: &str) -> PathBuf {
+        let unique = format!(
+            "helm-project-files-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let dir = std::env::temp_dir().join(unique);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
 
     #[test]
     fn rejects_non_image_extensions() {
@@ -122,8 +612,7 @@ mod tests {
 
     #[test]
     fn inspect_file_infers_kinds_and_rejects_directories() {
-        let dir = std::env::temp_dir().join(format!("claude-helm-files-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let dir = temp_workspace("inspect");
         assert!(inspect_file(&dir).is_err());
 
         let png = dir.join("shot.PNG");
@@ -150,5 +639,194 @@ mod tests {
         assert_eq!(inspect_file(&bin).unwrap().file_kind, "file");
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_absolute_paths() {
+        let root = temp_workspace("security");
+        let outside = temp_workspace("outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(outside.join("secret.txt"), b"top secret").unwrap();
+
+        assert!(list_workspace_dir(&root, "../outside", true).is_err());
+        assert!(list_workspace_dir(&root, "src/../../outside", true).is_err());
+        assert!(list_workspace_dir(&root, "/etc", true).is_err());
+
+        assert!(read_workspace_file(&root, "../outside/secret.txt").is_err());
+        assert!(read_workspace_file(&root, "/etc/passwd").is_err());
+        assert!(read_workspace_file(&root, "").is_err());
+        assert!(read_workspace_file(&root, ".").is_err());
+        assert!(read_workspace_file(&root, "src").is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, root.join("escape_dir")).unwrap();
+            std::os::unix::fs::symlink(outside.join("secret.txt"), root.join("escape_file.txt"))
+                .unwrap();
+            std::os::unix::fs::symlink(root.join("src"), root.join("internal_src")).unwrap();
+
+            assert!(list_workspace_dir(&root, "escape_dir", true).is_err());
+            assert!(read_workspace_file(&root, "escape_file.txt").is_err());
+
+            let listed = list_workspace_dir(&root, "", true).unwrap();
+            let names: Vec<&str> = listed.iter().map(|e| e.name.as_str()).collect();
+            assert!(!names.contains(&"escape_dir"));
+            assert!(!names.contains(&"escape_file.txt"));
+            assert!(names.contains(&"internal_src"));
+
+            let internal_entries = list_workspace_dir(&root, "internal_src", true).unwrap();
+            assert_eq!(internal_entries.len(), 1);
+            assert_eq!(internal_entries[0].path, "internal_src/main.rs");
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
+    }
+
+    #[test]
+    fn list_workspace_dir_filters_hidden_and_sorts_dirs_first() {
+        let root = temp_workspace("list-dir");
+        fs::create_dir_all(root.join(".git/objects")).unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::create_dir_all(root.join("zeta")).unwrap();
+        fs::create_dir_all(root.join("Alpha")).unwrap();
+        fs::write(root.join(".gitignore"), b"target/\n").unwrap();
+        fs::write(root.join("readme.md"), b"# Helm").unwrap();
+        fs::write(root.join("App.tsx"), b"export {}").unwrap();
+
+        let visible = list_workspace_dir(&root, "", false).unwrap();
+        let visible_names: Vec<(&str, bool)> =
+            visible.iter().map(|e| (e.name.as_str(), e.is_dir)).collect();
+        assert_eq!(
+            visible_names,
+            vec![
+                ("Alpha", true),
+                ("zeta", true),
+                ("App.tsx", false),
+                ("readme.md", false),
+            ]
+        );
+        assert!(visible[0].size.is_none());
+        assert_eq!(visible[2].size, Some(9));
+
+        let with_hidden = list_workspace_dir(&root, "", true).unwrap();
+        let hidden_names: Vec<&str> = with_hidden.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            hidden_names,
+            vec![".claude", "Alpha", "zeta", ".gitignore", "App.tsx", "readme.md"]
+        );
+        assert!(with_hidden[0].is_hidden);
+        assert!(with_hidden[3].is_hidden);
+        assert!(!with_hidden[1].is_hidden);
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn search_workspace_files_respects_gitignore_hidden_and_skips_git() {
+        let root = temp_workspace("search");
+        fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        fs::write(root.join(".git/HEAD"), b"ref: refs/heads/main\n").unwrap();
+        fs::write(root.join(".gitignore"), b"ignored_dir/\n*.log\n").unwrap();
+        fs::create_dir_all(root.join("ignored_dir")).unwrap();
+        fs::write(root.join("ignored_dir/secret.ts"), b"export {}").unwrap();
+        fs::write(root.join("debug.log"), b"log").unwrap();
+        fs::create_dir_all(root.join(".claude")).unwrap();
+        fs::write(root.join(".claude/settings.json"), b"{}").unwrap();
+        fs::create_dir_all(root.join("src/bridge")).unwrap();
+        fs::write(root.join("src/bridge/types.ts"), b"export {}").unwrap();
+        fs::write(root.join("src/App.tsx"), b"export {}").unwrap();
+
+        let no_hidden = search_workspace_files(&root, "ts", false).unwrap();
+        let no_hidden_paths: Vec<&str> = no_hidden.iter().map(|e| e.path.as_str()).collect();
+        assert!(no_hidden_paths.contains(&"src/bridge/types.ts"));
+        assert!(no_hidden_paths.contains(&"src/App.tsx"));
+        assert!(!no_hidden_paths.contains(&"ignored_dir/secret.ts"));
+
+        let no_hidden_settings = search_workspace_files(&root, "settings", false).unwrap();
+        assert!(no_hidden_settings.is_empty());
+
+        let with_hidden = search_workspace_files(&root, "settings", true).unwrap();
+        assert_eq!(with_hidden.len(), 1);
+        assert_eq!(with_hidden[0].path, ".claude/settings.json");
+        assert!(with_hidden[0].is_hidden);
+
+        let git_internals = search_workspace_files(&root, "HEAD", true).unwrap();
+        assert!(git_internals.is_empty());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn read_workspace_file_handles_text_truncation_binary_and_images() {
+        let root = temp_workspace("read-file");
+        fs::create_dir_all(root.join("src")).unwrap();
+
+        fs::write(root.join("src/main.rs"), b"fn main() {}\n").unwrap();
+        let rust_file = read_workspace_file(&root, "src/main.rs").unwrap();
+        assert!(!rust_file.is_binary);
+        assert!(!rust_file.is_image);
+        assert!(!rust_file.truncated);
+        assert_eq!(rust_file.language.as_deref(), Some("rust"));
+        assert_eq!(rust_file.content.as_deref(), Some("fn main() {}\n"));
+
+        // Truncate multi-byte UTF-8 safely at <= 512 KB boundary without falsely marking binary.
+        let large_utf8 = "中".repeat(200_000); // 600,000 bytes
+        fs::write(root.join("large.md"), large_utf8.as_bytes()).unwrap();
+        let large_file = read_workspace_file(&root, "large.md").unwrap();
+        assert!(!large_file.is_binary);
+        assert!(large_file.truncated);
+        assert_eq!(large_file.language.as_deref(), Some("markdown"));
+        assert_eq!(large_file.size, 600_000);
+        let content = large_file.content.unwrap();
+        assert!(content.len() <= MAX_TEXT_BYTES);
+        assert!(content.chars().all(|c| c == '中'));
+
+        // Binary with NUL byte and binary with invalid UTF-8
+        fs::write(root.join("bin.dat"), b"abc\0def").unwrap();
+        let bin_file = read_workspace_file(&root, "bin.dat").unwrap();
+        assert!(bin_file.is_binary);
+        assert!(!bin_file.is_image);
+        assert!(bin_file.content.is_none());
+
+        fs::write(root.join("invalid.txt"), &[0xFF, 0xFE, 0x80]).unwrap();
+        let invalid_utf8 = read_workspace_file(&root, "invalid.txt").unwrap();
+        assert!(invalid_utf8.is_binary);
+        assert!(invalid_utf8.content.is_none());
+
+        // Raster image <= 5 MB
+        fs::write(root.join("logo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+        let img = read_workspace_file(&root, "logo.png").unwrap();
+        assert!(img.is_image);
+        assert!(!img.is_binary);
+        assert_eq!(img.media_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            img.image_data.as_deref(),
+            Some(STANDARD.encode(b"\x89PNG\r\n\x1a\n").as_str())
+        );
+        assert!(img.content.is_none());
+
+        // Oversized raster image > 5 MB
+        let big_img_path = root.join("huge.jpg");
+        let big_img_file = File::create(&big_img_path).unwrap();
+        big_img_file.set_len(MAX_IMAGE_BYTES + 1).unwrap();
+        let big_img = read_workspace_file(&root, "huge.jpg").unwrap();
+        assert!(big_img.is_image);
+        assert!(big_img.is_binary);
+        assert_eq!(big_img.media_type.as_deref(), Some("image/jpeg"));
+        assert!(big_img.image_data.is_none());
+        assert!(big_img.content.is_none());
+
+        // SVG keeps text content + image/svg+xml media type
+        fs::write(root.join("mark.svg"), b"<svg/>").unwrap();
+        let svg = read_workspace_file(&root, "mark.svg").unwrap();
+        assert!(!svg.is_image);
+        assert!(!svg.is_binary);
+        assert_eq!(svg.media_type.as_deref(), Some("image/svg+xml"));
+        assert_eq!(svg.language.as_deref(), Some("xml"));
+        assert_eq!(svg.content.as_deref(), Some("<svg/>"));
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

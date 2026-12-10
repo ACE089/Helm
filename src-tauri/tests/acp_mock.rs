@@ -42,6 +42,7 @@ impl Harness {
             cwd: std::env::temp_dir(),
             resume_session_id: resume.map(str::to_string),
             resume_without_replay: false,
+            dangerously_skip_permissions: false,
             initial_config,
         }, &self.launch).await.unwrap();
     }
@@ -76,7 +77,7 @@ async fn fork_and_resume_without_replay() {
     assert_ne!(fork, "source-session");
     h.manager.start(AcpStartArgs {
         tab_id: "tab".into(), cwd: std::env::temp_dir(), resume_session_id: Some(fork),
-        resume_without_replay: true, initial_config: vec![],
+        resume_without_replay: true, dangerously_skip_permissions: false, initial_config: vec![],
     }, &h.launch).await.unwrap();
     let (ready_index, ready) = h.ready().await;
     assert!(matches!(ready, SessionEvent::AcpReady { loaded: false, .. }));

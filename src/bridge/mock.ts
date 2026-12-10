@@ -18,6 +18,7 @@ import type {
   GitFileStatus,
   GitSyncResult,
   GuardStatus,
+  HunkPatchSpec,
   InitResponse,
   PermissionDecision,
   ProviderProfile,
@@ -29,6 +30,10 @@ import type {
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
+  TreeDiffFile,
+  TreeDiffFiles,
+  TreeFileDiff,
+  TreeRestoreResult,
   WorktreeCandidates,
   WorktreeCreateArgs,
   WorktreeCreateResult,
@@ -36,7 +41,10 @@ import type {
   WorktreeRemoveResult,
   WorktreeRepoInfo,
   WorktreeRepoStatus,
+  WorkspaceFileContent,
+  WorkspaceFileEntry,
   WorkspaceGitSnapshot,
+  WorkspaceTreeCapture,
 } from "./types";
 
 const TURN_DELAY_MS = 70;
@@ -308,6 +316,530 @@ function inferFileMeta(path: string): FileMeta {
     isImage: ext in imageMedia,
     mediaType: imageMedia[ext] ?? null,
     fileKind,
+  };
+}
+
+interface MockWorkspaceFileSpec {
+  path: string;
+  content?: string;
+  isBinary?: boolean;
+  isImage?: boolean;
+  mediaType?: string | null;
+  imageData?: string | null;
+  size?: number;
+  language?: string | null;
+}
+
+const MOCK_PREVIEW_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
+
+const MOCK_WORKSPACE_FILES: MockWorkspaceFileSpec[] = [
+  {
+    path: ".claude/settings.json",
+    content: JSON.stringify(
+      {
+        permissions: {
+          allow: ["Read", "Glob", "Grep"],
+        },
+        env: {
+          ANTHROPIC_MODEL: "claude-sonnet-4-5",
+        },
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    path: ".gitignore",
+    content: ["node_modules/", "dist/", "src-tauri/target/", "*.log", ".DS_Store"].join("\n"),
+  },
+  {
+    path: ".DS_Store",
+    isBinary: true,
+    size: 6148,
+  },
+  {
+    path: "order-core/package.json",
+    content: JSON.stringify(
+      {
+        name: "@demo/order-core",
+        version: "1.4.0",
+        type: "module",
+        scripts: {
+          test: "vitest run",
+          typecheck: "tsc --noEmit",
+        },
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    path: "order-core/order-service/src/order/types.ts",
+    content: [
+      "export interface OrderItem {",
+      "  sku: string;",
+      "  quantity: number;",
+      "  unitPriceCents: number;",
+      "}",
+      "",
+      "export interface OrderRequest {",
+      "  customerId: string;",
+      "  warehouseId: string;",
+      "  currency: string;",
+      "  amountCents: number;",
+      "  items: OrderItem[];",
+      "}",
+      "",
+      "export interface OrderReceipt {",
+      "  orderId: string;",
+      "  accepted: boolean;",
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "order-core/order-service/src/order/validator.ts",
+    content: [
+      'import type { OrderRequest } from "./types";',
+      "",
+      "export class OrderValidationError extends Error {}",
+      "",
+      "export function validateOrderRequest(req: OrderRequest): void {",
+      "  if (req.amountCents <= 0) {",
+      '    throw new OrderValidationError("amount must be positive");',
+      "  }",
+      "  if (!req.currency) {",
+      '    throw new OrderValidationError("currency is required");',
+      "  }",
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "order-core/order-service/src/order/placement.ts",
+    content: [
+      'import type { OrderReceipt, OrderRequest } from "./types";',
+      'import { validateOrderRequest } from "./validator";',
+      "",
+      "export async function placeOrder(",
+      "  req: OrderRequest,",
+      "  deps: { reserve: (req: OrderRequest) => Promise<string> },",
+      "): Promise<OrderReceipt> {",
+      "  validateOrderRequest(req);",
+      "  const orderId = await deps.reserve(req);",
+      "  return { orderId, accepted: true };",
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "order-core/order-service/tests/placement.test.ts",
+    content: [
+      'import { describe, expect, it } from "vitest";',
+      'import { placeOrder } from "../src/order/placement";',
+      "",
+      'describe("placeOrder", () => {',
+      '  it("rejects orders with non-positive amounts", async () => {',
+      "    await expect(",
+      "      placeOrder(",
+      '        { customerId: "c1", warehouseId: "w1", currency: "USD", amountCents: 0, items: [] },',
+      "        { reserve: async () => 'ord-1' },",
+      "      ),",
+      '    ).rejects.toThrow("amount must be positive");',
+      "  });",
+      "});",
+    ].join("\n"),
+  },
+  {
+    path: "payment-gateway/gateway-adapter/internal/refund/client.go",
+    content: [
+      "package refund",
+      "",
+      "type Client struct {",
+      "\tEndpoint string",
+      "}",
+      "",
+      "func (c *Client) Refund(chargeID string, amountCents int64) error {",
+      "\t_ = chargeID",
+      "\t_ = amountCents",
+      "\treturn nil",
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "payment-gateway/gateway-adapter/config/application-prod.yml",
+    content: [
+      "payment:",
+      "  stripe:",
+      "    timeout-ms: 5000",
+      "    max-retries: 2",
+      "    webhook-tolerance-sec: 300",
+    ].join("\n"),
+  },
+  {
+    path: "src/App.tsx",
+    content: [
+      'import { useState } from "react";',
+      "",
+      "export function App() {",
+      "  const [count, setCount] = useState(0);",
+      "  return (",
+      '    <main className="p-6">',
+      '      <h1 className="text-lg font-semibold">Helm Workspace</h1>',
+      "      <button onClick={() => setCount((c) => c + 1)}>Count: {count}</button>",
+      "    </main>",
+      "  );",
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "src/main.tsx",
+    content: [
+      'import { StrictMode } from "react";',
+      'import { createRoot } from "react-dom/client";',
+      'import { App } from "./App";',
+      "",
+      'createRoot(document.getElementById("root")!).render(',
+      "  <StrictMode>",
+      "    <App />",
+      "  </StrictMode>,",
+      ");",
+    ].join("\n"),
+  },
+  {
+    path: "src/chat/reducer.ts",
+    content: [
+      "export interface ChatState {",
+      "  running: boolean;",
+      "  turns: number;",
+      "}",
+      "",
+      'export type ChatAction = { type: "start" } | { type: "finish" };',
+      "",
+      "export function chatReducer(state: ChatState, action: ChatAction): ChatState {",
+      '  if (action.type === "start") return { ...state, running: true };',
+      '  return { running: false, turns: state.turns + 1 };',
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "src-tauri/src/lib.rs",
+    content: [
+      "pub fn run() {",
+      '    println!("Helm backend ready");',
+      "}",
+    ].join("\n"),
+  },
+  {
+    path: "assets/preview.png",
+    isImage: true,
+    mediaType: "image/png",
+    imageData: MOCK_PREVIEW_PNG_BASE64,
+    size: 89,
+  },
+  {
+    path: "assets/logo.svg",
+    mediaType: "image/svg+xml",
+    language: "xml",
+    content: [
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">',
+      '  <rect width="64" height="64" rx="16" fill="#18181b" />',
+      '  <path d="M18 44L32 16L46 44" stroke="#60a5fa" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />',
+      "</svg>",
+    ].join("\n"),
+  },
+  {
+    path: "assets/archive.bin",
+    isBinary: true,
+    size: 4096,
+  },
+  {
+    path: "README.md",
+    content: [
+      "# Workspace Preview",
+      "",
+      "这是一个用于浏览与调试工作区文件树的示例项目。",
+      "",
+      "## 结构说明",
+      "",
+      "- `order-core/`：订单校验与下单核心服务（TypeScript）",
+      "- `payment-gateway/`：退款网关适配与生产配置（Go / YAML）",
+      "- `src/`：前端界面与状态归约器（React / TypeScript）",
+      "- `assets/`：图标与示例图片资源",
+      "",
+      "```ts",
+      'const greeting = "Hello from Helm";',
+      "console.log(greeting);",
+      "```",
+    ].join("\n"),
+  },
+  {
+    path: "package.json",
+    content: JSON.stringify(
+      {
+        name: "demo-workspace",
+        private: true,
+        scripts: {
+          dev: "vite",
+          test: "vitest run",
+        },
+      },
+      null,
+      2,
+    ),
+  },
+  {
+    path: "Cargo.toml",
+    content: [
+      "[package]",
+      'name = "helm"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+    ].join("\n"),
+  },
+];
+
+function normalizeMockRelPath(raw: string, allowEmpty: boolean): string {
+  if (raw.includes("\0")) {
+    throw { code: "bad_request", message: `非法路径: ${raw}` };
+  }
+  if (allowEmpty && (raw === "" || raw === ".")) {
+    return "";
+  }
+  if (raw.startsWith("/") || raw.startsWith("\\")) {
+    throw { code: "bad_request", message: `不允许绝对路径: ${raw}` };
+  }
+  const parts: string[] = [];
+  for (const segment of raw.replace(/\\/g, "/").split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      throw { code: "bad_request", message: `路径越界: ${raw}` };
+    }
+    parts.push(segment);
+  }
+  if (parts.length === 0) {
+    if (allowEmpty) return "";
+    throw { code: "bad_request", message: `无效相对路径: ${raw}` };
+  }
+  return parts.join("/");
+}
+
+function inferMockLanguage(path: string): string | null {
+  const name = path.split("/").pop() ?? path;
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+  const byExt: Record<string, string> = {
+    ts: "typescript",
+    mts: "typescript",
+    cts: "typescript",
+    tsx: "tsx",
+    js: "javascript",
+    mjs: "javascript",
+    cjs: "javascript",
+    jsx: "jsx",
+    rs: "rust",
+    py: "python",
+    go: "go",
+    java: "java",
+    kt: "kotlin",
+    swift: "swift",
+    c: "c",
+    h: "c",
+    cpp: "cpp",
+    hpp: "cpp",
+    cs: "csharp",
+    rb: "ruby",
+    php: "php",
+    json: "json",
+    jsonc: "json",
+    md: "markdown",
+    mdx: "markdown",
+    css: "css",
+    scss: "scss",
+    html: "html",
+    xml: "xml",
+    svg: "xml",
+    toml: "toml",
+    yaml: "yaml",
+    yml: "yaml",
+    sh: "bash",
+    zsh: "bash",
+    sql: "sql",
+  };
+  if (ext && ext in byExt) return byExt[ext];
+  const lower = name.toLowerCase();
+  if (lower === "dockerfile") return "dockerfile";
+  if (lower === "makefile" || lower === "gnumakefile") return "makefile";
+  return null;
+}
+
+function utf8ByteLength(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
+
+function sortWorkspaceEntries(entries: WorkspaceFileEntry[]): WorkspaceFileEntry[] {
+  return entries.sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    const lowerCmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
+    if (lowerCmp !== 0) return lowerCmp;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function mockListWorkspaceDir(relDir: string, showHidden: boolean): WorkspaceFileEntry[] {
+  const cleanDir = normalizeMockRelPath(relDir, true);
+  if (cleanDir && MOCK_WORKSPACE_FILES.some((f) => f.path === cleanDir)) {
+    throw { code: "bad_request", message: `目标路径不是有效目录: ${relDir}` };
+  }
+  const prefix = cleanDir ? `${cleanDir}/` : "";
+  const entries = new Map<string, WorkspaceFileEntry>();
+
+  for (const file of MOCK_WORKSPACE_FILES) {
+    if (prefix && !file.path.startsWith(prefix)) continue;
+    const rest = prefix ? file.path.slice(prefix.length) : file.path;
+    if (!rest) continue;
+    const slashIdx = rest.indexOf("/");
+    const name = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+    if (!name || name === ".git") continue;
+    const isHidden = name.startsWith(".");
+    if (!showHidden && isHidden) continue;
+
+    const isDir = slashIdx >= 0;
+    const entryPath = prefix ? `${prefix}${name}` : name;
+    if (!entries.has(entryPath)) {
+      const size = isDir
+        ? null
+        : (file.size ?? (file.content !== undefined ? utf8ByteLength(file.content) : 0));
+      entries.set(entryPath, {
+        name,
+        path: entryPath,
+        isDir,
+        size,
+        isHidden,
+      });
+    }
+  }
+
+  if (cleanDir && entries.size === 0) {
+    const hasHiddenDirChild = MOCK_WORKSPACE_FILES.some((f) => f.path.startsWith(prefix));
+    if (!hasHiddenDirChild) {
+      throw { code: "bad_request", message: `路径不存在: ${relDir}` };
+    }
+  }
+
+  return sortWorkspaceEntries(Array.from(entries.values()));
+}
+
+function mockSearchWorkspaceFiles(query: string, showHidden: boolean): WorkspaceFileEntry[] {
+  const needle = query.trim().toLowerCase();
+  const seenDirs = new Set<string>();
+  const allEntries: WorkspaceFileEntry[] = [];
+
+  for (const file of MOCK_WORKSPACE_FILES) {
+    const parts = file.path.split("/");
+    for (let i = 1; i < parts.length; i += 1) {
+      const dirPath = parts.slice(0, i).join("/");
+      if (!seenDirs.has(dirPath)) {
+        seenDirs.add(dirPath);
+        const dirName = parts[i - 1];
+        const isHidden = parts.slice(0, i).some((seg) => seg.startsWith("."));
+        allEntries.push({
+          name: dirName,
+          path: dirPath,
+          isDir: true,
+          size: null,
+          isHidden,
+        });
+      }
+    }
+    const name = parts[parts.length - 1];
+    const isHidden = parts.some((seg) => seg.startsWith("."));
+    const size = file.size ?? (file.content !== undefined ? utf8ByteLength(file.content) : 0);
+    allEntries.push({
+      name,
+      path: file.path,
+      isDir: false,
+      size,
+      isHidden,
+    });
+  }
+
+  const matched = allEntries
+    .filter((entry) => {
+      if (!showHidden && entry.isHidden) return false;
+      if (!needle) return true;
+      return entry.path.toLowerCase().includes(needle);
+    })
+    .map((entry) => {
+      const nameLower = entry.name.toLowerCase();
+      const relLower = entry.path.toLowerCase();
+      const tier = !needle || nameLower === needle ? 0 : nameLower.startsWith(needle) ? 1 : nameLower.includes(needle) ? 2 : 3;
+      const depth = entry.path.split("/").length - 1;
+      return { entry, tier, depth, relLower };
+    })
+    .sort((a, b) => {
+      if (a.tier !== b.tier) return a.tier - b.tier;
+      if (a.entry.isDir !== b.entry.isDir) return a.entry.isDir ? 1 : -1;
+      if (a.depth !== b.depth) return a.depth - b.depth;
+      return a.relLower.localeCompare(b.relLower);
+    })
+    .slice(0, 200)
+    .map((item) => item.entry);
+
+  return matched;
+}
+
+function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
+  const cleanPath = normalizeMockRelPath(relPath, false);
+  const file = MOCK_WORKSPACE_FILES.find((f) => f.path === cleanPath);
+  if (!file) {
+    const isDir = MOCK_WORKSPACE_FILES.some((f) => f.path.startsWith(`${cleanPath}/`));
+    if (isDir) {
+      throw { code: "bad_request", message: `目标路径不是有效文件: ${relPath}` };
+    }
+    throw { code: "bad_request", message: `路径不存在: ${relPath}` };
+  }
+
+  const name = cleanPath.split("/").pop() ?? cleanPath;
+  if (file.isImage) {
+    return {
+      path: cleanPath,
+      name,
+      size: file.size ?? 0,
+      isBinary: !file.imageData,
+      isImage: true,
+      truncated: false,
+      content: null,
+      mediaType: file.mediaType ?? null,
+      imageData: file.imageData ?? null,
+      language: null,
+    };
+  }
+  if (file.isBinary) {
+    return {
+      path: cleanPath,
+      name,
+      size: file.size ?? 0,
+      isBinary: true,
+      isImage: false,
+      truncated: false,
+      content: null,
+      mediaType: file.mediaType ?? null,
+      imageData: null,
+      language: null,
+    };
+  }
+
+  const content = file.content ?? "";
+  return {
+    path: cleanPath,
+    name,
+    size: file.size ?? utf8ByteLength(content),
+    isBinary: false,
+    isImage: false,
+    truncated: false,
+    content,
+    mediaType: file.mediaType ?? null,
+    imageData: null,
+    language: file.language !== undefined ? file.language : inferMockLanguage(cleanPath),
   };
 }
 
@@ -679,6 +1211,7 @@ export function createMockBridge(scenario: string): Bridge {
     generation: number;
     active: boolean;
     sessionId: string;
+    dangerouslySkipPermissions?: boolean;
     permission?: { id: string; resolve: (value: string | null) => void };
   }
   const acpRuns = new Map<string, MockAcpState>();
@@ -1677,6 +2210,11 @@ export function createMockBridge(scenario: string): Bridge {
 
   return {
     harnessStatus: async (harness) => ({ id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" }),
+    harnessModels: async () => [
+      { id: "gemini-neon", name: "Gemini 4 Neon", thoughtLevels: ["low", "medium", "high", "xhigh"] },
+      { id: "gemini-carbon", name: "Gemini 4 Carbon", thoughtLevels: ["low", "medium", "high"] },
+      { id: "claude-sonnet", name: "Claude Sonnet 5.5", thoughtLevels: ["low", "medium", "high"] },
+    ],
     acpStart: async (args) => {
       const config = acpOptions().map((option) => {
         const choice = args.initialConfig.find((item) => item.configId === option.id && option.options.some((candidate) => candidate.value === item.value));
@@ -1684,7 +2222,7 @@ export function createMockBridge(scenario: string): Bridge {
       });
       const sessionId = args.resumeSessionId ?? `agy-${args.tabId}`;
       if (!acpHistories.has(sessionId)) acpHistories.set(sessionId, []);
-      const state: MockAcpState = { ready: Promise.resolve(), config, generation: 0, active: false, sessionId };
+      const state: MockAcpState = { ready: Promise.resolve(), config, generation: 0, active: false, sessionId, dangerouslySkipPermissions: Boolean(args.dangerouslySkipPermissions) };
       acpRuns.set(args.tabId, state);
       state.ready = (async () => {
         if (args.resumeSessionId && !args.resumeWithoutReplay) {
@@ -1728,14 +2266,18 @@ export function createMockBridge(scenario: string): Bridge {
           acpUpdate(tabId, { sessionUpdate: "tool_call", ...call });
           await delay(130);
           if (!current()) return;
-          const requestId = `acp-perm-${++acpPermissionSeq}`;
-          const decision = new Promise<string | null>((resolve) => { state.permission = { id: requestId, resolve }; });
-          emit(tabId, { kind: "acp_permission", requestId, toolCall: call, options: [
-            { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" },
-          ] });
-          const selected = await decision;
-          if (!current()) return;
-          acpUpdate(tabId, { sessionUpdate: "tool_call_update", ...call, status: selected === "allow" ? "completed" : "failed", rawOutput: selected === "allow" ? "完成" : "user denied permission" });
+          if (state.dangerouslySkipPermissions) {
+            acpUpdate(tabId, { sessionUpdate: "tool_call_update", ...call, status: "completed", rawOutput: "完成" });
+          } else {
+            const requestId = `acp-perm-${++acpPermissionSeq}`;
+            const decision = new Promise<string | null>((resolve) => { state.permission = { id: requestId, resolve }; });
+            emit(tabId, { kind: "acp_permission", requestId, toolCall: call, options: [
+              { optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "deny", name: "Deny", kind: "reject_once" },
+            ] });
+            const selected = await decision;
+            if (!current()) return;
+            acpUpdate(tabId, { sessionUpdate: "tool_call_update", ...call, status: selected === "allow" ? "completed" : "failed", rawOutput: selected === "allow" ? "完成" : "user denied permission" });
+          }
         }
         await delay(130);
         if (!current()) return;
@@ -2041,6 +2583,9 @@ export function createMockBridge(scenario: string): Bridge {
     listExtensions: async () => sampleExtensions,
     inspectFile: async (path) => inferFileMeta(path),
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
+    listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
+    searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
+    readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
     readImageFile: async () => {
       throw { code: "bad_request", message: "浏览器预览不支持读取本地图片" };
     },
@@ -2300,5 +2845,217 @@ export function createMockBridge(scenario: string): Bridge {
       await delay(300);
       return { removedDir: true, warnings: [] };
     },
+    // Review snapshots in the browser preview: trees are numbered copies of a tiny in-memory file
+    // system, so the capture → diff → restore flow can be exercised without git.
+    reviewCaptureTrees: async (cwd: string): Promise<WorkspaceTreeCapture> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      return {
+        cwd,
+        repos: repos.map((repo) => ({ ...captureMockTree(repo.relPath), error: null })),
+        capturedAtMs: Date.now(),
+      };
+    },
+    reviewTreeDiffFiles: async (_cwd, repoRelPath, baseTree, targetTree): Promise<TreeDiffFiles> => {
+      const target = targetTree ?? captureMockTree(repoRelPath).tree ?? "empty";
+      const before = mockTrees.get(baseTree);
+      const after = mockTrees.get(target);
+      const files: TreeDiffFile[] = [];
+      if (before && after) {
+        for (const [path, content] of after) {
+          if (before.get(path) === content) continue;
+          const lines = lineDiff(before.get(path) ?? "", content);
+          files.push({
+            path,
+            oldPath: null,
+            status: before.has(path) ? "modified" : "added",
+            additions: lines.filter((line) => line.type === "add").length,
+            deletions: lines.filter((line) => line.type === "del").length,
+            isBinary: false,
+          });
+        }
+        for (const path of before.keys()) {
+          if (!after.has(path)) {
+            files.push({ path, oldPath: null, status: "deleted", additions: 0, deletions: null, isBinary: false });
+          }
+        }
+      }
+      return { repoRelPath, baseTree, targetTree: target, files, truncated: false };
+    },
+    reviewTreeFileDiff: async (_cwd, repoRelPath, baseTree, targetTree, filePath, oldPath) => {
+      const target = targetTree ?? captureMockTree(repoRelPath).tree ?? "empty";
+      const before = mockTrees.get(baseTree)?.get(filePath) ?? null;
+      const after = mockTrees.get(target)?.get(filePath) ?? null;
+      return buildMockTreeFileDiff(repoRelPath, target, filePath, oldPath ?? null, before, after);
+    },
+    reviewApplyHunk: async (_cwd, workspaceRelPath, patch: HunkPatchSpec) => {
+      const key = workspaceRelPath.replace(/^\.?\//, "");
+      const current = mockWorktreeFiles.get(key);
+      if (current === undefined) {
+        return { ok: false, code: "io_error", message: `浏览器预览中没有文件 ${workspaceRelPath}`, appliedAtLine: null, nearby: null };
+      }
+      const eol = current.includes("\r\n") ? "\r\n" : "\n";
+      const lines = current.split(/\r?\n/);
+      const hit = findMockLineRun(lines, patch.find, patch.hintLine ?? null);
+      if (!hit) {
+        const start = Math.max(1, Math.min(lines.length, (patch.hintLine ?? 1) - 3));
+        return {
+          ok: false,
+          code: hit === null ? "not_found" : "ambiguous",
+          message: "当前文件中找不到这一块的原始内容",
+          appliedAtLine: null,
+          nearby: { startLine: start, lines: lines.slice(start - 1, start + 9) },
+        };
+      }
+      lines.splice(hit - 1, patch.find.length, ...patch.replace);
+      mockWorktreeFiles.set(key, lines.join(eol));
+      bumpMockRepoEntry(key);
+      return { ok: true, code: "applied", message: "已应用", appliedAtLine: hit, nearby: null };
+    },
+    reviewRestoreTree: async (
+      _cwd,
+      repoRelPath,
+      targetTree,
+      files,
+      excludedPaths,
+    ): Promise<TreeRestoreResult> => {
+      const safety = captureMockTree(repoRelPath).tree;
+      const target = mockTrees.get(targetTree);
+      if (!target) {
+        return { ok: false, message: "快照已不存在", repoRelPath, safetyTree: safety, restored: [], removed: [], skipped: [] };
+      }
+      const current = captureMockTree(repoRelPath).tree ?? "";
+      const now = mockTrees.get(current) ?? new Map<string, string>();
+      const wanted = files ? new Set(files) : null;
+      const excluded = new Set(excludedPaths ?? []);
+      const restored: string[] = [];
+      const removed: string[] = [];
+      for (const [path, content] of target) {
+        if (wanted && !wanted.has(path)) continue;
+        if (now.get(path) === content) continue;
+        mockWorktreeFiles.set(joinMockPath(repoRelPath, path), content);
+        bumpMockRepoEntry(joinMockPath(repoRelPath, path));
+        restored.push(path);
+      }
+      for (const path of now.keys()) {
+        if (target.has(path) || excluded.has(path)) continue;
+        if (wanted && !wanted.has(path)) continue;
+        mockWorktreeFiles.delete(joinMockPath(repoRelPath, path));
+        removeMockRepoEntry(joinMockPath(repoRelPath, path));
+        removed.push(path);
+      }
+      return {
+        ok: true,
+        message: `已恢复 ${restored.length} 个文件，移除 ${removed.length} 个`,
+        repoRelPath,
+        safetyTree: safety,
+        restored,
+        removed,
+        skipped: [],
+      };
+    },
   };
+}
+
+// --- In-memory stand-in for git trees (browser preview only) ---
+const mockTrees = new Map<string, Map<string, string>>();
+let mockTreeSeq = 0;
+/** Working files, keyed by workspace-relative path. Seeded from the mock git entries. */
+const mockWorktreeFiles = new Map<string, string>();
+
+function joinMockPath(repoRelPath: string, path: string): string {
+  return repoRelPath === "." ? path : `${repoRelPath}/${path}`;
+}
+
+function captureMockTree(repoRelPath: string): { relPath: string; head: string | null; tree: string | null; excludedPaths: string[] } {
+  const prefix = repoRelPath === "." ? "" : `${repoRelPath}/`;
+  const files = new Map<string, string>();
+  for (const [path, content] of mockWorktreeFiles) {
+    if (path.startsWith(prefix)) files.set(path.slice(prefix.length), content);
+  }
+  const tree = `mock-tree-${++mockTreeSeq}`;
+  mockTrees.set(tree, files);
+  return { relPath: repoRelPath, head: null, tree, excludedPaths: [] };
+}
+
+function findMockLineRun(lines: string[], find: string[], hintLine: number | null): number | null | undefined {
+  if (find.length === 0) return undefined;
+  const matchesAt = (index: number) => {
+    for (let offset = 0; offset < find.length; offset += 1) {
+      if (lines[index + offset] !== find[offset]) return false;
+    }
+    return true;
+  };
+  const hits: number[] = [];
+  for (let index = 0; index + find.length <= lines.length; index += 1) {
+    if (matchesAt(index)) hits.push(index + 1);
+  }
+  if (hits.length === 0) return undefined;
+  if (hits.length > 1) return hintLine && hits.includes(hintLine) ? hintLine : null;
+  return hits[0];
+}
+
+function bumpMockRepoEntry(_workspaceRelPath: string): void {
+  // The mock git list is static; edits are visible in the diff views only.
+}
+
+function removeMockRepoEntry(_workspaceRelPath: string): void {
+  // See bumpMockRepoEntry.
+}
+
+function buildMockTreeFileDiff(
+  repoRelPath: string,
+  targetTree: string,
+  filePath: string,
+  _oldPath: string | null,
+  before: string | null,
+  after: string | null,
+): TreeFileDiff {
+  const lines = lineDiff(before ?? "", after ?? "");
+  const hunks: GitDiffHunk[] = lines.length
+    ? [{
+        header: "@@ -1,1 +1,1 @@",
+        sectionHeading: "",
+        oldStart: 1,
+        oldCount: before === null ? 0 : 1,
+        newStart: 1,
+        newCount: after === null ? 0 : 1,
+        lines,
+      }]
+    : [];
+  return {
+    repoRelPath,
+    filePath,
+    workspaceRelPath: joinMockPath(repoRelPath, filePath),
+    staged: false,
+    hunks,
+    additions: lines.filter((line) => line.type === "add").length,
+    deletions: lines.filter((line) => line.type === "del").length,
+    firstChangedLine: 1,
+    isBinary: false,
+    isTruncated: false,
+    rawSnippet: "",
+    targetTree,
+    status: before === null ? "added" : after === null ? "deleted" : "modified",
+  };
+}
+
+function lineDiff(before: string, after: string): GitDiffHunk["lines"] {
+  const oldLines = before.split("\n");
+  const newLines = after.split("\n");
+  const out: GitDiffHunk["lines"] = [];
+  let start = 0;
+  while (start < oldLines.length && start < newLines.length && oldLines[start] === newLines[start]) start += 1;
+  let endOld = oldLines.length;
+  let endNew = newLines.length;
+  while (endOld > start && endNew > start && oldLines[endOld - 1] === newLines[endNew - 1]) {
+    endOld -= 1;
+    endNew -= 1;
+  }
+  for (let index = start; index < endOld; index += 1) {
+    out.push({ type: "del", oldLine: index + 1, newLine: null, text: oldLines[index] });
+  }
+  for (let index = start; index < endNew; index += 1) {
+    out.push({ type: "add", oldLine: null, newLine: index + 1, text: newLines[index] });
+  }
+  return out;
 }

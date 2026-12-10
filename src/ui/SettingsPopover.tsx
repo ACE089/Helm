@@ -9,8 +9,9 @@ import {
 } from "../provider/model-catalog";
 import { relativeTime } from "../format";
 import { formatTokenSetting } from "../provider/context-window";
-import { acpOptionLabel, acpOptionValueLabel } from "../harness";
-import type { SettingsSection, ThemeMode } from "../settings";
+import { ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel } from "../harness";
+import { resolveAcpThoughtChoices } from "../chat/acp-thought";
+import type { ReviewViewMode, SettingsSection, ThemeMode } from "../settings";
 import {
   IconAlertCircle,
   IconCheck,
@@ -84,8 +85,8 @@ const SECTIONS: {
   {
     id: "general",
     label: "通用",
-    subtitle: "配置运行环境与快捷键",
-    keywords: "通用 默认运行环境 跟随最近 快捷键 general harness keyboard shortcut",
+    subtitle: "配置运行环境、改动审查视图与快捷键",
+    keywords: "通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff general harness keyboard shortcut",
     icon: (active) => <IconSliders size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
@@ -416,6 +417,31 @@ export function SettingsPopover() {
                         {([{ value: "recent", label: "跟随最近" }, { value: "claude", label: "Claude" }, { value: "antigravity", label: "Antigravity" }] as const).map((option) => (
                           <button key={option.value} type="button" onClick={() => updateSettings({ defaultHarness: option.value })}
                             className={`rounded-md px-2 py-1 text-[12px] transition-colors ${settings.defaultHarness === option.value ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}>
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  />
+                  <SettingRow
+                    title="改动 / Review 展示模式"
+                    description="按 Git 仓库分组并支持提交操作，或切换为纯文件手风琴 Diff 列表"
+                    control={
+                      <div className="flex rounded-lg border border-line bg-canvas p-0.5">
+                        {([
+                          { value: "repo", label: "Git 仓库" },
+                          { value: "files", label: "简洁文件" },
+                        ] as { value: ReviewViewMode; label: string }[]).map((option) => (
+                          <button
+                            key={option.value}
+                            type="button"
+                            onClick={() => updateSettings({ reviewViewMode: option.value })}
+                            className={`rounded-md px-2.5 py-1 text-[12px] transition-colors ${
+                              settings.reviewViewMode === option.value
+                                ? "bg-active font-medium text-ink"
+                                : "text-muted hover:bg-hover hover:text-ink"
+                            }`}
+                          >
                             {option.label}
                           </button>
                         ))}
@@ -787,24 +813,51 @@ export function SettingsPopover() {
                 <SettingCard>
                   {(catalog?.configOptions.length ?? 0) === 0 ? (
                     <div className="px-4 py-3.5 text-[12px] text-muted">发送第一条 Antigravity 消息后，这里可以设置默认模型与模式</div>
-                  ) : catalog!.configOptions.map((option) => (
-                    <SettingRow
-                      key={option.id}
-                      title={acpOptionLabel(option)}
-                      control={
-                        <SettingSelect value={defaults?.[option.id] ?? ""} onChange={(value) => setAcpDefault("antigravity", option.id, value || null)}
-                          options={[
-                            { value: "", label: "跟随 Antigravity 默认" },
-                            ...(defaults?.[option.id] && !option.options.some((value) => value.value === defaults[option.id])
-                              ? [{ value: defaults[option.id], label: defaults[option.id] }] : []),
-                            ...option.options.map((value) => ({ value: value.value, label: acpOptionValueLabel(option, value.value) })),
-                          ]} />
-                      }
-                    />
-                  ))}
+                  ) : (() => {
+                    const modelOpt = catalog!.configOptions.find((o) => (o.category ?? o.id) === "model");
+                    const selectedModel = modelOpt ? (defaults?.[modelOpt.id] || modelOpt.currentValue) : undefined;
+                    const selectedModelChoice = modelOpt?.options.find((o) => o.value === selectedModel);
+                    return catalog!.configOptions.map((option) => {
+                      const isThought = (option.category ?? option.id) === "thought_level";
+                      const isMode = (option.category ?? option.id) === "mode";
+                      const choices = isThought
+                        ? resolveAcpThoughtChoices({
+                            modelValue: selectedModel,
+                            modelName: selectedModelChoice?.name,
+                            rawThoughtOption: option,
+                            modelCapabilities: catalog?.modelCapabilities,
+                            thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
+                          })
+                        : isMode && !option.options.some((item) => item.value === ACP_TURBO_MODE)
+                          ? [...option.options, { value: ACP_TURBO_MODE, name: "全放行" }]
+                          : option.options;
+                      if (isThought && choices.length === 0) return null;
+                      const currentDefault = defaults?.[option.id] ?? "";
+                      return (
+                        <SettingRow
+                          key={option.id}
+                          title={acpOptionLabel(option)}
+                          control={
+                            <SettingSelect value={currentDefault} onChange={(value) => setAcpDefault("antigravity", option.id, value || null)}
+                              options={[
+                                { value: "", label: "跟随 Antigravity 默认" },
+                                ...(currentDefault && !choices.some((value) => value.value === currentDefault)
+                                  ? [{ value: currentDefault, label: acpOptionValueLabel(option, currentDefault) }] : []),
+                                ...choices.map((value) => ({
+                                  value: value.value,
+                                  label: value.value === ACP_TURBO_MODE
+                                    ? "全放行 (Turbo)"
+                                    : acpOptionValueLabel(option, value.value),
+                                })),
+                              ]} />
+                          }
+                        />
+                      );
+                    });
+                  })()}
                 </SettingCard>
                 {catalog && <div className="text-[11.5px] text-subtle">模型列表更新于 {relativeTime(catalog.updatedAtMs)}</div>}
-                <h3 className="text-[13px] font-medium text-muted">额度</h3>
+                <h3 className="text-[13px] font-medium text-muted">剩余额度</h3>
                 <SettingCard><div className="px-4 py-3.5">
                   <div className="mb-2 flex justify-end"><button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void useApp.getState().refreshHarnessUsage("antigravity", true)} className="rounded-md p-1 text-muted hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button></div>
                   {usage?.windows.length ? <QuotaRows windows={usage.windows} /> : null}

@@ -1,8 +1,9 @@
-import type { AcpConfigOption, ModelInfo, UiMode } from "./bridge/types";
+import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
 import type { RateLimitWindow } from "./chat/types";
 import type { HarnessId } from "./harness";
 
 export type ThemeMode = "system" | "light" | "dark";
+export type ReviewViewMode = "repo" | "files";
 
 export interface Settings {
   defaultHarness: "recent" | HarnessId;
@@ -11,6 +12,7 @@ export interface Settings {
   defaultEffort: string | null;
   theme: ThemeMode;
   promptSuggestions: boolean;
+  reviewViewMode: ReviewViewMode;
 }
 
 const SETTINGS_KEY = "claude-helm.settings";
@@ -22,9 +24,19 @@ const RECENT_MODEL_PREFS_KEY = "claude-helm.recent-model-prefs";
 const RECENT_HARNESS_KEY = "claude-helm.recent-harness";
 const HARNESS_CATALOG_KEY = "claude-helm.harness-catalog";
 const ACP_DEFAULTS_KEY = "claude-helm.acp-defaults";
+const ACP_MODEL_THOUGHTS_KEY = "claude-helm.acp-model-thoughts";
 
-export type HarnessCatalog = Partial<Record<HarnessId, { configOptions: AcpConfigOption[]; agentVersion?: string; updatedAtMs: number }>>;
+export interface HarnessCatalogEntry {
+  configOptions: AcpConfigOption[];
+  modelCapabilities?: HarnessModelCapability[];
+  thoughtLevelsByModel?: Record<string, string[]>;
+  agentVersion?: string;
+  updatedAtMs: number;
+}
+
+export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>>;
 export type AcpDefaults = Partial<Record<HarnessId, Record<string, string>>>;
+export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>>;
 
 export function loadRecentHarness(): HarnessId {
   try {
@@ -60,7 +72,30 @@ export function loadHarnessCatalog(): HarnessCatalog {
           ...(typeof option.type === "string" ? { type: option.type } : {}),
           ...(typeof option.category === "string" || option.category === null ? { category: option.category } : {}) }];
       });
-      result[id] = { configOptions: options, updatedAtMs: entry.updatedAtMs, ...(typeof entry.agentVersion === "string" ? { agentVersion: entry.agentVersion } : {}) };
+      const modelCapabilities: HarnessModelCapability[] | undefined = Array.isArray(entry.modelCapabilities)
+        ? entry.modelCapabilities.flatMap((item: unknown) => {
+            if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+            const cap = item as Record<string, unknown>;
+            if (typeof cap.id !== "string" || typeof cap.name !== "string" || !Array.isArray(cap.thoughtLevels)) return [];
+            const levels = cap.thoughtLevels.filter((v): v is string => typeof v === "string");
+            return [{ id: cap.id, name: cap.name, thoughtLevels: levels }];
+          })
+        : undefined;
+      const thoughtLevelsByModel: Record<string, string[]> | undefined =
+        entry.thoughtLevelsByModel && typeof entry.thoughtLevelsByModel === "object" && !Array.isArray(entry.thoughtLevelsByModel)
+          ? Object.fromEntries(
+              Object.entries(entry.thoughtLevelsByModel as Record<string, unknown>).flatMap(([k, v]) =>
+                Array.isArray(v) ? [[k, v.filter((lvl): lvl is string => typeof lvl === "string")]] : [],
+              ),
+            )
+          : undefined;
+      result[id] = {
+        configOptions: options,
+        updatedAtMs: entry.updatedAtMs,
+        ...(typeof entry.agentVersion === "string" ? { agentVersion: entry.agentVersion } : {}),
+        ...(modelCapabilities ? { modelCapabilities } : {}),
+        ...(thoughtLevelsByModel ? { thoughtLevelsByModel } : {}),
+      };
     }
     return result;
   } catch { return {}; }
@@ -86,6 +121,24 @@ export function loadAcpDefaults(): AcpDefaults {
 
 export function saveAcpDefaults(defaults: AcpDefaults): void {
   try { localStorage.setItem(ACP_DEFAULTS_KEY, JSON.stringify(defaults)); } catch { return; }
+}
+
+export function loadAcpModelThoughts(): AcpModelThoughts {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(ACP_MODEL_THOUGHTS_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result: AcpModelThoughts = {};
+    for (const id of ["claude", "antigravity"] as const) {
+      const entry = (raw as Record<string, unknown>)[id];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      result[id] = Object.fromEntries(Object.entries(entry).filter(([, value]) => typeof value === "string"));
+    }
+    return result;
+  } catch { return {}; }
+}
+
+export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
+  try { localStorage.setItem(ACP_MODEL_THOUGHTS_KEY, JSON.stringify(thoughts)); } catch { return; }
 }
 
 export type SidebarTab = "active" | "archived" | "projects";
@@ -158,6 +211,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultEffort: null,
   theme: "system",
   promptSuggestions: true,
+  reviewViewMode: "repo",
 };
 
 export function loadSettings(): Settings {
@@ -169,6 +223,7 @@ export function loadSettings(): Settings {
       ...DEFAULT_SETTINGS,
       ...parsed,
       defaultHarness: parsed.defaultHarness === "claude" || parsed.defaultHarness === "antigravity" ? parsed.defaultHarness : "recent",
+      reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
     };
   } catch {
     return DEFAULT_SETTINGS;

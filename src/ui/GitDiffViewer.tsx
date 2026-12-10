@@ -1,23 +1,45 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
-import type { GitFileDiff, RepoFileChange, RepoSummary } from "../bridge/types";
+import type { GitDiffHunk, GitFileDiff, RepoFileChange, RepoSummary } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
 import { buildSplitDiffRows, type SplitDiffCell, type SplitDiffRow } from "../git/split-diff";
 import {
+  attributeFileToTurns,
+  attributeHunkToTurns,
+  buildRevertHunkPatch,
+  computeDiffFingerprint,
+  computeHunkFingerprints,
+  getFileReadStatus,
+  isHunkRead,
+  normalizeReviewPath,
+  useReviewStore,
+  type HunkOverlapInfo,
+  type HunkRevertRecord,
+  type TurnAttribution,
+  type TurnRecord,
+} from "../review/store";
+import {
   IconAlertCircle,
+  IconAlertTriangle,
   IconArrowLeft,
-  IconCheckSquare,
+  IconCheck,
+  IconCheckCircle,
+  IconCircle,
   IconColumns,
   IconCopy,
   IconFileDiff,
+  IconJumpToSource,
   IconList,
   IconMaximize,
-  IconSparkles,
-  IconSquare,
   IconUndo,
   IconWrapText,
+  IconX,
 } from "./Icons";
+import { highlightDiffHunkLines, highlightSplitDiffRows } from "./syntax-highlight";
+
+const EMPTY_TURNS: TurnRecord[] = [];
+const EMPTY_REVERTS: HunkRevertRecord[] = [];
 
 export interface GitDiffViewerProps {
   cwd: string;
@@ -26,47 +48,91 @@ export interface GitDiffViewerProps {
   isWide: boolean;
   showBackButton?: boolean;
   onBack?: () => void;
+  onClose?: () => void;
+  onJumpToFile?: (line?: number) => void;
   onOpenFullscreen?: () => void;
   onAfterMutate: () => void;
   tabId: string;
-  includedInCommit?: boolean;
-  onToggleIncludeInCommit?: () => void;
+  /** Session key for review ledger lookups (provenance, read progress, hunk revert stack). */
+  sessionKey?: string;
+  /** Optional custom diff loader (historical turns, AI-only baseline, since-last-review). */
+  loadDiff?: () => Promise<GitFileDiff | null>;
+  /** Cache key that triggers reloading `loadDiff` when changed. */
+  loadDiffKey?: string;
+  /** True when viewing a historical turn snapshot (disables working-tree mutations). */
+  readOnlySnapshot?: boolean;
+  /** Source turn index when viewing a specific historical turn. */
+  sourceTurnIndex?: number | null;
+  /** Callback when user clicks a provenance pill to jump back to originating chat turn. */
+  onJumpToTurn?: (attrib: TurnAttribution) => void;
 }
 
 function SplitCell({
   cell,
+  html,
   wrap,
   className = "",
 }: {
   cell: SplitDiffCell<"context" | "del" | "add" | "empty">;
+  html?: string | null;
   wrap: boolean;
   className?: string;
 }) {
-  const color = cell.kind === "del" ? "text-danger" : cell.kind === "add" ? "text-ok" : "text-ink";
-  const background = cell.kind === "del" ? "bg-danger/10" : cell.kind === "add" ? "bg-ok/10" : cell.kind === "empty" ? "bg-surface/45" : "";
+  const signColor =
+    cell.kind === "del" ? "text-danger" : cell.kind === "add" ? "text-ok" : "text-subtle";
+  const background =
+    cell.kind === "del"
+      ? "bg-danger/10"
+      : cell.kind === "add"
+        ? "bg-ok/10"
+        : cell.kind === "empty"
+          ? "bg-surface/45"
+          : "";
+  const contentClass = `flex-1 select-text pr-2 text-ink ${
+    wrap ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"
+  }`;
+
   return (
-    <div className={`flex ${wrap ? "min-w-0" : "h-[18px] min-w-full border-b border-line/35 last:border-b-0"} ${background} ${className}`}>
+    <div
+      className={`flex ${
+        wrap ? "min-w-0" : "h-[19px] min-w-full border-b border-line/35 last:border-b-0"
+      } ${background} ${className}`}
+    >
       <div className={`shrink-0 ${wrap ? "" : "sticky left-0 z-10 bg-canvas"}`}>
         <div className={`flex h-full ${wrap ? "" : background}`}>
-          <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+          <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] tabular-nums text-subtle">
             {cell.lineNum ?? ""}
           </span>
-          <span className={`w-4 shrink-0 select-none text-center ${cell.kind === "del" || cell.kind === "add" ? color : "text-subtle"}`}>
+          <span className={`w-4 shrink-0 select-none text-center ${signColor}`}>
             {cell.kind === "del" ? "−" : cell.kind === "add" ? "+" : " "}
           </span>
         </div>
       </div>
-      <span className={`flex-1 select-text pr-2 ${wrap ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${color}`}>
-        {cell.text}
-      </span>
+      {html !== undefined && html !== null ? (
+        <span
+          className={contentClass}
+          dangerouslySetInnerHTML={{ __html: html.length > 0 ? html : "\u200B" }}
+        />
+      ) : (
+        <span className={contentClass}>{cell.text.length > 0 ? cell.text : "\u200B"}</span>
+      )}
     </div>
   );
 }
 
-function SplitHunkPanes({ rows }: { rows: SplitDiffRow[] }) {
+function SplitHunkPanes({
+  rows,
+  highlighted,
+}: {
+  rows: SplitDiffRow[];
+  highlighted: { left: (string | null)[]; right: (string | null)[] } | null;
+}) {
   const leftRef = useRef<HTMLDivElement>(null);
   const rightRef = useRef<HTMLDivElement>(null);
-  const pending = useRef<{ left: number | null; right: number | null }>({ left: null, right: null });
+  const pending = useRef<{ left: number | null; right: number | null }>({
+    left: null,
+    right: null,
+  });
 
   const syncScroll = (side: "left" | "right", source: HTMLDivElement) => {
     const expected = pending.current[side];
@@ -81,17 +147,39 @@ function SplitHunkPanes({ rows }: { rows: SplitDiffRow[] }) {
   };
 
   return (
-    <div className="grid grid-cols-2 bg-canvas font-mono text-[11.5px] leading-[1.55]">
+    <div className="hljs grid grid-cols-2 bg-canvas font-mono text-[11.5px] leading-[1.6]">
       <div className="min-w-0 border-r border-line/70">
-        <div ref={leftRef} className="overflow-x-auto" onScroll={(event) => syncScroll("left", event.currentTarget)}>
+        <div
+          ref={leftRef}
+          className="overflow-x-auto"
+          onScroll={(event) => syncScroll("left", event.currentTarget)}
+        >
           <div className="w-max min-w-full">
-            {rows.map((row, index) => <SplitCell key={index} cell={row.left} wrap={false} />)}
+            {rows.map((row, index) => (
+              <SplitCell
+                key={index}
+                cell={row.left}
+                html={highlighted?.left[index]}
+                wrap={false}
+              />
+            ))}
           </div>
         </div>
       </div>
-      <div ref={rightRef} className="min-w-0 overflow-x-auto" onScroll={(event) => syncScroll("right", event.currentTarget)}>
+      <div
+        ref={rightRef}
+        className="min-w-0 overflow-x-auto"
+        onScroll={(event) => syncScroll("right", event.currentTarget)}
+      >
         <div className="w-max min-w-full">
-          {rows.map((row, index) => <SplitCell key={index} cell={row.right} wrap={false} />)}
+          {rows.map((row, index) => (
+            <SplitCell
+              key={index}
+              cell={row.right}
+              html={highlighted?.right[index]}
+              wrap={false}
+            />
+          ))}
         </div>
       </div>
     </div>
@@ -100,10 +188,37 @@ function SplitHunkPanes({ rows }: { rows: SplitDiffRow[] }) {
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
-  if (err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string") {
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
     return (err as { message: string }).message;
   }
   return String(err);
+}
+
+function formatSectionHeading(heading: string): string {
+  const trimmed = heading.trim();
+  if (!trimmed) return "";
+  if (trimmed === "新文件（未跟踪）" || trimmed === "新文件 (未跟踪)") return "新文件";
+  return trimmed;
+}
+
+function buildRawDiffText(diff: GitFileDiff | null): string {
+  if (!diff) return "";
+  if (diff.rawSnippet.trim()) return diff.rawSnippet;
+  if (diff.hunks.length === 0) return "";
+  const parts: string[] = [];
+  for (const hunk of diff.hunks) {
+    if (hunk.header) parts.push(hunk.header);
+    for (const line of hunk.lines) {
+      const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+      parts.push(`${prefix}${line.text}`);
+    }
+  }
+  return parts.join("\n");
 }
 
 export function GitDiffViewer({
@@ -113,13 +228,41 @@ export function GitDiffViewer({
   isWide,
   showBackButton,
   onBack,
+  onClose,
+  onJumpToFile,
   onOpenFullscreen,
   onAfterMutate,
   tabId,
-  includedInCommit = true,
-  onToggleIncludeInCommit,
+  sessionKey,
+  loadDiff,
+  loadDiffKey,
+  readOnlySnapshot = false,
+  sourceTurnIndex = null,
+  onJumpToTurn,
 }: GitDiffViewerProps) {
-  const { insertTextIntoMainDraft, showToast, setReviewDiffMode, setReviewDiffWrap } = useApp.getState();
+  const { showToast, setReviewDiffMode, setReviewDiffWrap, jumpToChatTurn } =
+    useApp.getState();
+
+  const effectiveSessionKey = sessionKey || tabId;
+  const normWsPath = useMemo(
+    () => normalizeReviewPath(file.workspaceRelPath || file.path),
+    [file.workspaceRelPath, file.path],
+  );
+
+  const sessionTurns =
+    useReviewStore((s) => s.turnsBySession[effectiveSessionKey]) ?? EMPTY_TURNS;
+  const readEntry = useReviewStore(
+    (s) => s.readProgressBySession[effectiveSessionKey]?.[normWsPath],
+  );
+  const allSessionReverts =
+    useReviewStore((s) => s.hunkRevertsBySession[effectiveSessionKey]) ?? EMPTY_REVERTS;
+  const fileRevertStack = useMemo(
+    () =>
+      allSessionReverts.filter(
+        (r) => normalizeReviewPath(r.workspaceRelPath) === normWsPath,
+      ),
+    [allSessionReverts, normWsPath],
+  );
 
   const diffMode = useApp((state) => state.workspace.reviewDiffMode);
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
@@ -128,23 +271,45 @@ export function GitDiffViewer({
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [diffData, setDiffData] = useState<GitFileDiff | null>(null);
+  const [copiedDiff, setCopiedDiff] = useState(false);
+  const [localReloadSeq, setLocalReloadSeq] = useState(0);
+  const [confirmRevertHunkIdx, setConfirmRevertHunkIdx] = useState<number | null>(null);
+  const [hunkOverlapWarning, setHunkOverlapWarning] = useState<HunkOverlapInfo | null>(null);
+  const [revertingHunkIdx, setRevertingHunkIdx] = useState<number | null>(null);
+  const [undoingRevert, setUndoingRevert] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadDiffRef = useRef(loadDiff);
+  loadDiffRef.current = loadDiff;
 
   const formatted = useMemo(() => formatDisplayPath(file.path), [file.path]);
 
-  // Reset inline discard confirmation whenever target changes.
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
+
+  // Reset inline confirmations whenever target changes.
   useEffect(() => {
     setConfirmDiscard(false);
-  }, [cwd, repo.relPath, file.path, file.staged]);
+    setConfirmRevertHunkIdx(null);
+    setHunkOverlapWarning(null);
+  }, [cwd, repo.relPath, file.path, file.staged, loadDiffKey]);
 
   const isUntracked = file.status === "untracked";
+  const isDeleted = file.status === "deleted";
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
     setError(null);
 
-    bridge
-      .gitFileDiff(cwd, repo.relPath, file.path, file.staged, isUntracked)
+    const loader = loadDiffRef.current;
+    const promise: Promise<GitFileDiff | null> = loader
+      ? loader()
+      : bridge.gitFileDiff(cwd, repo.relPath, file.path, file.staged, isUntracked);
+
+    promise
       .then((res) => {
         if (cancelled) return;
         setDiffData(res);
@@ -168,7 +333,10 @@ export function GitDiffViewer({
     file.status,
     file.additions,
     file.deletions,
+    file.worktreeHash,
     isUntracked,
+    loadDiffKey,
+    localReloadSeq,
   ]);
 
   const runDiscard = async () => {
@@ -197,24 +365,92 @@ export function GitDiffViewer({
     }
   };
 
-  const handleSendToMainChat = () => {
-    const snippet = diffData?.rawSnippet ?? "";
-    const promptBlock = [
-      `请帮我审查以下改动（仓库 \`${repo.name}\` 分支 \`${repo.branch}\`）：`,
-      `文件：\`${file.workspaceRelPath}\`${file.staged ? "（已暂存）" : "（工作区）"}`,
-      snippet ? `\`\`\`diff\n${snippet}\n\`\`\`` : "",
-    ]
-      .filter(Boolean)
-      .join("\n\n");
-
-    insertTextIntoMainDraft(promptBlock, tabId);
-    showToast("已填入主对话输入框", "info");
+  const handleJumpToTurn = (attrib: TurnAttribution) => {
+    if (onJumpToTurn) {
+      onJumpToTurn(attrib);
+      return;
+    }
+    void jumpToChatTurn({
+      sessionKey: attrib.sessionKey,
+      turnIndex: attrib.turnIndex,
+      userItemId: attrib.userItemId,
+      tabId,
+    });
   };
 
-  const handleCopyPath = async () => {
+  const handleStartHunkRevert = (hunkIdx: number, hunk: GitDiffHunk) => {
+    if (confirmRevertHunkIdx === hunkIdx) {
+      setConfirmRevertHunkIdx(null);
+      setHunkOverlapWarning(null);
+      return;
+    }
+    const overlap = useReviewStore.getState().checkHunkOverlap({
+      sessionKey: effectiveSessionKey,
+      workspaceRelPath: normWsPath,
+      hunk,
+      sourceTurnIndex,
+    });
+    setConfirmRevertHunkIdx(hunkIdx);
+    setHunkOverlapWarning(overlap);
+  };
+
+  const handleConfirmHunkRevert = async (hunkIdx: number, hunk: GitDiffHunk) => {
+    if (revertingHunkIdx !== null) return;
+    setRevertingHunkIdx(hunkIdx);
     try {
-      await navigator.clipboard.writeText(file.workspaceRelPath);
-      showToast(`已复制 ${file.workspaceRelPath}`, "info");
+      const { result } = await useReviewStore.getState().revertHunk({
+        sessionKey: effectiveSessionKey,
+        cwd,
+        repoRelPath: repo.relPath,
+        workspaceRelPath: normWsPath,
+        hunk,
+      });
+      setConfirmRevertHunkIdx(null);
+      setHunkOverlapWarning(null);
+      if (result.ok) {
+        showToast("已回滚该代码块", "info");
+        setLocalReloadSeq((v) => v + 1);
+        onAfterMutate();
+      } else {
+        showToast(result.message || "按块回滚失败", "error");
+      }
+    } catch (err) {
+      showToast(`按块回滚失败：${formatError(err)}`, "error");
+    } finally {
+      setRevertingHunkIdx(null);
+    }
+  };
+
+  const handleUndoHunkRevert = async () => {
+    if (undoingRevert || fileRevertStack.length === 0) return;
+    setUndoingRevert(true);
+    try {
+      const { result } = await useReviewStore
+        .getState()
+        .undoLastHunkRevert(effectiveSessionKey, normWsPath);
+      if (result.ok) {
+        showToast("已撤销块回滚", "info");
+        setLocalReloadSeq((v) => v + 1);
+        onAfterMutate();
+      } else {
+        showToast(result.message || "撤销回滚失败", "error");
+      }
+    } catch (err) {
+      showToast(`撤销回滚失败：${formatError(err)}`, "error");
+    } finally {
+      setUndoingRevert(false);
+    }
+  };
+
+  const rawDiffText = useMemo(() => buildRawDiffText(diffData), [diffData]);
+
+  const handleCopyDiff = async () => {
+    if (!rawDiffText) return;
+    try {
+      await navigator.clipboard.writeText(rawDiffText);
+      setCopiedDiff(true);
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedDiff(false), 1400);
     } catch (err) {
       showToast(`复制失败：${formatError(err)}`, "error");
     }
@@ -222,17 +458,108 @@ export function GitDiffViewer({
 
   const additions = diffData ? diffData.additions : file.additions;
   const deletions = diffData ? diffData.deletions : file.deletions;
-  const statusPillLabel = file.staged
-    ? "Staged"
-    : file.status === "untracked"
-      ? "Untracked"
-      : "Working";
   const showSplit = isWide && diffMode === "split";
+
+  const hunkFingerprints = useMemo(
+    () => (diffData ? computeHunkFingerprints(diffData.hunks) : []),
+    [diffData],
+  );
+  const diffFingerprint = useMemo(
+    () => (diffData ? computeDiffFingerprint(diffData) : null),
+    [diffData],
+  );
+  const fileReadStatus = useMemo(
+    () =>
+      getFileReadStatus(readEntry, {
+        worktreeHash: file.worktreeHash,
+        diffFingerprint,
+        hunkFingerprints,
+      }),
+    [readEntry, file.worktreeHash, diffFingerprint, hunkFingerprints],
+  );
+
+  const fileProvenance = useMemo(
+    () =>
+      !readOnlySnapshot && sessionTurns.length > 0
+        ? attributeFileToTurns(normWsPath, sessionTurns, diffData)
+        : null,
+    [readOnlySnapshot, sessionTurns, normWsPath, diffData],
+  );
+
+  const handleToggleFileRead = () => {
+    useReviewStore.getState().toggleFileRead({
+      sessionKey: effectiveSessionKey,
+      workspaceRelPath: normWsPath,
+      worktreeHash: file.worktreeHash,
+      diffFingerprint,
+      hunkFingerprints,
+    });
+  };
+
+  const handleToggleHunkRead = (fp: string) => {
+    useReviewStore.getState().toggleHunkRead({
+      sessionKey: effectiveSessionKey,
+      workspaceRelPath: normWsPath,
+      hunkFingerprint: fp,
+      worktreeHash: file.worktreeHash,
+      diffFingerprint,
+      allHunkFingerprints: hunkFingerprints,
+    });
+  };
+
+  const hunkRenderData = useMemo(() => {
+    if (!diffData || diffData.hunks.length === 0) return [];
+    return diffData.hunks.map((hunk, idx) => {
+      const fp = hunkFingerprints[idx] ?? `hunk-${idx}`;
+      const attributions =
+        !readOnlySnapshot && sessionTurns.length > 0
+          ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
+          : [];
+      const canRevert =
+        !readOnlySnapshot &&
+        !file.staged &&
+        !isDeleted &&
+        buildRevertHunkPatch(hunk) !== null;
+      if (showSplit) {
+        const splitRows = buildSplitDiffRows(hunk);
+        const splitHighlight = highlightSplitDiffRows(splitRows, file.path);
+        return {
+          hunk,
+          fp,
+          attributions,
+          canRevert,
+          splitRows,
+          splitHighlight,
+          unifiedHighlight: null,
+        };
+      }
+      const unifiedHighlight = highlightDiffHunkLines(hunk.lines, file.path);
+      return {
+        hunk,
+        fp,
+        attributions,
+        canRevert,
+        splitRows: null,
+        splitHighlight: null,
+        unifiedHighlight,
+      };
+    });
+  }, [
+    diffData,
+    showSplit,
+    file.path,
+    file.staged,
+    isDeleted,
+    hunkFingerprints,
+    readOnlySnapshot,
+    sessionTurns,
+    normWsPath,
+  ]);
 
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Sticky Header */}
-      <div className="shrink-0 border-b border-line/80 bg-surface/50 px-3 py-2.5">
+      <div className="shrink-0 border-b border-line/80 bg-surface/50 px-3 py-2">
         <div className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-start gap-2">
             {showBackButton && onBack && (
@@ -248,129 +575,190 @@ export function GitDiffViewer({
             )}
 
             <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex items-center gap-1.5">
                 <span
                   title={file.workspaceRelPath}
                   className="truncate font-mono text-[12.5px] font-semibold text-ink"
                 >
                   {formatted.fileName}
                 </span>
-                <span
-                  className={`shrink-0 rounded px-1.5 py-px font-mono text-[10px] font-medium ${
-                    file.staged
-                      ? "border border-ok/30 bg-ok/10 text-ok"
-                      : file.status === "untracked"
-                        ? "border border-blue/30 bg-blue-soft text-blue"
-                        : "border border-line bg-surface-2 text-muted"
-                  }`}
-                >
-                  {statusPillLabel}
-                </span>
+                {file.staged && (
+                  <span className="shrink-0 rounded border border-ok/30 bg-ok/10 px-1 py-px font-mono text-[9.5px] leading-none text-ok">
+                    已暂存
+                  </span>
+                )}
+                {fileReadStatus === "stale_updated" && (
+                  <span
+                    title="上次已读后文件有新改动"
+                    className="inline-flex shrink-0 items-center gap-1 rounded bg-warn/12 px-1 py-px text-[10px] font-medium text-warn"
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+                    <span>已更新</span>
+                  </span>
+                )}
+                {(additions !== null || deletions !== null) && (
+                  <span className="ml-1 flex shrink-0 items-center gap-1 font-mono text-[11px]">
+                    {additions !== null && additions > 0 && (
+                      <span className="text-ok">+{additions}</span>
+                    )}
+                    {deletions !== null && deletions > 0 && (
+                      <span className="text-danger">−{deletions}</span>
+                    )}
+                  </span>
+                )}
               </div>
 
-              <div
-                title={file.workspaceRelPath}
-                className="mt-0.5 truncate font-mono text-[11px] text-subtle"
-              >
-                {repo.name}
-                {formatted.compactDir ? ` · ${formatted.compactDir}` : ""}
+              <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                <span
+                  title={file.workspaceRelPath}
+                  className="truncate font-mono text-[11px] text-subtle"
+                >
+                  {repo.name}
+                  {formatted.compactDir ? ` · ${formatted.compactDir}` : ""}
+                </span>
+                {fileProvenance && fileProvenance.turns.length > 0 && (
+                  <span className="inline-flex shrink-0 items-center gap-0.5">
+                    {fileProvenance.turns.slice(-2).map((attrib) => (
+                      <button
+                        key={attrib.turnKey}
+                        type="button"
+                        onClick={() => handleJumpToTurn(attrib)}
+                        title={
+                          attrib.promptPreview
+                            ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
+                            : `跳回第 ${attrib.turnIndex + 1} 轮`
+                        }
+                        className="inline-flex h-4.5 items-center rounded px-1 font-sans text-[10.5px] text-muted transition-colors hover:bg-blue-soft hover:text-blue"
+                      >
+                        第 {attrib.turnIndex + 1} 轮
+                      </button>
+                    ))}
+                  </span>
+                )}
               </div>
             </div>
           </div>
 
-          {(additions !== null || deletions !== null) && (
-            <div className="flex shrink-0 items-center gap-1.5 pt-0.5 font-mono text-[11.5px]">
-              {additions !== null && additions > 0 && (
-                <span className="text-ok">+{additions}</span>
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              onClick={handleToggleFileRead}
+              aria-pressed={fileReadStatus === "read"}
+              title={
+                fileReadStatus === "read"
+                  ? "已读（点击标为未读）"
+                  : fileReadStatus === "stale_updated"
+                    ? "文件已更新（点击重新标为已读）"
+                    : "标为已读"
+              }
+              aria-label={fileReadStatus === "read" ? "标为未读" : "标为已读"}
+              className={`relative flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover ${
+                fileReadStatus === "read"
+                  ? "text-ok"
+                  : fileReadStatus === "stale_updated"
+                    ? "text-warn hover:text-ink"
+                    : "text-muted hover:text-ink"
+              }`}
+            >
+              {fileReadStatus === "read" ? (
+                <IconCheckCircle size={13.5} />
+              ) : (
+                <IconCircle size={13.5} />
               )}
-              {deletions !== null && deletions > 0 && (
-                <span className="text-danger">−{deletions}</span>
+              {fileReadStatus === "stale_updated" && (
+                <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-warn" />
               )}
-            </div>
-          )}
+            </button>
+            {onJumpToFile && (
+              <button
+                type="button"
+                disabled={isDeleted}
+                onClick={() => onJumpToFile(diffData?.firstChangedLine || undefined)}
+                title={isDeleted ? "文件已删除" : "跳转到源文件（在文件树中定位并打开）"}
+                aria-label="跳转到源文件"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconJumpToSource size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={!rawDiffText}
+              onClick={() => void handleCopyDiff()}
+              title={copiedDiff ? "已复制 Diff" : "复制 Diff"}
+              aria-label="复制 Diff"
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              {copiedDiff ? (
+                <IconCheck size={13} className="text-ok" />
+              ) : (
+                <IconCopy size={12.5} />
+              )}
+            </button>
+            {!readOnlySnapshot && !file.staged && (
+              <button
+                type="button"
+                disabled={mutating}
+                onClick={() => setConfirmDiscard((prev) => !prev)}
+                title="还原此文件改动"
+                aria-label="还原此文件改动"
+                aria-pressed={confirmDiscard}
+                className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover ${
+                  confirmDiscard ? "bg-danger/10 text-danger" : "text-muted hover:text-danger"
+                }`}
+              >
+                <IconUndo size={13} />
+              </button>
+            )}
+            {onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                title="关闭 Diff (Esc)"
+                aria-label="关闭 Diff"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconX size={13.5} />
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Action Toolbar */}
         <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5">
           <div className="flex flex-wrap items-center gap-1.5">
-            {onToggleIncludeInCommit && (
-              <button
-                type="button"
-                onClick={onToggleIncludeInCommit}
-                aria-pressed={includedInCommit}
-                className={`inline-flex h-6 items-center gap-1 rounded-md border px-2 text-[11.5px] font-medium transition-colors ${
-                  includedInCommit
-                    ? "border-ok/35 bg-ok/10 text-ok hover:bg-ok/15"
-                    : "border-line bg-surface-2 text-muted hover:bg-hover hover:text-ink"
-                }`}
-              >
-                {includedInCommit ? <IconCheckSquare size={12} /> : <IconSquare size={12} />}
-                <span>{includedInCommit ? "已选入提交" : "加入本次提交"}</span>
-              </button>
-            )}
-
-            {!file.staged && (
-              confirmDiscard ? (
-                <div className="inline-flex items-center gap-1">
-                  <button
-                    type="button"
-                    disabled={mutating}
-                    onClick={() => void runDiscard()}
-                    className="inline-flex h-6 items-center rounded-md border border-danger/35 bg-danger/10 px-2 text-[11.5px] font-medium text-danger transition-colors hover:bg-danger/15"
-                  >
-                    确认还原
-                  </button>
-                  <button
-                    type="button"
-                    disabled={mutating}
-                    onClick={() => setConfirmDiscard(false)}
-                    className="inline-flex h-6 items-center rounded-md px-2 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    取消
-                  </button>
-                </div>
-              ) : (
+            {!readOnlySnapshot && !file.staged && confirmDiscard && (
+              <div className="inline-flex items-center gap-1">
                 <button
                   type="button"
                   disabled={mutating}
-                  onClick={() => setConfirmDiscard(true)}
-                  className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-danger transition-colors hover:bg-danger/10"
+                  onClick={() => void runDiscard()}
+                  className="inline-flex h-6 items-center rounded-md border border-danger/35 bg-danger/10 px-2 text-[11.5px] font-medium text-danger transition-colors hover:bg-danger/15"
                 >
-                  <IconUndo size={12} />
-                  <span>还原</span>
+                  确认还原
                 </button>
-              )
+                <button
+                  type="button"
+                  disabled={mutating}
+                  onClick={() => setConfirmDiscard(false)}
+                  className="inline-flex h-6 items-center rounded-md px-2 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  取消
+                </button>
+              </div>
             )}
-
-            <button
-              type="button"
-              onClick={handleSendToMainChat}
-              className="inline-flex h-6 items-center gap-1 rounded-md border border-blue/30 bg-blue-soft px-2 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue/15"
-            >
-              <IconSparkles size={12} />
-              <span>发给主对话</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void handleCopyPath()}
-              title="复制工作区相对路径"
-              aria-label="复制相对路径"
-              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-            >
-              <IconCopy size={12.5} />
-            </button>
-
-            {!isWide && onOpenFullscreen && (
+            {!readOnlySnapshot && fileRevertStack.length > 0 && (
               <button
                 type="button"
-                onClick={onOpenFullscreen}
-                title="全屏对比"
-                aria-label="全屏对比"
-                className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                disabled={undoingRevert}
+                onClick={() => void handleUndoHunkRevert()}
+                title={`撤销最近一次块回滚（${fileRevertStack[fileRevertStack.length - 1]?.label ?? ""}）`}
+                className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
               >
-                <IconMaximize size={12} />
-                <span>全屏对比</span>
+                <IconUndo size={12} />
+                <span>
+                  撤销回滚{fileRevertStack.length > 1 ? ` (${fileRevertStack.length})` : ""}
+                </span>
               </button>
             )}
           </div>
@@ -416,10 +804,23 @@ export function GitDiffViewer({
               aria-pressed={diffWrap}
               title="自动换行"
               aria-label="自动换行"
-              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${diffWrap ? "bg-active text-ink" : "text-muted"}`}
+              className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
+                diffWrap ? "bg-active text-ink" : "text-muted"
+              }`}
             >
-              <IconWrapText size={14} />
+              <IconWrapText size={13.5} />
             </button>
+            {!isWide && onOpenFullscreen && (
+              <button
+                type="button"
+                onClick={onOpenFullscreen}
+                title="全屏对比"
+                aria-label="全屏对比"
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconMaximize size={13} />
+              </button>
+            )}
           </div>
         </div>
       </div>
@@ -441,7 +842,7 @@ export function GitDiffViewer({
             <IconFileDiff size={22} className="text-subtle" />
             <span>二进制文件，不支持文本 Diff 预览。</span>
           </div>
-        ) : !diffData || diffData.hunks.length === 0 ? (
+        ) : !diffData || hunkRenderData.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-[12.5px] text-muted">
             <IconFileDiff size={22} className="text-subtle" />
             <span>当前状态下暂无文本差异（文件可能为空或仅权限变化）。</span>
@@ -454,38 +855,166 @@ export function GitDiffViewer({
               </div>
             )}
 
-            {diffData.hunks.map((hunk, hunkIdx) => {
-              const splitRows = showSplit ? buildSplitDiffRows(hunk) : null;
+            {hunkRenderData.map(
+              (
+                { hunk, fp, attributions, canRevert, splitRows, splitHighlight, unifiedHighlight },
+                hunkIdx,
+              ) => {
+                const sectionLabel = formatSectionHeading(hunk.sectionHeading);
+                const hunkRead = isHunkRead(readEntry, fp, {
+                  worktreeHash: file.worktreeHash,
+                  diffFingerprint,
+                });
+                const isConfirmingRevert = confirmRevertHunkIdx === hunkIdx;
+                const isReverting = revertingHunkIdx === hunkIdx;
 
-              return (
-                <div
-                  key={`${hunk.header}-${hunkIdx}`}
-                  className="overflow-hidden rounded-[9px] border border-line bg-surface/40"
-                >
-                  <div className="flex items-center gap-2 border-b border-line/80 bg-surface px-2.5 py-1 font-mono text-[11px]">
-                    <span className="shrink-0 text-blue">
-                      @@ -{hunk.oldStart},{hunk.oldCount} +{hunk.newStart},{hunk.newCount} @@
-                    </span>
-                    {hunk.sectionHeading && (
-                      <span className="min-w-0 truncate text-subtle">{hunk.sectionHeading}</span>
-                    )}
-                  </div>
+                return (
+                  <div
+                    key={`${hunk.header}-${hunkIdx}`}
+                    className={`overflow-hidden rounded-[9px] border border-line bg-surface/40 transition-opacity ${
+                      hunkRead ? "opacity-60 hover:opacity-95" : ""
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/80 bg-surface px-2.5 py-1 font-mono text-[11px]">
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        <span className="shrink-0 text-blue">
+                          @@ -{hunk.oldStart},{hunk.oldCount} +{hunk.newStart},{hunk.newCount} @@
+                        </span>
+                        {sectionLabel && (
+                          <span className="min-w-0 truncate text-subtle">{sectionLabel}</span>
+                        )}
+                        {attributions.length > 0 && (
+                          <span className="inline-flex shrink-0 items-center gap-0.5">
+                            {attributions.slice(0, 2).map((attrib) => (
+                              <button
+                                key={attrib.turnKey}
+                                type="button"
+                                onClick={() => handleJumpToTurn(attrib)}
+                                title={
+                                  attrib.promptPreview
+                                    ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
+                                    : `跳回第 ${attrib.turnIndex + 1} 轮`
+                                }
+                                className="inline-flex h-5 items-center rounded px-1.5 font-sans text-[10.5px] text-muted transition-colors hover:bg-blue-soft hover:text-blue"
+                              >
+                                第 {attrib.turnIndex + 1} 轮
+                              </button>
+                            ))}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1 font-sans">
+                        {canRevert &&
+                          (isConfirmingRevert ? (
+                            <span className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={isReverting}
+                                onClick={() => void handleConfirmHunkRevert(hunkIdx, hunk)}
+                                className="inline-flex h-5 items-center rounded border border-danger/35 bg-danger/10 px-1.5 text-[11px] font-medium text-danger transition-colors hover:bg-danger/15"
+                              >
+                                {isReverting ? "回滚中…" : "确认回滚"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isReverting}
+                                onClick={() => {
+                                  setConfirmRevertHunkIdx(null);
+                                  setHunkOverlapWarning(null);
+                                }}
+                                className="inline-flex h-5 items-center rounded px-1.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                              >
+                                取消
+                              </button>
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={revertingHunkIdx !== null}
+                              onClick={() => handleStartHunkRevert(hunkIdx, hunk)}
+                              title="回滚此差异块"
+                              className="inline-flex h-5 items-center gap-1 rounded px-1.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-danger"
+                            >
+                              <IconUndo size={11} />
+                              <span>回滚此块</span>
+                            </button>
+                          ))}
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleHunkRead(fp)}
+                          aria-pressed={hunkRead}
+                          title={hunkRead ? "此块已读（点击标为未读）" : "标此块为已读"}
+                          aria-label={hunkRead ? "标此块为未读" : "标此块为已读"}
+                          className={`flex h-5 w-5 items-center justify-center rounded transition-colors hover:bg-hover ${
+                            hunkRead ? "text-ok" : "text-muted hover:text-ink"
+                          }`}
+                        >
+                          {hunkRead ? (
+                            <IconCheckCircle size={12.5} />
+                          ) : (
+                            <IconCircle size={12.5} />
+                          )}
+                        </button>
+                      </div>
+                    </div>
+
+                    {isConfirmingRevert &&
+                      hunkOverlapWarning?.hasOverlap &&
+                      hunkOverlapWarning.warningText && (
+                        <div className="flex items-start gap-1.5 border-b border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
+                          <IconAlertTriangle size={12.5} className="mt-0.5 shrink-0" />
+                          <div className="min-w-0 flex-1 leading-[1.45]">
+                            <span>{hunkOverlapWarning.warningText}</span>
+                            {hunkOverlapWarning.overlappingTurns.length > 0 && (
+                              <span className="ml-1.5 font-mono text-[10.5px] opacity-85">
+                                （
+                                {hunkOverlapWarning.overlappingTurns
+                                  .map((t) =>
+                                    t.overlappingLines > 0
+                                      ? `第 ${t.turnIndex + 1} 轮 · ${t.overlappingLines} 行`
+                                      : `第 ${t.turnIndex + 1} 轮`,
+                                  )
+                                  .join("、")}
+                                ）
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      )}
 
                   {showSplit && splitRows ? (
                     diffWrap ? (
-                      <div className="bg-canvas font-mono text-[11.5px] leading-[1.55]">
+                      <div className="hljs bg-canvas font-mono text-[11.5px] leading-[1.6]">
                         {splitRows.map((row, rowIdx) => (
-                          <div key={rowIdx} className="grid min-h-[18px] grid-cols-2 border-b border-line/35 last:border-b-0">
-                            <SplitCell cell={row.left} wrap className="border-r border-line/70" />
-                            <SplitCell cell={row.right} wrap />
+                          <div
+                            key={rowIdx}
+                            className="grid min-h-[19px] grid-cols-2 border-b border-line/35 last:border-b-0"
+                          >
+                            <SplitCell
+                              cell={row.left}
+                              html={splitHighlight?.left[rowIdx]}
+                              wrap
+                              className="border-r border-line/70"
+                            />
+                            <SplitCell
+                              cell={row.right}
+                              html={splitHighlight?.right[rowIdx]}
+                              wrap
+                            />
                           </div>
                         ))}
                       </div>
                     ) : (
-                      <SplitHunkPanes rows={splitRows} />
+                      <SplitHunkPanes rows={splitRows} highlighted={splitHighlight} />
                     )
                   ) : (
-                    <div className={`${diffWrap ? "" : "overflow-x-auto"} bg-canvas font-mono text-[11.5px] leading-[1.55]`}>
+                    <div
+                      className={`hljs ${
+                        diffWrap ? "" : "overflow-x-auto"
+                      } bg-canvas font-mono text-[11.5px] leading-[1.6]`}
+                    >
                       <div className={diffWrap ? "min-w-0" : "min-w-full w-max"}>
                         {hunk.lines.map((line, lineIdx) => {
                           const rowBg =
@@ -494,41 +1023,57 @@ export function GitDiffViewer({
                               : line.type === "del"
                                 ? "bg-danger/10"
                                 : "";
-                          const sign = line.type === "add" ? "+" : line.type === "del" ? "−" : " ";
+                          const sign =
+                            line.type === "add" ? "+" : line.type === "del" ? "−" : " ";
                           const signColor =
                             line.type === "add"
                               ? "text-ok"
                               : line.type === "del"
                                 ? "text-danger"
                                 : "text-subtle";
-                          const textColor =
-                            line.type === "add"
-                              ? "text-ok"
-                              : line.type === "del"
-                                ? "text-danger"
-                                : "text-ink";
+                          const htmlLine = unifiedHighlight?.[lineIdx];
+                          const textClass = `select-text pr-3 text-ink ${
+                            diffWrap
+                              ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]"
+                              : "whitespace-pre"
+                          }`;
 
                           return (
                             <div
                               key={`${hunkIdx}-u-${lineIdx}`}
-                              className={`flex min-h-[18px] items-stretch ${rowBg}`}
+                              className={`flex min-h-[19px] items-stretch ${rowBg}`}
                             >
-                              <div className={`shrink-0 ${diffWrap ? "" : "sticky left-0 z-10 bg-canvas"}`}>
+                              <div
+                                className={`shrink-0 ${
+                                  diffWrap ? "" : "sticky left-0 z-10 bg-canvas"
+                                }`}
+                              >
                                 <div className={`flex h-full ${diffWrap ? "" : rowBg}`}>
-                                  <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+                                  <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] tabular-nums text-subtle">
                                     {line.oldLine ?? ""}
                                   </span>
-                                  <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] text-subtle">
+                                  <span className="w-10 shrink-0 select-none border-r border-line/40 px-1.5 text-right text-[10.5px] tabular-nums text-subtle">
                                     {line.newLine ?? ""}
                                   </span>
-                                  <span className={`w-5 shrink-0 select-none text-center ${signColor}`}>
+                                  <span
+                                    className={`w-5 shrink-0 select-none text-center ${signColor}`}
+                                  >
                                     {sign}
                                   </span>
                                 </div>
                               </div>
-                              <span className={`select-text pr-3 ${diffWrap ? "min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere]" : "whitespace-pre"} ${textColor}`}>
-                                {line.text}
-                              </span>
+                              {htmlLine !== undefined && htmlLine !== null ? (
+                                <span
+                                  className={textClass}
+                                  dangerouslySetInnerHTML={{
+                                    __html: htmlLine.length > 0 ? htmlLine : "\u200B",
+                                  }}
+                                />
+                              ) : (
+                                <span className={textClass}>
+                                  {line.text.length > 0 ? line.text : "\u200B"}
+                                </span>
+                              )}
                             </div>
                           );
                         })}

@@ -7,10 +7,12 @@ use serde::Serialize;
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
-const MAX_DIFF_BYTES: usize = 250 * 1024;
+pub(crate) const MAX_DIFF_BYTES: usize = 250 * 1024;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 const BINARY_CHECK_BYTES: usize = 8_192;
-const GIT_OP_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const MAX_WORKTREE_HASH_BYTES: u64 = 2 * 1024 * 1024;
+const HASH_OBJECT_BATCH_SIZE: usize = 200;
+pub(crate) const GIT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 const IGNORED_DIRS: &[&str] = &[
@@ -66,6 +68,7 @@ pub struct RepoFileChange {
     pub staged: bool,
     pub additions: Option<u64>,
     pub deletions: Option<u64>,
+    pub worktree_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -263,7 +266,7 @@ pub fn join_workspace_rel_path(repo_rel_path: &str, file_path: &str) -> String {
     format!("{clean_repo}/{clean_file}")
 }
 
-fn validate_clean_rel_path(raw: &str, allow_empty_or_dot: bool) -> Result<PathBuf, GitError> {
+pub(crate) fn validate_clean_rel_path(raw: &str, allow_empty_or_dot: bool) -> Result<PathBuf, GitError> {
     if raw.contains('\0') {
         return Err(GitError::bad_request(format!("非法路径: {raw}")));
     }
@@ -661,6 +664,7 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
                     staged: true,
                     additions: None,
                     deletions: None,
+                    worktree_hash: None,
                 });
             }
             if y != '.' {
@@ -672,6 +676,7 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
                     staged: false,
                     additions: None,
                     deletions: None,
+                    worktree_hash: None,
                 });
             }
             continue;
@@ -706,6 +711,7 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
                     staged: true,
                     additions: None,
                     deletions: None,
+                    worktree_hash: None,
                 });
             }
             if y != '.' {
@@ -717,6 +723,7 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
                     staged: false,
                     additions: None,
                     deletions: None,
+                    worktree_hash: None,
                 });
             }
             continue;
@@ -734,6 +741,7 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
                 staged: false,
                 additions: None,
                 deletions: None,
+                worktree_hash: None,
             });
             continue;
         }
@@ -748,6 +756,7 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
                 staged: false,
                 additions: None,
                 deletions: None,
+                worktree_hash: None,
             });
         }
     }
@@ -761,6 +770,78 @@ fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcel
         staged,
         unstaged,
     }
+}
+
+async fn compute_worktree_hashes(
+    git_bin: &Path,
+    repo_abs_path: &Path,
+    paths: &[String],
+) -> HashMap<String, String> {
+    let mut hashes = HashMap::new();
+    if paths.is_empty() {
+        return hashes;
+    }
+    let Ok(canon_repo) = std::fs::canonicalize(repo_abs_path) else {
+        return hashes;
+    };
+
+    let mut eligible: Vec<String> = Vec::new();
+    for rel_path in paths {
+        let Ok(abs_path) = resolve_file_inside_repo(&canon_repo, rel_path) else {
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&abs_path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > MAX_WORKTREE_HASH_BYTES {
+            continue;
+        }
+        eligible.push(rel_path.clone());
+    }
+
+    for chunk in eligible.chunks(HASH_OBJECT_BATCH_SIZE) {
+        let mut args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+        args.push("hash-object");
+        args.push("--no-filters");
+        args.push("--");
+        args.extend(chunk.iter().map(String::as_str));
+
+        let res = run_git(git_bin, &canon_repo, &args, GIT_OP_TIMEOUT).await;
+        if res.exit_code == 0 {
+            let stdout = res.stdout_lossy();
+            let lines: Vec<&str> = stdout
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect();
+            if lines.len() == chunk.len() {
+                for (path, oid) in chunk.iter().zip(lines) {
+                    hashes.insert(path.clone(), oid.to_string());
+                }
+                continue;
+            }
+        }
+
+        // Fall back to per-file hashing if one path vanished or became unreadable mid-batch.
+        for path in chunk {
+            let single = run_git(
+                git_bin,
+                &canon_repo,
+                &["hash-object", "--no-filters", "--", path.as_str()],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+            if single.exit_code == 0 {
+                let stdout = single.stdout_lossy();
+                let oid = stdout.trim();
+                if !oid.is_empty() {
+                    hashes.insert(path.clone(), oid.to_string());
+                }
+            }
+        }
+    }
+
+    hashes
 }
 
 async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary {
@@ -856,11 +937,24 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
     unstaged.sort_by(|a, b| a.path.cmp(&b.path));
 
     let mut unique_paths = HashSet::new();
+    let mut hash_candidates: Vec<String> = Vec::new();
     for item in &staged {
-        unique_paths.insert(item.path.as_str());
+        if unique_paths.insert(item.path.clone()) {
+            hash_candidates.push(item.path.clone());
+        }
     }
     for item in &unstaged {
-        unique_paths.insert(item.path.as_str());
+        if unique_paths.insert(item.path.clone()) {
+            hash_candidates.push(item.path.clone());
+        }
+    }
+
+    let worktree_hashes = compute_worktree_hashes(git_bin, &repo.abs_path, &hash_candidates).await;
+    for item in &mut staged {
+        item.worktree_hash = worktree_hashes.get(&item.path).cloned();
+    }
+    for item in &mut unstaged {
+        item.worktree_hash = worktree_hashes.get(&item.path).cloned();
     }
 
     RepoSummary {
@@ -954,15 +1048,15 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32, String)> {
     Some((old_start, old_count, new_start, new_count, section_heading))
 }
 
-struct ParsedDiff {
-    hunks: Vec<GitDiffHunk>,
-    additions: u64,
-    deletions: u64,
-    first_changed_line: u32,
-    is_binary: bool,
+pub(crate) struct ParsedDiff {
+    pub(crate) hunks: Vec<GitDiffHunk>,
+    pub(crate) additions: u64,
+    pub(crate) deletions: u64,
+    pub(crate) first_changed_line: u32,
+    pub(crate) is_binary: bool,
 }
 
-fn parse_unified_diff(raw_diff: &str) -> ParsedDiff {
+pub(crate) fn parse_unified_diff(raw_diff: &str) -> ParsedDiff {
     if raw_diff.trim().is_empty() {
         return ParsedDiff {
             hunks: Vec::new(),
@@ -1061,11 +1155,11 @@ fn parse_unified_diff(raw_diff: &str) -> ParsedDiff {
     }
 }
 
-fn contains_nul_prefix(bytes: &[u8]) -> bool {
+pub(crate) fn contains_nul_prefix(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_CHECK_BYTES).any(|&b| b == 0)
 }
 
-fn take_snippet(text: &str) -> String {
+pub(crate) fn take_snippet(text: &str) -> String {
     text.chars().take(MAX_SNIPPET_CHARS).collect()
 }
 
@@ -1212,7 +1306,7 @@ async fn has_head_commit(git_bin: &Path, repo_abs_path: &Path) -> bool {
     res.exit_code == 0
 }
 
-fn non_empty_error(res: &GitOutput, fallback: &str) -> String {
+pub(crate) fn non_empty_error(res: &GitOutput, fallback: &str) -> String {
     let stderr = res.stderr.trim();
     if !stderr.is_empty() {
         return stderr.to_string();

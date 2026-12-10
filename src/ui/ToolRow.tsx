@@ -10,16 +10,33 @@ import {
   IconClock,
   IconFile,
   IconFileDiff,
+  IconJumpToSource,
   IconLayers,
   IconSearch,
   IconSparkles,
   IconTerminal,
 } from "./Icons";
+import { highlightCodeLines, highlightSimpleDiffLines } from "./syntax-highlight";
 
 type ToolBlock = Extract<Block, { kind: "tool" }>;
 
 const RESULT_PREVIEW_LINES = 40;
 const SUBAGENT_TOOLS = new Set(["Task", "Agent"]);
+const FILE_TARGET_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+function getToolFileTarget(tool: ToolBlock): string | null {
+  if (!FILE_TARGET_TOOLS.has(tool.name)) return null;
+  const raw =
+    typeof tool.input.file_path === "string"
+      ? tool.input.file_path
+      : typeof tool.input.path === "string"
+        ? tool.input.path
+        : typeof tool.input.notebook_path === "string"
+          ? tool.input.notebook_path
+          : "";
+  const trimmed = raw.trim();
+  return trimmed || null;
+}
 
 function toolCategoryIcon(name: string) {
   const props = { size: 13.5, className: "shrink-0 text-muted/85" };
@@ -174,24 +191,80 @@ function StatusMark({ status }: { status: ToolBlock["status"] }) {
   return null;
 }
 
-function EditDetail({ input, cwd }: { input: Record<string, unknown>; cwd: string }) {
+function EditDetail({
+  input,
+  cwd,
+  tabId,
+}: {
+  input: Record<string, unknown>;
+  cwd: string;
+  tabId: string;
+}) {
+  const filePath = String(input.file_path ?? "");
   const oldText = String(input.old_string ?? "");
   const newText = String(input.new_string ?? "");
   const lines = useMemo(() => lineDiff(oldText, newText), [oldText, newText]);
+  const highlighted = useMemo(
+    () => highlightSimpleDiffLines(lines, filePath),
+    [lines, filePath],
+  );
   return (
-    <pre className="max-h-72 overflow-auto font-mono text-[12px] leading-[1.6] select-text">
-      <div className="mb-1 text-muted">{displayPath(String(input.file_path ?? ""), cwd)}</div>
-      {lines.map((line, index) => (
-        <div key={index} className={line.kind === "add" ? "text-ok" : "text-danger"}>
-          {line.kind === "add" ? "+ " : "− "}
-          {line.text}
-        </div>
-      ))}
+    <pre className="hljs max-h-72 overflow-auto font-mono text-[12px] leading-[1.6] select-text">
+      {filePath && (
+        <button
+          type="button"
+          onClick={() => void useApp.getState().openFileInWorkbench(filePath, { tabId })}
+          title="在右侧工作台查看文件"
+          className="mb-1 inline-flex items-center gap-1 rounded px-1 py-0.5 text-muted transition-colors hover:bg-hover hover:text-blue"
+        >
+          <span>{displayPath(filePath, cwd)}</span>
+          <IconJumpToSource size={11.5} />
+        </button>
+      )}
+      {lines.map((line, index) => {
+        const htmlLine = highlighted?.[index];
+        return (
+          <div
+            key={index}
+            className={`px-1 ${
+              line.kind === "add" ? "bg-ok/10" : "bg-danger/10"
+            }`}
+          >
+            <span className={`select-none ${line.kind === "add" ? "text-ok" : "text-danger"}`}>
+              {line.kind === "add" ? "+ " : "− "}
+            </span>
+            {htmlLine ? (
+              <span className="text-ink" dangerouslySetInnerHTML={{ __html: htmlLine }} />
+            ) : (
+              <span className="text-ink">{line.text}</span>
+            )}
+          </div>
+        );
+      })}
     </pre>
   );
 }
 
-function ToolDetail({ tool, cwd }: { tool: ToolBlock; cwd: string }) {
+function WriteDetail({ input }: { input: Record<string, unknown> }) {
+  const filePath = String(input.file_path ?? input.path ?? "");
+  const content = String(input.content ?? "");
+  const lines = useMemo(() => content.split("\n"), [content]);
+  const highlighted = useMemo(
+    () => highlightCodeLines(lines, { filePath }),
+    [lines, filePath],
+  );
+  return (
+    <pre className="hljs max-h-72 overflow-auto font-mono text-[12px] leading-[1.6] text-ink select-text">
+      {highlighted
+        ? highlighted.map((html, idx) => (
+            <div key={idx} dangerouslySetInnerHTML={{ __html: html || "\u200B" }} />
+          ))
+        : content}
+    </pre>
+  );
+}
+
+function ToolDetail({ tool, cwd, tabId }: { tool: ToolBlock; cwd: string; tabId: string }) {
   const input = tool.input;
   let body: ReactNode;
   if (tool.name === "Bash") {
@@ -201,13 +274,9 @@ function ToolDetail({ tool, cwd }: { tool: ToolBlock; cwd: string }) {
       </div>
     );
   } else if (tool.name === "Edit") {
-    body = <EditDetail input={input} cwd={cwd} />;
+    body = <EditDetail input={input} cwd={cwd} tabId={tabId} />;
   } else if (tool.name === "Write") {
-    body = (
-      <pre className="max-h-72 overflow-auto font-mono text-[12px] text-ink select-text">
-        {String(input.content ?? "")}
-      </pre>
-    );
+    body = <WriteDetail input={input} />;
   } else {
     body = (
       <pre className="max-h-72 overflow-auto font-mono text-[12px] text-muted select-text">
@@ -260,6 +329,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
   const subagentLog = tool.subagentLog;
   const isRunning = tool.status === "running" || tool.status === "streaming";
   const actionLabel = toolActionLabel(tool.name, isRunning);
+  const fileTarget = getToolFileTarget(tool);
   const liveSnippet = useMemo(
     () => (isRunning && !open && subagentLog?.length ? lastSubagentPreview(subagentLog) : null),
     [isRunning, open, subagentLog],
@@ -267,39 +337,55 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
 
   return (
     <div>
-      <button
-        type="button"
-        onClick={() => setOpen((value) => !value)}
-        aria-expanded={open}
-        className="group -mx-2 flex w-[calc(100%+16px)] items-center gap-2 rounded-[8px] px-2 py-1 text-left text-[12.5px] transition-colors hover:bg-hover"
-      >
-        {toolCategoryIcon(tool.name)}
-        <span
-          className={`shrink-0 ${
-            isRunning ? "status-shimmer font-medium text-ink" : "text-muted"
-          }`}
+      <div className="group -mx-2 flex w-[calc(100%+16px)] items-center rounded-[8px] transition-colors hover:bg-hover">
+        <button
+          type="button"
+          onClick={() => setOpen((value) => !value)}
+          aria-expanded={open}
+          className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-[12.5px]"
         >
-          {actionLabel}
-        </span>
-        <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted/90 group-hover:text-ink">
-          {summary}
-        </span>
-        {showStepBadge && (
-          <span className="shrink-0 font-mono text-[11px] text-subtle">
-            {tool.childCount} 步
+          {toolCategoryIcon(tool.name)}
+          <span
+            className={`shrink-0 ${
+              isRunning ? "status-shimmer font-medium text-ink" : "text-muted"
+            }`}
+          >
+            {actionLabel}
           </span>
-        )}
-        {counts && (
-          <span className="shrink-0 font-mono text-[11.5px] text-muted">
-            <span className="text-ok">+{counts.added}</span>{" "}
-            <span className="text-danger">−{counts.removed}</span>
+          <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted/90 group-hover:text-ink">
+            {summary}
           </span>
+          {showStepBadge && (
+            <span className="shrink-0 font-mono text-[11px] text-subtle">
+              {tool.childCount} 步
+            </span>
+          )}
+          {counts && (
+            <span className="shrink-0 font-mono text-[11.5px] text-muted">
+              <span className="text-ok">+{counts.added}</span>{" "}
+              <span className="text-danger">−{counts.removed}</span>
+            </span>
+          )}
+          <StatusMark status={tool.status} />
+          <span className="shrink-0 text-subtle/75 transition-colors group-hover:text-ink">
+            {open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+          </span>
+        </button>
+        {fileTarget && (
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              void useApp.getState().openFileInWorkbench(fileTarget, { tabId });
+            }}
+            title={`在右侧打开 ${displayPath(fileTarget, cwd)}`}
+            aria-label="在右侧打开文件"
+            className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
+          >
+            <IconJumpToSource size={12.5} />
+          </button>
         )}
-        <StatusMark status={tool.status} />
-        <span className="shrink-0 text-subtle/75 transition-colors group-hover:text-ink">
-          {open ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-        </span>
-      </button>
+      </div>
 
       {liveSnippet && (
         <div className="mb-1 ml-5 mt-0.5 truncate border-l-2 border-blue/35 pl-2.5 font-mono text-[11.5px] text-muted">
@@ -310,7 +396,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
       {open && (
         <div className="my-1.5 ml-4 flex flex-col gap-2 border-l border-line/80 pl-3">
           <div className="flex flex-col gap-2 rounded-[8px] bg-surface/65 p-2.5 select-text">
-            <ToolDetail tool={tool} cwd={cwd} />
+            <ToolDetail tool={tool} cwd={cwd} tabId={tabId} />
             {subagentLog && subagentLog.length > 0 && (
               <SubagentLogView entries={subagentLog} running={isRunning} />
             )}

@@ -7,6 +7,7 @@ pub mod history;
 pub mod harness;
 pub mod protocol;
 pub mod provider;
+pub mod review_ledger;
 pub mod session;
 pub mod worktree;
 
@@ -98,6 +99,7 @@ pub fn run() {
         commands::acp_cancel,
         commands::acp_list_sessions,
         commands::acp_fork_session,
+        commands::harness_models,
         commands::harness_usage,
         commands::acp_delete_sessions,
         commands::list_sessions,
@@ -108,6 +110,9 @@ pub fn run() {
         commands::delete_session,
         commands::list_extensions,
         commands::list_project_files,
+        commands::list_workspace_dir,
+        commands::search_workspace_files,
+        commands::read_workspace_file,
         commands::read_image_file,
         commands::inspect_file,
         commands::open_external,
@@ -122,6 +127,11 @@ pub fn run() {
         commands::git_file_action,
         commands::git_commit,
         commands::git_sync,
+        commands::review_capture_trees,
+        commands::review_tree_diff_files,
+        commands::review_tree_file_diff,
+        commands::review_apply_hunk,
+        commands::review_restore_tree,
         commands::worktree_candidates,
         commands::worktree_create,
         commands::worktree_status,
@@ -152,6 +162,7 @@ pub fn run() {
         commands::acp_cancel,
         commands::acp_list_sessions,
         commands::acp_fork_session,
+        commands::harness_models,
         commands::harness_usage,
         commands::acp_delete_sessions,
         commands::list_sessions,
@@ -162,6 +173,9 @@ pub fn run() {
         commands::delete_session,
         commands::list_extensions,
         commands::list_project_files,
+        commands::list_workspace_dir,
+        commands::search_workspace_files,
+        commands::read_workspace_file,
         commands::read_image_file,
         commands::inspect_file,
         commands::open_external,
@@ -176,6 +190,11 @@ pub fn run() {
         commands::git_file_action,
         commands::git_commit,
         commands::git_sync,
+        commands::review_capture_trees,
+        commands::review_tree_diff_files,
+        commands::review_tree_file_diff,
+        commands::review_apply_hunk,
+        commands::review_restore_tree,
         commands::worktree_candidates,
         commands::worktree_create,
         commands::worktree_status,

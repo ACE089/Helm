@@ -7,7 +7,7 @@ import { activeProviderProfile } from "../provider/model-catalog";
 import { useNow } from "./use-now";
 import { isImeComposing } from "./ime";
 import { IconRefresh } from "./Icons";
-import { QuotaRows } from "./QuotaRows";
+import { QuotaRows, remainingQuotaPercent } from "./QuotaRows";
 
 function formatResetCountdown(resetsAtMs: number | undefined, now: number): string | null {
   if (!resetsAtMs) return null;
@@ -279,7 +279,7 @@ export function ContextUsageTrigger({
 
           {/* Section 2: Usage / Quota */}
           {!isAcp(tab.harness) && <div className="border-t border-line bg-surface/40 p-4">
-            <div className="text-[12.5px] font-medium text-muted">额度使用</div>
+            <div className="text-[12.5px] font-medium text-muted">剩余额度</div>
 
             {activeProfile ? (
               <div className="mt-2.5 space-y-2">
@@ -312,7 +312,7 @@ export function ContextUsageTrigger({
                 <div className="text-[13px] font-semibold text-ink">Claude 订阅额度</div>
                 <div className="space-y-2.5">
                   {sortedLimits.map((win) => {
-                    const leftPct = Math.max(0, Math.min(100, Math.round(100 - win.usedPercent)));
+                    const leftPct = remainingQuotaPercent(win.usedPercent);
                     const resetText = formatResetCountdown(win.resetsAtMs, now);
                     const pctColor =
                       leftPct <= 10
@@ -347,7 +347,7 @@ export function ContextUsageTrigger({
           </div>}
           {isAcp(tab.harness) && <div className="border-t border-line bg-surface/40 p-4">
             <div className="flex items-center justify-between">
-              <span className="text-[12.5px] font-medium text-muted">额度使用</span>
+              <span className="text-[12.5px] font-medium text-muted">剩余额度</span>
               <button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void refreshHarnessUsage(tab.harness, true)}
                 className="rounded-md p-1 text-muted transition-colors hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button>
             </div>

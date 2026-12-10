@@ -1,8 +1,13 @@
-import type { ReactNode } from "react";
+import { useId, type ReactNode } from "react";
 
 export interface IconProps {
   className?: string;
   size?: number;
+}
+
+function iconClassName(className?: string): string {
+  if (!className) return "shrink-0";
+  return className.split(/\s+/).includes("shrink-0") ? className : `shrink-0 ${className}`;
 }
 
 function Svg({
@@ -21,19 +26,116 @@ function Svg({
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
-      className={className ? `shrink-0 ${className}` : "shrink-0"}
+      className={iconClassName(className)}
     >
       {children}
     </svg>
   );
 }
 
+/** Shared SVG wrapper for multi-color brand marks that must ignore `currentColor`. */
+function BrandSvg({
+  size = 16,
+  className,
+  children,
+}: IconProps & { children: ReactNode }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      aria-hidden="true"
+      className={iconClassName(className)}
+    >
+      {children}
+    </svg>
+  );
+}
+
+const CLAUDE_STARBURST_PATH =
+  "M 15.00 12.00 A 3.0 3.0 0 1 1 9.00 12.00 A 3.0 3.0 0 1 1 15.00 12.00 Z " +
+  "M 10.56 10.27 L 6.90 3.89 A 0.86 0.86 0 0 1 8.44 3.11 L 11.45 9.81 Z " +
+  "M 11.91 9.76 L 12.67 3.03 A 0.74 0.74 0 0 1 14.13 3.27 L 12.78 9.90 Z " +
+  "M 13.10 10.03 L 17.61 4.48 A 0.86 0.86 0 0 1 18.89 5.63 L 13.84 10.70 Z " +
+  "M 14.12 11.28 L 20.69 10.05 A 0.72 0.72 0 0 1 20.89 11.48 L 14.24 12.11 Z " +
+  "M 14.23 12.16 L 20.76 13.60 A 0.72 0.72 0 0 1 20.39 14.99 L 14.02 12.98 Z " +
+  "M 13.95 13.09 L 18.90 16.76 A 0.64 0.64 0 0 1 18.09 17.76 L 13.47 13.68 Z " +
+  "M 13.37 13.78 L 16.73 19.97 A 0.76 0.76 0 0 1 15.37 20.64 L 12.56 14.17 Z " +
+  "M 12.26 14.23 L 11.93 21.47 A 0.76 0.76 0 0 1 10.42 21.34 L 11.36 14.15 Z " +
+  "M 11.22 14.11 L 7.67 20.40 A 0.78 0.78 0 0 1 6.35 19.58 L 10.44 13.62 Z " +
+  "M 10.42 13.60 L 4.90 17.68 A 0.74 0.74 0 0 1 4.08 16.45 L 9.93 12.87 Z " +
+  "M 9.81 12.50 L 2.60 12.94 A 0.78 0.78 0 0 1 2.57 11.38 L 9.79 11.58 Z " +
+  "M 9.88 11.24 L 3.60 7.70 A 0.80 0.80 0 0 1 4.45 6.34 L 10.39 10.43 Z";
+
+const ANTIGRAVITY_ARCH_PATH =
+  "M 12 4.5 " +
+  "C 14.3 4.5 15.6 8.1 17.0 12.1 " +
+  "C 17.9 14.6 18.9 16.5 19.7 17.5 " +
+  "C 20.1 18.0 19.7 18.8 18.9 18.8 " +
+  "C 18.0 18.8 17.2 18.2 16.5 17.2 " +
+  "C 15.1 15.1 13.7 12.2 12 12.2 " +
+  "C 10.3 12.2 8.9 15.1 7.5 17.2 " +
+  "C 6.8 18.2 6.0 18.8 5.1 18.8 " +
+  "C 4.3 18.8 3.9 18.0 4.3 17.5 " +
+  "C 5.1 16.5 6.1 14.6 7.0 12.1 " +
+  "C 8.4 8.1 9.7 4.5 12 4.5 Z";
+
 export function IconHarnessClaude(props: IconProps) {
-  return <Svg {...props}><path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4" /></Svg>;
+  return (
+    <BrandSvg {...props}>
+      <path fill="#D97757" d={CLAUDE_STARBURST_PATH} />
+    </BrandSvg>
+  );
 }
 
 export function IconHarnessAntigravity(props: IconProps) {
-  return <Svg {...props}><path d="m4 18 8-8 8 8" /><circle cx="12" cy="5" r="1.4" /></Svg>;
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "icon";
+  const clipId = `agy-arch-${uid}`;
+  const baseId = `agy-base-${uid}`;
+  const greenId = `agy-green-${uid}`;
+  const warmId = `agy-warm-${uid}`;
+  const goldId = `agy-gold-${uid}`;
+
+  return (
+    <BrandSvg {...props}>
+      <defs>
+        <clipPath id={clipId}>
+          <path d={ANTIGRAVITY_ARCH_PATH} />
+        </clipPath>
+        <linearGradient id={baseId} x1="12" y1="4.5" x2="12" y2="18.8" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4B92F7" />
+          <stop offset="65%" stopColor="#4B95FA" />
+          <stop offset="100%" stopColor="#6EB3FF" />
+        </linearGradient>
+        <radialGradient id={greenId} cx="8.6" cy="8.1" r="6.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#A4DC5D" />
+          <stop offset="45%" stopColor="#4AC2A3" stopOpacity={0.9} />
+          <stop offset="80%" stopColor="#4998F6" stopOpacity={0.2} />
+          <stop offset="100%" stopColor="#4A94F8" stopOpacity={0} />
+        </radialGradient>
+        <radialGradient id={warmId} cx="13.8" cy="6.6" r="6.4" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#F8614B" />
+          <stop offset="42%" stopColor="#F26F63" stopOpacity={0.9} />
+          <stop offset="72%" stopColor="#9A83DC" stopOpacity={0.4} />
+          <stop offset="100%" stopColor="#4B95FA" stopOpacity={0} />
+        </radialGradient>
+        <radialGradient id={goldId} cx="11.5" cy="5.0" r="3.6" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFC74E" />
+          <stop offset="50%" stopColor="#FFB245" stopOpacity={0.75} />
+          <stop offset="100%" stopColor="#FF9A47" stopOpacity={0} />
+        </radialGradient>
+      </defs>
+      <g transform="translate(12 12) scale(1.24) translate(-12 -11.65)">
+        <g clipPath={`url(#${clipId})`}>
+          <rect x={3} y={4} width={18} height={16} fill={`url(#${baseId})`} />
+          <circle cx={8.6} cy={8.1} r={6.5} fill={`url(#${greenId})`} />
+          <circle cx={13.8} cy={6.6} r={6.4} fill={`url(#${warmId})`} />
+          <circle cx={11.5} cy={5.0} r={3.6} fill={`url(#${goldId})`} />
+        </g>
+      </g>
+    </BrandSvg>
+  );
 }
 
 export function IconPlus(props: IconProps) {
@@ -552,6 +654,73 @@ export function IconCheckSquare(props: IconProps) {
     <Svg {...props}>
       <rect width="18" height="18" x="3" y="3" rx="2" />
       <path d="m9 12 2 2 4-4" />
+    </Svg>
+  );
+}
+
+export function IconJumpToSource(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M15 3h6v6" />
+      <path d="M10 14 21 3" />
+      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+    </Svg>
+  );
+}
+
+export function IconCircle(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="9" />
+    </Svg>
+  );
+}
+
+export function IconHistory(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+      <path d="M3 3v5h5" />
+      <path d="M12 7v5l4 2" />
+    </Svg>
+  );
+}
+
+export function IconCornerUpLeft(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <polyline points="9 14 4 9 9 4" />
+      <path d="M20 20v-7a4 4 0 0 0-4-4H4" />
+    </Svg>
+  );
+}
+
+export function IconFlag(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 15s1-1 4-1 5 2 8 2 4-1 4-1V3s-1 1-4 1-5-2-8-2-4 1-4 1z" />
+      <line x1="4" x2="4" y1="22" y2="15" />
+    </Svg>
+  );
+}
+
+export function IconAlertTriangle(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
+      <line x1="12" x2="12" y1="9" y2="13" />
+      <line x1="12" x2="12.01" y1="17" y2="17" />
+    </Svg>
+  );
+}
+
+export function IconFolderTree(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M20 10a1 1 0 0 0 1-1V6a1 1 0 0 0-1-1h-2.5a1 1 0 0 1-.8-.4l-.9-1.2A1 1 0 0 0 15 3h-2a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+      <path d="M20 21a1 1 0 0 0 1-1v-3a1 1 0 0 0-1-1h-2.9a1 1 0 0 1-.88-.55l-.42-.85a1 1 0 0 0-.92-.6H13a1 1 0 0 0-1 1v5a1 1 0 0 0 1 1Z" />
+      <path d="M3 5a2 2 0 0 0 2 2h3" />
+      <path d="M3 3v13a2 2 0 0 0 2 2h3" />
     </Svg>
   );
 }

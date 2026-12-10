@@ -21,9 +21,14 @@ import type {
   ProviderResult,
   ProviderState,
   RewoundSession,
+  HunkApplyResult,
+  HunkPatchSpec,
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
+  TreeDiffFiles,
+  TreeFileDiff,
+  TreeRestoreResult,
   UiMode,
   WorktreeCandidates,
   WorktreeCreateArgs,
@@ -31,7 +36,10 @@ import type {
   WorktreeRemoveArgs,
   WorktreeRemoveResult,
   WorktreeRepoStatus,
+  WorkspaceFileContent,
+  WorkspaceFileEntry,
   WorkspaceGitSnapshot,
+  WorkspaceTreeCapture,
 } from "./types";
 
 export function createTauriBridge(): Bridge {
@@ -45,6 +53,7 @@ export function createTauriBridge(): Bridge {
     acpStopWait: (tabId) => invoke("acp_stop_wait", { tabId }),
     acpListSessions: (harness) => invoke("acp_list_sessions", { harness }),
     acpForkSession: (harness, sessionId, cwd) => invoke("acp_fork_session", { harness, sessionId, cwd }),
+    harnessModels: (harness) => invoke("harness_models", { harness }),
     harnessUsage: (harness) => invoke("harness_usage", { harness }),
     acpDeleteSessions: (harness, sessionIds) => invoke("acp_delete_sessions", { harness, sessionIds }),
     guardStatus: () => invoke<GuardStatus>("guard_status"),
@@ -88,6 +97,12 @@ export function createTauriBridge(): Bridge {
     inspectFile: (path) => invoke<FileMeta>("inspect_file", { path }),
     listProjectFiles: (cwd, query) => invoke<string[]>("list_project_files", { cwd, query }),
     readImageFile: (path) => invoke<ProjectFileImage>("read_image_file", { path }),
+    listWorkspaceDir: (cwd, relDir, showHidden) =>
+      invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
+    searchWorkspaceFiles: (cwd, query, showHidden) =>
+      invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden }),
+    readWorkspaceFile: (cwd, relPath) =>
+      invoke<WorkspaceFileContent>("read_workspace_file", { cwd, relPath }),
     openExternal: (url) => invoke("open_external", { url }),
     pickDirectory: async () => {
       const picked = await open({ directory: true, multiple: false });
@@ -138,6 +153,41 @@ export function createTauriBridge(): Bridge {
       }),
     gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
       invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action }),
+    reviewCaptureTrees: (cwd: string) => invoke<WorkspaceTreeCapture>("review_capture_trees", { cwd }),
+    reviewTreeDiffFiles: (cwd: string, repoRelPath: string, baseTree: string, targetTree: string | null) =>
+      invoke<TreeDiffFiles>("review_tree_diff_files", { cwd, repoRelPath, baseTree, targetTree }),
+    reviewTreeFileDiff: (
+      cwd: string,
+      repoRelPath: string,
+      baseTree: string,
+      targetTree: string | null,
+      filePath: string,
+      oldPath?: string | null,
+    ) =>
+      invoke<TreeFileDiff>("review_tree_file_diff", {
+        cwd,
+        repoRelPath,
+        baseTree,
+        targetTree,
+        filePath,
+        oldPath: oldPath ?? null,
+      }),
+    reviewApplyHunk: (cwd: string, workspaceRelPath: string, patch: HunkPatchSpec) =>
+      invoke<HunkApplyResult>("review_apply_hunk", { cwd, workspaceRelPath, patch }),
+    reviewRestoreTree: (
+      cwd: string,
+      repoRelPath: string,
+      targetTree: string,
+      files?: string[] | null,
+      excludedPaths?: string[] | null,
+    ) =>
+      invoke<TreeRestoreResult>("review_restore_tree", {
+        cwd,
+        repoRelPath,
+        targetTree,
+        files: files ?? null,
+        excludedPaths: excludedPaths ?? null,
+      }),
     worktreeCandidates: (cwd: string) => invoke<WorktreeCandidates>("worktree_candidates", { cwd }),
     worktreeCreate: (args: WorktreeCreateArgs) => invoke<WorktreeCreateResult>("worktree_create", { args }),
     worktreeStatus: (cwd: string, name: string, branch: string, repos: string[]) =>

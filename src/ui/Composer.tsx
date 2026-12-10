@@ -8,6 +8,7 @@ import {
   type DragEvent,
   type KeyboardEvent,
 } from "react";
+import { createPortal } from "react-dom";
 import {
   bridge,
   type PluginItem,
@@ -15,7 +16,16 @@ import {
   type UiMode,
 } from "../bridge";
 import { useApp, type TabState } from "../app-store";
-import { HARNESSES, acpOptionValueLabel, harnessLabel, isAcp, type HarnessId } from "../harness";
+import {
+  ACP_TURBO_MODE,
+  HARNESSES,
+  acpOptionValueDescription,
+  acpOptionValueLabel,
+  harnessLabel,
+  isAcp,
+  type HarnessId,
+} from "../harness";
+import { clampThoughtLevel, resolveAcpThoughtChoices } from "../chat/acp-thought";
 import type { AcpConfigOption } from "../bridge/types";
 import { isUntouchedNewChat } from "../provider/model-catalog";
 import { resolveCatalogModels } from "../provider/model-catalog";
@@ -31,6 +41,7 @@ import {
   type EditingQueueTarget,
 } from "../chat/composer-model";
 import { ContextUsageTrigger } from "./ContextUsagePopover";
+import { EffortParticleSlider, type EffortParticleOption } from "./EffortParticleSlider";
 import { isImeComposing, useImeGuard } from "./ime";
 import {
   IconArrowRight,
@@ -80,8 +91,11 @@ const EFFORT_LABELS: Record<string, string> = {
 const ACP_PERMISSION_MODES: Record<string, UiMode> = {
   default: "default",
   "accept-edits": "acceptEdits",
+  acceptEdits: "acceptEdits",
   auto: "auto",
   plan: "plan",
+  bypass: "bypass",
+  "bypass-permissions": "bypass",
 };
 
 const SCOPE_LABELS: Record<string, string> = {
@@ -683,23 +697,236 @@ function QueuedPromptsDock({
   );
 }
 
-function AcpOptionPill({ option, value, onChange }: { option: AcpConfigOption; value: string; onChange: (value: string) => void }) {
-  const options = option.options.map((item) => ({
-    value: item.value,
-    label: acpOptionValueLabel(option, item.value),
-    ...(item.description ? { description: item.description } : {}),
-  }));
+interface UnifiedModelOption {
+  value: string;
+  label: string;
+  description?: string;
+}
+
+function UnifiedModelEffortPill({
+  modelLabel,
+  modelValue,
+  modelOptions,
+  onModelChange,
+  effortLabel,
+  effortValue,
+  effortOptions,
+  onEffortChange,
+  onEffortReset,
+  effortResetDisabled = false,
+  open,
+  onOpenChange,
+}: {
+  modelLabel: string;
+  modelValue?: string;
+  modelOptions: UnifiedModelOption[];
+  onModelChange?: (value: string) => void;
+  effortLabel?: string;
+  effortValue?: string;
+  effortOptions: EffortParticleOption[];
+  onEffortChange?: (value: string) => void;
+  onEffortReset?: () => void;
+  effortResetDisabled?: boolean;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const rootRef = useRef<HTMLDivElement>(null);
+  const hasEffort = effortOptions.length > 0 && Boolean(onEffortChange);
+  const hasModels = modelOptions.length > 0 && Boolean(onModelChange);
+  const [view, setView] = useState<"slider" | "models">(hasEffort ? "slider" : "models");
+
+  // Reset popover view whenever it opens or when effort availability changes.
+  useEffect(() => {
+    if (open) {
+      setView(hasEffort ? "slider" : "models");
+    }
+  }, [open, hasEffort]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) onOpenChange(false);
+    };
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        if (view === "models" && hasEffort) {
+          setView("slider");
+        } else {
+          onOpenChange(false);
+        }
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [open, view, hasEffort, onOpenChange]);
+
+  const triggerTitle = effortLabel ? `${modelLabel} ${effortLabel}` : modelLabel;
+
+  return (
+    <div ref={rootRef} className="relative min-w-0">
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+        title={triggerTitle}
+        onClick={() => onOpenChange(!open)}
+        className={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[220px] shrink-0 whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-ink`}
+      >
+        <span className="truncate font-medium text-ink">{modelLabel}</span>
+        {effortLabel && (
+          <span className="shrink-0 rounded-[5px] bg-hover px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted">
+            {effortLabel}
+          </span>
+        )}
+        <IconChevronDown size={13} className="shrink-0 opacity-65" />
+      </button>
+
+      {open && (
+        <div
+          role="dialog"
+          aria-label={view === "models" ? "选择模型" : "模型与思考强度"}
+          className="popover-panel absolute bottom-full right-0 z-30 mb-2 w-[280px] max-w-[calc(100vw-24px)] p-2.5"
+        >
+          {view === "slider" && hasEffort && onEffortChange ? (
+            <EffortParticleSlider
+              label="思考强度"
+              subtitle={modelLabel}
+              onSubtitleClick={hasModels ? () => setView("models") : undefined}
+              options={effortOptions}
+              value={effortValue ?? ""}
+              onReset={onEffortReset}
+              resetDisabled={effortResetDisabled}
+              onChange={onEffortChange}
+            />
+          ) : (
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center gap-1.5 px-1 pb-0.5">
+                {hasEffort && (
+                  <button
+                    type="button"
+                    onClick={() => setView("slider")}
+                    title="返回思考强度"
+                    aria-label="返回思考强度"
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                  >
+                    <IconChevronRight size={14} className="rotate-180" />
+                  </button>
+                )}
+                <span className="px-1 text-[12px] font-medium text-muted">选择模型</span>
+              </div>
+              <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
+                {modelOptions.map((item) => {
+                  const active = item.value === modelValue;
+                  return (
+                    <button
+                      key={item.value}
+                      type="button"
+                      onClick={() => {
+                        onModelChange?.(item.value);
+                        if (hasEffort) {
+                          setView("slider");
+                        } else {
+                          onOpenChange(false);
+                        }
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover ${
+                        active ? "bg-hover/70" : ""
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className={`truncate text-[13px] ${active ? "font-medium text-ink" : "font-normal text-ink/90"}`}>
+                          {item.label}
+                        </div>
+                        {item.description && (
+                          <div className="truncate text-[11px] text-muted">
+                            {item.description}
+                          </div>
+                        )}
+                      </div>
+                      {active && <IconCheck size={14} className="shrink-0 text-ink" />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function AcpOptionPill({
+  option,
+  value,
+  onChange,
+  includeTurbo = false,
+  disabled = false,
+  busy = false,
+  title,
+}: {
+  option: AcpConfigOption;
+  value: string;
+  onChange: (value: string) => void;
+  includeTurbo?: boolean;
+  disabled?: boolean;
+  busy?: boolean;
+  title?: string;
+}) {
   const category = option.category ?? option.id;
-  const mode = category === "mode" && Object.hasOwn(ACP_PERMISSION_MODES, value)
+  const isModeOption = category === "mode";
+  const rawItems =
+    isModeOption &&
+    includeTurbo &&
+    !option.options.some((item) => item.value === ACP_TURBO_MODE)
+      ? [...option.options, { value: ACP_TURBO_MODE, name: "全放行" }]
+      : option.options;
+  const options: PillOption[] = rawItems.map((item) => {
+    const itemMode =
+      isModeOption && Object.hasOwn(ACP_PERMISSION_MODES, item.value)
+        ? ACP_PERMISSION_MODES[item.value]
+        : undefined;
+    const description = acpOptionValueDescription(option, item.value);
+    return {
+      value: item.value,
+      label: acpOptionValueLabel(option, item.value),
+      ...(description ? { description } : {}),
+      ...(itemMode ? { icon: <PermissionModeIcon mode={itemMode} size={16} /> } : {}),
+      ...(itemMode === "bypass" ? { warn: true } : {}),
+    };
+  });
+  const mode = isModeOption && Object.hasOwn(ACP_PERMISSION_MODES, value)
     ? ACP_PERMISSION_MODES[value]
     : undefined;
-  const label = options.find((item) => item.value === value)?.label ?? value;
+  const label =
+    options.find((item) => item.value === value)?.label ??
+    acpOptionValueLabel(option, value);
   return (
     <PillMenu
-      icon={mode ? <PermissionModeIcon mode={mode} size={14} /> : undefined}
-      label={category === "thought_level" ? `思考 · ${label}` : label}
+      icon={
+        busy ? (
+          <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
+        ) : mode ? (
+          <PermissionModeIcon mode={mode} size={14} />
+        ) : undefined
+      }
+      label={label}
       value={value}
       options={options}
+      warn={mode === "bypass"}
+      disabled={disabled || busy}
+      title={title}
+      triggerClassName={
+        mode
+          ? `${PILL_TRIGGER_CLASS} min-w-0 max-w-[120px] whitespace-nowrap transition-colors hover:bg-hover ${permissionModeTone(mode)}`
+          : undefined
+      }
       onChange={onChange}
     />
   );
@@ -719,6 +946,7 @@ export function Composer({
   const extensions = useApp((state) => state.extensions);
   const harnessCatalog = useApp((state) => state.harnessCatalog);
   const harnessStatuses = useApp((state) => state.harnessStatuses);
+  const switchingMode = useApp((state) => Boolean(state.switchingModeTabs[tab.id]));
   const {
     send,
     stop,
@@ -743,7 +971,6 @@ export function Composer({
   const editorWrapRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRootRef = useRef<HTMLDivElement>(null);
-  const modelRootRef = useRef<HTMLDivElement>(null);
 
   const ime = useImeGuard();
   const isComposingRef = ime.isComposingRef;
@@ -768,6 +995,20 @@ export function Composer({
 
   const [hoveredChip, setHoveredChip] = useState<HoveredChip | null>(null);
   const [copiedChip, setCopiedChip] = useState(false);
+  const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+
+  const previewableImages = useMemo(
+    () =>
+      tab.attachments.filter(
+        (att): att is AttachmentItem & { data: string; mediaType: string } =>
+          att.kind === "image" && Boolean(att.data && att.mediaType),
+      ),
+    [tab.attachments],
+  );
+  const previewIndex = previewImageId
+    ? previewableImages.findIndex((att) => att.id === previewImageId)
+    : -1;
+  const previewImage = previewIndex >= 0 ? previewableImages[previewIndex] : null;
 
   const init = tab.chat.init ?? lastInit;
   const models = useMemo(
@@ -822,7 +1063,38 @@ export function Composer({
 
   useEffect(() => {
     resetHistory();
+    setPreviewImageId(null);
   }, [tab.id, resetHistory]);
+
+  useEffect(() => {
+    if (previewImageId && previewIndex === -1) {
+      setPreviewImageId(null);
+    }
+  }, [previewImageId, previewIndex]);
+
+  useEffect(() => {
+    if (!previewImage) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setPreviewImageId(null);
+      } else if (event.key === "ArrowLeft" && previewableImages.length > 1) {
+        event.preventDefault();
+        event.stopPropagation();
+        const prevIdx = (previewIndex - 1 + previewableImages.length) % previewableImages.length;
+        setPreviewImageId(previewableImages[prevIdx].id);
+      } else if (event.key === "ArrowRight" && previewableImages.length > 1) {
+        event.preventDefault();
+        event.stopPropagation();
+        const nextIdx = (previewIndex + 1) % previewableImages.length;
+        setPreviewImageId(previewableImages[nextIdx].id);
+      }
+    };
+    document.addEventListener("keydown", onKey, true);
+    return () => document.removeEventListener("keydown", onKey, true);
+  }, [previewImage, previewIndex, previewableImages]);
 
   // Sync external segment updates (tab switch, send clear, recall, removeAttachment) to DOM
   useEffect(() => {
@@ -837,23 +1109,19 @@ export function Composer({
     setHoveredChip(null);
   }, [tab.id, tab.segments]);
 
-  // Close popovers on outside click / Escape
+  // Close plus popover on outside click / Escape
   useEffect(() => {
-    if (!plusOpen && !modelOpen) return;
+    if (!plusOpen) return;
     const onDown = (event: MouseEvent) => {
       const target = event.target as Node;
-      if (plusOpen && !plusRootRef.current?.contains(target)) {
+      if (!plusRootRef.current?.contains(target)) {
         setPlusOpen(false);
-      }
-      if (modelOpen && !modelRootRef.current?.contains(target)) {
-        setModelOpen(false);
       }
     };
     const onKey = (event: globalThis.KeyboardEvent) => {
       if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         setPlusOpen(false);
-        setModelOpen(false);
       }
     };
     document.addEventListener("mousedown", onDown);
@@ -862,7 +1130,7 @@ export function Composer({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [plusOpen, modelOpen]);
+  }, [plusOpen]);
 
   useEffect(() => {
     return () => {
@@ -1533,10 +1801,50 @@ export function Composer({
 
   const plugins: PluginItem[] = extensions?.plugins ?? [];
 
-  const unifiedModelLabel =
-    effortLevels.length > 0 && tab.effort
-      ? `${model?.displayName ?? "Default"} · ${EFFORT_LABELS[tab.effort] ?? tab.effort}`
-      : (model?.displayName ?? "Default");
+  const acpModelOption = otherOptions.find((option) => (option.category ?? option.id) === "model");
+  const acpThoughtOption = otherOptions.find(
+    (option) => (option.category ?? option.id) === "thought_level",
+  );
+  const acpExtraOptions = otherOptions.filter(
+    (option) => option !== acpModelOption && option !== acpThoughtOption,
+  );
+  const acpModelValue = acpModelOption
+    ? tab.live
+      ? acpModelOption.currentValue
+      : (tab.acpConfig[acpModelOption.id] ?? acpModelOption.currentValue)
+    : undefined;
+  const acpModelChoice = acpModelOption?.options.find((item) => item.value === acpModelValue);
+  const acpCatalogEntry = harnessCatalog[tab.harness];
+  const acpThoughtChoices = useMemo(
+    () =>
+      resolveAcpThoughtChoices({
+        modelValue: acpModelValue,
+        modelName: acpModelChoice?.name,
+        rawThoughtOption: acpThoughtOption,
+        modelCapabilities: acpCatalogEntry?.modelCapabilities,
+        thoughtLevelsByModel: acpCatalogEntry?.thoughtLevelsByModel,
+      }),
+    [
+      acpModelValue,
+      acpModelChoice?.name,
+      acpThoughtOption,
+      acpCatalogEntry?.modelCapabilities,
+      acpCatalogEntry?.thoughtLevelsByModel,
+    ],
+  );
+  const rawAcpThoughtValue = acpThoughtOption
+    ? tab.live
+      ? acpThoughtOption.currentValue
+      : (tab.acpConfig[acpThoughtOption.id] ?? acpThoughtOption.currentValue)
+    : undefined;
+  const acpThoughtValue = clampThoughtLevel(
+    rawAcpThoughtValue,
+    acpThoughtChoices.map((item) => item.value),
+    acpThoughtOption?.currentValue,
+  );
+  const acpThoughtDefault = acpThoughtChoices.find(
+    (item) => item.value === "" || item.value === "default",
+  );
 
   const placeholderText = !canLaunch
     ? "Guard 闸门关闭，消息不会发出"
@@ -1692,14 +2000,14 @@ export function Composer({
 
       {/* Main Kimi Code Composer Card */}
       <div
-        className={`composer-card relative px-3.5 pb-3.5 pt-3 ${
+        className={`composer-card relative rounded-[20px] px-4 pb-2 pt-3.5 ${
           isDragging
             ? "!border-dashed !border-blue bg-blue-soft/30 shadow-[0_0_0_3px_var(--blue-soft)]"
             : ""
         }`}
       >
         {isDragging && (
-          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[16px] bg-blue-soft/30 backdrop-blur-[1px]">
+          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
             <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">
               松开以上传文件或图片
             </div>
@@ -1708,18 +2016,37 @@ export function Composer({
 
         {/* Top Attachment Tray */}
         {tab.attachments.length > 0 && (
-          <div className="mb-2.5 flex flex-wrap items-center gap-2.5">
+          <div className="mb-3 flex flex-wrap items-center gap-2.5">
             {tab.attachments.map((att) => {
               const displayLabel = attachmentDisplayLabel(att);
               const sizeText = formatFileSize(att.size);
+              const canPreviewImage = att.kind === "image" && Boolean(att.data && att.mediaType);
               return (
                 <div key={att.id} className="group relative">
                   {att.kind === "image" ? (
-                    <div className="relative h-16 w-16 overflow-hidden rounded-[12px] border border-line bg-surface">
+                    <div
+                      onDoubleClick={
+                        canPreviewImage
+                          ? (event) => {
+                              event.stopPropagation();
+                              setPreviewImageId(att.id);
+                            }
+                          : undefined
+                      }
+                      title={
+                        canPreviewImage
+                          ? `${displayLabel}${att.name && att.name !== displayLabel ? ` · ${att.name}` : ""}（双击预览）`
+                          : att.name
+                      }
+                      className={`relative h-16 w-16 select-none overflow-hidden rounded-[12px] border border-line bg-surface ${
+                        canPreviewImage ? "cursor-zoom-in" : ""
+                      }`}
+                    >
                       {att.data && att.mediaType ? (
                         <img
                           src={`data:${att.mediaType};base64,${att.data}`}
                           alt={displayLabel}
+                          draggable={false}
                           className="h-full w-full object-cover"
                         />
                       ) : (
@@ -1728,7 +2055,7 @@ export function Composer({
                           <span className="max-w-full truncate text-[10px]">{att.name}</span>
                         </div>
                       )}
-                      <span className="absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
+                      <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
                         {att.index}
                       </span>
                     </div>
@@ -1774,12 +2101,16 @@ export function Composer({
                   )}
 
                   {/* Hover Action Overlay (@ mention + Trash) */}
-                  <div className="absolute -right-1.5 -top-1.5 z-10 flex items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100">
+                  <div
+                    onDoubleClick={(e) => e.stopPropagation()}
+                    className="absolute -right-1.5 -top-1.5 z-10 flex items-center gap-1 opacity-0 transition-opacity focus-within:opacity-100 group-hover:opacity-100"
+                  >
                     <button
                       type="button"
                       aria-label={`提及${displayLabel}`}
                       title="在光标处 @ 提及（可多次添加）"
                       onMouseDown={(e) => e.preventDefault()}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       onClick={() => insertMentionAtCaret(att)}
                       className="flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface-elevated text-ink shadow-sm transition-colors hover:border-blue hover:bg-blue hover:text-white"
                     >
@@ -1790,6 +2121,7 @@ export function Composer({
                       aria-label="移除附件"
                       title="移除"
                       onMouseDown={(e) => e.preventDefault()}
+                      onDoubleClick={(e) => e.stopPropagation()}
                       onClick={() => removeAttachment(att.id)}
                       className="flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface-elevated text-muted shadow-sm transition-colors hover:border-danger hover:bg-danger hover:text-white"
                     >
@@ -1862,7 +2194,7 @@ export function Composer({
             onPaste={onPaste}
             onMouseOver={handleEditorMouseOver}
             onMouseOut={handleEditorMouseOut}
-            className="max-h-[200px] min-h-[26px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-[15px] leading-[1.6] text-ink outline-none"
+            className="max-h-[240px] min-h-[24px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-[15px] leading-[24px] text-ink outline-none"
           />
         </div>
 
@@ -1879,7 +2211,7 @@ export function Composer({
         />
 
         {/* Bottom Toolbar (exact Kimi Code layout) */}
-        <div className="mt-2.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           {/* Left Controls */}
           <div className="-ml-1.5 flex min-w-0 items-center gap-0.5">
             {/* Single circular + button */}
@@ -2161,9 +2493,25 @@ export function Composer({
                 {harnessLabel(tab.harness)}
               </span>
             )}
-            {acpTab ? (modeOption ? (
-              <AcpOptionPill option={modeOption} value={tab.live ? modeOption.currentValue : tab.acpConfig[modeOption.id] ?? modeOption.currentValue} onChange={(value) => void setAcpConfig(modeOption.id, value)} />
-            ) : selectOptions.length === 0 ? <span className="text-[12px] text-subtle">首次发送后可选择模型与模式</span> : null) : (
+            {acpTab ? (modeOption ? (() => {
+              const modeVal = tab.live
+                ? (tab.acpSkipPermissions ? ACP_TURBO_MODE : modeOption.currentValue)
+                : (tab.acpConfig[modeOption.id] ?? modeOption.currentValue);
+              const inLiveTurbo = tab.live && modeVal === ACP_TURBO_MODE;
+              const liveBusy = tab.live && (running || blocked);
+              const lockTrigger = switchingMode || (inLiveTurbo && liveBusy);
+              return (
+                <AcpOptionPill
+                  option={modeOption}
+                  value={modeVal}
+                  includeTurbo={!liveBusy}
+                  disabled={lockTrigger}
+                  busy={switchingMode}
+                  title={inLiveTurbo && liveBusy ? "运行中暂不可切换出全放行模式" : undefined}
+                  onChange={(value) => void setAcpConfig(modeOption.id, value)}
+                />
+              );
+            })() : selectOptions.length === 0 ? <span className="text-[12px] text-subtle">首次发送后可选择模型与模式</span> : null) : (
             <PillMenu
               icon={<PermissionModeIcon mode={modeValue} size={14} />}
               label={modeLabel}
@@ -2177,7 +2525,7 @@ export function Composer({
           </div>
 
           {/* Right Controls */}
-          <div className="ml-auto flex min-w-0 max-w-full items-center gap-0.5">
+          <div className="ml-auto -mr-1.5 flex min-w-0 max-w-full items-center gap-0.5">
             {/* Context Window & Usage Quota Popover */}
             <ContextUsageTrigger
               tab={tab}
@@ -2196,97 +2544,122 @@ export function Composer({
               }}
             />
 
-            {/* Unified Model · Effort Trigger */}
-            {acpTab ? otherOptions.map((option) => (
-              <AcpOptionPill key={option.id} option={option} value={tab.live ? option.currentValue : tab.acpConfig[option.id] ?? option.currentValue} onChange={(value) => void setAcpConfig(option.id, value)} />
-            )) : <div ref={modelRootRef} className="relative min-w-0">
-              <button
-                type="button"
-                title={unifiedModelLabel}
-                onClick={() => {
-                  setModelOpen((prev) => !prev);
-                  setPlusOpen(false);
-                  setUsageOpen(false);
+            {/* Unified Model + Effort Trigger */}
+            {acpTab ? (
+              <>
+                {acpExtraOptions.map((option) => (
+                  <AcpOptionPill
+                    key={option.id}
+                    option={option}
+                    value={
+                      tab.live
+                        ? option.currentValue
+                        : (tab.acpConfig[option.id] ?? option.currentValue)
+                    }
+                    onChange={(value) => void setAcpConfig(option.id, value)}
+                  />
+                ))}
+                {(acpModelOption || acpThoughtOption) && (
+                  <UnifiedModelEffortPill
+                    modelLabel={
+                      acpModelOption && acpModelValue !== undefined
+                        ? acpOptionValueLabel(acpModelOption, acpModelValue)
+                        : harnessLabel(tab.harness)
+                    }
+                    modelValue={acpModelValue}
+                    modelOptions={
+                      acpModelOption
+                        ? acpModelOption.options.map((item) => ({
+                            value: item.value,
+                            label: acpOptionValueLabel(acpModelOption, item.value),
+                            ...(item.description ? { description: item.description } : {}),
+                          }))
+                        : []
+                    }
+                    onModelChange={
+                      acpModelOption
+                        ? (value) => void setAcpConfig(acpModelOption.id, value)
+                        : undefined
+                    }
+                    effortLabel={
+                      acpThoughtOption && acpThoughtChoices.length > 0 && acpThoughtValue !== undefined
+                        ? acpOptionValueLabel(acpThoughtOption, acpThoughtValue)
+                        : undefined
+                    }
+                    effortValue={acpThoughtValue}
+                    effortOptions={
+                      acpThoughtOption && acpThoughtChoices.length > 0
+                        ? acpThoughtChoices.map((item) => ({
+                            value: item.value,
+                            label: acpOptionValueLabel(acpThoughtOption, item.value),
+                            ...(item.description ? { description: item.description } : {}),
+                          }))
+                        : []
+                    }
+                    onEffortChange={
+                      acpThoughtOption && acpThoughtChoices.length > 0
+                        ? (value) => void setAcpConfig(acpThoughtOption.id, value)
+                        : undefined
+                    }
+                    onEffortReset={
+                      acpThoughtOption && acpThoughtDefault
+                        ? () => void setAcpConfig(acpThoughtOption.id, acpThoughtDefault.value)
+                        : undefined
+                    }
+                    effortResetDisabled={
+                      acpThoughtDefault ? acpThoughtValue === acpThoughtDefault.value : false
+                    }
+                    open={modelOpen}
+                    onOpenChange={(next) => {
+                      setModelOpen(next);
+                      if (next) {
+                        setPlusOpen(false);
+                        setUsageOpen(false);
+                      }
+                    }}
+                  />
+                )}
+              </>
+            ) : (
+              <UnifiedModelEffortPill
+                modelLabel={model?.displayName ?? "Default"}
+                modelValue={model?.value}
+                modelOptions={models.map((item) => ({
+                  value: item.value,
+                  label: item.displayName,
+                  ...(item.description ? { description: item.description } : {}),
+                }))}
+                onModelChange={(value) => void setModel(value)}
+                effortLabel={
+                  effortLevels.length > 0 && tab.effort
+                    ? (EFFORT_LABELS[tab.effort] ?? tab.effort)
+                    : undefined
+                }
+                effortValue={tab.effort ?? ""}
+                effortOptions={
+                  effortLevels.length > 0
+                    ? [
+                        { value: "", label: "默认" },
+                        ...effortLevels.map((level) => ({
+                          value: level,
+                          label: EFFORT_LABELS[level] ?? level,
+                        })),
+                      ]
+                    : []
+                }
+                onEffortChange={(nextEffort) => void setEffort(nextEffort || null)}
+                onEffortReset={() => void setEffort(null)}
+                effortResetDisabled={!tab.effort}
+                open={modelOpen}
+                onOpenChange={(next) => {
+                  setModelOpen(next);
+                  if (next) {
+                    setPlusOpen(false);
+                    setUsageOpen(false);
+                  }
                 }}
-                className={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[140px] text-muted transition-colors hover:bg-hover hover:text-ink`}
-              >
-                <span className="truncate">{unifiedModelLabel}</span>
-                <IconChevronDown size={13} className="shrink-0 opacity-70" />
-              </button>
-
-              {modelOpen && (
-                <div className="popover-panel absolute bottom-full right-0 z-30 mb-2 w-[260px] p-2">
-                  <div className="px-2 pb-1 text-[11px] font-medium text-muted">模型</div>
-                  <div className="flex flex-col gap-0.5">
-                    {models.map((item) => {
-                      const active = item.value === model?.value;
-                      return (
-                        <button
-                          key={item.value}
-                          type="button"
-                          onClick={() => {
-                            void setModel(item.value);
-                            setModelOpen(false);
-                          }}
-                          className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover ${
-                            active ? "bg-hover/70" : ""
-                          }`}
-                        >
-                          <div className="min-w-0 flex-1">
-                            <div className="text-[13px] font-medium text-ink">
-                              {item.displayName}
-                            </div>
-                            {item.description && (
-                              <div className="truncate text-[11px] text-muted">
-                                {item.description}
-                              </div>
-                            )}
-                          </div>
-                          {active && <IconCheck size={14} className="shrink-0 text-ink" />}
-                        </button>
-                      );
-                    })}
-                  </div>
-
-                  {effortLevels.length > 0 && (
-                    <>
-                      <div className="my-2 border-t border-line" />
-                      <div className="px-2 pb-1.5 text-[11px] font-medium text-muted">
-                        思考强度
-                      </div>
-                      <div className="flex flex-wrap gap-1.5 px-1 pb-0.5">
-                        {[
-                          { value: "", label: "默认" },
-                          ...effortLevels.map((level) => ({
-                            value: level,
-                            label: EFFORT_LABELS[level] ?? level,
-                          })),
-                        ].map((chip) => {
-                          const active = (tab.effort ?? "") === chip.value;
-                          return (
-                            <button
-                              key={chip.value || "default"}
-                              type="button"
-                              onClick={() => {
-                                void setEffort(chip.value || null);
-                                setModelOpen(false);
-                              }}
-                              className={`rounded-lg border px-2.5 py-1 text-[12px] transition-colors ${
-                                active
-                                  ? "border-accent bg-accent font-medium text-accent-ink"
-                                  : "border-line bg-surface text-muted hover:bg-hover hover:text-ink"
-                              }`}
-                            >
-                              {chip.label}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </>
-                  )}
-                </div>
-              )}
-            </div>}
+              />
+            )}
 
             {/* Circular Send / Queue + Stop Controls */}
             <div className="ml-1.5 flex items-center gap-1.5">
@@ -2302,7 +2675,7 @@ export function Composer({
                       ? "加入排队 (Enter)"
                       : "发送 (Enter)"
                 }
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-opacity hover:opacity-90"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:active:scale-100"
               >
                 <IconSend size={15} />
               </button>
@@ -2312,7 +2685,7 @@ export function Composer({
                   onClick={() => void stop()}
                   aria-label="停止"
                   title="停止"
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-colors hover:bg-active"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
                 >
                   <IconStop size={14} />
                 </button>
@@ -2321,6 +2694,138 @@ export function Composer({
           </div>
         </div>
       </div>
+
+      {previewImage &&
+        createPortal(
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="图片预览"
+            onClick={() => setPreviewImageId(null)}
+            className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/82 p-5 backdrop-blur-[3px]"
+          >
+            {/* Top info & close bar */}
+            <div
+              onClick={(event) => event.stopPropagation()}
+              className="flex w-full max-w-[1100px] items-center justify-between gap-4"
+            >
+              <div className="flex min-w-0 items-center gap-2.5 text-[13px] text-white/90">
+                <span className="shrink-0 rounded-full bg-white/14 px-2 py-0.5 font-mono text-[11.5px] font-medium text-white">
+                  {attachmentDisplayLabel(previewImage)}
+                </span>
+                {previewImage.name &&
+                  previewImage.name !== attachmentDisplayLabel(previewImage) &&
+                  previewImage.name !== "图片" && (
+                    <span className="truncate text-white/75" title={previewImage.name}>
+                      {previewImage.name}
+                    </span>
+                  )}
+                {formatFileSize(previewImage.size) && (
+                  <span className="shrink-0 font-mono text-[11.5px] text-white/55">
+                    {formatFileSize(previewImage.size)}
+                  </span>
+                )}
+                {previewableImages.length > 1 && (
+                  <span className="shrink-0 font-mono text-[11.5px] text-white/60">
+                    {previewIndex + 1} / {previewableImages.length}
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewImageId(null)}
+                aria-label="关闭预览"
+                title="关闭 (Esc)"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+              >
+                <IconX size={18} />
+              </button>
+            </div>
+
+            {/* Center image + prev/next controls */}
+            <div className="relative flex min-h-0 w-full flex-1 items-center justify-center px-12 py-4">
+              {previewableImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const prevIdx =
+                      (previewIndex - 1 + previewableImages.length) % previewableImages.length;
+                    setPreviewImageId(previewableImages[prevIdx].id);
+                  }}
+                  aria-label="上一张"
+                  title="上一张 (←)"
+                  className="absolute left-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+                >
+                  <IconChevronRight size={22} className="rotate-180" />
+                </button>
+              )}
+
+              <img
+                src={`data:${previewImage.mediaType};base64,${previewImage.data}`}
+                alt={attachmentDisplayLabel(previewImage)}
+                draggable={false}
+                onClick={(event) => event.stopPropagation()}
+                className="max-h-[calc(100vh-156px)] max-w-[calc(100vw-136px)] select-none rounded-[10px] object-contain shadow-2xl ring-1 ring-white/12"
+              />
+
+              {previewableImages.length > 1 && (
+                <button
+                  type="button"
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    const nextIdx = (previewIndex + 1) % previewableImages.length;
+                    setPreviewImageId(previewableImages[nextIdx].id);
+                  }}
+                  aria-label="下一张"
+                  title="下一张 (→)"
+                  className="absolute right-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+                >
+                  <IconChevronRight size={22} />
+                </button>
+              )}
+            </div>
+
+            {/* Bottom thumbnail filmstrip (only when >1 image) */}
+            {previewableImages.length > 1 ? (
+              <div
+                onClick={(event) => event.stopPropagation()}
+                className="flex max-w-full items-center gap-1.5 overflow-x-auto rounded-[12px] bg-black/45 px-2 py-1.5 ring-1 ring-white/10"
+              >
+                {previewableImages.map((img) => {
+                  const active = img.id === previewImage.id;
+                  return (
+                    <button
+                      key={img.id}
+                      type="button"
+                      onClick={() => setPreviewImageId(img.id)}
+                      aria-label={`查看${attachmentDisplayLabel(img)}`}
+                      aria-current={active ? "true" : undefined}
+                      className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-[7px] transition-all ${
+                        active
+                          ? "ring-2 ring-white opacity-100"
+                          : "opacity-55 hover:opacity-90"
+                      }`}
+                    >
+                      <img
+                        src={`data:${img.mediaType};base64,${img.data}`}
+                        alt={attachmentDisplayLabel(img)}
+                        draggable={false}
+                        className="h-full w-full object-cover"
+                      />
+                      <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded-full bg-black/75 px-1 font-mono text-[9px] leading-[13px] text-white">
+                        {img.index}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="h-4" />
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

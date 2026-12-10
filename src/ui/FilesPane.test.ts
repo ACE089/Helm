@@ -1,0 +1,485 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { createMockBridge } from "../bridge/mock";
+import type { Bridge, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+
+const mockBridge = createMockBridge("default");
+
+vi.mock("../bridge", () => ({
+  bridge: new Proxy({} as Bridge, {
+    get(_target, property) {
+      return mockBridge[property as keyof Bridge];
+    },
+  }),
+}));
+
+vi.mock("../app-store", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../app-store")>();
+  const useAppProxy = new Proxy(actual.useApp, {
+    apply(target, thisArg, args) {
+      const selector = args[0] as ((state: ReturnType<typeof actual.useApp.getState>) => unknown) | undefined;
+      if (typeof selector === "function") return selector(actual.useApp.getState());
+      return target.apply(thisArg, args as never);
+    },
+  });
+  return { ...actual, useApp: useAppProxy };
+});
+
+import {
+  FileTreePanel,
+  FileViewerPanel,
+  ancestorDirPaths,
+  buildVisibleTreeNodes,
+  formatFileSize,
+  hasHiddenSegment,
+  isMarkdownFile,
+  sortSearchEntries,
+  sortWorkspaceEntries,
+  splitBreadcrumbs,
+  splitCodeLines,
+} from "./FilesPane";
+import { useApp } from "../app-store";
+import { RightWorkbenchPane } from "./RightWorkbenchPane";
+
+function makeEntry(
+  name: string,
+  path: string,
+  opts: Partial<WorkspaceFileEntry> = {},
+): WorkspaceFileEntry {
+  return {
+    name,
+    path,
+    isDir: opts.isDir ?? false,
+    size: opts.isDir ? null : (opts.size ?? 128),
+    isHidden: opts.isHidden ?? name.startsWith("."),
+  };
+}
+
+function noop() {
+  // no-op test callback
+}
+
+describe("FilesPane pure helpers", () => {
+  it("sorts directories before files and respects asc/desc name order", () => {
+    const entries: WorkspaceFileEntry[] = [
+      makeEntry("file10.ts", "file10.ts"),
+      makeEntry("src", "src", { isDir: true }),
+      makeEntry("file2.ts", "file2.ts"),
+      makeEntry("docs", "docs", { isDir: true }),
+      makeEntry(".env", ".env"),
+    ];
+
+    const asc = sortWorkspaceEntries(entries, "asc").map((e) => e.name);
+    expect(asc).toEqual(["docs", "src", ".env", "file2.ts", "file10.ts"]);
+
+    const desc = sortWorkspaceEntries(entries, "desc").map((e) => e.name);
+    expect(desc).toEqual(["src", "docs", "file10.ts", "file2.ts", ".env"]);
+  });
+
+  it("sorts flat search entries with directories first and relative paths ordered", () => {
+    const entries: WorkspaceFileEntry[] = [
+      makeEntry("z.ts", "src/z.ts"),
+      makeEntry("ui", "src/ui", { isDir: true }),
+      makeEntry("a.ts", "app/a.ts"),
+    ];
+
+    expect(sortSearchEntries(entries, "asc").map((e) => e.path)).toEqual([
+      "src/ui",
+      "app/a.ts",
+      "src/z.ts",
+    ]);
+    expect(sortSearchEntries(entries, "desc").map((e) => e.path)).toEqual([
+      "src/ui",
+      "src/z.ts",
+      "app/a.ts",
+    ]);
+  });
+
+  it("flattens expanded tree nodes with accurate depth, empty-folder hints, and cycle guard", () => {
+    const dirEntries: Record<string, WorkspaceFileEntry[]> = {
+      "": [
+        makeEntry("src", "src", { isDir: true }),
+        makeEntry("empty", "empty", { isDir: true }),
+        makeEntry("collapsed", "collapsed", { isDir: true }),
+        makeEntry("README.md", "README.md"),
+      ],
+      src: [
+        makeEntry("ui", "src/ui", { isDir: true }),
+        makeEntry("main.ts", "src/main.ts"),
+      ],
+      "src/ui": [makeEntry("FilesPane.tsx", "src/ui/FilesPane.tsx")],
+      empty: [],
+      collapsed: [makeEntry("secret.ts", "collapsed/secret.ts")],
+    };
+
+    const nodes = buildVisibleTreeNodes(
+      dirEntries,
+      { src: true, "src/ui": true, empty: true },
+      { "src/ui": false },
+      "asc",
+    );
+
+    expect(
+      nodes.map((n) =>
+        n.kind === "entry"
+          ? `${"  ".repeat(n.depth)}${n.entry.path}${n.entry.isDir ? (n.isExpanded ? "/" : "+") : ""}`
+          : `${"  ".repeat(n.depth)}(empty:${n.parentPath})`,
+      ),
+    ).toEqual([
+      "collapsed+",
+      "empty/",
+      "  (empty:empty)",
+      "src/",
+      "  src/ui/",
+      "    src/ui/FilesPane.tsx",
+      "  src/main.ts",
+      "README.md",
+    ]);
+  });
+
+  it("computes ancestor paths, hidden segments, sizes, lines, markdown detection, and breadcrumbs", () => {
+    expect(ancestorDirPaths("src/ui/FilesPane.tsx")).toEqual(["src", "src/ui"]);
+    expect(ancestorDirPaths("README.md")).toEqual([]);
+    expect(hasHiddenSegment(".claude/settings.json")).toBe(true);
+    expect(hasHiddenSegment("src/.hidden/file.ts")).toBe(true);
+    expect(hasHiddenSegment("src/ui/FilesPane.tsx")).toBe(false);
+
+    expect(formatFileSize(0)).toBe("0 B");
+    expect(formatFileSize(512)).toBe("512 B");
+    expect(formatFileSize(1536)).toBe("1.5 KB");
+    expect(formatFileSize(2048)).toBe("2 KB");
+    expect(formatFileSize(1024 * 1024 * 2.5)).toBe("2.5 MB");
+
+    expect(splitCodeLines("")).toEqual([]);
+    expect(splitCodeLines("line1\r\nline2\n")).toEqual(["line1", "line2"]);
+    expect(splitCodeLines("\n")).toEqual([""]);
+
+    expect(isMarkdownFile({ name: "README.md", path: "README.md", language: null })).toBe(true);
+    expect(isMarkdownFile({ name: "guide.mdx", path: "docs/guide.mdx", language: null })).toBe(true);
+    expect(isMarkdownFile({ name: "notes.txt", path: "notes.txt", language: "markdown" })).toBe(true);
+    expect(isMarkdownFile({ name: "app.ts", path: "app.ts", language: "typescript" })).toBe(false);
+
+    expect(splitBreadcrumbs("src/ui/FilesPane.tsx")).toEqual({
+      dirs: ["src", "ui"],
+      fileName: "FilesPane.tsx",
+    });
+    expect(splitBreadcrumbs("package.json")).toEqual({
+      dirs: [],
+      fileName: "package.json",
+    });
+  });
+});
+
+describe("FileTreePanel rendering", () => {
+  const baseProps = {
+    cwd: "/Users/demo/project",
+    isWide: true,
+    treeWidth: 260,
+    sortOrder: "asc" as const,
+    showHidden: false,
+    searchQuery: "",
+    isSearching: false,
+    searchLoading: false,
+    searchError: null,
+    searchResults: [] as WorkspaceFileEntry[],
+    rootLoading: false,
+    treeError: null,
+    nodes: buildVisibleTreeNodes(
+      {
+        "": [
+          makeEntry(".claude", ".claude", { isDir: true, isHidden: true }),
+          makeEntry("src", "src", { isDir: true }),
+          makeEntry("README.md", "README.md"),
+        ],
+        src: [makeEntry("index.ts", "src/index.ts")],
+      },
+      { src: true },
+      {},
+      "asc",
+    ),
+    expandedCount: 1,
+    selectedPath: "src/index.ts",
+    refreshing: false,
+    onToggleSort: noop,
+    onToggleHidden: noop,
+    onCollapseAll: noop,
+    onRefresh: noop,
+    onSearchChange: noop,
+    onSearchClear: noop,
+    onCompositionStart: noop,
+    onCompositionEnd: noop,
+    onSelectEntry: noop,
+  };
+
+  it("renders workspace prompt when cwd is empty", () => {
+    const html = renderToStaticMarkup(
+      createElement(FileTreePanel, { ...baseProps, cwd: "", nodes: [] }),
+    );
+    expect(html).toContain("请先选择工作区文件夹");
+  });
+
+  it("renders directory tree, selected highlight, hidden files, and borderless toolbar icon buttons", () => {
+    const html = renderToStaticMarkup(
+      createElement(FileTreePanel, { ...baseProps, showHidden: true }),
+    );
+
+    expect(html).toContain("名称");
+    expect(html).toContain("搜索文件");
+    expect(html).toContain(".claude");
+    expect(html).toContain("src");
+    expect(html).toContain("index.ts");
+    expect(html).toContain("README.md");
+    expect(html).toContain('aria-selected="true"');
+    expect(html).toContain('aria-expanded="true"');
+
+    // Icon-only toolbar buttons must be borderless and must not use bg-surface-2 at rest.
+    const toolbarMatch = html.match(/aria-label="切换文件排序"[\s\S]*?aria-label="刷新"[^>]*>/);
+    expect(toolbarMatch).not.toBeNull();
+    expect(toolbarMatch![0]).not.toContain("border-line");
+    expect(toolbarMatch![0]).not.toContain("bg-surface-2");
+  });
+
+  it("renders search results and empty search feedback", () => {
+    const withResults = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        ...baseProps,
+        searchQuery: "FilesPane",
+        isSearching: true,
+        searchResults: [makeEntry("FilesPane.tsx", "src/ui/FilesPane.tsx", { size: 2048 })],
+      }),
+    );
+    expect(withResults).toContain("FilesPane.tsx");
+    expect(withResults).toContain("src/ui");
+    expect(withResults).toContain("2 KB");
+
+    const emptyResults = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        ...baseProps,
+        searchQuery: "missing",
+        isSearching: true,
+        searchResults: [],
+      }),
+    );
+    expect(emptyResults).toContain("未找到匹配的文件");
+  });
+});
+
+describe("FileViewerPanel rendering", () => {
+  const baseViewerProps = {
+    selectedPath: null as string | null,
+    fileContent: null as WorkspaceFileContent | null,
+    loading: false,
+    error: null as string | null,
+    wrapLines: false,
+    markdownPreview: false,
+    copiedPath: false,
+    onToggleWrap: noop,
+    onToggleMarkdownPreview: noop,
+    onCopyPath: noop,
+  };
+
+  it("renders empty placeholder when no file is selected", () => {
+    const html = renderToStaticMarkup(createElement(FileViewerPanel, baseViewerProps));
+    expect(html).toContain("选择左侧文件查看内容");
+  });
+
+  it("renders line-numbered code, breadcrumbs, metadata, and truncated warning", () => {
+    const content: WorkspaceFileContent = {
+      path: "src/ui/demo.ts",
+      name: "demo.ts",
+      size: 600_000,
+      isBinary: false,
+      isImage: false,
+      truncated: true,
+      content: "const alpha = 1;\nconst beta = 2;\n",
+      mediaType: null,
+      imageData: null,
+      language: "typescript",
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: content.path,
+        fileContent: content,
+      }),
+    );
+
+    expect(html).toContain("src / ui");
+    expect(html).toContain("demo.ts");
+    expect(html).toContain("typescript");
+    expect(html).toContain("hljs-keyword");
+    expect(html).toContain("hljs-number");
+    const plainText = html.replace(/<[^>]+>/g, "");
+    expect(plainText).toContain("const alpha = 1;");
+    expect(plainText).toContain("const beta = 2;");
+    expect(html).toContain("仅展示前段内容");
+    expect(html).toContain('aria-label="复制路径"');
+  });
+
+  it("renders markdown toggle and rich markdown preview", () => {
+    const md: WorkspaceFileContent = {
+      path: "README.md",
+      name: "README.md",
+      size: 256,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "# Helm Explorer\n\nHello **world**",
+      mediaType: null,
+      imageData: null,
+      language: "markdown",
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: md.path,
+        fileContent: md,
+        markdownPreview: true,
+      }),
+    );
+
+    expect(html).toContain("源码");
+    expect(html).toContain("预览");
+    expect(html).toContain("<h1>Helm Explorer</h1>");
+    expect(html).toContain("<strong>world</strong>");
+  });
+
+  it("renders raster image preview and binary/oversized/error notices", () => {
+    const imageHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: "assets/logo.png",
+        fileContent: {
+          path: "assets/logo.png",
+          name: "logo.png",
+          size: 4096,
+          isBinary: false,
+          isImage: true,
+          truncated: false,
+          content: null,
+          mediaType: "image/png",
+          imageData: "AQID",
+          language: null,
+        },
+      }),
+    );
+    expect(imageHtml).toContain("data:image/png;base64,AQID");
+    expect(imageHtml).toContain('alt="logo.png"');
+
+    const binaryHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: "bin/app",
+        fileContent: {
+          path: "bin/app",
+          name: "app",
+          size: 12000,
+          isBinary: true,
+          isImage: false,
+          truncated: false,
+          content: null,
+          mediaType: null,
+          imageData: null,
+          language: null,
+        },
+      }),
+    );
+    expect(binaryHtml).toContain("二进制文件，不支持文本预览");
+
+    const errorHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: "missing.ts",
+        error: "ENOENT",
+        onRetry: noop,
+      }),
+    );
+    expect(errorHtml).toContain("读取文件失败：ENOENT");
+    expect(errorHtml).toContain("重试");
+  });
+});
+
+describe("RightWorkbenchPane and app-store files tab integration", () => {
+  beforeAll(() => {
+    const storage = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => storage.set(key, value),
+      removeItem: (key: string) => storage.delete(key),
+    });
+    vi.stubGlobal("window", { location: { search: "" }, matchMedia: () => ({ matches: false }) });
+    vi.stubGlobal("document", { visibilityState: "hidden", documentElement: { dataset: {} } });
+  });
+
+  afterAll(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("opens, reuses, and renders the 查看文件 launcher entry and files tab", () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    useApp.getState().newChat("/Users/demo/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    // Open launcher via toggleRightPanel
+    useApp.getState().toggleRightPanel(tabId);
+    const tab = useApp.getState().tabs[tabId];
+
+    const launcherHtml = renderToStaticMarkup(createElement(RightWorkbenchPane, { tab }));
+    expect(launcherHtml).toContain("改动 / Review");
+    expect(launcherHtml).toContain("查看文件");
+    expect(launcherHtml).toContain("浏览工作区目录树、搜索并预览文件内容");
+
+    // Choose "files" from launcher -> replaces launcher with singleton files tab
+    const launcherId = useApp.getState().rightPanels[tabId].activeId;
+    useApp.getState().chooseLauncherEntry("files", tabId, launcherId);
+    const afterChoose = useApp.getState().rightPanels[tabId];
+    expect(afterChoose.tabs).toHaveLength(1);
+    expect(afterChoose.tabs[0].kind).toBe("files");
+    expect(afterChoose.tabs[0].title).toBe("查看文件");
+    expect(afterChoose.activeId).toBe(afterChoose.tabs[0].id);
+
+    // Open another launcher and pick "files" again -> focuses existing tab and removes launcher
+    useApp.getState().openRightLauncher(tabId);
+    expect(useApp.getState().rightPanels[tabId].tabs).toHaveLength(2);
+    useApp.getState().chooseLauncherEntry("files", tabId);
+    const afterReopen = useApp.getState().rightPanels[tabId];
+    expect(afterReopen.tabs).toHaveLength(1);
+    expect(afterReopen.tabs[0].kind).toBe("files");
+    expect(afterReopen.activeId).toBe(afterChoose.tabs[0].id);
+
+    // Also test openFilesTab when launcher isn't open
+    useApp.getState().closeRightTab(afterReopen.tabs[0].id, tabId);
+    expect(useApp.getState().rightPanels[tabId].tabs).toHaveLength(0);
+    useApp.getState().openFilesTab(tabId);
+    const afterDirectOpen = useApp.getState().rightPanels[tabId];
+    expect(afterDirectOpen.open).toBe(true);
+    expect(afterDirectOpen.tabs).toHaveLength(1);
+    expect(afterDirectOpen.tabs[0].kind).toBe("files");
+
+    // Render active files tab inside RightWorkbenchPane
+    const filesHtml = renderToStaticMarkup(createElement(RightWorkbenchPane, { tab }));
+    expect(filesHtml).toContain("查看文件");
+    expect(filesHtml).toContain("搜索文件");
+    expect(filesHtml).toContain("名称");
+  });
+
+  it("opens right workbench files tab and queues reveal request via openFileInWorkbench", async () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    useApp.getState().newChat("/Users/demo/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    const ok = await useApp.getState().openFileInWorkbench("src/App.tsx:12-15", { tabId });
+    expect(ok).toBe(true);
+
+    const panel = useApp.getState().rightPanels[tabId];
+    expect(panel.open).toBe(true);
+    expect(panel.fullscreenMainActive).toBe(false);
+    expect(panel.tabs.some((t) => t.kind === "files")).toBe(true);
+    expect(panel.fileRevealRequest?.path).toBe("src/App.tsx");
+    expect(panel.fileRevealRequest?.line).toBe(12);
+    expect(panel.fileRevealRequest?.endLine).toBe(15);
+  });
+});

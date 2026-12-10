@@ -21,13 +21,19 @@ use crate::git_ops::{
 };
 use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
 use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
-use crate::project_files::{self, FileMeta, ImageFile};
+use crate::project_files::{
+    self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
+};
 use crate::protocol::{ImageInput, UiMode};
 use crate::provider::{
     decide_grant, guard_change, now_ms, parse_base_url, plan_apply, plan_restore, settings_change,
     validate_input, AppliedRecord, GrantDecision, GuardGrant, ParsedBaseUrl, ProfileInput,
     ProviderError, ProviderPreview, ProviderResult, ProviderRoute, ProviderState, ProviderStore,
     StoredProfile, LIST_CHAIN, LIST_DIRECT,
+};
+use crate::review_ledger::{
+    self, HunkApplyResult, HunkPatchSpec, TreeDiffFiles, TreeFileDiff, TreeRestoreResult,
+    WorkspaceTreeCapture,
 };
 use crate::session::{Decision, SessionError, SessionManager, StartArgs};
 use crate::worktree::{
@@ -102,6 +108,12 @@ impl From<ProviderError> for CommandError {
 
 impl From<GitError> for CommandError {
     fn from(error: GitError) -> Self {
+        CommandError::new(error.code, error.message)
+    }
+}
+
+impl From<ProjectFileError> for CommandError {
+    fn from(error: ProjectFileError) -> Self {
         CommandError::new(error.code, error.message)
     }
 }
@@ -445,12 +457,12 @@ pub async fn harness_status(state: State<'_, AppState>, harness: String) -> Resu
 }
 
 #[tauri::command]
-pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, resume_without_replay: Option<bool>, initial_config: Vec<AcpConfigChoice>) -> Result<(), CommandError> {
+pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, resume_without_replay: Option<bool>, dangerously_skip_permissions: Option<bool>, initial_config: Vec<AcpConfigChoice>) -> Result<(), CommandError> {
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
     let launch = acp_launch(&state, &harness).await?;
-    state.acp.start(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, resume_without_replay: resume_without_replay.unwrap_or(false), initial_config }, &launch).await.map_err(CommandError::from)
+    state.acp.start(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, resume_without_replay: resume_without_replay.unwrap_or(false), dangerously_skip_permissions: dangerously_skip_permissions.unwrap_or(false), initial_config }, &launch).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -511,6 +523,18 @@ async fn run_harness_command(launch: &AcpLaunch, args: &[&str]) -> (bool, String
     let success = matches!(&result, Ok(Ok((status, _, _))) if status.success());
     if !success { let _ = child.kill().await; }
     (success, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned())
+}
+
+#[tauri::command]
+pub async fn harness_models(state: State<'_, AppState>, harness: String) -> Result<Vec<harness::HarnessModelCapability>, CommandError> {
+    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let launch = acp_launch(&state, &harness).await?;
+    let (ok, stdout, stderr) = run_harness_command(&launch, spec.models_args).await;
+    let parsed = harness::parse_models_output(&stdout);
+    if !ok && parsed.is_empty() {
+        return Err(CommandError::new("models_failed", first_output_line(&stdout, &stderr)));
+    }
+    Ok(parsed)
 }
 
 #[tauri::command]
@@ -645,6 +669,47 @@ pub async fn inspect_file(path: String) -> Result<FileMeta, CommandError> {
         .await
         .map_err(io_error)?
         .map_err(|message| CommandError::new("bad_request", message))
+}
+
+#[tauri::command]
+pub async fn list_workspace_dir(
+    cwd: String,
+    rel_dir: String,
+    show_hidden: bool,
+) -> Result<Vec<WorkspaceFileEntry>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::list_workspace_dir(Path::new(&cwd), &rel_dir, show_hidden)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn search_workspace_files(
+    cwd: String,
+    query: String,
+    show_hidden: bool,
+) -> Result<Vec<WorkspaceFileEntry>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::search_workspace_files(Path::new(&cwd), &query, show_hidden)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn read_workspace_file(
+    cwd: String,
+    rel_path: String,
+) -> Result<WorkspaceFileContent, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::read_workspace_file(Path::new(&cwd), &rel_path)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
 }
 
 // Adds the profile's host to the matching Guard domain list when decide_grant
@@ -1063,6 +1128,94 @@ pub async fn git_sync(
     git_ops::perform_git_sync(&git_bin, Path::new(&cwd), &repo_rel_path, &action)
         .await
         .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn review_capture_trees(
+    state: State<'_, AppState>,
+    cwd: String,
+) -> Result<WorkspaceTreeCapture, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    review_ledger::capture_workspace_trees(&git_bin, Path::new(&cwd))
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn review_tree_diff_files(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    base_tree: String,
+    target_tree: Option<String>,
+) -> Result<TreeDiffFiles, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    review_ledger::diff_tree_files(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        &base_tree,
+        target_tree.as_deref(),
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn review_tree_file_diff(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    base_tree: String,
+    target_tree: Option<String>,
+    file_path: String,
+    old_path: Option<String>,
+) -> Result<TreeFileDiff, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    review_ledger::diff_tree_file(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        &base_tree,
+        target_tree.as_deref(),
+        &file_path,
+        old_path.as_deref(),
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn review_apply_hunk(
+    cwd: String,
+    workspace_rel_path: String,
+    patch: HunkPatchSpec,
+) -> Result<HunkApplyResult, CommandError> {
+    review_ledger::apply_hunk(Path::new(&cwd), &workspace_rel_path, patch)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn review_restore_tree(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    target_tree: String,
+    files: Option<Vec<String>>,
+    excluded_paths: Option<Vec<String>>,
+) -> Result<TreeRestoreResult, CommandError> {
+    let git_bin = cached_git_bin(&state);
+    review_ledger::restore_tree(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        &target_tree,
+        files,
+        excluded_paths,
+    )
+    .await
+    .map_err(CommandError::from)
 }
 
 #[tauri::command]

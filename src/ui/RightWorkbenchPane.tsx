@@ -4,6 +4,8 @@ import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { isImeComposing } from "./ime";
 import {
+  IconCornerUpLeft,
+  IconFile,
   IconFileDiff,
   IconMaximize,
   IconMinimize,
@@ -15,13 +17,20 @@ import {
   IconSparkles,
   IconX,
 } from "./Icons";
+import { FilesPane } from "./FilesPane";
 import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
 import { shortcutLabel } from "./shortcuts";
 import { startColumnDrag } from "./column-drag";
+import {
+  evaluateRightPanelDrag,
+  resolveRightPanelDragEnd,
+  RIGHT_PANEL_MIN,
+  SPLIT_MAIN_MIN,
+} from "./right-panel-resize";
 
 interface LauncherEntry {
-  kind: "review" | "side_chat";
+  kind: "review" | "files" | "side_chat";
   title: string;
   subtitle: string;
   keywords: string;
@@ -35,6 +44,12 @@ const LAUNCHER_ENTRIES: LauncherEntry[] = [
     keywords: "改动 review git diff changes 代码 审查 多仓库",
   },
   {
+    kind: "files",
+    title: "查看文件",
+    subtitle: "浏览工作区目录树、搜索并预览文件内容",
+    keywords: "查看文件 files explorer tree 目录 文件 浏览 搜索 预览",
+  },
+  {
     kind: "side_chat",
     title: "侧边聊天",
     subtitle: "在不打断主对话的情况下开启独立 /btw 对话",
@@ -46,6 +61,8 @@ function tabIcon(kind: RightWorkbenchTab["kind"]) {
   switch (kind) {
     case "review":
       return <IconFileDiff size={13} className="shrink-0 opacity-80" />;
+    case "files":
+      return <IconFile size={13} className="shrink-0 opacity-80" />;
     case "launcher":
       return <IconSparkles size={13} className="shrink-0 opacity-80" />;
     case "side_chat":
@@ -59,7 +76,8 @@ export function RightWorkbenchPane({
   fullscreen = false,
   mainChatSlot,
   width,
-  maxWidth = 340,
+  maxWidth = RIGHT_PANEL_MIN,
+  paneWidth,
   autoFullscreen = false,
 }: {
   tab: TabState;
@@ -67,6 +85,7 @@ export function RightWorkbenchPane({
   mainChatSlot?: ReactNode;
   width?: number;
   maxWidth?: number;
+  paneWidth?: number;
   autoFullscreen?: boolean;
 }) {
   const guard = useApp((state) => state.guard);
@@ -76,6 +95,7 @@ export function RightWorkbenchPane({
   const rightPanelWidth = useApp((state) => state.workspace.rightPanelWidth);
   const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
+  const readingBookmark = useApp((state) => state.readingBookmark);
 
   const {
     toggleRightPanel,
@@ -88,15 +108,19 @@ export function RightWorkbenchPane({
     selectFullscreenMain,
     setRightPanelWidth,
     toggleSidebarCollapsed,
+    returnToReadingPosition,
   } = useApp.getState();
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const [snapPending, setSnapPending] = useState(false);
+  const [approachingFullscreen, setApproachingFullscreen] = useState(false);
 
   const tabs = rightPanel?.tabs ?? [];
   const activeTab =
     tabs.find((item) => item.id === rightPanel?.activeId) ?? tabs[0] ?? null;
   const fullscreenMainActive = Boolean(fullscreen && rightPanel?.fullscreenMainActive);
+  const showReturnBookmark =
+    Boolean(readingBookmark) &&
+    (!fullscreenMainActive || readingBookmark?.tabId !== tab.id);
 
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = tab.chat.sessionId ?? tab.id;
@@ -115,26 +139,47 @@ export function RightWorkbenchPane({
 
   const handleResizeMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     if (fullscreen) return;
-    const maxAllowed = Math.max(340, maxWidth);
+    const totalPaneWidth = Math.max(
+      RIGHT_PANEL_MIN,
+      paneWidth ?? maxWidth + SPLIT_MAIN_MIN,
+    );
+    const startWidth = Math.max(
+      RIGHT_PANEL_MIN,
+      Math.min(width ?? rightPanelWidth, maxWidth),
+    );
     startColumnDrag(event, {
-      startWidth: Math.max(340, Math.min(width ?? rightPanelWidth, maxAllowed)),
+      startWidth,
       direction: -1,
-      min: 340,
-      max: maxAllowed,
-      onChange: (width, overshoot) => {
-        setDragWidth(width);
-        setSnapPending(overshoot >= 64);
+      min: RIGHT_PANEL_MIN,
+      max: totalPaneWidth,
+      onChange: (_clamped, _overshoot, rawWidth) => {
+        const snap = evaluateRightPanelDrag(rawWidth, totalPaneWidth);
+        if (snap.triggerFullscreen) {
+          setDragWidth(null);
+          setApproachingFullscreen(false);
+          setRightPanelFullscreen(true, tab.id);
+          return false;
+        }
+        setDragWidth(snap.width);
+        setApproachingFullscreen(snap.approachingFullscreen);
       },
-      onEnd: (width, overshoot, moved) => {
+      onEnd: (_clamped, _overshoot, moved, rawWidth) => {
         setDragWidth(null);
-        setSnapPending(false);
-        if (overshoot >= 64) setRightPanelFullscreen(true, tab.id);
-        else if (moved) setRightPanelWidth(width);
+        setApproachingFullscreen(false);
+        if (!moved) return;
+        const resolved = resolveRightPanelDragEnd(rawWidth, totalPaneWidth);
+        if (resolved.enterFullscreen) {
+          setRightPanelFullscreen(true, tab.id);
+        } else {
+          setRightPanelWidth(resolved.width);
+        }
       },
     });
   };
 
-  const effectiveWidth = Math.min(maxWidth, dragWidth ?? width ?? rightPanelWidth);
+  const isDragging = dragWidth !== null;
+  const restingWidth = Math.max(RIGHT_PANEL_MIN, Math.min(maxWidth, width ?? rightPanelWidth));
+  const effectiveWidth = dragWidth ?? restingWidth;
 
   return (
     <aside
@@ -144,13 +189,15 @@ export function RightWorkbenchPane({
           ? undefined
           : {
               width: `${effectiveWidth}px`,
-              minWidth: "340px",
+              minWidth: `${RIGHT_PANEL_MIN}px`,
             }
       }
       className={
         fullscreen
           ? "relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas"
-          : "relative flex h-full min-h-0 shrink-0 flex-col border-l border-line bg-canvas"
+          : `relative flex h-full min-h-0 shrink-0 flex-col border-l border-line bg-canvas ${
+              isDragging ? "transition-none" : "transition-[width] duration-150 ease-out"
+            }`
       }
     >
       {!fullscreen && (
@@ -158,18 +205,20 @@ export function RightWorkbenchPane({
           role="separator"
           aria-orientation="vertical"
           aria-label="调整右侧工作台宽度"
-          title="拖动调整宽度，拖到最左或双击进入全屏"
+          title="拖动调整宽度，向左拉至边缘或双击进入全屏"
           onMouseDown={handleResizeMouseDown}
           onDoubleClick={() => toggleRightPanelFullscreen(tab.id)}
           className="group absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize"
         >
-          <div className={`mx-auto h-full transition-colors ${snapPending ? "w-0.5 bg-blue" : "w-px bg-transparent group-hover:bg-blue/60"}`} />
-        </div>
-      )}
-      {snapPending && (
-        <div className="popover-panel pointer-events-none absolute left-2 top-1/2 z-20 flex -translate-y-1/2 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11.5px] text-ink">
-          <IconMaximize size={12} />
-          松开进入全屏
+          <div
+            className={`mx-auto h-full transition-colors ${
+              approachingFullscreen
+                ? "w-0.5 bg-blue"
+                : isDragging
+                  ? "w-0.5 bg-blue/70"
+                  : "w-px bg-transparent group-hover:bg-blue/60"
+            }`}
+          />
         </div>
       )}
 
@@ -247,6 +296,12 @@ export function RightWorkbenchPane({
                 tabIndex={0}
                 aria-selected={isActive}
                 onClick={() => selectRightTab(rt.id, tab.id)}
+                onMouseDown={(event) => {
+                  if (event.button === 1) {
+                    event.preventDefault();
+                    closeRightTab(rt.id, tab.id);
+                  }
+                }}
                 onKeyDown={(event) => {
                   if (isImeComposing(event)) return;
                   if (event.key === "Enter" || event.key === " ") {
@@ -298,20 +353,52 @@ export function RightWorkbenchPane({
         {/* Right Controls */}
         {fullscreen ? (
           <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
+            {showReturnBookmark && (
+              <button
+                type="button"
+                onClick={() => returnToReadingPosition()}
+                title={
+                  readingBookmark?.label
+                    ? `返回刚才的阅读位置（${readingBookmark.label}）`
+                    : "返回刚才的阅读位置"
+                }
+                aria-label="返回阅读位置"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
+              >
+                <IconCornerUpLeft size={13} />
+                <span>返回阅读位置</span>
+              </button>
+            )}
             {isAcp(tab.harness) ? <span className="min-w-0 truncate px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
               : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
             <button
               type="button"
               onClick={() => autoFullscreen ? toggleRightPanel(tab.id) : setRightPanelFullscreen(false, tab.id)}
               title={autoFullscreen ? `收起右侧工作台 (${shortcutLabel("workbench")})` : "退出全屏视图（也可双击标签栏切换）"}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-md px-2 py-1 text-[12.5px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+              aria-label={autoFullscreen ? "收起工作台" : "退出全屏"}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
-              <IconMinimize size={13.5} />
-              <span>{autoFullscreen ? "收起工作台" : "退出全屏"}</span>
+              {autoFullscreen ? <IconPanelRight size={15} /> : <IconMinimize size={14} />}
             </button>
           </div>
         ) : (
           <div className="flex shrink-0 items-center gap-0.5">
+            {showReturnBookmark && (
+              <button
+                type="button"
+                onClick={() => returnToReadingPosition()}
+                title={
+                  readingBookmark?.label
+                    ? `返回刚才的阅读位置（${readingBookmark.label}）`
+                    : "返回刚才的阅读位置"
+                }
+                aria-label="返回阅读位置"
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
+              >
+                <IconCornerUpLeft size={13} />
+                <span>返回阅读位置</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => toggleRightPanelFullscreen(tab.id)}
@@ -341,6 +428,12 @@ export function RightWorkbenchPane({
         mainChatSlot
       ) : activeTab?.kind === "review" ? (
         <ReviewPane
+          tab={tab}
+          fullscreen={fullscreen}
+          onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+        />
+      ) : activeTab?.kind === "files" ? (
+        <FilesPane
           tab={tab}
           fullscreen={fullscreen}
           onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
@@ -380,7 +473,7 @@ function LauncherView({
   allowSideChat: boolean;
   launcherTabId: string;
   fullscreen: boolean;
-  onChoose: (kind: "review" | "side_chat") => void;
+  onChoose: (kind: "review" | "files" | "side_chat") => void;
   onCancel: () => void;
   onToggleFullscreen: () => void;
 }) {
@@ -488,6 +581,8 @@ function LauncherView({
                   <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] border border-line bg-canvas text-muted">
                     {entry.kind === "review" ? (
                       <IconFileDiff size={15} />
+                    ) : entry.kind === "files" ? (
+                      <IconFile size={15} />
                     ) : (
                       <IconSideChat size={15} />
                     )}

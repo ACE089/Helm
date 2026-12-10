@@ -114,6 +114,113 @@ describe("ACP resumed sessions", () => {
     expect(texts(fork.id)).toEqual(texts(source.id));
     await useApp.getState().stopProcess(fork.id);
   });
+
+  it("deduplicates concurrent fork clicks and exposes reactive forkingTabs state", async () => {
+    const source = Object.values(useApp.getState().tabs).find((tab) => tab.chat.sessionId === "agy-demo-1")!;
+    let resolveFork!: (id: string) => void;
+    const forkSpy = vi
+      .spyOn(mockBridge, "acpForkSession")
+      .mockReturnValueOnce(new Promise((resolve) => { resolveFork = resolve; }));
+
+    const p1 = useApp.getState().forkAcpSession(source.id);
+    const p2 = useApp.getState().forkAcpSession(source.id);
+    const p3 = useApp.getState().forkAcpSession(source.id);
+
+    expect(forkSpy).toHaveBeenCalledTimes(1);
+    expect(useApp.getState().forkingTabs[source.id]).toBe("__acp__");
+
+    resolveFork("agy-fork-dedup-1");
+    await Promise.all([p1, p2, p3]);
+
+    expect(useApp.getState().forkingTabs[source.id]).toBeUndefined();
+    const fork = useApp.getState().tabs[useApp.getState().activeTabId!];
+    expect(fork.chat.sessionId).toBe("agy-fork-dedup-1");
+    await useApp.getState().stopProcess(fork.id);
+    forkSpy.mockRestore();
+  });
+
+  it("remembers thought_level per model and clamps when switching to a model without xhigh", async () => {
+    useApp.getState().newChat("/Users/demo/app");
+    useApp.getState().setHarness("antigravity");
+    await useApp.getState().refreshHarnessModels("antigravity", true);
+
+    const activeId = useApp.getState().activeTabId!;
+    // Start on Neon and pick xhigh
+    await useApp.getState().setAcpConfig("model", "gemini-neon");
+    await useApp.getState().setAcpConfig("thought_level", "xhigh");
+    expect(useApp.getState().tabs[activeId].acpConfig.thought_level).toBe("xhigh");
+    expect(useApp.getState().acpModelThoughts.antigravity?.["gemini-neon"]).toBe("xhigh");
+
+    // Switch to Carbon (only supports low/medium/high) -> auto-clamps xhigh -> high
+    await useApp.getState().setAcpConfig("model", "gemini-carbon");
+    expect(useApp.getState().tabs[activeId].acpConfig.model).toBe("gemini-carbon");
+    expect(useApp.getState().tabs[activeId].acpConfig.thought_level).toBe("high");
+
+    // Change Carbon to medium -> remembered independently for Carbon
+    await useApp.getState().setAcpConfig("thought_level", "medium");
+    expect(useApp.getState().acpModelThoughts.antigravity?.["gemini-carbon"]).toBe("medium");
+
+    // Switch back to Neon -> restores Neon's remembered xhigh
+    await useApp.getState().setAcpConfig("model", "gemini-neon");
+    expect(useApp.getState().tabs[activeId].acpConfig.thought_level).toBe("xhigh");
+
+    // Switch back to Carbon -> restores Carbon's remembered medium
+    await useApp.getState().setAcpConfig("model", "gemini-carbon");
+    expect(useApp.getState().tabs[activeId].acpConfig.thought_level).toBe("medium");
+  });
+
+  it("supports Antigravity Turbo (--dangerously-skip-permissions) on launch and idle reconnect, blocking switches while running", async () => {
+    const startSpy = vi.spyOn(mockBridge, "acpStart");
+    const stopSpy = vi.spyOn(mockBridge, "acpStopWait");
+
+    useApp.getState().newChat("/Users/demo/app");
+    useApp.getState().setHarness("antigravity");
+    const tabId = useApp.getState().activeTabId!;
+
+    // Select Turbo before sending -> launches with dangerouslySkipPermissions: true
+    await useApp.getState().setAcpConfig("mode", "bypass");
+    useApp.getState().setDraft("hello turbo");
+    await useApp.getState().send();
+    await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+
+    const launchCall = startSpy.mock.calls.find(([args]) => args.tabId === tabId);
+    expect(launchCall?.[0].dangerouslySkipPermissions).toBe(true);
+    expect(launchCall?.[0].initialConfig.some((c) => c.configId === "mode" && c.value === "bypass")).toBe(false);
+    expect(useApp.getState().tabs[tabId].acpSkipPermissions).toBe(true);
+
+    // While running, switching out of Turbo is blocked
+    useApp.setState((s) => ({
+      tabs: { ...s.tabs, [tabId]: { ...s.tabs[tabId], chat: { ...s.tabs[tabId].chat, status: "running" } } },
+    }));
+    const stopCountBeforeRunningSwitch = stopSpy.mock.calls.length;
+    await useApp.getState().setAcpConfig("mode", "plan");
+    expect(stopSpy.mock.calls.length).toBe(stopCountBeforeRunningSwitch);
+    expect(useApp.getState().tabs[tabId].acpSkipPermissions).toBe(true);
+
+    // Return to idle -> switching out of Turbo seamlessly reconnects without dangerouslySkipPermissions
+    useApp.setState((s) => ({
+      tabs: { ...s.tabs, [tabId]: { ...s.tabs[tabId], chat: { ...s.tabs[tabId].chat, status: "idle" } } },
+    }));
+    await useApp.getState().setAcpConfig("mode", "plan");
+    await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+    expect(useApp.getState().tabs[tabId].acpSkipPermissions).toBe(false);
+    const reconnectNormal = startSpy.mock.calls[startSpy.mock.calls.length - 1][0];
+    expect(reconnectNormal.resumeWithoutReplay).toBe(true);
+    expect(reconnectNormal.dangerouslySkipPermissions).toBe(false);
+    expect(reconnectNormal.initialConfig).toContainEqual({ configId: "mode", value: "plan" });
+
+    // Idle switch back into Turbo -> seamlessly reconnects with dangerouslySkipPermissions: true
+    await useApp.getState().setAcpConfig("mode", "bypass");
+    await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+    expect(useApp.getState().tabs[tabId].acpSkipPermissions).toBe(true);
+    const reconnectTurbo = startSpy.mock.calls[startSpy.mock.calls.length - 1][0];
+    expect(reconnectTurbo.resumeWithoutReplay).toBe(true);
+    expect(reconnectTurbo.dangerouslySkipPermissions).toBe(true);
+
+    await useApp.getState().stopProcess(tabId);
+    startSpy.mockRestore();
+    stopSpy.mockRestore();
+  });
 });
 
 describe("ACP side chat lifecycle", () => {

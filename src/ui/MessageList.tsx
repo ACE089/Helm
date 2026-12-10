@@ -1,10 +1,17 @@
-import { memo, useEffect, useId, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
 import { INTERRUPTED_TURN_LABEL } from "../chat/reducer";
 import { groupChatItems, type AssistantTurnGroup, type ProcessStep } from "../chat/turn-groups";
-import type { Block, Item } from "../chat/types";
+import type { Block, Item, UserImage } from "../chat/types";
 import { formatSeconds, formatTokens } from "../format";
+import {
+  matchTurnForAssistantGroup,
+  resolveSessionKey,
+  useReviewStore,
+  type TurnRecord,
+} from "../review/store";
 import {
   IconArrowDown,
   IconCheck,
@@ -17,12 +24,25 @@ import {
   IconTerminal,
   IconUndo,
   IconVideo,
+  IconX,
 } from "./Icons";
-import { Markdown } from "./Markdown";
+import { isImeComposing } from "./ime";
+import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { ToolRow } from "./ToolRow";
+import { extractChangedFiles } from "./ChangesDrawer";
+import { ChatChangesCard } from "./ChatChangesCard";
 import { useNow } from "./use-now";
 
 const BOTTOM_THRESHOLD_PX = 80;
+const EMPTY_TURNS: TurnRecord[] = [];
+const tabScrollMemory = new Map<string, { scrollTop: number; atBottom: boolean }>();
+
+function escapeAttrValue(value: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(value);
+  }
+  return value.replace(/["\\]/g, "\\$&");
+}
 
 function formatClockTime(ts?: number): string | null {
   if (!ts) return null;
@@ -285,11 +305,26 @@ export function MessageList({ tab }: { tab: TabState }) {
   const items = tab.chat.items;
   const isEmpty = items.length === 0 && !tab.startingPrompt && tab.chat.status !== "starting";
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [atBottom, setAtBottom] = useState(true);
+  const [atBottom, setAtBottom] = useState<boolean>(
+    () => tabScrollMemory.get(tab.id)?.atBottom ?? true,
+  );
+  const programmaticScrollUntilRef = useRef<number>(0);
+  const [highlightedAnchor, setHighlightedAnchor] = useState<{
+    itemId: string | null;
+    turnIndex: number | null;
+    key: number;
+  } | null>(null);
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const tabRunning =
     tab.chat.status === "running" ||
     tab.chat.status === "starting" ||
     tab.injectedPrompts.length > 0;
+
+  const sessionKey = resolveSessionKey(tab);
+  const sessionTurns = useReviewStore((state) => state.turnsBySession[sessionKey]) ?? EMPTY_TURNS;
+  const chatScrollRequest = useApp((state) =>
+    state.chatScrollRequest?.tabId === tab.id ? state.chatScrollRequest : null,
+  );
 
   const [fallbackTurnStart, setFallbackTurnStart] = useState<number>(() => Date.now());
   const coldStartAtRef = useRef<{ tabId: string; ts: number; targetUserCount: number } | null>(null);
@@ -298,6 +333,12 @@ export function MessageList({ tab }: { tab: TabState }) {
     running: false,
     anchorUserTs: null,
   });
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+    };
+  }, []);
 
   const userCount = useMemo(
     () => items.reduce((count, item) => (item.kind === "user" ? count + 1 : count), 0),
@@ -349,6 +390,45 @@ export function MessageList({ tab }: { tab: TabState }) {
     [items, tabRunning],
   );
 
+  const entriesWithMeta = useMemo(() => {
+    let currentTurnIndex = -1;
+    let currentUserItem: Extract<Item, { kind: "user" }> | null = null;
+    return displayEntries.map((entry) => {
+      if (entry.kind === "user") {
+        currentTurnIndex += 1;
+        currentUserItem = entry.item;
+        return {
+          entry,
+          turnIndex: currentTurnIndex,
+          userItemId: entry.item.id,
+          turnRecord: null as TurnRecord | null,
+        };
+      }
+      if (entry.kind === "notice") {
+        return {
+          entry,
+          turnIndex: null as number | null,
+          userItemId: null as string | null,
+          turnRecord: null as TurnRecord | null,
+        };
+      }
+      const turnIndex = currentTurnIndex >= 0 ? currentTurnIndex : null;
+      const userItemId = currentUserItem?.id ?? null;
+      const promptText = currentUserItem?.text ?? null;
+      const turnRecord = matchTurnForAssistantGroup(sessionTurns, {
+        userItemId,
+        turnIndex,
+        promptText,
+      });
+      return {
+        entry,
+        turnIndex,
+        userItemId,
+        turnRecord,
+      };
+    });
+  }, [displayEntries, sessionTurns]);
+
   const lastCompletedTurnId = useMemo(() => {
     if (tabRunning || displayEntries.length === 0) return null;
     const last = displayEntries[displayEntries.length - 1];
@@ -391,109 +471,374 @@ export function MessageList({ tab }: { tab: TabState }) {
       ? (coldStartTs ?? fallbackTurnStart)
       : (coldStartTs ?? anchorUserTs ?? fallbackTurnStart);
 
+  const captureReadingPosition = useCallback(
+    (anchorItemId?: string, label?: string) => {
+      const el = scrollRef.current;
+      const scrollTop = el ? Math.round(el.scrollTop) : (tabScrollMemory.get(tab.id)?.scrollTop ?? 0);
+      const panel = useApp.getState().rightPanels[tab.id];
+      useApp.getState().saveReadingPosition({
+        tabId: tab.id,
+        scrollTop,
+        anchorItemId: anchorItemId ?? null,
+        wasFullscreen: panel?.fullscreen === true,
+        label,
+      });
+    },
+    [tab.id],
+  );
+
+  const markdownNavValue = useMemo(
+    () => ({
+      tabId: tab.id,
+      onBeforeOpenWorkbench: captureReadingPosition,
+    }),
+    [captureReadingPosition, tab.id],
+  );
+
+  // Auto-follow bottom only when pinned to bottom and no explicit scroll request is pending.
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && atBottom) el.scrollTop = el.scrollHeight;
-  }, [items, tab.startingPrompt, turnActivity?.label, atBottom]);
+    if (!el || !atBottom || el.clientHeight <= 0) return;
+    if (Date.now() < programmaticScrollUntilRef.current) return;
+    if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
+    el.scrollTop = el.scrollHeight;
+  }, [items, tab.id, tab.startingPrompt, turnActivity?.label, atBottom]);
 
+  // Restore saved scroll position when switching tabs without snapping back to bottom.
   useEffect(() => {
+    const pending = useApp.getState().chatScrollRequest;
+    if (pending && pending.tabId === tab.id) return;
+
+    const saved = tabScrollMemory.get(tab.id);
+    if (saved && !saved.atBottom) {
+      setAtBottom(false);
+      const raf = requestAnimationFrame(() => {
+        const el = scrollRef.current;
+        if (!el || el.clientHeight <= 0) return;
+        programmaticScrollUntilRef.current = Date.now() + 200;
+        el.scrollTop = saved.scrollTop;
+      });
+      return () => cancelAnimationFrame(raf);
+    }
+
     setAtBottom(true);
+    const raf = requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (!el || el.clientHeight <= 0) return;
+      el.scrollTop = el.scrollHeight;
+    });
+    return () => cancelAnimationFrame(raf);
   }, [tab.id]);
+
+  // Handle reading-position return (顺位 5) and provenance turn jump (顺位 4).
+  useEffect(() => {
+    if (!chatScrollRequest || chatScrollRequest.tabId !== tab.id) return;
+
+    const req = chatScrollRequest;
+    const raf = requestAnimationFrame(() => {
+      const el = scrollRef.current;
+      if (!el) return;
+
+      let targetTop: number | null = null;
+      let matchedEl: HTMLElement | null = null;
+
+      if (typeof req.scrollTop === "number" && Number.isFinite(req.scrollTop) && !req.highlight) {
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        targetTop = Math.max(0, Math.min(req.scrollTop, maxTop));
+      } else {
+        if (req.anchorItemId) {
+          matchedEl = el.querySelector<HTMLElement>(
+            `[data-chat-item-id="${escapeAttrValue(req.anchorItemId)}"]`,
+          );
+        }
+        if (!matchedEl && typeof req.turnIndex === "number") {
+          matchedEl = el.querySelector<HTMLElement>(
+            `[data-chat-turn-index="${req.turnIndex}"]`,
+          );
+        }
+        if (matchedEl) {
+          const elRect = el.getBoundingClientRect();
+          const targetRect = matchedEl.getBoundingClientRect();
+          const rawTop = targetRect.top - elRect.top + el.scrollTop - 28;
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          targetTop = Math.max(0, Math.min(rawTop, maxTop));
+        } else if (typeof req.scrollTop === "number" && Number.isFinite(req.scrollTop)) {
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          targetTop = Math.max(0, Math.min(req.scrollTop, maxTop));
+        }
+      }
+
+      if (targetTop !== null) {
+        const targetAtBottom = el.scrollHeight - targetTop - el.clientHeight < BOTTOM_THRESHOLD_PX;
+        programmaticScrollUntilRef.current = Date.now() + 700;
+        setAtBottom(targetAtBottom);
+        tabScrollMemory.set(tab.id, { scrollTop: targetTop, atBottom: targetAtBottom });
+        el.scrollTo({ top: targetTop, behavior: "smooth" });
+      }
+
+      if (req.highlight) {
+        const matchedItemId = matchedEl?.getAttribute("data-chat-item-id") ?? null;
+        setHighlightedAnchor({
+          itemId: matchedItemId ?? req.anchorItemId ?? null,
+          turnIndex: typeof req.turnIndex === "number" ? req.turnIndex : null,
+          key: req.seq,
+        });
+        if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = setTimeout(() => {
+          setHighlightedAnchor((curr) => (curr?.key === req.seq ? null : curr));
+        }, 1900);
+      }
+
+      useApp.getState().clearChatScrollRequest(req.seq);
+    });
+
+    return () => cancelAnimationFrame(raf);
+  }, [chatScrollRequest, tab.id, displayEntries.length]);
+
+  const forkingTarget = useApp((state) => state.forkingTabs[tab.id] ?? null);
+  const recallingItemId = useApp((state) => state.recallingTabs[tab.id] ?? null);
 
   const jumpToLatest = () => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el) {
+      programmaticScrollUntilRef.current = 0;
+      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      tabScrollMemory.set(tab.id, { scrollTop: el.scrollHeight, atBottom: true });
+    }
     setAtBottom(true);
   };
 
   return (
-    <div className="relative min-h-0 flex-1">
-      <div
-        ref={scrollRef}
-        onScroll={(event) => {
-          const el = event.currentTarget;
-          setAtBottom(el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD_PX);
-        }}
-        className="h-full overflow-y-auto"
-      >
-        {isEmpty ? (
-          <div className="flex min-h-full flex-col items-center justify-center px-6 pb-12 select-none">
-            <HelmMark />
-            <h1 className="mt-6 text-center text-[24px] font-medium tracking-[-0.02em] text-ink/90 sm:text-[26px]">
-              {greetingForHour(new Date().getHours())}
-            </h1>
-          </div>
-        ) : (
-          <div className="mx-auto flex max-w-[780px] flex-col gap-6 px-6 py-6">
-            {displayEntries.map((entry) => {
-              if (entry.kind === "user") {
+    <MarkdownNavigationProvider value={markdownNavValue}>
+      <div className="relative min-h-0 flex-1">
+        <div
+          ref={scrollRef}
+          onWheel={() => {
+            programmaticScrollUntilRef.current = 0;
+          }}
+          onPointerDown={() => {
+            programmaticScrollUntilRef.current = 0;
+          }}
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            if (el.clientHeight <= 0) return;
+            if (Date.now() < programmaticScrollUntilRef.current) return;
+            const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD_PX;
+            tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: nearBottom });
+            setAtBottom(nearBottom);
+          }}
+          className="h-full overflow-y-auto"
+        >
+          {isEmpty ? (
+            <div className="flex min-h-full flex-col items-center justify-center px-6 pb-12 select-none">
+              <HelmMark />
+              <h1 className="mt-6 text-center text-[24px] font-medium tracking-[-0.02em] text-ink/90 sm:text-[26px]">
+                {greetingForHour(new Date().getHours())}
+              </h1>
+            </div>
+          ) : (
+            <div className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
+              {entriesWithMeta.map(({ entry, turnIndex, turnRecord }) => {
+                if (entry.kind === "user") {
+                  const isHighlighted = Boolean(
+                    highlightedAnchor &&
+                      ((highlightedAnchor.itemId && highlightedAnchor.itemId === entry.item.id) ||
+                        (highlightedAnchor.turnIndex !== null &&
+                          highlightedAnchor.turnIndex === turnIndex)),
+                  );
+                  return (
+                    <UserItemView
+                      key={entry.item.id}
+                      item={entry.item}
+                      turnIndex={turnIndex}
+                      highlighted={isHighlighted}
+                      tabId={tab.id}
+                      tabRunning={tabRunning}
+                      allowRecall={tab.harness === "claude"}
+                      recallingItemId={recallingItemId}
+                    />
+                  );
+                }
+                if (entry.kind === "notice") {
+                  return <NoticeItemView key={entry.item.id} item={entry.item} />;
+                }
+                const isHighlighted = Boolean(
+                  highlightedAnchor &&
+                    ((highlightedAnchor.itemId && highlightedAnchor.itemId === entry.id) ||
+                      (highlightedAnchor.turnIndex !== null && highlightedAnchor.turnIndex === turnIndex)),
+                );
                 return (
-                  <UserItemView
-                    key={entry.item.id}
-                    item={entry.item}
+                  <AssistantTurnGroupView
+                    key={entry.id}
+                    group={entry}
+                    turnIndex={turnIndex}
+                    turnRecord={turnRecord}
+                    highlighted={isHighlighted}
+                    onCaptureReadingPosition={captureReadingPosition}
                     tabId={tab.id}
-                    tabRunning={tabRunning}
-                    allowRecall={tab.harness === "claude"}
+                    cwd={tab.cwd}
+                    allowFork={tab.harness === "claude" || entry.id === lastForkTurnId}
+                    acpFork={tab.harness === "antigravity"}
+                    forkDisabled={tabRunning || !tab.chat.sessionId}
+                    forkingTarget={forkingTarget}
+                    isLatestCompletedTurn={entry.id === lastCompletedTurnId}
+                    turnActivity={entry.isLive ? turnActivity : null}
+                    turnStartedAt={turnStartedAt}
                   />
                 );
-              }
-              if (entry.kind === "notice") {
-                return <NoticeItemView key={entry.item.id} item={entry.item} />;
-              }
-              return (
-                <AssistantTurnGroupView
-                  key={entry.id}
-                  group={entry}
-                  tabId={tab.id}
-                  allowFork={tab.harness === "claude" || entry.id === lastForkTurnId}
-                  acpFork={tab.harness === "antigravity"}
-                  forkDisabled={tabRunning || !tab.chat.sessionId}
-                  isLatestCompletedTurn={entry.id === lastCompletedTurnId}
-                  turnActivity={entry.isLive ? turnActivity : null}
-                  turnStartedAt={turnStartedAt}
-                />
-              );
-            })}
-            {tab.startingPrompt && (
-              <div className="flex flex-col items-end gap-1.5">
-                <div className="max-w-[82%] select-text whitespace-pre-wrap rounded-[16px] border border-line bg-user-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] text-user-bubble-ink">
-                  {tab.startingPrompt}
+              })}
+              {tab.startingPrompt && (
+                <div className="flex min-w-0 flex-col items-end gap-1.5">
+                  <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] border border-line bg-user-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] text-user-bubble-ink">
+                    {tab.startingPrompt}
+                  </div>
                 </div>
-              </div>
-            )}
-            {turnActivity && !hasLiveAssistantTurn && (
-              <TurnActivityHeader activity={turnActivity} startedAt={turnStartedAt} />
-            )}
-          </div>
+              )}
+              {turnActivity && !hasLiveAssistantTurn && (
+                <TurnActivityHeader activity={turnActivity} startedAt={turnStartedAt} />
+              )}
+            </div>
+          )}
+        </div>
+
+        {!atBottom && (
+          <button
+            type="button"
+            onClick={jumpToLatest}
+            className="popover-panel absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+          >
+            <IconArrowDown size={13} />
+            <span>最新消息</span>
+          </button>
         )}
       </div>
+    </MarkdownNavigationProvider>
+  );
+}
 
-      {!atBottom && (
+function UserImageLightbox({
+  images,
+  index,
+  onChangeIndex,
+  onClose,
+}: {
+  images: UserImage[];
+  index: number;
+  onChangeIndex: (next: number) => void;
+  onClose: () => void;
+}) {
+  const current = images[index];
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose();
+      } else if (event.key === "ArrowLeft" && images.length > 1) {
+        event.preventDefault();
+        onChangeIndex((index - 1 + images.length) % images.length);
+      } else if (event.key === "ArrowRight" && images.length > 1) {
+        event.preventDefault();
+        onChangeIndex((index + 1) % images.length);
+      }
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [images.length, index, onChangeIndex, onClose]);
+
+  if (!current) return null;
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="图片预览"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-[2px]"
+    >
+      <div className="fixed right-4 top-4 z-10 flex items-center gap-2">
+        {images.length > 1 && (
+          <span className="rounded-full bg-black/50 px-2.5 py-1 font-mono text-[12px] text-white/90">
+            {index + 1} / {images.length}
+          </span>
+        )}
         <button
           type="button"
-          onClick={jumpToLatest}
-          className="popover-panel absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+          onClick={(event) => {
+            event.stopPropagation();
+            onClose();
+          }}
+          title="关闭预览"
+          aria-label="关闭预览"
+          className="flex h-8 w-8 items-center justify-center rounded-lg text-white/80 transition-colors hover:bg-white/15 hover:text-white"
         >
-          <IconArrowDown size={13} />
-          <span>最新消息</span>
+          <IconX size={18} />
         </button>
+      </div>
+
+      {images.length > 1 && (
+        <>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onChangeIndex((index - 1 + images.length) % images.length);
+            }}
+            title="上一张"
+            aria-label="上一张"
+            className="fixed left-4 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white"
+          >
+            <IconChevronRight size={20} className="rotate-180" />
+          </button>
+          <button
+            type="button"
+            onClick={(event) => {
+              event.stopPropagation();
+              onChangeIndex((index + 1) % images.length);
+            }}
+            title="下一张"
+            aria-label="下一张"
+            className="fixed right-4 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white"
+          >
+            <IconChevronRight size={20} />
+          </button>
+        </>
       )}
-    </div>
+
+      <img
+        src={`data:${current.mediaType};base64,${current.data}`}
+        alt=""
+        onClick={(event) => event.stopPropagation()}
+        className="max-h-[86vh] max-w-[90vw] rounded-[12px] object-contain shadow-2xl"
+      />
+    </div>,
+    document.body,
   );
 }
 
 const UserItemView = memo(function UserItemView({
   item,
+  turnIndex,
+  highlighted,
   tabId,
   tabRunning,
   allowRecall,
+  recallingItemId,
 }: {
   item: Extract<Item, { kind: "user" }>;
+  turnIndex: number | null;
+  highlighted: boolean;
   tabId: string;
   tabRunning: boolean;
   allowRecall: boolean;
+  recallingItemId: string | null;
 }) {
   const { recallMessage } = useApp.getState();
+  const [previewImageIndex, setPreviewImageIndex] = useState<number | null>(null);
+  const isThisRecalling = recallingItemId === item.id;
+  const isAnyRecalling = recallingItemId !== null;
   const imageIds = new Set(item.images.map((img) => img.id));
   const pillAttachments = (item.attachments ?? []).filter(
     (att) => !(att.kind === "image" && (imageIds.has(att.id) || (att.mediaType && att.data))),
@@ -503,22 +848,28 @@ const UserItemView = memo(function UserItemView({
   const timeLabel = formatClockTime(item.timestamp);
 
   return (
-    <div className="group flex flex-col items-end gap-1.5">
+    <div
+      data-chat-item-id={item.id}
+      data-chat-turn-index={turnIndex !== null ? String(turnIndex) : undefined}
+      className={`group flex min-w-0 flex-col items-end gap-1.5 ${highlighted ? "chat-turn-highlight" : ""}`}
+    >
       {(item.images.length > 0 || pillAttachments.length > 0) && (
         <div className="flex max-w-[82%] flex-wrap justify-end gap-2">
-          {item.images.map((image) => (
+          {item.images.map((image, idx) => (
             <img
               key={image.id}
               src={`data:${image.mediaType};base64,${image.data}`}
               alt=""
-              className="max-h-40 max-w-[240px] rounded-[12px] border border-line object-cover"
+              title="双击查看大图"
+              onDoubleClick={() => setPreviewImageIndex(idx)}
+              className="max-h-40 max-w-[240px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
             />
           ))}
           {pillAttachments.map((att) => (
             <span
               key={att.id}
               title={att.path ?? att.name}
-              className="inline-flex items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-[12px] text-muted"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-[12px] text-muted"
             >
               <AttachmentIcon kind={att.kind} />
               <span className="max-w-[220px] truncate">{attachmentDisplayLabel(att)}</span>
@@ -528,7 +879,7 @@ const UserItemView = memo(function UserItemView({
       )}
 
       {(hasSegments || item.text) && (
-        <div className="max-w-[82%] select-text whitespace-pre-wrap rounded-[16px] border border-line bg-user-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] text-user-bubble-ink">
+        <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] border border-line bg-user-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] text-user-bubble-ink">
           {hasSegments
             ? item.segments!.map((seg, idx) =>
                 seg.type === "text" ? (
@@ -543,18 +894,42 @@ const UserItemView = memo(function UserItemView({
         </div>
       )}
 
-      <div className="flex items-center gap-1 text-[11.5px] text-muted opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+      {previewImageIndex !== null && (
+        <UserImageLightbox
+          images={item.images}
+          index={previewImageIndex}
+          onChangeIndex={setPreviewImageIndex}
+          onClose={() => setPreviewImageIndex(null)}
+        />
+      )}
+
+      <div
+        className={`flex items-center gap-1 text-[11.5px] text-muted transition-opacity ${
+          isThisRecalling
+            ? "opacity-100"
+            : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
+        }`}
+      >
         {timeLabel && <span className="px-1 font-mono text-[11px] text-subtle">{timeLabel}</span>}
         {copyText && <CopyButton text={copyText} title="复制" />}
         {allowRecall && <button
           type="button"
-          disabled={tabRunning}
+          disabled={tabRunning || isAnyRecalling}
+          aria-busy={isThisRecalling}
           onClick={() => void recallMessage(tabId, item.id)}
           title={tabRunning ? "运行中不可撤回，请先停止" : "撤回消息"}
           aria-label="撤回消息"
-          className="inline-flex items-center justify-center rounded-md px-1.5 py-1 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:hover:bg-transparent disabled:hover:text-muted"
+          className={`inline-flex items-center justify-center rounded-md px-1.5 py-1 text-[11.5px] transition-colors ${
+            isThisRecalling
+              ? "bg-hover text-ink disabled:opacity-85"
+              : "text-muted hover:bg-hover hover:text-ink disabled:hover:bg-transparent disabled:hover:text-muted"
+          }`}
         >
-          <IconUndo size={13} />
+          {isThisRecalling ? (
+            <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
+          ) : (
+            <IconUndo size={13} />
+          )}
         </button>}
       </div>
     </div>
@@ -578,9 +953,9 @@ const NoticeItemView = memo(function NoticeItemView({
     );
   }
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex min-w-0 flex-col gap-1.5">
       <div
-        className={`text-[13px] leading-[1.6] ${
+        className={`min-w-0 [overflow-wrap:anywhere] text-[13px] leading-[1.6] ${
           item.level === "error" ? "text-danger" : item.level === "warn" ? "text-warn" : "text-muted"
         }`}
       >
@@ -645,25 +1020,41 @@ function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
 
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
+  turnIndex,
+  turnRecord,
+  highlighted,
+  onCaptureReadingPosition,
   tabId,
+  cwd,
   allowFork,
   acpFork,
   forkDisabled,
+  forkingTarget,
   isLatestCompletedTurn,
   turnActivity,
   turnStartedAt,
 }: {
   group: AssistantTurnGroup;
+  turnIndex: number | null;
+  turnRecord: TurnRecord | null;
+  highlighted: boolean;
+  onCaptureReadingPosition: (anchorItemId?: string, label?: string) => void;
   tabId: string;
+  cwd: string;
   allowFork: boolean;
   acpFork: boolean;
   forkDisabled: boolean;
+  forkingTarget: string | null;
   isLatestCompletedTurn: boolean;
   turnActivity: TurnActivity | null;
   turnStartedAt: number;
 }) {
   const { forkFromMessage, forkAcpSession } = useApp.getState();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const isAnyForking = forkingTarget !== null;
+  const isThisForking = acpFork
+    ? isAnyForking
+    : Boolean(group.lastAssistant && forkingTarget === group.lastAssistant.id);
 
   const hasSteps = group.processSteps.length > 0;
   const singleThinkingStep =
@@ -687,6 +1078,11 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       .map((b) => b.text)
       .join("\n\n");
   }, [group.finalTextBlocks, group.assistants]);
+
+  const turnChangedFiles = useMemo(
+    () => extractChangedFiles(group.assistants, cwd),
+    [group.assistants, cwd],
+  );
 
   const isInterrupted = group.isInterrupted;
   const timeLabel = formatAssistantTimestamp(group.lastAssistant?.timestamp);
@@ -715,7 +1111,11 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
     processOpen && hasSteps && (!singleThinkingStep || singleThinkingHasBody);
 
   return (
-    <div className="group flex flex-col">
+    <div
+      data-chat-item-id={group.id}
+      data-chat-turn-index={turnIndex !== null ? String(turnIndex) : undefined}
+      className={`group flex min-w-0 flex-col ${highlighted ? "chat-turn-highlight" : ""}`}
+    >
       {showProcessHeader && (
         group.isLive ? (
           <button
@@ -794,11 +1194,11 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
                 return (
                   <div
                     key={`${step.itemId}-text-${idx}`}
-                    className={`${spacingClass} text-[13.5px] leading-[1.6] text-ink/85 [&_.prose-chat]:text-[13.5px] [&_.prose-chat]:leading-[1.6] [&_.prose-chat_p]:my-1 ${
+                    className={`${spacingClass} min-w-0 text-[13.5px] leading-[1.6] text-ink/85 [&_.prose-chat]:text-[13.5px] [&_.prose-chat]:leading-[1.6] [&_.prose-chat_p]:my-1 ${
                       step.isStreamLive ? "streaming-caret" : ""
                     }`}
                   >
-                    <Markdown text={step.block.text} />
+                    <Markdown text={step.block.text} anchorItemId={group.id} />
                   </div>
                 );
               }
@@ -809,13 +1209,13 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       )}
 
       {group.finalTextBlocks.length > 0 && (
-        <div className={`flex flex-col gap-3 ${showProcessHeader ? "mt-1.5" : ""}`}>
+        <div className={`flex min-w-0 flex-col gap-3 ${showProcessHeader ? "mt-1.5" : ""}`}>
           {group.finalTextBlocks.map((step, idx) => (
             <div
               key={`${step.itemId}-final-${idx}`}
-              className={step.isStreamLive ? "streaming-caret" : undefined}
+              className={`min-w-0 ${step.isStreamLive ? "streaming-caret" : ""}`}
             >
-              <Markdown text={step.block.text} />
+              <Markdown text={step.block.text} anchorItemId={group.id} />
             </div>
           ))}
         </div>
@@ -841,10 +1241,24 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
         </div>
       )}
 
+      {(turnChangedFiles.length > 0 || (turnRecord?.files.length ?? 0) > 0) && (
+        <ChatChangesCard
+          files={turnChangedFiles}
+          tabId={tabId}
+          turnRecord={turnRecord}
+          onBeforeJump={() =>
+            onCaptureReadingPosition(
+              group.id,
+              turnIndex !== null ? `第 ${turnIndex + 1} 轮改动` : "文件改动",
+            )
+          }
+        />
+      )}
+
       {showFooter && (
         <div
           className={`mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted transition-opacity ${
-            isLatestCompletedTurn || Boolean(errorText) || (acpFork && allowFork)
+            isLatestCompletedTurn || Boolean(errorText) || (acpFork && allowFork) || isThisForking
               ? "opacity-100"
               : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
           }`}
@@ -854,11 +1268,20 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
             <button
               type="button"
               onClick={() => void (acpFork ? forkAcpSession(tabId) : forkFromMessage(tabId, group.lastAssistant!.id))}
-              disabled={acpFork && forkDisabled}
+              disabled={(acpFork && forkDisabled) || isAnyForking}
+              aria-busy={isThisForking}
               title={acpFork ? "从会话末尾分叉" : "从此处分叉"}
-              className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] transition-colors ${
+                isThisForking
+                  ? "bg-hover text-ink disabled:opacity-85"
+                  : "text-muted hover:bg-hover hover:text-ink disabled:opacity-40"
+              }`}
             >
-              <IconFork size={13} />
+              {isThisForking ? (
+                <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
+              ) : (
+                <IconFork size={13} />
+              )}
               <span>分叉</span>
             </button>
           )}
@@ -898,7 +1321,7 @@ const ThinkingBody = memo(function ThinkingBody({
         const el = event.currentTarget;
         pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
       }}
-      className={`mt-1.5 ml-1 w-full select-text whitespace-pre-wrap border-l border-line/70 pl-3 text-[13px] leading-[1.65] text-muted ${
+      className={`mt-1.5 ml-1 w-full min-w-0 select-text whitespace-pre-wrap [overflow-wrap:anywhere] border-l border-line/70 pl-3 text-[13px] leading-[1.65] text-muted ${
         !block.done ? "max-h-[220px] overflow-y-auto pr-1" : ""
       } ${caret && !block.done ? "streaming-caret" : ""}`}
     >

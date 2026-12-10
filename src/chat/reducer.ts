@@ -663,6 +663,15 @@ function addHistoryUser(
   }));
 }
 
+function hasAssistantInCurrentTurn(items: readonly Item[]): boolean {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "assistant") return true;
+    if (item.kind === "user" || item.kind === "turn_end") return false;
+  }
+  return false;
+}
+
 function reduceResult(state: ChatState, message: Record<string, unknown>, now: number): ChatState {
   const usage = (message.usage ?? {}) as {
     input_tokens?: number;
@@ -675,6 +684,37 @@ function reduceResult(state: ChatState, message: Record<string, unknown>, now: n
   const cacheTokens = (usage.cache_read_input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0);
   const outputTokens = usage.output_tokens ?? 0;
   const costUsd = Number(message.total_cost_usd ?? 0);
+  const durationMs = Number(message.duration_ms ?? 0);
+  const resultText = typeof message.result === "string" ? message.result.trim() : "";
+  const numTurns = typeof message.num_turns === "number" ? message.num_turns : null;
+
+  const lastItem = state.items[state.items.length - 1];
+  const hasSyntheticInterrupted = Boolean(
+    state.syntheticInterruptedTurnEndId &&
+      lastItem &&
+      lastItem.kind === "turn_end" &&
+      lastItem.id === state.syntheticInterruptedTurnEndId,
+  );
+  const interrupted = hasSyntheticInterrupted || isInterruptedResult(message, state);
+
+  // Guard against a premature empty `result` emitted by the CLI before the assistant starts
+  // responding (e.g. during cold-start / fork handshake): do not flip to idle or append a
+  // misleading 0.0s turn_end while the CLI is still running.
+  if (
+    (state.status === "running" || state.status === "starting") &&
+    !isError &&
+    !interrupted &&
+    durationMs === 0 &&
+    numTurns === 0 &&
+    !resultText &&
+    inputTokens === 0 &&
+    cacheTokens === 0 &&
+    outputTokens === 0 &&
+    costUsd === 0 &&
+    !hasAssistantInCurrentTurn(state.items)
+  ) {
+    return state;
+  }
 
   let contextWindow = state.contextUsage?.contextWindow ?? inferContextWindow(state.model);
   let contextModel = state.contextUsage?.model ?? state.model;
@@ -721,14 +761,6 @@ function reduceResult(state: ChatState, message: Record<string, unknown>, now: n
     turns: prevSession.turns + 1,
   };
 
-  const lastItem = state.items[state.items.length - 1];
-  const hasSyntheticInterrupted = Boolean(
-    state.syntheticInterruptedTurnEndId &&
-      lastItem &&
-      lastItem.kind === "turn_end" &&
-      lastItem.id === state.syntheticInterruptedTurnEndId,
-  );
-  const interrupted = hasSyntheticInterrupted || isInterruptedResult(message, state);
   const effectiveIsError = interrupted ? false : isError;
 
   const finished: ChatState = {
@@ -748,7 +780,7 @@ function reduceResult(state: ChatState, message: Record<string, unknown>, now: n
     return replaceItem(finished, idx, (current) => ({
       kind: "turn_end",
       id: current.id,
-      durationMs: Number(message.duration_ms ?? 0),
+      durationMs,
       costUsd,
       inputTokens,
       cacheTokens,
@@ -762,7 +794,7 @@ function reduceResult(state: ChatState, message: Record<string, unknown>, now: n
   return appendItem(finished, (id) => ({
     kind: "turn_end",
     id,
-    durationMs: Number(message.duration_ms ?? 0),
+    durationMs,
     costUsd,
     inputTokens,
     cacheTokens,

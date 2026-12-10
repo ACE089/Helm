@@ -14,6 +14,7 @@ pub struct HarnessSpec {
     pub label: &'static str,
     pub bin_name: &'static str,
     pub acp_args: &'static [&'static str],
+    pub models_args: &'static [&'static str],
     pub usage_args: &'static [&'static str],
     pub delete_args: &'static [&'static str],
     pub install_hint: &'static str,
@@ -24,6 +25,7 @@ static ANTIGRAVITY: HarnessSpec = HarnessSpec {
     label: "Antigravity",
     bin_name: "agy",
     acp_args: &["acp"],
+    models_args: &["models"],
     usage_args: &["-p", "/usage", "--output-format", "json"],
     delete_args: &["conversations", "clean", "--yes"],
     install_hint: "未找到 agy，请先安装 Antigravity CLI 并完成登录",
@@ -107,6 +109,95 @@ pub struct UsageBucket {
     pub remaining_fraction: f64,
     #[serde(alias = "reset_time")]
     pub reset_time: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessModelCapability {
+    pub id: String,
+    pub name: String,
+    pub thought_levels: Vec<String>,
+}
+
+const THOUGHT_LEVEL_ORDER: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+
+fn split_thought_level_suffix(id: &str, name: &str) -> (String, String, Option<String>) {
+    let lower_id = id.to_ascii_lowercase();
+    for &level in THOUGHT_LEVEL_ORDER {
+        let id_suffix = format!("-{level}");
+        if lower_id.ends_with(&id_suffix) && id.len() > id_suffix.len() {
+            let base_id = id[..id.len() - id_suffix.len()].to_string();
+            let base_name = strip_trailing_paren_level(name, level).unwrap_or_else(|| name.to_string());
+            return (base_id, base_name, Some(level.to_string()));
+        }
+    }
+    (id.to_string(), name.to_string(), None)
+}
+
+fn strip_trailing_paren_level(name: &str, level: &str) -> Option<String> {
+    let trimmed = name.trim_end();
+    if !trimmed.ends_with(')') {
+        return None;
+    }
+    let open = trimmed.rfind('(')?;
+    let inner = trimmed[open + 1..trimmed.len() - 1].trim();
+    if inner.eq_ignore_ascii_case(level) {
+        Some(trimmed[..open].trim_end().to_string())
+    } else {
+        None
+    }
+}
+
+pub fn parse_models_output(stdout: &str) -> Vec<HarnessModelCapability> {
+    let mut order: Vec<String> = Vec::new();
+    let mut map: HashMap<String, HarnessModelCapability> = HashMap::new();
+
+    for raw_line in stdout.lines() {
+        // Strip terminal spinner frames that overwrite the same line using '\r'.
+        let segment = raw_line.rsplit('\r').next().unwrap_or(raw_line).trim();
+        if segment.is_empty() {
+            continue;
+        }
+        let Some((raw_id, raw_rest)) = segment.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let raw_id = raw_id.trim();
+        let raw_name = raw_rest.trim();
+        if raw_id.is_empty()
+            || raw_name.is_empty()
+            || !raw_id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b':'))
+        {
+            continue;
+        }
+        let (base_id, base_name, level) = split_thought_level_suffix(raw_id, raw_name);
+        let entry = map.entry(base_id.clone()).or_insert_with(|| {
+            order.push(base_id.clone());
+            HarnessModelCapability {
+                id: base_id,
+                name: base_name,
+                thought_levels: Vec::new(),
+            }
+        });
+        if let Some(level) = level {
+            if !entry.thought_levels.contains(&level) {
+                entry.thought_levels.push(level);
+            }
+        }
+    }
+
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let mut item = map.remove(&id)?;
+            item.thought_levels.sort_by_key(|lvl| {
+                THOUGHT_LEVEL_ORDER
+                    .iter()
+                    .position(|&candidate| candidate == lvl)
+                    .unwrap_or(usize::MAX)
+            });
+            Some(item)
+        })
+        .collect()
 }
 
 pub fn parse_usage_output(stdout: &str) -> Result<HarnessUsage, String> {
@@ -194,5 +285,42 @@ mod tests {
         assert!(!valid_session_id("1234567"));
         assert!(!valid_session_id("abcdefgh"));
         assert!(!valid_session_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn parses_agy_models_output_with_spinner_and_per_model_thought_levels() {
+        let output = "\r⠋ Fetching available models...\r⠙ Fetching available models...\rgemini-4-neon-high             Gemini 4 Neon (High)\n\
+gemini-4-neon-xhigh            Gemini 4 Neon (XHigh)\n\
+gemini-4-neon-medium           Gemini 4 Neon (Medium)\n\
+gemini-4-neon-low              Gemini 4 Neon (Low)\n\
+gemini-4-carbon-medium         Gemini 4 Carbon (Medium)\n\
+gemini-4-carbon-high           Gemini 4 Carbon (High)\n\
+gemini-4-carbon-low            Gemini 4 Carbon (Low)\n\
+gemini-pro-orchestrator-neon   Orchestrator (Neon)\n\
+claude-opus-5-5-low            Claude Opus 5.5 (Low)\n\
+claude-opus-5-5-medium         Claude Opus 5.5 (Medium)\n\
+claude-opus-5-5-high           Claude Opus 5.5 (High)\n";
+        let parsed = parse_models_output(output);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0], HarnessModelCapability {
+            id: "gemini-4-neon".into(),
+            name: "Gemini 4 Neon".into(),
+            thought_levels: vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()],
+        });
+        assert_eq!(parsed[1], HarnessModelCapability {
+            id: "gemini-4-carbon".into(),
+            name: "Gemini 4 Carbon".into(),
+            thought_levels: vec!["low".into(), "medium".into(), "high".into()],
+        });
+        assert_eq!(parsed[2], HarnessModelCapability {
+            id: "gemini-pro-orchestrator-neon".into(),
+            name: "Orchestrator (Neon)".into(),
+            thought_levels: vec![],
+        });
+        assert_eq!(parsed[3], HarnessModelCapability {
+            id: "claude-opus-5-5".into(),
+            name: "Claude Opus 5.5".into(),
+            thought_levels: vec!["low".into(), "medium".into(), "high".into()],
+        });
     }
 }

@@ -113,16 +113,16 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
         </div>
       </div>
 
-      <div className="flex flex-1 flex-col items-center justify-center px-6 pb-16">
-        <div className="w-full max-w-[740px]">
-          <div className="mb-7 flex flex-col items-center select-none">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
+        <div className="mx-auto my-auto w-full max-w-[760px] px-6 pb-14 pt-6">
+          <div className="mb-6 flex flex-col items-center select-none">
             <HelmMark />
-            <h1 className="mt-4 text-center text-[24px] font-medium tracking-[-0.02em] text-ink/90 sm:text-[26px]">
+            <h1 className="mt-3.5 text-center text-[24px] font-medium tracking-[-0.02em] text-ink/90 sm:text-[26px]">
               {greetingForHour(new Date().getHours())}
             </h1>
           </div>
 
-          <div className="mb-2 flex items-center justify-start px-0.5">
+          <div className="mb-2 flex items-center justify-start px-1.5">
             <WorkspacePicker
               selectedCwd={welcomeTab.cwd || null}
               projects={knownProjects}

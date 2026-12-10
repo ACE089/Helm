@@ -23,6 +23,8 @@ export function PillMenu({
   align = "left",
   placement = "top",
   triggerClassName,
+  disabled = false,
+  title,
 }: {
   label: string;
   options: PillOption[];
@@ -33,9 +35,15 @@ export function PillMenu({
   align?: "left" | "right";
   placement?: "top" | "bottom";
   triggerClassName?: string;
+  disabled?: boolean;
+  title?: string;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (disabled && open) setOpen(false);
+  }, [disabled, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -73,9 +81,13 @@ export function PillMenu({
     <div ref={rootRef} className="relative min-w-0">
       <button
         type="button"
+        disabled={disabled}
+        title={title}
         aria-haspopup="menu"
         aria-expanded={open}
-        onClick={() => setOpen((prev) => !prev)}
+        onClick={() => {
+          if (!disabled) setOpen((prev) => !prev);
+        }}
         className={triggerClassName ?? defaultTriggerClass}
       >
         {icon && <span className="inline-flex shrink-0 items-center">{icon}</span>}

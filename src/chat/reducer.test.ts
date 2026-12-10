@@ -1491,4 +1491,133 @@ describe("interrupted / cancelled turns", () => {
     const turn1Assistant = afterLate.items[1];
     expect(turn1Assistant.kind === "assistant" && turn1Assistant.blocks[0]).toEqual({ kind: "text", text: "hello" });
   });
+
+  it("ignores a premature empty 0.0s result arriving before any assistant output while still running", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "Quick question", images: [] }, 10);
+    expect(state.status).toBe("running");
+
+    // Premature empty result during cold-start / fork handshake
+    const afterPremature = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 0,
+          total_cost_usd: 0,
+          num_turns: 0,
+          usage: { input_tokens: 0, output_tokens: 0 },
+          result: "",
+        },
+      },
+      12,
+    );
+    expect(afterPremature).toBe(state);
+    expect(afterPremature.status).toBe("running");
+    expect(afterPremature.items.some((item) => item.kind === "turn_end")).toBe(false);
+    expect(afterPremature.sessionUsage.turns).toBe(0);
+
+    // Real assistant reply and real result arrive next and settle cleanly
+    state = reduceChat(
+      afterPremature,
+      {
+        kind: "cli",
+        value: {
+          type: "assistant",
+          uuid: "a1",
+          message: { id: "m1", content: [{ type: "text", text: "Here is the answer." }] },
+        },
+      },
+      100,
+    );
+    state = reduceChat(
+      state,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          duration_ms: 820,
+          total_cost_usd: 0.002,
+          num_turns: 1,
+          usage: { input_tokens: 50, output_tokens: 12 },
+          result: "Here is the answer.",
+        },
+      },
+      120,
+    );
+    expect(state.status).toBe("idle");
+    expect(state.items.map((item) => item.kind)).toEqual(["user", "assistant", "turn_end"]);
+    expect(state.items[2]).toMatchObject({ kind: "turn_end", durationMs: 820, isError: false });
+    expect(state.sessionUsage.turns).toBe(1);
+  });
+
+  it("still completes real empty turns, error results, and interrupted turns when no assistant output arrived", () => {
+    // 1. Real empty turn (num_turns: 1, duration_ms > 0)
+    const realEmptyStart = reduceChat(createChatState(), { kind: "local_user", text: "ping", images: [] }, 10);
+    const realEmptyEnd = reduceChat(
+      realEmptyStart,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: false,
+          duration_ms: 420,
+          total_cost_usd: 0,
+          num_turns: 1,
+          usage: { input_tokens: 10, output_tokens: 0 },
+          result: "",
+        },
+      },
+      430,
+    );
+    expect(realEmptyEnd.status).toBe("idle");
+    expect(realEmptyEnd.items.at(-1)).toMatchObject({ kind: "turn_end", durationMs: 420, isError: false });
+
+    // 2. Immediate error result (duration_ms: 0, num_turns: 0, is_error: true)
+    const errorStart = reduceChat(createChatState(), { kind: "local_user", text: "ping", images: [] }, 10);
+    const errorEnd = reduceChat(
+      errorStart,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: true,
+          duration_ms: 0,
+          total_cost_usd: 0,
+          num_turns: 0,
+          usage: {},
+          result: "Session error",
+        },
+      },
+      15,
+    );
+    expect(errorEnd.status).toBe("idle");
+    expect(errorEnd.items.at(-1)).toMatchObject({ kind: "turn_end", isError: true, text: "Session error" });
+
+    // 3. Immediately interrupted turn (duration_ms: 0, num_turns: 0, interruptRequested: true)
+    let interruptedState = reduceChat(createChatState(), { kind: "local_user", text: "ping", images: [] }, 10);
+    interruptedState = reduceChat(interruptedState, { kind: "local_interrupt", active: true }, 12);
+    const interruptedEnd = reduceChat(
+      interruptedState,
+      {
+        kind: "cli",
+        value: {
+          type: "result",
+          is_error: false,
+          duration_ms: 0,
+          total_cost_usd: 0,
+          num_turns: 0,
+          usage: {},
+          result: "",
+        },
+      },
+      15,
+    );
+    expect(interruptedEnd.status).toBe("idle");
+    expect(interruptedEnd.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true, isError: false });
+  });
 });

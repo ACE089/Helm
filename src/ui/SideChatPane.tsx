@@ -23,6 +23,32 @@ import {
 } from "./Icons";
 import { Markdown } from "./Markdown";
 
+function hasVisibleAssistantOutput(item: Extract<Item, { kind: "assistant" }>): boolean {
+  return item.blocks.some(
+    (block) =>
+      block.kind === "thinking" ||
+      (block.kind === "text" && block.text.length > 0),
+  );
+}
+
+function turnHasAssistantBefore(items: Item[], index: number): boolean {
+  for (let i = index - 1; i >= 0; i -= 1) {
+    const prev = items[i];
+    if (prev.kind === "assistant" && hasVisibleAssistantOutput(prev)) return true;
+    if (prev.kind === "user" || prev.kind === "turn_end") return false;
+  }
+  return false;
+}
+
+function currentTurnHasAssistantOutput(items: Item[]): boolean {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "user" || item.kind === "turn_end") return false;
+    if (item.kind === "assistant" && hasVisibleAssistantOutput(item)) return true;
+  }
+  return false;
+}
+
 export function SideChatView({
   tab,
   threadId,
@@ -113,7 +139,7 @@ export function SideChatView({
             fullscreen ? "mx-auto w-full max-w-[780px] px-6 py-6" : ""
           }`}
         >
-          {items.length === 0 ? (
+          {items.length === 0 && !running ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
               <IconSideChat size={18} className="text-subtle" />
               <p className="text-[13px] text-muted">在不打断主对话的情况下随时提问</p>
@@ -128,9 +154,12 @@ export function SideChatView({
                   key={item.id}
                   item={item}
                   live={index === items.length - 1 && status === "running"}
+                  hasAssistant={
+                    item.kind === "turn_end" ? turnHasAssistantBefore(items, index) : undefined
+                  }
                 />
               ))}
-              {running && items[items.length - 1]?.kind !== "assistant" && (
+              {running && !currentTurnHasAssistantOutput(items) && (
                 <div
                   aria-live="polite"
                   className="flex items-center gap-1.5 font-mono text-[12px] leading-none tracking-[0.01em]"
@@ -423,10 +452,10 @@ export function SideChatPane({
             type="button"
             onClick={() => setSideChatFullscreen(false, tab.id)}
             title="退出全屏视图（也可双击顶栏切换）"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line/80 bg-hover/90 px-3 py-1 text-[12.5px] font-medium text-ink transition-colors hover:bg-active"
+            aria-label="退出全屏"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
-            <IconMinimize size={13} />
-            <span>退出全屏视图</span>
+            <IconMinimize size={14} />
           </button>
         ) : (
           <div className="flex shrink-0 items-center gap-1">
@@ -457,7 +486,15 @@ export function SideChatPane({
   );
 }
 
-function SideChatItem({ item, live }: { item: Item; live: boolean }) {
+function SideChatItem({
+  item,
+  live,
+  hasAssistant = true,
+}: {
+  item: Item;
+  live: boolean;
+  hasAssistant?: boolean;
+}) {
   switch (item.kind) {
     case "user":
       if (item.images.length === 0 && isInterruptedUserText(item.text)) {
@@ -481,6 +518,7 @@ function SideChatItem({ item, live }: { item: Item; live: boolean }) {
         </div>
       );
     case "assistant":
+      if (!hasVisibleAssistantOutput(item)) return null;
       return (
         <div data-sidechat-interactive className="flex flex-col gap-1.5">
           {item.blocks.map((block, index) => (
@@ -503,13 +541,19 @@ function SideChatItem({ item, live }: { item: Item; live: boolean }) {
           </div>
         );
       }
+      if (item.isError) {
+        return (
+          <div data-sidechat-interactive className="font-mono text-[11px] text-subtle">
+            <span className="text-danger">{item.text || "本轮出错"}</span>
+          </div>
+        );
+      }
+      if (!hasAssistant) {
+        return null;
+      }
       return (
         <div data-sidechat-interactive className="font-mono text-[11px] text-subtle">
-          {item.isError ? (
-            <span className="text-danger">{item.text || "本轮出错"}</span>
-          ) : (
-            <span>{formatSeconds(item.durationMs)}</span>
-          )}
+          <span>{formatSeconds(item.durationMs)}</span>
         </div>
       );
     case "notice":

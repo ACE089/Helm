@@ -170,6 +170,12 @@ export interface HarnessStatus {
   version: string | null;
 }
 
+export interface HarnessModelCapability {
+  id: string;
+  name: string;
+  thoughtLevels: string[];
+}
+
 export interface HarnessUsage {
   groups: {
     name: string;
@@ -205,6 +211,27 @@ export interface InitResponse {
 
 export interface ProjectFileImage extends ImagePayload {
   name: string;
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;        // relative to cwd, forward slashes
+  isDir: boolean;
+  size: number | null; // bytes for files, null for dirs
+  isHidden: boolean;
+}
+
+export interface WorkspaceFileContent {
+  path: string;        // relative to cwd
+  name: string;
+  size: number;
+  isBinary: boolean;
+  isImage: boolean;
+  truncated: boolean;
+  content: string | null;     // UTF-8 text when !isBinary (max 512 KB, UTF-8 char-boundary safe)
+  mediaType: string | null;   // MIME for png/jpeg/gif/webp/svg
+  imageData: string | null;   // base64 for raster images <= 5 MB
+  language: string | null;    // hint e.g. "typescript", "tsx", "rust", "json", "markdown", etc.
 }
 
 export type ProviderRoute = "residential" | "direct";
@@ -295,6 +322,8 @@ export interface RepoFileChange {
   staged: boolean;
   additions: number | null;
   deletions: number | null;
+  /** Blob id of the working-tree file. Changes whenever its bytes change (null when unknown, e.g. untracked). */
+  worktreeHash?: string | null;
 }
 
 export interface RepoSummary {
@@ -370,6 +399,93 @@ export interface GitSyncResult {
   output: string;
 }
 
+// ---------------------------------------------------------------------------
+// Review snapshots: non-invasive working-tree checkpoints.
+//
+// A capture writes the working tree of every repo into a *tree object* through a
+// temporary index. It never touches the real index, HEAD, refs, the stash or any
+// working file, so it is safe to run at any moment (turn start, turn end, manual).
+// ---------------------------------------------------------------------------
+
+/** One repository's working tree captured into a tree object. */
+export interface RepoTreeState {
+  /** Repo path relative to the workspace cwd ("." = the cwd itself). */
+  relPath: string;
+  /** HEAD commit id at capture time (null on an unborn branch). */
+  head: string | null;
+  /** Tree object id of the working tree, tracked + untracked, ignoring .gitignore (null when capture failed). */
+  tree: string | null;
+  /** Untracked files left out of the tree because they were too large. */
+  excludedPaths: string[];
+  error: string | null;
+}
+
+export interface WorkspaceTreeCapture {
+  cwd: string;
+  repos: RepoTreeState[];
+  capturedAtMs: number;
+}
+
+export type TreeDiffStatus = "added" | "deleted" | "modified" | "renamed";
+
+export interface TreeDiffFile {
+  /** Path on the target side (the new path for renames), relative to the repo. */
+  path: string;
+  oldPath: string | null;
+  status: TreeDiffStatus;
+  additions: number | null;
+  deletions: number | null;
+  isBinary: boolean;
+}
+
+export interface TreeDiffFiles {
+  repoRelPath: string;
+  baseTree: string;
+  /** Tree that was actually compared: the caller's tree, or a fresh capture when the caller passed null. */
+  targetTree: string;
+  files: TreeDiffFile[];
+  /** True when the backend stopped listing files before the end. */
+  truncated: boolean;
+}
+
+export interface TreeFileDiff extends GitFileDiff {
+  targetTree: string;
+  status: TreeDiffStatus;
+}
+
+/** Lines to replace in a working-tree file. Used to revert / re-apply one diff hunk. */
+export interface HunkPatchSpec {
+  /** Consecutive lines to find (exact match). */
+  find: string[];
+  /** What they are replaced with. */
+  replace: string[];
+  /** 1-based line in the current file where `find` is expected to start (best effort hint). */
+  hintLine?: number | null;
+}
+
+export type HunkApplyCode = "applied" | "not_found" | "ambiguous" | "binary" | "invalid" | "io_error";
+
+export interface HunkApplyResult {
+  ok: boolean;
+  code: HunkApplyCode;
+  message: string;
+  /** 1-based line in the updated file where `replace` starts (when applied). */
+  appliedAtLine: number | null;
+  /** For `not_found`: what the file currently contains around the expected position. */
+  nearby: { startLine: number; lines: string[] } | null;
+}
+
+export interface TreeRestoreResult {
+  ok: boolean;
+  message: string;
+  repoRelPath: string;
+  /** Tree captured right before restoring, i.e. the state that is being left behind. */
+  safetyTree: string | null;
+  restored: string[];
+  removed: string[];
+  skipped: { path: string; reason: string }[];
+}
+
 export interface WorktreeRepoInfo {
   relPath: string;
   name: string;
@@ -440,7 +556,7 @@ export interface WorktreeRemoveResult {
 
 export interface Bridge {
   harnessStatus(harness: string): Promise<HarnessStatus>;
-  acpStart(args: { tabId: string; harness: string; cwd: string; resumeSessionId: string | null; resumeWithoutReplay?: boolean; initialConfig: AcpConfigChoice[] }): Promise<void>;
+  acpStart(args: { tabId: string; harness: string; cwd: string; resumeSessionId: string | null; resumeWithoutReplay?: boolean; dangerouslySkipPermissions?: boolean; initialConfig: AcpConfigChoice[] }): Promise<void>;
   acpPrompt(tabId: string, text: string, images: ImagePayload[]): Promise<void>;
   acpRespondPermission(tabId: string, requestId: string, optionId: string | null): Promise<void>;
   acpSetConfig(tabId: string, configId: string, value: string): Promise<void>;
@@ -448,6 +564,7 @@ export interface Bridge {
   acpStopWait(tabId: string): Promise<boolean>;
   acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
   acpForkSession(harness: string, sessionId: string, cwd: string): Promise<string>;
+  harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;
   acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
   guardStatus(): Promise<GuardStatus>;
@@ -472,6 +589,9 @@ export interface Bridge {
   inspectFile(path: string): Promise<FileMeta>;
   listProjectFiles(cwd: string, query: string): Promise<string[]>;
   readImageFile(path: string): Promise<ProjectFileImage>;
+  listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
+  searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
+  readWorkspaceFile(cwd: string, relPath: string): Promise<WorkspaceFileContent>;
   openExternal(url: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
   pickFiles(): Promise<string[]>;
@@ -498,6 +618,41 @@ export interface Bridge {
     files?: string[],
   ): Promise<GitCommitResult>;
   gitSync(cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push"): Promise<GitSyncResult>;
+  /**
+   * Capture every repo's working tree as tree objects. `targetTree: null` in the calls below means
+   * "capture the working tree now".
+   */
+  reviewCaptureTrees(cwd: string): Promise<WorkspaceTreeCapture>;
+  /** Files that differ between two trees of one repo (no hunks). */
+  reviewTreeDiffFiles(
+    cwd: string,
+    repoRelPath: string,
+    baseTree: string,
+    targetTree: string | null,
+  ): Promise<TreeDiffFiles>;
+  /** Hunks of one file between two trees. Deleted files (absent on the target side) are all deletions. */
+  reviewTreeFileDiff(
+    cwd: string,
+    repoRelPath: string,
+    baseTree: string,
+    targetTree: string | null,
+    filePath: string,
+    oldPath?: string | null,
+  ): Promise<TreeFileDiff>;
+  /** Replace one run of lines in a working-tree file. Only the working file is written. */
+  reviewApplyHunk(cwd: string, workspaceRelPath: string, patch: HunkPatchSpec): Promise<HunkApplyResult>;
+  /**
+   * Put working files back to a captured tree. Working files only: the index, HEAD and refs stay as they are.
+   * `files` limits the operation (null = every differing file). `excludedPaths` were never in the tree and are
+   * therefore never deleted.
+   */
+  reviewRestoreTree(
+    cwd: string,
+    repoRelPath: string,
+    targetTree: string,
+    files?: string[] | null,
+    excludedPaths?: string[] | null,
+  ): Promise<TreeRestoreResult>;
   worktreeCandidates(cwd: string): Promise<WorktreeCandidates>;
   worktreeCreate(args: WorktreeCreateArgs): Promise<WorktreeCreateResult>;
   worktreeStatus(cwd: string, name: string, branch: string, repos: string[]): Promise<WorktreeRepoStatus[]>;
