@@ -1171,6 +1171,18 @@ pub async fn read_file_diff(
     staged: bool,
     untracked: bool,
 ) -> Result<GitFileDiff, GitError> {
+    read_file_diff_with_context(git_bin, cwd, repo_rel_path, file_path, staged, untracked, false).await
+}
+
+pub async fn read_file_diff_with_context(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    file_path: &str,
+    staged: bool,
+    untracked: bool,
+    commit_context: bool,
+) -> Result<GitFileDiff, GitError> {
     let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
     let file_abs_path = resolve_file_inside_repo(&repo_abs_path, file_path)?;
     let workspace_rel_path = join_workspace_rel_path(repo_rel_path, file_path);
@@ -1261,10 +1273,11 @@ pub async fn read_file_diff(
         });
     }
 
+    let unified = if commit_context { "--unified=12" } else { "--unified=3" };
     let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--no-color", "--unified=3", "--", file_path]
+        vec!["diff", "--cached", "--no-color", unified, "--", file_path]
     } else {
-        vec!["diff", "--no-color", "--unified=3", "--", file_path]
+        vec!["diff", "--no-color", unified, "--", file_path]
     };
 
     let diff_res = run_git(git_bin, &repo_abs_path, &args, GIT_OP_TIMEOUT).await;

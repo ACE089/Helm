@@ -2157,6 +2157,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
           absPath: repo.absPath,
           branch: repo.branch,
         },
+        settings: useApp.getState().settings,
+        uiLanguage: document.documentElement.lang,
         files: checkedFiles.map((item) => {
           const stagedChange = stagedByPath.get(item.path);
           const unstagedChange = unstagedByPath.get(item.path);
@@ -2172,8 +2174,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen }: ReviewPaneP
         }),
       },
       {
+        fetchContext: (cwd, repo) => bridge.gitCommitContext(cwd, repo),
         fetchFileDiff: (cwd, repoRelPath, filePath, staged, untracked) =>
-          bridge.gitFileDiff(cwd, repoRelPath, filePath, staged, untracked),
+          bridge.gitFileDiff(cwd, repoRelPath, filePath, staged, untracked, true),
         generate: (params) => useApp.getState().generateCommitMessage(params),
         tabCwd: (tabId) => useApp.getState().tabs[tabId]?.cwd ?? null,
         notify: (text, level) => useApp.getState().showToast(text, level),

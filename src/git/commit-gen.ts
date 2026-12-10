@@ -1,11 +1,15 @@
 import { create } from "zustand";
 import { isAbortError } from "../abort-error";
-import type { GitFileDiff } from "../bridge/types";
+import type { Settings } from "../settings";
+import type { GitCommitContext, GitFileDiff } from "../bridge/types";
 import {
   buildCommitMessagePrompt,
   DEFAULT_MAX_DIFF_FILES,
   DEFAULT_MAX_TOTAL_DIFF_CHARS,
+  truncateDiffSnippet,
   formatGitFileDiffSnippet,
+  summaryOnly,
+  DEFAULT_MAX_FILE_DIFF_CHARS,
   type CommitFileContext,
 } from "./commit-message";
 
@@ -31,6 +35,8 @@ export interface CommitGenRequest {
   cwd: string;
   repo: { relPath: string; name: string; absPath: string; branch: string };
   files: CommitGenFile[];
+  settings?: Pick<Settings, "commitLanguage" | "commitCustomLanguage" | "commitInstructions">;
+  uiLanguage?: string;
 }
 
 export interface CommitGenTask {
@@ -53,6 +59,7 @@ export interface CommitGenState {
 
 /** What the task needs from the app. Passed in so this module stays free of `app-store`. */
 export interface CommitGenDeps {
+  fetchContext: (cwd: string, repoRelPath: string) => Promise<GitCommitContext>;
   fetchFileDiff: (
     cwd: string,
     repoRelPath: string,
@@ -209,13 +216,21 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
 
   try {
     const files: CommitFileContext[] = request.files.map((file) => ({ ...file }));
-    await collectDiffSnippets(files, request, deps, isCurrent);
+    const [context] = await Promise.all([
+      deps.fetchContext(request.cwd, repoRelPath),
+      collectDiffSnippets(files, request, deps, isCurrent),
+    ]);
     if (!isCurrent() || tabMoved()) return;
 
     const prompt = buildCommitMessagePrompt({
       repoName: request.repo.name,
       branch: request.repo.branch,
       files,
+      context,
+      language: request.settings?.commitLanguage,
+      customLanguage: request.settings?.commitCustomLanguage,
+      instructions: request.settings?.commitInstructions,
+      uiLanguage: request.uiLanguage,
     });
     setTask({ phase: "generating" });
 
@@ -263,14 +278,16 @@ async function collectDiffSnippets(
   const stagedByPath = new Map(files.filter((f) => f.hasStaged).map((f) => [f.path, f]));
   const unstagedByPath = new Map(files.filter((f) => f.hasUnstaged).map((f) => [f.path, f]));
 
-  const maxFetchBudget = Math.ceil(DEFAULT_MAX_TOTAL_DIFF_CHARS * 1.25);
-  const fetchLimit = Math.min(files.length, DEFAULT_MAX_DIFF_FILES);
+  const candidates = files.filter((file) => !summaryOnly(file))
+    .sort((a, b) => diffPriority(a.path) - diffPriority(b.path))
+    .slice(0, DEFAULT_MAX_DIFF_FILES);
   const batchSize = 6;
-  let collectedDiffChars = 0;
+  let remaining = DEFAULT_MAX_TOTAL_DIFF_CHARS;
+  let filesLeft = candidates.length;
 
-  for (let start = 0; start < fetchLimit && collectedDiffChars < maxFetchBudget; start += batchSize) {
+  for (let start = 0; start < candidates.length; start += batchSize) {
     if (!isCurrent()) return;
-    const batch = files.slice(start, Math.min(start + batchSize, fetchLimit));
+    const batch = candidates.slice(start, start + batchSize);
 
     const results = await Promise.all(
       batch.map(async (ctx) => {
@@ -318,14 +335,23 @@ async function collectDiffSnippets(
     );
 
     for (const res of results) {
+      const allowance = Math.min(DEFAULT_MAX_FILE_DIFF_CHARS, Math.floor(remaining / filesLeft));
+      filesLeft -= 1;
       if (res.diffSnippet) {
-        res.ctx.diffSnippet = res.diffSnippet;
-        collectedDiffChars += res.diffSnippet.length;
+        const snippet = truncateDiffSnippet(res.diffSnippet, allowance);
+        res.ctx.diffSnippet = snippet.text;
+        remaining -= snippet.text.length;
       }
       if (res.isBinary) res.ctx.isBinary = true;
       if (res.isTruncated) res.ctx.isTruncated = true;
     }
   }
+}
+
+function diffPriority(path: string): number {
+  if (/\.(?:md|txt|ya?ml|json|toml)$/i.test(path)) return 2;
+  if (/(?:^|\/)(?:tests?|__tests__)\/|\.(?:spec|test)\./i.test(path)) return 1;
+  return 0;
 }
 
 function errorText(error: unknown): string {

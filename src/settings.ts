@@ -5,7 +5,12 @@ import type { HarnessId } from "./harness";
 export type ThemeMode = "system" | "light" | "dark";
 export type ReviewViewMode = "repo" | "files";
 
+export type CommitLanguage = "auto" | "zh" | "en" | "custom";
+
 export interface Settings {
+  commitLanguage: CommitLanguage;
+  commitCustomLanguage: string;
+  commitInstructions: string;
   defaultHarness: "recent" | HarnessId;
   defaultMode: UiMode;
   defaultModel: string | null;
@@ -205,6 +210,9 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
 };
 
 export const DEFAULT_SETTINGS: Settings = {
+  commitLanguage: "auto",
+  commitCustomLanguage: "",
+  commitInstructions: "",
   defaultHarness: "recent",
   defaultMode: "default",
   defaultModel: null,
@@ -222,6 +230,9 @@ export function loadSettings(): Settings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      commitLanguage: ["en", "zh", "custom"].includes(parsed.commitLanguage ?? "") ? parsed.commitLanguage! : "auto",
+      commitCustomLanguage: typeof parsed.commitCustomLanguage === "string" ? parsed.commitCustomLanguage : "",
+      commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",
       defaultHarness: parsed.defaultHarness === "claude" || parsed.defaultHarness === "antigravity" ? parsed.defaultHarness : "recent",
       reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
     };

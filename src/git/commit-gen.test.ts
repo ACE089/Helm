@@ -66,6 +66,7 @@ function parkedDiffs(diffFor: (filePath: string, staged: boolean) => GitFileDiff
   const tabCwds = new Map<string, string | null>([["tab-1", "/ws"], ["tab-2", "/ws"]]);
 
   const deps: CommitGenDeps = {
+    fetchContext: async () => ({ recentCommits: [], conventions: [] }),
     fetchFileDiff: vi.fn(async (...args: unknown[]) => {
       fetched.push(args);
       const [, , filePath, staged] = args as [string, string, string, boolean, boolean];

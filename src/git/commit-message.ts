@@ -1,7 +1,9 @@
-import type { GitFileDiff, GitFileStatus, ModelInfo } from "../bridge/types";
+import template from "./commit-prompt.md?raw";
+import type { CommitLanguage } from "../settings";
+import type { GitCommitContext, GitFileDiff, GitFileStatus, ModelInfo } from "../bridge/types";
 
-export const DEFAULT_MAX_TOTAL_DIFF_CHARS = 14_000;
-export const DEFAULT_MAX_FILE_DIFF_CHARS = 2_800;
+export const DEFAULT_MAX_TOTAL_DIFF_CHARS = 60_000;
+export const DEFAULT_MAX_FILE_DIFF_CHARS = 16_000;
 export const DEFAULT_MAX_DIFF_FILES = 20;
 
 export interface CommitFileContext {
@@ -21,6 +23,11 @@ export interface BuildCommitPromptInput {
   repoName: string;
   branch: string;
   files: CommitFileContext[];
+  context?: GitCommitContext;
+  language?: CommitLanguage;
+  customLanguage?: string;
+  uiLanguage?: string;
+  instructions?: string;
   maxTotalDiffChars?: number;
   maxFileDiffChars?: number;
 }
@@ -47,8 +54,7 @@ function statusTag(status: GitFileStatus): string {
 export function formatGitFileDiffSnippet(diff: GitFileDiff): string {
   if (diff.isBinary) return "";
   const raw = diff.rawSnippet.replace(/\r\n/g, "\n").trim();
-  if (raw) return raw;
-  if (diff.hunks.length === 0) return "";
+  if (diff.hunks.length === 0) return raw;
 
   const lines: string[] = [];
   for (const hunk of diff.hunks) {
@@ -101,7 +107,29 @@ function formatFileSummaryLine(file: CommitFileContext): string {
       : file.hasStaged
         ? " [staged]"
         : "";
-  return `- [${statusTag(file.status)}] ${pathLabel}${stats}${stageTag}${binaryTag}`;
+  const summaryTag = !file.diffSnippet && !file.isBinary ? " [summary only]" : "";
+  return `- [${statusTag(file.status)}] ${pathLabel}${stats}${stageTag}${binaryTag}${summaryTag}`;
+}
+
+export function summaryOnly(file: CommitFileContext): boolean {
+  return file.isBinary === true || file.status === "deleted" ||
+    /(?:^|\/)(?:node_modules|dist|vendor|generated|__generated__)\//i.test(file.path) ||
+    /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|go\.sum|.*\.lockb?|.*\.lockfile|.*lock\.json)$/i.test(file.path) ||
+    /(?:\.min\.(?:js|css)|\.map|\.snap|\.pb\.go|_pb2\.py|\.generated\.[^/]+)$/i.test(file.path);
+}
+
+export function commitLanguage(input: BuildCommitPromptInput): string {
+  if (input.language === "zh") return "Simplified Chinese";
+  if (input.language === "en") return "English";
+  if (input.language === "custom" && input.customLanguage?.trim()) return input.customLanguage.trim();
+  const subjects = (input.context?.recentCommits ?? []).map((msg) =>
+    msg.split("\n")[0].replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, "").trim()
+  ).filter(Boolean);
+  if (!subjects.length) return input.uiLanguage || "zh-CN";
+  const japanese = subjects.filter((s) => /[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(s)).length;
+  if (japanese * 2 >= subjects.length) return "Japanese";
+  return subjects.filter((s) => /\p{Script=Han}/u.test(s)).length * 2 >= subjects.length
+    ? "Simplified Chinese" : "English";
 }
 
 export function buildCommitMessagePrompt(input: BuildCommitPromptInput): string {
@@ -115,7 +143,7 @@ export function buildCommitMessagePrompt(input: BuildCommitPromptInput): string 
   let omittedDiffCount = 0;
 
   for (const file of input.files) {
-    if (file.isBinary) continue;
+    if (summaryOnly(file)) continue;
     const raw = file.diffSnippet?.replace(/\r\n/g, "\n").trim() ?? "";
     if (!raw) continue;
 
@@ -127,23 +155,33 @@ export function buildCommitMessagePrompt(input: BuildCommitPromptInput): string 
     }
 
     const allowance = Math.min(maxPerFile, remaining - header.length);
-    const { text, truncated } = truncateDiffSnippet(raw, allowance);
+    const source = file.isTruncated ? raw + "\n... (source diff truncated)" : raw;
+    const { text } = truncateDiffSnippet(source, allowance);
     if (!text) continue;
 
-    const truncatedNote = file.isTruncated && !truncated ? "\n... (source diff truncated)" : "";
-    const block = `${header}${text}${truncatedNote}`;
+    const block = header + text;
     diffBlocks.push(block);
     remaining = Math.max(0, remaining - block.length - 2);
   }
 
+  const history = input.context?.recentCommits ?? [];
+  const scopes = new Set<string>();
+  for (const message of history) {
+    const scope = /^[a-z]+\(([\w./-]+)\)!?:/i.exec(message)?.[1];
+    if (scope) scopes.add(scope);
+  }
+  for (const file of input.files) {
+    const dirs = file.path.split("/").slice(0, -1);
+    const area = dirs.find((part) => !["src", "lib", "packages", "apps", "tests"].includes(part));
+    if (area) scopes.add(area);
+  }
   const sections: string[] = [
-    "Generate a concise, accurate Git commit message for the selected changes below.",
+    template.trim().replace("{{language}}", () => commitLanguage(input)),
     "",
-    "Rules:",
-    "- Follow Conventional Commits (`type(scope): summary` or `type: summary`, using types like feat, fix, refactor, docs, test, chore, style, perf, build, ci).",
-    "- Keep the subject line clear, specific, and ideally under 72 characters.",
-    "- Include a short blank-line-separated bullet body only when multiple distinct changes need brief clarification; otherwise output a single subject line.",
-    "- Output ONLY the raw commit message text. Do NOT wrap it in markdown code fences, quotes, or prefixes like 'Commit message:'. Do NOT include explanations or invoke any tools.",
+    "Supplemental instructions: " + JSON.stringify(input.instructions?.trim() || ""),
+    "Repository conventions: " + JSON.stringify(input.context?.conventions ?? []),
+    "Recent commits: " + JSON.stringify(history),
+    "Scope candidates: " + JSON.stringify([...scopes].slice(0, 20)),
     "",
     `Repository: ${input.repoName}`,
     `Branch: ${input.branch}`,

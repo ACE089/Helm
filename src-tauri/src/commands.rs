@@ -1054,6 +1054,17 @@ pub async fn git_workspace_snapshot(
 }
 
 #[tauri::command]
+pub async fn git_commit_context(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+) -> Result<crate::commit_context::CommitContext, CommandError> {
+    crate::commit_context::collect(&cached_git_bin(&state), Path::new(&cwd), &repo_rel_path)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn git_file_diff(
     state: State<'_, AppState>,
     cwd: String,
@@ -1061,15 +1072,17 @@ pub async fn git_file_diff(
     file_path: String,
     staged: bool,
     untracked: bool,
+    commit_context: Option<bool>,
 ) -> Result<GitFileDiff, CommandError> {
     let git_bin = cached_git_bin(&state);
-    git_ops::read_file_diff(
+    git_ops::read_file_diff_with_context(
         &git_bin,
         Path::new(&cwd),
         &repo_rel_path,
         &file_path,
         staged,
         untracked,
+        commit_context.unwrap_or(false),
     )
     .await
     .map_err(CommandError::from)

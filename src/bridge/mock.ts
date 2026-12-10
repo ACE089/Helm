@@ -2636,6 +2636,7 @@ export function createMockBridge(scenario: string): Bridge {
       return { state: providerState(), warnings: [] };
     },
     gitWorkspaceSnapshot: async (cwd: string) => buildSnapshot(cwd),
+    gitCommitContext: async () => ({ recentCommits: [], conventions: [] }),
     gitFileDiff: async (
       cwd: string,
       repoRelPath: string,

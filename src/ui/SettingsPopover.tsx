@@ -11,7 +11,7 @@ import { relativeTime } from "../format";
 import { formatTokenSetting } from "../provider/context-window";
 import { ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel } from "../harness";
 import { resolveAcpThoughtChoices } from "../chat/acp-thought";
-import type { ReviewViewMode, SettingsSection, ThemeMode } from "../settings";
+import type { CommitLanguage, ReviewViewMode, SettingsSection, ThemeMode } from "../settings";
 import {
   IconAlertCircle,
   IconCheck,
@@ -100,7 +100,7 @@ const SECTIONS: {
     id: "claude",
     label: "Claude",
     subtitle: "经 ClaudeGuard 启动的 Claude CLI",
-    keywords: "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型与路由 管理模型来源配置 网关与状态 ClaudeGuard 连接状态 出口与租约 Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
+    keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型与路由 管理模型来源配置 网关与状态 ClaudeGuard 连接状态 出口与租约 Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
     icon: (active) => <IconHarnessClaude size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
@@ -565,6 +565,22 @@ export function SettingsPopover() {
                       </button>
                     }
                   />
+                </SettingCard>
+                <h3 className="text-[13px] font-medium text-muted">AI 提交信息</h3>
+                <SettingCard>
+                  <SettingRow title="输出语言" description="自动模式参考最近提交的标题，无历史时使用 Helm 界面语言"
+                    control={<SettingSelect value={settings.commitLanguage}
+                      options={[{ value: "auto", label: "自动" }, { value: "zh", label: "简体中文" }, { value: "en", label: "英文" }, { value: "custom", label: "自定义" }]}
+                      onChange={(value) => updateSettings({ commitLanguage: value as CommitLanguage })} />} />
+                  {settings.commitLanguage === "custom" && <SettingRow title="自定义语言" description="留空时使用自动模式"
+                    control={<input aria-label="自定义语言" placeholder="例如：繁體中文" value={settings.commitCustomLanguage}
+                      className="rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink"
+                      onChange={(event) => updateSettings({ commitCustomLanguage: event.target.value })} />} />}
+                  <label className="block px-4 py-3 text-[13.5px] font-medium text-ink">补充要求
+                    <textarea value={settings.commitInstructions} rows={2} placeholder="例如：正文说明用户可见的影响"
+                      className="mt-2 block w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm font-normal"
+                      onChange={(event) => updateSettings({ commitInstructions: event.target.value })} />
+                  </label>
                 </SettingCard>
               </div>
             )}

@@ -9,6 +9,7 @@ import type {
   FileMeta,
   GitActionResult,
   GitCommitResult,
+  GitCommitContext,
   GitFileDiff,
   GitSyncResult,
   GuardStatus,
@@ -120,8 +121,9 @@ export function createTauriBridge(): Bridge {
     providerRestore: () => invoke<ProviderResult>("provider_restore"),
     gitWorkspaceSnapshot: (cwd: string, maxDepth?: number) =>
       invoke<WorkspaceGitSnapshot>("git_workspace_snapshot", { cwd, maxDepth: maxDepth ?? null }),
-    gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean) =>
-      invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked }),
+    gitCommitContext: (cwd, repoRelPath) => invoke<GitCommitContext>("git_commit_context", { cwd, repoRelPath }),
+    gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext = false) =>
+      invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked, commitContext }),
     gitFileAction: (
       cwd: string,
       repoRelPath: string,

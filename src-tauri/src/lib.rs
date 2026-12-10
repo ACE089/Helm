@@ -1,6 +1,7 @@
 pub mod acp;
 pub mod cli_env;
 pub mod extensions;
+mod commit_context;
 pub mod git_ops;
 pub mod guard;
 pub mod history;
@@ -123,6 +124,7 @@ pub fn run() {
         commands::provider_apply,
         commands::provider_restore,
         commands::git_workspace_snapshot,
+        commands::git_commit_context,
         commands::git_file_diff,
         commands::git_file_action,
         commands::git_commit,
@@ -185,6 +187,7 @@ pub fn run() {
         commands::provider_apply,
         commands::provider_restore,
         commands::git_workspace_snapshot,
+        commands::git_commit_context,
         commands::git_file_diff,
         commands::git_file_action,
         commands::git_commit,

@@ -375,6 +375,11 @@ export interface GitDiffHunk {
   lines: GitDiffLine[];
 }
 
+export interface GitCommitContext {
+  recentCommits: string[];
+  conventions: [string, string][];
+}
+
 export interface GitFileDiff {
   repoRelPath: string;
   filePath: string;
@@ -586,7 +591,8 @@ export interface Bridge {
   providerApply(profileId: string): Promise<ProviderResult>;
   providerRestore(): Promise<ProviderResult>;
   gitWorkspaceSnapshot(cwd: string, maxDepth?: number): Promise<WorkspaceGitSnapshot>;
-  gitFileDiff(cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean): Promise<GitFileDiff>;
+  gitCommitContext(cwd: string, repoRelPath: string): Promise<GitCommitContext>;
+  gitFileDiff(cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext?: boolean): Promise<GitFileDiff>;
   gitFileAction(
     cwd: string,
     repoRelPath: string,

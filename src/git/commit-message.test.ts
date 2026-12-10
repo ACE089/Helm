@@ -115,6 +115,33 @@ describe("truncateDiffSnippet", () => {
 });
 
 describe("buildCommitMessagePrompt", () => {
+  it("uses repository language and conventions, with explicit language taking precedence", () => {
+    const input = {
+      repoName: "orders", branch: "main", files: [], uiLanguage: "zh-CN",
+      instructions: "Mention visible changes.",
+      context: { recentCommits: ["fix(api): 修复校验", "feat(api): 添加退款"], conventions: [[".gitmessage", "Use ticket numbers."] as [string, string]] },
+    };
+    const prompt = buildCommitMessagePrompt(input);
+    expect(prompt).toContain("body in Simplified Chinese");
+    expect(prompt).toContain('Scope candidates: ["api"]');
+    expect(prompt).toContain("Use ticket numbers.");
+    expect(prompt).toContain("Mention visible changes.");
+    expect(buildCommitMessagePrompt({ ...input, language: "en" })).toContain("body in English");
+    expect(buildCommitMessagePrompt({ ...input, language: "custom", customLanguage: "Français" })).toContain("body in Français");
+    expect(buildCommitMessagePrompt({ ...input, context: undefined })).toContain("body in zh-CN");
+    expect(buildCommitMessagePrompt({ ...input, context: { recentCommits: ["fix: validate input"], conventions: [] } })).toContain("body in English");
+  });
+
+  it("keeps generated, lock and deleted files in the summary only", () => {
+    const files: CommitFileContext[] = ["pnpm-lock.yaml", "generated/api.ts", "removed.ts"].map((path) => ({
+      path, status: path === "removed.ts" ? "deleted" : "modified",
+      hasStaged: true, hasUnstaged: false, additions: 0, deletions: 5, diffSnippet: "-internal-content",
+    }));
+    const prompt = buildCommitMessagePrompt({ repoName: "a", branch: "main", files });
+    expect(prompt).not.toContain("internal-content");
+    for (const file of files) expect(prompt).toContain(file.path);
+  });
+
   it("includes repo metadata, full file summary, and diff excerpts", () => {
     const files: CommitFileContext[] = [
       {
