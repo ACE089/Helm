@@ -16,6 +16,7 @@ mod atomic_file;
 mod commands;
 mod external_links;
 mod project_files;
+mod terminal;
 #[cfg(debug_assertions)]
 mod selftest;
 
@@ -57,6 +58,12 @@ fn spawn_guard_poller(app: AppHandle) {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .manage(terminal::Terminals::default())
+        .on_page_load(|view, payload| {
+            if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+                view.state::<terminal::Terminals>().stop_all();
+            }
+        })
         .setup(|app| {
             let handle = app.handle().clone();
             let sink: EventSink = Arc::new(move |tab_id: &str, event: SessionEvent| {
@@ -80,6 +87,11 @@ pub fn run() {
         });
     #[cfg(debug_assertions)]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        terminal::terminal_open,
+        terminal::terminal_read,
+        terminal::terminal_write,
+        terminal::terminal_resize,
+        terminal::terminal_close,
         commands::guard_status,
         commands::open_guard_app,
         commands::guard_login_terminal,
@@ -143,6 +155,11 @@ pub fn run() {
     ]);
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        terminal::terminal_open,
+        terminal::terminal_read,
+        terminal::terminal_write,
+        terminal::terminal_resize,
+        terminal::terminal_close,
         commands::guard_status,
         commands::open_guard_app,
         commands::guard_login_terminal,
@@ -208,6 +225,7 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
+            handle.state::<terminal::Terminals>().stop_all();
             handle.state::<AppState>().sessions.stop_all();
             handle.state::<AppState>().acp.stop_all();
         }

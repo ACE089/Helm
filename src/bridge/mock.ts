@@ -2208,6 +2208,9 @@ export function createMockBridge(scenario: string): Bridge {
   };
 
   return {
+    async openTerminal() {
+      throw new Error("请在 Helm 桌面应用中使用终端。");
+    },
     harnessStatus: async (harness) => ({ id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" }),
     harnessModels: async () => [
       { id: "gemini-neon", name: "Gemini 4 Neon", thoughtLevels: ["low", "medium", "high", "xhigh"] },

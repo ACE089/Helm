@@ -402,7 +402,7 @@ describe("FileViewerPanel rendering", () => {
   });
 });
 
-describe("RightWorkbenchPane and app-store files tab integration", () => {
+describe("RightWorkbenchPane and app-store tab integration", () => {
   beforeAll(() => {
     const storage = new Map<string, string>();
     vi.stubGlobal("localStorage", {
@@ -416,6 +416,36 @@ describe("RightWorkbenchPane and app-store files tab integration", () => {
 
   afterAll(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps independent terminal tabs across panel collapse and chat switches", () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    const app = useApp.getState();
+    app.newChat("/Users/demo/workspace");
+    const id = useApp.getState().activeTabId!;
+    const panel = () => useApp.getState().rightPanels[id];
+    app.toggleRightPanel(id);
+    const tab = useApp.getState().tabs[id];
+    const html = renderToStaticMarkup(createElement(RightWorkbenchPane, { tab }));
+    expect(html).toContain(">终端<");
+    app.chooseLauncherEntry("terminal", id, panel().activeId);
+    const first = panel().activeId;
+    expect(panel().tabs).toEqual([{ id: first, kind: "terminal", title: "终端" }]);
+    app.openRightLauncher(id);
+    app.chooseLauncherEntry("terminal", id);
+    const second = panel().activeId;
+    expect(second).not.toBe(first);
+    app.toggleRightPanel(id);
+    app.newChat("/Users/demo/other");
+    expect(useApp.getState().activeTabId).not.toBe(id);
+    app.selectTab(id);
+    app.toggleRightPanel(id);
+    expect(panel().tabs.map((t) => t.id)).toEqual([first, second]);
+    expect(panel().activeId).toBe(second);
+    app.closeRightTab(second, id);
+    expect(panel().activeId).toBe(first);
+    app.closeRightTab(first, id);
+    expect(panel().open).toBe(false);
   });
 
   it("opens, reuses, and renders the 查看文件 launcher entry and files tab", () => {

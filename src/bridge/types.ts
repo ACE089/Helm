@@ -543,7 +543,15 @@ export interface WorktreeRemoveResult {
   warnings: string[];
 }
 
+export interface TerminalSession {
+  read(): Promise<ArrayBuffer>;
+  write(data: string): Promise<void>;
+  resize(cols: number, rows: number): Promise<void>;
+  close(): Promise<void>;
+}
+
 export interface Bridge {
+  openTerminal(cwd: string, cols: number, rows: number): Promise<TerminalSession>;
   harnessStatus(harness: string): Promise<HarnessStatus>;
   acpStart(args: { tabId: string; harness: string; cwd: string; resumeSessionId: string | null; resumeWithoutReplay?: boolean; dangerouslySkipPermissions?: boolean; initialConfig: AcpConfigChoice[] }): Promise<void>;
   acpPrompt(tabId: string, text: string, images: ImagePayload[]): Promise<void>;

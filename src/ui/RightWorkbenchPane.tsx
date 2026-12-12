@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { useApp, type RightWorkbenchTab, type TabState } from "../app-store";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { isImeComposing } from "./ime";
@@ -14,6 +14,7 @@ import {
   IconSideChat,
   IconSidebar,
   IconSparkles,
+  IconTerminal,
   IconX,
 } from "./Icons";
 import { FilesPane } from "./FilesPane";
@@ -28,8 +29,10 @@ import {
   SPLIT_MAIN_MIN,
 } from "./right-panel-resize";
 
+const TerminalPane = lazy(() => import("./TerminalPane"));
+
 interface LauncherEntry {
-  kind: "review" | "files" | "side_chat";
+  kind: LauncherKind;
   title: string;
   subtitle: string;
   keywords: string;
@@ -54,6 +57,12 @@ const LAUNCHER_ENTRIES: LauncherEntry[] = [
     subtitle: "在不打断主对话的情况下开启独立 /btw 对话",
     keywords: "侧边聊天 side chat btw 提问 副对话",
   },
+  {
+    kind: "terminal",
+    title: "终端",
+    subtitle: "在当前工作区运行命令和交互式程序",
+    keywords: "终端 terminal shell zsh bash 命令行 控制台",
+  },
 ];
 
 function tabIcon(kind: RightWorkbenchTab["kind"]) {
@@ -62,6 +71,8 @@ function tabIcon(kind: RightWorkbenchTab["kind"]) {
       return <IconFileDiff size={13} className="shrink-0 opacity-80" />;
     case "files":
       return <IconFile size={13} className="shrink-0 opacity-80" />;
+    case "terminal":
+      return <IconTerminal size={13} className="shrink-0 opacity-80" />;
     case "launcher":
       return <IconSparkles size={13} className="shrink-0 opacity-80" />;
     case "side_chat":
@@ -123,6 +134,11 @@ export function RightWorkbenchPane({
     (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
   const mainRunning = tab.chat.status === "running" || tab.chat.status === "starting";
   const mainPending = tab.chat.pending.length > 0;
+
+  const activeTabRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    activeTabRef.current?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeTab?.id, fullscreenMainActive]);
 
   const handleHeaderDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
@@ -285,6 +301,7 @@ export function RightWorkbenchPane({
             return (
               <div
                 key={rt.id}
+                ref={isActive ? activeTabRef : undefined}
                 role="tab"
                 tabIndex={0}
                 aria-selected={isActive}
@@ -393,6 +410,10 @@ export function RightWorkbenchPane({
           fullscreen={fullscreen}
           onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
         />
+      ) : activeTab?.kind === "terminal" ? (
+        <Suspense fallback={null}>
+          <TerminalPane mainId={tab.id} tabId={activeTab.id} cwd={tab.cwd} />
+        </Suspense>
       ) : activeTab?.kind === "files" ? null : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
@@ -449,7 +470,7 @@ function LauncherView({
   allowSideChat: boolean;
   launcherTabId: string;
   fullscreen: boolean;
-  onChoose: (kind: "review" | "files" | "side_chat") => void;
+  onChoose: (kind: LauncherKind) => void;
   onCancel: () => void;
   onToggleFullscreen: () => void;
 }) {
@@ -559,6 +580,8 @@ function LauncherView({
                       <IconFileDiff size={15} />
                     ) : entry.kind === "files" ? (
                       <IconFile size={15} />
+                    ) : entry.kind === "terminal" ? (
+                      <IconTerminal size={15} />
                     ) : (
                       <IconSideChat size={15} />
                     )}

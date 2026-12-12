@@ -158,7 +158,8 @@ export interface SideChatPanelState {
   threads: SideChatThread[];
 }
 
-export type RightWorkbenchTabKind = "side_chat" | "review" | "files" | "launcher";
+export type LauncherKind = "side_chat" | "review" | "files" | "terminal";
+export type RightWorkbenchTabKind = LauncherKind | "launcher";
 
 export interface RightWorkbenchTab {
   id: string;
@@ -319,7 +320,7 @@ export interface AppState {
 
   toggleRightPanel: (tabId?: string) => void;
   openRightLauncher: (tabId?: string) => void;
-  chooseLauncherEntry: (kind: "side_chat" | "review" | "files", tabId?: string, launcherTabId?: string) => void;
+  chooseLauncherEntry: (kind: LauncherKind, tabId?: string, launcherTabId?: string) => void;
   openReviewTab: (tabId?: string) => void;
   openReviewInWorkbench: (opts?: {
     tabId?: string;
@@ -1117,19 +1118,20 @@ function withActiveOrWelcomeTab(state: AppState, patch: (tab: TabState) => TabSt
   return { welcomeTab: patch(state.welcomeTab) };
 }
 
-function newRightTabId(prefix: "sc" | "rev" | "files" | "launch"): string {
+function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch"): string {
   return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 const WORKBENCH_TAB_DEFAULTS = {
   review: { prefix: "rev", title: "改动 Review" },
   files: { prefix: "files", title: "查看文件" },
+  terminal: { prefix: "term", title: "终端" },
 } as const;
 
 function openWorkbenchTab(
   sidePanel: SideChatPanelState,
   rightPanel: RightPanelState,
-  kind: "review" | "files",
+  kind: keyof typeof WORKBENCH_TAB_DEFAULTS,
   targetLauncher?: RightWorkbenchTab,
   reuse = true,
 ): { sidePanel: SideChatPanelState; rightPanel: RightPanelState } {
@@ -3666,8 +3668,8 @@ export const useApp = create<AppState>((set, get) => {
               },
             };
           }
-          if (kind === "files") {
-            return openWorkbenchTab(sidePanel, rightPanel, "files", targetLauncher, false);
+          if (kind === "files" || kind === "terminal") {
+            return openWorkbenchTab(sidePanel, rightPanel, kind, targetLauncher, false);
           }
 
           const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);

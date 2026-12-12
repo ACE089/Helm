@@ -43,6 +43,15 @@ import type {
 
 export function createTauriBridge(): Bridge {
   return {
+    async openTerminal(cwd, cols, rows) {
+      const id = await invoke<number>("terminal_open", { cwd, cols, rows });
+      return {
+        read: () => invoke<ArrayBuffer>("terminal_read", { id }),
+        write: (data) => invoke<void>("terminal_write", { id, data }),
+        resize: (cols, rows) => invoke<void>("terminal_resize", { id, cols, rows }),
+        close: () => invoke<void>("terminal_close", { id }),
+      };
+    },
     harnessStatus: (harness) => invoke("harness_status", { harness }),
     acpStart: (args) => invoke("acp_start", { ...args }),
     acpPrompt: (tabId, text, images) => invoke("acp_prompt", { tabId, text, images }),
