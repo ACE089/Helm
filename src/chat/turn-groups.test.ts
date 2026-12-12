@@ -50,6 +50,21 @@ function makeTurnEnd(id: string, isError = false): Extract<Item, { kind: "turn_e
 }
 
 describe("groupChatItems", () => {
+  it("shows background task notices without splitting the assistant turn", () => {
+    const tool = makeAssistant("a1", [makeTool("task-tool", "Bash")]);
+    const reply = makeAssistant("a2", [{ kind: "text", text: "Done." }]);
+    const notice: Item = { kind: "notice", id: "status", level: "info", text: "后台任务已完成", taskNotification: true };
+    const end = makeTurnEnd("te1");
+    expect(groupChatItems([tool, notice], true)).toMatchObject([
+      { kind: "notice", item: notice },
+      { kind: "assistant_turn", assistants: [tool], isLive: true },
+    ]);
+    expect(groupChatItems([tool, notice, reply, end], false)).toMatchObject([
+      { kind: "notice", item: notice },
+      { kind: "assistant_turn", assistants: [tool, reply], turnEnd: end },
+    ]);
+  });
+
   it("merges multi-step assistant turn into one group with processSteps and finalTextBlocks", () => {
     const items: Item[] = [
       { kind: "user", id: "u1", text: "Check skills", images: [] },
@@ -388,5 +403,112 @@ describe("groupChatItems", () => {
     const multiGroup = groupChatItems(thinkingAndTool, false)[1];
     if (multiGroup.kind !== "assistant_turn") throw new Error("expected assistant_turn");
     expect(multiGroup.isSingleThinking).toBe(false);
+  });
+
+  it("returns identical references when called twice with the same arguments", () => {
+    const items: Item[] = [
+      { kind: "user", id: "u1", text: "Hi", images: [] },
+      makeAssistant("a1", [{ kind: "text", text: "Reply" }]),
+      makeTurnEnd("te1"),
+      { kind: "notice", id: "n1", level: "info", text: "上下文已压缩", divider: true },
+    ];
+
+    const first = groupChatItems(items, false);
+    const second = groupChatItems(items, false);
+    expect(second).toEqual(first);
+    expect(second[0]).toBe(first[0]);
+    expect(second[1]).toBe(first[1]);
+    expect(second[2]).toBe(first[2]);
+  });
+
+  it("reuses users, notices and finished turns when a new live turn is appended", () => {
+    const u1: Item = { kind: "user", id: "u1", text: "First", images: [] };
+    const a1 = makeAssistant("a1", [{ kind: "text", text: "Reply" }]);
+    const te1 = makeTurnEnd("te1");
+    const notice: Item = { kind: "notice", id: "n1", level: "info", text: "上下文已压缩", divider: true };
+    const u2: Item = { kind: "user", id: "u2", text: "Second", images: [] };
+    const a2 = makeAssistant("a2", [{ kind: "text", text: "streaming…" }], true);
+
+    const settled = groupChatItems([u1, a1, te1, notice, u2], false);
+    const streaming = groupChatItems([u1, a1, te1, notice, u2, a2], true);
+
+    expect(streaming).toHaveLength(5);
+    expect(streaming[0]).toBe(settled[0]);
+    expect(streaming[1]).toBe(settled[1]);
+    expect(streaming[2]).toBe(settled[2]);
+    expect(streaming[3]).toBe(settled[3]);
+    expect(streaming[4]).toMatchObject({ kind: "assistant_turn", isLive: true });
+    if (streaming[4].kind !== "assistant_turn") throw new Error("expected assistant_turn");
+    expect(streaming[4].finalTextBlocks[0].isStreamLive).toBe(true);
+  });
+
+  it("rebuilds only the affected group when the live turn completes", () => {
+    const u1: Item = { kind: "user", id: "u1", text: "First", images: [] };
+    const a1 = makeAssistant("a1", [{ kind: "text", text: "Reply" }]);
+    const te1 = makeTurnEnd("te1");
+    const u2: Item = { kind: "user", id: "u2", text: "Second", images: [] };
+    const a2 = makeAssistant("a2", [{ kind: "text", text: "Streaming" }], true);
+
+    const live = groupChatItems([u1, a1, te1, u2, a2], true);
+    const done = groupChatItems([u1, a1, te1, u2, a2, makeTurnEnd("te2")], false);
+
+    expect(done[0]).toBe(live[0]);
+    expect(done[1]).toBe(live[1]);
+    expect(done[2]).toBe(live[2]);
+    expect(done[3]).not.toBe(live[3]);
+    expect(live[3]).toMatchObject({ isLive: true });
+    expect(done[3]).toMatchObject({ isLive: false });
+    if (done[3].kind !== "assistant_turn") throw new Error("expected assistant_turn");
+    expect(done[3].finalTextBlocks[0].isStreamLive).toBe(false);
+  });
+
+  it("rebuilds a group when a middle assistant item is replaced between calls", () => {
+    const u1: Item = { kind: "user", id: "u1", text: "Run", images: [] };
+    const first = makeAssistant("a1", [makeTool("t1", "Bash")]);
+    const middle = makeAssistant("a2", [makeTool("t2", "Read")]);
+    const last = makeAssistant("a3", [{ kind: "text", text: "Done" }]);
+    const te1 = makeTurnEnd("te1");
+
+    const before = groupChatItems([u1, first, middle, last, te1], false);
+    const updatedMiddle: Item = {
+      ...middle,
+      blocks: middle.blocks.map((block): Block =>
+        block.kind === "tool" && block.id === "t2" ? { ...block, status: "error" } : block,
+      ),
+    };
+    const after = groupChatItems([u1, first, updatedMiddle, last, te1], false);
+
+    expect(after[0]).toBe(before[0]);
+    expect(after[1]).not.toBe(before[1]);
+    if (after[1].kind !== "assistant_turn") throw new Error("expected assistant_turn");
+    const updatedStep = after[1].processSteps.find(
+      (step) => step.block.kind === "tool" && step.block.id === "t2",
+    );
+    if (!updatedStep || updatedStep.block.kind !== "tool") throw new Error("expected tool step");
+    expect(updatedStep.block.status).toBe("error");
+  });
+
+  it("keeps interrupted collapse output stable across repeated calls", () => {
+    const items: Item[] = [
+      { kind: "user", id: "u1", text: "你帮我来做吧", images: [] },
+      { kind: "user", id: "u-cancel", text: "[Request interrupted by user]", images: [] },
+      {
+        kind: "turn_end",
+        id: "te-err",
+        durationMs: 250,
+        costUsd: 0,
+        inputTokens: 0,
+        cacheTokens: 0,
+        outputTokens: 0,
+        isError: true,
+        text: "",
+      },
+    ];
+
+    const first = groupChatItems(items, false);
+    const second = groupChatItems(items, false);
+    expect(second).toEqual(first);
+    expect(second[0]).toBe(first[0]);
+    expect(second[1]).toBe(first[1]);
   });
 });

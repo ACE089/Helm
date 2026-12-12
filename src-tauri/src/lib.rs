@@ -12,6 +12,7 @@ pub mod review_ledger;
 pub mod session;
 pub mod worktree;
 
+mod atomic_file;
 mod commands;
 mod external_links;
 mod project_files;

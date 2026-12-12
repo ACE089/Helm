@@ -866,20 +866,7 @@ fn permissions_mode(_permissions: &fs::Permissions) -> u32 {
 }
 
 fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
-    let tmp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    fs::write(&tmp, bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    }
-    #[cfg(not(unix))]
-    let _ = mode;
-    fs::rename(&tmp, path)
+    crate::atomic_file::write_file_atomic(path, bytes, Some(mode))
 }
 
 #[derive(Clone)]
@@ -1463,6 +1450,33 @@ mod tests {
         );
         apply(&store2, &profile("deepseek"));
         assert_eq!(mode(&store2.settings_path), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_mode_and_cleans_temp_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("claude-helm-atomic-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("secret.json");
+        crate::atomic_file::write_file_atomic(&target, b"payload", Some(0o600)).unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read(&target).unwrap(), b"payload");
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+
+        // A failed write (rename onto an existing directory) leaves no temp file behind.
+        let blocked = dir.join("blocked.json");
+        fs::create_dir_all(&blocked).unwrap();
+        assert!(crate::atomic_file::write_file_atomic(&blocked, b"x", Some(0o600)).is_err());
+        assert!(fs::read_dir(&dir)
+            .unwrap()
+            .all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp-")));
+        assert!(fs::read_dir(&blocked).unwrap().next().is_none());
     }
 
     #[test]

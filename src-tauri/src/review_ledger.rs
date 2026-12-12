@@ -931,34 +931,9 @@ pub async fn diff_tree_file(
 fn write_bytes_atomically(
     target_path: &Path,
     bytes: &[u8],
-    preserve_perms: Option<std::fs::Permissions>,
+    mode: Option<u32>,
 ) -> Result<(), std::io::Error> {
-    let parent = target_path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "缺少父目录")
-    })?;
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".helm-tmp-{}-{seq}", std::process::id()));
-
-    let write_res = (|| -> Result<(), std::io::Error> {
-        use std::io::Write;
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        file.write_all(bytes)?;
-        file.flush()?;
-        if let Some(perms) = preserve_perms {
-            let _ = file.set_permissions(perms);
-        }
-        drop(file);
-        std::fs::rename(&tmp_path, target_path)?;
-        Ok(())
-    })();
-
-    if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
-    }
-    write_res
+    crate::atomic_file::write_file_atomic(target_path, bytes, mode)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1080,17 +1055,16 @@ fn prune_empty_parents(mut dir: Option<&Path>, repo_root: &Path) {
 }
 
 #[cfg(unix)]
-fn perms_for_git_mode(mode: &str) -> Option<std::fs::Permissions> {
-    use std::os::unix::fs::PermissionsExt;
+fn perms_for_git_mode(mode: &str) -> Option<u32> {
     match mode {
-        "100755" => Some(std::fs::Permissions::from_mode(0o755)),
-        "100644" => Some(std::fs::Permissions::from_mode(0o644)),
+        "100755" => Some(0o755),
+        "100644" => Some(0o644),
         _ => None,
     }
 }
 
 #[cfg(not(unix))]
-fn perms_for_git_mode(_mode: &str) -> Option<std::fs::Permissions> {
+fn perms_for_git_mode(_mode: &str) -> Option<u32> {
     None
 }
 
@@ -1415,8 +1389,8 @@ pub async fn restore_tree(
             }
         }
 
-        let perms = perms_for_git_mode(&entry.mode);
-        match write_bytes_atomically(&abs_path, &blob_res.stdout, perms) {
+        let mode = perms_for_git_mode(&entry.mode);
+        match write_bytes_atomically(&abs_path, &blob_res.stdout, mode) {
             Ok(()) => restored.push(entry.path),
             Err(err) => {
                 skipped.push(TreeRestoreSkipped {

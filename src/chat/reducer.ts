@@ -1,6 +1,7 @@
 import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { reduceAcpEvent } from "./acp-reducer";
+import { isTerminalTaskStatus, reduceShellTasks, removeShellTask } from "./shell-tasks";
 import type { Block, ChatState, ContextUsage, Item, LocalAction, RateLimitWindow, SessionUsage, SubagentEntry, UserImage } from "./types";
 
 export type ChatEvent = SessionEvent | LocalAction;
@@ -73,6 +74,7 @@ export function createChatState(overrides: Partial<ChatState> = {}): ChatState {
   return {
     harness: "claude",
     items: [],
+    shellTasks: [],
     status: "idle",
     cliMode: "default",
     pending: [],
@@ -149,6 +151,7 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
       const exited = {
         ...state,
         status: "exited" as const,
+        shellTasks: [],
         pending: [],
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
@@ -182,11 +185,15 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
         syntheticInterruptedTurnEndId: null,
       };
     case "local_status":
-      return event.status === "starting"
-        ? { ...state, status: event.status, stderrTail: [] }
-        : { ...state, status: event.status };
-    case "local_denied":
-      return updateTool(state, event.toolUseId, (tool) => ({ ...tool, status: "denied" }));
+      if (event.status === "starting") return { ...state, status: event.status, stderrTail: [], shellTasks: [] };
+      if (event.status === "exited") return { ...state, status: event.status, shellTasks: [] };
+      return { ...state, status: event.status };
+    case "local_denied": {
+      const updated = updateTool(state, event.toolUseId, (tool) => ({ ...tool, status: "denied" }));
+      if (state.harness !== "antigravity") return updated;
+      const shellTasks = removeShellTask(state.shellTasks, event.toolUseId);
+      return shellTasks === state.shellTasks ? updated : { ...updated, shellTasks };
+    }
     case "local_resolve":
       return { ...state, pending: state.pending.filter((request) => request.requestId !== event.requestId) };
     case "local_notice":
@@ -202,6 +209,7 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
       return {
         ...loaded,
         status: "idle",
+        shellTasks: [],
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
         items: settleItems(loaded.items, "interrupted"),
@@ -225,6 +233,7 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
         items: cut >= 0 ? state.items.slice(0, cut) : state.items,
         pending: [],
         status: "idle",
+        shellTasks: [],
         promptSuggestion: null,
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
@@ -249,7 +258,7 @@ function reduceCliMessage(state: ChatState, message: Record<string, unknown>, no
     case "result":
       return reduceResult(state, message, now);
     case "system":
-      return reduceSystem(state, message);
+      return reduceSystem(state, message, now);
     case "prompt_suggestion": {
       const raw = message.suggestion ?? message.prompt ?? message.text;
       if (typeof raw !== "string") return state;
@@ -542,10 +551,28 @@ function extractUserPayload(message: Record<string, unknown>): {
 }
 
 function reduceUser(state: ChatState, message: Record<string, unknown>, now?: number): ChatState {
+  if (message.isSidechain === true) return state;
+
+  const origin = message.origin as { kind?: unknown } | undefined;
+  if (origin?.kind === "task-notification") {
+    const { text } = extractUserPayload(message);
+    return addTaskNotice(
+      state,
+      /<task-id>\s*([^<]+)\s*<\/task-id>/.exec(text)?.[1].trim(),
+      /<status>\s*([\w-]+)\s*<\/status>/.exec(text)?.[1],
+      /<summary>([^<]*)<\/summary>/.exec(text)?.[1],
+      typeof message.uuid === "string" ? message.uuid : undefined,
+    );
+  }
+  if (message.isMeta === true) return state;
+  if (message.isSynthetic === true) {
+    const { text } = extractUserPayload(message);
+    // Claude's live stream uses isSynthetic for skill content stored as isMeta in history.
+    if (text.trimStart().startsWith("Base directory for this skill:")) return state;
+  }
+
   const uuid = typeof message.uuid === "string" ? message.uuid : undefined;
   const timestamp = parseTimestamp(message.timestamp);
-
-  if (message.isMeta === true || message.isSidechain === true) return state;
 
   if (isInterruptedUserMessage(message)) {
     const body = message.message as { content?: unknown } | undefined;
@@ -868,7 +895,16 @@ export function parseRateLimitEvent(message: Record<string, unknown>, now: numbe
   return out;
 }
 
-function reduceSystem(state: ChatState, message: Record<string, unknown>): ChatState {
+function reduceSystem(state: ChatState, message: Record<string, unknown>, now: number): ChatState {
+  if (message.subtype === "task_notification") {
+    return addTaskNotice(
+      state,
+      typeof message.task_id === "string" ? message.task_id : undefined,
+      typeof message.status === "string" ? message.status : undefined,
+      typeof message.summary === "string" ? message.summary : undefined,
+      typeof message.uuid === "string" ? message.uuid : undefined,
+    );
+  }
   if (message.subtype === "init") {
     return {
       ...state,
@@ -891,7 +927,52 @@ function reduceSystem(state: ChatState, message: Record<string, unknown>): ChatS
       divider: true,
     }));
   }
-  return state;
+  if (state.status === "exited") return state;
+  const shellTasks = reduceShellTasks(state.shellTasks, message, now, state.items);
+  return shellTasks === state.shellTasks ? state : { ...state, shellTasks };
+}
+
+function addTaskNotice(
+  state: ChatState,
+  taskId?: string,
+  status?: string,
+  summary?: string,
+  uuid?: string,
+): ChatState {
+  if (isTerminalTaskStatus(status)) {
+    const shellTasks = removeShellTask(state.shellTasks, taskId);
+    if (shellTasks !== state.shellTasks) state = { ...state, shellTasks };
+  }
+  const unfinished = status === "stopped" && summary?.includes("before the previous session ended");
+  let text = "后台任务状态已更新";
+  let level: "info" | "warn" | "error" = "info";
+  switch (status) {
+    case "completed":
+      text = "后台任务已完成";
+      break;
+    case "failed":
+      text = "后台任务执行失败";
+      level = "error";
+      break;
+    case "stopped":
+    case "killed":
+    case "cancelled":
+      text = unfinished ? "上次会话结束时，后台任务未确认完成" : "后台任务已停止";
+      level = "warn";
+      break;
+  }
+
+  // Claude can send both a system event and a transcript notification for the same task.
+  const key = taskId || uuid ? `task-notification:${taskId ?? uuid}:${status ?? ""}` : undefined;
+  if (key) {
+    const index = state.items.findIndex((item) => item.kind === "notice" && item.id === key);
+    if (index >= 0) {
+      return unfinished
+        ? replaceItem(state, index, (item) => item.kind === "notice" ? { ...item, text } : item)
+        : state;
+    }
+  }
+  return appendItem(state, (id) => ({ kind: "notice", id: key ?? id, text, level, taskNotification: true }));
 }
 
 function appendItem(state: ChatState, build: (id: string) => Item): ChatState {
@@ -1130,25 +1211,32 @@ function reduceSubagentAssistant(
       for (const entry of content) {
         if (entry.type === "tool_use") {
           const toolName = String(entry.name ?? "Tool");
-          const detail = subagentToolDetail(entry.input as Record<string, unknown> | undefined);
+          const input = entry.input as Record<string, unknown> | undefined;
+          const detail = subagentToolDetail(input);
           const fullText = detail ? `${toolName} · ${detail}` : toolName;
+          const call: SubagentEntry = { kind: "tool", text: fullText, toolName };
+          if (toolName === "Bash" && typeof entry.id === "string" && typeof input?.command === "string") {
+            call.toolUseId = entry.id;
+            call.command = input.command;
+          }
           const tailStart = Math.max(0, log.length - 6);
           let matchedIndex = -1;
           for (let i = log.length - 1; i >= tailStart; i -= 1) {
             const item = log[i];
             if (item.kind === "tool" && item.toolName === toolName && (item.text === toolName || item.text === fullText)) {
+              if (item.toolUseId && call.toolUseId && item.toolUseId !== call.toolUseId) continue;
               matchedIndex = i;
               break;
             }
           }
           if (matchedIndex >= 0) {
-            if (log[matchedIndex].text !== fullText) {
+            if (log[matchedIndex].text !== fullText || log[matchedIndex].toolUseId !== call.toolUseId) {
               const next = log.slice();
-              next[matchedIndex] = { ...log[matchedIndex], text: fullText };
+              next[matchedIndex] = call;
               log = next;
             }
           } else {
-            log = pushSubagentEntry(log, { kind: "tool", text: fullText, toolName });
+            log = pushSubagentEntry(log, call);
           }
         } else if (entry.type === "text") {
           const text = String(entry.text ?? "").trim();

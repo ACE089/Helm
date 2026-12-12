@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 use crate::cli_env::spawn_cli;
@@ -20,6 +20,11 @@ use crate::protocol::{
 
 const STDOUT_BUFFER_BYTES: usize = 1024 * 1024;
 const TERMINATE_GRACE: Duration = Duration::from_secs(2);
+/// Upper bound for one stdout/stderr line. The buffer capacity above is not a
+/// line cap: a harness emitting a single gigantic line (or bytes with no
+/// newline) must not grow the read buffer until OOM. An oversized stdout line
+/// fails the session; an oversized stderr line is reported as truncated.
+pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub type EventSink = Arc<dyn Fn(&str, SessionEvent) + Send + Sync>;
 
@@ -309,6 +314,117 @@ async fn write_line(shared: &TabShared, value: &Value) -> Result<(), SessionErro
     stdin.flush().await.map_err(|e| SessionError::Io(e.to_string()))
 }
 
+/// Outcome of one capped line read.
+#[derive(Debug)]
+pub(crate) enum LineRead {
+    /// A `\n`-terminated line (newline kept in `buf`), or a final unterminated
+    /// line at EOF.
+    Line,
+    /// Clean EOF with an empty `buf`.
+    Eof,
+    /// More than `MAX_LINE_BYTES` line bytes arrived without a newline: the
+    /// line is over the cap and must not be forwarded. At most
+    /// `MAX_LINE_BYTES` bytes of it sit in `buf` (the growth is bounded) and
+    /// the reader is left mid-line, so callers either stop reading or skip
+    /// ahead with `skip_to_newline`.
+    Oversized,
+}
+
+/// Reads one `\n`-terminated line into `buf` (newline included, like
+/// `read_line`), buffering at most `MAX_LINE_BYTES` line bytes so a single
+/// gigantic line can never grow `buf` unbounded.
+pub(crate) async fn read_capped_line<R>(
+    reader: &mut BufReader<R>,
+    buf: &mut Vec<u8>,
+) -> std::io::Result<LineRead>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut total = 0;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(if buf.is_empty() { LineRead::Eof } else { LineRead::Line });
+        }
+        // Up to MAX_LINE_BYTES line bytes plus the newline itself.
+        let window = (MAX_LINE_BYTES - total + 1).min(chunk.len());
+        if let Some(pos) = chunk[..window].iter().position(|&b| b == b'\n') {
+            let end = pos + 1;
+            buf.extend_from_slice(&chunk[..end]);
+            reader.consume(end);
+            return Ok(LineRead::Line);
+        }
+        if window == MAX_LINE_BYTES - total + 1 {
+            // `MAX_LINE_BYTES + 1` line bytes seen without a newline: over the cap.
+            return Ok(LineRead::Oversized);
+        }
+        let len = chunk.len();
+        buf.extend_from_slice(chunk);
+        reader.consume(len);
+        total += len;
+    }
+}
+
+/// Discards bytes up to and including the next `\n` without buffering them.
+pub(crate) async fn skip_to_newline<R>(reader: &mut BufReader<R>) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+{
+    loop {
+        let chunk = reader.fill_buf().await?;
+        let len = chunk.len();
+        if len == 0 {
+            return Ok(());
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                reader.consume(pos + 1);
+                return Ok(());
+            }
+            None => reader.consume(len),
+        }
+    }
+}
+
+/// Drains a stderr stream line by line with the shared byte cap. Every line is
+/// handed to `emit` (newline stripped, like `lines()`); an oversized line is
+/// reported once as a truncation marker and its remainder is skipped without
+/// buffering — stderr never fails the session. Invalid UTF-8 or an IO error
+/// ends the stream, as `lines()` did before.
+pub(crate) async fn read_capped_lines<R>(mut reader: BufReader<R>, mut emit: impl FnMut(String))
+where
+    R: AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match read_capped_line(&mut reader, &mut buf).await {
+            Ok(LineRead::Line) => {}
+            Ok(LineRead::Oversized) => {
+                emit(format!(
+                    "…[单行超过 {} MiB，已截断]",
+                    MAX_LINE_BYTES / (1024 * 1024)
+                ));
+                if skip_to_newline(&mut reader).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+            Ok(LineRead::Eof) | Err(_) => return,
+        }
+        if buf.last() == Some(&b'\n') {
+            buf.pop();
+            if buf.last() == Some(&b'\r') {
+                buf.pop();
+            }
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            return;
+        };
+        emit(line.to_string());
+    }
+}
+
 async fn read_stdout(
     mut child: Child,
     stdout: ChildStdout,
@@ -317,14 +433,38 @@ async fn read_stdout(
     tab_id: String,
 ) {
     let mut reader = BufReader::with_capacity(STDOUT_BUFFER_BYTES, stdout);
-    let mut line = String::new();
+    let mut buf: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
+        buf.clear();
+        match read_capped_line(&mut reader, &mut buf).await {
+            Ok(LineRead::Line) => {}
+            Ok(LineRead::Eof) | Err(_) => break,
+            Ok(LineRead::Oversized) => {
+                // One gigantic line means a broken CLI. This is not a host stop:
+                // `stopped_by_host` stays false so both events below reach the
+                // frontend, and the process is killed exactly like a host stop
+                // would. The trailing Exit stays the single terminal event.
+                sink(
+                    &tab_id,
+                    SessionEvent::ControlError {
+                        request_id: None,
+                        error: format!(
+                            "CLI 输出单行超过 {} MiB 上限，已终止该会话进程",
+                            MAX_LINE_BYTES / (1024 * 1024)
+                        ),
+                    },
+                );
+                if let Some(pid) = child.id() {
+                    terminate_pid(pid);
+                }
+                break;
+            }
         }
-        let text = line.trim_end();
+        // `read_line` gave up on invalid UTF-8; keep that behaviour.
+        let Ok(text) = std::str::from_utf8(&buf) else {
+            break;
+        };
+        let text = text.trim_end();
         if text.is_empty() {
             continue;
         }
@@ -381,10 +521,10 @@ fn auto_allowed(shared: &TabShared, tool_name: &str) -> bool {
 }
 
 async fn read_stderr(stderr: ChildStderr, tab_id: String, sink: EventSink) {
-    let mut lines = BufReader::new(stderr).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    read_capped_lines(BufReader::new(stderr), move |line| {
         sink(&tab_id, SessionEvent::Stderr { line });
-    }
+    })
+    .await;
 }
 
 pub(crate) fn signal(pid: u32, name: &str) -> bool {
@@ -400,4 +540,114 @@ pub(crate) fn signal(pid: u32, name: &str) -> bool {
 
 pub(crate) fn process_exists(pid: u32) -> bool {
     signal(pid, "0")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // tokio implements AsyncRead/AsyncBufRead for the std cursor.
+    use std::io::Cursor;
+
+    #[tokio::test]
+    async fn capped_reader_returns_lines_then_eof() {
+        let mut reader = BufReader::new(Cursor::new(b"alpha\nbeta\n".to_vec()));
+        let mut buf = Vec::new();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Line)));
+        assert_eq!(buf, b"alpha\n");
+        buf.clear();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Line)));
+        assert_eq!(buf, b"beta\n");
+        buf.clear();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Eof)));
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capped_reader_delivers_unterminated_final_line() {
+        let mut reader = BufReader::new(Cursor::new(b"tail".to_vec()));
+        let mut buf = Vec::new();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Line)));
+        assert_eq!(buf, b"tail");
+    }
+
+    #[tokio::test]
+    async fn capped_reader_allows_exactly_the_cap_but_no_more() {
+        // MAX_LINE_BYTES content bytes plus the newline still pass.
+        let mut data = vec![b'a'; MAX_LINE_BYTES];
+        data.push(b'\n');
+        let mut reader = BufReader::new(Cursor::new(data));
+        let mut buf = Vec::new();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Line)));
+        assert_eq!(buf.len(), MAX_LINE_BYTES + 1);
+
+        // One byte more and the line is rejected whole, nothing buffered.
+        let mut data = vec![b'a'; MAX_LINE_BYTES + 1];
+        data.push(b'\n');
+        let mut reader = BufReader::new(Cursor::new(data));
+        let mut buf = Vec::new();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Oversized)));
+        // Only the bounded prefix sits in the buffer; the rest was never read.
+        assert_eq!(buf.len(), MAX_LINE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn oversized_line_can_be_skipped_and_reading_resumes() {
+        let mut data = vec![b'a'; MAX_LINE_BYTES + 64];
+        data.push(b'\n');
+        data.extend_from_slice(b"ok\n");
+        let mut reader = BufReader::new(Cursor::new(data));
+        let mut buf = Vec::new();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Oversized)));
+        assert_eq!(buf.len(), MAX_LINE_BYTES);
+        skip_to_newline(&mut reader).await.unwrap();
+        buf.clear();
+        assert!(matches!(read_capped_line(&mut reader, &mut buf).await, Ok(LineRead::Line)));
+        assert_eq!(buf, b"ok\n");
+    }
+
+    #[tokio::test]
+    async fn stderr_reader_reports_truncation_and_keeps_reading() {
+        let mut data = vec![b'b'; MAX_LINE_BYTES + 16];
+        data.push(b'\n');
+        data.extend_from_slice(b"after\n\n");
+        let lines: Arc<Mutex<Vec<String>>> = Arc::default();
+        let collect = lines.clone();
+        read_capped_lines(BufReader::new(Cursor::new(data)), move |line| {
+            collect.lock().unwrap().push(line);
+        })
+        .await;
+        let got = lines.lock().unwrap();
+        // The trailing empty line matches what `lines()` used to emit.
+        assert_eq!(got.len(), 3, "{got:?}");
+        assert!(got[0].contains("已截断"), "{got:?}");
+        assert_eq!(got[1], "after");
+        assert_eq!(got[2], "");
+    }
+
+    #[tokio::test]
+    async fn oversized_line_from_a_real_pipe_is_detected() {
+        // Test-only pipe child (not a claude process): 9 MiB of 'a' without any
+        // newline, streamed through a pipe so the child blocks once we stop reading.
+        let mut child = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("yes a | tr -d '\\n' | head -c 9437184")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(60),
+            read_capped_line(&mut reader, &mut buf),
+        )
+        .await
+        .expect("capped read did not finish")
+        .unwrap();
+        assert!(matches!(outcome, LineRead::Oversized), "{outcome:?}");
+        assert!(buf.len() <= MAX_LINE_BYTES);
+        drop(reader);
+        let _ = child.kill().await;
+    }
 }

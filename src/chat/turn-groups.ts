@@ -114,6 +114,67 @@ function buildAssistantTurnGroup(
   };
 }
 
+// Items are immutable, so a turn built from the same `turnEnd` item (or, while still
+// live, the same last assistant item) is the same turn. Reusing the group object keeps
+// `memo` effective for every finished turn while a later one streams. The reducer can
+// replace any assistant item (a tool result settling in an earlier message), so every
+// assistant identity is compared, not just the first and last.
+const groupCache = new WeakMap<Item, AssistantTurnGroup>();
+const entryCache = new WeakMap<
+  UserItem | NoticeItem,
+  { kind: "user"; item: UserItem } | { kind: "notice"; item: NoticeItem }
+>();
+const interruptedTurnEndCache = new WeakMap<UserItem, TurnEndItem>();
+const mergedTurnEndCache = new WeakMap<TurnEndItem, TurnEndItem>();
+
+function cachedEntry(
+  item: UserItem | NoticeItem,
+): { kind: "user"; item: UserItem } | { kind: "notice"; item: NoticeItem } {
+  let entry = entryCache.get(item);
+  if (!entry) {
+    entry = item.kind === "user" ? { kind: "user", item } : { kind: "notice", item };
+    entryCache.set(item, entry);
+  }
+  return entry;
+}
+
+function interruptedTurnEndFor(item: UserItem): TurnEndItem {
+  let turnEnd = interruptedTurnEndCache.get(item);
+  if (!turnEnd) {
+    turnEnd = {
+      kind: "turn_end",
+      id: item.id,
+      durationMs: 0,
+      costUsd: 0,
+      inputTokens: 0,
+      cacheTokens: 0,
+      outputTokens: 0,
+      isError: false,
+      interrupted: true,
+    };
+    interruptedTurnEndCache.set(item, turnEnd);
+  }
+  return turnEnd;
+}
+
+function cachedTurnGroup(assistants: AssistantItem[], turnEnd: TurnEndItem | null, isLive: boolean) {
+  const key = turnEnd ?? assistants[assistants.length - 1];
+  if (!key) return buildAssistantTurnGroup(assistants, turnEnd, isLive);
+  const cached = groupCache.get(key);
+  if (
+    cached &&
+    cached.turnEnd === turnEnd &&
+    cached.isLive === isLive &&
+    cached.assistants.length === assistants.length &&
+    cached.assistants.every((assistant, idx) => assistant === assistants[idx])
+  ) {
+    return cached;
+  }
+  const group = buildAssistantTurnGroup(assistants, turnEnd, isLive);
+  groupCache.set(key, group);
+  return group;
+}
+
 export function groupChatItems(items: Item[], liveRunning: boolean): DisplayEntry[] {
   const rawGroups: (
     | { kind: "user"; item: UserItem }
@@ -143,26 +204,16 @@ export function groupChatItems(items: Item[], liveRunning: boolean): DisplayEntr
         rawGroups.push({
           kind: "turn",
           assistants: pendingAssistants,
-          turnEnd: {
-            kind: "turn_end",
-            id: item.id,
-            durationMs: 0,
-            costUsd: 0,
-            inputTokens: 0,
-            cacheTokens: 0,
-            outputTokens: 0,
-            isError: false,
-            interrupted: true,
-          },
+          turnEnd: interruptedTurnEndFor(item),
         });
         pendingAssistants = [];
         continue;
       }
       flushPending();
-      rawGroups.push({ kind: "user", item });
+      rawGroups.push(cachedEntry(item));
     } else if (item.kind === "notice") {
-      flushPending();
-      rawGroups.push({ kind: "notice", item });
+      if (!item.taskNotification) flushPending();
+      rawGroups.push(cachedEntry(item));
     } else if (item.kind === "assistant") {
       pendingAssistants.push(item);
     } else if (item.kind === "turn_end") {
@@ -174,12 +225,12 @@ export function groupChatItems(items: Item[], liveRunning: boolean): DisplayEntr
         prev.turnEnd?.interrupted &&
         (item.interrupted || (item.isError && (!item.text || isInterruptedUserText(item.text))))
       ) {
-        prev.turnEnd = {
-          ...item,
-          isError: false,
-          interrupted: true,
-          text: undefined,
-        };
+        let merged = mergedTurnEndCache.get(item);
+        if (!merged) {
+          merged = { ...item, isError: false, interrupted: true, text: undefined };
+          mergedTurnEndCache.set(item, merged);
+        }
+        prev.turnEnd = merged;
         continue;
       }
       rawGroups.push({
@@ -199,6 +250,6 @@ export function groupChatItems(items: Item[], liveRunning: boolean): DisplayEntr
     }
     const isLast = idx === rawGroups.length - 1;
     const isLive = isLast && liveRunning && entry.turnEnd === null;
-    return buildAssistantTurnGroup(entry.assistants, entry.turnEnd, isLive);
+    return cachedTurnGroup(entry.assistants, entry.turnEnd, isLive);
   });
 }

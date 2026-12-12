@@ -69,9 +69,13 @@ export function mapAcpToolCall(call: Record<string, unknown>, previous?: ToolBlo
     if (header) text = text.slice(header[0].length) || header[1];
   }
   const state = string(call.status);
-  const status: ToolStatus = state === "completed" ? "done" :
-    state === "failed" ? (text.toLowerCase().includes("denied permission") ? "denied" : "error") :
+  const failed = state === "failed" || (state === "completed" && toolKind === "execute" &&
+    typeof rawOutput.exit_code === "number" && rawOutput.exit_code !== 0);
+  const cancelled = state === "cancelled" || state === "canceled";
+  const status: ToolStatus = cancelled ? "interrupted" :
+    failed ? (text.toLowerCase().includes("denied permission") ? "denied" : "error") :
+    state === "completed" ? "done" :
     state === "pending" || state === "in_progress" ? "running" : previous?.status ?? "running";
-  const result = state === "completed" || state === "failed" ? { text, isError: state === "failed" } : previous?.result;
+  const result = state === "completed" || failed || (cancelled && text) ? { text, isError: failed } : previous?.result;
   return { name, input, status, ...(result ? { result } : {}) };
 }

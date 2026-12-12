@@ -1,6 +1,7 @@
 import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
+import type { ShellTask } from "./shell-tasks";
 
 export type ToolStatus = "streaming" | "running" | "done" | "error" | "denied" | "interrupted";
 
@@ -8,6 +9,8 @@ export interface SubagentEntry {
   kind: "text" | "thinking" | "tool";
   text: string;
   toolName?: string;
+  toolUseId?: string;
+  command?: string;
 }
 
 export type Block =
@@ -62,7 +65,7 @@ export type Item =
       interrupted?: boolean;
       text?: string;
     }
-  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean };
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean; taskNotification?: true };
 
 export interface PermissionRequest {
   requestId: string;
@@ -109,6 +112,7 @@ export interface ChatState {
   harness: HarnessId;
   acp?: AcpChatState;
   items: Item[];
+  shellTasks: ShellTask[];
   status: ChatStatus;
   sessionId?: string;
   cwd?: string;

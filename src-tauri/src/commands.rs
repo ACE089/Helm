@@ -159,7 +159,7 @@ pub async fn guard_status(state: State<'_, AppState>) -> Result<GuardStatus, Com
 }
 
 #[tauri::command]
-pub fn open_guard_app() -> Result<(), CommandError> {
+pub async fn open_guard_app() -> Result<(), CommandError> {
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-b", "local.claudeguard.desktop"])
         .status()
@@ -1013,7 +1013,7 @@ pub async fn provider_restore(state: State<'_, AppState>) -> Result<ProviderResu
 }
 
 #[tauri::command]
-pub fn open_external(url: String) -> Result<(), CommandError> {
+pub async fn open_external(url: String) -> Result<(), CommandError> {
     if !is_web_url(&url) {
         return Err(CommandError::new("bad_request", "只能打开 http 或 https 链接"));
     }

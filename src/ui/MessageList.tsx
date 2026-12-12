@@ -431,9 +431,15 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
 
   const lastCompletedTurnId = useMemo(() => {
     if (tabRunning || displayEntries.length === 0) return null;
-    const last = displayEntries[displayEntries.length - 1];
+    let index = displayEntries.length - 1;
+    while (index >= 0) {
+      const entry = displayEntries[index];
+      if (entry.kind !== "notice" || !entry.item.taskNotification) break;
+      index -= 1;
+    }
+    const last = displayEntries[index];
     if (
-      last.kind === "assistant_turn" &&
+      last?.kind === "assistant_turn" &&
       !last.isLive &&
       ((last.lastAssistant !== null && (!last.isInterrupted || hasSubstantiveOutput(last))) ||
         (!last.isInterrupted && last.turnEnd?.isError))

@@ -627,7 +627,8 @@ function flushEvents() {
   const turnsToFinish: { sessionKey: string; cwd: string }[] = [];
 
   useApp.setState((state) => {
-    const tabs = { ...state.tabs };
+    let tabs = state.tabs;
+    let tabsChanged = false;
     const sideChats = { ...state.sideChats };
     let sideChatsChanged = false;
     let lastInit = state.lastInit;
@@ -821,6 +822,7 @@ function flushEvents() {
         nextQueuedPrompts = [...nextInjectedPrompts, ...nextQueuedPrompts];
         nextInjectedPrompts = [];
       }
+      if (!tabsChanged) tabs = { ...state.tabs };
       tabs[tabId] = {
         ...tab,
         chat,
@@ -832,6 +834,7 @@ function flushEvents() {
         unread: nextUnread,
         lastError: nextLastError,
       };
+      tabsChanged = true;
     }
 
     if (rateLimitsChanged) {
@@ -843,7 +846,7 @@ function flushEvents() {
     if (catalogChanged) saveHarnessCatalog(harnessCatalog);
 
     return {
-      tabs,
+      ...(tabsChanged ? { tabs } : {}),
       ...(sideChatsChanged ? { sideChats } : {}),
       ...(rateLimitsChanged ? { rateLimits: nextRateLimits } : {}),
       ...(initModelCacheChanged ? { initModelCache } : {}),
@@ -4658,7 +4661,9 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
   if (!tab) return false;
   if (liveTabs(state).length >= MAX_LIVE_PROCESSES) {
     const idle = liveTabs(state)
-      .filter((candidate) => candidate.id !== tabId && candidate.chat.status !== "running" && candidate.chat.status !== "starting")
+      .filter((candidate) => candidate.id !== tabId &&
+        candidate.chat.status !== "running" && candidate.chat.status !== "starting" &&
+        !candidate.chat.shellTasks.some((task) => task.backgrounded))
       .sort((a, b) => a.lastActiveAt - b.lastActiveAt)[0];
     if (!idle) {
       notice(tabId, `已有 ${MAX_LIVE_PROCESSES} 个运行中的会话，请先停止其中一个`);

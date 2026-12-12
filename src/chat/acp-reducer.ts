@@ -1,6 +1,7 @@
 import type { AcpConfigOption, SessionEvent } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { mapAcpToolCall } from "./acp-tool-mapping";
+import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
 import type { AcpChatState, Block, ChatState, Item, LocalAction, ToolStatus } from "./types";
 
 type AcpEvent = Extract<SessionEvent, { kind: `acp_${string}` }> | Extract<LocalAction, { kind: "local_acp_replay" }>;
@@ -19,15 +20,16 @@ function closeThinking(items: Item[], now: number, replay = false): Item[] {
   });
 }
 
-function settle(items: Item[], status: ToolStatus, now: number, replay = false): Item[] {
+function settle(items: Item[], status: ToolStatus, now: number, replay = false, shellTasks: ShellTask[] = []): Item[] {
   return closeThinking(items, now, replay).map((item) => item.kind !== "assistant" ? item : {
     ...item,
-    blocks: item.blocks.map((block) => block.kind === "tool" && (block.status === "running" || block.status === "streaming")
+    blocks: item.blocks.map((block) => block.kind === "tool" && (block.status === "running" || block.status === "streaming") &&
+      !shellTasks.some((task) => task.backgrounded && task.id === block.id)
       ? { ...block, status } : block),
   });
 }
 
-function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean): { items: Item[]; seq: number } {
+function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean, crossTurnTool = false): { items: Item[]; seq: number } {
   const kind = update.sessionUpdate;
   const content = object(update.content);
   if (kind === "user_message_chunk") {
@@ -40,12 +42,12 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
   }
   if (!["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
   if ((kind === "agent_message_chunk" || kind === "agent_thought_chunk") && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
-  let next = kind === "agent_thought_chunk" ? items.slice() : closeThinking(items, now, replay);
+  let next = kind === "agent_thought_chunk" || crossTurnTool ? items.slice() : closeThinking(items, now, replay);
   const toolId = typeof update.toolCallId === "string" ? update.toolCallId : "";
   if ((kind === "tool_call" || kind === "tool_call_update") && toolId) {
     for (let i = next.length - 1; i >= 0; i--) {
       const item = next[i];
-      if (item.kind === "user" || item.kind === "turn_end") break;
+      if (!crossTurnTool && (item.kind === "user" || item.kind === "turn_end")) break;
       if (item.kind !== "assistant") continue;
       const index = item.blocks.findIndex((block) => block.kind === "tool" && block.id === toolId);
       if (index >= 0) {
@@ -91,9 +93,34 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
 
 function applyContent(state: ChatState, update: Record<string, unknown>, now: number): ChatState {
   const replay = state.acp?.replay;
-  const result = contentUpdate(replay?.items ?? state.items, state.seq, update, now, Boolean(replay));
+  const crossTurnTool = !replay && update.sessionUpdate === "tool_call_update" &&
+    (object(update.rawInput).IsDaemon === true || state.shellTasks.some((task) => task.id === update.toolCallId));
+  const result = contentUpdate(replay?.items ?? state.items, state.seq, update, now, Boolean(replay), crossTurnTool);
   if (replay) return { ...state, seq: result.seq, acp: { ...state.acp!, replay: { ...replay, items: result.items } } };
   return { ...state, seq: result.seq, items: result.items };
+}
+
+function updateAcpShellTasks(tasks: ShellTask[], update: Record<string, unknown>, now: number): ShellTask[] {
+  const id = update.toolCallId;
+  if (typeof id !== "string" || !id) return tasks;
+  if (isTerminalTaskStatus(update.status)) return removeShellTask(tasks, id);
+  if (update.status !== "pending" && update.status !== "in_progress") return tasks;
+
+  const previous = tasks.find((task) => task.id === id);
+  const input = object(update.rawInput);
+  if (!previous && ((update.name !== "run_command" && update.kind !== "execute") || input.IsDaemon !== true)) {
+    return tasks;
+  }
+  const backgrounded = update.status === "in_progress";
+  const next: ShellTask = {
+    id,
+    toolUseId: id,
+    command: typeof input.CommandLine === "string" ? input.CommandLine : previous?.command,
+    description: typeof update.title === "string" ? update.title : previous?.description,
+    startedAt: previous?.backgrounded ? previous.startedAt : now,
+    backgrounded,
+  };
+  return previous ? tasks.map((task) => task.id === id ? next : task) : [...tasks, next];
 }
 
 function append(state: ChatState, build: (id: string) => Item): ChatState {
@@ -105,7 +132,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
   const acp = state.acp ?? emptyAcp();
   switch (event.kind) {
     case "local_acp_replay":
-      return { ...state, acp: { ...acp, replay: { baseCount: state.items.length, items: [] } } };
+      return { ...state, shellTasks: [], acp: { ...acp, replay: { baseCount: state.items.length, items: [] } } };
     case "acp_ready": {
       const { replay, ...rest } = acp;
       return {
@@ -125,9 +152,14 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
         case "agent_message_chunk":
         case "agent_thought_chunk":
         case "user_message_chunk":
-        case "tool_call":
-        case "tool_call_update":
           return applyContent(state, update, now);
+        case "tool_call":
+        case "tool_call_update": {
+          const next = applyContent(state, update, now);
+          if (acp.replay || state.status === "exited") return next;
+          const shellTasks = updateAcpShellTasks(state.shellTasks, update, now);
+          return shellTasks === state.shellTasks ? next : { ...next, shellTasks };
+        }
         case "usage_update":
           if (typeof update.used !== "number" || typeof update.size !== "number") return state;
           return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
@@ -148,6 +180,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const call = object(event.toolCall);
       const toolUseId = typeof call.toolCallId === "string" ? call.toolCallId : "";
       const updated = applyContent(state, { ...call, sessionUpdate: "tool_call_update" }, now);
+      const shellTasks = acp.replay ? state.shellTasks : updateAcpShellTasks(state.shellTasks, { ...call, status: "pending" }, now);
       const items = updated.acp?.replay?.items ?? updated.items;
       const tool = [...items].reverse().flatMap((item) => item.kind === "assistant" ? item.blocks : [])
         .find((block): block is Tool => block.kind === "tool" && block.id === toolUseId);
@@ -155,7 +188,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const acpOptions = Array.isArray(event.options) ? event.options.map(object).filter((option) =>
         typeof option.optionId === "string" && typeof option.name === "string" && typeof option.kind === "string"
       ).map((option) => ({ optionId: option.optionId as string, name: option.name as string, kind: option.kind as string })) : [];
-      return { ...updated, pending: [...updated.pending, { requestId: event.requestId, toolName: mapped.name,
+      return { ...updated, shellTasks, pending: [...updated.pending, { requestId: event.requestId, toolName: mapped.name,
         input: mapped.input, toolUseId, description: typeof call.title === "string" ? call.title : undefined, acpOptions }] };
     }
     case "acp_turn_end": {
@@ -165,7 +198,9 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
       const lastUser = [...state.items].reverse().find((item) => item.kind === "user");
       const interrupted = event.stopReason === "cancelled";
-      let next = append({ ...state, items: interrupted ? settle(state.items, "interrupted", now) : closeThinking(state.items, now),
+      let next = append({ ...state,
+        items: interrupted ? settle(state.items, "interrupted", now, false, state.shellTasks) : closeThinking(state.items, now),
+        shellTasks: state.shellTasks.filter((task) => task.backgrounded),
         pending: [], status: "idle", interruptRequested: false,
         sessionUsage: { ...state.sessionUsage, inputTokens: state.sessionUsage.inputTokens + inputTokens,
           cacheTokens: state.sessionUsage.cacheTokens + cacheTokens, outputTokens: state.sessionUsage.outputTokens + outputTokens,
@@ -179,7 +214,8 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
     case "acp_error":
       if (event.during === "prompt") {
         const lastUser = [...state.items].reverse().find((item) => item.kind === "user");
-        return append({ ...state, items: settle(state.items, "error", now), pending: [], status: "idle", interruptRequested: false },
+        return append({ ...state, items: settle(state.items, "error", now, false, state.shellTasks),
+          shellTasks: state.shellTasks.filter((task) => task.backgrounded), pending: [], status: "idle", interruptRequested: false },
           (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)), costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: true, text: event.message }));
       }
       if (event.during === "start") {

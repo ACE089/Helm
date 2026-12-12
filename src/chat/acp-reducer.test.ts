@@ -7,8 +7,76 @@ const update = (value: Record<string, unknown>): ChatEvent => ({ kind: "acp_upda
 const chunk = (kind: string, text: string): ChatEvent => update({ sessionUpdate: kind, content: { type: "text", text } });
 const ready: ChatEvent = { kind: "acp_ready", sessionId: "s", loaded: true, agentName: "agy", agentVersion: "1.5.21", configOptions: [], supportsImages: true };
 const tool = { sessionUpdate: "tool_call", toolCallId: "call_1", name: "write_file", status: "in_progress", kind: "edit", title: "File hello.txt", locations: [{ path: "/tmp/p/hello.txt" }], rawInput: { Content: "hi", Overwrite: true, Path: "/tmp/p/hello.txt" } };
+const daemon = (id: string, command: string) => ({
+  sessionUpdate: "tool_call", toolCallId: id, name: "run_command", kind: "execute", status: "in_progress",
+  rawInput: { CommandLine: command, IsDaemon: true, WaitMsBeforeAsync: 1000 },
+});
 
 describe("ACP reducer", () => {
+  it("counts concurrent daemon commands across replies and correlates nonzero and successful exits", () => {
+    const first = daemon("fail", "printf 'start'\n/bin/sh ./fail.sh");
+    const second = daemon("ok", "/bin/sh ./ok.sh");
+    let state = reduce(createChatState({ harness: "antigravity" }), { kind: "local_user", text: "run both", images: [] });
+    state = reduce(state, update(first), 1100);
+    state = reduce(state, update({ ...first, sessionUpdate: "tool_call_update", status: "pending" }), 1101);
+    expect(state.shellTasks.filter((task) => task.backgrounded)).toEqual([]);
+    state = reduce(state, update({ sessionUpdate: "tool_call_update", toolCallId: "fail", status: "in_progress" }), 1200);
+    state = reduce(state, update(second), 1300);
+    state = reduce(state, update({ ...second, sessionUpdate: "tool_call_update" }), 1400);
+    state = reduce(state, update({ ...daemon("ordinary", "sleep 1"), rawInput: { CommandLine: "sleep 1", WaitMsBeforeAsync: 1000 } }));
+    expect(state.shellTasks).toMatchObject([
+      { id: "fail", command: first.rawInput.CommandLine, startedAt: 1200, backgrounded: true },
+      { id: "ok", command: second.rawInput.CommandLine, startedAt: 1300, backgrounded: true },
+    ]);
+    state = reduce(state, { kind: "acp_turn_end", stopReason: "end_turn", usage: null }, 2000);
+    expect(state.shellTasks).toHaveLength(2);
+    state = reduce(state, { kind: "local_user", text: "next reply", images: [] });
+    state = reduce(state, chunk("agent_thought_chunk", "thinking"));
+    state = reduce(state, update({
+      ...first, sessionUpdate: "tool_call_update", status: "completed",
+      rawOutput: { exit_code: 7, output: "Command exited with code 7." },
+    }), 2300);
+    expect(state.shellTasks.map((task) => task.id)).toEqual(["ok"]);
+    expect(state.items[1]).toMatchObject({ blocks: [{ id: "fail", status: "error", result: { isError: true } }, {}, {}] });
+    expect(state.items.at(-1)).toMatchObject({ blocks: [{ kind: "thinking", done: false }] });
+    state = reduce(state, update({
+      sessionUpdate: "tool_call_update", toolCallId: "ok", status: "completed", rawOutput: { exit_code: 0 },
+    }), 4200);
+    expect(state.items[1]).toMatchObject({ blocks: [{}, { id: "ok", status: "done" }, {}] });
+    expect(state.shellTasks).toEqual([]);
+  });
+
+  it("removes a cancelled daemon on the terminal tool update and clears tasks on process exit", () => {
+    const call = daemon("cancel", "/bin/sh ./cancel.sh");
+    let state = reduce(createChatState({ harness: "antigravity", status: "running" }), update(call));
+    expect(state.shellTasks).toHaveLength(1);
+    state = reduce(state, { kind: "local_interrupt" });
+    expect(state.shellTasks).toHaveLength(1);
+    state = reduce(state, update({
+      ...call, sessionUpdate: "tool_call_update", status: "failed",
+      rawOutput: { exit_code: -1, output: "Command was terminated by signal or canceled." },
+    }));
+    state = reduce(state, { kind: "acp_turn_end", stopReason: "cancelled", usage: null });
+    expect(state.shellTasks).toEqual([]);
+    expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true });
+
+    state = reduce(state, update(daemon("new", "sleep 30")));
+    expect(reduce(state, { kind: "exit", code: 0 }).shellTasks).toEqual([]);
+  });
+
+  it("excludes historical daemon calls and commands awaiting or denied permission", () => {
+    const call = daemon("guarded", "sleep 20");
+    let state = reduce(createChatState({ harness: "antigravity" }), { kind: "local_acp_replay" });
+    state = reduce(state, update(call));
+    state = reduce(state, ready);
+    expect(state.shellTasks).toEqual([]);
+    state = reduce(state, update(call));
+    state = reduce(state, { kind: "acp_permission", requestId: "p", toolCall: { toolCallId: "guarded" }, options: [] });
+    expect(state.shellTasks.filter((task) => task.backgrounded)).toEqual([]);
+    state = reduce(state, { kind: "local_denied", toolUseId: "guarded" });
+    expect(state.shellTasks).toEqual([]);
+  });
+
   it("builds a live turn and accounts usage", () => {
     let state = createChatState({ harness: "antigravity" });
     state = reduce(state, { kind: "local_user", text: "hello", images: [], timestamp: 900 });

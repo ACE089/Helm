@@ -10,6 +10,7 @@ import type { SessionEvent } from "../bridge/types";
 import { createChatState, parseRateLimitEvent, reduceChat, toUiMode, type ChatEvent } from "./reducer";
 import { toolSummary } from "./tool-summary";
 import type { ChatState, Item } from "./types";
+import { findShellCommand } from "./shell-tasks";
 
 type Message = Record<string, any>;
 
@@ -188,6 +189,125 @@ describe("history fixtures", () => {
 });
 
 describe("robustness", () => {
+  it("keeps running background commands after a reply and removes them as they finish", () => {
+    const command = "pnpm test\n" + "printf 'All tests finished'\n";
+    const event = (state: ChatState, value: Record<string, unknown>, now = 1000) =>
+      reduceChat(state, { kind: "cli", value }, now);
+    const system = (state: ChatState, value: Record<string, unknown>, now?: number) =>
+      event(state, { type: "system", ...value }, now);
+    let chat = event(createChatState({ status: "running" }), {
+      type: "assistant", message: { id: "shell-turn", content: [
+        { type: "tool_use", id: "test-call", name: "Bash", input: { command } },
+        { type: "tool_use", id: "build-call", name: "Bash", input: { command: "pnpm build" } },
+      ] },
+    });
+    for (const shell of [
+      { task_id: "test", tool_use_id: "test-call", is_backgrounded: true },
+      { task_id: "build", tool_use_id: "build-call", is_backgrounded: false },
+    ]) {
+      chat = system(chat, { subtype: "task_started", task_type: "local_bash", ...shell });
+    }
+    expect(chat.shellTasks.filter((task) => task.backgrounded)).toMatchObject([
+      { id: "test", command, startedAt: 1000 },
+    ]);
+    chat = system(chat, {
+      subtype: "task_updated", task_id: "build", patch: { is_backgrounded: true },
+    }, 5000);
+    expect(chat.shellTasks.filter((task) => task.backgrounded)).toMatchObject([
+      { id: "test", command, startedAt: 1000 },
+      { id: "build", command: "pnpm build", startedAt: 1000 },
+    ]);
+    chat = event(chat, { type: "result", subtype: "success" }, 6000);
+    expect(chat.status).toBe("idle");
+    expect(chat.shellTasks).toHaveLength(2);
+    chat = system(chat, { subtype: "task_notification", task_id: "test", status: "completed" });
+    expect(chat.shellTasks.map((task) => task.id)).toEqual(["build"]);
+    chat = event(chat, {
+      type: "user", origin: { kind: "task-notification" },
+      message: { content: "<task-notification><task-id>build</task-id><status>failed</status></task-notification>" },
+    });
+    expect(chat.shellTasks).toEqual([]);
+    expect(chat.items.at(-1)).toMatchObject({ kind: "notice", text: "后台任务执行失败" });
+  });
+
+  it("uses the live background snapshot, retains command links, and clears running tasks on exit or history load", () => {
+    const start = { type: "system", subtype: "task_started", task_id: "shell", task_type: "local_bash",
+      tool_use_id: "nested-shell", is_backgrounded: false };
+    const snapshot = { type: "system", subtype: "background_tasks_changed", tasks: [
+      { task_id: "shell", task_type: "local_bash", description: "Watch build", start_time: 1200 },
+      { task_id: "agent", task_type: "local_agent", description: "Review" },
+    ] };
+    const lines = [
+      { type: "assistant", message: { id: "agent-message", content: [
+        { type: "tool_use", id: "agent-tool", name: "Agent", input: {} },
+      ] } },
+      { type: "assistant", parent_tool_use_id: "agent-tool", message: { id: "agent-child", content: [
+        { type: "tool_use", id: "nested-shell", name: "Bash", input: { command: "pnpm dev\nwait" } },
+      ] } },
+      start, snapshot, snapshot,
+    ];
+    const live = lines.reduce((state, value) =>
+      reduceChat(state, { kind: "cli", value }, 2000), createChatState());
+    expect(live.shellTasks).toMatchObject([
+      { id: "shell", toolUseId: "nested-shell", command: "pnpm dev\nwait", description: "Watch build", startedAt: 1200, backgrounded: true },
+    ]);
+    expect(findShellCommand(live.items, "nested-shell")).toBe("pnpm dev\nwait");
+    expect(reduceChat(live, { kind: "cli", value: { ...snapshot, tasks: [] } }, 2100).shellTasks).toEqual([]);
+    expect(reduceChat(live, { kind: "exit", code: 1 }, 2200).shellTasks).toEqual([]);
+    expect(reduceChat(live, { kind: "local_status", status: "exited" }, 2300).shellTasks).toEqual([]);
+    const replayed = reduceChat(live, { kind: "local_history", sessionId: "h", cwd: "/", truncated: false, lines }, 2400);
+    expect(replayed.shellTasks).toEqual([]);
+  });
+
+  it("shows a resumed background task notification once without marking the chat running", () => {
+    const summary = "Background shell command didn't finish before the previous session ended";
+    const content = `<task-notification>\n<task-id>task-1</task-id>\n<status>stopped</status>\n<summary>${summary}</summary>\n</task-notification>`;
+    const notification = {
+      type: "user", uuid: "notification-1", origin: { kind: "task-notification" },
+      message: { role: "user", content },
+    };
+    const system = { type: "system", subtype: "task_notification", task_id: "task-1", status: "stopped" };
+    const idle = createChatState({ status: "idle" });
+    const live = reduceChat(
+      reduceChat(idle, { kind: "cli", value: system }, 0),
+      { kind: "cli", value: { ...notification, isReplay: true, isSynthetic: true } },
+      1,
+    );
+    const history = reduceChat(idle, {
+      kind: "local_history", sessionId: "h", cwd: "/", truncated: false, lines: [notification],
+    }, 0);
+    expect(live.status).toBe("idle");
+    expect(live.items).toEqual(history.items);
+    expect(live.items).toMatchObject([{ kind: "notice", text: "上次会话结束时，后台任务未确认完成" }]);
+
+    const pasted = reduceChat(live, { kind: "cli", value: { type: "user", message: { content } } }, 2);
+    expect(pasted.items[1]).toMatchObject({ kind: "user", text: content });
+  });
+
+  it("hides injected skill instructions in live and saved conversations while keeping the tool and user messages", () => {
+    const text = "Base directory for this skill: /skills/kimi-webbridge\n\nSkill instructions";
+    const skill = {
+      type: "user", uuid: "skill", message: { role: "user", content: [{ type: "text", text }] },
+    };
+    const call = {
+      type: "assistant", message: { id: "assistant-1", content: [{ type: "tool_use", id: "skill-tool", name: "Skill", input: { skill: "kimi-webbridge" } }] },
+    };
+    const result = {
+      type: "user", message: { content: [{ type: "tool_result", tool_use_id: "skill-tool", content: "Launching skill" }] },
+    };
+    const pasted = { ...skill, uuid: "pasted" };
+    const initial = createChatState();
+    const events = [call, result, { ...skill, isReplay: true, isSynthetic: true }, pasted];
+    const live = events.reduce((state, value) => reduceChat(state, { kind: "cli", value }, 0), initial);
+    const history = reduceChat(initial, {
+      kind: "local_history", sessionId: "h", cwd: "/", truncated: false,
+      lines: [call, result, { ...skill, isMeta: true }, pasted],
+    }, 0);
+    expect(live.items).toEqual(history.items);
+    expect(live.items).toMatchObject([{ kind: "assistant" }, { kind: "user", uuid: "pasted", text }]);
+    expect(toolBlocks(live.items)).toMatchObject([{ name: "Skill", status: "done" }]);
+  });
+
   it("keeps block indices dense when the CLI streams an unknown block type", () => {
     const events: ChatEvent[] = [
       { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m9" } } } },

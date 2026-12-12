@@ -13,7 +13,10 @@ use tokio::sync::{oneshot, watch};
 
 use crate::harness::AcpLaunch;
 use crate::protocol::{ImageInput, SessionEvent};
-use crate::session::{process_exists, terminate_pid, terminate_pids, EventSink, SessionError};
+use crate::session::{
+    process_exists, read_capped_line, read_capped_lines, terminate_pid, terminate_pids, EventSink,
+    LineRead, MAX_LINE_BYTES, SessionError,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -41,7 +44,7 @@ pub struct AcpSessionInfo {
     pub updated_at: Option<String>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RpcError {
     code: Option<i64>,
     message: String,
@@ -189,12 +192,9 @@ impl AcpManager {
         });
         tabs.insert(args.tab_id.clone(), shared.clone());
         let stderr_shared = shared.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                stderr_shared.emit(SessionEvent::Stderr { line });
-            }
-        });
+        tokio::spawn(read_capped_lines(BufReader::new(stderr), move |line| {
+            stderr_shared.emit(SessionEvent::Stderr { line });
+        }));
         tokio::spawn(read_stdout(child, stdout, shared.clone()));
         tokio::spawn(startup(shared, args));
         Ok(())
@@ -433,10 +433,56 @@ async fn apply_config(shared: &Shared, session_id: &str, config_id: &str, value:
     Ok(())
 }
 
+/// Reported when one stdout line exceeds `MAX_LINE_BYTES`. Every pending
+/// request is failed with the reason — the same propagation a process death
+/// uses, but with a precise message (startup surfaces it as a `start` error,
+/// a running prompt settles as an error turn end) — or, when nothing is
+/// pending, the error is emitted directly. The process is then terminated
+/// without the host-stop flag, so the events stay visible; the single Exit
+/// event still comes from `read_stdout`'s tail.
+fn fail_on_oversized_line(child: &Child, shared: &Shared) {
+    let message = format!(
+        "进程输出单行超过 {} MiB 上限，已终止该进程",
+        MAX_LINE_BYTES / (1024 * 1024)
+    );
+    let error = RpcError { code: None, message: message.clone() };
+    let pending: Vec<_> = shared
+        .pending
+        .lock()
+        .unwrap()
+        .drain()
+        .map(|(_, sender)| sender)
+        .collect();
+    let mut delivered = false;
+    for sender in pending {
+        delivered |= sender.send(Err(error.clone())).is_ok();
+    }
+    if !delivered {
+        shared.emit_error("prompt", RpcError { code: None, message });
+    }
+    if let Some(pid) = child.id() {
+        terminate_pid(pid);
+    }
+}
+
 async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>) {
-    let mut lines = BufReader::with_capacity(1024 * 1024, stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
-        let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
+    let mut reader = BufReader::with_capacity(1024 * 1024, stdout);
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        buf.clear();
+        match read_capped_line(&mut reader, &mut buf).await {
+            Ok(LineRead::Line) => {}
+            Ok(LineRead::Eof) | Err(_) => break,
+            Ok(LineRead::Oversized) => {
+                fail_on_oversized_line(&child, &shared);
+                break;
+            }
+        }
+        // `lines()` gave up on invalid UTF-8; keep that behaviour.
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            break;
+        };
+        let Ok(message) = serde_json::from_str::<Value>(line) else { continue };
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             if let Some(id) = message.get("id") {
                 if method == "session/request_permission" {

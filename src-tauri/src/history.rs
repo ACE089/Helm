@@ -109,11 +109,22 @@ fn scan_head(path: &Path) -> Option<Head> {
     (!head.first_prompt.is_empty()).then_some(head)
 }
 
+fn is_task_notification(record: &Value) -> bool {
+    match record.get("type").and_then(Value::as_str) {
+        Some("user") => {
+            record.pointer("/origin/kind").and_then(Value::as_str) == Some("task-notification")
+        }
+        Some("system") => record.get("subtype").and_then(Value::as_str) == Some("task_notification"),
+        _ => false,
+    }
+}
+
 fn real_user_prompt(record: &Value) -> Option<String> {
     if record.get("type").and_then(Value::as_str) != Some("user")
         || record.get("isMeta").and_then(Value::as_bool) == Some(true)
         || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
         || record.get("interruptedByCancel").and_then(Value::as_bool) == Some(true)
+        || is_task_notification(record)
     {
         return None;
     }
@@ -204,9 +215,9 @@ pub fn load_session(projects_root: &Path, path: &Path) -> Result<LoadedSession, 
         }
         let kind = record.get("type").and_then(Value::as_str);
         let is_chat = matches!(kind, Some("user") | Some("assistant"));
-        let hidden = record.get("isSidechain").and_then(Value::as_bool) == Some(true)
-            || record.get("isMeta").and_then(Value::as_bool) == Some(true);
-        if is_chat && !hidden {
+        let sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
+        let meta = record.get("isMeta").and_then(Value::as_bool) == Some(true);
+        if !sidechain && (is_task_notification(&record) || (is_chat && !meta)) {
             lines.push(record);
         }
     }
@@ -333,6 +344,7 @@ fn is_visible_user_message(record: &Value) -> bool {
         || record.get("isMeta").and_then(Value::as_bool) == Some(true)
         || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
         || record.get("interruptedByCancel").and_then(Value::as_bool) == Some(true)
+        || is_task_notification(record)
     {
         return false;
     }
@@ -660,6 +672,33 @@ mod tests {
             .join("\n")
             + "\n";
         fs::write(dir.join("-Users-demo-app").join(format!("{id}.jsonl")), body).unwrap();
+    }
+
+    #[test]
+    fn history_keeps_task_notices_without_counting_them_as_user_prompts() {
+        let dir = temp_projects_dir("task-notices");
+        let path = dir.join("-Users-demo-app").join("task-notices.jsonl");
+        let notification = json!({
+            "type":"user", "uuid":"task-1", "isMeta":true, "origin":{"kind":"task-notification"},
+            "message":{"role":"user","content":"<task-notification><status>stopped</status></task-notification>"}
+        });
+        let skill = json!({
+            "type":"user", "uuid":"skill-1", "isMeta":true,
+            "message":{"role":"user","content":"Base directory for this skill: /skills/kimi-webbridge"}
+        });
+        let prompt = json!({"type":"user","uuid":"user-1","message":{"role":"user","content":"继续"}});
+        let body = format!("{notification}\n{skill}\n{prompt}\n");
+        fs::write(&path, &body).unwrap();
+
+        let loaded = load_session(&dir, &path).unwrap();
+        assert_eq!(loaded.lines, [notification.clone(), prompt]);
+        // The recorded form of a task notification can omit isMeta.
+        let mut notification_without_meta = notification;
+        notification_without_meta.as_object_mut().unwrap().remove("isMeta");
+        assert_eq!(real_user_prompt(&notification_without_meta), None);
+        assert!(!is_visible_user_message(&notification_without_meta));
+        assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

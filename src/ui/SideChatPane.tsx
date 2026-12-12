@@ -22,6 +22,7 @@ import {
   IconX,
 } from "./Icons";
 import { Markdown } from "./Markdown";
+import { BackgroundTasks } from "./BackgroundTasks";
 
 function hasVisibleAssistantOutput(item: Extract<Item, { kind: "assistant" }>): boolean {
   return item.blocks.some(
@@ -185,6 +186,7 @@ export function SideChatView({
             <span>ClaudeGuard 未放行，暂无法发送消息</span>
           </div>
         )}
+        {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} />}
         <div className="composer-card flex flex-col gap-2 p-2.5">
           <textarea
             ref={textareaRef}

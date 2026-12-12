@@ -3,6 +3,7 @@ import { bridge } from "./bridge";
 import { useApp, type TabState } from "./app-store";
 import { isAcp } from "./harness";
 import { AuthCard } from "./ui/AuthCard";
+import { BackgroundTasks } from "./ui/BackgroundTasks";
 import { Composer } from "./ui/Composer";
 import { EmptyState } from "./ui/EmptyState";
 import { Header } from "./ui/Header";
@@ -201,6 +202,7 @@ function ChatPane({
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {showAuth && <AuthCard tab={tab} custom={providerApplied} />}
         <PermissionDock tab={tab} />
+        <BackgroundTasks key={tab.id} chat={tab.chat} />
         <Composer tab={tab} draggingOver={draggingFiles} />
       </div>
     </div>
