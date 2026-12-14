@@ -145,7 +145,7 @@ const SECTIONS: {
 
 function SettingCard({ children }: { children: ReactNode }) {
   return (
-    <div className="settings-group divide-y divide-line/70 border-y border-line/70">
+    <div className="helm-card divide-y divide-line/70 px-4">
       {children}
     </div>
   );
@@ -198,12 +198,12 @@ function FontSettings({ settings, update }: {
     const { min, max } = FONT_SIZES[key];
     const button = "grid h-full w-9 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink";
     return row(key, title, example,
-      <div role="group" aria-label={title} className="flex h-8 w-[220px] items-center justify-between rounded-lg border border-line bg-canvas">
+      <div role="group" aria-label={title} className="flex h-8 w-[220px] items-center justify-between rounded-lg border border-line-default bg-canvas">
         <button type="button" aria-label={`减小${title}`} disabled={value <= min}
           className={button} onClick={() => update({ [key]: value - 1 })}>
           <IconMinus size={14} />
         </button>
-        <output className="text-[12.5px] tabular-nums text-ink">{value} px</output>
+        <output className="text-ui-sm tabular-nums text-ink">{value} px</output>
         <button type="button" aria-label={`增大${title}`} disabled={value >= max}
           className={button} onClick={() => update({ [key]: value + 1 })}>
           <IconPlus size={14} />
@@ -218,7 +218,12 @@ function FontSettings({ settings, update }: {
         <SettingSelect ariaLabel="界面字体" value={settings.uiFont} options={UI_FONTS}
           onChange={value => update({ uiFont: value as Typography["uiFont"] })} />,
       )}
-      {size("uiFontSize", "界面字号", <span style={{ fontSize: settings.uiFontSize }}>新会话 · Helm 123</span>)}
+      {size("uiFontSize", "正文 / 界面字号",
+        <span className="inline-flex items-baseline gap-2">
+          <span className="text-prose text-ink">新会话 · Helm 123</span>
+          <span className="text-ui text-subtle">界面控件</span>
+        </span>,
+      )}
       {row("codeFont", "代码字体", "用于代码块、差异和终端",
         <SettingSelect ariaLabel="代码字体" value={settings.codeFont} options={CODE_FONTS}
           onChange={value => update({ codeFont: value as Typography["codeFont"] })} />,
@@ -443,7 +448,7 @@ export function SettingsPage() {
   return (
     <main aria-label="设置" className="settings-page flex min-w-0 flex-1 overflow-hidden bg-canvas">
         {/* Left Navigation Sidebar */}
-        <div className="flex w-[clamp(210px,23vw,280px)] shrink-0 flex-col border-r border-line/70 bg-surface px-3 pb-3">
+        <div className="flex w-[clamp(210px,23vw,280px)] shrink-0 flex-col border-r border-line bg-desk px-3 pb-3">
           <div data-tauri-drag-region className="h-10 shrink-0" />
           <button
             type="button"
@@ -454,7 +459,7 @@ export function SettingsPage() {
             <IconArrowLeft size={15} className="shrink-0" />
             <span>返回工作区</span>
           </button>
-          <div className="mb-2.5 flex h-9 items-center rounded-[8px] bg-hover/80 px-2.5 text-muted focus-within:bg-active/70">
+          <div className="mb-2.5 flex h-9 items-center rounded-[8px] border border-line-default bg-canvas/70 px-2.5 text-muted focus-within:border-line-strong focus-within:bg-canvas">
             <IconSearch size={13.5} className="shrink-0 text-muted" />
             <input
               value={search}
@@ -505,7 +510,7 @@ export function SettingsPage() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 px-2.5 pt-2 text-[11.5px] text-subtle">
+          <div className="flex items-center gap-2 px-2.5 pt-2 text-ui-xs text-subtle">
             <IconSettings size={13} />
             <span>Helm · v0.1.0</span>
           </div>
@@ -531,10 +536,10 @@ export function SettingsPage() {
                     title="默认运行环境"
                     description="新建会话时使用的运行环境"
                     control={
-                      <div className="flex flex-wrap rounded-lg border border-line bg-canvas p-0.5">
+                      <div className="seg-track flex flex-wrap p-0.5">
                         {([{ value: "recent", label: "跟随最近" }, { value: "claude", label: "Claude" }, { value: "codex", label: "Codex" }, { value: "antigravity", label: "Antigravity" }] as const).map((option) => (
                           <button key={option.value} type="button" onClick={() => updateSettings({ defaultHarness: option.value })}
-                            className={`rounded-md px-2 py-1 text-[13px] transition-colors ${settings.defaultHarness === option.value ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}>
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${settings.defaultHarness === option.value ? "seg-thumb text-ink" : "text-muted hover:text-ink"}`}>
                             {option.label}
                           </button>
                         ))}
@@ -545,7 +550,7 @@ export function SettingsPage() {
                     title="改动 / Review 展示模式"
                     description="按 Git 仓库分组并支持提交操作，或切换为纯文件手风琴 Diff 列表"
                     control={
-                      <div className="flex flex-wrap rounded-lg border border-line bg-canvas p-0.5">
+                      <div className="seg-track flex flex-wrap p-0.5">
                         {([
                           { value: "repo", label: "Git 仓库" },
                           { value: "files", label: "简洁文件" },
@@ -554,10 +559,10 @@ export function SettingsPage() {
                             key={option.value}
                             type="button"
                             onClick={() => updateSettings({ reviewViewMode: option.value })}
-                            className={`rounded-md px-2.5 py-1 text-[13px] transition-colors ${
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${
                               settings.reviewViewMode === option.value
-                                ? "bg-active text-ink"
-                                : "text-muted hover:bg-hover hover:text-ink"
+                                ? "seg-thumb text-ink"
+                                : "text-muted hover:text-ink"
                             }`}
                           >
                             {option.label}
@@ -573,7 +578,7 @@ export function SettingsPage() {
                     <button
                       type="button"
                       onClick={() => updateSettings({ shortcuts: {} })}
-                      className="rounded-md px-2 py-0.5 text-[12px] font-normal text-muted transition-colors hover:bg-hover hover:text-ink"
+                      className="rounded-md px-2 py-0.5 text-ui-sm font-normal text-muted transition-colors hover:bg-hover hover:text-ink"
                     >
                       恢复全部默认
                     </button>
@@ -769,14 +774,18 @@ export function SettingsPage() {
                   <SettingRow
                     title="输入框天气"
                     control={
-                      <div role="group" aria-label="输入框天气" className="flex flex-wrap rounded-lg border border-line bg-canvas p-0.5">
+                      <div role="group" aria-label="输入框天气" className="seg-track flex flex-wrap p-0.5">
                         {COMPOSER_WEATHER.map(({ value, label }) => (
                           <button
                             key={value}
                             type="button"
                             aria-pressed={settings.composerWeather === value}
                             onClick={() => updateSettings({ composerWeather: value })}
-                            className="rounded-md px-2.5 py-1 text-[12px] text-muted transition-colors hover:bg-hover aria-pressed:bg-active aria-pressed:text-ink"
+                            className={`rounded-[6px] px-2.5 py-1 text-ui-sm transition-colors ${
+                              settings.composerWeather === value
+                                ? "seg-thumb text-ink"
+                                : "text-muted hover:text-ink"
+                            }`}
                           >
                             {label}
                           </button>

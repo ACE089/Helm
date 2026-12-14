@@ -1,14 +1,18 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import type { WorkspaceFileEntry } from "../bridge/types";
 import {
   clearJavaLookups,
   findMatches,
   javaDeclarationLine,
+  javaMethodDeclarationLine,
   lookupJavaFiles,
   matchingFiles,
   normalizeRelativePath,
   referenceAt,
 } from "./file-navigation";
+import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
 
 function file(path: string): WorkspaceFileEntry {
   return { name: path.split("/").pop()!, path, isDir: false, size: 1, isHidden: false };
@@ -251,5 +255,180 @@ describe("findMatches", () => {
     expect(findMatches(["a+b [x] (y) $1 \\d"], "[x] (y)").count).toBe(1);
     expect(findMatches(["abc"], "").count).toBe(0);
     expect(findMatches(["İstanbul"], "stan").count).toBe(1);
+  });
+});
+
+describe("java method navigation", () => {
+  const filterSource = "demo-console/src/main/java/com/demo/SessionSearchFilter.java";
+  const filterLines = [
+    "package com.demo;",
+    "import org.apache.commons.lang3.StringUtils;",
+    "import static java.util.Objects.requireNonNull;",
+    "public class SessionSearchFilter {",
+    "    public enum SearchDimension {",
+    "        SQL;",
+    "        private final MatchMode defaultMatchMode = MatchMode.EXACT;",
+    "        public MatchMode getDefaultMatchMode() { return defaultMatchMode; }",
+    "        public static SearchDimension fromName(String name) { return SQL; }",
+    "    }",
+    "    public List<FieldRule> resolveActiveRules(List<FieldRule> configuredRules, String searchType) {",
+    "        if (StringUtils.isBlank(searchType)) {",
+    "            return requireNonNull(configuredRules);",
+    "        }",
+    "        SearchDimension dimension = SearchDimension.fromName(searchType);",
+    "        MatchMode mode = dimension.getDefaultMatchMode();",
+    "        return this.resolveActiveRules(configuredRules, null);",
+    "    }",
+    "}",
+  ];
+
+  const atLine = (lineIdx: number, token: string, lines: readonly string[] = filterLines, source = filterSource, nth = 0) => {
+    const line = lines[lineIdx];
+    let from = -1;
+    for (let i = 0; i <= nth; i += 1) from = line.indexOf(token, from + 1);
+    return referenceAt(line, from + 1, source, lines, lineIdx);
+  };
+
+  it("recognizes method declarations for Find Usages with enclosing ownerType", () => {
+    const decl = atLine(10, "resolveActiveRules")!;
+    expect(decl).toMatchObject({
+      methodKind: "declaration",
+      member: "resolveActiveRules",
+      ownerType: "SessionSearchFilter",
+    });
+
+    const nestedDecl = atLine(8, "fromName")!;
+    expect(nestedDecl).toMatchObject({
+      methodKind: "declaration",
+      member: "fromName",
+      ownerType: "SearchDimension",
+    });
+  });
+
+  it("resolves same-file static, instance, and this method calls to exact declaration lines", () => {
+    // SearchDimension.fromName(...) -> line 9 in same file
+    expect(atLine(14, "fromName")).toMatchObject({
+      methodKind: "call",
+      typeName: "SearchDimension",
+      member: "fromName",
+      sameFileLine: 9,
+    });
+    // dimension.getDefaultMatchMode() -> infers SearchDimension -> line 8 in same file
+    expect(atLine(15, "getDefaultMatchMode")).toMatchObject({
+      methodKind: "call",
+      typeName: "SearchDimension",
+      member: "getDefaultMatchMode",
+      sameFileLine: 8,
+    });
+    // this.resolveActiveRules(...) -> line 11 in same file
+    expect(atLine(16, "resolveActiveRules")).toMatchObject({
+      methodKind: "call",
+      member: "resolveActiveRules",
+      sameFileLine: 11,
+    });
+  });
+
+  it("resolves imported static method calls, static imports, and cross-file field/param method calls", () => {
+    expect(atLine(11, "isBlank")).toMatchObject({
+      methodKind: "call",
+      typeName: "StringUtils",
+      member: "isBlank",
+      targetPath: "org/apache/commons/lang3/StringUtils",
+    });
+    expect(atLine(12, "requireNonNull")).toMatchObject({
+      methodKind: "call",
+      typeName: "Objects",
+      member: "requireNonNull",
+      jdkPath: "jdk:/java/util/Objects.java",
+    });
+
+    const callerLines = [
+      "package com.demo;",
+      "import com.demo.SessionSearchFilter;",
+      "public class DatabaseService {",
+      "    private final SessionSearchFilter sessionSearchFilter;",
+      "    void run() {",
+      '        sessionSearchFilter.resolveActiveRules(rules, "ALL");',
+      "        var fn = sessionSearchFilter::resolveActiveRules;",
+      "        unknownObj.someHelper(1);",
+      "    }",
+      "}",
+    ];
+    const callerSource = "demo-console/src/main/java/com/demo/DatabaseService.java";
+    expect(atLine(5, "resolveActiveRules", callerLines, callerSource)).toMatchObject({
+      methodKind: "call",
+      typeName: "SessionSearchFilter",
+      member: "resolveActiveRules",
+      targetPath: "com/demo/SessionSearchFilter",
+    });
+    expect(atLine(6, "resolveActiveRules", callerLines, callerSource)).toMatchObject({
+      methodKind: "call",
+      typeName: "SessionSearchFilter",
+      member: "resolveActiveRules",
+    });
+    expect(atLine(7, "someHelper", callerLines, callerSource)).toMatchObject({
+      methodKind: "call",
+      member: "someHelper",
+    });
+    expect(atLine(7, "someHelper", callerLines, callerSource)?.typeName).toBeUndefined();
+  });
+
+  it("locates Java method declarations in javaDeclarationLine and javaMethodDeclarationLine", () => {
+    const text = filterLines.join("\n");
+    expect(javaDeclarationLine(text, "SessionSearchFilter", "resolveActiveRules")).toBe(11);
+    expect(javaDeclarationLine(text, "SearchDimension", "fromName")).toBe(9);
+    expect(javaDeclarationLine(text, "SearchDimension", "getDefaultMatchMode")).toBe(8);
+    expect(javaMethodDeclarationLine(text, "resolveActiveRules", "SessionSearchFilter")).toBe(11);
+  });
+
+  it("ignores method-like text inside comments and strings", () => {
+    const lines = [
+      "public class Demo {",
+      "    // resolveActiveRules(a, b);",
+      '    String s = "filter.resolveActiveRules(a, b)";',
+      "}",
+    ];
+    expect(atLine(1, "resolveActiveRules", lines, filterSource)).toBeNull();
+    expect(atLine(2, "resolveActiveRules", lines, filterSource)).toBeNull();
+  });
+
+  it("renders SymbolMatchesPicker with highlighted method name, line numbers, and test-file tint", () => {
+    const html = renderToStaticMarkup(
+      createElement(SymbolMatchesPicker, {
+        symbol: "resolveActiveRules",
+        ownerType: "SessionSearchFilter",
+        mode: "usages",
+        matches: [
+          {
+            path: "demo-console/src/main/java/com/demo/DatabaseService.java",
+            name: "DatabaseService.java",
+            line: 311,
+            lineText: "activeRules = sessionSearchFilter.resolveActiveRules(rules);",
+            matchStart: 34,
+            matchEnd: 52,
+            isDeclaration: false,
+          },
+          {
+            path: "demo-console/src/test/java/com/demo/SessionSearchFilterTest.java",
+            name: "SessionSearchFilterTest.java",
+            line: 55,
+            lineText: 'filter.resolveActiveRules(mysqlRules, "SESSION_ID"),',
+            matchStart: 7,
+            matchEnd: 25,
+            isDeclaration: false,
+          },
+        ],
+        onChoose: () => {},
+        onClose: () => {},
+      }),
+    );
+
+    expect(html).toContain("resolveActiveRules");
+    expect(html).toContain("2 个用法");
+    expect(html).toContain("DatabaseService.java");
+    expect(html).toContain("311");
+    expect(html).toContain("SessionSearchFilterTest.java");
+    expect(html).toContain("review-row-test");
+    expect(html.match(/data-test-file="true"/g)).toHaveLength(1);
   });
 });

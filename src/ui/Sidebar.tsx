@@ -146,7 +146,7 @@ function ProviderFooterRow({ guardText, guardDot }: { guardText: string | null; 
         <button
           type="button"
           onClick={() => openProvider("restore")}
-          className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[11px] text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/prov:opacity-100"
+          className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/prov:opacity-100"
         >
           恢复
         </button>
@@ -234,10 +234,14 @@ function SessionRow({
             onSelect();
           }
         }}
-        className={`group relative flex w-full cursor-pointer items-center gap-2 rounded-[9px] px-2 py-1.5 text-left transition-colors ${
+        className={`group relative flex min-h-[30px] w-full cursor-pointer items-center gap-2 rounded-[8px] px-2 py-1.5 text-left transition-colors ${
           reorderEnabled && !editing ? "select-none" : ""
         } ${
-          active ? "bg-active text-ink" : menuOpen ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover"
+          active
+            ? "bg-surface-2 text-ink-strong shadow-[var(--raised-shadow)]"
+            : menuOpen
+              ? "bg-hover text-ink"
+              : "text-ink/90 hover:bg-hover"
         }`}
       >
       <StatusIndicator status={entry.status} />
@@ -264,7 +268,7 @@ function SessionRow({
               onCancelRename();
             }
           }}
-          className="min-w-0 flex-1 rounded border border-line-strong bg-canvas px-1.5 py-0.5 text-[12.5px] text-ink outline-none"
+          className="min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-1.5 py-0.5 text-ui text-ink-strong outline-none"
         />
       ) : (
         <span className="sidebar-label min-w-0 flex-1 truncate">
@@ -273,7 +277,7 @@ function SessionRow({
       )}
 
       {!editing && entry.status === "pending" && (
-        <span className="shrink-0 rounded bg-warn/15 px-1 py-px text-[10px] font-medium text-warn group-hover:hidden">
+        <span className="shrink-0 rounded-md bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn group-hover:hidden">
           待确认
         </span>
       )}
@@ -1055,7 +1059,7 @@ export function Sidebar() {
   };
 
   return (
-    <aside style={{ width: sidebarWidth }} className="workspace-sidebar relative flex h-full shrink-0 flex-col border-r border-line/60 bg-surface">
+    <aside style={{ width: sidebarWidth }} className="workspace-sidebar relative flex h-full shrink-0 flex-col bg-transparent">
       {/* Top drag header */}
       <div data-tauri-drag-region className="flex h-10 shrink-0 items-center justify-end px-2.5">
         <button
@@ -1110,11 +1114,11 @@ export function Sidebar() {
                       }}
                       className="flex min-w-0 flex-1 flex-col items-start px-2.5 py-1.5 text-left"
                     >
-                      <span className="flex max-w-full items-center gap-1.5 text-[12.5px] text-ink">
+                      <span className="flex max-w-full items-center gap-1.5 text-ui-sm text-ink">
                         {spacePaths.has(cwd) ? <IconGitBranch size={13} className="shrink-0 text-muted" /> : <IconFolder size={13} className="shrink-0 text-muted" />}
                         <span className="truncate">{cwd === activeCwd ? "当前项目 · " : ""}{projectLabel(cwd)}</span>
                       </span>
-                      <span className="max-w-full truncate font-mono text-[10.5px] text-muted">{cwd}</span>
+                      <span className="max-w-full truncate font-mono text-code-sm text-muted">{cwd}</span>
                     </button>
                     {!spacePaths.has(cwd) && (
                       <button
@@ -1136,7 +1140,7 @@ export function Sidebar() {
               <button
                 type="button"
                 onClick={() => void chooseFolderForChat()}
-                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
               >
                 <IconFolderPlus size={14} className="text-muted" />
                 <span>选择文件夹…</span>
@@ -1171,7 +1175,7 @@ export function Sidebar() {
         </div>
 
         {/* Soft 3-Segment Control */}
-        <div className="mt-1 grid grid-cols-3 rounded-[9px] bg-hover/70 p-0.5">
+        <div className="seg-track mt-1 grid grid-cols-3">
           {TAB_LABELS.map((tab) => {
             const active = workspace.sidebarTab === tab.id;
             return (
@@ -1183,9 +1187,9 @@ export function Sidebar() {
                   setRowMenu(null);
                   setViewMenuOpen(false);
                 }}
-                className={`sidebar-caption rounded-[7px] py-1 text-center transition-all ${
+                className={`sidebar-caption rounded-[6px] py-1 text-center transition-all ${
                   active
-                    ? "bg-surface-elevated text-ink shadow-xs"
+                    ? "seg-thumb font-medium text-ink-strong"
                     : "text-muted hover:text-ink"
                 }`}
               >
@@ -1223,28 +1227,28 @@ export function Sidebar() {
                 </button>
                 {viewMenuOpen && (
                   <div className="popover-panel absolute right-0 top-full z-20 mt-1.5 w-[176px] p-1.5">
-                    <div className="px-2 pb-1 pt-0.5 text-[11px] font-medium text-subtle">智能体</div>
+                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">智能体</div>
                     {(["all", "claude", "codex", "antigravity"] as const).map((id) => (
                       <button key={id} type="button" onClick={() => { setSidebarHarnessFilter(id); setViewMenuOpen(false); }}
-                        className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover">
+                        className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover">
                         {id === "claude" ? <IconHarnessClaude size={13.5} className="text-muted" /> : id === "codex" ? <IconHarnessCodex size={13.5} /> : id === "antigravity" ? <IconHarnessAntigravity size={13.5} className="text-muted" /> : <span className="w-[13.5px]" />}
                         <span className="flex-1">{id === "all" ? "全部" : harnessLabel(id)}</span>
-                        {harnessFilter === id && <IconCheck size={13} className="text-ink" />}
+                        {harnessFilter === id && <IconCheck size={13} className="text-ink-strong" />}
                       </button>
                     ))}
                     <div className="my-1 border-t border-line" />
-                    <div className="px-2 pb-1 pt-0.5 text-[11px] font-medium text-subtle">视图</div>
+                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">视图</div>
                     <button
                       type="button"
                       onClick={() => {
                         setSidebarView("flat" as SidebarView);
                         setViewMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <IconList size={13.5} className="text-muted" />
                       <span className="flex-1">平铺列表</span>
-                      {workspace.sidebarView === "flat" && <IconCheck size={13} className="text-ink" />}
+                      {workspace.sidebarView === "flat" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
                     <button
                       type="button"
@@ -1252,25 +1256,25 @@ export function Sidebar() {
                         setSidebarView("grouped" as SidebarView);
                         setViewMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <IconLayers size={13.5} className="text-muted" />
                       <span className="flex-1">按项目分组</span>
-                      {workspace.sidebarView === "grouped" && <IconCheck size={13} className="text-ink" />}
+                      {workspace.sidebarView === "grouped" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
 
                     <div className="my-1 border-t border-line" />
-                    <div className="px-2 pb-1 pt-0.5 text-[11px] font-medium text-subtle">排序</div>
+                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">排序</div>
                     <button
                       type="button"
                       onClick={() => {
                         setSidebarSort("manual");
                         setViewMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <span className="flex-1 pl-0.5">手动排序</span>
-                      {workspace.sidebarSort === "manual" && <IconCheck size={13} className="text-ink" />}
+                      {workspace.sidebarSort === "manual" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
                     <button
                       type="button"
@@ -1278,10 +1282,10 @@ export function Sidebar() {
                         setSidebarSort("recent");
                         setViewMenuOpen(false);
                       }}
-                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                      className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <span className="flex-1 pl-0.5">按最近活动</span>
-                      {workspace.sidebarSort === "recent" && <IconCheck size={13} className="text-ink" />}
+                      {workspace.sidebarSort === "recent" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
 
                     {workspace.sidebarView === "grouped" && currentGroups.length > 0 && (
@@ -1290,7 +1294,7 @@ export function Sidebar() {
                         <button
                           type="button"
                           onClick={toggleAllGroups}
-                          className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                          className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                         >
                           <span className="flex-1 pl-0.5">{anyCollapsed ? "全部展开" : "全部折叠"}</span>
                         </button>
@@ -1306,7 +1310,7 @@ export function Sidebar() {
       {/* Main list area */}
       <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {harnessFilter !== "all" && <div className="mb-1 flex items-center px-1.5">
-          <span className="inline-flex items-center gap-1 rounded-full bg-active px-2 py-0.5 text-[11px] text-muted">
+          <span className="inline-flex items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted">
             仅显示 {harnessLabel(harnessFilter)}
             <button type="button" aria-label="显示全部智能体" onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
           </span>
@@ -1316,14 +1320,14 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => void handleNewProject()}
-              className="flex items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] text-ink/90 transition-colors hover:bg-hover hover:text-ink"
+              className="flex items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-ui text-ink/90 transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderPlus size={14.5} className="shrink-0 text-muted" />
               <span>新建项目</span>
             </button>
 
             {groupedTabProjects.length === 0 ? (
-              <div className="px-2 py-6 text-center text-[12px] text-subtle">
+              <div className="px-2 py-6 text-center text-ui-sm text-subtle">
                 {filter ? "没有匹配的项目" : "暂无项目，点击上方新建"}
               </div>
             ) : (
@@ -1468,7 +1472,7 @@ export function Sidebar() {
           </div>
         ) : workspace.sidebarTab === "archived" ? (
           flatArchivedEntries.length === 0 ? (
-            <div className="px-3 py-8 text-center text-[12px] text-subtle">
+            <div className="px-3 py-8 text-center text-ui-sm text-subtle">
               {harnessFilter !== "all" ? `没有 ${harnessLabel(harnessFilter)} 的会话` : filter ? "没有匹配的归档会话" : "暂无已归档会话"}
             </div>
           ) : (
@@ -1481,7 +1485,7 @@ export function Sidebar() {
                     onClick={() =>
                       setDeleteConfirm({ kind: "bulk", count: totalArchivedCount })
                     }
-                    className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-muted transition-colors hover:bg-danger/10 hover:text-danger"
+                    className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted transition-colors hover:bg-danger-soft hover:text-danger"
                   >
                     <IconTrash size={11.5} />
                     <span>清空已归档</span>
@@ -1567,7 +1571,7 @@ export function Sidebar() {
             </>
           )
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
-          <div className="px-3 py-8 text-center text-[12px] text-subtle">
+          <div className="px-3 py-8 text-center text-ui-sm text-subtle">
             {harnessFilter !== "all" ? `没有 ${harnessLabel(harnessFilter)} 的会话` : filter ? "没有匹配的会话" : "点击上方「新建会话」开始"}
           </div>
         ) : workspace.sidebarView === "flat" ? (
@@ -1681,7 +1685,7 @@ export function Sidebar() {
                       {!collapsed && (
                         <div className="mt-0.5 flex flex-col gap-0.5">
                         {group.entries.length === 0 && group.spaces.length === 0 ? (
-                          <div className="px-6 py-1 text-[11.5px] text-subtle">暂无会话</div>
+                          <div className="px-6 py-1 text-ui-xs text-subtle">暂无会话</div>
                         ) : (
                           renderSessionList(group.entries, `active:${group.cwd}`)
                         )}
@@ -1730,7 +1734,7 @@ export function Sidebar() {
                                   {!spaceCollapsed && (
                                     <div className="flex flex-col gap-0.5">
                                       {spaceGroup.entries.length === 0 ? (
-                                        <div className="px-5 py-1 text-[11px] text-subtle">暂无会话</div>
+                                        <div className="px-5 py-1 text-ui-xs text-subtle">暂无会话</div>
                                       ) : (
                                         renderSessionList(spaceGroup.entries, `space:${space.path}`)
                                       )}
@@ -1791,7 +1795,7 @@ export function Sidebar() {
                 setRowMenu(null);
                 setDeleteConfirm({ kind: "single", key: target.key, title: target.title, codex: target.harness === "codex" });
               }}
-              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-danger transition-colors hover:bg-danger/10"
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-danger transition-colors hover:bg-danger-soft"
             >
               <IconTrash size={13.5} />
               <span>{rowMenu.entry.harness === "codex" ? "从 Helm 移除" : "永久删除"}</span>
@@ -1868,7 +1872,7 @@ export function Sidebar() {
                         moveSessionOrder(rowMenu.entry.key, prev.key, siblingKeys);
                         setRowMenu(null);
                       }}
-                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <span className="pl-5">上移</span>
                     </button>
@@ -1880,7 +1884,7 @@ export function Sidebar() {
                         moveSessionOrder(rowMenu.entry.key, next.key, siblingKeys);
                         setRowMenu(null);
                       }}
-                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <span className="pl-5">下移</span>
                     </button>
@@ -2020,7 +2024,7 @@ export function Sidebar() {
       )}
 
       {/* Bottom footer */}
-      <div className="flex flex-col gap-0.5 border-t border-line/60 px-2 py-2">
+      <div className="flex flex-col gap-0.5 border-t border-line px-2 py-2">
         <ProviderFooterRow guardText={guardEnabled ? guardText : null} guardDot={guardDot} />
         <button type="button" onClick={() => setSettingsOpen(true, "codex")} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left sidebar-caption text-muted transition-colors hover:bg-hover hover:text-ink">
           <IconHarnessCodex size={14} />
@@ -2064,9 +2068,9 @@ export function Sidebar() {
           });
         }}
         onDoubleClick={() => setSidebarWidth(DEFAULT_WORKSPACE_META.sidebarWidth)}
-        className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
+        className="group absolute inset-y-2 -right-1 z-20 flex w-2.5 cursor-col-resize items-center justify-center"
       >
-        <div className="mx-auto h-full w-px bg-transparent transition-colors group-hover:bg-blue/60" />
+        <div className="h-full w-px rounded-full bg-transparent transition-colors group-hover:bg-line-strong" />
       </div>
     </aside>
   );

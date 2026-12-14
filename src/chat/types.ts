@@ -41,7 +41,7 @@ export type Item =
       images: UserImage[];
       uuid?: string;
       timestamp?: number;
-      codexInlineReply?: boolean;
+      inlineReply?: boolean;
       attachments?: AttachmentItem[];
       segments?: DraftSegment[];
     }

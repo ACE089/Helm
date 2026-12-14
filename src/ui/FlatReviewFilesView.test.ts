@@ -1,9 +1,16 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { WorkspaceGitSnapshot } from "../bridge/types";
+import { useApp } from "../app-store";
+import { mapAcpToolCall } from "../chat/acp-tool-mapping";
+import type { Block, Item } from "../chat/types";
+import { useReviewStore } from "../review/store";
 import { DEFAULT_SETTINGS, loadSettings, saveSettings } from "../settings";
 import { ChatChangesCard } from "./ChatChangesCard";
+import { extractChangedFiles } from "./ChangesDrawer";
+import { MessageList } from "./MessageList";
+import { SessionChangesView } from "./ReviewPane";
 import { flattenSnapshotFiles, matchReviewFilePath } from "./FlatReviewFilesView";
 
 function makeSnapshot(): WorkspaceGitSnapshot {
@@ -63,6 +70,14 @@ function makeSnapshot(): WorkspaceGitSnapshot {
   };
 }
 
+function assistant(blocks: Block[]): Item {
+  return { kind: "assistant", id: "answer", messageId: "answer", streamed: false, blocks };
+}
+
+function acpTool(id: string, update: Record<string, unknown>): Block {
+  return { kind: "tool", id, inputJson: "{}", childCount: 0, ...mapAcpToolCall(update) };
+}
+
 describe("FlatReviewFilesView helpers and ChatChangesCard", () => {
   it("flattens multi-repo staged + unstaged changes into deduplicated file entries", () => {
     const entries = flattenSnapshotFiles(makeSnapshot());
@@ -102,6 +117,7 @@ describe("FlatReviewFilesView helpers and ChatChangesCard", () => {
     const html = renderToStaticMarkup(
       createElement(ChatChangesCard, {
         tabId: "tab-1",
+        editGroupId: "assistant-1",
         files: [
           {
             filePath: "/Users/demo/app/src/app-store.ts",
@@ -131,6 +147,67 @@ describe("FlatReviewFilesView helpers and ChatChangesCard", () => {
     expect(html).toContain("+234");
     expect(html).toContain("-18");
     expect(html).toContain("Review");
+  });
+
+  it("omits the chat card when a read-only turn overlaps a workspace edit", () => {
+    vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {}, removeItem: () => {} });
+    useApp.getState().newChat("/work");
+    const tabId = useApp.getState().activeTabId!;
+    const tab = useApp.getState().tabs[tabId];
+    useReviewStore.setState({ turnsBySession: { [tabId]: [{
+      key: `${tabId}#0`, sessionKey: tabId, cwd: tab.cwd, turnIndex: 0,
+      userItemId: "question", promptHash: "", promptPreview: "Explain this file",
+      status: "done", startedAtMs: 1, endedAtMs: 2, start: [], end: [],
+      hunksDropped: false,
+      files: [{
+        repoRelPath: ".", path: "external.ts", workspaceRelPath: "external.ts",
+        oldPath: null, status: "modified", additions: 0, deletions: 40, isBinary: false, diff: null,
+      }],
+    }] } });
+    try {
+      const items: Item[] = [
+        { kind: "user", id: "question", text: "Explain this file", images: [] },
+        assistant([{ kind: "text", text: "Here is the explanation." }]),
+      ];
+      const html = renderToStaticMarkup(createElement(MessageList, { tab: { ...tab, chat: { ...tab.chat, items } } }));
+      expect(html).toContain("Here is the explanation.");
+      expect(html).not.toContain("个文件已变更");
+    } finally {
+      useReviewStore.getState().resetForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("shows only confirmed tool patches even when the workspace has other edits in the same file", () => {
+    const snapshot = makeSnapshot();
+    const cwd = snapshot.cwd;
+    const path = "ExampleApp/src/styles.css";
+    const applied = acpTool("applied", {
+      kind: "edit", status: "completed",
+      rawInput: { path, fileChanges: [
+        { path, kind: { type: "update" }, diff: "@@ -10 +10 @@\n-old-style\n+session-style\n" },
+        { path: "ExampleApp/added.txt", kind: { type: "add" }, diff: "new file\n" },
+        { path: "ExampleApp/removed.txt", kind: { type: "delete" }, diff: "old file\n" },
+      ] },
+    });
+    const pending = acpTool("pending", {
+      kind: "edit", status: "in_progress", content: [{ type: "diff", path: "pending.ts", newText: "pending edit" }],
+    });
+    const script = acpTool("script", {
+      kind: "execute", status: "completed", rawInput: { command: "write to external.ts" },
+    });
+    const files = extractChangedFiles([assistant([applied, pending, script])], cwd);
+    expect(files.map(({ relPath, added, removed }) => [relPath, added, removed])).toEqual([
+      [path, 1, 1],
+      ["ExampleApp/added.txt", 1, 0],
+      ["ExampleApp/removed.txt", 0, 1],
+    ]);
+
+    const html = renderToStaticMarkup(createElement(SessionChangesView, { files, onJumpToFile: () => {} }));
+    expect(html.replace(/<[^>]*>/g, "")).toContain("session-style");
+    expect(html).not.toContain("syntax-highlight.ts");
+    expect(html).not.toContain("pending.ts");
+    expect(flattenSnapshotFiles(snapshot)[0]).toMatchObject({ additions: 187, deletions: 12 });
   });
 
   it("persists reviewViewMode with repo default and validates stored values", () => {

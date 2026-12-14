@@ -157,6 +157,32 @@ fn option_value(options: &Value, id: &str) -> String {
 }
 
 #[tokio::test]
+async fn antigravity_steering_keeps_the_turn_open_through_prompt_handoffs() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_VERSION", "1.5.30")]);
+    h.start(None, vec![]).await;
+    h.ready().await;
+    assert!(h.manager.steer("tab", "too early", &[]).await.is_err());
+    h.manager.prompt("tab", "slow", &[]).await.unwrap();
+    h.wait(0, "slow prompt", |e| matches!(e, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "waiting")).await;
+    assert!(h.manager.steer("tab", "fail", &[]).await.is_err());
+    let held = h.manager.steer("tab", "steer-hold", &[]);
+    let continued = async {
+        h.wait(0, "steer handoff", |e| matches!(e, SessionEvent::AcpUpdate { update }
+            if update["content"]["text"] == "steer-hold")).await;
+        assert!(h.manager.prompt("tab", "queued", &[]).await.is_err());
+        assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpTurnEnd { .. } | SessionEvent::AcpError { .. })));
+        let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+        h.manager.steer("tab", "steer-finish", &[image]).await.unwrap();
+    };
+    let (held, ()) = tokio::join!(held, continued);
+    held.unwrap();
+    h.wait(0, "final turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    assert_eq!(h.events().iter().filter(|e| matches!(e, SessionEvent::AcpTurnEnd { .. })).count(), 1);
+    assert!(h.manager.steer("tab", "too late", &[]).await.is_err());
+}
+
+#[tokio::test]
 async fn new_session_and_default_prompt() {
     let h = Harness::new(&[]);
     h.start(None, vec![]).await;

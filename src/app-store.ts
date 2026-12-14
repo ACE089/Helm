@@ -150,6 +150,8 @@ export interface TabState {
   startingPrompt: string | null;
   live: boolean;
   lastActiveAt: number;
+  /** Timestamp of creation or last real conversation activity (not changed by clicking/selecting the tab). */
+  updatedAt?: number;
   draft: string;
   segments: DraftSegment[];
   attachments: AttachmentItem[];
@@ -204,6 +206,7 @@ export type ReviewScopeHint = "turn" | "session" | "all";
 
 export interface ReviewRevealRequest {
   filePath?: string;
+  editGroupId?: string;
   turnKey?: string;
   source?: ReviewRevealSource;
   scopeHint?: ReviewScopeHint;
@@ -368,6 +371,7 @@ export interface AppState {
   openReviewInWorkbench: (opts?: {
     tabId?: string;
     filePath?: string;
+    editGroupId?: string;
     turnKey?: string;
     source?: ReviewRevealSource;
     scopeHint?: ReviewScopeHint;
@@ -504,7 +508,7 @@ function resolveLatestRealUserTurn(items: readonly Item[]): { turnIndex: number;
   let lastId = "";
   for (const item of items) {
     if (item.kind !== "user") continue;
-    if (item.codexInlineReply) continue;
+    if (item.inlineReply) continue;
     if (item.images.length === 0 && isInterruptedUserText(item.text)) continue;
     count += 1;
     lastId = item.id;
@@ -1272,6 +1276,7 @@ function makeTab(
 ): TabState {
   const mode = overrides.mode ?? settings.defaultMode;
   const harness = overrides.harness ?? (settings.defaultHarness === "recent" ? recentHarness : settings.defaultHarness);
+  const now = Date.now();
   return {
     harness,
     acpConfig: { ...(loadAcpDefaults()[harness] ?? {}) },
@@ -1286,7 +1291,8 @@ function makeTab(
     injectedPrompts: [],
     startingPrompt: null,
     live: false,
-    lastActiveAt: Date.now(),
+    lastActiveAt: now,
+    updatedAt: overrides.updatedAt ?? overrides.lastActiveAt ?? now,
     draft: "",
     segments: [],
     attachments: [],
@@ -1860,6 +1866,7 @@ export const useApp = create<AppState>((set, get) => {
       cwd,
       projectName: projectNameOf(cwd),
       lastActiveAt: now,
+      updatedAt: now,
       chat: {
         ...welcome.chat,
         cwd,
@@ -2680,6 +2687,7 @@ export const useApp = create<AppState>((set, get) => {
             useApp.setState((state) => withTab(state, tabId, (tab) => ({
               ...tab,
               lastActiveAt: Date.now(),
+              updatedAt: Date.now(),
               lastError: false,
               task: startTask(tab, Date.now()),
             })));
@@ -2847,10 +2855,16 @@ export const useApp = create<AppState>((set, get) => {
 
       if (existing) {
         const now = Date.now();
+        if (state.workspace.sidebarSort === "manual" && state.workspace.manualOrder.includes(existing.id)) {
+          updateWorkspace((w) => ({
+            ...w,
+            manualOrder: w.manualOrder.filter((k) => k !== existing.id),
+          }));
+        }
         set((prev) => ({
           activeTabId: existing.id,
           recentProjects: rememberProject(prev.recentProjects, cwd),
-          ...withTab(prev, existing.id, (t) => ({ ...t, lastActiveAt: now, unread: false })),
+          ...withTab(prev, existing.id, (t) => ({ ...t, lastActiveAt: now, updatedAt: now, unread: false })),
           ...(prev.rightPanels[existing.id]?.fullscreen === true
             ? withPanels(prev, existing.id, (sidePanel, rightPanel) => ({
                 sidePanel,
@@ -3015,7 +3029,7 @@ export const useApp = create<AppState>((set, get) => {
         if (isAcp(summary.harness)) {
           const id = newTabId();
           const state = get();
-          const tab = makeTab({ id, cwd: summary.cwd, title: summary.title, harness: summary.harness, acpConfig: summary.harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {},
+          const tab = makeTab({ id, cwd: summary.cwd, title: summary.title, harness: summary.harness, updatedAt: summary.modifiedAtMs, acpConfig: summary.harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {},
             chat: createChatState({ cwd: summary.cwd, sessionId: summary.id, harness: summary.harness }) }, state.settings);
           set((s) => ({ tabs: { ...s.tabs, [id]: tab }, activeTabId: id, recentProjects: rememberProject(s.recentProjects, summary.cwd) }));
           await startLiveProcess(id);
@@ -3029,7 +3043,7 @@ export const useApp = create<AppState>((set, get) => {
           freezeManualProjectOrder([cwd]);
           const state = get();
           const defaults = defaultNewChatModelAndEffort(state);
-          const tab = makeTab({ id, cwd, title: summary.title, harness: "claude" }, state.settings, defaults);
+          const tab = makeTab({ id, cwd, title: summary.title, harness: "claude", updatedAt: summary.modifiedAtMs }, state.settings, defaults);
           const chat = reduceChat(
             createChatState({ cwd }),
             { kind: "local_history", sessionId: loaded.sessionId, cwd, truncated: loaded.truncated, lines: loaded.lines },
@@ -3294,7 +3308,7 @@ export const useApp = create<AppState>((set, get) => {
         return;
       }
 
-      if (isAcp(tab.harness) || !tab.live) {
+      const requeue = () => {
         set((state) =>
           withTab(state, targetId, (t) => ({
             ...t,
@@ -3309,6 +3323,39 @@ export const useApp = create<AppState>((set, get) => {
               : {}),
           }), 0),
         );
+      };
+      if (!tab.live) {
+        requeue();
+        return;
+      }
+      if (isAcp(tab.harness)) {
+        if (tab.chat.status !== "running" || tab.chat.pending.length > 0 || tab.chat.interruptRequested ||
+            /^\/(?:btw|usage|rewind|fork)(?:\s|$)/.test(trimmed)) {
+          requeue();
+          get().showToast("当前无法插入，消息仍在队列中", "info");
+          return;
+        }
+
+        const now = Date.now();
+        const seq = tab.chat.seq + 1;
+        const id = `i${seq}`;
+        const message: Item = {
+          kind: "user", id, text: trimmed, images: imgs, timestamp: now, inlineReply: true,
+        };
+        set((state) => withTab(state, targetId, (t) => ({
+          ...t,
+          chat: { ...t.chat, seq, items: [...t.chat.items, message] },
+        })));
+        try {
+          await bridge.acpSteer(targetId, trimmed, imgs);
+        } catch (error) {
+          set((state) => withTab(state, targetId, (t) => ({
+            ...t,
+            chat: { ...t.chat, items: t.chat.items.filter((item) => item !== message) },
+          })));
+          requeue();
+          get().showToast(`无法插入消息，已放回队列：${errorText(error)}`, "warn");
+        }
         return;
       }
 
@@ -3376,6 +3423,9 @@ export const useApp = create<AppState>((set, get) => {
       const taken = takeQueuedPromptAt(tab.queuedPrompts, currentIndex);
       if (!taken) return;
       const images = tab.task?.queuedImages?.[currentIndex];
+      if (isAcp(tab.harness) && tab.chat.acp?.supportsImages === false && images?.length) {
+        return get().showToast("此运行环境不支持图片，消息仍在队列中", "warn");
+      }
       const operation = tab.task?.routerQueue?.[currentIndex];
       if (operation && ["pending","running"].includes(groupOf(tab) ?? "")) {
         return get().showToast("Router 派发的消息将在独立轮次执行，请等待当前轮结束", "info");
@@ -3539,6 +3589,7 @@ export const useApp = create<AppState>((set, get) => {
           ...t,
           startingPrompt: null,
           lastActiveAt: now,
+          updatedAt: now,
           chat: reduceChat(
             t.chat,
             {
@@ -4468,6 +4519,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!mainId || !get().tabs[mainId]) return;
       const filePath = opts?.filePath?.trim() || undefined;
       const turnKey = opts?.turnKey?.trim() || undefined;
+      const editGroupId = opts?.editGroupId;
       const source = opts?.source ?? (turnKey ? "turn" : undefined);
       const scopeHint =
         opts?.scopeHint ??
@@ -4479,11 +4531,12 @@ export const useApp = create<AppState>((set, get) => {
             ...opened,
             rightPanel: {
               ...opened.rightPanel,
-              ...(filePath || turnKey || source || scopeHint
+              ...(filePath || turnKey || editGroupId || source || scopeHint
                 ? {
                     reviewRevealRequest: {
                       ...(filePath ? { filePath } : {}),
                       ...(turnKey ? { turnKey } : {}),
+                      ...(editGroupId ? { editGroupId } : {}),
                       ...(source ? { source } : {}),
                       ...(scopeHint ? { scopeHint } : {}),
                       seq: ++reviewRevealSeq,
@@ -5230,8 +5283,9 @@ export const useApp = create<AppState>((set, get) => {
               },
               Date.now(),
             );
+            const forkNow = Date.now();
             set((state) => ({
-              tabs: { ...state.tabs, [newId]: { ...forkedTab, chat, lastActiveAt: Date.now() } },
+              tabs: { ...state.tabs, [newId]: { ...forkedTab, chat, lastActiveAt: forkNow, updatedAt: forkNow } },
               activeTabId: newId,
               recentProjects: rememberProject(state.recentProjects, cwd),
             }));
@@ -5686,6 +5740,7 @@ async function sendQueuedPrompt(
       ...t,
       startingPrompt: null,
       lastActiveAt: now,
+      updatedAt: now,
       lastError: false,
       chat: reduceChat(
         t.chat,

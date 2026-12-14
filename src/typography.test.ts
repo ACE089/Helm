@@ -32,9 +32,18 @@ describe("font preferences", () => {
         applyTypography(saved);
         expect(properties.get("--font-sans")).toBe(ui.fontFamily);
         expect(properties.get("--font-mono")).toBe(code.fontFamily);
-        expect(properties.get("--ui-size")).toBe("18px");
+        expect(properties.get("--prose-size")).toBe("18px");
+        expect(properties.has("--ui-size")).toBe(false);
         expect(properties.get("--code-size")).toBe("22px");
       }
+    }
+  });
+
+  it("places Latin prefixes ahead of Platform Chinese in sans-serif UI stacks", () => {
+    for (const ui of UI_FONTS) {
+      if (ui.value === "songti") continue;
+      const idx = ui.fontFamily.indexOf('"Platform Chinese"');
+      expect(idx).toBeGreaterThan(0);
     }
   });
 });

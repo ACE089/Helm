@@ -73,8 +73,18 @@ enum ReadyState {
     Failed,
 }
 
+#[derive(Default)]
+struct AntigravityPrompts {
+    next: u64,
+    pending: usize,
+    cancelling: bool,
+    completed: Option<(u64, Result<Value, RpcError>)>,
+}
+
 struct Shared {
     router: Option<Arc<RouterSession>>,
+    agy_prompts: tokio::sync::Mutex<AntigravityPrompts>,
+    agy_steering: AtomicBool,
     codex: Option<codex::State>,
     stdin: tokio::sync::Mutex<ChildStdin>,
     alive: AtomicBool,
@@ -206,6 +216,8 @@ impl AcpManager {
         let (ready, _) = watch::channel(ReadyState::Starting);
         let shared = Arc::new(Shared {
             router,
+            agy_prompts: Default::default(),
+            agy_steering: AtomicBool::new(false),
             codex: codex.then(codex::State::default),
             stdin: tokio::sync::Mutex::new(stdin), alive: AtomicBool::new(true), exited: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false), in_flight: AtomicBool::new(false),
@@ -239,6 +251,9 @@ impl AcpManager {
     ) -> Result<(), SessionError> {
         let shared = self.live(tab_id)?;
         let session_id = shared.wait_ready().await?;
+        if shared.codex.is_none() {
+            return Self::agy_prompt(shared, session_id, text, images, mode, false).await;
+        }
         if shared.in_flight.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
             return Err(SessionError::Refused("上一轮还在进行，请等待结束或先停止".into()));
         }
@@ -248,12 +263,47 @@ impl AcpManager {
                 return Err(error);
             }
         }
+        let result = codex::prompt(shared.clone(), session_id, text, images).await;
+        if result.is_err() {
+            if let Some(router) = &shared.router { router.end_turn(); }
+        }
+        result
+    }
+
+    pub async fn steer(&self, tab_id: &str, text: &str, images: &[ImageInput]) -> Result<(), SessionError> {
+        let shared = self.live(tab_id)?;
+        let session_id = shared.session_id()?;
+        if shared.router.is_some() {
+            return Err(SessionError::Refused("Router 消息需要在独立轮次发送".into()));
+        }
         if shared.codex.is_some() {
-            let result = codex::prompt(shared.clone(), session_id, text, images).await;
-            if result.is_err() {
-                if let Some(router) = &shared.router { router.end_turn(); }
+            return codex::steer(&shared, session_id, text, images).await;
+        }
+        if !shared.agy_steering.load(Ordering::SeqCst) {
+            return Err(SessionError::Refused("插入消息需要 Antigravity CLI 1.5.0 或更新版本".into()));
+        }
+        Self::agy_prompt(shared, session_id, text, images, None, true).await
+    }
+
+    async fn agy_prompt(
+        shared: Arc<Shared>, session_id: String, text: &str, images: &[ImageInput],
+        mode: Option<TurnMode>, steer: bool,
+    ) -> Result<(), SessionError> {
+        let mut requests = shared.agy_prompts.lock().await;
+        if steer && requests.pending == 0 {
+            return Err(SessionError::Refused("当前没有进行中的轮次".into()));
+        }
+        if steer && requests.cancelling {
+            return Err(SessionError::Refused("当前轮次正在停止".into()));
+        }
+        if !steer && requests.pending > 0 {
+            return Err(SessionError::Refused("上一轮还在进行，请等待结束或先停止".into()));
+        }
+        if !steer {
+            if let Some(router) = &shared.router {
+                router.begin_turn(mode.unwrap_or(TurnMode::Dispatch))?;
             }
-            return result;
+            shared.in_flight.store(true, Ordering::SeqCst);
         }
         let mut prompt = Vec::new();
         if !text.is_empty() {
@@ -264,23 +314,47 @@ impl AcpManager {
         let response = match shared.begin_request("session/prompt", json!({"sessionId":session_id,"prompt":prompt})).await {
             Ok(response) => response,
             Err(error) => {
-                if let Some(router) = &shared.router { router.end_turn(); }
-                shared.in_flight.store(false, Ordering::SeqCst);
+                if !steer {
+                    if let Some(router) = &shared.router { router.end_turn(); }
+                    shared.in_flight.store(false, Ordering::SeqCst);
+                }
                 return Err(SessionError::Io(error.message));
             }
         };
-        tokio::spawn(async move {
+        requests.next += 1;
+        let sequence = requests.next;
+        requests.pending += 1;
+        drop(requests);
+
+        let completion = tokio::spawn(async move {
             let result = response.await.unwrap_or_else(|_| Err(RpcError::io("ACP 进程已退出")));
-            if let Some(router) = &shared.router { router.end_turn(); }
-            shared.in_flight.store(false, Ordering::SeqCst);
-            match result {
-                Ok(result) => shared.emit(SessionEvent::AcpTurnEnd {
-                    stop_reason: result.get("stopReason").and_then(Value::as_str).unwrap_or_default().to_string(),
-                    usage: result.get("usage").filter(|v| !v.is_null()).cloned(),
-                }),
-                Err(error) => shared.emit_error("prompt", error),
+            let mut requests = shared.agy_prompts.lock().await;
+            // Agy may complete the previous RPC as soon as a steer takes over.
+            // Use the newest accepted prompt's result once all outstanding RPCs settle.
+            if (!steer || result.is_ok()) && requests.completed.as_ref().map_or(true, |(id, _)| sequence > *id) {
+                requests.completed = Some((sequence, result.clone()));
             }
+            requests.pending -= 1;
+            if requests.pending == 0 {
+                requests.cancelling = false;
+                if let Some(router) = &shared.router { router.end_turn(); }
+                shared.in_flight.store(false, Ordering::SeqCst);
+                if let Some((_, result)) = requests.completed.take() {
+                    match result {
+                        Ok(result) => shared.emit(SessionEvent::AcpTurnEnd {
+                            stop_reason: result.get("stopReason").and_then(Value::as_str).unwrap_or_default().to_string(),
+                            usage: result.get("usage").filter(|v| !v.is_null()).cloned(),
+                        }),
+                        Err(error) => shared.emit_error("prompt", error),
+                    }
+                }
+            }
+            result
         });
+        if steer {
+            completion.await.map_err(|error| SessionError::Io(error.to_string()))?
+                .map_err(|error| SessionError::Refused(error.message))?;
+        }
         Ok(())
     }
 
@@ -329,7 +403,11 @@ impl AcpManager {
             return state.cancel(&shared, shared.session_id()?).await;
         }
         let session_id = shared.session_id()?;
-        shared.write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
+        {
+            let mut requests = shared.agy_prompts.lock().await;
+            shared.write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
+            requests.cancelling = requests.pending > 0;
+        }
         let permissions: Vec<_> = shared.permissions.lock().unwrap().drain().collect();
         for (request_id, id) in permissions {
             shared.write(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await?;
@@ -527,6 +605,11 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     if !shared.alive.load(Ordering::SeqCst) {
         return Err(RpcError::io("ACP 进程已退出"));
     }
+    shared.agy_steering.store(
+        init.pointer("/agentInfo/version").and_then(Value::as_str)
+            .is_some_and(|version| agy_version_at_least(version, (1, 5, 0))),
+        Ordering::SeqCst,
+    );
     let config_options = Value::Array(shared.config.lock().unwrap().0.clone());
     shared.emit(SessionEvent::AcpReady {
         session_id, loaded,

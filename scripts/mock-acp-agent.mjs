@@ -76,6 +76,15 @@ function prompt(id, params) {
     finish(id);
   } else if (text.includes("fail")) {
     error(id, -32603, "Internal error", "mock failure");
+  } else if (text === "steer-hold" || text === "steer-finish") {
+    assert.notEqual(slowPrompt, null);
+    finish(slowPrompt);
+    slowPrompt = text === "steer-hold" ? id : null;
+    chunk("agent_message_chunk", text);
+    if (slowPrompt === null) {
+      assert.deepEqual(params.prompt[1], { type: "image", mimeType: "image/png", data: "YQ==" });
+      finish(id);
+    }
   } else if (text.includes("slow")) {
     chunk("agent_message_chunk", "waiting");
     slowPrompt = id;

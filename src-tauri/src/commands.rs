@@ -23,6 +23,7 @@ use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
 use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
 use crate::project_files::{
     self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
+    WorkspaceSymbolMatch,
 };
 use crate::protocol::{ImageInput, UiMode};
 use crate::provider::{
@@ -791,6 +792,12 @@ pub async fn acp_prompt(state: State<'_, AppState>, tab_id: String, text: String
 }
 
 #[tauri::command]
+pub async fn acp_steer(state: State<'_, AppState>, tab_id: String, text: String, images: Vec<ImagePayload>) -> Result<(), CommandError> {
+    let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data }).collect();
+    state.acp.steer(&tab_id, &text, &images).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn acp_respond_permission(state: State<'_, AppState>, tab_id: String, request_id: String, option_id: Option<String>) -> Result<(), CommandError> {
     state.acp.respond_permission(&tab_id, &request_id, option_id.as_deref()).await.map_err(CommandError::from)
 }
@@ -1058,6 +1065,32 @@ pub async fn search_workspace_files(
         } else {
             project_files::search_workspace_files(Path::new(&cwd), &query, show_hidden)
         }
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn search_workspace_symbol(
+    cwd: String,
+    symbol: String,
+    mode: String,
+    exts: Option<Vec<String>>,
+    source_path: Option<String>,
+    source_line: Option<usize>,
+    owner_type: Option<String>,
+) -> Result<Vec<WorkspaceSymbolMatch>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::search_workspace_symbol(
+            Path::new(&cwd),
+            &symbol,
+            &mode,
+            exts.as_deref().unwrap_or(&[]),
+            source_path.as_deref(),
+            source_line,
+            owner_type.as_deref(),
+        )
     })
     .await
     .map_err(io_error)?

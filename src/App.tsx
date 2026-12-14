@@ -150,18 +150,31 @@ export default function App() {
   }, []);
 
   return (
-    <div className="flex h-full bg-canvas text-ink">
+    <div className="flex h-full bg-desk text-ink">
       <div inert={settingsOpen} className={settingsOpen ? "invisible absolute inset-0 flex" : "flex min-w-0 flex-1"}>
         {!sidebarCollapsed && <Sidebar />}
-        <main className="relative flex min-w-0 flex-1 flex-col">
-          <div inert={tasksOpen} className={tasksOpen ? "invisible absolute inset-0 flex flex-col" : "flex min-h-0 flex-1 flex-col"}>
+        <main className={`relative flex min-w-0 flex-1 flex-col ${sidebarCollapsed ? "p-2" : "p-2 pl-0"}`}>
+          <div
+            inert={tasksOpen}
+            className={
+              tasksOpen
+                ? sidebarCollapsed
+                  ? "invisible absolute inset-2 flex flex-col"
+                  : "invisible absolute inset-y-2 left-0 right-2 flex flex-col"
+                : "flex min-h-0 flex-1 flex-col"
+            }
+          >
             {activeTab ? (
               <ChatPane tab={activeTab} draggingFiles={draggingFiles} />
             ) : (
               <EmptyState draggingFiles={draggingFiles} />
             )}
           </div>
-          {tasksOpen && <TaskCenter />}
+          {tasksOpen && (
+            <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
+              <TaskCenter />
+            </div>
+          )}
         </main>
       </div>
       {settingsOpen && <SettingsPage />}
@@ -180,7 +193,7 @@ export default function App() {
           aria-live="polite"
           onClick={() => dismissToast()}
           title="点击关闭"
-          className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-2 rounded-full px-3.5 py-1.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-hover"
+          className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-2 rounded-full px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
         >
           {toast.level === "error" ? (
             <IconAlertCircle size={14} className="shrink-0 text-danger" />
@@ -247,7 +260,12 @@ function ChatPane({
   );
 
   return (
-    <div ref={paneRef} className="relative isolate flex h-full min-h-0 min-w-0">
+    <div
+      ref={paneRef}
+      className={`relative isolate flex h-full min-h-0 min-w-0 ${
+        rightPanelOpen && !rightPanelFullscreen ? "gap-2" : ""
+      }`}
+    >
       {/* Keep main chat mounted at a stable tree slot across split/fullscreen transitions
           so MessageList retains its exact scrollTop and DOM state. */}
       <div
@@ -255,9 +273,9 @@ function ChatPane({
         className={
           rightPanelFullscreen
             ? fullscreenMainActive
-              ? "absolute inset-x-0 bottom-0 top-12 z-10 flex min-w-0 flex-col overflow-hidden bg-canvas"
+              ? "absolute inset-x-0 bottom-0 top-12 z-10 flex min-w-0 flex-col overflow-hidden rounded-b-[12px] bg-canvas"
               : "pointer-events-none invisible absolute inset-x-0 bottom-0 top-12 -z-10 flex min-w-0 flex-col overflow-hidden"
-            : "flex min-w-0 flex-1 flex-col overflow-hidden"
+            : "helm-sheet flex min-w-0 flex-1 flex-col overflow-hidden"
         }
       >
         {!rightPanelFullscreen && <Header tab={tab} />}

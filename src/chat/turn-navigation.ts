@@ -17,7 +17,7 @@ function questionText(item: UserItem): string {
 export function navigationTurns(entries: DisplayEntry[]): NavigationTurn[] {
   const turns: NavigationTurn[] = [];
   for (const entry of entries) {
-    if (entry.kind === "user") {
+    if (entry.kind === "user" && !entry.item.inlineReply) {
       turns.push({ id: entry.item.id, question: questionText(entry.item), answer: "" });
     } else if (entry.kind === "assistant_turn") {
       const current = turns.at(-1);

@@ -235,9 +235,9 @@ function ConfigIcon({ size }: { size: number }) {
         strokeWidth="1.8"
         strokeLinecap="round"
       />
-      <circle cx="9" cy="7" r="2" fill="var(--canvas, #fff)" stroke="currentColor" strokeWidth="1.7" />
-      <circle cx="15.5" cy="12" r="2" fill="var(--canvas, #fff)" stroke="currentColor" strokeWidth="1.7" />
-      <circle cx="10.5" cy="17" r="2" fill="var(--canvas, #fff)" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="9" cy="7" r="2" fill="var(--row-bg, var(--canvas, #fff))" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="15.5" cy="12" r="2" fill="var(--row-bg, var(--canvas, #fff))" stroke="currentColor" strokeWidth="1.7" />
+      <circle cx="10.5" cy="17" r="2" fill="var(--row-bg, var(--canvas, #fff))" stroke="currentColor" strokeWidth="1.7" />
     </SvgIcon>
   );
 }
@@ -499,6 +499,46 @@ export function FileTypeBadge({ fileName, inline = false, className }: FileTypeB
     return (
       <span className={`${wrapClass} text-[#6366f1]`}>
         <MonogramBadge label="PHP" size={iconSize} />
+      </span>
+    );
+  }
+
+  if (ext === "scala") {
+    return (
+      <span className={`${wrapClass} text-[#dc2626]`}>
+        <MonogramBadge label="SC" size={iconSize} />
+      </span>
+    );
+  }
+
+  if (ext === "groovy" || ext === "gradle") {
+    return (
+      <span className={`${wrapClass} text-[#0d9488]`}>
+        <ConfigIcon size={iconSize} />
+      </span>
+    );
+  }
+
+  if (ext === "proto") {
+    return (
+      <span className={`${wrapClass} text-[#0891b2]`}>
+        <CodeTagsIcon size={iconSize} />
+      </span>
+    );
+  }
+
+  if (lower === "dockerfile" || lower.startsWith("dockerfile.")) {
+    return (
+      <span className={`${wrapClass} text-[#0284c7]`}>
+        <MonogramBadge label="DK" size={iconSize} />
+      </span>
+    );
+  }
+
+  if (lower === "makefile" || lower === "gnumakefile") {
+    return (
+      <span className={`${wrapClass} text-[#d97706]`}>
+        <ShellIcon size={iconSize} />
       </span>
     );
   }

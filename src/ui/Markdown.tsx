@@ -229,7 +229,7 @@ function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
 
   return (
     <InsidePreContext.Provider value={true}>
-      <div className="group/code relative my-3 rounded-[10px] border border-line bg-canvas">
+      <div className="group/code relative my-3 rounded-[10px] border border-line bg-code-block">
         <button
           type="button"
           onClick={() => {
@@ -238,7 +238,7 @@ function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
             if (timerRef.current) clearTimeout(timerRef.current);
             timerRef.current = setTimeout(() => setCopied(false), 1200);
           }}
-          className="absolute right-2 top-2 rounded-md px-2 py-0.5 font-mono text-[11px] text-muted opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink"
+          className="absolute right-2 top-2 rounded-md px-2 py-0.5 text-ui-xs text-muted opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink"
         >
           {copied ? "已复制" : "复制"}
         </button>
@@ -471,7 +471,7 @@ function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
               type="button"
               role="menuitem"
               onClick={() => void handleCopyMarkdown()}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
             >
               <IconCopy size={14} className="text-muted" />
               <span>复制为 Markdown</span>
@@ -480,7 +480,7 @@ function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
               type="button"
               role="menuitem"
               onClick={handleToggleWidth}
-              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+              className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
             >
               {expanded ? (
                 <IconShrinkHorizontal size={14} className="text-muted" />
@@ -638,12 +638,12 @@ function FileCandidatePopover({
       <div className="flex items-center justify-between gap-2 border-b border-line/70 px-3 py-2">
         <div className="flex min-w-0 items-center gap-1.5">
           <FileTypeBadge fileName={picker.fileName} />
-          <span className="truncate text-[12.5px] font-medium text-ink">
+          <span className="truncate text-ui-sm font-medium text-ink">
             {picker.fileName}
             {lineLabel}
           </span>
         </div>
-        <span className="shrink-0 text-[11px] text-subtle">
+        <span className="shrink-0 text-ui-xs text-subtle">
           {picker.candidates.length} 个同名文件
         </span>
       </div>
@@ -669,18 +669,18 @@ function FileCandidatePopover({
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-1.5">
                 <span
-                  className="truncate font-mono text-[12px] font-medium text-ink"
+                  className="truncate font-mono text-ui-sm font-medium text-ink"
                   title={cand.relPath}
                 >
                   {cand.dirPath || "根目录"}
                 </span>
                 {cand.inSession && (
-                  <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px text-[10px] font-medium text-blue">
+                  <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px text-ui-xs font-medium text-blue">
                     当前会话
                   </span>
                 )}
               </div>
-              <div className="truncate font-mono text-[11px] text-subtle">
+              <div className="truncate font-mono text-code-sm text-subtle">
                 {cand.relPath}
               </div>
             </div>

@@ -485,6 +485,32 @@ pub(super) fn set_config(shared: &Shared, id: &str, value: &str) -> Result<(), S
     Ok(())
 }
 
+fn prompt_input(text: &str, images: &[ImageInput]) -> Vec<Value> {
+    let mut input = Vec::new();
+    if !text.is_empty() {
+        input.push(json!({"type":"text","text":text}));
+    }
+    input.extend(images.iter().map(|image| {
+        let url = format!("data:{};base64,{}", image.media_type, image.data);
+        json!({"type":"image", "url":url})
+    }));
+    input
+}
+
+pub(super) async fn steer(shared: &Shared, session_id: String, text: &str, images: &[ImageInput]) -> Result<(), SessionError> {
+    let turn_id = {
+        let turn = shared.codex.as_ref().unwrap().turn.lock().unwrap();
+        if !shared.in_flight.load(Ordering::SeqCst) || turn.cancelled {
+            return Err(SessionError::Refused("当前没有进行中的轮次".into()));
+        }
+        turn.id.clone().ok_or_else(|| SessionError::Refused("当前轮次仍在启动".into()))?
+    };
+    shared.request("turn/steer", json!({
+        "threadId": session_id, "expectedTurnId": turn_id, "input": prompt_input(text, images),
+    })).await.map_err(|error| SessionError::Refused(error.message))?;
+    Ok(())
+}
+
 pub(super) async fn prompt(
     shared: Arc<Shared>,
     session_id: String,
@@ -501,14 +527,7 @@ pub(super) async fn prompt(
         };
         epoch
     };
-    let mut input = Vec::new();
-    if !text.is_empty() {
-        input.push(json!({"type":"text","text":text}));
-    }
-    input.extend(images.iter().map(|image| {
-        let url = format!("data:{};base64,{}", image.media_type, image.data);
-        json!({"type":"image", "url":url})
-    }));
+    let input = prompt_input(text, images);
     let mut params = json!({"threadId":session_id,"input":input});
     let options = shared.config.lock().unwrap().0.clone();
     let mut collaboration = "default";
@@ -617,22 +636,21 @@ fn question_reply(text: &str) -> Option<String> {
 }
 
 fn emit_user_message(shared: &Shared, item: &Value, seen_user: bool) {
-    for part in items(&item["content"]) {
-        match string(&part["type"]) {
-            "text" => {
-                let text = string(&part["text"]);
-                if let Some(display) = question_reply(text) {
-                    update(
-                        shared,
-                        json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":display},"codexInlineReply":seen_user}),
-                    );
-                } else {
-                    chunk(shared, "user_message_chunk", text);
-                }
-            }
-            "image" | "localImage" => chunk(shared, "user_message_chunk", "[图片]"),
-            _ => (),
-        }
+    let text = items(&item["content"]).iter().filter_map(|part| match string(&part["type"]) {
+        "text" => Some(string(&part["text"])),
+        "image" | "localImage" => Some("[图片]"),
+        _ => None,
+    }).collect::<Vec<_>>().join("");
+    let reply = question_reply(&text);
+    if seen_user || reply.is_some() {
+        let display = reply.unwrap_or(text);
+        update(shared, json!({
+            "sessionUpdate":"user_message_chunk",
+            "content":{"type":"text","text":display},
+            "inlineReply":seen_user,
+        }));
+    } else if !text.is_empty() {
+        chunk(shared, "user_message_chunk", &text);
     }
 }
 
@@ -681,7 +699,7 @@ fn emit_item(shared: &Shared, item: &Value, done: bool, streamed: bool) {
                 .map(|c| format!("{}\n{}", string(&c["path"]), string(&c["diff"])))
                 .collect::<Vec<_>>()
                 .join("\n");
-            json!({"kind":"edit","rawInput":{"path":item["changes"][0]["path"]},"rawOutput":diff})
+            json!({"kind":"edit","rawInput":{"path":item["changes"][0]["path"],"fileChanges":item["changes"]},"rawOutput":diff})
         }
         "webSearch" => json!({"kind":"search","rawInput":{"query":item["query"]}}),
         "imageView" => json!({"kind":"read","rawInput":{"path":item["path"]}}),

@@ -238,7 +238,7 @@ describe("ACP reducer", () => {
     blocking = reduce(blocking, { kind: "acp_turn_end", stopReason: "end_turn", usage: null });
     blocking = reduce(blocking, resolved("late-blocking", false));
     expect(blocking.items.filter((item) => item.id === "codex-answer-late-blocking")).toHaveLength(1);
-    expect(blocking.items.at(-2)).toMatchObject({ kind: "user", id: "codex-answer-late-blocking", codexInlineReply: true });
+    expect(blocking.items.at(-2)).toMatchObject({ kind: "user", id: "codex-answer-late-blocking", inlineReply: true });
     expect(blocking.items.at(-1)).toMatchObject({ kind: "turn_end" });
     expect(blocking.status).toBe("idle");
 
@@ -249,7 +249,7 @@ describe("ACP reducer", () => {
     followUp = reduce(followUp, resolved("late-async", true));
     expect(followUp.items.at(-2)).toMatchObject({ kind: "turn_end" });
     expect(followUp.items.at(-1)).toMatchObject({ kind: "user", id: "codex-answer-late-async" });
-    expect((followUp.items.at(-1) as Extract<Item, { kind: "user" }>).codexInlineReply).toBeUndefined();
+    expect((followUp.items.at(-1) as Extract<Item, { kind: "user" }>).inlineReply).toBeUndefined();
   });
 
   it("suppresses Codex questions on replay and clears them on interrupt or exit without affecting other harnesses", () => {

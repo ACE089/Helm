@@ -48,6 +48,10 @@ function resolveStatus(tab: TabState | undefined): EntryStatus {
   return "idle";
 }
 
+function tabActivityTime(tab: TabState): number {
+  return tab.updatedAt ?? tab.task?.started ?? tab.lastActiveAt;
+}
+
 export function buildEntries(
   sessions: SessionSummary[],
   tabs: TabState[],
@@ -75,7 +79,7 @@ export function buildEntries(
       summary.modifiedAtMs === 0
         ? 0
         : tab && (status === "running" || status === "pending")
-          ? Math.max(summary.modifiedAtMs, tab.lastActiveAt)
+          ? Math.max(summary.modifiedAtMs, tabActivityTime(tab))
           : summary.modifiedAtMs;
     result.push({
       harness: summary.harness,
@@ -110,7 +114,7 @@ export function buildEntries(
       title,
       cwd: tab.cwd,
       projectName: tab.projectName || projectNameOf(tab.cwd),
-      time: tab.lastActiveAt,
+      time: tabActivityTime(tab),
       tabId: tab.id,
       summary: null,
       status: resolveStatus(tab),
@@ -133,13 +137,18 @@ export function sortEntries<T extends { key: string; time: number }>(
   }
   const indexByKey = new Map<string, number>();
   manualOrder.forEach((key, idx) => indexByKey.set(key, idx));
+  // Strict 3-tier order so newly created / unranked sessions stay at the top above older
+  // manually-ordered history, while preserving explicit manual order (including undated items)
+  // and keeping unranked undated items at the bottom.
+  const tierOf = (entry: T): number => {
+    if (indexByKey.has(entry.key)) return 1;
+    return entry.time > 0 ? 0 : 2;
+  };
   return [...entries].sort((a, b) => {
-    const ia = indexByKey.get(a.key);
-    const ib = indexByKey.get(b.key);
-    if (ia !== undefined && ib !== undefined) return ia - ib;
-    if (ia !== undefined) return -1;
-    if (ib !== undefined) return 1;
-    if ((a.time === 0) !== (b.time === 0)) return a.time === 0 ? 1 : -1;
+    const ta = tierOf(a);
+    const tb = tierOf(b);
+    if (ta !== tb) return ta - tb;
+    if (ta === 1) return indexByKey.get(a.key)! - indexByKey.get(b.key)!;
     return b.time - a.time;
   });
 }
@@ -172,10 +181,18 @@ export function reorderManualList(
 ): string[] {
   if (!fromItem || !toItem || fromItem === toItem) return currentOrder;
   const order = [...currentOrder];
-  if (seedItems) {
+  if (seedItems && seedItems.length > 0) {
+    const cleanSeeds: string[] = [];
+    const seedSet = new Set<string>();
     for (const item of seedItems) {
-      if (item && !order.includes(item)) order.push(item);
+      if (item && !seedSet.has(item)) {
+        seedSet.add(item);
+        cleanSeeds.push(item);
+      }
     }
+    const others = order.filter((item) => !seedSet.has(item));
+    order.length = 0;
+    order.push(...others, ...cleanSeeds);
   }
   if (!order.includes(fromItem)) order.push(fromItem);
   if (!order.includes(toItem)) order.push(toItem);

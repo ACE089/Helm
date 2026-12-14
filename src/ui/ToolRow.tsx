@@ -17,7 +17,11 @@ import {
   IconTerminal,
 } from "./Icons";
 import { SimpleDiffPre } from "./SimpleDiffPre";
-import { highlightCodeLines, highlightSimpleDiffLines } from "./syntax-highlight";
+import {
+  highlightCodeLines,
+  highlightContainerClass,
+  highlightSimpleDiffLines,
+} from "./syntax-highlight";
 
 type ToolBlock = Extract<Block, { kind: "tool" }>;
 
@@ -125,9 +129,9 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
 
   return (
     <div className="flex flex-col gap-1.5 border-t border-line/70 pt-2">
-      <div className="flex items-center justify-between text-[11px] font-medium text-muted">
+      <div className="flex items-center justify-between text-ui-xs font-medium text-muted">
         <span>子 Agent 实时轨迹</span>
-        <span className="font-mono text-subtle">{entries.length} 条记录</span>
+        <span className="text-code-sm text-subtle">{entries.length} 条记录</span>
       </div>
       <div
         ref={scrollRef}
@@ -135,12 +139,12 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
           const el = event.currentTarget;
           pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
         }}
-        className="flex max-h-64 flex-col gap-1.5 overflow-y-auto rounded-[8px] border border-line/70 bg-canvas p-2.5 text-[12px] leading-[1.55] select-text"
+        className="flex max-h-64 flex-col gap-1.5 overflow-y-auto rounded-[8px] border border-line bg-code-block p-2.5 text-ui-sm leading-[1.55] select-text"
       >
         {entries.map((entry, idx) => {
           if (entry.kind === "tool") {
             return (
-              <div key={idx} className="flex items-center gap-1.5 font-mono text-[11.5px]">
+              <div key={idx} className="flex items-center gap-1.5 text-code-sm">
                 <span className="rounded bg-blue-soft px-1.5 py-0.5 font-medium text-blue">
                   {entry.toolName || "Tool"}
                 </span>
@@ -154,7 +158,7 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
             return (
               <div
                 key={idx}
-                className="select-text whitespace-pre-wrap border-l-2 border-line-strong pl-2 text-[11.5px] text-subtle"
+                className="select-text whitespace-pre-wrap border-l-2 border-line-strong pl-2 text-ui-xs text-subtle"
               >
                 {entry.text}
               </div>
@@ -180,14 +184,14 @@ function StatusMark({ status }: { status: ToolBlock["status"] }) {
   }
   if (status === "interrupted") {
     return (
-      <span className="inline-flex items-center gap-1 text-[11px] text-subtle">
+      <span className="inline-flex items-center gap-1 text-ui-xs text-subtle">
         <IconClock size={11.5} />
         <span>未完成</span>
       </span>
     );
   }
   if (status === "denied") {
-    return <span className="text-[11px] font-medium text-warn">已拒绝</span>;
+    return <span className="text-ui-xs font-medium text-warn">已拒绝</span>;
   }
   return null;
 }
@@ -205,6 +209,7 @@ function EditDetail({
   const oldText = String(input.old_string ?? "");
   const newText = String(input.new_string ?? "");
   const lines = useMemo(() => lineDiff(oldText, newText), [oldText, newText]);
+  const hlClassName = useMemo(() => highlightContainerClass({ filePath }), [filePath]);
   const highlighted = useMemo(
     () => highlightSimpleDiffLines(lines, filePath),
     [lines, filePath],
@@ -222,7 +227,7 @@ function EditDetail({
           <IconJumpToSource size={11.5} className="shrink-0" />
         </button>
       )}
-      <SimpleDiffPre lines={lines} highlighted={highlighted} className="hljs max-h-72" />
+      <SimpleDiffPre lines={lines} highlighted={highlighted} className={`${hlClassName} max-h-72`} />
     </div>
   );
 }
@@ -231,12 +236,13 @@ function WriteDetail({ input }: { input: Record<string, unknown> }) {
   const filePath = String(input.file_path ?? input.path ?? "");
   const content = String(input.content ?? "");
   const lines = useMemo(() => content.split("\n"), [content]);
+  const hlClassName = useMemo(() => highlightContainerClass({ filePath }), [filePath]);
   const highlighted = useMemo(
     () => highlightCodeLines(lines, { filePath }),
     [lines, filePath],
   );
   return (
-    <pre className="hljs max-h-72 min-w-0 overflow-auto font-mono text-code leading-[1.6] text-ink select-text">
+    <pre className={`${hlClassName} max-h-72 min-w-0 overflow-auto font-mono text-code leading-[1.6] text-ink select-text`}>
       {highlighted ? (
         <div className="w-max min-w-full">
           {highlighted.map((html, idx) => (
@@ -295,7 +301,7 @@ function ToolResult({ text, isError }: { text: string; isError: boolean }) {
         <button
           type="button"
           onClick={() => setShowAll(true)}
-          className="self-start font-mono text-[11px] text-muted transition-colors hover:text-ink"
+          className="self-start text-code-sm text-muted transition-colors hover:text-ink"
         >
           显示全部（{lines.length} 行）
         </button>
@@ -332,7 +338,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
           type="button"
           onClick={() => setOpen((value) => !value)}
           aria-expanded={open}
-          className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-[12.5px]"
+          className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1 text-left text-ui-sm"
         >
           {toolCategoryIcon(tool.name)}
           <span
@@ -342,16 +348,16 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
           >
             {actionLabel}
           </span>
-          <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-muted/90 group-hover:text-ink">
+          <span className="min-w-0 flex-1 truncate font-mono text-ui-sm text-muted/90 group-hover:text-ink">
             {summary}
           </span>
           {showStepBadge && (
-            <span className="shrink-0 font-mono text-[11px] text-subtle">
+            <span className="shrink-0 text-code-sm text-subtle">
               {tool.childCount} 步
             </span>
           )}
           {counts && (
-            <span className="shrink-0 font-mono text-[11.5px] text-muted">
+            <span className="shrink-0 text-code-sm text-muted">
               <span className="text-ok">+{counts.added}</span>{" "}
               <span className="text-danger">−{counts.removed}</span>
             </span>
@@ -378,14 +384,14 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
       </div>
 
       {liveSnippet && (
-        <div className="mb-1 ml-5 mt-0.5 truncate border-l-2 border-blue/35 pl-2.5 font-mono text-[11.5px] text-muted">
+        <div className="mb-1 ml-5 mt-0.5 truncate border-l-2 border-blue/35 pl-2.5 text-code-sm text-muted">
           {liveSnippet}
         </div>
       )}
 
       {open && (
-        <div className="my-1.5 ml-4 flex min-w-0 flex-col gap-2 border-l border-line/80 pl-3">
-          <div className="flex min-w-0 flex-col gap-2 rounded-[8px] bg-surface/65 p-2.5 select-text">
+        <div className="my-1.5 ml-4 flex min-w-0 flex-col gap-2 border-l border-line-default pl-3">
+          <div className="helm-card flex min-w-0 flex-col gap-2 bg-code-block p-2.5 select-text">
             <ToolDetail tool={tool} cwd={cwd} tabId={tabId} />
             {subagentLog && subagentLog.length > 0 && (
               <SubagentLogView entries={subagentLog} running={isRunning} />

@@ -65,12 +65,12 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
   };
 
   return (
-    <div className="welcome-home flex h-full flex-col bg-canvas">
+    <div className="welcome-home helm-sheet flex h-full flex-col overflow-hidden">
       <div
         data-tauri-drag-region
-        className={`flex h-12 shrink-0 items-center justify-between px-4 ${sidebarCollapsed ? "pl-[76px]" : ""}`}
+        className={`flex h-12 shrink-0 items-center justify-between px-4 ${sidebarCollapsed ? "pl-[72px]" : ""}`}
       >
-        <div className="flex items-center">
+        <div className="flex items-center gap-1">
           {sidebarCollapsed && (
             <button
               type="button"
@@ -86,7 +86,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
         </div>
         <div className="flex shrink-0 items-center">
           {isAcp(welcomeTab.harness) ? (
-            <span className="rounded-full px-2 py-0.5 text-[11px] text-muted">
+            <span className="rounded-full px-2 py-0.5 text-ui-xs text-muted">
               {harnessLabel(welcomeTab.harness)} {harnessStatuses[welcomeTab.harness]?.version ?? ""}
             </span>
           ) : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}

@@ -8,12 +8,6 @@ import { navigationTurns } from "../chat/turn-navigation";
 import type { Block, Item, UserImage } from "../chat/types";
 import { formatSeconds, formatTokens } from "../format";
 import {
-  matchTurnForAssistantGroup,
-  resolveSessionKey,
-  useReviewStore,
-  type TurnRecord,
-} from "../review/store";
-import {
   IconArrowDown,
   IconCheck,
   IconChevronDown,
@@ -37,7 +31,6 @@ import { useNow } from "./use-now";
 import { WelcomeGreeting } from "./WelcomeGreeting";
 
 const BOTTOM_THRESHOLD_PX = 80;
-const EMPTY_TURNS: TurnRecord[] = [];
 const tabScrollMemory = new Map<string, { scrollTop: number; atBottom: boolean }>();
 
 function escapeAttrValue(value: string): string {
@@ -95,7 +88,7 @@ function CopyButton({ text, title = "复制" }: { text: string; title?: string }
       onClick={handleCopy}
       title={copied ? "已复制" : title}
       aria-label={title}
-      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+      className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
     >
       {copied ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
       {copied && <span className="text-ok">已复制</span>}
@@ -215,11 +208,11 @@ function TurnActivityHeader({
   return (
     <div
       aria-live="polite"
-      className="flex items-center gap-1.5 font-mono text-[12px] leading-none tracking-[0.01em]"
+      className="flex items-center gap-1.5 font-mono text-ui-sm leading-none tracking-[0.01em]"
     >
       <span
         aria-hidden="true"
-        className={`turn-glyph text-[11px] ${isWaiting ? "text-warn" : "text-muted"}`}
+        className={`turn-glyph text-ui-xs ${isWaiting ? "text-warn" : "text-muted"}`}
       >
         ✦
       </span>
@@ -243,10 +236,10 @@ function TurnActivityInline({
   const isWaiting = activity.tone === "waiting";
 
   return (
-    <span aria-live="polite" className="inline-flex items-center gap-1.5 font-mono text-[12px] leading-none tracking-[0.01em]">
+    <span aria-live="polite" className="inline-flex items-center gap-1.5 font-mono text-ui-sm leading-none tracking-[0.01em]">
       <span
         aria-hidden="true"
-        className={`turn-glyph text-[11px] ${isWaiting ? "text-warn" : "text-muted"}`}
+        className={`turn-glyph text-ui-xs ${isWaiting ? "text-warn" : "text-muted"}`}
       >
         ✦
       </span>
@@ -277,8 +270,6 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     tab.chat.status === "starting" ||
     tab.injectedPrompts.length > 0;
 
-  const sessionKey = resolveSessionKey(tab);
-  const sessionTurns = useReviewStore((state) => state.turnsBySession[sessionKey]) ?? EMPTY_TURNS;
   const chatScrollRequest = useApp((state) =>
     state.chatScrollRequest?.tabId === tab.id ? state.chatScrollRequest : null,
   );
@@ -298,14 +289,14 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   }, []);
 
   const userCount = useMemo(
-    () => items.reduce((count, item) => (item.kind === "user" && !item.codexInlineReply ? count + 1 : count), 0),
+    () => items.reduce((count, item) => (item.kind === "user" && !item.inlineReply ? count + 1 : count), 0),
     [items],
   );
 
   const anchorUserTs = useMemo(() => {
     for (let i = items.length - 1; i >= 0; i -= 1) {
       const item = items[i];
-      if (item.kind === "user" && !item.codexInlineReply && typeof item.timestamp === "number") {
+      if (item.kind === "user" && !item.inlineReply && typeof item.timestamp === "number") {
         return item.timestamp;
       }
     }
@@ -351,50 +342,14 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
 
   const entriesWithMeta = useMemo(() => {
     let currentTurnIndex = -1;
-    let currentUserItem: Extract<Item, { kind: "user" }> | null = null;
     return displayEntries.map((entry) => {
-      if (entry.kind === "user") {
-        if (entry.item.codexInlineReply) {
-          return {
-            entry,
-            turnIndex: null as number | null,
-            userItemId: null as string | null,
-            turnRecord: null as TurnRecord | null,
-          };
-        }
-        currentTurnIndex += 1;
-        currentUserItem = entry.item;
-        return {
-          entry,
-          turnIndex: currentTurnIndex,
-          userItemId: entry.item.id,
-          turnRecord: null as TurnRecord | null,
-        };
+      if (entry.kind === "notice" || (entry.kind === "user" && entry.item.inlineReply)) {
+        return { entry, turnIndex: null };
       }
-      if (entry.kind === "notice") {
-        return {
-          entry,
-          turnIndex: null as number | null,
-          userItemId: null as string | null,
-          turnRecord: null as TurnRecord | null,
-        };
-      }
-      const turnIndex = currentTurnIndex >= 0 ? currentTurnIndex : null;
-      const userItemId = currentUserItem?.id ?? null;
-      const promptText = currentUserItem?.text ?? null;
-      const turnRecord = matchTurnForAssistantGroup(sessionTurns, {
-        userItemId,
-        turnIndex,
-        promptText,
-      });
-      return {
-        entry,
-        turnIndex,
-        userItemId,
-        turnRecord,
-      };
+      if (entry.kind === "user") currentTurnIndex += 1;
+      return { entry, turnIndex: currentTurnIndex >= 0 ? currentTurnIndex : null };
     });
-  }, [displayEntries, sessionTurns]);
+  }, [displayEntries]);
 
   const lastCompletedTurnId = useMemo(() => {
     if (tabRunning || displayEntries.length === 0) return null;
@@ -560,7 +515,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             </div>
           ) : (
             <div className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
-              {entriesWithMeta.map(({ entry, turnIndex, turnRecord }) => {
+              {entriesWithMeta.map(({ entry, turnIndex }) => {
                 if (entry.kind === "user") {
                   const isHighlighted = Boolean(
                     highlightedAnchor &&
@@ -595,7 +550,6 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     key={entry.id}
                     group={entry}
                     turnIndex={turnIndex}
-                    turnRecord={turnRecord}
                     highlighted={isHighlighted}
                     tabId={tab.id}
                     cwd={tab.cwd}
@@ -612,7 +566,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
               })}
               {tab.startingPrompt && (
                 <div className="flex min-w-0 flex-col items-end gap-1.5">
-                  <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] border border-line bg-user-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] text-user-bubble-ink">
+                  <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
                     {tab.startingPrompt}
                   </div>
                 </div>
@@ -637,7 +591,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
           <button
             type="button"
             onClick={jumpToLatest}
-            className="popover-panel absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+            className="popover-panel absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
           >
             <IconArrowDown size={13} />
             <span>最新消息</span>
@@ -692,7 +646,7 @@ export function UserImageLightbox({
     >
       <div className="fixed right-4 top-4 z-10 flex items-center gap-2">
         {images.length > 1 && (
-          <span className="rounded-full bg-black/50 px-2.5 py-1 font-mono text-[12px] text-white/90">
+          <span className="rounded-full bg-black/50 px-2.5 py-1 font-mono text-ui-sm text-white/90">
             {index + 1} / {images.length}
           </span>
         )}
@@ -801,7 +755,7 @@ const UserItemView = memo(function UserItemView({
             <span
               key={att.id}
               title={att.path ?? att.name}
-              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-[12px] text-muted"
+              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-ui-sm text-muted"
             >
               <AttachmentIcon kind={att.kind} />
               <span className="max-w-[220px] truncate">{attachmentDisplayLabel(att)}</span>
@@ -811,7 +765,7 @@ const UserItemView = memo(function UserItemView({
       )}
 
       {(hasSegments || item.text) && (
-        <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[16px] border border-line bg-user-bubble px-4 py-2.5 text-[14.5px] leading-[1.6] text-user-bubble-ink">
+        <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
           {hasSegments
             ? item.segments!.map((seg, idx) =>
                 seg.type === "text" ? (
@@ -836,13 +790,13 @@ const UserItemView = memo(function UserItemView({
       )}
 
       <div
-        className={`flex items-center gap-1 text-[11.5px] text-muted transition-opacity ${
+        className={`flex items-center gap-1 text-ui-xs text-muted transition-opacity ${
           isThisRecalling
             ? "opacity-100"
             : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
         }`}
       >
-        {timeLabel && <span className="px-1 font-mono text-[11px] text-subtle">{timeLabel}</span>}
+        {timeLabel && <span className="px-1 text-code-sm text-subtle">{timeLabel}</span>}
         {copyText && <CopyButton text={copyText} title="复制" />}
         {allowRecall && <button
           type="button"
@@ -851,7 +805,7 @@ const UserItemView = memo(function UserItemView({
           onClick={() => void recallMessage(tabId, item.id)}
           title={tabRunning ? "运行中不可撤回，请先停止" : "撤回消息"}
           aria-label="撤回消息"
-          className={`inline-flex items-center justify-center rounded-md px-1.5 py-1 text-[11.5px] transition-colors ${
+          className={`inline-flex items-center justify-center rounded-md px-1.5 py-1 text-ui-xs transition-colors ${
             isThisRecalling
               ? "bg-hover text-ink disabled:opacity-85"
               : "text-muted hover:bg-hover hover:text-ink disabled:hover:bg-transparent disabled:hover:text-muted"
@@ -877,7 +831,7 @@ const NoticeItemView = memo(function NoticeItemView({
     return (
       <div className="my-1 flex items-center gap-3">
         <div className="h-px flex-1 bg-line" />
-        <span className="shrink-0 rounded-full border border-line bg-surface px-3 py-0.5 text-[11.5px] font-medium text-muted">
+        <span className="shrink-0 rounded-full border border-line bg-surface px-3 py-0.5 text-ui-xs font-medium text-muted">
           {item.text || "上下文已压缩"}
         </span>
         <div className="h-px flex-1 bg-line" />
@@ -887,7 +841,7 @@ const NoticeItemView = memo(function NoticeItemView({
   return (
     <div className="flex min-w-0 flex-col gap-1.5">
       <div
-        className={`min-w-0 [overflow-wrap:anywhere] text-[13px] leading-[1.6] ${
+        className={`min-w-0 [overflow-wrap:anywhere] text-ui leading-[1.6] ${
           item.level === "error" ? "text-danger" : item.level === "warn" ? "text-warn" : "text-muted"
         }`}
       >
@@ -895,7 +849,7 @@ const NoticeItemView = memo(function NoticeItemView({
       </div>
       {item.detail && (
         <details className="group/err rounded-[10px] border border-line bg-surface/60">
-          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-1.5 font-mono text-[11.5px] text-muted transition-colors hover:text-ink [&::-webkit-details-marker]:hidden">
+          <summary className="flex cursor-pointer list-none items-center gap-1.5 px-3 py-1.5 font-mono text-ui-xs text-muted transition-colors hover:text-ink [&::-webkit-details-marker]:hidden">
             <IconChevronRight
               size={13}
               className="shrink-0 transition-transform group-open/err:rotate-90"
@@ -903,7 +857,7 @@ const NoticeItemView = memo(function NoticeItemView({
             <IconTerminal size={12.5} className="shrink-0" />
             <span>查看终端错误输出</span>
           </summary>
-          <pre className="max-h-56 overflow-auto border-t border-line/70 bg-surface-2 p-2.5 font-mono text-code leading-[1.55] text-muted select-text whitespace-pre-wrap break-all">
+          <pre className="max-h-56 overflow-auto border-t border-line/70 bg-code-block p-2.5 font-mono text-code leading-[1.55] text-muted select-text whitespace-pre-wrap break-all">
             {item.detail}
           </pre>
         </details>
@@ -953,7 +907,6 @@ function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
   turnIndex,
-  turnRecord,
   highlighted,
   tabId,
   cwd,
@@ -968,7 +921,6 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
 }: {
   group: AssistantTurnGroup;
   turnIndex: number | null;
-  turnRecord: TurnRecord | null;
   highlighted: boolean;
   tabId: string;
   cwd: string;
@@ -1060,7 +1012,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
             onClick={() => {
               if (canToggleLive) setManualOpen(!processOpen);
             }}
-            className={`-ml-2 mb-1.5 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-[12.5px] transition-colors ${
+            className={`-ml-2 mb-1.5 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-ui-sm transition-colors ${
               canToggleLive ? "cursor-pointer hover:bg-hover" : "cursor-default"
             }`}
           >
@@ -1081,7 +1033,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
             type="button"
             aria-expanded={processOpen}
             onClick={() => setManualOpen(!processOpen)}
-            className="-ml-2 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-[13px] text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="-ml-2 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-ui text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <span>
               {singleThinkingStep
@@ -1122,7 +1074,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
 
       {isInterrupted && (
         <div
-          className={`select-text text-[14.5px] leading-[1.6] text-muted ${
+          className={`select-text text-prose leading-[1.6] text-muted ${
             group.finalTextBlocks.length > 0
               ? "mt-2.5"
               : showProcessHeader && !showingProcessBody
@@ -1135,22 +1087,23 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       )}
 
       {isEmptySilentTurn && (
-        <div className="select-text text-[13px] leading-[1.6] text-subtle">
+        <div className="select-text text-ui leading-[1.6] text-subtle">
           未收到模型输出
         </div>
       )}
 
-      {(turnChangedFiles.length > 0 || (turnRecord?.files.length ?? 0) > 0) && (
+      {turnChangedFiles.length > 0 && (
         <ChatChangesCard
           files={turnChangedFiles}
           tabId={tabId}
-          turnRecord={turnRecord}
+          editGroupId={group.id}
+          turnIndex={turnIndex}
         />
       )}
 
       {showFooter && (
         <div
-          className={`mt-2 flex flex-wrap items-center gap-1.5 text-[11.5px] text-muted transition-opacity ${
+          className={`mt-2 flex flex-wrap items-center gap-1.5 text-ui-xs text-muted transition-opacity ${
             isLatestCompletedTurn || Boolean(errorText) || isAcpTailFork || isThisForking
               ? "opacity-100"
               : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
@@ -1168,7 +1121,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               disabled={(acpFork && forkDisabled) || isAnyForking}
               aria-busy={isThisForking}
               title={acpFork && acpForkTargetId === null ? "从会话末尾分叉" : "从此处分叉"}
-              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-[11.5px] transition-colors ${
+              className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-ui-xs transition-colors ${
                 isThisForking
                   ? "bg-hover text-ink disabled:opacity-85"
                   : "text-muted hover:bg-hover hover:text-ink disabled:opacity-40"
@@ -1182,13 +1135,13 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               <span>分叉</span>
             </button>
           )}
-          {timeLabel && <span className="px-1 font-mono text-[11px] text-subtle">{timeLabel}</span>}
+          {timeLabel && <span className="px-1 text-code-sm text-subtle">{timeLabel}</span>}
           {tokenTotal !== null && (
-            <span className="px-1 font-mono text-[11px] text-subtle">
+            <span className="px-1 text-code-sm text-subtle">
               {formatTokens(tokenTotal)} tokens
             </span>
           )}
-          {errorText && <span className="px-1 font-mono text-[11.5px] text-danger">{errorText}</span>}
+          {errorText && <span className="px-1 font-mono text-ui-xs text-danger">{errorText}</span>}
         </div>
       )}
     </div>
@@ -1224,7 +1177,7 @@ const ThinkingBody = memo(function ThinkingBody({
               pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
             }
       }
-      className={`select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-[13px] leading-[1.65] text-muted ${
+      className={`select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-ui leading-[1.65] text-muted ${
         embedded
           ? "w-full min-w-0"
           : "mt-1.5 ml-1 w-full min-w-0 max-h-[min(320px,40vh)] overflow-y-auto border-l border-line/70 pl-3 pr-1"
@@ -1259,7 +1212,7 @@ const ProcessDetails = memo(function ProcessDetails({
         type="button"
         aria-expanded={open}
         onClick={() => setManualOpen(!open)}
-        className="-ml-2 inline-flex items-center gap-1 rounded-[8px] px-2 py-1 text-left text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+        className="-ml-2 inline-flex items-center gap-1 rounded-[8px] px-2 py-1 text-left text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
       >
         {open ? <IconChevronDown size={13} className="opacity-70" /> : <IconChevronRight size={13} className="opacity-70" />}
         <span>{processSummary(part.tools, part.thoughts)}</span>
@@ -1293,7 +1246,7 @@ function ProcessTimeline({ steps, tabId, live }: { steps: readonly ProcessStep[]
           return (
             <div
               key={`${part.step.itemId}-text-${part.start}`}
-              className={`min-w-0 text-[13.5px] leading-[1.6] text-ink/85 [&_.prose-chat]:text-[13.5px] [&_.prose-chat]:leading-[1.6] [&_.prose-chat_p]:my-1 ${
+              className={`min-w-0 text-ui leading-[1.6] text-ink/85 [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.6] [&_.prose-chat_p]:my-1 ${
                 part.step.isStreamLive ? "streaming-caret" : ""
               }`}
             >

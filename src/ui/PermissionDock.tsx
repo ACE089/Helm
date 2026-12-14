@@ -167,23 +167,23 @@ function AcpDock({ request }: { request: PermissionRequest }) {
   return (
     <Frame title={`需要确认 · ${request.toolName}`}>
       {request.requestId.startsWith("codex-") && request.toolName === "Bash" && request.description &&
-        <div className="text-[13px] text-muted">{request.description}</div>}
+        <div className="text-ui text-muted">{request.description}</div>}
       {request.toolName === "Bash" ? (
-        <div className="rounded-[10px] border border-line bg-canvas px-3 py-2 whitespace-pre-wrap break-all font-mono text-[12.5px] text-ink">$ {String(input.command ?? "")}</div>
+        <div className="rounded-[10px] border border-line bg-code-block px-3 py-2 whitespace-pre-wrap break-all font-mono text-code text-ink">$ {String(input.command ?? "")}</div>
       ) : request.toolName === "Edit" || request.toolName === "Write" ? (
         <DiffPreview oldText={String(input.old_string ?? "")} newText={String(input.new_string ?? input.content ?? "")} file={String(input.file_path ?? "")} />
-      ) : request.description ? <div className="text-[13.5px] text-muted">{request.description}</div> : null}
+      ) : request.description ? <div className="text-ui text-muted">{request.description}</div> : null}
       {!ordered.length && target && <button className="self-end text-blue" onClick={()=>useApp.getState().selectTab(target)}>在原会话处理</button>}
       <div className="flex justify-end gap-2">
         {ordered.map((option) => {
           const primary = option === allow;
           return <button key={option.optionId} type="button" onClick={() => void respond(request.requestId, option.optionId)}
             className={primary
-              ? "inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
-              : "inline-flex items-center gap-1.5 rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"}>
+              ? "inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
+              : "inline-flex items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"}>
             <span>{target && option.kind === "allow_always" ? "本会话始终允许" : labels[option.kind] ?? option.name}</span>
-            {!target && option === allow && <span className="font-mono text-[11px] opacity-70">Enter</span>}
-            {!target && option === reject && <span className="font-mono text-[11px] text-muted">Esc</span>}
+            {!target && option === allow && <span className="text-code-sm opacity-70">Enter</span>}
+            {!target && option === reject && <span className="text-code-sm text-muted">Esc</span>}
           </button>;
         })}
       </div>
@@ -213,19 +213,19 @@ function Frame({
     <div
       ref={ref}
       tabIndex={-1}
-      className="popover-panel mb-2.5 flex min-w-0 flex-col gap-3 rounded-[14px] p-4 outline-none"
+      className="helm-card mb-2.5 flex min-w-0 flex-col gap-3 rounded-[14px] bg-surface-elevated p-4 shadow-[var(--popover-shadow)] outline-none"
     >
-      <div className="flex flex-wrap items-center gap-2 font-mono text-[12px] font-medium text-warn">
+      <div className="flex flex-wrap items-center gap-2 font-mono text-ui-sm font-medium text-warn">
         <IconShieldQuestion size={14} />
         <span>{title}</span>
         {agentId && (
-          <span className="rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 font-mono text-[11px] font-normal text-blue">
+          <span className="rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 text-code-sm font-normal text-blue">
             子 Agent · {agentId}
           </span>
         )}
       </div>
       {formattedReason && (
-        <div className="rounded-[9px] border border-line bg-surface/60 px-3 py-1.5 text-[12.5px] leading-[1.5] text-muted">
+        <div className="rounded-[9px] border border-line bg-surface px-3 py-1.5 text-ui-sm leading-[1.5] text-muted">
           <span className="font-medium text-ink/85">原因：</span>
           <span>{formattedReason}</span>
         </div>
@@ -250,7 +250,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
   const input = request.input;
   const preview =
     request.toolName === "Bash" ? (
-      <div className="rounded-[10px] border border-line bg-canvas px-3 py-2 whitespace-pre-wrap break-all font-mono text-[12.5px] text-ink">
+      <div className="rounded-[10px] border border-line bg-code-block px-3 py-2 whitespace-pre-wrap break-all font-mono text-code text-ink">
         $ {String(input.command ?? "")}
       </div>
     ) : request.toolName === "Edit" ? (
@@ -260,7 +260,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
         file={String(input.file_path ?? "")}
       />
     ) : (
-      <pre className="max-h-40 overflow-auto rounded-[10px] border border-line bg-canvas p-2.5 font-mono text-code text-ink">
+      <pre className="max-h-40 overflow-auto rounded-[10px] border border-line bg-code-block p-2.5 font-mono text-code text-ink">
         {JSON.stringify(input, null, 2)}
       </pre>
     );
@@ -271,11 +271,11 @@ function ToolDock({ request }: { request: PermissionRequest }) {
       agentId={request.agentId}
       decisionReason={request.decisionReason}
     >
-      {request.description && <div className="text-[13.5px] text-muted">{request.description}</div>}
+      {request.description && <div className="text-ui text-muted">{request.description}</div>}
       {preview}
       {suggestions.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-0.5 text-[11.5px] text-subtle">快速授权：</span>
+          <span className="mr-0.5 text-ui-xs text-subtle">快速授权：</span>
           {suggestions.map((suggestion, index) => {
             const label = formatSuggestionLabel(suggestion, request.toolName);
             return (
@@ -290,7 +290,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
                     false,
                   )
                 }
-                className="max-w-full truncate rounded-full border border-blue/30 bg-blue-soft px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:border-blue/50 hover:bg-blue/15"
+                className="max-w-full truncate rounded-full border border-blue/30 bg-blue-soft px-2.5 py-1 text-ui-sm font-medium text-blue transition-colors hover:border-blue/50 hover:bg-blue/15"
               >
                 {label}
               </button>
@@ -302,10 +302,10 @@ function ToolDock({ request }: { request: PermissionRequest }) {
         value={reason}
         onChange={(event) => setReason(event.target.value)}
         placeholder="拒绝原因（可选）"
-        className="rounded-[9px] border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-line-strong"
+        className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong"
       />
       <div className="flex items-center justify-between gap-3">
-        <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-muted">
+        <label className="flex cursor-pointer items-center gap-2 text-ui-sm text-muted">
           <input
             type="checkbox"
             checked={remember}
@@ -318,20 +318,20 @@ function ToolDock({ request }: { request: PermissionRequest }) {
           <button
             type="button"
             onClick={deny}
-            className="inline-flex items-center gap-1.5 rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+            className="inline-flex items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
           >
             <IconX size={13} />
             <span>拒绝</span>
-            {!target && <span className="font-mono text-[11px] text-muted">Esc</span>}
+            {!target && <span className="text-code-sm text-muted">Esc</span>}
           </button>
           <button
             type="button"
             onClick={allow}
-            className="inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
+            className="inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
           >
             <IconCheck size={13} />
             <span>允许</span>
-            {!target && <span className="font-mono text-[11px] opacity-70">Enter</span>}
+            {!target && <span className="text-code-sm opacity-70">Enter</span>}
           </button>
         </div>
       </div>
@@ -353,7 +353,7 @@ function DiffPreview({ oldText, newText, file }: { oldText: string; newText: str
           <span className="text-danger">−{counts.removed}</span>
         </div>
       }
-      className="max-h-48 rounded-[10px] border border-line bg-canvas"
+      className="max-h-48 rounded-[10px] border border-line bg-code-block"
       contentClassName="p-2.5"
     />
   );
@@ -435,7 +435,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
     const showFree = !hasOptions || picked.includes(OTHER);
     return (
       <div key={question.id ?? question.question} className="flex flex-col gap-2">
-        <div className="text-[14px] font-medium text-ink">{question.question}</div>
+        <div className="text-ui font-medium text-ink">{question.question}</div>
         {hasOptions && (
           <div className="flex flex-wrap gap-2">
             {question.options.map((option) => (
@@ -464,7 +464,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
             value={other[index] ?? ""}
             onChange={(event) => setOther((current) => ({ ...current, [index]: event.target.value }))}
             placeholder={question.isSecret ? "输入密钥（不会显示）" : "输入你的回答"}
-            className="rounded-[9px] border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-line-strong"
+            className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong"
           />
         )}
       </div>
@@ -484,7 +484,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
             {codex
               ? questions[page] && (
                 <div className="flex flex-col gap-2">
-                  <div className="font-mono text-[11.5px] text-subtle">{page + 1} / {questions.length}</div>
+                  <div className="text-code-sm text-subtle">{page + 1} / {questions.length}</div>
                   {renderQuestion(questions[page], page)}
                 </div>
               )
@@ -495,7 +495,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
               type="button"
               disabled={submitting}
               onClick={cancel}
-              className="rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+              className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
             >
               跳过
             </button>
@@ -503,7 +503,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
               <button
                 type="button"
                 onClick={() => setPage((value) => Math.max(0, value - 1))}
-                className="rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+                className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
               >
                 上一题
               </button>
@@ -513,7 +513,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
                 type="button"
                 disabled={!currentAnswer}
                 onClick={() => setPage((value) => Math.min(questions.length - 1, value + 1))}
-                className="rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
               >
                 下一题
               </button>
@@ -522,7 +522,7 @@ function QuestionDock({ request, tabId, threadId, idle=false }: { request: Permi
                 type="button"
                 disabled={!complete || submitting}
                 onClick={submit}
-                className="rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+                className="rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
               >
                 {codex && idle && request.codexQuestion?.asyncMessage ? "发送并继续" : "提交"}
               </button>
@@ -553,27 +553,27 @@ function PlanDock({ request }: { request: PermissionRequest }) {
       agentId={request.agentId}
       decisionReason={request.decisionReason}
     >
-      <div className="max-h-72 overflow-auto rounded-[10px] border border-line bg-canvas px-3.5 py-2.5">
+      <div className="max-h-72 overflow-auto rounded-[10px] border border-line bg-surface px-3.5 py-2.5">
         <Markdown text={plan} />
       </div>
       <input
         value={note}
         onChange={(event) => setNote(event.target.value)}
         placeholder="补充说明（可选）"
-        className="rounded-[9px] border border-line bg-canvas px-3 py-1.5 text-[13px] text-ink outline-none placeholder:text-subtle focus:border-line-strong"
+        className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong"
       />
       <div className="flex justify-end gap-2">
         <button
           type="button"
           onClick={keepPlanning}
-          className="rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+          className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
         >
           继续完善
         </button>
         <button
           type="button"
           onClick={approve}
-          className="rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
+          className="rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
         >
           批准并开始
         </button>
@@ -601,7 +601,7 @@ function Chip({
       aria-pressed={active}
       title={title}
       onClick={onClick}
-      className={`rounded-full border px-3 py-1 text-[13px] transition-colors ${
+      className={`rounded-full border px-3 py-1 text-ui transition-colors ${
         long ? "max-w-full whitespace-normal [overflow-wrap:anywhere]" : ""
       } ${
         active

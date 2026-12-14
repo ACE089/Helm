@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import type { DiffLine } from "../chat/tool-summary";
+import { applyWordHighlightsToHtml, computeWordDiff, type TextRange } from "../git/word-diff";
 
 export interface SimpleDiffPreProps {
   lines: readonly DiffLine[];
@@ -12,6 +13,39 @@ export interface SimpleDiffPreProps {
   header?: ReactNode;
   className?: string;
   contentClassName?: string;
+}
+
+function computeSimpleWordDiffs(lines: readonly DiffLine[]): (TextRange[] | null)[] {
+  const result: (TextRange[] | null)[] = new Array(lines.length).fill(null);
+  let i = 0;
+
+  while (i < lines.length) {
+    const delIndices: number[] = [];
+    while (i < lines.length && lines[i].kind === "remove") {
+      delIndices.push(i);
+      i += 1;
+    }
+    const addIndices: number[] = [];
+    while (i < lines.length && lines[i].kind === "add") {
+      addIndices.push(i);
+      i += 1;
+    }
+
+    const paired = Math.min(delIndices.length, addIndices.length);
+    for (let k = 0; k < paired; k += 1) {
+      const delIdx = delIndices[k];
+      const addIdx = addIndices[k];
+      const diff = computeWordDiff(lines[delIdx].text, lines[addIdx].text);
+      if (diff.delRanges.length > 0) result[delIdx] = diff.delRanges;
+      if (diff.addRanges.length > 0) result[addIdx] = diff.addRanges;
+    }
+
+    if (delIndices.length === 0 && addIndices.length === 0) {
+      i += 1;
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -27,26 +61,63 @@ export function SimpleDiffPre({
   className = "",
   contentClassName = "",
 }: SimpleDiffPreProps) {
+  const wordDiffs = useMemo(
+    () => (tintRowBackground ? computeSimpleWordDiffs(lines) : []),
+    [lines, tintRowBackground],
+  );
+
   return (
-    <pre className={`min-w-0 overflow-auto font-mono text-code leading-[1.6] select-text ${className}`}>
+    <pre
+      className={`min-w-0 overflow-auto font-mono text-code leading-[1.6] select-text ${
+        tintRowBackground ? "bg-code-block" : ""
+      } ${className}`}
+    >
       <div className={`w-max min-w-full ${contentClassName}`}>
         {header}
         {lines.map((line, index) => {
-          const htmlLine = highlighted?.[index];
+          const rawHtml = highlighted?.[index] ?? null;
           const isAdd = line.kind === "add";
           const signColor = isAdd ? "text-ok" : "text-danger";
-          const rowBg = tintRowBackground ? (isAdd ? "bg-ok/10" : "bg-danger/10") : "";
+          const rowBg = tintRowBackground
+            ? isAdd
+              ? "diff-row-add bg-ok/10"
+              : "diff-row-del bg-danger/10"
+            : "";
+          const barClass = tintRowBackground
+            ? isAdd
+              ? "diff-bar-add"
+              : "diff-bar-del"
+            : "";
+          const ranges = tintRowBackground ? wordDiffs[index] : null;
+          const htmlLine =
+            ranges && ranges.length > 0
+              ? applyWordHighlightsToHtml(
+                  rawHtml,
+                  line.text,
+                  ranges,
+                  isAdd ? "diff-word-add" : "diff-word-del",
+                )
+              : rawHtml;
           const textColor = !htmlLine && tintPlainText ? signColor : "text-ink";
+
           return (
             <div
               key={index}
-              className={`min-h-[1.6em] whitespace-pre ${tintRowBackground ? "px-1" : ""} ${rowBg}`}
+              className={`flex min-h-[1.6em] items-stretch whitespace-pre ${
+                tintRowBackground ? "pr-2" : ""
+              } ${rowBg}`}
             >
+              {tintRowBackground && (
+                <span
+                  aria-hidden="true"
+                  className={`mr-1.5 w-[2.5px] shrink-0 self-stretch ${barClass}`}
+                />
+              )}
               <span className={`select-none ${signColor}`}>
                 {isAdd ? "+ " : "− "}
               </span>
-              {htmlLine ? (
-                <span className="text-ink" dangerouslySetInnerHTML={{ __html: htmlLine }} />
+              {htmlLine !== null ? (
+                <span className={textColor} dangerouslySetInnerHTML={{ __html: htmlLine }} />
               ) : (
                 <span className={textColor}>{line.text}</span>
               )}

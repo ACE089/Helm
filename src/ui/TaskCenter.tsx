@@ -44,11 +44,11 @@ function AgentIcon({ id }: { id: TabState["harness"] }) {
 }
 
 const action =
-  "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-medium text-muted hover:bg-hover hover:text-ink disabled:opacity-50";
+  "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 text-ui-sm font-medium text-muted hover:bg-hover hover:text-ink disabled:opacity-50";
 const primary =
-  "shrink-0 rounded-lg bg-accent px-3 py-1.5 text-[12.5px] font-medium text-accent-ink hover:opacity-85 disabled:opacity-40";
+  "shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui-sm font-medium text-accent-ink hover:opacity-85 disabled:opacity-40";
 const field =
-  "min-w-0 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-[13px] outline-none focus:border-line-strong";
+  "min-w-0 rounded-lg border border-line-default bg-canvas px-2.5 py-1.5 text-ui outline-none focus:border-line-strong";
 const colors = {
   pending: "text-warn",
   running: "text-blue",
@@ -85,7 +85,7 @@ function turnReplyText(tab: TabState | undefined, turnIndex: number, summary: st
   let currentTurn = -1;
   let matched: string | null = null;
   for (const item of tab.chat.items) {
-    if (item.kind === "user" && !item.codexInlineReply) {
+    if (item.kind === "user" && !item.inlineReply) {
       currentTurn += 1;
       continue;
     }
@@ -373,7 +373,7 @@ export function TaskCenter() {
                   commands.map(({ shell, tab }) => (
                     <div
                       key={tab.id + ":" + shell.id}
-                      className="flex items-center gap-3 border-b border-line px-2 py-3 text-[13px]"
+                      className="flex items-center gap-3 border-b border-line px-2 py-3 text-ui"
                     >
                       <IconTerminal size={15} />
                       <div className="min-w-0 flex-1">
@@ -383,7 +383,7 @@ export function TaskCenter() {
                             shell.description ||
                             shell.id}
                         </code>
-                        <p className="truncate text-[12px] text-muted">
+                        <p className="truncate text-ui-sm text-muted">
                           {location(tab)} · {title(tab)} · <AgentIcon id={tab.harness} /> {harnessLabel(tab.harness)}
                         </p>
                       </div>
@@ -427,7 +427,7 @@ export function TaskCenter() {
         >
           <header
             data-tauri-drag-region
-            className={`flex h-12 shrink-0 items-center gap-1 border-b border-line pr-3 text-[13px] ${workspace.sidebarCollapsed ? (full ? "pl-[76px]" : "pl-5 @max-[780px]:pl-[76px]") : "pl-5"}`}
+            className={`flex h-12 shrink-0 items-center gap-1 border-b border-line pr-3 text-ui ${workspace.sidebarCollapsed ? (full ? "pl-[76px]" : "pl-5 @max-[780px]:pl-[76px]") : "pl-5"}`}
           >
             <span className="flex-1 truncate">Review · {title(reviewing)}</span>
             <button className={action} onClick={() => setFull(!full)} aria-label={full ? "退出全屏" : "全屏"}>
@@ -534,7 +534,7 @@ function TaskRow({
     <article
       id={"task-" + tab.id}
       tabIndex={-1}
-      className={`border-b border-line px-2 text-[13px] focus:bg-blue-soft focus:outline-none ${compact ? "py-2" : detailed ? "py-5" : "py-3"}`}
+      className={`border-b border-line px-2 text-ui focus:bg-blue-soft focus:outline-none ${compact ? "py-2" : detailed ? "py-5" : "py-3"}`}
     >
       <div className="flex items-center gap-2">
         <span
@@ -624,9 +624,9 @@ function TaskRow({
           <p className="mt-1 line-clamp-2 break-all text-xs text-muted">中断前 · {task.progress}</p>
         )}
         {show && (
-          <div className="mt-2 w-full space-y-2 break-words border-l-2 border-line pl-3 text-[12.5px] text-muted empty:hidden">
+          <div className="mt-2 w-full space-y-2 break-words border-l-2 border-line pl-3 text-ui-sm text-muted empty:hidden">
             {group === "unread" && (
-              <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-[13px] [&_.prose-chat]:leading-[1.6]">
+              <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.6]">
                 <MarkdownNavigationProvider
                   value={{ tabId: tab.id, cwd: tab.cwd, sessionId: tab.chat.sessionId }}
                 >
@@ -644,7 +644,7 @@ function TaskRow({
                 .reverse()
                 .map((r, i) => (
                   <div key={i} className="space-y-1">
-                    <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-[12.5px] [&_.prose-chat]:leading-[1.55]">
+                    <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-ui-sm [&_.prose-chat]:leading-[1.55]">
                       <MarkdownNavigationProvider
                         value={{ tabId: tab.id, cwd: tab.cwd, sessionId: tab.chat.sessionId }}
                       >
@@ -848,7 +848,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
-      className={`mt-2 w-full space-y-2 rounded-lg bg-surface p-2 transition-colors ${
+      className={`helm-card mt-2 w-full space-y-2 bg-surface p-2.5 transition-colors ${
         dragOver ? "ring-1 ring-blue bg-blue-soft/30" : ""
       }`}
     >
@@ -966,7 +966,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               title={supportsImages ? "添加图片" : "此运行环境不支持图片"}
               aria-label="添加图片"
               onClick={() => void handlePickImages()}
-              className={action + " h-[34px] w-[34px] border border-line bg-canvas !p-0 hover:border-line-strong"}
+              className={action + " h-[34px] w-[34px] border border-line-default bg-canvas !p-0 hover:border-line-strong"}
             >
               <IconImage size={15} />
             </button>
@@ -1108,7 +1108,7 @@ function TaskDialog({
       ref={ref}
       onCancel={close}
       aria-label={title}
-      className="m-auto max-h-[85vh] w-[min(640px,90vw)] overflow-auto rounded-2xl border border-line bg-surface-elevated p-5 text-[13px] text-ink shadow-xl backdrop:bg-black/25"
+      className="helm-card m-auto max-h-[85vh] w-[min(640px,90vw)] overflow-auto rounded-2xl bg-surface-elevated p-5 text-ui text-ink shadow-xl backdrop:bg-black/25"
     >
       <header className="mb-3 flex items-center gap-3">
         <span className="flex-1 break-all font-medium">
@@ -1168,7 +1168,7 @@ function TaskFileList({
 }) {
   if (!files?.length) return null;
   return (
-    <div className="mt-1.5 divide-y divide-line/50 overflow-hidden rounded-lg border border-line bg-surface/45">
+    <div className="helm-card mt-1.5 divide-y divide-line/50 overflow-hidden bg-surface/45">
       {files.map((f) => {
         const path = f.workspaceRelPath || f.path;
         const formatted = formatDisplayPath(path);
@@ -1181,27 +1181,27 @@ function TaskFileList({
               type="button"
               onClick={() => onOpenReviewFile(path)}
               title={`在 Review 中查看 ${path}`}
-              className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12.5px]"
+              className="flex min-w-0 flex-1 items-center gap-2 text-left text-ui-sm"
             >
               <FileTypeBadge fileName={formatted.fileName} />
               <span className="shrink-0 font-medium text-ink">{formatted.fileName}</span>
               {f.status === "added" && (
-                <span className="shrink-0 font-mono text-[10px] font-semibold text-ok">A</span>
+                <span className="shrink-0 text-code-sm font-semibold text-ok">A</span>
               )}
               {f.status === "deleted" && (
-                <span className="shrink-0 font-mono text-[10px] font-semibold text-danger">D</span>
+                <span className="shrink-0 text-code-sm font-semibold text-danger">D</span>
               )}
               {f.status === "renamed" && (
-                <span className="shrink-0 font-mono text-[10px] font-semibold text-warn">R</span>
+                <span className="shrink-0 text-code-sm font-semibold text-warn">R</span>
               )}
-              <span className="min-w-0 flex-1 truncate text-[12px] text-muted">
+              <span className="min-w-0 flex-1 truncate text-ui-sm text-muted">
                 {formatted.compactDir || path}
               </span>
               {f.isBinary ? (
-                <span className="shrink-0 font-mono text-[11px] text-subtle">二进制</span>
+                <span className="shrink-0 text-code-sm text-subtle">二进制</span>
               ) : (
                 (f.additions !== null || f.deletions !== null) && (
-                  <span className="shrink-0 font-mono text-[11.5px] tabular-nums">
+                  <span className="shrink-0 text-code-sm tabular-nums">
                     {f.additions !== null && <span className="text-ok">+{f.additions}</span>}
                     {f.additions !== null && f.deletions !== null && " "}
                     {f.deletions !== null && <span className="text-danger">−{f.deletions}</span>}
@@ -1267,7 +1267,7 @@ function CompletedRow({
   );
   return (
     <article
-      className={`border-b border-line px-2 text-[13px] ${compact ? "py-2" : density === "detailed" ? "py-5" : "py-3"}`}
+      className={`border-b border-line px-2 text-ui ${compact ? "py-2" : density === "detailed" ? "py-5" : "py-3"}`}
     >
       <div className="flex items-center gap-2">
         <IconCheckCircle size={14} className="shrink-0 text-ok" />
@@ -1324,7 +1324,7 @@ function CompletedRow({
         </div>
         {show && (
           <div className="mt-2 space-y-2 border-l-2 border-line pl-3">
-            <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-[13px] [&_.prose-chat]:leading-[1.6]">
+            <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.6]">
               <MarkdownNavigationProvider
                 value={{
                   tabId: liveTab?.id ?? row.tabId,

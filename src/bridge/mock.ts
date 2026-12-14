@@ -2380,6 +2380,14 @@ export function createMockBridge(scenario: string): Bridge {
         emit(tabId, { kind: "acp_turn_end", stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 45, cachedReadTokens: 0 } });
       })();
     },
+    acpSteer: async (tabId, text, images) => {
+      const state = acpRuns.get(tabId);
+      if (!state?.active || state.permission || state.question?.resolve) {
+        throw { code: "guard_rejected", message: "当前无法插入消息" };
+      }
+      const content = { type: "text", text: text || `[${images.length} 张图片]` };
+      acpHistories.get(state.sessionId)?.push({ sessionUpdate: "user_message_chunk", content, inlineReply: true });
+    },
     codexAnswer: async (tabId, requestId, answers, followUp) => {
       const state = acpRuns.get(tabId);
       if (!state?.question || state.question.id !== requestId) throw { code: "unknown_request", message: "请求不存在" };
@@ -2757,6 +2765,7 @@ export function createMockBridge(scenario: string): Bridge {
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
+    searchWorkspaceSymbol: async () => [],
     readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
     readImageFile: async () => {
       throw { code: "bad_request", message: "浏览器预览不支持读取本地图片" };

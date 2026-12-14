@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   enhanceJavaHtml,
   highlightCodeLines,
+  highlightContainerClass,
   highlightDiffHunkLines,
   highlightSimpleDiffLines,
   highlightSplitDiffRows,
@@ -117,6 +118,116 @@ describe("syntax-highlight", () => {
   it("marks declared Java constants that highlight.js wraps as variables", () => {
     const html = highlightCodeLines(["private static final int MAX_SIZE = 10;"], { filePath: "A.java" })![0];
     expect(html).toContain('<span class="hl-const">MAX_SIZE</span>');
+  });
+
+  it("highlights Java static final constants, enum constants, member fields, and this.field like IDEA", () => {
+    const lines = [
+      "public class SessionSearchFilter {",
+      '    public static final String SEARCH_TYPE_ALL = "ALL";',
+      "    private static final TypeReference<Map<String, Object>> MAP_TYPE_REF = new TypeReference<>() {",
+      "    };",
+      "    private static final Logger log = LoggerFactory.getLogger(SessionSearchFilter.class);",
+      "    private static final Map<String, List<Integer>> cacheMap = new HashMap<>();",
+      "    public enum MatchMode {",
+      "        CONTAINS_IGNORE_CASE,",
+      "        EXACT_CASE_SENSITIVE",
+      "    }",
+      "    public enum SearchDimension {",
+      "        SQL(MatchMode.CONTAINS_IGNORE_CASE);",
+      "        private final MatchMode defaultMatchMode;",
+      "        @Nullable private final String[] aliases = {};",
+      "        protected volatile boolean running;",
+      "        private int count = 0;",
+      "        SearchDimension(MatchMode defaultMatchMode) {",
+      "            this.defaultMatchMode = defaultMatchMode;",
+      '            final String localVar = "LOCAL_TEXT";',
+      "            this.init();",
+      "        }",
+      "        public MatchMode getDefaultMatchMode() { return this.defaultMatchMode; }",
+      "        public static <T> List<T> of(T item) { return List.of(item); }",
+      "    }",
+      "    /*",
+      "     * private final int commentedField = 1;",
+      "     */",
+      "}",
+    ];
+    const html = highlightCodeLines(lines, { filePath: "SessionSearchFilter.java" })!;
+    const extract = (line: string, cls: "hl-const" | "hl-field") =>
+      [...line.matchAll(new RegExp(`<span class="${cls}">([^<]*)<\\/span>`, "g"))].map((m) => m[1]);
+
+    expect(extract(html[0], "hl-const")).toEqual([]);
+    expect(extract(html[0], "hl-field")).toEqual([]);
+    expect(extract(html[1], "hl-const")).toEqual(["SEARCH_TYPE_ALL"]);
+    expect(extract(html[2], "hl-const")).toEqual(["MAP_TYPE_REF"]);
+    expect(extract(html[4], "hl-const")).toEqual(["log"]);
+    expect(extract(html[5], "hl-const")).toEqual(["cacheMap"]);
+    expect(extract(html[7], "hl-const")).toEqual(["CONTAINS_IGNORE_CASE"]);
+    expect(extract(html[11], "hl-const")).toEqual(["SQL", "CONTAINS_IGNORE_CASE"]);
+    expect(extract(html[12], "hl-field")).toEqual(["defaultMatchMode"]);
+    expect(extract(html[12], "hl-const")).toEqual([]);
+    expect(extract(html[13], "hl-field")).toEqual(["aliases"]);
+    expect(extract(html[14], "hl-field")).toEqual(["running"]);
+    expect(extract(html[15], "hl-field")).toEqual(["count"]);
+    // `this.defaultMatchMode` highlighted, parameter `defaultMatchMode` not highlighted
+    expect(extract(html[17], "hl-field")).toEqual(["defaultMatchMode"]);
+    // Local `final` variable and string literal not highlighted
+    expect(extract(html[18], "hl-field")).toEqual([]);
+    expect(extract(html[18], "hl-const")).toEqual([]);
+    // Method call `this.init()` not highlighted as a field
+    expect(extract(html[19], "hl-field")).toEqual([]);
+    // Method return & generic static method not misclassified as fields
+    expect(extract(html[21], "hl-field")).toEqual(["defaultMatchMode"]);
+    expect(extract(html[22], "hl-field")).toEqual([]);
+    expect(extract(html[22], "hl-const")).toEqual([]);
+    // Commented field inside block comment ignored
+    expect(extract(html[25], "hl-field")).toEqual([]);
+
+    for (const line of html) {
+      expect(line.match(/<span/g)?.length ?? 0).toBe(line.match(/<\/span>/g)?.length ?? 0);
+    }
+  });
+
+  it("highlights Java method declarations (including array return types) and static method calls like IDEA", () => {
+    const lines = [
+      "public class SessionSearchFilter {",
+      "    public List<FieldRule> resolveActiveRules(List<FieldRule> configuredRules) {",
+      "        if (StringUtils.isBlank(searchType)) {",
+      "            return Collections.emptyList();",
+      "        }",
+      "        return configuredRules.stream().toList();",
+      "    }",
+      "    protected String[] getNames(int limit) throws IOException {",
+      "        return new String[0];",
+      "    }",
+      "    public SessionSearchFilter(MatchMode mode) {}",
+      "    boolean ok = MatchMode.CONTAINS_IGNORE_CASE.matches(a, b);",
+      "}",
+    ];
+    const html = highlightCodeLines(lines, { filePath: "SessionSearchFilter.java" })!;
+
+    // Standard method & constructor get hljs-title function_ (styled by .hl-java .hljs-title.function_)
+    expect(html[1]).toContain('<span class="hljs-title function_">resolveActiveRules</span>');
+    expect(html[10]).toContain('<span class="hljs-title function_">SessionSearchFilter</span>');
+    // Array return type missed by highlight.js falls back to hl-method
+    expect(html[7]).toContain('<span class="hl-method">getNames</span>');
+    // Static method calls on PascalCase classes get hl-static-call (italic like IDEA)
+    expect(html[2]).toContain('<span class="hl-static-call">isBlank</span>');
+    expect(html[3]).toContain('<span class="hl-static-call">emptyList</span>');
+    // Instance method calls and calls on ALL_CAPS enum constants are not marked as static calls
+    expect(html[5]).not.toContain("hl-static-call");
+    expect(html[11]).toContain('<span class="hl-const">CONTAINS_IGNORE_CASE</span>');
+    expect(html[11]).not.toContain("hl-static-call");
+
+    for (const line of html) {
+      expect(line.match(/<span/g)?.length ?? 0).toBe(line.match(/<\/span>/g)?.length ?? 0);
+    }
+  });
+
+  it("returns hl-java container class only for Java files and languages", () => {
+    expect(highlightContainerClass({ filePath: "src/SessionSearchFilter.java" })).toBe("hljs hl-java");
+    expect(highlightContainerClass({ language: "java" })).toBe("hljs hl-java");
+    expect(highlightContainerClass({ filePath: "src/app.ts" })).toBe("hljs");
+    expect(highlightContainerClass({ filePath: "notes.txt" })).toBe("hljs");
   });
 
   it("leaves non-Java output untouched", () => {

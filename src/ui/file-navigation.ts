@@ -7,6 +7,12 @@ export interface FileReference {
   targetPath?: string;
   typeName?: string;
   member?: string;
+  /** Method navigation kind: call site jumps to declaration; declaration finds usages. */
+  methodKind?: "declaration" | "call";
+  /** Enclosing or receiver type name used to scope/rank symbol lookups. */
+  ownerType?: string;
+  /** 1-based line inside the current file when target resolves locally. */
+  sameFileLine?: number;
   jdkPath?: string;
   suffix?: boolean;
   exts?: readonly string[];
@@ -25,7 +31,21 @@ const SCRIPT_SOURCE_EXT = /\.(?:[mc]?[jt]sx?|vue|svelte)$/i;
 const TYPE_NAME = /^[A-Z][A-Za-z0-9_]*$/;
 const CONSTANT_NAME = /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/;
 const IDENT_CHAR = /[A-Za-z0-9_$]/;
+const JAVA_IDENT = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
 const PATH_WITH_EXT = /^[\w@.+-]+(?:\/[\w@.+-]+)+\.[A-Za-z0-9]+$/;
+const JAVA_KEYWORDS = new Set([
+  "abstract", "assert", "boolean", "break", "byte", "case", "catch", "char", "class",
+  "const", "continue", "default", "do", "double", "else", "enum", "extends", "false",
+  "final", "finally", "float", "for", "goto", "if", "implements", "import", "instanceof",
+  "int", "interface", "long", "native", "new", "null", "package", "private", "protected",
+  "public", "record", "return", "sealed", "short", "static", "strictfp", "super", "switch",
+  "synchronized", "this", "throw", "throws", "transient", "true", "try", "var", "void",
+  "volatile", "while", "yield", "fun", "val", "object", "when",
+]);
+const JAVA_NON_DECL_PREV_WORDS = new Set([
+  "return", "new", "else", "case", "throw", "yield", "assert", "instanceof",
+  "extends", "implements", "throws", "if", "for", "while", "switch", "catch", "synchronized",
+]);
 
 function dirname(path: string): string {
   const idx = path.lastIndexOf("/");
@@ -79,7 +99,7 @@ function importIndex(lines: readonly string[]): Map<string, ImportEntry> {
       const name = segments[segments.length - 1];
       if (java[1]) {
         const owner = segments[segments.length - 2];
-        if (owner && TYPE_NAME.test(owner) && CONSTANT_NAME.test(name) && !index.has(name)) {
+        if (owner && TYPE_NAME.test(owner) && JAVA_IDENT.test(name) && !index.has(name)) {
           index.set(name, { staticOwner: { type: owner, pkg: segments.slice(0, -2).join("/") } });
         }
       } else if (TYPE_NAME.test(name) && !index.has(name)) {
@@ -146,22 +166,203 @@ function identifierAt(line: string, offset: number): { start: number; end: numbe
   return end > start ? { start, end, text: line.slice(start, end) } : null;
 }
 
+interface MaskedJavaDoc {
+  text: string;
+  masked: string;
+  lineStarts: number[];
+}
+
+const maskedJavaCache = new WeakMap<readonly string[], MaskedJavaDoc>();
+
+function getMaskedJavaDoc(lines: readonly string[]): MaskedJavaDoc {
+  const cached = maskedJavaCache.get(lines);
+  if (cached) return cached;
+  const text = lines.join("\n");
+  const masked = maskJavaSource(text);
+  const lineStarts = [0];
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+  }
+  const doc = { text, masked, lineStarts };
+  maskedJavaCache.set(lines, doc);
+  return doc;
+}
+
+function skipWsForward(text: string, pos: number): number {
+  while (pos < text.length && /\s/.test(text[pos])) pos += 1;
+  return pos;
+}
+
+function prevNonWsIndex(text: string, pos: number): number {
+  let i = pos - 1;
+  while (i >= 0 && /\s/.test(text[i])) i -= 1;
+  return i;
+}
+
+function wordEndingAt(text: string, endInclusive: number): string {
+  let start = endInclusive;
+  while (start > 0 && IDENT_CHAR.test(text[start - 1])) start -= 1;
+  return text.slice(start, endInclusive + 1);
+}
+
+function wordStartingAt(text: string, start: number): string {
+  let end = start;
+  while (end < text.length && IDENT_CHAR.test(text[end])) end += 1;
+  return text.slice(start, end);
+}
+
+function findMatchingParen(text: string, openPos: number, limit = 2048): number {
+  if (text[openPos] !== "(") return -1;
+  const maxEnd = Math.min(text.length, openPos + limit);
+  let depth = 0;
+  for (let i = openPos; i < maxEnd; i += 1) {
+    const ch = text[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isJavaMethodDeclarationAt(
+  masked: string,
+  index: number,
+  length: number,
+  name: string,
+): boolean {
+  const nextPos = skipWsForward(masked, index + length);
+  if (masked[nextPos] !== "(") return false;
+  const prev = prevNonWsIndex(masked, index);
+  if (prev < 0) return false;
+  const prevCh = masked[prev];
+  if (prevCh === "." || (prevCh === ":" && masked[prev - 1] === ":")) return false;
+
+  const closeParen = findMatchingParen(masked, nextPos);
+  if (closeParen < 0) return false;
+  const afterParen = skipWsForward(masked, closeParen + 1);
+  const afterCh = masked[afterParen] ?? "";
+  let validTail = afterCh === "{" || afterCh === ";" || afterCh === ":" || afterCh === "=";
+  if (!validTail && IDENT_CHAR.test(afterCh)) {
+    const kw = wordStartingAt(masked, afterParen);
+    validTail = kw === "throws" || kw === "default";
+  }
+  if (!validTail) return false;
+
+  if (prevCh === ">" || prevCh === "]") return true;
+  if (IDENT_CHAR.test(prevCh)) {
+    const prevWord = wordEndingAt(masked, prev);
+    return !JAVA_NON_DECL_PREV_WORDS.has(prevWord);
+  }
+  if ((prevCh === "{" || prevCh === ";" || prevCh === "}") && /^[A-Z]/.test(name)) {
+    return afterCh === "{" || (IDENT_CHAR.test(afterCh) && wordStartingAt(masked, afterParen) === "throws");
+  }
+  return false;
+}
+
+function enclosingJavaType(masked: string, absOffset: number): string | undefined {
+  const declRe = /(^|[^\w$.@])(?:class|interface|enum|record|@interface)\s+([A-Z][A-Za-z0-9_$]*)(?![\w$])/g;
+  const openStack: { name: string; depth: number }[] = [];
+  const pending: { name: string; openBrace: number }[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(masked)) !== null) {
+    const pos = m.index + m[1].length;
+    if (pos > absOffset) break;
+    const brace = masked.indexOf("{", pos);
+    if (brace >= 0 && brace <= absOffset) {
+      pending.push({ name: m[2], openBrace: brace });
+    }
+  }
+  if (pending.length === 0) return undefined;
+  let pendingIdx = 0;
+  let depth = 0;
+  for (let i = 0; i <= absOffset && i < masked.length; i += 1) {
+    const ch = masked[i];
+    if (ch === "{") {
+      depth += 1;
+      while (pendingIdx < pending.length && pending[pendingIdx].openBrace === i) {
+        openStack.push({ name: pending[pendingIdx].name, depth });
+        pendingIdx += 1;
+      }
+    } else if (ch === "}") {
+      while (openStack.length > 0 && openStack[openStack.length - 1].depth >= depth) {
+        openStack.pop();
+      }
+      if (depth > 0) depth -= 1;
+    }
+  }
+  return openStack[openStack.length - 1]?.name;
+}
+
+function inferJavaVariableType(
+  masked: string,
+  absOffset: number,
+  varName: string,
+): { typeName: string; outerType?: string } | undefined {
+  const escaped = varName.replace(/\$/g, "\\$");
+  // Match `Type varName`, `Outer.Inner varName`, `Type<A, B> varName`, `Type[] varName`
+  const declRe = new RegExp(
+    `\\b((?:[A-Z][A-Za-z0-9_$]*\\.)?[A-Z][A-Za-z0-9_$]*)(?:\\s*<[^;{}()]*>)?(?:\\s*\\[\\s*\\])*\\s+${escaped}\\b(?=\\s*(?:[=;,):]|$))`,
+    "g",
+  );
+  let beforeMatch: { typeName: string; outerType?: string } | undefined;
+  let afterMatch: { typeName: string; outerType?: string } | undefined;
+  const parseType = (raw: string) => {
+    const dot = raw.lastIndexOf(".");
+    if (dot > 0) return { outerType: raw.slice(0, dot), typeName: raw.slice(dot + 1) };
+    return { typeName: raw };
+  };
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(masked)) !== null) {
+    const candidate = parseType(m[1]);
+    if (!isJavaTypeName(candidate.typeName)) continue;
+    if (m.index < absOffset) beforeMatch = candidate;
+    else if (!afterMatch) afterMatch = candidate;
+  }
+  if (beforeMatch) return beforeMatch;
+
+  // Match `var x = new TypeName(...)`
+  const varNewRe = new RegExp(
+    `\\bvar\\s+${escaped}\\s*=\\s*new\\s+((?:[A-Z][A-Za-z0-9_$]*\\.)?[A-Z][A-Za-z0-9_$]*)\\b`,
+    "g",
+  );
+  let varNewMatch: { typeName: string; outerType?: string } | undefined;
+  while ((m = varNewRe.exec(masked)) !== null) {
+    if (m.index < absOffset) {
+      const candidate = parseType(m[1]);
+      if (isJavaTypeName(candidate.typeName)) varNewMatch = candidate;
+    }
+  }
+  return varNewMatch ?? afterMatch;
+}
+
 function buildJavaReference(
   name: string,
   javaPackage: string | undefined,
   span: { start: number; end: number },
   sourcePath: string,
   member?: string,
+  extra?: Partial<Pick<FileReference, "methodKind" | "ownerType" | "sameFileLine">>,
 ): FileReference {
   const exts = JVM_EXTS[extname(sourcePath)] ?? ["java"];
   const sourceDir = dirname(sourcePath);
-  const base = { start: span.start, end: span.end, typeName: name, exts, sourceDir, ...(member ? { member } : {}) };
+  const base: FileReference = {
+    start: span.start,
+    end: span.end,
+    query: name,
+    typeName: name,
+    exts,
+    sourceDir,
+    ...(member ? { member } : {}),
+    ...extra,
+  };
   if (javaPackage) {
     const targetPath = `${javaPackage}/${name}`;
     const jdkPath = /^javax?\//.test(`${javaPackage}/`) ? `jdk:/${targetPath}.java` : undefined;
     return { ...base, query: targetPath, targetPath, suffix: true, ...(jdkPath ? { jdkPath } : {}) };
   }
-  return { ...base, query: name };
+  return base;
 }
 
 function isJavaTypeName(name: string): boolean {
@@ -173,25 +374,76 @@ function javaReference(
   id: { start: number; end: number; text: string },
   sourcePath: string,
   lines: readonly string[],
+  lineIndex?: number,
 ): FileReference | null {
   const name = id.text;
+  const exts = JVM_EXTS[extname(sourcePath)] ?? ["java"];
+  const sourceDir = dirname(sourcePath);
+
+  const doc = getMaskedJavaDoc(lines);
+  const effectiveLineIdx =
+    lineIndex !== undefined && lineIndex >= 0 && lineIndex < lines.length
+      ? lineIndex
+      : lines.indexOf(line);
+  const lineStart = effectiveLineIdx >= 0 ? doc.lineStarts[effectiveLineIdx] : -1;
+  const absStart = lineStart >= 0 ? lineStart + id.start : -1;
+
+  // Reject tokens inside comments or string literals.
+  if (absStart >= 0) {
+    if (doc.masked.slice(absStart, absStart + name.length) !== name) return null;
+  } else {
+    const maskedLine = maskJavaSource(line);
+    if (maskedLine.slice(id.start, id.end) !== name) return null;
+  }
+
   const importMatch = JAVA_IMPORT.exec(line);
   if (importMatch) {
     const segments = importMatch[2].split(".");
     const index = segments.indexOf(name);
     if (index < 0) return null;
-    if (importMatch[1] && CONSTANT_NAME.test(name)) {
+    if (importMatch[1] && JAVA_IDENT.test(name) && index >= 2) {
       const owner = segments[index - 1];
-      if (index < 2 || !owner || !isJavaTypeName(owner)) return null;
+      if (!owner || !isJavaTypeName(owner)) return null;
       return buildJavaReference(owner, segments.slice(0, index - 1).join("/"), id, sourcePath, name);
     }
     if (!isJavaTypeName(name)) return null;
     return buildJavaReference(name, segments.slice(0, index).join("/"), id, sourcePath);
   }
+
+  if (JAVA_KEYWORDS.has(name)) return null;
+
   const imports = importIndex(lines);
+  const currentLineNum = effectiveLineIdx >= 0 ? effectiveLineIdx + 1 : -1;
+  const ownerType = absStart >= 0 ? enclosingJavaType(doc.masked, absStart) : undefined;
+
+  // 1. Method / constructor declaration -> Find Usages
+  const isDecl =
+    absStart >= 0
+      ? isJavaMethodDeclarationAt(doc.masked, absStart, name.length, name)
+      : isJavaMethodDeclarationAt(maskJavaSource(line), id.start, name.length, name);
+  if (isDecl) {
+    return {
+      start: id.start,
+      end: id.end,
+      query: name,
+      member: name,
+      methodKind: "declaration",
+      ownerType: ownerType ?? (isJavaTypeName(name) ? name : undefined),
+      exts,
+      sourceDir,
+    };
+  }
+
+  // 2. Qualified / statically-imported ALL_CAPS constants (existing behavior + same-file nested type support)
   if (CONSTANT_NAME.test(name)) {
     const qualifier = /([A-Za-z_$][\w$]*)\s*\.\s*$/.exec(line.slice(0, id.start));
     if (qualifier && isJavaTypeName(qualifier[1])) {
+      const localLine = javaDeclarationLine(doc.text, qualifier[1], name);
+      if (localLine && localLine !== currentLineNum) {
+        return buildJavaReference(qualifier[1], imports.get(qualifier[1])?.javaPackage, id, sourcePath, name, {
+          sameFileLine: localLine,
+        });
+      }
       return buildJavaReference(qualifier[1], imports.get(qualifier[1])?.javaPackage, id, sourcePath, name);
     }
     const staticOwner = imports.get(name)?.staticOwner;
@@ -200,7 +452,158 @@ function javaReference(
     }
     return null;
   }
+
+  // 3. Method calls & method references (e.g. `foo(...)`, `obj.foo(...)`, `Type.foo(...)`, `obj::foo`)
+  const prefix = line.slice(0, id.start);
+  const suffixText = line.slice(id.end);
+  const isCall = /^\s*\(/.test(suffixText);
+  const methodRefMatch = /([A-Za-z_$][\w$]*)\s*::\s*$/.exec(prefix);
+  const dotQualMatch = /([A-Za-z_$][\w$]*)\s*\.\s*$/.exec(prefix);
+  const chainedDot = !dotQualMatch && /\)\s*\.\s*$/.test(prefix);
+  const afterNew = /\bnew\s+$/.test(prefix);
+
+  if ((isCall || methodRefMatch) && !afterNew && !isJavaTypeName(name)) {
+    const qualifierName = dotQualMatch?.[1] ?? methodRefMatch?.[1];
+    if (qualifierName) {
+      if (qualifierName === "this" || qualifierName === "super") {
+        if (qualifierName === "this") {
+          const localLine = javaMethodDeclarationLine(doc.text, name, ownerType);
+          if (localLine && localLine !== currentLineNum) {
+            return {
+              start: id.start,
+              end: id.end,
+              query: name,
+              member: name,
+              methodKind: "call",
+              ownerType,
+              sameFileLine: localLine,
+              exts,
+              sourceDir,
+            };
+          }
+        }
+        return {
+          start: id.start,
+          end: id.end,
+          query: name,
+          member: name,
+          methodKind: "call",
+          ownerType,
+          exts,
+          sourceDir,
+        };
+      }
+
+      // Static call / method reference on a TypeName (e.g. `SearchDimension.fromName(...)`, `StringUtils.isBlank(...)`)
+      if (isJavaTypeName(qualifierName)) {
+        const localLine = javaDeclarationLine(doc.text, qualifierName, name);
+        if (localLine && localLine !== currentLineNum) {
+          return buildJavaReference(qualifierName, imports.get(qualifierName)?.javaPackage, id, sourcePath, name, {
+            methodKind: "call",
+            ownerType: qualifierName,
+            sameFileLine: localLine,
+          });
+        }
+        return buildJavaReference(qualifierName, imports.get(qualifierName)?.javaPackage, id, sourcePath, name, {
+          methodKind: "call",
+          ownerType: qualifierName,
+        });
+      }
+
+      // Instance call on a variable/field/param (e.g. `dimension.getDefaultMatchMode()`, `sessionSearchFilter.resolveActiveRules(...)`)
+      const inferred =
+        absStart >= 0 ? inferJavaVariableType(doc.masked, absStart, qualifierName) : undefined;
+      if (inferred) {
+        const localLine = javaDeclarationLine(doc.text, inferred.typeName, name);
+        if (localLine && localLine !== currentLineNum) {
+          return buildJavaReference(
+            inferred.typeName,
+            imports.get(inferred.typeName)?.javaPackage,
+            id,
+            sourcePath,
+            name,
+            {
+              methodKind: "call",
+              ownerType: inferred.typeName,
+              sameFileLine: localLine,
+            },
+          );
+        }
+        const targetType =
+          inferred.outerType && !imports.has(inferred.typeName) ? inferred.outerType : inferred.typeName;
+        const pkg = imports.get(targetType)?.javaPackage;
+        return buildJavaReference(targetType, pkg, id, sourcePath, name, {
+          methodKind: "call",
+          ownerType: inferred.typeName,
+        });
+      }
+
+      // Receiver type unknown -> workspace method declaration lookup
+      return {
+        start: id.start,
+        end: id.end,
+        query: name,
+        member: name,
+        methodKind: "call",
+        exts,
+        sourceDir,
+      };
+    }
+
+    if (chainedDot) {
+      return {
+        start: id.start,
+        end: id.end,
+        query: name,
+        member: name,
+        methodKind: "call",
+        exts,
+        sourceDir,
+      };
+    }
+
+    // Unqualified call `resolveActiveRules(...)` -> current file, static import, or workspace fallback
+    const localLine = javaMethodDeclarationLine(doc.text, name, ownerType);
+    if (localLine && localLine !== currentLineNum) {
+      return {
+        start: id.start,
+        end: id.end,
+        query: name,
+        member: name,
+        methodKind: "call",
+        ownerType,
+        sameFileLine: localLine,
+        exts,
+        sourceDir,
+      };
+    }
+    const staticOwner = imports.get(name)?.staticOwner;
+    if (staticOwner) {
+      return buildJavaReference(staticOwner.type, staticOwner.pkg || undefined, id, sourcePath, name, {
+        methodKind: "call",
+        ownerType: staticOwner.type,
+      });
+    }
+    return {
+      start: id.start,
+      end: id.end,
+      query: name,
+      member: name,
+      methodKind: "call",
+      ownerType,
+      exts,
+      sourceDir,
+    };
+  }
+
+  // 4. Type reference
   if (!isJavaTypeName(name)) return null;
+  const localTypeLine = javaDeclarationLine(doc.text, name);
+  if (localTypeLine && localTypeLine !== currentLineNum) {
+    return buildJavaReference(name, imports.get(name)?.javaPackage, id, sourcePath, undefined, {
+      sameFileLine: localTypeLine,
+    });
+  }
   return buildJavaReference(name, imports.get(name)?.javaPackage, id, sourcePath);
 }
 
@@ -209,6 +612,7 @@ export function referenceAt(
   offset: number,
   sourcePath: string,
   lines: readonly string[],
+  lineIndex?: number,
 ): FileReference | null {
   if (offset < 0 || offset > line.length || line.length > 2000) return null;
   const quoted = quotedSpanAt(line, offset);
@@ -218,7 +622,7 @@ export function referenceAt(
   const id = identifierAt(line, offset) ?? (offset > 0 ? identifierAt(line, offset - 1) : null);
   if (!id) return null;
   const ext = extname(sourcePath);
-  if (ext in JVM_EXTS) return javaReference(line, id, sourcePath, lines);
+  if (ext in JVM_EXTS) return javaReference(line, id, sourcePath, lines, lineIndex);
   if (SCRIPT_SOURCE_EXT.test(sourcePath)) {
     const importPath = importIndex(lines).get(id.text)?.scriptPath;
     if (importPath) return scriptImportReference(importPath, id.start, id.end, sourcePath);
@@ -506,6 +910,9 @@ export function javaDeclarationLine(text: string, typeName: string, member?: str
     if (kind === "enum" && (masked[prev] === "{" || masked[prev] === ",") && /[,;({}]/.test(next)) {
       return lineOfIndex(masked, index);
     }
+    if (next === "(" && isJavaMethodDeclarationAt(masked, index, member.length, member)) {
+      return lineOfIndex(masked, index);
+    }
     if (prev >= 0 && /[\w>\]]/.test(masked[prev]) && /[=;,]/.test(next) && !(next === "=" && masked[nextAt + 1] === "=")) {
       let start = prev;
       while (start > 0 && /[\w$]/.test(masked[start - 1])) start -= 1;
@@ -514,6 +921,51 @@ export function javaDeclarationLine(text: string, typeName: string, member?: str
     }
   }
   return lineOfIndex(masked, typeIndex);
+}
+
+/** Find a method declaration line in Java/Kotlin source, preferring `ownerType` if specified. */
+export function javaMethodDeclarationLine(
+  text: string,
+  methodName: string,
+  ownerType?: string,
+): number | undefined {
+  const masked = maskJavaSource(text);
+  if (ownerType) {
+    const escapedType = ownerType.replace(/\$/g, "\\$");
+    const typeDecl = new RegExp(`(^|[^\\w$.@])(class|interface|enum|record|@interface)\\s+${escapedType}(?![\\w$])`);
+    const foundType = typeDecl.exec(masked);
+    if (foundType) {
+      const open = masked.indexOf("{", foundType.index + foundType[1].length);
+      if (open >= 0) {
+        const pattern = new RegExp(`(^|[^\\w$.])${methodName.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+        pattern.lastIndex = open;
+        let depth = 0;
+        let scanned = open;
+        for (let m = pattern.exec(masked); m; m = pattern.exec(masked)) {
+          const idx = m.index + m[1].length;
+          for (; scanned < idx; scanned += 1) {
+            const ch = masked[scanned];
+            if (ch === "{") depth += 1;
+            else if (ch === "}") depth -= 1;
+            if (depth === 0) break;
+          }
+          if (depth === 0) break;
+          if (depth === 1 && isJavaMethodDeclarationAt(masked, idx, methodName.length, methodName)) {
+            return lineOfIndex(masked, idx);
+          }
+        }
+      }
+    }
+  }
+
+  const pattern = new RegExp(`(^|[^\\w$.])${methodName.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+  for (let m = pattern.exec(masked); m; m = pattern.exec(masked)) {
+    const idx = m.index + m[1].length;
+    if (isJavaMethodDeclarationAt(masked, idx, methodName.length, methodName)) {
+      return lineOfIndex(masked, idx);
+    }
+  }
+  return undefined;
 }
 
 interface JavaLookup {

@@ -9,7 +9,7 @@ import { newRouterConversation, respondRouter, sendRouter, setRouterEffort, setR
 import { effortOptionsFor, resolveRouterEffort } from "./effort";
 import { configure, loadOlder, pagedEntries, useRouter, type Exchange } from "./ledger";
 import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader } from "./Results";
-import { showNewer, showOlder, tailWindow, visibleRange } from "./window";
+import { shouldLoadOlderOnScroll, showNewer, showOlder, tailWindow, visibleRange, type Window } from "./window";
 
 function ModelPicker() {
   const { harness, models, efforts } = useRouter((s) => s.prefs);
@@ -101,9 +101,19 @@ function Transcript({ selected }: { selected?: Exchange }) {
   const entries = useMemo(() => pagedEntries({ entries: all, pageStart }), [all, pageStart]);
   const ref = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const prevScrollTop = useRef(0);
   const anchor = useRef<{ id: string; offset: number } | undefined>(undefined);
   const paging = useRef(false);
-  const [win, setWin] = useState(tailWindow);
+  const [winState, setWinState] = useState<{ topic: number | undefined; win: Window }>({
+    topic: topicSince,
+    win: tailWindow,
+  });
+  const win = winState.topic === topicSince ? winState.win : tailWindow;
+  const setWin = (next: Window | ((prev: Window) => Window)) =>
+    setWinState((curr) => {
+      const base = curr.topic === topicSince ? curr.win : tailWindow;
+      return { topic: topicSince, win: typeof next === "function" ? next(base) : next };
+    });
   const [scrollable, setScrollable] = useState(true);
   const ids = useMemo(() => entries.map((e) => e.id), [entries]);
   const floorOf = (rows: Exchange[]) => {
@@ -114,7 +124,6 @@ function Transcript({ selected }: { selected?: Exchange }) {
   const { from, to } = visibleRange(ids, win, floorOf(entries));
   const rows = entries.slice(from, to);
   const tail = entries.at(-1)?.id;
-  useEffect(() => setWin(tailWindow), [topicSince]);
   const remember = () => {
     const el = ref.current;
     if (!el) return;
@@ -131,20 +140,27 @@ function Transcript({ selected }: { selected?: Exchange }) {
     anchor.current = undefined;
     if (!el || !kept) return;
     const node = [...el.querySelectorAll<HTMLElement>("[data-row]")].find((n) => n.dataset.row === kept.id);
-    if (node) el.scrollTop = node.offsetTop - kept.offset;
+    if (node) {
+      el.scrollTop = node.offsetTop - kept.offset;
+      prevScrollTop.current = el.scrollTop;
+    }
   }, [win]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
     el.scrollTop = selected ? 0 : el.scrollHeight;
+    prevScrollTop.current = el.scrollTop;
     follow.current = true;
     setWin(tailWindow);
-  }, [report, tail]);
+  }, [report, tail, topicSince]);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (el && follow.current && !selected) el.scrollTop = el.scrollHeight;
+    if (el && follow.current && !selected) {
+      el.scrollTop = el.scrollHeight;
+      prevScrollTop.current = el.scrollTop;
+    }
     if (el) setScrollable(el.scrollHeight > el.clientHeight + 1);
-  }, [entries, activity, selected, win]);
+  }, [entries, activity, selected, win, topicSince]);
   const older = async () => {
     if (paging.current || selected) return;
     paging.current = true;
@@ -174,14 +190,28 @@ function Transcript({ selected }: { selected?: Exchange }) {
       aria-label={selected ? "任务汇报" : "Router 对话"}
       onWheel={(e) => {
         const el = e.currentTarget;
-        if (e.deltaY < 0 && el.scrollHeight <= el.clientHeight + 1 && hasEarlier) void older();
+        if (e.deltaY < 0 && (el.scrollHeight <= el.clientHeight + 1 || el.scrollTop <= 1) && hasEarlier) void older();
       }}
       onScroll={(e) => {
         const el = e.currentTarget;
-        follow.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 45;
+        const prev = prevScrollTop.current;
+        prevScrollTop.current = el.scrollTop;
+        const canScroll = el.scrollHeight > el.clientHeight + 1;
+        follow.current = !canScroll || el.scrollTop + el.clientHeight >= el.scrollHeight - 45;
         if (selected) return;
-        if (el.scrollTop <= 40 && hasEarlier) void older();
-        else if (follow.current && to < ids.length) newer();
+        if (
+          shouldLoadOlderOnScroll({
+            scrollTop: el.scrollTop,
+            prevScrollTop: prev,
+            scrollHeight: el.scrollHeight,
+            clientHeight: el.clientHeight,
+            hasEarlier,
+          })
+        ) {
+          void older();
+        } else if (canScroll && follow.current && to < ids.length) {
+          newer();
+        }
       }}
       className={
         "relative min-h-0 space-y-5 overflow-y-auto overscroll-contain px-4 pb-4 pt-1 text-[13.5px] leading-[1.65] " +

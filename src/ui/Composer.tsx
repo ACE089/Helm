@@ -547,7 +547,7 @@ function QueuedPromptsDock({
             return (
               <div
                 key={`injected-${idx}-${prompt.slice(0, 24)}`}
-                className="flex items-center gap-2 px-3.5 py-2 text-[12.5px]"
+                className="flex items-center gap-2 px-3.5 py-2 text-ui-sm"
               >
                 <span className="spinner !h-3 !w-3 shrink-0" aria-hidden="true" />
                 <span className="shrink-0 font-medium text-muted">已发送，等待当前步骤生效：</span>
@@ -573,13 +573,13 @@ function QueuedPromptsDock({
             }`}
           >
             <div className="flex min-w-0 items-center gap-2">
-              <span className="shrink-0 text-[13px] font-medium leading-none text-ink">
+              <span className="shrink-0 text-ui font-medium leading-none text-ink">
                 排队消息
               </span>
-              <span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-active/80 px-1.5 font-mono text-[11px] font-medium leading-none text-ink/75">
+              <span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-active/80 px-1.5 text-code-sm font-medium leading-none text-ink/75">
                 {queuedPrompts.length}
               </span>
-              <span className="truncate text-[12px] text-muted">{helperText}</span>
+              <span className="truncate text-ui-sm text-muted">{helperText}</span>
             </div>
             <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors group-hover:bg-hover group-hover:text-ink">
               <IconChevronDown
@@ -821,7 +821,7 @@ function UnifiedModelEffortPill({
       >
         <span className="truncate font-normal text-ink">{modelLabel}</span>
         {effortLabel && (
-          <span className="shrink-0 rounded-[5px] bg-hover px-1.5 py-px text-[11px] font-medium leading-[15px] text-muted">
+          <span className="shrink-0 rounded-[5px] bg-hover px-1.5 py-px text-ui-xs font-medium leading-[15px] text-muted">
             {effortLabel}
           </span>
         )}
@@ -859,7 +859,7 @@ function UnifiedModelEffortPill({
                     <IconChevronRight size={14} className="rotate-180" />
                   </button>
                 )}
-                <span className="px-1 text-[12px] font-medium text-muted">选择模型</span>
+                <span className="px-1 text-ui-sm font-medium text-muted">选择模型</span>
               </div>
               <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
                 {modelOptions.map((item) => {
@@ -881,11 +881,11 @@ function UnifiedModelEffortPill({
                       }`}
                     >
                       <div className="min-w-0 flex-1">
-                        <div className={`truncate text-[13px] ${active ? "font-medium text-ink" : "font-normal text-ink/90"}`}>
+                        <div className={`truncate text-ui ${active ? "font-medium text-ink" : "font-normal text-ink/90"}`}>
                           {item.label}
                         </div>
                         {item.description && (
-                          <div className="truncate text-[11px] text-muted">
+                          <div className="truncate text-ui-xs text-muted">
                             {item.description}
                           </div>
                         )}
@@ -1938,7 +1938,7 @@ export function Composer({
     >
       {/* Guard locked strip */}
       {!canLaunch && (
-        <div className="flex items-center justify-between gap-3 rounded-[12px] border border-warn/35 bg-warn/10 px-3.5 py-2 text-[12.5px]">
+        <div className="flex items-center justify-between gap-3 rounded-[12px] border border-warn/30 bg-warn-soft px-3.5 py-2 text-ui-sm">
           <div className="flex min-w-0 items-center gap-2 text-warn">
             <span className="h-2 w-2 shrink-0 rounded-full bg-warn" />
             <span className="truncate">{lockReason}</span>
@@ -1948,7 +1948,7 @@ export function Composer({
               type="button"
               disabled={detectingHarnesses}
               onClick={() => void useApp.getState().refreshEnvironments()}
-              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-60"
+              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-60"
             >
               {detectingHarnesses ? t("rescanning") : t("rescan")}
             </button>
@@ -1956,7 +1956,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => showToast(error.message ?? String(error), "warn"))}
-              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
             >
               打开 ClaudeGuard
             </button>
@@ -1964,7 +1964,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
-              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
             >
               打开 Claude 设置
             </button>
@@ -1992,14 +1992,14 @@ export function Composer({
           type="button"
           onClick={handleAcceptSuggestion}
           title={canLaunch ? "点击直接发送，或在空输入框按 Tab 填入编辑" : "点击填入输入框"}
-          className="group flex w-full items-center gap-2 rounded-[10px] border border-line bg-surface/75 px-3 py-1.5 text-left text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover"
+          className="group flex w-full items-center gap-2 rounded-[10px] border border-line bg-surface/75 px-3 py-1.5 text-left text-ui-sm transition-colors hover:border-line-strong hover:bg-hover"
         >
           <IconSparkles size={13} className="shrink-0 text-blue" />
           <span className="shrink-0 font-medium text-muted">建议：</span>
           <span className="min-w-0 flex-1 truncate text-ink/90 group-hover:text-ink">
             {tab.chat.promptSuggestion}
           </span>
-          <span className="shrink-0 rounded border border-line bg-canvas px-1.5 py-px font-mono text-[10.5px] text-subtle">
+          <span className="shrink-0 rounded border border-line bg-canvas px-1.5 py-px text-code-sm text-subtle">
             Tab 填入
           </span>
         </button>
@@ -2011,7 +2011,7 @@ export function Composer({
           {trigger.kind === "at" ? (
             <>
               {atSuggestions.some((s) => s.kind === "attachment") && (
-                <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-muted">
+                <div className="px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
                   当前附件
                 </div>
               )}
@@ -2023,7 +2023,7 @@ export function Composer({
                 return (
                   <div key={item.key}>
                     {isFirstProjectFile && (
-                      <div className="mt-1 px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-muted">
+                      <div className="mt-1 px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
                         项目文件
                       </div>
                     )}
@@ -2042,13 +2042,13 @@ export function Composer({
                           <IconFile size={14} />
                         )}
                       </span>
-                      <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">
+                      <span className="min-w-0 flex-1 truncate font-mono text-ui-sm">
                         {item.kind === "attachment"
                           ? attachmentDisplayLabel(item.attachment)
                           : item.relPath}
                       </span>
                       {item.kind === "attachment" && item.attachment.path && (
-                        <span className="max-w-[160px] truncate text-[11px] text-subtle">
+                        <span className="max-w-[160px] truncate text-ui-xs text-subtle">
                           {item.attachment.name}
                         </span>
                       )}
@@ -2059,7 +2059,7 @@ export function Composer({
             </>
           ) : (
             <>
-              <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-muted">
+              <div className="px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
                 命令与技能
               </div>
               {slashSuggestions.map((item, index) => {
@@ -2076,15 +2076,15 @@ export function Composer({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
-                        <span className="font-mono text-[12.5px] font-medium text-ink">
+                        <span className="font-mono text-ui-sm font-medium text-ink">
                           /{item.name}
                         </span>
-                        <span className="rounded bg-surface px-1.5 py-0.2 text-[10.5px] text-muted">
+                        <span className="rounded bg-surface px-1.5 py-0.2 text-ui-xs text-muted">
                           {item.badge}
                         </span>
                       </div>
                       {item.description && (
-                        <div className="truncate text-[11.5px] text-muted">{item.description}</div>
+                        <div className="truncate text-ui-xs text-muted">{item.description}</div>
                       )}
                     </div>
                   </button>
@@ -2183,11 +2183,11 @@ export function Composer({
                     >
                       <IconFile size={15} className="shrink-0 text-muted" />
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-[12.5px] font-medium leading-tight text-ink">
+                        <div className="truncate text-ui-sm font-medium leading-tight text-ink">
                           {att.name}
                         </div>
                         {sizeText && (
-                          <div className="font-mono text-[10.5px] leading-tight text-muted">
+                          <div className="text-code-sm leading-tight text-muted">
                             {sizeText}
                           </div>
                         )}
@@ -2292,7 +2292,7 @@ export function Composer({
             onPaste={onPaste}
             onMouseOver={handleEditorMouseOver}
             onMouseOut={handleEditorMouseOut}
-            className="max-h-[240px] min-h-[24px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-[15px] leading-[1.6] text-ink outline-none"
+            className="max-h-[240px] min-h-[24px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-prose leading-[1.6] text-ink outline-none"
           />
         </div>
 
@@ -2349,8 +2349,8 @@ export function Composer({
                       >
                         <IconPaperclip size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">文件</div>
-                          <div className="text-[11.5px] text-muted">上传文件或图片</div>
+                          <div className="text-ui font-medium text-ink">文件</div>
+                          <div className="text-ui-xs text-muted">上传文件或图片</div>
                         </div>
                       </button>
 
@@ -2366,10 +2366,10 @@ export function Composer({
                       >
                         <IconSparkles size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">Skills</div>
-                          <div className="text-[11.5px] text-muted">选择技能</div>
+                          <div className="text-ui font-medium text-ink">Skills</div>
+                          <div className="text-ui-xs text-muted">选择技能</div>
                         </div>
-                        <span className="rounded-full bg-surface px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                        <span className="rounded-full bg-surface px-1.5 py-0.5 text-code-sm text-muted">
                           {extensions?.skills.length ?? 0}
                         </span>
                         <IconChevronRight size={14} className="shrink-0 text-muted" />
@@ -2385,10 +2385,10 @@ export function Composer({
                       >
                         <IconPuzzle size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">插件</div>
-                          <div className="text-[11.5px] text-muted">已安装插件与命令</div>
+                          <div className="text-ui font-medium text-ink">插件</div>
+                          <div className="text-ui-xs text-muted">已安装插件与命令</div>
                         </div>
-                        <span className="rounded-full bg-surface px-1.5 py-0.5 font-mono text-[11px] text-muted">
+                        <span className="rounded-full bg-surface px-1.5 py-0.5 text-code-sm text-muted">
                           {plugins.length}
                         </span>
                         <IconChevronRight size={14} className="shrink-0 text-muted" />
@@ -2410,8 +2410,8 @@ export function Composer({
                           className={`shrink-0 ${modeValue === "plan" ? "text-blue" : "text-muted"}`}
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">计划</div>
-                          <div className="text-[11.5px] text-muted">启用计划模式</div>
+                          <div className="text-ui font-medium text-ink">计划</div>
+                          <div className="text-ui-xs text-muted">启用计划模式</div>
                         </div>
                         {modeValue === "plan" && (
                           <IconCheckCircle size={15} className="shrink-0 text-blue" />
@@ -2429,8 +2429,8 @@ export function Composer({
                       >
                         <IconSideChat size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-[13px] font-medium text-ink">侧边聊天</div>
-                          <div className="text-[11.5px] text-muted">/btw 不污染主上下文</div>
+                          <div className="text-ui font-medium text-ink">侧边聊天</div>
+                          <div className="text-ui-xs text-muted">/btw 不污染主上下文</div>
                         </div>
                       </button>
                     </div>
@@ -2447,9 +2447,9 @@ export function Composer({
                         >
                           <IconChevronRight size={14} className="rotate-180" />
                         </button>
-                        <span className="text-[13px] font-medium text-ink">Skills</span>
+                        <span className="text-ui font-medium text-ink">Skills</span>
                       </div>
-                      <div className="flex items-center gap-2 rounded-lg border border-line bg-canvas/80 px-2.5 py-1.5">
+                      <div className="flex items-center gap-2 rounded-lg border border-line-default bg-canvas/80 px-2.5 py-1.5">
                         <IconSearch size={13} className="shrink-0 text-muted" />
                         <input
                           type="text"
@@ -2457,12 +2457,12 @@ export function Composer({
                           onChange={(e) => setSkillQuery(e.target.value)}
                           placeholder="搜索技能..."
                           autoFocus
-                          className="w-full bg-transparent text-[12.5px] text-ink outline-none placeholder:text-subtle"
+                          className="w-full bg-transparent text-ui-sm text-ink outline-none placeholder:text-subtle"
                         />
                       </div>
                       <div className="max-h-[250px] overflow-y-auto">
                         {filteredSkills.length === 0 ? (
-                          <div className="px-2.5 py-4 text-center text-[12px] text-muted">
+                          <div className="px-2.5 py-4 text-center text-ui-sm text-muted">
                             暂无匹配的技能
                           </div>
                         ) : (
@@ -2474,18 +2474,18 @@ export function Composer({
                               className="flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
                             >
                               <div className="flex items-center justify-between gap-2">
-                                <span className="truncate font-mono text-[12.5px] font-medium text-ink">
+                                <span className="truncate font-mono text-ui-sm font-medium text-ink">
                                   /{skill.slug}
                                 </span>
-                                <span className="shrink-0 rounded bg-surface px-1.5 py-0.2 text-[10.5px] text-muted">
+                                <span className="shrink-0 rounded bg-surface px-1.5 py-0.2 text-ui-xs text-muted">
                                   {SCOPE_LABELS[skill.scope] ?? skill.scope}
                                 </span>
                               </div>
                               {skill.name && skill.name !== skill.slug && (
-                                <div className="truncate text-[11.5px] text-ink/80">{skill.name}</div>
+                                <div className="truncate text-ui-xs text-ink/80">{skill.name}</div>
                               )}
                               {skill.description && (
-                                <div className="line-clamp-2 text-[11.5px] leading-snug text-muted">
+                                <div className="line-clamp-2 text-ui-xs leading-snug text-muted">
                                   {skill.description}
                                 </div>
                               )}
@@ -2507,11 +2507,11 @@ export function Composer({
                         >
                           <IconChevronRight size={14} className="rotate-180" />
                         </button>
-                        <span className="text-[13px] font-medium text-ink">插件与命令</span>
+                        <span className="text-ui font-medium text-ink">插件与命令</span>
                       </div>
                       <div className="max-h-[280px] space-y-1.5 overflow-y-auto pr-0.5">
                         {plugins.length === 0 ? (
-                          <div className="px-2.5 py-4 text-center text-[12px] text-muted">
+                          <div className="px-2.5 py-4 text-center text-ui-sm text-muted">
                             暂未安装插件
                           </div>
                         ) : (
@@ -2521,20 +2521,20 @@ export function Composer({
                               className="rounded-lg border border-line bg-surface/60 p-2.5"
                             >
                               <div className="flex items-center justify-between gap-2">
-                                <span className="truncate text-[12.5px] font-medium text-ink">
+                                <span className="truncate text-ui-sm font-medium text-ink">
                                   {plugin.name}
                                 </span>
                                 <div className="flex shrink-0 items-center gap-1">
-                                  <span className="rounded bg-surface-elevated px-1.5 py-0.2 font-mono text-[10px] text-muted">
+                                  <span className="rounded bg-surface-elevated px-1.5 py-0.2 text-code-sm text-muted">
                                     v{plugin.version}
                                   </span>
-                                  <span className="rounded bg-surface-elevated px-1.5 py-0.2 text-[10px] text-muted">
+                                  <span className="rounded bg-surface-elevated px-1.5 py-0.2 text-ui-xs text-muted">
                                     {SCOPE_LABELS[plugin.scope] ?? plugin.scope}
                                   </span>
                                 </div>
                               </div>
                               {plugin.description && (
-                                <div className="mt-1 line-clamp-2 text-[11.5px] leading-snug text-muted">
+                                <div className="mt-1 line-clamp-2 text-ui-xs leading-snug text-muted">
                                   {plugin.description}
                                 </div>
                               )}
@@ -2546,7 +2546,7 @@ export function Composer({
                                       type="button"
                                       title={cmd.description}
                                       onClick={() => insertSlashCommandFromMenu(cmd.invocation)}
-                                      className="rounded-md border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[11px] text-ink transition-colors hover:bg-hover"
+                                      className="rounded-md border border-line bg-surface-elevated px-1.5 py-0.5 text-code-sm text-ink transition-colors hover:bg-hover"
                                     >
                                       {cmd.invocation.startsWith("/")
                                         ? cmd.invocation
@@ -2559,7 +2559,7 @@ export function Composer({
                                       type="button"
                                       title={skill.description}
                                       onClick={() => insertSlashCommandFromMenu(skill.slug)}
-                                      className="rounded-md border border-line bg-surface-elevated px-1.5 py-0.5 font-mono text-[11px] text-blue transition-colors hover:bg-blue-soft"
+                                      className="rounded-md border border-line bg-surface-elevated px-1.5 py-0.5 text-code-sm text-blue transition-colors hover:bg-blue-soft"
                                     >
                                       /{skill.slug}
                                     </button>
@@ -2613,7 +2613,7 @@ export function Composer({
                   }}
                 />
               );
-            })() : selectOptions.length === 0 ? <span className="text-[12px] text-subtle">首次发送后可选择模型与模式</span> : tab.harness === "antigravity" ? <span className="text-[12px] text-subtle">首次发送后可选择模式</span> : null) : (
+            })() : selectOptions.length === 0 ? <span className="text-ui-sm text-subtle">首次发送后可选择模型与模式</span> : tab.harness === "antigravity" ? <span className="text-ui-sm text-subtle">首次发送后可选择模式</span> : null) : (
             <PillMenu
               icon={<PermissionModeIcon mode={modeValue} size={14} />}
               label={modeLabel}
@@ -2780,7 +2780,7 @@ export function Composer({
                       ? "加入排队 (Enter)"
                       : "发送 (Enter)"
                 }
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:active:scale-100"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[background-color,color,opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
               >
                 <IconSend size={15} />
               </button>

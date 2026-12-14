@@ -111,7 +111,7 @@ export async function openReference(ref:Reference, review?:string) {
     const t = live.tabs[id];
     if (live.activeTabId!==id || live.tasksOpen || !t) return;
     if (t.chat.status!=="starting" && !t.chat.acp?.replay && !t.task?.restored) {
-      if (t.chat.truncatedHistory || t.chat.items.filter(i=>i.kind==="user" && !i.codexInlineReply).length<=ref.turnIndex)
+      if (t.chat.truncatedHistory || t.chat.items.filter(i=>i.kind==="user" && !i.inlineReply).length<=ref.turnIndex)
         return state.showToast("已打开会话，无法定位原轮次","info");
       await state.jumpToChatTurn({tabId:id,sessionKey:t.chat.sessionId||id,turnIndex:ref.turnIndex});
       return;
@@ -178,7 +178,7 @@ function matchBody(tab:TabState, q:string) {
   let turnIndex = -1;
   let last;
   for(const item of tab.chat.items) {
-    if (item.kind==="user" && !item.codexInlineReply) turnIndex++;
+    if (item.kind==="user" && !item.inlineReply) turnIndex++;
     if (item.kind!=="user" && item.kind!=="assistant") continue;
     const text = item.kind==="user" ? item.text :
       item.blocks.flatMap(b=>b.kind==="text"?[b.text]:[]).join(" ");

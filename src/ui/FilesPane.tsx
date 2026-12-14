@@ -23,23 +23,22 @@ import {
 } from "./Icons";
 import { Markdown } from "./Markdown";
 import { FilePicker } from "./FilePicker";
+import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
 import {
-  caretOffsetAt,
   clearHighlight,
   clearJavaLookups,
   findMatches,
-  javaDeclarationLine,
-  lookupJavaFiles,
-  matchingFiles,
   paintHighlight,
-  plainOffsetInElement,
-  referenceAt,
   textRangeInElement,
-  type FileReference,
 } from "./file-navigation";
 import { takeFile } from "./file-preload";
 import { matchShortcut } from "./shortcuts";
-import { highlightCodeLines, resolveHighlightLanguage } from "./syntax-highlight";
+import {
+  highlightCodeLines,
+  highlightContainerClass,
+  resolveHighlightLanguage,
+} from "./syntax-highlight";
+import { useCodeNavigation } from "./use-code-navigation";
 
 export interface HighlightRange {
   start: number;
@@ -529,7 +528,7 @@ export function FileTreePanel({
       )}
 
       {/* Header + Toolbar */}
-      <div className="shrink-0 border-b border-line/70 px-2.5 py-2">
+      <div className="shrink-0 border-b border-line bg-canvas px-2.5 py-2">
         <div className="flex items-center justify-between gap-2">
           <button
             type="button"
@@ -540,7 +539,7 @@ export function FileTreePanel({
                 : "按名称降序（Z-A），点击切换升序"
             }
             aria-label="切换文件排序"
-            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ui-sm font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <span>名称</span>
             <IconChevronDown
@@ -620,7 +619,7 @@ export function FileTreePanel({
             }}
             placeholder="搜索文件"
             aria-label="搜索文件"
-            className="h-7 w-full rounded-md border border-line bg-surface-2 pl-7 pr-6 text-[12px] text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
+            className="h-7 w-full rounded-md border border-line-default bg-surface-2 pl-7 pr-6 text-ui-sm text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
           />
           {searchQuery && (
             <button
@@ -692,12 +691,12 @@ export function FileTreePanel({
                   >
                     <FileEntryIcon entry={entry} />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate font-mono text-[12px] font-medium text-ink">
+                      <div className="truncate text-ui font-medium text-ink">
                         {formatted.fileName}
                       </div>
                       {formatted.compactDir && (
                         <div
-                          className="truncate font-mono text-[10.5px] text-subtle"
+                          className="truncate font-mono text-code-sm text-subtle"
                           title={formatted.fullDir}
                         >
                           {formatted.compactDir}
@@ -705,7 +704,7 @@ export function FileTreePanel({
                       )}
                     </div>
                     {sizeLabel && (
-                      <span className="shrink-0 font-mono text-[10.5px] text-subtle">
+                      <span className="shrink-0 text-code-sm text-subtle">
                         {sizeLabel}
                       </span>
                     )}
@@ -797,7 +796,7 @@ export function FileTreePanel({
                     ) : null}
                   </span>
                   <FileEntryIcon entry={entry} expanded={isExpanded} />
-                  <span className="min-w-0 flex-1 truncate text-[12.5px]">
+                  <span className="min-w-0 flex-1 truncate text-ui">
                     {entry.name}
                   </span>
                 </button>
@@ -829,6 +828,7 @@ export interface FileViewerPanelProps {
   onToggleMarkdownPreview: (preview: boolean) => void;
   onCopyPath: () => void;
   onSelectLine?: (line: number) => void;
+  onJumpToLine?: (line: number) => void;
   onRetry?: () => void;
 }
 
@@ -851,6 +851,7 @@ export function FileViewerPanel({
   onToggleMarkdownPreview,
   onCopyPath,
   onSelectLine,
+  onJumpToLine,
   onRetry,
 }: FileViewerPanelProps) {
   const codeContainerRef = useRef<HTMLDivElement>(null);
@@ -861,10 +862,6 @@ export function FileViewerPanel({
   const [findQuery, setFindQuery] = useState("");
   const [findIndex, setFindIndex] = useState(0);
   const deferredFindQuery = useDeferredValue(findQuery);
-  const [picker, setPicker] = useState<{ entries: WorkspaceFileEntry[]; ref: FileReference } | null>(null);
-  const refHoverRef = useRef<{ line: number; start: number; rects: DOMRect[] } | null>(null);
-  const navSeqRef = useRef(0);
-  const livePathRef = useRef<string | null>(null);
   const displayPath = fileContent?.path ?? selectedPath ?? "";
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
   const isMarkdown = fileContent ? isMarkdownFile(fileContent) : false;
@@ -900,7 +897,6 @@ export function FileViewerPanel({
   }, [highlightLines, fileContent, selectedPath, isMarkdown, markdownPreview]);
 
   const textPath = fileContent?.path ?? null;
-  livePathRef.current = textPath;
   const language = fileContent ? resolveHighlightLanguage(fileContent.language, fileContent.path) : null;
   const canFind = Boolean(
     fileContent && fileContent.content !== null && !fileContent.isBinary && codeLines.length > 0,
@@ -911,28 +907,43 @@ export function FileViewerPanel({
   );
   const activeFindIndex = matches.count === 0 ? 0 : Math.min(findIndex, matches.count - 1);
 
-  const clearReferenceHover = useCallback(() => {
-    refHoverRef.current = null;
-    clearHighlight("helm-ref");
-    if (codeContainerRef.current) codeContainerRef.current.style.cursor = "";
-  }, []);
+  const resolveLineContext = useCallback(
+    (lineEl: HTMLElement) => {
+      const lineNumber = Number(lineEl.dataset.codeLine);
+      const lineIndex = lineNumber - 1;
+      const line = codeLines[lineIndex];
+      if (line === undefined) return null;
+      return { line, lines: codeLines, lineIndex, lineNumber };
+    },
+    [codeLines],
+  );
+
+  const {
+    filePicker,
+    setFilePicker,
+    symbolPicker,
+    setSymbolPicker,
+    clearReferenceHover,
+    handleCodeMouseMove,
+    handleCodeMouseDown,
+    handleCodeClick,
+    chooseFileEntry,
+    openSymbolMatch,
+  } = useCodeNavigation({
+    cwd,
+    tabId,
+    sourcePath: textPath,
+    active,
+    containerRef: codeContainerRef,
+    lineSelector: "[data-code-line]",
+    resolveLineContext,
+    onJumpSameFileLine: onJumpToLine ?? onSelectLine,
+  });
 
   useEffect(() => {
     setFindOpen(false);
     setFindIndex(0);
-    setPicker(null);
-    navSeqRef.current += 1;
-    clearReferenceHover();
-  }, [textPath, clearReferenceHover]);
-
-  useEffect(() => clearReferenceHover, [clearReferenceHover]);
-
-  useEffect(
-    () => () => {
-      navSeqRef.current += 1;
-    },
-    [active, cwd, tabId, textPath, selectedPath],
-  );
+  }, [textPath]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1004,171 +1015,6 @@ export function FileViewerPanel({
     [activeFindIndex, matches.count],
   );
 
-  const referenceFromPointer = useCallback(
-    (event: React.MouseEvent): { ref: FileReference; lineEl: HTMLElement; lineIndex: number } | null => {
-      if (!fileContent || !(IS_MAC ? event.metaKey : event.ctrlKey)) return null;
-      const lineEl = (event.target as Element).closest<HTMLElement>("[data-code-line]");
-      if (!lineEl) return null;
-      const lineIndex = Number(lineEl.dataset.codeLine) - 1;
-      const line = codeLines[lineIndex];
-      if (line === undefined) return null;
-      const caret = caretOffsetAt(event.clientX, event.clientY);
-      const offset = caret ? plainOffsetInElement(lineEl, caret.node, caret.offset) : null;
-      if (offset === null) return null;
-      const ref = referenceAt(line, offset, fileContent.path, codeLines);
-      if (!ref) return null;
-      const range = textRangeInElement(lineEl, ref.start, ref.end);
-      if (!range) return null;
-      const inside = Array.from(range.getClientRects()).some(
-        (rect) =>
-          event.clientX >= rect.left - 1 &&
-          event.clientX <= rect.right + 1 &&
-          event.clientY >= rect.top - 1 &&
-          event.clientY <= rect.bottom + 1,
-      );
-      return inside ? { ref, lineEl, lineIndex } : null;
-    },
-    [codeLines, fileContent],
-  );
-
-  const handleCodeMouseMove = useCallback(
-    (event: React.MouseEvent) => {
-      const cached = refHoverRef.current;
-      if (
-        cached &&
-        (IS_MAC ? event.metaKey : event.ctrlKey) &&
-        cached.rects.some(
-          (rect) =>
-            event.clientX >= rect.left - 1 &&
-            event.clientX <= rect.right + 1 &&
-            event.clientY >= rect.top - 1 &&
-            event.clientY <= rect.bottom + 1,
-        )
-      ) {
-        return;
-      }
-      const hit = referenceFromPointer(event);
-      if (!hit) {
-        if (refHoverRef.current) clearReferenceHover();
-        return;
-      }
-      const prev = refHoverRef.current;
-      if (prev && prev.line === hit.lineIndex && prev.start === hit.ref.start) return;
-      const range = textRangeInElement(hit.lineEl, hit.ref.start, hit.ref.end);
-      if (!range) return;
-      refHoverRef.current = { line: hit.lineIndex, start: hit.ref.start, rects: Array.from(range.getClientRects()) };
-      paintHighlight("helm-ref", [range]);
-      if (codeContainerRef.current) codeContainerRef.current.style.cursor = "pointer";
-    },
-    [clearReferenceHover, referenceFromPointer],
-  );
-
-  const handleCodeMouseDown = useCallback(
-    (event: React.MouseEvent) => {
-      if (event.button !== 0) return;
-      if (referenceFromPointer(event)) event.preventDefault();
-    },
-    [referenceFromPointer],
-  );
-
-  const isNavigationCurrent = useCallback(
-    (seq: number, sourcePath: string) => {
-      if (navSeqRef.current !== seq || livePathRef.current !== sourcePath || !cwd || !tabId) return false;
-      const state = useApp.getState();
-      if (state.activeTabId !== tabId || state.tabs[tabId]?.cwd !== cwd) return false;
-      if (state.settingsOpen || state.tasksOpen) return false;
-      return !document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]');
-    },
-    [cwd, tabId],
-  );
-
-  const openTarget = useCallback(
-    async (path: string, ref: FileReference, seq: number, sourcePath: string) => {
-      if (!cwd || !tabId) return;
-      try {
-        const data = await bridge.readWorkspaceFile(cwd, path);
-        if (!isNavigationCurrent(seq, sourcePath)) return;
-        const line =
-          ref.typeName && data.content != null
-            ? javaDeclarationLine(data.content, ref.typeName, ref.member)
-            : undefined;
-        void useApp.getState().openFileInWorkbench(path, {
-          tabId,
-          knownRelative: true,
-          newTab: true,
-          preloaded: data,
-          ...(line ? { line } : {}),
-        });
-      } catch (err) {
-        if (navSeqRef.current === seq) {
-          useApp.getState().showToast(`打开失败：${formatError(err)}`, "error");
-        }
-      }
-    },
-    [cwd, isNavigationCurrent, tabId],
-  );
-
-  const handleCodeClick = useCallback(
-    (event: React.MouseEvent) => {
-      if (event.button !== 0 || !cwd || !tabId || !textPath) return;
-      const hit = referenceFromPointer(event);
-      if (!hit) return;
-      event.preventDefault();
-      event.stopPropagation();
-      clearReferenceHover();
-      const seq = ++navSeqRef.current;
-      const sourcePath = textPath;
-      const ref = hit.ref;
-      if (codeContainerRef.current) codeContainerRef.current.style.cursor = "progress";
-      const done = () => {
-        if (navSeqRef.current === seq && codeContainerRef.current) codeContainerRef.current.style.cursor = "";
-      };
-      const resolve = async () => {
-        if (ref.jdkPath && !ref.jdkPath.startsWith("jdk:/javax/")) {
-          await openTarget(ref.jdkPath, ref, seq, sourcePath);
-          return;
-        }
-        const hidden = ref.query.split("/").some((seg) => seg.startsWith("."));
-        const exactJava = Boolean(ref.typeName) && /\.(?:java|kt|kts)$/i.test(sourcePath);
-        const entries = exactJava
-          ? await lookupJavaFiles(cwd, ref.query, () => bridge.searchWorkspaceFiles(cwd, ref.query, hidden, true))
-          : await bridge.searchWorkspaceFiles(cwd, ref.query, hidden);
-        if (!isNavigationCurrent(seq, sourcePath)) return;
-        const found = matchingFiles(ref, entries);
-        if (found.length === 1) {
-          await openTarget(found[0].path, ref, seq, sourcePath);
-        } else if (found.length > 1) {
-          setPicker({ entries: found, ref });
-        } else if (ref.jdkPath) {
-          await openTarget(ref.jdkPath, ref, seq, sourcePath);
-        } else {
-          const label = ref.typeName ?? ref.query.split("/").pop() ?? ref.query;
-          useApp.getState().showToast(`工作区中未找到：${label}`, "warn");
-        }
-      };
-      resolve()
-        .catch((err: unknown) => {
-          if (navSeqRef.current === seq) {
-            useApp.getState().showToast(`跳转失败：${formatError(err)}`, "error");
-          }
-        })
-        .finally(done);
-    },
-    [clearReferenceHover, cwd, isNavigationCurrent, openTarget, referenceFromPointer, tabId, textPath],
-  );
-
-  useEffect(() => {
-    const onRelease = (event: KeyboardEvent) => {
-      if (event.key === "Meta" || event.key === "Control") clearReferenceHover();
-    };
-    window.addEventListener("keyup", onRelease);
-    window.addEventListener("blur", clearReferenceHover);
-    return () => {
-      window.removeEventListener("keyup", onRelease);
-      window.removeEventListener("blur", clearReferenceHover);
-    };
-  }, [clearReferenceHover]);
-
   const gutterDigits = Math.max(2, String(codeLines.length).length);
   const gutterWidthClass =
     gutterDigits >= 5 ? "w-14" : gutterDigits === 4 ? "w-12" : "w-10";
@@ -1198,7 +1044,7 @@ export function FileViewerPanel({
               type="button"
               onClick={() => onSelectLine?.(lineNumber)}
               title={`第 ${lineNumber} 行`}
-              className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-[11px] tabular-nums transition-colors hover:text-ink ${
+              className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-code-sm transition-colors hover:text-ink ${
                 isHighlighted
                   ? "bg-blue-soft/40 font-medium text-blue"
                   : "bg-canvas text-subtle"
@@ -1248,7 +1094,7 @@ export function FileViewerPanel({
   return (
     <div ref={viewerRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Sticky File Header */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line/80 bg-surface/50 px-3 py-2">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-canvas px-3 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           {onToggleTree && (
             <button
@@ -1264,7 +1110,7 @@ export function FileViewerPanel({
           )}
 
           <div
-            className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden font-mono text-[12px]"
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden font-mono text-ui-sm"
             title={displayPath}
           >
             {breadcrumbs.dirs.length > 0 && (
@@ -1287,7 +1133,7 @@ export function FileViewerPanel({
 
         <div className="flex shrink-0 items-center gap-1.5">
           {fileContent && (
-            <span className="hidden font-mono text-[11px] text-subtle sm:inline">
+            <span className="hidden text-code-sm text-subtle sm:inline">
               {formatFileSize(fileContent.size)}
               {fileContent.language ? ` · ${fileContent.language}` : ""}
             </span>
@@ -1297,14 +1143,14 @@ export function FileViewerPanel({
             <div
               role="group"
               aria-label="Markdown 显示模式"
-              className="inline-flex h-6 items-center rounded-md border border-line bg-surface-2 p-0.5"
+              className="seg-track inline-flex h-6 items-center p-0.5"
             >
               <button
                 type="button"
                 onClick={() => onToggleMarkdownPreview(false)}
                 aria-pressed={!markdownPreview}
-                className={`inline-flex h-full items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
-                  !markdownPreview ? "bg-active text-ink" : "text-muted hover:text-ink"
+                className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
+                  !markdownPreview ? "seg-thumb text-ink" : "text-muted hover:text-ink"
                 }`}
               >
                 源码
@@ -1313,8 +1159,8 @@ export function FileViewerPanel({
                 type="button"
                 onClick={() => onToggleMarkdownPreview(true)}
                 aria-pressed={markdownPreview}
-                className={`inline-flex h-full items-center rounded-[4px] px-2 text-[11px] font-medium transition-colors ${
-                  markdownPreview ? "bg-active text-ink" : "text-muted hover:text-ink"
+                className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
+                  markdownPreview ? "seg-thumb text-ink" : "text-muted hover:text-ink"
                 }`}
               >
                 预览
@@ -1398,9 +1244,9 @@ export function FileViewerPanel({
             aria-label="在文件中查找"
             spellCheck={false}
             autoComplete="off"
-            className="h-6 w-44 min-w-0 bg-transparent px-1 text-[12.5px] text-ink outline-none placeholder:text-muted"
+            className="h-6 w-44 min-w-0 bg-transparent px-1 text-ui-sm text-ink outline-none placeholder:text-muted"
           />
-          <span className="min-w-[44px] text-center text-[11.5px] tabular-nums text-muted">
+          <span className="min-w-[44px] text-center text-code-sm text-muted">
             {findQuery === "" ? "" : matches.count === 0 ? "无结果" : `${activeFindIndex + 1}/${matches.count}`}
           </span>
           <button
@@ -1434,16 +1280,23 @@ export function FileViewerPanel({
           </button>
         </div>
       )}
-      {picker && cwd && tabId && (
+      {filePicker && cwd && tabId && (
         <FilePicker
           cwd={cwd}
           tabId={tabId}
-          choices={picker.entries}
-          onClose={() => setPicker(null)}
-          onChoose={(entry) => {
-            const seq = ++navSeqRef.current;
-            void openTarget(entry.path, picker.ref, seq, livePathRef.current ?? "");
-          }}
+          choices={filePicker.entries}
+          onClose={() => setFilePicker(null)}
+          onChoose={(entry) => chooseFileEntry(entry, filePicker.ref)}
+        />
+      )}
+      {symbolPicker && (
+        <SymbolMatchesPicker
+          symbol={symbolPicker.symbol}
+          ownerType={symbolPicker.ownerType}
+          mode={symbolPicker.mode}
+          matches={symbolPicker.matches}
+          onClose={() => setSymbolPicker(null)}
+          onChoose={openSymbolMatch}
         />
       )}
 
@@ -1533,7 +1386,7 @@ export function FileViewerPanel({
                 onClick={handleCodeClick}
                 onMouseLeave={clearReferenceHover}
                 onScroll={clearReferenceHover}
-                className={`hljs min-h-0 flex-1 ${language === "java" ? "hl-java " : ""}${
+                className={`${highlightContainerClass({ language })} min-h-0 flex-1 ${
                   wrapLines ? "overflow-y-auto" : "overflow-auto"
                 } bg-canvas py-2 font-mono text-code leading-[1.6]`}
               >
@@ -2125,6 +1978,11 @@ export function FilesPane({
     );
   }, []);
 
+  const handleJumpToLine = useCallback((line: number) => {
+    const seq = ++lineHighlightSeqRef.current;
+    setHighlightLines({ start: line, end: line, seq, flash: true });
+  }, []);
+
   const handleRefresh = useCallback(() => {
     clearJavaLookups();
     void refreshTree({ includeSelectedFile: true });
@@ -2286,6 +2144,7 @@ export function FilesPane({
       onToggleMarkdownPreview={setMarkdownPreview}
       onCopyPath={() => void handleCopyPath()}
       onSelectLine={handleSelectLine}
+      onJumpToLine={handleJumpToLine}
       onRetry={selectedPath ? () => void loadFile(selectedPath) : undefined}
     />
   );

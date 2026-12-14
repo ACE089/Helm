@@ -208,6 +208,14 @@ describe("useApp scope reveal, fullscreen main selection, and side-chat init gat
       scopeHint: "turn",
     });
 
+    useApp.getState().openReviewInWorkbench({
+      tabId, filePath: "src/App.tsx", editGroupId: "assistant-1", source: "turn", scopeHint: "turn",
+    });
+    expect(useApp.getState().rightPanels[tabId].reviewRevealRequest).toMatchObject({
+      filePath: "src/App.tsx", editGroupId: "assistant-1", scopeHint: "turn",
+    });
+    expect(useApp.getState().rightPanels[tabId].reviewRevealRequest?.turnKey).toBeUndefined();
+
     useApp.getState().chooseLauncherEntry("review", tabId);
     expect(useApp.getState().rightPanels[tabId].reviewRevealRequest).toMatchObject({
       source: "launcher",

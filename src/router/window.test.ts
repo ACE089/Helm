@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { MAX_RENDERED, showNewer, showOlder, tailWindow, visibleRange } from "./window";
+import { MAX_RENDERED, shouldLoadOlderOnScroll, showNewer, showOlder, tailWindow, visibleRange } from "./window";
 
 const ids = Array.from({ length: 100 }, (_, n) => "r" + n);
 
@@ -37,5 +37,51 @@ describe("Router transcript window", () => {
     const more = [...ids, "r100", "r101"];
     expect(visibleRange(more, w).from).toBe(80);
     expect(visibleRange(more, w).to).toBe(102);
+  });
+
+  it("only auto-loads older messages when genuinely scrolling up in a scrollable container", () => {
+    // Clicking '+' empties rows: scrollHeight shrinks to clientHeight and scrollTop clamps to 0.
+    expect(
+      shouldLoadOlderOnScroll({
+        scrollTop: 0,
+        prevScrollTop: 600,
+        scrollHeight: 80,
+        clientHeight: 80,
+        hasEarlier: true,
+      }),
+    ).toBe(false);
+
+    // Programmatic scroll down as a new message overflows the viewport (scrollTop 0 -> 20).
+    expect(
+      shouldLoadOlderOnScroll({
+        scrollTop: 20,
+        prevScrollTop: 0,
+        scrollHeight: 420,
+        clientHeight: 400,
+        hasEarlier: true,
+      }),
+    ).toBe(false);
+
+    // Genuine user scroll up into top threshold loads earlier rows.
+    expect(
+      shouldLoadOlderOnScroll({
+        scrollTop: 32,
+        prevScrollTop: 120,
+        scrollHeight: 1000,
+        clientHeight: 400,
+        hasEarlier: true,
+      }),
+    ).toBe(true);
+
+    // No earlier rows left -> never triggers.
+    expect(
+      shouldLoadOlderOnScroll({
+        scrollTop: 10,
+        prevScrollTop: 100,
+        scrollHeight: 1000,
+        clientHeight: 400,
+        hasEarlier: false,
+      }),
+    ).toBe(false);
   });
 });

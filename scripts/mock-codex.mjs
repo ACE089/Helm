@@ -124,6 +124,20 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(p.effort,"ultra");
         reply({turn:{id:turnId}});
         if (turnId === "stop") break;
+        if (turnId === "multi-file-edit") {
+          notify("item/completed", {
+            item: { type: "fileChange", id: "patch", status: "completed", changes: [
+              { path: "/tmp/edited.ts", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-before\n+after\n" },
+              { path: "/tmp/new.ts", kind: { type: "add" }, diff: "new file\n" },
+            ] },
+          });
+          finish("completed");
+          break;
+        }
+        if (turnId === "steerable") {
+          notify("item/agentMessage/delta", { itemId: "steer-ready", delta: "Ready to steer" });
+          break;
+        }
         if (followUp) {
           assertAsyncReply(text, "call_idle");
           finish("completed");
@@ -181,7 +195,15 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(activeTurn,true);
         assert.equal(steered,false);
         steered = true;
-        assertAsyncReply(p.input[0].text, asyncCall);
+        if (turnId === "steerable") {
+          assert.deepEqual(p.input, [
+            { type: "text", text: "focus on tests" },
+            { type: "image", url: "data:image/png;base64,YQ==" },
+          ]);
+          notify("item/agentMessage/delta", { itemId: "steer-result", delta: "Steered" });
+        } else {
+          assertAsyncReply(p.input[0].text, asyncCall);
+        }
         reply({});
         finish("completed");
         break;

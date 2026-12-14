@@ -1,0 +1,163 @@
+import { useEffect, useRef, useState } from "react";
+import type { WorkspaceSymbolMatch } from "../bridge/types";
+import { FileTypeBadge } from "./FileTypeBadge";
+import { IconX } from "./Icons";
+import { isTestFilePath } from "./ReviewVisuals";
+import { useImeGuard } from "./ime";
+
+export interface SymbolMatchesPickerProps {
+  symbol: string;
+  ownerType?: string;
+  mode: "usages" | "declarations";
+  matches: WorkspaceSymbolMatch[];
+  onChoose: (match: WorkspaceSymbolMatch) => void;
+  onClose: () => void;
+}
+
+export function SymbolMatchesPicker({
+  symbol,
+  ownerType,
+  mode,
+  matches,
+  onChoose,
+  onClose,
+}: SymbolMatchesPickerProps) {
+  const [selected, setSelected] = useState(0);
+  const listRef = useRef<HTMLDivElement>(null);
+  const imeGuard = useImeGuard();
+
+  const clampedSelected = matches.length === 0 ? 0 : Math.min(selected, matches.length - 1);
+  const activeMatch = matches[clampedSelected];
+
+  useEffect(() => {
+    listRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    listRef.current
+      ?.querySelector<HTMLElement>(`[data-index="${clampedSelected}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [clampedSelected, matches]);
+
+  const choose = (match: WorkspaceSymbolMatch | undefined) => {
+    if (!match) return;
+    onClose();
+    onChoose(match);
+  };
+
+  const onKeyDown = (event: React.KeyboardEvent) => {
+    if (imeGuard.isImeEvent(event)) return;
+    if (["Escape", "ArrowDown", "ArrowUp", "Enter"].includes(event.key)) {
+      event.stopPropagation();
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      onClose();
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      if (matches.length > 0) setSelected((index) => (index + 1) % matches.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      if (matches.length > 0) setSelected((index) => (index - 1 + matches.length) % matches.length);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      choose(matches[clampedSelected]);
+    }
+  };
+
+  const countLabel =
+    mode === "usages" ? `${matches.length} 个用法` : `${matches.length} 个定义`;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/20 px-4 pt-[14vh]"
+      onMouseDown={onClose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={mode === "usages" ? `方法 ${symbol} 的用法` : `选择 ${symbol} 的定义`}
+        onMouseDown={(event) => event.stopPropagation()}
+        onKeyDown={onKeyDown}
+        className="popover-panel flex max-h-[min(460px,72vh)] w-[min(720px,94vw)] flex-col overflow-hidden"
+      >
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2">
+          <div className="flex min-w-0 items-center gap-1.5 text-ui-sm">
+            <span className="shrink-0 text-muted">方法</span>
+            <span className="truncate font-mono font-medium text-ink-strong">{symbol}</span>
+            {ownerType && (
+              <span className="min-w-0 truncate font-mono text-ui-xs text-subtle">
+                {ownerType}
+              </span>
+            )}
+            <span className="shrink-0 text-ui-xs tabular-nums text-muted">· {countLabel}</span>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            title="关闭 (Esc)"
+            aria-label="关闭"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconX size={13} />
+          </button>
+        </div>
+
+        <div
+          ref={listRef}
+          role="listbox"
+          tabIndex={0}
+          className="min-h-0 flex-1 overflow-y-auto p-1.5 outline-none"
+        >
+          {matches.map((match, index) => {
+            const isSelected = index === clampedSelected;
+            const isTestFile = isTestFilePath(match.path);
+            const before = match.lineText.slice(0, match.matchStart);
+            const hit = match.lineText.slice(match.matchStart, match.matchEnd);
+            const after = match.lineText.slice(match.matchEnd);
+
+            return (
+              <button
+                key={`${match.path}:${match.line}:${match.matchStart}:${index}`}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                data-index={index}
+                data-test-file={isTestFile ? "true" : undefined}
+                data-active={isSelected ? "true" : undefined}
+                onClick={() => choose(match)}
+                onMouseMove={() => setSelected(index)}
+                className={`flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm transition-colors ${
+                  isTestFile
+                    ? "review-row-test text-ink"
+                    : isSelected
+                      ? "bg-active text-ink"
+                      : "text-ink hover:bg-hover"
+                }`}
+              >
+                <FileTypeBadge fileName={match.path} />
+                <span className="max-w-[200px] shrink-0 truncate font-medium text-ink-strong">
+                  {match.name}
+                </span>
+                <span className="w-9 shrink-0 text-right font-mono text-code-sm tabular-nums text-subtle">
+                  {match.line}
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-code-sm text-muted">
+                  {before}
+                  <span className="font-semibold text-ink-strong">{hit}</span>
+                  {after}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+
+        {activeMatch && (
+          <div className="shrink-0 truncate border-t border-line bg-surface/60 px-3.5 py-1.5 font-mono text-ui-xs text-muted">
+            {activeMatch.path}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

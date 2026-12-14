@@ -14,15 +14,25 @@ export function TaskEntry({ compact = false }: { compact?: boolean }) {
       aria-label={label}
       aria-pressed={open}
       onClick={() => useApp.getState().showTasks()}
-      className={`flex items-center gap-2.5 sidebar-label rounded-lg hover:bg-hover hover:text-ink ${compact ? "px-1 py-1.5 text-muted" : "h-9 px-2.5 text-ink"} ${open ? "bg-active" : ""}`}
+      className={
+        compact
+          ? `flex h-7 items-center gap-1.5 rounded-md px-1.5 text-ui-sm transition-colors hover:bg-hover hover:text-ink ${
+              open ? "bg-active text-ink-strong" : "text-muted"
+            }`
+          : `flex h-9 items-center gap-2.5 sidebar-label rounded-[8px] px-2.5 transition-colors ${
+              open
+                ? "bg-surface-2 text-ink-strong shadow-[var(--raised-shadow)]"
+                : "text-ink hover:bg-hover hover:text-ink-strong"
+            }`
+      }
     >
-      <IconList size={15} className="text-muted" />
+      <IconList size={15} className={open ? "text-ink-strong" : "text-muted"} />
       {!compact && <span className="flex-1 truncate text-left">全局任务</span>}
       {pending > 0 && (
-        <span className="rounded-md bg-warn/10 px-1.5 text-[12px] tabular-nums text-warn">{pending}</span>
+        <span className="rounded-md bg-warn-soft px-1.5 text-ui-xs font-medium tabular-nums text-warn">{pending}</span>
       )}
       {running > 0 && (
-        <span className="rounded-md bg-blue-soft px-1.5 text-[12px] tabular-nums text-blue">{running}</span>
+        <span className="rounded-md bg-blue-soft px-1.5 text-ui-xs font-medium tabular-nums text-blue">{running}</span>
       )}
     </button>
   );

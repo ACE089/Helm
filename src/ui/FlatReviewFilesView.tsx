@@ -9,6 +9,7 @@ import type {
   WorkspaceGitSnapshot,
 } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
+import { applyWordHighlightsToHtml, computeHunkWordDiffs } from "../git/word-diff";
 import {
   attributeFileToTurns,
   attributeHunkToTurns,
@@ -22,7 +23,6 @@ import {
   type TurnAttribution,
   type TurnRecord,
 } from "../review/store";
-import { FileTypeBadge } from "./FileTypeBadge";
 import {
   IconCheck,
   IconChevronDown,
@@ -34,7 +34,15 @@ import {
   IconSearch,
   IconX,
 } from "./Icons";
-import { highlightDiffHunkLines } from "./syntax-highlight";
+import { FileTypeBadge } from "./FileTypeBadge";
+import {
+  gitStatusFileNameClass,
+  gitStatusLabel,
+  isTestFilePath,
+  LineBar,
+  LineCounts,
+} from "./ReviewVisuals";
+import { highlightContainerClass, highlightDiffHunkLines } from "./syntax-highlight";
 
 const EMPTY_TURNS: TurnRecord[] = [];
 
@@ -115,7 +123,10 @@ function mergeRepoEntries(repo: RepoSummary): FlatReviewEntry[] {
     const existing = byPath.get(unstagedFile.path);
     if (existing) {
       byPath.set(unstagedFile.path, {
-        file: unstagedFile,
+        file:
+          existing.file.status === "added" && unstagedFile.status === "modified"
+            ? { ...unstagedFile, status: "added" }
+            : unstagedFile,
         additions: existing.additions + (unstagedFile.additions ?? 0),
         deletions: existing.deletions + (unstagedFile.deletions ?? 0),
       });
@@ -130,7 +141,9 @@ function mergeRepoEntries(repo: RepoSummary): FlatReviewEntry[] {
 
   const entries: FlatReviewEntry[] = [];
   for (const { file, additions, deletions } of byPath.values()) {
-    const displayFull = file.workspaceRelPath || (repo.relPath && repo.relPath !== "." ? `${repo.relPath}/${file.path}` : file.path);
+    const displayFull =
+      file.workspaceRelPath ||
+      (repo.relPath && repo.relPath !== "." ? `${repo.relPath}/${file.path}` : file.path);
     const formatted = formatDisplayPath(displayFull);
     entries.push({
       key: `${repo.relPath}::${file.path}`,
@@ -171,10 +184,15 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   onJumpToTurn?: (attrib: TurnAttribution) => void;
   hunkRead: boolean;
 }) {
+  const hlClassName = useMemo(
+    () => highlightContainerClass({ filePath }),
+    [filePath],
+  );
   const highlighted = useMemo(
     () => highlightDiffHunkLines(hunk.lines, filePath),
     [hunk.lines, filePath],
   );
+  const wordDiffs = useMemo(() => computeHunkWordDiffs(hunk.lines), [hunk.lines]);
 
   const hiddenLines = useMemo(() => {
     if (!prevHunk) return hunk.newStart > 1 ? hunk.newStart - 1 : 0;
@@ -182,85 +200,107 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
     return Math.max(0, hunk.newStart - prevEnd - 1);
   }, [hunk.newStart, prevHunk]);
 
-  const showHeaderStrip = attributions.length > 0 || Boolean(hunk.sectionHeading);
+  const sectionLabel = hunk.sectionHeading.trim();
+  const showSeparator =
+    hiddenLines > 0 || Boolean(prevHunk) || Boolean(sectionLabel) || attributions.length > 0;
 
   return (
     <div className={hunkRead ? "opacity-60 transition-opacity hover:opacity-95" : ""}>
-      {hiddenLines > 0 && (
-        <div className="flex items-center justify-center gap-2 border-y border-line/60 bg-surface/55 py-1 text-[11px] text-muted select-none">
-          <span className="rounded-md border border-line/80 bg-canvas px-2 py-0.5 font-mono text-[10.5px] text-muted">
-            +{hiddenLines} more lines
-          </span>
-        </div>
-      )}
-
-      {showHeaderStrip && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line/50 bg-surface/55 px-3 py-1 font-mono text-[10.5px]">
+      {showSeparator && (
+        <div
+          className={`diff-separator flex min-h-[26px] items-center justify-between gap-2 px-3 py-1 text-ui-xs text-muted select-none ${
+            !prevHunk ? "border-t-0" : ""
+          }`}
+        >
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span className="shrink-0 text-blue/90">
-              @@ -{hunk.oldStart},{hunk.oldCount} +{hunk.newStart},{hunk.newCount} @@
+            <span className="shrink-0 tabular-nums text-muted">
+              {hiddenLines > 0 ? `已折叠 ${hiddenLines} 行未改动代码` : `第 ${hunk.newStart} 行起`}
             </span>
-            {hunk.sectionHeading && (
-              <span className="min-w-0 truncate text-subtle">{hunk.sectionHeading}</span>
-            )}
-            {attributions.length > 0 && (
-              <span className="inline-flex shrink-0 items-center gap-0.5 font-sans">
-                {attributions.slice(0, 2).map((attrib) => (
-                  <button
-                    key={attrib.turnKey}
-                    type="button"
-                    onClick={() => onJumpToTurn?.(attrib)}
-                    title={
-                      attrib.promptPreview
-                        ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
-                        : `跳回第 ${attrib.turnIndex + 1} 轮`
-                    }
-                    className="inline-flex h-5 items-center rounded px-1.5 text-[10.5px] text-muted transition-colors hover:bg-blue-soft hover:text-blue"
-                  >
-                    第 {attrib.turnIndex + 1} 轮
-                  </button>
-                ))}
+            {sectionLabel && (
+              <span className="min-w-0 truncate font-mono text-code-sm text-subtle">
+                {sectionLabel}
               </span>
             )}
           </div>
+          {attributions.length > 0 && (
+            <span className="inline-flex shrink-0 items-center gap-1">
+              {attributions.slice(0, 2).map((attrib) => (
+                <button
+                  key={attrib.turnKey}
+                  type="button"
+                  onClick={() => onJumpToTurn?.(attrib)}
+                  title={
+                    attrib.promptPreview
+                      ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
+                      : `跳回第 ${attrib.turnIndex + 1} 轮`
+                  }
+                  className="inline-flex h-5 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
+                >
+                  第 {attrib.turnIndex + 1} 轮快照
+                </button>
+              ))}
+            </span>
+          )}
         </div>
       )}
 
-      <div className="hljs overflow-x-auto bg-canvas font-mono text-code leading-[1.6]">
+      <div className={`${hlClassName} overflow-x-auto bg-code-block font-mono text-code leading-[1.6]`}>
         <div className="w-max min-w-full">
           {hunk.lines.map((line, index) => {
-            const html = highlighted?.[index];
+            const rawHtml = highlighted?.[index] ?? null;
             const isAdd = line.type === "add";
             const isDel = line.type === "del";
+            const rowTint = isAdd ? "diff-row-add" : isDel ? "diff-row-del" : "";
+            const barClass = isAdd ? "diff-bar-add" : isDel ? "diff-bar-del" : "";
+            const sign = isAdd ? "+" : isDel ? "−" : " ";
+            const signColor = isAdd ? "text-ok" : isDel ? "text-danger" : "text-subtle";
             const lineNum = line.newLine ?? line.oldLine ?? null;
-            const rowBg = isAdd ? "bg-ok/12" : isDel ? "bg-danger/12" : "";
+            const ranges = wordDiffs[index];
+            const html =
+              ranges && ranges.length > 0
+                ? applyWordHighlightsToHtml(
+                    rawHtml,
+                    line.text,
+                    ranges,
+                    isAdd ? "diff-word-add" : "diff-word-del",
+                  )
+                : rawHtml;
 
             return (
-              <div key={index} className={`flex min-w-full ${rowBg}`}>
-                <button
-                  type="button"
-                  disabled={!onJumpToLine || lineNum === null}
-                  onClick={() => {
-                    if (onJumpToLine && lineNum !== null) onJumpToLine(lineNum);
-                  }}
-                  title={onJumpToLine && lineNum !== null ? `跳转到第 ${lineNum} 行` : undefined}
-                  className={`sticky left-0 z-[1] w-11 shrink-0 select-none pr-2.5 text-right text-[10.5px] tabular-nums text-subtle disabled:opacity-100 ${
-                    isAdd
-                      ? "bg-canvas [box-shadow:inset_0_0_0_9999px_color-mix(in_srgb,var(--ok)_12%,transparent)]"
-                      : isDel
-                        ? "bg-canvas [box-shadow:inset_0_0_0_9999px_color-mix(in_srgb,var(--danger)_12%,transparent)]"
-                        : "bg-canvas"
-                  } ${onJumpToLine && lineNum !== null ? "hover:text-blue" : ""}`}
-                >
-                  {lineNum ?? ""}
-                </button>
-                {html !== undefined && html !== null ? (
+              <div key={index} className={`flex min-h-[1.6em] min-w-full items-stretch ${rowTint}`}>
+                <div className="sticky left-0 z-[1] shrink-0 bg-code-block">
+                  <div className={`flex h-full items-stretch ${rowTint}`}>
+                    <span
+                      aria-hidden="true"
+                      className={`w-[2.5px] shrink-0 self-stretch ${barClass}`}
+                    />
+                    <button
+                      type="button"
+                      disabled={!onJumpToLine || lineNum === null}
+                      onClick={() => {
+                        if (onJumpToLine && lineNum !== null) onJumpToLine(lineNum);
+                      }}
+                      title={
+                        onJumpToLine && lineNum !== null ? `跳转到第 ${lineNum} 行` : undefined
+                      }
+                      className={`w-10 shrink-0 select-none px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
+                        onJumpToLine && lineNum !== null ? "hover:text-blue" : ""
+                      }`}
+                    >
+                      {lineNum ?? ""}
+                    </button>
+                    <span className={`w-4 shrink-0 select-none text-center ${signColor}`}>
+                      {sign}
+                    </span>
+                  </div>
+                </div>
+                {html !== null ? (
                   <span
-                    className="flex-1 select-text whitespace-pre pr-4 pl-1.5 text-ink"
+                    className="flex-1 select-text whitespace-pre pr-4 pl-1 text-ink"
                     dangerouslySetInnerHTML={{ __html: html.length > 0 ? html : "\u200B" }}
                   />
                 ) : (
-                  <span className="flex-1 select-text whitespace-pre pr-4 pl-1.5 text-ink">
+                  <span className="flex-1 select-text whitespace-pre pr-4 pl-1 text-ink">
                     {line.text.length > 0 ? line.text : "\u200B"}
                   </span>
                 )}
@@ -378,37 +418,68 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   useEffect(() => {
     const root = scrollRootRef.current;
     const end = endRef.current;
-    if (!root || !end || !sessionKey || readOnlySnapshot || loading || error || typeof IntersectionObserver === "undefined") return;
+    if (
+      !root ||
+      !end ||
+      !sessionKey ||
+      readOnlySnapshot ||
+      loading ||
+      error ||
+      typeof IntersectionObserver === "undefined"
+    )
+      return;
     let observing = true;
-    const observer = new IntersectionObserver(([intersection]) => {
-      if (!observing || !intersection) return;
-      const wasAtEnd = wasAtEndRef.current;
-      wasAtEndRef.current = intersection.isIntersecting;
-      if (wasAtEnd || !intersection.isIntersecting) return;
-      const store = useReviewStore.getState();
-      const signature = { worktreeHash: entry.file.worktreeHash, diffFingerprint, hunkFingerprints };
-      if (getFileReadStatus(store.readProgressBySession[sessionKey]?.[normWsPath], signature) === "read") return;
-      store.markFileRead({ sessionKey, workspaceRelPath: normWsPath, read: true, ...signature });
-    }, { root });
+    const observer = new IntersectionObserver(
+      ([intersection]) => {
+        if (!observing || !intersection) return;
+        const wasAtEnd = wasAtEndRef.current;
+        wasAtEndRef.current = intersection.isIntersecting;
+        if (wasAtEnd || !intersection.isIntersecting) return;
+        const store = useReviewStore.getState();
+        const signature = {
+          worktreeHash: entry.file.worktreeHash,
+          diffFingerprint,
+          hunkFingerprints,
+        };
+        if (
+          getFileReadStatus(store.readProgressBySession[sessionKey]?.[normWsPath], signature) ===
+          "read"
+        )
+          return;
+        store.markFileRead({ sessionKey, workspaceRelPath: normWsPath, read: true, ...signature });
+      },
+      { root },
+    );
     observer.observe(end);
     return () => {
       observing = false;
       observer.disconnect();
     };
-  }, [scrollRootRef, sessionKey, readOnlySnapshot, loading, error, entry.file.worktreeHash, diffFingerprint, hunkFingerprints, normWsPath]);
+  }, [
+    scrollRootRef,
+    sessionKey,
+    readOnlySnapshot,
+    loading,
+    error,
+    entry.file.worktreeHash,
+    diffFingerprint,
+    hunkFingerprints,
+    normWsPath,
+  ]);
 
   if (loading) {
     return (
-      <div className="flex items-center gap-2 border-t border-line/50 bg-canvas px-4 py-3 text-[12px] text-muted">
-        <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" />
-        <span>加载 Diff…</span>
+      <div className="space-y-2 border-t border-line bg-code-block px-3 py-3" aria-busy="true">
+        <div className="h-3 w-3/4 animate-pulse rounded bg-hover" />
+        <div className="h-3 w-5/6 animate-pulse rounded bg-hover" />
+        <div className="h-3 w-2/3 animate-pulse rounded bg-hover" />
       </div>
     );
   }
 
   if (error) {
     return (
-      <div className="border-t border-line/50 bg-danger/5 px-4 py-2.5 font-mono text-[11.5px] text-danger">
+      <div className="border-t border-line bg-danger-soft/50 px-4 py-2.5 font-mono text-code-sm text-danger">
         {error}
       </div>
     );
@@ -416,7 +487,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
 
   if (!diff || diff.isBinary) {
     return (
-      <div className="border-t border-line/50 bg-canvas px-4 py-2.5 text-[12px] text-subtle">
+      <div className="border-t border-line bg-code-block px-4 py-3 text-ui-sm text-subtle">
         {diff?.isBinary ? "二进制文件，无法显示行级 Diff" : "无行级差异"}
         {endMarker}
       </div>
@@ -425,7 +496,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
 
   if (diff.hunks.length === 0) {
     return (
-      <div className="border-t border-line/50 bg-canvas px-4 py-2.5 text-[12px] text-subtle">
+      <div className="border-t border-line bg-code-block px-4 py-3 text-ui-sm text-subtle">
         （无文本差异内容）
         {endMarker}
       </div>
@@ -433,7 +504,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   }
 
   return (
-    <div className="border-t border-line/50">
+    <div className="border-t border-line bg-code-block">
       {diff.hunks.map((hunk, idx) => {
         const fp = hunkFingerprints[idx] ?? `flat-hunk-${idx}`;
         const hunkRead =
@@ -461,7 +532,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
         );
       })}
       {diff.isTruncated && (
-        <div className="border-t border-line/50 bg-surface/50 px-4 py-1.5 text-[11px] text-subtle">
+        <div className="border-t border-line bg-warn-soft/50 px-4 py-1.5 text-ui-xs text-warn">
           内容较长，已截断部分 Diff
         </div>
       )}
@@ -560,7 +631,10 @@ export function FlatReviewFilesView({
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const entries = useMemo(
-    () => (entriesOverride !== undefined && entriesOverride !== null ? entriesOverride : flattenSnapshotFiles(snapshot)),
+    () =>
+      entriesOverride !== undefined && entriesOverride !== null
+        ? entriesOverride
+        : flattenSnapshotFiles(snapshot),
     [entriesOverride, snapshot],
   );
 
@@ -660,20 +734,15 @@ export function FlatReviewFilesView({
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Compact Header Bar */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line/70 px-3 py-1.5">
-        <div className="flex min-w-0 items-center gap-2 text-[12px]">
-          <span className="font-medium text-ink">
+      <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
+        <div className="flex min-w-0 items-center gap-2 text-ui-sm">
+          <span className="font-medium text-ink-strong tabular-nums">
             {filtered.length} 个文件
           </span>
-          {(totals.additions > 0 || totals.deletions > 0) && (
-            <span className="font-mono text-[11.5px] tabular-nums">
-              <span className="text-ok">+{totals.additions}</span>{" "}
-              <span className="text-danger">-{totals.deletions}</span>
-            </span>
-          )}
+          <LineCounts additions={totals.additions} deletions={totals.deletions} />
           {readSummary && readSummary.totalCount > 0 && (
             <span
-              className="inline-flex items-center gap-1 font-mono text-[11px] text-muted"
+              className="inline-flex items-center gap-1 font-mono text-code-sm text-muted"
               title={
                 readSummary.updatedCount > 0
                   ? `${readSummary.updatedCount} 个已读文件有新改动`
@@ -714,7 +783,7 @@ export function FlatReviewFilesView({
               onClick={toggleAll}
               title={allExpanded ? "全部折叠" : "全部展开"}
               aria-label={allExpanded ? "全部折叠" : "全部展开"}
-              className="flex h-6 items-center justify-center rounded-md px-1.5 text-[11px] text-muted transition-colors hover:bg-hover hover:text-ink"
+              className="flex h-6 items-center justify-center rounded-md px-2 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               {allExpanded ? "折叠全部" : "展开全部"}
             </button>
@@ -733,7 +802,7 @@ export function FlatReviewFilesView({
       </div>
 
       {searchOpen && (
-        <div className="shrink-0 border-b border-line/60 px-3 py-1.5">
+        <div className="shrink-0 border-b border-line px-3 py-1.5">
           <div className="relative">
             <IconSearch
               size={12}
@@ -745,7 +814,7 @@ export function FlatReviewFilesView({
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="过滤文件名或路径…"
-              className="h-7 w-full rounded-md border border-line bg-surface-2 pl-6.5 pr-6 text-[12px] text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
+              className="h-7 w-full rounded-md border border-line-default bg-surface pl-6.5 pr-6 text-ui-sm text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
             />
             {query && (
               <button
@@ -762,18 +831,18 @@ export function FlatReviewFilesView({
       )}
 
       {/* Flat File Accordion Body */}
-      <div ref={scrollRootRef} className="min-h-0 flex-1 overflow-y-auto">
+      <div ref={scrollRootRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
         {snapshotError ? (
-          <div className="p-4 text-[12px] text-danger">{snapshotError}</div>
+          <div className="p-3 text-ui-sm text-danger">{snapshotError}</div>
         ) : !snapshot && refreshing ? (
-          <div className="flex items-center justify-center gap-2 py-12 text-[12.5px] text-muted">
+          <div className="flex items-center justify-center gap-2 py-12 text-ui-sm text-muted">
             <span className="spinner" />
             <span>正在扫描变更文件…</span>
           </div>
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-6 py-14 text-center">
             <IconFileDiff size={22} className="text-subtle" />
-            <p className="text-[13px] text-muted">
+            <p className="text-ui text-muted">
               {query
                 ? "没有匹配的变更文件"
                 : emptyMessage || "当前工作区暂无未提交的改动"}
@@ -782,7 +851,7 @@ export function FlatReviewFilesView({
               <button
                 type="button"
                 onClick={emptyAction.onClick}
-                className="mt-1 rounded-md px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:bg-blue-soft"
+                className="mt-1 rounded-md px-2.5 py-1 text-ui-sm font-medium text-blue transition-colors hover:bg-blue-soft"
               >
                 {emptyAction.label}
               </button>
@@ -790,14 +859,14 @@ export function FlatReviewFilesView({
               <button
                 type="button"
                 onClick={onSwitchToSession}
-                className="mt-1 rounded-md px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:bg-blue-soft"
+                className="mt-1 rounded-md px-2.5 py-1 text-ui-sm font-medium text-blue transition-colors hover:bg-blue-soft"
               >
                 查看本会话 ({sessionFileCount})
               </button>
             ) : null}
           </div>
         ) : (
-          <div className="divide-y divide-line/60">
+          <div className="flex flex-col">
             {filtered.map((entry) => {
               const isOpen = expanded[entry.key] === true;
               const isHighlighted = highlightedKey === entry.key;
@@ -810,6 +879,7 @@ export function FlatReviewFilesView({
                 : "unread";
               const isRead = readStatus === "read";
               const isUpdated = readStatus === "stale_updated";
+              const isTestFile = isTestFilePath(wsPath);
               const latestTurn = provenanceByKey.get(entry.key);
 
               return (
@@ -818,39 +888,54 @@ export function FlatReviewFilesView({
                   ref={(el) => {
                     rowRefs.current[entry.key] = el;
                   }}
-                  className={isHighlighted ? "ring-1 ring-inset ring-blue/40 bg-blue-soft/20" : ""}
+                  className={`${
+                    isOpen
+                      ? "helm-card my-1.5 overflow-hidden"
+                      : "rounded-lg transition-colors"
+                  } ${isHighlighted ? "ring-1 ring-inset ring-blue/40 bg-blue-soft/20" : ""}`}
                 >
                   <div
+                    data-test-file={isTestFile ? "true" : undefined}
                     className={`group/frow flex items-center gap-1 pr-2 transition-colors ${
                       isOpen
-                        ? "sticky top-0 z-10 border-b border-line/50 bg-canvas/95 backdrop-blur-xs"
-                        : "hover:bg-hover/70"
+                        ? isTestFile
+                          ? "sticky top-0 z-10 review-row-test"
+                          : "sticky top-0 z-10 bg-canvas/95 backdrop-blur-xs"
+                        : isTestFile
+                          ? "rounded-lg review-row-test"
+                          : "rounded-lg hover:bg-hover"
                     }`}
                   >
                     <button
                       type="button"
                       onClick={() => toggleRow(entry.key)}
                       aria-expanded={isOpen}
-                      title={wsPath}
-                      className={`flex min-w-0 flex-1 items-center gap-2 px-3 py-2 text-left ${
-                        isRead ? "opacity-55 hover:opacity-90" : ""
+                      title={`${wsPath} · ${gitStatusLabel(entry.file.status)}`}
+                      className={`flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1.5 text-left ${
+                        isRead && !isOpen ? "opacity-60 hover:opacity-95" : ""
                       }`}
                     >
-                      <FileTypeBadge fileName={entry.fileName} />
-                      <span className="shrink-0 text-[13px] font-medium text-ink">
+                      <span className="shrink-0 text-muted">
+                        {isOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
+                      </span>
+                      <FileTypeBadge fileName={entry.file.path} />
+                      <span
+                        className={`shrink-0 text-ui font-medium ${gitStatusFileNameClass(entry.file.status)}`}
+                      >
                         {entry.fileName}
                       </span>
                       {isUpdated && (
-                        <span className="shrink-0 rounded bg-warn/12 px-1 py-px text-[9.5px] font-medium text-warn">
+                        <span className="shrink-0 rounded-[4px] bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn">
                           已更新
                         </span>
                       )}
-                      {entry.dirPath && (
-                        <span className="min-w-0 flex-1 truncate text-[12px] text-muted">
+                      {entry.dirPath ? (
+                        <span className="min-w-0 flex-1 truncate text-ui-sm text-muted">
                           {entry.dirPath}
                         </span>
+                      ) : (
+                        <span className="min-w-0 flex-1" />
                       )}
-                      {!entry.dirPath && <span className="min-w-0 flex-1" />}
                     </button>
 
                     {latestTurn && (
@@ -865,9 +950,9 @@ export function FlatReviewFilesView({
                             ? `第 ${latestTurn.turnIndex + 1} 轮：${latestTurn.promptPreview}（点击跳回对话）`
                             : `跳回第 ${latestTurn.turnIndex + 1} 轮`
                         }
-                        className="inline-flex h-5 shrink-0 items-center rounded px-1.5 text-[10.5px] text-muted transition-colors hover:bg-blue-soft hover:text-blue"
+                        className="inline-flex h-5 shrink-0 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
                       >
-                        第 {latestTurn.turnIndex + 1} 轮
+                        第 {latestTurn.turnIndex + 1} 轮快照
                       </button>
                     )}
 
@@ -879,7 +964,7 @@ export function FlatReviewFilesView({
                       }}
                       title={copiedKey === entry.key ? "已复制路径" : "复制文件路径"}
                       aria-label={`复制 ${entry.fileName} 路径`}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/frow:opacity-100"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100"
                     >
                       {copiedKey === entry.key ? (
                         <IconCheck size={12.5} className="text-ok" />
@@ -896,7 +981,7 @@ export function FlatReviewFilesView({
                       }}
                       title="跳转到源文件"
                       aria-label={`跳转到 ${entry.fileName}`}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/frow:opacity-100"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100"
                     >
                       <IconJumpToSource size={12.5} />
                     </button>
@@ -904,15 +989,10 @@ export function FlatReviewFilesView({
                     <button
                       type="button"
                       onClick={() => toggleRow(entry.key)}
-                      className="flex shrink-0 items-center gap-2 py-2 pl-1 text-right"
+                      className="flex shrink-0 items-center gap-2 py-1.5 pl-1 text-right"
                     >
-                      <span className="font-mono text-[12px] tabular-nums">
-                        <span className="text-ok">+{entry.additions}</span>{" "}
-                        <span className="text-danger">-{entry.deletions}</span>
-                      </span>
-                      <span className="text-muted">
-                        {isOpen ? <IconChevronDown size={13} /> : <IconChevronRight size={13} />}
-                      </span>
+                      <LineCounts additions={entry.additions} deletions={entry.deletions} />
+                      <LineBar additions={entry.additions} deletions={entry.deletions} />
                     </button>
                   </div>
 

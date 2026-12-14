@@ -185,6 +185,47 @@ async fn chat_approval_image_usage_and_cancel() {
 }
 
 #[tokio::test]
+async fn reports_each_file_in_a_completed_codex_patch() {
+    let (manager, mut rx) = client();
+    start_ultra(&manager, &mut rx).await;
+    manager.prompt("main", "multi-file-edit", &[]).await.unwrap();
+    let events = through_turn_end(&mut rx).await;
+    let changes = events.iter().find_map(|event| match event {
+        SessionEvent::AcpUpdate { update } if update["toolCallId"] == "patch" && update["status"] == "completed" => {
+            update["rawInput"]["fileChanges"].as_array()
+        }
+        _ => None,
+    }).expect("completed edit carries per-file patches");
+    assert_eq!(changes.len(), 2);
+    assert_eq!(changes[0]["path"], "/tmp/edited.ts");
+    assert!(changes[0]["diff"].as_str().unwrap().contains("+after"));
+    assert_eq!(changes[1]["kind"]["type"], "add");
+    assert_eq!(changes[1]["diff"], "new file\n");
+    manager.stop("main");
+}
+
+#[tokio::test]
+async fn steers_the_active_codex_turn_with_text_and_image() {
+    let (manager, mut rx) = client();
+    start_ultra(&manager, &mut rx).await;
+    assert!(manager.steer("main", "too early", &[]).await.is_err());
+    manager.prompt("main", "steerable", &[]).await.unwrap();
+    loop {
+        if matches!(event(&mut rx).await, SessionEvent::AcpUpdate { update }
+            if update["content"]["text"] == "Ready to steer") {
+            break;
+        }
+    }
+    let image = helm_lib::protocol::ImageInput { media_type: "image/png".into(), data: "YQ==".into() };
+    manager.steer("main", "focus on tests", &[image]).await.unwrap();
+    let events = through_turn_end(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "Steered")));
+    assert!(manager.steer("main", "too late", &[]).await.is_err());
+    manager.stop("main");
+}
+
+#[tokio::test]
 async fn history_paging_fork_and_ephemeral_side_chat() {
     let cli = mock();
     let page = codex::history(&cli, None, None, None, true).await.unwrap();
@@ -222,7 +263,7 @@ async fn history_paging_fork_and_ephemeral_side_chat() {
     ] {
         assert!(matches!(event(&mut rx).await, SessionEvent::AcpUpdate { update }
             if update["sessionUpdate"] == kind && update["content"]["text"] == text
-                && update["codexInlineReply"].as_bool().unwrap_or(false) == inline));
+                && update["inlineReply"].as_bool().unwrap_or(false) == inline));
     }
     assert!(matches!(
         event(&mut rx).await,

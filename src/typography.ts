@@ -1,13 +1,13 @@
-const system = 'system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+const system = '"SF Pro Text", "Platform Chinese", -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
 const mono = '"SF Mono", ui-monospace, Menlo, monospace';
 
 export const UI_FONTS = [
   { value: "system", label: "系统", fontFamily: system },
-  { value: "pingfang", label: "苹方 SC", fontFamily: `"PingFang SC", ${system}` },
+  { value: "pingfang", label: "苹方 SC", fontFamily: '"SF Pro Text", "Platform Chinese", "PingFang SC", -apple-system, BlinkMacSystemFont, system-ui, sans-serif' },
   { value: "songti", label: "宋体 · Georgia", fontFamily: 'Georgia, "Songti SC", STSong, serif' },
-  { value: "inter", label: "冬青黑体 · Inter", fontFamily: `Inter, "Hiragino Sans GB", ${system}` },
-  { value: "avenir", label: "圆体 · Avenir Next", fontFamily: `"Avenir Next", "Yuanti SC", ${system}` },
-  { value: "geist", label: "苹方 · Geist", fontFamily: `Geist, "PingFang SC", ${system}` },
+  { value: "inter", label: "冬青黑体 · Inter", fontFamily: 'Inter, "Hiragino Sans GB", "Platform Chinese", -apple-system, BlinkMacSystemFont, system-ui, sans-serif' },
+  { value: "avenir", label: "圆体 · Avenir Next", fontFamily: '"Avenir Next", "Yuanti SC", "Platform Chinese", -apple-system, BlinkMacSystemFont, system-ui, sans-serif' },
+  { value: "geist", label: "苹方 · Geist", fontFamily: 'Geist, "Platform Chinese", -apple-system, BlinkMacSystemFont, system-ui, sans-serif' },
 ] as const;
 
 export const CODE_FONTS = [
@@ -58,6 +58,6 @@ export function applyTypography({ uiFont, codeFont, uiFontSize, codeFontSize }: 
   const style = document.documentElement.style;
   style.setProperty("--font-sans", UI_FONTS.find(f => f.value === uiFont)?.fontFamily ?? system);
   style.setProperty("--font-mono", codeFamily(codeFont));
-  style.setProperty("--ui-size", uiFontSize + "px");
+  style.setProperty("--prose-size", uiFontSize + "px");
   style.setProperty("--code-size", codeFontSize + "px");
 }

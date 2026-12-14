@@ -9,7 +9,7 @@ type AcpEvent = Extract<SessionEvent, { kind: `acp_${string}` }> | Extract<Local
 type Assistant = Extract<Item, { kind: "assistant" }>;
 type Tool = Extract<Block, { kind: "tool" }>;
 type UserItem = Extract<Item, { kind: "user" }>;
-const realUser = (item: Item): item is UserItem => item.kind === "user" && !item.codexInlineReply;
+const realUser = (item: Item): item is UserItem => item.kind === "user" && !item.inlineReply;
 
 const emptyAcp = (): AcpChatState => ({ configOptions: [], commands: [], supportsImages: true });
 const object = (value: unknown): Record<string, unknown> =>
@@ -39,13 +39,14 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
     if (!replay || content.type !== "text" || typeof content.text !== "string") return { items, seq };
     items = closeThinking(items, now, replay);
     const last = items.at(-1);
-    const questionReply = typeof update.codexInlineReply === "boolean";
-    const inline = update.codexInlineReply === true;
-    if (last?.kind === "user" && !questionReply && !last.codexInlineReply) {
+    const inlineReply = update.inlineReply ?? update.codexInlineReply;
+    const separateMessage = typeof inlineReply === "boolean";
+    const inline = inlineReply === true;
+    if (last?.kind === "user" && !separateMessage && !last.inlineReply) {
       return { items: [...items.slice(0, -1), { ...last, text: last.text + content.text }], seq };
     }
     const id = `i${++seq}`;
-    return { items: [...items, { kind: "user", id, text: content.text, images: [], ...(inline ? { codexInlineReply: true } : {}) }], seq };
+    return { items: [...items, { kind: "user", id, text: content.text, images: [], ...(inline ? { inlineReply: true } : {}) }], seq };
   }
   if (!["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
   if ((kind === "agent_message_chunk" || kind === "agent_thought_chunk") && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
@@ -54,7 +55,7 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
   if ((kind === "tool_call" || kind === "tool_call_update") && toolId) {
     for (let i = next.length - 1; i >= 0; i--) {
       const item = next[i];
-      if (!crossTurnTool && (item.kind === "user" || item.kind === "turn_end")) break;
+      if (!crossTurnTool && (realUser(item) || item.kind === "turn_end")) break;
       if (item.kind !== "assistant") continue;
       const index = item.blocks.findIndex((block) => block.kind === "tool" && block.id === toolId);
       if (index >= 0) {
@@ -206,7 +207,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
             text: update.text,
             images: [],
             timestamp: now,
-            ...(!followUp ? { codexInlineReply: true } : {}),
+            ...(!followUp ? { inlineReply: true } : {}),
           };
           const lateEnd = state.status === "idle" && next.items.at(-1)?.kind === "turn_end";
           const items = lateEnd

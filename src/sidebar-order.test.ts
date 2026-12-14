@@ -320,6 +320,95 @@ describe("app-store manual project ordering", () => {
     expect(useApp.getState().workspace.manualProjectOrder).toEqual(frozenOrder);
   });
 
+  it("places newly created or unranked sessions above older manually-ordered history while preserving manual order", () => {
+    const entries = [
+      makeEntry("old-1", "/p/studio", 1000),
+      makeEntry("old-2", "/p/studio", 2000),
+      makeEntry("recent-unranked", "/p/studio", 5000),
+      makeEntry("brand-new", "/p/studio", 9000),
+      makeEntry("undated-unranked", "/p/studio", 0),
+    ];
+
+    // Manually-ordered old sessions stay in their manual order, below newly created sessions, above unranked undated items.
+    expect(sortEntries(entries, "manual", ["old-1", "old-2"]).map((e) => e.key)).toEqual([
+      "brand-new",
+      "recent-unranked",
+      "old-1",
+      "old-2",
+      "undated-unranked",
+    ]);
+
+    // Dragging an older sibling keeps visual order of newer sessions intact instead of pushing them to the bottom.
+    const visual = ["brand-new", "recent-unranked", "old-1", "old-2"];
+    expect(reorderManualList(["other-proj", "old-1", "old-2"], "old-2", "old-1", visual)).toEqual([
+      "other-proj",
+      "brand-new",
+      "recent-unranked",
+      "old-2",
+      "old-1",
+    ]);
+  });
+
+  it("does not reorder two running sessions when clicking between them via selectTab", () => {
+    const baseTime = 1_700_000_000_000;
+    const summaryA = makeSummary("sess-a", "/p/studio", baseTime + 10_000);
+    const summaryB = makeSummary("sess-b", "/p/studio", baseTime + 20_000);
+
+    useApp.setState((state) => ({
+      sessions: [summaryA, summaryB],
+      workspace: { ...state.workspace, sidebarSort: "manual", manualOrder: [] },
+      tabs: {
+        "tab-a": {
+          ...state.welcomeTab,
+          id: "tab-a",
+          cwd: "/p/studio",
+          live: true,
+          lastActiveAt: baseTime + 10_000,
+          updatedAt: baseTime + 10_000,
+          chat: { ...state.welcomeTab.chat, cwd: "/p/studio", sessionId: "sess-a", status: "running" },
+        },
+        "tab-b": {
+          ...state.welcomeTab,
+          id: "tab-b",
+          cwd: "/p/studio",
+          live: true,
+          lastActiveAt: baseTime + 20_000,
+          updatedAt: baseTime + 20_000,
+          chat: { ...state.welcomeTab.chat, cwd: "/p/studio", sessionId: "sess-b", status: "running" },
+        },
+      },
+      activeTabId: "tab-b",
+    }));
+
+    const orderOf = () => {
+      const s = useApp.getState();
+      const entries = buildEntries(s.sessions, Object.values(s.tabs), s.workspace);
+      return sortEntries(entries, s.workspace.sidebarSort, s.workspace.manualOrder).map((e) => e.key);
+    };
+
+    expect(orderOf()).toEqual(["sess-b", "sess-a"]);
+
+    // Clicking session A then session B must not flip their order in manual or recent sort.
+    useApp.getState().selectTab("tab-a");
+    expect(orderOf()).toEqual(["sess-b", "sess-a"]);
+
+    useApp.getState().setSidebarSort("recent");
+    useApp.getState().selectTab("tab-a");
+    expect(orderOf()).toEqual(["sess-b", "sess-a"]);
+    useApp.getState().selectTab("tab-b");
+    expect(orderOf()).toEqual(["sess-b", "sess-a"]);
+
+    // Also verify newChat creates a session at the top above manually-ordered history.
+    useApp.setState((s) => ({
+      workspace: { ...s.workspace, sidebarSort: "manual", manualOrder: ["sess-a", "sess-b"] },
+    }));
+    useApp.getState().newChat("/p/studio");
+    const afterNew = orderOf();
+    expect(afterNew[0]).not.toBe("sess-a");
+    expect(afterNew[0]).not.toBe("sess-b");
+    expect(afterNew.slice(1)).toEqual(["sess-a", "sess-b"]);
+  });
+
   it("renders ProjectGroupHeader without extra move up/down buttons", () => {
     const html = renderToStaticMarkup(
       createElement(ProjectGroupHeader, {

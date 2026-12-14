@@ -1,29 +1,88 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import type { FileChange } from "../bridge/types";
+import { applyWordHighlightsToHtml, computeWordDiff, type TextRange } from "../git/word-diff";
 import { fileTag, toRows, type DiffRow } from "../provider/diff-rows";
 
 const COLLAPSE_AFTER = 14;
 
-const ROW_TINT: Record<DiffRow["kind"], string> = {
-  add: "color-mix(in srgb, var(--ok) 10%, transparent)",
-  del: "color-mix(in srgb, var(--danger) 10%, transparent)",
-  back: "transparent",
-};
+function computeRowWordDiffs(rows: readonly DiffRow[]): (TextRange[] | null)[] {
+  const result: (TextRange[] | null)[] = new Array(rows.length).fill(null);
+  let i = 0;
 
-function Row({ row }: { row: DiffRow }) {
-  const signClass = row.kind === "add" || row.kind === "back" ? "text-ok" : "text-danger";
+  while (i < rows.length) {
+    if (rows[i].kind === "back") {
+      i += 1;
+      continue;
+    }
+
+    const delIndices: number[] = [];
+    while (i < rows.length && rows[i].kind === "del") {
+      delIndices.push(i);
+      i += 1;
+    }
+
+    const addIndices: number[] = [];
+    while (i < rows.length && rows[i].kind === "add") {
+      addIndices.push(i);
+      i += 1;
+    }
+
+    const paired = Math.min(delIndices.length, addIndices.length);
+    for (let k = 0; k < paired; k += 1) {
+      const delIdx = delIndices[k];
+      const addIdx = addIndices[k];
+      const diff = computeWordDiff(rows[delIdx].text, rows[addIdx].text);
+      if (diff.delRanges.length > 0) result[delIdx] = diff.delRanges;
+      if (diff.addRanges.length > 0) result[addIdx] = diff.addRanges;
+    }
+  }
+
+  return result;
+}
+
+function Row({ row, wordRanges }: { row: DiffRow; wordRanges: TextRange[] | null }) {
+  const isAdd = row.kind === "add";
+  const isDel = row.kind === "del";
+  const signClass = isAdd || row.kind === "back" ? "text-ok" : "text-danger";
+  const rowTint = isAdd ? "diff-row-add" : isDel ? "diff-row-del" : "";
+  const barClass = isAdd ? "diff-bar-add" : isDel ? "diff-bar-del" : "";
+  const htmlText = useMemo(() => {
+    if (!wordRanges || wordRanges.length === 0) return null;
+    return applyWordHighlightsToHtml(
+      null,
+      row.text,
+      wordRanges,
+      isAdd ? "diff-word-add" : "diff-word-del",
+    );
+  }, [row.text, wordRanges, isAdd]);
+
   return (
     <div
       title={row.title}
-      className="flex items-start gap-1.5 px-2 py-px font-mono text-code leading-[1.6]"
-      style={{ background: ROW_TINT[row.kind] }}
+      className={`flex items-stretch gap-1.5 pr-2.5 font-mono text-code leading-[1.6] ${rowTint}`}
     >
-      <span className={`w-3 shrink-0 select-none text-center ${signClass}`}>{row.sign}</span>
-      <span className={`min-w-0 flex-1 whitespace-pre-wrap break-all ${row.kind === "del" ? "text-danger" : "text-ink"}`}>
-        {row.text}
-      </span>
+      <span aria-hidden="true" className={`w-[2.5px] shrink-0 self-stretch ${barClass}`} />
+      <span className={`w-3 shrink-0 py-px select-none text-center ${signClass}`}>{row.sign}</span>
+      {htmlText !== null ? (
+        <span
+          className={`min-w-0 flex-1 py-px whitespace-pre-wrap break-all ${
+            isDel ? "text-danger" : "text-ink"
+          }`}
+          dangerouslySetInnerHTML={{ __html: htmlText }}
+        />
+      ) : (
+        <span
+          className={`min-w-0 flex-1 py-px whitespace-pre-wrap break-all ${
+            isDel ? "text-danger" : "text-ink"
+          }`}
+        >
+          {row.text}
+        </span>
+      )}
       {row.kind === "back" && (
-        <span className="ml-1 shrink-0 rounded border border-line px-1 text-[10.5px] text-ok">改回</span>
+        <span className="ml-1 my-auto shrink-0 rounded-[4px] bg-ok-soft px-1.5 py-px text-ui-xs font-medium text-ok">
+          改回
+        </span>
       )}
     </div>
   );
@@ -31,25 +90,30 @@ function Row({ row }: { row: DiffRow }) {
 
 function FileBlock({ change, direction }: { change: FileChange; direction: "apply" | "restore" }) {
   const [expanded, setExpanded] = useState(false);
-  const rows = toRows(change, direction);
+  const rows = useMemo(() => toRows(change, direction), [change, direction]);
+  const wordDiffs = useMemo(() => computeRowWordDiffs(rows), [rows]);
   const tag = fileTag(change, direction);
   const visible = expanded ? rows : rows.slice(0, COLLAPSE_AFTER);
   return (
-    <div className="overflow-hidden rounded-[9px] border border-line">
-      <div className="flex items-center gap-2 border-b border-line bg-canvas px-2.5 py-1.5">
-        <span className="min-w-0 truncate font-mono text-[11.5px] text-muted">{change.path}</span>
+    <div className="helm-card overflow-hidden">
+      <div className="flex items-center gap-2 border-b border-line bg-canvas px-3 py-1.5">
+        <span className="min-w-0 truncate font-mono text-ui-sm text-ink-strong">{change.path}</span>
         {tag && (
-          <span className="shrink-0 rounded border border-line px-1 font-mono text-[10.5px] text-muted">{tag}</span>
+          <span className="shrink-0 rounded-[4px] bg-surface px-1.5 py-px text-ui-xs text-muted">
+            {tag}
+          </span>
         )}
       </div>
-      {visible.map((row, i) => (
-        <Row key={i} row={row} />
-      ))}
+      <div className="bg-code-block">
+        {visible.map((row, i) => (
+          <Row key={i} row={row} wordRanges={wordDiffs[i]} />
+        ))}
+      </div>
       {rows.length > COLLAPSE_AFTER && !expanded && (
         <button
           type="button"
           onClick={() => setExpanded(true)}
-          className="w-full px-2.5 py-1 text-left font-mono text-[11.5px] text-muted hover:bg-hover"
+          className="w-full border-t border-line bg-canvas px-3 py-1.5 text-left text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
         >
           还有 {rows.length - COLLAPSE_AFTER} 行
         </button>

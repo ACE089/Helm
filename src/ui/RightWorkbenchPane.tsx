@@ -207,8 +207,8 @@ export function RightWorkbenchPane({
       }
       className={
         fullscreen
-          ? "relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas"
-          : `relative flex h-full min-h-0 shrink-0 flex-col border-l border-line bg-canvas ${
+          ? "helm-sheet relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
+          : `helm-sheet relative flex h-full min-h-0 shrink-0 flex-col ${
               isDragging ? "transition-none" : "transition-[width] duration-150 ease-out"
             }`
       }
@@ -221,25 +221,26 @@ export function RightWorkbenchPane({
           title="拖动调整宽度，向左拉至边缘或双击进入全屏"
           onMouseDown={handleResizeMouseDown}
           onDoubleClick={() => toggleRightPanelFullscreen(tab.id)}
-          className="group absolute inset-y-0 -left-1 z-20 w-2 cursor-col-resize"
+          className="group absolute inset-y-2 -left-[10px] z-20 flex w-3 cursor-col-resize items-center justify-center"
         >
           <div
-            className={`mx-auto h-full transition-colors ${
+            className={`h-full rounded-full transition-colors ${
               approachingFullscreen
                 ? "w-0.5 bg-blue"
                 : isDragging
                   ? "w-0.5 bg-blue/70"
-                  : "w-px bg-transparent group-hover:bg-blue/60"
+                  : "w-px bg-transparent group-hover:bg-line-strong"
             }`}
           />
         </div>
       )}
 
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px]">
       {/* Top Bar */}
       <div
         onDoubleClick={handleHeaderDoubleClick}
-        className={`workbench-tabs relative flex h-12 shrink-0 items-center gap-1.5 border-b border-line/70 px-3 ${
-          fullscreen && sidebarCollapsed ? "pl-[76px]" : ""
+        className={`workbench-tabs relative flex h-12 shrink-0 items-center gap-1.5 border-b border-line px-3 ${
+          fullscreen && sidebarCollapsed ? "pl-[72px]" : ""
         }`}
       >
         {fullscreen && sidebarCollapsed && (
@@ -276,9 +277,9 @@ export function RightWorkbenchPane({
                   }
                 }}
                 title={`主会话 · ${mainTitle}${autoFullscreen ? "" : "（双击退出全屏）"}`}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 surface-meta rounded-[9px] px-2.5 py-1 transition-colors ${
+                className={`flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
                   fullscreenMainActive
-                    ? "bg-active text-ink"
+                    ? "bg-active font-medium text-ink-strong"
                     : "text-muted hover:bg-hover hover:text-ink"
                 }`}
               >
@@ -325,9 +326,9 @@ export function RightWorkbenchPane({
                   }
                 }}
                 title={rt.fileRevealRequest?.path ?? rt.title}
-                className={`group flex shrink-0 cursor-pointer items-center gap-1.5 surface-meta rounded-[9px] px-2.5 py-1 transition-colors ${
+                className={`group flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
                   isActive
-                    ? "bg-active text-ink"
+                    ? "bg-active font-medium text-ink-strong"
                     : "text-muted hover:bg-hover hover:text-ink"
                 }`}
               >
@@ -374,7 +375,7 @@ export function RightWorkbenchPane({
         {/* Right Controls */}
         {fullscreen ? (
           <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
-            {isAcp(tab.harness) ? <span className="min-w-0 truncate px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
+            {isAcp(tab.harness) ? <span className="min-w-0 truncate px-2 py-0.5 text-ui-xs text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
               : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}
             <button
               type="button"
@@ -464,6 +465,7 @@ export function RightWorkbenchPane({
           </div>
         );
       })}
+      </div>
     </aside>
   );
 }
@@ -525,7 +527,7 @@ function LauncherView({
       className="workbench-launcher flex min-h-0 flex-1 flex-col items-center overflow-y-auto px-6 py-6"
     >
       <div className={`my-auto w-full ${fullscreen ? "max-w-[540px]" : "max-w-[460px]"}`}>
-        <div className="flex h-11 items-center gap-2.5 rounded-[12px] border border-transparent bg-surface px-3.5 transition-colors focus-within:border-line-strong">
+        <div className="flex h-11 items-center gap-2.5 rounded-[10px] border border-line bg-surface px-3.5 transition-colors focus-within:border-line-strong">
           <IconSearch size={16} className="shrink-0 text-muted" />
           <input
             ref={inputRef}

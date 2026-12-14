@@ -18,7 +18,8 @@ export function mapAcpToolCall(call: Record<string, unknown>, previous?: ToolBlo
 } {
   const raw = record(call.rawInput);
   const content = Array.isArray(call.content) ? call.content.map(record) : [];
-  const diff = content.find((item) => item.type === "diff");
+  const diffs = content.filter((item) => item.type === "diff");
+  const diff = diffs[0];
   const location = Array.isArray(call.locations) ? record(call.locations[0]).path : undefined;
   const title = string(call.title);
   const toolKind = string(call.kind) ?? ({ Bash: "execute", Write: "edit", Edit: "edit", Read: "read", Grep: "search", WebFetch: "fetch" } as Record<string, string>)[previous?.name ?? ""];
@@ -45,6 +46,11 @@ export function mapAcpToolCall(call: Record<string, unknown>, previous?: ToolBlo
     } else {
       name = previous?.name === "Write" ? "Write" : "Edit";
       input = { ...oldInput, file_path: path };
+    }
+    if (diffs.length > 0) {
+      input.fileChanges = diffs;
+    } else if (Array.isArray(raw.fileChanges)) {
+      input.fileChanges = raw.fileChanges;
     }
   } else if (toolKind === "read") {
     name = "Read";

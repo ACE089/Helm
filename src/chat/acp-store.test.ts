@@ -614,3 +614,47 @@ describe("ACP model catalog resilience", () => {
     await useApp.getState().stopProcess(tabId);
   });
 });
+
+describe("ACP immediate follow-ups", () => {
+  it.each(["antigravity", "codex"] as const)("steers %s only when requested and restores rejected messages", async (harness) => {
+    const prompts = vi.spyOn(mockBridge, "acpPrompt").mockResolvedValueOnce(undefined);
+    const steers = vi.spyOn(mockBridge, "acpSteer")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("轮次已结束"));
+    useApp.getState().newChat("/Users/demo/steering");
+    useApp.getState().setHarness(harness);
+    const tabId = useApp.getState().activeTabId!;
+    const tab = () => useApp.getState().tabs[tabId];
+
+    try {
+      useApp.getState().setDraft("开始任务");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(prompts).toHaveBeenLastCalledWith(tabId, "开始任务", []));
+      expect(tab().chat.status).toBe("running");
+
+      useApp.getState().setDraft("优先检查测试");
+      await useApp.getState().send();
+      expect(tab().queuedPrompts).toEqual(["优先检查测试"]);
+      expect(steers).not.toHaveBeenCalled();
+      await useApp.getState().sendQueuedNow(0, tabId);
+      expect(steers).toHaveBeenCalledWith(tabId, "优先检查测试", []);
+      expect(tab().queuedPrompts).toEqual([]);
+      expect(tab().chat.items).toContainEqual(expect.objectContaining({
+        kind: "user", text: "优先检查测试", inlineReply: true,
+      }));
+      expect(tab().chat.status).toBe("running");
+
+      const image = { id: "steer-image", mediaType: "image/png", data: "YQ==" };
+      useApp.getState().enqueuePrompt("", tabId, [image]);
+      await useApp.getState().sendQueuedNow(0, tabId);
+      expect(steers).toHaveBeenLastCalledWith(tabId, "", [image]);
+      expect(tab().queuedPrompts).toEqual([""]);
+      expect(tab().task?.queuedImages).toEqual([[image]]);
+      expect(tab().chat.items.filter((item) => item.kind === "user")).toHaveLength(2);
+    } finally {
+      steers.mockRestore();
+      prompts.mockRestore();
+      await useApp.getState().stopProcess(tabId);
+    }
+  });
+});

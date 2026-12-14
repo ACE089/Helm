@@ -25,3 +25,31 @@ export function showNewer(ids: string[], window: Window, floor = 0): Window {
   const start = Math.max(from, end - MAX_RENDERED);
   return { first: ids[start] ?? null, last: end >= ids.length ? null : ids[end - 1] };
 }
+
+/**
+ * Only auto-load older messages on scroll when the container is actually scrollable
+ * and the user actively scrolled upward into the top threshold. Prevents browser
+ * scroll-clamping (e.g. shrinking content to empty after clicking "+" for a new
+ * conversation) or downward streaming growth from pulling old history back in.
+ */
+export function shouldLoadOlderOnScroll(opts: {
+  scrollTop: number;
+  prevScrollTop: number;
+  scrollHeight: number;
+  clientHeight: number;
+  hasEarlier: boolean;
+  threshold?: number;
+}): boolean {
+  const {
+    scrollTop,
+    prevScrollTop,
+    scrollHeight,
+    clientHeight,
+    hasEarlier,
+    threshold = 40,
+  } = opts;
+  if (!hasEarlier) return false;
+  if (scrollHeight <= clientHeight + 1) return false;
+  if (scrollTop >= prevScrollTop) return false;
+  return scrollTop <= threshold;
+}

@@ -83,7 +83,8 @@ export function newRouterConversation() {
   void close();
   configure({...freshSession,bound:undefined,handoff:undefined,topic:undefined});
   for(const row of useRouter.getState().entries) if(row.proposal) updateRequest(row.id,e=>({...e,proposal:undefined}));
-  useRouter.setState({draft:"",report:undefined,activity:undefined,issue:undefined,topicSince:Date.now()});
+  const latestAt=useRouter.getState().entries.at(-1)?.at??0;
+  useRouter.setState({draft:"",report:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
 }
 
 export function setRouterModel(harness:HarnessId, model?:string) {

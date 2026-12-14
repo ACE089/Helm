@@ -238,6 +238,23 @@ export interface WorkspaceFileEntry {
   isHidden: boolean;
 }
 
+export interface WorkspaceSymbolMatch {
+  path: string;
+  name: string;
+  line: number;
+  lineText: string;
+  matchStart: number;
+  matchEnd: number;
+  isDeclaration: boolean;
+}
+
+export interface SearchWorkspaceSymbolOpts {
+  exts?: readonly string[];
+  sourcePath?: string;
+  sourceLine?: number;
+  ownerType?: string;
+}
+
 export interface WorkspaceFileContent {
   path: string;        // relative to cwd
   name: string;
@@ -609,6 +626,7 @@ export interface Bridge {
   harnessStatus(harness: string): Promise<HarnessStatus>;
   acpStart(args: { tabId: string; harness: string; cwd: string; router?: boolean; resumeSessionId: string | null; resumeWithoutReplay?: boolean; dangerouslySkipPermissions?: boolean; initialConfig: AcpConfigChoice[] }): Promise<void>;
   acpPrompt(tabId: string, text: string, images: ImagePayload[], routerMode?: RouterMode): Promise<void>;
+  acpSteer(tabId: string, text: string, images: ImagePayload[]): Promise<void>;
   acpRespondPermission(tabId: string, requestId: string, optionId: string | null): Promise<void>;
   codexAnswer(tabId: string, requestId: string, answers: Record<string, string> | null, followUp: boolean): Promise<void>;
   acpSetConfig(tabId: string, configId: string, value: string): Promise<void>;
@@ -648,6 +666,12 @@ export interface Bridge {
   readImageFile(path: string): Promise<ProjectFileImage>;
   listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean, exactType?: boolean): Promise<WorkspaceFileEntry[]>;
+  searchWorkspaceSymbol?(
+    cwd: string,
+    symbol: string,
+    mode: "usages" | "declarations",
+    opts?: SearchWorkspaceSymbolOpts,
+  ): Promise<WorkspaceSymbolMatch[]>;
   readWorkspaceFile(cwd: string, relPath: string): Promise<WorkspaceFileContent>;
   openExternal(url: string): Promise<void>;
   pickDirectory(): Promise<string | null>;

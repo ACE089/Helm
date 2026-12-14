@@ -46,7 +46,7 @@ function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }
             finish(false);
           }
         }}
-        className="surface-label h-7 min-w-0 max-w-[360px] flex-1 rounded-md border border-line-strong bg-canvas px-2 text-ink outline-none"
+        className="surface-label h-7 min-w-0 max-w-[360px] flex-1 rounded-md border border-line-strong bg-canvas px-2 text-ink-strong outline-none"
       />
     );
   }
@@ -61,7 +61,7 @@ function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }
         setDraft(title);
         setEditing(true);
       }}
-      className="surface-label -mx-1.5 min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-ink transition-colors hover:bg-hover"
+      className="surface-label -mx-1.5 min-w-0 truncate rounded-md px-1.5 py-0.5 text-left font-medium text-ink-strong transition-colors hover:bg-hover"
     >
       {title}
     </button>
@@ -107,7 +107,7 @@ export function Header({ tab }: { tab: TabState }) {
   return (
     <header
       data-tauri-drag-region
-      className={`session-header @container relative flex h-12 shrink-0 items-center gap-3 border-b border-line/70 px-4 ${sidebarCollapsed ? "pl-[76px]" : ""}`}
+      className={`session-header @container relative flex h-12 shrink-0 items-center gap-3 border-b border-line px-4 ${sidebarCollapsed ? "pl-[72px]" : ""}`}
     >
       {sidebarCollapsed && (
         <button
@@ -130,7 +130,7 @@ export function Header({ tab }: { tab: TabState }) {
         {space && (
           <span
             title={`分支 ${space.branch} · ${space.path}`}
-            className="inline-flex min-w-0 max-w-[120px] items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 font-mono text-[11px] font-medium text-ok"
+            className="inline-flex min-w-0 max-w-[120px] items-center gap-1 rounded-full bg-ok-soft px-2 py-0.5 font-mono text-code-sm font-medium text-ok"
           >
             <IconGitBranch size={11} className="shrink-0" />
             <span className="truncate">{space.name}</span>
@@ -138,17 +138,17 @@ export function Header({ tab }: { tab: TabState }) {
         )}
 
         {hasPending ? (
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-warn/30 bg-warn/10 px-2 py-0.5 text-[11px] font-medium text-warn">
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-warn-soft px-2 py-0.5 text-ui-xs font-medium text-warn">
             <span className="h-1.5 w-1.5 rounded-full bg-warn" />
             <span>待确认</span>
           </span>
         ) : isRunning ? (
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 text-[11px] font-medium text-blue">
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-blue-soft px-2 py-0.5 text-ui-xs font-medium text-blue">
             <span className="pulse-dot bg-blue" />
             <span>运行中</span>
           </span>
         ) : tab.live ? (
-          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
+          <span className="inline-flex shrink-0 items-center gap-1.5 px-1 text-ui-xs text-muted">
             <span className="h-1.5 w-1.5 rounded-full bg-ok" />
             <span>已连接</span>
           </span>
@@ -159,7 +159,7 @@ export function Header({ tab }: { tab: TabState }) {
         {isAcp(tab.harness) ? (
           <span
             title={`${harnessLabel(tab.harness)} ${tab.chat.acp?.agentVersion ?? ""}`.trim()}
-            className="min-w-0 truncate rounded-full px-2 py-0.5 text-[11px] text-muted"
+            className="min-w-0 truncate rounded-full px-2 py-0.5 text-ui-xs text-muted"
           >
             {harnessLabel(tab.harness)}
             <span className="@max-[520px]:hidden"> {tab.chat.acp?.agentVersion ?? ""}</span>
@@ -178,7 +178,7 @@ export function Header({ tab }: { tab: TabState }) {
           >
             <IconPanelRight size={15} />
             {changedCount > 0 && (
-              <span className="rounded-full bg-hover px-1 py-px font-mono text-[10px] leading-[13px] text-ink">
+              <span className="rounded-full bg-hover px-1.5 py-px font-mono text-[10px] leading-[13px] tabular-nums text-ink">
                 {changedCount}
               </span>
             )}

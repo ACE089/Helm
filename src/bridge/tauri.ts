@@ -41,6 +41,7 @@ import type {
   WorkspaceFileContent,
   WorkspaceFileEntry,
   WorkspaceGitSnapshot,
+  WorkspaceSymbolMatch,
   WorkspaceTreeCapture,
 } from "./types";
 
@@ -68,6 +69,7 @@ export function createTauriBridge(): Bridge {
     harnessStatus: (harness) => invoke("harness_status", { harness }),
     acpStart: (args) => invoke("acp_start", { ...args }),
     acpPrompt: (tabId, text, images, routerMode) => invoke("acp_prompt", { tabId, text, images, routerMode }),
+    acpSteer: (tabId, text, images) => invoke("acp_steer", { tabId, text, images }),
     acpRespondPermission: (tabId, requestId, optionId) => invoke("acp_respond_permission", { tabId, requestId, optionId }),
     codexAnswer: (tabId, requestId, answers, followUp) => invoke("codex_answer", { tabId, requestId, answers, followUp }),
     acpSetConfig: (tabId, configId, value) => invoke("acp_set_config", { tabId, configId, value }),
@@ -131,6 +133,16 @@ export function createTauriBridge(): Bridge {
       invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
     searchWorkspaceFiles: (cwd, query, showHidden, exactType) =>
       invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden, exactType }),
+    searchWorkspaceSymbol: (cwd, symbol, mode, opts) =>
+      invoke<WorkspaceSymbolMatch[]>("search_workspace_symbol", {
+        cwd,
+        symbol,
+        mode,
+        exts: opts?.exts ? [...opts.exts] : null,
+        sourcePath: opts?.sourcePath ?? null,
+        sourceLine: opts?.sourceLine ?? null,
+        ownerType: opts?.ownerType ?? null,
+      }),
     readWorkspaceFile: (cwd, relPath) =>
       invoke<WorkspaceFileContent>("read_workspace_file", { cwd, relPath }),
     openExternal: (url) => invoke("open_external", { url }),

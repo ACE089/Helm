@@ -13,7 +13,7 @@ export function useLeaseRemaining(guard: GuardStatus | null, enabled: boolean): 
 export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null; leaseRemaining: number }) {
   if (!guard) {
     return (
-      <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+      <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-1.5 py-0.5 font-mono text-code-sm text-muted">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
         <span className="truncate">检查 ClaudeGuard…</span>
       </span>
@@ -24,7 +24,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
     const known = guard.gateCode === "guard_not_installed" || guard.gateCode === "guard_not_running" || guard.gateCode === "guard_rejected";
     return (
       <span
-        className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted"
+        className="inline-flex min-w-0 max-w-full items-center gap-2 px-1.5 py-0.5 font-mono text-code-sm text-muted"
         title={guard.reason ?? undefined}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
@@ -35,7 +35,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
             onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => {
               useApp.getState().showToast(error.message ?? String(error), "warn");
             })}
-            className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+            className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 font-sans text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
           >
             打开 ClaudeGuard
           </button>
@@ -47,7 +47,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
     const cliMissing = guard.gateCode === "cli_missing";
     return (
       <span
-        className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-warn/35 bg-warn/10 px-2.5 py-1 font-mono text-[11.5px] text-warn"
+        className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full bg-warn-soft px-2.5 py-0.5 font-mono text-code-sm text-warn"
         title={guard.reason ?? undefined}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
@@ -56,7 +56,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
           <button
             type="button"
             onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
-            className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+            className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 font-sans text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
           >
             打开 Claude 设置
           </button>
@@ -67,7 +67,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
   if (!guard.gateOpen) {
     return (
       <span
-        className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-danger/30 bg-danger/10 px-2.5 py-1 font-mono text-[11.5px] text-danger"
+        className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full bg-danger-soft px-2.5 py-0.5 font-mono text-code-sm text-danger"
         title={guard.reason ?? undefined}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
@@ -76,7 +76,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
     );
   }
   return (
-    <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-ok">
+    <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-1.5 py-0.5 font-mono text-code-sm text-ok">
       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
       <span className="truncate">
         已放行 · {guard.exitCountry ?? "--"} · {leaseRemaining}s
