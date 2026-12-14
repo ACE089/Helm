@@ -1,0 +1,229 @@
+import { beforeAll, afterAll, expect, it, vi } from "vitest";
+import { createMockBridge } from "./bridge/mock";
+import type { Bridge } from "./bridge/types";
+import { codexIds, codexMode, codexOptions, linkCodex, mergeCodex } from "./codex";
+import { loadAcpDefaults } from "./settings";
+import { useApp } from "./app-store";
+import { useReviewStore } from "./review/store";
+
+const mock = createMockBridge("codex");
+vi.mock("./bridge", () => ({
+  bridge: new Proxy({} as Bridge, { get: (_, key) => mock[key as keyof Bridge] }),
+}));
+
+beforeAll(async () => {
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  });
+  vi.stubGlobal("window", { location: { search: "" }, matchMedia: () => ({ matches: false }) });
+  vi.stubGlobal("document", { visibilityState: "hidden", documentElement: { dataset: {} } });
+  await useApp.getState().boot();
+});
+afterAll(() => vi.unstubAllGlobals());
+
+it("links only selected IDs and keeps archive and removal local to Helm", async () => {
+  const {data} = await mock.codexHistory({ recent: true });
+  const id = data[0].id;
+  expect(mergeCodex([], data)).toEqual([]);
+  linkCodex([id, id]);
+  expect(codexIds()).toEqual([id]);
+  useApp.setState(state => ({ sessions: mergeCodex(state.sessions, data) }));
+  await useApp.getState().refreshSessions();
+  const sessions = useApp.getState().sessions.filter(s => s.harness === "codex");
+  expect(sessions.map(s => s.id)).toEqual([id]);
+  const start = vi.spyOn(mock, "acpStart");
+  const remove = vi.spyOn(mock, "acpDeleteSessions");
+  const original = vi.spyOn(mock, "deleteSession");
+  await useApp.getState().openSession(sessions[0]);
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({ harness: "codex", resumeSessionId: id }));
+  const active = useApp.getState().activeTabId!;
+  await vi.waitFor(() => expect(useApp.getState().tabs[active].chat.status).toBe("idle"));
+  useApp.getState().toggleArchive(id);
+  expect(useApp.getState().workspace.archivedIds).toContain(id);
+  expect(codexIds()).toContain(id);
+  useApp.getState().toggleArchive(id);
+  expect(useApp.getState().workspace.archivedIds).not.toContain(id);
+  expect(await useApp.getState().deleteArchivedSession(id)).toBe(true);
+  expect(codexIds()).not.toContain(id);
+  expect(remove).not.toHaveBeenCalled();
+  expect(original).not.toHaveBeenCalled();
+  expect(mergeCodex([], data)).toEqual([]);
+});
+
+it("offers exactly four modes and never silently carries full access to another session", async () => {
+  expect(codexMode.options.map(o => o.name)).toEqual(["请求批准", "帮我批准", "完全访问权限", "自定义 (config.toml)"]);
+  expect(codexMode.currentValue).toBe("review");
+  expect(codexOptions([]).map(o => o.id)).toEqual(["mode", "collaboration"]);
+  expect(codexOptions([])[1].currentValue).toBe("default");
+  useApp.setState({ activeTabId: null });
+  useApp.getState().setHarness("codex");
+  await useApp.getState().setAcpConfig("mode", "full");
+  expect(useApp.getState().welcomeTab.acpConfig.mode).toBe("full");
+  expect(loadAcpDefaults().codex?.mode).toBeUndefined();
+  useApp.getState().setAcpDefault("codex", "mode", "ask");
+  useApp.getState().newChat("/tmp/helm-demo");
+  const tab = useApp.getState().tabs[useApp.getState().activeTabId!];
+  expect(tab.harness).toBe("codex");
+  expect(tab.acpConfig.mode).toBe("ask");
+});
+
+it("reconnects on permission changes without Turbo, keeps side threads temporary, and links explicit forks", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("codex");
+  app().newChat("/tmp/helm-mode-test");
+  const main = app().activeTabId!;
+  const tab = () => app().tabs[main];
+  const starts = vi.spyOn(mock, "acpStart");
+  const fork = vi.spyOn(mock, "acpForkSession");
+  const remove = vi.spyOn(mock, "acpDeleteSessions");
+  useApp.setState({ guard: null });
+  app().setDraft("hello");
+  await app().send();
+  await vi.waitFor(() => expect(tab().chat.items.some(item => item.kind === "turn_end")).toBe(true), {timeout: 3000});
+  const session = tab().chat.sessionId!;
+  expect(codexIds()).toContain(session);
+  await app().setAcpConfig("mode", "review");
+  await vi.waitFor(() => expect(tab().chat.status).toBe("idle"));
+  expect(starts).toHaveBeenLastCalledWith(expect.objectContaining({
+    harness: "codex", resumeSessionId: session, dangerouslySkipPermissions: false,
+    initialConfig: expect.arrayContaining([{configId:"mode", value:"review"}]),
+  }));
+  expect(tab().chat.items.filter(item => item.kind === "user")).toHaveLength(1);
+  const side = app().createSideChatThread(main)!;
+  await app().sendSideChat("question", main, side);
+  await vi.waitFor(() => expect(app().sideChats[main].threads.find(t => t.id === side)?.chat.status).toBe("idle"), {timeout: 3000});
+  expect(fork).not.toHaveBeenCalled();
+  expect(starts).toHaveBeenLastCalledWith(expect.objectContaining({harness:"codex",resumeSessionId:session,tabId:expect.stringMatching(/^btw:/)}));
+  expect(app().workspace.acpSideSessionIds).not.toContain(session);
+  app().clearSideChat(main, side);
+  expect(remove).not.toHaveBeenCalled();
+  await app().forkAcpSession(main);
+  expect(fork).toHaveBeenCalledWith("codex", session, "/tmp/helm-mode-test");
+  const forkTab = app().activeTabId!;
+  await vi.waitFor(() => expect(app().tabs[forkTab].chat.status).toBe("idle"));
+  expect(codexIds()).toContain(app().tabs[forkTab].chat.sessionId);
+  await app().stopProcess(forkTab);
+  await app().stopProcess(main);
+});
+
+it("keeps collaboration per chat without reconnecting or leaking into defaults", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("codex");
+  await app().setAcpConfig("collaboration", "plan");
+  expect(app().welcomeTab.acpConfig.collaboration).toBe("plan");
+  expect(loadAcpDefaults().codex?.collaboration).toBeUndefined();
+  const starts = vi.spyOn(mock, "acpStart");
+  const sets = vi.spyOn(mock, "acpSetConfig");
+  starts.mockClear();
+  app().setDraft("hello");
+  await app().send();
+  const tabId = app().activeTabId!;
+  await vi.waitFor(() => expect(app().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+  expect(starts).toHaveBeenCalledWith(expect.objectContaining({
+    initialConfig: expect.arrayContaining([{ configId: "collaboration", value: "plan" }]),
+  }));
+  const startCount = starts.mock.calls.length;
+  await app().setAcpConfig("collaboration", "default");
+  expect(sets).toHaveBeenCalledWith(tabId, "collaboration", "default");
+  expect(starts.mock.calls.length).toBe(startCount);
+  expect(app().tabs[tabId].acpConfig.collaboration).toBe("default");
+  await app().stopProcess(tabId);
+  app().newChat("/tmp/helm-collaboration-new");
+  expect(app().tabs[app().activeTabId!].acpConfig.collaboration).toBeUndefined();
+  await app().stopProcess(app().activeTabId!);
+});
+
+it("answers blocking Codex questions by question id through the explicitly owned tab", async () => {
+  const app = useApp.getState;
+  app().newChat("/tmp/helm-codex-question-test");
+  app().setHarness("codex");
+  const tabId = app().activeTabId!;
+  const answer = vi.spyOn(mock, "codexAnswer");
+  answer.mockClear();
+  app().setDraft("/mock-question");
+  await app().send();
+  await vi.waitFor(() => expect(app().tabs[tabId].chat.pending[0]?.codexQuestion?.blocking).toBe(true), { timeout: 3000 });
+  const requestId = app().tabs[tabId].chat.pending[0].requestId;
+  app().newChat("/tmp/helm-other-tab");
+  expect(app().activeTabId).not.toBe(tabId);
+  const answers = { "mock-q-scope": "[推荐] 完整接入", "mock-q-note": "补充" };
+  await app().answerCodex(tabId, requestId, answers);
+  expect(answer).toHaveBeenCalledWith(tabId, requestId, answers, false);
+  await vi.waitFor(() => expect(app().tabs[tabId].chat.items.some((item) => item.kind === "turn_end")).toBe(true), { timeout: 3000 });
+  expect(app().tabs[tabId].chat.pending).toEqual([]);
+  expect(app().tabs[tabId].chat.items.some((item) => item.id === `codex-answer-${requestId}`)).toBe(true);
+  await app().stopProcess(tabId);
+  await app().stopProcess(app().activeTabId!);
+  answer.mockRestore();
+});
+
+it("keeps optional Codex questions nonblocking, preserves the draft, and follows up while idle", async () => {
+  const app = useApp.getState;
+  app().newChat("/tmp/helm-codex-async-test");
+  app().setHarness("codex");
+  const tabId = app().activeTabId!;
+  const answer = vi.spyOn(mock, "codexAnswer");
+  answer.mockClear();
+  const capture = vi.spyOn(useReviewStore.getState(), "beginTurnCapture");
+  capture.mockClear();
+  app().setDraft("/mock-async");
+  await app().send();
+  await vi.waitFor(() => {
+    const chat = app().tabs[tabId].chat;
+    expect(chat.status).toBe("idle");
+    expect(chat.pending).toEqual([]);
+    expect(chat.acp?.optionalQuestions).toHaveLength(1);
+  }, { timeout: 3000 });
+  expect(capture).toHaveBeenCalledWith(expect.objectContaining({ turnIndex: 0 }));
+  capture.mockClear();
+  const requestId = app().tabs[tabId].chat.acp!.optionalQuestions![0].requestId;
+  app().setDraft("未发送草稿");
+  const answers = { "mock-q-scope": "基础聊天", "mock-q-note": "之后继续" };
+  await app().answerCodex(tabId, requestId, answers);
+  expect(answer).toHaveBeenCalledWith(tabId, requestId, answers, true);
+  expect(capture).toHaveBeenCalledWith(expect.objectContaining({ turnIndex: 1, userItemId: `codex-answer-${requestId}` }));
+  expect(app().tabs[tabId].chat.status).toBe("running");
+  await vi.waitFor(() => expect(app().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+  expect(app().tabs[tabId].draft).toBe("未发送草稿");
+  expect(app().tabs[tabId].chat.acp?.optionalQuestions).toEqual([]);
+  expect(app().tabs[tabId].chat.items.filter((item) => item.kind === "turn_end").length).toBeGreaterThanOrEqual(2);
+  await app().stopProcess(tabId);
+  answer.mockRestore();
+  capture.mockRestore();
+});
+
+it("routes Codex side-chat answers to the btw process without auto-denying them", async () => {
+  const app = useApp.getState;
+  app().newChat("/tmp/helm-codex-side-question");
+  app().setHarness("codex");
+  const mainId = app().activeTabId!;
+  app().setDraft("hello");
+  await app().send();
+  await vi.waitFor(() => expect(app().tabs[mainId].chat.status).toBe("idle"), { timeout: 3000 });
+  const threadId = app().createSideChatThread(mainId)!;
+  await app().sendSideChat("/mock-question", mainId, threadId);
+  await vi.waitFor(() => {
+    const thread = app().sideChats[mainId].threads.find((item) => item.id === threadId)!;
+    expect(thread.chat.pending[0]?.codexQuestion?.blocking).toBe(true);
+  }, { timeout: 3000 });
+  const thread = app().sideChats[mainId].threads.find((item) => item.id === threadId)!;
+  const requestId = thread.chat.pending[0].requestId;
+  const answer = vi.spyOn(mock, "codexAnswer");
+  const permission = vi.spyOn(mock, "acpRespondPermission");
+  answer.mockClear();
+  permission.mockClear();
+  await app().answerCodex(mainId, requestId, { "mock-q-scope": "基础聊天", "mock-q-note": "侧边" }, threadId);
+  expect(answer).toHaveBeenCalledWith(expect.stringMatching(/^btw:/), requestId, expect.any(Object), false);
+  expect(answer.mock.calls[0][0]).toContain(threadId);
+  expect(permission).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(app().sideChats[mainId].threads.find((item) => item.id === threadId)?.chat.status).toBe("idle"), { timeout: 3000 });
+  useApp.getState().closeSideChatThread(threadId, mainId);
+  await app().stopProcess(mainId);
+  answer.mockRestore();
+  permission.mockRestore();
+});

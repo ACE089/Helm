@@ -1,0 +1,149 @@
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { IconCheck, IconChevronDown } from "./Icons";
+import { isImeComposing } from "./ime";
+
+export function SettingSelect({
+  value,
+  options,
+  onChange,
+  filterLabel,
+  ariaLabel,
+  up,
+  disabled,
+  menuWidth,
+  align,
+}: {
+  up?: boolean;
+  disabled?: boolean;
+  filterLabel?: string;
+  ariaLabel?: string;
+  menuWidth?: string;
+  align?: "start" | "end";
+  value: string;
+  options: readonly { value: string; label: string; icon?: ReactNode; fontFamily?: string }[];
+  onChange: (value: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [index, setIndex] = useState(0);
+  const root = useRef<HTMLDivElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const optionRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const selected = options.findIndex((option) => option.value === value);
+
+  useEffect(() => {
+    if (!open) return;
+    optionRefs.current[index]?.focus();
+  }, [open, index]);
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (event: MouseEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [open]);
+
+  // Prefer opening above the trigger to scrolling the settings pane under the pointer.
+  useLayoutEffect(() => {
+    const menu = list.current;
+    const trigger = root.current;
+    if (!open || !menu || !trigger || !options[selected]?.fontFamily) return;
+    const pane = trigger.closest(".overflow-y-auto")?.getBoundingClientRect();
+    if (!pane) return;
+    const anchor = trigger.getBoundingClientRect();
+    const space = menu.offsetHeight + 6;
+    if (pane.bottom - anchor.bottom < space && anchor.top - pane.top >= space) {
+      menu.style.top = "auto";
+      menu.style.bottom = "calc(100% + 6px)";
+    } else {
+      menu.scrollIntoView({ block: "nearest" });
+    }
+  }, [open, options, selected]);
+
+  const label = options[selected]?.label ?? value;
+  const width = filterLabel ? "w-full" : "w-[220px]";
+  const resolvedMenuWidth =
+    menuWidth ??
+    (filterLabel ? "w-max min-w-[max(100%,200px)] max-w-[min(360px,calc(100vw-32px))]" : "w-[220px]");
+
+  return (
+    <div ref={root} className={filterLabel ? "relative min-w-0 max-w-[36%]" : "relative"}>
+      <button
+        type="button"
+        disabled={disabled}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label={ariaLabel ?? (filterLabel ? `${filterLabel}，${label}` : undefined)}
+        title={filterLabel ? label : undefined}
+        onKeyDown={(event) => {
+          if (isImeComposing(event) || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+          event.preventDefault();
+          setIndex(Math.max(0, selected));
+          setOpen(true);
+        }}
+        onClick={() => {
+          setIndex(Math.max(0, selected));
+          setOpen((current) => !current);
+        }}
+        className={`inline-flex h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover disabled:opacity-60`}
+      >
+        {options[selected]?.icon}
+        <span className="min-w-0 flex-1 truncate text-left" style={{ fontFamily: options[selected]?.fontFamily }}>{label}</span>
+        <IconChevronDown size={13} className="shrink-0 text-muted" />
+      </button>
+      {open && (
+        <div
+          ref={list}
+          role="listbox"
+          aria-label={ariaLabel ?? filterLabel}
+          className={`popover-panel absolute ${
+            up ? "left-0 bottom-full mb-1.5 max-h-72 rounded-[14px]" : `${align === "start" ? "left-0" : "right-0"} top-full mt-1.5 max-h-64`
+          } z-30 ${resolvedMenuWidth} overflow-y-auto p-1.5`}
+          onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
+            if (event.key === "Tab") {
+              setOpen(false);
+            } else if (event.key === "Escape") {
+              event.preventDefault();
+              event.stopPropagation();
+              setOpen(false);
+              root.current?.querySelector("button")?.focus();
+            } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              setIndex((current) => (current + (event.key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
+            }
+          }}
+        >
+          {options.map((option, i) => (
+            <button
+              key={option.value}
+              ref={(element) => {
+                optionRefs.current[i] = element;
+              }}
+              type="button"
+              role="option"
+              tabIndex={-1}
+              title={filterLabel ? option.label : undefined}
+              aria-selected={option.value === value}
+              onFocus={() => setIndex(i)}
+              onClick={() => {
+                onChange(option.value);
+                setOpen(false);
+                root.current?.querySelector("button")?.focus();
+              }}
+              className={`flex w-full items-center ${
+                up ? "gap-6 py-[7px] text-[13px]" : "gap-3 py-1.5 text-[12.5px]"
+              } rounded-lg px-2.5 text-left text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus:outline-none`}
+            >
+              {option.icon}
+              <span className="min-w-0 flex-1 truncate" style={{ fontFamily: option.fontFamily }}>{option.label}</span>
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                {option.value === value && <IconCheck size={up ? 14 : 13} />}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,63 @@
+const system = 'system-ui, -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif';
+const mono = '"SF Mono", ui-monospace, Menlo, monospace';
+
+export const UI_FONTS = [
+  { value: "system", label: "系统", fontFamily: system },
+  { value: "pingfang", label: "苹方 SC", fontFamily: `"PingFang SC", ${system}` },
+  { value: "songti", label: "宋体 · Georgia", fontFamily: 'Georgia, "Songti SC", STSong, serif' },
+  { value: "inter", label: "冬青黑体 · Inter", fontFamily: `Inter, "Hiragino Sans GB", ${system}` },
+  { value: "avenir", label: "圆体 · Avenir Next", fontFamily: `"Avenir Next", "Yuanti SC", ${system}` },
+  { value: "geist", label: "苹方 · Geist", fontFamily: `Geist, "PingFang SC", ${system}` },
+] as const;
+
+export const CODE_FONTS = [
+  { value: "system", label: "系统等宽", fontFamily: mono },
+  { value: "fira", label: "Fira Code", fontFamily: `"Fira Code", ${mono}` },
+  { value: "jetbrains", label: "JetBrains Mono", fontFamily: `"JetBrains Mono", ${mono}` },
+  { value: "plex", label: "IBM Plex Mono", fontFamily: `"IBM Plex Mono", ${mono}` },
+  { value: "menlo", label: "Menlo", fontFamily: "Menlo, monospace" },
+] as const;
+
+export interface Typography {
+  uiFont: typeof UI_FONTS[number]["value"];
+  codeFont: typeof CODE_FONTS[number]["value"];
+  uiFontSize: number;
+  codeFontSize: number;
+}
+
+export const FONT_SIZES = {
+  uiFontSize: { min: 13, max: 18, initial: 15 },
+  codeFontSize: { min: 11, max: 22, initial: 14 },
+};
+
+export const DEFAULT_TYPOGRAPHY: Typography = {
+  uiFont: "system",
+  codeFont: "system",
+  uiFontSize: FONT_SIZES.uiFontSize.initial,
+  codeFontSize: FONT_SIZES.codeFontSize.initial,
+};
+
+function validSize(value: unknown, { min, max, initial }: typeof FONT_SIZES.uiFontSize) {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max ? value : initial;
+}
+
+export function readTypography(raw: Partial<Typography>): Typography {
+  return {
+    uiFont: UI_FONTS.find(f => f.value === raw.uiFont)?.value ?? "system",
+    codeFont: CODE_FONTS.find(f => f.value === raw.codeFont)?.value ?? "system",
+    uiFontSize: validSize(raw.uiFontSize, FONT_SIZES.uiFontSize),
+    codeFontSize: validSize(raw.codeFontSize, FONT_SIZES.codeFontSize),
+  };
+}
+
+export function codeFamily(value: Typography["codeFont"]) {
+  return CODE_FONTS.find(f => f.value === value)?.fontFamily ?? mono;
+}
+
+export function applyTypography({ uiFont, codeFont, uiFontSize, codeFontSize }: Typography) {
+  const style = document.documentElement.style;
+  style.setProperty("--font-sans", UI_FONTS.find(f => f.value === uiFont)?.fontFamily ?? system);
+  style.setProperty("--font-mono", codeFamily(codeFont));
+  style.setProperty("--ui-size", uiFontSize + "px");
+  style.setProperty("--code-size", codeFontSize + "px");
+}

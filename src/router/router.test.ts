@@ -1,0 +1,342 @@
+import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
+import { createMockBridge } from "../bridge/mock";
+import type { Bridge } from "../bridge/types";
+
+const mock = createMockBridge("default");
+vi.mock("../bridge",()=>({bridge:new Proxy({} as Bridge,{
+  get:(_,key)=>mock[key as keyof Bridge],
+})}));
+
+import { useApp } from "../app-store";
+import { resolveWorkerSelection, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
+import { installRouter, sendRouter, setupWorkspace, setRouterEffort, setRouterModel, stopRouter } from "./controller";
+import { addRequest, configure, forgetSession, useRouter } from "./ledger";
+import { decideProposal, runTool } from "./tools";
+import { loadSettings } from "../settings";
+
+const last=()=>useRouter.getState().entries.at(-1)!;
+const tab=(id:string)=>useApp.getState().tabs[id];
+const workerCalls=vi.spyOn(mock,"acpPrompt");
+const starts=vi.spyOn(mock,"acpStart");
+const sessionStarts=vi.spyOn(mock,"startSession");
+const cli=vi.spyOn(mock,"sendUserMessage");
+const wait={timeout:4500};
+const path="/Users/demo/app";
+beforeAll(async()=>{
+  const storage=new Map<string,string>();
+  vi.stubGlobal("localStorage",{
+    getItem:(k:string)=>storage.get(k)??null,
+    setItem:(k:string,v:string)=>storage.set(k,v),
+    removeItem:(k:string)=>storage.delete(k),
+  });
+  vi.stubGlobal("window",{location:{search:""},matchMedia:()=>({matches:false})});
+  vi.stubGlobal("document",{visibilityState:"hidden",documentElement:{dataset:{}}});
+  await useApp.getState().boot();
+  await installRouter();
+  useApp.setState({tasksOpen:true});
+});
+afterAll(()=>{setRouterEffort("antigravity","");setRouterEffort("claude","");setRouterModel("claude");vi.unstubAllGlobals();});
+
+describe("Router in Task Center",()=>{
+  it("does not prompt on boot, setup or model changes, and protects projects",async()=>{
+    expect(loadSettings().maxLiveProcesses).toBe(4);
+    await expect(setupWorkspace(path,"Helm-Router")).rejects.toThrow();
+    expect(useRouter.getState().prefs.path).toBe("");
+    await setupWorkspace("/Users/demo","Helm-Router");
+    setRouterModel("claude","sonnet");
+    setRouterEffort("claude","high");
+    expect(workspaces().every(w=>w.cwd!==useRouter.getState().prefs.path)).toBe(true);
+    expect(cli).not.toHaveBeenCalled();
+    expect(workerCalls).not.toHaveBeenCalled();
+    expect(starts).not.toHaveBeenCalled();
+  });
+
+  it("sends one ordinary prompt, keeps the task page open, and summarizes only on click",async()=>{
+    const prompt="请在 app 新建会话检查登录";
+    await sendRouter(prompt);
+    expect(sessionStarts.mock.calls.some(([args])=>args.router && args.model==="sonnet" && args.effort==="high" && args.pinEffort===true)).toBe(true);
+    expect(last().answer).toContain("[[session:");
+    expect(last().jobs).toHaveLength(1);
+    const id=last().jobs[0].tabId!;
+    expect(useApp.getState().tasksOpen).toBe(true);
+    expect(useApp.getState().activeTabId).not.toBe(id);
+    await vi.waitFor(()=>expect(last().jobs[0].status).toBe("done"),wait);
+    expect(starts.mock.calls[0][0].router).toBeUndefined();
+    expect(starts.mock.calls[0][0].cwd).toBe(path);
+    expect(workerCalls).toHaveBeenCalledExactlyOnceWith(id,prompt,[]);
+    expect(cli).toHaveBeenCalledTimes(1);
+    const row=last();
+    const job=row.jobs[0];
+    expect(job.turnIndex).toBe(0);
+    expect(job.nativeId).toBeTruthy();
+    expect(useRouter.getState().prefs.bound?.nativeId).toBe(job.nativeId);
+    expect(taskDetails(job).lastSuccess?.summary).toBe(job.result);
+    expect(tab(id).unread).toBe(true);
+    expect((await searchSessions("登录")).rows[0].ref.nativeId).toBe(job.nativeId);
+    expect(tab(id).unread).toBe(true);
+    await sendRouter("帮我总结",row);
+    expect(last().summaryOf).toBe(row.id);
+    expect(last().answer).toContain(job.result);
+    expect(cli.mock.calls.at(-1)?.[3]).toBe("summary");
+    expect(workerCalls).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps repeated bound messages in separate turns and ignores manual follow-ups",async()=>{
+    const first=useRouter.getState().entries.length;
+    await sendRouter("继续检查");
+    const id=last().jobs[0].tabId!;
+    await sendRouter("继续检查");
+    expect(last().jobs[0].tabId).toBe(id);
+    expect(tab(id).queuedPrompts).toEqual(["继续检查"]);
+    const jobs=()=>useRouter.getState().entries.slice(first).map(e=>e.jobs[0]);
+    await vi.waitFor(()=>expect(jobs().map(j=>j.status)).toEqual(["done","done"]),wait);
+    expect(jobs().map(j=>j.turnIndex)).toEqual([1,2]);
+    const before=jobs();
+    useApp.getState().enqueuePrompt("手动补充",id);
+    await useApp.getState().continueQueue(id);
+    await vi.waitFor(()=>expect(tab(id).task?.completed?.at(-1)?.turnIndex).toBe(3),wait);
+    expect(jobs()).toEqual(before);
+  });
+
+  it("requires a user choice when the workspace is ambiguous",async()=>{
+    await sendRouter("新建任务，检查支付");
+    expect(last().proposal?.create).toBe(true);
+    expect(last().jobs).toEqual([]);
+    decideProposal(last().id,false);
+    expect(last().proposal).toBeUndefined();
+    expect(last().jobs).toEqual([]);
+  });
+
+  it("reserves only one main slot while a separate Antigravity Router remains available",async()=>{
+    useApp.getState().updateSettings({maxLiveProcesses:1});
+    expect(loadSettings().maxLiveProcesses).toBe(1);
+    setRouterModel("antigravity","gemini-carbon");
+    setRouterEffort("antigravity","xhigh");
+    await sendRouter("在 app 新建任务检查文档");
+    const a=last().id;
+    await sendRouter("在 app 新建任务检查测试");
+    const b=last().id;
+    const jobs=()=>useRouter.getState().entries.filter(e=>[a,b].includes(e.id)).map(e=>e.jobs[0]);
+    expect(jobs()[1].status).toBe("waiting");
+    const routerStart=starts.mock.calls.find(([args])=>args.router && args.harness==="antigravity" && args.cwd==="/Users/demo/Helm-Router")?.[0];
+    expect(routerStart).toBeDefined();
+    expect(routerStart?.initialConfig).toEqual([{configId:"model",value:"gemini-carbon"},{configId:"thought_level",value:"high"}]);
+    await vi.waitFor(()=>expect(jobs().map(j=>j.status)).toEqual(["done","done"]),wait);
+    expect(Object.values(useApp.getState().tabs).filter(t=>t.live)).toHaveLength(1);
+    expect(Object.keys(useApp.getState().tabs).every(id=>!id.startsWith("router:"))).toBe(true);
+    expect(workerCalls.mock.calls.filter(([id])=>id.startsWith("router:"))).toHaveLength(2);
+  });
+
+  it("reads archived snippets, masks secrets, and never treats a search hit as send authorization",async()=>{
+    const session={id:"archived-test",cwd:path,title:"旧任务",harness:"claude" as const,path:"test.jsonl",projectName:"app",modifiedAtMs:1};
+    useApp.setState(s=>({sessions:[...s.sessions,session],workspace:{...s.workspace,archivedIds:[...s.workspace.archivedIds,session.id]}}));
+    vi.spyOn(mock,"routerSearchHistory").mockImplementationOnce(async(_q,targets)=>{
+      const target=targets.find(t=>t.nativeId===session.id)!;
+      return {covered:[target.sessionId],unavailable:[],matches:[{sessionId:target.sessionId,role:"user",snippet:"远古关键词 secret=abcdef",turnIndex:4}]};
+    });
+    configure({bound:undefined});
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"antigravity",prompt:"继续那个任务",at:Date.now(),refs:[],jobs:[],answer:""});
+    const tool=(name:string,args:Record<string,string>)=>runTool(id,{requestId:crypto.randomUUID(),tabId:"router:test",tool:name,arguments:args});
+    const result=await tool("search_sessions",{query:"远古关键词"});
+    expect(JSON.stringify(result)).toContain("已隐藏");
+    expect(JSON.stringify(result)).not.toContain("abcdef");
+    expect(last().refs[0].turnIndex).toBe(4);
+    await tool("send_message",{sessionId:last().refs[0].id,message:"继续"});
+    expect(last().proposal).toBeDefined();
+    expect(last().jobs).toHaveLength(0);
+    const target=last().refs[0];
+    forgetSession("claude",undefined,session.id);
+    expect(last().refs).toEqual([]);
+    expect(last().proposal).toBeUndefined();
+    stopRouter();
+    await expect(tool("send_message",{sessionId:target.id,message:"继续"})).rejects.toThrow();
+  });
+
+  it("blocks status checks and explicit negatives even for a previously bound recipient",async()=>{
+    const job=useRouter.getState().entries[0].jobs[0];
+    configure({bound:job});
+    for (const prompt of ["登录修到哪了","查询进度，不要发给它","不要新建会话","帮我总结结果"]) {
+      const id=crypto.randomUUID();
+      addRequest({id,harness:"claude",prompt,at:Date.now(),refs:[],jobs:[],answer:""});
+      await expect(runTool(id,{tool:"send_message",tabId:"router:test",requestId:"a",arguments:{message:"继续",sessionId:job.id}})).rejects.toThrow("请勿派发");
+      expect(last().jobs).toEqual([]);
+      stopRouter();
+    }
+  });
+
+
+
+  it("restores the Router operation when sending a queued Worker message fails",async()=>{
+    useApp.getState().updateSettings({maxLiveProcesses:4});
+    configure({bound:undefined});
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"claude",prompt:"在 app 新建一个任务",at:Date.now(),refs:[],jobs:[],answer:""});
+    const workspaceId=workspaces().find(w=>w.cwd===path)!.workspaceId;
+    workerCalls.mockImplementationOnce(async()=>{throw {message:"mock send failure"};});
+    await runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),arguments:{message:"失败时保留归属",workspaceId,harness:"codex"}});
+    const job=last().jobs[0];
+    await vi.waitFor(()=>expect(tab(job.tabId!).queuedPrompts).toEqual(["失败时保留归属"]),wait);
+    expect(tab(job.tabId!).task?.routerQueue?.[0]).toBe(job.operation);
+    await useApp.getState().continueQueue(job.tabId!);
+    await vi.waitFor(()=>expect(last().jobs[0].status).toBe("done"),wait);
+    stopRouter();
+  });
+
+  it("keeps two Workers together, deduplicates a repeated call and respects queued cancellation",async()=>{
+    useApp.getState().updateSettings({maxLiveProcesses:1});
+    configure({bound:undefined});
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"claude",prompt:"在 app 新建两个任务",at:Date.now(),refs:[],jobs:[],answer:""});
+    const workspaceId=workspaces().find(w=>w.cwd===path)!.workspaceId;
+    const send=(message:string)=>runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),arguments:{message,workspaceId,harness:"codex"}});
+    await send("检查表单");
+    await send("检查表单");
+    await send("检查样式");
+    expect(last().jobs).toHaveLength(2);
+    expect(last().jobs[1].status).toBe("waiting");
+    expect(useRouter.getState().prefs.bound).toBeUndefined();
+    useApp.getState().removeQueuedPrompt(0,last().jobs[1].tabId!);
+    stopRouter();
+    await vi.waitFor(()=>expect(last().jobs.map(j=>j.status)).toEqual(["done","cancelled"]),wait);
+  });
+
+  it("resolves active provider aliases before CLI initialization without exposing profile settings",async()=>{
+    const provider=await mock.providerState();
+    const profile={...provider.profiles[0],model:"glm-5.4",opusModel:"glm-5.4",sonnetModel:"glm-flash",
+      haikuModel:"glm-flash",effortLevel:"max",modelCapabilities:"effort,max_effort"};
+    const state={...useApp.getState(),lastInit:null,initModelCache:{},
+      provider:{...provider,activeProfileId:profile.id,profiles:[profile]}};
+    const models=workerModelsFor(state,"claude");
+    expect(models[0]).toEqual({value:"default",displayName:"Default (recommended)",resolvedModel:"glm-5.4",
+      supportedEffortLevels:["low","medium","high","max"]});
+    expect(JSON.stringify(models)).not.toMatch(/keyTail|baseUrl|modelCapabilities/);
+    expect(resolveWorkerSelection(state,"claude","glm-5.4 low")).toEqual({model:"opus",effort:"low"});
+    expect(resolveWorkerSelection(state,"claude","haiku","low")).toEqual({model:"haiku",effort:"low"});
+    expect(resolveWorkerSelection(state,"claude",undefined,"low")).toEqual({model:undefined,effort:"low"});
+    expect(()=>resolveWorkerSelection(state,"claude","glm-5.4 ultra")).toThrow("强度");
+    expect(()=>resolveWorkerSelection(state,"claude","deepseek-reasoner")).toThrow("模型");
+  });
+
+  it("lists the real Claude models and pins the requested Worker effort independently of defaults",async()=>{
+    const {provider,initModelCache,lastInit,settings}=useApp.getState();
+    const levels=["low","medium","high","max"];
+    const models=[
+      {value:"default",displayName:"Default (recommended)",resolvedModel:"glm-5.4[1m]",supportedEffortLevels:levels},
+      {value:"opus",displayName:"GLM",resolvedModel:"glm-5.4",supportedEffortLevels:levels},
+      {value:"haiku",displayName:"glm-flash",supportedEffortLevels:[]},
+    ];
+    useApp.setState({provider:null,initModelCache:{},lastInit:{models},settings:{...settings,defaultEffort:"max"}});
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"claude",prompt:"在 app 工作区调用一个 Claude 会话，用 glm-5.4 low 检查改动",at:Date.now(),refs:[],jobs:[],answer:""});
+    const workspaceId=workspaces().find(w=>w.cwd===path)!.workspaceId;
+    const call=(tool:string,args:Record<string,string>)=>runTool(id,{tool,tabId:"router:test",requestId:crypto.randomUUID(),arguments:args});
+    const create=(model:string,effort:string)=>call("create_worker",{workspaceId,harness:"claude",model,effort,message:"检查改动"});
+    try {
+      const list=await call("list_workspaces",{});
+      expect(list).toMatchObject({agents:expect.arrayContaining([expect.objectContaining({
+        id:"claude",models:expect.arrayContaining([expect.objectContaining(models[1])]),
+      })])});
+      await expect(create("glm-unknown","low")).rejects.toThrow("模型");
+      await expect(create("glm-flash","low")).rejects.toThrow("强度");
+      await expect(create("opus","ultra")).rejects.toThrow("强度");
+      expect(last().jobs).toEqual([]);
+      await create("GLM-5.4","low");
+      const tabId=last().jobs[0].tabId!;
+      expect(tab(tabId)).toMatchObject({model:"opus",effort:"low"});
+      await vi.waitFor(()=>expect(sessionStarts).toHaveBeenCalledWith(expect.objectContaining({
+        tabId,cwd:path,model:"opus",effort:"low",pinEffort:true,
+      })),wait);
+      expect(useApp.getState().settings.defaultEffort).toBe("max");
+      await vi.waitFor(()=>expect(last().jobs[0].status).toBe("pending"),wait);
+      await useApp.getState().respond(tab(tabId).chat.pending[0].requestId,{behavior:"allow"},false,tabId);
+      await vi.waitFor(()=>expect(last().jobs[0].status).toBe("done"),wait);
+    } finally {
+      stopRouter();
+      useApp.setState({provider,initModelCache,lastInit,settings});
+    }
+  });
+
+  it("keeps the requested low effort when a queued or confirmed Claude Worker starts later",async()=>{
+    const {provider,initModelCache,lastInit,settings}=useApp.getState();
+    const levels=["low","medium","high","max"];
+    const models=[
+      {value:"default",displayName:"Default (recommended)",resolvedModel:"glm-5.4[1m]",supportedEffortLevels:levels},
+      {value:"opus",displayName:"GLM",resolvedModel:"glm-5.4",supportedEffortLevels:levels},
+    ];
+    useApp.setState({provider:null,initModelCache:{},lastInit:{models},settings:{...settings,defaultEffort:"max",maxLiveProcesses:1}});
+    configure({bound:undefined});
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"claude",prompt:"在 app 新建两个 Claude 任务",at:Date.now(),refs:[],jobs:[],answer:""});
+    const workspaceId=workspaces().find(w=>w.cwd===path)!.workspaceId;
+    const create=(message:string,extra:Record<string,string>={})=>runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),
+      arguments:{message,workspaceId,harness:"claude",...extra}});
+    try {
+      await create("检查表单",{harness:"codex"});
+      await create("检查改动",{model:"glm-5.4",effort:"low"});
+      const [first,queued]=last().jobs;
+      expect(first.status).not.toBe("waiting");
+      expect(queued.status).toBe("waiting");
+      expect(tab(queued.tabId!)).toMatchObject({model:"opus",effort:"low",effortTouched:true});
+      stopRouter();
+      await vi.waitFor(()=>expect(sessionStarts).toHaveBeenCalledWith(expect.objectContaining({
+        tabId:queued.tabId,model:"opus",effort:"low",pinEffort:true,
+      })),wait);
+      await vi.waitFor(()=>expect(last().jobs[1].status).toBe("pending"),wait);
+      await useApp.getState().respond(tab(queued.tabId!).chat.pending[0].requestId,{behavior:"allow"},false,queued.tabId!);
+      await vi.waitFor(()=>expect(last().jobs.map(j=>j.status)).toEqual(["done","done"]),wait);
+      expect(useApp.getState().settings.defaultEffort).toBe("max");
+    } finally {
+      useApp.setState({provider,initModelCache,lastInit,settings});
+    }
+  });
+
+  it("keeps the requested low effort when the user confirms a Claude Worker",async()=>{
+    const {provider,initModelCache,lastInit,settings}=useApp.getState();
+    const levels=["low","medium","high","max"];
+    const models=[
+      {value:"default",displayName:"Default (recommended)",resolvedModel:"glm-5.4[1m]",supportedEffortLevels:levels},
+      {value:"opus",displayName:"GLM",resolvedModel:"glm-5.4",supportedEffortLevels:levels},
+    ];
+    useApp.setState({provider:null,initModelCache:{},lastInit:{models},settings:{...settings,defaultEffort:"max",maxLiveProcesses:4}});
+    configure({bound:undefined});
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"claude",prompt:"新建一个 Claude 会话",at:Date.now(),refs:[],jobs:[],answer:""});
+    const workspaceId=workspaces().find(w=>w.cwd===path)!.workspaceId;
+    try {
+      await runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),
+        arguments:{workspaceId,harness:"claude",model:"glm-5.4",effort:"low",message:"检查改动"}});
+      expect(last().jobs).toEqual([]);
+      expect(last().proposal).toMatchObject({model:"glm-5.4",effort:"low"});
+      useRouter.setState({busy:undefined});
+      decideProposal(id,true);
+      const tabId=last().jobs[0].tabId!;
+      expect(tab(tabId)).toMatchObject({model:"opus",effort:"low",effortTouched:true});
+      await vi.waitFor(()=>expect(sessionStarts).toHaveBeenCalledWith(expect.objectContaining({
+        tabId,model:"opus",effort:"low",pinEffort:true,
+      })),wait);
+      await vi.waitFor(()=>expect(last().jobs[0].status).toBe("pending"),wait);
+      await useApp.getState().respond(tab(tabId).chat.pending[0].requestId,{behavior:"allow"},false,tabId);
+      await vi.waitFor(()=>expect(last().jobs[0].status).toBe("done"),wait);
+    } finally {
+      useApp.setState({provider,initModelCache,lastInit,settings});
+    }
+  });
+
+  it("retains the requested model and effort across confirmation for an ACP Worker",async()=>{
+    const id=crypto.randomUUID();
+    addRequest({id,harness:"claude",prompt:"新建一个 Codex 会话",at:Date.now(),refs:[],jobs:[],answer:""});
+    const workspaceId=workspaces().find(w=>w.cwd===path)!.workspaceId;
+    await runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),
+      arguments:{workspaceId,harness:"codex",model:"gpt-test",effort:"low",message:"检查改动"}});
+    expect(last().jobs).toEqual([]);
+    expect(last().proposal).toMatchObject({model:"gpt-test",effort:"low"});
+    useRouter.setState({busy:undefined});
+    decideProposal(id,true);
+    const tabId=last().jobs[0].tabId!;
+    await vi.waitFor(()=>expect(starts).toHaveBeenCalledWith(expect.objectContaining({
+      tabId,initialConfig:expect.arrayContaining([{configId:"model",value:"gpt-test"},{configId:"thought_level",value:"low"}]),
+    })),wait);
+    await vi.waitFor(()=>expect(last().jobs[0].status).toBe("done"),wait);
+  });
+});

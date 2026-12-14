@@ -1,0 +1,372 @@
+import type { TabState } from "./app-store";
+import type { SessionSummary } from "./bridge/types";
+import type { HarnessId } from "./harness";
+import type { SidebarSort, WorkspaceMeta } from "./settings";
+import { nestWorktreeSpaces } from "./worktree/worktree-form";
+
+export type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
+
+export interface Entry {
+  harness: HarnessId;
+  key: string;
+  sessionId: string | null;
+  title: string;
+  cwd: string;
+  projectName: string;
+  time: number;
+  tabId: string | null;
+  summary: SessionSummary | null;
+  status: EntryStatus;
+  live: boolean;
+  pinned: boolean;
+  archived: boolean;
+}
+
+export interface ProjectGroup {
+  cwd: string;
+  projectName: string;
+  time: number;
+  entries: Entry[];
+}
+
+export function projectNameOf(cwd: string): string {
+  return cwd.split("/").filter(Boolean).pop() ?? cwd;
+}
+
+function firstUserText(tab: TabState): string | null {
+  const first = tab.chat.items.find((item) => item.kind === "user");
+  return first?.kind === "user" && first.text ? first.text.slice(0, 40) : null;
+}
+
+function resolveStatus(tab: TabState | undefined): EntryStatus {
+  if (!tab) return "idle";
+  if (tab.chat.pending.length > 0) return "pending";
+  if (tab.chat.status === "running" || tab.chat.status === "starting") return "running";
+  if (tab.lastError) return "error";
+  if (tab.unread) return "unread";
+  if (tab.live) return "live";
+  return "idle";
+}
+
+export function buildEntries(
+  sessions: SessionSummary[],
+  tabs: TabState[],
+  workspace: WorkspaceMeta,
+): Entry[] {
+  const pinnedSet = new Set(workspace.pinnedIds);
+  const archivedSet = new Set(workspace.archivedIds);
+  const tabBySession = new Map<string, TabState>();
+  for (const tab of tabs) {
+    if (tab.chat.sessionId) tabBySession.set(tab.chat.sessionId, tab);
+  }
+
+  const result: Entry[] = [];
+  for (const summary of sessions) {
+    const tab = tabBySession.get(summary.id);
+    const key = summary.id;
+    const title =
+      workspace.sessionAliases[key] ??
+      tab?.title ??
+      summary.title ??
+      (tab ? firstUserText(tab) : null) ??
+      "新会话";
+    const status = resolveStatus(tab);
+    const time =
+      summary.modifiedAtMs === 0
+        ? 0
+        : tab && (status === "running" || status === "pending")
+          ? Math.max(summary.modifiedAtMs, tab.lastActiveAt)
+          : summary.modifiedAtMs;
+    result.push({
+      harness: summary.harness,
+      key,
+      sessionId: summary.id || null,
+      title,
+      cwd: summary.cwd,
+      projectName: summary.projectName || projectNameOf(summary.cwd),
+      time,
+      tabId: tab?.id ?? null,
+      summary,
+      status,
+      live: tab?.live ?? false,
+      pinned: pinnedSet.has(key),
+      archived: archivedSet.has(key),
+    });
+  }
+
+  for (const tab of tabs) {
+    const hasSession = tab.chat.sessionId && sessions.some((item) => item.id === tab.chat.sessionId);
+    if (hasSession) continue;
+    const key = tab.chat.sessionId ?? tab.id;
+    const title =
+      workspace.sessionAliases[key] ??
+      tab.title ??
+      firstUserText(tab) ??
+      "新会话";
+    result.push({
+      harness: tab.harness,
+      key,
+      sessionId: tab.chat.sessionId ?? null,
+      title,
+      cwd: tab.cwd,
+      projectName: tab.projectName || projectNameOf(tab.cwd),
+      time: tab.lastActiveAt,
+      tabId: tab.id,
+      summary: null,
+      status: resolveStatus(tab),
+      live: tab.live,
+      pinned: pinnedSet.has(key),
+      archived: archivedSet.has(key),
+    });
+  }
+
+  return result;
+}
+
+export function sortEntries<T extends { key: string; time: number }>(
+  entries: T[],
+  sort: SidebarSort,
+  manualOrder: string[],
+): T[] {
+  if (sort !== "manual") {
+    return [...entries].sort((a, b) => b.time - a.time);
+  }
+  const indexByKey = new Map<string, number>();
+  manualOrder.forEach((key, idx) => indexByKey.set(key, idx));
+  return [...entries].sort((a, b) => {
+    const ia = indexByKey.get(a.key);
+    const ib = indexByKey.get(b.key);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    if ((a.time === 0) !== (b.time === 0)) return a.time === 0 ? 1 : -1;
+    return b.time - a.time;
+  });
+}
+
+export function sortProjectGroups<T extends { cwd: string; time: number }>(
+  groups: T[],
+  sort: SidebarSort,
+  manualProjectOrder: string[],
+): T[] {
+  if (sort !== "manual") {
+    return [...groups].sort((a, b) => b.time - a.time);
+  }
+  const indexByCwd = new Map<string, number>();
+  manualProjectOrder.forEach((cwd, idx) => indexByCwd.set(cwd, idx));
+  return [...groups].sort((a, b) => {
+    const ia = indexByCwd.get(a.cwd);
+    const ib = indexByCwd.get(b.cwd);
+    if (ia !== undefined && ib !== undefined) return ia - ib;
+    if (ia !== undefined) return -1;
+    if (ib !== undefined) return 1;
+    return b.time - a.time;
+  });
+}
+
+export function reorderManualList(
+  currentOrder: string[],
+  fromItem: string,
+  toItem: string,
+  seedItems?: string[],
+): string[] {
+  if (!fromItem || !toItem || fromItem === toItem) return currentOrder;
+  const order = [...currentOrder];
+  if (seedItems) {
+    for (const item of seedItems) {
+      if (item && !order.includes(item)) order.push(item);
+    }
+  }
+  if (!order.includes(fromItem)) order.push(fromItem);
+  if (!order.includes(toItem)) order.push(toItem);
+  const fromIndex = order.indexOf(fromItem);
+  const toIndex = order.indexOf(toItem);
+  if (fromIndex < 0 || toIndex < 0 || fromIndex === toIndex) return currentOrder;
+  order.splice(fromIndex, 1);
+  order.splice(toIndex, 0, fromItem);
+  return order;
+}
+
+export function mergeMissingOrder(currentOrder: string[], visibleItems: string[]): string[] {
+  if (visibleItems.length === 0) return currentOrder;
+  const seen = new Set(currentOrder);
+  const additions: string[] = [];
+  for (const item of visibleItems) {
+    if (item && !seen.has(item)) {
+      seen.add(item);
+      additions.push(item);
+    }
+  }
+  return additions.length > 0 ? [...currentOrder, ...additions] : currentOrder;
+}
+
+export function applyPreviewOrder<T>(
+  items: readonly T[],
+  sourceIndex: number,
+  targetIndex: number,
+): T[] {
+  if (
+    sourceIndex < 0 ||
+    targetIndex < 0 ||
+    sourceIndex >= items.length ||
+    targetIndex >= items.length ||
+    sourceIndex === targetIndex
+  ) {
+    return items as T[];
+  }
+  const next = [...items];
+  const [moved] = next.splice(sourceIndex, 1);
+  next.splice(targetIndex, 0, moved);
+  return next;
+}
+
+export function resolveTopLevelProjectCwd(
+  cwd: string,
+  worktreeSpaces: readonly { path: string; parentCwd: string }[],
+): string {
+  const parentByPath = new Map(worktreeSpaces.map((s) => [s.path, s.parentCwd]));
+  let current = cwd;
+  const visited = new Set<string>();
+  while (parentByPath.has(current) && !visited.has(current)) {
+    visited.add(current);
+    current = parentByPath.get(current)!;
+  }
+  return current;
+}
+
+export function groupEntriesByProject(
+  entries: Entry[],
+  opts: {
+    managedProjects?: string[];
+    filter?: string;
+    harnessFilter?: "all" | HarnessId;
+    sidebarSort: SidebarSort;
+    manualOrder: string[];
+  },
+): ProjectGroup[] {
+  const filter = opts.filter ?? "";
+  const harnessFilter = opts.harnessFilter ?? "all";
+  const managedProjects = opts.managedProjects ?? [];
+  const byCwd = new Map<string, ProjectGroup>();
+
+  if (!filter && harnessFilter === "all") {
+    for (const cwd of managedProjects) {
+      byCwd.set(cwd, {
+        cwd,
+        projectName: projectNameOf(cwd),
+        time: 0,
+        entries: [],
+      });
+    }
+  }
+
+  for (const entry of entries) {
+    const group = byCwd.get(entry.cwd) ?? {
+      cwd: entry.cwd,
+      projectName: entry.projectName,
+      time: 0,
+      entries: [],
+    };
+    group.entries.push(entry);
+    group.time = Math.max(group.time, entry.time);
+    byCwd.set(entry.cwd, group);
+  }
+
+  if (filter && harnessFilter === "all") {
+    for (const cwd of managedProjects) {
+      const name = projectNameOf(cwd);
+      if (!byCwd.has(cwd) && (name.toLowerCase().includes(filter) || cwd.toLowerCase().includes(filter))) {
+        byCwd.set(cwd, { cwd, projectName: name, time: 0, entries: [] });
+      }
+    }
+  }
+
+  return [...byCwd.values()].map((group) => ({
+    ...group,
+    entries: sortEntries(group.entries, opts.sidebarSort, opts.manualOrder),
+  }));
+}
+
+export function computeCurrentProjectOrder(input: {
+  sessions: SessionSummary[];
+  tabs: TabState[];
+  workspace: WorkspaceMeta;
+  recentProjects: string[];
+}): string[] {
+  const entries = buildEntries(input.sessions, input.tabs, input.workspace);
+  const unpinnedActive = entries.filter((entry) => !entry.archived && !entry.pinned);
+  const activeGroups = groupEntriesByProject(unpinnedActive, {
+    managedProjects: input.workspace.managedProjects,
+    sidebarSort: "manual",
+    manualOrder: input.workspace.manualOrder,
+  });
+  const nestedActive = nestWorktreeSpaces(
+    activeGroups,
+    input.workspace.worktreeSpaces,
+    (cwd) => ({
+      cwd,
+      projectName: projectNameOf(cwd),
+      time: 0,
+      entries: [],
+    }),
+  );
+  const sortedActive = sortProjectGroups(nestedActive, "manual", input.workspace.manualProjectOrder);
+
+  const groupCwdsByActivity = (list: Entry[]): string[] => {
+    const maxTimeByCwd = new Map<string, number>();
+    for (const entry of list) {
+      const topCwd = resolveTopLevelProjectCwd(entry.cwd, input.workspace.worktreeSpaces);
+      const prev = maxTimeByCwd.get(topCwd) ?? 0;
+      if (entry.time > prev || !maxTimeByCwd.has(topCwd)) {
+        maxTimeByCwd.set(topCwd, Math.max(prev, entry.time));
+      }
+    }
+    const groups = [...maxTimeByCwd.entries()].map(([cwd, time]) => ({ cwd, time }));
+    return sortProjectGroups(groups, "manual", input.workspace.manualProjectOrder).map((g) => g.cwd);
+  };
+
+  const pinnedCwds = groupCwdsByActivity(entries.filter((entry) => !entry.archived && entry.pinned));
+  const archivedCwds = groupCwdsByActivity(entries.filter((entry) => entry.archived));
+  const recentCwds = input.recentProjects.map((cwd) =>
+    resolveTopLevelProjectCwd(cwd, input.workspace.worktreeSpaces),
+  );
+
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const cwd of [...sortedActive.map((g) => g.cwd), ...pinnedCwds, ...archivedCwds, ...recentCwds]) {
+    if (!cwd || seen.has(cwd)) continue;
+    seen.add(cwd);
+    result.push(cwd);
+  }
+  return result;
+}
+
+export function sortProjectsTabList(
+  allProjects: string[],
+  allEntries: Entry[],
+  sort: SidebarSort,
+  manualProjectOrder: string[],
+  spacePaths: Set<string>,
+  worktreeSpaces: readonly { path: string; parentCwd: string }[],
+): string[] {
+  if (sort !== "manual") return allProjects;
+  const maxTimeByTopCwd = new Map<string, number>();
+  for (const entry of allEntries) {
+    const topCwd = resolveTopLevelProjectCwd(entry.cwd, worktreeSpaces);
+    const prev = maxTimeByTopCwd.get(topCwd) ?? 0;
+    if (entry.time > prev || !maxTimeByTopCwd.has(topCwd)) {
+      maxTimeByTopCwd.set(topCwd, Math.max(prev, entry.time));
+    }
+  }
+  const spaceParentByPath = new Map(worktreeSpaces.map((s) => [s.path, s.parentCwd]));
+  const topLevel = allProjects.filter((cwd) => !spacePaths.has(cwd));
+  const sortedTopLevel = sortProjectGroups(
+    topLevel.map((cwd) => ({ cwd, time: maxTimeByTopCwd.get(cwd) ?? 0 })),
+    "manual",
+    manualProjectOrder,
+  ).map((g) => g.cwd);
+  return sortedTopLevel.flatMap((cwd) => [
+    cwd,
+    ...allProjects.filter((path) => spaceParentByPath.get(path) === cwd),
+  ]);
+}

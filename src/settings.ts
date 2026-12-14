@@ -1,0 +1,531 @@
+import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typography";
+import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
+import type { RateLimitWindow } from "./chat/types";
+import type { HarnessId } from "./harness";
+import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
+
+export type ThemeMode = "system" | "light" | "dark";
+export const COMPOSER_WEATHER = [
+  { value: "off", label: "关闭" },
+  { value: "snow", label: "下雪" },
+  { value: "rain", label: "下雨" },
+  { value: "sunny", label: "阳光" },
+  { value: "cloudy", label: "阴天" },
+] as const;
+export type ComposerWeatherMode = (typeof COMPOSER_WEATHER)[number]["value"];
+export type ReviewViewMode = "repo" | "files";
+
+export type CommitLanguage = "auto" | "zh" | "en" | "custom";
+
+export interface Settings extends Typography {
+  taskDensity: "compact" | "standard" | "detailed";
+  maxLiveProcesses: number;
+  taskPending: boolean;
+  taskErrors: boolean;
+  taskDone: boolean;
+  taskBackground: boolean;
+  taskBadge: boolean;
+  commitLanguage: CommitLanguage;
+  commitCustomLanguage: string;
+  commitInstructions: string;
+  defaultHarness: "recent" | HarnessId;
+  defaultMode: UiMode;
+  defaultModel: string | null;
+  defaultEffort: string | null;
+  theme: ThemeMode;
+  composerWeather: ComposerWeatherMode;
+  promptSuggestions: boolean;
+  reviewViewMode: ReviewViewMode;
+  shortcuts: ShortcutOverrides;
+}
+
+const SETTINGS_KEY = "claude-helm.settings";
+const RECENT_KEY = "claude-helm.recent-projects";
+const WORKSPACE_META_KEY = "claude-helm.workspace-meta";
+const RATE_LIMITS_KEY = "claude-helm.rate-limits";
+const INIT_MODEL_CACHE_KEY = "claude-helm.init-model-cache";
+const RECENT_MODEL_PREFS_KEY = "claude-helm.recent-model-prefs";
+const RECENT_HARNESS_KEY = "claude-helm.recent-harness";
+const HARNESS_CATALOG_KEY = "claude-helm.harness-catalog";
+const ACP_DEFAULTS_KEY = "claude-helm.acp-defaults";
+const ACP_MODEL_THOUGHTS_KEY = "claude-helm.acp-model-thoughts";
+
+export interface HarnessCatalogEntry {
+  configOptions: AcpConfigOption[];
+  modelCapabilities?: HarnessModelCapability[];
+  thoughtLevelsByModel?: Record<string, string[]>;
+  agentVersion?: string;
+  updatedAtMs: number;
+}
+
+export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>>;
+export type AcpDefaults = Partial<Record<HarnessId, Record<string, string>>>;
+export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>>;
+
+export function loadRecentHarness(): HarnessId {
+  try {
+    const id = localStorage.getItem(RECENT_HARNESS_KEY);
+    return id === "antigravity" || id === "codex" ? id : "claude";
+  } catch { return "claude"; }
+}
+
+export function saveRecentHarness(harness: HarnessId): void {
+  try { localStorage.setItem(RECENT_HARNESS_KEY, harness); } catch { return; }
+}
+
+export function loadHarnessCatalog(): HarnessCatalog {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(HARNESS_CATALOG_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result: HarnessCatalog = {};
+    for (const id of ["claude", "antigravity", "codex"] as const) {
+      const entry = (raw as Record<string, unknown>)[id] as Record<string, unknown> | null;
+      if (!entry || typeof entry !== "object" || !Array.isArray(entry.configOptions) || typeof entry.updatedAtMs !== "number" || !Number.isFinite(entry.updatedAtMs)) continue;
+      const options: AcpConfigOption[] = entry.configOptions.flatMap((value: unknown) => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+        const option = value as Record<string, unknown>;
+        if (typeof option.id !== "string" || typeof option.name !== "string" ||
+          typeof option.currentValue !== "string" || !Array.isArray(option.options)) return [];
+        const choices = option.options.flatMap((value: unknown) => {
+          if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+          const choice = value as Record<string, unknown>;
+          if (typeof choice.value !== "string" || typeof choice.name !== "string") return [];
+          return [{ value: choice.value, name: choice.name,
+            ...(typeof choice.description === "string" || choice.description === null ? { description: choice.description } : {}) }];
+        });
+        return [{ id: option.id, name: option.name, currentValue: option.currentValue, options: choices,
+          ...(typeof option.type === "string" ? { type: option.type } : {}),
+          ...(typeof option.category === "string" || option.category === null ? { category: option.category } : {}) }];
+      });
+      const modelCapabilities: HarnessModelCapability[] | undefined = Array.isArray(entry.modelCapabilities)
+        ? entry.modelCapabilities.flatMap((item: unknown) => {
+            if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+            const cap = item as Record<string, unknown>;
+            if (typeof cap.id !== "string" || typeof cap.name !== "string" || !Array.isArray(cap.thoughtLevels)) return [];
+            const levels = cap.thoughtLevels.filter((v): v is string => typeof v === "string");
+            return [{ id: cap.id, name: cap.name, thoughtLevels: levels, ...(typeof cap.defaultEffort === "string" ? { defaultEffort: cap.defaultEffort } : {}) }];
+          })
+        : undefined;
+      const thoughtLevelsByModel: Record<string, string[]> | undefined =
+        entry.thoughtLevelsByModel && typeof entry.thoughtLevelsByModel === "object" && !Array.isArray(entry.thoughtLevelsByModel)
+          ? Object.fromEntries(
+              Object.entries(entry.thoughtLevelsByModel as Record<string, unknown>).flatMap(([k, v]) =>
+                Array.isArray(v) ? [[k, v.filter((lvl): lvl is string => typeof lvl === "string")]] : [],
+              ),
+            )
+          : undefined;
+      result[id] = {
+        configOptions: options,
+        updatedAtMs: entry.updatedAtMs,
+        ...(typeof entry.agentVersion === "string" ? { agentVersion: entry.agentVersion } : {}),
+        ...(modelCapabilities ? { modelCapabilities } : {}),
+        ...(thoughtLevelsByModel ? { thoughtLevelsByModel } : {}),
+      };
+    }
+    return result;
+  } catch { return {}; }
+}
+
+export function saveHarnessCatalog(catalog: HarnessCatalog): void {
+  try { localStorage.setItem(HARNESS_CATALOG_KEY, JSON.stringify(catalog)); } catch { return; }
+}
+
+export function loadAcpDefaults(): AcpDefaults {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(ACP_DEFAULTS_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result: AcpDefaults = {};
+    for (const id of ["claude", "antigravity", "codex"] as const) {
+      const entry = (raw as Record<string, unknown>)[id];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      result[id] = Object.fromEntries(Object.entries(entry).filter(([, value]) => typeof value === "string"));
+    }
+    return result;
+  } catch { return {}; }
+}
+
+export function saveAcpDefaults(defaults: AcpDefaults): void {
+  try { localStorage.setItem(ACP_DEFAULTS_KEY, JSON.stringify(defaults)); } catch { return; }
+}
+
+export function loadAcpModelThoughts(): AcpModelThoughts {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(ACP_MODEL_THOUGHTS_KEY) ?? "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const result: AcpModelThoughts = {};
+    for (const id of ["claude", "antigravity", "codex"] as const) {
+      const entry = (raw as Record<string, unknown>)[id];
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      result[id] = Object.fromEntries(Object.entries(entry).filter(([, value]) => typeof value === "string"));
+    }
+    return result;
+  } catch { return {}; }
+}
+
+export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
+  try { localStorage.setItem(ACP_MODEL_THOUGHTS_KEY, JSON.stringify(thoughts)); } catch { return; }
+}
+
+export type SidebarTab = "active" | "archived" | "projects";
+export type SettingsSection = "general" | "appearance" | "tasks" | HarnessId;
+export type SidebarView = "grouped" | "flat";
+export type SidebarSort = "recent" | "manual";
+
+export interface WorktreeSpace {
+  path: string;
+  parentCwd: string;
+  name: string;
+  branch: string;
+  repos: { relPath: string; baseRef: string }[];
+  createdAtMs: number;
+}
+
+export interface WorktreeDefaults {
+  baseRef: string;
+  repos: string[];
+}
+
+export interface WorkspaceMeta {
+  pinnedIds: string[];
+  archivedIds: string[];
+  managedProjects: string[];
+  sessionAliases: Record<string, string>;
+  collapsedProjects: string[];
+  sidebarTab: SidebarTab;
+  sidebarView: SidebarView;
+  sidebarSort: SidebarSort;
+  manualOrder: string[];
+  manualProjectOrder: string[];
+  sidebarCollapsed: boolean;
+  sidebarWidth: number;
+  sidebarHarnessFilter: "all" | HarnessId;
+  acpSideSessionIds: string[];
+  rightPanelWidth: number;
+  reviewListWidth: number;
+  reviewDiffMode: "unified" | "split";
+  reviewDiffWrap: boolean;
+  worktreeSpaces: WorktreeSpace[];
+  worktreeDefaults: Record<string, WorktreeDefaults>;
+}
+
+export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
+  pinnedIds: [],
+  archivedIds: [],
+  managedProjects: [],
+  sessionAliases: {},
+  collapsedProjects: [],
+  sidebarTab: "active",
+  sidebarView: "grouped",
+  sidebarSort: "manual",
+  manualOrder: [],
+  manualProjectOrder: [],
+  sidebarCollapsed: false,
+  sidebarWidth: 268,
+  sidebarHarnessFilter: "all",
+  acpSideSessionIds: [],
+  rightPanelWidth: 460,
+  reviewListWidth: 300,
+  reviewDiffMode: "unified",
+  reviewDiffWrap: true,
+  worktreeSpaces: [],
+  worktreeDefaults: {},
+};
+
+export const DEFAULT_SETTINGS: Settings = {
+  ...DEFAULT_TYPOGRAPHY,
+  taskDensity:"standard",
+  maxLiveProcesses: 4,
+  taskPending:true,
+  taskErrors:true,
+  taskDone:true,
+  taskBackground:true,
+  taskBadge:true,
+  commitLanguage: "auto",
+  commitCustomLanguage: "",
+  commitInstructions: "",
+  defaultHarness: "recent",
+  defaultMode: "default",
+  defaultModel: null,
+  defaultEffort: null,
+  theme: "system",
+  composerWeather: "snow",
+  promptSuggestions: true,
+  reviewViewMode: "repo",
+  shortcuts: {},
+};
+
+export function loadSettings(): Settings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<Settings>;
+    return {
+      ...DEFAULT_SETTINGS,
+      ...parsed,
+      ...readTypography(parsed),
+      maxLiveProcesses: Number.isSafeInteger(parsed.maxLiveProcesses) && parsed.maxLiveProcesses! > 0
+        ? parsed.maxLiveProcesses! : DEFAULT_SETTINGS.maxLiveProcesses,
+      composerWeather: COMPOSER_WEATHER.find(({ value }) => value === parsed.composerWeather)?.value
+        ?? DEFAULT_SETTINGS.composerWeather,
+      commitLanguage: ["en", "zh", "custom"].includes(parsed.commitLanguage ?? "") ? parsed.commitLanguage! : "auto",
+      commitCustomLanguage: typeof parsed.commitCustomLanguage === "string" ? parsed.commitCustomLanguage : "",
+      commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",
+      defaultHarness: parsed.defaultHarness === "claude" || parsed.defaultHarness === "antigravity" || parsed.defaultHarness === "codex" ? parsed.defaultHarness : "recent",
+      reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
+      shortcuts: readShortcuts(parsed.shortcuts),
+    };
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export function saveSettings(settings: Settings): void {
+  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+}
+
+export function loadRecentProjects(): string[] {
+  try {
+    const raw = localStorage.getItem(RECENT_KEY);
+    return raw ? (JSON.parse(raw) as string[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveRecentProjects(projects: string[]): void {
+  localStorage.setItem(RECENT_KEY, JSON.stringify(projects.slice(0, 8)));
+}
+
+export function applyTheme(theme: ThemeMode): void {
+  const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+
+function sanitizeWorktreeSpaces(raw: unknown): WorktreeSpace[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: WorktreeSpace[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const s = item as Partial<WorktreeSpace>;
+    if (
+      typeof s.path !== "string" ||
+      typeof s.parentCwd !== "string" ||
+      typeof s.name !== "string" ||
+      typeof s.branch !== "string" ||
+      !Array.isArray(s.repos) ||
+      seen.has(s.path)
+    ) {
+      continue;
+    }
+    const repos = s.repos
+      .filter(
+        (r): r is { relPath: string; baseRef: string } =>
+          Boolean(r) &&
+          typeof r === "object" &&
+          typeof (r as { relPath?: unknown }).relPath === "string" &&
+          typeof (r as { baseRef?: unknown }).baseRef === "string",
+      )
+      .map((r) => ({ relPath: r.relPath, baseRef: r.baseRef }));
+    seen.add(s.path);
+    out.push({
+      path: s.path,
+      parentCwd: s.parentCwd,
+      name: s.name,
+      branch: s.branch,
+      repos,
+      createdAtMs: typeof s.createdAtMs === "number" ? s.createdAtMs : 0,
+    });
+  }
+  return out;
+}
+
+function sanitizeWorktreeDefaults(raw: unknown): Record<string, WorktreeDefaults> {
+  if (!raw || typeof raw !== "object") return {};
+  const out: Record<string, WorktreeDefaults> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!value || typeof value !== "object") continue;
+    const d = value as Partial<WorktreeDefaults>;
+    out[key] = {
+      baseRef: typeof d.baseRef === "string" ? d.baseRef : "",
+      repos: Array.isArray(d.repos) ? d.repos.filter((r): r is string => typeof r === "string") : [],
+    };
+  }
+  return out;
+}
+
+export function loadWorkspaceMeta(): WorkspaceMeta {
+  try {
+    const raw = localStorage.getItem(WORKSPACE_META_KEY);
+    if (!raw) return DEFAULT_WORKSPACE_META;
+    const parsed = JSON.parse(raw) as Partial<WorkspaceMeta>;
+    return {
+      pinnedIds: Array.isArray(parsed.pinnedIds) ? parsed.pinnedIds : [],
+      archivedIds: Array.isArray(parsed.archivedIds) ? parsed.archivedIds : [],
+      managedProjects: Array.isArray(parsed.managedProjects) ? parsed.managedProjects : [],
+      sessionAliases: parsed.sessionAliases && typeof parsed.sessionAliases === "object" ? parsed.sessionAliases : {},
+      collapsedProjects: Array.isArray(parsed.collapsedProjects) ? parsed.collapsedProjects : [],
+      sidebarTab: parsed.sidebarTab === "archived" || parsed.sidebarTab === "projects" ? parsed.sidebarTab : "active",
+      sidebarView: parsed.sidebarView === "flat" ? "flat" : "grouped",
+      sidebarSort: parsed.sidebarSort === "recent" ? "recent" : "manual",
+      manualOrder: Array.isArray(parsed.manualOrder)
+        ? parsed.manualOrder.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [],
+      manualProjectOrder: Array.isArray(parsed.manualProjectOrder)
+        ? parsed.manualProjectOrder.filter((cwd): cwd is string => typeof cwd === "string" && cwd.length > 0)
+        : [],
+      sidebarCollapsed: Boolean(parsed.sidebarCollapsed),
+      sidebarWidth:
+        typeof parsed.sidebarWidth === "number" && Number.isFinite(parsed.sidebarWidth)
+          ? Math.max(220, Math.min(480, parsed.sidebarWidth))
+          : DEFAULT_WORKSPACE_META.sidebarWidth,
+      sidebarHarnessFilter: parsed.sidebarHarnessFilter === "claude" || parsed.sidebarHarnessFilter === "antigravity" || parsed.sidebarHarnessFilter === "codex"
+        ? parsed.sidebarHarnessFilter : "all",
+      acpSideSessionIds: Array.isArray(parsed.acpSideSessionIds)
+        ? parsed.acpSideSessionIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : [],
+      rightPanelWidth:
+        typeof parsed.rightPanelWidth === "number" && Number.isFinite(parsed.rightPanelWidth)
+          ? Math.max(320, parsed.rightPanelWidth)
+          : DEFAULT_WORKSPACE_META.rightPanelWidth,
+      reviewListWidth:
+        typeof parsed.reviewListWidth === "number" && Number.isFinite(parsed.reviewListWidth)
+          ? Math.max(220, Math.min(640, parsed.reviewListWidth))
+          : DEFAULT_WORKSPACE_META.reviewListWidth,
+      reviewDiffMode: parsed.reviewDiffMode === "split" ? "split" : "unified",
+      reviewDiffWrap:
+        typeof parsed.reviewDiffWrap === "boolean"
+          ? parsed.reviewDiffWrap
+          : DEFAULT_WORKSPACE_META.reviewDiffWrap,
+      worktreeSpaces: sanitizeWorktreeSpaces(parsed.worktreeSpaces),
+      worktreeDefaults: sanitizeWorktreeDefaults(parsed.worktreeDefaults),
+    };
+  } catch {
+    return DEFAULT_WORKSPACE_META;
+  }
+}
+
+export function saveWorkspaceMeta(meta: WorkspaceMeta): void {
+  try {
+    localStorage.setItem(WORKSPACE_META_KEY, JSON.stringify(meta));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadRateLimits(): Record<string, RateLimitWindow> {
+  try {
+    const raw = localStorage.getItem(RATE_LIMITS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, RateLimitWindow> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object") continue;
+      const w = value as Partial<RateLimitWindow>;
+      if (typeof w.key === "string" && typeof w.label === "string" && typeof w.usedPercent === "number") {
+        out[key] = {
+          key: w.key,
+          label: w.label,
+          group: typeof w.group === "string" ? w.group : "Claude 订阅额度",
+          usedPercent: Math.max(0, Math.min(100, w.usedPercent)),
+          ...(typeof w.resetsAtMs === "number" ? { resetsAtMs: w.resetsAtMs } : {}),
+          ...(typeof w.status === "string" ? { status: w.status } : {}),
+          updatedAtMs: typeof w.updatedAtMs === "number" ? w.updatedAtMs : Date.now(),
+        };
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveRateLimits(limits: Record<string, RateLimitWindow>): void {
+  try {
+    localStorage.setItem(RATE_LIMITS_KEY, JSON.stringify(limits));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export interface CachedModelInit {
+  fingerprint: string;
+  models: ModelInfo[];
+  updatedAtMs: number;
+}
+
+export interface RecentModelPref {
+  model: string | null;
+  effort: string | null;
+  updatedAtMs: number;
+}
+
+export function loadInitModelCache(): Record<string, CachedModelInit> {
+  try {
+    const raw = localStorage.getItem(INIT_MODEL_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, CachedModelInit> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object") continue;
+      const entry = value as Partial<CachedModelInit>;
+      if (typeof entry.fingerprint !== "string" || !Array.isArray(entry.models)) continue;
+      const models = entry.models.filter(
+        (m): m is ModelInfo =>
+          Boolean(m) &&
+          typeof m === "object" &&
+          typeof (m as ModelInfo).value === "string" &&
+          typeof (m as ModelInfo).displayName === "string",
+      );
+      if (models.length === 0) continue;
+      out[key] = {
+        fingerprint: entry.fingerprint,
+        models,
+        updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : Date.now(),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveInitModelCache(cache: Record<string, CachedModelInit>): void {
+  try {
+    localStorage.setItem(INIT_MODEL_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function loadRecentModelPrefs(): Record<string, RecentModelPref> {
+  try {
+    const raw = localStorage.getItem(RECENT_MODEL_PREFS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, RecentModelPref> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (!value || typeof value !== "object") continue;
+      const entry = value as Partial<RecentModelPref>;
+      out[key] = {
+        model: typeof entry.model === "string" ? entry.model : null,
+        effort: typeof entry.effort === "string" ? entry.effort : null,
+        updatedAtMs: typeof entry.updatedAtMs === "number" ? entry.updatedAtMs : Date.now(),
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function saveRecentModelPrefs(prefs: Record<string, RecentModelPref>): void {
+  try {
+    localStorage.setItem(RECENT_MODEL_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore storage quota errors
+  }
+}

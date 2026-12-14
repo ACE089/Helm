@@ -1,0 +1,166 @@
+import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, UiMode } from "../bridge/types";
+import type { HarnessId } from "../harness";
+import type { AttachmentItem, DraftSegment } from "./composer-model";
+import type { ShellTask } from "./shell-tasks";
+
+export type ToolStatus = "streaming" | "running" | "done" | "error" | "denied" | "interrupted";
+
+export interface SubagentEntry {
+  kind: "text" | "thinking" | "tool";
+  text: string;
+  toolName?: string;
+  toolUseId?: string;
+  command?: string;
+}
+
+export type Block =
+  | { kind: "text"; text: string }
+  | { kind: "other" }
+  | { kind: "thinking"; text: string; done: boolean; startedAt: number; durationMs?: number }
+  | {
+      kind: "tool";
+      id: string;
+      name: string;
+      input: Record<string, unknown>;
+      inputJson: string;
+      status: ToolStatus;
+      result?: { text: string; isError: boolean };
+      childCount: number;
+      subagentLog?: SubagentEntry[];
+    };
+
+export interface UserImage extends ImagePayload {
+  id: string;
+}
+
+export type Item =
+  | {
+      kind: "user";
+      id: string;
+      text: string;
+      images: UserImage[];
+      uuid?: string;
+      timestamp?: number;
+      codexInlineReply?: boolean;
+      attachments?: AttachmentItem[];
+      segments?: DraftSegment[];
+    }
+  | {
+      kind: "assistant";
+      id: string;
+      messageId: string;
+      acpMessageId?: string;
+      blocks: Block[];
+      streamed: boolean;
+      uuid?: string;
+      timestamp?: number;
+    }
+  | {
+      kind: "turn_end";
+      id: string;
+      durationMs: number;
+      costUsd: number;
+      inputTokens: number;
+      cacheTokens: number;
+      outputTokens: number;
+      isError: boolean;
+      interrupted?: boolean;
+      text?: string;
+    }
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean; taskNotification?: true };
+
+export interface PermissionRequest {
+  requestId: string;
+  toolName: string;
+  input: Record<string, unknown>;
+  toolUseId: string;
+  description?: string | null;
+  decisionReason?: unknown;
+  permissionSuggestions?: unknown;
+  agentId?: string | null;
+  acpOptions?: { optionId: string; name: string; kind: string }[];
+  codexQuestion?: { blocking: boolean; asyncMessage: boolean };
+}
+
+export type ChatStatus = "idle" | "starting" | "running" | "exited";
+
+export interface ContextUsage {
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheCreationTokens: number;
+  outputTokens: number;
+  contextWindow: number;
+  model?: string;
+}
+
+export interface SessionUsage {
+  totalCostUsd: number;
+  inputTokens: number;
+  cacheTokens: number;
+  outputTokens: number;
+  turns: number;
+}
+
+export interface RateLimitWindow {
+  key: string;
+  label: string;
+  group: string;
+  usedPercent: number;
+  resetsAtMs?: number;
+  status?: string;
+  updatedAtMs: number;
+}
+
+export interface ChatState {
+  harness: HarnessId;
+  acp?: AcpChatState;
+  items: Item[];
+  shellTasks: ShellTask[];
+  status: ChatStatus;
+  sessionId?: string;
+  cwd?: string;
+  model?: string;
+  cliMode: UiMode;
+  pending: PermissionRequest[];
+  init?: InitResponse;
+  authRequired: boolean;
+  truncatedHistory?: boolean;
+  contextUsage?: ContextUsage;
+  sessionUsage: SessionUsage;
+  stderrTail: string[];
+  promptSuggestion?: string | null;
+  interruptRequested?: boolean;
+  syntheticInterruptedTurnEndId?: string | null;
+  seq: number;
+}
+
+export interface AcpChatState {
+  configOptions: AcpConfigOption[];
+  commands: CommandInfo[];
+  supportsImages: boolean;
+  agentName?: string;
+  agentVersion?: string;
+  title?: string;
+  replay?: { baseCount: number; items: Item[] };
+  optionalQuestions?: PermissionRequest[];
+}
+
+export type LocalAction =
+  | { kind: "local_acp_replay" }
+  | {
+      kind: "local_user";
+      text: string;
+      images: UserImage[];
+      attachments?: AttachmentItem[];
+      segments?: DraftSegment[];
+      timestamp?: number;
+    }
+  | { kind: "local_status"; status: ChatStatus }
+  | { kind: "local_denied"; toolUseId: string }
+  | { kind: "local_resolve"; requestId: string }
+  | { kind: "local_notice"; level: "info" | "warn" | "error"; text: string }
+  | { kind: "local_history"; sessionId: string; cwd: string; truncated: boolean; lines: Record<string, unknown>[] }
+  | { kind: "local_mode"; mode: UiMode }
+  | { kind: "local_auth"; authRequired: boolean }
+  | { kind: "local_interrupt"; active?: boolean }
+  | { kind: "local_rewind"; beforeItemId: string; sessionId?: string };

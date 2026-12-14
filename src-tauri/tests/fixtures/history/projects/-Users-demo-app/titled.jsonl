@@ -1,0 +1,7 @@
+{"type":"user","isMeta":true,"message":{"role":"user","content":"<system-reminder>context</system-reminder>"},"uuid":"m1","sessionId":"titled","cwd":"/Users/demo/app","timestamp":"2026-12-01T10:00:00Z"}
+{"type":"user","message":{"role":"user","content":"Refactor the build config"},"uuid":"u1","parentUuid":null,"isSidechain":false,"sessionId":"titled","cwd":"/Users/demo/app","timestamp":"2026-12-01T10:00:01Z"}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":"sub-agent prompt"},"uuid":"s1","sessionId":"titled","cwd":"/Users/demo/app","timestamp":"2026-12-01T10:00:02Z"}
+{"type":"assistant","message":{"id":"msg_1","role":"assistant","content":[{"type":"text","text":"Sure."}]},"uuid":"a1","parentUuid":"u1","isSidechain":false,"sessionId":"titled","cwd":"/Users/demo/app","timestamp":"2026-12-01T10:00:03Z"}
+{"type":"ai-title","aiTitle":"Something else","sessionId":"titled"}
+{"type":"last-prompt","lastPrompt":"Refactor the build config","sessionId":"titled"}
+{"type":"custom-title","customTitle":"Renamed by user","sessionId":"titled"}

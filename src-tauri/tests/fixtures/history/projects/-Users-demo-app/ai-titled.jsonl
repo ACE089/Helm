@@ -1,0 +1,3 @@
+{"type":"user","message":{"role":"user","content":"why does login loop?"},"uuid":"u1","isSidechain":false,"sessionId":"ai-titled","cwd":"/Users/demo/app","timestamp":"2026-12-02T09:00:00Z"}
+{"type":"assistant","message":{"id":"msg_2","role":"assistant","content":[{"type":"text","text":"Checking."}]},"uuid":"a1","parentUuid":"u1","sessionId":"ai-titled","cwd":"/Users/demo/app"}
+{"type":"ai-title","aiTitle":"Fix login redirect","sessionId":"ai-titled"}

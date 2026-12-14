@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import assert from "node:assert/strict";
+
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+let threadId, turnId;
+let ready = false;
+let activeTurn = false;
+let router = false;
+let steered = false;
+let asyncCall = "";
+const notify = (method, data) => send({ method, params: { threadId, turnId, ...data } });
+const finish = status => {
+  activeTurn = false;
+  notify("turn/completed", { turn: { id: turnId, status } });
+};
+const asyncItem = call => ({
+  type:"agentMessage", id:call, text:"选择？\n- A\n- B\n\n补充？", delivery:"async",
+  questions:[{title:"选择？",options:["A","B"]},{title:"补充？",options:null}],
+});
+const questionIds = call => [0, 1].map(i => JSON.stringify(["request_user_input_async", call, i]));
+const parseQuestionReply = text => {
+  const prefix = "<send_user_message_question_reply>\n";
+  const suffix = "\n</send_user_message_question_reply>";
+  assert(text.startsWith(prefix));
+  assert(text.endsWith(suffix));
+  return JSON.parse(text.slice(prefix.length, -suffix.length));
+};
+const assertAsyncReply = (text, call) => {
+  const rows = parseQuestionReply(text);
+  assert.deepEqual(rows.map(row => row.questionItemId), questionIds(call));
+  assert.deepEqual(rows.map(row => row.question), ["选择？", "补充？"]);
+  assert.deepEqual(rows.map(row => row.answer), ["B", "自由答案"]);
+};
+for await (const line of createInterface({input: process.stdin})) {
+  const {id, method, params: p, result} = JSON.parse(line);
+  const reply = result => send({id, result});
+  if (method === "initialize") {
+    assert.equal(p.clientInfo.name, "helm");
+    assert.deepEqual(p.capabilities, {experimentalApi:true});
+    reply({});
+  } else if (method === "initialized") {
+    ready = true;
+  } else {
+    assert(ready);
+    switch (method) {
+      case "config/read":
+        reply({config:{mcp_servers:{unrelated:{enabled:true}}}});
+        break;
+      case "model/list":
+        reply({data:[{model:"demo",displayName:"Demo",isDefault:true,inputModalities:["text","image"],
+          defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}]}]});
+        break;
+      case "account/rateLimits/read":
+        reply({rateLimits:{limitId:"codex",primary:{usedPercent:34,windowDurationMins:300,resetsAt:2000000000}}});
+        break;
+      case "thread/list":
+        assert.equal(p.currentAccountOnly, true);
+        reply({data:[{id:"saved",name:"任务",updatedAt:123,cwd:"/tmp",source:"cli",privateField:"private"}]});
+        break;
+      case "thread/start":
+      case "thread/resume":
+      case "thread/fork":
+        router = p.baseInstructions?.includes("Helm Router") ?? false;
+        if (router) {
+          assert.equal(p.permissions, "helm_router");
+          assert.equal(p.config.permissions.helm_router.filesystem[":root"], "deny");
+          assert.equal(p.approvalPolicy, "never");
+          assert.equal(p.config.features.shell_tool, false);
+          assert.equal(p.config.mcp_servers.unrelated.enabled, false);
+          if (method === "thread/start") {
+            assert.equal(p.dynamicTools.length, 11);
+            assert(p.dynamicTools.every(tool => tool.type === "function"));
+          } else {
+            assert(!p.dynamicTools, "use saved tools on resume");
+          }
+          threadId = p.threadId ?? "c67d3854-f15a-46be-880e-3c040e44a512";
+          reply({thread:{id:threadId},model:"demo",reasoningEffort:"medium",approvalPolicy:"never",
+            sandbox:{type:"readOnly",networkAccess:false},activePermissionProfile:{id:"helm_router"}});
+          break;
+        }
+        threadId = method === "thread/fork" ? (p.ephemeral ? "side" : "fork") : (p.threadId ?? "fresh");
+        if (method === "thread/start") {
+          assert.equal(p.model, "demo");
+          assert.equal(p.sandbox, "workspace-write");
+          assert.equal(p.approvalsReviewer, "auto_review");
+          assert.equal(p.approvalPolicy, "on-request");
+        }
+        if (method === "thread/resume") {
+          assert.equal(p.approvalsReviewer,"user");
+          assert.equal(p.excludeTurns,true);
+        }
+        reply({thread:{id:threadId},model:"demo",reasoningEffort:"medium"});
+        break;
+      case "thread/turns/list": {
+        assert.equal(p.itemsView, "full");
+        const answers = ["侧边聊天", "选中导入\n保留原记录"].map((answer, i) => ({
+          questionItemId: JSON.stringify(["request_user_input_async", "call_mock", i]),
+          question: ["接入范围？", "导入方式？"][i], answer,
+        }));
+        const text = ` <send_user_message_question_reply>\n${JSON.stringify(answers)}\n</send_user_message_question_reply>\n`;
+        reply({data:[{id:"history-turn",items:p.cursor ? [
+          {type:"agentMessage",id:"call_history",text:"历史回复",delivery:"async",questions:[{title:"历史问题？",options:["是"]}]},
+          {type:"userMessage",content:[{type:"text",text}]},
+        ] : [{type:"userMessage",content:[{type:"text",text:"历史输入"}]}]}],nextCursor:p.cursor ? null : "page2"});
+        break;
+      }
+      case "turn/start": {
+        const text = p.input[0].text;
+        const followUp = text.startsWith("<send_user_message_question_reply>");
+        turnId = followUp ? "followup-turn" : text;
+        activeTurn = true;
+        steered = false;
+        assert.equal(p.threadId,threadId);
+        if (router) {
+          reply({turn:{id:turnId}});
+          send({method:"item/tool/call",id:99,params:{threadId,turnId,namespace:null,
+            callId:"router-tool",tool:"list_workspaces",arguments:{}}});
+          break;
+        }
+        assert.deepEqual(p.collaborationMode,{mode:text === "questions" ? "plan" : "default",
+          settings:{model:"demo",reasoning_effort:"ultra",developer_instructions:null}});
+        assert.equal(p.model,"demo");
+        assert.equal(p.effort,"ultra");
+        reply({turn:{id:turnId}});
+        if (turnId === "stop") break;
+        if (followUp) {
+          assertAsyncReply(text, "call_idle");
+          finish("completed");
+          break;
+        }
+        if (turnId === "questions" || turnId === "questionsdefault") {
+          send({method:"item/tool/requestUserInput",id:turnId === "questions" ? 71 : 75,params:{threadId,turnId,itemId:"tool",isBlocking:true,questions:[
+            {id:"choice",header:"方向",question:"同样的问题？",isOther:false,isSecret:false,options:[{label:"A",description:"第一个"}]},
+            {id:"secret",header:"密钥",question:"同样的问题？",isOther:true,isSecret:true,options:null},
+          ]}});
+          break;
+        }
+        if (turnId === "skipquestions") {
+          send({method:"item/tool/requestUserInput",id:72,params:{threadId,turnId,itemId:"tool",isBlocking:false,questions:[
+            {id:"skip-choice",header:"跳过",question:"可以跳过吗？",isOther:false,isSecret:false,options:[{label:"是",description:"跳过"}]},
+          ]}});
+          break;
+        }
+        if (turnId === "resolvequestions") {
+          send({method:"item/tool/requestUserInput",id:73,params:{threadId,turnId,itemId:"tool",isBlocking:false,questions:[
+            {id:"resolved-choice",header:"失效",question:"已经解决吗？",isOther:false,isSecret:false,options:null},
+          ]}});
+          notify("serverRequest/resolved",{requestId:73});
+          finish("completed");
+          break;
+        }
+        if (turnId === "cancelquestions") {
+          send({method:"item/tool/requestUserInput",id:74,params:{threadId,turnId,itemId:"tool",isBlocking:true,questions:[
+            {id:"cancel-choice",header:"取消",question:"会取消吗？",isOther:false,isSecret:false,options:null},
+          ]}});
+          break;
+        }
+        if (turnId === "after-plan") {
+          finish("completed");
+          break;
+        }
+        if (turnId === "asyncq" || turnId === "idleasync") {
+          asyncCall = turnId === "asyncq" ? "call_async" : "call_idle";
+          notify("item/completed",{item:asyncItem(asyncCall)});
+          notify("item/completed",{item:asyncItem(asyncCall)});
+          if (turnId === "idleasync") finish("completed");
+          break;
+        }
+        assert.equal(p.input[1].url,"data:image/png;base64,YQ==");
+        notify("item/agentMessage/delta",{threadId:"unrelated",itemId:"wrong",delta:"wrong"});
+        notify("item/agentMessage/delta",{itemId:"text",delta:"你好"});
+        notify("item/completed",{item:{type:"agentMessage",id:"text",text:"你好"}});
+        notify("item/started",{item:{type:"commandExecution",id:"cmd",command:"pwd"}});
+        send({method:"item/commandExecution/requestApproval",id:"approval",params:{threadId,turnId,itemId:"cmd",command:"pwd"}});
+        break;
+      }
+      case "turn/steer":
+        assert.equal(p.threadId,threadId);
+        assert.equal(p.expectedTurnId,turnId);
+        assert.equal(activeTurn,true);
+        assert.equal(steered,false);
+        steered = true;
+        assertAsyncReply(p.input[0].text, asyncCall);
+        reply({});
+        finish("completed");
+        break;
+      case "turn/interrupt":
+        assert.equal(p.turnId,turnId);
+        reply({});
+        finish("interrupted");
+        break;
+      case undefined:
+        if (router && id === 99) {
+          assert.equal(result.success, !turnId.includes("summary"));
+          notify("item/agentMessage/delta",{itemId:"router-message",delta:result.contentItems[0].text});
+          finish("completed");
+          break;
+        }
+        if (id === 71 || id === 75) {
+          assert.deepEqual(result,{answers:{
+            choice:{answers:["A"]},
+            secret:{answers:["sensitive-value"]},
+          }});
+          notify("serverRequest/resolved",{requestId:id});
+          finish("completed");
+          break;
+        }
+        if (id === 72 || id === 74) {
+          assert.deepEqual(result,{answers:{}});
+          if (id === 72) finish("completed");
+          break;
+        }
+        assert.equal(id,"approval");
+        assert.equal(result.decision,"accept");
+        notify("item/completed",{item:{type:"commandExecution",id:"cmd",command:"pwd",aggregatedOutput:"/tmp",exitCode:0}});
+        notify("thread/tokenUsage/updated",{tokenUsage:{last:{totalTokens:25,inputTokens:20,outputTokens:5},modelContextWindow:200000}});
+        finish("completed");
+        break;
+      default: throw new Error(method);
+    }
+  }
+}

@@ -1,0 +1,310 @@
+import type { TabState } from "./app-store";
+import type { ChatState, Item, UserImage } from "./chat/types";
+import { toolSummary } from "./chat/tool-summary";
+import type { HarnessId } from "./harness";
+
+export const groups = {
+  pending: "待处理",
+  running: "运行中",
+  error: "异常",
+  unread: "待查看",
+  queued: "待发送",
+};
+export type Group = keyof typeof groups;
+export interface Completion {
+  at: number;
+  summary: string;
+  turnIndex: number;
+  prompt?: string;
+}
+export interface TaskInfo {
+  routerQueue?: (string | null)[];
+  routerJob?: string;
+  draft?: string;
+  draftImages?: UserImage[];
+  queuedImages?: UserImage[][];
+  started?: number;
+  retry?: string;
+  finished?: number;
+  activity?: number;
+  pendingSince?: Record<string, number>;
+  queuedAt?: number[];
+  error?: string;
+  failedAt?: number;
+  progress?: string;
+  completed?: Completion[];
+  restored?: boolean;
+  paused?: boolean;
+}
+
+export function groupOf(tab: TabState): Group | undefined {
+  if (tab.chat.pending.length) return "pending";
+  if (
+    tab.chat.status === "running" ||
+    tab.chat.status === "starting" ||
+    tab.startingPrompt ||
+    tab.injectedPrompts.length
+  )
+    return "running";
+  if (tab.lastError) return "error";
+  if (tab.unread) return "unread";
+  if (tab.queuedPrompts.length) return "queued";
+}
+
+export function taskTime(tab: TabState, group: Group) {
+  const task = tab.task;
+  return (
+    (group === "pending"
+      ? task?.pendingSince?.[tab.chat.pending[0]?.requestId]
+      : group === "running"
+        ? task?.started
+        : group === "error"
+          ? task?.failedAt
+          : group === "unread"
+            ? task?.completed?.at(-1)?.at
+            : task?.queuedAt?.[0]) ?? tab.lastActiveAt
+  );
+}
+
+export function sortTasks(tabs: TabState[], group: Group) {
+  const direction = group === "error" || group === "unread" ? -1 : 1;
+  return tabs
+    .filter((tab) => groupOf(tab) === group)
+    .sort((a, b) => direction * (taskTime(a, group) - taskTime(b, group)));
+}
+
+export function taskTitle(tab: TabState) {
+  return (
+    tab.title ||
+    tab.chat.items.find((item) => item.kind === "user")?.text.slice(0, 52) ||
+    tab.startingPrompt?.slice(0, 52) ||
+    "新会话"
+  );
+}
+
+export function recentSteps(chat: ChatState, cwd: string) {
+  const steps: string[] = [];
+  let prompt = "",
+    reply = "",
+    current = "";
+  for (let i = chat.items.length - 1; i >= 0; i--) {
+    const item = chat.items[i];
+    if (item.kind === "user") {
+      prompt = item.text;
+      break;
+    }
+    if (item.kind === "turn_end" && i < chat.items.length - 2) break;
+    if (item.kind === "notice" && /重试/.test(item.text)) current ||= item.text;
+    if (item.kind !== "assistant") continue;
+    for (let j = item.blocks.length - 1; j >= 0; j--) {
+      const block = item.blocks[j];
+      if (block.kind === "tool" && steps.length < 8) {
+        const label = (block.name + " " + toolSummary(block, cwd)).trim();
+        const active = block.status === "running" || block.status === "streaming";
+        const verbs: Record<string, string> = {
+          Read: "正在读取",
+          Write: "正在写入",
+          Edit: "正在修改",
+          MultiEdit: "正在修改",
+          Grep: "正在搜索",
+          Glob: "正在搜索",
+          Bash: "正在执行",
+        };
+        current ||= active
+          ? verbs[block.name]
+            ? verbs[block.name] + " " + toolSummary(block, cwd)
+            : "正在执行 " + label
+          : "等待模型响应";
+        steps.unshift(
+          {
+            done: "已完成",
+            denied: "已拒绝",
+            interrupted: "已中断",
+            error: "失败",
+            running: "执行中",
+            streaming: "准备中",
+          }[block.status] +
+            " · " +
+            label,
+        );
+      } else if (block.kind === "text" && block.text.trim()) {
+        reply ||= block.text.trim();
+        current ||= "正在生成回复";
+      } else if (block.kind === "thinking" && !block.done) current ||= "正在思考";
+    }
+  }
+  return {
+    steps,
+    prompt,
+    reply,
+    current: chat.interruptRequested ? "正在停止" : chat.status === "starting" ? "正在启动" : current || "等待模型响应",
+  };
+}
+
+export function startTask(tab: TabState, now: number): TaskInfo {
+  return {
+    ...tab.task,
+    routerJob: undefined,
+    started: now,
+    retry: undefined,
+    finished: undefined,
+    activity: now,
+    failedAt: undefined,
+    error: undefined,
+    progress: undefined,
+    paused: false,
+  };
+}
+
+export function failure(tab: TabState, error: string, now: number): TaskInfo {
+  const { steps, reply } = recentSteps(tab.chat, tab.cwd);
+  return {
+    ...tab.task,
+    failedAt: now,
+    error,
+    paused: true,
+    progress: (steps.at(-1) || reply || tab.startingPrompt || "").slice(0, 320),
+  };
+}
+
+/** Repair markdown truncated mid-link or mid-code-fence so Task Center renders cleanly. */
+export function sanitizeTruncatedMarkdown(raw: string): string {
+  let text = raw.trimEnd();
+  // Convert trailing unclosed `[label](partial-url` into plain label + ellipsis.
+  text = text.replace(/\[([^\]\n]+)\]\([^)\n]*$/, "$1…");
+  const fenceMatches = text.match(/```/g);
+  if (fenceMatches && fenceMatches.length % 2 === 1) {
+    text += "\n```";
+  }
+  return text;
+}
+
+/** Trim task completion summaries without cutting inside Markdown links or code blocks. */
+export function formatTaskSummary(raw: string, maxLen = 4000): string {
+  const trimmed = raw.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  let cut = trimmed.slice(0, maxLen);
+  const danglingLink = cut.search(/\[[^\]\n]*(?:\]\([^)\n]*)?$/);
+  if (danglingLink > 0) {
+    cut = cut.slice(0, danglingLink);
+  }
+  const lastNewline = cut.lastIndexOf("\n");
+  if (lastNewline >= maxLen * 0.65) {
+    cut = cut.slice(0, lastNewline);
+  }
+  return sanitizeTruncatedMarkdown(cut.trimEnd() + "…");
+}
+
+export function trackTask(
+  tab: TabState,
+  chat: ChatState,
+  now: number,
+  end: Extract<Item, { kind: "turn_end" }> | null,
+  unseen: boolean,
+  turnIndex: number,
+) {
+  let task = tab.task;
+  if (chat.items !== tab.chat.items || chat.pending !== tab.chat.pending) {
+    task = { ...task, activity: now, retry: undefined };
+    if (chat.pending !== tab.chat.pending) {
+      task.pendingSince = Object.fromEntries(
+        chat.pending.map((r) => [r.requestId, tab.task?.pendingSince?.[r.requestId] ?? now]),
+      );
+    }
+  }
+  if (!end) return task;
+  if (tab.chat.interruptRequested || end.interrupted) return { ...task, paused: true };
+  if (end.isError)
+    return failure({ ...tab, chat }, end.text || recentSteps(chat, tab.cwd).reply || "本轮执行失败", now);
+  const { prompt, reply } = recentSteps(chat, tab.cwd);
+  const summary = formatTaskSummary(end.text || reply || "本轮已完成");
+  const result = { at: now, summary, turnIndex, prompt: prompt.slice(0, 320) };
+  return {
+    ...task,
+    finished: now,
+    error: undefined,
+    failedAt: undefined,
+    completed: unseen ? [...(tab.unread ? (task?.completed ?? []) : []), result] : [result],
+  };
+}
+
+export function taskKey(tab: TabState) {
+  return tab.harness + ":" + (tab.chat.sessionId || tab.id);
+}
+
+export const TASK_STORAGE = "claude-helm.tasks.v1";
+
+interface SavedTask {
+  id: string;
+  sessionId?: string;
+  cwd: string;
+  harness: HarnessId;
+  title: string;
+  queuedPrompts: string[];
+  task: TaskInfo;
+  lastActiveAt: number;
+  unread: boolean;
+}
+
+// Keep only unfinished work and small summaries. Never serialize live requests or chat history.
+export function snapshot(tab: TabState): SavedTask | undefined {
+  const group = groupOf(tab);
+  if (!group) return;
+  const { id, harness, cwd, unread, lastActiveAt, queuedPrompts } = tab;
+  const { queuedAt, error, failedAt, progress } = tab.task ?? {};
+  // Image-only queued prompts carry in-memory image payloads that aren't persisted in localStorage.
+  const kept = queuedPrompts
+    .map((prompt, index) => ({
+      prompt,
+      at: queuedAt?.[index],
+      op: tab.task?.routerQueue?.[index],
+    }))
+    .filter((entry) => entry.prompt.trim().length > 0);
+  const savedPrompts = kept.map((entry) => entry.prompt);
+  const task: TaskInfo = {
+    ...(tab.task?.routerQueue ? { routerQueue: kept.map((entry) => entry.op ?? null) } : {}),
+    ...(queuedAt ? { queuedAt: kept.map((entry) => entry.at ?? lastActiveAt) } : {}),
+    error,
+    failedAt,
+    progress,
+    completed: unread ? tab.task?.completed : undefined,
+  };
+  if ((group === "running" || group === "pending") && !tab.chat.interruptRequested) {
+    task.error = "Helm 退出时任务尚未完成，上一轮已中断";
+    task.failedAt = tab.task?.started ?? lastActiveAt;
+    task.progress = tab.startingPrompt?.slice(0, 320) || recentSteps(tab.chat, tab.cwd).prompt.slice(0, 320);
+  }
+  if (!task.error && !unread && !savedPrompts.length) return;
+  return {
+    id,
+    sessionId: tab.chat.sessionId,
+    cwd,
+    harness,
+    title: taskTitle(tab),
+    queuedPrompts: savedPrompts,
+    task,
+    lastActiveAt,
+    unread,
+  };
+}
+
+export function readTasks(): SavedTask[] {
+  try {
+    const data = JSON.parse(localStorage.getItem(TASK_STORAGE) || "[]");
+    return data.filter(
+      (r: SavedTask) =>
+        r &&
+        typeof r.id === "string" &&
+        typeof r.cwd === "string" &&
+        ["claude", "codex", "antigravity"].includes(r.harness) &&
+        typeof r.title === "string" &&
+        (!r.sessionId || typeof r.sessionId === "string") &&
+        r.task &&
+        Array.isArray(r.queuedPrompts) &&
+        r.queuedPrompts.every((q) => typeof q === "string") &&
+        (!r.task.completed || Array.isArray(r.task.completed)),
+    );
+  } catch {
+    return [];
+  }
+}

@@ -1,0 +1,197 @@
+import { TaskEntry } from "./TaskEntry";
+import { useRef, useState, useMemo } from "react";
+import type { TabState } from "../app-store";
+import { useApp } from "../app-store";
+import { harnessLabel, isAcp } from "../harness";
+import { extractChangedFiles } from "./ChangesDrawer";
+import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
+import { IconChevronRight, IconGitBranch, IconPanelRight, IconSidebar } from "./Icons";
+import { isImeComposing } from "./ime";
+import { shortcutLabel } from "./shortcuts";
+
+function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(title);
+  const settled = useRef(false);
+
+  const finish = (save: boolean) => {
+    if (settled.current) return;
+    settled.current = true;
+    setEditing(false);
+    const next = draft.trim();
+    if (!save || !next || next === title) return;
+    const state = useApp.getState();
+    const tab = state.tabs[tabId];
+    if (tab) state.renameSession(tab.chat.sessionId ?? tab.id, next);
+  };
+
+  if (editing) {
+    return (
+      <input
+        autoFocus
+        value={draft}
+        aria-label="重命名会话"
+        onFocus={(event) => event.currentTarget.select()}
+        onChange={(event) => setDraft(event.target.value)}
+        onBlur={() => finish(true)}
+        onKeyDown={(event) => {
+          if (isImeComposing(event.nativeEvent)) return;
+          if (event.key === "Enter") {
+            event.preventDefault();
+            event.stopPropagation();
+            finish(true);
+          } else if (event.key === "Escape") {
+            event.preventDefault();
+            event.stopPropagation();
+            finish(false);
+          }
+        }}
+        className="surface-label h-7 min-w-0 max-w-[360px] flex-1 rounded-md border border-line-strong bg-canvas px-2 text-ink outline-none"
+      />
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      title="点击重命名"
+      aria-label={`重命名会话：${title}`}
+      onClick={() => {
+        settled.current = false;
+        setDraft(title);
+        setEditing(true);
+      }}
+      className="surface-label -mx-1.5 min-w-0 truncate rounded-md px-1.5 py-0.5 text-left text-ink transition-colors hover:bg-hover"
+    >
+      {title}
+    </button>
+  );
+}
+
+export function Header({ tab }: { tab: TabState }) {
+  const shortcuts = useApp((state) => state.settings.shortcuts);
+  const guard = useApp((state) => state.guard);
+  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
+  const sessionAliases = useApp((state) => state.workspace.sessionAliases);
+  const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
+  const sideChat = useApp((state) => state.sideChats[tab.id]);
+  const rightPanel = useApp((state) => state.rightPanels[tab.id]);
+  const { toggleSidebarCollapsed, toggleRightPanel } = useApp.getState();
+
+  const leaseRemaining = useLeaseRemaining(guard);
+  const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
+  const sessionKey = tab.chat.sessionId ?? tab.id;
+  const alias = sessionAliases[sessionKey];
+  const title =
+    alias ??
+    tab.title ??
+    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
+
+  const isRunning = tab.chat.status === "running" || tab.chat.status === "starting";
+  const hasPending = tab.chat.pending.length > 0;
+  const rightPanelOpen = rightPanel?.open === true;
+  const sideChatRunning =
+    sideChat?.threads.some(
+      (thread) => thread.chat.status === "running" || thread.chat.status === "starting",
+    ) ?? false;
+  const changedCount = useMemo(
+    () => extractChangedFiles(tab.chat.items, tab.cwd).length,
+    [tab.chat.items, tab.cwd],
+  );
+  const space = worktreeSpaces.find((s) => s.path === tab.cwd);
+  const projectLabel = space
+    ? (space.parentCwd.split("/").filter(Boolean).pop() ?? space.parentCwd)
+    : tab.projectName;
+
+  return (
+    <header
+      data-tauri-drag-region
+      className={`session-header @container relative flex h-12 shrink-0 items-center gap-3 border-b border-line/70 px-4 ${sidebarCollapsed ? "pl-[76px]" : ""}`}
+    >
+      {sidebarCollapsed && (
+        <button
+          type="button"
+          onClick={() => toggleSidebarCollapsed()}
+          title={`展开侧边栏 (${shortcutLabel("sidebar", shortcuts)})`}
+          aria-label="展开侧边栏"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+        >
+          <IconSidebar size={16} />
+        </button>
+      )}
+      {sidebarCollapsed && <TaskEntry compact />}
+
+      <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
+        <span className="surface-meta min-w-0 max-w-[140px] shrink truncate text-muted" title={projectLabel}>{projectLabel}</span>
+        <IconChevronRight size={12} className="shrink-0 text-subtle" />
+        <EditableSessionTitle key={tab.id} tabId={tab.id} title={title} />
+
+        {space && (
+          <span
+            title={`分支 ${space.branch} · ${space.path}`}
+            className="inline-flex min-w-0 max-w-[120px] items-center gap-1 rounded-full border border-ok/30 bg-ok/10 px-2 py-0.5 font-mono text-[11px] font-medium text-ok"
+          >
+            <IconGitBranch size={11} className="shrink-0" />
+            <span className="truncate">{space.name}</span>
+          </span>
+        )}
+
+        {hasPending ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-warn/30 bg-warn/10 px-2 py-0.5 text-[11px] font-medium text-warn">
+            <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+            <span>待确认</span>
+          </span>
+        ) : isRunning ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 text-[11px] font-medium text-blue">
+            <span className="pulse-dot bg-blue" />
+            <span>运行中</span>
+          </span>
+        ) : tab.live ? (
+          <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface-2 px-2 py-0.5 text-[11px] text-muted">
+            <span className="h-1.5 w-1.5 rounded-full bg-ok" />
+            <span>已连接</span>
+          </span>
+        ) : null}
+      </div>
+
+      <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
+        {isAcp(tab.harness) ? (
+          <span
+            title={`${harnessLabel(tab.harness)} ${tab.chat.acp?.agentVersion ?? ""}`.trim()}
+            className="min-w-0 truncate rounded-full px-2 py-0.5 text-[11px] text-muted"
+          >
+            {harnessLabel(tab.harness)}
+            <span className="@max-[520px]:hidden"> {tab.chat.acp?.agentVersion ?? ""}</span>
+          </span>
+        ) : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
+        {!rightPanelOpen && (
+          <button
+            type="button"
+            onClick={() => toggleRightPanel(tab.id)}
+            title={`打开右侧工作台 (${shortcutLabel("workbench", shortcuts)})`}
+            aria-label="右侧工作台"
+            aria-pressed={false}
+            className={`relative flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md text-muted transition-colors hover:bg-hover hover:text-ink ${
+              changedCount > 0 ? "px-2" : "w-7"
+            }`}
+          >
+            <IconPanelRight size={15} />
+            {changedCount > 0 && (
+              <span className="rounded-full bg-hover px-1 py-px font-mono text-[10px] leading-[13px] text-ink">
+                {changedCount}
+              </span>
+            )}
+            {sideChatRunning && (
+              <span
+                aria-label="侧边聊天运行中"
+                className="pulse-dot absolute right-0.5 top-0.5 bg-blue"
+              />
+            )}
+          </button>
+        )}
+      </div>
+
+      {!isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
+    </header>
+  );
+}

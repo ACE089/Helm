@@ -1,0 +1,402 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useApp } from "../app-store";
+import { HARNESSES, harnessLabel, type HarnessId } from "../harness";
+import { IconChevronDown, IconFolderPlus, IconPlus, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
+import { SettingSelect } from "../ui/SettingSelect";
+import { useImeGuard } from "../ui/ime";
+import { modelsFor, openReference } from "./catalog";
+import { newRouterConversation, respondRouter, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
+import { effortOptionsFor, resolveRouterEffort } from "./effort";
+import { configure, loadOlder, pagedEntries, useRouter, type Exchange } from "./ledger";
+import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader } from "./Results";
+import { showNewer, showOlder, tailWindow, visibleRange } from "./window";
+
+function ModelPicker() {
+  const { harness, models, efforts } = useRouter((s) => s.prefs);
+  const busy = useRouter((s) => !!s.busy);
+  useApp((s) => s.harnessCatalog[harness]);
+  useApp((s) => s.lastInit);
+  useApp((s) => s.initModelCache);
+  useApp((s) => s.provider);
+  useEffect(() => {
+    void useApp.getState().refreshHarnessModels(harness);
+  }, [harness]);
+  const app = useApp.getState();
+  const model = models[harness] || "";
+  const choices = modelsFor(app, harness).filter((m) => m.value && m.value !== "default");
+  const effortChoices = effortOptionsFor(app, harness, model);
+  const effort = resolveRouterEffort(app, harness, model, efforts[harness]);
+  return (
+    <>
+      <SettingSelect
+        value={harness}
+        filterLabel="Router Agent"
+        up
+        disabled={busy}
+        options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: <AgentIcon id={h.id} /> }))}
+        onChange={(v) => setRouterModel(v as HarnessId)}
+      />
+      <SettingSelect
+        value={model}
+        filterLabel="Router 模型"
+        up
+        disabled={busy}
+        menuWidth="w-max min-w-[max(100%,264px)] max-w-[min(380px,calc(100vw-32px))]"
+        options={[{ value: "", label: "默认模型" }, ...choices]}
+        onChange={(v) => setRouterModel(harness, v)}
+      />
+      {effortChoices.length > 0 && (
+        <SettingSelect
+          value={effort}
+          filterLabel="Router 推理强度"
+          up
+          disabled={busy}
+          options={[{ value: "", label: "默认强度" }, ...effortChoices]}
+          onChange={(v) => setRouterEffort(harness, v)}
+        />
+      )}
+    </>
+  );
+}
+
+function Permission() {
+  const pending = useRouter((s) => s.chat?.pending[0]);
+  if (!pending) return null;
+  const respond = (allow: boolean, id?: string) => void respondRouter(pending.requestId, allow, id);
+  return (
+    <div className="rounded-xl border border-line p-3 text-[13px]">
+      <p className="text-xs text-muted">
+        Router 请求使用 <span className="text-ink">{pending.toolName}</span>
+      </p>
+      <pre className="mt-2 max-h-28 select-text overflow-auto whitespace-pre-wrap break-all font-mono text-code text-muted">
+        {pending.description || JSON.stringify(pending.input)}
+      </pre>
+      <div className="mt-3 flex flex-wrap justify-end gap-1.5">
+        <button type="button" className={action + " px-3 py-1.5"} onClick={() => respond(false)}>
+          拒绝
+        </button>
+        {!pending.codexQuestion &&
+          (pending.acpOptions ? (
+            pending.acpOptions
+              .filter((o) => o.kind === "allow_once")
+              .map((o) => (
+                <button type="button" key={o.optionId} className={primary} onClick={() => respond(true, o.optionId)}>
+                  {o.name}
+                </button>
+              ))
+          ) : (
+            <button type="button" className={primary} onClick={() => respond(true)}>
+              允许一次
+            </button>
+          ))}
+      </div>
+    </div>
+  );
+}
+
+function Transcript({ selected }: { selected?: Exchange }) {
+  const { report, busy, activity, hasMore, topicSince } = useRouter();
+  const all = useRouter((s) => s.entries);
+  const pageStart = useRouter((s) => s.pageStart);
+  const entries = useMemo(() => pagedEntries({ entries: all, pageStart }), [all, pageStart]);
+  const ref = useRef<HTMLDivElement>(null);
+  const follow = useRef(true);
+  const anchor = useRef<{ id: string; offset: number } | undefined>(undefined);
+  const paging = useRef(false);
+  const [win, setWin] = useState(tailWindow);
+  const [scrollable, setScrollable] = useState(true);
+  const ids = useMemo(() => entries.map((e) => e.id), [entries]);
+  const floorOf = (rows: Exchange[]) => {
+    if (topicSince === undefined) return 0;
+    const i = rows.findIndex((e) => e.at >= topicSince);
+    return i < 0 ? rows.length : i;
+  };
+  const { from, to } = visibleRange(ids, win, floorOf(entries));
+  const rows = entries.slice(from, to);
+  const tail = entries.at(-1)?.id;
+  useEffect(() => setWin(tailWindow), [topicSince]);
+  const remember = () => {
+    const el = ref.current;
+    if (!el) return;
+    for (const node of el.querySelectorAll<HTMLElement>("[data-row]")) {
+      if (node.offsetTop + node.offsetHeight > el.scrollTop) {
+        anchor.current = { id: node.dataset.row!, offset: node.offsetTop - el.scrollTop };
+        return;
+      }
+    }
+  };
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const kept = anchor.current;
+    anchor.current = undefined;
+    if (!el || !kept) return;
+    const node = [...el.querySelectorAll<HTMLElement>("[data-row]")].find((n) => n.dataset.row === kept.id);
+    if (node) el.scrollTop = node.offsetTop - kept.offset;
+  }, [win]);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.scrollTop = selected ? 0 : el.scrollHeight;
+    follow.current = true;
+    setWin(tailWindow);
+  }, [report, tail]);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (el && follow.current && !selected) el.scrollTop = el.scrollHeight;
+    if (el) setScrollable(el.scrollHeight > el.clientHeight + 1);
+  }, [entries, activity, selected, win]);
+  const older = async () => {
+    if (paging.current || selected) return;
+    paging.current = true;
+    follow.current = false;
+    try {
+      if (visibleRange(ids, win, floorOf(entries)).from === 0) {
+        if (!(await loadOlder())) return;
+      }
+      const latest = pagedEntries(useRouter.getState());
+      remember();
+      setWin((w) => showOlder(latest.map((e) => e.id), w, floorOf(latest)));
+    } finally {
+      paging.current = false;
+    }
+  };
+  const newer = () => {
+    if (selected || to >= ids.length) return;
+    follow.current = false;
+    remember();
+    setWin((w) => showNewer(ids, w, floorOf(entries)));
+  };
+  const hasEarlier = from > 0 || hasMore;
+  return (
+    <div
+      ref={ref}
+      role="region"
+      aria-label={selected ? "任务汇报" : "Router 对话"}
+      onWheel={(e) => {
+        const el = e.currentTarget;
+        if (e.deltaY < 0 && el.scrollHeight <= el.clientHeight + 1 && hasEarlier) void older();
+      }}
+      onScroll={(e) => {
+        const el = e.currentTarget;
+        follow.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 45;
+        if (selected) return;
+        if (el.scrollTop <= 40 && hasEarlier) void older();
+        else if (follow.current && to < ids.length) newer();
+      }}
+      className={
+        "relative min-h-0 space-y-5 overflow-y-auto overscroll-contain px-4 pb-4 pt-1 text-[13.5px] leading-[1.65] " +
+        (selected ? "max-h-[46vh]" : "max-h-[41vh]")
+      }
+    >
+      {selected ? (
+        <Report row={selected} />
+      ) : (
+        <>
+          {hasEarlier && !scrollable && (
+            <button type="button" className={action + " mx-auto flex"} onClick={() => void older()}>
+              显示更早的对话
+            </button>
+          )}
+          {rows.map((row) => (
+            <div key={row.id} data-row={row.id}>
+              <ConversationRow row={row} />
+            </div>
+          ))}
+          {!rows.length && !entries.length && (
+            <p className="py-5 text-center text-[13px] text-muted">查找会话、查看任务进度，或向指定项目派发新任务。</p>
+          )}
+          {!rows.length && !!entries.length && !busy && (
+            <p className="py-5 text-center text-[13px] text-muted">新的对话已开始。</p>
+          )}
+          {busy && (
+            <div role="status" className="space-y-2.5">
+              <div className="flex items-center gap-1.5 font-mono text-[12px] leading-none">
+                <span aria-hidden="true" className="turn-glyph text-[11px] text-muted">
+                  ✦
+                </span>
+                <span className="status-shimmer font-medium">{activity || "正在回复"}</span>
+              </div>
+              <Permission />
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+export function RouterPanel() {
+  const { expanded, prefs, draft, busy, loaded, issue, entries, report } = useRouter();
+  const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
+  const input = useRef<HTMLTextAreaElement>(null);
+  const ready = !!prefs.path;
+  const bound = prefs.bound;
+  const selected = entries.find((e) => e.id === report);
+  const toggle = () => useRouter.setState({ expanded: !expanded, report: undefined });
+  const setup = () => useRouter.setState({ setup: true });
+  const send = () => {
+    if (!ready) return setup();
+    if (draft.trim() && !busy) void sendRouter(draft);
+  };
+  useLayoutEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    const fit = () => {
+      el.style.height = "auto";
+      el.style.height = Math.min(112, el.scrollHeight) + "px";
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [draft, expanded]);
+  const submit = !ready ? (
+    <button type="button" disabled={!loaded} onClick={setup} className={primary + " h-8"}>
+      <IconFolderPlus size={14} />
+      设置工作区
+    </button>
+  ) : busy ? (
+    <button
+      type="button"
+      onClick={stopRouter}
+      aria-label="停止 Router"
+      title="停止"
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
+    >
+      <IconStop size={14} />
+    </button>
+  ) : (
+    <button
+      type="button"
+      disabled={!loaded || !draft.trim()}
+      onClick={send}
+      aria-label="发送给 Router"
+      title="发送 (Enter)"
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:active:scale-100"
+    >
+      <IconSend size={15} />
+    </button>
+  );
+  return (
+    <div className="mx-auto flex max-h-[65%] w-full max-w-[1040px] shrink-0 flex-col px-5 pb-4 pt-2">
+      <section aria-label="Router 主会话" className="composer-card flex min-h-0 flex-col">
+        {expanded && (
+          <>
+            <header className="flex h-10 shrink-0 items-center gap-1.5 px-2">
+              {selected ? (
+                <ReportHeader row={selected} />
+              ) : (
+                <button
+                  type="button"
+                  className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 surface-label text-ink transition-colors hover:bg-hover disabled:opacity-50"
+                  aria-label="收起 Router"
+                  aria-expanded="true"
+                  title="收起 (Esc)"
+                  onClick={toggle}
+                >
+                  <IconChevronDown size={14} className="text-muted" />
+                  Router
+                </button>
+              )}
+              {!selected && (
+                <button
+                  type="button"
+                  className="ml-auto inline-flex size-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+                  aria-label="新对话"
+                  title="新对话"
+                  onClick={newRouterConversation}
+                >
+                  <IconPlus size={14} />
+                </button>
+              )}
+            </header>
+            <Transcript selected={selected} />
+          </>
+        )}
+        {issue && (
+          <p role="alert" className="px-4 py-1 text-xs text-danger">
+            {issue}
+          </p>
+        )}
+        <div className={"shrink-0 px-3 py-2 " + (expanded ? "border-t border-line" : "")}>
+          {bound && (
+            <div className="mb-1 flex">
+              <span className="inline-flex min-w-0 items-center gap-1 rounded-full bg-hover py-0.5 pl-2 pr-0.5 text-xs">
+                <IconTarget size={13} active className="text-blue" />
+                <span className="shrink-0 text-muted">发往</span>
+                <button
+                  type="button"
+                  className="min-w-0 truncate hover:underline"
+                  title={harnessLabel(bound.harness) + " · " + bound.cwd}
+                  onClick={() => void openReference(bound)}
+                >
+                  {bound.title}
+                </button>
+                <button
+                  type="button"
+                  className="rounded-full p-1 text-muted transition-colors hover:bg-hover hover:text-ink"
+                  disabled={!!busy}
+                  onClick={() => configure({ bound: undefined })}
+                  aria-label="取消发送目标"
+                  title="取消发送目标"
+                >
+                  <IconX size={11} />
+                </button>
+              </span>
+            </div>
+          )}
+          <div className="flex items-end gap-2">
+            {!expanded && (
+              <button
+                type="button"
+                className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 surface-label text-ink transition-colors hover:bg-hover disabled:opacity-50 h-8"
+                aria-label="展开 Router"
+                aria-expanded="false"
+                title="展开 Router 对话"
+                onClick={toggle}
+              >
+                <IconChevronDown size={14} className="rotate-180 text-muted" />
+                Router
+                {(busy || entries.at(-1)?.proposal) && (
+                  <span className={"size-1.5 rounded-full bg-blue" + (busy ? " pulse-dot" : "")} />
+                )}
+              </button>
+            )}
+            <textarea
+              ref={input}
+              rows={1}
+              value={draft}
+              aria-label="给 Router 发消息"
+              className="surface-label min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 outline-none placeholder:text-subtle"
+              placeholder={
+                busy ? "可以先写下一条消息…" : expanded ? "给 Router 发消息…" : "查找会话、询问进度，或安排新任务…"
+              }
+              onCompositionStart={onCompositionStart}
+              onCompositionEnd={onCompositionEnd}
+              onChange={(e) => useRouter.setState({ draft: e.target.value })}
+              onKeyDown={(e) => {
+                if (isImeEvent(e)) return;
+                if (e.key === "Escape" && expanded) {
+                  e.preventDefault();
+                  toggle();
+                }
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  send();
+                }
+              }}
+            />
+            {!expanded && submit}
+          </div>
+          {expanded && (
+            <div className="mt-1 flex items-center gap-1">
+              <ModelPicker />
+              <span className="flex-1" />
+              {submit}
+            </div>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

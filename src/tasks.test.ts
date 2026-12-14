@@ -1,0 +1,322 @@
+import { beforeAll, afterAll, beforeEach, expect, it, vi } from "vitest";
+import { createMockBridge } from "./bridge/mock";
+import type { Bridge, SessionEvent, SessionEventPayload } from "./bridge/types";
+import { useApp, type TabState } from "./app-store";
+import { formatTaskSummary, groupOf, readTasks, sanitizeTruncatedMarkdown, sortTasks, TASK_STORAGE, taskKey } from "./tasks";
+import { taskNotifications } from "./task-notifications";
+import { createChatState } from "./chat/reducer";
+
+const mock = createMockBridge("default");
+vi.mock("./bridge", () => ({ bridge: new Proxy({} as Bridge, { get: (_, key) => mock[key as keyof Bridge] }) }));
+let handle: (payload: SessionEventPayload) => void;
+const emit = (event: SessionEvent, tabId = "b") => handle({ tabId, event });
+const flush = () => new Promise((resolve) => setTimeout(resolve, 45));
+const state = useApp.getState;
+const target = () => state().tabs.b;
+const request = {
+  kind: "permission_request",
+  requestId: "1",
+  toolUseId: "tool",
+  toolName: "Bash",
+  input: { command: "pnpm test" },
+} as const;
+const result = { kind: "cli", value: { type: "result", duration_ms: 1000, result: "ok", num_turns: 1 } } as const;
+function tab(id: string): TabState {
+  return {
+    ...state().welcomeTab,
+    id,
+    cwd: "/demo",
+    harness: "claude",
+    draft: "保留草稿",
+    live: true,
+    chat: createChatState({ cwd: "/demo", harness: "claude", sessionId: "s" + id, status: "running" }),
+  };
+}
+beforeAll(async () => {
+  const store = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  });
+  vi.stubGlobal("window", { location: { search: "" }, matchMedia: () => ({ matches: false }) });
+  vi.stubGlobal("document", { visibilityState: "hidden", documentElement: { dataset: {} } });
+  const listen = mock.onSessionEvent.bind(mock);
+  vi.spyOn(mock, "onSessionEvent").mockImplementation(async (cb) => {
+    handle = cb;
+    return listen(cb);
+  });
+  await state().boot();
+  vi.spyOn(mock, "sendUserMessage").mockResolvedValue(undefined);
+  vi.spyOn(mock, "acpPrompt").mockResolvedValue(undefined);
+  vi.spyOn(mock, "interrupt").mockResolvedValue(undefined);
+  vi.spyOn(mock, "respondPermission").mockResolvedValue(undefined);
+  vi.spyOn(mock, "acpRespondPermission").mockResolvedValue(undefined);
+});
+afterAll(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+beforeEach(() => {
+  vi.clearAllMocks();
+  useApp.setState({ completedTasks: {}, tabs: { a: tab("a"), b: tab("b") }, activeTabId: "a", tasksOpen: true });
+});
+it("groups each session once and sorts by the start of the turn, not streaming activity", () => {
+  const a = state().tabs.a,
+    b = target();
+  expect(groupOf({ ...a, unread: true, lastError: true, queuedPrompts: ["1"] })).toBe("running");
+  expect(
+    sortTasks(
+      [
+        { ...a, task: { started: 300, activity: 400 } },
+        { ...b, task: { started: 100, activity: 500 } },
+      ],
+      "running",
+    ).map((t) => t.id),
+  ).toEqual(["b", "a"]);
+  const idle = { ...b, chat: createChatState({ cwd: "/demo" }), queuedPrompts: ["1"], unread: true, lastError: true };
+  expect(groupOf(idle)).toBe("error");
+  expect(groupOf({ ...idle, lastError: false })).toBe("unread");
+  expect(groupOf({ ...idle, lastError: false, unread: false })).toBe("queued");
+});
+it("scopes simultaneous requests with identical IDs and rejects duplicate submissions", async () => {
+  const prev = state();
+  emit(request, "a");
+  emit(request);
+  emit(request);
+  await flush();
+  expect(taskNotifications(state(), prev)).toHaveLength(2);
+  expect(groupOf(target())).toBe("pending");
+  await Promise.all([
+    state().respond("1", { behavior: "allow" }, true, "b"),
+    state().respond("1", { behavior: "allow" }, true, "b"),
+  ]);
+  expect(mock.respondPermission).toHaveBeenCalledExactlyOnceWith("b", "1", { behavior: "allow" }, true);
+  expect(state().tabs.a.chat.pending).toHaveLength(1);
+  expect(target().chat.pending).toHaveLength(0);
+  expect(state().activeTabId).toBe("a");
+});
+it("does not respond to a cancelled request", async () => {
+  emit(request);
+  emit({ kind: "permission_cancelled", requestId: "1" });
+  await state().respond("1", { behavior: "allow" }, false, "b");
+  expect(mock.respondPermission).not.toHaveBeenCalled();
+});
+it("routes ACP approval to the requested session", async () => {
+  const b = target();
+  useApp.setState({ tabs: { ...state().tabs, b: { ...b, harness: "codex", chat: { ...b.chat, harness: "codex" } } } });
+  emit({
+    kind: "acp_permission",
+    requestId: "1",
+    toolCall: { toolCallId: "t", kind: "execute" },
+    options: [{ optionId: "accept", kind: "allow_once", name: "允许" }],
+  });
+  await state().respondAcp("1", "accept", "b");
+  expect(mock.acpRespondPermission).toHaveBeenCalledExactlyOnceWith("b", "1", "accept");
+});
+it("keeps the queue and draft after a targeted stop and never treats it as a failure", async () => {
+  state().enqueuePrompt("later", "b");
+  await state().stop("b");
+  emit({ ...result, value: { ...result.value, terminal_reason: "interrupted" } });
+  await flush();
+  expect(mock.interrupt).toHaveBeenCalledExactlyOnceWith("b");
+  expect(groupOf(target())).toBe("queued");
+  expect(target().draft).toBe("保留草稿");
+  expect(mock.sendUserMessage).not.toHaveBeenCalled();
+  expect(state().activeTabId).toBe("a");
+});
+it("opening Review keeps results unread until the original session becomes visible", async () => {
+  emit(result, "a");
+  emit(result);
+  await flush();
+  expect(target().unread).toBe(true);
+  expect(state().tabs.a.unread).toBe(true);
+  state().openReviewInWorkbench({ tabId: "b" });
+  expect(target().unread).toBe(true);
+  state().leaveTasks();
+  expect(state().tabs.a.unread).toBe(false);
+  expect(target().unread).toBe(true);
+  state().selectTab("b");
+  expect(target().unread).toBe(false);
+});
+it("retains failed tasks until dismissed and preserves queued work", async () => {
+  state().enqueuePrompt("later", "b");
+  emit({ kind: "exit", code: null });
+  await flush();
+  expect(groupOf(target())).toBe("error");
+  state().selectTab("b");
+  expect(groupOf(target())).toBe("error");
+  state().ignoreTaskError("b");
+  expect(groupOf(target())).toBe("queued");
+});
+it("stores queues and interruptions without serializing live approvals, drafts or command input", async () => {
+  state().enqueuePrompt("later", "b");
+  emit(request);
+  await flush();
+  const saved = readTasks().find((t) => t.id === "b");
+  expect(saved?.task.error).toContain("中断");
+  expect(saved?.queuedPrompts).toEqual(["later"]);
+  expect(localStorage.getItem(TASK_STORAGE)).not.toMatch(/pnpm test|保留草稿|requestId/);
+});
+it("waits for ACP history before continuing a recovered queue and never sends on startup alone", async () => {
+  const b = {
+    ...target(),
+    harness: "antigravity" as const,
+    live: false,
+    chat: createChatState({ cwd: "/demo", sessionId: "sb", harness: "antigravity" }),
+    task: { restored: true, paused: true },
+    queuedPrompts: ["first", "second"],
+  };
+  useApp.setState({ tabs: { ...state().tabs, b } });
+  expect(mock.acpPrompt).not.toHaveBeenCalled();
+  await state().continueQueue("b");
+  expect(mock.acpPrompt).toHaveBeenCalledExactlyOnceWith("b", "first", []);
+  expect(target().queuedPrompts).toEqual(["second"]);
+  expect(state().activeTabId).toBe("a");
+});
+it("keeps consecutive results, notifies only at the end and restores failed sends", async () => {
+  state().enqueuePrompt("second", "b");
+  const prev = state();
+  emit(result);
+  await flush();
+  expect(taskNotifications(state(), prev)).toEqual([]);
+  await vi.waitFor(() => expect(mock.sendUserMessage).toHaveBeenCalledWith("b", "second", []));
+  const mid = state();
+  emit(result);
+  await flush();
+  expect(target().task?.completed).toHaveLength(2);
+  expect(taskNotifications(state(), mid)).toEqual([{ key: taskKey(target()), title: "Claude · 任务完成" }]);
+  vi.mocked(mock.sendUserMessage).mockRejectedValueOnce(new Error("offline"));
+  state().enqueuePrompt("third", "b");
+  await state().continueQueue("b");
+  expect(target().queuedPrompts).toEqual(["third"]);
+  expect(groupOf(target())).toBe("error");
+});
+it("suppresses intermediate completion notifications even before the next send starts", async () => {
+  state().enqueuePrompt("next", "b");
+  const notices: string[] = [];
+  const off = useApp.subscribe((next, prev) => notices.push(...taskNotifications(next, prev).map((n) => n.title)));
+  emit(result);
+  await flush();
+  off();
+  expect(notices).toEqual([]);
+});
+it("preserves the independent task draft through approval and flags an unexpected interruption", async () => {
+  state().setTaskDraft("b", "待追加");
+  emit(request);
+  await flush();
+  await state().respond("1", { behavior: "allow" }, false, "b");
+  expect(target().task?.draft).toBe("待追加");
+  expect(target().draft).toBe("保留草稿");
+  emit({ ...result, value: { ...result.value, terminal_reason: "interrupted" } });
+  await flush();
+  expect(groupOf(target())).toBe("error");
+});
+it("leaves recovered work paused when only opening the original session", async () => {
+  const b = {
+    ...target(),
+    harness: "antigravity" as const,
+    live: false,
+    chat: createChatState({ cwd: "/demo", sessionId: "sb", harness: "antigravity" }),
+    task: { restored: true, paused: true },
+    queuedPrompts: ["still queued"],
+  };
+  useApp.setState({ tabs: { ...state().tabs, b } });
+  state().selectTab("b");
+  await vi.waitFor(() => expect(target().task?.restored).toBe(false));
+  expect(mock.acpPrompt).not.toHaveBeenCalled();
+  expect(target().queuedPrompts).toEqual(["still queued"]);
+});
+it("keeps the latest successful result per session independently from unread state", async () => {
+  state().leaveTasks();
+  emit(result, "a");
+  emit(result);
+  await flush();
+  expect(Object.keys(state().completedTasks).sort()).toEqual(["claude:sa", "claude:sb"]);
+  expect(state().tabs.a.unread).toBe(false);
+  expect(target().unread).toBe(true);
+  const first = state().completedTasks["claude:sb"];
+  state().selectTab("b");
+  expect(groupOf(target())).toBeUndefined();
+  expect(state().completedTasks["claude:sb"]).toBe(first);
+  emit(result);
+  await flush();
+  const latest = state().completedTasks["claude:sb"];
+  expect(latest.result.at).toBeGreaterThan(first.result.at);
+  expect(Object.keys(state().completedTasks)).toHaveLength(2);
+  emit({ ...result, value: { ...result.value, is_error: true, result: "failure" } });
+  await flush();
+  expect(state().completedTasks["claude:sb"]).toBe(latest);
+  emit({ ...result, value: { ...result.value, terminal_reason: "interrupted" } });
+  await flush();
+  expect(state().completedTasks["claude:sb"]).toBe(latest);
+});
+
+it("queues and delivers follow-up images from Task Center and preserves them across queue edits", async () => {
+  const imgA = { id: "img-a", mediaType: "image/png", data: "AAAA" };
+  const imgB = { id: "img-b", mediaType: "image/jpeg", data: "BBBB" };
+  vi.spyOn(mock, "readImageFile")
+    .mockResolvedValueOnce({ name: "a.png", mediaType: "image/png", data: "AAAA" })
+    .mockRejectedValueOnce(new Error("not an image"));
+
+  await state().addTaskImagePaths("b", ["/tmp/a.png", "/tmp/notes.txt"]);
+  expect(target().task?.draftImages).toHaveLength(1);
+  expect(target().task?.draftImages?.[0]).toMatchObject({ mediaType: "image/png", data: "AAAA" });
+
+  state().enqueuePrompt("", "b", [imgA]);
+  state().enqueuePrompt("看第二张", "b", [imgB]);
+  expect(target().queuedPrompts).toEqual(["", "看第二张"]);
+  expect(target().task?.queuedImages).toEqual([[imgA], [imgB]]);
+  expect(readTasks().find((t) => t.id === "b")?.queuedPrompts).toEqual(["看第二张"]);
+
+  // Auto-drains image-only first queued message when running turn finishes
+  emit(result);
+  await flush();
+  await vi.waitFor(() =>
+    expect(mock.sendUserMessage).toHaveBeenCalledWith("b", "", [imgA]),
+  );
+  expect(target().queuedPrompts).toEqual(["看第二张"]);
+  expect(target().task?.queuedImages).toEqual([[imgB]]);
+
+  // Removing or continuing delivers remaining image payload cleanly
+  state().enqueuePrompt("第三条", "b");
+  expect(target().task?.queuedImages).toEqual([[imgB], []]);
+  state().updateQueuedPrompt(0, "", "b", [imgB]);
+  expect(target().queuedPrompts).toEqual(["", "第三条"]);
+  state().removeQueuedPrompt(0, "b");
+  expect(target().queuedPrompts).toEqual(["第三条"]);
+  expect(target().task?.queuedImages).toEqual([[]]);
+});
+it("retains archived completions and removes only the session that was deleted", async () => {
+  emit(result, "a");
+  emit(result);
+  await flush();
+  state().toggleArchive("sb");
+  expect(state().completedTasks["claude:sb"]).toBeDefined();
+  const remove = vi.spyOn(mock, "deleteSession").mockRejectedValueOnce(new Error("failed")).mockResolvedValueOnce(true);
+  expect(await state().deleteArchivedSession("sb")).toBe(false);
+  expect(state().completedTasks["claude:sb"]).toBeDefined();
+  expect(await state().deleteArchivedSession("sb")).toBe(true);
+  expect(Object.keys(state().completedTasks)).toEqual(["claude:sa"]);
+  remove.mockRestore();
+});
+it("preserves Markdown links when summarizing and closes Task Center when jumping to a task file", async () => {
+  const long = "说明文本\n- 查看 [TaskCenter.tsx](file:///Users/demo/src/TaskCenter.tsx#L10-L20)";
+  expect(formatTaskSummary(long, 32)).toBe("说明文本\n- 查看…");
+  expect(formatTaskSummary("第一行内容很长很长很长很长很长\n第二行 [a](file:///b)", 22)).toBe("第一行内容很长很长很长很长很长…");
+  expect(sanitizeTruncatedMarkdown("文本 [snapshot](file:///Users/demo/H")).toBe("文本 snapshot…");
+  expect(sanitizeTruncatedMarkdown("```ts\nconst x = 1;")).toBe("```ts\nconst x = 1;\n```");
+
+  expect(state().tasksOpen).toBe(true);
+  expect(state().activeTabId).toBe("a");
+  const jumped = await state().openFileInWorkbench("src/App.tsx", {
+    tabId: "b",
+    knownRelative: true,
+  });
+  expect(jumped).toBe(true);
+  expect(state().tasksOpen).toBe(false);
+  expect(state().activeTabId).toBe("b");
+  const panel = state().rightPanels.b;
+  expect(panel.open).toBe(true);
+  expect(panel.tabs.find((t) => t.id === panel.activeId)?.fileRevealRequest?.path).toBe("src/App.tsx");
+});

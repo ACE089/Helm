@@ -1,0 +1,148 @@
+import { dispatchWorker, prepareWorker, useApp } from "../app-store";
+import type { RouterCall } from "../bridge";
+import { HARNESSES, type HarnessId } from "../harness";
+import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
+import { memoryTools, runMemoryTool } from "./memory";
+import { configure, updateRequest, useRouter, type Exchange, type Reference } from "./ledger";
+
+export function describeError(error:unknown) {
+  return String((error as {message?:string})?.message || error);
+}
+
+function findRequest(id:string) {
+  const entry = useRouter.getState().entries.find(e=>e.id===id);
+  if (!entry) throw new Error("这条请求已失效");
+  return entry;
+}
+
+function remember(id:string, refs:Reference[]) {
+  updateRequest(id,e=>({...e,refs:[...e.refs.filter(r=>!refs.some(next=>next.id===r.id)),...refs]}));
+}
+
+function deliver(id:string, proposal:NonNullable<Exchange["proposal"]>) {
+  const {target,message,create}=proposal;
+  const row = findRequest(id);
+  const existing = row.jobs.find(j=> j.message===message &&
+    (create ? j.cwd===target.cwd && j.harness===target.harness : sameTarget(j,target)));
+  if (existing) return {sessionId:existing.id,operation:existing.operation,status:existing.status};
+  // A pending proposal can outlive the active model source.
+  const selection=create ? resolveWorkerSelection(useApp.getState(),target.harness,proposal.model,proposal.effort) : undefined;
+  const tab=prepareWorker(target, selection?.model, selection?.effort);
+  const operation=id+"/"+crypto.randomUUID();
+  const ref:Reference={...target,tabId:tab.id,nativeId:tab.chat.sessionId,turnIndex:undefined};
+  updateRequest(id,e=>({...e,proposal:undefined,jobs:[...e.jobs,{...ref,operation,status:"queued",message}]}));
+  const result = dispatchWorker(tab.id,message,operation);
+  configure({bound:row.jobs.length===0 ? ref : undefined});
+  return {...result, sessionId:ref.id, title:ref.title, harness:ref.harness};
+}
+
+export function decideProposal(id:string, accept:boolean) {
+  const row=findRequest(id);
+  if(!row.proposal || useRouter.getState().busy) return;
+  if(!accept) return updateRequest(id,e=>({...e,proposal:undefined}));
+  try {
+    if(row.proposal.create && !workspaces().some(w=>w.cwd===row.proposal?.target.cwd))
+      throw new Error("工作区已失效，请重新选择");
+    deliver(id,row.proposal);
+  } catch (error) { useRouter.setState({issue:describeError(error)}); }
+}
+
+export function currentBinding() {
+  const bound = useRouter.getState().prefs.bound;
+  if (!bound) return;
+  const tab = findTab(bound);
+  if (tab) return {...bound, nativeId:tab.chat.sessionId, title:tab.title||bound.title};
+  const target = catalog().find(({ref})=>sameTarget(ref,bound));
+  if (target) return {...target.ref,id:bound.id};
+  configure({bound:undefined});
+}
+
+export const activity:Record<string,string> = {
+  list_workspaces:"正在查找工作区", search_sessions:"正在检索会话", get_task:"正在读取进度",
+  create_worker:"正在创建会话", send_message:"正在转交消息", open_session:"正在定位会话",
+  search_memory:"正在读取记忆", save_memory:"正在保存记忆", update_memory:"正在更新记忆", forget_memory:"正在删除记忆",
+  search_router_history:"正在检索历史对话",
+};
+
+export async function runTool(id:string, call:RouterCall) {
+  const {tool}=call;
+  const args=call.arguments as Record<string,string|undefined>;
+  const row=findRequest(id);
+  const {prefs,busy}=useRouter.getState();
+  if (id!==busy || row.finished || row.summaryOf) throw new Error("当前轮次不允许此操作");
+  useRouter.setState({activity:activity[tool]});
+  const state=useApp.getState();
+  const spaces=workspaces(state);
+  const workspace=spaces.find(w=>w.workspaceId===args.workspaceId);
+  if (args.workspaceId && !workspace) throw new Error("工作区已失效，请重新查找");
+  const agents=HARNESSES.filter(h=>h.id==="claude"?state.guard?.canLaunch:state.harnessStatuses[h.id]?.installed);
+  if ((memoryTools as readonly string[]).includes(tool) || tool==="search_router_history") {
+    const result=await runMemoryTool(tool,args,row);
+    if (useRouter.getState().busy!==id) throw new Error("查询已取消");
+    return result;
+  }
+  if (tool==="list_workspaces") return {workspaces:spaces,agents:agents.map(h=>({
+    id:h.id,models:workerModelsFor(state,h.id)
+  })),defaultHarness:state.settings.defaultHarness==="recent"?state.welcomeTab.harness:state.settings.defaultHarness};
+  if (tool==="search_sessions") {
+    const result=await searchSessions(args.query??"",workspace?.cwd,args.harness,args.before,args.after);
+    if (useRouter.getState().busy!==id) throw new Error("查询已取消");
+    remember(id,result.rows.map(r=>r.ref));
+    if(result.partial) updateRequest(id,e=>({...e,incompleteHistory:Math.max(result.partial,e.incompleteHistory??0)}));
+    return {count:result.count,partial:result.partial,results:result.rows.map(({ref,updated,snippet})=>({
+      sessionId:ref.id,title:ref.title,workspace:ref.cwd,harness:ref.harness,updated,snippet,
+      archived:state.workspace.archivedIds.includes(ref.nativeId||ref.tabId||""),
+    }))};
+  }
+  const bound = prefs.bound;
+  const ref = [...row.refs,...row.jobs,...(bound?[bound]:[])].find(r=>r.id===args.sessionId);
+  if(tool==="get_task" || tool==="open_session") {
+    if (!ref) throw new Error("先检索目标会话");
+    const data=taskDetails(ref);
+    remember(id,[{id:ref.id,tabId:ref.tabId,nativeId:ref.nativeId,title:ref.title,cwd:ref.cwd,harness:ref.harness,turnIndex:ref.turnIndex}]);
+    if (tool==="get_task") return data;
+    if (!/打开|带我去|跳转|切到|切换到|进入|\b(open|jump|navigate)\b/i.test(row.prompt))
+      return {opened:false,reason:"只提供可点击的会话引用"};
+    if (row.refs.length>1 && !explicitlyNames(row.prompt,ref.title) && !sameTarget(ref,bound??{...ref,cwd:""}))
+      throw new Error("有多个候选会话，请用户先选择");
+    await openReference(ref);
+    return {opened:true};
+  }
+  if(tool!=="send_message" && tool!=="create_worker") throw new Error("未知调度工具");
+  // A remembered target selects a recipient. It does not turn a lookup into an instruction.
+  const noDispatch=/(?:不要|别|禁止|不用|不需要|无需)(?:再|给.{0,15})?(?:发|派|转发|新建|创建|执行|调用)|\b(?:do not|don't|never) (?:send|dispatch|create)\b/i.test(row.prompt);
+  const query=/只(?:查|看|问)|查(?:找|询)|在哪个会话|总结|进度|到哪了|修好了吗|\b(status|progress|locate|find|summarize)\b/i.test(row.prompt);
+  const direct=/发给|转发|请发|派给|安排|新建|创建|让.{0,20}(?:继续|检查|修复)|\b(send|dispatch|create)\b/i.test(row.prompt);
+  if (noDispatch || (query && !direct))
+    throw new Error("本轮是查询，请勿派发任务");
+  if(row.proposal) throw new Error("等待用户选择，不可重复派发");
+  const message=args.message?.trim();
+  if(!message || message.startsWith("/")) throw new Error("只能派发普通文本消息");
+  const create=tool==="create_worker";
+  let target:Reference;
+  let clear=false;
+  if (create) {
+    if(!workspace) throw new Error("请先明确工作区");
+    const harness=(args.harness || (state.settings.defaultHarness==="recent" ? state.welcomeTab.harness : state.settings.defaultHarness)) as HarnessId;
+    if(!agents.some(h=>h.id===harness)) throw new Error("指定的 Agent 不可用，请检查安装或 ClaudeGuard");
+    const title=args.title?.trim() || message.slice(0,52);
+    target={id:crypto.randomUUID(),cwd:workspace.cwd,title,harness};
+    clear=explicitlyNames(row.prompt,workspace.cwd) ||
+      (explicitlyNames(row.prompt,workspace.name) && spaces.filter(w=>w.name===workspace.name).length===1);
+  } else {
+    if (!ref) throw new Error("请先检索或绑定目标会话");
+    target=ref;
+    const sessions=catalog();
+    const matches=sessions.filter(c=>c.ref.title===ref.title);
+    const named=sessions.filter(c=>explicitlyNames(row.prompt,c.ref.title));
+    const conflict=named.some(c=>!sameTarget(c.ref,ref));
+    clear=!!(bound && sameTarget(bound,ref) && !conflict) || (explicitlyNames(row.prompt,ref.title) && matches.length===1);
+  }
+  const proposal={target,message,create,model:args.model,effort:args.effort};
+  if(!clear) {
+    if (create) resolveWorkerSelection(state,target.harness,args.model,args.effort);
+    updateRequest(id,e=>({...e,proposal}));
+    return {sent:false,reason:"目标未明确，已展示待发内容，等待用户在界面确认。请勿继续派发。"};
+  }
+  return deliver(id,proposal);
+}
