@@ -102,6 +102,10 @@ When the macOS web view language is English, the first-use surfaces show English
 
 npm 与 Cargo 依赖的许可证需在发布前另行核对，见 [RELEASE.md](RELEASE.md)。
 
+## 许可证
+
+本项目采用 [GNU General Public License v3.0](LICENSE)（GPL-3.0）开源许可。`public/fonts/` 中的第三方字体继续遵循各自的 SIL Open Font License 1.1。
+
 ## 安全与发布
 
 漏洞报告方式见 [SECURITY.md](SECURITY.md)，发布前检查见 [RELEASE.md](RELEASE.md)。
