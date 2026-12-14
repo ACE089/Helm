@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { useApp, type TabState } from "../app-store";
+import { canLaunchClaude, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import { isAcp } from "../harness";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { INTERRUPTED_TURN_LABEL, isInterruptedUserText } from "../chat/reducer";
@@ -64,7 +64,8 @@ export function SideChatView({
   autoFullscreen?: boolean;
 }) {
   const sideChat = useApp((state) => state.sideChats[tab.id]);
-  const guard = useApp((state) => state.guard);
+  const claudeReady = useApp(canLaunchClaude);
+  const unavailableReason = useApp(claudeUnavailableReason);
   const {
     clearSideChat,
     setSideChatDraft,
@@ -85,7 +86,7 @@ export function SideChatView({
   const draft = activeThread?.draft ?? "";
   const status = activeThread?.chat.status ?? "idle";
   const running = status === "running" || status === "starting";
-  const canLaunch = isAcp(tab.harness) || guard?.canLaunch === true;
+  const canLaunch = isAcp(tab.harness) || claudeReady;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -185,7 +186,7 @@ export function SideChatView({
         {!canLaunch && (
           <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
             <IconAlertCircle size={13} />
-            <span>ClaudeGuard 未放行，暂无法发送消息</span>
+            <span>{unavailableReason}</span>
           </div>
         )}
         {activeThread && <CodexQuestionDock key={`dock:${activeThread.id}`} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}

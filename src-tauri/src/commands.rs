@@ -6,12 +6,12 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::AsyncReadExt;
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell, RwLock, RwLockReadGuard};
 
 use crate::acp::{self, AcpConfigChoice, AcpManager, AcpSessionInfo, AcpStartArgs};
-use crate::cli_env::{build_child_env, cli_command, effective_claude_bin, read_login_path};
+use crate::cli_env::{build_child_env, effective_claude_bin, pin_claude_root, read_login_path, require_guard_proxy, CliEnvironment};
 use crate::harness::{self, AcpLaunch};
 use crate::extensions::{self, ExtensionsSnapshot};
 use crate::external_links::{is_web_url, needs_guarded_browser};
@@ -47,6 +47,9 @@ const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const CLIENT_NAME: &str = "claude-helm";
 
 pub struct AppState {
+    pub claude_mode_path: PathBuf,
+    pub claude_mode: RwLock<Option<bool>>,
+    pub claude_mode_changed: Notify,
     pub guard: GuardClient,
     pub sessions: SessionManager,
     pub acp: AcpManager,
@@ -128,13 +131,15 @@ fn ensure_launchable(state: &AppState) -> Result<(), CommandError> {
     let status = state.status.lock().unwrap().clone();
     match status {
         Some(status) if status.can_launch => Ok(()),
-        Some(status) if status.reachable => Err(CommandError::new(
-            "gate_closed",
-            format!(
-                "Guard 闸门关闭，消息不会发出 · {}",
-                status.reason.unwrap_or_default()
-            ),
-        )),
+        Some(status) if status.reachable => {
+            let reason = status.reason.unwrap_or_default();
+            Err(match status.gate_code.as_deref() {
+                Some("cli_missing") => CommandError::new("claude_not_found", reason),
+                Some("proxy_incomplete") => CommandError::new("guard_rejected", reason),
+                Some("manual_paused") => CommandError::new("gate_closed", reason),
+                _ => CommandError::new("gate_closed", format!("Guard 闸门关闭，消息不会发出 · {reason}")),
+            })
+        }
         Some(status) => Err(CommandError::new(
             "guard_unreachable",
             status.reason.unwrap_or_else(|| "ClaudeGuard 未运行".into()),
@@ -150,18 +155,111 @@ async fn child_env(state: &AppState, payload_env: &crate::cli_env::GuardCliEnv) 
         .get_or_init(|| async { read_login_path(&shell).await })
         .await
         .clone();
-    build_child_env(&state.base_env, login_path.as_deref(), payload_env)
+    let mut env = build_child_env(&state.base_env, login_path.as_deref(), payload_env);
+    pin_claude_root(&mut env, &crate::claude_root(), &default_claude_root(), Some(payload_env));
+    env
+}
+
+fn default_claude_root() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".claude")
+}
+
+// An absent preference waits for the webview's one-time upgrade check. An
+// unreadable or malformed preference keeps the previous protected behavior.
+pub(crate) fn read_claude_mode(path: &Path) -> Option<bool> {
+    match std::fs::read(path) {
+        Ok(bytes) => Some(serde_json::from_slice(&bytes).unwrap_or(true)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(true),
+    }
+}
+
+fn persist_claude_mode(path: &Path, enabled: bool) -> Result<(), CommandError> {
+    crate::atomic_file::write_file_atomic(path, if enabled { b"true" } else { b"false" }, None)
+        .map_err(io_error)
+}
+
+#[tauri::command]
+pub async fn init_claude_mode(state: State<'_, AppState>, existing_install: bool) -> Result<bool, CommandError> {
+    initialize_claude_mode(&state, existing_install).await
+}
+
+async fn initialize_claude_mode(state: &AppState, existing_install: bool) -> Result<bool, CommandError> {
+    let mut mode = state.claude_mode.write().await;
+    if let Some(enabled) = *mode {
+        return Ok(enabled);
+    }
+    let enabled = existing_install || state.provider.data_dir.exists()
+        || state.claude_mode_path.with_file_name("router-workspaces.json").exists();
+    persist_claude_mode(&state.claude_mode_path, enabled)?;
+    *mode = Some(enabled);
+    state.claude_mode_changed.notify_one();
+    Ok(enabled)
+}
+
+#[tauri::command]
+pub async fn set_claude_guard_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), CommandError> {
+    change_claude_mode(&state, enabled).await
+}
+
+async fn change_claude_mode(state: &AppState, enabled: bool) -> Result<(), CommandError> {
+    let mut mode = state.claude_mode.write().await;
+    if *mode == Some(enabled) {
+        return Ok(());
+    }
+    if state.sessions.has_running_children() {
+        return Err(CommandError::new("claude_busy", "请关闭仍在运行的 Claude 会话，再切换接入方式"));
+    }
+    persist_claude_mode(&state.claude_mode_path, enabled)?;
+    *state.status.lock().unwrap() = None;
+    *mode = Some(enabled);
+    state.claude_mode_changed.notify_one();
+    Ok(())
+}
+
+async fn claude_mode(state: &AppState) -> Result<RwLockReadGuard<'_, Option<bool>>, CommandError> {
+    let mode = state.claude_mode.read().await;
+    if mode.is_none() {
+        return Err(CommandError::new("claude_initializing", "正在初始化 Claude 运行环境"));
+    }
+    Ok(mode)
+}
+
+fn require_guard(mode: &Option<bool>) -> Result<(), CommandError> {
+    if *mode == Some(true) {
+        Ok(())
+    } else {
+        Err(CommandError::new("guard_disabled", "ClaudeGuard 接入已关闭"))
+    }
+}
+
+async fn update_guard_status(state: &AppState) -> GuardStatus {
+    let status = fetch_status(&state.guard).await;
+    *state.status.lock().unwrap() = Some(status.clone());
+    status
+}
+
+pub(crate) async fn poll_guard(state: &AppState, app: &AppHandle, last: &Option<GuardStatus>) -> Option<GuardStatus> {
+    let mode = state.claude_mode.read().await;
+    require_guard(&mode).ok()?;
+    let status = update_guard_status(state).await;
+    if last.as_ref() != Some(&status) {
+        let _ = app.emit("guard-status", &status);
+    }
+    Some(status)
 }
 
 #[tauri::command]
 pub async fn guard_status(state: State<'_, AppState>) -> Result<GuardStatus, CommandError> {
-    let status = fetch_status(&state.guard).await;
-    *state.status.lock().unwrap() = Some(status.clone());
-    Ok(status)
+    let mode = claude_mode(&state).await?;
+    require_guard(&mode)?;
+    Ok(update_guard_status(&state).await)
 }
 
 #[tauri::command]
-pub async fn open_guard_app() -> Result<(), CommandError> {
+pub async fn open_guard_app(state: State<'_, AppState>) -> Result<(), CommandError> {
+    let mode = claude_mode(&state).await?;
+    require_guard(&mode)?;
     let status = std::process::Command::new("/usr/bin/open")
         .args(["-b", "local.claudeguard.desktop"])
         .status()
@@ -173,9 +271,147 @@ pub async fn open_guard_app() -> Result<(), CommandError> {
     }
 }
 
+struct ClaudeLaunch {
+    bin: PathBuf,
+    env: HashMap<String, String>,
+    guarded: bool,
+    supports_login_config_dir: bool,
+}
+
+impl ClaudeLaunch {
+    fn environment(&self) -> CliEnvironment<'_> {
+        if self.guarded { CliEnvironment::Guarded(&self.env) } else { CliEnvironment::Local(&self.env) }
+    }
+
+    fn command(&self, args: &[String], cwd: &Path) -> Result<tokio::process::Command, CommandError> {
+        self.environment().command(&self.bin, args, cwd).map_err(|error| {
+            if self.guarded { CommandError::new("guard_rejected", error.to_string()) } else { io_error(error) }
+        })
+    }
+}
+
+async fn local_claude_launch(state: &AppState) -> Result<ClaudeLaunch, CommandError> {
+    let shell = state.base_env.get("SHELL").map(String::as_str).unwrap_or("/bin/zsh");
+    let login = state.login_env.get_or_init(|| harness::read_login_env(shell)).await;
+    let mut env = harness::user_env(&state.base_env, login.as_ref());
+    pin_claude_root(&mut env, &crate::claude_root(), &default_claude_root(), None);
+    let configured = effective_claude_bin("");
+    let bin = if configured.is_empty() {
+        std::env::split_paths(env.get("PATH").map(String::as_str).unwrap_or_default())
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join("claude"))
+            .find(|path| is_executable(path))
+    } else {
+        let path = PathBuf::from(configured);
+        (path.is_absolute() && is_executable(&path)).then_some(path)
+    }.ok_or_else(|| CommandError::new("claude_not_found", "未检测到 Claude Code CLI，请先安装 claude"))?;
+    Ok(ClaudeLaunch { bin, env, guarded: false, supports_login_config_dir: false })
+}
+
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+}
+
+async fn prepare_claude(
+    state: &AppState,
+    guarded: bool,
+    session: Option<(&str, Option<&str>)>,
+) -> Result<ClaudeLaunch, CommandError> {
+    if !guarded {
+        return local_claude_launch(state).await;
+    }
+    let payload = match session {
+        Some((cwd, resume)) => state.guard.register_session(CLIENT_NAME, cwd, resume).await?,
+        None => state.guard.cli_env().await?,
+    };
+    *state.status.lock().unwrap() = Some(GuardStatus::from_payload(&payload));
+    if !payload.gate.open {
+        return Err(GuardError::GateClosed(payload.gate.reason).into());
+    }
+    if payload.manual_paused {
+        return Err(GuardError::GateClosed("ClaudeGuard 已手动暂停外网".into()).into());
+    }
+    let reported = payload.claude_bin.filter(|bin| !bin.trim().is_empty()).ok_or_else(|| {
+        CommandError::new("claude_not_found", "未检测到 Claude Code CLI，请先安装 claude")
+    })?;
+    let env = child_env(state, &payload.cli).await;
+    if crate::claude_root() != default_claude_root() && !env.contains_key("CLAUDE_CONFIG_DIR") {
+        return Err(CommandError::new("guard_rejected", "ClaudeGuard 不允许自定义配置目录，请检查两端配置"));
+    }
+    require_guard_proxy(&env).map_err(|error| CommandError::new("guard_rejected", error.to_string()))?;
+    if session.is_some() {
+        reconcile_provider_guard(state).await?;
+    }
+    Ok(ClaudeLaunch {
+        bin: PathBuf::from(effective_claude_bin(&reported)),
+        env,
+        guarded: true,
+        supports_login_config_dir: payload.supports_login_config_dir,
+    })
+}
+
 #[tauri::command]
-pub async fn guard_login_terminal(state: State<'_, AppState>, cwd: String) -> Result<(), CommandError> {
-    state.guard.launch_terminal(&cwd).await.map_err(CommandError::from)
+pub async fn local_claude_bin(state: State<'_, AppState>) -> Result<Option<String>, CommandError> {
+    let mode = claude_mode(&state).await?;
+    if *mode == Some(true) {
+        return Ok(None);
+    }
+    match local_claude_launch(&state).await {
+        Ok(launch) => Ok(Some(launch.bin.to_string_lossy().into_owned())),
+        Err(error) if error.code == "claude_not_found" => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_login_terminal(state: State<'_, AppState>, cwd: String) -> Result<(), CommandError> {
+    let mode = claude_mode(&state).await?;
+    let launch = prepare_claude(&state, *mode == Some(true), None).await?;
+    if launch.guarded {
+        let config_dir = launch.env.get("CLAUDE_CONFIG_DIR").map(String::as_str);
+        return state
+            .guard
+            .launch_terminal(&cwd, config_dir, launch.supports_login_config_dir)
+            .await
+            .map_err(CommandError::from);
+    }
+    let cwd = cli_working_dir(&cwd);
+    // Terminal opens a one-shot command in the user's shell environment.
+    let path = std::env::temp_dir().join(format!("helm-claude-login-{}.command", history::new_uuid_v4()));
+    let quote = |value: &Path| quote_shell_word(&value.to_string_lossy());
+    let root = crate::claude_root();
+    let root_line = if root == default_claude_root() {
+        "unset CLAUDE_CONFIG_DIR".to_string()
+    } else {
+        format!("export CLAUDE_CONFIG_DIR={}", quote(&root))
+    };
+    let script = format!(
+        "#!/bin/sh\n/bin/rm -f -- \"$0\"\n{}\ncd {} && exec {} auth login\n",
+        root_line, quote(&cwd), quote(&launch.bin),
+    );
+    crate::atomic_file::write_file_atomic(&path, script.as_bytes(), Some(0o700)).map_err(io_error)?;
+    let result = tokio::process::Command::new("/usr/bin/open")
+        .args(["-a", "Terminal"])
+        .arg(&path)
+        .status()
+        .await;
+    if result.is_ok_and(|status| status.success()) {
+        Ok(())
+    } else {
+        let _ = std::fs::remove_file(path);
+        Err(CommandError::new("io", "无法在终端中启动 Claude 登录"))
+    }
+}
+
+fn quote_shell_word(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn cli_working_dir(cwd: &str) -> PathBuf {
+    std::fs::canonicalize(cwd).ok().filter(|path| path.is_dir())
+        .or_else(|| dirs::home_dir().filter(|path| path.is_dir()))
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 #[derive(Debug, Serialize)]
@@ -187,18 +423,10 @@ pub struct AuthStatus {
 
 #[tauri::command]
 pub async fn cli_auth_status(state: State<'_, AppState>, cwd: String) -> Result<AuthStatus, CommandError> {
-    let payload = state.guard.cli_env().await.map_err(CommandError::from)?;
-    if !payload.gate.open {
-        return Err(CommandError::new(
-            "gate_closed",
-            format!("守卫闸门未开放（{}），已阻止启动。", payload.gate.reason),
-        ));
-    }
-    let bin = claude_bin(&payload)?;
-    let env = child_env(&state, &payload.cli).await;
+    let mode = claude_mode(&state).await?;
+    let launch = prepare_claude(&state, *mode == Some(true), None).await?;
     let args = ["auth".to_string(), "status".to_string()];
-    let mut command = cli_command(Path::new(&bin), &args, Path::new(&cwd), &env)
-        .map_err(|e| CommandError::new("guard_rejected", e.to_string()))?;
+    let mut command = launch.command(&args, &cli_working_dir(&cwd))?;
     let output = tokio::time::timeout(AUTH_STATUS_TIMEOUT, command.stdin(Stdio::null()).output())
         .await
         .map_err(|_| CommandError::new("io", "claude auth status 超时"))?
@@ -216,33 +444,15 @@ pub async fn cli_version(
     state: State<'_, AppState>,
     cwd: String,
 ) -> Result<Option<String>, CommandError> {
-    let Ok(payload) = state.guard.cli_env().await else {
+    let mode = claude_mode(&state).await?;
+    let Ok(launch) = prepare_claude(&state, *mode == Some(true), None).await else {
         return Ok(None);
-    };
-    if !payload.gate.open {
-        return Ok(None);
-    }
-    let Ok(bin) = claude_bin(&payload) else {
-        return Ok(None);
-    };
-    let env = child_env(&state, &payload.cli).await;
-    let dir = if !cwd.is_empty() && Path::new(&cwd).is_dir() {
-        PathBuf::from(&cwd)
-    } else {
-        dirs::home_dir()
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| PathBuf::from("/tmp"))
     };
     let args = ["--version".to_string()];
-    let Ok(mut command) = cli_command(Path::new(&bin), &args, &dir, &env) else {
+    let Ok(mut command) = launch.command(&args, &cli_working_dir(&cwd)) else {
         return Ok(None);
     };
-    let Ok(Ok(output)) = tokio::time::timeout(
-        CLI_VERSION_TIMEOUT,
-        command.stdin(Stdio::null()).output(),
-    )
-    .await
-    else {
+    let Ok(Ok(output)) = tokio::time::timeout(CLI_VERSION_TIMEOUT, command.stdin(Stdio::null()).output()).await else {
         return Ok(None);
     };
     if !output.status.success() {
@@ -250,14 +460,6 @@ pub async fn cli_version(
     }
     let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
     Ok((!text.is_empty()).then_some(text))
-}
-
-fn claude_bin(payload: &crate::guard::CliEnvPayload) -> Result<String, CommandError> {
-    let reported = payload
-        .claude_bin
-        .clone()
-        .ok_or_else(|| CommandError::new("claude_not_found", "未检测到 Claude Code CLI，请先安装 claude"))?;
-    Ok(effective_claude_bin(&reported))
 }
 
 fn router_error(error: String) -> CommandError {
@@ -387,15 +589,9 @@ pub async fn start_session(
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
+    let integration = claude_mode(&state).await?;
     let routing = reserve_router(&state, &tab_id, "claude", Path::new(&cwd), resume_session_id.as_deref(), router.unwrap_or(false)).await?;
-    let payload = state
-        .guard
-        .register_session(CLIENT_NAME, &cwd, resume_session_id.as_deref())
-        .await
-        .map_err(CommandError::from)?;
-    *state.status.lock().unwrap() = Some(GuardStatus::from_payload(&payload));
-    let bin = claude_bin(&payload)?;
-    let env = child_env(&state, &payload.cli).await;
+    let launch = prepare_claude(&state, *integration == Some(true), Some((&cwd, resume_session_id.as_deref()))).await?;
     state
         .sessions
         .start_with_router(
@@ -416,8 +612,8 @@ pub async fn start_session(
                 session_name,
                 pin_effort: pin_effort.unwrap_or(false),
             },
-            &env,
-            Path::new(&bin),
+            launch.environment(),
+            &launch.bin,
             routing,
         )
         .await
@@ -439,7 +635,10 @@ pub async fn send_user_message(
     images: Vec<ImagePayload>,
     router_mode: Option<TurnMode>,
 ) -> Result<(), CommandError> {
-    ensure_launchable(&state)?;
+    let mode = claude_mode(&state).await?;
+    if *mode == Some(true) {
+        ensure_launchable(&state)?;
+    }
     let images: Vec<ImageInput> = images
         .into_iter()
         .map(|image| ImageInput {
@@ -817,7 +1016,7 @@ pub async fn delete_session(
 
 #[tauri::command]
 pub async fn list_extensions(cwd: Option<String>) -> Result<ExtensionsSnapshot, CommandError> {
-    let claude_root = dirs::home_dir().unwrap_or_default().join(".claude");
+    let claude_root = crate::claude_root();
     let cwd_path = cwd.map(PathBuf::from);
     tokio::task::spawn_blocking(move || extensions::list_extensions(&claude_root, cwd_path.as_deref()))
         .await
@@ -900,14 +1099,17 @@ async fn ensure_grant(
         prev,
     )
     .map_err(CommandError::from)?;
-    if decision.add {
-        if let Some(grant) = &decision.grant {
-            let mut list = match grant.list.as_str() {
-                LIST_CHAIN => chain,
-                _ => direct.unwrap_or_default(),
-            };
+    let mut decision = decision;
+    if let Some(grant) = &decision.grant {
+        let mut list = match grant.list.as_str() {
+            LIST_CHAIN => chain,
+            _ => direct.unwrap_or_default(),
+        };
+        let missing = !list.iter().any(|entry| entry.trim().eq_ignore_ascii_case(&grant.host));
+        if decision.add || missing {
             list.push(grant.host.clone());
             guard.set_domain_list(&grant.list, &list).await.map_err(CommandError::from)?;
+            decision.add = true;
         }
     }
     Ok(decision)
@@ -986,10 +1188,44 @@ async fn undo_apply(
     }
 }
 
+async fn reconcile_provider_guard(state: &AppState) -> Result<(), CommandError> {
+    let _lock = state.provider_lock.lock().await;
+    sync_pending_provider_guard(state).await
+}
+
+// Called with the provider lock and an active Guard mode read lock.
+async fn sync_pending_provider_guard(state: &AppState) -> Result<(), CommandError> {
+    let store = &state.provider;
+    let Some(previous) = store.pending_guard()? else { return Ok(()) };
+    let mut record = store.load_record()?;
+    let mut active = None;
+    if let Some(record) = &mut record {
+        let profile = store.load_profiles()?.into_iter().find(|profile| profile.id == record.profile_id)
+            .ok_or_else(|| CommandError::new("not_found", "找不到当前使用中的模型配置"))?;
+        let parsed = parse_base_url(&profile.base_url)?;
+        let owned = record.guard.as_ref().or(previous.as_ref());
+        let decision = ensure_grant(&state.guard, &profile, &parsed, owned).await?;
+        record.guard = decision.grant.clone();
+        if let Err(error) = store.save_record(record) {
+            if let Some(grant) = decision.grant.as_ref().filter(|_| decision.add) {
+                let _ = remove_grant(&state.guard, grant).await;
+            }
+            return Err(error.into());
+        }
+        active = decision.grant;
+    }
+    if let Some(previous) = previous.as_ref().filter(|grant| active.as_ref() != Some(grant)) {
+        remove_grant(&state.guard, previous).await?;
+    }
+    store.clear_pending_guard().map_err(CommandError::from)
+}
+
 #[tauri::command]
 pub async fn provider_state(state: State<'_, AppState>) -> Result<ProviderState, CommandError> {
+    let mode = claude_mode(&state).await?;
+    let guarded = *mode == Some(true);
     let _lock = state.provider_lock.lock().await;
-    state.provider.state().map_err(CommandError::from)
+    state.provider.state_for_mode(guarded).map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -997,6 +1233,8 @@ pub async fn provider_save_profile(
     state: State<'_, AppState>,
     input: ProfileInput,
 ) -> Result<ProviderState, CommandError> {
+    let mode = claude_mode(&state).await?;
+    let guarded = *mode == Some(true);
     let _lock = state.provider_lock.lock().await;
     let store = &state.provider;
     let mut profiles = store.load_profiles().map_err(CommandError::from)?;
@@ -1013,7 +1251,7 @@ pub async fn provider_save_profile(
         None => profiles.push(profile),
     }
     store.save_profiles(&profiles).map_err(CommandError::from)?;
-    store.state().map_err(CommandError::from)
+    store.state_for_mode(guarded).map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1021,6 +1259,8 @@ pub async fn provider_delete_profile(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<ProviderState, CommandError> {
+    let mode = claude_mode(&state).await?;
+    let guarded = *mode == Some(true);
     let _lock = state.provider_lock.lock().await;
     let store = &state.provider;
     let mut profiles = store.load_profiles().map_err(CommandError::from)?;
@@ -1036,7 +1276,7 @@ pub async fn provider_delete_profile(
     }
     profiles.retain(|p| p.id != id);
     store.save_profiles(&profiles).map_err(CommandError::from)?;
-    store.state().map_err(CommandError::from)
+    store.state_for_mode(guarded).map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1044,6 +1284,15 @@ pub async fn provider_preview(
     state: State<'_, AppState>,
     profile_id: Option<String>,
 ) -> Result<ProviderPreview, CommandError> {
+    provider_preview_inner(&state, profile_id).await
+}
+
+async fn provider_preview_inner(
+    state: &AppState,
+    profile_id: Option<String>,
+) -> Result<ProviderPreview, CommandError> {
+    let mode = claude_mode(state).await?;
+    let guarded = *mode == Some(true);
     let _lock = state.provider_lock.lock().await;
     let store = &state.provider;
     match profile_id {
@@ -1070,6 +1319,9 @@ pub async fn provider_preview(
             let parsed = parse_base_url(&profile.base_url).map_err(CommandError::from)?;
             if parsed.scheme == "http" && !parsed.loopback {
                 warnings.push("明文 HTTP，API Key 可能被窃听".to_string());
+            }
+            if !guarded {
+                return Ok(ProviderPreview { changes, warnings });
             }
             let prev_grant = record.as_ref().and_then(|r| r.guard.clone());
             let grant =
@@ -1098,7 +1350,7 @@ pub async fn provider_preview(
             if let Some(change) = settings_change(restored.as_deref(), current.as_deref()) {
                 changes.push(change);
             }
-            if let Some(grant) = &record.guard {
+            if let Some(grant) = record.guard.as_ref().filter(|_| guarded) {
                 changes.push(guard_change(grant, "+"));
             }
             Ok(ProviderPreview { changes, warnings: vec![] })
@@ -1111,7 +1363,19 @@ pub async fn provider_apply(
     state: State<'_, AppState>,
     profile_id: String,
 ) -> Result<ProviderResult, CommandError> {
+    provider_apply_inner(&state, profile_id).await
+}
+
+async fn provider_apply_inner(
+    state: &AppState,
+    profile_id: String,
+) -> Result<ProviderResult, CommandError> {
+    let mode = claude_mode(state).await?;
+    let guarded = *mode == Some(true);
     let _lock = state.provider_lock.lock().await;
+    if guarded {
+        sync_pending_provider_guard(state).await?;
+    }
     let store = &state.provider;
     let profiles = store.load_profiles().map_err(CommandError::from)?;
     let profile = profiles
@@ -1129,7 +1393,12 @@ pub async fn provider_apply(
     .map_err(CommandError::from)?;
     let parsed = parse_base_url(&profile.base_url).map_err(CommandError::from)?;
     let prev_grant = record.as_ref().and_then(|r| r.guard.clone());
-    let decision = ensure_grant(&state.guard, &profile, &parsed, prev_grant.as_ref()).await?;
+    let decision = if guarded {
+        ensure_grant(&state.guard, &profile, &parsed, prev_grant.as_ref()).await?
+    } else {
+        store.mark_guard_pending(prev_grant.as_ref())?;
+        GrantDecision { grant: None, add: false }
+    };
     let grant = decision.grant.clone();
     let new_record = AppliedRecord {
         profile_id: profile.id.clone(),
@@ -1146,17 +1415,26 @@ pub async fn provider_apply(
         return Err(CommandError::from(e));
     }
     let mut warnings = vec![];
-    if let Some(prev) = prev_grant {
+    if let Some(prev) = prev_grant.filter(|_| guarded) {
         if grant.as_ref() != Some(&prev) && remove_grant(&state.guard, &prev).await.is_err() {
             warnings.push(format!("未能从 ClaudeGuard 移除 {}，请在 ClaudeGuard 中手动移除", prev.host));
         }
     }
-    Ok(ProviderResult { state: store.state().map_err(CommandError::from)?, warnings })
+    Ok(ProviderResult { state: store.state_for_mode(guarded).map_err(CommandError::from)?, warnings })
 }
 
 #[tauri::command]
 pub async fn provider_restore(state: State<'_, AppState>) -> Result<ProviderResult, CommandError> {
+    provider_restore_inner(&state).await
+}
+
+async fn provider_restore_inner(state: &AppState) -> Result<ProviderResult, CommandError> {
+    let mode = claude_mode(state).await?;
+    let guarded = *mode == Some(true);
     let _lock = state.provider_lock.lock().await;
+    if guarded {
+        sync_pending_provider_guard(state).await?;
+    }
     let store = &state.provider;
     let record = store
         .load_record()
@@ -1165,23 +1443,27 @@ pub async fn provider_restore(state: State<'_, AppState>) -> Result<ProviderResu
     let current = store.read_settings().map_err(CommandError::from)?;
     let restored =
         plan_restore(current.as_deref(), record.before_text.as_deref()).map_err(CommandError::from)?;
+    if !guarded {
+        store.mark_guard_pending(record.guard.as_ref())?;
+    }
     store.write_settings(restored.as_deref()).map_err(CommandError::from)?;
     let mut warnings = vec![];
-    if let Some(grant) = &record.guard {
+    if let Some(grant) = record.guard.as_ref().filter(|_| guarded) {
         if remove_grant(&state.guard, grant).await.is_err() {
             warnings.push(format!("未能从 ClaudeGuard 移除 {}，请在 ClaudeGuard 中手动移除", grant.host));
         }
     }
     store.delete_record().map_err(CommandError::from)?;
-    Ok(ProviderResult { state: store.state().map_err(CommandError::from)?, warnings })
+    Ok(ProviderResult { state: store.state_for_mode(guarded).map_err(CommandError::from)?, warnings })
 }
 
 #[tauri::command]
-pub async fn open_external(url: String) -> Result<(), CommandError> {
+pub async fn open_external(state: State<'_, AppState>, url: String) -> Result<(), CommandError> {
     if !is_web_url(&url) {
         return Err(CommandError::new("bad_request", "只能打开 http 或 https 链接"));
     }
-    if needs_guarded_browser(&url) {
+    let mode = state.claude_mode.read().await;
+    if needs_guarded_browser(&url) && *mode != Some(false) {
         return Err(CommandError::new(
             "guard_required",
             "Claude 相关链接需在 ClaudeGuard 的隔离浏览器中打开",
@@ -1432,3 +1714,7 @@ pub async fn worktree_remove(
         .await
         .map_err(CommandError::from)
 }
+
+#[cfg(test)]
+#[path = "claude_mode_tests.rs"]
+mod claude_mode_tests;

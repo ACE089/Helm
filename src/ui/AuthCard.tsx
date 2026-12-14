@@ -3,6 +3,7 @@ import { useApp, type TabState } from "../app-store";
 import { IconAlertCircle } from "./Icons";
 
 export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
+  const guardEnabled = useApp((state) => state.guardEnabled === true);
   const checkAuth = useApp((state) => state.checkAuth);
   const { openProvider } = useApp.getState();
 
@@ -48,10 +49,12 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
         </button>
         <button
           type="button"
-          onClick={() => void bridge.guardLoginTerminal(tab.cwd)}
+          onClick={() => void bridge.claudeLoginTerminal(tab.cwd).catch((error: { message?: string }) => {
+            useApp.getState().showToast(error.message ?? String(error), "warn");
+          })}
           className="whitespace-nowrap rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
         >
-          在终端中登录（经 Guard）
+          {guardEnabled ? "在终端中登录（经 Guard）" : "在终端中登录"}
         </button>
       </div>
     </div>

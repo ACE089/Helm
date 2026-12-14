@@ -1,4 +1,4 @@
-import { dispatchWorker, prepareWorker, useApp } from "../app-store";
+import { canLaunchClaude, dispatchWorker, prepareWorker, useApp } from "../app-store";
 import type { RouterCall } from "../bridge";
 import { HARNESSES, type HarnessId } from "../harness";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
@@ -75,7 +75,7 @@ export async function runTool(id:string, call:RouterCall) {
   const spaces=workspaces(state);
   const workspace=spaces.find(w=>w.workspaceId===args.workspaceId);
   if (args.workspaceId && !workspace) throw new Error("工作区已失效，请重新查找");
-  const agents=HARNESSES.filter(h=>h.id==="claude"?state.guard?.canLaunch:state.harnessStatuses[h.id]?.installed);
+  const agents=HARNESSES.filter(h=>h.id==="claude"?canLaunchClaude(state):state.harnessStatuses[h.id]?.installed);
   if ((memoryTools as readonly string[]).includes(tool) || tool==="search_router_history") {
     const result=await runMemoryTool(tool,args,row);
     if (useRouter.getState().busy!==id) throw new Error("查询已取消");
@@ -124,7 +124,7 @@ export async function runTool(id:string, call:RouterCall) {
   if (create) {
     if(!workspace) throw new Error("请先明确工作区");
     const harness=(args.harness || (state.settings.defaultHarness==="recent" ? state.welcomeTab.harness : state.settings.defaultHarness)) as HarnessId;
-    if(!agents.some(h=>h.id===harness)) throw new Error("指定的 Agent 不可用，请检查安装或 ClaudeGuard");
+    if(!agents.some(h=>h.id===harness)) throw new Error("指定的 Agent 不可用，请检查其运行环境");
     const title=args.title?.trim() || message.slice(0,52);
     target={id:crypto.randomUUID(),cwd:workspace.cwd,title,harness};
     clear=explicitlyNames(row.prompt,workspace.cwd) ||

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
-use crate::cli_env::spawn_cli;
+use crate::cli_env::CliEnvironment;
 use crate::router::{self, RouterSession, TurnMode};
 use crate::protocol::{
     allow_response, classify, deny_response, error_response, initialize_request, interrupt,
@@ -110,6 +110,15 @@ struct Tab {
 pub struct SessionManager {
     tabs: Mutex<HashMap<String, Tab>>,
     sink: EventSink,
+    running_children: Arc<AtomicUsize>,
+}
+
+struct RunningClaude(Arc<AtomicUsize>);
+
+impl Drop for RunningClaude {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl SessionManager {
@@ -117,6 +126,7 @@ impl SessionManager {
         Self {
             tabs: Mutex::new(HashMap::new()),
             sink,
+            running_children: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -126,13 +136,13 @@ impl SessionManager {
         env: &HashMap<String, String>,
         claude_bin: &Path,
     ) -> Result<(), SessionError> {
-        self.start_with_router(args, env, claude_bin, None).await
+        self.start_with_router(args, CliEnvironment::Guarded(env), claude_bin, None).await
     }
 
     pub(crate) async fn start_with_router(
         &self,
         mut args: StartArgs,
-        env: &HashMap<String, String>,
+        env: CliEnvironment<'_>,
         claude_bin: &Path,
         router: Option<Arc<RouterSession>>,
     ) -> Result<(), SessionError> {
@@ -186,7 +196,7 @@ impl SessionManager {
                 return Err(SessionError::AlreadyRunning);
             }
             tabs.remove(&args.tab_id);
-            let mut child = spawn_cli(claude_bin, &argv, &args.cwd, env).map_err(|e| {
+            let mut child = env.spawn(claude_bin, &argv, &args.cwd).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     SessionError::Refused(e.to_string())
                 } else {
@@ -211,7 +221,13 @@ impl SessionManager {
             });
             let sink = guarded_sink(self.sink.clone(), shared.clone());
             tokio::spawn(read_stderr(stderr, args.tab_id.clone(), sink.clone()));
-            tokio::spawn(read_stdout(child, stdout, shared.clone(), sink, args.tab_id.clone()));
+            self.running_children.fetch_add(1, Ordering::SeqCst);
+            let running = RunningClaude(self.running_children.clone());
+            let reader = read_stdout(child, stdout, shared.clone(), sink, args.tab_id.clone());
+            tokio::spawn(async move {
+                let _running = running;
+                reader.await;
+            });
             tabs.insert(args.tab_id.clone(), Tab { shared: shared.clone(), pid });
             shared
         };
@@ -322,6 +338,10 @@ impl SessionManager {
         let id = shared.next_request_id();
         write_line(&shared, &interrupt(&id)).await?;
         Ok(id)
+    }
+
+    pub fn has_running_children(&self) -> bool {
+        self.running_children.load(Ordering::SeqCst) != 0
     }
 
     pub fn stop(&self, tab_id: &str) {

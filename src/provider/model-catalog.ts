@@ -42,6 +42,11 @@ export function providerSourceKey(provider: ProviderState | null): string {
   return provider?.activeProfileId ? `profile:${provider.activeProfileId}` : "official";
 }
 
+export function claudeModelCacheKey(provider: ProviderState | null, guardEnabled?: boolean | null): string {
+  const source = providerSourceKey(provider);
+  return guardEnabled === false ? `local:${source}` : source;
+}
+
 export function activeProviderProfile(provider: ProviderState | null): ProviderProfile | null {
   if (!provider?.activeProfileId) return null;
   return provider.profiles.find((profile) => profile.id === provider.activeProfileId) ?? null;
@@ -128,12 +133,13 @@ export function resolveCatalogModels(args: {
   lastInit?: InitResponse | null;
   initModelCache: Record<string, CachedModelInit>;
   provider: ProviderState | null;
+  guardEnabled?: boolean | null;
 }): ModelInfo[] {
   if (args.tabInit?.models?.length) {
     return args.tabInit.models;
   }
 
-  const sourceKey = providerSourceKey(args.provider);
+  const sourceKey = claudeModelCacheKey(args.provider, args.guardEnabled);
   const cached = args.initModelCache[sourceKey];
   if (
     cached &&

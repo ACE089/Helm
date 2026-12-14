@@ -50,14 +50,17 @@ import {
   sortThoughtLevels,
 } from "./chat/acp-thought";
 import type { ChatState, Item, LocalAction, RateLimitWindow, UserImage } from "./chat/types";
-import { ACP_TURBO_MODE, harnessLabel, isAcp, type HarnessId } from "./harness";
+import { t } from "./locale";
+import { ACP_TURBO_MODE, HARNESSES, harnessLabel, isAcp, type HarnessId } from "./harness";
 import {
   applyTheme,
+  hasExistingHelmPreferences,
   loadInitModelCache,
   loadAcpDefaults,
   loadAcpModelThoughts,
   loadHarnessCatalog,
   loadRecentHarness,
+  savedRecentHarness,
   loadRateLimits,
   loadRecentModelPrefs,
   loadRecentProjects,
@@ -87,6 +90,7 @@ import {
   type WorkspaceMeta,
 } from "./settings";
 import {
+  claudeModelCacheKey,
   isUntouchedNewChat,
   providerConfigFingerprint,
   providerSourceKey,
@@ -231,6 +235,11 @@ export interface ToastNotice {
 
 export interface AppState {
   guard: GuardStatus | null;
+  guardEnabled: boolean | null;
+  detectingHarnesses: boolean;
+  needsHarnessChoice: boolean;
+  switchingGuard: boolean;
+  localClaudeBin: string | null | undefined;
   guardReceivedAt: number;
   cliVersion: string | null;
   authLoggedIn: boolean | null;
@@ -284,6 +293,7 @@ export interface AppState {
   refreshCliVersion: (cwd?: string | null) => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshHarnessStatus: () => Promise<void>;
+  refreshEnvironments: () => Promise<void>;
   refreshHarnessModels: (harness: HarnessId, force?: boolean) => Promise<void>;
   refreshHarnessUsage: (harness: HarnessId, force?: boolean) => Promise<void>;
   setHarness: (harness: HarnessId) => void;
@@ -293,6 +303,8 @@ export interface AppState {
   answerCodex: (tabId: string, requestId: string, answers: Record<string, string> | null, threadId?: string) => Promise<void>;
   refreshExtensions: (cwd?: string | null) => Promise<void>;
   checkAuth: (cwd: string) => Promise<void>;
+  setGuardEnabled: (enabled: boolean) => Promise<void>;
+  refreshLocalClaude: () => Promise<void>;
   refreshProvider: () => Promise<void>;
   openProvider: (view?: "restore") => void;
   closeProvider: () => void;
@@ -530,8 +542,102 @@ async function triggerTurnStartCapture(tabId: string, promptText: string, nextUs
   }
 }
 
-function canLaunchTab(state: AppState, tab: TabState): boolean {
-  return isAcp(tab.harness) || state.guard?.canLaunch === true;
+export function canLaunchClaude(state: AppState): boolean {
+  return !state.switchingGuard && (
+    state.guardEnabled === false ? Boolean(state.localClaudeBin) : state.guard?.canLaunch === true
+  );
+}
+
+export function claudeUnavailableReason(state: AppState): string {
+  if (state.switchingGuard) return t("claudeSwitching");
+  if (state.guardEnabled === false) {
+    return state.localClaudeBin === null ? t("claudeCliMissing") : t("claudeCliDetecting");
+  }
+  if (state.guardEnabled === null && !state.guard) return t("claudeInitializing");
+  const guard = state.guard;
+  if (!guard) return t("guardChecking");
+  const detail = guard.reason ? ` · ${guard.reason}` : "";
+  if (!guard.reachable) return guard.reason || t("guardUnavailable");
+  switch (guard.gateCode) {
+    case "cli_missing": return t("claudeCliMissing");
+    case "proxy_incomplete": return t("guardProxyIncomplete");
+    case "manual_paused": return t("guardPaused");
+    case "exit_not_selected":
+    case "setup_required": return t("guardSetupRequired");
+    case "core_offline": return t("guardCoreOffline", undefined, { detail });
+    case "exit_policy_failed": return t("guardExitFailed", undefined, { detail });
+    default: return t("guardGateClosed", undefined, { detail });
+  }
+}
+
+export type ClaudeUnavailableAction = "open-guard" | "claude-settings" | null;
+
+export function claudeUnavailableAction(state: AppState): ClaudeUnavailableAction {
+  if (state.switchingGuard || canLaunchClaude(state)) return null;
+  if (state.guardEnabled === false) return state.localClaudeBin === null ? "claude-settings" : null;
+  const guard = state.guard;
+  if (!guard) return null;
+  if (guard.reachable) return guard.gateCode === "cli_missing" ? "claude-settings" : "open-guard";
+  return guard.gateCode === "guard_not_installed" ? null : "open-guard";
+}
+
+const ACP_COMMANDS: Partial<Record<HarnessId, string>> = { codex: "codex", antigravity: "agy" };
+
+export function acpMissingReason(state: AppState, harness: HarnessId): string | null {
+  if (!isAcp(harness) || state.harnessStatuses[harness]?.installed !== false) return null;
+  return t("acpMissing", undefined, { label: harnessLabel(harness), command: ACP_COMMANDS[harness] ?? harness });
+}
+
+export function canLaunchTab(state: AppState, tab: TabState): boolean {
+  return isAcp(tab.harness) ? acpMissingReason(state, tab.harness) === null : canLaunchClaude(state);
+}
+
+export function tabUnavailableReason(state: AppState, tab: TabState): string {
+  return isAcp(tab.harness) ? acpMissingReason(state, tab.harness) ?? "" : claudeUnavailableReason(state);
+}
+
+type Availability = "yes" | "no" | "unknown";
+
+function harnessAvailability(state: AppState): Record<HarnessId, Availability> {
+  const acp = (id: "codex" | "antigravity"): Availability => {
+    const status = state.harnessStatuses[id];
+    return status === undefined ? "unknown" : status.installed ? "yes" : "no";
+  };
+  const claude: Availability = state.guardEnabled === true
+    ? "yes"
+    : state.guardEnabled === false
+      ? (state.localClaudeBin ? "yes" : state.localClaudeBin === null ? "no" : "unknown")
+      : "unknown";
+  return { claude, codex: acp("codex"), antigravity: acp("antigravity") };
+}
+
+export function chooseWelcomeHarness(): void {
+  const state = useApp.getState();
+  const welcome = state.welcomeTab;
+  if (!state.needsHarnessChoice || previewAgy || state.activeTabId || state.settings.defaultHarness !== "recent") return;
+  const untouched = isUntouchedNewChat(welcome) && !welcome.draft &&
+    welcome.segments.length === 0 && welcome.attachments.length === 0 && welcome.images.length === 0;
+  if (!untouched) return;
+  const availability = harnessAvailability(state);
+  if (Object.values(availability).includes("unknown")) return;
+  const installed = HARNESSES.map((item) => item.id).filter((id) => availability[id] === "yes");
+  if (installed.length === 0) return;
+  if (installed.length === 1) {
+    state.setHarness(installed[0]);
+    return;
+  }
+  if (installed.includes("claude")) return;
+  const tentative: HarnessId = installed.includes("codex") ? "codex" : "antigravity";
+  if (welcome.harness === tentative) return;
+  recentHarness = tentative;
+  useApp.setState((current) => ({
+    welcomeTab: {
+      ...current.welcomeTab,
+      harness: tentative,
+      acpConfig: { ...(current.acpDefaults[tentative] ?? {}) },
+      chat: { ...current.welcomeTab.chat, harness: tentative, acp: undefined },
+    },
+  }));
 }
 
 async function refreshCodexSessions(ids = codexIds()) {
@@ -722,7 +828,7 @@ function flushEvents() {
     const recordInit = (response: InitResponse) => {
       lastInit = response;
       if (response.models?.length) {
-        const sourceKey = providerSourceKey(state.provider);
+        const sourceKey = claudeModelCacheKey(state.provider, state.guardEnabled);
         initModelCache = {
           ...initModelCache,
           [sourceKey]: {
@@ -1079,6 +1185,7 @@ export function defaultNewChatModelAndEffort(state: {
   lastInit: InitResponse | null;
   initModelCache: Record<string, CachedModelInit>;
   provider: ProviderState | null;
+  guardEnabled?: boolean | null;
   settings: Settings;
   recentModelPrefs: Record<string, RecentModelPref>;
 }): { model: string | null; effort: string | null } {
@@ -1086,6 +1193,7 @@ export function defaultNewChatModelAndEffort(state: {
     lastInit: state.lastInit,
     initModelCache: state.initModelCache,
     provider: state.provider,
+    guardEnabled: state.guardEnabled,
   });
   return resolveNewChatModelAndEffort({
     settings: state.settings,
@@ -1129,6 +1237,7 @@ function syncUntouchedTabsForProvider(
     lastInit,
     initModelCache: state.initModelCache,
     provider,
+    guardEnabled: state.guardEnabled,
     settings: state.settings,
     recentModelPrefs: state.recentModelPrefs,
   });
@@ -1588,6 +1697,8 @@ function toggleInList(list: string[], key: string): string[] {
   return list.includes(key) ? list.filter((item) => item !== key) : [...list, key];
 }
 
+const existingHelmInstall = hasExistingHelmPreferences();
+
 export const useApp = create<AppState>((set, get) => {
   const updateWorkspace = (updater: (prev: WorkspaceMeta) => WorkspaceMeta) => {
     set((state) => {
@@ -1768,7 +1879,7 @@ export const useApp = create<AppState>((set, get) => {
       welcomeTab: resetWelcome,
       recentProjects: rememberProject(prev.recentProjects, cwd),
     }));
-    if (!isAcp(promotedTab.harness) && get().authLoggedIn === null && get().guard?.canLaunch) {
+    if (!isAcp(promotedTab.harness) && get().authLoggedIn === null && canLaunchClaude(get())) {
       void get().checkAuth(cwd);
     }
     return id;
@@ -1803,6 +1914,11 @@ export const useApp = create<AppState>((set, get) => {
 
   return {
     guard: null,
+    guardEnabled: null,
+    detectingHarnesses: false,
+    needsHarnessChoice: !previewAgy && savedRecentHarness() === null && initialSettings.defaultHarness === "recent",
+    switchingGuard: false,
+    localClaudeBin: undefined,
     guardReceivedAt: 0,
     cliVersion: null,
     authLoggedIn: null,
@@ -1916,7 +2032,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!tab?.queuedPrompts.length || ["pending","running"].includes(groupOf(tab) || "")) return;
       if (tab.task?.routerQueue?.[0] && !canReserve(get(),id))
         return get().showToast("运行名额已满，消息仍在队列中","info");
-      if (!canLaunchTab(get(),tab)) return get().showToast("ClaudeGuard 暂不可用，消息已保留","warn");
+      if (!canLaunchTab(get(),tab)) return get().showToast(`${tabUnavailableReason(get(),tab)}，消息已保留`,"warn");
       if (!await restoreHistory(id)) return;
       flushEvents();
       const ready=get().tabs[id];
@@ -1969,22 +2085,33 @@ export const useApp = create<AppState>((set, get) => {
         scheduleFlush();
       });
       await bridge.onGuardStatus((status) => {
+        if (get().guardEnabled !== true || get().switchingGuard) return;
         const shouldFetchVersion = status.reachable && get().cliVersion === null;
+        const wasReady = get().guard?.canLaunch === true;
         set({
           guard: status,
           guardReceivedAt: Date.now(),
           ...(status.reachable ? {} : { cliVersion: null }),
         });
         if (shouldFetchVersion) void get().refreshCliVersion();
+        if (!wasReady && status.canLaunch) void get().checkAuth(get().welcomeTab.cwd);
       });
       const harnessInitPromise = get().refreshHarnessStatus();
       for (const id of get().workspace.acpSideSessionIds) void deleteSideSession("antigravity", id);
-      await get().refreshGuard();
+      try {
+        const guardEnabled = await bridge.initClaudeMode(existingHelmInstall);
+        set({ guardEnabled });
+        if (guardEnabled) await get().refreshGuard();
+        else await get().refreshLocalClaude();
+      } catch (error) {
+        get().showToast(`无法初始化 Claude 运行环境：${errorText(error)}`, "error");
+      }
       await get().refreshSessions();
       void get().refreshProvider();
       void get().refreshExtensions();
       set({ booted: true });
       void harnessInitPromise.then(async () => {
+        chooseWelcomeHarness();
         await Promise.allSettled([codexSyncInFlight, acpListInFlightPromise]);
         if (get().booted) freezeManualProjectOrder();
       });
@@ -2015,22 +2142,67 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
+    setGuardEnabled: async (enabled) => {
+      if (get().switchingGuard || get().guardEnabled === enabled) return;
+      set({ switchingGuard: true });
+      try {
+        await bridge.setClaudeGuardEnabled(enabled);
+        set((state) => ({
+          guardEnabled: enabled, guard: null, guardReceivedAt: 0,
+          localClaudeBin: undefined, cliVersion: null, authLoggedIn: null,
+          lastInit: null,
+          tabs: Object.fromEntries(Object.entries(state.tabs).map(([id, tab]) => [
+            id, tab.harness === "claude" && tab.chat.init
+              ? { ...tab, chat: { ...tab.chat, init: undefined } } : tab,
+          ])),
+        }));
+      } catch (error) {
+        get().showToast(errorText(error), "warn");
+        return;
+      } finally {
+        set({ switchingGuard: false });
+      }
+      if (enabled) await get().refreshGuard();
+      else await get().refreshLocalClaude();
+      void get().refreshProvider();
+      void get().refreshSessions();
+      void get().refreshExtensions();
+    },
+
+    refreshLocalClaude: async () => {
+      if (get().guardEnabled !== false) return;
+      try {
+        const path = await bridge.localClaudeBin();
+        if (get().guardEnabled !== false || get().switchingGuard) return;
+        set({ localClaudeBin: path });
+        if (path) await Promise.all([get().refreshCliVersion(), get().checkAuth(get().welcomeTab.cwd)]);
+        else set({ cliVersion: null, authLoggedIn: null });
+      } catch (error) {
+        get().showToast(`无法检测 Claude Code CLI：${errorText(error)}`, "warn");
+      }
+    },
+
     refreshGuard: async () => {
+      if (get().guardEnabled !== true) return;
       try {
         const status = await bridge.guardStatus();
+        if (get().guardEnabled !== true || get().switchingGuard) return;
+        const wasReady = get().guard?.canLaunch === true;
         set({ guard: status, guardReceivedAt: Date.now() });
+        if (!wasReady && status.canLaunch) void get().checkAuth(get().welcomeTab.cwd);
         if (status.reachable) {
           void get().refreshCliVersion();
         } else {
           set({ cliVersion: null });
         }
       } catch {
-        set({ guard: null, cliVersion: null });
+        if (get().guardEnabled === true) set({ guard: null, cliVersion: null });
       }
     },
 
     refreshCliVersion: async (cwd) => {
-      if (!get().guard?.reachable) {
+      const guardEnabled = get().guardEnabled;
+      if (guardEnabled !== false && !get().guard?.reachable) {
         set({ cliVersion: null });
         return;
       }
@@ -2043,7 +2215,7 @@ export const useApp = create<AppState>((set, get) => {
               : get().welcomeTab.cwd || get().recentProjects[0] || "");
       try {
         const version = await bridge.cliVersion(targetCwd);
-        set({ cliVersion: version });
+        if (get().guardEnabled === guardEnabled && !get().switchingGuard) set({ cliVersion: version });
       } catch {
         // preserve existing cliVersion on transient errors
       }
@@ -2089,6 +2261,21 @@ export const useApp = create<AppState>((set, get) => {
         else scheduleAcpList();
         void get().refreshHarnessModels(id);
       }));
+    },
+
+    refreshEnvironments: async () => {
+      if (get().detectingHarnesses) return;
+      set({ detectingHarnesses: true });
+      try {
+        const mode = get().guardEnabled;
+        await Promise.allSettled([
+          get().refreshHarnessStatus(),
+          mode === true ? get().refreshGuard() : mode === false ? get().refreshLocalClaude() : Promise.resolve(),
+        ]);
+        chooseWelcomeHarness();
+      } finally {
+        set({ detectingHarnesses: false });
+      }
     },
 
     refreshHarnessModels: async (harness, force = false) => {
@@ -2159,6 +2346,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!tab || !isUntouchedNewChat(tab)) return;
       recentHarness = harness;
       saveRecentHarness(harness);
+      set({ needsHarnessChoice: false });
       const update = (t: TabState): TabState => ({ ...t, harness, acpConfig: { ...(state.acpDefaults[harness] ?? {}) }, chat: { ...t.chat, harness, acp: undefined } });
       if (state.activeTabId) set((s) => withTab(s, state.activeTabId!, update));
       else set((s) => ({ welcomeTab: update(s.welcomeTab) }));
@@ -2550,11 +2738,12 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     checkAuth: async (cwd) => {
+      const mode = get().guardEnabled;
       try {
         const status = await bridge.cliAuthStatus(cwd);
-        set({ authLoggedIn: status.loggedIn });
+        if (mode === get().guardEnabled && !get().switchingGuard) set({ authLoggedIn: status.loggedIn });
       } catch {
-        set({ authLoggedIn: null });
+        if (mode === get().guardEnabled && !get().switchingGuard) set({ authLoggedIn: null });
       }
     },
 
@@ -2670,7 +2859,7 @@ export const useApp = create<AppState>((set, get) => {
             : {}),
         }));
         void get().refreshExtensions(cwd);
-        if (!isAcp(existing.harness) && get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+        if (!isAcp(existing.harness) && get().authLoggedIn === null && canLaunchClaude(get())) void get().checkAuth(cwd);
         return;
       }
 
@@ -2683,7 +2872,7 @@ export const useApp = create<AppState>((set, get) => {
         recentProjects: rememberProject(prev.recentProjects, cwd),
       }));
       void get().refreshExtensions(cwd);
-      if (!isAcp(tab.harness) && get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(cwd);
+      if (!isAcp(tab.harness) && get().authLoggedIn === null && canLaunchClaude(get())) void get().checkAuth(cwd);
     },
 
     openWorktreeDialog: (cwd) => set({ worktreeDialog: { cwd } }),
@@ -2832,7 +3021,7 @@ export const useApp = create<AppState>((set, get) => {
           await startLiveProcess(id);
           return;
         }
-        if (get().authLoggedIn === null && get().guard?.canLaunch) void get().checkAuth(summary.cwd);
+        if (get().authLoggedIn === null && canLaunchClaude(get())) void get().checkAuth(summary.cwd);
         try {
           const loaded = await bridge.loadSession(summary.path);
           const id = newTabId();
@@ -4739,13 +4928,7 @@ export const useApp = create<AppState>((set, get) => {
       const state = get();
       const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
       if (sourceTab && isAcp(sourceTab.harness)) throw new Error("此运行环境不支持生成提交信息");
-      if (!state.guard?.canLaunch) {
-        throw new Error(
-          state.guard?.reachable
-            ? `Guard 闸门未开放${state.guard.reason ? `：${state.guard.reason}` : ""}`
-            : "ClaudeGuard 未连接，无法生成提交信息",
-        );
-      }
+      if (!canLaunchClaude(state)) throw new Error(claudeUnavailableReason(state));
       if (params.signal?.aborted) {
         throw createAbortError();
       }
@@ -4756,6 +4939,7 @@ export const useApp = create<AppState>((set, get) => {
         lastInit: state.lastInit,
         initModelCache: state.initModelCache,
         provider: state.provider,
+        guardEnabled: state.guardEnabled,
       });
       const { model, effort } = resolveCommitGenModel(
         models,
@@ -5706,7 +5890,7 @@ export function dispatchWorker(id:string, message:string, operation:string) {
     waitingWorkers.set(id,operation);
     void drainWorkers();
   }
-  return {operation,status, ...(!ready ? {reason:"ClaudeGuard 暂不可用，已保留消息，请手动继续"}:{})};
+  return {operation,status, ...(!ready ? {reason:`${tabUnavailableReason(state,tab)}，已保留消息，请手动继续`}:{})};
 }
 
 useApp.subscribe((state,prev)=>{

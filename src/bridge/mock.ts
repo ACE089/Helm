@@ -154,7 +154,7 @@ function settingsChangeFor(profile: ProviderProfile): FileChange {
     lines.push({ op: "+", text: `    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "${profile.autoCompactWindow}"` });
   }
   return {
-    path: "~/.claude/settings.json",
+    path: "settings.json",
     created: false,
     removed: false,
     lines,
@@ -1276,6 +1276,15 @@ export function createMockBridge(scenario: string): Bridge {
     question.resolve?.();
   };
 
+  const mockModeKey = "helm.mock-claude-mode." + scenario;
+  const initialMode = scenario === "local" || scenario === "local-missing" || scenario === "local-auth" ? false : true;
+  let guardEnabled = initialMode;
+  let localSignedIn = scenario !== "local-auth";
+  const guardError = () => ({ code: guard.reachable ? "gate_closed" : "guard_unreachable", message: guard.reason ?? "" });
+  const ensureClaudeReady = () => {
+    if (guardEnabled && !guard.canLaunch) throw guardError();
+    if (!guardEnabled && scenario === "local-missing") throw { code: "claude_not_found", message: "未检测到 Claude Code CLI" };
+  };
   const guard: GuardStatus =
     scenario === "guard-down"
       ? { ...openGuard, reachable: false, gateOpen: false, canLaunch: false, reason: "ClaudeGuard 未运行", claudeBin: null }
@@ -2188,7 +2197,7 @@ export function createMockBridge(scenario: string): Bridge {
   const activeChanges = (): FileChange[] => {
     const active = appliedId ? profiles.find((p) => p.id === appliedId) : null;
     if (!active) return [];
-    return [settingsChangeFor(active), ...(active.loopback ? [] : [grantChangeFor(active)])];
+    return [settingsChangeFor(active), ...(!guardEnabled || active.loopback ? [] : [grantChangeFor(active)])];
   };
   const providerState = (): ProviderState => ({
     profiles,
@@ -2474,13 +2483,41 @@ export function createMockBridge(scenario: string): Bridge {
         { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: "1970-01-01T00:00:00Z" },
       ] },
     ] }),
-    guardStatus: async () => guard,
+    initClaudeMode: async () => {
+      const saved = typeof localStorage === "undefined" ? null : localStorage.getItem(mockModeKey);
+      guardEnabled = saved === null ? initialMode : saved === "true";
+      return guardEnabled;
+    },
+    setClaudeGuardEnabled: async (enabled) => {
+      if (enabled === guardEnabled) return;
+      if ([...running.values()].some((state) => !state.stopped)) {
+        throw { code: "claude_busy", message: "请关闭仍在运行的 Claude 会话，再切换接入方式" };
+      }
+      guardEnabled = enabled;
+      if (typeof localStorage !== "undefined") localStorage.setItem(mockModeKey, String(enabled));
+      if (enabled) for (const handler of guardHandlers) handler(guard);
+    },
+    localClaudeBin: async () => guardEnabled || scenario === "local-missing" ? null : "/Users/demo/.local/bin/claude",
+    guardStatus: async () => {
+      if (!guardEnabled) throw { code: "guard_disabled", message: "ClaudeGuard 接入已关闭" };
+      return guard;
+    },
     openGuardApp: async () => undefined,
-    guardLoginTerminal: async () => undefined,
-    cliAuthStatus: async (): Promise<AuthStatus> => ({ loggedIn: scenario !== "auth", authMethod: scenario !== "auth" ? "claude.ai" : null }),
-    cliVersion: async (): Promise<string | null> => (guard.reachable ? "2.1.337 (Claude Code)" : null),
+    claudeLoginTerminal: async () => {
+      ensureClaudeReady();
+      if (!guardEnabled) localSignedIn = true;
+    },
+    cliAuthStatus: async (): Promise<AuthStatus> => {
+      ensureClaudeReady();
+      const loggedIn = guardEnabled ? scenario !== "auth" : localSignedIn;
+      return { loggedIn, authMethod: loggedIn ? "claude.ai" : null };
+    },
+    cliVersion: async (): Promise<string | null> => {
+      if (guardEnabled ? !guard.canLaunch : scenario === "local-missing") return null;
+      return "2.1.337 (Claude Code)";
+    },
     startSession: async (args: StartSessionArgs) => {
-      if (guard.reachable === false || !guard.canLaunch) throw { code: "gate_closed", message: guard.reason ?? "" };
+      ensureClaudeReady();
       running.set(args.tabId, {
         stopped: false,
         activeLoop: false,
@@ -2758,7 +2795,7 @@ export function createMockBridge(scenario: string): Bridge {
       const profile = profiles.find((p) => p.id === profileId);
       if (!profile) throw { code: "not_found", message: "配置不存在" };
       return {
-        changes: [settingsChangeFor(profile), ...(profile.loopback ? [] : [grantChangeFor(profile)])],
+        changes: [settingsChangeFor(profile), ...(!guardEnabled || profile.loopback ? [] : [grantChangeFor(profile)])],
         warnings: [],
       };
     },

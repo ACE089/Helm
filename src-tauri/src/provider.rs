@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-const SETTINGS_DISPLAY_PATH: &str = "~/.claude/settings.json";
+const SETTINGS_DISPLAY_PATH: &str = "settings.json";
 pub const LIST_CHAIN: &str = "chainDomains";
 pub const LIST_DIRECT: &str = "directDomains";
 
@@ -878,13 +878,19 @@ pub struct ProviderStore {
 impl ProviderStore {
     pub fn production() -> Self {
         let home = dirs::home_dir().unwrap_or_default();
-        Self {
-            settings_path: home.join(".claude").join("settings.json"),
-            data_dir: dirs::data_dir()
+        Self::for_root(&crate::claude_root(), &home)
+    }
+
+    pub(crate) fn for_root(root: &Path, home: &Path) -> Self {
+        let data_dir = if root == home.join(".claude") {
+            dirs::data_dir()
                 .unwrap_or_else(|| home.join("Library").join("Application Support"))
                 .join("local.claudehelm.desktop")
-                .join("provider"),
-        }
+                .join("provider")
+        } else {
+            root.join(".helm-provider")
+        };
+        Self { settings_path: root.join("settings.json"), data_dir }
     }
 
     pub fn new(settings_path: PathBuf, data_dir: PathBuf) -> Self {
@@ -981,7 +987,37 @@ impl ProviderStore {
         }
     }
 
+    // File existence distinguishes a pending change without an existing grant
+    // (JSON null) from a provider that has already been reconciled.
+    pub(crate) fn pending_guard(&self) -> Result<Option<Option<GuardGrant>>, ProviderError> {
+        match fs::read(self.data_dir.join("pending-guard.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map(Some)
+                .map_err(|error| ProviderError::io("无法解析待同步的网关配置", error)),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(ProviderError::io("无法读取待同步的网关配置", error)),
+        }
+    }
+
+    pub(crate) fn mark_guard_pending(&self, previous: Option<&GuardGrant>) -> Result<(), ProviderError> {
+        if self.pending_guard()?.is_none() {
+            let bytes = serde_json::to_vec(&previous)
+                .map_err(|error| ProviderError::io("无法序列化待同步的网关配置", error))?;
+            atomic_write(&self.data_dir.join("pending-guard.json"), &bytes, 0o600)
+                .map_err(|error| ProviderError::io("无法保存待同步的网关配置", error))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_pending_guard(&self) -> Result<(), ProviderError> {
+        fs::remove_file(self.data_dir.join("pending-guard.json"))
+            .map_err(|error| ProviderError::io("无法清除待同步的网关配置", error))
+    }
+
     pub fn state(&self) -> Result<ProviderState, ProviderError> {
+        self.state_for_mode(true)
+    }
+
+    pub(crate) fn state_for_mode(&self, guarded: bool) -> Result<ProviderState, ProviderError> {
         let profiles = self.load_profiles()?;
         let record = self.load_record()?;
         let current = self.read_settings()?;
@@ -992,7 +1028,7 @@ impl ProviderStore {
                 if let Some(change) = settings_change(restored.as_deref(), current.as_deref()) {
                     changes.push(change);
                 }
-                if let Some(grant) = &rec.guard {
+                if let Some(grant) = rec.guard.as_ref().filter(|_| guarded) {
                     changes.push(guard_change(grant, "+"));
                 }
                 if let Some(profile) = profiles.iter().find(|p| p.id == rec.profile_id) {
@@ -1766,5 +1802,19 @@ mod tests {
             let err_timeout = validate_input(&make(None, None, Some(bad_timeout)), None).unwrap_err();
             assert_eq!(err_timeout.code, "bad_request");
         }
+    }
+
+    #[test]
+    fn a_custom_config_root_gets_its_own_settings_and_provider_data() {
+        let home = Path::new("/Users/tester");
+        let default = ProviderStore::for_root(&home.join(".claude"), home);
+        assert_eq!(default.settings_path, home.join(".claude/settings.json"));
+        assert!(default.data_dir.ends_with("local.claudehelm.desktop/provider"));
+
+        let custom_root = Path::new("/Volumes/work/claude config");
+        let custom = ProviderStore::for_root(custom_root, home);
+        assert_eq!(custom.settings_path, custom_root.join("settings.json"));
+        assert_eq!(custom.data_dir, custom_root.join(".helm-provider"));
+        assert_ne!(custom.data_dir, default.data_dir);
     }
 }

@@ -251,6 +251,45 @@ pub(crate) async fn run_git(
     }
 }
 
+// Picks the remote git itself would use for this branch. Never guesses: an unconfigured,
+// ambiguous or unlisted remote yields None.
+pub(crate) async fn preferred_remote(git_bin: &Path, repo: &Path, branch: &str, push: bool) -> Option<String> {
+    let listed = run_git(git_bin, repo, &["remote"], GIT_OP_TIMEOUT).await;
+    if listed.exit_code != 0 {
+        return None;
+    }
+    let remotes: Vec<String> = listed
+        .stdout_lossy()
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && !name.starts_with('-'))
+        .map(String::from)
+        .collect();
+    let mut keys = Vec::new();
+    let named_branch = !branch.is_empty() && branch != "HEAD";
+    if push && named_branch {
+        keys.push(format!("branch.{branch}.pushRemote"));
+    }
+    if push {
+        keys.push("remote.pushDefault".to_string());
+    }
+    if named_branch {
+        keys.push(format!("branch.{branch}.remote"));
+    }
+    for key in keys {
+        let value = run_git(git_bin, repo, &["config", "--get", &key], GIT_OP_TIMEOUT).await;
+        match value.exit_code {
+            0 => {
+                let name = value.stdout_lossy().trim().to_string();
+                return remotes.contains(&name).then_some(name);
+            }
+            1 => continue,
+            _ => return None,
+        }
+    }
+    if remotes.len() == 1 { remotes.into_iter().next() } else { None }
+}
+
 pub fn to_posix_path(value: &str) -> String {
     value.replace('\\', "/")
 }
@@ -1729,16 +1768,25 @@ pub async fn perform_git_sync(
                 let branch_raw = branch_res.stdout_lossy();
                 let branch = branch_raw.trim();
                 if branch_res.exit_code == 0 && !branch.is_empty() && branch != "HEAD" {
+                    let Some(remote) = preferred_remote(git_bin, &repo_abs_path, branch, true).await else {
+                        return Ok(GitSyncResult {
+                            ok: false,
+                            output: format!(
+                                "{}\n无法确定要推送到的远程仓库，请先在终端运行 git push -u <远程名> {branch}",
+                                non_empty_error(&push_res, "Push 失败")
+                            ),
+                        });
+                    };
                     let upstream_push = run_git(
                         git_bin,
                         &repo_abs_path,
-                        &["push", "-u", "origin", branch],
+                        &["push", "-u", &remote, branch],
                         GIT_SYNC_TIMEOUT,
                     )
                     .await;
                     let ok = upstream_push.exit_code == 0;
                     let fallback = if ok {
-                        format!("已推送并关联 origin/{branch}")
+                        format!("已推送并关联 {remote}/{branch}")
                     } else {
                         "Push 失败".to_string()
                     };
@@ -2319,5 +2367,84 @@ index 111..222 100644
         assert!(summary.staged.is_empty());
         let unstaged_paths: Vec<&str> = summary.unstaged.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(unstaged_paths, vec!["pre_staged_skip.txt", "untracked_skip.txt"]);
+    }
+
+    #[tokio::test]
+    async fn preferred_remote_follows_git_configuration_and_never_guesses() {
+        let ws = TempDir::new("preferred-remote");
+        let repo = ws.path.join("app");
+        init_repo(&repo);
+        let git = Path::new("git");
+
+        assert_eq!(preferred_remote(git, &repo, "main", true).await, None);
+
+        git_sync_cmd(&repo, &["remote", "add", "upstream", "../upstream.git"]);
+        assert_eq!(preferred_remote(git, &repo, "main", true).await.as_deref(), Some("upstream"));
+        assert_eq!(preferred_remote(git, &repo, "", false).await.as_deref(), Some("upstream"));
+
+        git_sync_cmd(&repo, &["remote", "add", "mirror", "../mirror.git"]);
+        assert_eq!(preferred_remote(git, &repo, "main", true).await, None);
+        assert_eq!(preferred_remote(git, &repo, "HEAD", false).await, None);
+
+        git_sync_cmd(&repo, &["config", "branch.main.remote", "mirror"]);
+        assert_eq!(preferred_remote(git, &repo, "main", false).await.as_deref(), Some("mirror"));
+        assert_eq!(preferred_remote(git, &repo, "main", true).await.as_deref(), Some("mirror"));
+
+        git_sync_cmd(&repo, &["config", "remote.pushDefault", "upstream"]);
+        assert_eq!(preferred_remote(git, &repo, "main", true).await.as_deref(), Some("upstream"));
+        assert_eq!(preferred_remote(git, &repo, "main", false).await.as_deref(), Some("mirror"));
+
+        git_sync_cmd(&repo, &["config", "branch.main.pushRemote", "mirror"]);
+        assert_eq!(preferred_remote(git, &repo, "main", true).await.as_deref(), Some("mirror"));
+
+        git_sync_cmd(&repo, &["config", "branch.main.remote", "."]);
+        git_sync_cmd(&repo, &["config", "--unset", "branch.main.pushRemote"]);
+        git_sync_cmd(&repo, &["config", "--unset", "remote.pushDefault"]);
+        assert_eq!(preferred_remote(git, &repo, "main", true).await, None);
+
+        let sole = ws.path.join("sole");
+        init_repo(&sole);
+        git_sync_cmd(&sole, &["remote", "add", "upstream", "../upstream.git"]);
+        assert_eq!(preferred_remote(git, &sole, "main", true).await.as_deref(), Some("upstream"));
+        git_sync_cmd(&sole, &["config", "branch.main.pushRemote", "missing"]);
+        assert_eq!(preferred_remote(git, &sole, "main", true).await, None);
+        git_sync_cmd(&sole, &["config", "--unset", "branch.main.pushRemote"]);
+        git_sync_cmd(&sole, &["config", "branch.main.remote", "missing"]);
+        assert_eq!(preferred_remote(git, &sole, "main", false).await, None);
+    }
+
+    #[tokio::test]
+    async fn first_push_uses_the_only_configured_remote_and_refuses_ambiguity() {
+        let root = TempDir::new("push-remote");
+        let bare = root.path.join("up.git");
+        let local = root.path.join("local");
+        fs::create_dir_all(&bare).unwrap();
+        git_sync_cmd(&bare, &["init", "--bare", "-b", "main"]);
+        init_repo(&local);
+        git_sync_cmd(&local, &["remote", "add", "upstream", bare.to_str().unwrap()]);
+        fs::write(local.join("a.txt"), "v1\n").unwrap();
+        git_sync_cmd(&local, &["add", "a.txt"]);
+        git_sync_cmd(&local, &["commit", "-m", "v1"]);
+
+        let git_bin = resolve_git_bin(None);
+        let pushed = perform_git_sync(&git_bin, &root.path, "local", "push").await.unwrap();
+        assert!(pushed.ok, "{}", pushed.output);
+        assert!(pushed.output.contains("upstream/main"), "{}", pushed.output);
+        assert_eq!(git_sync_cmd(&local, &["config", "branch.main.remote"]).trim(), "upstream");
+
+        let other = root.path.join("other");
+        init_repo(&other);
+        git_sync_cmd(&other, &["remote", "add", "one", bare.to_str().unwrap()]);
+        git_sync_cmd(&other, &["remote", "add", "two", bare.to_str().unwrap()]);
+        fs::write(other.join("b.txt"), "v1\n").unwrap();
+        git_sync_cmd(&other, &["add", "b.txt"]);
+        git_sync_cmd(&other, &["commit", "-m", "b"]);
+        let refused = perform_git_sync(&git_bin, &root.path, "other", "push").await.unwrap();
+        assert!(!refused.ok);
+        assert!(
+            refused.output.contains("No configured push destination") || refused.output.contains("无法确定"),
+            "{}",
+            refused.output
+        );
     }
 }

@@ -620,9 +620,12 @@ export interface Bridge {
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;
   acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
+  initClaudeMode(existingInstall: boolean): Promise<boolean>;
+  setClaudeGuardEnabled(enabled: boolean): Promise<void>;
+  localClaudeBin(): Promise<string | null>;
   guardStatus(): Promise<GuardStatus>;
   openGuardApp(): Promise<void>;
-  guardLoginTerminal(cwd: string): Promise<void>;
+  claudeLoginTerminal(cwd: string): Promise<void>;
   cliAuthStatus(cwd: string): Promise<AuthStatus>;
   cliVersion(cwd: string): Promise<string | null>;
   startSession(args: StartSessionArgs): Promise<void>;

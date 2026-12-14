@@ -71,6 +71,7 @@ function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }
 export function Header({ tab }: { tab: TabState }) {
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const guard = useApp((state) => state.guard);
+  const guardEnabled = useApp((state) => state.guardEnabled === true);
   const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
   const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
@@ -78,7 +79,7 @@ export function Header({ tab }: { tab: TabState }) {
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
   const { toggleSidebarCollapsed, toggleRightPanel } = useApp.getState();
 
-  const leaseRemaining = useLeaseRemaining(guard);
+  const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(tab.harness));
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = tab.chat.sessionId ?? tab.id;
   const alias = sessionAliases[sessionKey];
@@ -163,7 +164,7 @@ export function Header({ tab }: { tab: TabState }) {
             {harnessLabel(tab.harness)}
             <span className="@max-[520px]:hidden"> {tab.chat.acp?.agentVersion ?? ""}</span>
           </span>
-        ) : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
+        ) : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}
         {!rightPanelOpen && (
           <button
             type="button"
@@ -191,7 +192,7 @@ export function Header({ tab }: { tab: TabState }) {
         )}
       </div>
 
-      {!isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
+      {guardEnabled && !isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
     </header>
   );
 }

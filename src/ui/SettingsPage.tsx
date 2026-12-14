@@ -123,8 +123,8 @@ const SECTIONS: {
   {
     id: "claude",
     label: "Claude",
-    subtitle: "经 ClaudeGuard 启动的 Claude CLI",
-    keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型与路由 管理模型来源配置 网关与状态 ClaudeGuard 连接状态 出口与租约 Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
+    subtitle: "Claude Code CLI、模型来源与接入方式",
+    keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
     icon: (active) => <IconHarnessClaude size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
@@ -137,7 +137,7 @@ const SECTIONS: {
   {
     id: "antigravity",
     label: "Antigravity",
-    subtitle: "Helm 只是 Antigravity 自带运行环境的界面：不代理请求，不经过 ClaudeGuard，网络设置沿用你的终端环境",
+    subtitle: "Antigravity 使用自带的运行环境，网络设置沿用你的终端环境",
     keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 AI 生成提交信息 install version login model mode",
     icon: (active) => <IconHarnessAntigravity size={15} className={active ? "text-ink" : "text-muted"} />,
   },
@@ -306,6 +306,11 @@ export function SettingsPage() {
   const recentModelPrefs = useApp((state) => state.recentModelPrefs);
   const provider = useApp((state) => state.provider);
   const guard = useApp((state) => state.guard);
+  const guardEnabled = useApp((state) => state.guardEnabled);
+  const switchingGuard = useApp((state) => state.switchingGuard);
+  const localClaudeBin = useApp((state) => state.localClaudeBin);
+  const authLoggedIn = useApp((state) => state.authLoggedIn);
+  const { setGuardEnabled, refreshLocalClaude, showToast } = useApp.getState();
   const cliVersion = useApp((state) => state.cliVersion);
   const initialSection = useApp((state) => state.settingsSection);
   const [section, setSection] = useState<SettingsSection>(initialSection);
@@ -350,8 +355,8 @@ export function SettingsPage() {
   const recentPref = recentModelPrefs[sourceKey];
 
   const catalogModels = useMemo(
-    () => resolveCatalogModels({ lastInit, initModelCache, provider }),
-    [lastInit, initModelCache, provider],
+    () => resolveCatalogModels({ lastInit, initModelCache, provider, guardEnabled }),
+    [lastInit, initModelCache, provider, guardEnabled],
   );
 
   const modelOptions = useMemo(
@@ -409,15 +414,16 @@ export function SettingsPage() {
         item.label.toLowerCase().includes(q) ||
         item.subtitle.toLowerCase().includes(q) ||
         item.keywords.toLowerCase().includes(q) ||
+        (item.id === "claude" && (guardEnabled ? "映射模型与路由 网关与状态 ClaudeGuard 连接状态 出口与租约" : "本机 Claude CLI 登录 认证 重新检测").toLowerCase().includes(q)) ||
         (item.id === "general" && SHORTCUTS.some((shortcut) => `${shortcut.description} ${shortcutLabel(shortcut.id, settings.shortcuts)}`.toLowerCase().includes(q))) ||
         (item.id === "antigravity" && resolvedAntigravityOptions.some((option) =>
           `${option.name} ${option.id} ${acpOptionLabel(option)} ${option.options.map((value) => `${value.name} ${value.value}`).join(" ")}`.toLowerCase().includes(q))),
     );
-    return matched.length > 0 ? matched : SECTIONS;
-  }, [search, resolvedAntigravityOptions, settings.shortcuts]);
+    return matched;
+  }, [search, resolvedAntigravityOptions, settings.shortcuts, guardEnabled]);
 
   useEffect(() => {
-    if (!visibleSections.some((s) => s.id === section)) {
+    if (visibleSections.length && !visibleSections.some((s) => s.id === section)) {
       setSection(visibleSections[0].id);
     }
   }, [visibleSections, section]);
@@ -469,6 +475,7 @@ export function SettingsPage() {
           </div>
 
           <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
+            {!visibleSections.length && <p className="setting-note px-3">没有匹配的设置</p>}
             {visibleSections.map((item, index) => {
               const active = item.id === section;
               const harnessGroup = item.id === "claude" || item.id === "codex" || item.id === "antigravity";
@@ -818,10 +825,8 @@ export function SettingsPage() {
                   />
                   {activeProfile && (
                     <SettingRow
-                      title="映射模型与路由"
-                      description={`主模型 ${activeProfile.model} · 路由 ${
-                        activeProfile.route === "direct" ? "直连网关" : "家宽出口"
-                      }${activeProfile.contextWindow != null ? ` · 上下文 ${formatTokenSetting(activeProfile.contextWindow)}` : ""}${activeProfile.autoCompactWindow != null ? ` · 自动压缩 ${formatTokenSetting(activeProfile.autoCompactWindow)}` : ""}`}
+                      title={guardEnabled ? "映射模型与路由" : "映射模型"}
+                      description={`主模型 ${activeProfile.model}${guardEnabled ? ` · 路由 ${activeProfile.route === "direct" ? "直连网关" : "家宽出口"}` : ""}${activeProfile.contextWindow != null ? ` · 上下文 ${formatTokenSetting(activeProfile.contextWindow)}` : ""}${activeProfile.autoCompactWindow != null ? ` · 自动压缩 ${formatTokenSetting(activeProfile.autoCompactWindow)}` : ""}`}
                       control={
                         <button
                           type="button"
@@ -838,7 +843,7 @@ export function SettingsPage() {
                   )}
                   <SettingRow
                     title="管理模型来源配置"
-                    description="新增、编辑、预览 ~/.claude/settings.json 变更或切换自定义端点"
+                    description="新增、编辑、预览当前 Claude 配置目录下的 settings.json 变更或切换自定义端点"
                     control={
                       <button
                         type="button"
@@ -858,7 +863,7 @@ export function SettingsPage() {
                   <div className="flex items-start gap-2.5 rounded-[12px] border border-warn/30 bg-warn/10 px-4 py-3 text-[12.5px] text-warn">
                     <IconAlertCircle size={16} className="mt-0.5 shrink-0" />
                     <div>
-                      检测到 <code className="font-mono">~/.claude/settings.json</code> 中的{" "}
+                      检测到当前 Claude 配置目录下的 <code className="font-mono">settings.json</code> 中的{" "}
                       {provider.drift.join("、")} 与当前配置不一致，建议在配置管理中重新应用或恢复。
                     </div>
                   </div>
@@ -868,6 +873,55 @@ export function SettingsPage() {
 
             {section === "claude" && (
               <div>
+                <h3 className="text-ink">CLI 接入</h3>
+                <SettingCard>
+                  <SettingRow
+                    title="接入 ClaudeGuard"
+                    description={guardEnabled ? "Claude 会话须经网关放行" : "使用本机 Claude Code CLI 及终端环境"}
+                    control={
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-label="接入 ClaudeGuard"
+                        aria-checked={guardEnabled === true}
+                        disabled={guardEnabled === null || switchingGuard}
+                        onClick={() => void setGuardEnabled(!guardEnabled)}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
+                          guardEnabled ? "border-blue bg-blue" : "border-line-strong bg-hover"
+                        }`}
+                      >
+                        <span className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                          guardEnabled ? "translate-x-[18px]" : "translate-x-[2px]"
+                        }`} />
+                      </button>
+                    }
+                  />
+                  {guardEnabled === false && (
+                    <SettingRow
+                      title="本机 Claude CLI"
+                      description={localClaudeBin
+                        ? <span title={localClaudeBin} className="break-all">{cliVersion ?? "未能读取版本"} · {localClaudeBin}</span>
+                        : localClaudeBin === null ? "未检测到 Claude Code CLI，请先安装 claude" : "正在检测 CLI"}
+                      control={
+                        <div className="flex flex-wrap items-center justify-end gap-2 text-[12px] text-muted">
+                          {localClaudeBin && <span>{authLoggedIn === true ? "已认证" : authLoggedIn === false ? "未登录" : "认证状态待确认"}</span>}
+                          {localClaudeBin && authLoggedIn === false && (
+                            <button type="button" className="rounded-md px-2 py-1 text-ink hover:bg-hover"
+                              onClick={() => void bridge.claudeLoginTerminal("").catch((error: { message?: string }) => {
+                                showToast(error.message ?? String(error), "warn");
+                              })}>在终端中登录</button>
+                          )}
+                          <button type="button" className="rounded-md px-2 py-1 text-ink hover:bg-hover"
+                            onClick={() => void refreshLocalClaude()}>重新检测</button>
+                        </div>
+                      }
+                    />
+                  )}
+                </SettingCard>
+              </div>
+            )}
+            {section === "claude" && guardEnabled && (
+              <div>
                 <h3 className="text-ink">网关与状态</h3>
                 <SettingCard>
                   <SettingRow
@@ -876,17 +930,21 @@ export function SettingsPage() {
                       !guard
                         ? "正在检测本地守卫服务"
                         : !guard.reachable
-                          ? "未检测到运行中的 ClaudeGuard"
-                          : guard.gateOpen
-                            ? guard.reason ?? "闸门开放，允许启动会话"
-                            : guard.reason ?? "闸门关闭，已拦截会话启动"
+                          ? guard.gateCode?.startsWith("guard_") ? guard.reason ?? "未检测到运行中的 ClaudeGuard" : "未检测到运行中的 ClaudeGuard"
+                          : guard.gateOpen && !guard.canLaunch
+                            ? guard.reason ?? "闸门已开放，但暂时无法启动 Claude"
+                            : guard.gateOpen
+                              ? guard.reason ?? "闸门开放，允许启动会话"
+                              : guard.reason ?? "闸门关闭，已拦截会话启动"
                     }
                     control={
                       <span
                         className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-mono text-[11.5px] ${
                           guard?.canLaunch
                             ? "bg-ok/15 text-ok"
-                            : guard?.reachable
+                            : guard?.reachable && guard.gateOpen
+                              ? "bg-warn/15 text-warn"
+                              : guard?.reachable
                               ? "bg-danger/15 text-danger"
                               : "bg-hover text-muted"
                         }`}
@@ -900,9 +958,11 @@ export function SettingsPage() {
                           ? "检查中"
                           : !guard.reachable
                             ? "未运行"
-                            : guard.gateOpen
-                              ? "已放行"
-                              : "已关闭"}
+                            : guard.gateOpen && !guard.canLaunch
+                              ? "需处理"
+                              : guard.gateOpen
+                                ? "已放行"
+                                : "已关闭"}
                       </span>
                     }
                   />
@@ -948,7 +1008,7 @@ export function SettingsPage() {
                         </button>
                         <button
                           type="button"
-                          onClick={() => void bridge.openGuardApp()}
+                          onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => showToast(error.message ?? String(error), "warn"))}
                           className="rounded-[8px] border border-line px-3 py-1.5 text-[12.5px] text-ink transition-colors hover:bg-hover"
                         >
                           打开 ClaudeGuard

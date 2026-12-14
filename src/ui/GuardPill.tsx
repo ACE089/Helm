@@ -3,10 +3,10 @@ import type { GuardStatus } from "../bridge/types";
 import { useApp } from "../app-store";
 import { useNow } from "./use-now";
 
-export function useLeaseRemaining(guard: GuardStatus | null): number {
-  const now = useNow(1000);
+export function useLeaseRemaining(guard: GuardStatus | null, enabled: boolean): number {
+  const now = useNow(enabled && guard?.gateOpen ? 1000 : null);
   const receivedAt = useApp((state) => state.guardReceivedAt);
-  if (!guard) return 0;
+  if (!enabled || !guard) return 0;
   return Math.max(0, guard.leaseRemainingSec - Math.floor((now - receivedAt) / 1000));
 }
 
@@ -20,17 +20,47 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
     );
   }
   if (!guard.reachable) {
+    const installed = guard.gateCode !== "guard_not_installed";
+    const known = guard.gateCode === "guard_not_installed" || guard.gateCode === "guard_not_running" || guard.gateCode === "guard_rejected";
     return (
-      <span className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted">
+      <span
+        className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-line bg-surface-2 px-2.5 py-1 font-mono text-[11.5px] text-muted"
+        title={guard.reason ?? undefined}
+      >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
-        <span className="truncate">ClaudeGuard 未运行</span>
-        <button
-          type="button"
-          onClick={() => void bridge.openGuardApp()}
-          className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
-        >
-          打开 ClaudeGuard
-        </button>
+        <span className="truncate">{known ? guard.reason : "ClaudeGuard 未运行"}</span>
+        {installed && (
+          <button
+            type="button"
+            onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => {
+              useApp.getState().showToast(error.message ?? String(error), "warn");
+            })}
+            className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+          >
+            打开 ClaudeGuard
+          </button>
+        )}
+      </span>
+    );
+  }
+  if (guard.gateOpen && !guard.canLaunch) {
+    const cliMissing = guard.gateCode === "cli_missing";
+    return (
+      <span
+        className="inline-flex min-w-0 max-w-full items-center gap-2 rounded-full border border-warn/35 bg-warn/10 px-2.5 py-1 font-mono text-[11.5px] text-warn"
+        title={guard.reason ?? undefined}
+      >
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
+        <span className="truncate">{guard.reason ?? "暂不可启动"}</span>
+        {cliMissing && (
+          <button
+            type="button"
+            onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
+            className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 text-[11px] font-medium text-ink transition-colors hover:bg-hover"
+          >
+            打开 Claude 设置
+          </button>
+        )}
       </span>
     );
   }

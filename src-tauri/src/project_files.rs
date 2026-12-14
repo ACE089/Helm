@@ -481,10 +481,24 @@ fn validate_jdk_source(source: &str) -> Result<(), ProjectFileError> {
     Ok(())
 }
 
+fn find_jdk_source_zip(home: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![home.join("lib/src.zip"), home.join("src.zip")];
+    if let Some(parent) = home.parent() {
+        candidates.push(parent.join("src.zip"));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
 fn jdk_source_archive() -> Result<PathBuf, ProjectFileError> {
     let unavailable = || ProjectFileError::io("未找到本机 JDK 的 src.zip，无法查看 JDK 源码");
     if !cfg!(target_os = "macos") {
         return Err(ProjectFileError::io("仅 macOS 支持查看 JDK 源码"));
+    }
+    let configured = std::env::var_os("JAVA_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute() && home.is_dir());
+    if let Some(found) = configured.as_deref().and_then(find_jdk_source_zip) {
+        return Ok(found);
     }
     let output = Command::new("/usr/libexec/java_home")
         .stdin(Stdio::null())
@@ -495,14 +509,7 @@ fn jdk_source_archive() -> Result<PathBuf, ProjectFileError> {
         return Err(unavailable());
     }
     let home = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    let mut candidates = vec![home.join("lib/src.zip"), home.join("src.zip")];
-    if let Some(parent) = home.parent() {
-        candidates.push(parent.join("src.zip"));
-    }
-    candidates
-        .into_iter()
-        .find(|path| path.is_file())
-        .ok_or_else(unavailable)
+    find_jdk_source_zip(&home).ok_or_else(unavailable)
 }
 
 fn unzip_entry(archive: &Path, pattern: &str) -> Result<Vec<u8>, ProjectFileError> {
@@ -1052,5 +1059,18 @@ mod tests {
         let text = content.content.unwrap();
         assert!(text.contains("public interface ResultSet"));
         assert!(text.contains("int TYPE_FORWARD_ONLY = 1003;"));
+    }
+
+    #[test]
+    fn jdk_sources_are_found_in_the_standard_locations() {
+        let root = temp_workspace("jdk-src");
+        let home = root.join("jdk 21/Contents/Home");
+        fs::create_dir_all(home.join("lib")).unwrap();
+        assert_eq!(find_jdk_source_zip(&home), None);
+        fs::write(root.join("jdk 21/Contents/src.zip"), b"zip").unwrap();
+        assert_eq!(find_jdk_source_zip(&home), Some(root.join("jdk 21/Contents/src.zip")));
+        fs::write(home.join("lib/src.zip"), b"zip").unwrap();
+        assert_eq!(find_jdk_source_zip(&home), Some(home.join("lib/src.zip")));
+        let _ = fs::remove_dir_all(&root);
     }
 }

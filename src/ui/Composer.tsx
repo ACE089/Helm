@@ -15,7 +15,8 @@ import {
   type SkillItem,
   type UiMode,
 } from "../bridge";
-import { useApp, type TabState } from "../app-store";
+import { t } from "../locale";
+import { acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import {
   ACP_TURBO_MODE,
   HARNESSES,
@@ -981,7 +982,12 @@ export function Composer({
   draggingOver?: boolean;
   visible?: boolean;
 }) {
-  const guard = useApp((state) => state.guard);
+  const guardEnabled = useApp((state) => state.guardEnabled);
+  const claudeReady = useApp(canLaunchClaude);
+  const claudeLockReason = useApp(claudeUnavailableReason);
+  const claudeAction = useApp(claudeUnavailableAction);
+  const acpMissing = useApp((state) => acpMissingReason(state, tab.harness));
+  const detectingHarnesses = useApp((state) => state.detectingHarnesses);
   const lastInit = useApp((state) => state.lastInit);
   const initModelCache = useApp((state) => state.initModelCache);
   const provider = useApp((state) => state.provider);
@@ -1061,8 +1067,9 @@ export function Composer({
         lastInit,
         initModelCache,
         provider,
+        guardEnabled,
       }),
-    [tab.chat.init, lastInit, initModelCache, provider],
+    [tab.chat.init, lastInit, initModelCache, provider, guardEnabled],
   );
   const activeModelValue = tab.model ?? "default";
   const model = models.find((item) => item.value === activeModelValue) ?? models[0];
@@ -1104,7 +1111,8 @@ export function Composer({
     tab.chat.status === "running" ||
     tab.chat.status === "starting" ||
     tab.injectedPrompts.length > 0;
-  const canLaunch = acpTab || guard?.canLaunch === true;
+  const canLaunch = acpTab ? acpMissing === null : claudeReady;
+  const lockReason = acpTab ? acpMissing ?? "" : claudeLockReason;
   const blocked = tab.chat.pending.length > 0;
   const isDragging = draggingOver || localDragOver;
 
@@ -1114,8 +1122,6 @@ export function Composer({
     live: tab.live,
   });
   const modeLabel = MODE_OPTIONS.find((option) => option.value === modeValue)?.label ?? "询问";
-  const lockReason =
-    guard?.reachable === false ? "ClaudeGuard 未运行" : (guard?.reason ?? "正在检查 ClaudeGuard");
 
   const promptHistory = useMemo(
     () => collectPromptHistory(tab.chat.items),
@@ -1917,7 +1923,7 @@ export function Composer({
   );
 
   const placeholderText = !canLaunch
-    ? "Guard 闸门关闭，消息不会发出"
+    ? lockReason
     : running
       ? "输入后续消息，按 Enter 加入排队…"
       : "输入消息，@ 引用文件或附件，/ 使用命令，Shift+Enter 换行";
@@ -1935,15 +1941,34 @@ export function Composer({
         <div className="flex items-center justify-between gap-3 rounded-[12px] border border-warn/35 bg-warn/10 px-3.5 py-2 text-[12.5px]">
           <div className="flex min-w-0 items-center gap-2 text-warn">
             <span className="h-2 w-2 shrink-0 rounded-full bg-warn" />
-            <span className="truncate">Guard 闸门关闭，消息不会发出 · {lockReason}</span>
+            <span className="truncate">{lockReason}</span>
           </div>
-          <button
-            type="button"
-            onClick={() => void bridge.openGuardApp()}
-            className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
-          >
-            打开 ClaudeGuard
-          </button>
+          {acpTab ? (
+            <button
+              type="button"
+              disabled={detectingHarnesses}
+              onClick={() => void useApp.getState().refreshEnvironments()}
+              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-60"
+            >
+              {detectingHarnesses ? t("rescanning") : t("rescan")}
+            </button>
+          ) : claudeAction === "open-guard" ? (
+            <button
+              type="button"
+              onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => showToast(error.message ?? String(error), "warn"))}
+              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+            >
+              打开 ClaudeGuard
+            </button>
+          ) : claudeAction === "claude-settings" ? (
+            <button
+              type="button"
+              onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
+              className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-[12px] font-medium text-ink transition-colors hover:bg-hover"
+            >
+              打开 Claude 设置
+            </button>
+          ) : null}
         </div>
       )}
 

@@ -288,12 +288,11 @@ export function ReportHeader({ row }: { row: Exchange }) {
       </button>
       <h3 className="text-[13px] font-medium">任务汇报</h3>
       <time className="text-xs tabular-nums text-muted">
-        {new Date(row.at).toLocaleString("zh-CN", {
+        {new Date(row.at).toLocaleString(undefined, {
           month: "2-digit",
           day: "2-digit",
           hour: "2-digit",
           minute: "2-digit",
-          hour12: false,
         })}
       </time>
       <button

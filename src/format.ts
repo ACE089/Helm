@@ -1,12 +1,16 @@
-export function relativeTime(ms: number, now: number = Date.now()): string {
+import { uiLanguage } from "./locale";
+
+export function relativeTime(ms: number, now: number = Date.now(), tag?: string): string {
   const minutes = Math.floor((now - ms) / 60_000);
-  if (minutes < 1) return "刚刚";
-  if (minutes < 60) return `${minutes} 分钟前`;
+  const english = uiLanguage(tag) === "en";
+  const rtf = english ? new Intl.RelativeTimeFormat("en", { numeric: "auto" }) : null;
+  if (minutes < 1) return rtf ? rtf.format(0, "second") : "刚刚";
+  if (minutes < 60) return rtf ? rtf.format(-minutes, "minute") : `${minutes} 分钟前`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} 小时前`;
+  if (hours < 24) return rtf ? rtf.format(-hours, "hour") : `${hours} 小时前`;
   const days = Math.floor(hours / 24);
-  if (days < 30) return `${days} 天前`;
-  return new Date(ms).toLocaleDateString("zh-CN");
+  if (days < 30) return rtf ? rtf.format(-days, "day") : `${days} 天前`;
+  return new Date(ms).toLocaleDateString();
 }
 
 export function formatSeconds(ms: number): string {
@@ -14,7 +18,7 @@ export function formatSeconds(ms: number): string {
 }
 
 export function formatTokens(count: number): string {
-  return count.toLocaleString("en-US");
+  return count.toLocaleString();
 }
 
 export function displayPath(path: string, cwd: string): string {

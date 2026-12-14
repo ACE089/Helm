@@ -48,6 +48,23 @@ pub fn build_child_env(
     env
 }
 
+pub(crate) const CLAUDE_ROOT_VAR: &str = "CLAUDE_CONFIG_DIR";
+
+// Keeps the CLI on the same configuration root Helm reads and writes: a login-shell value
+// can never redirect it, and an explicit Guard `unset` rule still wins.
+pub(crate) fn pin_claude_root(
+    env: &mut HashMap<String, String>,
+    root: &Path,
+    default_root: &Path,
+    guard: Option<&GuardCliEnv>,
+) {
+    env.remove(CLAUDE_ROOT_VAR);
+    let blocked = guard.is_some_and(|guard| is_unset(CLAUDE_ROOT_VAR, guard));
+    if root != default_root && !blocked {
+        env.insert(CLAUDE_ROOT_VAR.to_string(), root.to_string_lossy().into_owned());
+    }
+}
+
 fn is_unset(key: &str, guard: &GuardCliEnv) -> bool {
     guard.unset.iter().any(|name| name == key)
         || guard.unset_prefixes.iter().any(|prefix| key.starts_with(prefix))
@@ -100,7 +117,7 @@ pub fn effective_claude_bin(guard_reported: &str) -> String {
     guard_reported.to_string()
 }
 
-fn require_guard_proxy(env: &HashMap<String, String>) -> std::io::Result<()> {
+pub(crate) fn require_guard_proxy(env: &HashMap<String, String>) -> std::io::Result<()> {
     let set = |key: &str| env.get(key).is_some_and(|value| !value.trim().is_empty());
     if set("HTTPS_PROXY") && set("HTTP_PROXY") {
         Ok(())
@@ -112,21 +129,56 @@ fn require_guard_proxy(env: &HashMap<String, String>) -> std::io::Result<()> {
     }
 }
 
+pub(crate) enum CliEnvironment<'a> {
+    Guarded(&'a HashMap<String, String>),
+    Local(&'a HashMap<String, String>),
+}
+
+impl CliEnvironment<'_> {
+    pub(crate) fn command(
+        &self,
+        claude_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+    ) -> std::io::Result<Command> {
+        let env = match self {
+            Self::Guarded(env) => {
+                require_guard_proxy(env)?;
+                env
+            }
+            Self::Local(env) => env,
+        };
+        let mut command = Command::new(claude_bin);
+        command
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .envs(env.iter().filter(|(key, _)| key.as_str() != "CLAUDE_HELM_CLI"))
+            .kill_on_drop(true);
+        Ok(command)
+    }
+
+    pub(crate) fn spawn(
+        &self,
+        claude_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+    ) -> std::io::Result<Child> {
+        self.command(claude_bin, args, cwd)?
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+    }
+}
+
 pub fn cli_command(
     claude_bin: &Path,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> std::io::Result<Command> {
-    require_guard_proxy(env)?;
-    let mut command = Command::new(claude_bin);
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env_clear()
-        .envs(env)
-        .kill_on_drop(true);
-    Ok(command)
+    CliEnvironment::Guarded(env).command(claude_bin, args, cwd)
 }
 
 pub fn spawn_cli(
@@ -135,11 +187,7 @@ pub fn spawn_cli(
     cwd: &Path,
     env: &HashMap<String, String>,
 ) -> std::io::Result<Child> {
-    cli_command(claude_bin, args, cwd, env)?
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    CliEnvironment::Guarded(env).spawn(claude_bin, args, cwd)
 }
 
 #[cfg(test)]
@@ -234,5 +282,26 @@ mod tests {
         let output = format!("motd noise\n{LOGIN_PATH_START}/a:/b{LOGIN_PATH_END}trailing");
         assert_eq!(parse_login_path(&output).as_deref(), Some("/a:/b"));
         assert_eq!(parse_login_path("no markers"), None);
+    }
+
+    #[test]
+    fn config_root_is_pinned_over_login_values_unless_guard_unsets_it() {
+        let default = Path::new("/Users/tester/.claude");
+        let custom = Path::new("/Volumes/cfg dir/claude");
+        let mut env: HashMap<String, String> = [("CLAUDE_CONFIG_DIR", "/elsewhere"), ("HOME", "/Users/tester")]
+            .into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+
+        pin_claude_root(&mut env, default, default, None);
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
+
+        env.insert("CLAUDE_CONFIG_DIR".into(), "/elsewhere".into());
+        pin_claude_root(&mut env, custom, default, None);
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/Volumes/cfg dir/claude");
+
+        let blocking = GuardCliEnv { unset: vec!["CLAUDE_CONFIG_DIR".into()], ..GuardCliEnv::default() };
+        pin_claude_root(&mut env, custom, default, Some(&blocking));
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
+        pin_claude_root(&mut env, custom, default, Some(&GuardCliEnv::default()));
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/Volumes/cfg dir/claude");
     }
 }

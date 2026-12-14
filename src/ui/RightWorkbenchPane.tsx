@@ -102,7 +102,8 @@ export function RightWorkbenchPane({
 }) {
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const guard = useApp((state) => state.guard);
-  const leaseRemaining = useLeaseRemaining(guard);
+  const guardEnabled = useApp((state) => state.guardEnabled === true);
+  const leaseRemaining = useLeaseRemaining(guard, fullscreen && guardEnabled && !isAcp(tab.harness));
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanelWidth = useApp((state) => state.workspace.rightPanelWidth);
@@ -374,7 +375,7 @@ export function RightWorkbenchPane({
         {fullscreen ? (
           <div className="flex min-w-0 max-w-[60%] shrink-0 items-center gap-2">
             {isAcp(tab.harness) ? <span className="min-w-0 truncate px-2 py-0.5 text-[11px] text-muted">{harnessLabel(tab.harness)} {tab.chat.acp?.agentVersion ?? ""}</span>
-              : <GuardPill guard={guard} leaseRemaining={leaseRemaining} />}
+              : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}
             <button
               type="button"
               onClick={() => autoFullscreen ? toggleRightPanel(tab.id) : setRightPanelFullscreen(false, tab.id)}
@@ -408,7 +409,7 @@ export function RightWorkbenchPane({
           </div>
         )}
 
-        {fullscreen && !isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
+        {fullscreen && guardEnabled && !isAcp(tab.harness) && <LeaseLine guard={guard} leaseRemaining={leaseRemaining} />}
       </div>
 
       {/* Body */}

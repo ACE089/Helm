@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { isImeComposing } from "./ime";
-import { useApp, type TabState } from "../app-store";
+import { canLaunchClaude, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import type {
   GitFileDiff,
@@ -1176,11 +1176,11 @@ function FileChangeRow({
 }
 
 export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }: ReviewPaneProps) {
-  const guard = useApp((s) => s.guard);
+  const unavailableReason = useApp(claudeUnavailableReason);
   const reviewListWidth = useApp((s) => s.workspace.reviewListWidth);
   const reviewViewMode = useApp((s) => s.settings.reviewViewMode);
   const reviewRevealRequest = useApp((s) => taskReveal ?? s.rightPanels[tab.id]?.reviewRevealRequest ?? null);
-  const canLaunch = Boolean(guard?.canLaunch);
+  const canLaunch = useApp(canLaunchClaude);
   const {
     showToast,
     setReviewListWidth,
@@ -2121,14 +2121,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const requestCwd = tab.cwd;
     if (!requestCwd || checkedFiles.length === 0 || busyRepo === repo.relPath) return;
 
-    const latestGuard = useApp.getState().guard;
-    if (!latestGuard?.canLaunch) {
-      showToast(
-        latestGuard?.reachable
-          ? "Guard 闸门未开放，无法生成提交信息"
-          : "ClaudeGuard 未连接，无法生成提交信息",
-        "warn",
-      );
+    const latest = useApp.getState();
+    if (!canLaunchClaude(latest)) {
+      showToast(claudeUnavailableReason(latest), "warn");
       return;
     }
 
@@ -2428,9 +2423,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   : checkedCount === 0
                     ? "请先勾选至少一个变更文件"
                     : !canLaunch
-                      ? guard?.reachable
-                        ? "ClaudeGuard 闸门未开放，暂不可用"
-                        : "ClaudeGuard 未连接，暂不可用"
+                      ? unavailableReason
                       : "使用临时后台会话根据已选变更生成提交信息";
               const textareaRows = Math.min(5, Math.max(2, commitMsg.split("\n").length));
               const allVisibleChecked =

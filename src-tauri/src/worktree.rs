@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 
-use crate::git_ops::{discover_repositories, run_git, DiscoveredRepo, GitError, GitOutput};
+use crate::git_ops::{discover_repositories, preferred_remote, run_git, DiscoveredRepo, GitError, GitOutput};
 
 const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const WORKTREE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -251,13 +251,14 @@ async fn repo_info(git_bin: &Path, repo: DiscoveredRepo) -> WorktreeRepoInfo {
     let remote_branches = sorted_ref_list(&remote_res, true);
     let local_branches = sorted_ref_list(&local_res, false);
 
-    let head_res = run_git(
-        git_bin,
-        &repo.abs_path,
-        &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"],
-        QUERY_TIMEOUT,
-    )
-    .await;
+    let branch_name = if current_branch == "HEAD (detached)" { "" } else { current_branch.as_str() };
+    let head_res = match preferred_remote(git_bin, &repo.abs_path, branch_name, false).await {
+        Some(remote) => {
+            let head_ref = format!("refs/remotes/{remote}/HEAD");
+            run_git(git_bin, &repo.abs_path, &["symbolic-ref", "--quiet", &head_ref], QUERY_TIMEOUT).await
+        }
+        None => GitOutput { stdout: Vec::new(), stderr: String::new(), exit_code: 1 },
+    };
     let default_base = if head_res.exit_code == 0 {
         let base = head_res.stdout_lossy();
         let base = base.trim().to_string();
@@ -1242,5 +1243,32 @@ mod tests {
         let c = list_candidates(Path::new("git"), &multi.path).await.unwrap();
         assert!(!c.single_repo);
         assert_eq!(c.shared_entries, vec!["AGENTS.md".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn default_base_comes_from_the_branch_remote_not_a_hardcoded_origin() {
+        let remotes = TempDir::new("wt-custom-remote-bare");
+        let ws = TempDir::new("wt-custom-remote");
+        let repo = &ws.path;
+        git_sync_cmd(repo, &["init", "-b", "main"]);
+        git_sync_cmd(repo, &["config", "user.name", "Test User"]);
+        git_sync_cmd(repo, &["config", "user.email", "test@example.com"]);
+        fs::write(repo.join("a.txt"), "a").unwrap();
+        git_sync_cmd(repo, &["add", "a.txt"]);
+        git_sync_cmd(repo, &["commit", "-m", "init"]);
+        let bare = remotes.path.join("up.git");
+        git_sync_cmd(&remotes.path, &["init", "--bare", "-b", "main", bare.to_str().unwrap()]);
+        git_sync_cmd(repo, &["remote", "add", "upstream", bare.to_str().unwrap()]);
+        git_sync_cmd(repo, &["push", "-u", "upstream", "main"]);
+        git_sync_cmd(repo, &["fetch", "upstream"]);
+        git_sync_cmd(repo, &["symbolic-ref", "refs/remotes/upstream/HEAD", "refs/remotes/upstream/main"]);
+
+        let candidates = list_candidates(Path::new("git"), repo).await.unwrap();
+        assert_eq!(candidates.repos[0].default_base.as_deref(), Some("refs/remotes/upstream/main"));
+
+        git_sync_cmd(repo, &["remote", "add", "mirror", bare.to_str().unwrap()]);
+        git_sync_cmd(repo, &["config", "--unset", "branch.main.remote"]);
+        let ambiguous = list_candidates(Path::new("git"), repo).await.unwrap();
+        assert_eq!(ambiguous.repos[0].default_base, None);
     }
 }

@@ -30,31 +30,57 @@ use std::time::Duration;
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager, RunEvent};
-use tokio::sync::OnceCell;
+use tokio::sync::{Notify, OnceCell, RwLock};
 
 use commands::AppState;
-use guard::{fetch_status, GuardClient};
+use guard::GuardClient;
 use protocol::SessionEvent;
 use session::{EventSink, SessionManager};
 
 const GUARD_POLL_INTERVAL: Duration = Duration::from_secs(3);
 
+pub(crate) fn resolve_claude_root(
+    value: Option<&std::ffi::OsStr>,
+    home: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    match value.filter(|value| !value.is_empty()) {
+        None => Ok(home.join(".claude")),
+        Some(value) => {
+            let path = std::path::PathBuf::from(value);
+            if path.is_absolute() {
+                Ok(path)
+            } else {
+                Err("CLAUDE_CONFIG_DIR 必须是绝对路径，请修正后重新打开 Helm".to_string())
+            }
+        }
+    }
+}
+
+pub(crate) fn claude_root() -> std::path::PathBuf {
+    let home = dirs::home_dir().unwrap_or_default();
+    resolve_claude_root(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(), &home)
+        .unwrap_or_else(|_| home.join(".claude"))
+}
+
 fn projects_root() -> std::path::PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".claude/projects")
+    claude_root().join("projects")
 }
 
 fn spawn_guard_poller(app: AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut last = None;
+        let state = app.state::<AppState>();
         loop {
-            let guard = app.state::<AppState>().guard.clone();
-            let status = fetch_status(&guard).await;
-            *app.state::<AppState>().status.lock().unwrap() = Some(status.clone());
-            if last.as_ref() != Some(&status) {
-                let _ = app.emit("guard-status", &status);
+            if let Some(status) = commands::poll_guard(&state, &app, &mut last).await {
                 last = Some(status);
+                tokio::select! {
+                    _ = state.claude_mode_changed.notified() => {}
+                    _ = tokio::time::sleep(GUARD_POLL_INTERVAL) => {}
+                }
+            } else {
+                last = None;
+                state.claude_mode_changed.notified().await;
             }
-            tokio::time::sleep(GUARD_POLL_INTERVAL).await;
         }
     });
 }
@@ -69,11 +95,18 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            let home = dirs::home_dir().unwrap_or_default();
+            resolve_claude_root(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(), &home)?;
             let handle = app.handle().clone();
             let sink: EventSink = Arc::new(move |tab_id: &str, event: SessionEvent| {
                 let _ = handle.emit("session-event", json!({ "tabId": tab_id, "event": event }));
             });
+            let claude_mode_path = app.path().app_data_dir()?.join("claude-mode.json");
+            let claude_mode = commands::read_claude_mode(&claude_mode_path);
             let state = AppState {
+                claude_mode_path,
+                claude_mode: RwLock::new(claude_mode),
+                claude_mode_changed: Notify::new(),
                 guard: GuardClient::new(),
                 sessions: SessionManager::new(sink.clone()),
                 acp: acp::AcpManager::new(sink),
@@ -110,8 +143,11 @@ pub fn run() {
         terminal::terminal_resize,
         terminal::terminal_close,
         commands::guard_status,
+        commands::claude_login_terminal,
+        commands::local_claude_bin,
+        commands::set_claude_guard_enabled,
+        commands::init_claude_mode,
         commands::open_guard_app,
-        commands::guard_login_terminal,
         commands::cli_auth_status,
         commands::cli_version,
         commands::router_workspace_default,
@@ -192,8 +228,11 @@ pub fn run() {
         terminal::terminal_resize,
         terminal::terminal_close,
         commands::guard_status,
+        commands::claude_login_terminal,
+        commands::local_claude_bin,
+        commands::set_claude_guard_enabled,
+        commands::init_claude_mode,
         commands::open_guard_app,
-        commands::guard_login_terminal,
         commands::cli_auth_status,
         commands::cli_version,
         commands::router_workspace_default,
@@ -271,4 +310,26 @@ pub fn run() {
             handle.state::<AppState>().acp.stop_all();
         }
     });
+}
+
+#[cfg(test)]
+mod claude_root_tests {
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    use super::resolve_claude_root;
+
+    #[test]
+    fn the_config_root_is_absolute_nonempty_or_the_default() {
+        let home = Path::new("/Users/tester");
+        let default = home.join(".claude");
+        assert_eq!(resolve_claude_root(None, home).unwrap(), default);
+        assert_eq!(resolve_claude_root(Some(OsStr::new("")), home).unwrap(), default);
+        assert_eq!(
+            resolve_claude_root(Some(OsStr::new("/Volumes/cfg dir")), home).unwrap(),
+            Path::new("/Volumes/cfg dir")
+        );
+        assert!(resolve_claude_root(Some(OsStr::new("relative/dir")), home).is_err());
+        assert!(resolve_claude_root(Some(OsStr::new("~/.claude")), home).is_err());
+    }
 }

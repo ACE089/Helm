@@ -400,6 +400,8 @@ describe("generateCommitMessage ephemeral btw session", () => {
     activeBridge = createMockBridge("default");
     useApp.setState({
       guard: null,
+      guardEnabled: null,
+      localClaudeBin: undefined,
       tabs: {},
       sideChats: {},
       rightPanels: {},
@@ -410,20 +412,25 @@ describe("generateCommitMessage ephemeral btw session", () => {
   });
 
   it("refuses cleanly when Guard cannot launch", async () => {
+    vi.stubGlobal("navigator", { language: "zh-CN" });
     const spy = makeSpyBridge(() => undefined);
     activeBridge = spy.spyBridge;
     useApp.setState({ guard: { ...OPEN_GUARD, gateOpen: false, canLaunch: false, reason: "gate closed" } });
 
-    await expect(
-      useApp.getState().generateCommitMessage({
-        cwd: "/repo",
-        prompt: "diff",
-      }),
-    ).rejects.toThrow(/Guard 闸门未开放/);
+    try {
+      await expect(
+        useApp.getState().generateCommitMessage({
+          cwd: "/repo",
+          prompt: "diff",
+        }),
+      ).rejects.toThrow(/Guard 闸门未开放/);
+    } finally {
+      vi.unstubAllGlobals();
+    }
     expect(spy.startedArgs).toHaveLength(0);
   });
 
-  it("runs a hidden ephemeral session, auto-denies tools, normalizes output, and cleans up process & session", async () => {
+  it.each([true, false])("runs and cleans up commit generation with Guard enabled=%s", async (guardEnabled) => {
     const spy = makeSpyBridge((tabId, _text, emit) => {
       queueMicrotask(() => {
         emit({
@@ -476,7 +483,11 @@ describe("generateCommitMessage ephemeral btw session", () => {
       });
     });
     activeBridge = spy.spyBridge;
-    useApp.setState({ guard: OPEN_GUARD, tabs: {}, sideChats: {}, rightPanels: {}, sessions: [] });
+    useApp.setState({
+      guardEnabled, guard: guardEnabled ? OPEN_GUARD : null,
+      localClaudeBin: guardEnabled ? undefined : "/opt/example/bin/claude",
+      tabs: {}, sideChats: {}, rightPanels: {}, sessions: [],
+    });
 
     const msg = await useApp.getState().generateCommitMessage({
       cwd: "/repo",

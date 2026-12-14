@@ -50,6 +50,15 @@ const HARNESS_CATALOG_KEY = "claude-helm.harness-catalog";
 const ACP_DEFAULTS_KEY = "claude-helm.acp-defaults";
 const ACP_MODEL_THOUGHTS_KEY = "claude-helm.acp-model-thoughts";
 
+export function hasExistingHelmPreferences(): boolean {
+  try {
+    return Object.keys(localStorage).some((key) => key.startsWith("claude-helm.") || key.startsWith("helm."));
+  } catch {
+    // Inaccessible storage cannot safely distinguish an upgrade from a clean install.
+    return true;
+  }
+}
+
 export interface HarnessCatalogEntry {
   configOptions: AcpConfigOption[];
   modelCapabilities?: HarnessModelCapability[];
@@ -62,11 +71,15 @@ export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>>;
 export type AcpDefaults = Partial<Record<HarnessId, Record<string, string>>>;
 export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>>;
 
-export function loadRecentHarness(): HarnessId {
+export function savedRecentHarness(): HarnessId | null {
   try {
     const id = localStorage.getItem(RECENT_HARNESS_KEY);
-    return id === "antigravity" || id === "codex" ? id : "claude";
+    return id === "claude" || id === "antigravity" || id === "codex" ? id : null;
   } catch { return "claude"; }
+}
+
+export function loadRecentHarness(): HarnessId {
+  return savedRecentHarness() ?? "claude";
 }
 
 export function saveRecentHarness(harness: HarnessId): void {

@@ -1281,13 +1281,12 @@ function CompletedRow({
         {unread && <span className="shrink-0 text-xs text-blue">未读</span>}
         {compact && <span className="truncate text-xs text-muted">{meta}</span>}
         <time className="ml-auto shrink-0 text-xs tabular-nums text-muted" title={date.toLocaleString()}>
-          {date.toLocaleString("zh-CN", {
+          {date.toLocaleString(undefined, {
             year: "numeric",
             month: "2-digit",
             day: "2-digit",
             hour: "2-digit",
             minute: "2-digit",
-            hour12: false,
           })}
         </time>
       </div>

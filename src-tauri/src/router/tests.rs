@@ -354,6 +354,12 @@ async fn codex_dynamic_tools_are_bound_to_user_turns_and_resume() {
 
 #[tokio::test]
 async fn claude_and_antigravity_use_verified_local_mcp_process() {
+    // The local MCP socket is bound once per process, so run both modes in series.
+    exercise_router_mcp(true).await;
+    exercise_router_mcp(false).await;
+}
+
+async fn exercise_router_mcp(guarded: bool) {
     let mut fixture = Fixture::new();
     let cwd = fixture.workspace();
     let claude_tab = tab();
@@ -384,18 +390,21 @@ async fn claude_and_antigravity_use_verified_local_mcp_process() {
         session_name: None,
         pin_effort: false,
     };
-    let env: HashMap<_, _> = [
+    let mut env = HashMap::from([
         ("PATH".into(), std::env::var("PATH").unwrap()),
-        ("HTTP_PROXY".into(), "http://127.0.0.1:1".into()),
-        ("HTTPS_PROXY".into(), "http://127.0.0.1:1".into()),
         ("HELM_ROUTER_STDIO_TEST".into(), "1".into()),
-    ]
-    .into_iter()
-    .collect();
+    ]);
+    let environment = if guarded {
+        env.insert("HTTP_PROXY".into(), "http://127.0.0.1:1".into());
+        env.insert("HTTPS_PROXY".into(), "http://127.0.0.1:1".into());
+        crate::cli_env::CliEnvironment::Guarded(&env)
+    } else {
+        crate::cli_env::CliEnvironment::Local(&env)
+    };
     claude
         .start_with_router(
             args_claude,
-            &env,
+            environment,
             &script("mock-claude.mjs"),
             Some(router.clone()),
         )

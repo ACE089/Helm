@@ -80,9 +80,12 @@ export function createTauriBridge(): Bridge {
     harnessModels: (harness) => invoke("harness_models", { harness }),
     harnessUsage: (harness) => invoke("harness_usage", { harness }),
     acpDeleteSessions: (harness, sessionIds) => invoke("acp_delete_sessions", { harness, sessionIds }),
+    initClaudeMode: (existingInstall) => invoke("init_claude_mode", { existingInstall }),
+    setClaudeGuardEnabled: (enabled) => invoke("set_claude_guard_enabled", { enabled }),
+    localClaudeBin: () => invoke("local_claude_bin"),
     guardStatus: () => invoke<GuardStatus>("guard_status"),
     openGuardApp: () => invoke("open_guard_app"),
-    guardLoginTerminal: (cwd) => invoke("guard_login_terminal", { cwd }),
+    claudeLoginTerminal: (cwd) => invoke("claude_login_terminal", { cwd }),
     cliAuthStatus: (cwd) => invoke<AuthStatus>("cli_auth_status", { cwd }),
     cliVersion: (cwd) => invoke<string | null>("cli_version", { cwd }),
     startSession: (args: StartSessionArgs) =>

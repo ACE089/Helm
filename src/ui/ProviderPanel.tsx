@@ -187,6 +187,7 @@ function ProfileForm({
   onSaved: (id: string) => void;
   onApplied: (warnings: string[]) => void;
 }) {
+  const guardEnabled = useApp((s) => s.guardEnabled === true);
   const provider = useApp((s) => s.provider);
   const { saveProfile, deleteProfile, applyProvider } = useApp.getState();
   const [fields, setFields] = useState<FormFields>(() => fieldsOf(profile));
@@ -490,7 +491,7 @@ function ProfileForm({
           默认思考强度留空时，可在输入框按会话自由切换；设置后写入 CLAUDE_CODE_EFFORT_LEVEL 并全局覆盖会话选择。
         </p>
       </div>
-      <div className="flex flex-col gap-1">
+      {guardEnabled && <div className="flex flex-col gap-1">
         <span className="text-[12.5px] text-muted">路由</span>
         {loopback ? (
           <span className="text-[12.5px] text-muted">本机地址，不经过 ClaudeGuard</span>
@@ -519,7 +520,7 @@ function ProfileForm({
             {fields.route === "residential" ? "与 Claude 流量走同一出口，消耗家宽流量" : "由 ClaudeGuard 网关直连，不经家宽；闸门仍需开放"}
           </span>
         )}
-      </div>
+      </div>}
       {active && provider && (
         <div className="flex flex-col gap-2">
           <span className="text-[12.5px] text-muted">已写入的配置</span>
@@ -575,7 +576,7 @@ function ProfileForm({
             <span key={w} className="text-[12.5px] text-warn">{w}</span>
           ))}
           <p className="text-[12.5px] text-muted">
-            写入 ~/.claude/settings.json（全局设置，终端里的 claude 也会使用该配置）。将结束 {liveCount} 个运行中的进程，会话保留。
+            写入当前 Claude 配置目录下的 settings.json（使用同一配置目录的终端里的 claude 也会使用该配置）。将结束 {liveCount} 个运行中的进程，会话保留。
           </p>
           <div className="flex justify-end gap-2">
             <button type="button" disabled={busy} onClick={() => setPreview(null)} className="rounded-md border border-line px-3 py-1.5 text-[13px]">
@@ -744,7 +745,7 @@ export function ProviderPanel() {
             </div>
           )}
           {sel === "official" && !applied && (
-            <p className="text-[13px] text-muted">当前使用 claude.ai 登录，~/.claude/settings.json 中没有自配置模型的内容。</p>
+            <p className="text-[13px] text-muted">当前使用 claude.ai 登录，当前 Claude 配置目录下的 settings.json 中没有自配置模型的内容。</p>
           )}
           {(sel === "new" || selProfile) && (
             <ProfileForm

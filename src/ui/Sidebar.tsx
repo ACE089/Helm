@@ -120,7 +120,7 @@ function StatusIndicator({ status }: { status: EntryStatus }) {
   return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-transparent" />;
 }
 
-function ProviderFooterRow({ guardText, guardDot }: { guardText: string; guardDot: string }) {
+function ProviderFooterRow({ guardText, guardDot }: { guardText: string | null; guardDot: string }) {
   const provider = useApp((state) => state.provider);
   const { openProvider } = useApp.getState();
   const active = provider?.activeProfileId
@@ -136,9 +136,11 @@ function ProviderFooterRow({ guardText, guardDot }: { guardText: string; guardDo
         <IconHarnessClaude size={14} className="shrink-0" />
         <span className="shrink-0">Claude</span>
         <span className="truncate">· {active?.name ?? "官方登录"}</span>
-        <span className="shrink-0">·</span>
-        <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${guardDot}`} />
-        <span className="truncate">{guardText}</span>
+        {guardText && <>
+          <span className="shrink-0">·</span>
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${guardDot}`} />
+          <span className="truncate">{guardText}</span>
+        </>}
       </button>
       {active && (
         <button
@@ -410,6 +412,7 @@ export function Sidebar() {
   const codexStatus = useApp((state) => state.harnessStatuses.codex);
   const antigravityStatus = useApp((state) => state.harnessStatuses.antigravity);
   const guard = useApp((state) => state.guard);
+  const guardEnabled = useApp((state) => state.guardEnabled === true);
   const recentProjects = useApp((state) => state.recentProjects);
   const workspace = useApp((state) => state.workspace);
   const {
@@ -983,10 +986,12 @@ export function Sidebar() {
     ? "检查中"
     : !guard.reachable
       ? "ClaudeGuard 未运行"
-      : guard.gateOpen
-        ? `已放行 · ${guard.exitCountry ?? "--"}`
-        : "闸门关闭";
-  const guardDot = !guard || !guard.reachable ? "bg-muted" : guard.gateOpen ? "bg-ok" : "bg-danger";
+      : guard.gateOpen && !guard.canLaunch
+        ? "需处理"
+        : guard.gateOpen
+          ? `已放行 · ${guard.exitCountry ?? "--"}`
+          : "闸门关闭";
+  const guardDot = !guard || !guard.reachable ? "bg-muted" : guard.gateOpen && !guard.canLaunch ? "bg-warn" : guard.gateOpen ? "bg-ok" : "bg-danger";
 
   const renderSessionList = (entries: Entry[], scopeKey: string) => {
     const isDraggingThisScope = dragState?.kind === "session" && dragState.scopeKey === scopeKey;
@@ -2016,7 +2021,7 @@ export function Sidebar() {
 
       {/* Bottom footer */}
       <div className="flex flex-col gap-0.5 border-t border-line/60 px-2 py-2">
-        <ProviderFooterRow guardText={guardText} guardDot={guardDot} />
+        <ProviderFooterRow guardText={guardEnabled ? guardText : null} guardDot={guardDot} />
         <button type="button" onClick={() => setSettingsOpen(true, "codex")} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left sidebar-caption text-muted transition-colors hover:bg-hover hover:text-ink">
           <IconHarnessCodex size={14} />
           <span>Codex</span>

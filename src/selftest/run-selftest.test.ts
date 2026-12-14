@@ -43,6 +43,7 @@ beforeAll(async () => {
     installed = true;
   });
   await useApp.getState().boot();
+  useApp.setState({ harnessStatuses: { antigravity: { id: "antigravity", label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" } } });
 });
 
 afterAll(() => {

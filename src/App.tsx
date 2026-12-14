@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { applyTypography } from "./typography";
 import { TaskCenter } from "./ui/TaskCenter";
 import { bridge } from "./bridge";
-import { useApp, type TabState } from "./app-store";
+import { canLaunchClaude, useApp, type TabState } from "./app-store";
 import { isAcp } from "./harness";
 import { AuthCard } from "./ui/AuthCard";
 import { BackgroundTasks } from "./ui/BackgroundTasks";
@@ -204,7 +204,7 @@ function ChatPane({
   draggingFiles: boolean;
 }) {
   const authLoggedIn = useApp((state) => state.authLoggedIn);
-  const canLaunch = useApp((state) => state.guard?.canLaunch === true);
+  const canLaunch = useApp(canLaunchClaude);
   const providerApplied = useApp((state) => state.provider?.activeProfileId != null);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
   const storedWidth = useApp((state) => state.workspace.rightPanelWidth);
