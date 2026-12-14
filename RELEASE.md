@@ -31,7 +31,7 @@
    git fsck --full
    ```
 
-   提交者必须只有 `Helm Maintainers <maintainers@helm.invalid>`。不要把旧历史合并进来。
+   提交者必须只有 `ACE089 <149578538+ACE089@users.noreply.github.com>`。不要把旧历史合并进来。
 
 3. 已跟踪文件中没有运行时数据（配置、令牌、快照、日志、密钥）：
 

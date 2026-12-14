@@ -6,7 +6,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-EXPECTED_IDENTITY='Helm Maintainers <maintainers@helm.invalid>'
+EXPECTED_IDENTITY='ACE089 <149578538+ACE089@users.noreply.github.com>'
 SENSITIVE_PATH_RE='(^|/)(config\.json|config[^/]*\.ya?ml|nodes\.json|events\.json|session\.token|profiles\.json|applied\.json|host-settings\.json|settings\.local\.json|Script\.js|clash-verge\.yaml|verge\.yaml|\.env(\..*)?)$|\.(pem|p12|key|token|pid|sock|log)$|(^|/)(isolated-core|kernel|browser-profile|launchers)/'
 PRIVATE_KEY_RE='^[[:space:]]*-----BEGIN [A-Z0-9 ]*PRIVATE [K]EY-----[[:space:]]*$'
 
