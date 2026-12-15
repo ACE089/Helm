@@ -16,10 +16,13 @@ import {
   type UiMode,
 } from "../bridge";
 import { t } from "../locale";
-import { acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
+import { rejectsImages, acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import {
   ACP_TURBO_MODE,
   HARNESSES,
+  hasCapability,
+  isPluginId,
+  supportsCompact,
   acpOptionValueDescription,
   acpOptionValueLabel,
   harnessLabel,
@@ -63,9 +66,7 @@ import {
   IconChevronRight,
   IconCopy,
   IconFile,
-  IconHarnessClaude,
-  IconHarnessCodex,
-  IconHarnessAntigravity,
+  HarnessIcon,
   IconImage,
   IconPaperclip,
   IconPencil,
@@ -1075,6 +1076,10 @@ export function Composer({
   const model = models.find((item) => item.value === activeModelValue) ?? models[0];
   const effortLevels = model?.supportedEffortLevels ?? [];
   const acpTab = isAcp(tab.harness);
+  const allowSide = hasCapability(tab.harness, "chat.side");
+  const allowFiles = hasCapability(tab.harness, "chat.files");
+  const allowUploads = allowFiles || !rejectsImages(tab);
+  const allowCompact = supportsCompact(tab.harness, tab.chat.acp?.commands);
   const commands = useMemo(() => acpTab ? tab.chat.acp?.commands ?? [] : init?.commands ?? [], [acpTab, tab.chat.acp?.commands, init]);
   const acpCatalogEntry = harnessCatalog[tab.harness];
   const effectiveAcp = useMemo(
@@ -1100,7 +1105,8 @@ export function Composer({
     ],
   );
   const acpOptions = effectiveAcp.options;
-  const selectOptions = acpOptions.filter((option) => !option.type || option.type === "select");
+  const selectOptions = acpOptions.filter(option => (!option.type || option.type === "select") &&
+    ((option.category ?? option.id) !== "model" || hasCapability(tab.harness, "model.switch")));
   const modeOption = tab.harness === "codex" && !tab.live ? codexMode : findAcpConfigOption(selectOptions, "mode");
   const otherOptions = selectOptions.filter((option) => (option.category ?? option.id) !== "mode").sort((a, b) => {
     const priority = (option: AcpConfigOption) => ({ model: 0, thought_level: 1 } as Record<string, number>)[option.category ?? option.id] ?? 2;
@@ -1213,7 +1219,7 @@ export function Composer({
 
   // Fetch project files for @ autocomplete
   useEffect(() => {
-    if (!trigger || trigger.kind !== "at" || !tab.cwd) {
+    if (!allowFiles || !trigger || trigger.kind !== "at" || !tab.cwd) {
       setProjectFiles([]);
       return;
     }
@@ -1232,10 +1238,10 @@ export function Composer({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [trigger, tab.cwd]);
+  }, [trigger, tab.cwd, allowFiles]);
 
   const atSuggestions = useMemo<AtSuggestion[]>(() => {
-    if (!trigger || trigger.kind !== "at") return [];
+    if (!allowFiles || !trigger || trigger.kind !== "at") return [];
     const q = trigger.query.trim().toLowerCase();
     const matchedAttachments: AtSuggestion[] = tab.attachments
       .filter((att) => {
@@ -1260,7 +1266,7 @@ export function Composer({
     }));
 
     return [...matchedAttachments, ...matchedFiles];
-  }, [trigger, tab.attachments, projectFiles]);
+  }, [trigger, tab.attachments, projectFiles, allowFiles]);
 
   const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
     if (!trigger || trigger.kind !== "slash") return [];
@@ -1270,12 +1276,16 @@ export function Composer({
 
     const addEntry = (entry: SlashSuggestion) => {
       const normalized = entry.name.replace(/^\//, "");
-      if (!normalized || seen.has(normalized)) return;
+      if (!normalized || seen.has(normalized) || (normalized === "btw" && !allowSide) ||
+          (normalized === "compact" && !allowCompact)) return;
       seen.add(normalized);
       all.push({ ...entry, name: normalized });
     };
 
-    addEntry({
+    if (acpTab && allowCompact && tab.chat.sessionId) addEntry({
+      key: "builtin:compact", name: "compact", description: "压缩当前会话的上下文", badge: "命令",
+    });
+    if (allowSide) addEntry({
       key: "builtin:btw",
       name: "btw",
       description: "侧边聊天 · 不污染主上下文",
@@ -1315,7 +1325,7 @@ export function Composer({
     });
 
     return filtered.slice(0, 14);
-  }, [trigger, extensions, commands, acpTab]);
+  }, [trigger, extensions, commands, acpTab, allowSide, allowCompact, tab.chat.sessionId]);
 
   const activeSuggestionCount =
     trigger?.kind === "at"
@@ -1622,7 +1632,7 @@ export function Composer({
   }, [addFilePaths]);
 
   const isBtwDraft = /^\/btw(?:\s|$)/.test(tab.draft.trim());
-  const imagesUnsupported = acpTab && tab.chat.acp?.supportsImages === false && tab.images.length > 0;
+  const imagesUnsupported = rejectsImages(tab) && tab.images.length > 0;
   const submitMode = imagesUnsupported ? "images_unsupported" : resolveComposerSubmitMode({
     running,
     blocked,
@@ -1947,10 +1957,12 @@ export function Composer({
             <button
               type="button"
               disabled={detectingHarnesses}
-              onClick={() => void useApp.getState().refreshEnvironments()}
+              onClick={() => isPluginId(tab.harness)
+                ? useApp.getState().setSettingsOpen(true, "harness-plugins")
+                : void useApp.getState().refreshEnvironments()}
               className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-60"
             >
-              {detectingHarnesses ? t("rescanning") : t("rescan")}
+              {isPluginId(tab.harness) ? "管理插件" : detectingHarnesses ? t("rescanning") : t("rescan")}
             </button>
           ) : claudeAction === "open-guard" ? (
             <button
@@ -2313,7 +2325,7 @@ export function Composer({
           {/* Left Controls */}
           <div className="-ml-1.5 flex min-w-0 items-center gap-0.5">
             {/* Single circular + button */}
-            <div ref={plusRootRef} className="relative shrink-0">
+            <div ref={plusRootRef} hidden={acpTab && !allowUploads && !allowSide} className="relative shrink-0">
               <button
                 type="button"
                 title="添加"
@@ -2342,7 +2354,7 @@ export function Composer({
                 <div className="popover-panel absolute bottom-full left-0 z-30 mb-2 w-[290px] p-1.5">
                   {plusView === "root" && (
                     <div className="flex flex-col gap-0.5">
-                      <button
+                      {allowUploads && <button
                         type="button"
                         onClick={() => void handlePickFiles()}
                         className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
@@ -2350,9 +2362,9 @@ export function Composer({
                         <IconPaperclip size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
                           <div className="text-ui font-medium text-ink">文件</div>
-                          <div className="text-ui-xs text-muted">上传文件或图片</div>
+                          <div className="text-ui-xs text-muted">{allowFiles ? rejectsImages(tab) ? "上传文件" : "上传文件或图片" : "上传图片"}</div>
                         </div>
-                      </button>
+                      </button>}
 
                       {!acpTab && <>
                       <button
@@ -2419,7 +2431,7 @@ export function Composer({
                       </button>
                       </>}
 
-                      <button
+                      {allowSide && <button
                         type="button"
                         onClick={() => {
                           openSideChat(tab.id);
@@ -2432,7 +2444,7 @@ export function Composer({
                           <div className="text-ui font-medium text-ink">侧边聊天</div>
                           <div className="text-ui-xs text-muted">/btw 不污染主上下文</div>
                         </div>
-                      </button>
+                      </button>}
                     </div>
                   )}
 
@@ -2578,16 +2590,16 @@ export function Composer({
 
             {isUntouchedNewChat(tab) ? (
               <PillMenu
-                icon={tab.harness === "codex" ? <IconHarnessCodex size={14} /> : acpTab ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />}
+                icon={<HarnessIcon id={tab.harness} size={14} />}
                 label={harnessLabel(tab.harness)}
                 value={tab.harness}
-                options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: h.id === "codex" ? <IconHarnessCodex size={14} /> : h.id === "claude" ? <IconHarnessClaude size={14} /> : <IconHarnessAntigravity size={14} />,
+                options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: <HarnessIcon id={h.id} size={14} />,
                   ...(harnessStatuses[h.id]?.installed === false ? { disabled: true, description: "未安装" } : {}) }))}
                 onChange={(value) => setHarness(value as HarnessId)}
               />
             ) : (
               <span title={`会话已绑定 ${harnessLabel(tab.harness)}，新建会话可切换`} className={`${PILL_TRIGGER_CLASS} text-muted`}>
-                {tab.harness === "codex" ? <IconHarnessCodex size={14} /> : acpTab ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />}
+                <HarnessIcon id={tab.harness} size={14} />
                 {harnessLabel(tab.harness)}
               </span>
             )}
@@ -2613,7 +2625,7 @@ export function Composer({
                   }}
                 />
               );
-            })() : selectOptions.length === 0 ? <span className="text-ui-sm text-subtle">首次发送后可选择模型与模式</span> : tab.harness === "antigravity" ? <span className="text-ui-sm text-subtle">首次发送后可选择模式</span> : null) : (
+            })() : selectOptions.length === 0 && !tab.live && hasCapability(tab.harness, "model.switch") ? <span className="text-ui-sm text-subtle">首次发送后可选择模型与模式</span> : tab.harness === "antigravity" ? <span className="text-ui-sm text-subtle">首次发送后可选择模式</span> : null) : (
             <PillMenu
               icon={<PermissionModeIcon mode={modeValue} size={14} />}
               label={modeLabel}
@@ -2632,7 +2644,7 @@ export function Composer({
             <ContextUsageTrigger
               tab={tab}
               open={usageOpen}
-              canCompact={!acpTab && !running && !blocked && canLaunch}
+              canCompact={!!tab.chat.sessionId && tab.chat.status === "idle" && allowCompact && !running && !blocked && canLaunch}
               onToggle={() => {
                 setUsageOpen((prev) => !prev);
                 setPlusOpen(false);
@@ -2641,8 +2653,7 @@ export function Composer({
               onClose={() => setUsageOpen(false)}
               onCompact={() => {
                 setUsageOpen(false);
-                setDraftSegments([{ type: "text", text: "/compact" }]);
-                void send();
+                void useApp.getState().compactContext(tab.id);
               }}
             />
 

@@ -9,41 +9,58 @@ use tokio::process::Command;
 
 use crate::cli_env::build_path;
 
-pub struct HarnessSpec {
-    pub id: &'static str,
-    pub label: &'static str,
-    pub bin_name: &'static str,
-    pub acp_args: &'static [&'static str],
-    pub models_args: &'static [&'static str],
-    pub usage_args: &'static [&'static str],
-    pub delete_args: &'static [&'static str],
-    pub install_hint: &'static str,
+// Both the desktop runtime and the UI read the same bundled plugin descriptors.
+// Only the host can select a privileged native driver. External manifests run
+// through the isolated ACP path and never extend this table.
+#[derive(Deserialize)]
+pub struct BuiltinRuntime<'a> {
+    pub command: &'a str,
+    #[serde(default)]
+    pub args: Vec<&'a str>,
+    #[serde(default)]
+    pub cli: Option<&'a str>,
 }
 
-static ANTIGRAVITY: HarnessSpec = HarnessSpec {
-    id: "antigravity",
-    label: "Antigravity",
-    bin_name: "agy",
-    acp_args: &["acp"],
-    models_args: &["models"],
-    usage_args: &["-p", "/usage", "--output-format", "json"],
-    delete_args: &["conversations", "clean", "--yes"],
-    install_hint: "未找到 agy，请先安装 Antigravity CLI 并完成登录",
-};
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessSpec<'a> {
+    #[serde(skip)]
+    pub id: &'a str,
+    pub name: &'a str,
+    pub protocol: &'a str,
+    pub runtime: BuiltinRuntime<'a>,
+    pub capabilities: Vec<&'a str>,
+    #[serde(default)]
+    pub models_args: Vec<&'a str>,
+    #[serde(default)]
+    pub usage_args: Vec<&'a str>,
+    #[serde(default)]
+    pub delete_args: Vec<&'a str>,
+    pub install_hint: &'a str,
+}
 
-static CODEX: HarnessSpec = HarnessSpec {
-    id: "codex",
-    label: "Codex",
-    bin_name: "codex",
-    acp_args: &["app-server", "--stdio"],
-    models_args: &[],
-    usage_args: &[],
-    delete_args: &[],
-    install_hint: "未找到 codex，请先安装 Codex CLI 并运行 codex login",
-};
+pub fn acp_harness(id: &str) -> Option<&'static HarnessSpec<'static>> {
+    static BUILTINS: std::sync::OnceLock<HashMap<&str, HarnessSpec<'static>>> = std::sync::OnceLock::new();
+    let specs = BUILTINS.get_or_init(|| {
+        let mut specs: HashMap<&str, HarnessSpec<'_>> =
+            serde_json::from_str(include_str!("../../src/harnesses.json"))
+                .expect("invalid built-in harness descriptors");
+        for (&id, spec) in &mut specs {
+            spec.id = id;
+        }
+        specs
+    });
+    specs.get(id).filter(|spec| matches!(spec.protocol, "acp" | "app-server"))
+}
 
-pub fn acp_harness(id: &str) -> Option<&'static HarnessSpec> {
-    [&ANTIGRAVITY, &CODEX].into_iter().find(|spec| spec.id == id)
+#[test]
+fn bundled_drivers_have_distinct_launch_and_privilege_rules() {
+    assert!(acp_harness("claude").is_none());
+    assert!(acp_harness("plugin.echo").is_none());
+    assert_eq!(acp_harness("codex").unwrap().runtime.args, ["app-server", "--stdio"]);
+    assert_eq!(acp_harness("pi").unwrap().runtime.cli, Some("pi"));
+    assert!(!acp_harness("opencode").unwrap().capabilities.contains(&"router"));
+    assert!(acp_harness("antigravity").unwrap().capabilities.contains(&"router"));
 }
 
 const ENV_START: &str = "__HELM_LOGIN_ENV_START__";

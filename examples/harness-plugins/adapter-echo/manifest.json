@@ -1,0 +1,13 @@
+{
+  "id": "plugin.echo",
+  "name": "Echo · 适配器示例",
+  "version": "1.0.0",
+  "apiVersion": "1.0.0",
+  "runtime": { "type": "adapter", "command": "node", "args": ["./adapter.mjs"] },
+  "capabilities": [],
+  "settings": [
+    { "key": "prefix", "label": "回复前缀", "type": "string", "default": "Echo" },
+    { "key": "uppercase", "label": "大写显示", "type": "boolean", "default": false },
+    { "key": "punctuation", "label": "句末标点", "type": "select", "default": "none", "options": ["none", "!"] }
+  ]
+}

@@ -42,6 +42,7 @@ export type Item =
       uuid?: string;
       timestamp?: number;
       inlineReply?: boolean;
+      codexRevertId?: string;
       attachments?: AttachmentItem[];
       segments?: DraftSegment[];
     }

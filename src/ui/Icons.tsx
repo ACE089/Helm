@@ -1,5 +1,7 @@
 import { useId, type ReactNode } from "react";
 
+import type { HarnessId } from "../harness";
+
 export interface IconProps {
   className?: string;
   size?: number;
@@ -80,6 +82,17 @@ const ANTIGRAVITY_ARCH_PATH =
   "C 4.3 18.8 3.9 18.0 4.3 17.5 " +
   "C 5.1 16.5 6.1 14.6 7.0 12.1 " +
   "C 8.4 8.1 9.7 4.5 12 4.5 Z";
+
+export function HarnessIcon({ id, ...props }: IconProps & { id: HarnessId }) {
+  switch (id) {
+    case "pi": return <Svg {...props}><path d="M3 9q1-3 4-3h14M9 6q0 10-3 14M16 6v11q0 4 5 1" /></Svg>;
+    case "opencode": return <Svg {...props}><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 7h8v10H8zM8 13h8" /></Svg>;
+    case "codex": return <IconHarnessCodex {...props} />;
+    case "antigravity": return <IconHarnessAntigravity {...props} />;
+    case "claude": return <IconHarnessClaude {...props} />;
+    default: return <Svg {...props}><path d="M8 3v5m8-5v5M5 8h14v3a7 7 0 0 1-14 0zM12 18v3" /></Svg>;
+  }
+}
 
 export function IconHarnessCodex(props: IconProps) {
   return <Svg {...props}>

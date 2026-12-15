@@ -2,12 +2,12 @@ import { TaskEntry } from "./TaskEntry";
 import { useMemo } from "react";
 import { bridge } from "../bridge";
 import { canLaunchClaude, useApp } from "../app-store";
-import { HARNESSES, harnessLabel, isAcp, type HarnessId } from "../harness";
+import { HARNESSES, isPluginId, harnessLabel, isAcp, type HarnessId } from "../harness";
 import { t } from "../locale";
 import { AuthCard } from "./AuthCard";
 import { Composer } from "./Composer";
 import { GuardPill, useLeaseRemaining } from "./GuardPill";
-import { IconHarnessAntigravity, IconHarnessClaude, IconHarnessCodex, IconRefresh, IconSidebar } from "./Icons";
+import { HarnessIcon, IconRefresh, IconSidebar } from "./Icons";
 import { WorkspacePicker, collectKnownProjects } from "./WorkspacePicker";
 import { shortcutLabel } from "./shortcuts";
 import { WelcomeGreeting } from "./WelcomeGreeting";
@@ -34,15 +34,15 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
   const { setWelcomeCwd, addProject, toggleSidebarCollapsed, setHarness, refreshEnvironments, setSettingsOpen } = useApp.getState();
   const availability = (id: HarnessId): "yes" | "no" | "unknown" =>
     id === "claude" ? claudeAvailability : harnessStatuses[id] === undefined ? "unknown" : harnessStatuses[id]?.installed ? "yes" : "no";
-  const showChooser = needsHarnessChoice || availability(welcomeTab.harness) === "no";
+  const showChooser = needsHarnessChoice || (isPluginId(welcomeTab.harness) && !harnessStatuses[welcomeTab.harness]?.installed) || availability(welcomeTab.harness) === "no";
   const allUnavailable = HARNESSES.every((item) => availability(item.id) === "no");
   const stateLabel = (id: HarnessId, state: "yes" | "no" | "unknown") =>
     state === "no" ? t("statusMissing")
       : state === "unknown" ? (detecting ? t("statusDetecting") : t("statusUnconfirmed"))
         : id === "claude" && guardMode && !guardCanLaunch ? t("statusNeedsCheck") : t("statusDetected");
-  const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy" };
+  const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy", pi: "pi 和 pi-acp", opencode: "opencode" };
   const harnessIcon = (id: HarnessId) =>
-    id === "codex" ? <IconHarnessCodex size={14} /> : id === "antigravity" ? <IconHarnessAntigravity size={14} /> : <IconHarnessClaude size={14} />;
+    <HarnessIcon id={id} size={14} />;
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(welcomeTab.harness));
 
   const knownProjects = useMemo(
@@ -144,7 +144,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
                   {t("installHint", undefined, { label: item.label, command: INSTALL_COMMAND[item.id] })}
                   <button
                     type="button"
-                    onClick={() => setSettingsOpen(true, item.id)}
+                    onClick={() => setSettingsOpen(true, isPluginId(item.id) ? "harness-plugins" : item.id)}
                     className="text-ink underline-offset-2 hover:underline"
                   >
                     {t("viewSettings", undefined, { label: item.label })}

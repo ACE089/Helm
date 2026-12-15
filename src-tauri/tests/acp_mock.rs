@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use helm_lib::acp::{fork_session, list_sessions, AcpConfigChoice, AcpManager, AcpStartArgs};
+use helm_lib::acp::{fork_session, list_sessions, probe, AcpConfigChoice, AcpManager, AcpStartArgs};
 use helm_lib::harness::AcpLaunch;
 use helm_lib::protocol::SessionEvent;
 use helm_lib::session::{EventSink, SessionError};
@@ -67,6 +67,12 @@ impl Harness {
     }
 
     fn events(&self) -> Vec<SessionEvent> { self.log.lock().unwrap().clone() }
+
+    async fn probe(&self) -> Result<Value, String> {
+        probe(AcpLaunch {
+            bin: self.launch.bin.clone(), args: self.launch.args.clone(), env: self.launch.env.clone(),
+        }).await
+    }
 }
 
 #[tokio::test]
@@ -85,6 +91,35 @@ async fn fork_and_resume_without_replay() {
     h.manager.prompt("tab", "hello", &[]).await.unwrap();
     h.wait(ready_index, "fork answer", |e| matches!(e, SessionEvent::AcpUpdate { update }
         if update["content"]["text"] == "fork-of:source-session")).await;
+}
+
+#[tokio::test]
+async fn pi_steer_does_not_start_a_second_turn() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "pi-acp")]);
+    h.start(None, vec![]).await;
+    h.ready().await;
+    assert!(h.manager.steer("tab", "idle", &[]).await.is_err());
+    h.manager.prompt("tab", "slow", &[]).await.unwrap();
+    h.manager.steer("tab", "more", &[]).await.unwrap();
+    assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpTurnEnd { .. })));
+    h.manager.cancel("tab").await.unwrap();
+    h.wait(0, "cancel", |e| matches!(e, SessionEvent::AcpTurnEnd { stop_reason, .. } if stop_reason == "cancelled")).await;
+}
+
+#[tokio::test]
+async fn pi_side_load_keeps_history_in_agent_and_out_of_chat() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "pi-acp")]);
+    h.manager.start(AcpStartArgs {
+        tab_id: "btw:main:one".into(), cwd: std::env::temp_dir(), resume_session_id: Some("forked".into()),
+        resume_without_replay: true, dangerously_skip_permissions: false, initial_config: vec![],
+    }, &h.launch).await.unwrap();
+    let (_, ready) = h.ready().await;
+    assert!(matches!(ready, SessionEvent::AcpReady { loaded: false, .. }));
+    h.wait(0, "loaded usage", |e| matches!(e, SessionEvent::AcpUpdate { update }
+        if update["sessionUpdate"] == "usage_update")).await;
+    assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpUpdate { update }
+        if update["content"].is_object() || update["toolCallId"].is_string())));
+    h.manager.stop_all();
 }
 
 #[tokio::test]
@@ -378,4 +413,136 @@ async fn startup_rejects_config_and_cancel_and_host_stop_suppresses_events() {
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(h.events().len(), count);
     assert!(matches!(h.manager.prompt("tab", "hello", &[]).await, Err(SessionError::NotRunning)));
+}
+
+
+fn plugin_harness(extra: &[(&str, &str)]) -> Harness {
+    let mut harness = Harness::new(extra);
+    harness.launch.env.extend([
+        ("HELM_HARNESS_PLUGIN_ID".into(), "plugin.mock".into()),
+        ("HELM_PLUGIN_ROOT".into(), std::env::temp_dir().canonicalize().unwrap().display().to_string()),
+        ("HELM_PLUGIN_CAPABILITIES".into(), r#"["session.list","session.fork","session.forkAt","session.resume"]"#.into()),
+    ]);
+    harness
+}
+
+#[tokio::test]
+async fn external_plugin_probe_checks_protocol_and_bounds_the_response() {
+    let valid = plugin_harness(&[("MOCK_ACP_ONLY_PROBE", "1")]);
+    let init = valid.probe().await.unwrap();
+    assert_eq!(init["protocolVersion"], 1);
+
+    let incompatible = plugin_harness(&[("MOCK_ACP_PROTOCOL", "2")]);
+    let error = incompatible.probe().await.unwrap_err();
+    assert!(error.starts_with("ACP 协议"), "{error}");
+
+    let oversized = plugin_harness(&[("MOCK_ACP_INIT_OVERSIZE", "1")]);
+    let error = oversized.probe().await.unwrap_err();
+    assert!(error.contains("长度限制"), "{error}");
+}
+
+#[tokio::test]
+async fn external_plugin_probes_and_runs_without_builtin_driver_privileges() {
+    let mut h = plugin_harness(&[]);
+    // A plugin's argv and agentInfo do not select native driver features.
+    h.launch.args.push("app-server".into());
+    h.start(None, vec![]).await;
+    let (ready_index, ready) = h.ready().await;
+    assert!(matches!(ready, SessionEvent::AcpReady { config_options, .. }
+        if config_options.as_array().unwrap().len() == 3));
+    assert!(h.manager.steer("tab", "unsupported", &[]).await.is_err());
+
+    h.manager.prompt("tab", "malformed", &[]).await.unwrap();
+    h.wait(ready_index, "turn end", |event| matches!(event, SessionEvent::AcpTurnEnd { .. })).await;
+    let events = h.events();
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "safe response")));
+    assert!(!events.iter().any(|event| matches!(event, SessionEvent::AcpPermission { .. })));
+    assert!(!events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["content"]["text"] == "wrong tab" || update["sessionUpdate"] == "codex_turn")));
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["sessionUpdate"] == "config_option_update" &&
+            update["configOptions"].as_array().unwrap().len() == 3)));
+    h.manager.stop_all();
+}
+
+#[tokio::test]
+async fn external_plugin_lists_forks_and_loads_without_replay() {
+    let h = plugin_harness(&[]);
+    let cwd = std::env::temp_dir();
+    assert_eq!(list_sessions(&h.launch, &cwd).await.unwrap().len(), 3);
+    let id = fork_session(&h.launch, &cwd, "source-session", Some("message-5")).await.unwrap();
+    assert_ne!(id, "source-session");
+    h.manager.start(AcpStartArgs {
+        tab_id: "tab".into(), cwd: cwd.clone(), resume_session_id: Some(id.clone()),
+        resume_without_replay: true, dangerously_skip_permissions: false, initial_config: vec![],
+    }, &h.launch).await.unwrap();
+    let (ready_index, ready) = h.ready().await;
+    assert!(matches!(ready, SessionEvent::AcpReady { session_id, loaded: false, .. } if session_id == id));
+    assert!(!h.events()[..ready_index].iter().any(|event| matches!(event,
+        SessionEvent::AcpUpdate { update } if update["content"].is_object() || update["toolCallId"].is_string())));
+    h.manager.stop_all();
+
+    let invalid = plugin_harness(&[("MOCK_ACP_SAME_FORK", "1")]);
+    assert!(fork_session(&invalid.launch, &cwd, "source-session", None).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn external_plugin_crash_closes_descendant_pipes() {
+    let marker = std::env::temp_dir().join(format!("helm-acp-child-{}", std::process::id()));
+    let h = plugin_harness(&[("MOCK_ACP_DESCENDANT_MARKER", marker.to_str().unwrap())]);
+    h.start(None, vec![]).await;
+    let (ready, _) = h.ready().await;
+    h.manager.prompt("tab", "crash", &[]).await.unwrap();
+    h.wait(ready, "plugin exit", |event| matches!(event, SessionEvent::Exit { .. })).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let survived = marker.exists();
+    if survived { let _ = std::fs::remove_file(marker); }
+    assert!(!survived, "plugin subprocess remained alive after parent exit");
+}
+
+
+#[tokio::test]
+async fn external_example_creates_session_and_streams_prompt_response() {
+    let mut h = plugin_harness(&[]);
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../examples/harness-plugins/adapter-echo/adapter.mjs").canonicalize().unwrap();
+    h.launch.bin = helm_lib::harness::find_in_path("node", &h.launch.env["PATH"]).unwrap();
+    h.launch.args = vec![entry.to_string_lossy().into_owned()];
+
+    let init = h.probe().await.unwrap();
+    assert_eq!(init["agentInfo"]["name"], "helm-echo-example");
+    h.start(None, vec![]).await;
+    let (ready, _) = h.ready().await;
+    h.manager.prompt("tab", "hello plugin", &[]).await.unwrap();
+    let (end, _) = h.wait(ready, "turn end", |event| matches!(event, SessionEvent::AcpTurnEnd { .. })).await;
+    let response: String = h.events()[ready..end].iter().filter_map(|event| match event {
+        SessionEvent::AcpUpdate { update } if update["sessionUpdate"] == "agent_message_chunk" => {
+            update["content"]["text"].as_str()
+        }
+        _ => None,
+    }).collect();
+    assert_eq!(response, "Echo · hello plugin");
+    assert!(h.manager.stop_and_wait("tab", Duration::from_secs(2)).await);
+}
+
+#[tokio::test]
+async fn external_plugin_start_failure_clears_the_tab_process() {
+    let h = plugin_harness(&[("MOCK_ACP_NEW_ERROR", "1")]);
+    h.start(None, vec![]).await;
+    let (error_index, _) = h.wait(0, "start failure", |event| matches!(event,
+        SessionEvent::AcpError { during, message, .. } if during == "start" && message == "mock session failure")).await;
+    h.wait(error_index, "failed plugin exit", |event| matches!(event, SessionEvent::Exit { .. })).await;
+    assert!(h.manager.prompt("tab", "unreachable", &[]).await.is_err());
+
+    let mut args = AcpStartArgs {
+        tab_id: "router:reserved".into(), cwd: std::env::temp_dir(),
+        resume_session_id: None, resume_without_replay: false,
+        dangerously_skip_permissions: false, initial_config: vec![],
+    };
+    assert!(h.manager.start(args.clone(), &h.launch).await.is_err());
+    args.tab_id = "tab".into();
+    args.dangerously_skip_permissions = true;
+    assert!(h.manager.start(args, &h.launch).await.is_err());
 }

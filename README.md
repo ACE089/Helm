@@ -7,10 +7,10 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2013%2B-555?style=flat" alt="macOS 13+">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat" alt="License: GPL-3.0">
-  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity-333?style=flat" alt="Supported Agents">
+  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi%20%7C%20OpenCode-333?style=flat" alt="Supported Agents">
 </p>
 
-<p align="center">macOS 桌面端多智能体会话管理工作台，支持 Claude Code、Codex 与 Antigravity。</p>
+<p align="center">macOS 桌面端多智能体会话管理工作台，支持 Claude Code、Codex、Antigravity、Pi 和 OpenCode。</p>
 
 <p align="center">
   <img src="docs/screenshots/01-workspace-welcome.png" alt="Helm 主界面" width="100%">
@@ -18,7 +18,7 @@
 
 ## 项目介绍
 
-Helm 是面向 macOS 的 AI 开发工作台（基于 Tauri 与 Rust 构建），直接调用本机已安装的 `claude`、`codex` 和 `agy` 命令行工具，在一个窗口中管理多项目、多仓库和多智能体会话。
+Helm 是面向 macOS 的 AI 开发工作台（基于 Tauri 与 Rust 构建），调用本机的命令行工具和适配器，在一个窗口中管理多项目、多仓库和多智能体会话。
 
 Helm 不做重型的智能体协作编排框架（不向业务仓库写入侵入式的调度 Skills 或回调脚本），而是专注于**多智能体会话管理**，重点解决多 Git 仓库并行开发中的隔离、审阅与全局调度问题。
 
@@ -66,13 +66,28 @@ Helm 不做重型的智能体协作编排框架（不向业务仓库写入侵入
 - 支持运行中插队追问、消息排队、按轮次会话分叉以及不影响主对话的侧边快问（`/btw`）。
 - 内置文件浏览与交互式终端分屏工作台，支持自定义快捷键与输入框氛围天气动效。
 
+## 运行环境插件
+
+在「设置 → 运行环境插件」选择仓库外的本地文件夹，或导入 HTTPS Git 仓库。检查来源和启动命令，确认信任后启用。插件会以本机账户权限运行。更新 Helm 时，只要插件接口兼容且握手通过，已启用的插件会继续工作。异常会显示在侧栏和设置页。
+
+[开发和发布 CLI 插件](docs/harness-plugins.md) · [纯配置示例](examples/harness-plugins/acp-opencode/) · [独立适配器示例](examples/harness-plugins/adapter-echo/)
+
+## 运行环境功能对照
+
+[查看五个运行环境的完整功能表](docs/harness-support.md)，包括接入、消息、分叉、侧边会话、模型与额度、工具权限、任务中心和 Git。
+
+- 在空闲会话中点击输入框旁的上下文圆环，选择「压缩上下文」。可用性取决于 CLI 支持情况，操作保留当前草稿和附件。
+- 侧边会话默认跟随主模型，可在输入框下方独立选择同一环境中的模型与思考强度。Claude 侧边会话的思考强度在首次发送时确定。
+- Codex 可在已完成的回复下方分叉。支持撤回时，在提问旁点「撤回」会移除该轮及后续历史，并把原提问放回输入框。工作树文件保持不变。
+- Pi 需要本机同时安装 `pi` 和 `pi-acp`，OpenCode 使用 `opencode acp`。首次连接后，模型选项会出现在设置中。工具权限由对应 CLI 管理，Pi 原生工具可能直接执行，请在可信目录中使用。
+
 ## 开源项目对比
 
 下表基于各项目当前源码（截至 2026-12）对比主要功能支持情况：
 
 | 功能支持情况 | Helm | T3 Code | Paseo | Orca |
 | --- | --- | --- | --- | --- |
-| 支持的主流 Agent | Claude Code、Codex、Antigravity | Claude Code、Codex、Antigravity、OpenCode 等（支持 ACP） | Claude Code、Codex、Antigravity、Copilot、OpenCode、Pi 等 | 任意终端 CLI Agent（30+ 预设） |
+| 支持的主流 Agent | Claude Code、Codex、Antigravity、Pi、OpenCode | Claude Code、Codex、Antigravity、OpenCode 等（支持 ACP） | Claude Code、Codex、Antigravity、Copilot、OpenCode、Pi 等 | 任意终端 CLI Agent（30+ 预设） |
 | 多 Git 仓库关联 Worktree | 支持 | 支持 | 不支持（单仓库） | 不支持（单仓库） |
 | Worktree 自主选择基线分支 | 支持（支持单仓覆写） | 支持（统一基线） | 支持（单仓库） | 支持（单仓库） |
 | 多仓库同屏聚合 Review | 支持 | 不支持（逐仓切换） | 不支持（单仓库） | 不支持（单仓库） |
@@ -114,8 +129,8 @@ cd src-tauri && cargo test --offline --locked
 ## 首次使用
 
 1. 打开 Helm，选择工作区：单个 Git 仓库，或包含多个仓库的文件夹。
-2. 欢迎页会检测本机已安装的 `claude`、`codex`、`agy`。只安装了一种时自动选用；未装 Claude 而装了多种时暂选 Codex 或 Antigravity，你可以随时在欢迎页改选，选择后才会保存。未安装的运行环境会提示命令名，安装后点“重新检测”。
-3. 检测会读取各命令行工具的版本、登录状态、模型目录和历史会话，不会发送提示词，也不会替你登录。需要登录时按界面提示在终端里完成。
+2. 欢迎页会检测本机已安装的 `claude`、`codex`、`agy`、`pi` 与 `pi-acp`、`opencode`。只安装了一种时自动选用，多种可用时可以在欢迎页改选。未安装的运行环境会提示命令名，安装后点“重新检测”。
+3. 检测会按各工具支持情况读取版本、登录状态、模型目录和历史会话，不会发送提示词，也不会替你登录。需要登录时按界面提示在终端里完成。
 
 ## 支持 Claude 保护模式
 
@@ -123,7 +138,7 @@ cd src-tauri && cargo test --offline --locked
 
 - **本机模式**（全新安装的默认）：直接使用本机 `claude` 和你的终端环境、模型来源设置。
 - **保护模式**：在设置 → Claude 中开启“接入 ClaudeGuard”后，Claude 流量必须经过本机的 ClaudeGuard 网关（另一个独立应用，见其仓库）。网关未运行、闸门关闭、未选出口、找不到 CLI、代理环境不完整或已暂停时，会话不会启动，也**不会静默回退到本机模式**。
-- Codex 和 Antigravity 始终使用你自己的终端环境，与 ClaudeGuard 无关，Helm 也不会为它们读取 Guard 状态。
+- Codex、Antigravity、Pi 和 OpenCode 始终使用你自己的终端环境，与 ClaudeGuard 无关，Helm 也不会为它们读取 Guard 状态。
 
 ### 可选的应用与命令行工具
 
@@ -151,7 +166,7 @@ Helm 不要求安装全部组件：只装其中一种命令行工具即可使用
 ## 迁移、重置与卸载
 
 - **升级**：覆盖安装即可，已有偏好会保留；已存在的 Helm 偏好或模型来源数据会让保护模式保持开启，全新安装才默认本机模式。
-- **重置**：先在 Helm 里把模型来源恢复为官方登录（这样 Claude 的 `settings.json` 会还原），再退出 Helm 并备份应用数据目录，确认无误后再按需要移走它，不要直接删除。Claude、Codex、Antigravity 自己的数据不会被触及。
+- **重置**：先在 Helm 里把模型来源恢复为官方登录（这样 Claude 的 `settings.json` 会还原），再退出 Helm 并备份应用数据目录，确认无误后再按需要移走它，不要直接删除。各个 CLI 自己的数据不会被触及。
 - **卸载**：删除 `Helm.app`。应用数据目录与 Router 独立目录不会自动删除，需要时手动清理。
 
 ## 常见问题

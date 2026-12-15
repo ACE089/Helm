@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
-import { HARNESSES, harnessLabel, type HarnessId } from "../harness";
+import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harness";
 import { IconChevronDown, IconFolderPlus, IconPlus, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
 import { SettingSelect } from "../ui/SettingSelect";
 import { useImeGuard } from "../ui/ime";
@@ -33,7 +33,7 @@ function ModelPicker() {
         filterLabel="Router Agent"
         up
         disabled={busy}
-        options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: <AgentIcon id={h.id} /> }))}
+        options={HARNESSES.filter(h => hasCapability(h.id, "router")).map((h) => ({ value: h.id, label: h.label, icon: <AgentIcon id={h.id} /> }))}
         onChange={(v) => setRouterModel(v as HarnessId)}
       />
       <SettingSelect

@@ -1,3 +1,4 @@
+import { hasCapability } from "../harness";
 import { TaskEntry } from "./TaskEntry";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
@@ -429,7 +430,7 @@ export function RightWorkbenchPane({
       ) : activeTab?.kind === "files" ? null : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
-          allowSideChat
+          allowSideChat={hasCapability(tab.harness, "chat.side")}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}

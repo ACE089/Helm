@@ -1,7 +1,7 @@
 import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typography";
 import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
 import type { RateLimitWindow } from "./chat/types";
-import type { HarnessId } from "./harness";
+import { isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -74,7 +74,7 @@ export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>
 export function savedRecentHarness(): HarnessId | null {
   try {
     const id = localStorage.getItem(RECENT_HARNESS_KEY);
-    return id === "claude" || id === "antigravity" || id === "codex" ? id : null;
+    return isHarnessId(id) ? id : null;
   } catch { return "claude"; }
 }
 
@@ -91,7 +91,7 @@ export function loadHarnessCatalog(): HarnessCatalog {
     const raw: unknown = JSON.parse(localStorage.getItem(HARNESS_CATALOG_KEY) ?? "{}");
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const result: HarnessCatalog = {};
-    for (const id of ["claude", "antigravity", "codex"] as const) {
+    for (const id of Object.keys(raw).filter(isHarnessId)) {
       const entry = (raw as Record<string, unknown>)[id] as Record<string, unknown> | null;
       if (!entry || typeof entry !== "object" || !Array.isArray(entry.configOptions) || typeof entry.updatedAtMs !== "number" || !Number.isFinite(entry.updatedAtMs)) continue;
       const options: AcpConfigOption[] = entry.configOptions.flatMap((value: unknown) => {
@@ -148,7 +148,7 @@ export function loadAcpDefaults(): AcpDefaults {
     const raw: unknown = JSON.parse(localStorage.getItem(ACP_DEFAULTS_KEY) ?? "{}");
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const result: AcpDefaults = {};
-    for (const id of ["claude", "antigravity", "codex"] as const) {
+    for (const id of Object.keys(raw).filter(isHarnessId)) {
       const entry = (raw as Record<string, unknown>)[id];
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       result[id] = Object.fromEntries(Object.entries(entry).filter(([, value]) => typeof value === "string"));
@@ -166,7 +166,7 @@ export function loadAcpModelThoughts(): AcpModelThoughts {
     const raw: unknown = JSON.parse(localStorage.getItem(ACP_MODEL_THOUGHTS_KEY) ?? "{}");
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
     const result: AcpModelThoughts = {};
-    for (const id of ["claude", "antigravity", "codex"] as const) {
+    for (const id of Object.keys(raw).filter(isHarnessId)) {
       const entry = (raw as Record<string, unknown>)[id];
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       result[id] = Object.fromEntries(Object.entries(entry).filter(([, value]) => typeof value === "string"));
@@ -180,7 +180,7 @@ export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
 }
 
 export type SidebarTab = "active" | "archived" | "projects";
-export type SettingsSection = "general" | "appearance" | "tasks" | HarnessId;
+export type SettingsSection = "general" | "appearance" | "tasks" | "harness-plugins" | BuiltinHarnessId;
 export type SidebarView = "grouped" | "flat";
 export type SidebarSort = "recent" | "manual";
 
@@ -212,6 +212,7 @@ export interface WorkspaceMeta {
   sidebarCollapsed: boolean;
   sidebarWidth: number;
   sidebarHarnessFilter: "all" | HarnessId;
+  hiddenAcpSessions: string[];
   acpSideSessionIds: string[];
   rightPanelWidth: number;
   reviewListWidth: number;
@@ -235,6 +236,7 @@ export const DEFAULT_WORKSPACE_META: WorkspaceMeta = {
   sidebarCollapsed: false,
   sidebarWidth: 268,
   sidebarHarnessFilter: "all",
+  hiddenAcpSessions: [],
   acpSideSessionIds: [],
   rightPanelWidth: 460,
   reviewListWidth: 300,
@@ -283,7 +285,7 @@ export function loadSettings(): Settings {
       commitLanguage: ["en", "zh", "custom"].includes(parsed.commitLanguage ?? "") ? parsed.commitLanguage! : "auto",
       commitCustomLanguage: typeof parsed.commitCustomLanguage === "string" ? parsed.commitCustomLanguage : "",
       commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",
-      defaultHarness: parsed.defaultHarness === "claude" || parsed.defaultHarness === "antigravity" || parsed.defaultHarness === "codex" ? parsed.defaultHarness : "recent",
+      defaultHarness: isHarnessId(parsed.defaultHarness) ? parsed.defaultHarness : "recent",
       reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
       shortcuts: readShortcuts(parsed.shortcuts),
     };
@@ -392,8 +394,9 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
         typeof parsed.sidebarWidth === "number" && Number.isFinite(parsed.sidebarWidth)
           ? Math.max(220, Math.min(480, parsed.sidebarWidth))
           : DEFAULT_WORKSPACE_META.sidebarWidth,
-      sidebarHarnessFilter: parsed.sidebarHarnessFilter === "claude" || parsed.sidebarHarnessFilter === "antigravity" || parsed.sidebarHarnessFilter === "codex"
+      sidebarHarnessFilter: isHarnessId(parsed.sidebarHarnessFilter)
         ? parsed.sidebarHarnessFilter : "all",
+      hiddenAcpSessions: Array.isArray(parsed.hiddenAcpSessions) ? parsed.hiddenAcpSessions.filter((id): id is string => typeof id === "string") : [],
       acpSideSessionIds: Array.isArray(parsed.acpSideSessionIds)
         ? parsed.acpSideSessionIds.filter((id): id is string => typeof id === "string" && id.length > 0)
         : [],

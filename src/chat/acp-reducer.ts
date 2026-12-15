@@ -1,6 +1,6 @@
 import type { AcpConfigOption, SessionEvent } from "../bridge/types";
 import { codexMode } from "../codex";
-import { harnessLabel } from "../harness";
+import { harnessLabel, isPluginId } from "../harness";
 import { mapAcpToolCall } from "./acp-tool-mapping";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
 import type { AcpChatState, Block, ChatState, Item, LocalAction, PermissionRequest, ToolStatus } from "./types";
@@ -34,6 +34,19 @@ function settle(items: Item[], status: ToolStatus, now: number, replay = false, 
 
 function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean, crossTurnTool = false): { items: Item[]; seq: number } {
   const kind = update.sessionUpdate;
+  if (kind === "codex_turn" && typeof update.turnId === "string" && update.turnId) {
+    const next = items.slice();
+    for (let i = next.length - 1; i >= 0; i--) {
+      const item = next[i];
+      if (item.kind === "turn_end") break;
+      if (realUser(item)) {
+        if (update.canRevert && !item.codexRevertId) next[i] = { ...item, codexRevertId: update.turnId };
+        break;
+      }
+      if (item.kind === "assistant" && !item.acpMessageId) next[i] = { ...item, acpMessageId: update.turnId };
+    }
+    return { items: next, seq };
+  }
   const content = object(update.content);
   if (kind === "user_message_chunk") {
     if (!replay || content.type !== "text" || typeof content.text !== "string") return { items, seq };
@@ -153,7 +166,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       return {
         ...state, sessionId: event.sessionId,
         status: state.status === "starting" ? "idle" : state.status,
-        items: replay ? [...settle(replay.items, "interrupted", now, true), ...state.items.slice(replay.baseCount)] : state.items,
+        items: replay && (event.loaded || !isPluginId(state.harness)) ? [...settle(replay.items, "interrupted", now, true), ...state.items.slice(replay.baseCount)] : state.items,
         acp: { ...rest, configOptions: event.configOptions, supportsImages: event.supportsImages,
           ...(event.agentName ? { agentName: event.agentName } : {}),
           ...(event.agentVersion ? { agentVersion: event.agentVersion } : {}) },
@@ -164,6 +177,8 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
     case "acp_update": {
       const update = object(event.update);
       switch (update.sessionUpdate) {
+        case "codex_turn":
+          return state.harness === "codex" ? applyContent(state, update, now) : state;
         case "agent_message_chunk":
         case "agent_thought_chunk":
         case "user_message_chunk":
@@ -216,6 +231,8 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           next = { ...next, seq, items };
           return next;
         }
+        case "context_compacted":
+          return append(state, id => ({ kind: "notice", id, level: "info", text: "上下文已压缩", divider: true }));
         case "usage_update":
           if (typeof update.used !== "number" || typeof update.size !== "number") return state;
           return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
@@ -279,7 +296,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       if (event.during === "start") {
         const { replay: _replay, ...rest } = acp;
         return append({ ...state, status: "idle", acp: rest }, (id) => ({ kind: "notice", id, level: "error",
-          text: event.authRequired ? `${harnessLabel(state.harness)} 尚未登录。请在终端运行 ${state.harness === "codex" ? "codex login" : "agy"} 完成登录后重新发送。` : `无法启动 ${harnessLabel(state.harness)}：${event.message}` }));
+          text: event.authRequired && (state.harness === "codex" || state.harness === "antigravity") ? `${harnessLabel(state.harness)} 尚未登录。请在终端运行 ${state.harness === "codex" ? "codex login" : "agy"} 完成登录后重新发送。` : `无法启动 ${harnessLabel(state.harness)}：${event.message}` }));
       }
       return append(state, (id) => ({ kind: "notice", id, level: "warn", text: `设置未生效：${event.message}` }));
   }

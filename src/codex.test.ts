@@ -94,7 +94,15 @@ it("reconnects on permission changes without Turbo, keeps side threads temporary
   }));
   expect(tab().chat.items.filter(item => item.kind === "user")).toHaveLength(1);
   const side = app().createSideChatThread(main)!;
+  app().setSideChoice(main, side, "model", "gpt-small");
+  app().setSideChoice(main, side, "effort", "low");
   await app().sendSideChat("question", main, side);
+  expect(starts).toHaveBeenLastCalledWith(expect.objectContaining({
+    harness: "codex", resumeSessionId: session, initialConfig: expect.arrayContaining([
+      { configId: "model", value: "gpt-small" }, { configId: "thought_level", value: "low" },
+    ]),
+  }));
+  expect(tab().acpConfig.model).not.toBe("gpt-small");
   await vi.waitFor(() => expect(app().sideChats[main].threads.find(t => t.id === side)?.chat.status).toBe("idle"), {timeout: 3000});
   expect(fork).not.toHaveBeenCalled();
   expect(starts).toHaveBeenLastCalledWith(expect.objectContaining({harness:"codex",resumeSessionId:session,tabId:expect.stringMatching(/^btw:/)}));
@@ -226,4 +234,117 @@ it("routes Codex side-chat answers to the btw process without auto-denying them"
   await app().stopProcess(mainId);
   answer.mockRestore();
   permission.mockRestore();
+});
+
+it("forks through a completed Codex turn and reverts only after server success", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("codex");
+  app().newChat("/tmp/helm-history");
+  const main = app().activeTabId!;
+  const chat = () => app().tabs[main].chat;
+  for (const prompt of ["first", "second", "third"]) {
+    app().setDraft(prompt);
+    await app().send();
+    await vi.waitFor(() => expect(chat().status).toBe("idle"), { timeout: 3000 });
+  }
+  const users = chat().items.filter(i => i.kind === "user");
+  const first = chat().items.find(i => i.kind === "assistant")!;
+  expect(first.acpMessageId).toBe(users[0].codexRevertId);
+  expect(first.acpMessageId).toBeTruthy();
+  await app().forkAcpSession(main, first.id);
+  const fork = app().activeTabId!;
+  await vi.waitFor(() => expect(app().tabs[fork].chat.status).toBe("idle"));
+  const forked = app().tabs[fork].chat.items.filter(i => i.kind === "user");
+  expect(forked.map(i => i.text)).toEqual(["first"]);
+  expect(forked[0].codexRevertId).toBe(first.acpMessageId);
+  const revert = vi.spyOn(mock, "codexRevert").mockRejectedValueOnce(new Error("busy"));
+  await app().recallMessage(main, users[1].id);
+  expect(chat().items.filter(i => i.kind === "user")).toHaveLength(3);
+  await app().recallMessage(main, users[1].id);
+  expect(revert).toHaveBeenCalledWith(main, chat().sessionId, users[1].codexRevertId);
+  expect(chat().items.filter(i => i.kind === "user").map(i => i.text)).toEqual(["first"]);
+  expect(app().tabs[main].draft).toBe("second");
+  await app().stopProcess(fork);
+  await app().stopProcess(main);
+});
+
+it.each(["pi", "opencode", "antigravity"] as const)("keeps %s model and effort local to one side thread", async harness => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness(harness);
+  app().newChat("/tmp/helm-side");
+  const main = app().activeTabId!;
+  app().setDraft("main");
+  await app().send();
+  await vi.waitFor(() => expect(app().tabs[main].chat.status).toBe("idle"), { timeout: 3000 });
+  const mainChat = app().tabs[main].chat;
+  const first = app().createSideChatThread(main)!;
+  const second = app().createSideChatThread(main)!;
+  const thread = (id: string) => app().sideChats[main].threads.find(t => t.id === id)!;
+  const starts = vi.spyOn(mock, "acpStart");
+  app().setSideChoice(main, first, "model", "gemini-carbon");
+  app().setSideChoice(main, first, "effort", "low");
+  await app().sendSideChat("one", main, first);
+  await vi.waitFor(() => expect(thread(first).chat.status).toBe("idle"), {timeout: 3000});
+  expect(starts).toHaveBeenLastCalledWith(expect.objectContaining({
+    harness, resumeWithoutReplay: true, initialConfig: expect.arrayContaining([
+      { configId: "model", value: "gemini-carbon" }, { configId: "thought_level", value: "low" },
+    ]),
+  }));
+  expect(thread(second).model).toBeUndefined();
+  expect(thread(first).chat.sessionId).not.toBe(mainChat.sessionId);
+  const config = vi.spyOn(mock, "acpSetConfig");
+  app().setSideChoice(main, first, "model", "claude-sonnet");
+  await app().sendSideChat("two", main, first);
+  expect(config).toHaveBeenCalledWith("btw:" + main + ":" + first, "model", "claude-sonnet");
+  await vi.waitFor(() => expect(thread(first).chat.status).toBe("idle"), {timeout: 3000});
+  expect(app().tabs[main].chat.acp?.configOptions).toEqual(mainChat.acp?.configOptions);
+  expect(thread(first).chat.items.filter(i => i.kind === "user")).toHaveLength(2);
+  app().closeSideChatThread(first, main);
+  await app().stopProcess(main);
+});
+
+it("launches a Claude side chat with its own choices and keeps its tools disabled", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null, guard: await mock.guardStatus() });
+  app().setHarness("claude");
+  app().newChat("/tmp/helm-side-claude");
+  const main = app().activeTabId!;
+  const model = app().tabs[main].model;
+  const side = app().createSideChatThread(main)!;
+  const start = vi.spyOn(mock, "startSession");
+  app().setSideChoice(main, side, "model", "sonnet");
+  app().setSideChoice(main, side, "effort", "high");
+  await app().sendSideChat("side", main, side);
+  expect(start).toHaveBeenCalledWith(expect.objectContaining({
+    tabId: "btw:" + main + ":" + side, model: "sonnet", effort: "high",
+    pinEffort: true, disableTools: true, noSessionPersistence: true,
+  }));
+  expect(app().tabs[main].model).toBe(model);
+  app().setHarness("opencode");
+  expect(app().tabs[main].harness).toBe("claude");
+  app().closeSideChatThread(side, main);
+});
+
+it("runs manual compaction separately from an unsent draft and its attachments", async () => {
+  const app = useApp.getState;
+  app().newChat("/tmp/helm-compact");
+  app().setHarness("codex");
+  app().setDraft("first");
+  await app().send();
+  const id = app().activeTabId!;
+  const tab = () => app().tabs[id];
+  await vi.waitFor(() => expect(tab().chat.status).toBe("idle"), { timeout: 3000 });
+  app().setDraft("do not send");
+  app().addAttachments([{ id: "note", index: 1, name: "note.md", kind: "file" }]);
+  const prompt = vi.spyOn(mock, "acpPrompt").mockClear();
+  await app().compactContext(id);
+  expect(prompt).toHaveBeenCalledWith(id, "/compact", []);
+  await app().compactContext(id);
+  expect(prompt).toHaveBeenCalledTimes(1);
+  await vi.waitFor(() => expect(tab().chat.status).toBe("idle"), { timeout: 3000 });
+  expect(tab().draft).toBe("do not send");
+  expect(tab().attachments.map(a => a.id)).toEqual(["note"]);
+  await app().stopProcess(id);
 });

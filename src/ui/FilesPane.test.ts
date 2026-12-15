@@ -30,10 +30,14 @@ import {
   FileTreePanel,
   FileViewerPanel,
   ancestorDirPaths,
+  beginDirLoad,
   buildVisibleTreeNodes,
+  createDirLoadingTracker,
+  finishDirLoad,
   formatFileSize,
   hasHiddenSegment,
   isMarkdownFile,
+  resetDirLoadingTracker,
   sortSearchEntries,
   sortWorkspaceEntries,
   splitBreadcrumbs,
@@ -685,4 +689,37 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(panel.tabs.find((t) => t.id === panel.activeId)?.fileRevealRequest?.path).toBe("src/App.tsx");
   });
 
+});
+
+describe("DirLoadingTracker", () => {
+  it("invalidates in-flight ancestor loads across tree generation resets without leaking tokens", () => {
+    const tracker = createDirLoadingTracker(1);
+    const t1 = beginDirLoad(tracker, "opensource", 1);
+    const t2 = beginDirLoad(tracker, "opensource/Helm/docs", 1);
+    expect(t1).not.toBeNull();
+    expect(t2).not.toBeNull();
+
+    // Simulate refreshTree advancing treeGenRef before earlier loads settle.
+    resetDirLoadingTracker(tracker, 2);
+
+    expect(finishDirLoad(tracker, "opensource", t1!)).toBe(false);
+    expect(finishDirLoad(tracker, "opensource/Helm/docs", t2!)).toBe(false);
+    expect(beginDirLoad(tracker, "opensource", 1)).toBeNull();
+
+    const t3 = beginDirLoad(tracker, "opensource", 2);
+    expect(t3).not.toBeNull();
+    expect(finishDirLoad(tracker, "opensource", t3!)).toBe(true);
+  });
+
+  it("keeps spinner active until the latest overlapping load for the same directory finishes", () => {
+    const tracker = createDirLoadingTracker(3);
+    const first = beginDirLoad(tracker, "src/ui", 3);
+    const second = beginDirLoad(tracker, "src/ui", 3);
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    expect(second).not.toBe(first);
+
+    expect(finishDirLoad(tracker, "src/ui", first!)).toBe(false);
+    expect(finishDirLoad(tracker, "src/ui", second!)).toBe(true);
+  });
 });

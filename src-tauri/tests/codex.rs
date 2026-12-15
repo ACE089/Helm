@@ -173,14 +173,27 @@ async fn chat_approval_image_usage_and_cancel() {
             _ => panic!(),
         }
     }
-    assert_eq!(seen.len(), 4);
+    assert_eq!(seen.len(), 5);
+    assert_eq!(seen[4]["sessionUpdate"], "codex_turn");
     assert_eq!(seen[0]["content"]["text"], "你好");
     assert_eq!(seen[2]["rawOutput"], "/tmp");
     manager.prompt("main", "stop", &[]).await.unwrap();
     manager.cancel("main").await.unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpUpdate { update } if update["turnId"] == "stop"));
     assert!(
         matches!(event(&mut rx).await,SessionEvent::AcpTurnEnd{stop_reason,..} if stop_reason=="cancelled")
     );
+    manager.stop_all();
+}
+
+#[tokio::test]
+async fn manual_compaction_uses_native_request_and_waits_for_completion() {
+    let (manager, mut rx) = client();
+    start_ultra(&manager, &mut rx).await;
+    manager.prompt("main", "/compact", &[]).await.unwrap();
+    let events = through_turn_end(&mut rx).await;
+    assert!(events.iter().any(|event| matches!(event, SessionEvent::AcpUpdate { update }
+        if update["sessionUpdate"] == "context_compacted")));
     manager.stop_all();
 }
 
@@ -233,10 +246,12 @@ async fn history_paging_fork_and_ephemeral_side_chat() {
     assert!(!page.to_string().contains("private"));
     let quota = codex::usage(&cli).await.unwrap();
     assert!((quota.groups[0].buckets[0].remaining_fraction - 0.66).abs() < 0.001);
-    let id = codex::fork(&cli, &std::env::temp_dir(), "saved")
+    let id = codex::fork(&cli, &std::env::temp_dir(), "saved", None)
         .await
         .unwrap();
     assert_eq!(id, "fork");
+    let middle = codex::fork(&cli, &std::env::temp_dir(), "saved", Some("history-turn")).await.unwrap();
+    assert_eq!(middle, "middle");
     let (manager, mut rx) = client();
     manager
         .start(
@@ -265,10 +280,14 @@ async fn history_paging_fork_and_ephemeral_side_chat() {
             if update["sessionUpdate"] == kind && update["content"]["text"] == text
                 && update["inlineReply"].as_bool().unwrap_or(false) == inline));
     }
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpUpdate { update }
+        if update["turnId"] == "history-turn" && update["canRevert"] == true));
     assert!(matches!(
         event(&mut rx).await,
         SessionEvent::AcpReady { loaded: true, .. }
     ));
+    assert!(manager.revert_codex("main", "wrong", "history-turn").await.is_err());
+    manager.revert_codex("main", &id, "history-turn").await.unwrap();
     manager
         .start(
             AcpStartArgs {

@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct State {
+    paginated: AtomicBool,
     turn: Mutex<Turn>,
     models: Mutex<Vec<Value>>,
     questions: Mutex<HashMap<String, PendingQuestion>>,
@@ -25,6 +26,7 @@ struct Turn {
     epoch: u64,
     id: Option<String>,
     cancelled: bool,
+    compacting: bool,
     streamed: HashSet<String>,
     dynamic_calls: HashSet<String>,
     question_items: HashSet<String>,
@@ -166,12 +168,16 @@ pub(crate) async fn search_history(
     result
 }
 
-pub async fn fork(launch: &AcpLaunch, cwd: &Path, id: &str) -> Result<String, SessionError> {
+pub async fn fork(launch: &AcpLaunch, cwd: &Path, id: &str, last_turn: Option<&str>) -> Result<String, SessionError> {
+    let mut params = json!({"threadId":id,"cwd":cwd,"threadSource":"helm","excludeTurns":true});
+    if let Some(turn_id) = last_turn {
+        params["lastTurnId"] = json!(turn_id);
+    }
     let result = query(
         launch,
         Some(cwd),
         "thread/fork",
-        json!({"threadId":id,"cwd":cwd,"threadSource":"helm","excludeTurns":true}),
+        params,
     )
     .await?;
     result["thread"]["id"]
@@ -401,9 +407,12 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
         router.save_native_id(&session_id).map_err(RpcError::io)?;
     }
     *shared.session_id.lock().unwrap() = Some(session_id.clone());
+    let state = shared.codex.as_ref().unwrap();
+    state.paginated.store(!side && result["thread"]["historyMode"] == "paginated", Ordering::SeqCst);
     let loaded = method == "thread/resume" && !args.resume_without_replay;
     if loaded {
         let mut cursor = Value::Null;
+        let mut last_turn = String::new();
         let mut seen_users = std::collections::HashMap::new();
         loop {
             let params = json!({
@@ -413,6 +422,10 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
             let page = shared.request("thread/turns/list", params).await?;
             for turn in items(&page["data"]) {
                 let turn_key = string(&turn["id"]).to_string();
+                if !last_turn.is_empty() && last_turn != turn_key {
+                    state.mark_turn(shared, &last_turn);
+                    last_turn.clear();
+                }
                 let mut seen_user = seen_users.get(&turn_key).copied().unwrap_or(false);
                 for item in items(&turn["items"]) {
                     if item["type"] == "userMessage" {
@@ -422,6 +435,9 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
                         emit_item(shared, item, true, false);
                     }
                 }
+                if seen_user && turn["status"] != "inProgress" {
+                    last_turn = turn_key.clone();
+                }
                 seen_users.insert(turn_key, seen_user);
             }
             if !page["nextCursor"].is_string() || page["nextCursor"] == cursor {
@@ -429,6 +445,7 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
             }
             cursor = page["nextCursor"].clone();
         }
+        state.mark_turn(shared, &last_turn);
     }
     let selected = models
         .iter()
@@ -527,6 +544,16 @@ pub(super) async fn prompt(
         };
         epoch
     };
+    if text.trim() == "/compact" && images.is_empty() && shared.router.is_none() {
+        state.turn.lock().unwrap().compacting = true;
+        // The reply only acknowledges the request. Progress and termination
+        // arrive as normal turn notifications, including cancellation.
+        if let Err(e) = shared.request("thread/compact/start", json!({"threadId":session_id})).await {
+            shared.in_flight.store(false, Ordering::SeqCst);
+            return Err(io(e.message));
+        }
+        return Ok(());
+    }
     let input = prompt_input(text, images);
     let mut params = json!({"threadId":session_id,"input":input});
     let options = shared.config.lock().unwrap().0.clone();
@@ -592,6 +619,25 @@ pub(super) async fn prompt(
         }
     });
     Ok(())
+}
+
+impl State {
+    fn mark_turn(&self, shared: &Shared, id: &str) {
+        if !id.is_empty() {
+            update(shared, json!({"sessionUpdate":"codex_turn", "turnId":id,
+                "canRevert":self.paginated.load(Ordering::SeqCst)}));
+        }
+    }
+
+    pub(super) async fn revert(&self, shared: &Shared, thread: &str, before: &str) -> Result<(), SessionError> {
+        if !self.paginated.load(Ordering::SeqCst) || before.is_empty() {
+            return Err(io("只有持久化的分页会话支持撤回"));
+        }
+        shared.request("thread/revert", json!({"threadId":thread,"beforeTurnId":before}))
+            .await.map_err(|e| io(e.message))?;
+        self.clear_questions(shared, false);
+        Ok(())
+    }
 }
 
 fn update(shared: &Shared, value: Value) {
@@ -1231,6 +1277,17 @@ impl State {
             }
         }
         match method {
+            "turn/started" if turn.compacting => {
+                turn.id = p["turn"]["id"].as_str().map(str::to_owned);
+                if turn.cancelled {
+                    let pending = shared.clone();
+                    let id = turn.id.clone();
+                    let thread = p["threadId"].clone();
+                    tokio::spawn(async move {
+                        let _ = pending.request("turn/interrupt", json!({"threadId":thread,"turnId":id})).await;
+                    });
+                }
+            }
             "item/agentMessage/delta" | "item/plan/delta" | "item/reasoning/summaryTextDelta" => {
                 let text = string(&p["delta"]);
                 if !text.is_empty() {
@@ -1286,6 +1343,11 @@ impl State {
                 shared.in_flight.store(false, Ordering::SeqCst);
                 shared.permissions.lock().unwrap().clear();
                 let result = &p["turn"];
+                if !turn.compacting {
+                    self.mark_turn(shared, string(&result["id"]));
+                } else if result["status"] == "completed" {
+                    update(shared, json!({"sessionUpdate":"context_compacted"}));
+                }
                 let keep_async = !matches!(string(&result["status"]), "failed" | "interrupted");
                 turn.failed = !keep_async;
                 self.clear_questions(shared, keep_async);

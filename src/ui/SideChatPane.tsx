@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { canLaunchClaude, claudeUnavailableReason, useApp, type TabState } from "../app-store";
-import { isAcp } from "../harness";
+import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatThread, type TabState } from "../app-store";
+import { hasCapability } from "../harness";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { INTERRUPTED_TURN_LABEL, isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
@@ -52,6 +52,32 @@ function currentTurnHasAssistantOutput(items: Item[]): boolean {
   return false;
 }
 
+function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThread; busy: boolean }) {
+  const catalog = useApp(s => s.harnessCatalog);
+  const lastInit = useApp(s => s.lastInit);
+  const initModelCache = useApp(s => s.initModelCache);
+  const provider = useApp(s => s.provider);
+  const guardEnabled = useApp(s => s.guardEnabled);
+  const { models, efforts, mainModel } = sideChatOptions({ harnessCatalog: catalog, lastInit, initModelCache, provider, guardEnabled }, tab, thread);
+  const choose = (key: "model" | "effort", value: string) => useApp.getState().setSideChoice(tab.id, thread.id, key, value);
+  const style = "min-w-0 truncate rounded-md bg-transparent px-1 py-1 text-[11.5px] text-muted hover:bg-hover hover:text-ink disabled:opacity-60";
+  const locked = thread.live && tab.harness === "claude";
+  return <>
+    {models.length > 0 && <select className={style + " max-w-40"} aria-label="侧边模型"
+      title={thread.model || ("跟随主会话 · " + mainModel)} disabled={busy} value={thread.model ?? ""}
+      onChange={e => choose("model", e.target.value)}>
+      <option value="">跟随主会话</option>
+      {models.map(m => <option key={m.value} value={m.value}>{m.name}</option>)}
+    </select>}
+    {efforts.length > 0 && <select className={style + " max-w-24"} aria-label="侧边思考强度"
+      title={locked ? "Claude 思考强度在启动时确定，清空后可重新选择" : "侧边思考强度"}
+      disabled={busy || locked} value={thread.effort ?? ""} onChange={e => choose("effort", e.target.value)}>
+      <option value="">自动强度</option>
+      {efforts.map(e => <option key={e.value} value={e.value}>{e.name}</option>)}
+    </select>}
+  </>;
+}
+
 export function SideChatView({
   tab,
   threadId,
@@ -64,8 +90,8 @@ export function SideChatView({
   autoFullscreen?: boolean;
 }) {
   const sideChat = useApp((state) => state.sideChats[tab.id]);
-  const claudeReady = useApp(canLaunchClaude);
-  const unavailableReason = useApp(claudeUnavailableReason);
+  const canLaunch = useApp(state => canLaunchTab(state, tab) && hasCapability(tab.harness, "chat.side"));
+  const unavailableReason = useApp(state => tabUnavailableReason(state, tab)) || "不支持侧边会话";
   const {
     clearSideChat,
     setSideChatDraft,
@@ -86,7 +112,6 @@ export function SideChatView({
   const draft = activeThread?.draft ?? "";
   const status = activeThread?.chat.status ?? "idle";
   const running = status === "running" || status === "starting";
-  const canLaunch = isAcp(tab.harness) || claudeReady;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -266,7 +291,8 @@ export function SideChatView({
             className="max-h-32 w-full resize-none bg-transparent px-1 py-0.5 text-[13.5px] leading-[1.55] text-ink outline-none placeholder:text-subtle"
           />
           <div className="flex items-center justify-between pt-0.5">
-            <div>
+            <div className="flex min-w-0 items-center gap-1">
+              {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running} />}
               {items.length > 0 && !running && (
                 <button
                   type="button"

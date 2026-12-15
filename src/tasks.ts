@@ -1,7 +1,7 @@
 import type { TabState } from "./app-store";
 import type { ChatState, Item, UserImage } from "./chat/types";
 import { toolSummary } from "./chat/tool-summary";
-import type { HarnessId } from "./harness";
+import { isHarnessId, type HarnessId } from "./harness";
 
 export const groups = {
   pending: "待处理",
@@ -296,7 +296,7 @@ export function readTasks(): SavedTask[] {
         r &&
         typeof r.id === "string" &&
         typeof r.cwd === "string" &&
-        ["claude", "codex", "antigravity"].includes(r.harness) &&
+        isHarnessId(r.harness) &&
         typeof r.title === "string" &&
         (!r.sessionId || typeof r.sessionId === "string") &&
         r.task &&

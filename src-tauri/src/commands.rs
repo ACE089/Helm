@@ -704,20 +704,39 @@ pub async fn acp_stop_wait(state: State<'_, AppState>, tab_id: String) -> Result
 }
 
 async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, CommandError> {
-    let spec = harness::acp_harness(id).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let plugin = crate::plugins::is_plugin(id);
+    let spec = harness::acp_harness(id);
+    if !plugin && spec.is_none() {
+        return Err(CommandError::new("bad_request", "未知的运行环境"));
+    }
     let shell = state.base_env.get("SHELL").cloned().unwrap_or_else(|| "/bin/zsh".into());
     let login = state.login_env.get_or_init(|| async { harness::read_login_env(&shell).await }).await;
-    let env = harness::user_env(&state.base_env, login.as_ref());
+    let mut env = harness::user_env(&state.base_env, login.as_ref());
+    if plugin {
+        return crate::plugins::launch(state, id, env)
+            .map_err(|message| CommandError::new("plugin_unavailable", message));
+    }
+    env.remove(acp::PLUGIN_ID_ENV);
+    let spec = spec.ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     #[cfg(debug_assertions)]
-    let override_bin = std::env::var_os(if id == "codex" { "HELM_CODEX_BIN" } else { "HELM_ACP_BIN_ANTIGRAVITY" }).map(PathBuf::from);
+    let override_bin = std::env::var_os(match id {
+        "codex" => "HELM_CODEX_BIN",
+        "pi" => "HELM_ACP_BIN_PI",
+        "opencode" => "HELM_ACP_BIN_OPENCODE",
+        _ => "HELM_ACP_BIN_ANTIGRAVITY",
+    }).map(PathBuf::from);
     #[cfg(not(debug_assertions))]
     let override_bin: Option<PathBuf> = None;
+    if override_bin.is_none() && spec.runtime.cli.is_some_and(|cli|
+        harness::find_in_path(cli, env.get("PATH").map(String::as_str).unwrap_or("")).is_none()) {
+        return Err(CommandError::new("harness_missing", spec.install_hint));
+    }
     let bin = match override_bin {
         Some(path) if path.is_file() => Some(path),
         Some(_) => None,
-        None => harness::find_in_path(spec.bin_name, env.get("PATH").map(String::as_str).unwrap_or("")),
+        None => harness::find_in_path(spec.runtime.command, env.get("PATH").map(String::as_str).unwrap_or("")),
     }.ok_or_else(|| CommandError::new("harness_missing", spec.install_hint))?;
-    Ok(AcpLaunch { bin, args: spec.acp_args.iter().map(|s| s.to_string()).collect(), env })
+    Ok(AcpLaunch { bin, args: spec.runtime.args.iter().map(|s| s.to_string()).collect(), env })
 }
 
 #[derive(Serialize)]
@@ -759,17 +778,19 @@ pub async fn harness_status(state: State<'_, AppState>, harness: String) -> Resu
     let launch = match acp_launch(&state, &harness).await {
         Ok(launch) => launch,
         Err(error) if error.code == "harness_missing" => {
-            return Ok(HarnessStatus { id: spec.id.into(), label: spec.label.into(), installed: false, bin_path: None, version: None });
+            return Ok(HarnessStatus { id: spec.id.into(), label: spec.name.into(), installed: false, bin_path: None, version: None });
         }
         Err(error) => return Err(error),
     };
-    let result = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(&launch.bin)
+    let version_bin = spec.runtime.cli.and_then(|cli|
+        harness::find_in_path(cli, launch.env.get("PATH").map(String::as_str).unwrap_or("")));
+    let result = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(version_bin.as_ref().unwrap_or(&launch.bin))
         .arg("--version").env_clear().envs(&launch.env).stdin(Stdio::null()).stderr(Stdio::null())
         .kill_on_drop(true).output()).await;
     let version = result.ok().and_then(Result::ok).filter(|o| o.status.success())
         .and_then(|o| version_in_output(&String::from_utf8_lossy(&o.stdout)));
     Ok(HarnessStatus {
-        id: spec.id.into(), label: spec.label.into(), installed: true,
+        id: spec.id.into(), label: spec.name.into(), installed: true,
         bin_path: Some(launch.bin.to_string_lossy().into_owned()), version,
     })
 }
@@ -779,8 +800,21 @@ pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: Stri
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
-    let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
-    let routing = reserve_router(&state, &tab_id, spec.id, Path::new(&cwd), resume_session_id.as_deref(), router.unwrap_or(false)).await?;
+    let cwd_path = Path::new(&cwd);
+    let routing = if crate::plugins::is_plugin(&harness) {
+        if router == Some(true) || dangerously_skip_permissions == Some(true) || router::reserved_tab(&tab_id) {
+            return Err(CommandError::new("bad_request", "外部插件不支持 Router 或全放行模式"));
+        }
+        state.router.workspaces.check_worker(cwd_path, &harness, resume_session_id.as_deref()).map_err(router_error)?;
+        None
+    } else {
+        let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+        if (!spec.capabilities.contains(&"router") && router == Some(true)) ||
+            (!spec.capabilities.contains(&"turbo") && dangerously_skip_permissions == Some(true)) {
+            return Err(CommandError::new("bad_request", "此环境不支持 Router 或全放行模式"));
+        }
+        reserve_router(&state, &tab_id, spec.id, cwd_path, resume_session_id.as_deref(), router.unwrap_or(false)).await?
+    };
     let launch = acp_launch(&state, &harness).await?;
     state.acp.start_with_router(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, resume_without_replay: resume_without_replay.unwrap_or(false), dangerously_skip_permissions: dangerously_skip_permissions.unwrap_or(false), initial_config }, &launch, routing).await.map_err(CommandError::from)
 }
@@ -840,6 +874,11 @@ pub async fn acp_list_sessions(state: State<'_, AppState>, harness: String) -> R
 }
 
 #[tauri::command]
+pub async fn codex_revert(state: State<'_, AppState>, tab_id: String, session_id: String, turn_id: String) -> Result<(), CommandError> {
+    state.acp.revert_codex(&tab_id, &session_id, &turn_id).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn acp_fork_session(
     state: State<'_, AppState>,
     harness: String,
@@ -851,12 +890,19 @@ pub async fn acp_fork_session(
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
     let message_id = message_id.as_deref().filter(|id| !id.is_empty());
+    let plugin = crate::plugins::is_plugin(&harness);
+    if plugin {
+        state.router.workspaces.check_worker(Path::new(&cwd), &harness, Some(&session_id)).map_err(router_error)?;
+    }
     let launch = acp_launch(&state, &harness).await?;
     if harness == "codex" {
-        if message_id.is_some() {
-            return Err(CommandError::new("bad_request", "Codex 暂不支持按轮次分叉"));
-        }
-        return acp::codex::fork(&launch, Path::new(&cwd), &session_id).await.map_err(CommandError::from);
+        return acp::codex::fork(&launch, Path::new(&cwd), &session_id, message_id).await.map_err(CommandError::from);
+    }
+    if message_id.is_some() && harness != "antigravity" && !plugin {
+        return Err(CommandError::new("bad_request", "此环境不支持按轮次分叉"));
+    }
+    if harness == "pi" {
+        return acp::fork_pi(&launch, Path::new(&cwd), &session_id).await.map_err(CommandError::from);
     }
     acp::fork_session(&launch, Path::new(&cwd), &session_id, message_id).await.map_err(CommandError::from)
 }
@@ -889,7 +935,8 @@ pub async fn harness_models(state: State<'_, AppState>, harness: String) -> Resu
     let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let launch = acp_launch(&state, &harness).await?;
     if harness == "codex" { return acp::codex::models(&launch).await.map_err(CommandError::from); }
-    let (ok, stdout, stderr) = run_harness_command(&launch, spec.models_args).await;
+    if spec.models_args.is_empty() { return Ok(Vec::new()); }
+    let (ok, stdout, stderr) = run_harness_command(&launch, &spec.models_args).await;
     let parsed = harness::parse_models_output(&stdout);
     if !ok && parsed.is_empty() {
         return Err(CommandError::new("models_failed", first_output_line(&stdout, &stderr)));
@@ -902,7 +949,8 @@ pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Resul
     let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let launch = acp_launch(&state, &harness).await?;
     if harness == "codex" { return acp::codex::usage(&launch).await.map_err(CommandError::from); }
-    let (success, stdout, stderr) = run_harness_command(&launch, spec.usage_args).await;
+    if spec.usage_args.is_empty() { return Err(CommandError::new("usage_unavailable", "此环境未提供账户额度")); }
+    let (success, stdout, stderr) = run_harness_command(&launch, &spec.usage_args).await;
     if !success {
         return Err(CommandError::new("usage_unavailable", first_output_line(&stdout, &stderr)));
     }
@@ -911,7 +959,7 @@ pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Resul
 
 #[tauri::command]
 pub async fn acp_delete_sessions(state: State<'_, AppState>, harness: String, session_ids: Vec<String>) -> Result<usize, CommandError> {
-    if harness == "codex" { return Err(CommandError::new("bad_request", "仅支持在 Helm 中移除 Codex 会话")); }
+    if harness != "antigravity" { return Err(CommandError::new("bad_request", "仅支持在 Helm 中移除此会话")); }
     if session_ids.iter().any(|id| !harness::valid_session_id(id)) {
         return Err(CommandError::new("bad_request", "无效的会话 ID"));
     }

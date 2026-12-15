@@ -1092,7 +1092,10 @@ function createInitialMockRepos(): MockGitRepo[] {
 }
 
 export function createMockBridge(scenario: string): Bridge {
-  const codexModels = [{ id: "gpt-test", name: "GPT Test", thoughtLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] }];
+  const codexModels = [
+    { id: "gpt-test", name: "GPT Test", thoughtLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+    { id: "gpt-small", name: "GPT Small", thoughtLevels: ["low", "medium"] },
+  ];
   const codexHistory = scenario === "codex" ? ["检查登录流程", "排查构建失败", "整理项目结构"].map((title, i) => ({
     id: `codex-demo-${i}`, title, cwd: "/demo/project", modifiedAtMs: Date.now() - 300000 * i, source: i ? "Codex" : "CLI",
   })) : [];
@@ -1242,7 +1245,7 @@ export function createMockBridge(scenario: string): Bridge {
   ];
   const acpUpdate = (tabId: string, update: Record<string, unknown>) => {
     const state = acpRuns.get(tabId);
-    if (state?.active && ["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(update.sessionUpdate))) {
+    if (state?.active && ["codex_turn", "agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(update.sessionUpdate))) {
       acpHistories.get(state.sessionId)?.push(structuredClone(update));
     }
     emit(tabId, { kind: "acp_update", update });
@@ -2291,7 +2294,13 @@ export function createMockBridge(scenario: string): Bridge {
     codexHistory: async ({ ids, search }) => ({
       data: codexHistory.filter(t => (!ids || ids.includes(t.id)) && (!search || t.title.includes(search))), nextCursor: null,
     }),
-    harnessStatus: async (harness) => harness === "codex" ? { id: harness, label: "Codex", installed: true, binPath: "/mock/codex", version: "0.174.0" } : ({ id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" }),
+    pluginManage: async ({ action }) => {
+      if (action === "list") return [];
+      throw new Error("请在 Helm 桌面端管理本机 CLI 插件");
+    },
+    harnessStatus: async (harness) => harness === "pi" || harness === "opencode"
+      ? { id: harness, label: harness === "pi" ? "Pi" : "OpenCode", installed: true, binPath: "/mock/" + harness, version: "1.0.0" }
+      : harness === "codex" ? { id: harness, label: "Codex", installed: true, binPath: "/mock/codex", version: "0.174.0" } : ({ id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" }),
     harnessModels: async harness => harness === "codex" ? codexModels : [
       { id: "gemini-neon", name: "Gemini 4 Neon", thoughtLevels: ["low", "medium", "high", "xhigh"] },
       { id: "gemini-carbon", name: "Gemini 4 Carbon", thoughtLevels: ["low", "medium", "high"] },
@@ -2302,7 +2311,8 @@ export function createMockBridge(scenario: string): Bridge {
         const choice = args.initialConfig.find((item) => item.configId === option.id && option.options.some((candidate) => candidate.value === item.value));
         return choice ? { ...option, currentValue: choice.value } : option;
       });
-      const sessionId = args.resumeSessionId ?? `${args.harness === "codex" ? "codex" : "agy"}-${args.tabId}`;
+      const ephemeral = args.harness === "codex" && args.tabId.startsWith("btw:");
+      const sessionId = ephemeral ? "side-" + args.tabId : args.resumeSessionId ?? `${args.harness === "antigravity" ? "agy" : args.harness}-${args.tabId}`;
       if (!acpHistories.has(sessionId)) acpHistories.set(sessionId, []);
       const state: MockAcpState = { ready: Promise.resolve(), config, generation: 0, active: false, sessionId, dangerouslySkipPermissions: Boolean(args.dangerouslySkipPermissions), harness: args.harness };
       acpRuns.set(args.tabId, state);
@@ -2313,11 +2323,11 @@ export function createMockBridge(scenario: string): Bridge {
         await delay(300);
         if (acpRuns.get(args.tabId) !== state) return;
         if (args.harness === "codex") {
-          if (!codexHistory.some(t => t.id === sessionId)) codexHistory.push({ id: sessionId, title: "新会话", source: "Helm", cwd: args.cwd, modifiedAtMs: Date.now() });
+          if (!ephemeral && !codexHistory.some(t => t.id === sessionId)) codexHistory.push({ id: sessionId, title: "新会话", source: "Helm", cwd: args.cwd, modifiedAtMs: Date.now() });
         } else if (!acpSessions.some((session) => session.sessionId === sessionId)) {
           acpSessions.push({ sessionId, cwd: args.cwd, title: "新会话", updatedAt: new Date().toISOString() });
         }
-        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "codex" ? "Codex" : "Antigravity", agentVersion: args.harness === "codex" ? "0.174.0" : "1.5.21", configOptions: state.config, supportsImages: true });
+        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "codex" ? "Codex" : args.harness === "antigravity" ? "Antigravity" : args.harness, agentVersion: args.harness === "codex" ? "0.174.0" : "1.5.21", configOptions: state.config, supportsImages: true });
         acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: [
           { name: "goal", description: "设置目标" }, { name: "compact", description: "压缩上下文" }, { name: "plan", description: "规划任务" },
         ] });
@@ -2376,6 +2386,7 @@ export function createMockBridge(scenario: string): Bridge {
         await delay(130);
         if (!current()) return;
         acpUpdate(tabId, { sessionUpdate: "usage_update", used: 12480, size: 1048576 });
+        if (state.harness === "codex") acpUpdate(tabId, { sessionUpdate: "codex_turn", turnId: "turn-" + (++acpStepSeq), canRevert: true });
         state.active = false;
         emit(tabId, { kind: "acp_turn_end", stopReason: "end_turn", usage: { inputTokens: 100, outputTokens: 45, cachedReadTokens: 0 } });
       })();
@@ -2438,13 +2449,23 @@ export function createMockBridge(scenario: string): Bridge {
       stopMockSession(tabId);
       return true;
     },
-    acpListSessions: async () => acpSessions.map((session) => ({ ...session })),
+    acpListSessions: async (harness) => acpSessions.filter(s => (s.sessionId.startsWith("pi-") ? "pi" : s.sessionId.startsWith("opencode-") ? "opencode" : "antigravity") === harness).map((session) => ({ ...session })),
+    codexRevert: async (tabId, sessionId, turnId) => {
+      const history = acpHistories.get(sessionId) ?? [];
+      const index = history.findIndex(item => item.turnId === turnId);
+      if (index < 0 || acpRuns.get(tabId)?.sessionId !== sessionId) throw new Error("未知轮次");
+      let start = index;
+      while (start && history[start - 1].sessionUpdate !== "codex_turn") start--;
+      history.splice(start);
+    },
     acpForkSession: async (harness, sessionId, cwd, messageId) => {
       const source = acpSessions.find((session) => session.sessionId === sessionId);
-      const forkId = `${harness === "codex" ? "codex" : "agy"}-fork-${++acpForkSeq}`;
+      const forkId = `${harness === "antigravity" ? "agy" : harness}-fork-${++acpForkSeq}`;
       if (harness === "codex") {
-        if (messageId) throw { code: "bad_request", message: "Codex 暂不支持按轮次分叉" };
-        acpHistories.set(forkId, structuredClone(acpHistories.get(sessionId) ?? []));
+        const history = acpHistories.get(sessionId) ?? [];
+        const cut = messageId ? history.findIndex(item => item.turnId === messageId) + 1 : history.length;
+        if (messageId && !cut) throw new Error("未知轮次");
+        acpHistories.set(forkId, structuredClone(history.slice(0, cut)));
         return forkId;
       }
       const sourceHistory = acpHistories.get(sessionId) ?? [];

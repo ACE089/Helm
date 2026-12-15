@@ -1,0 +1,8 @@
+{
+  "id": "plugin.opencode-example",
+  "name": "OpenCode · ACP 插件示例",
+  "version": "1.0.0",
+  "apiVersion": "1.0.0",
+  "runtime": { "type": "acp", "command": "opencode", "args": ["acp"] },
+  "capabilities": ["session.list", "session.resume", "session.fork", "chat.compact", "chat.images", "chat.files", "chat.side", "model.switch"]
+}

@@ -1,4 +1,4 @@
-import type { HarnessId } from "../harness";
+import type { HarnessId, PluginId } from "../harness";
 
 export type UiMode = "default" | "auto" | "acceptEdits" | "plan" | "bypass";
 
@@ -175,6 +175,30 @@ export interface AcpSessionInfo {
   cwd: string;
   title: string;
   updatedAt: string | null;
+}
+
+export interface PluginInfo {
+  id: PluginId;
+  name: string;
+  version: string;
+  apiVersion: string;
+  source: string;
+  root: string;
+  enabled: boolean;
+  status: "ready" | "disabled" | "reapprove" | "incompatible" | "missing" | "error" | "checking";
+  message: string;
+  runtime?: { type: "acp" | "adapter"; command: string; args: string[] } | null;
+  capabilities: string[];
+  settings: { key: string; label: string; type: "string" | "boolean" | "select"; default?: string | boolean; options?: string[] }[];
+  values: Record<string, string | boolean>;
+}
+
+export interface PluginRequest {
+  action: "list" | "probe" | "import" | "update" | "enable" | "disable" | "save" | "remove";
+  id?: PluginId;
+  source?: string;
+  values?: PluginInfo["values"];
+  runtime?: PluginInfo["runtime"];
 }
 
 export interface HarnessStatus {
@@ -623,6 +647,7 @@ export interface Bridge {
   onRouterCall(handler: (event: RouterCall) => void): Promise<() => void>;
   routerReply(tabId: string, requestId: string, result: unknown, isError: boolean): Promise<void>;
   openTerminal(cwd: string, cols: number, rows: number): Promise<TerminalSession>;
+  pluginManage(request: PluginRequest): Promise<PluginInfo[]>;
   harnessStatus(harness: string): Promise<HarnessStatus>;
   acpStart(args: { tabId: string; harness: string; cwd: string; router?: boolean; resumeSessionId: string | null; resumeWithoutReplay?: boolean; dangerouslySkipPermissions?: boolean; initialConfig: AcpConfigChoice[] }): Promise<void>;
   acpPrompt(tabId: string, text: string, images: ImagePayload[], routerMode?: RouterMode): Promise<void>;
@@ -634,6 +659,7 @@ export interface Bridge {
   acpStopWait(tabId: string): Promise<boolean>;
   codexHistory(query: { ids?: string[]; cursor?: string; search?: string; recent: boolean }): Promise<{ data: CodexThread[]; nextCursor: string | null }>;
   acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
+  codexRevert(tabId: string, sessionId: string, turnId: string): Promise<void>;
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;

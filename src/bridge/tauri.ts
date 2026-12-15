@@ -66,6 +66,7 @@ export function createTauriBridge(): Bridge {
         close: () => invoke<void>("terminal_close", { id }),
       };
     },
+    pluginManage: (request) => invoke("plugin_manage", { ...request }),
     harnessStatus: (harness) => invoke("harness_status", { harness }),
     acpStart: (args) => invoke("acp_start", { ...args }),
     acpPrompt: (tabId, text, images, routerMode) => invoke("acp_prompt", { tabId, text, images, routerMode }),
@@ -77,6 +78,7 @@ export function createTauriBridge(): Bridge {
     acpStopWait: (tabId) => invoke("acp_stop_wait", { tabId }),
     codexHistory: (query) => invoke("codex_history", { ...query }),
     acpListSessions: (harness) => invoke("acp_list_sessions", { harness }),
+    codexRevert: (tabId, sessionId, turnId) => invoke("codex_revert", { tabId, sessionId, turnId }),
     acpForkSession: (harness, sessionId, cwd, messageId) =>
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     harnessModels: (harness) => invoke("harness_models", { harness }),

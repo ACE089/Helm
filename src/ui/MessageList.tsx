@@ -3,6 +3,8 @@ import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
 import { INTERRUPTED_TURN_LABEL } from "../chat/reducer";
+import { hasCapability } from "../harness";
+import { confirmCodexRevert } from "../codex";
 import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, type ProcessPart, type ProcessStep } from "../chat/turn-groups";
 import { navigationTurns } from "../chat/turn-navigation";
 import type { Block, Item, UserImage } from "../chat/types";
@@ -531,7 +533,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                       highlighted={isHighlighted}
                       tabId={tab.id}
                       tabRunning={tabRunning}
-                      allowRecall={tab.harness === "claude"}
+                      allowRecall={tab.harness === "claude" || (tab.harness === "codex" && tab.live && !!entry.item.codexRevertId)}
                       recallingItemId={recallingItemId}
                     />
                   );
@@ -544,7 +546,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     ((highlightedAnchor.itemId && highlightedAnchor.itemId === entry.id) ||
                       (highlightedAnchor.turnIndex !== null && highlightedAnchor.turnIndex === turnIndex)),
                 );
-                const acpForkTargetId = tab.harness === "antigravity" ? acpForkItemId(entry) : null;
+                const acpForkTargetId = hasCapability(tab.harness, "session.forkAt") ? acpForkItemId(entry) : null;
                 return (
                   <AssistantTurnGroupView
                     key={entry.id}
@@ -553,7 +555,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     highlighted={isHighlighted}
                     tabId={tab.id}
                     cwd={tab.cwd}
-                    allowFork={tab.harness === "claude" || Boolean(acpForkTargetId) || entry.id === lastForkTurnId}
+                    allowFork={tab.harness === "claude" || Boolean(acpForkTargetId) || (hasCapability(tab.harness, "session.fork") && entry.id === lastForkTurnId)}
                     acpFork={tab.harness !== "claude"}
                     acpForkTargetId={acpForkTargetId}
                     forkDisabled={tabRunning || !tab.chat.sessionId}
@@ -802,7 +804,10 @@ const UserItemView = memo(function UserItemView({
           type="button"
           disabled={tabRunning || isAnyRecalling}
           aria-busy={isThisRecalling}
-          onClick={() => void recallMessage(tabId, item.id)}
+          onClick={async () => {
+            if (item.codexRevertId && !await confirmCodexRevert()) return;
+            void recallMessage(tabId, item.id);
+          }}
           title={tabRunning ? "运行中不可撤回，请先停止" : "撤回消息"}
           aria-label="撤回消息"
           className={`inline-flex items-center justify-center rounded-md px-1.5 py-1 text-ui-xs transition-colors ${

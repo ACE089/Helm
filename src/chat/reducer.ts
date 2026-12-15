@@ -243,6 +243,9 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
         sessionId: event.sessionId,
+        ...(state.harness === "codex" && state.acp ? {
+          acp: { ...state.acp, optionalQuestions: [] }, contextUsage: undefined,
+        } : {}),
       };
     }
   }

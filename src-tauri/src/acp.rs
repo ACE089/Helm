@@ -21,6 +21,14 @@ use crate::session::{
     LineRead, MAX_LINE_BYTES, SessionError,
 };
 
+pub(crate) const PLUGIN_ID_ENV: &str = "HELM_HARNESS_PLUGIN_ID";
+const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(8);
+const PLUGIN_START_TIMEOUT: Duration = Duration::from_secs(20);
+
+fn external_plugin(launch: &AcpLaunch) -> bool {
+    launch.env.contains_key(PLUGIN_ID_ENV)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpConfigChoice {
@@ -82,9 +90,13 @@ struct AntigravityPrompts {
 }
 
 struct Shared {
+    external: bool,
+    accept_updates: AtomicBool,
     router: Option<Arc<RouterSession>>,
     agy_prompts: tokio::sync::Mutex<AntigravityPrompts>,
     agy_steering: AtomicBool,
+    pi_steering: AtomicBool,
+    suppress_replay: AtomicBool,
     codex: Option<codex::State>,
     stdin: tokio::sync::Mutex<ChildStdin>,
     alive: AtomicBool,
@@ -122,9 +134,18 @@ impl Shared {
     async fn write(&self, value: &Value) -> Result<(), SessionError> {
         let mut bytes = serde_json::to_vec(value).map_err(|e| SessionError::Io(e.to_string()))?;
         bytes.push(b'\n');
-        let mut stdin = self.stdin.lock().await;
-        stdin.write_all(&bytes).await.map_err(|e| SessionError::Io(e.to_string()))?;
-        stdin.flush().await.map_err(|e| SessionError::Io(e.to_string()))
+        let write = async {
+            let mut stdin = self.stdin.lock().await;
+            stdin.write_all(&bytes).await.map_err(|e| SessionError::Io(e.to_string()))?;
+            stdin.flush().await.map_err(|e| SessionError::Io(e.to_string()))
+        };
+        if !self.external {
+            return write.await;
+        }
+        tokio::time::timeout(PLUGIN_CALL_TIMEOUT, write).await.unwrap_or_else(|_| {
+            if let Some(pid) = self.pid { kill_plugin_group(pid); }
+            Err(SessionError::Io("插件未读取 ACP 请求".into()))
+        })
     }
 
     async fn begin_request(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
@@ -139,8 +160,22 @@ impl Shared {
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
-        self.begin_request(method, params).await?
-            .await.map_err(|_| RpcError::io("ACP 进程已退出"))?
+        let response = self.begin_request(method, params).await?;
+        let result = if self.external {
+            tokio::time::timeout(PLUGIN_CALL_TIMEOUT, response).await.map_err(|_| {
+                if let Some(pid) = self.pid { kill_plugin_group(pid); }
+                RpcError::io(format!("插件未响应 {method}"))
+            })?
+        } else {
+            response.await
+        };
+        result.map_err(|_| RpcError::io("ACP 进程已退出"))?
+    }
+
+    fn terminate_process(&self) {
+        if let Some(pid) = self.pid {
+            if self.external { kill_plugin_group(pid); } else { terminate_pid(pid); }
+        }
     }
 
     fn session_id(&self) -> Result<String, SessionError> {
@@ -187,6 +222,10 @@ impl AcpManager {
     pub(crate) async fn start_with_router(
         &self, mut args: AcpStartArgs, launch: &AcpLaunch, router: Option<Arc<RouterSession>>,
     ) -> Result<(), SessionError> {
+        let external = external_plugin(launch);
+        if external && (router.is_some() || args.dangerously_skip_permissions || router::reserved_tab(&args.tab_id)) {
+            return Err(SessionError::Refused("外部插件不支持 Router 或全放行模式".into()));
+        }
         if router.is_some() {
             args.initial_config.retain(|choice| router_config(&choice.config_id));
             args.dangerously_skip_permissions = false;
@@ -202,7 +241,7 @@ impl AcpManager {
         if tabs.get(&args.tab_id).is_some_and(|tab| tab.alive.load(Ordering::SeqCst)) {
             return Err(SessionError::AlreadyRunning);
         }
-        let codex = launch.args.first().is_some_and(|arg| arg == "app-server");
+        let codex = !external && launch.args.first().is_some_and(|arg| arg == "app-server");
         let cli_args = if router.is_none() || codex {
             Vec::new()
         } else {
@@ -215,9 +254,13 @@ impl AcpManager {
         let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
         let (ready, _) = watch::channel(ReadyState::Starting);
         let shared = Arc::new(Shared {
+            external,
+            accept_updates: AtomicBool::new(false),
             router,
             agy_prompts: Default::default(),
             agy_steering: AtomicBool::new(false),
+            pi_steering: AtomicBool::new(false),
+            suppress_replay: AtomicBool::new(false),
             codex: codex.then(codex::State::default),
             stdin: tokio::sync::Mutex::new(stdin), alive: AtomicBool::new(true), exited: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false), in_flight: AtomicBool::new(false),
@@ -229,7 +272,7 @@ impl AcpManager {
         tabs.insert(args.tab_id.clone(), shared.clone());
         let stderr_shared = shared.clone();
         tokio::spawn(read_capped_lines(BufReader::new(stderr), move |line| {
-            if !codex { stderr_shared.emit(SessionEvent::Stderr { line }); }
+            if !codex && !external { stderr_shared.emit(SessionEvent::Stderr { line }); }
         }));
         tokio::spawn(read_stdout(child, stdout, shared.clone()));
         tokio::spawn(startup(shared, args));
@@ -279,8 +322,8 @@ impl AcpManager {
         if shared.codex.is_some() {
             return codex::steer(&shared, session_id, text, images).await;
         }
-        if !shared.agy_steering.load(Ordering::SeqCst) {
-            return Err(SessionError::Refused("插入消息需要 Antigravity CLI 1.5.0 或更新版本".into()));
+        if !shared.agy_steering.load(Ordering::SeqCst) && !shared.pi_steering.load(Ordering::SeqCst) {
+            return Err(SessionError::Refused("当前运行环境或版本不支持插入消息".into()));
         }
         Self::agy_prompt(shared, session_id, text, images, None, true).await
     }
@@ -311,6 +354,17 @@ impl AcpManager {
             prompt.push(json!({"type":"text","text":text}));
         }
         prompt.extend(images.iter().map(|image| json!({"type":"image","mimeType":image.media_type,"data":image.data})));
+        if steer && shared.pi_steering.load(Ordering::SeqCst) {
+            // Pi acknowledges an injection separately. Only the original
+            // session/prompt owns the eventual turn completion.
+            drop(requests);
+            let response = shared.request("_session/steering", json!({
+                "sessionId":session_id, "prompt":prompt,
+                "_meta":{"steering":{"idleBehavior":"promptRequired"}}
+            })).await.map_err(|error| SessionError::Refused(error.message))?;
+            return if response["outcome"] == "injected" { Ok(()) }
+                else { Err(SessionError::Refused("Pi 未接受插入消息".into())) };
+        }
         let response = match shared.begin_request("session/prompt", json!({"sessionId":session_id,"prompt":prompt})).await {
             Ok(response) => response,
             Err(error) => {
@@ -337,6 +391,7 @@ impl AcpManager {
             requests.pending -= 1;
             if requests.pending == 0 {
                 requests.cancelling = false;
+                if shared.external { shared.permissions.lock().unwrap().clear(); }
                 if let Some(router) = &shared.router { router.end_turn(); }
                 shared.in_flight.store(false, Ordering::SeqCst);
                 if let Some((_, result)) = requests.completed.take() {
@@ -372,6 +427,18 @@ impl AcpManager {
         shared.write(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})).await
     }
 
+    pub async fn revert_codex(&self, tab_id: &str, thread: &str, before: &str) -> Result<(), SessionError> {
+        let shared = self.live(tab_id)?;
+        let state = shared.codex.as_ref().ok_or(SessionError::NotRunning)?;
+        if shared.session_id()? != thread || shared.router.is_some() ||
+            shared.in_flight.swap(true, Ordering::SeqCst) {
+            return Err(SessionError::Refused("请等待当前会话就绪后撤回".into()));
+        }
+        let result = state.revert(&shared, thread, before).await;
+        shared.in_flight.store(false, Ordering::SeqCst);
+        result
+    }
+
     pub async fn answer_codex(&self, tab_id: &str, request_id: &str, answers: Option<HashMap<String, String>>, follow_up: bool) -> Result<(), SessionError> {
         let shared = self.live(tab_id)?;
         codex::answer(shared, request_id, answers, follow_up).await
@@ -402,11 +469,27 @@ impl AcpManager {
             }
             return state.cancel(&shared, shared.session_id()?).await;
         }
+        if shared.external && *shared.ready.borrow() == ReadyState::Starting {
+            self.stop(tab_id);
+            (self.sink)(tab_id, SessionEvent::Exit { code: None });
+            return Ok(());
+        }
         let session_id = shared.session_id()?;
-        {
+        let cancellation = {
             let mut requests = shared.agy_prompts.lock().await;
             shared.write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
             requests.cancelling = requests.pending > 0;
+            (shared.external && requests.cancelling).then_some(requests.next)
+        };
+        if let Some(sequence) = cancellation {
+            let shared = shared.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(PLUGIN_CALL_TIMEOUT).await;
+                let requests = shared.agy_prompts.lock().await;
+                if requests.cancelling && requests.next == sequence && shared.alive.load(Ordering::SeqCst) {
+                    shared.terminate_process();
+                }
+            });
         }
         let permissions: Vec<_> = shared.permissions.lock().unwrap().drain().collect();
         for (request_id, id) in permissions {
@@ -425,7 +508,7 @@ impl AcpManager {
             if let Some(pid) = shared.pid {
                 if was_alive || process_exists(pid) {
                     self.stopping.lock().unwrap().insert(tab_id.to_string(), (pid, shared.exited.clone()));
-                    if !shared.exited.load(Ordering::SeqCst) { terminate_pid(pid); }
+                    if !shared.exited.load(Ordering::SeqCst) { shared.terminate_process(); }
                 }
             }
         }
@@ -459,7 +542,11 @@ impl AcpManager {
             let was_alive = tab.alive.swap(false, Ordering::SeqCst);
             tab.ready.send_replace(ReadyState::Failed);
             if was_alive {
-                if let Some(pid) = tab.pid { pids.push(pid); }
+                if tab.external {
+                    tab.terminate_process();
+                } else if let Some(pid) = tab.pid {
+                    pids.push(pid);
+                }
             }
         }
         pids.extend(self.stopping.lock().unwrap().drain().filter_map(|(_, (pid, exited))|
@@ -511,12 +598,26 @@ fn initial_config_option<'a>(options: &'a [Value], id: &str) -> Option<&'a Value
     })
 }
 
+#[cfg(unix)]
+fn kill_plugin_group(pid: u32) {
+    // Plugins may drive another CLI whose inherited pipes keep reading alive.
+    // Each external plugin establishes its own group before entering user code.
+    unsafe { libc::killpg(pid as libc::pid_t, libc::SIGKILL); }
+}
+
+#[cfg(not(unix))]
+fn kill_plugin_group(pid: u32) {
+    terminate_pid(pid);
+}
+
 fn spawn(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions: bool) -> Result<Child, SessionError> {
     spawn_with_args(launch, cwd, dangerously_skip_permissions, &[])
 }
 
 fn spawn_with_args(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions: bool, extra: &[&str]) -> Result<Child, SessionError> {
     let mut cmd = Command::new(&launch.bin);
+    #[cfg(unix)]
+    if external_plugin(launch) { cmd.process_group(0); }
     cmd.args(&launch.args).args(extra);
     if dangerously_skip_permissions {
         cmd.arg("--dangerously-skip-permissions");
@@ -527,20 +628,49 @@ fn spawn_with_args(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions:
         .map_err(|e| SessionError::Io(format!("无法启动 {}：{e}", launch.bin.display())))
 }
 
-fn initialize_params() -> Value {
-    json!({
+fn initialize_params(external: bool) -> Value {
+    let mut params = json!({
         "protocolVersion":1,
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
         "clientInfo":{"name":"helm","title":"Helm","version":env!("CARGO_PKG_VERSION")}
-    })
+    });
+    if external {
+        params["_meta"] = json!({"helm":{"apiVersion":crate::plugins::API_VERSION.to_string()}});
+    }
+    params
+}
+
+fn plugin_initialize_error(error: RpcError) -> RpcError {
+    if matches!(error.code, Some(-32600 | -32601 | -32602)) {
+        return RpcError::io("ACP 协议不兼容，插件未接受协议版本 1 的初始化请求");
+    }
+    error
+}
+
+fn check_plugin_protocol(init: &Value) -> Result<(), String> {
+    if init["protocolVersion"].as_u64() != Some(1) {
+        return Err("ACP 协议不兼容，插件须支持协议版本 1".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn plugin_session_capability(init: &Value, name: &str) -> bool {
+    let value = &init["agentCapabilities"]["sessionCapabilities"][name];
+    value.is_object() || value.as_bool() == Some(true)
 }
 
 async fn startup(shared: Arc<Shared>, args: AcpStartArgs) {
-    if let Err(error) = startup_inner(&shared, args).await {
+    let result = if shared.external {
+        tokio::time::timeout(PLUGIN_START_TIMEOUT, startup_inner(&shared, args))
+            .await.unwrap_or_else(|_| Err(RpcError::io("插件启动会话超时")))
+    } else {
+        startup_inner(&shared, args).await
+    };
+    if let Err(error) = result {
         shared.emit_error("start", error);
         shared.ready.send_replace(ReadyState::Failed);
         if shared.alive.load(Ordering::SeqCst) && !shared.stopped.load(Ordering::SeqCst) {
-            if let Some(pid) = shared.pid { terminate_pid(pid); }
+            shared.terminate_process();
         }
     }
 }
@@ -550,14 +680,31 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         return tokio::time::timeout(Duration::from_secs(85), codex::start(shared, args))
             .await.map_err(|_| RpcError::io("Codex 启动超时"))?;
     }
-    let init = shared.request("initialize", initialize_params()).await?;
+    let init = shared.request("initialize", initialize_params(shared.external)).await
+        .map_err(|error| if shared.external { plugin_initialize_error(error) } else { error })?;
+    if shared.external {
+        check_plugin_protocol(&init).map_err(RpcError::io)?;
+        *shared.session_id.lock().unwrap() = args.resume_session_id.clone();
+    }
     if shared.router.is_some() && !init.pointer("/agentInfo/version").and_then(Value::as_str).is_some_and(agy_router_version) {
         return Err(RpcError::io("此 Antigravity 版本不支持 Router 的专用权限规则，需要 CLI 1.5.22 或更新版本"));
     }
     let loaded = args.resume_session_id.is_some() && !args.resume_without_replay;
+    // pi-acp 0.0.36 supports load but not resume. Suppress the replay of
+    // the inherited conversation in a side thread or on reconnect.
+    let pi = !shared.external && init.pointer("/agentInfo/name").and_then(Value::as_str) == Some("pi-acp");
+    let load_only = (pi || shared.external) && !plugin_session_capability(&init, "resume");
+    let can_load = init["agentCapabilities"]["loadSession"].as_bool() == Some(true);
+    if shared.external && args.resume_session_id.is_some()
+        && !can_load && !plugin_session_capability(&init, "resume")
+    {
+        return Err(RpcError::io("插件未提供恢复会话的能力"));
+    }
+    shared.suppress_replay.store(load_only && args.resume_without_replay, Ordering::SeqCst);
     let (method, mut params) = if let Some(id) = &args.resume_session_id {
-        (if args.resume_without_replay { "session/resume" } else { "session/load" },
-         json!({"sessionId":id,"cwd":args.cwd,"mcpServers":[]}))
+        (if (args.resume_without_replay && !load_only) || (shared.external && !can_load) {
+            "session/resume"
+        } else { "session/load" }, json!({"sessionId":id,"cwd":args.cwd,"mcpServers":[]}))
     } else {
         ("session/new", json!({"cwd":args.cwd,"mcpServers":[]}))
     };
@@ -569,16 +716,21 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         params["mcpServers"] = json!([{"name":name,"command":exe,"args":["--helm-router-acp-mcp"],"env":[]}]);
         params["_meta"] = json!({"antigravity":{"eagerMcpServers":[name]}});
     }
+    shared.accept_updates.store(true, Ordering::SeqCst);
     let result = shared.request(method, params).await?;
+    shared.suppress_replay.store(false, Ordering::SeqCst);
     let session_id = result.get("sessionId").and_then(Value::as_str)
-        .or(args.resume_session_id.as_deref()).filter(|s| !s.is_empty())
+        .or(args.resume_session_id.as_deref()).filter(|s| !s.is_empty() && (!shared.external || valid_plugin_session_id(s)))
         .ok_or_else(|| RpcError::io("ACP 未返回会话 ID"))?.to_string();
     if let Some(router) = &shared.router {
         router.wait_for_tools(Duration::from_secs(12)).await.map_err(RpcError::io)?;
         router.save_native_id(&session_id).map_err(RpcError::io)?;
     }
+    if shared.external && args.resume_session_id.as_ref().is_some_and(|resume| *resume != session_id) {
+        return Err(RpcError::io("插件恢复了其他会话，无法继续使用原会话"));
+    }
     *shared.session_id.lock().unwrap() = Some(session_id.clone());
-    let mut config = normalize_config(&result);
+    let mut config = normalize_config(&result, shared.external);
     if shared.router.is_some() { config.0.retain(|value| value["id"].as_str().is_some_and(router_config)); }
     *shared.config.lock().unwrap() = config;
     for choice in args.initial_config {
@@ -592,12 +744,15 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
                 option.is_some_and(|option| option["currentValue"] == choice.value),
             )
         };
+        if shared.tab_id.starts_with("btw:") && choice.config_id == "model" && !available && !current {
+            return Err(RpcError::io("此侧边会话不支持所选模型"));
+        }
         if shared.router.is_some() && !available && !current {
             return Err(RpcError::io(format!("当前 Router 不支持所选设置：{}", choice.config_id)));
         }
         if available && !current {
             if let Err(error) = apply_config(shared, &session_id, &config_id, &choice.value).await {
-                if shared.router.is_some() { return Err(error); }
+                if shared.router.is_some() || shared.tab_id.starts_with("btw:") { return Err(error); }
                 shared.emit_error("config", error);
             }
         }
@@ -605,14 +760,15 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     if !shared.alive.load(Ordering::SeqCst) {
         return Err(RpcError::io("ACP 进程已退出"));
     }
+    shared.pi_steering.store(pi && init["_meta"]["steering"]["supported"] == true, Ordering::SeqCst);
     shared.agy_steering.store(
-        init.pointer("/agentInfo/version").and_then(Value::as_str)
+        !shared.external && !pi && init["agentInfo"]["name"] != "OpenCode" && init.pointer("/agentInfo/version").and_then(Value::as_str)
             .is_some_and(|version| agy_version_at_least(version, (1, 5, 0))),
         Ordering::SeqCst,
     );
     let config_options = Value::Array(shared.config.lock().unwrap().0.clone());
     shared.emit(SessionEvent::AcpReady {
-        session_id, loaded,
+        session_id, loaded: loaded && method == "session/load",
         agent_name: init.pointer("/agentInfo/name").and_then(Value::as_str).map(str::to_string),
         agent_version: init.pointer("/agentInfo/version").and_then(Value::as_str).map(str::to_string),
         config_options,
@@ -622,9 +778,10 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     Ok(())
 }
 
-fn normalize_config(result: &Value) -> (Vec<Value>, bool) {
+fn normalize_config(result: &Value, external: bool) -> (Vec<Value>, bool) {
     if let Some(options) = result.get("configOptions").and_then(Value::as_array).filter(|v| !v.is_empty()) {
-        return (options.clone(), false);
+        let options = if external { sanitize_plugin_config(options) } else { options.clone() };
+        if !options.is_empty() { return (options, false); }
     }
     let mut configs = Vec::new();
     for (id, key, current, available, value_key) in [
@@ -639,11 +796,42 @@ fn normalize_config(result: &Value) -> (Vec<Value>, bool) {
         }).collect();
         configs.push(json!({"id":id,"name":id,"category":id,"type":"select","currentValue":group.get(current).and_then(Value::as_str).unwrap_or_default(),"options":options}));
     }
-    (configs, true)
+    (if external { sanitize_plugin_config(&configs) } else { configs }, true)
+}
+
+fn sanitize_plugin_config(options: &[Value]) -> Vec<Value> {
+    options.iter().filter_map(|option| {
+        let id = option["id"].as_str().filter(|id| !id.is_empty())?;
+        let current = option["currentValue"].as_str()?;
+        let items = option["options"].as_array()?;
+        let values: Vec<_> = items.iter()
+            .flat_map(|item| item["options"].as_array().map(Vec::as_slice)
+                .unwrap_or_else(|| std::slice::from_ref(item)))
+            .filter_map(|item| {
+                let value = item["value"].as_str()?;
+                Some(json!({
+                    "value":value, "name":item["name"].as_str().unwrap_or(value),
+                    "description":item["description"].as_str(),
+                }))
+            }).collect();
+        Some(json!({
+            "id":id, "name":option["name"].as_str().unwrap_or(id),
+            "type":"select", "category":option["category"].as_str(),
+            "currentValue":current, "options":values,
+        }))
+    }).collect()
 }
 
 async fn apply_config(shared: &Shared, session_id: &str, config_id: &str, value: &str) -> Result<(), RpcError> {
-    let synthesized = shared.config.lock().unwrap().1;
+    let synthesized = {
+        let config = shared.config.lock().unwrap();
+        if shared.external && !config.0.iter().any(|option| option["id"] == config_id
+            && option["options"].as_array().is_some_and(|items| items.iter().any(|item| item["value"] == value)))
+        {
+            return Err(RpcError::io("此设置选项未由插件提供"));
+        }
+        config.1
+    };
     let (method, params) = match (synthesized, config_id) {
         (true, "mode") => ("session/set_mode", json!({"sessionId":session_id,"modeId":value})),
         (true, "model") => ("session/set_model", json!({"sessionId":session_id,"modelId":value})),
@@ -657,7 +845,7 @@ async fn apply_config(shared: &Shared, session_id: &str, config_id: &str, value:
                 option["currentValue"] = json!(value);
             }
         } else if let Some(options) = result.get("configOptions").and_then(Value::as_array) {
-            config.0 = options.clone();
+            config.0 = if shared.external { sanitize_plugin_config(options) } else { options.clone() };
         }
         Value::Array(config.0.clone())
     };
@@ -672,7 +860,7 @@ async fn apply_config(shared: &Shared, session_id: &str, config_id: &str, value:
 /// pending, the error is emitted directly. The process is then terminated
 /// without the host-stop flag, so the events stay visible; the single Exit
 /// event still comes from `read_stdout`'s tail.
-fn fail_on_oversized_line(child: &Child, shared: &Shared) {
+fn fail_on_oversized_line(shared: &Shared) {
     let message = format!(
         "进程输出单行超过 {} MiB 上限，已终止该进程",
         MAX_LINE_BYTES / (1024 * 1024)
@@ -692,12 +880,47 @@ fn fail_on_oversized_line(child: &Child, shared: &Shared) {
     if !delivered {
         shared.emit_error("prompt", RpcError { code: None, message });
     }
-    if let Some(pid) = child.id() {
-        terminate_pid(pid);
+    shared.terminate_process();
+}
+
+fn plugin_update(shared: &Shared, params: &Value, update: &mut Value) -> bool {
+    if !shared.accept_updates.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else { return false };
+    if shared.session_id.lock().unwrap().as_deref().is_some_and(|own| own != id) {
+        return false;
+    }
+    match update["sessionUpdate"].as_str() {
+        Some("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk") => {
+            if let Some(fields) = update.as_object_mut() {
+                fields.remove("codexInlineReply");
+                fields.remove("inlineReply");
+            }
+            update["content"]["type"] == "text" && update["content"]["text"].is_string()
+        }
+        Some("tool_call" | "tool_call_update") => update["toolCallId"].is_string(),
+        Some("config_option_update") => {
+            let Some(options) = update["configOptions"].as_array() else { return false };
+            update["configOptions"] = Value::Array(sanitize_plugin_config(options));
+            true
+        }
+        Some("session_info_update" | "usage_update" | "available_commands_update" |
+            "current_mode_update" | "context_compacted") => true,
+        _ => false,
     }
 }
 
-async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>) {
+fn valid_plugin_permission(shared: &Shared, params: &Value) -> bool {
+    shared.in_flight.load(Ordering::SeqCst)
+        && shared.session_id.lock().unwrap().as_deref().is_some_and(|id| params["sessionId"] == id)
+        && params["toolCall"]["toolCallId"].is_string()
+        && params["options"].as_array().is_some_and(|options| !options.is_empty() && options.len() <= 32
+            && options.iter().all(|option| option["optionId"].is_string()
+                && option["name"].is_string() && option["kind"].is_string()))
+}
+
+async fn read_messages(stdout: ChildStdout, shared: &Arc<Shared>) {
     let mut reader = BufReader::with_capacity(1024 * 1024, stdout);
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -706,7 +929,7 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
             Ok(LineRead::Line) => {}
             Ok(LineRead::Eof) | Err(_) => break,
             Ok(LineRead::Oversized) => {
-                fail_on_oversized_line(&child, &shared);
+                fail_on_oversized_line(shared);
                 break;
             }
         }
@@ -715,14 +938,21 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
             break;
         };
         let Ok(message) = serde_json::from_str::<Value>(line) else { continue };
+        if shared.external && message["jsonrpc"] != "2.0" { continue; }
         if let Some(method) = message.get("method").and_then(Value::as_str) {
             if let Some(state) = &shared.codex {
-                state.receive(&shared, method, &message).await;
+                state.receive(shared, method, &message).await;
                 continue;
             }
             if let Some(id) = message.get("id") {
                 if method == "session/request_permission" {
                     let params = &message["params"];
+                    if shared.external && (!valid_plugin_permission(shared, params) ||
+                        shared.permissions.lock().unwrap().len() >= 32)
+                    {
+                        let _ = shared.write(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})).await;
+                        continue;
+                    }
                     if let Some(router) = &shared.router {
                         let own = shared.session_id.lock().unwrap().as_deref().is_some_and(|id| params["sessionId"] == id);
                         let allow = own && router.permits_tools() && router::agy_tool(&params["toolCall"]);
@@ -744,7 +974,13 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
                     let _ = shared.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})).await;
                 }
             } else if method == "session/update" {
-                let mut update = message["params"]["update"].clone();
+                let params = &message["params"];
+                let mut update = params["update"].clone();
+                if shared.external && !plugin_update(shared, params, &mut update) { continue; }
+                if shared.suppress_replay.load(Ordering::SeqCst) && !matches!(update["sessionUpdate"].as_str(),
+                    Some("available_commands_update" | "config_option_update" | "usage_update")) {
+                    continue;
+                }
                 if shared.router.is_some() {
                     if let Some(options) = update["configOptions"].as_array_mut() {
                         options.retain(|value| value["id"].as_str().is_some_and(router_config));
@@ -768,19 +1004,90 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
             }
         }
     }
-    if let Some(router) = &shared.router { router.close(); }
-    shared.alive.store(false, Ordering::SeqCst);
-    shared.ready.send_replace(ReadyState::Failed);
-    shared.pending.lock().unwrap().clear();
-    let status = child.wait().await;
+}
+
+async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>) {
+    let status = if shared.external {
+        // A crash may leave subprocesses holding stdout open. Observe both
+        // process exit and the protocol stream, then clean up the group.
+        tokio::select! {
+            biased;
+            _ = read_messages(stdout, &shared) => {
+                shared.terminate_process();
+                let _ = child.start_kill();
+                child.wait().await
+            }
+            status = child.wait() => {
+                shared.terminate_process();
+                status
+            }
+        }
+    } else {
+        read_messages(stdout, &shared).await;
+        close_shared(&shared);
+        child.wait().await
+    };
+    if shared.external { close_shared(&shared); }
     if status.is_ok() { shared.exited.store(true, Ordering::SeqCst); }
     let code = status.ok().and_then(|status| status.code());
     shared.emit(SessionEvent::Exit { code });
 }
 
+fn close_shared(shared: &Shared) {
+    if let Some(router) = &shared.router { router.close(); }
+    shared.alive.store(false, Ordering::SeqCst);
+    shared.ready.send_replace(ReadyState::Failed);
+    shared.pending.lock().unwrap().clear();
+}
+
 pub async fn list_sessions(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {
     tokio::time::timeout(Duration::from_secs(20), list_sessions_inner(launch, cwd))
         .await.map_err(|_| SessionError::Io("读取会话列表超时".into()))?
+}
+
+/// pi-acp does not expose session/fork. Let Pi copy its own history, then
+/// read the new native id over RPC without issuing a prompt.
+pub async fn fork_pi(launch: &AcpLaunch, cwd: &Path, id: &str) -> Result<String, SessionError> {
+    if !crate::harness::valid_session_id(id) {
+        return Err(SessionError::Refused("无效的 Pi 会话 ID".into()));
+    }
+    let bin = crate::harness::find_in_path("pi", launch.env.get("PATH").map(String::as_str).unwrap_or(""))
+        .ok_or_else(|| SessionError::Io("未找到 Pi CLI".into()))?;
+    let mut child = Command::new(bin)
+        .args(["--mode", "rpc", "--offline", "--no-extensions", "--fork", id])
+        .current_dir(cwd).env_clear().envs(&launch.env)
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().map_err(|e| SessionError::Io(e.to_string()))?;
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let result = tokio::time::timeout(Duration::from_secs(30), async {
+        stdin.write_all(b"{\"id\":\"helm-fork\",\"type\":\"get_state\"}\n").await
+            .map_err(|e| SessionError::Io(e.to_string()))?;
+        while let Ok(Some(line)) = lines.next_line().await {
+            let Ok(response) = serde_json::from_str::<Value>(&line) else { continue };
+            if response["id"] != "helm-fork" { continue; }
+            if response["success"] == true && response["data"]["messageCount"].as_u64().unwrap_or(0) > 0 {
+                if let Some(next) = response["data"]["sessionId"].as_str()
+                    .filter(|next| *next != id && crate::harness::valid_session_id(next)) {
+                    return Ok(next.to_owned());
+                }
+            }
+            break;
+        }
+        Err(SessionError::Io("Pi 分叉失败，请检查版本是否支持 --fork，且原会话已保存".into()))
+    }).await;
+    let _ = child.kill().await;
+    result.map_err(|_| SessionError::Io("Pi 分叉超时".into()))?
+}
+
+fn valid_plugin_session_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control)
+}
+
+fn plugin_declares(launch: &AcpLaunch, capability: &str) -> bool {
+    launch.env.get("HELM_PLUGIN_CAPABILITIES")
+        .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+        .is_some_and(|items| items.iter().any(|item| item == capability))
 }
 
 pub async fn fork_session(
@@ -790,63 +1097,186 @@ pub async fn fork_session(
     message_id: Option<&str>,
 ) -> Result<String, SessionError> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let external = external_plugin(launch);
     let message_id = message_id.filter(|id| !id.is_empty());
+    if external && (!plugin_declares(launch, "session.fork") ||
+        (message_id.is_some() && !plugin_declares(launch, "session.forkAt")))
+    {
+        return Err(SessionError::Refused("插件未声明此分叉能力".into()));
+    }
     tokio::time::timeout_at(deadline, async {
-        let mut child = spawn(launch, cwd, false)?;
-        let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
-        let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
-        let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
-        tokio::spawn(async move { let _ = tokio::io::copy(&mut BufReader::new(stderr), &mut tokio::io::sink()).await; });
-        let mut lines = BufReader::new(stdout).lines();
-        let init = list_request(&mut stdin, &mut lines, 1, "initialize", initialize_params()).await?;
-        if message_id.is_some()
+        let mut rpc = UtilityAcp::spawn(launch, cwd)?;
+        let init = rpc.initialize().await?;
+        if external && !plugin_session_capability(&init, "fork") {
+            return Err(SessionError::Refused("插件未提供分叉会话的能力".into()));
+        }
+        if !external && message_id.is_some()
             && init.pointer("/agentInfo/name").and_then(Value::as_str) == Some("Antigravity ACP Server")
             && !init.pointer("/agentInfo/version").and_then(Value::as_str).is_some_and(agy_turn_fork_version)
         {
-            let _ = child.kill().await;
             return Err(SessionError::Io("此 Antigravity 版本不支持按轮次分叉，需要 CLI 1.5.28 或更新版本".into()));
         }
-        let fork = list_request(&mut stdin, &mut lines, 2, "session/fork", fork_params(session_id, cwd, message_id)).await?;
-        let id = fork.get("sessionId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        let params = if external {
+            let mut params = fork_params(session_id, cwd, None);
+            if let Some(message_id) = message_id {
+                params["_meta"] = json!({"helm":{"fork":{"messageId":message_id}}});
+            }
+            params
+        } else {
+            fork_params(session_id, cwd, message_id)
+        };
+        let fork = rpc.request(2, "session/fork", params).await?;
+        let id = fork["sessionId"].as_str().filter(|id| !id.is_empty() && (!external || valid_plugin_session_id(id)))
             .ok_or_else(|| SessionError::Io("ACP 未返回会话 ID".into()))?.to_string();
+        if id == session_id {
+            return Err(SessionError::Io("分叉未创建新会话".into()));
+        }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let _ = tokio::time::timeout((remaining / 2).min(Duration::from_secs(1)),
-            list_request(&mut stdin, &mut lines, 3, "session/close", json!({"sessionId":id}))).await;
-        if child.kill().await.is_err() {
-            child.wait().await.map_err(|error| SessionError::Io(error.to_string()))?;
-        }
+            rpc.request(3, "session/close", json!({"sessionId":id}))).await;
+        rpc.stop().await;
         Ok(id)
     }).await.map_err(|_| SessionError::Io("分叉会话超时".into()))?
 }
 
 async fn list_sessions_inner(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {
-    let mut child = spawn(launch, cwd, false)?;
-    let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
-    let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
-    let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
-    tokio::spawn(async move { let _ = tokio::io::copy(&mut BufReader::new(stderr), &mut tokio::io::sink()).await; });
-    let mut lines = BufReader::new(stdout).lines();
-    list_request(&mut stdin, &mut lines, 1, "initialize", initialize_params()).await?;
+    let external = external_plugin(launch);
+    if external && !plugin_declares(launch, "session.list") {
+        return Err(SessionError::Refused("插件未声明列出历史会话的能力".into()));
+    }
+    let mut rpc = UtilityAcp::spawn(launch, cwd)?;
+    let init = rpc.initialize().await?;
+    if external && !plugin_session_capability(&init, "list") {
+        return Err(SessionError::Refused("插件未提供列出历史会话的能力".into()));
+    }
     let mut cursor: Option<String> = None;
     let mut sessions = Vec::new();
     for page in 0..20 {
         let params = match &cursor { Some(cursor) => json!({"cursor":cursor}), None => json!({}) };
-        let result = list_request(&mut stdin, &mut lines, page + 2, "session/list", params).await?;
-        if let Some(items) = result.get("sessions").and_then(Value::as_array) {
+        let result = rpc.request(page + 2, "session/list", params).await?;
+        if let Some(items) = result["sessions"].as_array() {
             for item in items {
+                let session_id = item["sessionId"].as_str().unwrap_or_default();
+                let cwd = item["cwd"].as_str().unwrap_or_default();
+                let title = item["title"].as_str().unwrap_or_default();
+                let updated_at = item["updatedAt"].as_str();
+                if external && (!valid_plugin_session_id(session_id)
+                    || !Path::new(cwd).is_absolute() || cwd.len() > 4096 || title.len() > 4096)
+                {
+                    continue;
+                }
                 sessions.push(AcpSessionInfo {
-                    session_id: item["sessionId"].as_str().unwrap_or_default().to_string(),
-                    cwd: item["cwd"].as_str().unwrap_or_default().to_string(),
-                    title: item["title"].as_str().unwrap_or_default().to_string(),
-                    updated_at: item["updatedAt"].as_str().map(str::to_string),
+                    session_id: session_id.to_string(), cwd: cwd.to_string(),
+                    title: title.to_string(), updated_at: updated_at.map(str::to_string),
                 });
             }
         }
-        cursor = result.get("nextCursor").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
-        if cursor.is_none() { break; }
+        let next = result["nextCursor"].as_str().filter(|s| !s.is_empty());
+        if next.is_none() || next == cursor.as_deref() { break; }
+        cursor = next.map(str::to_string);
     }
-    let _ = child.kill().await;
+    rpc.stop().await;
     Ok(sessions)
+}
+
+/// The health check only initializes the plugin; it opens no session and
+/// passes no workspace or tools to it.
+pub async fn probe(launch: AcpLaunch) -> Result<Value, String> {
+    let root = launch.env.get("HELM_PLUGIN_ROOT").ok_or("插件目录不可用")?;
+    tokio::time::timeout(PLUGIN_CALL_TIMEOUT, async {
+        let mut rpc = UtilityAcp::spawn(&launch, Path::new(root))?;
+        let result = rpc.initialize().await;
+        rpc.stop().await;
+        result
+    }).await.map_err(|_| "插件 ACP 初始化超时".to_string())?
+        .map_err(|error| match error {
+            SessionError::Io(message) => message,
+            other => other.to_string(),
+        })
+}
+
+struct UtilityAcp {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    external: bool,
+}
+
+impl UtilityAcp {
+    fn spawn(launch: &AcpLaunch, cwd: &Path) -> Result<Self, SessionError> {
+        let mut child = spawn(launch, cwd, false)?;
+        let stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
+        let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
+        let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
+        tokio::spawn(async move { let _ = tokio::io::copy(&mut BufReader::new(stderr), &mut tokio::io::sink()).await; });
+        Ok(Self { child, stdin, stdout: BufReader::new(stdout), external: external_plugin(launch) })
+    }
+
+    async fn initialize(&mut self) -> Result<Value, SessionError> {
+        let init = self.request(1, "initialize", initialize_params(self.external)).await?;
+        if self.external { check_plugin_protocol(&init).map_err(SessionError::Io)?; }
+        Ok(init)
+    }
+
+    async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, SessionError> {
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match read_capped_line(&mut self.stdout, &mut buf).await.map_err(|e| SessionError::Io(e.to_string()))? {
+                LineRead::Line => {},
+                LineRead::Eof => break,
+                LineRead::Oversized => {
+                    return Err(SessionError::Io("ACP 响应超过单行长度限制".into()));
+                }
+            }
+            let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
+            if self.external && message["jsonrpc"] != "2.0" { continue; }
+            if message.get("method").is_some() {
+                if let Some(request_id) = message.get("id") {
+                    let response = if message["method"] == "session/request_permission" {
+                        json!({"jsonrpc":"2.0","id":request_id,"result":{"outcome":{"outcome":"cancelled"}}})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Method not found"}})
+                    };
+                    self.write(response).await?;
+                }
+            } else if message["id"].as_u64() == Some(id) {
+                if let Some(error) = message.get("error") {
+                    let error = RpcError::from_value(error);
+                    let error = if self.external && method == "initialize" {
+                        plugin_initialize_error(error)
+                    } else { error };
+                    return Err(SessionError::Io(error.message));
+                }
+                return Ok(message["result"].clone());
+            }
+        }
+        Err(SessionError::Io("ACP 进程已退出".into()))
+    }
+
+    async fn write(&mut self, value: Value) -> Result<(), SessionError> {
+        let mut bytes = serde_json::to_vec(&value).map_err(|e| SessionError::Io(e.to_string()))?;
+        bytes.push(b'\n');
+        self.stdin.write_all(&bytes).await.map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    async fn stop(&mut self) {
+        self.kill_group();
+        let _ = self.child.kill().await;
+    }
+
+    fn kill_group(&self) {
+        if self.external {
+            if let Some(pid) = self.child.id() { kill_plugin_group(pid); }
+        }
+    }
+}
+
+impl Drop for UtilityAcp {
+    fn drop(&mut self) {
+        self.kill_group();
+    }
 }
 
 async fn list_request(

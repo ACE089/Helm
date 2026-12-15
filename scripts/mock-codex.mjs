@@ -58,6 +58,18 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(p.currentAccountOnly, true);
         reply({data:[{id:"saved",name:"任务",updatedAt:123,cwd:"/tmp",source:"cli",privateField:"private"}]});
         break;
+      case "thread/compact/start":
+        assert.deepEqual(p, { threadId });
+        turnId = "compacting";
+        reply({});
+        notify("turn/started", { turn: { id: turnId } });
+        finish("completed");
+        break;
+      case "thread/revert":
+        assert.equal(p.threadId, threadId);
+        assert.equal(p.beforeTurnId, "history-turn");
+        reply({thread:{id:threadId}});
+        break;
       case "thread/start":
       case "thread/resume":
       case "thread/fork":
@@ -75,11 +87,12 @@ for await (const line of createInterface({input: process.stdin})) {
             assert(!p.dynamicTools, "use saved tools on resume");
           }
           threadId = p.threadId ?? "c67d3854-f15a-46be-880e-3c040e44a512";
-          reply({thread:{id:threadId},model:"demo",reasoningEffort:"medium",approvalPolicy:"never",
+          reply({thread:{id:threadId,historyMode:"paginated"},model:"demo",reasoningEffort:"medium",approvalPolicy:"never",
             sandbox:{type:"readOnly",networkAccess:false},activePermissionProfile:{id:"helm_router"}});
           break;
         }
-        threadId = method === "thread/fork" ? (p.ephemeral ? "side" : "fork") : (p.threadId ?? "fresh");
+        if (p.lastTurnId) assert.equal(p.lastTurnId, "history-turn");
+        threadId = p.lastTurnId ? "middle" : method === "thread/fork" ? (p.ephemeral ? "side" : "fork") : (p.threadId ?? "fresh");
         if (method === "thread/start") {
           assert.equal(p.model, "demo");
           assert.equal(p.sandbox, "workspace-write");
@@ -90,7 +103,7 @@ for await (const line of createInterface({input: process.stdin})) {
           assert.equal(p.approvalsReviewer,"user");
           assert.equal(p.excludeTurns,true);
         }
-        reply({thread:{id:threadId},model:"demo",reasoningEffort:"medium"});
+        reply({thread:{id:threadId,historyMode:"paginated"},model:"demo",reasoningEffort:"medium"});
         break;
       case "thread/turns/list": {
         assert.equal(p.itemsView, "full");

@@ -9,7 +9,10 @@ import {
 } from "../provider/model-catalog";
 import { relativeTime } from "../format";
 import { formatTokenSetting } from "../provider/context-window";
-import { ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel } from "../harness";
+import { HarnessIcon } from "./Icons";
+import { HarnessPlugins } from "./HarnessPlugins";
+import { pluginProblem } from "../plugins";
+import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel } from "../harness";
 import {
   acpOptionCategory,
   findAcpConfigOption,
@@ -121,6 +124,13 @@ const SECTIONS: {
     icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
+    id: "harness-plugins",
+    label: "运行环境插件",
+    subtitle: "接入其他 CLI，管理来源、配置和接口兼容性",
+    keywords: "插件 导入 本地 文件夹 Git 更新 CLI ACP adapter plugins harness",
+    icon: () => <HarnessIcon id="plugin.settings" size={15} />,
+  },
+  {
     id: "claude",
     label: "Claude",
     subtitle: "Claude Code CLI、模型来源与接入方式",
@@ -133,6 +143,20 @@ const SECTIONS: {
     subtitle: "使用本机 Codex CLI 的登录和网络配置",
     keywords: "历史 导入 会话 额度 登录 模型 权限 自动审批 推理强度 CLI config.toml",
     icon: (active) => <IconHarnessCodex size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+  {
+    id: "pi",
+    label: "Pi",
+    subtitle: "通过 pi-acp 使用本机 Pi CLI 和已有登录配置",
+    keywords: "pi-acp 模型 思考强度 登录 ACP",
+    icon: () => <HarnessIcon id="pi" size={15} />,
+  },
+  {
+    id: "opencode",
+    label: "OpenCode",
+    subtitle: "使用本机 opencode acp 和已有登录配置",
+    keywords: "opencode 模型 思考强度 登录 ACP",
+    icon: () => <HarnessIcon id="opencode" size={15} />,
   },
   {
     id: "antigravity",
@@ -317,11 +341,12 @@ export function SettingsPage() {
   const authLoggedIn = useApp((state) => state.authLoggedIn);
   const { setGuardEnabled, refreshLocalClaude, showToast } = useApp.getState();
   const cliVersion = useApp((state) => state.cliVersion);
+  const plugins = useApp(state => state.plugins);
   const initialSection = useApp((state) => state.settingsSection);
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [importOpen, setImportOpen] = useState(false);
-  const agent = section === "codex" ? "codex" : "antigravity";
-  const login = agent === "codex" ? "codex login" : "agy";
+  const agent = section === "codex" || isExternalAcp(section) ? section : "antigravity";
+  const login = { pi: "pi", opencode: "opencode auth login", codex: "codex login", antigravity: "agy" }[agent];
   const status = useApp((state) => state.harnessStatuses[agent]);
   const catalog = useApp((state) => state.harnessCatalog[agent]);
   const antigravityCatalog = useApp((state) => state.harnessCatalog.antigravity);
@@ -483,9 +508,9 @@ export function SettingsPage() {
             {!visibleSections.length && <p className="setting-note px-3">没有匹配的设置</p>}
             {visibleSections.map((item, index) => {
               const active = item.id === section;
-              const harnessGroup = item.id === "claude" || item.id === "codex" || item.id === "antigravity";
+              const harnessGroup = item.id === "harness-plugins" || isExternalAcp(item.id) || item.id === "claude" || item.id === "codex" || item.id === "antigravity";
               const previous = visibleSections[index - 1];
-              const previousHarness = previous && (previous.id === "claude" || previous.id === "codex" || previous.id === "antigravity");
+              const previousHarness = previous && (previous.id === "harness-plugins" || isExternalAcp(previous.id) || previous.id === "claude" || previous.id === "codex" || previous.id === "antigravity");
               return (
                 <div key={item.id}>
                   {(!previous || harnessGroup !== previousHarness) && (
@@ -504,6 +529,8 @@ export function SettingsPage() {
                   >
                     {item.icon(active)}
                     <span className="truncate">{item.label}</span>
+                    {item.id === "harness-plugins" && plugins.some(pluginProblem) &&
+                      <IconAlertCircle className="ml-auto text-warn" size={14} />}
                   </button>
                 </div>
               );
@@ -529,6 +556,7 @@ export function SettingsPage() {
           </div>
 
           <div className="settings-sections">
+            {section === "harness-plugins" && <HarnessPlugins onBuiltin={id => { setSearch(""); setSection(id); }} />}
             {section === "general" && (
               <div>
                 <SettingCard>
@@ -537,7 +565,7 @@ export function SettingsPage() {
                     description="新建会话时使用的运行环境"
                     control={
                       <div className="seg-track flex flex-wrap p-0.5">
-                        {([{ value: "recent", label: "跟随最近" }, { value: "claude", label: "Claude" }, { value: "codex", label: "Codex" }, { value: "antigravity", label: "Antigravity" }] as const).map((option) => (
+                        {[{ value: "recent" as const, label: "跟随最近" }, ...HARNESSES.map(h => ({ value: h.id, label: h.label }))].map((option) => (
                           <button key={option.value} type="button" onClick={() => updateSettings({ defaultHarness: option.value })}
                             className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${settings.defaultHarness === option.value ? "seg-thumb text-ink" : "text-muted hover:text-ink"}`}>
                             {option.label}
@@ -1028,13 +1056,13 @@ export function SettingsPage() {
                 </SettingCard>
               </div>
             )}
-            {(section === "antigravity" || section === "codex") && (
+            {(section === "antigravity" || section === "codex" || isExternalAcp(section)) && (
               <div>
                 <h3 className="text-ink">状态</h3>
                 <SettingCard>
                   <SettingRow
                     title="安装状态"
-                    description={status?.installed === false ? agent === "codex" ? "未找到 codex，请先安装 Codex CLI" : "未找到 agy，请先安装 Antigravity CLI 并完成登录" : undefined}
+                    description={status?.installed === false ? agent === "pi" ? "需要 Pi CLI 和 pi-acp 适配器" : agent === "opencode" ? "请先安装 OpenCode CLI" : agent === "codex" ? "未找到 codex，请先安装 Codex CLI" : "未找到 agy，请先安装 Antigravity CLI 并完成登录" : undefined}
                     control={
                       <div className="flex items-center gap-3 text-[12px] text-muted">
                         <span>{status ? status.installed ? "已安装" : "未安装" : "检测中"}</span>
@@ -1085,7 +1113,7 @@ export function SettingsPage() {
                         setAcpDefault("codex", "mode", value);
                       }} />} />}
                   {resolvedAcpOptions.length === 0 ? (
-                    <div className="setting-note py-3">{agent === "codex" ? "等待 Codex 返回模型列表" : "发送第一条 Antigravity 消息后，这里可以设置默认模型与模式"}</div>
+                    <div className="setting-note py-3">{agent === "codex" ? "等待 Codex 返回模型列表" : ("首次连接 " + harnessLabel(agent) + " 后可以设置默认选项")}</div>
                   ) : (() => {
                     const modelOpt = findAcpConfigOption(resolvedAcpOptions, "model");
                     const hasModeOpt = Boolean(findAcpConfigOption(resolvedAcpOptions, "mode"));
@@ -1106,7 +1134,7 @@ export function SettingsPage() {
                                 modelCapabilities: catalog?.modelCapabilities,
                                 thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
                               })
-                            : isMode && !option.options.some((item) => item.value === ACP_TURBO_MODE)
+                            : agent === "antigravity" && isMode && !option.options.some((item) => item.value === ACP_TURBO_MODE)
                               ? [...option.options, { value: ACP_TURBO_MODE, name: "全放行" }]
                               : option.options;
                           if (isThought && choices.length === 0) return null;
@@ -1118,7 +1146,7 @@ export function SettingsPage() {
                               control={
                                 <SettingSelect value={currentDefault} onChange={(value) => setAcpDefault(agent, option.id, value || null)}
                                   options={[
-                                    { value: "", label: agent === "codex" ? "跟随 Codex 默认" : "跟随 Antigravity 默认" },
+                                    { value: "", label: "跟随 " + harnessLabel(agent) + " 默认" },
                                     ...(currentDefault && !choices.some((value) => value.value === currentDefault)
                                       ? [{ value: currentDefault, label: acpOptionValueLabel(option, currentDefault) }] : []),
                                     ...choices.map((value) => ({
@@ -1140,15 +1168,19 @@ export function SettingsPage() {
                   })()}
                 </SettingCard>
                 {catalog && <div className="text-[11.5px] text-subtle">模型列表更新于 {relativeTime(catalog.updatedAtMs)}</div>}
-                <h3 className="text-ink">剩余额度</h3>
+                {!isExternalAcp(agent) && <><h3 className="text-ink">剩余额度</h3>
                 <SettingCard><div className="py-3">
                   <div className="mb-2 flex justify-end"><button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void useApp.getState().refreshHarnessUsage(agent, true)} className="rounded-md p-1 text-muted hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button></div>
                   {usage?.windows.length ? <QuotaRows windows={usage.windows} /> : null}
                   {usage?.error ? <div className="text-[12px] text-danger">{usage.error}</div> : !usage ? <div className="text-[12px] text-subtle">打开额度面板后读取</div> : null}
-                </div></SettingCard>
+                </div></SettingCard></>}
                 <h3 className="text-ink">限制</h3>
                 <ul className="list-inside list-disc space-y-1 text-[12px] text-muted">
-                  {(agent === "codex" ? ["侧边聊天是临时分叉，关闭后不保留，需要手动批准的工具请求会被拒绝", "分叉从会话末尾开始", "不使用 Claude 的模型来源和提交信息生成"] : ["会话回退：Antigravity 只在自己的终端界面提供 /rewind，没有可供外部界面调用的接口", "分叉只能从会话末尾开始", "侧边聊天中的工具调用如需授权会被自动拒绝", "不使用模型来源配置", "不提供 AI 生成提交信息"]).map((item) => <li key={item}>{item}</li>)}
+                  {(isExternalAcp(agent) ? [
+                    "模型和思考强度以当前 ACP 会话返回的选项为准，暂不提供账户额度。",
+                    "侧边分叉和已移除的会话可能仍保存在 CLI 中。",
+                    agent === "pi" ? "Pi 原生工具可能直接执行。请只在可信项目中使用，授权提示取决于 Pi 扩展。" : "请在 OpenCode 中配置工具权限。",
+                  ] : agent === "codex" ? ["侧边聊天是临时分叉，关闭后不保留，需要手动批准的工具请求会被拒绝", "支持按已结束的轮次分叉，撤回仅适用于持久化分页会话，不回滚文件", "不使用 Claude 的模型来源和提交信息生成"] : ["会话回退：Antigravity 只在自己的终端界面提供 /rewind，没有可供外部界面调用的接口", "按轮次分叉需要 1.5.28 或更高版本并返回消息 ID", "侧边聊天中的工具调用如需授权会被自动拒绝", "不使用模型来源配置", "不提供 AI 生成提交信息"]).map((item) => <li key={item}>{item}</li>)}
                 </ul>
               </div>
             )}

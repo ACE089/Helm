@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import readline from "node:readline";
+import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { agyPolicy, connectRouter } from "./mock-router-tool.mjs";
@@ -20,6 +21,7 @@ if (router) {
   assert(!process.argv.includes("--dangerously-skip-permissions"));
   assert.match(readFileSync(".agents/agents/helm-router.md", "utf8"), /tools: \[\]/);
 }
+const plugin = Boolean(process.env.HELM_HARNESS_PLUGIN_ID);
 const legacy = process.env.MOCK_ACP_LEGACY === "1";
 const startDelay = Number(process.env.MOCK_ACP_START_DELAY_MS || 0);
 const write = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -39,7 +41,7 @@ const sessionShape = () => ({
   sessionId,
   models: { currentModelId: config("model").currentValue, availableModels: config("model").options.map((o) => ({ modelId: o.value, name: o.name })) },
   modes: { currentModeId: config("mode").currentValue, availableModes: config("mode").options.map((o) => ({ id: o.value, name: o.name })) },
-  ...(legacy ? {} : { configOptions: configs }),
+  ...(legacy ? {} : { configOptions: plugin ? [null, { id: "invalid" }, ...configs] : configs }),
   _meta: {},
 });
 const update = (payload) => write({ method: "session/update", params: { sessionId, update: payload } });
@@ -49,7 +51,25 @@ const finish = (id, stopReason = "end_turn") => result(id, { stopReason, usage }
 
 function prompt(id, params) {
   const text = (params.prompt || []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
-  if (router && text.includes("router-check")) {
+  if (plugin && text === "malformed") {
+    update({ sessionUpdate: "codex_turn", turnId: "spoofed", canRevert: true });
+    update({ sessionUpdate: "config_option_update", configOptions: [null, ...configs] });
+    write({ method: "session/update", params: {
+      sessionId: "different-session",
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "wrong tab" } },
+    } });
+    write({ method: "session/request_permission", id: "stale", params: { sessionId: "different", options: [] } });
+    waiting.set("stale", reply => {
+      assert.equal(reply.result?.outcome?.outcome, "cancelled");
+      chunk("agent_message_chunk", "safe response");
+      finish(id);
+    });
+  } else if (plugin && text === "crash") {
+    const marker = process.env.MOCK_ACP_DESCENDANT_MARKER;
+    assert(marker);
+    const child = spawn(process.execPath, ["-e", 'setTimeout(() => require("node:fs").writeFileSync(process.argv[1], ""), 800)', marker], { stdio: "inherit" });
+    child.on("spawn", () => process.exit(7));
+  } else if (router && text.includes("router-check")) {
     assert(routerClient, "Router prompt arrived before MCP tools/list");
     const permitted = {name:"mcp_helm-router_035d626f_list_workspaces",args:{}};
     waiting.set("router-permission", (reply) => {
@@ -134,6 +154,15 @@ input.on("line", (line) => {
   }
   const { id, method, params = {} } = message;
   if (method === "initialize") {
+    if (plugin) {
+      assert.equal(params._meta?.helm?.apiVersion, "1.0.0");
+      assert(!process.argv.includes("--dangerously-skip-permissions"));
+    }
+    if (process.env.MOCK_ACP_ONLY_PROBE === "1") assert.equal(process.cwd(), process.env.HELM_PLUGIN_ROOT);
+    if (process.env.MOCK_ACP_INIT_OVERSIZE === "1") {
+      process.stdout.write("x".repeat(8 * 1024 * 1024 + 1));
+      return;
+    }
     if (process.env.MOCK_ACP_AUTH === "required") error(id, -32000, "Authentication required");
     else if (params.protocolVersion !== 1 || params.clientCapabilities?.terminal !== false ||
       params.clientCapabilities?.fs?.readTextFile !== false || params.clientCapabilities?.fs?.writeTextFile !== false ||
@@ -141,17 +170,28 @@ input.on("line", (line) => {
       error(id, -32602, "Invalid client capabilities or identity");
     }
     else result(id, {
-      protocolVersion: 1,
-      agentCapabilities: { loadSession: true, promptCapabilities: { image: true } },
+      protocolVersion: process.env.MOCK_ACP_PROTOCOL ? Number(process.env.MOCK_ACP_PROTOCOL) : 1,
+      _meta: { steering: { supported: process.env.MOCK_ACP_AGENT_NAME === "pi-acp" } },
+      agentCapabilities: {
+        loadSession: true,
+        promptCapabilities: { image: true },
+        ...(plugin ? { sessionCapabilities: { list: {}, fork: {} } } : {}),
+      },
       agentInfo: {
         name: process.env.MOCK_ACP_AGENT_NAME || "mock-acy",
         version: process.env.MOCK_ACP_AGENT_VERSION || (router ? "1.5.30" : "1.5.21"),
       },
       authMethods: [],
     });
+  } else if (process.env.MOCK_ACP_ONLY_PROBE === "1") {
+    error(id, -32603, "unexpected request in plugin probe");
   } else if (method === "session/fork") {
+    if (process.env.MOCK_ACP_SAME_FORK === "1") {
+      result(id, { sessionId: params.sessionId });
+      return;
+    }
     if (process.env.MOCK_ACP_PID_FILE) writeFileSync(process.env.MOCK_ACP_PID_FILE, String(process.pid));
-    const forkMeta = params._meta?.jetbrains?.air?.fork;
+    const forkMeta = plugin ? params._meta?.helm?.fork : params._meta?.jetbrains?.air?.fork;
     let suffix = "";
     if (forkMeta !== undefined) {
       if (!forkMeta || typeof forkMeta !== "object" || typeof forkMeta.messageId !== "string" || !forkMeta.messageId) {
@@ -170,6 +210,10 @@ input.on("line", (line) => {
   } else if (method === "session/close") {
     if (process.env.MOCK_ACP_CLOSE_NO_RESPONSE !== "1") result(id, {});
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
+    if (process.env.MOCK_ACP_NEW_ERROR === "1") {
+      error(id, -32603, "mock session failure");
+      return;
+    }
     if (router) {
       assert.equal(params.mcpServers.length, 1);
       [routerServer] = params.mcpServers;
@@ -205,6 +249,9 @@ input.on("line", (line) => {
       }
     };
     if (startDelay > 0) setTimeout(respond, startDelay); else respond();
+  } else if (method === "_session/steering") {
+    assert.equal(params._meta.steering.idleBehavior, "promptRequired");
+    result(id, { outcome: slowPrompt === null ? "promptRequired" : "injected" });
   } else if (method === "session/prompt") {
     prompt(id, params);
   } else if (method === "session/cancel") {

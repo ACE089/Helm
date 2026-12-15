@@ -1,6 +1,6 @@
 import { defaultNewChatModelAndEffort, useApp, type AppState, type TabState } from "../app-store";
 import { bridge, type HistoryTarget, type ModelInfo } from "../bridge";
-import { type HarnessId } from "../harness";
+import { hasCapability, type HarnessId } from "../harness";
 import { activeProviderProfile, profileModelAliases, resolveCatalogModels } from "../provider/model-catalog";
 import { groupOf, groups, recentSteps, taskTitle } from "../tasks";
 import { acpRouterConfigKeys, effortOptionsFor } from "./effort";
@@ -138,7 +138,7 @@ type Candidate = { ref:Reference; path?:string; updated:number; tab?:TabState };
 export function catalog(state=useApp.getState()) {
   const rows = new Map<string,Candidate>();
   const add = (harness:HarnessId,cwd:string,title:string,time:number,nativeId?:string,tab?:TabState,path?:string) => {
-    if (!cwd || routerPath(cwd)) return;
+    if (!cwd || routerPath(cwd) || !hasCapability(harness, "router")) return;
     const key = harness+":"+(nativeId||tab?.id);
     const prev = rows.get(key);
     const alias = state.workspace.sessionAliases[nativeId||tab?.id||""];
@@ -222,7 +222,7 @@ export async function searchSessions(query:string, cwd?:string, harness?:string,
     else if(last) hits.set(r.id,{snippet:last,turnIndex:completed?.turnIndex});
     else if (!q||[r.title,r.cwd].some(v=>v.toLowerCase().includes(q))) hits.set(r.id,{snippet:""});
     if (!q || body || last) continue;
-    if (r.harness!=="antigravity" && r.nativeId) targets.push({sessionId:r.id,harness:r.harness,nativeId:r.nativeId,path});
+    if ((r.harness==="claude" || r.harness==="codex") && r.nativeId) targets.push({sessionId:r.id,harness:r.harness,nativeId:r.nativeId,path});
     else if (!tab || tab.task?.restored || tab.chat.truncatedHistory) partial++;
   }
   if(targets.length) {

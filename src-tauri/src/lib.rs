@@ -16,6 +16,7 @@ pub mod worktree;
 mod atomic_file;
 mod commands;
 mod external_links;
+mod plugins;
 mod project_files;
 mod terminal;
 mod task_notifications;
@@ -166,6 +167,7 @@ pub fn run() {
         commands::stop_session,
         commands::acp_stop_wait,
         commands::harness_status,
+        plugins::plugin_manage,
         commands::acp_start,
         commands::acp_prompt,
         commands::acp_steer,
@@ -176,6 +178,7 @@ pub fn run() {
         commands::codex_history,
         commands::acp_list_sessions,
         commands::acp_fork_session,
+        commands::codex_revert,
         commands::harness_models,
         commands::harness_usage,
         commands::acp_delete_sessions,
@@ -253,6 +256,7 @@ pub fn run() {
         commands::stop_session,
         commands::acp_stop_wait,
         commands::harness_status,
+        plugins::plugin_manage,
         commands::acp_start,
         commands::acp_prompt,
         commands::acp_steer,
@@ -263,6 +267,7 @@ pub fn run() {
         commands::codex_history,
         commands::acp_list_sessions,
         commands::acp_fork_session,
+        commands::codex_revert,
         commands::harness_models,
         commands::harness_usage,
         commands::acp_delete_sessions,

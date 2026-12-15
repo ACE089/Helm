@@ -10,7 +10,8 @@ import {
 } from "react";
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
-import { harnessLabel, isAcp } from "../harness";
+import { pluginProblem } from "../plugins";
+import { BUILTINS, harnessLabel, isAcp, removesLocally } from "../harness";
 import { relativeTime } from "../format";
 import { DEFAULT_WORKSPACE_META, type SidebarTab, type SidebarView } from "../settings";
 import {
@@ -37,9 +38,8 @@ import {
   IconFolderPlus,
   IconFork,
   IconGitBranch,
+  HarnessIcon,
   IconHarnessClaude,
-  IconHarnessCodex,
-  IconHarnessAntigravity,
   IconLayers,
   IconList,
   IconMoreHorizontal,
@@ -68,7 +68,7 @@ interface RowMenuAnchor {
 }
 
 type DeleteConfirm =
-  | { kind: "single"; key: string; title: string; codex: boolean }
+  | { kind: "single"; key: string; title: string; localOnly: boolean }
   | { kind: "bulk"; count: number };
 
 type ActiveDragState =
@@ -245,7 +245,7 @@ function SessionRow({
         }`}
       >
       <StatusIndicator status={entry.status} />
-      {showHarness && (entry.harness === "codex" ? <IconHarnessCodex size={11} className="text-subtle" /> : entry.harness === "claude" ? <IconHarnessClaude size={11} className="shrink-0 text-subtle" /> : <IconHarnessAntigravity size={11} className="shrink-0 text-subtle" />)}
+      {showHarness && <HarnessIcon id={entry.harness} size={11} className="text-subtle" />}
 
       {editing ? (
         <input
@@ -303,8 +303,8 @@ function SessionRow({
           {onRequestDelete && (
             <button
               type="button"
-              title={entry.harness === "codex" ? "从 Helm 移除" : "永久删除会话"}
-              aria-label={entry.harness === "codex" ? "从 Helm 移除" : "永久删除会话"}
+              title={removesLocally(entry.harness) ? "从 Helm 移除" : "永久删除会话"}
+              aria-label={removesLocally(entry.harness) ? "从 Helm 移除" : "永久删除会话"}
               onClick={(event) => {
                 event.stopPropagation();
                 onRequestDelete();
@@ -413,8 +413,9 @@ export function Sidebar() {
   const tabs = useApp((state) => state.tabs);
   const activeTabId = useApp((state) => state.tasksOpen ? null : state.activeTabId);
   const forkingTabs = useApp((state) => state.forkingTabs);
-  const codexStatus = useApp((state) => state.harnessStatuses.codex);
-  const antigravityStatus = useApp((state) => state.harnessStatuses.antigravity);
+  const plugins = useApp(state => state.plugins);
+  const problems = plugins.filter(pluginProblem);
+  const statuses = useApp((state) => state.harnessStatuses);
   const guard = useApp((state) => state.guard);
   const guardEnabled = useApp((state) => state.guardEnabled === true);
   const recentProjects = useApp((state) => state.recentProjects);
@@ -1042,7 +1043,7 @@ export function Sidebar() {
           onToggleArchive={() => toggleArchive(entry.key)}
           onRequestDelete={
             workspace.sidebarTab === "archived" && entry.archived
-              ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title, codex: entry.harness === "codex" })
+              ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title, localOnly: removesLocally(entry.harness) })
               : undefined
           }
           onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, entries, rect, alignLeft)}
@@ -1226,13 +1227,13 @@ export function Sidebar() {
                   {harnessFilter !== "all" && <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-blue" />}
                 </button>
                 {viewMenuOpen && (
-                  <div className="popover-panel absolute right-0 top-full z-20 mt-1.5 w-[176px] p-1.5">
+                  <div className="popover-panel absolute right-0 top-full z-20 mt-1.5 max-h-[60vh] w-[176px] overflow-y-auto p-1.5">
                     <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">智能体</div>
-                    {(["all", "claude", "codex", "antigravity"] as const).map((id) => (
+                    {["all" as const, ...BUILTINS.map(h => h.id), ...plugins.map(p => p.id)].map((id) => (
                       <button key={id} type="button" onClick={() => { setSidebarHarnessFilter(id); setViewMenuOpen(false); }}
                         className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover">
-                        {id === "claude" ? <IconHarnessClaude size={13.5} className="text-muted" /> : id === "codex" ? <IconHarnessCodex size={13.5} /> : id === "antigravity" ? <IconHarnessAntigravity size={13.5} className="text-muted" /> : <span className="w-[13.5px]" />}
-                        <span className="flex-1">{id === "all" ? "全部" : harnessLabel(id)}</span>
+                        {id !== "all" ? <HarnessIcon id={id} size={13.5} className="text-muted" /> : <span className="w-[13.5px]" />}
+                        <span className="min-w-0 flex-1 truncate">{id === "all" ? "全部" : harnessLabel(id)}</span>
                         {harnessFilter === id && <IconCheck size={13} className="text-ink-strong" />}
                       </button>
                     ))}
@@ -1793,12 +1794,12 @@ export function Sidebar() {
               onClick={() => {
                 const target = rowMenu.entry;
                 setRowMenu(null);
-                setDeleteConfirm({ kind: "single", key: target.key, title: target.title, codex: target.harness === "codex" });
+                setDeleteConfirm({ kind: "single", key: target.key, title: target.title, localOnly: removesLocally(target.harness) });
               }}
               className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-danger transition-colors hover:bg-danger-soft"
             >
               <IconTrash size={13.5} />
-              <span>{rowMenu.entry.harness === "codex" ? "从 Helm 移除" : "永久删除"}</span>
+              <span>{removesLocally(rowMenu.entry.harness) ? "从 Helm 移除" : "永久删除"}</span>
             </button>
           )}
 
@@ -1954,13 +1955,7 @@ export function Sidebar() {
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <StatusIndicator status={dragState.entry.status} />
               {showHarness &&
-                (dragState.entry.harness === "codex" ? (
-                  <IconHarnessCodex size={11} className="text-subtle" />
-                ) : dragState.entry.harness === "claude" ? (
-                  <IconHarnessClaude size={11} className="shrink-0 text-subtle" />
-                ) : (
-                  <IconHarnessAntigravity size={11} className="shrink-0 text-subtle" />
-                ))}
+                <HarnessIcon id={dragState.entry.harness} size={11} className="text-subtle" />}
               <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
                 {dragState.entry.title}
               </span>
@@ -1981,18 +1976,18 @@ export function Sidebar() {
             role="dialog"
             aria-modal="true"
             aria-label={
-              deleteConfirm.kind === "single" ? deleteConfirm.codex ? "从 Helm 移除" : "永久删除会话" : "清空已归档"
+              deleteConfirm.kind === "single" ? deleteConfirm.localOnly ? "从 Helm 移除" : "永久删除会话" : "清空已归档"
             }
             onMouseDown={(event) => event.stopPropagation()}
             className="popover-panel flex w-[min(400px,92vw)] flex-col gap-3 rounded-[14px] p-5"
           >
             <h3 className="text-[15px] font-semibold text-ink">
-              {deleteConfirm.kind === "single" ? deleteConfirm.codex ? "从 Helm 移除" : "永久删除会话？" : "清空已归档？"}
+              {deleteConfirm.kind === "single" ? deleteConfirm.localOnly ? "从 Helm 移除" : "永久删除会话？" : "清空已归档？"}
             </h3>
             <p className="text-[13px] leading-[1.6] text-muted">
               {deleteConfirm.kind === "single"
-                ? deleteConfirm.codex ? "Codex 的原会话会保留，之后可以从设置重新导入。" : `确定永久删除「${deleteConfirm.title}」吗？将同时删除本地会话记录文件，此操作无法恢复。`
-                : `确定清空 ${deleteConfirm.count} 个已归档会话吗？Codex 只会从 Helm 移除，其他会话的本地记录将永久删除。`}
+                ? deleteConfirm.localOnly ? "原会话会保留在对应的 CLI 中。" : `确定永久删除「${deleteConfirm.title}」吗？将同时删除本地会话记录文件，此操作无法恢复。`
+                : `确定清空 ${deleteConfirm.count} 个已归档会话吗？Codex、Pi 和 OpenCode 只会从 Helm 移除，Claude 和 Antigravity 的本地记录将永久删除。`}
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button
@@ -2015,7 +2010,7 @@ export function Sidebar() {
                     <span>删除中…</span>
                   </>
                 ) : (
-                  <span>{deleteConfirm.kind === "single" ? deleteConfirm.codex ? "移除" : "永久删除" : "全部删除"}</span>
+                  <span>{deleteConfirm.kind === "single" ? deleteConfirm.localOnly ? "移除" : "永久删除" : "全部删除"}</span>
                 )}
               </button>
             </div>
@@ -2026,16 +2021,15 @@ export function Sidebar() {
       {/* Bottom footer */}
       <div className="flex flex-col gap-0.5 border-t border-line px-2 py-2">
         <ProviderFooterRow guardText={guardEnabled ? guardText : null} guardDot={guardDot} />
-        <button type="button" onClick={() => setSettingsOpen(true, "codex")} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left sidebar-caption text-muted transition-colors hover:bg-hover hover:text-ink">
-          <IconHarnessCodex size={14} />
-          <span>Codex</span>
-          <span className="truncate">· {codexStatus ? codexStatus.installed ? codexStatus.version ?? "已安装" : "未安装" : "检测中"}</span>
-        </button>
-        <button type="button" onClick={() => setSettingsOpen(true, "antigravity")} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left sidebar-caption text-muted transition-colors hover:bg-hover hover:text-ink">
-          <IconHarnessAntigravity size={14} className="shrink-0" />
-          <span>Antigravity</span>
-          <span className="truncate">· {antigravityStatus ? antigravityStatus.installed ? antigravityStatus.version ?? "已安装" : "未安装" : "检测中"}</span>
-        </button>
+        {(["codex", "antigravity", "pi", "opencode"] as const).map(id => {
+          const status = statuses[id];
+          if ((id === "pi" || id === "opencode") && !status?.installed) return null;
+          return <button key={id} type="button" onClick={() => setSettingsOpen(true, id)} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left sidebar-caption text-muted transition-colors hover:bg-hover hover:text-ink">
+            <HarnessIcon id={id} size={14} />
+            <span>{harnessLabel(id)}</span>
+            <span className="truncate">· {status ? status.installed ? status.version ?? "已安装" : "未安装" : "检测中"}</span>
+          </button>;
+        })}
         <div className="flex items-center justify-between gap-1">
           <button
             type="button"
@@ -2046,6 +2040,12 @@ export function Sidebar() {
           >
             <IconSettings size={14} />
             <span>设置</span>
+          </button>
+          <button type="button" onClick={() => setSettingsOpen(true, "harness-plugins")}
+            title={problems.length ? problems.map(p => p.name + " · " + p.message).join("\n") : "导入或管理运行环境插件"}
+            className={"sidebar-caption flex min-w-0 items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-hover " + (problems.length ? "text-warn" : "text-muted")}>
+            <HarnessIcon id="plugin.settings" size={14} />
+            <span className="truncate">{problems.some(p => p.status === "incompatible") ? "插件需更新" : problems.length ? "插件异常" : "运行环境插件"}</span>
           </button>
         </div>
       </div>

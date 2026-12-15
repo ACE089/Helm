@@ -194,6 +194,46 @@ export function buildVisibleTreeNodes(
   return nodes;
 }
 
+export interface DirLoadingTracker {
+  gen: number;
+  seq: number;
+  activeTokens: Map<string, number>;
+}
+
+/** Create a generation-scoped directory loading tracker for the file tree. */
+export function createDirLoadingTracker(initialGen = 0): DirLoadingTracker {
+  return { gen: initialGen, seq: 0, activeTokens: new Map() };
+}
+
+/** Advance the tracker generation and discard all superseded in-flight tokens. */
+export function resetDirLoadingTracker(tracker: DirLoadingTracker, nextGen: number): void {
+  tracker.gen = nextGen;
+  tracker.activeTokens.clear();
+}
+
+/** Register a directory load for `gen`, returning null if `gen` is already stale. */
+export function beginDirLoad(
+  tracker: DirLoadingTracker,
+  relDir: string,
+  gen: number,
+): number | null {
+  if (tracker.gen !== gen) return null;
+  const token = ++tracker.seq;
+  tracker.activeTokens.set(relDir, token);
+  return token;
+}
+
+/** Complete a directory load, returning true only if it is still the latest load for `relDir`. */
+export function finishDirLoad(
+  tracker: DirLoadingTracker,
+  relDir: string,
+  token: number,
+): boolean {
+  if (tracker.activeTokens.get(relDir) !== token) return false;
+  tracker.activeTokens.delete(relDir);
+  return true;
+}
+
 /** Return ancestor relative directory paths for a workspace-relative path (e.g. "a/b/c.ts" -> ["a", "a/b"]). */
 export function ancestorDirPaths(relPath: string): string[] {
   const normalized = relPath.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
@@ -1457,6 +1497,7 @@ export function FilesPane({
   const lineHighlightSeqRef = useRef(0);
 
   const treeGenRef = useRef(0);
+  const dirLoadTrackerRef = useRef<DirLoadingTracker>(createDirLoadingTracker(0));
   const rootLoadingRef = useRef(false);
   const searchSeqRef = useRef(0);
   const fileSeqRef = useRef(0);
@@ -1507,7 +1548,10 @@ export function FilesPane({
 
   const loadDirectory = useCallback(
     async (relDir: string, gen: number, targetCwd: string, hidden: boolean) => {
-      setLoadingDirs((prev) => ({ ...prev, [relDir]: true }));
+      if (activeCwdRef.current !== targetCwd) return null;
+      const token = beginDirLoad(dirLoadTrackerRef.current, relDir, gen);
+      if (token === null) return null;
+      setLoadingDirs((prev) => (prev[relDir] ? prev : { ...prev, [relDir]: true }));
       try {
         const entries = await bridge.listWorkspaceDir(targetCwd, relDir, hidden);
         if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return null;
@@ -1524,7 +1568,7 @@ export function FilesPane({
         }
         return null;
       } finally {
-        if (treeGenRef.current === gen && activeCwdRef.current === targetCwd) {
+        if (finishDirLoad(dirLoadTrackerRef.current, relDir, token)) {
           setLoadingDirs((prev) => {
             if (!prev[relDir]) return prev;
             const next = { ...prev };
@@ -1571,6 +1615,8 @@ export function FilesPane({
       const targetCwd = activeCwdRef.current;
       const hidden = showHiddenRef.current;
       const gen = ++treeGenRef.current;
+      resetDirLoadingTracker(dirLoadTrackerRef.current, gen);
+      setLoadingDirs({});
       if (!targetCwd) {
         setDirEntries({});
         setTreeError(null);
@@ -1650,7 +1696,8 @@ export function FilesPane({
 
   // Reset state and load root when workspace cwd changes.
   useLayoutEffect(() => {
-    treeGenRef.current += 1;
+    const nextGen = ++treeGenRef.current;
+    resetDirLoadingTracker(dirLoadTrackerRef.current, nextGen);
     searchSeqRef.current += 1;
     fileSeqRef.current += 1;
     expandedDirsRef.current = {};

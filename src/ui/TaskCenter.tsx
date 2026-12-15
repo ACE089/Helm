@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import type { CompletedTask } from "../completed-tasks";
-import { completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
+import { rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
 import { bridge } from "../bridge";
 import type { UserImage } from "../chat/types";
 import { formatDisplayPath } from "../git/path-format";
 import { relativeTime } from "../format";
-import { HARNESSES, harnessLabel, isAcp } from "../harness";
+import { BUILTINS, harnessLabel } from "../harness";
 import type { TurnFile } from "../review/types";
 import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
 import { resolveSessionKey, useReviewStore } from "../review/store";
@@ -20,9 +20,7 @@ import { PermissionDock } from "./PermissionDock";
 import { SettingSelect } from "./SettingSelect";
 import { ReviewPane } from "./ReviewPane";
 import {
-  IconHarnessClaude,
-  IconHarnessAntigravity,
-  IconHarnessCodex,
+  HarnessIcon,
   IconImage,
   IconJumpToSource,
   IconLayers,
@@ -39,8 +37,7 @@ import {
 } from "./Icons";
 
 function AgentIcon({ id }: { id: TabState["harness"] }) {
-  const Icon = { claude: IconHarnessClaude, codex: IconHarnessCodex, antigravity: IconHarnessAntigravity }[id];
-  return <Icon size={14} className="inline-block shrink-0 align-[-2px]" />;
+  return <HarnessIcon id={id} size={14} className="inline-block shrink-0 align-[-2px]" />;
 }
 
 const action =
@@ -114,6 +111,7 @@ type Review = { id: string; archived?: TabState; request: ReviewRevealRequest };
 type Dialog = { id: string; requestId: string } | { id: string; shell: ShellTask };
 
 export function TaskCenter() {
+  const plugins = useApp(s => s.plugins);
   const tabs = useApp((s) => s.tabs);
   const workspace = useApp((s) => s.workspace);
   const sessions = useApp((s) => s.sessions);
@@ -316,7 +314,7 @@ export function TaskCenter() {
               value={view.agent}
               options={[
                 { value: "", label: "全部 Agent", icon: <IconLayers size={14} className="shrink-0 text-muted" /> },
-                ...HARNESSES.map(({ id, label }) => ({ value: id, label, icon: <AgentIcon id={id} /> })),
+                ...[...BUILTINS, ...plugins.map(p => ({ id: p.id, label: p.name }))].map(({ id, label }) => ({ value: id, label, icon: <AgentIcon id={id} /> })),
               ]}
               onChange={(agent) => patch({ agent })}
             />
@@ -734,7 +732,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const draft = tab.task?.draft ?? "";
   const draftImages = tab.task?.draftImages ?? [];
   const queuedImages = tab.task?.queuedImages ?? [];
-  const supportsImages = !(isAcp(tab.harness) && tab.chat.acp?.supportsImages === false);
+  const supportsImages = !rejectsImages(tab);
   const setDraft = (text: string) => setTaskDraft(tab.id, text);
   const [editing, setEditing] = useState<{ index: number; original: string; value: string; images: UserImage[] }>();
   const [sending, setSending] = useState(false);

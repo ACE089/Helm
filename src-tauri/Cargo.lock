@@ -1311,6 +1311,7 @@ dependencies = [
  "ignore",
  "libc",
  "reqwest",
+ "semver",
  "serde",
  "serde_json",
  "tauri",
