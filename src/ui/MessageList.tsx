@@ -30,7 +30,6 @@ import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { TurnNavigation } from "./TurnNavigation";
-import { extractChangedFiles, type ChangedFileSummary } from "./ChangesDrawer";
 import { ChatChangesCard } from "./ChatChangesCard";
 import {
   resolveSessionKey,
@@ -39,14 +38,13 @@ import {
 } from "../review/store";
 import {
   isReadOnlyAssistantTurn,
-  resolveTurnChangesForDisplay,
+  resolveTurnChanges,
 } from "../review/session-changes";
 import { useNow } from "./use-now";
 import { WelcomeGreeting } from "./WelcomeGreeting";
 
 const BOTTOM_THRESHOLD_PX = 80;
 const EMPTY_REVIEW_TURNS: TurnRecord[] = [];
-const EMPTY_CHANGED_FILES: ChangedFileSummary[] = [];
 const tabScrollMemory = new Map<string, { scrollTop: number; atBottom: boolean }>();
 
 function escapeAttrValue(value: string): string {
@@ -1061,38 +1059,29 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       .join("\n\n");
   }, [group.finalTextBlocks, group.assistants]);
 
-  const { files: turnChangedFiles, turnKey: matchedTurnKey } = useMemo(() => {
-    const resolved = resolveTurnChangesForDisplay({
-      toolChangedFiles: EMPTY_CHANGED_FILES,
-      sessionTurns,
+  const { files: turnChangedFiles, turnKey: matchedTurnKey } = useMemo(
+    () =>
+      resolveTurnChanges({
+        assistants: group.assistants,
+        isLive: turnIsLive,
+        sessionTurns,
+        turnUser,
+        turnIndex,
+        cwd,
+        isTurnReadOnly,
+        isLastGroupOfTurn,
+      }),
+    [
+      group.assistants,
       turnIsLive,
+      sessionTurns,
+      turnUser,
+      turnIndex,
+      cwd,
       isTurnReadOnly,
       isLastGroupOfTurn,
-      userItemId: turnUser?.id ?? null,
-      turnIndex,
-      promptText: turnUser?.text ?? null,
-      cwd,
-    });
-    if (resolved.matchedLedgerTurn) {
-      return {
-        files: resolved.files,
-        turnKey: resolved.matchedLedgerTurn.key,
-      };
-    }
-    return {
-      files: extractChangedFiles(group.assistants, cwd),
-      turnKey: undefined,
-    };
-  }, [
-    group.assistants,
-    sessionTurns,
-    turnIsLive,
-    isTurnReadOnly,
-    isLastGroupOfTurn,
-    turnUser,
-    turnIndex,
-    cwd,
-  ]);
+    ],
+  );
 
   const isInterrupted = group.isInterrupted;
   const timeLabel = formatAssistantTimestamp(group.lastAssistant?.timestamp);

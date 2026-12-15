@@ -19,7 +19,7 @@ import {
   isReadOnlyAssistantTurn,
   loadAggregatedSessionFileDiff,
   resolveNetSessionFiles,
-  resolveTurnChangesForDisplay,
+  resolveTurnChanges,
   turnFilesToChangedSummaries,
 } from "./session-changes";
 
@@ -579,60 +579,65 @@ describe("session-changes", () => {
         diff: null,
       },
     ]);
-    const toolChangedFiles = [
+    const editingAssistants: Extract<Item, { kind: "assistant" }>[] = [
       {
-        filePath: "/work/package.json",
-        relPath: "package.json",
-        fileName: "package.json",
-        dirPath: "",
-        added: 1,
-        removed: 1,
-        pending: false,
-        operations: [],
+        kind: "assistant",
+        id: "a0",
+        messageId: "a0",
+        streamed: false,
+        blocks: [
+          {
+            kind: "tool",
+            id: "e0",
+            name: "Edit",
+            input: { file_path: "/work/package.json", old_string: '"a": 1', new_string: '"a": 2' },
+            inputJson: "{}",
+            status: "done",
+            childCount: 0,
+          },
+          makeTool("b0", "Bash"),
+        ],
       },
     ];
 
-    const completed = resolveTurnChangesForDisplay({
-      toolChangedFiles,
+    const completed = resolveTurnChanges({
+      assistants: editingAssistants,
+      isLive: false,
       sessionTurns: [ledgerTurn],
-      turnIsLive: false,
+      turnUser: { id: "u0", text: "edit and format" },
+      turnIndex: 0,
+      cwd: "/work",
       isTurnReadOnly: false,
       isLastGroupOfTurn: true,
-      userItemId: "u0",
-      turnIndex: 0,
-      promptText: "edit and format",
-      cwd: "/work",
     });
-    expect(completed.matchedLedgerTurn?.key).toBe(ledgerTurn.key);
+    expect(completed.turnKey).toBe(ledgerTurn.key);
     expect(completed.files.map((f) => f.relPath)).toEqual(["package.json", "pnpm-lock.yaml"]);
 
     // Earlier segment of an inlineReply-split turn should not render a duplicate card.
-    const earlierSegment = resolveTurnChangesForDisplay({
-      toolChangedFiles,
+    const earlierSegment = resolveTurnChanges({
+      assistants: editingAssistants,
+      isLive: false,
       sessionTurns: [ledgerTurn],
-      turnIsLive: false,
+      turnUser: { id: "u0", text: "edit and format" },
+      turnIndex: 0,
+      cwd: "/work",
       isTurnReadOnly: false,
       isLastGroupOfTurn: false,
-      userItemId: "u0",
-      turnIndex: 0,
-      promptText: "edit and format",
-      cwd: "/work",
     });
     expect(earlierSegment.files).toEqual([]);
 
     // While live, continue showing live tool edits before ledger capture finishes.
-    const live = resolveTurnChangesForDisplay({
-      toolChangedFiles,
+    const live = resolveTurnChanges({
+      assistants: editingAssistants,
+      isLive: true,
       sessionTurns: [ledgerTurn],
-      turnIsLive: true,
+      turnUser: { id: "u0", text: "edit and format" },
+      turnIndex: 0,
+      cwd: "/work",
       isTurnReadOnly: false,
       isLastGroupOfTurn: true,
-      userItemId: "u0",
-      turnIndex: 0,
-      promptText: "edit and format",
-      cwd: "/work",
     });
-    expect(live.matchedLedgerTurn).toBeNull();
-    expect(live.files).toEqual(toolChangedFiles);
+    expect(live.turnKey).toBeUndefined();
+    expect(live.files.map((f) => f.relPath)).toEqual(["package.json"]);
   });
 });

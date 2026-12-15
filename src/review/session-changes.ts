@@ -477,49 +477,6 @@ export function turnFilesToChangedSummaries(
   });
 }
 
-export function resolveTurnChangesForDisplay(params: {
-  toolChangedFiles: ChangedFileSummary[];
-  sessionTurns: readonly TurnRecord[];
-  turnIsLive: boolean;
-  isTurnReadOnly: boolean;
-  isLastGroupOfTurn: boolean;
-  userItemId: string | null;
-  turnIndex: number | null;
-  promptText: string | null;
-  cwd: string;
-}): { matchedLedgerTurn: TurnRecord | null; files: ChangedFileSummary[] } {
-  const {
-    toolChangedFiles,
-    sessionTurns,
-    turnIsLive,
-    isTurnReadOnly,
-    isLastGroupOfTurn,
-    userItemId,
-    turnIndex,
-    promptText,
-    cwd,
-  } = params;
-
-  if (!turnIsLive && sessionTurns.length > 0 && !isTurnReadOnly) {
-    const matched = matchTurnForAssistantGroup(sessionTurns, {
-      userItemId,
-      turnIndex,
-      promptText,
-    });
-    if (matched && matched.status === "done" && matched.files.length > 0) {
-      return {
-        matchedLedgerTurn: matched,
-        files: isLastGroupOfTurn ? turnFilesToChangedSummaries(matched, cwd) : [],
-      };
-    }
-  }
-
-  return {
-    matchedLedgerTurn: null,
-    files: toolChangedFiles,
-  };
-}
-
 export function assistantHasNonReadOnlyWork(blocks: readonly Block[]): boolean {
   return blocks.some(
     (block) =>
@@ -531,8 +488,10 @@ export function assistantHasNonReadOnlyWork(blocks: readonly Block[]): boolean {
 /**
  * Resolves the file change summary shown in a turn's `ChatChangesCard`.
  * Prefers the Git tree-snapshot `TurnRecord` for completed non-read-only turns
- * (matching the Review panel's exact net diff with zero JS diff work), and
- * falls back to `extractChangedFiles` while a turn is live or outside Git.
+ * (matching the Review panel's exact net diff with zero JS diff work, while
+ * suppressing duplicate cards on earlier segments of inline-reply/notice-split
+ * turns), and falls back to `extractChangedFiles` while a turn is live or
+ * outside Git.
  */
 export function resolveTurnChanges(params: {
   assistants: readonly AssistantItem[];
@@ -541,9 +500,21 @@ export function resolveTurnChanges(params: {
   turnUser: { id: string; text: string } | null;
   turnIndex: number | null;
   cwd: string;
+  isTurnReadOnly?: boolean;
+  isLastGroupOfTurn?: boolean;
 }): { files: ChangedFileSummary[]; turnKey?: string } {
-  const { assistants, isLive, sessionTurns, turnUser, turnIndex, cwd } = params;
-  if (!isLive && sessionTurns.length > 0 && !isReadOnlyAssistantTurn(assistants)) {
+  const {
+    assistants,
+    isLive,
+    sessionTurns,
+    turnUser,
+    turnIndex,
+    cwd,
+    isTurnReadOnly,
+    isLastGroupOfTurn = true,
+  } = params;
+  const readOnly = isTurnReadOnly ?? isReadOnlyAssistantTurn(assistants);
+  if (!isLive && sessionTurns.length > 0 && !readOnly) {
     const matched = matchTurnForAssistantGroup(sessionTurns, {
       userItemId: turnUser?.id ?? null,
       turnIndex,
@@ -551,7 +522,7 @@ export function resolveTurnChanges(params: {
     });
     if (matched && matched.status === "done" && matched.files.length > 0) {
       return {
-        files: turnFilesToChangedSummaries(matched, cwd),
+        files: isLastGroupOfTurn ? turnFilesToChangedSummaries(matched, cwd) : [],
         turnKey: matched.key,
       };
     }
