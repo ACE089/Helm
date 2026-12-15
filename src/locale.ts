@@ -6,6 +6,13 @@ export function uiLanguage(tag: string | undefined = globalThis.navigator?.langu
 }
 
 const zh = {
+  planSteps: "{done}/{total} 步",
+  planTitle: "执行计划",
+  pending: "待处理",
+  completed: "已完成",
+  in_progress: "进行中",
+  cancelled: "已取消",
+  unfinished: "未完成",
   greetingMorning: "早上好，接下来想做什么？",
   greetingAfternoon: "下午好，接下来想做什么？",
   greetingEvening: "晚上好，接下来想做什么？",
@@ -39,6 +46,13 @@ const zh = {
 export type MessageKey = keyof typeof zh;
 
 const en: Partial<Record<MessageKey, string>> = {
+  planSteps: "{done}/{total} steps",
+  planTitle: "Plan",
+  pending: "Pending",
+  completed: "Completed",
+  in_progress: "In progress",
+  cancelled: "Cancelled",
+  unfinished: "Unfinished",
   greetingMorning: "Good morning. What would you like to do next?",
   greetingAfternoon: "Good afternoon. What would you like to do next?",
   greetingEvening: "Good evening. What would you like to do next?",

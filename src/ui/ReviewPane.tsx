@@ -49,6 +49,8 @@ import {
   aggregateSessionTurnFiles,
   filterActiveSessionTurns,
   loadAggregatedSessionFileDiff,
+  resolveNetSessionFiles,
+  type AggregatedSessionFile,
 } from "../review/session-changes";
 import {
   extractChangedFiles,
@@ -1307,12 +1309,48 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     () => filterActiveSessionTurns(sessionTurns, tab.chat.items),
     [sessionTurns, tab.chat.items],
   );
-  const sessionLedgerFiles = useMemo(
+  const rawSessionLedgerFiles = useMemo(
     () => aggregateSessionTurnFiles(activeSessionTurns),
     [activeSessionTurns],
   );
+  const multiTurnNetSignature = useMemo(() => {
+    const parts: string[] = [];
+    for (const entry of rawSessionLedgerFiles) {
+      if (entry.turnCount > 1 && entry.firstTurn.key !== entry.lastTurn.key) {
+        parts.push(`${entry.key}:${entry.firstTurn.key}..${entry.lastTurn.key}`);
+      }
+    }
+    return parts.join("|");
+  }, [rawSessionLedgerFiles]);
+  const [netLedgerState, setNetLedgerState] = useState<{
+    signature: string;
+    files: AggregatedSessionFile[];
+  } | null>(null);
+  useEffect(() => {
+    if (!multiTurnNetSignature) {
+      setNetLedgerState(null);
+      return;
+    }
+    let cancelled = false;
+    void resolveNetSessionFiles(rawSessionLedgerFiles).then((files) => {
+      if (!cancelled) {
+        setNetLedgerState({ signature: multiTurnNetSignature, files });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [multiTurnNetSignature, rawSessionLedgerFiles]);
+  const sessionLedgerFiles =
+    multiTurnNetSignature && netLedgerState?.signature === multiTurnNetSignature
+      ? netLedgerState.files
+      : rawSessionLedgerFiles;
+  const hasActiveSessionLedger = activeSessionTurns.length > 0;
   const isSessionLedgerView =
-    !isHistoricalTurn && liveScope === "session" && !editGroupId && sessionLedgerFiles.length > 0;
+    !isHistoricalTurn &&
+    liveScope === "session" &&
+    !editGroupId &&
+    (sessionLedgerFiles.length > 0 || hasActiveSessionLedger);
   const showSessionEdits =
     !isHistoricalTurn && liveScope === "session" && !isSessionLedgerView;
   const isTreeDiffView = isHistoricalTurn || isSessionLedgerView;
@@ -1666,7 +1704,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const allScopeCount = snapshot?.totalChangedFiles ?? 0;
   const sessionScopeCount =
-    sessionLedgerFiles.length > 0 ? sessionLedgerFiles.length : sessionFiles.length;
+    hasActiveSessionLedger ? sessionLedgerFiles.length : sessionFiles.length;
 
   useEffect(() => {
     if (userChoseScopeRef.current || activeTurnKey !== null) return;

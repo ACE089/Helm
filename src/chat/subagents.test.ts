@@ -94,6 +94,75 @@ describe("subagents helpers", () => {
     });
     expect(merged["toolu_1"].liveItems).toHaveLength(1);
   });
+
+  it("protects newer or terminal subagent statuses from stale background discovery snapshots", () => {
+    const completed = upsertSubagent(undefined, {
+      id: "abc",
+      sessionId: "abc",
+      name: "子智能体",
+      status: "completed",
+      updatedAtMs: 1234,
+    });
+
+    // Older running snapshot must not revert completed status, while still backfilling metadata.
+    const mergedOlder = mergeDiscoveredSubagents(completed, [
+      {
+        id: "abc",
+        sessionId: "abc",
+        name: "Worker A",
+        role: "research",
+        status: "running",
+        updatedAtMs: 800,
+        inspectable: true,
+      },
+    ]);
+    expect(mergedOlder.abc).toMatchObject({
+      name: "Worker A",
+      role: "research",
+      status: "completed",
+      updatedAtMs: 1234,
+      inspectable: true,
+    });
+
+    // Untimestamped running snapshot must not overwrite an already-terminal status.
+    const mergedUntimestamped = mergeDiscoveredSubagents(completed, [
+      {
+        id: "abc",
+        sessionId: "abc",
+        name: "Worker A",
+        status: "running",
+        inspectable: true,
+      },
+    ]);
+    expect(mergedUntimestamped.abc.status).toBe("completed");
+
+    // Strictly newer running snapshot (e.g. subagent resumed later) is allowed to transition back.
+    const mergedNewer = mergeDiscoveredSubagents(completed, [
+      {
+        id: "abc",
+        sessionId: "abc",
+        name: "Worker A",
+        status: "running",
+        updatedAtMs: 2500,
+        inspectable: true,
+      },
+    ]);
+    expect(mergedNewer.abc.status).toBe("running");
+    expect(mergedNewer.abc.updatedAtMs).toBe(2500);
+
+    // Older completed snapshot must not clobber a freshly resumed running subagent.
+    const mergedStaleCompleted = mergeDiscoveredSubagents(mergedNewer, [
+      {
+        id: "abc",
+        sessionId: "abc",
+        name: "Worker A",
+        status: "completed",
+        updatedAtMs: 1234,
+        inspectable: true,
+      },
+    ]);
+    expect(mergedStaleCompleted.abc.status).toBe("running");
+  });
 });
 
 describe("ACP and Codex subagent reducers", () => {
@@ -286,6 +355,73 @@ describe("ACP and Codex subagent reducers", () => {
       kind: "assistant",
       blocks: [{ kind: "tool", status: "interrupted" }],
     });
+  });
+
+  it("closes running subagents on action=completed even when status is omitted and preserves sequential events without eventId", () => {
+    let state = createChatState({ harness: "plugin.example" as ChatStateHarness });
+    for (const [action, detail] of [
+      ["started", "boot"],
+      ["metadata", undefined],
+      ["interacted", "first check"],
+      ["interacted", "second check"],
+      ["completed", "done"],
+    ] as const) {
+      state = reduceChat(
+        state,
+        {
+          kind: "acp_update",
+          update: {
+            sessionUpdate: "subagent_update",
+            subagentId: "abc",
+            action,
+            ...(detail ? { detail } : {}),
+            ...(action === "metadata" ? { name: "Verifier" } : {}),
+          },
+        },
+        1234,
+      );
+    }
+
+    const sub = state.subagents?.abc;
+    expect(sub?.name).toBe("Verifier");
+    expect(sub?.status).toBe("completed");
+    expect(sub?.events.map((e) => [e.kind, e.detail])).toEqual([
+      ["started", "boot"],
+      ["interacted", "first check"],
+      ["interacted", "second check"],
+      ["completed", "done"],
+    ]);
+
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind === "assistant") {
+      expect(assistant.blocks.filter((b) => b.kind === "subagent")).toHaveLength(4);
+    }
+  });
+
+  it("keeps ordinary plugin task tools out of subagent records and subagent turn groups", () => {
+    const state = reduceChat(
+      createChatState({ harness: "plugin.basic" as ChatStateHarness }),
+      {
+        kind: "acp_update",
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "work",
+          name: "task",
+          rawInput: { description: "regular task" },
+          status: "completed",
+        },
+      },
+      10,
+    );
+    expect(Object.keys(state.subagents ?? {})).toEqual([]);
+
+    const [entry] = groupChatItems(state.items, false);
+    expect(entry.kind).toBe("assistant_turn");
+    if (entry.kind !== "assistant_turn") return;
+    expect(entry.subagentIds).toEqual([]);
+    const parts = processParts(entry.processSteps as ProcessStep[]);
+    expect(parts.map((p) => p.kind)).toEqual(["details"]);
   });
 });
 

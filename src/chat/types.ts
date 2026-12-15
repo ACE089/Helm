@@ -1,3 +1,4 @@
+import type { TurnPlan } from "./plan";
 import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
@@ -15,6 +16,7 @@ export interface SubagentEntry {
 }
 
 export type Block =
+  | ({ kind: "plan" } & TurnPlan)
   | { kind: "text"; text: string }
   | { kind: "other" }
   | { kind: "thinking"; text: string; done: boolean; startedAt: number; durationMs?: number }
@@ -27,6 +29,7 @@ export type Block =
       status: ToolStatus;
       result?: { text: string; isError: boolean };
       childCount: number;
+      pluginTool?: boolean;
       subagentLog?: SubagentEntry[];
     }
   | {

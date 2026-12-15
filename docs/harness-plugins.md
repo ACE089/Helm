@@ -48,7 +48,7 @@ node --test examples/harness-plugins/adapter-echo/adapter.test.mjs
 | `id` | 保留 `plugin.` 前缀，后缀为 1 到 96 个字符，以小写字母或数字开头，也可包含连字符和下划线。Helm 用它关联设置和历史，发布后应保持不变。 |
 | `name` | 界面显示名称。 |
 | `version` | 插件自身的语义化版本，供识别发布版本。 |
-| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.1.0`；不使用 `chat.subagents` 的插件继续填写 `1.0.0` 仍完全兼容。 |
+| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.2.0`，继续兼容 `1.0.0` 和 `1.1.0` 插件。 |
 | `runtime.type` | `acp` 直接启动 ACP CLI，`adapter` 启动自行编写的适配器。两者与 Helm 使用同一协议。 |
 | `runtime.command` / `args` | 可执行文件和参数数组。命令可以从 `PATH` 查找。插件自带的相对路径写为 `./路径`，相对于导入的插件根目录。 |
 | `capabilities` | 声明该插件支持的可选功能。基本对话只需空数组 `[]`。 |
@@ -74,10 +74,39 @@ Helm 和插件通过标准输入和标准输出交换逐行 JSON-RPC 2.0。标�
 | `chat.compact` | 识别 `session/prompt` 中单独发送的 `/compact`，实际执行 CLI 的上下文压缩。成功后可发送 `context_compacted` 更新。 |
 | `chat.images` | 在握手中公布 `agentCapabilities.promptCapabilities.image: true`，并接受图像内容块。 |
 | `chat.files` | 允许在输入区插入文本形式的文件引用，由 CLI 解释。 |
+| `chat.plan` | 在握手中公布 `agentCapabilities._meta.helm.plan: true`，通过 ACP `plan` 更新显示执行进度。 |
 | `chat.subagents` | 在握手中公布 `agentCapabilities._meta.helm.subagents: true`（或配置对象），通过 `session/update` 发送 `subagent_update` / `subagent_session_update`，并按需实现 `_helm/subagents/list` 与只读 `session/load`。 |
 | `model.switch` | 返回 `category: "model"` 的 ACP 会话配置，并用 `session/set_config_option` 应用模型选择。 |
 
 会话选项、工具进度和授权也可以通过 ACP 提供。Helm 不提供外部插件专用的 Router Worker、ClaudeGuard、账户额度、撤回和自定义界面。需要历史、分叉或压缩时，应调用对应 CLI 真实能力。对于未支持的请求，返回清晰的 JSON-RPC 错误。
+
+### 计划进度（`chat.plan`）
+
+在 manifest 中设置 `"apiVersion": "1.2.0"`，并将 `"chat.plan"` 加入 `capabilities`。握手时同时返回 `agentCapabilities._meta.helm.plan: true`。在当前会话的 `session/update` 中发送 [ACP 单清单计划](https://agentclientprotocol.com/protocol/v1/agent-plan)。使用 [示例 SDK](../examples/harness-plugins/adapter-echo/sdk.mjs) 时，`plan: true` 自动完成握手声明。
+
+```js
+serve({
+  agentInfo: { name: "review", version: "1.0.0" },
+  plan: true,
+  async onPrompt({ text, emitPlan, emitText, signal }) {
+    const entry = { content: "检查变更", priority: "medium" };
+    emitPlan([{ ...entry, status: "in_progress" }]);
+    const result = await review(text, signal);
+    emitPlan([{ ...entry, status: "completed" }]);
+    emitText(result);
+  },
+});
+```
+
+自行实现 ACP 时，`params.update` 的格式如下。
+
+```json
+{"sessionUpdate":"plan","entries":[{"content":"检查变更","priority":"medium","status":"completed"},{"content":"运行测试","priority":"high","status":"pending"}]}
+```
+
+每次发送完整列表，使用 `pending`、`in_progress`、`completed` 标记状态。空数组清空本轮步骤。每次最多 200 项，每项 `content` 去除首尾空白后为 1 至 2048 个字符。格式错误的快照会被忽略。进度仅供展示，不触发模式切换或授权。插件同名工具调用仍按普通工具展示。
+
+历史加载时可在对应轮次重放快照。也启用 `chat.subagents` 时，可在 `subagent_session_update.innerUpdate` 或子会话只读回放中发送独立的 `plan`，不会覆盖主会话进度。
 
 ### 子智能体协议扩展（`chat.subagents`）
 

@@ -91,6 +91,7 @@ struct AntigravityPrompts {
 
 pub(crate) struct Shared {
     external: bool,
+    plugin_plan: AtomicBool,
     plugin_subagents: AtomicBool,
     accept_updates: AtomicBool,
     router: Option<Arc<RouterSession>>,
@@ -256,6 +257,7 @@ impl AcpManager {
         let (ready, _) = watch::channel(ReadyState::Starting);
         let shared = Arc::new(Shared {
             external,
+            plugin_plan: AtomicBool::new(external && plugin_declares(launch, "chat.plan")),
             plugin_subagents: AtomicBool::new(external && plugin_declares(launch, "chat.subagents")),
             accept_updates: AtomicBool::new(false),
             router,
@@ -693,6 +695,9 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     if shared.external {
         check_plugin_protocol(&init).map_err(RpcError::io)?;
         let cap = &init["agentCapabilities"]["_meta"]["helm"]["subagents"];
+        if init["agentCapabilities"]["_meta"]["helm"]["plan"] != true {
+            shared.plugin_plan.store(false, Ordering::SeqCst);
+        }
         let negotiated = cap.is_object() || cap.as_bool() == Some(true);
         if !negotiated {
             shared.plugin_subagents.store(false, Ordering::SeqCst);
@@ -976,7 +981,7 @@ fn sanitize_subagent_update(update: &mut Value) -> bool {
     true
 }
 
-fn sanitize_plugin_inner_update(update: &mut Value, allow_subagents: bool) -> bool {
+fn sanitize_plugin_inner_update(update: &mut Value, allow_subagents: bool, allow_plan: bool) -> bool {
     match update["sessionUpdate"].as_str() {
         Some("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk") => {
             if let Some(fields) = update.as_object_mut() {
@@ -985,6 +990,7 @@ fn sanitize_plugin_inner_update(update: &mut Value, allow_subagents: bool) -> bo
             }
             update["content"]["type"] == "text" && update["content"]["text"].is_string()
         }
+        Some("plan") => sanitize_plugin_plan(update, allow_plan),
         Some("tool_call" | "tool_call_update") => update["toolCallId"].is_string(),
         Some("config_option_update") if allow_subagents => {
             let Some(options) = update["configOptions"].as_array() else { return false };
@@ -1004,10 +1010,34 @@ fn sanitize_plugin_inner_update(update: &mut Value, allow_subagents: bool) -> bo
             let Some(inner) = update.get_mut("innerUpdate") else {
                 return false;
             };
-            sanitize_plugin_inner_update(inner, false)
+            sanitize_plugin_inner_update(inner, false, allow_plan)
         }
         _ => false,
     }
+}
+
+// Only forward the checklist fields consumed by the UI. A malformed snapshot
+// must not overwrite the last valid one. An empty list explicitly clears it.
+fn sanitize_plugin_plan(update: &mut Value, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let Some(entries) = update["entries"].as_array().filter(|list| list.len() <= 200) else {
+        return false;
+    };
+    let mut cleaned = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let Some(content) = entry["content"].as_str().map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().count() <= 2048) else {
+            return false;
+        };
+        if !matches!(entry["status"].as_str(), Some("pending" | "in_progress" | "completed")) {
+            return false;
+        }
+        cleaned.push(json!({"content":content, "status":entry["status"]}));
+    }
+    *update = json!({"sessionUpdate":"plan", "entries":cleaned});
+    true
 }
 
 fn plugin_update(shared: &Shared, params: &Value, update: &mut Value) -> bool {
@@ -1026,7 +1056,7 @@ fn plugin_update(shared: &Shared, params: &Value, update: &mut Value) -> bool {
     {
         return false;
     }
-    sanitize_plugin_inner_update(update, true)
+    sanitize_plugin_inner_update(update, true, shared.plugin_plan.load(Ordering::SeqCst))
 }
 
 fn valid_plugin_permission(shared: &Shared, params: &Value) -> bool {
@@ -1415,6 +1445,8 @@ pub(crate) async fn load_subagent_replay(
     tokio::time::timeout(timeout, async {
         let mut rpc = UtilityAcp::spawn(launch, cwd)?;
         let init = rpc.initialize().await?;
+        let allow_plan = plugin_declares(launch, "chat.plan")
+            && init["agentCapabilities"]["_meta"]["helm"]["plan"] == true;
         let can_load = init["agentCapabilities"]["loadSession"].as_bool() == Some(true);
         if !can_load {
             rpc.stop().await;
@@ -1440,7 +1472,7 @@ pub(crate) async fn load_subagent_replay(
                     return;
                 }
                 let mut update = p["update"].clone();
-                if external && !sanitize_plugin_inner_update(&mut update, false) {
+                if external && !sanitize_plugin_inner_update(&mut update, false, allow_plan) {
                     return;
                 }
                 updates.push(update);
@@ -1671,6 +1703,23 @@ mod tests {
     }
 
     #[test]
+    fn plugin_plan_requires_negotiation_and_valid_snapshots() {
+        let mut plan = json!({"sessionUpdate":"plan","entries":[
+            {"content":" Test ","status":"in_progress","ignored":"data"}
+        ]});
+        assert!(!sanitize_plugin_inner_update(&mut plan, true, false));
+        assert!(sanitize_plugin_inner_update(&mut plan, true, true));
+        assert_eq!(plan["entries"], json!([{"content":"Test","status":"in_progress"}]));
+        let mut nested = json!({"sessionUpdate":"subagent_session_update","subagentId":"worker","innerUpdate":plan});
+        assert!(!sanitize_plugin_inner_update(&mut nested, true, false));
+        assert!(sanitize_plugin_inner_update(&mut nested, true, true));
+        plan["entries"][0]["status"] = json!("unknown");
+        assert!(!sanitize_plugin_plan(&mut plan, true));
+        plan["entries"] = json!([]);
+        assert!(sanitize_plugin_plan(&mut plan, true));
+    }
+
+    #[test]
     fn sanitizes_plugin_subagent_updates_and_nested_inner_updates() {
         let mut valid = json!({
             "sessionUpdate": "subagent_update",
@@ -1680,15 +1729,15 @@ mod tests {
             "name": "Reviewer",
             "inspectable": true,
         });
-        assert!(sanitize_plugin_inner_update(&mut valid, true));
-        assert!(!sanitize_plugin_inner_update(&mut valid, false));
+        assert!(sanitize_plugin_inner_update(&mut valid, true, false));
+        assert!(!sanitize_plugin_inner_update(&mut valid, false, false));
 
         let mut bad_id = json!({
             "sessionUpdate": "subagent_update",
             "subagentId": "bad\nid",
             "action": "started",
         });
-        assert!(!sanitize_plugin_inner_update(&mut bad_id, true));
+        assert!(!sanitize_plugin_inner_update(&mut bad_id, true, false));
 
         let mut nested = json!({
             "sessionUpdate": "subagent_session_update",
@@ -1699,7 +1748,7 @@ mod tests {
                 "inlineReply": true,
             }
         });
-        assert!(sanitize_plugin_inner_update(&mut nested, true));
+        assert!(sanitize_plugin_inner_update(&mut nested, true, false));
         assert!(nested["innerUpdate"].get("inlineReply").is_none());
 
         let mut nested_subagent = json!({
@@ -1711,6 +1760,6 @@ mod tests {
                 "action": "started",
             }
         });
-        assert!(!sanitize_plugin_inner_update(&mut nested_subagent, true));
+        assert!(!sanitize_plugin_inner_update(&mut nested_subagent, true, false));
     }
 }

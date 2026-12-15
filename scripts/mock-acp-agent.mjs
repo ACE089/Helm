@@ -51,7 +51,10 @@ const finish = (id, stopReason = "end_turn") => result(id, { stopReason, usage }
 
 function prompt(id, params) {
   const text = (params.prompt || []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
-  if (plugin && text === "malformed") {
+  if (plugin && text === "plan") {
+    update({ sessionUpdate: "plan", entries: [{ content: "Build", status: "in_progress", priority: "medium" }] });
+    finish(id);
+  } else if (plugin && text === "malformed") {
     update({ sessionUpdate: "codex_turn", turnId: "spoofed", canRevert: true });
     update({ sessionUpdate: "config_option_update", configOptions: [null, ...configs] });
     write({ method: "session/update", params: {
@@ -155,7 +158,7 @@ input.on("line", (line) => {
   const { id, method, params = {} } = message;
   if (method === "initialize") {
     if (plugin) {
-      assert.equal(params._meta?.helm?.apiVersion, "1.1.0");
+      assert.equal(params._meta?.helm?.apiVersion, "1.2.0");
       assert(!process.argv.includes("--dangerously-skip-permissions"));
     }
     if (process.env.MOCK_ACP_ONLY_PROBE === "1") assert.equal(process.cwd(), process.env.HELM_PLUGIN_ROOT);
@@ -174,6 +177,7 @@ input.on("line", (line) => {
       _meta: { steering: { supported: process.env.MOCK_ACP_AGENT_NAME === "pi-acp" } },
       agentCapabilities: {
         loadSession: true,
+        ...(process.env.MOCK_ACP_PLAN === "1" ? { _meta: { helm: { plan: true } } } : {}),
         promptCapabilities: { image: true },
         ...(plugin ? { sessionCapabilities: { list: {}, fork: {} } } : {}),
       },

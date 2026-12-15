@@ -24,6 +24,7 @@ import {
 } from "./Icons";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { CopyButton, ProcessTimeline } from "./MessageList";
+import { TurnPlanCard } from "./TurnPlanCard";
 import { useNow } from "./use-now";
 
 const LIVE_POLL_INTERVAL_MS = 1800;
@@ -70,6 +71,7 @@ function SubagentTurnView({
 
   return (
     <div className="group flex min-w-0 flex-col gap-1.5">
+      <TurnPlanCard plan={group.plan} live={group.isLive} />
       {group.processSteps.length > 0 && (
         <ProcessTimeline
           steps={group.processSteps}
@@ -93,7 +95,7 @@ function SubagentTurnView({
         </div>
       )}
 
-      {group.isLive && group.processSteps.length === 0 && group.finalTextBlocks.length === 0 && (
+      {group.isLive && !group.plan && group.processSteps.length === 0 && group.finalTextBlocks.length === 0 && (
         <div className="status-shimmer text-ui-sm text-muted">正在思考…</div>
       )}
 

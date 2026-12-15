@@ -28,18 +28,18 @@ import { isImeComposing } from "./ime";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ToolRow } from "./ToolRow";
+import { TurnPlanCard } from "./TurnPlanCard";
 import { TurnNavigation } from "./TurnNavigation";
 import { extractChangedFiles } from "./ChangesDrawer";
 import { ChatChangesCard } from "./ChatChangesCard";
 import {
-  matchTurnForAssistantGroup,
   resolveSessionKey,
   useReviewStore,
   type TurnRecord,
 } from "../review/store";
 import {
   isReadOnlyAssistantTurn,
-  turnFilesToChangedSummaries,
+  resolveTurnChangesForDisplay,
 } from "../review/session-changes";
 import { useNow } from "./use-now";
 import { WelcomeGreeting } from "./WelcomeGreeting";
@@ -122,14 +122,14 @@ interface TurnActivity {
   tone: "active" | "waiting";
 }
 
-function toolActivityLabel(name: string): string {
+function toolActivityLabel(name: string, pluginTool?: boolean): string {
   if (name === "Read") return "正在读取文件";
   if (name === "Edit" || name === "Write" || name === "MultiEdit" || name === "NotebookEdit") {
     return "正在编辑文件";
   }
   if (name === "Grep" || name === "Glob") return "正在搜索代码";
   if (name === "Bash") return "正在执行命令";
-  if (name === "Agent" || name === "Task" || name === "invoke_subagent" || name === "task") return "正在运行子智能体";
+  if (!pluginTool && (name === "Agent" || name === "Task" || name === "invoke_subagent" || name === "task")) return "正在运行子智能体";
   if (name === "WebFetch" || name === "WebSearch") return "正在检索网络";
   return `正在调用工具 · ${name}`;
 }
@@ -188,7 +188,7 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
       }
     }
     if (block.kind === "tool" && (block.status === "streaming" || block.status === "running")) {
-      return { label: toolActivityLabel(block.name), tone: "active" };
+      return { label: toolActivityLabel(block.name, block.pluginTool), tone: "active" };
     }
   }
 
@@ -373,18 +373,48 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   const entriesWithMeta = useMemo(() => {
     let currentTurnIndex = -1;
     let currentUser: { id: string; text: string } | null = null;
-    return displayEntries.map((entry) => {
+    const turnStats = new Map<
+      number,
+      { isReadOnly: boolean; isLive: boolean; lastGroupId: string }
+    >();
+    const tagged = displayEntries.map((entry) => {
       if (entry.kind === "notice" || (entry.kind === "user" && entry.item.inlineReply)) {
-        return { entry, turnIndex: null, turnUser: null };
+        return { entry, turnIndex: null as number | null, turnUser: null as { id: string; text: string } | null };
       }
       if (entry.kind === "user") {
         currentTurnIndex += 1;
         currentUser = { id: entry.item.id, text: entry.item.text };
+      } else if (entry.kind === "assistant_turn" && currentTurnIndex >= 0) {
+        const prev = turnStats.get(currentTurnIndex);
+        const segmentReadOnly = isReadOnlyAssistantTurn(entry.assistants);
+        turnStats.set(currentTurnIndex, {
+          isReadOnly: (prev?.isReadOnly ?? true) && segmentReadOnly,
+          isLive: (prev?.isLive ?? false) || entry.isLive,
+          lastGroupId: entry.id,
+        });
       }
       return {
         entry,
         turnIndex: currentTurnIndex >= 0 ? currentTurnIndex : null,
         turnUser: currentTurnIndex >= 0 ? currentUser : null,
+      };
+    });
+
+    return tagged.map((item) => {
+      if (item.entry.kind !== "assistant_turn") {
+        return {
+          ...item,
+          isTurnReadOnly: true,
+          turnIsLive: false,
+          isLastGroupOfTurn: true,
+        };
+      }
+      const stats = item.turnIndex !== null ? turnStats.get(item.turnIndex) : undefined;
+      return {
+        ...item,
+        isTurnReadOnly: stats ? stats.isReadOnly : isReadOnlyAssistantTurn(item.entry.assistants),
+        turnIsLive: stats ? stats.isLive : item.entry.isLive,
+        isLastGroupOfTurn: stats ? stats.lastGroupId === item.entry.id : true,
       };
     });
   }, [displayEntries]);
@@ -553,7 +583,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             </div>
           ) : (
             <div className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
-              {entriesWithMeta.map(({ entry, turnIndex, turnUser }) => {
+              {entriesWithMeta.map(({ entry, turnIndex, turnUser, isTurnReadOnly, turnIsLive, isLastGroupOfTurn }) => {
                 if (entry.kind === "user") {
                   const isHighlighted = Boolean(
                     highlightedAnchor &&
@@ -589,6 +619,9 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     group={entry}
                     turnIndex={turnIndex}
                     turnUser={turnUser}
+                    isTurnReadOnly={isTurnReadOnly}
+                    turnIsLive={turnIsLive}
+                    isLastGroupOfTurn={isLastGroupOfTurn}
                     highlighted={isHighlighted}
                     tabId={tab.id}
                     sessionKey={sessionKey}
@@ -913,6 +946,7 @@ const NoticeItemView = memo(function NoticeItemView({
 function hasSubstantiveOutput(group: AssistantTurnGroup): boolean {
   return (
     group.finalTextBlocks.length > 0 ||
+    Boolean(group.plan) ||
     group.toolCount > 0 ||
     group.subagentIds.length > 0 ||
     group.processSteps.some((step) => step.block.kind === "text")
@@ -956,6 +990,9 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
   turnIndex,
   turnUser,
+  isTurnReadOnly,
+  turnIsLive,
+  isLastGroupOfTurn,
   highlighted,
   tabId,
   sessionKey,
@@ -973,6 +1010,9 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group: AssistantTurnGroup;
   turnIndex: number | null;
   turnUser: { id: string; text: string } | null;
+  isTurnReadOnly: boolean;
+  turnIsLive: boolean;
+  isLastGroupOfTurn: boolean;
   highlighted: boolean;
   tabId: string;
   sessionKey: string;
@@ -1024,30 +1064,20 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
     () => extractChangedFiles(group.assistants, cwd),
     [group.assistants, cwd],
   );
-  const matchedLedgerTurn = useMemo(() => {
-    if (
-      toolChangedFiles.length > 0 ||
-      group.isLive ||
-      sessionTurns.length === 0 ||
-      isReadOnlyAssistantTurn(group.assistants)
-    ) {
-      return null;
-    }
-    const matched = matchTurnForAssistantGroup(sessionTurns, {
-      userItemId: turnUser?.id ?? null,
-      turnIndex,
-      promptText: turnUser?.text ?? null,
-    });
-    return matched && matched.status === "done" && matched.files.length > 0 ? matched : null;
-  }, [toolChangedFiles.length, group.isLive, group.assistants, sessionTurns, turnUser, turnIndex]);
-  const turnChangedFiles = useMemo(
+  const { matchedLedgerTurn, files: turnChangedFiles } = useMemo(
     () =>
-      toolChangedFiles.length > 0
-        ? toolChangedFiles
-        : matchedLedgerTurn
-          ? turnFilesToChangedSummaries(matchedLedgerTurn, cwd)
-          : [],
-    [toolChangedFiles, matchedLedgerTurn, cwd],
+      resolveTurnChangesForDisplay({
+        toolChangedFiles,
+        sessionTurns,
+        turnIsLive,
+        isTurnReadOnly,
+        isLastGroupOfTurn,
+        userItemId: turnUser?.id ?? null,
+        turnIndex,
+        promptText: turnUser?.text ?? null,
+        cwd,
+      }),
+    [toolChangedFiles, sessionTurns, turnIsLive, isTurnReadOnly, isLastGroupOfTurn, turnUser, turnIndex, cwd],
   );
 
   const isInterrupted = group.isInterrupted;
@@ -1065,6 +1095,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
     (Boolean(errorText) || (group.lastAssistant !== null && (!isInterrupted || substantive)) || (acpFork && allowFork));
   const isEmptySilentTurn =
     !group.isLive &&
+    !group.plan &&
     !showProcessHeader &&
     group.finalTextBlocks.length === 0 &&
     !isInterrupted &&
@@ -1083,51 +1114,53 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       data-chat-turn-index={turnIndex !== null ? String(turnIndex) : undefined}
       className={`group flex min-w-0 flex-col ${highlighted ? "chat-turn-highlight" : ""}`}
     >
-      {showProcessHeader && (
-        group.isLive ? (
-          <button
-            type="button"
-            disabled={!canToggleLive}
-            aria-expanded={canToggleLive ? processOpen : undefined}
-            onClick={() => {
-              if (canToggleLive) setManualOpen(!processOpen);
-            }}
-            className={`-ml-2 mb-1.5 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-ui-sm transition-colors ${
-              canToggleLive ? "cursor-pointer hover:bg-hover" : "cursor-default"
-            }`}
-          >
-            {turnActivity ? (
-              <TurnActivityInline activity={turnActivity} startedAt={turnStartedAt} />
-            ) : (
-              <span className="status-shimmer font-medium text-muted">正在思考</span>
-            )}
-            {canToggleLive &&
-              (processOpen ? (
-                <IconChevronDown size={13} className="text-muted opacity-70" />
+      <TurnPlanCard plan={group.plan} live={group.isLive}>
+        {showProcessHeader && (
+          group.isLive ? (
+            <button
+              type="button"
+              disabled={!canToggleLive}
+              aria-expanded={canToggleLive ? processOpen : undefined}
+              onClick={() => {
+                if (canToggleLive) setManualOpen(!processOpen);
+              }}
+              className={`-ml-2 mb-1.5 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-ui-sm transition-colors ${
+                canToggleLive ? "cursor-pointer hover:bg-hover" : "cursor-default"
+              }`}
+            >
+              {turnActivity ? (
+                <TurnActivityInline activity={turnActivity} startedAt={turnStartedAt} />
               ) : (
-                <IconChevronRight size={13} className="text-muted opacity-70" />
-              ))}
-          </button>
-        ) : (
-          <button
-            type="button"
-            aria-expanded={processOpen}
-            onClick={() => setManualOpen(!processOpen)}
-            className="-ml-2 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-ui text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            <span>
-              {singleThinkingStep
-                ? formatSingleThinkingLabel(singleThinkingStep.block, group)
-                : formatCompletedTurnLabel(group)}
-            </span>
-            {processOpen ? (
-              <IconChevronDown size={13} className="opacity-70" />
-            ) : (
-              <IconChevronRight size={13} className="opacity-70" />
-            )}
-          </button>
-        )
-      )}
+                <span className="status-shimmer font-medium text-muted">正在思考</span>
+              )}
+              {canToggleLive &&
+                (processOpen ? (
+                  <IconChevronDown size={13} className="text-muted opacity-70" />
+                ) : (
+                  <IconChevronRight size={13} className="text-muted opacity-70" />
+                ))}
+            </button>
+          ) : (
+            <button
+              type="button"
+              aria-expanded={processOpen}
+              onClick={() => setManualOpen(!processOpen)}
+              className="-ml-2 inline-flex items-center gap-1.5 self-start rounded-[8px] px-2 py-1 text-ui text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <span>
+                {singleThinkingStep
+                  ? formatSingleThinkingLabel(singleThinkingStep.block, group)
+                  : formatCompletedTurnLabel(group)}
+              </span>
+              {processOpen ? (
+                <IconChevronDown size={13} className="opacity-70" />
+              ) : (
+                <IconChevronRight size={13} className="opacity-70" />
+              )}
+            </button>
+          )
+        )}
+      </TurnPlanCard>
 
       {showingProcessBody ? (
         singleThinkingStep ? (

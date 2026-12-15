@@ -79,7 +79,7 @@ test("starts from the manifest, streams CLI output, and cancels a turn", { timeo
   assert.deepEqual(await closed, [0, null]);
 });
 
-test("supports optional chat.subagents capability in sdk", { timeout: 5000 }, async (t) => {
+test("supports optional chat.subagents and chat.plan capabilities in sdk", { timeout: 5000 }, async (t) => {
   const root = new URL("./", import.meta.url);
   const sdkUrl = new URL("sdk.mjs", root).href;
   const cwd = await mkdtemp(join(tmpdir(), "helm-subagent-sdk-test-"));
@@ -91,6 +91,7 @@ import { serve } from ${JSON.stringify(sdkUrl)};
 
 serve({
   agentInfo: { name: "subagent-sdk-test", version: "1.0.0" },
+  plan: true,
   subagents: {
     async onList({ sessionId }) {
       return [{ id: "worker-1", sessionId: "worker-session-1", name: "Worker", status: "completed", inspectable: true, parentSessionId: sessionId }];
@@ -101,11 +102,13 @@ serve({
       return { models: { currentModelId: "demo-model" } };
     },
   },
-  async onPrompt({ text, emitSubagentUpdate, emitSubagentSessionUpdate, emitText }) {
+  async onPrompt({ text, emitPlan, emitSubagentUpdate, emitSubagentSessionUpdate, emitText }) {
     emitSubagentUpdate({ eventId: "ev-1", subagentId: "worker-1", sessionId: "worker-session-1", action: "started", status: "running", name: "Worker", inspectable: true });
     emitSubagentSessionUpdate("worker-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working on " + text } });
     emitSubagentUpdate({ eventId: "ev-2", subagentId: "worker-1", sessionId: "worker-session-1", action: "completed", status: "completed", name: "Worker", inspectable: true });
     emitText("done");
+    emitPlan([{ content: "Review", status: "completed", priority: "medium" }]);
+    emitPlan([]);
   },
 });
 `, "utf8");
@@ -135,9 +138,10 @@ serve({
     });
   }
 
-  const hello = await request("initialize", { protocolVersion: 1, _meta: { helm: { apiVersion: "1.1.0" } } });
+  const hello = await request("initialize", { protocolVersion: 1, _meta: { helm: { apiVersion: "1.2.0" } } });
   assert.equal(hello.result.agentCapabilities.loadSession, true);
   assert.equal(hello.result.agentCapabilities._meta.helm.subagents, true);
+  assert.equal(hello.result.agentCapabilities._meta.helm.plan, true);
 
   const { result: { sessionId } } = await request("session/new", { cwd, mcpServers: [] });
   assert.equal((await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "check" }] })).result.stopReason, "end_turn");
@@ -149,6 +153,8 @@ serve({
   assert.equal(sessionUpdates[1].innerUpdate.content.text, "working on check");
   assert.equal(sessionUpdates[2].action, "completed");
   assert.equal(sessionUpdates[3].content.text, "done");
+  assert.deepEqual(sessionUpdates[4], { sessionUpdate: "plan", entries: [{ content: "Review", status: "completed", priority: "medium" }] });
+  assert.deepEqual(sessionUpdates[5], { sessionUpdate: "plan", entries: [] });
 
   const listRes = await request("_helm/subagents/list", { sessionId, cwd });
   assert.equal(listRes.result.subagents.length, 1);

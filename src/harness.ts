@@ -9,7 +9,7 @@ export type HarnessId = BuiltinHarnessId | PluginId;
 export const capabilityLabels = {
   "session.list": "会话列表", "session.resume": "恢复会话", "session.fork": "末尾分叉",
   "session.forkAt": "中途分叉", "chat.side": "侧边会话", "chat.compact": "压缩上下文",
-  "chat.subagents": "子智能体", "model.switch": "切换模型", "chat.images": "图片",
+  "chat.subagents": "子智能体", "chat.plan": "计划进度", "model.switch": "切换模型", "chat.images": "图片",
   "chat.files": "文件引用", "chat.steer": "插入追问", "router": "Router", "quota": "额度",
 } as const;
 type Capability = keyof typeof capabilityLabels;

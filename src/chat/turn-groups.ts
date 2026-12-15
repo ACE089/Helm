@@ -1,3 +1,4 @@
+import { TurnPlanBuilder, type TurnPlan } from "./plan";
 import { isInterruptedUserText } from "./reducer";
 import { isSubagentToolName } from "./subagents";
 import type { Block, Item } from "./types";
@@ -25,6 +26,7 @@ export interface AssistantTurnGroup {
   id: string;
   assistants: AssistantItem[];
   turnEnd: TurnEndItem | null;
+  plan?: TurnPlan;
   processSteps: ProcessStep[];
   finalTextBlocks: FinalTextStep[];
   toolCount: number;
@@ -50,7 +52,7 @@ export type ProcessPart =
 
 function stepSubagentId(block: Block): string | null {
   if (block.kind === "subagent") return block.subagentId;
-  if (block.kind === "tool" && isSubagentToolName(block.name)) return block.id;
+  if (block.kind === "tool" && !block.pluginTool && isSubagentToolName(block.name)) return block.id;
   return null;
 }
 
@@ -102,6 +104,7 @@ function buildAssistantTurnGroup(
   turnEnd: TurnEndItem | null,
   isLive: boolean,
 ): AssistantTurnGroup {
+  const plan = new TurnPlanBuilder();
   const flatBlocks: ProcessStep[] = [];
   const subagentIdSet = new Set<string>();
   let toolCount = 0;
@@ -112,7 +115,7 @@ function buildAssistantTurnGroup(
     const isLastAssistant = assistantIdx === assistants.length - 1;
     for (let blockIdx = 0; blockIdx < assistant.blocks.length; blockIdx += 1) {
       const block = assistant.blocks[blockIdx];
-      if (block.kind === "other") continue;
+      if (block.kind === "other" || plan.consume(block)) continue;
       const subId = stepSubagentId(block);
       if (subId) subagentIdSet.add(subId);
       if (block.kind === "tool") toolCount += 1;
@@ -165,6 +168,7 @@ function buildAssistantTurnGroup(
     id,
     assistants,
     turnEnd,
+    plan: plan.build(),
     processSteps,
     finalTextBlocks,
     toolCount,

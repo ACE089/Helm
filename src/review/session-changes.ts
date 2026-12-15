@@ -83,7 +83,7 @@ export function filterActiveSessionTurns(
   if (chatItems.length === 0) return doneTurns;
 
   const entries = groupChatItems(chatItems as Item[], false);
-  const readOnlyTurnKeys = new Set<string>();
+  const turnNonReadOnly = new Map<string, boolean>();
 
   let currentTurnIndex = -1;
   let currentUserId: string | null = null;
@@ -100,19 +100,19 @@ export function filterActiveSessionTurns(
     }
     if (entry.kind !== "assistant_turn" || currentTurnIndex < 0) continue;
 
-    if (isReadOnlyAssistantTurn(entry.assistants)) {
-      const matched = matchTurnForAssistantGroup(doneTurns, {
-        userItemId: currentUserId,
-        turnIndex: currentTurnIndex,
-        promptText: currentPromptText,
-      });
-      if (matched) {
-        readOnlyTurnKeys.add(matched.key);
-      }
-    }
+    const matched = matchTurnForAssistantGroup(doneTurns, {
+      userItemId: currentUserId,
+      turnIndex: currentTurnIndex,
+      promptText: currentPromptText,
+    });
+    if (!matched) continue;
+
+    const hasNonReadOnlyWork = !isReadOnlyAssistantTurn(entry.assistants);
+    const prev = turnNonReadOnly.get(matched.key) ?? false;
+    turnNonReadOnly.set(matched.key, prev || hasNonReadOnlyWork);
   }
 
-  return doneTurns.filter((turn) => !readOnlyTurnKeys.has(turn.key));
+  return doneTurns.filter((turn) => turnNonReadOnly.get(turn.key) !== false);
 }
 
 function sumNullableCounts(a: number | null, b: number | null): number | null {
@@ -120,16 +120,31 @@ function sumNullableCounts(a: number | null, b: number | null): number | null {
   return (a ?? 0) + (b ?? 0);
 }
 
-function mergeStatus(first: TreeDiffStatus, next: TreeDiffStatus): TreeDiffStatus {
-  if (next === "deleted") return "deleted";
-  if (first === "added") return "added";
-  return next;
+interface AggregatedFileAccumulator {
+  key: string;
+  repoRelPath: string;
+  path: string;
+  initialOldPath: string | null;
+  workspaceRelPath: string;
+  existedBefore: boolean;
+  existsAfter: boolean;
+  everRenamed: boolean;
+  hasExactLineDelta: boolean;
+  netLineDelta: number;
+  sumAdditions: number | null;
+  sumDeletions: number | null;
+  isBinary: boolean;
+  firstTurn: TurnRecord;
+  lastTurn: TurnRecord;
+  latestFile: TurnFile;
+  turnCount: number;
 }
 
 /**
  * Aggregates per-turn file changes across all active session turns,
  * deduplicating by `repoRelPath::path` across both single-repo and multi-repo
- * workspaces.
+ * workspaces while tracking net lifecycle transitions (e.g. dropping files
+ * created and later deleted within the same session).
  */
 export function aggregateSessionTurnFiles(
   activeTurns: readonly TurnRecord[],
@@ -138,25 +153,55 @@ export function aggregateSessionTurnFiles(
     (a, b) => a.turnIndex - b.turnIndex || a.startedAtMs - b.startedAtMs,
   );
 
-  const byKey = new Map<string, AggregatedSessionFile>();
+  const byKey = new Map<string, AggregatedFileAccumulator>();
 
   for (const turn of sortedTurns) {
     for (const tf of turn.files) {
       const repoNorm = normalizeReviewPath(tf.repoRelPath) || ".";
       const fileNorm = normalizeReviewPath(tf.path);
       const key = `${repoNorm}::${fileNorm}`;
-      const existing = byKey.get(key);
+      const oldKey =
+        tf.status === "renamed" && tf.oldPath
+          ? `${repoNorm}::${normalizeReviewPath(tf.oldPath)}`
+          : null;
+
+      let existing = byKey.get(key);
+      if (!existing && oldKey && oldKey !== key) {
+        const renamedFrom = byKey.get(oldKey);
+        if (renamedFrom) {
+          byKey.delete(oldKey);
+          existing = renamedFrom;
+          existing.key = key;
+          existing.path = tf.path;
+          existing.workspaceRelPath = tf.workspaceRelPath;
+          if (existing.existedBefore) {
+            existing.initialOldPath = existing.initialOldPath ?? tf.oldPath;
+            existing.everRenamed = true;
+          } else {
+            existing.initialOldPath = null;
+          }
+          byKey.set(key, existing);
+        }
+      }
+
+      const exactDelta =
+        !tf.isBinary && typeof tf.additions === "number" && typeof tf.deletions === "number";
+      const delta = exactDelta ? (tf.additions ?? 0) - (tf.deletions ?? 0) : 0;
 
       if (!existing) {
         byKey.set(key, {
           key,
           repoRelPath: tf.repoRelPath,
           path: tf.path,
-          oldPath: tf.oldPath,
+          initialOldPath: tf.status === "renamed" ? tf.oldPath : null,
           workspaceRelPath: tf.workspaceRelPath,
-          status: tf.status,
-          additions: tf.additions,
-          deletions: tf.deletions,
+          existedBefore: tf.status !== "added",
+          existsAfter: tf.status !== "deleted",
+          everRenamed: tf.status === "renamed",
+          hasExactLineDelta: exactDelta,
+          netLineDelta: delta,
+          sumAdditions: tf.additions,
+          sumDeletions: tf.deletions,
           isBinary: tf.isBinary,
           firstTurn: turn,
           lastTurn: turn,
@@ -166,17 +211,202 @@ export function aggregateSessionTurnFiles(
         continue;
       }
 
-      existing.status = mergeStatus(existing.status, tf.status);
-      existing.additions = sumNullableCounts(existing.additions, tf.additions);
-      existing.deletions = sumNullableCounts(existing.deletions, tf.deletions);
-      existing.isBinary = existing.isBinary || tf.isBinary;
+      const prevExistsAfter = existing.existsAfter;
+      existing.path = tf.path;
+      existing.workspaceRelPath = tf.workspaceRelPath;
+      existing.existsAfter = tf.status !== "deleted";
+      if (tf.status === "renamed") {
+        if (existing.existedBefore) {
+          existing.initialOldPath = existing.initialOldPath ?? tf.oldPath;
+          existing.everRenamed = true;
+        } else {
+          existing.initialOldPath = null;
+        }
+      }
+
+      if (!existing.existedBefore && !prevExistsAfter && tf.status === "added") {
+        // Recreating a file that didn't exist before this session starts fresh at 0 base lines.
+        existing.hasExactLineDelta = exactDelta;
+        existing.netLineDelta = delta;
+        existing.sumAdditions = tf.additions;
+        existing.sumDeletions = tf.deletions;
+        existing.isBinary = tf.isBinary;
+      } else {
+        existing.hasExactLineDelta = existing.hasExactLineDelta && exactDelta;
+        if (existing.hasExactLineDelta) {
+          existing.netLineDelta += delta;
+        }
+        existing.sumAdditions = sumNullableCounts(existing.sumAdditions, tf.additions);
+        existing.sumDeletions = sumNullableCounts(existing.sumDeletions, tf.deletions);
+        existing.isBinary = existing.isBinary || tf.isBinary;
+      }
+
       existing.lastTurn = turn;
       existing.latestFile = tf;
       existing.turnCount += 1;
     }
   }
 
-  return [...byKey.values()];
+  const results: AggregatedSessionFile[] = [];
+  for (const acc of byKey.values()) {
+    // Created and then deleted within the same session -> no remaining net change.
+    if (!acc.existedBefore && !acc.existsAfter) continue;
+
+    let status: TreeDiffStatus;
+    let oldPath: string | null = null;
+    if (!acc.existedBefore && acc.existsAfter) {
+      status = "added";
+    } else if (acc.existedBefore && !acc.existsAfter) {
+      status = "deleted";
+    } else if (
+      acc.everRenamed &&
+      acc.initialOldPath &&
+      normalizeReviewPath(acc.initialOldPath) !== normalizeReviewPath(acc.path)
+    ) {
+      status = "renamed";
+      oldPath = acc.initialOldPath;
+    } else {
+      status = "modified";
+    }
+
+    let additions = acc.sumAdditions;
+    let deletions = acc.sumDeletions;
+    if (acc.turnCount === 1) {
+      additions = acc.latestFile.additions;
+      deletions = acc.latestFile.deletions;
+    } else if (status === "added" && acc.hasExactLineDelta) {
+      additions = Math.max(0, acc.netLineDelta);
+      deletions = 0;
+    } else if (status === "deleted" && acc.hasExactLineDelta) {
+      additions = 0;
+      deletions = Math.max(0, -acc.netLineDelta);
+    }
+
+    results.push({
+      key: acc.key,
+      repoRelPath: acc.repoRelPath,
+      path: acc.path,
+      oldPath,
+      workspaceRelPath: acc.workspaceRelPath,
+      status,
+      additions,
+      deletions,
+      isBinary: acc.isBinary,
+      firstTurn: acc.firstTurn,
+      lastTurn: acc.lastTurn,
+      latestFile: acc.latestFile,
+      turnCount: acc.turnCount,
+    });
+  }
+
+  return results;
+}
+
+/**
+ * Refines multi-turn aggregated session entries using Git tree diffs between
+ * each entry's `firstTurn.start` and `lastTurn.end`, replacing gross per-turn
+ * sums with exact net status/line counts and dropping files that reverted to
+ * their original state.
+ */
+export async function resolveNetSessionFiles(
+  entries: readonly AggregatedSessionFile[],
+): Promise<AggregatedSessionFile[]> {
+  const multiTurn = entries.filter(
+    (entry) => entry.turnCount > 1 && entry.firstTurn.key !== entry.lastTurn.key,
+  );
+  if (multiTurn.length === 0) return [...entries];
+
+  interface TreePairQuery {
+    cwd: string;
+    repoRelPath: string;
+    startTree: string;
+    endTree: string;
+  }
+
+  const queries = new Map<string, TreePairQuery>();
+  const entryPairKey = new Map<string, string>();
+  const identicalTreeKeys = new Set<string>();
+
+  for (const entry of multiTurn) {
+    const startTree = findRepoTree(entry.firstTurn, entry.repoRelPath, "start");
+    const endTree = findRepoTree(entry.lastTurn, entry.repoRelPath, "end");
+    if (!startTree || !endTree) continue;
+    if (startTree === endTree) {
+      identicalTreeKeys.add(entry.key);
+      continue;
+    }
+    const repoNorm = normalizeReviewPath(entry.repoRelPath) || ".";
+    const pairKey = `${entry.lastTurn.cwd}::${repoNorm}::${startTree}::${endTree}`;
+    entryPairKey.set(entry.key, pairKey);
+    if (!queries.has(pairKey)) {
+      queries.set(pairKey, {
+        cwd: entry.lastTurn.cwd,
+        repoRelPath: entry.repoRelPath,
+        startTree,
+        endTree,
+      });
+    }
+  }
+
+  const listings = new Map<
+    string,
+    { byPath: Map<string, { path: string; oldPath: string | null; status: TreeDiffStatus; additions: number | null; deletions: number | null; isBinary: boolean }>; truncated: boolean }
+  >();
+
+  await Promise.all(
+    [...queries.entries()].map(async ([pairKey, query]) => {
+      try {
+        const res = await bridge.reviewTreeDiffFiles(
+          query.cwd,
+          query.repoRelPath,
+          query.startTree,
+          query.endTree,
+        );
+        const byPath = new Map<
+          string,
+          { path: string; oldPath: string | null; status: TreeDiffStatus; additions: number | null; deletions: number | null; isBinary: boolean }
+        >();
+        for (const f of res.files) {
+          byPath.set(normalizeReviewPath(f.path), f);
+        }
+        listings.set(pairKey, { byPath, truncated: res.truncated });
+      } catch {
+        // Keep synchronous aggregation if base/end tree was GC'd or unavailable.
+      }
+    }),
+  );
+
+  const resolved: AggregatedSessionFile[] = [];
+  for (const entry of entries) {
+    if (identicalTreeKeys.has(entry.key)) continue;
+    const pairKey = entryPairKey.get(entry.key);
+    if (!pairKey) {
+      resolved.push(entry);
+      continue;
+    }
+    const listing = listings.get(pairKey);
+    if (!listing) {
+      resolved.push(entry);
+      continue;
+    }
+    const netFile = listing.byPath.get(normalizeReviewPath(entry.path));
+    if (netFile) {
+      resolved.push({
+        ...entry,
+        status: netFile.status,
+        oldPath: netFile.oldPath,
+        additions: netFile.additions,
+        deletions: netFile.deletions,
+        isBinary: netFile.isBinary,
+      });
+    } else if (listing.truncated) {
+      // Listing was truncated so we cannot prove the file reverted to unchanged.
+      resolved.push(entry);
+    }
+    // Otherwise: file has zero net diff between firstTurn.start and lastTurn.end -> omit.
+  }
+
+  return resolved;
 }
 
 function findRepoTree(turn: TurnRecord, repoRelPath: string, side: "start" | "end"): string | null {
@@ -245,6 +475,49 @@ export function turnFilesToChangedSummaries(
       operations: [],
     };
   });
+}
+
+export function resolveTurnChangesForDisplay(params: {
+  toolChangedFiles: ChangedFileSummary[];
+  sessionTurns: readonly TurnRecord[];
+  turnIsLive: boolean;
+  isTurnReadOnly: boolean;
+  isLastGroupOfTurn: boolean;
+  userItemId: string | null;
+  turnIndex: number | null;
+  promptText: string | null;
+  cwd: string;
+}): { matchedLedgerTurn: TurnRecord | null; files: ChangedFileSummary[] } {
+  const {
+    toolChangedFiles,
+    sessionTurns,
+    turnIsLive,
+    isTurnReadOnly,
+    isLastGroupOfTurn,
+    userItemId,
+    turnIndex,
+    promptText,
+    cwd,
+  } = params;
+
+  if (!turnIsLive && sessionTurns.length > 0 && !isTurnReadOnly) {
+    const matched = matchTurnForAssistantGroup(sessionTurns, {
+      userItemId,
+      turnIndex,
+      promptText,
+    });
+    if (matched && matched.status === "done" && matched.files.length > 0) {
+      return {
+        matchedLedgerTurn: matched,
+        files: isLastGroupOfTurn ? turnFilesToChangedSummaries(matched, cwd) : [],
+      };
+    }
+  }
+
+  return {
+    matchedLedgerTurn: null,
+    files: toolChangedFiles,
+  };
 }
 
 export function assistantHasNonReadOnlyWork(blocks: readonly Block[]): boolean {

@@ -442,6 +442,32 @@ async fn external_plugin_probe_checks_protocol_and_bounds_the_response() {
 }
 
 #[tokio::test]
+async fn external_plugin_plan_requires_manifest_and_handshake() {
+    for (declared, advertised) in [(true, "1"), (true, "0"), (false, "1")] {
+        let mut h = plugin_harness(&[("MOCK_ACP_PLAN", advertised)]);
+        if declared {
+            h.launch.env.insert("HELM_PLUGIN_CAPABILITIES".into(), r#"["chat.plan"]"#.into());
+        }
+        h.start(None, vec![]).await;
+        let (ready, _) = h.ready().await;
+        h.manager.prompt("tab", "plan", &[]).await.unwrap();
+        h.wait(ready, "turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+        let plans = h.events().into_iter().filter_map(|e| match e {
+            SessionEvent::AcpUpdate { update } if update["sessionUpdate"] == "plan" => Some(update),
+            _ => None,
+        }).collect::<Vec<_>>();
+        if declared && advertised == "1" {
+            assert_eq!(plans, vec![serde_json::json!({"sessionUpdate":"plan","entries":[
+                {"content":"Build","status":"in_progress"}
+            ]})]);
+        } else {
+            assert!(plans.is_empty());
+        }
+        h.manager.stop_all();
+    }
+}
+
+#[tokio::test]
 async fn external_plugin_probes_and_runs_without_builtin_driver_privileges() {
     let mut h = plugin_harness(&[]);
     // A plugin's argv and agentInfo do not select native driver features.

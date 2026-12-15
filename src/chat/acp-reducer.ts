@@ -1,6 +1,7 @@
+import { planSteps } from "./plan";
 import type { AcpConfigOption, SessionEvent } from "../bridge/types";
 import { codexMode } from "../codex";
-import { harnessLabel, isPluginId } from "../harness";
+import { harnessLabel, hasCapability, isPluginId } from "../harness";
 import { mapAcpToolCall } from "./acp-tool-mapping";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
 import {
@@ -61,7 +62,7 @@ function settle(items: Item[], status: ToolStatus, now: number, replay = false, 
   });
 }
 
-function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean, crossTurnTool = false): { items: Item[]; seq: number } {
+function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean, pluginTool: boolean, crossTurnTool = false): { items: Item[]; seq: number } {
   const kind = update.sessionUpdate;
   if (kind === "codex_turn" && typeof update.turnId === "string" && update.turnId) {
     const next = items.slice();
@@ -90,9 +91,10 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
     const id = `i${++seq}`;
     return { items: [...items, { kind: "user", id, text: content.text, images: [], ...(inline ? { inlineReply: true } : {}) }], seq };
   }
-  if (!["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
+  const steps = kind === "plan" ? planSteps(update.entries) : undefined;
+  if (!steps && !["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
   if ((kind === "agent_message_chunk" || kind === "agent_thought_chunk") && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
-  let next = kind === "agent_thought_chunk" || crossTurnTool ? items.slice() : closeThinking(items, now, replay);
+  let next = steps || kind === "agent_thought_chunk" || crossTurnTool ? items.slice() : closeThinking(items, now, replay);
   const toolId = typeof update.toolCallId === "string" ? update.toolCallId : "";
   if ((kind === "tool_call" || kind === "tool_call_update") && toolId) {
     for (let i = next.length - 1; i >= 0; i--) {
@@ -115,6 +117,7 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
     if (next[i].kind === "user" || next[i].kind === "turn_end") break;
     if (next[i].kind === "assistant") { index = i; break; }
   }
+  if (index < 0 && steps?.length === 0) return { items, seq };
   if (index < 0) {
     const id = `i${++seq}`;
     next.push({ kind: "assistant", id, messageId: id, blocks: [], streamed: true, ...(!replay ? { timestamp: now } : {}) });
@@ -123,10 +126,19 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
   const assistant = next[index] as Assistant;
   const blocks = assistant.blocks.slice();
   let acpMessageId = assistant.acpMessageId;
-  if (kind === "tool_call" || kind === "tool_call_update") {
+  if (steps) {
+    const plan: Block = { kind: "plan", steps, description: steps.length ? strProp(update.explanation) : undefined };
+    const previous = blocks.findIndex(block => block.kind === "plan");
+    if (previous >= 0) blocks.splice(previous, 1);
+    // Preserve a trailing stream so a concurrent plan never splits Markdown
+    // or thinking chunks. Keep snapshots after earlier tool-based plans.
+    const last = blocks.at(-1);
+    const streaming = last?.kind === "text" || last?.kind === "thinking";
+    blocks.splice(blocks.length - (streaming ? 1 : 0), 0, plan);
+  } else if (kind === "tool_call" || kind === "tool_call_update") {
     if (!toolId) return { items, seq };
     const mapped = mapAcpToolCall(update);
-    blocks.push({ kind: "tool", id: toolId, ...mapped, inputJson: JSON.stringify(mapped.input), childCount: 0 });
+    blocks.push({ kind: "tool", id: toolId, ...mapped, ...(pluginTool ? { pluginTool } : {}), inputJson: JSON.stringify(mapped.input), childCount: 0 });
   } else {
     if (typeof update.messageId === "string" && update.messageId) {
       acpMessageId = update.messageId;
@@ -149,7 +161,7 @@ function applyContent(state: ChatState, update: Record<string, unknown>, now: nu
   const replay = state.acp?.replay;
   const crossTurnTool = !replay && update.sessionUpdate === "tool_call_update" &&
     (object(update.rawInput).IsDaemon === true || state.shellTasks.some((task) => task.id === update.toolCallId));
-  const result = contentUpdate(replay?.items ?? state.items, state.seq, update, now, Boolean(replay), crossTurnTool);
+  const result = contentUpdate(replay?.items ?? state.items, state.seq, update, now, Boolean(replay), isPluginId(state.harness), crossTurnTool);
   if (replay) return { ...state, seq: result.seq, acp: { ...state.acp!, replay: { ...replay, items: result.items } } };
   return { ...state, seq: result.seq, items: result.items };
 }
@@ -272,11 +284,13 @@ function applySubagentUpdate(
   const defaultStatus =
     action === "started" || action === "interacted"
       ? "running"
-      : action === "failed"
-        ? "failed"
-        : action === "interrupted"
-          ? "interrupted"
-          : existing?.status ?? "completed";
+      : action === "completed"
+        ? "completed"
+        : action === "failed"
+          ? "failed"
+          : action === "interrupted"
+            ? "interrupted"
+            : existing?.status ?? "completed";
   const status = normalizeSubagentStatus(update.status, defaultStatus);
   const timestampMs =
     typeof update.timestampMs === "number" && Number.isFinite(update.timestampMs)
@@ -299,9 +313,10 @@ function applySubagentUpdate(
       ? update.inspectable
       : existing?.inspectable ?? Boolean(sessionId ?? existing?.sessionId);
 
-  const nextSeqBase = state.seq;
+  let nextSeq = state.seq;
   const resolvedEventId =
-    eventId ?? (isSubagentLifecycleAction(action) ? `${subagentId}:${action}:${nextSeqBase + 1}` : undefined);
+    eventId ??
+    (isSubagentLifecycleAction(action) ? `${subagentId}:${action}:${++nextSeq}` : undefined);
 
   const timelineEvent: SubagentTimelineEvent | undefined = isSubagentLifecycleAction(action)
     ? {
@@ -334,7 +349,6 @@ function applySubagentUpdate(
   );
 
   let nextItems = replay ? replay.items : state.items;
-  let nextSeq = nextSeqBase;
 
   if (isSubagentLifecycleAction(action) && resolvedEventId) {
     const resolvedName = nextSubagents[subagentId]?.name ?? strProp(update.name) ?? "子智能体";
@@ -396,6 +410,7 @@ function applySubagentSessionUpdate(
     inner,
     now,
     Boolean(replay),
+    isPluginId(state.harness),
   );
   if (nextLive.items === existing?.liveItems && nextLive.seq === existing?.liveSeq) {
     return state;
@@ -430,13 +445,18 @@ function correlateAcpToolCall(
   update: Record<string, unknown>,
   now: number,
 ): ChatState {
+  // External plugins must report subagents via the negotiated `subagent_update`
+  // protocol rather than inheriting built-in driver tool-name heuristics.
+  if (isPluginId(state.harness) || !hasCapability(state.harness, "chat.subagents")) {
+    return state;
+  }
   const toolId = strProp(update.toolCallId);
   if (!toolId) return state;
 
   const replay = state.acp?.replay;
   const targetItems = replay ? replay.items : state.items;
   const tool = findToolInItems(targetItems, toolId);
-  if (!tool) return state;
+  if (!tool || tool.pluginTool) return state;
 
   const currentMap = replay ? replay.subagents : state.subagents;
 
@@ -569,6 +589,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       switch (update.sessionUpdate) {
         case "codex_turn":
           return state.harness === "codex" ? applyContent(state, update, now) : state;
+        case "plan":
         case "agent_message_chunk":
         case "agent_thought_chunk":
         case "user_message_chunk":

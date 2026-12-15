@@ -29,7 +29,7 @@ function promptText(blocks) {
   }).join("\n");
 }
 
-export function serve({ agentInfo, onPrompt, subagents }) {
+export function serve({ agentInfo, onPrompt, subagents, plan = false }) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const sessions = new Map();
   let initialized = false;
@@ -58,7 +58,10 @@ export function serve({ agentInfo, onPrompt, subagents }) {
       const agentCapabilities = {
         loadSession: canLoadSession,
         sessionCapabilities: { close: {} },
-        ...(supportsSubagents ? { _meta: { helm: { subagents: true } } } : {}),
+        ...(supportsSubagents || plan ? { _meta: { helm: {
+          ...(supportsSubagents ? { subagents: true } : {}),
+          ...(plan ? { plan: true } : {}),
+        } } } : {}),
       };
       return {
         protocolVersion: 1,
@@ -99,6 +102,10 @@ export function serve({ agentInfo, onPrompt, subagents }) {
                 sessionUpdate: "agent_message_chunk",
                 content: { type: "text", text: chunk },
               });
+            },
+            emitPlan(entries) {
+              if (!activeTurn() || !plan || !Array.isArray(entries)) return;
+              emitSessionUpdate(sessionId, { sessionUpdate: "plan", entries });
             },
             emitSubagentUpdate(payload) {
               if (!activeTurn() || !subagents || !payload || typeof payload !== "object") return;

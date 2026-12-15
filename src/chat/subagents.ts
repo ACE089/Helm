@@ -235,6 +235,40 @@ export function upsertSubagent(
   };
 }
 
+function isTerminalSubagentStatus(status: SubagentStatus): boolean {
+  return status === "completed" || status === "interrupted" || status === "failed";
+}
+
+function resolveDiscoveredStatus(
+  matched: SubagentRecord | undefined,
+  rawIncomingStatus: unknown,
+  summaryUpdatedAtMs?: number | null,
+): SubagentStatus {
+  const incoming = normalizeSubagentStatus(rawIncomingStatus, matched?.status ?? "completed");
+  if (!matched) return incoming;
+
+  const incomingUpdated =
+    typeof summaryUpdatedAtMs === "number" && Number.isFinite(summaryUpdatedAtMs)
+      ? summaryUpdatedAtMs
+      : undefined;
+  const prevUpdated = matched.updatedAtMs;
+  if (incomingUpdated !== undefined && prevUpdated !== undefined) {
+    if (incomingUpdated < prevUpdated) {
+      return matched.status;
+    }
+    if (incomingUpdated > prevUpdated) {
+      return incoming;
+    }
+    return isTerminalSubagentStatus(matched.status) ? matched.status : incoming;
+  }
+
+  if (isTerminalSubagentStatus(matched.status)) {
+    return matched.status;
+  }
+
+  return incoming;
+}
+
 export function mergeDiscoveredSubagents(
   existing: Record<string, SubagentRecord> | undefined,
   summaries: readonly SubagentSummary[],
@@ -248,7 +282,7 @@ export function mergeDiscoveredSubagents(
         (summary.toolUseId && (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId)),
     );
     const targetId = matched?.id ?? summary.id;
-    const status = normalizeSubagentStatus(summary.status, matched?.status ?? "completed");
+    const status = resolveDiscoveredStatus(matched, summary.status, summary.updatedAtMs);
     next = upsertSubagent(next, {
       id: targetId,
       sessionId: summary.sessionId || matched?.sessionId,

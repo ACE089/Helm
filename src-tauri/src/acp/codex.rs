@@ -1007,6 +1007,19 @@ impl State {
     }
 }
 
+fn turn_plan_update(params: &Value) -> Option<Value> {
+    let entries = params["plan"].as_array()?.iter().map(|step| {
+        let status = match step["status"].as_str()? {
+            "inProgress" => "in_progress",
+            "pending" => "pending",
+            "completed" => "completed",
+            _ => return None,
+        };
+        Some(json!({"content": step["step"].as_str()?, "status": status}))
+    }).collect::<Option<Vec<_>>>()?;
+    Some(json!({"sessionUpdate":"plan", "entries":entries, "explanation":params["explanation"]}))
+}
+
 fn update(shared: &Shared, value: Value) {
     shared.emit(SessionEvent::AcpUpdate { update: value })
 }
@@ -1869,6 +1882,11 @@ impl State {
                     });
                 }
             }
+            "turn/plan/updated" => {
+                if let Some(plan) = turn_plan_update(p) {
+                    update(shared, plan);
+                }
+            }
             "item/agentMessage/delta" | "item/plan/delta" | "item/reasoning/summaryTextDelta" => {
                 let text = string(&p["delta"]);
                 if !text.is_empty() {
@@ -1979,6 +1997,21 @@ fn question_reply_requires_a_complete_message() {
     ] {
         assert_eq!(question_reply(&text), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn maps_codex_turn_plan_snapshots() {
+    let plan = turn_plan_update(&json!({"explanation":"Next", "plan":[
+        {"step":"Check","status":"completed"},
+        {"step":"Build","status":"inProgress"},
+        {"step":"Test","status":"pending"}
+    ]})).unwrap();
+    assert_eq!(plan["sessionUpdate"], "plan");
+    assert_eq!(plan["entries"][1], json!({"content":"Build","status":"in_progress"}));
+    assert_eq!(plan["explanation"], "Next");
+    assert!(turn_plan_update(&json!({"plan":[{}]})).is_none());
+    assert_eq!(turn_plan_update(&json!({"plan":[]})).unwrap()["entries"], json!([]));
 }
 
 #[cfg(test)]

@@ -848,6 +848,7 @@ function restoreInjectedPromptsToQueue(tabId: string) {
 }
 
 const subagentSyncInFlight = new Map<string, Promise<void>>();
+const subagentSyncPendingResync = new Set<string>();
 
 function scheduleFlush() {
   if (flushScheduled) return;
@@ -4763,24 +4764,32 @@ export const useApp = create<AppState>((set, get) => {
 
     syncTabSubagents: async (tabId) => {
       const pending = subagentSyncInFlight.get(tabId);
-      if (pending) return pending;
+      if (pending) {
+        subagentSyncPendingResync.add(tabId);
+        return pending;
+      }
       const task = (async () => {
         const tab = get().tabs[tabId];
-        if (!tab?.chat.sessionId || !bridge.listSubagents) return;
+        const requestedSessionId = tab?.chat.sessionId;
+        if (!requestedSessionId || !bridge.listSubagents) return;
         if (!hasCapability(tab.harness, "chat.subagents")) return;
         try {
           const summaries = await bridge.listSubagents(
             tab.harness,
-            nativeSessionId(tab.harness, tab.chat.sessionId),
+            nativeSessionId(tab.harness, requestedSessionId),
             tab.cwd,
             tabId,
           );
           if (!summaries || summaries.length === 0) return;
           set((state) =>
-            withTab(state, tabId, (current) => ({
-              ...current,
-              chat: reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()),
-            })),
+            withTab(state, tabId, (current) =>
+              current.chat.sessionId !== requestedSessionId
+                ? current
+                : {
+                    ...current,
+                    chat: reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()),
+                  },
+            ),
           );
         } catch {
           // Background discovery should not surface errors into chat.
@@ -4788,6 +4797,9 @@ export const useApp = create<AppState>((set, get) => {
       })().finally(() => {
         if (subagentSyncInFlight.get(tabId) === task) {
           subagentSyncInFlight.delete(tabId);
+        }
+        if (subagentSyncPendingResync.delete(tabId) && get().tabs[tabId]?.chat.sessionId) {
+          void get().syncTabSubagents(tabId);
         }
       });
       subagentSyncInFlight.set(tabId, task);
