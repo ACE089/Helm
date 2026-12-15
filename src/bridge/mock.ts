@@ -859,6 +859,7 @@ interface MockGitEntry {
 }
 
 interface MockGitRepo {
+  mergeHead?: string;
   relPath: string;
   name: string;
   branch: string;
@@ -1157,6 +1158,13 @@ export function createMockBridge(scenario: string): Bridge {
     let repos = mockReposByCwd.get(cwd);
     if (!repos) {
       repos = createInitialMockRepos();
+      if (scenario === "merge") {
+        repos[0].mergeHead = "abc123";
+        repos[0].entries = ["validator.ts", "rules.ts", "validator.test.ts"].map(path => ({
+          path: "src/order/" + path, oldPath: null, status: "conflicted",
+          staged: false, additions: 0, deletions: 0, hunks: [], rawSnippet: "",
+        }));
+      }
       mockReposByCwd.set(cwd, repos);
     }
     return repos;
@@ -1182,6 +1190,7 @@ export function createMockBridge(scenario: string): Bridge {
         const deletions = repo.entries.reduce((sum, e) => sum + e.deletions, 0);
         return {
           relPath: repo.relPath,
+          mergeHead: repo.mergeHead,
           name: repo.name,
           absPath: repo.relPath === "." ? baseCwd : `${baseCwd}/${repo.relPath}`,
           branch: repo.branch,
@@ -2086,7 +2095,9 @@ export function createMockBridge(scenario: string): Bridge {
     }
 
     const messageId = `btw-commit-${Date.now().toString(36)}`;
-    const commitMsg = synthesizeMockCommitMessage(prompt);
+    const commitMsg = prompt.startsWith("分析 Git 冲突块")
+      ? JSON.stringify({ reason: "先检查限购数量，再检查库存，保留两项校验。", text: "  checkLimit(items)\n  checkStock(items)\n" })
+      : synthesizeMockCommitMessage(prompt);
     const chunks = commitMsg.match(/[\s\S]{1,18}/g) ?? [commitMsg];
 
     emit(tabId, {
@@ -3063,6 +3074,53 @@ export function createMockBridge(scenario: string): Bridge {
       repo.ahead += 1;
       const hash = Math.random().toString(16).slice(2, 9).padEnd(7, "0");
       return { ok: true, commitHash: hash, message: `[${repo.branch} ${hash}] ${trimmed}` };
+    },
+    gitIndexStamps: async () => [],
+    gitMerge: async (cwd, rel, request) => {
+      const repo = getMockRepos(cwd.replace(/\/+$/, "")).find(r => r.relPath === rel)!;
+      if (request.kind === "read") {
+        const working = `export function validate(order: Order) {
+  const items = order.items
+  if (!items.length) {
+    throw Error("Empty order")
+  }
+
+${"<<<<<<< HEAD"}
+  checkStock(items)
+${"||||||| base"}
+  checkItems(items)
+${"======="}
+  checkLimit(items)
+${">>>>>>> incoming"}
+
+  const total = calculateTotal(items)
+  if (total <= 0) {
+    throw Error("Invalid amount")
+  }
+
+${"<<<<<<< HEAD"}
+  checkCredit(total)
+${"======="}
+  checkBudget(total)
+${">>>>>>> incoming"}
+
+  return { items, total }
+}
+`;
+        return { version: request.path, ours: "local", theirs: "remote", base: "base",
+          hasOurs: true, hasTheirs: true, working, binary: false };
+      }
+      if (request.kind === "resolve") {
+        const entry = repo.entries.find(e => e.path === request.path)!;
+        entry.status = "modified";
+        entry.staged = true;
+        entry.rawSnippet = request.result.kind === "text" ? request.result.text : "";
+      } else {
+        repo.mergeHead = undefined;
+        repo.entries = [];
+        if (request.kind === "finish") repo.ahead++;
+      }
+      return null;
     },
     gitSync: async (
       cwd: string,

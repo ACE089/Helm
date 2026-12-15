@@ -3,6 +3,7 @@ pub mod cli_env;
 pub mod extensions;
 mod commit_context;
 pub mod git_ops;
+mod git_merge;
 pub mod guard;
 pub mod history;
 pub mod harness;
@@ -211,6 +212,8 @@ pub fn run() {
         commands::git_file_action,
         commands::git_commit,
         commands::git_sync,
+        commands::git_merge,
+        commands::git_index_stamps,
         commands::review_capture_trees,
         commands::review_tree_diff_files,
         commands::review_tree_file_diff,
@@ -302,6 +305,8 @@ pub fn run() {
         commands::git_file_action,
         commands::git_commit,
         commands::git_sync,
+        commands::git_merge,
+        commands::git_index_stamps,
         commands::review_capture_trees,
         commands::review_tree_diff_files,
         commands::review_tree_file_diff,

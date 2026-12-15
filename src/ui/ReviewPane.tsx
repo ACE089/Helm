@@ -29,6 +29,9 @@ import {
   useCommitGenTasks,
   useCommitFocusRequest,
 } from "../git/commit-gen";
+import { merging } from "../git/merge";
+import { RecoveredMergeDrafts } from "./MergeEditor";
+import { MergePanel } from "./MergePanel";
 import { formatDisplayPath } from "../git/path-format";
 import {
   attributeFileToTurns,
@@ -1435,6 +1438,30 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     }
   }, []);
 
+  // The index and MERGE_HEAD belong to the worktree, not the chat that started the pull.
+  // Probe metadata only while this view is visible. External git add/commit/abort and
+  // other agents all invalidate the same snapshot.
+  useEffect(() => {
+    const repos = snapshot?.repos.filter(repo => repo.indexStamp !== undefined);
+    if (!repos?.length || !tab.cwd) return;
+    let stopped = false;
+    let checking = false;
+    const check = async () => {
+      if (document.hidden || checking || inFlightRef.current) return;
+      checking = true;
+      try {
+        const stamps = await bridge.gitIndexStamps(tab.cwd, repos.map(repo => repo.relPath));
+        if (!stopped && repos.some((repo,i) => stamps[i] !== repo.indexStamp)) void refreshGit();
+      } catch {
+        if (!stopped) void refreshGit();
+      } finally {
+        checking = false;
+      }
+    };
+    const timer = window.setInterval(check, repos.some(merging) ? 1200 : 4000);
+    return () => { stopped = true; window.clearInterval(timer); };
+  }, [tab.cwd, snapshot, refreshGit]);
+
   // Refresh on mount / tab.cwd change.
   // Only reset selection / historical turn state when switching tabs or cwds (not on initial mount,
   // so an incoming `reviewRevealRequest` with `turnKey` / `filePath` is preserved).
@@ -1747,7 +1774,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
     const repos = snapshot?.repos ?? [];
     return repos
-      .filter((repo) => (!onlyChangedRepos ? true : repo.totalChanged > 0))
+      .filter((repo) => (!onlyChangedRepos || merging(repo) || repo.totalChanged > 0))
       .map((repo) => ({ repo, allFiles: mergeRepoFiles(repo) }));
   }, [
     activeTurn,
@@ -1885,7 +1912,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   useEffect(() => {
     if (!selectedTarget) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event) || event.key !== "Escape") return;
+      if (isImeComposing(event) || event.key !== "Escape" || document.querySelector("dialog[open]")) return;
       const active = document.activeElement as HTMLElement | null;
       if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)) {
         return;
@@ -2091,7 +2118,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       const res = await bridge.gitSync(tab.cwd, repo.relPath, action);
       if (res.ok) {
         showToast(res.output || `${action} 成功`, "info");
-        await refreshGit();
       } else {
         showToast(res.output || `${action} 失败`, "error");
       }
@@ -2099,6 +2125,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       showToast(formatError(err), "error");
     } finally {
       setBusyAction(null);
+      await refreshGit();
     }
   };
 
@@ -2107,7 +2134,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   // Repos that can be committed from the docked CommitBox (live working-tree view only).
   const dirtyRepoGroups = useMemo(
-    () => (isTreeDiffView ? [] : rawRepoGroups.filter((group) => group.allFiles.length > 0)),
+    () => (isTreeDiffView ? [] : rawRepoGroups.filter((group) => !merging(group.repo) && group.allFiles.length > 0)),
     [isTreeDiffView, rawRepoGroups],
   );
   const commitGroup =
@@ -2219,14 +2246,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           </div>
         </button>
 
-        {!isTreeDiffView && (
+        {!isTreeDiffView && !merging(repo) && (
           <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
               disabled={isRepoBusy}
               aria-busy={isPullingRepo}
               onClick={() => void runSync(repo, "pull")}
-              title="拉取远程更新 (git pull --ff-only)"
+              title="拉取远程更新（优先快进，分叉时合并并自动暂存本地修改）"
               aria-label={`拉取 ${repo.name}`}
               className={syncButtonClass}
             >
@@ -2270,6 +2297,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     allFiles: UnifiedRepoFile[],
     visibleFiles: UnifiedRepoFile[],
   ) => {
+    const readOnly = isTreeDiffView || merging(repo);
     const trackedVisible = visibleFiles.filter((item) => item.file.status !== "untracked");
     const untrackedVisible = visibleFiles.filter((item) => item.file.status === "untracked");
     const trackedAll = allFiles.filter((item) => item.file.status !== "untracked");
@@ -2297,7 +2325,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         {trackedVisible.length > 0 && (
           <div>
             <div className="mb-1 flex items-center gap-2 px-2 py-0.5">
-              {!isTreeDiffView && (
+              {!readOnly && (
                 <ReviewCheckbox
                   checked={allTrackedChecked}
                   indeterminate={someTrackedChecked && !allTrackedChecked}
@@ -2309,7 +2337,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 />
               )}
               <span className="text-ui-xs font-medium tabular-nums text-muted">
-                {isTreeDiffView
+                {readOnly
                   ? `变更文件 (${trackedAll.length})`
                   : `变更文件（已选 ${checkedTrackedCount}/${trackedAll.length}）`}
               </span>
@@ -2321,7 +2349,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         {untrackedVisible.length > 0 && (
           <div className={trackedVisible.length > 0 ? "mt-2 border-t border-line pt-2" : ""}>
             <div className="mb-1 flex items-center gap-2 px-2 py-0.5">
-              {!isTreeDiffView && (
+              {!readOnly && (
                 <ReviewCheckbox
                   checked={allUntrackedChecked}
                   indeterminate={someUntrackedChecked && !allUntrackedChecked}
@@ -2384,7 +2412,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             checked={isFileChecked(repo.relPath, item.path)}
             readStatus={readStatus}
             latestTurn={latestTurn}
-            readOnly={isTreeDiffView}
+            readOnly={isTreeDiffView || merging(repo)}
             onActivate={() => handleActivateFile(repo, item)}
             onOpenDiff={() => {
               setCommitTargetRepo(repo.relPath);
@@ -2405,7 +2433,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 sessionKey={sessionKey}
                 loadDiff={item.loadDiff}
                 loadDiffKey={item.loadDiffKey}
-                readOnlySnapshot={isTreeDiffView}
+                readOnlySnapshot={isTreeDiffView || merging(repo)}
                 onOpenFullDiff={() => handleOpenDiff(repo, item.file)}
                 onJumpToFile={(line) => handleJumpToWorkspaceFile(wsPath, line)}
                 onJumpToTurn={handleJumpToTurn}
@@ -2723,6 +2751,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 >
                   {renderRepoHeader(repo, allFiles, isMultiRepo, isCollapsed)}
 
+                  {!isTreeDiffView && merging(repo) && (
+                    <MergePanel key={repo.absPath + repo.mergeHead} cwd={tab.cwd} tabId={tab.id}
+                      repo={repo} refresh={refreshGit} />
+                  )}
                   {repo.error && (
                     <div
                       className={
@@ -2735,7 +2767,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                     </div>
                   )}
 
-                  {!isCollapsed && visibleFiles.length > 0 && (
+                  {!isCollapsed && visibleFiles.some(item => item.file.status !== "conflicted") && (
                     <div
                       className={
                         isMultiRepo
@@ -2743,11 +2775,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                           : "border-t border-line/60 pt-1.5"
                       }
                     >
-                      {renderRepoFilesBody(repo, allFiles, visibleFiles)}
+                      {renderRepoFilesBody(repo, allFiles.filter(f => f.file.status !== "conflicted"),
+                        visibleFiles.filter(f => f.file.status !== "conflicted"))}
                     </div>
                   )}
 
-                  {!isMultiRepo && visibleFiles.length === 0 && !repo.error && (
+                  {!isMultiRepo && visibleFiles.length === 0 && !merging(repo) && !repo.error && (
                     <div className="flex flex-col items-center justify-center gap-1.5 border-t border-line/60 px-4 py-12 text-center text-ui-sm text-muted">
                       <span>
                         {allFiles.length === 0
@@ -3058,6 +3091,15 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         />
       )}
 
+      {(isTreeDiffView || showSessionEdits || reviewViewMode === "files" || (!isWide && selectedTarget)) &&
+        snapshot?.repos.some(merging) && !isHistoricalTurn && (
+          <div className="max-h-[35%] shrink-0 overflow-auto pt-2">
+            {snapshot.repos.filter(merging).map(repo =>
+              <MergePanel key={repo.absPath + repo.mergeHead} compact cwd={tab.cwd} tabId={tab.id}
+                repo={repo} refresh={refreshGit} />)}
+          </div>
+        )}
+      {snapshot && !isHistoricalTurn && <RecoveredMergeDrafts repos={snapshot.repos}/>}
       {/* Main Body */}
       {showSessionEdits ? (
         <SessionChangesView
@@ -3106,7 +3148,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 sessionKey={sessionKey}
                 loadDiff={selectedTarget.loadDiff}
                 loadDiffKey={selectedTarget.loadDiffKey}
-                readOnlySnapshot={isTreeDiffView}
+                readOnlySnapshot={isTreeDiffView || merging(selectedTarget.repo)}
                 onJumpToTurn={handleJumpToTurn}
               />
             </div>
@@ -3130,7 +3172,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           sessionKey={sessionKey}
           loadDiff={selectedTarget.loadDiff}
           loadDiffKey={selectedTarget.loadDiffKey}
-          readOnlySnapshot={isTreeDiffView}
+          readOnlySnapshot={isTreeDiffView || merging(selectedTarget.repo)}
           onJumpToTurn={handleJumpToTurn}
         />
       ) : (

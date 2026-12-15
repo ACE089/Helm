@@ -29,18 +29,13 @@ import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ToolRow } from "./ToolRow";
 import { TurnNavigation } from "./TurnNavigation";
-import { extractChangedFiles } from "./ChangesDrawer";
 import { ChatChangesCard } from "./ChatChangesCard";
 import {
-  matchTurnForAssistantGroup,
   resolveSessionKey,
   useReviewStore,
   type TurnRecord,
 } from "../review/store";
-import {
-  isReadOnlyAssistantTurn,
-  turnFilesToChangedSummaries,
-} from "../review/session-changes";
+import { resolveTurnChanges } from "../review/session-changes";
 import { useNow } from "./use-now";
 import { WelcomeGreeting } from "./WelcomeGreeting";
 
@@ -1020,34 +1015,17 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       .join("\n\n");
   }, [group.finalTextBlocks, group.assistants]);
 
-  const toolChangedFiles = useMemo(
-    () => extractChangedFiles(group.assistants, cwd),
-    [group.assistants, cwd],
-  );
-  const matchedLedgerTurn = useMemo(() => {
-    if (
-      toolChangedFiles.length > 0 ||
-      group.isLive ||
-      sessionTurns.length === 0 ||
-      isReadOnlyAssistantTurn(group.assistants)
-    ) {
-      return null;
-    }
-    const matched = matchTurnForAssistantGroup(sessionTurns, {
-      userItemId: turnUser?.id ?? null,
-      turnIndex,
-      promptText: turnUser?.text ?? null,
-    });
-    return matched && matched.status === "done" && matched.files.length > 0 ? matched : null;
-  }, [toolChangedFiles.length, group.isLive, group.assistants, sessionTurns, turnUser, turnIndex]);
-  const turnChangedFiles = useMemo(
+  const { files: turnChangedFiles, turnKey: matchedTurnKey } = useMemo(
     () =>
-      toolChangedFiles.length > 0
-        ? toolChangedFiles
-        : matchedLedgerTurn
-          ? turnFilesToChangedSummaries(matchedLedgerTurn, cwd)
-          : [],
-    [toolChangedFiles, matchedLedgerTurn, cwd],
+      resolveTurnChanges({
+        assistants: group.assistants,
+        isLive: group.isLive,
+        sessionTurns,
+        turnUser,
+        turnIndex,
+        cwd,
+      }),
+    [group.assistants, group.isLive, sessionTurns, turnUser, turnIndex, cwd],
   );
 
   const isInterrupted = group.isInterrupted;
@@ -1197,7 +1175,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
           files={turnChangedFiles}
           tabId={tabId}
           editGroupId={group.id}
-          turnKey={matchedLedgerTurn?.key}
+          turnKey={matchedTurnKey}
           turnIndex={turnIndex}
         />
       )}

@@ -12,6 +12,7 @@ import type {
   GitCommitContext,
   GitFileDiff,
   GitSyncResult,
+  MergeConflict,
   GuardStatus,
   ImagePayload,
   LoadedSession,
@@ -208,6 +209,9 @@ export function createTauriBridge(): Bridge {
         stageAllIfEmpty: stageAllIfEmpty ?? false,
         files: files ?? null,
       }),
+    gitIndexStamps: (cwd, repos) => invoke<string[]>("git_index_stamps", { cwd, repos }),
+    gitMerge: (cwd, repoRelPath, request) =>
+      invoke<MergeConflict | null>("git_merge", { cwd, repoRelPath, request }),
     gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
       invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action }),
     reviewCaptureTrees: (cwd: string) => invoke<WorkspaceTreeCapture>("review_capture_trees", { cwd }),

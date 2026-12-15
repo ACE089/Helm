@@ -74,6 +74,8 @@ pub struct RepoFileChange {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoSummary {
+    pub merge_head: Option<String>,
+    pub index_stamp: String,
     pub rel_path: String,
     pub name: String,
     pub abs_path: String,
@@ -884,11 +886,13 @@ async fn compute_worktree_hashes(
 }
 
 async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary {
+    let index_stamp = crate::git_merge::stamp(&repo.abs_path);
+    let merge_head = crate::git_merge::head(&repo.abs_path);
     let (status_res, unstaged_stat_res, staged_stat_res) = tokio::join!(
         run_git(
             git_bin,
             &repo.abs_path,
-            &["status", "--porcelain=v2", "--branch", "-uall", "-z"],
+            &["--no-optional-locks", "status", "--porcelain=v2", "--branch", "-uall", "-z"],
             GIT_OP_TIMEOUT,
         ),
         run_git(
@@ -909,6 +913,8 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
     if status_res.exit_code != 0 {
         let err = status_res.stderr.trim();
         return RepoSummary {
+            merge_head,
+            index_stamp,
             rel_path: repo.rel_path,
             name: repo.name,
             abs_path: abs_path_str,
@@ -997,6 +1003,8 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
     }
 
     RepoSummary {
+        merge_head,
+        index_stamp,
         rel_path: repo.rel_path,
         name: repo.name,
         abs_path: abs_path_str,
@@ -1371,6 +1379,13 @@ pub(crate) fn non_empty_error(res: &GitOutput, fallback: &str) -> String {
     fallback.to_string()
 }
 
+async fn ensure_not_merging(git_bin: &Path, repo: &Path) -> Result<(), GitError> {
+    if crate::git_merge::head(repo).is_some() || crate::git_merge::unmerged(git_bin, repo).await? {
+        return Err(GitError::bad_request("请先解决冲突或完成当前合并"));
+    }
+    Ok(())
+}
+
 pub async fn perform_git_file_action(
     git_bin: &Path,
     cwd: &Path,
@@ -1380,6 +1395,7 @@ pub async fn perform_git_file_action(
     untracked: Option<bool>,
 ) -> Result<GitActionResult, GitError> {
     let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+    ensure_not_merging(git_bin, &repo_abs_path).await?;
 
     match action {
         "stageAll" => {
@@ -1539,6 +1555,7 @@ pub async fn perform_git_commit(
     files: Option<Vec<String>>,
 ) -> Result<GitCommitResult, GitError> {
     let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+    ensure_not_merging(git_bin, &repo_abs_path).await?;
     let trimmed_message = message.trim();
     if trimmed_message.is_empty() {
         return Ok(GitCommitResult {
@@ -1714,6 +1731,9 @@ pub async fn perform_git_sync(
     action: &str,
 ) -> Result<GitSyncResult, GitError> {
     let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+    if matches!(action, "pull" | "push") {
+        ensure_not_merging(git_bin, &repo_abs_path).await?;
+    }
 
     match action {
         "fetch" => {
@@ -1735,11 +1755,22 @@ pub async fn perform_git_sync(
             let res = run_git(
                 git_bin,
                 &repo_abs_path,
-                &["pull", "--ff-only"],
+                &[
+                    "-c", "merge.conflictStyle=diff3", "pull", "--no-rebase", "--ff",
+                    "--no-edit", "--autostash",
+                ],
                 GIT_SYNC_TIMEOUT,
             )
             .await;
             let ok = res.exit_code == 0;
+            if crate::git_merge::unmerged(git_bin, &repo_abs_path).await? {
+                let output = if crate::git_merge::head(&repo_abs_path).is_some() {
+                    "拉取时发现冲突，可在改动面板中处理"
+                } else {
+                    "恢复本地修改时出现冲突，Git 已保留 stash 备份"
+                };
+                return Ok(GitSyncResult { ok: false, output: output.into() });
+            }
             let fallback = if ok { "Pull 完成" } else { "Pull 失败" };
             Ok(GitSyncResult {
                 ok,

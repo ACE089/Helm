@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { TabState } from "../app-store";
 import { useApp } from "../app-store";
 import type { PermissionDecision } from "../bridge/types";
@@ -340,8 +340,8 @@ function ToolDock({ request }: { request: PermissionRequest }) {
 }
 
 function DiffPreview({ oldText, newText, file }: { oldText: string; newText: string; file: string }) {
-  const lines = lineDiff(oldText, newText);
-  const counts = diffCounts(lines);
+  const lines = useMemo(() => lineDiff(oldText, newText), [oldText, newText]);
+  const counts = useMemo(() => diffCounts(lines), [lines]);
   return (
     <SimpleDiffPre
       lines={lines}

@@ -71,13 +71,28 @@ function recordedChangeLines(change: Record<string, unknown>): DiffLine[] {
   return patchLines(change.diff);
 }
 
-function toolFileEdits(tool: ToolBlock): { path: string; lines: DiffLine[] }[] {
+interface ExtractedEdit {
+  path: string;
+  lines: DiffLine[];
+  beforeText?: string;
+  afterText?: string;
+}
+
+function toolFileEdits(tool: ToolBlock): ExtractedEdit[] {
   const { input } = tool;
   if (Array.isArray(input.fileChanges)) {
     return input.fileChanges.flatMap((change) => {
       if (!change || typeof change.path !== "string" || !change.path.trim()) return [];
       const path = change.kind?.move_path || change.path;
-      return [{ path, lines: recordedChangeLines(change) }];
+      const hasRawPair =
+        typeof change.diff !== "string" &&
+        typeof change.oldText === "string" &&
+        typeof change.newText === "string";
+      return [{
+        path,
+        lines: recordedChangeLines(change),
+        ...(hasRawPair ? { beforeText: change.oldText, afterText: change.newText } : {}),
+      }];
     });
   }
 
@@ -92,18 +107,24 @@ function toolFileEdits(tool: ToolBlock): { path: string; lines: DiffLine[] }[] {
     const created = tool.result?.text.startsWith("File created successfully at:");
     return [{ path, lines: created ? addedOrRemovedLines(content, "add") : [] }];
   }
-  return [{ path, lines: editLines(input.old_string, input.new_string) }];
+  const hasRawPair = typeof input.old_string === "string" && typeof input.new_string === "string";
+  return [{
+    path,
+    lines: editLines(input.old_string, input.new_string),
+    ...(hasRawPair ? { beforeText: input.old_string as string, afterText: input.new_string as string } : {}),
+  }];
 }
 
 export function extractChangedFiles(items: readonly Item[], cwd: string): ChangedFileSummary[] {
   const byPath = new Map<string, ChangedFileSummary>();
+  const chainByPath = new Map<string, { firstBefore: string; lastAfter: string } | null>();
 
   for (const item of items) {
     if (item.kind !== "assistant") continue;
     for (const block of item.blocks) {
       if (block.kind !== "tool" || !EDIT_TOOL_NAMES.has(block.name) ||
           block.status !== "done" || block.result?.isError) continue;
-      for (const { path, lines } of toolFileEdits(block)) {
+      for (const { path, lines, beforeText, afterText } of toolFileEdits(block)) {
         const filePath = path.startsWith("/") || !cwd ? path : `${cwd.replace(/\/$/, "")}/${path.replace(/^\.\//, "")}`;
         const counts = diffCounts(lines);
         const op: FileEditOperation = {
@@ -116,11 +137,26 @@ export function extractChangedFiles(items: readonly Item[], cwd: string): Change
 
         const existing = byPath.get(filePath);
         if (existing) {
-          existing.added += counts.added;
-          existing.removed += counts.removed;
+          const chain = chainByPath.get(filePath);
+          if (chain && beforeText !== undefined && afterText !== undefined && beforeText === chain.lastAfter) {
+            chain.lastAfter = afterText;
+            const net = diffCounts(editLines(chain.firstBefore, afterText));
+            existing.added = net.added;
+            existing.removed = net.removed;
+          } else {
+            chainByPath.set(filePath, null);
+            existing.added += counts.added;
+            existing.removed += counts.removed;
+          }
           existing.operations.push(op);
           continue;
         }
+        chainByPath.set(
+          filePath,
+          beforeText !== undefined && afterText !== undefined
+            ? { firstBefore: beforeText, lastAfter: afterText }
+            : null,
+        );
         const relPath = displayPath(filePath, cwd) || filePath;
         const slash = relPath.lastIndexOf("/");
         byPath.set(filePath, {
