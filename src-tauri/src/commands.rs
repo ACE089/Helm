@@ -25,7 +25,7 @@ use crate::project_files::{
     self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
     WorkspaceSymbolMatch,
 };
-use crate::protocol::{ImageInput, UiMode};
+use crate::protocol::{ImageInput, LoadedSubagentSession, SubagentSummary, UiMode};
 use crate::provider::{
     decide_grant, guard_change, now_ms, parse_base_url, plan_apply, plan_restore, settings_change,
     validate_input, AppliedRecord, GrantDecision, GuardGrant, ParsedBaseUrl, ProfileInput,
@@ -974,6 +974,114 @@ pub async fn acp_delete_sessions(state: State<'_, AppState>, harness: String, se
         .or_else(|| combined.lines().map(str::trim).find(|line| !line.is_empty()))
         .unwrap_or("无法删除会话");
     Err(CommandError::new("delete_failed", message))
+}
+
+#[tauri::command]
+pub async fn list_subagents(
+    state: State<'_, AppState>,
+    harness: String,
+    session_id: String,
+    cwd: String,
+    tab_id: Option<String>,
+) -> Result<Vec<SubagentSummary>, CommandError> {
+    if session_id.trim().is_empty() || session_id.chars().any(char::is_control) {
+        return Err(CommandError::new("bad_request", "无效的会话 ID"));
+    }
+    if harness == "claude" {
+        let root = state.projects_root.clone();
+        let sid = session_id.clone();
+        return tokio::task::spawn_blocking(move || history::list_claude_subagents(&root, &sid))
+            .await
+            .map_err(io_error)?
+            .map_err(|message| CommandError::new("bad_request", message));
+    }
+    if harness == "codex" {
+        if state
+            .router
+            .workspaces
+            .is_router(Path::new(&cwd), "codex", Some(&session_id))
+        {
+            return Ok(Vec::new());
+        }
+        let live = tab_id.as_deref().and_then(|id| state.acp.live_shared(id));
+        let launch = if live.is_some() {
+            None
+        } else {
+            Some(acp_launch(&state, "codex").await?)
+        };
+        return acp::codex::list_subagents(live.as_deref(), launch.as_ref(), &session_id)
+            .await
+            .map_err(CommandError::from);
+    }
+    if crate::plugins::is_plugin(&harness) {
+        let launch = acp_launch(&state, &harness).await?;
+        let dir = if Path::new(&cwd).is_dir() {
+            PathBuf::from(&cwd)
+        } else {
+            dirs::home_dir()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(std::env::temp_dir)
+        };
+        return acp::list_plugin_subagents(&launch, &dir, &session_id)
+            .await
+            .map_err(CommandError::from);
+    }
+    Ok(Vec::new())
+}
+
+#[tauri::command]
+pub async fn load_subagent_session(
+    state: State<'_, AppState>,
+    harness: String,
+    parent_session_id: String,
+    subagent_session_id: String,
+    cwd: String,
+    tab_id: Option<String>,
+) -> Result<LoadedSubagentSession, CommandError> {
+    if subagent_session_id.trim().is_empty() || subagent_session_id.chars().any(char::is_control) {
+        return Err(CommandError::new("bad_request", "无效的子代理会话 ID"));
+    }
+    if harness == "claude" {
+        let root = state.projects_root.clone();
+        return tokio::task::spawn_blocking(move || {
+            history::load_claude_subagent(&root, &parent_session_id, &subagent_session_id)
+        })
+        .await
+        .map_err(io_error)?
+        .map_err(|message| CommandError::new("bad_request", message));
+    }
+    if harness == "codex" {
+        let live = tab_id.as_deref().and_then(|id| state.acp.live_shared(id));
+        let launch = if live.is_some() {
+            None
+        } else {
+            Some(acp_launch(&state, "codex").await?)
+        };
+        return acp::codex::load_subagent_session(
+            live.as_deref(),
+            launch.as_ref(),
+            &subagent_session_id,
+        )
+        .await
+        .map_err(CommandError::from);
+    }
+    if harness == "antigravity" || harness == "opencode" || crate::plugins::is_plugin(&harness) {
+        let launch = acp_launch(&state, &harness).await?;
+        let dir = if Path::new(&cwd).is_dir() {
+            PathBuf::from(&cwd)
+        } else {
+            dirs::home_dir()
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(std::env::temp_dir)
+        };
+        return acp::load_subagent_replay(&launch, &dir, &subagent_session_id)
+            .await
+            .map_err(CommandError::from);
+    }
+    Err(CommandError::new(
+        "unsupported",
+        "当前运行环境不支持查看子代理独立会话",
+    ))
 }
 
 #[tauri::command]

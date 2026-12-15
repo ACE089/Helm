@@ -735,3 +735,233 @@ export function IconFolderTree(props: IconProps) {
     </Svg>
   );
 }
+
+/** Monochrome cute robot icon for tabs, launchers, and monochrome actions. */
+export function IconSubagent(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M12 4.8V7" />
+      <circle cx="12" cy="3.4" r="1.35" />
+      <rect x="4.5" y="7" width="15" height="12.5" rx="4.8" />
+      <path d="M2.5 11.75v3" />
+      <path d="M21.5 11.75v3" />
+      <circle cx="9.25" cy="12.6" r="1.25" fill="currentColor" stroke="none" />
+      <circle cx="14.75" cy="12.6" r="1.25" fill="currentColor" stroke="none" />
+      <path d="M9.6 15.9c.7.7 1.5 1.05 2.4 1.05s1.7-.35 2.4-1.05" />
+    </Svg>
+  );
+}
+
+interface SubagentBotPalette {
+  top: string;
+  bottom: string;
+  visor: string;
+  eye: string;
+  cheek: string;
+  accent: string;
+}
+
+const SUBAGENT_BOT_PALETTES: readonly SubagentBotPalette[] = [
+  {
+    top: "#74C0FC",
+    bottom: "#3B82F6",
+    visor: "#13223B",
+    eye: "#BAE6FD",
+    cheek: "#FDA4AF",
+    accent: "#60A5FA",
+  },
+  {
+    top: "#FDA4AF",
+    bottom: "#F472B6",
+    visor: "#2E1626",
+    eye: "#FEF08A",
+    cheek: "#FBCFE8",
+    accent: "#FB7185",
+  },
+  {
+    top: "#C4B5FD",
+    bottom: "#8B5CF6",
+    visor: "#1D1736",
+    eye: "#E9D5FF",
+    cheek: "#F9A8D4",
+    accent: "#A78BFA",
+  },
+  {
+    top: "#6EE7B7",
+    bottom: "#10B981",
+    visor: "#102A23",
+    eye: "#A7F3D0",
+    cheek: "#FDA4AF",
+    accent: "#34D399",
+  },
+  {
+    top: "#FDE047",
+    bottom: "#F59E0B",
+    visor: "#2D1E0D",
+    eye: "#FEF9C3",
+    cheek: "#FCA5A5",
+    accent: "#FBBF24",
+  },
+  {
+    top: "#F9A8D4",
+    bottom: "#EC4899",
+    visor: "#301424",
+    eye: "#FCE7F3",
+    cheek: "#FDE68A",
+    accent: "#F472B6",
+  },
+];
+
+function hashBotSeed(seed: string): number {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return hash >>> 0;
+}
+
+/** Colorful deterministic cute robot avatar per subagent. */
+export function SubagentAvatar({
+  seed,
+  size = 20,
+  active = false,
+  className,
+}: IconProps & { seed: string; active?: boolean }) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "") || "bot";
+  const hash = hashBotSeed(seed || "subagent");
+  const palette = SUBAGENT_BOT_PALETTES[hash % SUBAGENT_BOT_PALETTES.length];
+  const variant = Math.floor(hash / 7) % 3;
+  const gradId = `sub-bot-${uid}`;
+  const bobbleCx = variant === 1 ? 14.5 : 12;
+
+  return (
+    <BrandSvg size={size} className={className}>
+      <defs>
+        <linearGradient id={gradId} x1="12" y1="5.5" x2="12" y2="21.5" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor={palette.top} />
+          <stop offset="100%" stopColor={palette.bottom} />
+        </linearGradient>
+      </defs>
+
+      {/* Cute antenna */}
+      {variant === 2 ? (
+        <>
+          <path
+            d="M12 6.8 C12 4.8 10.1 3.6 8.5 3.6"
+            stroke={palette.bottom}
+            strokeWidth={1.6}
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M12 6.8 C12 4.8 13.9 3.6 15.5 3.6"
+            stroke={palette.bottom}
+            strokeWidth={1.6}
+            strokeLinecap="round"
+            fill="none"
+          />
+          {active && (
+            <>
+              <circle cx={8.5} cy={3.6} r={2.3} fill={palette.top} opacity={0.4} />
+              <circle cx={15.5} cy={3.6} r={2.3} fill={palette.top} opacity={0.4} />
+            </>
+          )}
+          <circle cx={8.5} cy={3.6} r={1.3} fill={palette.top} />
+          <circle cx={15.5} cy={3.6} r={1.3} fill={palette.top} />
+        </>
+      ) : (
+        <>
+          <path
+            d={variant === 1 ? "M12.2 6.8 Q13.2 4.8 14.5 3.3" : "M12 6.8 V3.3"}
+            stroke={palette.bottom}
+            strokeWidth={1.7}
+            strokeLinecap="round"
+            fill="none"
+          />
+          {active && <circle cx={bobbleCx} cy={3.1} r={2.7} fill={palette.top} opacity={0.42} />}
+          <circle cx={bobbleCx} cy={3.1} r={1.6} fill={palette.top} />
+          <circle cx={bobbleCx - 0.45} cy={2.65} r={0.5} fill="#FFFFFF" opacity={0.85} />
+        </>
+      )}
+
+      {/* Side ear-nubs */}
+      <rect x={1.7} y={11.1} width={2.3} height={5.2} rx={1.15} fill={palette.bottom} />
+      <rect x={20} y={11.1} width={2.3} height={5.2} rx={1.15} fill={palette.bottom} />
+
+      {/* Pill-rounded robot head */}
+      <rect x={3.5} y={6.5} width={17} height={14.5} rx={5.6} fill={`url(#${gradId})`} />
+
+      {/* Top subtle highlight sheen */}
+      <path
+        d="M7.5 8.1 H16.5"
+        stroke="#FFFFFF"
+        strokeOpacity={0.38}
+        strokeWidth={1.15}
+        strokeLinecap="round"
+      />
+
+      {/* Dark visor faceplate */}
+      <rect x={5.4} y={9.6} width={13.2} height={8.8} rx={3.8} fill={palette.visor} />
+
+      {/* Rosy cheeks */}
+      <ellipse cx={7.2} cy={15.4} rx={1.05} ry={0.62} fill={palette.cheek} opacity={0.75} />
+      <ellipse cx={16.8} cy={15.4} rx={1.05} ry={0.62} fill={palette.cheek} opacity={0.75} />
+
+      {/* Expressive eyes & mouth */}
+      {variant === 1 ? (
+        <>
+          <path
+            d="M7.7 13.7 C8.25 12.4 9.55 12.4 10.1 13.7"
+            stroke={palette.eye}
+            strokeWidth={1.5}
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M13.9 13.7 C14.45 12.4 15.75 12.4 16.3 13.7"
+            stroke={palette.eye}
+            strokeWidth={1.5}
+            strokeLinecap="round"
+            fill="none"
+          />
+          <path
+            d="M10.1 15.8 Q12 17.5 13.9 15.8"
+            stroke={palette.eye}
+            strokeWidth={1.35}
+            strokeLinecap="round"
+            fill="none"
+          />
+        </>
+      ) : variant === 2 ? (
+        <>
+          <ellipse cx={9.1} cy={13.4} rx={1.3} ry={1.65} fill={palette.eye} />
+          <ellipse cx={14.9} cy={13.4} rx={1.3} ry={1.65} fill={palette.eye} />
+          <circle cx={9.5} cy={12.8} r={0.55} fill="#FFFFFF" />
+          <circle cx={15.3} cy={12.8} r={0.55} fill="#FFFFFF" />
+          <path
+            d="M10.2 16 Q11.1 16.9 12 16 Q12.9 16.9 13.8 16"
+            stroke={palette.eye}
+            strokeWidth={1.2}
+            strokeLinecap="round"
+            fill="none"
+          />
+        </>
+      ) : (
+        <>
+          <circle cx={9.1} cy={13.5} r={1.5} fill={palette.eye} />
+          <circle cx={14.9} cy={13.5} r={1.5} fill={palette.eye} />
+          <circle cx={9.55} cy={12.95} r={0.55} fill="#FFFFFF" />
+          <circle cx={15.35} cy={12.95} r={0.55} fill="#FFFFFF" />
+          <path
+            d="M10.2 15.9 Q12 17.2 13.8 15.9"
+            stroke={palette.eye}
+            strokeWidth={1.25}
+            strokeLinecap="round"
+            fill="none"
+          />
+        </>
+      )}
+    </BrandSvg>
+  );
+}

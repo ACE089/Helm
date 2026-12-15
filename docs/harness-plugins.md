@@ -48,7 +48,7 @@ node --test examples/harness-plugins/adapter-echo/adapter.test.mjs
 | `id` | 保留 `plugin.` 前缀，后缀为 1 到 96 个字符，以小写字母或数字开头，也可包含连字符和下划线。Helm 用它关联设置和历史，发布后应保持不变。 |
 | `name` | 界面显示名称。 |
 | `version` | 插件自身的语义化版本，供识别发布版本。 |
-| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前填写 `1.0.0`。 |
+| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.1.0`；不使用 `chat.subagents` 的插件继续填写 `1.0.0` 仍完全兼容。 |
 | `runtime.type` | `acp` 直接启动 ACP CLI，`adapter` 启动自行编写的适配器。两者与 Helm 使用同一协议。 |
 | `runtime.command` / `args` | 可执行文件和参数数组。命令可以从 `PATH` 查找。插件自带的相对路径写为 `./路径`，相对于导入的插件根目录。 |
 | `capabilities` | 声明该插件支持的可选功能。基本对话只需空数组 `[]`。 |
@@ -74,9 +74,19 @@ Helm 和插件通过标准输入和标准输出交换逐行 JSON-RPC 2.0。标�
 | `chat.compact` | 识别 `session/prompt` 中单独发送的 `/compact`，实际执行 CLI 的上下文压缩。成功后可发送 `context_compacted` 更新。 |
 | `chat.images` | 在握手中公布 `agentCapabilities.promptCapabilities.image: true`，并接受图像内容块。 |
 | `chat.files` | 允许在输入区插入文本形式的文件引用，由 CLI 解释。 |
+| `chat.subagents` | 在握手中公布 `agentCapabilities._meta.helm.subagents: true`（或配置对象），通过 `session/update` 发送 `subagent_update` / `subagent_session_update`，并按需实现 `_helm/subagents/list` 与只读 `session/load`。 |
 | `model.switch` | 返回 `category: "model"` 的 ACP 会话配置，并用 `session/set_config_option` 应用模型选择。 |
 
 会话选项、工具进度和授权也可以通过 ACP 提供。Helm 不提供外部插件专用的 Router Worker、ClaudeGuard、账户额度、撤回和自定义界面。需要历史、分叉或压缩时，应调用对应 CLI 真实能力。对于未支持的请求，返回清晰的 JSON-RPC 错误。
+
+### 子智能体协议扩展（`chat.subagents`）
+
+声明并协商启用 `chat.subagents` 后，插件可向主对话流与右侧「子智能体」工作台报告子代理状态及独立对话：
+
+- **`subagent_update`**（通过 `session/update` 发送）：报告子智能体生命周期（`action`: `"started" | "interacted" | "interrupted" | "completed" | "failed" | "status" | "metadata"`），包含 `subagentId`、`sessionId`、`name`、`path`、`role`、`model`、`effort`、`status`、`eventId`、`detail`、`prompt`、`summary`、`timestampMs`、`inspectable` 等字段。
+- **`subagent_session_update`**（通过 `session/update` 发送）：携带 `{ sessionUpdate: "subagent_session_update", subagentId, innerUpdate }`，实时推送该子智能体内部的文本、思考与工具调用增量，无需等待后台拉取。
+- **`_helm/subagents/list`**（可选 RPC）：接收 `{ sessionId, cwd }`，返回 `{ subagents: SubagentSummary[] }`。未实现时可返回标准 `-32601 Method not found`。
+- **只读会话加载**：当子智能体拥有 `inspectable: true` 与有效 `sessionId`，且插件在 `initialize` 中声明 `agentCapabilities.loadSession: true` 时，Helm 会触发只读 `initialize -> session/load（携带 _meta.helm.subagentReadOnly: true）-> session/close`，且不会向子会话发送新的 `session/prompt`。
 
 ## 兼容性与排查
 

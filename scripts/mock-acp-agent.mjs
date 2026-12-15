@@ -155,7 +155,7 @@ input.on("line", (line) => {
   const { id, method, params = {} } = message;
   if (method === "initialize") {
     if (plugin) {
-      assert.equal(params._meta?.helm?.apiVersion, "1.0.0");
+      assert.equal(params._meta?.helm?.apiVersion, "1.1.0");
       assert(!process.argv.includes("--dangerously-skip-permissions"));
     }
     if (process.env.MOCK_ACP_ONLY_PROBE === "1") assert.equal(process.cwd(), process.env.HELM_PLUGIN_ROOT);

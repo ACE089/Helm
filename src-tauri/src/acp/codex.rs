@@ -2,6 +2,7 @@
 //! process lifetime and UI events, keeping wire messages local to this adapter.
 use super::*;
 use crate::harness::{HarnessModelCapability, HarnessUsage, UsageBucket, UsageGroup};
+use crate::protocol::{LoadedSubagentSession, SubagentSummary};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
@@ -10,6 +11,7 @@ pub(super) struct State {
     turn: Mutex<Turn>,
     models: Mutex<Vec<Value>>,
     questions: Mutex<HashMap<String, PendingQuestion>>,
+    subagents: Mutex<HashSet<String>>,
 }
 
 struct PendingQuestion {
@@ -50,35 +52,400 @@ fn io(e: impl std::fmt::Display) -> SessionError {
 }
 
 // Short-lived metadata calls never start a turn or forward account details.
+struct CodexClient {
+    child: Child,
+    stdin: ChildStdin,
+    lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    next_id: u64,
+}
+
+impl CodexClient {
+    async fn connect(launch: &AcpLaunch, cwd: Option<&Path>) -> Result<Self, SessionError> {
+        let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
+        let mut child = spawn(launch, cwd.unwrap_or(&home), false)?;
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let stderr = child.stderr.take().unwrap();
+        tokio::spawn(read_capped_lines(BufReader::new(stderr), |_| {}));
+        let init_res = tokio::time::timeout(Duration::from_secs(15), async {
+            list_request(&mut stdin, &mut lines, 1, "initialize", initialize()).await?;
+            stdin
+                .write_all(b"{\"method\":\"initialized\",\"params\":{}}\n")
+                .await
+                .map_err(io)
+        })
+        .await;
+        match init_res {
+            Ok(Ok(())) => Ok(Self {
+                child,
+                stdin,
+                lines,
+                next_id: 2,
+            }),
+            Ok(Err(err)) => {
+                let _ = child.kill().await;
+                Err(err)
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                Err(io("读取 Codex 数据超时"))
+            }
+        }
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Result<Value, SessionError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            list_request(&mut self.stdin, &mut self.lines, id, method, params),
+        )
+        .await
+        .map_err(|_| io("读取 Codex 数据超时"))?
+    }
+
+    async fn close(mut self) {
+        drop(self.stdin);
+        if tokio::time::timeout(Duration::from_millis(400), self.child.wait())
+            .await
+            .is_err()
+        {
+            let _ = self.child.kill().await;
+        }
+    }
+}
+
 async fn query(
     launch: &AcpLaunch,
     cwd: Option<&Path>,
     method: &str,
     params: Value,
 ) -> Result<Value, SessionError> {
-    let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
-    let mut child = spawn(launch, cwd.unwrap_or(&home), false)?;
-    let mut stdin = child.stdin.take().unwrap();
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-    let stderr = child.stderr.take().unwrap();
-    tokio::spawn(read_capped_lines(BufReader::new(stderr), |_| {}));
-    let result = tokio::time::timeout(Duration::from_secs(30), async {
-        list_request(&mut stdin, &mut lines, 1, "initialize", initialize()).await?;
-        stdin
-            .write_all(b"{\"method\":\"initialized\",\"params\":{}}\n")
-            .await
-            .map_err(io)?;
-        list_request(&mut stdin, &mut lines, 2, method, params).await
-    })
-    .await;
-    drop(stdin);
-    if tokio::time::timeout(Duration::from_millis(400), child.wait())
-        .await
-        .is_err()
-    {
-        let _ = child.kill().await;
+    let mut client = CodexClient::connect(launch, cwd).await?;
+    let result = client.request(method, params).await;
+    client.close().await;
+    result
+}
+
+fn path_leaf(path: &str) -> Option<&str> {
+    path.trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+}
+
+fn thread_subagent_meta(
+    thread: &Value,
+) -> (Option<String>, Option<String>, Option<String>, String) {
+    let spawn = &thread["source"]["subAgent"]["thread_spawn"];
+    let parent_id = thread["parentThreadId"]
+        .as_str()
+        .or_else(|| spawn["parent_thread_id"].as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let path = spawn["agent_path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let nickname = thread["agentNickname"]
+        .as_str()
+        .or_else(|| spawn["agent_nickname"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let role = thread["agentRole"]
+        .as_str()
+        .or_else(|| spawn["agent_role"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let thread_name = thread["name"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let name = nickname
+        .or_else(|| path.as_deref().and_then(path_leaf).map(str::to_owned))
+        .or(thread_name)
+        .unwrap_or_else(|| "子智能体".to_owned());
+    (parent_id, path, role, name)
+}
+
+fn map_thread_status(status: &Value) -> &'static str {
+    match string(&status["type"]) {
+        "active" => "running",
+        "systemError" => "failed",
+        _ => "completed",
     }
-    result.map_err(|_| io("读取 Codex 数据超时"))?
+}
+
+fn map_collab_status(status: &str) -> &'static str {
+    match status {
+        "pendingInit" | "running" => "running",
+        "interrupted" => "interrupted",
+        "errored" | "notFound" => "failed",
+        _ => "completed",
+    }
+}
+
+fn sec_to_ms(value: &Value) -> Option<u64> {
+    value
+        .as_i64()
+        .filter(|&s| s > 0)
+        .map(|s| (s as u64).saturating_mul(1000))
+}
+
+pub(crate) async fn list_subagents(
+    live: Option<&Shared>,
+    launch: Option<&AcpLaunch>,
+    parent_thread_id: &str,
+) -> Result<Vec<SubagentSummary>, SessionError> {
+    if !crate::harness::valid_session_id(parent_thread_id) {
+        return Err(io("无效的 Codex 会话 ID"));
+    }
+    let mut client = if live.is_some_and(|s| s.session_id().is_ok()) {
+        None
+    } else {
+        let launch = launch.ok_or_else(|| io("Codex 未就绪"))?;
+        Some(CodexClient::connect(launch, None).await?)
+    };
+
+    let mut out = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut failed = None;
+
+    for _ in 0..8 {
+        let params = json!({
+            "ancestorThreadId": parent_thread_id,
+            "sourceKinds": ["subAgentThreadSpawn"],
+            "sortKey": "created_at",
+            "sortDirection": "asc",
+            "limit": 100,
+            "cursor": cursor,
+        });
+        let res = match (&live, &mut client) {
+            (Some(shared), None) => shared
+                .request("thread/list", params)
+                .await
+                .map_err(|e| io(e.message)),
+            (_, Some(c)) => c.request("thread/list", params).await,
+            _ => unreachable!(),
+        };
+        let page = match res {
+            Ok(page) => page,
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
+        };
+        for t in items(&page["data"]) {
+            if t["source"]["subAgent"]["other"].is_string() {
+                continue;
+            }
+            let Some(id) = t["id"].as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let (parent_id, path, role, name) = thread_subagent_meta(t);
+            let parent_subagent_id = parent_id.filter(|pid| pid != parent_thread_id);
+            let prompt = t["preview"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push(SubagentSummary {
+                id: id.to_owned(),
+                session_id: id.to_owned(),
+                parent_subagent_id,
+                tool_use_id: None,
+                name,
+                path,
+                role,
+                model: t["model"].as_str().filter(|s| !s.is_empty()).map(str::to_owned),
+                effort: t["reasoningEffort"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                status: map_thread_status(&t["status"]).to_owned(),
+                created_at_ms: sec_to_ms(&t["createdAt"]),
+                updated_at_ms: sec_to_ms(&t["updatedAt"]),
+                prompt,
+                inspectable: true,
+            });
+        }
+        let next = page["nextCursor"].as_str().filter(|s| !s.is_empty());
+        if next.is_none() || next == cursor.as_deref() {
+            break;
+        }
+        cursor = next.map(str::to_owned);
+    }
+
+    if let Some(c) = client {
+        c.close().await;
+    }
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    Ok(out)
+}
+
+pub(crate) async fn load_subagent_session(
+    live: Option<&Shared>,
+    launch: Option<&AcpLaunch>,
+    thread_id: &str,
+) -> Result<LoadedSubagentSession, SessionError> {
+    if !crate::harness::valid_session_id(thread_id) {
+        return Err(io("无效的 Codex 子代理线程 ID"));
+    }
+    let mut client = if live.is_some_and(|s| s.session_id().is_ok()) {
+        None
+    } else {
+        let launch = launch.ok_or_else(|| io("Codex 未就绪"))?;
+        Some(CodexClient::connect(launch, None).await?)
+    };
+
+    let read_params = json!({"threadId": thread_id, "includeTurns": false});
+    let read_res = match (&live, &mut client) {
+        (Some(shared), None) => shared
+            .request("thread/read", read_params)
+            .await
+            .map_err(|e| io(e.message)),
+        (_, Some(c)) => c.request("thread/read", read_params).await,
+        _ => unreachable!(),
+    };
+
+    let read_val = match read_res {
+        Ok(val) => val,
+        Err(err) => {
+            if let Some(c) = client {
+                c.close().await;
+            }
+            return Err(err);
+        }
+    };
+
+    let thread = &read_val["thread"];
+    let (parent_id, path, role, name) = thread_subagent_meta(thread);
+    let model = thread["model"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let effort = thread["reasoningEffort"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut status = map_thread_status(&thread["status"]).to_owned();
+
+    let mut updates = Vec::new();
+    let mut duration_ms: u64 = 0;
+    let mut has_duration = false;
+    let mut cursor = Value::Null;
+    let mut seen_users = HashMap::new();
+    let mut turn_active = false;
+    let mut turn_failed = false;
+    let mut turn_interrupted = false;
+    let mut failed = None;
+
+    for _ in 0..40 {
+        let turns_params = json!({
+            "threadId": thread_id,
+            "itemsView": "full",
+            "sortDirection": "asc",
+            "limit": 16,
+            "cursor": cursor,
+        });
+        let page_res = match (&live, &mut client) {
+            (Some(shared), None) => shared
+                .request("thread/turns/list", turns_params)
+                .await
+                .map_err(|e| io(e.message)),
+            (_, Some(c)) => c.request("thread/turns/list", turns_params).await,
+            _ => unreachable!(),
+        };
+        let page = match page_res {
+            Ok(page) => page,
+            Err(err) => {
+                failed = Some(err);
+                break;
+            }
+        };
+        for turn in items(&page["data"]) {
+            let turn_key = string(&turn["id"]).to_owned();
+            match string(&turn["status"]) {
+                "inProgress" => turn_active = true,
+                "failed" => turn_failed = true,
+                "interrupted" => turn_interrupted = true,
+                _ => {}
+            }
+            if let Some(ms) = turn["durationMs"].as_u64() {
+                duration_ms = duration_ms.saturating_add(ms);
+                has_duration = true;
+            } else if let (Some(start), Some(end)) =
+                (turn["startedAt"].as_i64(), turn["completedAt"].as_i64())
+            {
+                if end >= start {
+                    duration_ms = duration_ms.saturating_add(((end - start) as u64).saturating_mul(1000));
+                    has_duration = true;
+                }
+            }
+            let mut seen_user = seen_users.get(&turn_key).copied().unwrap_or(false);
+            let turn_done = turn["status"] != "inProgress";
+            for item in items(&turn["items"]) {
+                if item["type"] == "userMessage" {
+                    updates.extend(user_message_updates(item, seen_user));
+                    seen_user = true;
+                } else {
+                    let item_done = turn_done
+                        || !matches!(
+                            string(&item["status"]),
+                            "inProgress" | "pending" | "running"
+                        );
+                    item_to_updates(
+                        item,
+                        item_done,
+                        false,
+                        Some(thread_id),
+                        parent_id.as_deref(),
+                        &mut updates,
+                    );
+                }
+            }
+            seen_users.insert(turn_key, seen_user);
+        }
+        if !page["nextCursor"].is_string() || page["nextCursor"] == cursor {
+            break;
+        }
+        cursor = page["nextCursor"].clone();
+    }
+
+    if let Some(c) = client {
+        c.close().await;
+    }
+    if let Some(err) = failed {
+        return Err(err);
+    }
+
+    if turn_active {
+        status = "running".to_owned();
+    } else if turn_failed {
+        status = "failed".to_owned();
+    } else if turn_interrupted {
+        status = "interrupted".to_owned();
+    }
+
+    Ok(LoadedSubagentSession {
+        protocol: "acp".to_owned(),
+        subagent_id: thread_id.to_owned(),
+        session_id: thread_id.to_owned(),
+        name: Some(name),
+        path,
+        role,
+        model,
+        effort,
+        status: Some(status),
+        duration_ms: has_duration.then_some(duration_ms),
+        updates,
+        claude_lines: Vec::new(),
+    })
 }
 
 pub async fn history(
@@ -681,7 +1048,7 @@ fn question_reply(text: &str) -> Option<String> {
     )
 }
 
-fn emit_user_message(shared: &Shared, item: &Value, seen_user: bool) {
+fn user_message_updates(item: &Value, seen_user: bool) -> Vec<Value> {
     let text = items(&item["content"]).iter().filter_map(|part| match string(&part["type"]) {
         "text" => Some(string(&part["text"])),
         "image" | "localImage" => Some("[图片]"),
@@ -690,38 +1057,161 @@ fn emit_user_message(shared: &Shared, item: &Value, seen_user: bool) {
     let reply = question_reply(&text);
     if seen_user || reply.is_some() {
         let display = reply.unwrap_or(text);
-        update(shared, json!({
+        vec![json!({
             "sessionUpdate":"user_message_chunk",
             "content":{"type":"text","text":display},
             "inlineReply":seen_user,
-        }));
+        })]
     } else if !text.is_empty() {
-        chunk(shared, "user_message_chunk", &text);
+        vec![json!({"sessionUpdate":"user_message_chunk","content":{"type":"text","text":text}})]
+    } else {
+        Vec::new()
     }
 }
 
-fn emit_item(shared: &Shared, item: &Value, done: bool, streamed: bool) {
+fn emit_user_message(shared: &Shared, item: &Value, seen_user: bool) {
+    for value in user_message_updates(item, seen_user) {
+        update(shared, value);
+    }
+}
+
+fn item_to_updates(
+    item: &Value,
+    done: bool,
+    streamed: bool,
+    self_thread_id: Option<&str>,
+    parent_thread_id: Option<&str>,
+    out: &mut Vec<Value>,
+) {
     let kind = string(&item["type"]);
     match kind {
         "userMessage" => {
             if done {
-                emit_user_message(shared, item, false);
+                out.extend(user_message_updates(item, false));
             }
             return;
         }
         "agentMessage" | "plan" => {
             if done && !streamed {
-                chunk(shared, "agent_message_chunk", string(&item["text"]));
+                let text = string(&item["text"]);
+                if !text.is_empty() {
+                    out.push(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}));
+                }
             }
             return;
         }
         "reasoning" => {
             if done && !streamed {
                 for s in items(&item["summary"]) {
-                    chunk(shared, "agent_thought_chunk", string(s));
+                    let text = string(s);
+                    if !text.is_empty() {
+                        out.push(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}}));
+                    }
                 }
             }
             return;
+        }
+        "subAgentActivity" => {
+            if !done {
+                return;
+            }
+            let agent_thread_id = string(&item["agentThreadId"]);
+            if agent_thread_id.is_empty() || self_thread_id == Some(agent_thread_id) {
+                return;
+            }
+            let agent_path = string(&item["agentPath"]);
+            if parent_thread_id.is_some()
+                && (parent_thread_id == Some(agent_thread_id) || agent_path == "/root")
+            {
+                out.push(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": item["id"],
+                    "name": "send_message",
+                    "kind": "other",
+                    "status": "completed",
+                    "title": "向主智能体发送消息",
+                    "rawInput": {"agentPath": agent_path},
+                }));
+                return;
+            }
+            let activity_kind = string(&item["kind"]);
+            let (action, status) = match activity_kind {
+                "started" => ("started", "running"),
+                "interacted" => ("interacted", "running"),
+                "interrupted" => ("interrupted", "interrupted"),
+                "completed" => ("completed", "completed"),
+                _ => ("status", "completed"),
+            };
+            let timestamp_ms = item["completedAtMs"]
+                .as_u64()
+                .or_else(|| item["startedAtMs"].as_u64());
+            out.push(json!({
+                "sessionUpdate": "subagent_update",
+                "eventId": item["id"],
+                "subagentId": agent_thread_id,
+                "sessionId": agent_thread_id,
+                "action": action,
+                "status": status,
+                "name": path_leaf(agent_path).unwrap_or("子智能体"),
+                "path": (!agent_path.is_empty()).then_some(agent_path),
+                "model": item["model"].as_str().filter(|s| !s.is_empty()),
+                "effort": item["reasoningEffort"].as_str().filter(|s| !s.is_empty()),
+                "timestampMs": timestamp_ms,
+                "inspectable": true,
+            }));
+            return;
+        }
+        "collabAgentToolCall" => {
+            let receivers = items(&item["receiverThreadIds"]);
+            if !receivers.is_empty() {
+                let tool_name = string(&item["tool"]);
+                let action = match tool_name {
+                    "spawnAgent" => "started",
+                    "sendInput" | "sendMessage" | "followupTask" | "resumeAgent" => "interacted",
+                    "interruptAgent" => "interrupted",
+                    "closeAgent" => "completed",
+                    _ => "status",
+                };
+                let item_id = string(&item["id"]);
+                let item_failed = matches!(string(&item["status"]), "failed" | "declined");
+                let timestamp_ms = item["completedAtMs"]
+                    .as_u64()
+                    .or_else(|| item["startedAtMs"].as_u64());
+                for receiver in receivers {
+                    let tid = string(receiver);
+                    if tid.is_empty() || self_thread_id == Some(tid) {
+                        continue;
+                    }
+                    let state_obj = &item["agentsStates"][tid];
+                    let state_status = state_obj["status"].as_str().map(map_collab_status);
+                    let status = state_status.unwrap_or_else(|| {
+                        if item_failed {
+                            "failed"
+                        } else if !done {
+                            "running"
+                        } else if action == "interrupted" {
+                            "interrupted"
+                        } else {
+                            "completed"
+                        }
+                    });
+                    out.push(json!({
+                        "sessionUpdate": "subagent_update",
+                        "eventId": format!("{item_id}:{tid}"),
+                        "subagentId": tid,
+                        "sessionId": tid,
+                        "action": action,
+                        "status": status,
+                        "model": item["model"].as_str().filter(|s| !s.is_empty()),
+                        "effort": item["reasoningEffort"].as_str().filter(|s| !s.is_empty()),
+                        "prompt": item["prompt"].as_str().filter(|s| !s.is_empty()),
+                        "detail": state_obj["message"].as_str().filter(|s| !s.is_empty()),
+                        "timestampMs": timestamp_ms,
+                        "inspectable": true,
+                    }));
+                }
+                return;
+            }
         }
         _ => (),
     }
@@ -762,7 +1252,45 @@ fn emit_item(shared: &Shared, item: &Value, done: bool, streamed: bool) {
         "tool_call"
     });
     call["status"] = json!(status);
-    update(shared, call);
+    out.push(call);
+}
+
+fn emit_item(shared: &Shared, item: &Value, done: bool, streamed: bool) {
+    let self_thread_id = shared.session_id.lock().unwrap().clone();
+    if let Some(state) = shared.codex.as_ref() {
+        match string(&item["type"]) {
+            "subAgentActivity" => {
+                if let Some(tid) = item["agentThreadId"].as_str().filter(|s| !s.is_empty()) {
+                    if self_thread_id.as_deref() != Some(tid) {
+                        state.subagents.lock().unwrap().insert(tid.to_owned());
+                    }
+                }
+            }
+            "collabAgentToolCall" => {
+                let mut tracked = state.subagents.lock().unwrap();
+                for receiver in items(&item["receiverThreadIds"]) {
+                    if let Some(tid) = receiver.as_str().filter(|s| !s.is_empty()) {
+                        if self_thread_id.as_deref() != Some(tid) {
+                            tracked.insert(tid.to_owned());
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut updates = Vec::new();
+    item_to_updates(
+        item,
+        done,
+        streamed,
+        self_thread_id.as_deref(),
+        None,
+        &mut updates,
+    );
+    for value in updates {
+        update(shared, value);
+    }
 }
 
 fn question_options(value: &Value, strings: bool) -> Option<Vec<Value>> {
@@ -1238,6 +1766,59 @@ impl State {
             }
             return;
         }
+        if method == "thread/started" {
+            let t = &p["thread"];
+            if !t["source"]["subAgent"]["other"].is_string() {
+                let (parent_id, path, role, name) = thread_subagent_meta(t);
+                let known_parent = parent_id.as_deref().is_some_and(|pid| {
+                    thread.as_deref() == Some(pid) || self.subagents.lock().unwrap().contains(pid)
+                });
+                if known_parent {
+                    if let Some(child_id) = t["id"].as_str().filter(|s| !s.is_empty()) {
+                        self.subagents.lock().unwrap().insert(child_id.to_owned());
+                        let parent_subagent_id =
+                            parent_id.filter(|pid| thread.as_deref() != Some(pid.as_str()));
+                        update(
+                            shared,
+                            json!({
+                                "sessionUpdate": "subagent_update",
+                                "subagentId": child_id,
+                                "sessionId": child_id,
+                                "parentSubagentId": parent_subagent_id,
+                                "action": "metadata",
+                                "status": map_thread_status(&t["status"]),
+                                "name": name,
+                                "path": path,
+                                "role": role,
+                                "model": t["model"].as_str().filter(|s| !s.is_empty()),
+                                "effort": t["reasoningEffort"].as_str().filter(|s| !s.is_empty()),
+                                "timestampMs": sec_to_ms(&t["createdAt"]),
+                                "inspectable": true,
+                            }),
+                        );
+                    }
+                }
+            }
+            return;
+        }
+        if method == "thread/status/changed" {
+            if let Some(tid) = p["threadId"].as_str().filter(|s| !s.is_empty()) {
+                if !own && self.subagents.lock().unwrap().contains(tid) {
+                    update(
+                        shared,
+                        json!({
+                            "sessionUpdate": "subagent_update",
+                            "subagentId": tid,
+                            "sessionId": tid,
+                            "action": "status",
+                            "status": map_thread_status(&p["status"]),
+                            "inspectable": true,
+                        }),
+                    );
+                    return;
+                }
+            }
+        }
         if !own {
             return;
         }
@@ -1398,4 +1979,67 @@ fn question_reply_requires_a_complete_message() {
     ] {
         assert_eq!(question_reply(&text), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn maps_codex_subagent_activity_and_collab_calls() {
+    let activity = json!({
+        "type": "subAgentActivity",
+        "id": "call_1",
+        "kind": "started",
+        "agentThreadId": "child-1",
+        "agentPath": "/root/registry",
+        "model": "gpt-6.2-sol",
+        "reasoningEffort": "high",
+        "startedAtMs": 1700000000000u64,
+        "completedAtMs": 1700000000010u64,
+    });
+    let mut updates = Vec::new();
+    item_to_updates(&activity, false, false, Some("root-1"), None, &mut updates);
+    assert!(updates.is_empty());
+
+    item_to_updates(&activity, true, false, Some("root-1"), None, &mut updates);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["sessionUpdate"], "subagent_update");
+    assert_eq!(updates[0]["subagentId"], "child-1");
+    assert_eq!(updates[0]["name"], "registry");
+    assert_eq!(updates[0]["action"], "started");
+    assert_eq!(updates[0]["status"], "running");
+
+    // Inside child view, messaging back to /root becomes a regular tool row rather than a nested subagent.
+    let back_to_root = json!({
+        "type": "subAgentActivity",
+        "id": "call_2",
+        "kind": "interacted",
+        "agentThreadId": "root-1",
+        "agentPath": "/root",
+    });
+    let mut child_updates = Vec::new();
+    item_to_updates(&back_to_root, true, false, Some("child-1"), Some("root-1"), &mut child_updates);
+    assert_eq!(child_updates.len(), 1);
+    assert_eq!(child_updates[0]["sessionUpdate"], "tool_call_update");
+    assert_eq!(child_updates[0]["name"], "send_message");
+
+    // collabAgentToolCall maps receiverThreadIds into subagent_update.
+    let collab = json!({
+        "type": "collabAgentToolCall",
+        "id": "collab_1",
+        "tool": "spawnAgent",
+        "status": "completed",
+        "senderThreadId": "root-1",
+        "receiverThreadIds": ["child-2"],
+        "prompt": "Build UI",
+        "model": "gpt-6.2-sol",
+        "reasoningEffort": "high",
+        "agentsStates": { "child-2": { "status": "completed", "message": "Done" } },
+    });
+    let mut collab_updates = Vec::new();
+    item_to_updates(&collab, true, false, Some("root-1"), None, &mut collab_updates);
+    assert_eq!(collab_updates.len(), 1);
+    assert_eq!(collab_updates[0]["sessionUpdate"], "subagent_update");
+    assert_eq!(collab_updates[0]["subagentId"], "child-2");
+    assert_eq!(collab_updates[0]["action"], "started");
+    assert_eq!(collab_updates[0]["status"], "completed");
+    assert_eq!(collab_updates[0]["detail"], "Done");
 }

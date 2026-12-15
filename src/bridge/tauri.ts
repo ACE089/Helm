@@ -15,6 +15,7 @@ import type {
   GuardStatus,
   ImagePayload,
   LoadedSession,
+  LoadedSubagentSession,
   PermissionDecision,
   ProjectFileImage,
   ProviderPreview,
@@ -26,6 +27,7 @@ import type {
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
+  SubagentSummary,
   TerminalGitContext,
   TerminalPathEntry,
   TreeDiffFiles,
@@ -84,6 +86,16 @@ export function createTauriBridge(): Bridge {
     harnessModels: (harness) => invoke("harness_models", { harness }),
     harnessUsage: (harness) => invoke("harness_usage", { harness }),
     acpDeleteSessions: (harness, sessionIds) => invoke("acp_delete_sessions", { harness, sessionIds }),
+    listSubagents: (harness, sessionId, cwd, tabId) =>
+      invoke<SubagentSummary[]>("list_subagents", { harness, sessionId, cwd, tabId: tabId ?? null }),
+    loadSubagentSession: (harness, parentSessionId, subagentSessionId, cwd, tabId) =>
+      invoke<LoadedSubagentSession>("load_subagent_session", {
+        harness,
+        parentSessionId,
+        subagentSessionId,
+        cwd,
+        tabId: tabId ?? null,
+      }),
     initClaudeMode: (existingInstall) => invoke("init_claude_mode", { existingInstall }),
     setClaudeGuardEnabled: (enabled) => invoke("set_claude_guard_enabled", { enabled }),
     localClaudeBin: () => invoke("local_claude_bin"),

@@ -46,6 +46,11 @@ import {
   type UnifiedCheckpoint,
 } from "../review/store";
 import {
+  aggregateSessionTurnFiles,
+  filterActiveSessionTurns,
+  loadAggregatedSessionFileDiff,
+} from "../review/session-changes";
+import {
   extractChangedFiles,
   type ChangedFileSummary,
   type FileEditOperation,
@@ -1298,7 +1303,19 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     [activeTurnKey, sessionTurns],
   );
   const isHistoricalTurn = activeTurn !== null;
-  const showSessionEdits = !isHistoricalTurn && liveScope === "session";
+  const activeSessionTurns = useMemo(
+    () => filterActiveSessionTurns(sessionTurns, tab.chat.items),
+    [sessionTurns, tab.chat.items],
+  );
+  const sessionLedgerFiles = useMemo(
+    () => aggregateSessionTurnFiles(activeSessionTurns),
+    [activeSessionTurns],
+  );
+  const isSessionLedgerView =
+    !isHistoricalTurn && liveScope === "session" && !editGroupId && sessionLedgerFiles.length > 0;
+  const showSessionEdits =
+    !isHistoricalTurn && liveScope === "session" && !isSessionLedgerView;
+  const isTreeDiffView = isHistoricalTurn || isSessionLedgerView;
 
   const handleSelectLiveScope = useCallback(
     (next: LiveReviewScope) => {
@@ -1648,7 +1665,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   }, [snapshot]);
 
   const allScopeCount = snapshot?.totalChangedFiles ?? 0;
-  const sessionScopeCount = sessionFiles.length;
+  const sessionScopeCount =
+    sessionLedgerFiles.length > 0 ? sessionLedgerFiles.length : sessionFiles.length;
 
   useEffect(() => {
     if (userChoseScopeRef.current || activeTurnKey !== null) return;
@@ -1693,6 +1711,38 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       return [...byRepo.values()];
     }
 
+    if (isSessionLedgerView) {
+      const byRepo = new Map<string, { repo: RepoSummary; allFiles: UnifiedRepoFile[] }>();
+      for (const entry of sessionLedgerFiles) {
+        const key = normalizeReviewPath(entry.repoRelPath) || ".";
+        let group = byRepo.get(key);
+        if (!group) {
+          group = { repo: resolveRepo(entry.repoRelPath), allFiles: [] };
+          byRepo.set(key, group);
+        }
+        const fileChange: RepoFileChange = {
+          path: entry.path,
+          oldPath: entry.oldPath,
+          workspaceRelPath: entry.workspaceRelPath,
+          status: treeStatusToGitStatus(entry.status),
+          staged: false,
+          additions: entry.additions,
+          deletions: entry.deletions,
+          worktreeHash: liveHashByKey.get(`${entry.repoRelPath}::${entry.path}`) ?? null,
+        };
+        group.allFiles.push({
+          path: entry.path,
+          file: fileChange,
+          hasStaged: false,
+          additions: entry.additions,
+          deletions: entry.deletions,
+          loadDiff: () => loadAggregatedSessionFileDiff(entry),
+          loadDiffKey: `session::${sessionKey}::${entry.firstTurn.key}..${entry.lastTurn.key}::${entry.key}`,
+        });
+      }
+      return [...byRepo.values()];
+    }
+
     if (showSessionEdits) return [];
 
     const repos = snapshot?.repos ?? [];
@@ -1701,6 +1751,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       .map((repo) => ({ repo, allFiles: mergeRepoFiles(repo) }));
   }, [
     activeTurn,
+    isSessionLedgerView,
+    sessionLedgerFiles,
+    sessionKey,
     showSessionEdits,
     snapshot,
     onlyChangedRepos,
@@ -1734,7 +1787,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   }, [rawRepoGroups, normalizedQuery]);
 
   const activeFlatEntries = useMemo<FlatReviewEntry[] | null>(() => {
-    if (!isHistoricalTurn) return null;
+    if (!isTreeDiffView) return null;
     const out: FlatReviewEntry[] = [];
     for (const { repo, allFiles } of rawRepoGroups) {
       for (const item of allFiles) {
@@ -1756,7 +1809,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       }
     }
     return out;
-  }, [isHistoricalTurn, rawRepoGroups]);
+  }, [isTreeDiffView, rawRepoGroups]);
 
   const readSummary = useMemo(() => {
     const files: { workspaceRelPath: string; worktreeHash?: string | null }[] = [];
@@ -1788,7 +1841,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const filterEmptyMessage = activeTurn
     ? `第 ${activeTurn.turnIndex + 1} 轮快照无文件改动`
-    : undefined;
+    : isSessionLedgerView
+      ? "本会话暂无匹配的文件改动"
+      : undefined;
 
   const selectedTarget = useMemo<{
     repo: RepoSummary;
@@ -1798,7 +1853,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   } | null>(() => {
     if (!selected) return null;
 
-    if (isHistoricalTurn) {
+    if (isTreeDiffView) {
       for (const { repo, allFiles } of rawRepoGroups) {
         if (repo.relPath !== selected.repoRelPath) continue;
         const hit = allFiles.find((item) => item.path === selected.filePath);
@@ -1824,7 +1879,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       repo.unstaged.find((f) => f.path === selected.filePath) ??
       repo.staged.find((f) => f.path === selected.filePath);
     return fallback ? { repo, file: fallback } : null;
-  }, [isHistoricalTurn, rawRepoGroups, snapshot, selected]);
+  }, [isTreeDiffView, rawRepoGroups, snapshot, selected]);
 
   // Allow Escape to close the diff viewer when focus is not inside a text input.
   useEffect(() => {
@@ -2050,10 +2105,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const showSplitDiff = isWide && selectedTarget !== null;
   const isMultiRepo = repoEntries.length > 1;
 
-  // Repos that can be committed from the docked CommitBox (live views only).
+  // Repos that can be committed from the docked CommitBox (live working-tree view only).
   const dirtyRepoGroups = useMemo(
-    () => (isHistoricalTurn ? [] : rawRepoGroups.filter((group) => group.allFiles.length > 0)),
-    [isHistoricalTurn, rawRepoGroups],
+    () => (isTreeDiffView ? [] : rawRepoGroups.filter((group) => group.allFiles.length > 0)),
+    [isTreeDiffView, rawRepoGroups],
   );
   const commitGroup =
     dirtyRepoGroups.find((group) => group.repo.relPath === commitTargetRepo) ??
@@ -2164,7 +2219,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           </div>
         </button>
 
-        {!isHistoricalTurn && (
+        {!isTreeDiffView && (
           <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
@@ -2242,7 +2297,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         {trackedVisible.length > 0 && (
           <div>
             <div className="mb-1 flex items-center gap-2 px-2 py-0.5">
-              {!isHistoricalTurn && (
+              {!isTreeDiffView && (
                 <ReviewCheckbox
                   checked={allTrackedChecked}
                   indeterminate={someTrackedChecked && !allTrackedChecked}
@@ -2254,7 +2309,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 />
               )}
               <span className="text-ui-xs font-medium tabular-nums text-muted">
-                {isHistoricalTurn
+                {isTreeDiffView
                   ? `变更文件 (${trackedAll.length})`
                   : `变更文件（已选 ${checkedTrackedCount}/${trackedAll.length}）`}
               </span>
@@ -2266,7 +2321,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         {untrackedVisible.length > 0 && (
           <div className={trackedVisible.length > 0 ? "mt-2 border-t border-line pt-2" : ""}>
             <div className="mb-1 flex items-center gap-2 px-2 py-0.5">
-              {!isHistoricalTurn && (
+              {!isTreeDiffView && (
                 <ReviewCheckbox
                   checked={allUntrackedChecked}
                   indeterminate={someUntrackedChecked && !allUntrackedChecked}
@@ -2317,7 +2372,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         const expanded = !isWide && inlineExpanded[fileKey] === true;
         return (
           <FileChangeRow
-            key={JSON.stringify([tab.id, activeTurn?.key ?? liveScope, item.path])}
+            key={JSON.stringify([tab.id, activeTurn?.key ?? liveScope, repo.relPath, item.path])}
             item={item}
             isWide={isWide}
             focused={focused?.repoRelPath === repo.relPath && focused?.filePath === item.path}
@@ -2329,7 +2384,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             checked={isFileChecked(repo.relPath, item.path)}
             readStatus={readStatus}
             latestTurn={latestTurn}
-            readOnly={isHistoricalTurn}
+            readOnly={isTreeDiffView}
             onActivate={() => handleActivateFile(repo, item)}
             onOpenDiff={() => {
               setCommitTargetRepo(repo.relPath);
@@ -2350,7 +2405,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 sessionKey={sessionKey}
                 loadDiff={item.loadDiff}
                 loadDiffKey={item.loadDiffKey}
-                readOnlySnapshot={isHistoricalTurn}
+                readOnlySnapshot={isTreeDiffView}
                 onOpenFullDiff={() => handleOpenDiff(repo, item.file)}
                 onJumpToFile={(line) => handleJumpToWorkspaceFile(wsPath, line)}
                 onJumpToTurn={handleJumpToTurn}
@@ -2607,7 +2662,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             )}
           </div>
 
-          {!isHistoricalTurn && (snapshot?.repos.length ?? 0) > 1 && (
+          {!isTreeDiffView && (snapshot?.repos.length ?? 0) > 1 && (
             <button
               type="button"
               onClick={() => setOnlyChangedRepos((v) => !v)}
@@ -2635,12 +2690,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <IconGitBranch size={20} className="text-subtle" />
             <span className="text-ui text-muted">请先选择工作区文件夹</span>
           </div>
-        ) : snapshotError && !isHistoricalTurn ? (
+        ) : snapshotError && !isTreeDiffView ? (
           <div className="m-1 flex items-start gap-2 rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
             <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
             <span className="min-w-0 break-words">扫描仓库失败：{snapshotError}</span>
           </div>
-        ) : !snapshot && !isHistoricalTurn ? (
+        ) : !snapshot && !isTreeDiffView ? (
           <div className="flex h-32 items-center justify-center gap-2 text-ui-sm text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
             <span>正在扫描工作区仓库…</span>
@@ -2708,8 +2763,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         )}
       </div>
 
-      {/* Docked CommitBox (live views only) */}
-      {!isHistoricalTurn && renderCommitBox()}
+      {/* Docked CommitBox (live working-tree views only) */}
+      {!isTreeDiffView && renderCommitBox()}
     </div>
   );
 
@@ -2727,6 +2782,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       active ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
     }`;
 
+  const isSessionTabSelected = !isHistoricalTurn && liveScope === "session" && !editGroupId;
   const showRepoSearch = !showSessionEdits && reviewViewMode === "repo";
   const showReadProgress =
     !activeTurn && !showSessionEdits && reviewViewMode === "repo" && readSummary.totalCount > 0;
@@ -2867,10 +2923,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <button
               type="button"
               role="tab"
-              aria-selected={showSessionEdits && !editGroupId}
+              aria-selected={isSessionTabSelected}
               onClick={() => handleSelectLiveScope("session")}
-              title="查看本会话工具记录的文件编辑"
-              className={segTabClass(showSessionEdits && !editGroupId)}
+              title="查看本会话修改过的文件（含命令与子智能体改动）"
+              className={segTabClass(isSessionTabSelected)}
             >
               <span className="whitespace-nowrap">本会话</span>
               {sessionScopeCount > 0 && (
@@ -3015,7 +3071,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           cwd={tab.cwd}
           snapshot={snapshot}
           refreshing={refreshing}
-          snapshotError={isHistoricalTurn ? null : snapshotError}
+          snapshotError={isTreeDiffView ? null : snapshotError}
           onRefresh={refreshGit}
           onJumpToFile={(workspaceRelPath, line) =>
             handleJumpToWorkspaceFile(workspaceRelPath, line)
@@ -3028,7 +3084,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           emptyMessage={filterEmptyMessage}
           sessionKey={sessionKey}
           tabId={tab.id}
-          readOnlySnapshot={isHistoricalTurn}
+          readOnlySnapshot={isTreeDiffView}
           onJumpToTurn={handleJumpToTurn}
         />
       ) : isWide ? (
@@ -3050,7 +3106,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 sessionKey={sessionKey}
                 loadDiff={selectedTarget.loadDiff}
                 loadDiffKey={selectedTarget.loadDiffKey}
-                readOnlySnapshot={isHistoricalTurn}
+                readOnlySnapshot={isTreeDiffView}
                 onJumpToTurn={handleJumpToTurn}
               />
             </div>
@@ -3074,7 +3130,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           sessionKey={sessionKey}
           loadDiff={selectedTarget.loadDiff}
           loadDiffKey={selectedTarget.loadDiffKey}
-          readOnlySnapshot={isHistoricalTurn}
+          readOnlySnapshot={isTreeDiffView}
           onJumpToTurn={handleJumpToTurn}
         />
       ) : (

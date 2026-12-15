@@ -21,6 +21,7 @@ import type {
   GitSyncResult,
   GuardStatus,
   InitResponse,
+  LoadedSubagentSession,
   PermissionDecision,
   ProviderProfile,
   ProviderProfileInput,
@@ -31,6 +32,7 @@ import type {
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
+  SubagentSummary,
   TreeDiffFile,
   TreeDiffFiles,
   TreeFileDiff,
@@ -2499,6 +2501,85 @@ export function createMockBridge(scenario: string): Bridge {
       acpSessions = acpSessions.filter((session) => !ids.includes(session.sessionId));
       for (const id of ids) acpHistories.delete(id);
       return before - acpSessions.length;
+    },
+    listSubagents: async (harness, sessionId): Promise<SubagentSummary[]> => {
+      if (!sessionId || harness === "pi") return [];
+      const now = Date.now();
+      return [
+        {
+          id: `${sessionId}-sub-backend`,
+          sessionId: `${sessionId}-sub-backend`,
+          name: "Backend",
+          path: "/root/backend",
+          role: "developer",
+          model: harness === "codex" ? "gpt-6.2-sol" : "claude-sonnet-4-6",
+          effort: "high",
+          status: "completed",
+          createdAtMs: now - 180_000,
+          updatedAtMs: now - 57_000,
+          prompt: "检查子代理注册表与状态同步逻辑，确认边界条件无遗漏。",
+          inspectable: true,
+        },
+        {
+          id: `${sessionId}-sub-docs`,
+          sessionId: `${sessionId}-sub-docs`,
+          name: "Docs",
+          path: "/root/docs",
+          role: "reviewer",
+          model: harness === "codex" ? "gpt-6.2-sol" : "claude-haiku-4-5",
+          effort: "medium",
+          status: "completed",
+          createdAtMs: now - 120_000,
+          updatedAtMs: now - 30_000,
+          prompt: "补充插件能力说明与前端使用说明。",
+          inspectable: true,
+        },
+      ];
+    },
+    loadSubagentSession: async (harness, _parentSessionId, subagentSessionId): Promise<LoadedSubagentSession> => {
+      const isDocs = subagentSessionId.endsWith("-sub-docs");
+      return {
+        protocol: "acp",
+        subagentId: subagentSessionId,
+        sessionId: subagentSessionId,
+        name: isDocs ? "Docs" : "Backend",
+        path: isDocs ? "/root/docs" : "/root/backend",
+        role: isDocs ? "reviewer" : "developer",
+        model: harness === "codex" ? "gpt-6.2-sol" : "claude-sonnet-4-6",
+        effort: isDocs ? "medium" : "high",
+        status: "completed",
+        durationMs: isDocs ? 45_000 : 123_000,
+        updates: [
+          {
+            sessionUpdate: "user_message_chunk",
+            content: {
+              type: "text",
+              text: isDocs
+                ? "请检查并补充插件 capability 文档。"
+                : "请检查子代理任务状态聚合与只读加载逻辑，并返回关键结论。",
+            },
+          },
+          {
+            sessionUpdate: "tool_call_update",
+            toolCallId: `${subagentSessionId}-read-1`,
+            name: "read_file",
+            kind: "read",
+            status: "completed",
+            title: isDocs ? "读取 docs/harness-plugins.md" : "读取 src/chat/subagents.ts",
+            rawInput: { path: isDocs ? "docs/harness-plugins.md" : "src/chat/subagents.ts" },
+          },
+          {
+            sessionUpdate: "agent_message_chunk",
+            content: {
+              type: "text",
+              text: isDocs
+                ? "已核对文档并更新插件 `chat.subagents` 说明。"
+                : "已完成检查：\n\n1. 只读会话加载路径不会向主会话或子代理发送新提示；\n2. 生命周期事件按 `eventId` 去重，列表按活跃与已结束分组。",
+            },
+          },
+        ],
+        claudeLines: [],
+      };
     },
     harnessUsage: async harness => harness === "codex" ? { groups: [{ name: "Codex", description: null, buckets: [
       { id: "codex-primary", name: "5 小时额度", window: "5h", remainingFraction: 0.8, resetTime: String(Math.floor(Date.now() / 1000) + 3600) },

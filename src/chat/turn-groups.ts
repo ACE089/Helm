@@ -1,4 +1,5 @@
 import { isInterruptedUserText } from "./reducer";
+import { isSubagentToolName } from "./subagents";
 import type { Block, Item } from "./types";
 
 export type UserItem = Extract<Item, { kind: "user" }>;
@@ -28,6 +29,7 @@ export interface AssistantTurnGroup {
   finalTextBlocks: FinalTextStep[];
   toolCount: number;
   thinkingDurationMs: number;
+  subagentIds: string[];
   isLive: boolean;
   isInterrupted: boolean;
   isSingleThinking: boolean;
@@ -43,26 +45,48 @@ export function acpForkItemId(group: AssistantTurnGroup): string | null {
 
 export type ProcessPart =
   | { kind: "text"; step: FinalTextStep; start: number }
+  | { kind: "subagent_group"; subagentId: string; start: number; steps: ProcessStep[] }
   | { kind: "details"; steps: ProcessStep[]; start: number; tools: number; thoughts: number };
+
+function stepSubagentId(block: Block): string | null {
+  if (block.kind === "subagent") return block.subagentId;
+  if (block.kind === "tool" && isSubagentToolName(block.name)) return block.id;
+  return null;
+}
 
 export function processParts(steps: readonly ProcessStep[]): ProcessPart[] {
   const parts: ProcessPart[] = [];
-  let current: Extract<ProcessPart, { kind: "details" }> | null = null;
+  let currentDetails: Extract<ProcessPart, { kind: "details" }> | null = null;
+  let currentSubagent: Extract<ProcessPart, { kind: "subagent_group" }> | null = null;
   for (let index = 0; index < steps.length; index += 1) {
     const step = steps[index];
     const block = step.block;
     if (block.kind === "text") {
       if (!block.text.trim()) continue;
-      current = null;
+      currentDetails = null;
+      currentSubagent = null;
       parts.push({ kind: "text", step: step as FinalTextStep, start: index });
-    } else if (block.kind === "tool" || block.kind === "thinking") {
-      if (!current) {
-        current = { kind: "details", steps: [], start: index, tools: 0, thoughts: 0 };
-        parts.push(current);
+      continue;
+    }
+    const subId = stepSubagentId(block);
+    if (subId) {
+      currentDetails = null;
+      if (!currentSubagent || currentSubagent.subagentId !== subId) {
+        currentSubagent = { kind: "subagent_group", subagentId: subId, start: index, steps: [] };
+        parts.push(currentSubagent);
       }
-      current.steps.push(step);
-      if (block.kind === "tool") current.tools += 1;
-      else current.thoughts += 1;
+      currentSubagent.steps.push(step);
+      continue;
+    }
+    if (block.kind === "tool" || block.kind === "thinking") {
+      currentSubagent = null;
+      if (!currentDetails) {
+        currentDetails = { kind: "details", steps: [], start: index, tools: 0, thoughts: 0 };
+        parts.push(currentDetails);
+      }
+      currentDetails.steps.push(step);
+      if (block.kind === "tool") currentDetails.tools += 1;
+      else currentDetails.thoughts += 1;
     }
   }
   return parts;
@@ -79,6 +103,7 @@ function buildAssistantTurnGroup(
   isLive: boolean,
 ): AssistantTurnGroup {
   const flatBlocks: ProcessStep[] = [];
+  const subagentIdSet = new Set<string>();
   let toolCount = 0;
   let thinkingDurationMs = 0;
 
@@ -88,6 +113,8 @@ function buildAssistantTurnGroup(
     for (let blockIdx = 0; blockIdx < assistant.blocks.length; blockIdx += 1) {
       const block = assistant.blocks[blockIdx];
       if (block.kind === "other") continue;
+      const subId = stepSubagentId(block);
+      if (subId) subagentIdSet.add(subId);
       if (block.kind === "tool") toolCount += 1;
       if (block.kind === "thinking" && typeof block.durationMs === "number") {
         thinkingDurationMs += block.durationMs;
@@ -108,7 +135,7 @@ function buildAssistantTurnGroup(
   let lastProcessIdx = -1;
   for (let i = flatBlocks.length - 1; i >= 0; i -= 1) {
     const kind = flatBlocks[i].block.kind;
-    if (kind === "tool" || kind === "thinking") {
+    if (kind === "tool" || kind === "thinking" || kind === "subagent") {
       lastProcessIdx = i;
       break;
     }
@@ -131,6 +158,7 @@ function buildAssistantTurnGroup(
 
   const id = assistants[0]?.id ?? turnEnd?.id ?? "turn-empty";
   const lastAssistant = assistants.length > 0 ? assistants[assistants.length - 1] : null;
+  const subagentIds = [...subagentIdSet];
 
   return {
     kind: "assistant_turn",
@@ -141,9 +169,13 @@ function buildAssistantTurnGroup(
     finalTextBlocks,
     toolCount,
     thinkingDurationMs,
+    subagentIds,
     isLive,
     isInterrupted: Boolean(turnEnd?.interrupted),
-    isSingleThinking: processSteps.length === 1 && processSteps[0].block.kind === "thinking",
+    isSingleThinking:
+      processSteps.length === 1 &&
+      processSteps[0].block.kind === "thinking" &&
+      subagentIds.length === 0,
     lastAssistant,
   };
 }

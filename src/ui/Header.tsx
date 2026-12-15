@@ -3,7 +3,11 @@ import { useRef, useState, useMemo } from "react";
 import type { TabState } from "../app-store";
 import { useApp } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
+import { resolveSessionKey, useReviewStore, type TurnRecord } from "../review/store";
+import { aggregateSessionTurnFiles, filterActiveSessionTurns } from "../review/session-changes";
 import { extractChangedFiles } from "./ChangesDrawer";
+
+const EMPTY_TURNS: TurnRecord[] = [];
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { IconChevronRight, IconGitBranch, IconPanelRight, IconSidebar } from "./Icons";
 import { isImeComposing } from "./ime";
@@ -81,7 +85,8 @@ export function Header({ tab }: { tab: TabState }) {
 
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(tab.harness));
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
-  const sessionKey = tab.chat.sessionId ?? tab.id;
+  const sessionKey = resolveSessionKey(tab);
+  const sessionTurns = useReviewStore((state) => state.turnsBySession[sessionKey]) ?? EMPTY_TURNS;
   const alias = sessionAliases[sessionKey];
   const title =
     alias ??
@@ -95,10 +100,12 @@ export function Header({ tab }: { tab: TabState }) {
     sideChat?.threads.some(
       (thread) => thread.chat.status === "running" || thread.chat.status === "starting",
     ) ?? false;
-  const changedCount = useMemo(
-    () => extractChangedFiles(tab.chat.items, tab.cwd).length,
-    [tab.chat.items, tab.cwd],
-  );
+  const changedCount = useMemo(() => {
+    const ledgerCount = aggregateSessionTurnFiles(
+      filterActiveSessionTurns(sessionTurns, tab.chat.items),
+    ).length;
+    return ledgerCount > 0 ? ledgerCount : extractChangedFiles(tab.chat.items, tab.cwd).length;
+  }, [sessionTurns, tab.chat.items, tab.cwd]);
   const space = worktreeSpaces.find((s) => s.path === tab.cwd);
   const projectLabel = space
     ? (space.parentCwd.split("/").filter(Boolean).pop() ?? space.parentCwd)

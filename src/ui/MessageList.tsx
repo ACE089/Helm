@@ -6,6 +6,7 @@ import { INTERRUPTED_TURN_LABEL } from "../chat/reducer";
 import { hasCapability } from "../harness";
 import { confirmCodexRevert } from "../codex";
 import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, type ProcessPart, type ProcessStep } from "../chat/turn-groups";
+import { type SubagentRecord } from "../chat/subagents";
 import { navigationTurns } from "../chat/turn-navigation";
 import type { Block, Item, UserImage } from "../chat/types";
 import { formatSeconds, formatTokens } from "../format";
@@ -25,14 +26,26 @@ import {
 } from "./Icons";
 import { isImeComposing } from "./ime";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
+import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ToolRow } from "./ToolRow";
 import { TurnNavigation } from "./TurnNavigation";
 import { extractChangedFiles } from "./ChangesDrawer";
 import { ChatChangesCard } from "./ChatChangesCard";
+import {
+  matchTurnForAssistantGroup,
+  resolveSessionKey,
+  useReviewStore,
+  type TurnRecord,
+} from "../review/store";
+import {
+  isReadOnlyAssistantTurn,
+  turnFilesToChangedSummaries,
+} from "../review/session-changes";
 import { useNow } from "./use-now";
 import { WelcomeGreeting } from "./WelcomeGreeting";
 
 const BOTTOM_THRESHOLD_PX = 80;
+const EMPTY_REVIEW_TURNS: TurnRecord[] = [];
 const tabScrollMemory = new Map<string, { scrollTop: number; atBottom: boolean }>();
 
 function escapeAttrValue(value: string): string {
@@ -67,7 +80,7 @@ function formatAssistantTimestamp(ts?: number): string | null {
   return `${month}-${day} ${clock}`;
 }
 
-function CopyButton({ text, title = "复制" }: { text: string; title?: string }) {
+export function CopyButton({ text, title = "复制" }: { text: string; title?: string }) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -116,7 +129,7 @@ function toolActivityLabel(name: string): string {
   }
   if (name === "Grep" || name === "Glob") return "正在搜索代码";
   if (name === "Bash") return "正在执行命令";
-  if (name === "Agent" || name === "Task") return "正在运行子任务";
+  if (name === "Agent" || name === "Task" || name === "invoke_subagent" || name === "task") return "正在运行子智能体";
   if (name === "WebFetch" || name === "WebSearch") return "正在检索网络";
   return `正在调用工具 · ${name}`;
 }
@@ -164,6 +177,16 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
 
   for (let i = allBlocks.length - 1; i >= 0; i -= 1) {
     const block = allBlocks[i];
+    if (block.kind === "subagent") {
+      const sub = tab.chat.subagents?.[block.subagentId];
+      const active =
+        sub !== undefined
+          ? sub.status === "running"
+          : block.action === "started" || block.action === "interacted";
+      if (active) {
+        return { label: "正在运行子智能体", tone: "active" };
+      }
+    }
     if (block.kind === "tool" && (block.status === "streaming" || block.status === "running")) {
       return { label: toolActivityLabel(block.name), tone: "active" };
     }
@@ -179,6 +202,10 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
   const latest = allBlocks[allBlocks.length - 1];
   if (latest && latest.kind === "text" && latest.text.length > 0) {
     return { label: "正在回复", tone: "active" };
+  }
+
+  if (Object.values(tab.chat.subagents ?? {}).some((s) => s.status === "running")) {
+    return { label: "正在运行子智能体", tone: "active" };
   }
 
   const hasAnyTool = allBlocks.some((block) => block.kind === "tool");
@@ -342,14 +369,23 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
 
   const turns = useMemo(() => navigationTurns(displayEntries), [displayEntries]);
 
+  const sessionKey = resolveSessionKey(tab);
   const entriesWithMeta = useMemo(() => {
     let currentTurnIndex = -1;
+    let currentUser: { id: string; text: string } | null = null;
     return displayEntries.map((entry) => {
       if (entry.kind === "notice" || (entry.kind === "user" && entry.item.inlineReply)) {
-        return { entry, turnIndex: null };
+        return { entry, turnIndex: null, turnUser: null };
       }
-      if (entry.kind === "user") currentTurnIndex += 1;
-      return { entry, turnIndex: currentTurnIndex >= 0 ? currentTurnIndex : null };
+      if (entry.kind === "user") {
+        currentTurnIndex += 1;
+        currentUser = { id: entry.item.id, text: entry.item.text };
+      }
+      return {
+        entry,
+        turnIndex: currentTurnIndex >= 0 ? currentTurnIndex : null,
+        turnUser: currentTurnIndex >= 0 ? currentUser : null,
+      };
     });
   }, [displayEntries]);
 
@@ -517,7 +553,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             </div>
           ) : (
             <div className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
-              {entriesWithMeta.map(({ entry, turnIndex }) => {
+              {entriesWithMeta.map(({ entry, turnIndex, turnUser }) => {
                 if (entry.kind === "user") {
                   const isHighlighted = Boolean(
                     highlightedAnchor &&
@@ -552,8 +588,10 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     key={entry.id}
                     group={entry}
                     turnIndex={turnIndex}
+                    turnUser={turnUser}
                     highlighted={isHighlighted}
                     tabId={tab.id}
+                    sessionKey={sessionKey}
                     cwd={tab.cwd}
                     allowFork={tab.harness === "claude" || Boolean(acpForkTargetId) || (hasCapability(tab.harness, "session.fork") && entry.id === lastForkTurnId)}
                     acpFork={tab.harness !== "claude"}
@@ -563,6 +601,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     isLatestCompletedTurn={entry.id === lastCompletedTurnId}
                     turnActivity={entry.isLive ? turnActivity : null}
                     turnStartedAt={turnStartedAt}
+                    subagents={entry.subagentIds.length > 0 || entry.isLive ? tab.chat.subagents : undefined}
                   />
                 );
               })}
@@ -875,6 +914,7 @@ function hasSubstantiveOutput(group: AssistantTurnGroup): boolean {
   return (
     group.finalTextBlocks.length > 0 ||
     group.toolCount > 0 ||
+    group.subagentIds.length > 0 ||
     group.processSteps.some((step) => step.block.kind === "text")
   );
 }
@@ -906,14 +946,19 @@ function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
   if (group.toolCount > 0) {
     return `已执行 ${group.toolCount} 个步骤`;
   }
+  if (group.subagentIds.length > 0) {
+    return `已调用 ${group.subagentIds.length} 个子智能体`;
+  }
   return "思考过程";
 }
 
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
   turnIndex,
+  turnUser,
   highlighted,
   tabId,
+  sessionKey,
   cwd,
   allowFork,
   acpFork,
@@ -923,11 +968,14 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   isLatestCompletedTurn,
   turnActivity,
   turnStartedAt,
+  subagents,
 }: {
   group: AssistantTurnGroup;
   turnIndex: number | null;
+  turnUser: { id: string; text: string } | null;
   highlighted: boolean;
   tabId: string;
+  sessionKey: string;
   cwd: string;
   allowFork: boolean;
   acpFork: boolean;
@@ -937,9 +985,11 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   isLatestCompletedTurn: boolean;
   turnActivity: TurnActivity | null;
   turnStartedAt: number;
+  subagents?: Record<string, SubagentRecord>;
 }) {
   const { forkFromMessage, forkAcpSession } = useApp.getState();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
+  const sessionTurns = useReviewStore((s) => s.turnsBySession[sessionKey]) ?? EMPTY_REVIEW_TURNS;
   const isAnyForking = forkingTarget !== null;
   const isThisForking = acpFork
     ? acpForkTargetId !== null
@@ -970,9 +1020,34 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       .join("\n\n");
   }, [group.finalTextBlocks, group.assistants]);
 
-  const turnChangedFiles = useMemo(
+  const toolChangedFiles = useMemo(
     () => extractChangedFiles(group.assistants, cwd),
     [group.assistants, cwd],
+  );
+  const matchedLedgerTurn = useMemo(() => {
+    if (
+      toolChangedFiles.length > 0 ||
+      group.isLive ||
+      sessionTurns.length === 0 ||
+      isReadOnlyAssistantTurn(group.assistants)
+    ) {
+      return null;
+    }
+    const matched = matchTurnForAssistantGroup(sessionTurns, {
+      userItemId: turnUser?.id ?? null,
+      turnIndex,
+      promptText: turnUser?.text ?? null,
+    });
+    return matched && matched.status === "done" && matched.files.length > 0 ? matched : null;
+  }, [toolChangedFiles.length, group.isLive, group.assistants, sessionTurns, turnUser, turnIndex]);
+  const turnChangedFiles = useMemo(
+    () =>
+      toolChangedFiles.length > 0
+        ? toolChangedFiles
+        : matchedLedgerTurn
+          ? turnFilesToChangedSummaries(matchedLedgerTurn, cwd)
+          : [],
+    [toolChangedFiles, matchedLedgerTurn, cwd],
   );
 
   const isInterrupted = group.isInterrupted;
@@ -1054,13 +1129,33 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
         )
       )}
 
-      {showingProcessBody && (
+      {showingProcessBody ? (
         singleThinkingStep ? (
           <div className="mb-3 flex flex-col">
             <ThinkingBody block={singleThinkingStep.block} caret={singleThinkingStep.isStreamLive} />
           </div>
         ) : (
-          <ProcessTimeline steps={group.processSteps} tabId={tabId} live={group.isLive} />
+          <ProcessTimeline
+            steps={group.processSteps}
+            tabId={tabId}
+            live={group.isLive}
+            subagents={subagents}
+          />
+        )
+      ) : (
+        group.subagentIds.length > 0 && (
+          <div className="mb-2 mt-1.5 flex min-w-0 flex-col gap-1">
+            {group.subagentIds.map((subId) => (
+              <SubagentActivityCard
+                key={subId}
+                subagentId={subId}
+                record={subagents?.[subId]}
+                tabId={tabId}
+                compact
+                defaultOpen={false}
+              />
+            ))}
+          </div>
         )
       )}
 
@@ -1102,6 +1197,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
           files={turnChangedFiles}
           tabId={tabId}
           editGroupId={group.id}
+          turnKey={matchedLedgerTurn?.key}
           turnIndex={turnIndex}
         />
       )}
@@ -1242,7 +1338,19 @@ const ProcessDetails = memo(function ProcessDetails({
   );
 });
 
-function ProcessTimeline({ steps, tabId, live }: { steps: readonly ProcessStep[]; tabId: string; live: boolean }) {
+export function ProcessTimeline({
+  steps,
+  tabId,
+  live,
+  subagents,
+  onInspectSubagent,
+}: {
+  steps: readonly ProcessStep[];
+  tabId: string;
+  live: boolean;
+  subagents?: Record<string, SubagentRecord>;
+  onInspectSubagent?: (subagentId: string) => void;
+}) {
   const parts = useMemo(() => processParts(steps), [steps]);
   return (
     <div className="mb-3 mt-1.5 flex min-w-0 flex-col gap-2.5">
@@ -1257,6 +1365,19 @@ function ProcessTimeline({ steps, tabId, live }: { steps: readonly ProcessStep[]
             >
               <Markdown text={part.step.block.text} />
             </div>
+          );
+        }
+        if (part.kind === "subagent_group") {
+          return (
+            <SubagentActivityCard
+              key={`${part.subagentId}-${part.start}`}
+              subagentId={part.subagentId}
+              steps={part.steps}
+              record={subagents?.[part.subagentId]}
+              tabId={tabId}
+              defaultOpen={live || part.steps.length <= 8}
+              onInspect={onInspectSubagent}
+            />
           );
         }
         return (

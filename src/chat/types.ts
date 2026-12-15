@@ -1,7 +1,8 @@
-import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, UiMode } from "../bridge/types";
+import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
 import type { ShellTask } from "./shell-tasks";
+import type { SubagentEventKind, SubagentRecord } from "./subagents";
 
 export type ToolStatus = "streaming" | "running" | "done" | "error" | "denied" | "interrupted";
 
@@ -27,6 +28,19 @@ export type Block =
       result?: { text: string; isError: boolean };
       childCount: number;
       subagentLog?: SubagentEntry[];
+    }
+  | {
+      kind: "subagent";
+      id: string;
+      subagentId: string;
+      action: SubagentEventKind;
+      name: string;
+      path?: string;
+      role?: string;
+      model?: string;
+      effort?: string;
+      detail?: string;
+      timestampMs?: number;
     };
 
 export interface UserImage extends ImagePayload {
@@ -117,6 +131,7 @@ export interface ChatState {
   acp?: AcpChatState;
   items: Item[];
   shellTasks: ShellTask[];
+  subagents?: Record<string, SubagentRecord>;
   status: ChatStatus;
   sessionId?: string;
   cwd?: string;
@@ -142,7 +157,7 @@ export interface AcpChatState {
   agentName?: string;
   agentVersion?: string;
   title?: string;
-  replay?: { baseCount: number; items: Item[] };
+  replay?: { baseCount: number; items: Item[]; subagents?: Record<string, SubagentRecord> };
   optionalQuestions?: PermissionRequest[];
 }
 
@@ -164,4 +179,5 @@ export type LocalAction =
   | { kind: "local_mode"; mode: UiMode }
   | { kind: "local_auth"; authRequired: boolean }
   | { kind: "local_interrupt"; active?: boolean }
-  | { kind: "local_rewind"; beforeItemId: string; sessionId?: string };
+  | { kind: "local_rewind"; beforeItemId: string; sessionId?: string }
+  | { kind: "local_subagents_sync"; summaries: SubagentSummary[] };

@@ -1,0 +1,446 @@
+import type { SubagentSummary } from "../bridge/types";
+import type { Item } from "./types";
+
+export type SubagentStatus = "running" | "completed" | "interrupted" | "failed";
+
+export type SubagentLifecycleKind =
+  | "started"
+  | "interacted"
+  | "interrupted"
+  | "completed"
+  | "failed";
+
+export type SubagentEventKind = SubagentLifecycleKind | "status" | "metadata";
+
+export interface SubagentTimelineEvent {
+  id: string;
+  kind: SubagentLifecycleKind;
+  label?: string;
+  detail?: string;
+  timestampMs?: number;
+}
+
+export interface SubagentRecord {
+  id: string;
+  sessionId?: string;
+  parentSubagentId?: string;
+  toolUseId?: string;
+  name: string;
+  path?: string;
+  role?: string;
+  model?: string;
+  effort?: string;
+  status: SubagentStatus;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+  prompt?: string;
+  summary?: string;
+  inspectable: boolean;
+  events: SubagentTimelineEvent[];
+  liveItems?: Item[];
+  liveSeq?: number;
+}
+
+export const SUBAGENT_TOOL_NAMES = new Set([
+  "Agent",
+  "Task",
+  "invoke_subagent",
+  "task",
+]);
+
+export function isSubagentToolName(name: string): boolean {
+  return SUBAGENT_TOOL_NAMES.has(name);
+}
+
+export function isSubagentLifecycleAction(
+  action: SubagentEventKind,
+): action is SubagentLifecycleKind {
+  return (
+    action === "started" ||
+    action === "interacted" ||
+    action === "interrupted" ||
+    action === "completed" ||
+    action === "failed"
+  );
+}
+
+export function normalizeSubagentStatus(
+  raw: unknown,
+  fallback: SubagentStatus = "completed",
+): SubagentStatus {
+  switch (raw) {
+    case "running":
+    case "pendingInit":
+    case "in_progress":
+    case "streaming":
+    case "pending":
+    case "active":
+      return "running";
+    case "interrupted":
+    case "cancelled":
+    case "canceled":
+    case "stopped":
+      return "interrupted";
+    case "failed":
+    case "error":
+    case "errored":
+    case "denied":
+    case "notFound":
+    case "systemError":
+      return "failed";
+    case "completed":
+    case "done":
+      return "completed";
+    default:
+      return fallback;
+  }
+}
+
+function pathLeaf(path?: string): string | undefined {
+  if (!path) return undefined;
+  const trimmed = path.trim().replace(/\/+$/, "");
+  if (!trimmed) return undefined;
+  const idx = trimmed.lastIndexOf("/");
+  const leaf = idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
+  return leaf || undefined;
+}
+
+function isGenericSubagentName(
+  name: string,
+  pathA?: string,
+  pathB?: string,
+  toolUseId?: string,
+): boolean {
+  const clean = name.trim();
+  if (!clean) return true;
+  if (clean === "子智能体" || clean === "子代理" || isSubagentToolName(clean)) {
+    return true;
+  }
+  if (toolUseId && clean === toolUseId) return true;
+  if (/^Agent\s+[a-z0-9_-]{4,}$/i.test(clean)) return true;
+  const leafA = pathLeaf(pathA);
+  const leafB = pathLeaf(pathB);
+  if (leafA && clean === leafA) return true;
+  if (leafB && clean === leafB) return true;
+  return false;
+}
+
+function pickPreferredName(
+  existingName: string | undefined,
+  existingPath: string | undefined,
+  incomingName: string | undefined,
+  incomingPath: string | undefined,
+  toolUseId?: string,
+): string {
+  const nextClean = incomingName?.trim();
+  const prevClean = existingName?.trim();
+  if (!prevClean) {
+    return nextClean || pathLeaf(incomingPath) || "子智能体";
+  }
+  if (!nextClean) return prevClean;
+
+  const prevGeneric = isGenericSubagentName(prevClean, existingPath, incomingPath, toolUseId);
+  const nextGeneric = isGenericSubagentName(nextClean, existingPath, incomingPath, toolUseId);
+  if (!prevGeneric && nextGeneric) return prevClean;
+  if (prevGeneric && !nextGeneric) return nextClean;
+  return nextClean === "子智能体" ? prevClean : nextClean;
+}
+
+function mergeTimelineEvents(
+  existing: readonly SubagentTimelineEvent[],
+  event: SubagentTimelineEvent | undefined,
+): SubagentTimelineEvent[] {
+  if (!event) return existing as SubagentTimelineEvent[];
+  const idx = existing.findIndex((item) => item.id === event.id);
+  if (idx >= 0) {
+    const prev = existing[idx];
+    const merged: SubagentTimelineEvent = {
+      ...prev,
+      ...event,
+      label: event.label ?? prev.label,
+      detail: event.detail ?? prev.detail,
+      timestampMs: event.timestampMs ?? prev.timestampMs,
+    };
+    const copy = existing.slice();
+    copy[idx] = merged;
+    return copy;
+  }
+  return [...existing, event];
+}
+
+export function upsertSubagent(
+  map: Record<string, SubagentRecord> | undefined,
+  patch: Partial<SubagentRecord> & { id: string },
+  event?: SubagentTimelineEvent,
+): Record<string, SubagentRecord> {
+  const prev = map?.[patch.id];
+  const mergedPath = patch.path ?? prev?.path;
+  const mergedToolUseId = patch.toolUseId ?? prev?.toolUseId;
+  const name = pickPreferredName(
+    prev?.name,
+    prev?.path,
+    patch.name,
+    mergedPath,
+    mergedToolUseId,
+  );
+
+  const createdAtMs =
+    prev?.createdAtMs !== undefined && patch.createdAtMs !== undefined
+      ? Math.min(prev.createdAtMs, patch.createdAtMs)
+      : patch.createdAtMs ?? prev?.createdAtMs;
+
+  const candidateUpdated = patch.updatedAtMs ?? event?.timestampMs;
+  const updatedAtMs =
+    prev?.updatedAtMs !== undefined && candidateUpdated !== undefined
+      ? Math.max(prev.updatedAtMs, candidateUpdated)
+      : candidateUpdated ?? prev?.updatedAtMs;
+
+  const nextStatus: SubagentStatus =
+    patch.status ?? prev?.status ?? "running";
+
+  const nextRecord: SubagentRecord = {
+    id: patch.id,
+    name,
+    status: nextStatus,
+    inspectable: Boolean(patch.inspectable ?? prev?.inspectable ?? patch.sessionId ?? prev?.sessionId),
+    events: mergeTimelineEvents(prev?.events ?? [], event),
+    ...(patch.sessionId ?? prev?.sessionId ? { sessionId: patch.sessionId ?? prev?.sessionId } : {}),
+    ...(patch.parentSubagentId ?? prev?.parentSubagentId
+      ? { parentSubagentId: patch.parentSubagentId ?? prev?.parentSubagentId }
+      : {}),
+    ...(mergedToolUseId ? { toolUseId: mergedToolUseId } : {}),
+    ...(mergedPath ? { path: mergedPath } : {}),
+    ...(patch.role ?? prev?.role ? { role: patch.role ?? prev?.role } : {}),
+    ...(patch.model ?? prev?.model ? { model: patch.model ?? prev?.model } : {}),
+    ...(patch.effort ?? prev?.effort ? { effort: patch.effort ?? prev?.effort } : {}),
+    ...(createdAtMs !== undefined ? { createdAtMs } : {}),
+    ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
+    ...(patch.prompt ?? prev?.prompt ? { prompt: patch.prompt ?? prev?.prompt } : {}),
+    ...(patch.summary ?? prev?.summary ? { summary: patch.summary ?? prev?.summary } : {}),
+    ...(patch.liveItems !== undefined
+      ? { liveItems: patch.liveItems }
+      : prev?.liveItems !== undefined
+        ? { liveItems: prev.liveItems }
+        : {}),
+    ...(patch.liveSeq !== undefined
+      ? { liveSeq: patch.liveSeq }
+      : prev?.liveSeq !== undefined
+        ? { liveSeq: prev.liveSeq }
+        : {}),
+  };
+
+  return {
+    ...(map ?? {}),
+    [patch.id]: nextRecord,
+  };
+}
+
+export function mergeDiscoveredSubagents(
+  existing: Record<string, SubagentRecord> | undefined,
+  summaries: readonly SubagentSummary[],
+): Record<string, SubagentRecord> {
+  let next = existing ? { ...existing } : {};
+  for (const summary of summaries) {
+    const matched = Object.values(next).find(
+      (record) =>
+        record.id === summary.id ||
+        (summary.sessionId && record.sessionId === summary.sessionId) ||
+        (summary.toolUseId && (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId)),
+    );
+    const targetId = matched?.id ?? summary.id;
+    const status = normalizeSubagentStatus(summary.status, matched?.status ?? "completed");
+    next = upsertSubagent(next, {
+      id: targetId,
+      sessionId: summary.sessionId || matched?.sessionId,
+      parentSubagentId: summary.parentSubagentId ?? matched?.parentSubagentId,
+      toolUseId: summary.toolUseId ?? matched?.toolUseId,
+      name: summary.name,
+      path: summary.path ?? matched?.path,
+      role: summary.role ?? matched?.role,
+      model: summary.model ?? matched?.model,
+      effort: summary.effort ?? matched?.effort,
+      status,
+      createdAtMs: summary.createdAtMs ?? matched?.createdAtMs,
+      updatedAtMs: summary.updatedAtMs ?? matched?.updatedAtMs,
+      prompt: summary.prompt ?? matched?.prompt,
+      inspectable: summary.inspectable || matched?.inspectable || Boolean(matched?.liveItems?.length),
+    });
+  }
+  return next;
+}
+
+export function settleRunningSubagents(
+  map: Record<string, SubagentRecord> | undefined,
+  status: "interrupted" | "completed" | "failed" = "interrupted",
+  now?: number,
+): Record<string, SubagentRecord> | undefined {
+  if (!map) return map;
+  let changed = false;
+  const next: Record<string, SubagentRecord> = {};
+  for (const [id, record] of Object.entries(map)) {
+    if (record.status === "running") {
+      changed = true;
+      next[id] = {
+        ...record,
+        status,
+        ...(now !== undefined && record.updatedAtMs === undefined ? { updatedAtMs: now } : {}),
+      };
+    } else {
+      next[id] = record;
+    }
+  }
+  return changed ? next : map;
+}
+
+function asObject(value: unknown): Record<string, unknown> | null {
+  if (value && typeof value === "object" && !Array.isArray(value)) {
+    return value as Record<string, unknown>;
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
+}
+
+function nonEmptyId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 256 || /[\s"'<>]/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+export function extractChildSessionId(
+  toolName: string,
+  input: Record<string, unknown>,
+  rawOutput?: unknown,
+): string | undefined {
+  const outObj = asObject(rawOutput);
+  const rawText = typeof rawOutput === "string" ? rawOutput : undefined;
+
+  if (toolName === "invoke_subagent") {
+    const direct =
+      nonEmptyId(outObj?.conversationId) ??
+      nonEmptyId(outObj?.conversation_id) ??
+      nonEmptyId(outObj?.sessionId) ??
+      nonEmptyId(input.conversationId) ??
+      nonEmptyId(input.conversation_id);
+    if (direct) return direct;
+    if (rawText) {
+      const m = /(?:conversationId|conversation_id|sessionId|session_id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]+)/.exec(rawText);
+      if (m?.[1]) return m[1];
+    }
+    return undefined;
+  }
+
+  if (toolName === "task") {
+    const direct =
+      nonEmptyId(outObj?.sessionId) ??
+      nonEmptyId(outObj?.session_id) ??
+      nonEmptyId(outObj?.task_id) ??
+      nonEmptyId(outObj?.taskId) ??
+      nonEmptyId(input.sessionId) ??
+      nonEmptyId(input.session_id) ??
+      nonEmptyId(input.task_id) ??
+      nonEmptyId(input.taskId);
+    if (direct) return direct;
+    if (rawText) {
+      const m = /(?:task_id|taskId|session_id|sessionId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]+)/.exec(rawText);
+      if (m?.[1]) return m[1];
+    }
+    return undefined;
+  }
+
+  if (toolName === "Agent" || toolName === "Task") {
+    const raw =
+      nonEmptyId(outObj?.agentId) ??
+      nonEmptyId(outObj?.agent_id) ??
+      nonEmptyId(input.resume);
+    if (raw) return raw.replace(/^agent-/, "");
+    if (rawText) {
+      const m = /agentId["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)/.exec(rawText);
+      if (m?.[1]) return m[1].replace(/^agent-/, "");
+    }
+  }
+
+  return undefined;
+}
+
+export function findSubagentBySessionId(
+  map: Record<string, SubagentRecord> | undefined,
+  sessionId: string,
+): SubagentRecord | undefined {
+  if (!map || !sessionId) return undefined;
+  if (map[sessionId]) return map[sessionId];
+  return Object.values(map).find((item) => item.sessionId === sessionId);
+}
+
+const EFFORT_LABELS: Record<string, string> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最大",
+  ultra: "极高",
+};
+
+export function formatSubagentModelName(model?: string): string {
+  const clean = model?.trim();
+  if (!clean) return "";
+  if (/^gpt-/i.test(clean)) {
+    const parts = clean.split("-");
+    return parts
+      .map((part, idx) => {
+        if (idx === 0) return "GPT";
+        if (idx === 1 && /^\d/.test(part)) return part;
+        return part.charAt(0).toUpperCase() + part.slice(1);
+      })
+      .join("-")
+      .replace(/^(GPT-[0-9.]+)-/, "$1 ");
+  }
+  return clean;
+}
+
+export function formatSubagentEffort(effort?: string): string {
+  const clean = effort?.trim();
+  if (!clean) return "";
+  return EFFORT_LABELS[clean.toLowerCase()] ?? clean;
+}
+
+export function formatSubagentModelEffort(model?: string, effort?: string): string {
+  const parts = [formatSubagentModelName(model), formatSubagentEffort(effort)].filter(Boolean);
+  return parts.join(" · ");
+}
+
+export function formatSubagentDuration(ms?: number): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
+  const totalSec = Math.floor(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) return `${hours}h ${mins}m`;
+  return `${mins}m ${secs}s`;
+}
+
+export function subagentStatusLabel(status: SubagentStatus): string {
+  switch (status) {
+    case "running":
+      return "工作中";
+    case "completed":
+      return "已完成";
+    case "interrupted":
+      return "已中断";
+    case "failed":
+      return "执行失败";
+  }
+}

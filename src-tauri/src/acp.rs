@@ -14,7 +14,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, watch};
 
 use crate::harness::AcpLaunch;
-use crate::protocol::{ImageInput, SessionEvent};
+use crate::protocol::{ImageInput, LoadedSubagentSession, SessionEvent, SubagentSummary};
 use crate::router::{self, RouterSession, TurnMode};
 use crate::session::{
     process_exists, read_capped_line, read_capped_lines, terminate_pid, terminate_pids, EventSink,
@@ -89,8 +89,9 @@ struct AntigravityPrompts {
     completed: Option<(u64, Result<Value, RpcError>)>,
 }
 
-struct Shared {
+pub(crate) struct Shared {
     external: bool,
+    plugin_subagents: AtomicBool,
     accept_updates: AtomicBool,
     router: Option<Arc<RouterSession>>,
     agy_prompts: tokio::sync::Mutex<AntigravityPrompts>,
@@ -255,6 +256,7 @@ impl AcpManager {
         let (ready, _) = watch::channel(ReadyState::Starting);
         let shared = Arc::new(Shared {
             external,
+            plugin_subagents: AtomicBool::new(external && plugin_declares(launch, "chat.subagents")),
             accept_updates: AtomicBool::new(false),
             router,
             agy_prompts: Default::default(),
@@ -283,6 +285,12 @@ impl AcpManager {
         let shared = self.tabs.lock().unwrap().get(tab_id).cloned().ok_or(SessionError::NotRunning)?;
         if !shared.alive.load(Ordering::SeqCst) { return Err(SessionError::NotRunning); }
         Ok(shared)
+    }
+
+    pub(crate) fn live_shared(&self, tab_id: &str) -> Option<Arc<Shared>> {
+        self.live(tab_id)
+            .ok()
+            .filter(|shared| shared.session_id().is_ok())
     }
 
     pub async fn prompt(&self, tab_id: &str, text: &str, images: &[ImageInput]) -> Result<(), SessionError> {
@@ -684,6 +692,11 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         .map_err(|error| if shared.external { plugin_initialize_error(error) } else { error })?;
     if shared.external {
         check_plugin_protocol(&init).map_err(RpcError::io)?;
+        let cap = &init["agentCapabilities"]["_meta"]["helm"]["subagents"];
+        let negotiated = cap.is_object() || cap.as_bool() == Some(true);
+        if !negotiated {
+            shared.plugin_subagents.store(false, Ordering::SeqCst);
+        }
         *shared.session_id.lock().unwrap() = args.resume_session_id.clone();
     }
     if shared.router.is_some() && !init.pointer("/agentInfo/version").and_then(Value::as_str).is_some_and(agy_router_version) {
@@ -883,14 +896,87 @@ fn fail_on_oversized_line(shared: &Shared) {
     shared.terminate_process();
 }
 
-fn plugin_update(shared: &Shared, params: &Value, update: &mut Value) -> bool {
-    if !shared.accept_updates.load(Ordering::SeqCst) {
+fn truncate_chars(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+fn sanitize_subagent_string_field(obj: &mut serde_json::Map<String, Value>, key: &str, max_len: usize) {
+    let Some(val) = obj.get_mut(key) else { return };
+    if val.is_null() {
+        return;
+    }
+    let Some(s) = val.as_str() else {
+        obj.remove(key);
+        return;
+    };
+    let clean = truncate_chars(s.trim(), max_len);
+    if clean.is_empty() {
+        obj.remove(key);
+    } else {
+        *val = Value::String(clean);
+    }
+}
+
+fn sanitize_subagent_update(update: &mut Value) -> bool {
+    let Some(obj) = update.as_object_mut() else {
+        return false;
+    };
+    let Some(subagent_id) = obj.get("subagentId").and_then(Value::as_str).filter(|id| valid_plugin_session_id(id) && id.len() <= 256) else {
+        return false;
+    };
+    let _ = subagent_id;
+    let Some(action) = obj.get("action").and_then(Value::as_str) else {
+        return false;
+    };
+    if !matches!(
+        action,
+        "started" | "interacted" | "interrupted" | "completed" | "failed" | "status" | "metadata"
+    ) {
         return false;
     }
-    let Some(id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else { return false };
-    if shared.session_id.lock().unwrap().as_deref().is_some_and(|own| own != id) {
-        return false;
+    if let Some(status) = obj.get("status") {
+        if !status.is_null()
+            && !matches!(
+                status.as_str(),
+                Some("running" | "completed" | "interrupted" | "failed")
+            )
+        {
+            obj.remove("status");
+        }
     }
+    for id_key in ["eventId", "sessionId", "parentSubagentId"] {
+        if let Some(val) = obj.get(id_key) {
+            if !val.is_null() && !val.as_str().is_some_and(|s| valid_plugin_session_id(s) && s.len() <= 256) {
+                obj.remove(id_key);
+            }
+        }
+    }
+    for (key, max_len) in [
+        ("name", 256),
+        ("path", 256),
+        ("role", 256),
+        ("model", 256),
+        ("effort", 64),
+        ("detail", 16384),
+        ("prompt", 16384),
+        ("summary", 16384),
+    ] {
+        sanitize_subagent_string_field(obj, key, max_len);
+    }
+    if let Some(ts) = obj.get("timestampMs") {
+        if !ts.is_null() && !ts.is_u64() && !ts.is_f64() {
+            obj.remove("timestampMs");
+        }
+    }
+    if let Some(inspectable) = obj.get("inspectable") {
+        if !inspectable.is_null() && !inspectable.is_boolean() {
+            obj.remove("inspectable");
+        }
+    }
+    true
+}
+
+fn sanitize_plugin_inner_update(update: &mut Value, allow_subagents: bool) -> bool {
     match update["sessionUpdate"].as_str() {
         Some("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk") => {
             if let Some(fields) = update.as_object_mut() {
@@ -900,15 +986,47 @@ fn plugin_update(shared: &Shared, params: &Value, update: &mut Value) -> bool {
             update["content"]["type"] == "text" && update["content"]["text"].is_string()
         }
         Some("tool_call" | "tool_call_update") => update["toolCallId"].is_string(),
-        Some("config_option_update") => {
+        Some("config_option_update") if allow_subagents => {
             let Some(options) = update["configOptions"].as_array() else { return false };
             update["configOptions"] = Value::Array(sanitize_plugin_config(options));
             true
         }
         Some("session_info_update" | "usage_update" | "available_commands_update" |
-            "current_mode_update" | "context_compacted") => true,
+            "current_mode_update" | "context_compacted") if allow_subagents => true,
+        Some("subagent_update") if allow_subagents => sanitize_subagent_update(update),
+        Some("subagent_session_update") if allow_subagents => {
+            let valid_id = update["subagentId"]
+                .as_str()
+                .is_some_and(|id| valid_plugin_session_id(id) && id.len() <= 256);
+            if !valid_id {
+                return false;
+            }
+            let Some(inner) = update.get_mut("innerUpdate") else {
+                return false;
+            };
+            sanitize_plugin_inner_update(inner, false)
+        }
         _ => false,
     }
+}
+
+fn plugin_update(shared: &Shared, params: &Value, update: &mut Value) -> bool {
+    if !shared.accept_updates.load(Ordering::SeqCst) {
+        return false;
+    }
+    let Some(id) = params["sessionId"].as_str().filter(|id| !id.is_empty()) else { return false };
+    if shared.session_id.lock().unwrap().as_deref().is_some_and(|own| own != id) {
+        return false;
+    }
+    let allow_subagents = shared.plugin_subagents.load(Ordering::SeqCst);
+    if matches!(
+        update["sessionUpdate"].as_str(),
+        Some("subagent_update" | "subagent_session_update")
+    ) && !allow_subagents
+    {
+        return false;
+    }
+    sanitize_plugin_inner_update(update, true)
 }
 
 fn valid_plugin_permission(shared: &Shared, params: &Value) -> bool {
@@ -1195,6 +1313,182 @@ pub async fn probe(launch: AcpLaunch) -> Result<Value, String> {
         })
 }
 
+pub(crate) async fn list_plugin_subagents(
+    launch: &AcpLaunch,
+    cwd: &Path,
+    session_id: &str,
+) -> Result<Vec<SubagentSummary>, SessionError> {
+    if !external_plugin(launch) || !plugin_declares(launch, "chat.subagents") {
+        return Ok(Vec::new());
+    }
+    if !valid_plugin_session_id(session_id) {
+        return Err(SessionError::Refused("无效的插件会话 ID".into()));
+    }
+    let deadline = tokio::time::Instant::now() + PLUGIN_START_TIMEOUT;
+    tokio::time::timeout_at(deadline, async {
+        let mut rpc = UtilityAcp::spawn(launch, cwd)?;
+        let init = rpc.initialize().await?;
+        let cap = &init["agentCapabilities"]["_meta"]["helm"]["subagents"];
+        if !cap.is_object() && cap.as_bool() != Some(true) {
+            rpc.stop().await;
+            return Ok(Vec::new());
+        }
+        let res = rpc
+            .request_raw(2, "_helm/subagents/list", json!({"sessionId": session_id, "cwd": cwd}), |_| {})
+            .await;
+        rpc.stop().await;
+        let value = match res {
+            Ok(v) => v,
+            Err(err) if err.code == Some(-32601) => return Ok(Vec::new()),
+            Err(err) => return Err(SessionError::Io(err.message)),
+        };
+        let mut out = Vec::new();
+        if let Some(items) = value["subagents"].as_array() {
+            for item in items.iter().take(200) {
+                let Some(id) = item["id"].as_str().filter(|s| valid_plugin_session_id(s) && s.len() <= 256) else {
+                    continue;
+                };
+                let sid = item["sessionId"]
+                    .as_str()
+                    .filter(|s| valid_plugin_session_id(s) && s.len() <= 256)
+                    .unwrap_or(id);
+                let name = item["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| truncate_chars(s, 256))
+                    .unwrap_or_else(|| "子智能体".to_owned());
+                let status = match item["status"].as_str() {
+                    Some("running" | "completed" | "interrupted" | "failed") => item["status"].as_str().unwrap(),
+                    _ => "completed",
+                };
+                out.push(SubagentSummary {
+                    id: id.to_owned(),
+                    session_id: sid.to_owned(),
+                    parent_subagent_id: item["parentSubagentId"]
+                        .as_str()
+                        .filter(|s| valid_plugin_session_id(s) && s.len() <= 256)
+                        .map(str::to_owned),
+                    tool_use_id: None,
+                    name,
+                    path: item["path"].as_str().map(|s| truncate_chars(s.trim(), 256)).filter(|s| !s.is_empty()),
+                    role: item["role"].as_str().map(|s| truncate_chars(s.trim(), 256)).filter(|s| !s.is_empty()),
+                    model: item["model"].as_str().map(|s| truncate_chars(s.trim(), 256)).filter(|s| !s.is_empty()),
+                    effort: item["effort"].as_str().map(|s| truncate_chars(s.trim(), 64)).filter(|s| !s.is_empty()),
+                    status: status.to_owned(),
+                    created_at_ms: item["createdAtMs"].as_u64(),
+                    updated_at_ms: item["updatedAtMs"].as_u64(),
+                    prompt: item["prompt"].as_str().map(|s| truncate_chars(s.trim(), 4096)).filter(|s| !s.is_empty()),
+                    inspectable: item["inspectable"].as_bool().unwrap_or(true),
+                });
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|_| SessionError::Io("读取插件子代理列表超时".into()))?
+}
+
+/// Read-only ACP subagent session replay (`initialize` -> `session/load` -> `session/close`).
+/// Never issues `session/prompt`.
+pub(crate) async fn load_subagent_replay(
+    launch: &AcpLaunch,
+    cwd: &Path,
+    subagent_session_id: &str,
+) -> Result<LoadedSubagentSession, SessionError> {
+    let external = external_plugin(launch);
+    if external && !plugin_declares(launch, "chat.subagents") {
+        return Err(SessionError::Refused("插件未声明子代理能力".into()));
+    }
+    if subagent_session_id.is_empty()
+        || (external && !valid_plugin_session_id(subagent_session_id))
+        || (!external && !crate::harness::valid_session_id(subagent_session_id))
+    {
+        return Err(SessionError::Refused("无效的子代理会话 ID".into()));
+    }
+
+    let timeout = if external {
+        PLUGIN_START_TIMEOUT
+    } else {
+        Duration::from_secs(20)
+    };
+    tokio::time::timeout(timeout, async {
+        let mut rpc = UtilityAcp::spawn(launch, cwd)?;
+        let init = rpc.initialize().await?;
+        let can_load = init["agentCapabilities"]["loadSession"].as_bool() == Some(true);
+        if !can_load {
+            rpc.stop().await;
+            return Err(SessionError::Refused("当前运行环境不支持只读加载子会话".into()));
+        }
+        let mut params = json!({
+            "sessionId": subagent_session_id,
+            "cwd": cwd,
+            "mcpServers": [],
+        });
+        if external {
+            params["_meta"] = json!({"helm": {"subagentReadOnly": true}});
+        }
+
+        let mut updates = Vec::new();
+        let load_res = rpc
+            .request_raw(2, "session/load", params, |message| {
+                if message["method"] != "session/update" {
+                    return;
+                }
+                let p = &message["params"];
+                if p["sessionId"].as_str() != Some(subagent_session_id) {
+                    return;
+                }
+                let mut update = p["update"].clone();
+                if external && !sanitize_plugin_inner_update(&mut update, false) {
+                    return;
+                }
+                updates.push(update);
+            })
+            .await;
+
+        let _ = tokio::time::timeout(
+            Duration::from_millis(600),
+            rpc.request(3, "session/close", json!({"sessionId": subagent_session_id})),
+        )
+        .await;
+        rpc.stop().await;
+
+        let result = load_res.map_err(|err| SessionError::Io(err.message))?;
+        let model = result
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                result
+                    .get("configOptions")
+                    .and_then(Value::as_array)
+                    .and_then(|opts| {
+                        opts.iter()
+                            .find(|o| o["category"] == "model" || o["id"] == "model")
+                            .and_then(|o| o["currentValue"].as_str())
+                    })
+            })
+            .map(str::to_owned);
+
+        Ok(LoadedSubagentSession {
+            protocol: "acp".to_owned(),
+            subagent_id: subagent_session_id.to_owned(),
+            session_id: subagent_session_id.to_owned(),
+            name: None,
+            path: None,
+            role: None,
+            model,
+            effort: None,
+            status: None,
+            duration_ms: None,
+            updates,
+            claude_lines: Vec::new(),
+        })
+    })
+    .await
+    .map_err(|_| SessionError::Io("加载子代理会话超时".into()))?
+}
+
 struct UtilityAcp {
     child: Child,
     stdin: ChildStdin,
@@ -1219,15 +1513,32 @@ impl UtilityAcp {
     }
 
     async fn request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, SessionError> {
-        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})).await?;
+        self.request_raw(id, method, params, |_| {})
+            .await
+            .map_err(|err| SessionError::Io(err.message))
+    }
+
+    async fn request_raw(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        mut on_notification: impl FnMut(&Value),
+    ) -> Result<Value, RpcError> {
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await
+            .map_err(|e| RpcError::io(e))?;
         let mut buf = Vec::new();
         loop {
             buf.clear();
-            match read_capped_line(&mut self.stdout, &mut buf).await.map_err(|e| SessionError::Io(e.to_string()))? {
+            match read_capped_line(&mut self.stdout, &mut buf)
+                .await
+                .map_err(RpcError::io)?
+            {
                 LineRead::Line => {},
                 LineRead::Eof => break,
                 LineRead::Oversized => {
-                    return Err(SessionError::Io("ACP 响应超过单行长度限制".into()));
+                    return Err(RpcError::io("ACP 响应超过单行长度限制"));
                 }
             }
             let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
@@ -1239,7 +1550,9 @@ impl UtilityAcp {
                     } else {
                         json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Method not found"}})
                     };
-                    self.write(response).await?;
+                    self.write(response).await.map_err(RpcError::io)?;
+                } else {
+                    on_notification(&message);
                 }
             } else if message["id"].as_u64() == Some(id) {
                 if let Some(error) = message.get("error") {
@@ -1247,12 +1560,12 @@ impl UtilityAcp {
                     let error = if self.external && method == "initialize" {
                         plugin_initialize_error(error)
                     } else { error };
-                    return Err(SessionError::Io(error.message));
+                    return Err(error);
                 }
                 return Ok(message["result"].clone());
             }
         }
-        Err(SessionError::Io("ACP 进程已退出".into()))
+        Err(RpcError::io("ACP 进程已退出"))
     }
 
     async fn write(&mut self, value: Value) -> Result<(), SessionError> {
@@ -1355,5 +1668,49 @@ mod tests {
         assert!(agy_turn_fork_version("1.5.30"));
         assert!(agy_turn_fork_version("v1.6.0"));
         assert!(!agy_turn_fork_version("unknown"));
+    }
+
+    #[test]
+    fn sanitizes_plugin_subagent_updates_and_nested_inner_updates() {
+        let mut valid = json!({
+            "sessionUpdate": "subagent_update",
+            "subagentId": "sub-1",
+            "action": "started",
+            "status": "running",
+            "name": "Reviewer",
+            "inspectable": true,
+        });
+        assert!(sanitize_plugin_inner_update(&mut valid, true));
+        assert!(!sanitize_plugin_inner_update(&mut valid, false));
+
+        let mut bad_id = json!({
+            "sessionUpdate": "subagent_update",
+            "subagentId": "bad\nid",
+            "action": "started",
+        });
+        assert!(!sanitize_plugin_inner_update(&mut bad_id, true));
+
+        let mut nested = json!({
+            "sessionUpdate": "subagent_session_update",
+            "subagentId": "sub-1",
+            "innerUpdate": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": { "type": "text", "text": "hello" },
+                "inlineReply": true,
+            }
+        });
+        assert!(sanitize_plugin_inner_update(&mut nested, true));
+        assert!(nested["innerUpdate"].get("inlineReply").is_none());
+
+        let mut nested_subagent = json!({
+            "sessionUpdate": "subagent_session_update",
+            "subagentId": "sub-1",
+            "innerUpdate": {
+                "sessionUpdate": "subagent_update",
+                "subagentId": "sub-2",
+                "action": "started",
+            }
+        });
+        assert!(!sanitize_plugin_inner_update(&mut nested_subagent, true));
     }
 }

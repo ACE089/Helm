@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -74,6 +74,92 @@ test("starts from the manifest, streams CLI output, and cancels a turn", { timeo
   assert.equal((await request("session/list", { cwd })).error.code, -32601);
   assert.deepEqual((await request("session/close", { sessionId })).result, {});
   assert.equal((await prompt("closed")).error.code, -32602);
+
+  child.stdin.end();
+  assert.deepEqual(await closed, [0, null]);
+});
+
+test("supports optional chat.subagents capability in sdk", { timeout: 5000 }, async (t) => {
+  const root = new URL("./", import.meta.url);
+  const sdkUrl = new URL("sdk.mjs", root).href;
+  const cwd = await mkdtemp(join(tmpdir(), "helm-subagent-sdk-test-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  const scriptPath = join(cwd, "subagent-adapter.mjs");
+  await writeFile(scriptPath, `
+import { serve } from ${JSON.stringify(sdkUrl)};
+
+serve({
+  agentInfo: { name: "subagent-sdk-test", version: "1.0.0" },
+  subagents: {
+    async onList({ sessionId }) {
+      return [{ id: "worker-1", sessionId: "worker-session-1", name: "Worker", status: "completed", inspectable: true, parentSessionId: sessionId }];
+    },
+    async onLoadSession({ emitUpdate }) {
+      emitUpdate({ sessionUpdate: "user_message_chunk", content: { type: "text", text: "child task" } });
+      emitUpdate({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "child reply" } });
+      return { models: { currentModelId: "demo-model" } };
+    },
+  },
+  async onPrompt({ text, emitSubagentUpdate, emitSubagentSessionUpdate, emitText }) {
+    emitSubagentUpdate({ eventId: "ev-1", subagentId: "worker-1", sessionId: "worker-session-1", action: "started", status: "running", name: "Worker", inspectable: true });
+    emitSubagentSessionUpdate("worker-1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "working on " + text } });
+    emitSubagentUpdate({ eventId: "ev-2", subagentId: "worker-1", sessionId: "worker-session-1", action: "completed", status: "completed", name: "Worker", inspectable: true });
+    emitText("done");
+  },
+});
+`, "utf8");
+
+  const child = spawn(process.execPath, [scriptPath], { cwd, stdio: ["pipe", "pipe", "inherit"] });
+  const closed = once(child, "close");
+  t.after(async () => { child.stdin.end(); await closed; });
+
+  const output = createInterface({ input: child.stdout });
+  const updates = [];
+  const pending = new Map();
+  let id = 0;
+  output.on("line", (line) => {
+    const message = JSON.parse(line);
+    if (message.method === "session/update") {
+      updates.push(message.params);
+      return;
+    }
+    pending.get(message.id)?.(message);
+    pending.delete(message.id);
+  });
+  function request(method, params) {
+    return new Promise((resolve) => {
+      id += 1;
+      pending.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params, id })}\n`);
+    });
+  }
+
+  const hello = await request("initialize", { protocolVersion: 1, _meta: { helm: { apiVersion: "1.1.0" } } });
+  assert.equal(hello.result.agentCapabilities.loadSession, true);
+  assert.equal(hello.result.agentCapabilities._meta.helm.subagents, true);
+
+  const { result: { sessionId } } = await request("session/new", { cwd, mcpServers: [] });
+  assert.equal((await request("session/prompt", { sessionId, prompt: [{ type: "text", text: "check" }] })).result.stopReason, "end_turn");
+
+  const sessionUpdates = updates.filter((u) => u.sessionId === sessionId).map((u) => u.update);
+  assert.equal(sessionUpdates[0].sessionUpdate, "subagent_update");
+  assert.equal(sessionUpdates[0].action, "started");
+  assert.equal(sessionUpdates[1].sessionUpdate, "subagent_session_update");
+  assert.equal(sessionUpdates[1].innerUpdate.content.text, "working on check");
+  assert.equal(sessionUpdates[2].action, "completed");
+  assert.equal(sessionUpdates[3].content.text, "done");
+
+  const listRes = await request("_helm/subagents/list", { sessionId, cwd });
+  assert.equal(listRes.result.subagents.length, 1);
+  assert.equal(listRes.result.subagents[0].name, "Worker");
+
+  const loadRes = await request("session/load", { sessionId: "worker-session-1", cwd, mcpServers: [], _meta: { helm: { subagentReadOnly: true } } });
+  assert.equal(loadRes.result.models.currentModelId, "demo-model");
+  const childReplay = updates.filter((u) => u.sessionId === "worker-session-1").map((u) => u.update);
+  assert.equal(childReplay.length, 2);
+  assert.equal(childReplay[0].sessionUpdate, "user_message_chunk");
+  assert.equal(childReplay[1].content.text, "child reply");
 
   child.stdin.end();
   assert.deepEqual(await closed, [0, null]);

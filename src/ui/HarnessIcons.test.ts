@@ -1,7 +1,7 @@
 import { createElement, Fragment } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { IconHarnessAntigravity, IconHarnessClaude } from "./Icons";
+import { IconHarnessAntigravity, IconHarnessClaude, IconSubagent, SubagentAvatar } from "./Icons";
 
 describe("IconHarnessClaude", () => {
   it("renders the terracotta coral brand starburst without inheriting currentColor", () => {
@@ -80,5 +80,32 @@ describe("IconHarnessAntigravity", () => {
     for (const clipId of clipIds) {
       expect(html).toContain(`clip-path="url(#${clipId})"`);
     }
+  });
+});
+
+describe("IconSubagent & SubagentAvatar", () => {
+  it("renders monochrome cute robot icon with currentColor", () => {
+    const html = renderToStaticMarkup(createElement(IconSubagent, { size: 15, className: "text-muted" }));
+    expect(html).toContain('width="15"');
+    expect(html).toContain('height="15"');
+    expect(html).toContain('stroke="currentColor"');
+    expect(html).toContain('class="shrink-0 text-muted"');
+  });
+
+  it("renders colorful deterministic robot avatars with unique gradient IDs", () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        Fragment,
+        null,
+        createElement(SubagentAvatar, { seed: "agent-a", size: 20, active: true }),
+        createElement(SubagentAvatar, { seed: "agent-b", size: 22 }),
+        createElement(SubagentAvatar, { seed: "agent-c", size: 18 }),
+      ),
+    );
+    const ids = Array.from(html.matchAll(/\sid="([^"]+)"/g), (match) => match[1]);
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(3);
+    expect(html).toContain("<linearGradient");
+    expect(html).not.toContain("currentColor");
   });
 });

@@ -1,0 +1,596 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useApp, type TabState } from "../app-store";
+import { bridge } from "../bridge";
+import type { LoadedSubagentSession } from "../bridge/types";
+import { replayAcpUpdates } from "../chat/acp-reducer";
+import { createChatState, reduceChat } from "../chat/reducer";
+import {
+  formatSubagentDuration,
+  formatSubagentModelEffort,
+  normalizeSubagentStatus,
+  subagentStatusLabel,
+  type SubagentRecord,
+} from "../chat/subagents";
+import { groupChatItems, type AssistantTurnGroup } from "../chat/turn-groups";
+import type { Block, Item } from "../chat/types";
+import { relativeTime } from "../format";
+import { nativeSessionId } from "../harness";
+import {
+  IconAlertCircle,
+  IconArrowLeft,
+  IconRefresh,
+  IconSideChat,
+  SubagentAvatar,
+} from "./Icons";
+import { Markdown, MarkdownNavigationProvider } from "./Markdown";
+import { CopyButton, ProcessTimeline } from "./MessageList";
+import { useNow } from "./use-now";
+
+const LIVE_POLL_INTERVAL_MS = 1800;
+
+function errorMessage(err: unknown): string {
+  if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
+    return err.message;
+  }
+  if (err instanceof Error) return err.message;
+  return typeof err === "string" ? err : "无法加载子智能体会话";
+}
+
+function sortSubagents(records: readonly SubagentRecord[]): SubagentRecord[] {
+  return [...records].sort((a, b) => {
+    const aTime = a.updatedAtMs ?? a.createdAtMs ?? 0;
+    const bTime = b.updatedAtMs ?? b.createdAtMs ?? 0;
+    if (bTime !== aTime) return bTime - aTime;
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function SubagentTurnView({
+  group,
+  tabId,
+  subagents,
+  onSelectSubagent,
+}: {
+  group: AssistantTurnGroup;
+  tabId: string;
+  subagents?: Record<string, SubagentRecord>;
+  onSelectSubagent: (id: string | null) => void;
+}) {
+  const copyText = useMemo(() => {
+    if (group.finalTextBlocks.length > 0) {
+      return group.finalTextBlocks.map((step) => step.block.text).join("\n\n");
+    }
+    return group.assistants
+      .flatMap((assistant) =>
+        assistant.blocks.filter((b): b is Extract<Block, { kind: "text" }> => b.kind === "text"),
+      )
+      .map((b) => b.text)
+      .join("\n\n");
+  }, [group.finalTextBlocks, group.assistants]);
+
+  return (
+    <div className="group flex min-w-0 flex-col gap-1.5">
+      {group.processSteps.length > 0 && (
+        <ProcessTimeline
+          steps={group.processSteps}
+          tabId={tabId}
+          live={group.isLive}
+          subagents={subagents}
+          onInspectSubagent={(id) => onSelectSubagent(id)}
+        />
+      )}
+
+      {group.finalTextBlocks.length > 0 && (
+        <div className="flex min-w-0 flex-col gap-3">
+          {group.finalTextBlocks.map((step, idx) => (
+            <div
+              key={`${step.itemId}-final-${idx}`}
+              className={`min-w-0 ${step.isStreamLive ? "streaming-caret" : ""}`}
+            >
+              <Markdown text={step.block.text} />
+            </div>
+          ))}
+        </div>
+      )}
+
+      {group.isLive && group.processSteps.length === 0 && group.finalTextBlocks.length === 0 && (
+        <div className="status-shimmer text-ui-sm text-muted">正在思考…</div>
+      )}
+
+      {group.turnEnd?.isError && !group.isInterrupted && (
+        <div className="font-mono text-ui-xs text-danger">
+          {group.turnEnd.text || "执行出错"}
+        </div>
+      )}
+
+      {copyText && !group.isLive && (
+        <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+          <CopyButton text={copyText} title="复制回复" />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function SubagentDetailView({
+  tab,
+  selectedSubagentId,
+  onSelectSubagent,
+}: {
+  tab: TabState;
+  selectedSubagentId: string;
+  onSelectSubagent: (id: string | null) => void;
+}) {
+  const record = tab.chat.subagents?.[selectedSubagentId];
+  const [loaded, setLoaded] = useState<LoadedSubagentSession | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const inFlightRef = useRef(false);
+  const seqRef = useRef(0);
+
+  const parentSessionId = tab.chat.sessionId
+    ? nativeSessionId(tab.harness, tab.chat.sessionId)
+    : "";
+  const childSessionId = record?.sessionId
+    ? nativeSessionId(tab.harness, record.sessionId)
+    : tab.harness === "codex"
+      ? selectedSubagentId
+      : "";
+  const canFetchRemote = Boolean(
+    childSessionId &&
+      bridge?.loadSubagentSession &&
+      record?.inspectable !== false,
+  );
+
+  const fetchDetail = useCallback(
+    async (silent = false) => {
+      if (!canFetchRemote || !bridge?.loadSubagentSession || inFlightRef.current) return;
+      inFlightRef.current = true;
+      const seq = ++seqRef.current;
+      if (!silent) {
+        setLoading(true);
+        setError(null);
+      }
+      try {
+        const res = await bridge.loadSubagentSession(
+          tab.harness,
+          parentSessionId,
+          childSessionId,
+          tab.cwd,
+          tab.id,
+        );
+        if (seq !== seqRef.current) return;
+        setLoaded(res);
+        setError(null);
+        const remoteStatus = res.status ? normalizeSubagentStatus(res.status, "completed") : null;
+        if (record?.status === "running" && remoteStatus && remoteStatus !== "running") {
+          void useApp.getState().syncTabSubagents(tab.id);
+        }
+      } catch (err) {
+        if (seq !== seqRef.current) return;
+        if (!silent) {
+          setError(errorMessage(err));
+        }
+      } finally {
+        if (seq === seqRef.current) {
+          setLoading(false);
+        }
+        inFlightRef.current = false;
+      }
+    },
+    [canFetchRemote, childSessionId, parentSessionId, record?.status, tab.cwd, tab.harness, tab.id],
+  );
+
+  useEffect(() => {
+    setLoaded(null);
+    setError(null);
+    inFlightRef.current = false;
+    seqRef.current += 1;
+    if (canFetchRemote) {
+      void fetchDetail(false);
+    }
+  }, [selectedSubagentId, childSessionId, canFetchRemote, fetchDetail]);
+
+  const effectiveStatus =
+    record?.status ?? (loaded?.status ? normalizeSubagentStatus(loaded.status, "completed") : "completed");
+  const isRunning = effectiveStatus === "running";
+
+  useEffect(() => {
+    if (!isRunning || !canFetchRemote || tab.harness === "claude") return;
+    const timer = setInterval(() => {
+      void fetchDetail(true);
+    }, LIVE_POLL_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [isRunning, canFetchRemote, tab.harness, fetchDetail]);
+
+  const loadedItems: Item[] = useMemo(() => {
+    if (!loaded) return [];
+    if (loaded.protocol === "claude") {
+      if (!loaded.claudeLines || loaded.claudeLines.length === 0) return [];
+      const replayed = reduceChat(
+        createChatState({ harness: "claude", cwd: tab.cwd, status: "idle" }),
+        {
+          kind: "local_history",
+          sessionId: loaded.sessionId,
+          cwd: tab.cwd,
+          truncated: false,
+          lines: loaded.claudeLines,
+        },
+        Date.now(),
+      );
+      return replayed.items;
+    }
+    if (!loaded.updates || loaded.updates.length === 0) return [];
+    const safeUpdates = loaded.updates.filter(
+      (u): u is Record<string, unknown> => Boolean(u && typeof u === "object" && !Array.isArray(u)),
+    );
+    return replayAcpUpdates(tab.harness, safeUpdates, {
+      settleRunning: effectiveStatus !== "running",
+    }).items;
+  }, [loaded, tab.cwd, tab.harness, effectiveStatus]);
+
+  const effectiveItems: Item[] = useMemo(() => {
+    if (tab.harness === "claude" && isRunning && record?.liveItems?.length) {
+      return record.liveItems;
+    }
+    if (loadedItems.length > 0) return loadedItems;
+    return record?.liveItems ?? [];
+  }, [tab.harness, isRunning, loadedItems, record?.liveItems]);
+
+  const displayName =
+    (record?.name && record.name !== "子智能体" ? record.name : loaded?.name) ||
+    record?.name ||
+    "子智能体";
+  const effectiveModel = loaded?.model || record?.model;
+  const effectiveEffort = loaded?.effort || record?.effort;
+  const modelEffortText = formatSubagentModelEffort(effectiveModel, effectiveEffort);
+  const avatarSeed = selectedSubagentId || displayName;
+
+  const durationMs = useMemo((): number | undefined => {
+    if (typeof loaded?.durationMs === "number" && loaded.durationMs > 0) {
+      return loaded.durationMs;
+    }
+    if (
+      record?.createdAtMs !== undefined &&
+      record?.updatedAtMs !== undefined &&
+      record.updatedAtMs > record.createdAtMs
+    ) {
+      return record.updatedAtMs - record.createdAtMs;
+    }
+    let sum = 0;
+    for (const item of effectiveItems) {
+      if (item.kind === "turn_end" && item.durationMs > 0) sum += item.durationMs;
+    }
+    return sum > 0 ? sum : undefined;
+  }, [loaded?.durationMs, record?.createdAtMs, record?.updatedAtMs, effectiveItems]);
+
+  const durationText = durationMs !== undefined ? formatSubagentDuration(durationMs) : "";
+  const entries = useMemo(
+    () => groupChatItems(effectiveItems, isRunning),
+    [effectiveItems, isRunning],
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
+        <button
+          type="button"
+          onClick={() => onSelectSubagent(null)}
+          title="返回子智能体列表"
+          aria-label="返回子智能体列表"
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+        >
+          <IconArrowLeft size={15} />
+        </button>
+
+        <SubagentAvatar seed={avatarSeed} size={20} active={isRunning} className="shrink-0" />
+        <span
+          className="min-w-0 truncate text-ui font-medium text-ink-strong"
+          title={[record?.path ?? loaded?.path, record?.role ?? loaded?.role, displayName]
+            .filter(Boolean)
+            .join(" · ")}
+        >
+          {displayName}
+        </span>
+
+        {isRunning ? (
+          <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+        ) : effectiveStatus !== "completed" ? (
+          <span
+            className={`shrink-0 text-ui-xs ${
+              effectiveStatus === "failed" ? "text-danger" : "text-warn"
+            }`}
+          >
+            {subagentStatusLabel(effectiveStatus)}
+          </span>
+        ) : null}
+
+        <div className="flex-1" />
+
+        {modelEffortText && (
+          <span className="max-w-[180px] truncate text-ui-xs text-muted">
+            {modelEffortText}
+          </span>
+        )}
+
+        {canFetchRemote && (
+          <button
+            type="button"
+            onClick={() => void fetchDetail(false)}
+            disabled={loading}
+            title="刷新子智能体会话"
+            aria-label="刷新子智能体会话"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
+          >
+            <IconRefresh size={14} className={loading ? "animate-spin" : ""} />
+          </button>
+        )}
+      </div>
+
+      <MarkdownNavigationProvider value={{ tabId: tab.id, cwd: tab.cwd, sessionId: tab.chat.sessionId }}>
+        <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+          {durationText && (
+            <div className="mb-3 text-ui-sm text-muted">用时 {durationText}</div>
+          )}
+
+          {entries.length > 0 ? (
+            <div className="flex min-w-0 flex-col gap-4">
+              {entries.map((entry, idx) => {
+                if (entry.kind === "user") {
+                  return (
+                    <div key={entry.item.id || `u-${idx}`} className="flex min-w-0 flex-col items-end">
+                      <div className="min-w-0 max-w-[88%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
+                        {entry.item.text}
+                      </div>
+                    </div>
+                  );
+                }
+                if (entry.kind === "notice") {
+                  return (
+                    <div
+                      key={entry.item.id || `n-${idx}`}
+                      className={`text-ui-sm ${
+                        entry.item.level === "error"
+                          ? "text-danger"
+                          : entry.item.level === "warn"
+                            ? "text-warn"
+                            : "text-muted"
+                      }`}
+                    >
+                      {entry.item.text}
+                    </div>
+                  );
+                }
+                return (
+                  <SubagentTurnView
+                    key={entry.id}
+                    group={entry}
+                    tabId={tab.id}
+                    subagents={tab.chat.subagents}
+                    onSelectSubagent={onSelectSubagent}
+                  />
+                );
+              })}
+            </div>
+          ) : loading ? (
+            <div className="flex items-center gap-2 py-8 text-ui-sm text-muted">
+              <span className="spinner !h-3.5 !w-3.5 !border-blue !border-t-transparent" aria-hidden="true" />
+              <span>正在加载子智能体会话…</span>
+            </div>
+          ) : (
+            <div className="flex min-w-0 flex-col gap-3">
+              {error && (
+                <div className="flex items-center gap-2 text-ui-sm text-danger">
+                  <IconAlertCircle size={14} className="shrink-0" />
+                  <span className="min-w-0 flex-1 break-words">{error}</span>
+                  {canFetchRemote && (
+                    <button
+                      type="button"
+                      onClick={() => void fetchDetail(false)}
+                      className="rounded-md px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
+                    >
+                      重试
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {record?.prompt && (
+                <div className="flex min-w-0 flex-col items-end">
+                  <div className="min-w-0 max-w-[88%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
+                    {record.prompt}
+                  </div>
+                </div>
+              )}
+
+              {record?.events && record.events.length > 0 && (
+                <div className="flex flex-col gap-1 border-l border-line pl-3 text-ui-sm text-muted">
+                  {record.events.map((ev) => (
+                    <div key={ev.id} className="flex items-center gap-2 py-0.5">
+                      {ev.kind === "interacted" ? (
+                        <IconSideChat size={13} className="shrink-0" />
+                      ) : ev.kind === "failed" || ev.kind === "interrupted" ? (
+                        <IconAlertCircle size={13} className="shrink-0" />
+                      ) : (
+                        <SubagentAvatar seed={avatarSeed} size={14} className="shrink-0" />
+                      )}
+                      <span>
+                        {ev.kind === "started"
+                          ? `${displayName} 开始工作`
+                          : ev.kind === "interacted"
+                            ? `已向 ${displayName} 发送消息`
+                            : ev.kind === "completed"
+                              ? `${displayName} 已完成`
+                              : ev.kind === "interrupted"
+                                ? `${displayName} 已中断`
+                                : `${displayName} 执行失败`}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {record?.summary && (
+                <div className="min-w-0">
+                  <Markdown text={record.summary} />
+                </div>
+              )}
+
+              {!error && (
+                <div className="py-2 text-ui-xs text-subtle">
+                  {record?.inspectable === false
+                    ? "当前运行环境暂未提供该子智能体的独立会话回放"
+                    : "暂无更多对话记录"}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </MarkdownNavigationProvider>
+    </div>
+  );
+}
+
+export function SubagentsPane({
+  tab,
+  selectedSubagentId,
+  onSelectSubagent,
+}: {
+  tab: TabState;
+  selectedSubagentId: string | null;
+  onSelectSubagent: (id: string | null) => void;
+}) {
+  const now = useNow(15_000);
+  const [refreshing, setRefreshing] = useState(false);
+
+  useEffect(() => {
+    void useApp.getState().syncTabSubagents(tab.id);
+  }, [tab.id, tab.chat.sessionId, tab.harness, tab.cwd]);
+
+  const { active, finished } = useMemo(() => {
+    const sorted = sortSubagents(Object.values(tab.chat.subagents ?? {}));
+    return {
+      active: sorted.filter((item) => item.status === "running"),
+      finished: sorted.filter((item) => item.status !== "running"),
+    };
+  }, [tab.chat.subagents]);
+
+  if (selectedSubagentId) {
+    return (
+      <SubagentDetailView
+        tab={tab}
+        selectedSubagentId={selectedSubagentId}
+        onSelectSubagent={onSelectSubagent}
+      />
+    );
+  }
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    try {
+      await useApp.getState().syncTabSubagents(tab.id);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return (
+    <div className="flex h-full min-h-0 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
+        <div className="flex items-center justify-between px-1 pb-2">
+          <span className="text-ui-xs font-medium text-muted">
+            活跃 · {active.length}
+          </span>
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={refreshing}
+            title="刷新子智能体列表"
+            aria-label="刷新子智能体列表"
+            className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
+          >
+            <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />
+          </button>
+        </div>
+
+        {active.length === 0 ? (
+          <div className="px-1 py-2 text-ui text-muted">没有已开启的子代理</div>
+        ) : (
+          <div className="flex flex-col gap-0.5">
+            {active.map((sub) => {
+              const ts = sub.updatedAtMs ?? sub.createdAtMs;
+              const subtitle = sub.role && sub.role !== sub.name ? sub.role : undefined;
+              return (
+                <button
+                  key={sub.id}
+                  type="button"
+                  onClick={() => onSelectSubagent(sub.id)}
+                  title={sub.path ?? sub.role ?? sub.name}
+                  className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-hover"
+                >
+                  <SubagentAvatar seed={sub.id || sub.name} size={20} active className="shrink-0" />
+                  <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
+                    {sub.name}
+                  </span>
+                  {subtitle && (
+                    <span className="max-w-[110px] truncate text-ui-xs text-subtle">
+                      {subtitle}
+                    </span>
+                  )}
+                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                  {ts !== undefined && (
+                    <span className="shrink-0 text-ui-xs text-subtle">
+                      {relativeTime(ts, now)}
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {finished.length > 0 && (
+          <div className="mt-5">
+            <div className="px-1 pb-2 text-ui-xs font-medium text-muted">
+              已结束 · {finished.length}
+            </div>
+            <div className="flex flex-col gap-0.5">
+              {finished.map((sub) => {
+                const ts = sub.updatedAtMs ?? sub.createdAtMs;
+                const subtitle = sub.role && sub.role !== sub.name ? sub.role : undefined;
+                return (
+                  <button
+                    key={sub.id}
+                    type="button"
+                    onClick={() => onSelectSubagent(sub.id)}
+                    title={sub.path ?? sub.role ?? sub.name}
+                    className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-hover"
+                  >
+                    <SubagentAvatar seed={sub.id || sub.name} size={20} className="shrink-0" />
+                    <span className="min-w-0 flex-1 truncate text-ui text-ink">
+                      {sub.name}
+                    </span>
+                    {sub.status === "failed" ? (
+                      <span className="shrink-0 text-ui-xs text-danger">失败</span>
+                    ) : sub.status === "interrupted" ? (
+                      <span className="shrink-0 text-ui-xs text-warn">已中断</span>
+                    ) : subtitle ? (
+                      <span className="max-w-[110px] truncate text-ui-xs text-subtle">
+                        {subtitle}
+                      </span>
+                    ) : null}
+                    {ts !== undefined && (
+                      <span className="shrink-0 text-ui-xs text-subtle">
+                        {relativeTime(ts, now)}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

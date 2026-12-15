@@ -9,10 +9,11 @@ export interface ChatChangesCardProps {
   files: ChangedFileSummary[];
   tabId: string;
   editGroupId: string;
+  turnKey?: string;
   turnIndex?: number | null;
 }
 
-export function ChatChangesCard({ files, tabId, editGroupId, turnIndex }: ChatChangesCardProps) {
+export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex }: ChatChangesCardProps) {
   const [expanded, setExpanded] = useState(false);
   const { openReviewInWorkbench } = useApp.getState();
 
@@ -31,13 +32,23 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnIndex }: ChatCh
   if (files.length === 0) return null;
 
   const openTurnReview = (filePath?: string) => {
-    openReviewInWorkbench({
-      tabId,
-      filePath,
-      editGroupId,
-      source: "turn",
-      scopeHint: "turn",
-    });
+    openReviewInWorkbench(
+      turnKey
+        ? {
+            tabId,
+            filePath,
+            turnKey,
+            source: "turn",
+            scopeHint: "turn",
+          }
+        : {
+            tabId,
+            filePath,
+            editGroupId,
+            source: "turn",
+            scopeHint: "turn",
+          },
+    );
   };
 
   return (

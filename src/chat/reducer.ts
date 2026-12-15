@@ -2,6 +2,7 @@ import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { reduceAcpEvent } from "./acp-reducer";
 import { isTerminalTaskStatus, reduceShellTasks, removeShellTask } from "./shell-tasks";
+import { extractChildSessionId, mergeDiscoveredSubagents, settleRunningSubagents, upsertSubagent } from "./subagents";
 import type { Block, ChatState, ContextUsage, Item, LocalAction, RateLimitWindow, SessionUsage, SubagentEntry, UserImage } from "./types";
 
 export type ChatEvent = SessionEvent | LocalAction;
@@ -158,6 +159,7 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
         shellTasks: [],
         pending: [],
         ...(state.acp ? { acp: { ...state.acp, optionalQuestions: [] } } : {}),
+        ...(state.subagents ? { subagents: settleRunningSubagents(state.subagents, "interrupted", now) } : {}),
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
         items: settleItems(state.items, "interrupted", now),
@@ -215,11 +217,17 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
         ...loaded,
         status: "idle",
         shellTasks: [],
+        ...(loaded.subagents ? { subagents: settleRunningSubagents(loaded.subagents, "interrupted", now) } : {}),
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
         items: settleItems(loaded.items, "interrupted"),
       };
     }
+    case "local_subagents_sync":
+      return {
+        ...state,
+        subagents: mergeDiscoveredSubagents(state.subagents, event.summaries),
+      };
     case "local_mode":
       return { ...state, cliMode: event.mode === "bypass" ? "default" : event.mode };
     case "local_auth":
@@ -255,7 +263,8 @@ function reduceCliMessage(state: ChatState, message: Record<string, unknown>, no
   switch (message.type) {
     case "stream_event":
       if (typeof message.parent_tool_use_id === "string") {
-        return reduceSubagentStreamEvent(state, message.parent_tool_use_id, message.event as StreamEvent | undefined);
+        const updated = reduceSubagentStreamEvent(state, message.parent_tool_use_id, message.event as StreamEvent | undefined);
+        return reduceClaudeSubagentLiveMessage(updated, message.parent_tool_use_id, message, now);
       }
       if (message.parent_tool_use_id != null) return state;
       return reduceStreamEvent(state, message.event as StreamEvent, now);
@@ -343,7 +352,8 @@ function reduceStreamEvent(state: ChatState, event: StreamEvent, now: number): C
     }
     case "content_block_start": {
       const block = blockFromContent(event.content_block ?? {}, now);
-      return updateStreamedMessage(state, (item) => ({ ...item, blocks: setBlock(item.blocks, event.index ?? 0, block) }));
+      const next = updateStreamedMessage(state, (item) => ({ ...item, blocks: setBlock(item.blocks, event.index ?? 0, block) }));
+      return syncClaudeAgentBlocks(next, [block], now);
     }
     case "content_block_delta": {
       const at = event.index ?? 0;
@@ -351,7 +361,11 @@ function reduceStreamEvent(state: ChatState, event: StreamEvent, now: number): C
     }
     case "content_block_stop": {
       const at = event.index ?? 0;
-      return updateStreamedMessage(state, (item) => ({ ...item, blocks: finishBlock(item.blocks, at, now) }));
+      const next = updateStreamedMessage(state, (item) => ({ ...item, blocks: finishBlock(item.blocks, at, now) }));
+      const streamedIdx = findLastStreamed(next.items);
+      const stoppedItem = streamedIdx >= 0 ? next.items[streamedIdx] : undefined;
+      const stoppedBlock = stoppedItem?.kind === "assistant" ? stoppedItem.blocks[at] : undefined;
+      return stoppedBlock ? syncClaudeAgentBlocks(next, [stoppedBlock], now) : next;
     }
     default:
       return state;
@@ -376,11 +390,15 @@ function reduceAssistant(state: ChatState, message: Record<string, unknown>, now
     content: Record<string, unknown>[];
   };
   const parentId = message.parent_tool_use_id;
-  if (typeof parentId === "string") return reduceSubagentAssistant(state, parentId, body?.content);
+  if (typeof parentId === "string") {
+    const updated = reduceSubagentAssistant(state, parentId, body?.content);
+    return reduceClaudeSubagentLiveMessage(updated, parentId, message, now);
+  }
   if (message.isSidechain === true) return state;
 
   const uuid = typeof message.uuid === "string" ? message.uuid : undefined;
   const timestamp = parseTimestamp(message.timestamp);
+  const subagentTs = timestamp ?? now;
   const nextContextUsage = extractContextUsage(
     body.usage,
     typeof body.model === "string" ? body.model : state.model,
@@ -392,7 +410,7 @@ function reduceAssistant(state: ChatState, message: Record<string, unknown>, now
   if (index >= 0) {
     const existing = baseState.items[index];
     if (existing.kind === "assistant" && existing.streamed) {
-      return replaceItem(baseState, index, (item) =>
+      const nextState = replaceItem(baseState, index, (item) =>
         item.kind === "assistant"
           ? {
               ...upsertToolBlocks(item, body.content),
@@ -401,23 +419,31 @@ function reduceAssistant(state: ChatState, message: Record<string, unknown>, now
             }
           : item,
       );
+      const updatedItem = nextState.items[index];
+      return updatedItem?.kind === "assistant"
+        ? syncClaudeAgentBlocks(nextState, updatedItem.blocks, subagentTs)
+        : nextState;
     }
-    return replaceItem(baseState, index, (item) => ({
+    const mappedBlocks = mapContent(body.content, now);
+    const nextState = replaceItem(baseState, index, (item) => ({
       ...item,
-      blocks: [...(item.kind === "assistant" ? item.blocks : []), ...mapContent(body.content, now)],
+      blocks: [...(item.kind === "assistant" ? item.blocks : []), ...mappedBlocks],
       ...(uuid ? { uuid } : {}),
       ...(timestamp !== undefined ? { timestamp } : {}),
     }));
+    return syncClaudeAgentBlocks(nextState, mappedBlocks, subagentTs);
   }
-  return appendItem(baseState, (id) => ({
+  const mappedBlocks = mapContent(body.content, now);
+  const nextState = appendItem(baseState, (id) => ({
     kind: "assistant",
     id,
     messageId: body.id,
-    blocks: mapContent(body.content, now),
+    blocks: mappedBlocks,
     streamed: false,
     ...(uuid ? { uuid } : {}),
     ...(timestamp !== undefined ? { timestamp } : {}),
   }));
+  return syncClaudeAgentBlocks(nextState, mappedBlocks, subagentTs);
 }
 
 function isInterruptedUserMessage(message: Record<string, unknown>): boolean {
@@ -442,24 +468,75 @@ function isInterruptedUserMessage(message: Record<string, unknown>): boolean {
 function applyToolResults(
   state: ChatState,
   blocks: Record<string, unknown>[],
+  message?: Record<string, unknown>,
+  now?: number,
 ): { state: ChatState; sawInterruptedToolResult: boolean } {
   let next = state;
   let sawInterruptedToolResult = false;
+  const tur =
+    message?.toolUseResult && typeof message.toolUseResult === "object" && !Array.isArray(message.toolUseResult)
+      ? (message.toolUseResult as Record<string, unknown>)
+      : undefined;
+  const msgTs = parseTimestamp(message?.timestamp) ?? now;
+
   for (const block of blocks) {
     if (block.type !== "tool_result") continue;
     const text = toolResultText(block.content);
     const interruptedResult = isInterruptedUserText(text);
     if (interruptedResult) sawInterruptedToolResult = true;
     const isError = block.is_error === true;
-    next = updateTool(next, String(block.tool_use_id), (tool) => ({
-      ...tool,
-      status: interruptedResult
-        ? (tool.status === "denied" ? "denied" : "interrupted")
-        : isError
-          ? (tool.status === "denied" ? "denied" : "error")
-          : "done",
-      result: { text, isError: interruptedResult ? false : isError },
-    }));
+    const toolUseId = String(block.tool_use_id);
+    let matchedToolName = "";
+    let deniedTool = false;
+    next = updateTool(next, toolUseId, (tool) => {
+      matchedToolName = tool.name;
+      deniedTool = tool.status === "denied";
+      return {
+        ...tool,
+        status: interruptedResult
+          ? (tool.status === "denied" ? "denied" : "interrupted")
+          : isError
+            ? (tool.status === "denied" ? "denied" : "error")
+            : "done",
+        result: { text, isError: interruptedResult ? false : isError },
+      };
+    });
+
+    const existingSub = next.subagents?.[toolUseId];
+    if (existingSub || matchedToolName === "Agent" || matchedToolName === "Task") {
+      const rawTurAgent = typeof tur?.agentId === "string" && tur.agentId.trim()
+        ? tur.agentId.trim().replace(/^agent-/, "")
+        : undefined;
+      const agentId = rawTurAgent || extractChildSessionId("Agent", {}, text) || existingSub?.sessionId;
+      const turStatus = typeof tur?.status === "string" ? tur.status.toLowerCase() : "";
+      const terminalStatus =
+        interruptedResult || turStatus === "interrupted" || turStatus === "cancelled" || turStatus === "stopped"
+          ? "interrupted"
+          : isError || deniedTool || turStatus === "error" || turStatus === "failed"
+            ? "failed"
+            : "completed";
+      next = {
+        ...next,
+        subagents: upsertSubagent(
+          next.subagents,
+          {
+            id: toolUseId,
+            sessionId: agentId,
+            toolUseId,
+            status: terminalStatus,
+            summary: text || undefined,
+            ...(msgTs !== undefined ? { updatedAtMs: msgTs } : {}),
+            inspectable: Boolean(agentId || existingSub?.liveItems?.length),
+          },
+          {
+            id: `${toolUseId}:${terminalStatus}`,
+            kind: terminalStatus,
+            ...(text ? { detail: text } : {}),
+            ...(msgTs !== undefined ? { timestampMs: msgTs } : {}),
+          },
+        ),
+      };
+    }
   }
   return { state: next, sawInterruptedToolResult };
 }
@@ -559,6 +636,9 @@ function extractUserPayload(message: Record<string, unknown>): {
 }
 
 function reduceUser(state: ChatState, message: Record<string, unknown>, now?: number): ChatState {
+  if (typeof message.parent_tool_use_id === "string") {
+    return reduceClaudeSubagentLiveMessage(state, message.parent_tool_use_id, message, now ?? Date.now());
+  }
   if (message.isSidechain === true) return state;
 
   const origin = message.origin as { kind?: unknown } | undefined;
@@ -586,7 +666,7 @@ function reduceUser(state: ChatState, message: Record<string, unknown>, now?: nu
     const body = message.message as { content?: unknown } | undefined;
     let next = state;
     if (body && Array.isArray(body.content)) {
-      next = applyToolResults(next, body.content as Record<string, unknown>[]).state;
+      next = applyToolResults(next, body.content as Record<string, unknown>[], message, now).state;
     }
     return recordInterruptedTurn(next, now);
   }
@@ -653,6 +733,8 @@ function reduceUser(state: ChatState, message: Record<string, unknown>, now?: nu
   const { state: afterTools, sawInterruptedToolResult } = applyToolResults(
     state,
     body.content as Record<string, unknown>[],
+    message,
+    now,
   );
   let next = afterTools;
 
@@ -1265,6 +1347,93 @@ function reduceSubagentAssistant(
       ...(log.length > 0 ? { subagentLog: log } : {}),
     };
   });
+}
+
+function nonEmptyText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function syncClaudeAgentBlocks(state: ChatState, blocks: readonly Block[], now: number): ChatState {
+  let subagents = state.subagents;
+  let changed = false;
+  for (const block of blocks) {
+    if (block.kind !== "tool" || (block.name !== "Agent" && block.name !== "Task")) continue;
+    const input = block.input ?? {};
+    const existing = subagents?.[block.id];
+    const name =
+      nonEmptyText(input.name) ??
+      nonEmptyText(input.description) ??
+      nonEmptyText(input.subagent_type);
+    const role = nonEmptyText(input.subagent_type);
+    const model = nonEmptyText(input.model);
+    const prompt = nonEmptyText(input.prompt);
+    const status =
+      block.status === "done"
+        ? "completed"
+        : block.status === "error" || block.status === "denied"
+          ? "failed"
+          : block.status === "interrupted"
+            ? "interrupted"
+            : existing?.status ?? "running";
+    const seedLive =
+      prompt && (!existing?.liveItems || existing.liveItems.length === 0)
+        ? [{ kind: "user" as const, id: `sub-${block.id}-u0`, text: prompt, images: [], timestamp: existing?.createdAtMs ?? now }]
+        : undefined;
+
+    subagents = upsertSubagent(
+      subagents,
+      {
+        id: block.id,
+        toolUseId: block.id,
+        name,
+        role,
+        model,
+        prompt,
+        status,
+        ...(existing ? {} : { createdAtMs: now }),
+        updatedAtMs: now,
+        inspectable: Boolean(existing?.sessionId || seedLive || existing?.liveItems?.length),
+        ...(seedLive ? { liveItems: seedLive, liveSeq: Math.max(1, existing?.liveSeq ?? 0) } : {}),
+      },
+      existing?.events.some((ev) => ev.id === `${block.id}:started`)
+        ? undefined
+        : { id: `${block.id}:started`, kind: "started", timestampMs: existing?.createdAtMs ?? now },
+    );
+    changed = true;
+  }
+  return changed ? { ...state, subagents } : state;
+}
+
+function reduceClaudeSubagentLiveMessage(
+  state: ChatState,
+  parentId: string,
+  message: Record<string, unknown>,
+  now: number,
+): ChatState {
+  const existing = state.subagents?.[parentId];
+  if (!existing) return state;
+
+  const { parent_tool_use_id: _pid, isSidechain: _sc, ...rest } = message;
+  const childState: ChatState = createChatState({
+    harness: "claude",
+    status: "running",
+    items: existing.liveItems ?? [],
+    seq: existing.liveSeq ?? 0,
+  });
+  const nextChild = reduceCliMessage(childState, { ...rest, isSidechain: false }, now);
+  if (nextChild.items === childState.items && nextChild.seq === childState.seq) {
+    return state;
+  }
+  return {
+    ...state,
+    subagents: upsertSubagent(state.subagents, {
+      id: parentId,
+      liveItems: nextChild.items,
+      liveSeq: nextChild.seq,
+      inspectable: true,
+      updatedAtMs: now,
+    }),
+  };
 }
 
 function updateTool(

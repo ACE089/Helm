@@ -189,7 +189,7 @@ export interface SideChatPanelState {
   threads: SideChatThread[];
 }
 
-export type LauncherKind = "side_chat" | "review" | "files" | "terminal";
+export type LauncherKind = "side_chat" | "review" | "files" | "terminal" | "subagents";
 export type RightWorkbenchTabKind = LauncherKind | "launcher";
 
 export interface RightWorkbenchTab {
@@ -197,6 +197,7 @@ export interface RightWorkbenchTab {
   kind: RightWorkbenchTabKind;
   title: string;
   threadId?: string;
+  subagentId?: string | null;
   fileRevealRequest?: FileRevealRequest | null;
 }
 
@@ -379,6 +380,9 @@ export interface AppState {
   openRightLauncher: (tabId?: string) => void;
   chooseLauncherEntry: (kind: LauncherKind, tabId?: string, launcherTabId?: string) => void;
   openReviewTab: (tabId?: string) => void;
+  openSubagentsTab: (tabId?: string, subagentId?: string | null) => void;
+  selectSubagentInWorkbench: (tabId: string, subagentId: string | null) => void;
+  syncTabSubagents: (tabId: string) => Promise<void>;
   openReviewInWorkbench: (opts?: {
     tabId?: string;
     filePath?: string;
@@ -843,6 +847,8 @@ function restoreInjectedPromptsToQueue(tabId: string) {
   useApp.setState((current) => withTab(current, tabId, restoreInjectedFields));
 }
 
+const subagentSyncInFlight = new Map<string, Promise<void>>();
+
 function scheduleFlush() {
   if (flushScheduled) return;
   flushScheduled = true;
@@ -869,6 +875,7 @@ function flushEvents() {
   const usageToRefresh = new Set<HarnessId>();
   const sessionsToMigrate: { fromKey: string; toKey: string }[] = [];
   const turnsToFinish: { sessionKey: string; cwd: string }[] = [];
+  const subagentsToSync = new Set<string>();
 
   useApp.setState((state) => {
     let tabs = state.tabs;
@@ -976,6 +983,15 @@ function flushEvents() {
           queueMicrotask(() => useApp.getState().showToast("无法保存 Codex 会话关联", "error"));
         }
       }
+      if (event.kind === "acp_ready" && chat.sessionId && (tab.harness === "codex" || hasCapability(tab.harness, "chat.subagents"))) {
+        subagentsToSync.add(tabId);
+      }
+      if (event.kind === "acp_update") {
+        const upd = event.update as { sessionUpdate?: unknown; subagentId?: unknown } | null;
+        if (upd?.sessionUpdate === "subagent_update" && typeof upd.subagentId === "string" && !tab.chat.subagents?.[upd.subagentId]) {
+          subagentsToSync.add(tabId);
+        }
+      }
       if (!tab.chat.sessionId && chat.sessionId) {
         sessionsToMigrate.push({ fromKey: tabId, toKey: chat.sessionId });
       }
@@ -1033,6 +1049,9 @@ function flushEvents() {
       if (cliTurnFinished || isAcpEnd) {
         if (tab.cwd) {
           turnsToFinish.push({ sessionKey: chat.sessionId || tabId, cwd: tab.cwd });
+        }
+        if (chat.sessionId && Object.keys(chat.subagents ?? {}).length > 0 && hasCapability(tab.harness, "chat.subagents")) {
+          subagentsToSync.add(tabId);
         }
         if (isAcpEnd && tab.harness === "codex" && chat.sessionId) void refreshCodexSessions([chat.sessionId]);
         else if (isAcpEnd) shouldRefreshAcpSessions = true;
@@ -1218,6 +1237,7 @@ function flushEvents() {
   }
   for (const item of sidePermissions) void bridge.acpRespondPermission(item.tabId, item.requestId, item.optionId).catch(() => undefined);
   for (const harness of usageToRefresh) void useApp.getState().refreshHarnessUsage(harness, true);
+  for (const id of subagentsToSync) void useApp.getState().syncTabSubagents(id);
   for (const item of queuedToSend) {
     void sendQueuedPrompt(item.tabId, item.prompt, true, item.operation, item.images);
   }
@@ -1523,7 +1543,7 @@ function withActiveOrWelcomeTab(state: AppState, patch: (tab: TabState) => TabSt
   return { welcomeTab: patch(state.welcomeTab) };
 }
 
-function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch"): string {
+function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch" | "sub"): string {
   return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
@@ -1531,6 +1551,7 @@ const WORKBENCH_TAB_DEFAULTS = {
   review: { prefix: "rev", title: "改动 Review" },
   files: { prefix: "files", title: "查看文件" },
   terminal: { prefix: "term", title: "终端" },
+  subagents: { prefix: "sub", title: "子智能体" },
 } as const;
 
 function openWorkbenchTab(
@@ -3191,6 +3212,7 @@ export const useApp = create<AppState>((set, get) => {
             recentProjects: rememberProject(state.recentProjects, cwd),
           }));
           void get().refreshExtensions(cwd);
+          void get().syncTabSubagents(id);
         } catch (error) {
           const id = get().activeTabId;
           if (id) notice(id, `无法打开会话：${errorText(error)}`);
@@ -4639,7 +4661,13 @@ export const useApp = create<AppState>((set, get) => {
     chooseLauncherEntry: (kind, tabId, launcherTabId) => {
       const mainId = tabId ?? get().activeTabId;
       const mainTab = mainId ? get().tabs[mainId] : undefined;
-      if (!mainId || !mainTab || (kind === "side_chat" && !hasCapability(mainTab.harness, "chat.side"))) return;
+      if (!mainId || !mainTab) return;
+      if (kind === "side_chat" && !hasCapability(mainTab.harness, "chat.side")) return;
+      const allowSubagents =
+        hasCapability(mainTab.harness, "chat.subagents") ||
+        Object.keys(mainTab.chat.subagents ?? {}).length > 0;
+      if (kind === "subagents" && !allowSubagents) return;
+
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
           const targetLauncher =
@@ -4664,6 +4692,9 @@ export const useApp = create<AppState>((set, get) => {
           if (kind === "files" || kind === "terminal") {
             return openWorkbenchTab(sidePanel, rightPanel, kind, targetLauncher, false);
           }
+          if (kind === "subagents") {
+            return openWorkbenchTab(sidePanel, rightPanel, "subagents", targetLauncher, true);
+          }
 
           const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);
           const sideTab = rightTabForThread(thread);
@@ -4687,6 +4718,80 @@ export const useApp = create<AppState>((set, get) => {
           };
         }),
       );
+      if (kind === "subagents") {
+        void get().syncTabSubagents(mainId);
+      }
+    },
+
+    openSubagentsTab: (tabId, subagentId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "subagents");
+          if (subagentId === undefined) return opened;
+          return {
+            ...opened,
+            rightPanel: {
+              ...opened.rightPanel,
+              tabs: opened.rightPanel.tabs.map((rt) =>
+                rt.id === opened.rightPanel.activeId && rt.kind === "subagents"
+                  ? { ...rt, subagentId }
+                  : rt,
+              ),
+            },
+          };
+        }),
+      );
+      void get().syncTabSubagents(mainId);
+    },
+
+    selectSubagentInWorkbench: (tabId, subagentId) => {
+      if (!get().tabs[tabId]) return;
+      set((state) =>
+        withPanels(state, tabId, (sidePanel, rightPanel) => ({
+          sidePanel,
+          rightPanel: {
+            ...rightPanel,
+            tabs: rightPanel.tabs.map((rt) =>
+              rt.kind === "subagents" ? { ...rt, subagentId } : rt,
+            ),
+          },
+        })),
+      );
+    },
+
+    syncTabSubagents: async (tabId) => {
+      const pending = subagentSyncInFlight.get(tabId);
+      if (pending) return pending;
+      const task = (async () => {
+        const tab = get().tabs[tabId];
+        if (!tab?.chat.sessionId || !bridge.listSubagents) return;
+        if (!hasCapability(tab.harness, "chat.subagents")) return;
+        try {
+          const summaries = await bridge.listSubagents(
+            tab.harness,
+            nativeSessionId(tab.harness, tab.chat.sessionId),
+            tab.cwd,
+            tabId,
+          );
+          if (!summaries || summaries.length === 0) return;
+          set((state) =>
+            withTab(state, tabId, (current) => ({
+              ...current,
+              chat: reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()),
+            })),
+          );
+        } catch {
+          // Background discovery should not surface errors into chat.
+        }
+      })().finally(() => {
+        if (subagentSyncInFlight.get(tabId) === task) {
+          subagentSyncInFlight.delete(tabId);
+        }
+      });
+      subagentSyncInFlight.set(tabId, task);
+      return task;
     },
 
     openReviewTab: (tabId) => {
@@ -5489,6 +5594,7 @@ export const useApp = create<AppState>((set, get) => {
               recentProjects: rememberProject(state.recentProjects, cwd),
             }));
             scheduleSessionRefresh();
+            void get().syncTabSubagents(newId);
             return;
           } catch {
             // Fall back to in-memory clone when session file is not yet persisted on disk
@@ -6029,6 +6135,7 @@ function restoreHistory(id:string): Promise<boolean> {
       const loaded = await bridge.loadSession(summary.path);
       if (loaded.sessionId!==tab.chat.sessionId) throw new Error("原会话与记录不匹配");
       useApp.setState(s=>withTab(s,id,t=>({...t,chat:reduceChat(t.chat,{kind:"local_history",...loaded},Date.now())})));
+      void useApp.getState().syncTabSubagents(id);
     }
     useApp.setState(s=>withTab(s,id,t=>({...t,task:{...t.task,restored:false}})));
     return true;

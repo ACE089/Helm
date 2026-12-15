@@ -3,6 +3,17 @@ import { codexMode } from "../codex";
 import { harnessLabel, isPluginId } from "../harness";
 import { mapAcpToolCall } from "./acp-tool-mapping";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
+import {
+  extractChildSessionId,
+  findSubagentBySessionId,
+  isSubagentLifecycleAction,
+  normalizeSubagentStatus,
+  settleRunningSubagents,
+  upsertSubagent,
+  type SubagentEventKind,
+  type SubagentRecord,
+  type SubagentTimelineEvent,
+} from "./subagents";
 import type { AcpChatState, Block, ChatState, Item, LocalAction, PermissionRequest, ToolStatus } from "./types";
 
 type AcpEvent = Extract<SessionEvent, { kind: `acp_${string}` }> | Extract<LocalAction, { kind: "local_acp_replay" }>;
@@ -14,6 +25,24 @@ const realUser = (item: Item): item is UserItem => item.kind === "user" && !item
 const emptyAcp = (): AcpChatState => ({ configOptions: [], commands: [], supportsImages: true });
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+const strProp = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim() ? value.trim() : undefined;
+
+const VALID_SUBAGENT_ACTIONS = new Set<SubagentEventKind>([
+  "started",
+  "interacted",
+  "interrupted",
+  "completed",
+  "failed",
+  "status",
+  "metadata",
+]);
+
+function parseSubagentAction(raw: unknown): SubagentEventKind {
+  return typeof raw === "string" && VALID_SUBAGENT_ACTIONS.has(raw as SubagentEventKind)
+    ? (raw as SubagentEventKind)
+    : "status";
+}
 
 function closeThinking(items: Item[], now: number, replay = false): Item[] {
   return items.map((item) => item.kind !== "assistant" ? item : {
@@ -153,6 +182,359 @@ function append(state: ChatState, build: (id: string) => Item): ChatState {
   return { ...state, seq, items: [...state.items, build(`i${seq}`)] };
 }
 
+type SubagentBlock = Extract<Block, { kind: "subagent" }>;
+
+function appendOrUpdateSubagentBlock(
+  items: Item[],
+  seq: number,
+  block: SubagentBlock,
+  now: number,
+  replay: boolean,
+): { items: Item[]; seq: number } {
+  let next = closeThinking(items, now, replay);
+  for (let i = next.length - 1; i >= 0; i--) {
+    const item = next[i];
+    if (realUser(item) || item.kind === "turn_end") break;
+    if (item.kind !== "assistant") continue;
+    const blockIdx = item.blocks.findIndex(
+      (existing) => existing.kind === "subagent" && existing.id === block.id,
+    );
+    if (blockIdx >= 0) {
+      const prev = item.blocks[blockIdx] as SubagentBlock;
+      const blocks = item.blocks.slice();
+      blocks[blockIdx] = {
+        ...prev,
+        ...block,
+        name: block.name === "子智能体" && prev.name ? prev.name : block.name,
+        path: block.path ?? prev.path,
+        role: block.role ?? prev.role,
+        model: block.model ?? prev.model,
+        effort: block.effort ?? prev.effort,
+        detail: block.detail ?? prev.detail,
+        timestampMs: block.timestampMs ?? prev.timestampMs,
+      };
+      next[i] = { ...item, blocks };
+      return { items: next, seq };
+    }
+  }
+
+  let index = -1;
+  for (let i = next.length - 1; i >= 0; i--) {
+    if (next[i].kind === "user" || next[i].kind === "turn_end") break;
+    if (next[i].kind === "assistant") {
+      index = i;
+      break;
+    }
+  }
+  if (index < 0) {
+    const id = `i${++seq}`;
+    next = [
+      ...next,
+      {
+        kind: "assistant",
+        id,
+        messageId: id,
+        blocks: [block],
+        streamed: true,
+        ...(!replay ? { timestamp: now } : {}),
+      },
+    ];
+    return { items: next, seq };
+  }
+  const assistant = next[index] as Assistant;
+  next[index] = { ...assistant, blocks: [...assistant.blocks, block] };
+  return { items: next, seq };
+}
+
+function findToolInItems(items: readonly Item[], toolId: string): Tool | undefined {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item.kind !== "assistant") continue;
+    const found = item.blocks.find((b): b is Tool => b.kind === "tool" && b.id === toolId);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function applySubagentUpdate(
+  state: ChatState,
+  update: Record<string, unknown>,
+  now: number,
+): ChatState {
+  const subagentId = strProp(update.subagentId);
+  if (!subagentId) return state;
+
+  const replay = state.acp?.replay;
+  const isReplay = Boolean(replay);
+  const currentMap = replay ? replay.subagents : state.subagents;
+  const existing = currentMap?.[subagentId];
+  const action = parseSubagentAction(update.action);
+  const defaultStatus =
+    action === "started" || action === "interacted"
+      ? "running"
+      : action === "failed"
+        ? "failed"
+        : action === "interrupted"
+          ? "interrupted"
+          : existing?.status ?? "completed";
+  const status = normalizeSubagentStatus(update.status, defaultStatus);
+  const timestampMs =
+    typeof update.timestampMs === "number" && Number.isFinite(update.timestampMs)
+      ? update.timestampMs
+      : isReplay
+        ? undefined
+        : now;
+  const eventId = strProp(update.eventId);
+  const detail = strProp(update.detail);
+  const prompt = strProp(update.prompt);
+  const summary = strProp(update.summary);
+  const path = strProp(update.path);
+  const role = strProp(update.role);
+  const model = strProp(update.model);
+  const effort = strProp(update.effort);
+  const sessionId = strProp(update.sessionId);
+  const parentSubagentId = strProp(update.parentSubagentId);
+  const inspectable =
+    typeof update.inspectable === "boolean"
+      ? update.inspectable
+      : existing?.inspectable ?? Boolean(sessionId ?? existing?.sessionId);
+
+  const nextSeqBase = state.seq;
+  const resolvedEventId =
+    eventId ?? (isSubagentLifecycleAction(action) ? `${subagentId}:${action}:${nextSeqBase + 1}` : undefined);
+
+  const timelineEvent: SubagentTimelineEvent | undefined = isSubagentLifecycleAction(action)
+    ? {
+        id: resolvedEventId!,
+        kind: action,
+        ...(detail ? { detail } : {}),
+        ...(timestampMs !== undefined ? { timestampMs } : {}),
+      }
+    : undefined;
+
+  const nextSubagents = upsertSubagent(
+    currentMap,
+    {
+      id: subagentId,
+      sessionId,
+      parentSubagentId,
+      name: strProp(update.name),
+      path,
+      role,
+      model,
+      effort,
+      status,
+      ...(action === "started" && timestampMs !== undefined ? { createdAtMs: timestampMs } : {}),
+      ...(timestampMs !== undefined ? { updatedAtMs: timestampMs } : {}),
+      prompt,
+      summary,
+      inspectable,
+    },
+    timelineEvent,
+  );
+
+  let nextItems = replay ? replay.items : state.items;
+  let nextSeq = nextSeqBase;
+
+  if (isSubagentLifecycleAction(action) && resolvedEventId) {
+    const resolvedName = nextSubagents[subagentId]?.name ?? strProp(update.name) ?? "子智能体";
+    const block: SubagentBlock = {
+      kind: "subagent",
+      id: resolvedEventId,
+      subagentId,
+      action,
+      name: resolvedName,
+      ...(nextSubagents[subagentId]?.path ? { path: nextSubagents[subagentId].path } : {}),
+      ...(nextSubagents[subagentId]?.role ? { role: nextSubagents[subagentId].role } : {}),
+      ...(nextSubagents[subagentId]?.model ? { model: nextSubagents[subagentId].model } : {}),
+      ...(nextSubagents[subagentId]?.effort ? { effort: nextSubagents[subagentId].effort } : {}),
+      ...(detail ? { detail } : {}),
+      ...(timestampMs !== undefined ? { timestampMs } : {}),
+    };
+    const appended = appendOrUpdateSubagentBlock(nextItems, nextSeq, block, now, isReplay);
+    nextItems = appended.items;
+    nextSeq = appended.seq;
+  }
+
+  if (replay) {
+    return {
+      ...state,
+      seq: nextSeq,
+      acp: {
+        ...state.acp!,
+        replay: {
+          ...replay,
+          items: nextItems,
+          subagents: nextSubagents,
+        },
+      },
+    };
+  }
+  return {
+    ...state,
+    seq: nextSeq,
+    items: nextItems,
+    subagents: nextSubagents,
+  };
+}
+
+function applySubagentSessionUpdate(
+  state: ChatState,
+  update: Record<string, unknown>,
+  now: number,
+): ChatState {
+  const subagentId = strProp(update.subagentId);
+  const inner = object(update.innerUpdate);
+  if (!subagentId || typeof inner.sessionUpdate !== "string") return state;
+
+  const replay = state.acp?.replay;
+  const currentMap = replay ? replay.subagents : state.subagents;
+  const existing = currentMap?.[subagentId];
+  const nextLive = contentUpdate(
+    existing?.liveItems ?? [],
+    existing?.liveSeq ?? 0,
+    inner,
+    now,
+    Boolean(replay),
+  );
+  if (nextLive.items === existing?.liveItems && nextLive.seq === existing?.liveSeq) {
+    return state;
+  }
+  const nextSubagents = upsertSubagent(currentMap, {
+    id: subagentId,
+    liveItems: nextLive.items,
+    liveSeq: nextLive.seq,
+    inspectable: true,
+    ...(!replay ? { updatedAtMs: now } : {}),
+  });
+  if (replay) {
+    return {
+      ...state,
+      acp: {
+        ...state.acp!,
+        replay: {
+          ...replay,
+          subagents: nextSubagents,
+        },
+      },
+    };
+  }
+  return {
+    ...state,
+    subagents: nextSubagents,
+  };
+}
+
+function correlateAcpToolCall(
+  state: ChatState,
+  update: Record<string, unknown>,
+  now: number,
+): ChatState {
+  const toolId = strProp(update.toolCallId);
+  if (!toolId) return state;
+
+  const replay = state.acp?.replay;
+  const targetItems = replay ? replay.items : state.items;
+  const tool = findToolInItems(targetItems, toolId);
+  if (!tool) return state;
+
+  const currentMap = replay ? replay.subagents : state.subagents;
+
+  if (tool.name === "send_message") {
+    const recipient = strProp(tool.input.Recipient);
+    if (!recipient) return state;
+    const target = findSubagentBySessionId(currentMap, recipient);
+    if (!target) return state;
+    const detail = strProp(tool.input.Message);
+    const nextSubagents = upsertSubagent(
+      currentMap,
+      {
+        id: target.id,
+        ...(!replay ? { updatedAtMs: now } : {}),
+      },
+      {
+        id: `${toolId}:interacted`,
+        kind: "interacted",
+        ...(detail ? { detail } : {}),
+        ...(!replay ? { timestampMs: now } : {}),
+      },
+    );
+    if (replay) {
+      return { ...state, acp: { ...state.acp!, replay: { ...replay, subagents: nextSubagents } } };
+    }
+    return { ...state, subagents: nextSubagents };
+  }
+
+  if (tool.name !== "invoke_subagent" && tool.name !== "task") {
+    return state;
+  }
+
+  const existing = currentMap?.[toolId];
+  const childSessionId =
+    extractChildSessionId(tool.name, tool.input, update.rawOutput) ??
+    extractChildSessionId(tool.name, tool.input, tool.result?.text) ??
+    existing?.sessionId;
+  const name =
+    strProp(tool.input.Role) ??
+    strProp(tool.input.description) ??
+    strProp(tool.input.TypeName) ??
+    strProp(tool.input.subagent_type);
+  const role = strProp(tool.input.TypeName) ?? strProp(tool.input.subagent_type);
+  const model = strProp(tool.input.Model) ?? strProp(tool.input.model);
+  const prompt = strProp(tool.input.Prompt) ?? strProp(tool.input.prompt);
+  const status =
+    tool.status === "done"
+      ? "completed"
+      : tool.status === "error" || tool.status === "denied"
+        ? "failed"
+        : tool.status === "interrupted"
+          ? "interrupted"
+          : "running";
+
+  let nextSubagents = upsertSubagent(
+    currentMap,
+    {
+      id: toolId,
+      sessionId: childSessionId,
+      toolUseId: toolId,
+      name,
+      role,
+      model,
+      prompt,
+      summary: tool.result?.text ? tool.result.text : undefined,
+      status,
+      ...(existing ? {} : !replay ? { createdAtMs: now } : {}),
+      ...(!replay ? { updatedAtMs: now } : {}),
+      inspectable: Boolean(childSessionId || existing?.inspectable),
+    },
+    existing?.events.some((e) => e.id === `${toolId}:started`)
+      ? undefined
+      : {
+          id: `${toolId}:started`,
+          kind: "started",
+          ...(!replay ? { timestampMs: now } : {}),
+        },
+  );
+
+  if (status !== "running") {
+    nextSubagents = upsertSubagent(
+      nextSubagents,
+      { id: toolId, status },
+      {
+        id: `${toolId}:${status}`,
+        kind: status,
+        ...(tool.result?.text ? { detail: tool.result.text } : {}),
+        ...(!replay ? { timestampMs: now } : {}),
+      },
+    );
+  }
+
+  if (replay) {
+    return { ...state, acp: { ...state.acp!, replay: { ...replay, subagents: nextSubagents } } };
+  }
+  return { ...state, subagents: nextSubagents };
+}
+
 export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): ChatState {
   const acp = state.acp ?? emptyAcp();
   if (state.harness === "codex" && (event.kind === "acp_ready" || event.kind === "acp_config")) {
@@ -160,13 +542,21 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
   }
   switch (event.kind) {
     case "local_acp_replay":
-      return { ...state, shellTasks: [], acp: { ...acp, optionalQuestions: [], replay: { baseCount: state.items.length, items: [] } } };
+      return { ...state, shellTasks: [], acp: { ...acp, optionalQuestions: [], replay: { baseCount: state.items.length, items: [], subagents: {} } } };
     case "acp_ready": {
       const { replay, ...rest } = acp;
+      const shouldSettle = event.loaded || !isPluginId(state.harness);
+      const replayedSubagents = replay?.subagents && Object.keys(replay.subagents).length > 0
+        ? (shouldSettle ? settleRunningSubagents(replay.subagents, "interrupted", now) ?? replay.subagents : replay.subagents)
+        : undefined;
+      const mergedSubagents = replayedSubagents
+        ? { ...(state.subagents ?? {}), ...replayedSubagents }
+        : state.subagents;
       return {
         ...state, sessionId: event.sessionId,
         status: state.status === "starting" ? "idle" : state.status,
-        items: replay && (event.loaded || !isPluginId(state.harness)) ? [...settle(replay.items, "interrupted", now, true), ...state.items.slice(replay.baseCount)] : state.items,
+        items: replay && shouldSettle ? [...settle(replay.items, "interrupted", now, true), ...state.items.slice(replay.baseCount)] : state.items,
+        ...(mergedSubagents ? { subagents: mergedSubagents } : {}),
         acp: { ...rest, configOptions: event.configOptions, supportsImages: event.supportsImages,
           ...(event.agentName ? { agentName: event.agentName } : {}),
           ...(event.agentVersion ? { agentVersion: event.agentVersion } : {}) },
@@ -185,11 +575,16 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           return applyContent(state, update, now);
         case "tool_call":
         case "tool_call_update": {
-          const next = applyContent(state, update, now);
+          const applied = applyContent(state, update, now);
+          const next = correlateAcpToolCall(applied, update, now);
           if (acp.replay || state.status === "exited") return next;
           const shellTasks = updateAcpShellTasks(state.shellTasks, update, now);
           return shellTasks === state.shellTasks ? next : { ...next, shellTasks };
         }
+        case "subagent_update":
+          return applySubagentUpdate(state, update, now);
+        case "subagent_session_update":
+          return applySubagentSessionUpdate(state, update, now);
         case "codex_question": {
           const id = update.requestId;
           if (state.harness !== "codex" || acp.replay || typeof id !== "string" || !Array.isArray(update.questions) || !update.questions.length) return state;
@@ -271,9 +666,11 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
       const lastUser = [...state.items].reverse().find(realUser);
       const interrupted = event.stopReason === "cancelled";
+      const subagents = interrupted ? settleRunningSubagents(state.subagents, "interrupted", now) : state.subagents;
       let next = append({ ...state,
         items: interrupted ? settle(state.items, "interrupted", now, false, state.shellTasks) : closeThinking(state.items, now),
         shellTasks: state.shellTasks.filter((task) => task.backgrounded),
+        ...(subagents !== state.subagents ? { subagents } : {}),
         pending: [], status: "idle", interruptRequested: false,
         acp: interrupted ? { ...acp, optionalQuestions: [] } : acp,
         sessionUsage: { ...state.sessionUsage, inputTokens: state.sessionUsage.inputTokens + inputTokens,
@@ -288,8 +685,11 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
     case "acp_error":
       if (event.during === "prompt") {
         const lastUser = [...state.items].reverse().find(realUser);
+        const subagents = settleRunningSubagents(state.subagents, "failed", now);
         return append({ ...state, items: settle(state.items, "error", now, false, state.shellTasks),
-          shellTasks: state.shellTasks.filter((task) => task.backgrounded), pending: [], status: "idle", interruptRequested: false,
+          shellTasks: state.shellTasks.filter((task) => task.backgrounded),
+          ...(subagents !== state.subagents ? { subagents } : {}),
+          pending: [], status: "idle", interruptRequested: false,
           acp: { ...acp, optionalQuestions: [] } },
           (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)), costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: true, text: event.message }));
       }
@@ -300,4 +700,37 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       }
       return append(state, (id) => ({ kind: "notice", id, level: "warn", text: `设置未生效：${event.message}` }));
   }
+}
+
+export function replayAcpUpdates(
+  harness: ChatState["harness"],
+  updates: readonly Record<string, unknown>[],
+  opts?: { settleRunning?: boolean; now?: number },
+): { items: Item[]; subagents?: Record<string, SubagentRecord> } {
+  const now = opts?.now ?? Date.now();
+  let state: ChatState = {
+    harness,
+    acp: { ...emptyAcp(), replay: { baseCount: 0, items: [], subagents: {} } },
+    items: [],
+    shellTasks: [],
+    status: "idle",
+    cliMode: "default",
+    pending: [],
+    authRequired: false,
+    sessionUsage: { totalCostUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, turns: 0 },
+    stderrTail: [],
+    seq: 0,
+  };
+  for (const update of updates) {
+    state = reduceAcpEvent(state, { kind: "acp_update", update }, now);
+  }
+  const rawItems = state.acp?.replay?.items ?? [];
+  const items = opts?.settleRunning === false
+    ? closeThinking(rawItems, now, true)
+    : settle(rawItems, "interrupted", now, true);
+  const rawSubagents = state.acp?.replay?.subagents;
+  const subagents = rawSubagents && Object.keys(rawSubagents).length > 0
+    ? (opts?.settleRunning === false ? rawSubagents : settleRunningSubagents(rawSubagents, "interrupted", now))
+    : undefined;
+  return { items, ...(subagents ? { subagents } : {}) };
 }

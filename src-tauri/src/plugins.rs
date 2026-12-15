@@ -21,7 +21,7 @@ use crate::atomic_file::write_file_atomic;
 use crate::commands::AppState;
 use crate::harness::{self, AcpLaunch};
 
-pub(crate) const API_VERSION: Version = Version::new(1, 0, 0);
+pub(crate) const API_VERSION: Version = Version::new(1, 1, 0);
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 static CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -647,6 +647,7 @@ fn supports(capability: &str, initialize: &Value, declared: &[String]) -> bool {
         "chat.images" => caps["promptCapabilities"]["image"]
             .as_bool()
             .unwrap_or(false),
+        "chat.subagents" => has(&caps["_meta"]["helm"]["subagents"]),
         _ => true,
     }
 }
@@ -1251,5 +1252,38 @@ mod tests {
         let info = registry.info("plugin.example");
         assert_eq!(info.status, Status::Ready, "{}", info.message);
         assert_eq!(info.capabilities, ["session.list", "chat.compact"]);
+    }
+
+    #[tokio::test]
+    async fn supports_subagents_capability_and_backward_compatible_api_1_0() {
+        let fixture = Fixture::new();
+        let root = fixture.plugin_root("subagents", "plugin.subagents");
+        let mut manifest = read_manifest_json(&root);
+        manifest["apiVersion"] = json!("1.0.0");
+        manifest["capabilities"] = json!(["chat.subagents", "chat.compact"]);
+        write_manifest(&root, &manifest);
+        fixture.import(&root);
+        fixture.enable("plugin.subagents");
+
+        let adapter = root.join("adapter");
+        fs::write(
+            &adapter,
+            "IFS= read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"_meta\":{\"helm\":{\"subagents\":true}}}}}'\n",
+        ).unwrap();
+        fixture.registry.probe("plugin.subagents", HashMap::new()).await;
+        let info = fixture.registry.info("plugin.subagents");
+        assert_eq!(info.status, Status::Ready, "{}", info.message);
+        assert_eq!(info.capabilities, ["chat.subagents", "chat.compact"]);
+
+        fs::write(
+            &adapter,
+            "IFS= read -r request\nprintf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}}'\n",
+        ).unwrap();
+        fixture.registry.probe("plugin.subagents", HashMap::new()).await;
+        assert_eq!(fixture.registry.info("plugin.subagents").capabilities, ["chat.compact"]);
+
+        manifest["apiVersion"] = json!("1.2.0");
+        write_manifest(&root, &manifest);
+        assert_eq!(fixture.registry.info("plugin.subagents").status, Status::Incompatible);
     }
 }

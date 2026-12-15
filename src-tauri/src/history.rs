@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -6,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 use serde_json::{json, Value};
+
+use crate::protocol::{LoadedSubagentSession, SubagentSummary};
 
 const HEAD_LINES: usize = 200;
 const TAIL_BYTES: u64 = 256 * 1024;
@@ -652,6 +655,444 @@ pub fn rewind_session(
     })
 }
 
+fn valid_claude_subagent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn parse_iso_timestamp_ms(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if s.len() < 19 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: u64 = s[11..13].parse().ok()?;
+    let min: u64 = s[14..16].parse().ok()?;
+    let sec: u64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+        return None;
+    }
+    let mut frac_ms: u64 = 0;
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            let mut padded = digits.clone();
+            while padded.len() < 3 {
+                padded.push('0');
+            }
+            frac_ms = padded[..3].parse().unwrap_or(0);
+            rest = &after_dot[digits.len()..];
+        }
+    }
+    let mut tz_offset_secs: i64 = 0;
+    if !rest.is_empty() && rest != "Z" && rest != "z" {
+        if let Some(sign) = rest.as_bytes().first().copied().filter(|&b| b == b'+' || b == b'-') {
+            let tz = &rest[1..];
+            let (hh, mm) = if let Some((h, m)) = tz.split_once(':') {
+                (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+            } else if tz.len() == 4 {
+                (tz[0..2].parse::<i64>().ok()?, tz[2..4].parse::<i64>().ok()?)
+            } else {
+                return None;
+            };
+            let abs_off = hh * 3600 + mm * 60;
+            tz_offset_secs = if sign == b'+' { abs_off } else { -abs_off };
+        } else {
+            return None;
+        }
+    }
+
+    // Howard Hinnant's civil-from-days inverse for UTC epoch seconds.
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    let secs = days * 86400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64) - tz_offset_secs;
+    if secs < 0 {
+        return None;
+    }
+    Some((secs as u64).saturating_mul(1000).saturating_add(frac_ms))
+}
+
+fn record_timestamp_ms(record: &Value) -> Option<u64> {
+    match record.get("timestamp") {
+        Some(Value::Number(n)) => n.as_u64(),
+        Some(Value::String(s)) => parse_iso_timestamp_ms(s),
+        _ => None,
+    }
+}
+
+fn extract_agent_id_from_text(text: &str) -> Option<String> {
+    let idx = text.find("agentId:")?;
+    let rest = text[idx + "agentId:".len()..].trim_start();
+    let candidate: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let clean = candidate.strip_prefix("agent-").unwrap_or(&candidate);
+    valid_claude_subagent_id(clean).then(|| clean.to_owned())
+}
+
+struct ParentSubagentLink {
+    tool_use_id: String,
+    name: Option<String>,
+    role: Option<String>,
+    model: Option<String>,
+    prompt: Option<String>,
+    status: String,
+}
+
+fn scan_parent_subagent_links(parent_file: &Path) -> HashMap<String, ParentSubagentLink> {
+    let Ok(file) = File::open(parent_file) else {
+        return HashMap::new();
+    };
+    let mut tool_inputs: HashMap<String, Value> = HashMap::new();
+    let mut links: HashMap<String, ParentSubagentLink> = HashMap::new();
+
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let kind = record.get("type").and_then(Value::as_str);
+        if kind == Some("assistant") {
+            if let Some(blocks) = record.pointer("/message/content").and_then(Value::as_array) {
+                for block in blocks {
+                    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let tool_name = block.get("name").and_then(Value::as_str).unwrap_or_default();
+                    if !matches!(tool_name, "Agent" | "Task") {
+                        continue;
+                    }
+                    if let Some(id) = block.get("id").and_then(Value::as_str) {
+                        tool_inputs.insert(id.to_owned(), block["input"].clone());
+                    }
+                }
+            }
+            continue;
+        }
+        if kind == Some("user") {
+            let tool_result_agent = record
+                .pointer("/toolUseResult/agentId")
+                .and_then(Value::as_str)
+                .map(|raw| raw.strip_prefix("agent-").unwrap_or(raw).to_owned())
+                .filter(|id| valid_claude_subagent_id(id));
+            let result_status = record
+                .pointer("/toolUseResult/status")
+                .and_then(Value::as_str)
+                .map(|s| match s {
+                    "error" | "failed" => "failed",
+                    "interrupted" | "cancelled" | "stopped" => "interrupted",
+                    _ => "completed",
+                })
+                .unwrap_or("completed");
+
+            let Some(blocks) = record.pointer("/message/content").and_then(Value::as_array) else {
+                continue;
+            };
+            for block in blocks {
+                if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let Some(tool_use_id) = block.get("tool_use_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(input) = tool_inputs.get(tool_use_id) else {
+                    continue;
+                };
+                let agent_id = tool_result_agent.clone().or_else(|| {
+                    block
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .and_then(extract_agent_id_from_text)
+                        .or_else(|| {
+                            block
+                                .get("content")
+                                .and_then(Value::as_array)
+                                .and_then(|arr| {
+                                    arr.iter().find_map(|part| {
+                                        part.get("text")
+                                            .and_then(Value::as_str)
+                                            .and_then(extract_agent_id_from_text)
+                                    })
+                                })
+                        })
+                });
+                let Some(agent_id) = agent_id else {
+                    continue;
+                };
+                let is_err = block.get("is_error").and_then(Value::as_bool) == Some(true);
+                let status = if is_err { "failed" } else { result_status }.to_owned();
+                let str_opt = |k: &str| {
+                    input
+                        .get(k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                };
+                let name = str_opt("name")
+                    .or_else(|| str_opt("description"))
+                    .or_else(|| str_opt("subagent_type"));
+                links.insert(
+                    agent_id,
+                    ParentSubagentLink {
+                        tool_use_id: tool_use_id.to_owned(),
+                        name,
+                        role: str_opt("subagent_type"),
+                        model: str_opt("model"),
+                        prompt: str_opt("prompt"),
+                        status,
+                    },
+                );
+            }
+        }
+    }
+    links
+}
+
+fn summarize_claude_subagent_file(
+    path: &Path,
+    agent_id: &str,
+    link: Option<&ParentSubagentLink>,
+) -> Option<SubagentSummary> {
+    let file = File::open(path).ok()?;
+    let mut created_at_ms: Option<u64> = None;
+    let mut updated_at_ms: Option<u64> = None;
+    let mut model: Option<String> = None;
+    let mut first_prompt: Option<String> = None;
+
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(ts) = record_timestamp_ms(&record) {
+            if created_at_ms.is_none() {
+                created_at_ms = Some(ts);
+            }
+            updated_at_ms = Some(ts);
+        }
+        let kind = record.get("type").and_then(Value::as_str);
+        if kind == Some("assistant") && model.is_none() {
+            if let Some(m) = record
+                .pointer("/message/model")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty() && *m != "<synthetic>")
+            {
+                model = Some(m.to_owned());
+            }
+        }
+        if kind == Some("user")
+            && first_prompt.is_none()
+            && record.get("isMeta").and_then(Value::as_bool) != Some(true)
+        {
+            if let Some(content) = record.pointer("/message/content") {
+                let text = match content {
+                    Value::String(s) => Some(s.as_str()),
+                    Value::Array(blocks) => blocks.iter().find_map(|b| {
+                        (b.get("type").and_then(Value::as_str) == Some("text"))
+                            .then(|| b.get("text").and_then(Value::as_str))
+                            .flatten()
+                    }),
+                    _ => None,
+                };
+                if let Some(t) = text.map(str::trim).filter(|s| !s.is_empty() && !is_hidden_prompt_prefix(s)) {
+                    first_prompt = Some(truncate_chars(t, 240));
+                }
+            }
+        }
+    }
+
+    let modified_ms = fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64);
+
+    let short_id = &agent_id[..agent_id.len().min(8)];
+    let name = link
+        .and_then(|l| l.name.clone())
+        .unwrap_or_else(|| format!("Agent {short_id}"));
+
+    Some(SubagentSummary {
+        id: agent_id.to_owned(),
+        session_id: agent_id.to_owned(),
+        parent_subagent_id: None,
+        tool_use_id: link.map(|l| l.tool_use_id.clone()),
+        name,
+        path: None,
+        role: link.and_then(|l| l.role.clone()),
+        model: model.or_else(|| link.and_then(|l| l.model.clone())),
+        effort: None,
+        status: link
+            .map(|l| l.status.clone())
+            .unwrap_or_else(|| "completed".to_owned()),
+        created_at_ms: created_at_ms.or(modified_ms),
+        updated_at_ms: updated_at_ms.or(modified_ms),
+        prompt: link.and_then(|l| l.prompt.clone()).or(first_prompt),
+        inspectable: true,
+    })
+}
+
+pub fn list_claude_subagents(
+    projects_root: &Path,
+    session_id: &str,
+) -> Result<Vec<SubagentSummary>, String> {
+    if !valid_claude_subagent_id(session_id) {
+        return Err("无效的会话 ID".to_string());
+    }
+    if !projects_root.exists() {
+        return Ok(Vec::new());
+    }
+    let Ok(parent_file) = find_session_file(projects_root, session_id) else {
+        return Ok(Vec::new());
+    };
+    let subagents_dir = parent_file.with_extension("").join("subagents");
+    if !subagents_dir.exists() || !subagents_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let root = fs::canonicalize(projects_root).map_err(|e| e.to_string())?;
+    let canon_dir = fs::canonicalize(&subagents_dir).map_err(|e| e.to_string())?;
+    if !canon_dir.starts_with(&root) {
+        return Err("子代理目录不在 Claude 项目目录内".to_string());
+    }
+
+    let links = scan_parent_subagent_links(&parent_file);
+    let mut out = Vec::new();
+    let entries = fs::read_dir(&canon_dir).map_err(|e| e.to_string())?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(canon_file) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_dir) || !canon_file.is_file() {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(agent_id) = stem.strip_prefix("agent-") else {
+            continue;
+        };
+        if !valid_claude_subagent_id(agent_id) {
+            continue;
+        }
+        if let Some(summary) =
+            summarize_claude_subagent_file(&canon_file, agent_id, links.get(agent_id))
+        {
+            out.push(summary);
+        }
+    }
+    out.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.id.cmp(&b.id)));
+    Ok(out)
+}
+
+pub fn load_claude_subagent(
+    projects_root: &Path,
+    parent_session_id: &str,
+    agent_id: &str,
+) -> Result<LoadedSubagentSession, String> {
+    let clean_agent = agent_id.strip_prefix("agent-").unwrap_or(agent_id);
+    if !valid_claude_subagent_id(parent_session_id) || !valid_claude_subagent_id(clean_agent) {
+        return Err("无效的子代理会话 ID".to_string());
+    }
+    let parent_file = find_session_file(projects_root, parent_session_id)?;
+    let root = fs::canonicalize(projects_root).map_err(|e| e.to_string())?;
+    let subagents_dir = parent_file.with_extension("").join("subagents");
+    let canon_dir = fs::canonicalize(&subagents_dir)
+        .map_err(|_| "未找到子代理日志目录".to_string())?;
+    if !canon_dir.starts_with(&root) || !canon_dir.is_dir() {
+        return Err("子代理目录不在 Claude 项目目录内".to_string());
+    }
+    let candidate = canon_dir.join(format!("agent-{clean_agent}.jsonl"));
+    let target = fs::canonicalize(&candidate)
+        .map_err(|_| "未找到该子代理的会话记录".to_string())?;
+    if !target.starts_with(&canon_dir) || !target.is_file() {
+        return Err("子代理会话文件不在受允许目录内".to_string());
+    }
+
+    let links = scan_parent_subagent_links(&parent_file);
+    let link = links.get(clean_agent);
+
+    let file = File::open(&target).map_err(|e| e.to_string())?;
+    let mut lines: Vec<Value> = Vec::new();
+    let mut model: Option<String> = None;
+    let mut first_ts: Option<u64> = None;
+    let mut last_ts: Option<u64> = None;
+
+    for line in BufReader::new(file).lines().map_while(Result::ok) {
+        let Ok(mut record) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if let Some(ts) = record_timestamp_ms(&record) {
+            if first_ts.is_none() {
+                first_ts = Some(ts);
+            }
+            last_ts = Some(ts);
+        }
+        let kind = record.get("type").and_then(Value::as_str);
+        let is_chat = matches!(kind, Some("user") | Some("assistant"));
+        let meta = record.get("isMeta").and_then(Value::as_bool) == Some(true);
+        if is_chat && !meta {
+            if kind == Some("assistant") && model.is_none() {
+                if let Some(m) = record
+                    .pointer("/message/model")
+                    .and_then(Value::as_str)
+                    .filter(|m| !m.is_empty() && *m != "<synthetic>")
+                {
+                    model = Some(m.to_owned());
+                }
+            }
+            if let Some(obj) = record.as_object_mut() {
+                // Subagent history files set isSidechain: true, which main-session
+                // reducers skip; strip it so the subagent viewer replays the full thread.
+                obj.remove("isSidechain");
+            }
+            lines.push(record);
+        }
+    }
+    if lines.len() > MAX_LOADED_LINES {
+        lines.drain(..lines.len() - MAX_LOADED_LINES);
+    }
+    let duration_ms = first_ts.zip(last_ts).and_then(|(s, e)| (e >= s).then_some(e - s));
+
+    Ok(LoadedSubagentSession {
+        protocol: "claude".to_owned(),
+        subagent_id: clean_agent.to_owned(),
+        session_id: clean_agent.to_owned(),
+        name: link.and_then(|l| l.name.clone()),
+        path: None,
+        role: link.and_then(|l| l.role.clone()),
+        model: model.or_else(|| link.and_then(|l| l.model.clone())),
+        effort: None,
+        status: link.map(|l| l.status.clone()),
+        duration_ms,
+        updates: Vec::new(),
+        claude_lines: lines,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,6 +1486,119 @@ mod tests {
             .filter_map(|l| l["uuid"].as_str())
             .collect();
         assert_eq!(uuids, vec!["c-pre", "u1", "c1"]);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn lists_and_loads_claude_subagents_with_parent_correlation_and_path_checks() {
+        let dir = temp_projects_dir("subagents");
+        let project_dir = dir.join("-Users-demo-app");
+        let parent_path = project_dir.join("sess-main.jsonl");
+        let parent_lines = [
+            json!({
+                "type": "user",
+                "uuid": "u-main",
+                "sessionId": "sess-main",
+                "cwd": "/Users/demo/app",
+                "message": { "role": "user", "content": "Inspect backend" }
+            }),
+            json!({
+                "type": "assistant",
+                "uuid": "a-main",
+                "sessionId": "sess-main",
+                "message": {
+                    "id": "msg_main",
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_agent_1",
+                        "name": "Agent",
+                        "input": {
+                            "name": "Backend Scout",
+                            "subagent_type": "Explore",
+                            "model": "claude-sonnet-4-6",
+                            "prompt": "Find all API handlers"
+                        }
+                    }]
+                }
+            }),
+            json!({
+                "type": "user",
+                "uuid": "u-res",
+                "sessionId": "sess-main",
+                "toolUseResult": { "status": "completed", "agentId": "abc1234" },
+                "message": {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_agent_1",
+                        "content": "Found 3 handlers"
+                    }]
+                }
+            }),
+        ];
+        fs::write(
+            &parent_path,
+            parent_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let subagents_dir = project_dir.join("sess-main").join("subagents");
+        fs::create_dir_all(&subagents_dir).unwrap();
+        let sub_lines = [
+            json!({
+                "type": "user",
+                "isSidechain": true,
+                "agentId": "abc1234",
+                "timestamp": "2026-12-15T10:00:00.000Z",
+                "message": { "role": "user", "content": "Find all API handlers" }
+            }),
+            json!({
+                "type": "assistant",
+                "isSidechain": true,
+                "agentId": "abc1234",
+                "timestamp": "2026-12-15T10:00:12.500Z",
+                "message": {
+                    "id": "msg_sub_1",
+                    "model": "claude-sonnet-4-6",
+                    "role": "assistant",
+                    "content": [{ "type": "text", "text": "Here are the handlers." }]
+                }
+            }),
+        ];
+        fs::write(
+            subagents_dir.join("agent-abc1234.jsonl"),
+            sub_lines
+                .iter()
+                .map(|v| serde_json::to_string(v).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n",
+        )
+        .unwrap();
+
+        let listed = list_claude_subagents(&dir, "sess-main").unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "abc1234");
+        assert_eq!(listed[0].name, "Backend Scout");
+        assert_eq!(listed[0].role.as_deref(), Some("Explore"));
+        assert_eq!(listed[0].tool_use_id.as_deref(), Some("toolu_agent_1"));
+        assert_eq!(listed[0].status, "completed");
+
+        let loaded = load_claude_subagent(&dir, "sess-main", "abc1234").unwrap();
+        assert_eq!(loaded.protocol, "claude");
+        assert_eq!(loaded.claude_lines.len(), 2);
+        assert!(loaded.claude_lines[0].get("isSidechain").is_none());
+        assert_eq!(loaded.duration_ms, Some(12500));
+
+        assert!(load_claude_subagent(&dir, "sess-main", "../escape").is_err());
+        assert!(load_claude_subagent(&dir, "../sess-main", "abc1234").is_err());
 
         fs::remove_dir_all(&dir).unwrap();
     }

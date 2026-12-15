@@ -17,12 +17,14 @@ import {
   IconSideChat,
   IconSidebar,
   IconSparkles,
+  IconSubagent,
   IconTerminal,
   IconX,
 } from "./Icons";
 import { FilesPane } from "./FilesPane";
 import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
+import { SubagentsPane } from "./SubagentsPane";
 import { shortcutLabel } from "./shortcuts";
 import { startColumnDrag } from "./column-drag";
 import {
@@ -61,6 +63,12 @@ const LAUNCHER_ENTRIES: LauncherEntry[] = [
     keywords: "侧边聊天 side chat btw 提问 副对话",
   },
   {
+    kind: "subagents",
+    title: "子智能体",
+    subtitle: "查看当前会话中活跃与已结束的子智能体及完整对话",
+    keywords: "子智能体 子代理 subagent agent 协作 后台任务",
+  },
+  {
     kind: "terminal",
     title: "终端",
     subtitle: "在当前工作区运行命令和交互式程序",
@@ -74,6 +82,8 @@ function tabIcon(kind: RightWorkbenchTab["kind"]) {
       return <IconFileDiff size={13} className="shrink-0 opacity-80" />;
     case "files":
       return <IconFile size={13} className="shrink-0 opacity-80" />;
+    case "subagents":
+      return <IconSubagent size={13} className="shrink-0 opacity-80" />;
     case "terminal":
       return <IconTerminal size={13} className="shrink-0 opacity-80" />;
     case "launcher":
@@ -120,6 +130,7 @@ export function RightWorkbenchPane({
     setRightPanelFullscreen,
     toggleRightPanelFullscreen,
     selectFullscreenMain,
+    selectSubagentInWorkbench,
     setRightPanelWidth,
     toggleSidebarCollapsed,
   } = useApp.getState();
@@ -304,6 +315,9 @@ export function RightWorkbenchPane({
                 : undefined;
             const threadRunning =
               thread?.chat.status === "running" || thread?.chat.status === "starting";
+            const subagentsRunning =
+              rt.kind === "subagents" &&
+              Object.values(tab.chat.subagents ?? {}).some((item) => item.status === "running");
 
             return (
               <div
@@ -335,7 +349,7 @@ export function RightWorkbenchPane({
               >
                 {tabIcon(rt.kind)}
                 <span className="max-w-[140px] truncate">{rt.title}</span>
-                {threadRunning && (
+                {(threadRunning || subagentsRunning) && (
                   <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
                 )}
                 <button
@@ -423,6 +437,12 @@ export function RightWorkbenchPane({
           fullscreen={fullscreen}
           onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
         />
+      ) : activeTab?.kind === "subagents" ? (
+        <SubagentsPane
+          tab={tab}
+          selectedSubagentId={activeTab.subagentId ?? null}
+          onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
+        />
       ) : activeTab?.kind === "terminal" ? (
         <Suspense fallback={null}>
           <TerminalPane mainId={tab.id} tabId={activeTab.id} cwd={tab.cwd} />
@@ -431,6 +451,7 @@ export function RightWorkbenchPane({
         <LauncherView
           tabId={tab.id}
           allowSideChat={hasCapability(tab.harness, "chat.side")}
+          allowSubagents={hasCapability(tab.harness, "chat.subagents") || Object.keys(tab.chat.subagents ?? {}).length > 0}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
@@ -474,6 +495,7 @@ export function RightWorkbenchPane({
 function LauncherView({
   tabId,
   allowSideChat,
+  allowSubagents,
   launcherTabId,
   fullscreen,
   onChoose,
@@ -482,6 +504,7 @@ function LauncherView({
 }: {
   tabId: string;
   allowSideChat: boolean;
+  allowSubagents: boolean;
   launcherTabId: string;
   fullscreen: boolean;
   onChoose: (kind: LauncherKind) => void;
@@ -500,7 +523,11 @@ function LauncherView({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const entries = allowSideChat ? LAUNCHER_ENTRIES : LAUNCHER_ENTRIES.filter((entry) => entry.kind !== "side_chat");
+    const entries = LAUNCHER_ENTRIES.filter((entry) => {
+      if (entry.kind === "side_chat" && !allowSideChat) return false;
+      if (entry.kind === "subagents" && !allowSubagents) return false;
+      return true;
+    });
     if (!q) return entries;
     return entries.filter(
       (entry) =>
@@ -508,7 +535,7 @@ function LauncherView({
         entry.subtitle.toLowerCase().includes(q) ||
         entry.keywords.toLowerCase().includes(q),
     );
-  }, [query, allowSideChat]);
+  }, [query, allowSideChat, allowSubagents]);
 
   useEffect(() => {
     if (selectedIndex >= filtered.length) {
@@ -590,6 +617,8 @@ function LauncherView({
                       <IconFileDiff size={18} />
                     ) : entry.kind === "files" ? (
                       <IconFile size={18} />
+                    ) : entry.kind === "subagents" ? (
+                      <IconSubagent size={18} />
                     ) : entry.kind === "terminal" ? (
                       <IconTerminal size={18} />
                     ) : (

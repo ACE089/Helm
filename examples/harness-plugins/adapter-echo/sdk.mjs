@@ -29,7 +29,7 @@ function promptText(blocks) {
   }).join("\n");
 }
 
-export function serve({ agentInfo, onPrompt }) {
+export function serve({ agentInfo, onPrompt, subagents }) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const sessions = new Map();
   let initialized = false;
@@ -45,14 +45,25 @@ export function serve({ agentInfo, onPrompt }) {
     return session;
   }
 
+  function emitSessionUpdate(sessionId, update) {
+    send({ method: "session/update", params: { sessionId, update } });
+  }
+
   async function dispatch(method, params) {
     if (method === "initialize") {
       if (params.protocolVersion !== 1) throw new RpcError(-32602, "This adapter requires ACP v1");
       initialized = true;
+      const supportsSubagents = Boolean(subagents);
+      const canLoadSession = Boolean(supportsSubagents && typeof subagents?.onLoadSession === "function");
+      const agentCapabilities = {
+        loadSession: canLoadSession,
+        sessionCapabilities: { close: {} },
+        ...(supportsSubagents ? { _meta: { helm: { subagents: true } } } : {}),
+      };
       return {
         protocolVersion: 1,
         agentInfo,
-        agentCapabilities: { loadSession: false, sessionCapabilities: { close: {} } },
+        agentCapabilities,
         authMethods: [],
       };
     }
@@ -75,6 +86,7 @@ export function serve({ agentInfo, onPrompt }) {
         const text = promptText(params.prompt);
         const turn = new AbortController();
         session.turn = turn;
+        const activeTurn = () => !turn.signal.aborted && session.turn === turn;
         try {
           await onPrompt({
             sessionId,
@@ -82,14 +94,19 @@ export function serve({ agentInfo, onPrompt }) {
             text,
             signal: turn.signal,
             emitText(chunk) {
-              if (turn.signal.aborted || session.turn !== turn || typeof chunk !== "string" || !chunk) return;
-              send({
-                method: "session/update",
-                params: {
-                  sessionId,
-                  update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: chunk } },
-                },
+              if (!activeTurn() || typeof chunk !== "string" || !chunk) return;
+              emitSessionUpdate(sessionId, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: chunk },
               });
+            },
+            emitSubagentUpdate(payload) {
+              if (!activeTurn() || !subagents || !payload || typeof payload !== "object") return;
+              emitSessionUpdate(sessionId, { sessionUpdate: "subagent_update", ...payload });
+            },
+            emitSubagentSessionUpdate(subagentId, innerUpdate) {
+              if (!activeTurn() || !subagents || typeof subagentId !== "string" || !innerUpdate || typeof innerUpdate !== "object") return;
+              emitSessionUpdate(sessionId, { sessionUpdate: "subagent_session_update", subagentId, innerUpdate });
             },
           });
           return { stopReason: turn.signal.aborted ? "cancelled" : "end_turn" };
@@ -99,6 +116,27 @@ export function serve({ agentInfo, onPrompt }) {
         } finally {
           session.turn = null;
         }
+      }
+      case "_helm/subagents/list": {
+        if (!subagents || typeof subagents?.onList !== "function") {
+          throw new RpcError(-32601, "Method not found");
+        }
+        const items = await subagents.onList(params);
+        return { subagents: Array.isArray(items) ? items : [] };
+      }
+      case "session/load": {
+        if (!subagents || typeof subagents?.onLoadSession !== "function") {
+          throw new RpcError(-32601, "Method not found");
+        }
+        const loaded = await subagents.onLoadSession({
+          ...params,
+          emitUpdate(update) {
+            if (typeof params.sessionId === "string" && update && typeof update === "object") {
+              emitSessionUpdate(params.sessionId, update);
+            }
+          },
+        });
+        return loaded && typeof loaded === "object" ? loaded : {};
       }
       case "session/cancel":
         getSession(params.sessionId).turn?.abort();

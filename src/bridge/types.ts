@@ -177,6 +177,38 @@ export interface AcpSessionInfo {
   updatedAt: string | null;
 }
 
+export interface SubagentSummary {
+  id: string;
+  sessionId: string;
+  parentSubagentId?: string | null;
+  toolUseId?: string | null;
+  name: string;
+  path?: string | null;
+  role?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  status: "running" | "completed" | "interrupted" | "failed";
+  createdAtMs?: number | null;
+  updatedAtMs?: number | null;
+  prompt?: string | null;
+  inspectable: boolean;
+}
+
+export interface LoadedSubagentSession {
+  protocol: "acp" | "claude";
+  subagentId: string;
+  sessionId: string;
+  name?: string | null;
+  path?: string | null;
+  role?: string | null;
+  model?: string | null;
+  effort?: string | null;
+  status?: "running" | "completed" | "interrupted" | "failed" | null;
+  durationMs?: number | null;
+  updates: unknown[];
+  claudeLines: Record<string, unknown>[];
+}
+
 export interface PluginInfo {
   id: PluginId;
   name: string;
@@ -664,6 +696,14 @@ export interface Bridge {
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;
   acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
+  listSubagents?(harness: string, sessionId: string, cwd: string, tabId?: string): Promise<SubagentSummary[]>;
+  loadSubagentSession?(
+    harness: string,
+    parentSessionId: string,
+    subagentSessionId: string,
+    cwd: string,
+    tabId?: string,
+  ): Promise<LoadedSubagentSession>;
   initClaudeMode(existingInstall: boolean): Promise<boolean>;
   setClaudeGuardEnabled(enabled: boolean): Promise<void>;
   localClaudeBin(): Promise<string | null>;

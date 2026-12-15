@@ -37,6 +37,13 @@ describe("external plugin lifecycle", () => {
     expect(hasCapability("plugin.echo", "session.forkAt")).toBe(true);
   });
 
+  it("exposes chat.subagents when declared without requiring session.resume", () => {
+    registerPlugins([plugin({ capabilities: [] })]);
+    expect(hasCapability("plugin.echo", "chat.subagents")).toBe(false);
+    registerPlugins([plugin({ capabilities: ["chat.subagents"] })]);
+    expect(hasCapability("plugin.echo", "chat.subagents")).toBe(true);
+  });
+
   it("reports a broken plugin, re-probes cached failures and never executes untrusted imports", async () => {
     const disabled = plugin({ id: "plugin.new", enabled: false, status: "disabled" });
     const failed = plugin({ status: "incompatible", message: "协议版本不匹配" });
