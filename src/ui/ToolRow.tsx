@@ -314,10 +314,12 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
   const [open, setOpen] = useState(false);
   const cwd = useApp((state) => state.tabs[tabId]?.cwd ?? "");
   const summary = toolSummary(tool, cwd);
-  const counts =
-    tool.name === "Edit"
-      ? diffCounts(lineDiff(String(tool.input.old_string ?? ""), String(tool.input.new_string ?? "")))
-      : null;
+  const editOld = tool.name === "Edit" ? String(tool.input.old_string ?? "") : null;
+  const editNew = tool.name === "Edit" ? String(tool.input.new_string ?? "") : null;
+  const counts = useMemo(
+    () => (editOld !== null && editNew !== null ? diffCounts(lineDiff(editOld, editNew)) : null),
+    [editOld, editNew],
+  );
 
   const isSubagent = SUBAGENT_TOOLS.has(tool.name);
   const showStepBadge =

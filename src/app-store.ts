@@ -125,6 +125,7 @@ const COMMIT_GEN_PREFIX = "btw:commit-gen:";
 const DEFAULT_COMMIT_GEN_TIMEOUT_MS = 150_000;
 
 export interface GenerateCommitMessageParams {
+  purpose?: "commit" | "merge";
   cwd: string;
   prompt: string;
   model?: string | null;
@@ -331,7 +332,7 @@ export interface AppState {
   closeWorktreeRemoveDialog: () => void;
   createWorktreeSpace: (args: WorktreeCreateArgs, unifiedBaseRef: string) => Promise<WorktreeCreateResult>;
   removeWorktreeSpace: (space: WorktreeSpace, opts: { deleteBranch: boolean; force: boolean }) => Promise<void>;
-  newChat: (cwd: string) => void;
+  newChat: (cwd: string, initialDraft?: string) => void;
   setWelcomeCwd: (cwd: string) => void;
   openSession: (summary: SessionSummary) => Promise<void>;
   selectTab: (tabId: string) => void;
@@ -2983,7 +2984,7 @@ export const useApp = create<AppState>((set, get) => {
       return result;
     },
 
-    newChat: (cwd) => {
+    newChat: (cwd, initialDraft) => {
       if (routerPath(cwd)) return get().showToast("Router 工作区仅供全局任务使用", "warn");
       set({tasksOpen:false});
       freezeManualProjectOrder([cwd]);
@@ -3005,11 +3006,11 @@ export const useApp = create<AppState>((set, get) => {
         tab.images.length === 0;
 
       const activeCandidate = state.activeTabId ? state.tabs[state.activeTabId] : undefined;
-      const existing =
+      const existing = !initialDraft && (
         (activeCandidate && isReusable(activeCandidate) ? activeCandidate : undefined) ??
         Object.values(state.tabs)
           .filter(isReusable)
-          .sort((a, b) => b.lastActiveAt - a.lastActiveAt)[0];
+          .sort((a, b) => b.lastActiveAt - a.lastActiveAt)[0]);
 
       if (existing) {
         const now = Date.now();
@@ -3038,6 +3039,10 @@ export const useApp = create<AppState>((set, get) => {
       const id = newTabId();
       const defaults = defaultNewChatModelAndEffort(state);
       const tab = makeTab({ id, cwd }, state.settings, defaults);
+      if (initialDraft) {
+        tab.draft = initialDraft;
+        tab.segments = textToSegments(initialDraft);
+      }
       set((prev) => ({
         tabs: { ...prev.tabs, [id]: tab },
         activeTabId: id,
@@ -5292,7 +5297,8 @@ export const useApp = create<AppState>((set, get) => {
     generateCommitMessage: async (params) => {
       const state = get();
       const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
-      if (sourceTab && isAcp(sourceTab.harness)) throw new Error("此运行环境不支持生成提交信息");
+      const merging = params.purpose === "merge";
+      if (sourceTab && isAcp(sourceTab.harness)) throw new Error(merging ? "此环境请使用 AI 会话解决冲突" : "此运行环境不支持生成提交信息");
       if (!canLaunchClaude(state)) throw new Error(claudeUnavailableReason(state));
       if (params.signal?.aborted) {
         throw createAbortError();
@@ -5391,7 +5397,7 @@ export const useApp = create<AppState>((set, get) => {
 
         if (event.kind === "cli" && event.value.type === "result") {
           if (localChat.authRequired) {
-            finishReject(new Error("Claude 未登录，请先在终端完成登录后再生成提交信息"));
+            finishReject(new Error("Claude 未登录，请先在终端完成登录"));
             return;
           }
           const resultText =
@@ -5404,7 +5410,7 @@ export const useApp = create<AppState>((set, get) => {
           }
           const raw = assistantText || resultText;
           if (!raw.trim()) {
-            finishReject(new Error("模型未返回可用的提交信息"));
+            finishReject(new Error(merging ? "模型未返回合并建议" : "模型未返回可用的提交信息"));
             return;
           }
           finishResolve(raw);
@@ -5413,7 +5419,7 @@ export const useApp = create<AppState>((set, get) => {
 
         if (event.kind === "exit") {
           if (localChat.authRequired) {
-            finishReject(new Error("Claude 未登录，请先在终端完成登录后再生成提交信息"));
+            finishReject(new Error("Claude 未登录，请先在终端完成登录"));
             return;
           }
           const assistantText = extractFinalAssistantText(localChat);
@@ -5436,7 +5442,7 @@ export const useApp = create<AppState>((set, get) => {
 
         const timeoutMs = params.timeoutMs ?? DEFAULT_COMMIT_GEN_TIMEOUT_MS;
         timeoutHandle = setTimeout(() => {
-          finishReject(new Error("生成提交信息超时，请重试"));
+          finishReject(new Error(merging ? "分析冲突超时，请重试" : "生成提交信息超时，请重试"));
         }, timeoutMs);
 
         activeEphemeralProcesses.add(ephemeralTabId);
@@ -5469,6 +5475,7 @@ export const useApp = create<AppState>((set, get) => {
 
         await bridge.sendUserMessage(ephemeralTabId, params.prompt, []);
         const rawText = await turnPromise;
+        if (merging) return rawText;
         const normalized = normalizeGeneratedCommitMessage(rawText);
         if (!normalized) {
           throw new Error("未能提取到有效的提交信息");

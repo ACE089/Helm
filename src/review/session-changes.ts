@@ -7,7 +7,7 @@ import { displayPath } from "../format";
 import { matchTurnForAssistantGroup, normalizeReviewPath } from "./ledger";
 import { useReviewStore } from "./store";
 import type { TurnFile, TurnRecord } from "./types";
-import type { ChangedFileSummary } from "../ui/ChangesDrawer";
+import { extractChangedFiles, type ChangedFileSummary } from "../ui/ChangesDrawer";
 
 /**
  * Tools known to be strictly read-only. Turns containing only text, thinking,
@@ -526,4 +526,37 @@ export function assistantHasNonReadOnlyWork(blocks: readonly Block[]): boolean {
       block.kind === "subagent" ||
       (block.kind === "tool" && !READ_ONLY_TOOL_NAMES.has(block.name)),
   );
+}
+
+/**
+ * Resolves the file change summary shown in a turn's `ChatChangesCard`.
+ * Prefers the Git tree-snapshot `TurnRecord` for completed non-read-only turns
+ * (matching the Review panel's exact net diff with zero JS diff work), and
+ * falls back to `extractChangedFiles` while a turn is live or outside Git.
+ */
+export function resolveTurnChanges(params: {
+  assistants: readonly AssistantItem[];
+  isLive: boolean;
+  sessionTurns: readonly TurnRecord[];
+  turnUser: { id: string; text: string } | null;
+  turnIndex: number | null;
+  cwd: string;
+}): { files: ChangedFileSummary[]; turnKey?: string } {
+  const { assistants, isLive, sessionTurns, turnUser, turnIndex, cwd } = params;
+  if (!isLive && sessionTurns.length > 0 && !isReadOnlyAssistantTurn(assistants)) {
+    const matched = matchTurnForAssistantGroup(sessionTurns, {
+      userItemId: turnUser?.id ?? null,
+      turnIndex,
+      promptText: turnUser?.text ?? null,
+    });
+    if (matched && matched.status === "done" && matched.files.length > 0) {
+      return {
+        files: turnFilesToChangedSummaries(matched, cwd),
+        turnKey: matched.key,
+      };
+    }
+  }
+  return {
+    files: extractChangedFiles(assistants, cwd),
+  };
 }

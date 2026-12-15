@@ -1768,6 +1768,29 @@ pub async fn git_commit(
 }
 
 #[tauri::command]
+pub async fn git_index_stamps(
+    cwd: String,
+    repos: Vec<String>,
+) -> Result<Vec<String>, CommandError> {
+    repos.iter().map(|rel| {
+        let path = git_ops::resolve_repo_path(Path::new(&cwd), rel)?;
+        Ok(crate::git_merge::stamp(&path))
+    }).collect()
+}
+
+#[tauri::command]
+pub async fn git_merge(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    request: crate::git_merge::Request,
+) -> Result<Option<crate::git_merge::Conflict>, CommandError> {
+    crate::git_merge::execute(&cached_git_bin(&state), Path::new(&cwd), &repo_rel_path, request)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn git_sync(
     state: State<'_, AppState>,
     cwd: String,

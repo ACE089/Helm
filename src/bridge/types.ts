@@ -416,7 +416,27 @@ export interface RepoFileChange {
   worktreeHash?: string | null;
 }
 
+export interface MergeConflict {
+  version: string;
+  base: string | null;
+  ours: string | null;
+  theirs: string | null;
+  hasOurs: boolean;
+  hasTheirs: boolean;
+  working: string | null;
+  binary: boolean;
+}
+
+export type MergeResolution = { kind: "text"; text: string } | { kind: "ours" | "theirs" };
+export type MergeRequest =
+  | { kind: "read"; path: string }
+  | { kind: "resolve"; path: string; version: string; result: MergeResolution }
+  | { kind: "finish"; head: string; stamp: string; message: string }
+  | { kind: "abort"; head: string; stamp: string };
+
 export interface RepoSummary {
+  mergeHead?: string | null;
+  indexStamp?: string;
   relPath: string;
   name: string;
   absPath: string;
@@ -765,6 +785,8 @@ export interface Bridge {
     stageAllIfEmpty?: boolean,
     files?: string[],
   ): Promise<GitCommitResult>;
+  gitIndexStamps(cwd: string, repos: string[]): Promise<string[]>;
+  gitMerge(cwd: string, repoRelPath: string, request: MergeRequest): Promise<MergeConflict | null>;
   gitSync(cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push"): Promise<GitSyncResult>;
   /**
    * Capture every repo's working tree as tree objects. `targetTree: null` in the calls below means
