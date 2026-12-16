@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { isImeComposing } from "./ime";
-import { bridge, type UiMode } from "../bridge";
+import { bridge, type HarnessUpdateCheck, type HarnessUpdateResult, type UiMode } from "../bridge";
 import { useApp } from "../app-store";
 import {
   activeProviderProfile,
@@ -12,7 +12,7 @@ import { formatTokenSetting } from "../provider/context-window";
 import { HarnessIcon } from "./Icons";
 import { HarnessPlugins } from "./HarnessPlugins";
 import { pluginProblem } from "../plugins";
-import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel } from "../harness";
+import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel, type BuiltinHarnessId } from "../harness";
 import {
   acpOptionCategory,
   findAcpConfigOption,
@@ -195,6 +195,68 @@ function SettingRow({
   );
 }
 
+function HarnessUpdateControls({
+  id,
+  showVersionLabel,
+  checking,
+  updating,
+  updateInfo,
+  result,
+  onCheck,
+  onUpdate,
+}: {
+  id: BuiltinHarnessId;
+  showVersionLabel?: boolean;
+  checking: boolean;
+  updating: boolean;
+  updateInfo?: HarnessUpdateCheck;
+  result?: HarnessUpdateResult;
+  onCheck: (harnesses?: BuiltinHarnessId[], opts?: { manual?: boolean }) => Promise<HarnessUpdateCheck[]>;
+  onUpdate: (id: BuiltinHarnessId) => Promise<HarnessUpdateResult>;
+}) {
+  const canUpdate = Boolean(updateInfo?.updateAvailable && updateInfo.latestVersion);
+  const failed = Boolean(result && !result.success);
+  return (
+    <>
+      {canUpdate && (
+        <>
+          {showVersionLabel && (
+            <span className="font-mono text-[11.5px] text-blue">
+              可更新至 {updateInfo?.latestVersion}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={updating}
+            onClick={() => void onUpdate(id)}
+            className="inline-flex items-center gap-1.5 rounded-[7px] bg-blue-soft px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-60"
+          >
+            {updating ? (
+              <>
+                <span
+                  className="spinner !h-2.5 !w-2.5 !border-blue !border-t-transparent"
+                  aria-hidden="true"
+                />
+                <span>更新中…</span>
+              </>
+            ) : (
+              <span>{failed ? "重试" : "更新"}</span>
+            )}
+          </button>
+        </>
+      )}
+      <button
+        type="button"
+        disabled={checking || updating}
+        onClick={() => void onCheck([id], { manual: true })}
+        className="rounded-md px-2 py-1 text-[12px] text-ink transition-colors hover:bg-hover disabled:opacity-50"
+      >
+        {checking ? "检查中…" : "检查更新"}
+      </button>
+    </>
+  );
+}
+
 function FontSettings({ settings, update }: {
   settings: Typography;
   update: (patch: Partial<Typography>) => void;
@@ -353,7 +415,19 @@ export function SettingsPage() {
   const defaults = useApp((state) => state.acpDefaults[agent]);
   const antigravityDefaults = useApp((state) => state.acpDefaults.antigravity);
   const usage = useApp((state) => state.harnessUsage[agent]);
-  const { updateSettings, setSettingsOpen, openProvider, refreshGuard, refreshCliVersion, refreshHarnessStatus, setAcpDefault } = useApp.getState();
+  const harnessUpdates = useApp((state) => state.harnessUpdates);
+  const harnessUpdateChecking = useApp((state) => state.harnessUpdateChecking);
+  const harnessUpdating = useApp((state) => state.harnessUpdating);
+  const harnessUpdateResults = useApp((state) => state.harnessUpdateResults);
+  const { updateSettings, setSettingsOpen, openProvider, refreshGuard, refreshCliVersion, refreshHarnessStatus, setAcpDefault, checkHarnessUpdates, runHarnessUpdate } = useApp.getState();
+
+  const claudeUpdate = harnessUpdates.claude;
+  const claudeUpdating = Boolean(harnessUpdating.claude);
+  const claudeUpdateResult = harnessUpdateResults.claude;
+  const agentUpdate = harnessUpdates[agent];
+  const agentUpdating = Boolean(harnessUpdating[agent]);
+  const agentUpdateResult = harnessUpdateResults[agent];
+  const showAgentUpdate = Boolean(status?.installed && agentUpdate?.updateAvailable && agentUpdate.latestVersion);
 
 
   const [search, setSearch] = useState("");
@@ -936,9 +1010,20 @@ export function SettingsPage() {
                   {guardEnabled === false && (
                     <SettingRow
                       title="本机 Claude CLI"
-                      description={localClaudeBin
-                        ? <span title={localClaudeBin} className="break-all">{cliVersion ?? "未能读取版本"} · {localClaudeBin}</span>
-                        : localClaudeBin === null ? "未检测到 Claude Code CLI，请先安装 claude" : "正在检测 CLI"}
+                      description={
+                        <div className="space-y-1">
+                          <div>
+                            {localClaudeBin
+                              ? <span title={localClaudeBin} className="break-all">{cliVersion ?? "未能读取版本"} · {localClaudeBin}</span>
+                              : localClaudeBin === null ? "未检测到 Claude Code CLI，请先安装 claude" : "正在检测 CLI"}
+                          </div>
+                          {claudeUpdateResult && !claudeUpdateResult.success && (
+                            <div className="text-[12px] text-danger" title={claudeUpdateResult.message ?? undefined}>
+                              {claudeUpdateResult.message || "更新失败"}
+                            </div>
+                          )}
+                        </div>
+                      }
                       control={
                         <div className="flex flex-wrap items-center justify-end gap-2 text-[12px] text-muted">
                           {localClaudeBin && <span>{authLoggedIn === true ? "已认证" : authLoggedIn === false ? "未登录" : "认证状态待确认"}</span>}
@@ -948,6 +1033,16 @@ export function SettingsPage() {
                                 showToast(error.message ?? String(error), "warn");
                               })}>在终端中登录</button>
                           )}
+                          <HarnessUpdateControls
+                            id="claude"
+                            showVersionLabel
+                            checking={harnessUpdateChecking}
+                            updating={claudeUpdating}
+                            updateInfo={claudeUpdate}
+                            result={claudeUpdateResult}
+                            onCheck={checkHarnessUpdates}
+                            onUpdate={runHarnessUpdate}
+                          />
                           <button type="button" className="rounded-md px-2 py-1 text-ink hover:bg-hover"
                             onClick={() => void refreshLocalClaude()}>重新检测</button>
                         </div>
@@ -1020,17 +1115,36 @@ export function SettingsPage() {
                   />
                   <SettingRow
                     title={<span className="whitespace-nowrap">Claude CLI 路径与版本</span>}
-                    description={<span className="flex min-w-0 items-center gap-1">
-                      <span className="shrink-0">{cliVersion ?? "未检测到版本"} ·</span>
-                      <span title={guard?.claudeBin ?? ""} className="flex min-w-0 font-mono">
-                        {guard?.claudeBin ? <>
-                          <span className="min-w-0 truncate">{guard.claudeBin.slice(0, guard.claudeBin.lastIndexOf("/") + 1)}</span>
-                          <span dir="rtl" className="min-w-0 max-w-[50%] shrink truncate">{guard.claudeBin.slice(guard.claudeBin.lastIndexOf("/") + 1)}</span>
-                        </> : "等待 ClaudeGuard 报告 CLI 路径"}
-                      </span>
-                    </span>}
+                    description={
+                      <div className="space-y-1">
+                        <span className="flex min-w-0 items-center gap-1">
+                          <span className="shrink-0">{cliVersion ?? "未检测到版本"} ·</span>
+                          <span title={guard?.claudeBin ?? ""} className="flex min-w-0 font-mono">
+                            {guard?.claudeBin ? <>
+                              <span className="min-w-0 truncate">{guard.claudeBin.slice(0, guard.claudeBin.lastIndexOf("/") + 1)}</span>
+                              <span dir="rtl" className="min-w-0 max-w-[50%] shrink truncate">{guard.claudeBin.slice(guard.claudeBin.lastIndexOf("/") + 1)}</span>
+                            </> : "等待 ClaudeGuard 报告 CLI 路径"}
+                          </span>
+                        </span>
+                        {claudeUpdateResult && !claudeUpdateResult.success && (
+                          <div className="text-[12px] text-danger" title={claudeUpdateResult.message ?? undefined}>
+                            {claudeUpdateResult.message || "更新失败"}
+                          </div>
+                        )}
+                      </div>
+                    }
                     control={
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <HarnessUpdateControls
+                          id="claude"
+                          showVersionLabel
+                          checking={harnessUpdateChecking}
+                          updating={claudeUpdating}
+                          updateInfo={claudeUpdate}
+                          result={claudeUpdateResult}
+                          onCheck={checkHarnessUpdates}
+                          onUpdate={runHarnessUpdate}
+                        />
                         <button
                           type="button"
                           disabled={refreshingGuard}
@@ -1072,7 +1186,39 @@ export function SettingsPage() {
                       </div>
                     }
                   />
-                  <SettingRow title="版本" control={<span className="font-mono text-[12px] text-muted">{status?.version ?? "--"}</span>} />
+                  <SettingRow
+                    title="版本"
+                    description={
+                      agentUpdateResult && !agentUpdateResult.success ? (
+                        <span className="text-danger" title={agentUpdateResult.message ?? undefined}>
+                          {agentUpdateResult.message || "更新失败"}
+                        </span>
+                      ) : undefined
+                    }
+                    control={
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <span className="font-mono text-[12px] text-muted">
+                          {status?.version ?? "--"}
+                          {showAgentUpdate && (
+                            <span className="ml-1.5 font-mono text-blue">
+                              → {agentUpdate?.latestVersion}
+                            </span>
+                          )}
+                        </span>
+                        {status?.installed && (
+                          <HarnessUpdateControls
+                            id={agent}
+                            checking={harnessUpdateChecking}
+                            updating={agentUpdating}
+                            updateInfo={agentUpdate}
+                            result={agentUpdateResult}
+                            onCheck={checkHarnessUpdates}
+                            onUpdate={runHarnessUpdate}
+                          />
+                        )}
+                      </div>
+                    }
+                  />
                   <SettingRow
                     title="二进制路径"
                     control={<span title={status?.binPath ?? ""} className="block max-w-[280px] truncate font-mono text-[12px] text-muted">{status?.binPath ?? "--"}</span>}

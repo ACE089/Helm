@@ -51,7 +51,9 @@ const finish = (id, stopReason = "end_turn") => result(id, { stopReason, usage }
 
 function prompt(id, params) {
   const text = (params.prompt || []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
-  if (plugin && text === "plan") {
+  if (plugin && text === "usage") {
+    result(id, { stopReason: "end_turn", usage: { ...usage, helmTurnTokens: 999 }, _meta: { helm: { turnUsage: { totalTokens: 42 } } } });
+  } else if (plugin && text === "plan") {
     update({ sessionUpdate: "plan", entries: [{ content: "Build", status: "in_progress", priority: "medium" }] });
     finish(id);
   } else if (plugin && text === "malformed") {
@@ -97,6 +99,18 @@ function prompt(id, params) {
   } else if (forkSource) {
     chunk("agent_message_chunk", `fork-of:${forkSource}`);
     finish(id);
+  } else if (text.trim().toLowerCase() === "/usage") {
+    const report = process.env.MOCK_ACP_USAGE_REPORT ?? [
+      "- Context: 24000 / 200000 tokens (12%)",
+      "- Total tokens: 48000 (input: 20000, cached read: 15000, output: 13000, incl. 5000 thinking)",
+      "- **Antigravity Pro**: Shared quota",
+      "  - Weekly Limit Remaining: 82% (resets 2026-12-20 08:00 CST)",
+      "  - Five Hour Limit Remaining: 65% (resets 2026-12-16 15:30 CST)",
+      "- **Antigravity Flash**: Fast models",
+      "  - Five Hour Limit Remaining: 100% (resets 1970-01-01 08:00 CST)",
+    ].join("\n");
+    chunk("agent_message_chunk", report);
+    result(id, { stopReason: "end_turn" });
   } else if (text.includes("fail")) {
     error(id, -32603, "Internal error", "mock failure");
   } else if (text === "steer-hold" || text === "steer-finish") {
@@ -158,7 +172,7 @@ input.on("line", (line) => {
   const { id, method, params = {} } = message;
   if (method === "initialize") {
     if (plugin) {
-      assert.equal(params._meta?.helm?.apiVersion, "1.2.0");
+      assert.equal(params._meta?.helm?.apiVersion, "1.3.0");
       assert(!process.argv.includes("--dangerously-skip-permissions"));
     }
     if (process.env.MOCK_ACP_ONLY_PROBE === "1") assert.equal(process.cwd(), process.env.HELM_PLUGIN_ROOT);
@@ -178,6 +192,7 @@ input.on("line", (line) => {
       agentCapabilities: {
         loadSession: true,
         ...(process.env.MOCK_ACP_PLAN === "1" ? { _meta: { helm: { plan: true } } } : {}),
+        ...(process.env.MOCK_ACP_USAGE === "1" ? { _meta: { helm: { turnUsage: true, usageHistory: true } } } : {}),
         promptCapabilities: { image: true },
         ...(plugin ? { sessionCapabilities: { list: {}, fork: {} } } : {}),
       },
@@ -246,6 +261,12 @@ input.on("line", (line) => {
     }
     const respond = () => {
       result(id, sessionShape());
+      if (process.env.MOCK_ACP_ADVERTISE_USAGE === "1") {
+        update({
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "usage", description: "Show session token usage and account quota" }],
+        });
+      }
       if (process.env.MOCK_ACP_REPORT_PID === "1") update({ sessionUpdate: "mock_pid", pid: process.pid });
       if (method === "session/load") {
         update({ sessionUpdate: "usage_update", used: 10, size: 100 });
@@ -271,6 +292,10 @@ input.on("line", (line) => {
       update({ sessionUpdate: "config_option_update", configOptions: configs });
       result(id, { configOptions: configs });
     } else result(id, {});
+  } else if (method === "_helm/usage/history") {
+    assert.deepEqual(Object.keys(params).sort(), ["bucketMs", "fromMs", "toMs"]);
+    assert.equal(params.bucketMs, 900000);
+    result(id, { rows: [{ at: params.fromMs, tokens: 42 }] });
   } else if (method === "session/list") {
     const first = [
       { sessionId: "s1", cwd: "/one", title: "First", updatedAt: "2026-01-01" },

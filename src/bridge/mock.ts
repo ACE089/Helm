@@ -1,5 +1,6 @@
 import { codexOptions } from "../codex";
 import { createMockRouter } from "./mock-router";
+import { demoUsage } from "../usage-demo";
 import defaultTurn from "../fixtures/mock-claude/default.ndjson?raw";
 import editTurn from "../fixtures/mock-claude/edit.ndjson?raw";
 import askTurn from "../fixtures/mock-claude/ask.ndjson?raw";
@@ -10,6 +11,7 @@ import type {
   AcpConfigOption,
   AuthStatus,
   Bridge,
+  BuiltinHarnessId,
   ExtensionsSnapshot,
   FileChange,
   FileMeta,
@@ -20,6 +22,9 @@ import type {
   GitFileStatus,
   GitSyncResult,
   GuardStatus,
+  HarnessChangelog,
+  HarnessUpdateCheck,
+  HarnessUpdateResult,
   InitResponse,
   LoadedSubagentSession,
   PermissionDecision,
@@ -32,6 +37,7 @@ import type {
   SessionEventPayload,
   SessionSummary,
   StartSessionArgs,
+  SwarmBoard,
   SubagentSummary,
   TreeDiffFile,
   TreeDiffFiles,
@@ -51,6 +57,58 @@ import type {
 } from "./types";
 
 const TURN_DELAY_MS = 70;
+
+const MOCK_HARNESS_ORDER: readonly BuiltinHarnessId[] = ["claude", "codex", "antigravity", "pi", "opencode"];
+
+const MOCK_HARNESS_UPDATE_META: Record<
+  BuiltinHarnessId,
+  { name: string; latest: string; releaseUrl: string; notes: string }
+> = {
+  claude: {
+    name: "Claude Code",
+    latest: "2.1.348",
+    releaseUrl: "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md",
+    notes:
+      "### 新特性\n- 优化工具调用并发与响应流式输出\n- 改进长会话上下文压缩稳定性\n\n### 修复\n- 修复工作区路径包含特殊字符时的匹配问题",
+  },
+  codex: {
+    name: "Codex",
+    latest: "0.178.0",
+    releaseUrl: "https://github.com/openai/codex/releases",
+    notes:
+      "### 更新亮点\n- 增强 `app-server` 增量事件与子任务状态同步\n- 提升多仓库 diff 检索与补丁应用速度\n\n### 修复\n- 修复长时间等待审批后的断线恢复",
+  },
+  antigravity: {
+    name: "Google Antigravity",
+    latest: "1.5.31",
+    releaseUrl: "https://antigravity.google/docs/changelog",
+    notes:
+      "### Antigravity CLI\n- 优化 ACP 流式会话恢复与工具权限交互\n- 提升代码检索与多步规划稳定性\n\n### 修复\n- 修复部分工作区文件监听延迟",
+  },
+  pi: {
+    name: "Pi",
+    latest: "1.0.0",
+    releaseUrl: "https://github.com/badlogic/pi-mono/releases",
+    notes: "### 更新说明\n- 当前已是最新版本，无额外变更",
+  },
+  opencode: {
+    name: "OpenCode",
+    latest: "1.0.0",
+    releaseUrl: "https://github.com/anomalyco/opencode/releases",
+    notes: "### 更新说明\n- 当前已是最新版本，无额外变更",
+  },
+};
+
+function compareSimpleVersion(a: string, b: string): number {
+  const pa = a.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.replace(/^v/, "").split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const len = Math.max(pa.length, pb.length);
+  for (let i = 0; i < len; i += 1) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
 
 const turns: Record<string, string> = {
   default: defaultTurn,
@@ -1095,6 +1153,27 @@ function createInitialMockRepos(): MockGitRepo[] {
 }
 
 export function createMockBridge(scenario: string): Bridge {
+  const demoPlugin = {
+    id: "plugin.demo" as const, name: "示例助手", version: "1.0.0", apiVersion: "1.3.0", source: "demo", root: "/demo",
+    enabled: true, status: "ready" as const, message: "", runtime: null, capabilities: ["chat.usage", "usage.history"], settings: [], values: {},
+  };
+
+  const mockVersions: Record<BuiltinHarnessId, string> = {
+    claude: "2.1.346",
+    codex: "0.174.0",
+    antigravity: "1.5.21",
+    pi: "1.0.0",
+    opencode: "1.0.0",
+  };
+  const activeScenario = (): string => {
+    if (typeof window !== "undefined" && typeof window.location?.search === "string") {
+      const fromQuery = new URLSearchParams(window.location.search).get("scenario");
+      if (fromQuery) return fromQuery;
+    }
+    return scenario;
+  };
+  const latestMockVersion = (id: BuiltinHarnessId): string =>
+    activeScenario() === "no-updates" ? mockVersions[id] : MOCK_HARNESS_UPDATE_META[id].latest;
   const codexModels = [
     { id: "gpt-test", name: "GPT Test", thoughtLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] },
     { id: "gpt-small", name: "GPT Small", thoughtLevels: ["low", "medium"] },
@@ -2308,12 +2387,15 @@ export function createMockBridge(scenario: string): Bridge {
       data: codexHistory.filter(t => (!ids || ids.includes(t.id)) && (!search || t.title.includes(search))), nextCursor: null,
     }),
     pluginManage: async ({ action }) => {
+      if (scenario === "usage-plugin" && (action === "list" || action === "probe")) return [demoPlugin];
       if (action === "list") return [];
       throw new Error("请在 Helm 桌面端管理本机 CLI 插件");
     },
     harnessStatus: async (harness) => harness === "pi" || harness === "opencode"
-      ? { id: harness, label: harness === "pi" ? "Pi" : "OpenCode", installed: true, binPath: "/mock/" + harness, version: "1.0.0" }
-      : harness === "codex" ? { id: harness, label: "Codex", installed: true, binPath: "/mock/codex", version: "0.174.0" } : ({ id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: "1.5.21" }),
+      ? { id: harness, label: harness === "pi" ? "Pi" : "OpenCode", installed: true, binPath: "/mock/" + harness, version: mockVersions[harness] }
+      : harness === "codex"
+        ? { id: harness, label: "Codex", installed: true, binPath: "/mock/codex", version: mockVersions.codex }
+        : { id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: mockVersions.antigravity },
     harnessModels: async harness => harness === "codex" ? codexModels : [
       { id: "gemini-neon", name: "Gemini 4 Neon", thoughtLevels: ["low", "medium", "high", "xhigh"] },
       { id: "gemini-carbon", name: "Gemini 4 Carbon", thoughtLevels: ["low", "medium", "high"] },
@@ -2340,7 +2422,7 @@ export function createMockBridge(scenario: string): Bridge {
         } else if (!acpSessions.some((session) => session.sessionId === sessionId)) {
           acpSessions.push({ sessionId, cwd: args.cwd, title: "新会话", updatedAt: new Date().toISOString() });
         }
-        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "codex" ? "Codex" : args.harness === "antigravity" ? "Antigravity" : args.harness, agentVersion: args.harness === "codex" ? "0.174.0" : "1.5.21", configOptions: state.config, supportsImages: true });
+        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "codex" ? "Codex" : args.harness === "antigravity" ? "Antigravity" : args.harness, agentVersion: args.harness === "codex" ? mockVersions.codex : args.harness === "antigravity" ? mockVersions.antigravity : "1.0.0", configOptions: state.config, supportsImages: true });
         acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: [
           { name: "goal", description: "设置目标" }, { name: "compact", description: "压缩上下文" }, { name: "plan", description: "规划任务" },
         ] });
@@ -2359,6 +2441,21 @@ export function createMockBridge(scenario: string): Bridge {
       const generation = ++state.generation;
       const current = () => acpRuns.get(tabId) === state && state.generation === generation;
       void (async () => {
+        if (state.harness === "antigravity" && text.trim().toLowerCase() === "/usage") {
+          await delay(30);
+          if (!current()) return;
+          const report = [
+            "- Context: 32000 / 200000 tokens (16%)",
+            "- Total tokens: 64000 (input: 30000, cached read: 20000, output: 14000, incl. 4000 thinking)",
+            "- **Antigravity Pro**: Shared quota",
+            "  - Weekly Limit Remaining: 78% (resets 2026-12-20 08:00 CST)",
+            "  - Five Hour Limit Remaining: 60% (resets 2026-12-16 15:30 CST)",
+          ].join("\n");
+          acpChunk(tabId, "agent_message_chunk", report);
+          state.active = false;
+          emit(tabId, { kind: "acp_turn_end", stopReason: "end_turn", usage: null });
+          return;
+        }
         const mockKind = state.harness === "codex" && text === "/mock-question" ? "sync" : state.harness === "codex" && text === "/mock-async" ? "async" : null;
         if (mockKind) {
           const question = emitMockQuestion(tabId, state, mockKind === "async");
@@ -2516,6 +2613,46 @@ export function createMockBridge(scenario: string): Bridge {
     listSubagents: async (harness, sessionId): Promise<SubagentSummary[]> => {
       if (!sessionId || harness === "pi") return [];
       const now = Date.now();
+      if (harness === "antigravity") {
+        return [
+          {
+            id: `${sessionId}-swarm-tester`,
+            sessionId: `${sessionId}-swarm-tester`,
+            name: "tester",
+            role: "worker",
+            model: "Gemini 4 Neon",
+            status: "running",
+            createdAtMs: now - 180_000,
+            updatedAtMs: now - 12_000,
+            prompt: "验证会话回放与 Swarm 成员状态。",
+            inspectable: true,
+          },
+          {
+            id: `${sessionId}-swarm-reviewer`,
+            sessionId: `${sessionId}-swarm-reviewer`,
+            name: "reviewer",
+            role: "worker",
+            model: "Gemini 4 Carbon",
+            status: "waiting",
+            createdAtMs: now - 150_000,
+            updatedAtMs: now - 34_000,
+            prompt: "检查任务边界与可访问性。",
+            inspectable: true,
+          },
+          {
+            id: `${sessionId}-swarm-writer`,
+            sessionId: `${sessionId}-swarm-writer`,
+            name: "writer",
+            role: "worker",
+            model: "Gemini 4 Neon",
+            status: "completed",
+            createdAtMs: now - 240_000,
+            updatedAtMs: now - 80_000,
+            prompt: "整理实施摘要。",
+            inspectable: true,
+          },
+        ];
+      }
       return [
         {
           id: `${sessionId}-sub-backend`,
@@ -2547,18 +2684,70 @@ export function createMockBridge(scenario: string): Bridge {
         },
       ];
     },
+    getSwarmBoard: async (sessionId): Promise<SwarmBoard | null> =>
+      sessionId.startsWith("agy")
+        ? {
+            goal: {
+              title: "让 Swarm 协作保持可读、可追踪",
+              line: "先验证真实状态，再把结论交还给协调者。",
+            },
+            tasks: {
+              tester: "验证会话回放与状态同步",
+              reviewer: "检查任务边界与可访问性",
+              writer: "整理实施摘要",
+              coordinator: "合并检查结果",
+            },
+            threads: [
+              {
+                id: "quality",
+                title: "质量验证",
+                goal: "从用户路径检查状态与回放。",
+                tasks: ["tester", "reviewer"],
+              },
+              {
+                id: "delivery",
+                title: "交付整理",
+                goal: "将已验证的信息收束成简洁结论。",
+                tasks: ["writer"],
+              },
+            ],
+            messages: [
+              {
+                seq: 1,
+                agent: "coordinator",
+                time: "10:35",
+                text: "@tester 验证成员详情和等待状态；@reviewer 留意键盘可达性。",
+                kind: "brief",
+              },
+              {
+                seq: 2,
+                agent: "reviewer",
+                time: "10:39",
+                text: "等待中的成员应保持可检查，并与已完成成员分组。",
+                kind: "reply",
+              },
+            ],
+          }
+        : null,
     loadSubagentSession: async (harness, _parentSessionId, subagentSessionId): Promise<LoadedSubagentSession> => {
+      const isSwarm = subagentSessionId.includes("-swarm-");
+      const isReviewer = subagentSessionId.endsWith("-swarm-reviewer");
+      const isWriter = subagentSessionId.endsWith("-swarm-writer");
       const isDocs = subagentSessionId.endsWith("-sub-docs");
+      const name = isSwarm
+        ? isReviewer ? "reviewer" : isWriter ? "writer" : "tester"
+        : isDocs ? "Docs" : "Backend";
+      const role = isSwarm ? "worker" : isDocs ? "reviewer" : "developer";
       return {
         protocol: "acp",
         subagentId: subagentSessionId,
         sessionId: subagentSessionId,
-        name: isDocs ? "Docs" : "Backend",
-        path: isDocs ? "/root/docs" : "/root/backend",
-        role: isDocs ? "reviewer" : "developer",
+        name,
+        path: isSwarm ? undefined : isDocs ? "/root/docs" : "/root/backend",
+        role,
         model: harness === "codex" ? "gpt-6.2-sol" : "claude-sonnet-4-6",
         effort: isDocs ? "medium" : "high",
-        status: "completed",
+        status: isSwarm && isReviewer ? "waiting" : "completed",
         durationMs: isDocs ? 45_000 : 123_000,
         updates: [
           {
@@ -2592,6 +2781,10 @@ export function createMockBridge(scenario: string): Bridge {
         claudeLines: [],
       };
     },
+    pluginUsageHistory: async (id) => id === "plugin.demo"
+      ? demoUsage(Date.now(), ["plugin.demo"], 3).map(({ at, tokens }) => ({ at, tokens }))
+      : [],
+    usageHistory: async () => ({ rows: scenario === "usage-empty" ? [] : demoUsage(Date.now(), ["claude", "codex", "pi"], 7), partial: false }),
     harnessUsage: async harness => harness === "codex" ? { groups: [{ name: "Codex", description: null, buckets: [
       { id: "codex-primary", name: "5 小时额度", window: "5h", remainingFraction: 0.8, resetTime: String(Math.floor(Date.now() / 1000) + 3600) },
     ] }] } : ({ groups: [
@@ -2604,6 +2797,104 @@ export function createMockBridge(scenario: string): Bridge {
         { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: "1970-01-01T00:00:00Z" },
       ] },
     ] }),
+    harnessCheckUpdates: async (harnesses): Promise<HarnessUpdateCheck[]> => {
+      await delay(80);
+      const currentScenario = activeScenario();
+      const targets = harnesses ?? MOCK_HARNESS_ORDER;
+      return targets.map((id) => {
+        const meta = MOCK_HARNESS_UPDATE_META[id];
+        if (id === "claude") {
+          if (guardEnabled && !guard.canLaunch) {
+            return {
+              id,
+              name: meta.name,
+              installed: true,
+              currentVersion: null,
+              latestVersion: null,
+              updateAvailable: false,
+              releaseUrl: meta.releaseUrl,
+              error: "ClaudeGuard 未放行，暂无法检查 Claude 更新",
+            };
+          }
+          if (!guardEnabled && currentScenario === "local-missing") {
+            return {
+              id,
+              name: meta.name,
+              installed: false,
+              currentVersion: null,
+              latestVersion: null,
+              updateAvailable: false,
+              releaseUrl: meta.releaseUrl,
+              error: null,
+            };
+          }
+        }
+        const currentVersion = mockVersions[id];
+        const latestVersion = latestMockVersion(id);
+        return {
+          id,
+          name: meta.name,
+          installed: true,
+          currentVersion,
+          latestVersion,
+          updateAvailable: compareSimpleVersion(latestVersion, currentVersion) > 0,
+          releaseUrl: meta.releaseUrl,
+          error: null,
+        };
+      });
+    },
+    harnessRunUpdate: async (harness): Promise<HarnessUpdateResult> => {
+      await delay(900);
+      const currentScenario = activeScenario();
+      if (harness === "claude" && guardEnabled && !guard.canLaunch) {
+        return {
+          id: harness,
+          success: false,
+          previousVersion: null,
+          newVersion: null,
+          message: "ClaudeGuard 未放行，暂无法更新 Claude",
+        };
+      }
+      const previousVersion = mockVersions[harness];
+      if (harness === "antigravity" && currentScenario === "update-error") {
+        return {
+          id: harness,
+          success: false,
+          previousVersion,
+          newVersion: null,
+          message: "模拟更新失败：请检查网络或在终端运行 agy update",
+        };
+      }
+      const nextVersion = latestMockVersion(harness);
+      mockVersions[harness] = nextVersion;
+      return {
+        id: harness,
+        success: true,
+        previousVersion,
+        newVersion: nextVersion,
+        message: null,
+      };
+    },
+    harnessChangelog: async (harness, targetVersion): Promise<HarnessChangelog> => {
+      await delay(180);
+      const meta = MOCK_HARNESS_UPDATE_META[harness];
+      if (harness === "claude" && guardEnabled && !guard.canLaunch) {
+        return {
+          id: harness,
+          version: targetVersion ?? null,
+          notes: null,
+          releaseUrl: meta.releaseUrl,
+          error: "ClaudeGuard 未放行，暂无法获取更新说明",
+        };
+      }
+      return {
+        id: harness,
+        version: targetVersion ?? latestMockVersion(harness),
+        notes: meta.notes,
+        releaseUrl: meta.releaseUrl,
+        error: null,
+      };
+    },
     initClaudeMode: async () => {
       const saved = typeof localStorage === "undefined" ? null : localStorage.getItem(mockModeKey);
       guardEnabled = saved === null ? initialMode : saved === "true";
@@ -2635,7 +2926,7 @@ export function createMockBridge(scenario: string): Bridge {
     },
     cliVersion: async (): Promise<string | null> => {
       if (guardEnabled ? !guard.canLaunch : scenario === "local-missing") return null;
-      return "2.1.337 (Claude Code)";
+      return `${mockVersions.claude} (Claude Code)`;
     },
     startSession: async (args: StartSessionArgs) => {
       ensureClaudeReady();

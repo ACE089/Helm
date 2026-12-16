@@ -89,12 +89,37 @@ struct AntigravityPrompts {
     completed: Option<(u64, Result<Value, RpcError>)>,
 }
 
+struct UsageProbeGuard<'a> {
+    shared: &'a Shared,
+}
+
+impl<'a> UsageProbeGuard<'a> {
+    fn start(shared: &'a Shared) -> Self {
+        *shared.usage_probe.lock().unwrap() = Some(String::new());
+        Self { shared }
+    }
+
+    fn take_output(&self) -> String {
+        self.shared.usage_probe.lock().unwrap().take().unwrap_or_default()
+    }
+}
+
+impl Drop for UsageProbeGuard<'_> {
+    fn drop(&mut self) {
+        *self.shared.usage_probe.lock().unwrap() = None;
+    }
+}
+
 pub(crate) struct Shared {
     external: bool,
     plugin_plan: AtomicBool,
+    plugin_usage: AtomicBool,
     plugin_subagents: AtomicBool,
     accept_updates: AtomicBool,
     router: Option<Arc<RouterSession>>,
+    is_antigravity: AtomicBool,
+    has_usage_command: AtomicBool,
+    usage_probe: Mutex<Option<String>>,
     agy_prompts: tokio::sync::Mutex<AntigravityPrompts>,
     agy_steering: AtomicBool,
     pi_steering: AtomicBool,
@@ -258,9 +283,13 @@ impl AcpManager {
         let shared = Arc::new(Shared {
             external,
             plugin_plan: AtomicBool::new(external && plugin_declares(launch, "chat.plan")),
+            plugin_usage: AtomicBool::new(external && plugin_declares(launch, "chat.usage")),
             plugin_subagents: AtomicBool::new(external && plugin_declares(launch, "chat.subagents")),
             accept_updates: AtomicBool::new(false),
             router,
+            is_antigravity: AtomicBool::new(false),
+            has_usage_command: AtomicBool::new(false),
+            usage_probe: Mutex::new(None),
             agy_prompts: Default::default(),
             agy_steering: AtomicBool::new(false),
             pi_steering: AtomicBool::new(false),
@@ -408,7 +437,7 @@ impl AcpManager {
                     match result {
                         Ok(result) => shared.emit(SessionEvent::AcpTurnEnd {
                             stop_reason: result.get("stopReason").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            usage: result.get("usage").filter(|v| !v.is_null()).cloned(),
+                            usage: prompt_usage(&result, shared.external, shared.plugin_usage.load(Ordering::SeqCst)),
                         }),
                         Err(error) => shared.emit_error("prompt", error),
                     }
@@ -465,6 +494,68 @@ impl AcpManager {
             Ok(()) => Ok(()),
             Err(error) => Err(SessionError::Io(error.message)),
         }
+    }
+
+    /// Queries account quota through an already-idle Antigravity ACP session when
+    /// the CLI advertises `/usage`, avoiding a cold CLI spawn. Returns `None` to
+    /// signal fallback to the CLI JSON path.
+    pub async fn query_antigravity_usage(&self) -> Option<Result<crate::harness::HarnessUsage, String>> {
+        let mut candidates: Vec<Arc<Shared>> = {
+            let tabs = self.tabs.lock().unwrap();
+            tabs.values().filter(|shared| {
+                !shared.external
+                    && shared.codex.is_none()
+                    && shared.router.is_none()
+                    && shared.is_antigravity.load(Ordering::SeqCst)
+                    && shared.has_usage_command.load(Ordering::SeqCst)
+                    && shared.alive.load(Ordering::SeqCst)
+                    && !shared.stopped.load(Ordering::SeqCst)
+                    && !shared.in_flight.load(Ordering::SeqCst)
+                    && *shared.ready.borrow() == ReadyState::Ready
+            }).cloned().collect()
+        };
+        candidates.sort_by_key(|shared| shared.tab_id.starts_with("btw:"));
+        for shared in candidates {
+            let Ok(requests) = shared.agy_prompts.try_lock() else { continue };
+            if requests.pending > 0 || requests.cancelling || !shared.alive.load(Ordering::SeqCst)
+                || shared.stopped.load(Ordering::SeqCst) || shared.in_flight.load(Ordering::SeqCst)
+                || !shared.permissions.lock().unwrap().is_empty()
+            {
+                continue;
+            }
+            let Ok(session_id) = shared.session_id() else { continue };
+            let probe = UsageProbeGuard::start(&shared);
+            let response = match shared.begin_request(
+                "session/prompt",
+                json!({"sessionId": session_id, "prompt": [{"type": "text", "text": "/usage"}]}),
+            ).await {
+                Ok(response) => response,
+                Err(_) => continue,
+            };
+            let reply = tokio::time::timeout(Duration::from_secs(8), response).await;
+            let output = probe.take_output();
+            match reply {
+                Ok(Ok(Ok(result))) if result.get("stopReason").and_then(Value::as_str) != Some("cancelled") => {
+                    drop(probe);
+                    drop(requests);
+                    match crate::harness::parse_acp_usage_report(&output) {
+                        Ok(usage) => return Some(Ok(usage)),
+                        Err(crate::harness::AcpUsageParseError::Reported(message)) => return Some(Err(message)),
+                        Err(crate::harness::AcpUsageParseError::Unrecognized) => continue,
+                    }
+                }
+                Err(_) => {
+                    let _ = shared.write(&json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/cancel",
+                        "params": {"sessionId": session_id}
+                    })).await;
+                    continue;
+                }
+                Ok(_) => continue,
+            }
+        }
+        None
     }
 
     pub async fn cancel(&self, tab_id: &str) -> Result<(), SessionError> {
@@ -698,6 +789,9 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         if init["agentCapabilities"]["_meta"]["helm"]["plan"] != true {
             shared.plugin_plan.store(false, Ordering::SeqCst);
         }
+        if init["agentCapabilities"]["_meta"]["helm"]["turnUsage"] != true {
+            shared.plugin_usage.store(false, Ordering::SeqCst);
+        }
         let negotiated = cap.is_object() || cap.as_bool() == Some(true);
         if !negotiated {
             shared.plugin_subagents.store(false, Ordering::SeqCst);
@@ -778,9 +872,11 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     if !shared.alive.load(Ordering::SeqCst) {
         return Err(RpcError::io("ACP 进程已退出"));
     }
+    let is_antigravity = !shared.external && !pi && init["agentInfo"]["name"] != "OpenCode";
+    shared.is_antigravity.store(is_antigravity, Ordering::SeqCst);
     shared.pi_steering.store(pi && init["_meta"]["steering"]["supported"] == true, Ordering::SeqCst);
     shared.agy_steering.store(
-        !shared.external && !pi && init["agentInfo"]["name"] != "OpenCode" && init.pointer("/agentInfo/version").and_then(Value::as_str)
+        is_antigravity && init.pointer("/agentInfo/version").and_then(Value::as_str)
             .is_some_and(|version| agy_version_at_least(version, (1, 5, 0))),
         Ordering::SeqCst,
     );
@@ -1125,9 +1221,31 @@ async fn read_messages(stdout: ChildStdout, shared: &Arc<Shared>) {
                 let params = &message["params"];
                 let mut update = params["update"].clone();
                 if shared.external && !plugin_update(shared, params, &mut update) { continue; }
+                if update["sessionUpdate"] == "available_commands_update" {
+                    let has_usage = update.get("availableCommands").and_then(Value::as_array)
+                        .is_some_and(|commands| commands.iter().any(|cmd| {
+                            cmd["name"].as_str().is_some_and(|name| {
+                                name.trim_start_matches('/').eq_ignore_ascii_case("usage")
+                            })
+                        }));
+                    shared.has_usage_command.store(has_usage, Ordering::SeqCst);
+                }
                 if shared.suppress_replay.load(Ordering::SeqCst) && !matches!(update["sessionUpdate"].as_str(),
                     Some("available_commands_update" | "config_option_update" | "usage_update")) {
                     continue;
+                }
+                if matches!(update["sessionUpdate"].as_str(),
+                    Some("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk"))
+                {
+                    let mut probe = shared.usage_probe.lock().unwrap();
+                    if let Some(buffer) = probe.as_mut() {
+                        if update["sessionUpdate"] == "agent_message_chunk" {
+                            if let Some(text) = update.pointer("/content/text").and_then(Value::as_str) {
+                                buffer.push_str(text);
+                            }
+                        }
+                        continue;
+                    }
                 }
                 if shared.router.is_some() {
                     if let Some(options) = update["configOptions"].as_array_mut() {
@@ -1230,6 +1348,28 @@ pub async fn fork_pi(launch: &AcpLaunch, cwd: &Path, id: &str) -> Result<String,
 
 fn valid_plugin_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control)
+}
+
+fn prompt_usage(result: &Value, external: bool, enabled: bool) -> Option<Value> {
+    let mut usage = result.get("usage").filter(|v| !v.is_null()).cloned();
+    if !external {
+        return usage;
+    }
+    if let Some(obj) = usage.as_mut().and_then(Value::as_object_mut) {
+        obj.remove("helmTurnTokens");
+    }
+    if enabled {
+        if let Some(total) = result
+            .pointer("/_meta/helm/turnUsage/totalTokens")
+            .and_then(Value::as_u64)
+            .filter(|n| (1..=9_007_199_254_740_991).contains(n))
+        {
+            let mut obj = usage.and_then(|u| u.as_object().cloned()).unwrap_or_default();
+            obj.insert("helmTurnTokens".into(), json!(total));
+            return Some(Value::Object(obj));
+        }
+    }
+    usage
 }
 
 fn plugin_declares(launch: &AcpLaunch, capability: &str) -> bool {
@@ -1341,6 +1481,28 @@ pub async fn probe(launch: AcpLaunch) -> Result<Value, String> {
             SessionError::Io(message) => message,
             other => other.to_string(),
         })
+}
+
+pub async fn plugin_usage_history(launch: &AcpLaunch, from: i64, to: i64) -> Result<Value, String> {
+    if !external_plugin(launch) || !plugin_declares(launch, "usage.history") {
+        return Err("插件未启用用量历史".into());
+    }
+    let root = launch.env.get("HELM_PLUGIN_ROOT").ok_or("插件目录不可用")?;
+    tokio::time::timeout(PLUGIN_CALL_TIMEOUT, async {
+        let mut rpc = UtilityAcp::spawn(launch, Path::new(root)).map_err(|_| "无法启动插件")?;
+        let init = rpc.initialize().await.map_err(|_| "插件握手失败")?;
+        if init["agentCapabilities"]["_meta"]["helm"]["usageHistory"] != true {
+            rpc.stop().await;
+            return Err("插件未提供用量历史".to_string());
+        }
+        let response = rpc
+            .request(2, "_helm/usage/history", json!({"fromMs": from, "toMs": to, "bucketMs": 900000}))
+            .await;
+        rpc.stop().await;
+        response.map_err(|_| "插件用量查询失败".to_string())
+    })
+    .await
+    .map_err(|_| "插件用量查询超时".to_string())?
 }
 
 pub(crate) async fn list_plugin_subagents(

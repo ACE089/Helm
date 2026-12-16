@@ -21,7 +21,7 @@ use crate::atomic_file::write_file_atomic;
 use crate::commands::AppState;
 use crate::harness::{self, AcpLaunch};
 
-pub(crate) const API_VERSION: Version = Version::new(1, 2, 0);
+pub(crate) const API_VERSION: Version = Version::new(1, 3, 0);
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 static CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -649,6 +649,8 @@ fn supports(capability: &str, initialize: &Value, declared: &[String]) -> bool {
             .unwrap_or(false),
         "chat.plan" => caps["_meta"]["helm"]["plan"] == true,
         "chat.subagents" => has(&caps["_meta"]["helm"]["subagents"]),
+        "chat.usage" => caps["_meta"]["helm"]["turnUsage"] == true,
+        "usage.history" => caps["_meta"]["helm"]["usageHistory"] == true,
         _ => true,
     }
 }
@@ -1283,7 +1285,7 @@ mod tests {
         fixture.registry.probe("plugin.subagents", HashMap::new()).await;
         assert_eq!(fixture.registry.info("plugin.subagents").capabilities, ["chat.compact"]);
 
-        manifest["apiVersion"] = json!("1.3.0");
+        manifest["apiVersion"] = json!("1.4.0");
         write_manifest(&root, &manifest);
         assert_eq!(fixture.registry.info("plugin.subagents").status, Status::Incompatible);
     }

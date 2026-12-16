@@ -25,6 +25,7 @@ import { FilesPane } from "./FilesPane";
 import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
+import { SwarmPanel } from "./SwarmPanel";
 import { shortcutLabel } from "./shortcuts";
 import { startColumnDrag } from "./column-drag";
 import {
@@ -438,11 +439,19 @@ export function RightWorkbenchPane({
           onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
         />
       ) : activeTab?.kind === "subagents" ? (
-        <SubagentsPane
-          tab={tab}
-          selectedSubagentId={activeTab.subagentId ?? null}
-          onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
-        />
+        tab.harness === "antigravity" ? (
+          <SwarmPanel
+            tab={tab}
+            selectedSubagentId={activeTab.subagentId ?? null}
+            onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
+          />
+        ) : (
+          <SubagentsPane
+            tab={tab}
+            selectedSubagentId={activeTab.subagentId ?? null}
+            onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
+          />
+        )
       ) : activeTab?.kind === "terminal" ? (
         <Suspense fallback={null}>
           <TerminalPane mainId={tab.id} tabId={activeTab.id} cwd={tab.cwd} />

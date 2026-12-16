@@ -1,7 +1,7 @@
 import type { SubagentSummary } from "../bridge/types";
 import type { Item } from "./types";
 
-export type SubagentStatus = "running" | "completed" | "interrupted" | "failed";
+export type SubagentStatus = "running" | "waiting" | "completed" | "interrupted" | "failed";
 
 export type SubagentLifecycleKind =
   | "started"
@@ -76,6 +76,10 @@ export function normalizeSubagentStatus(
     case "pending":
     case "active":
       return "running";
+    case "waiting":
+    case "parked":
+    case "idle":
+      return "waiting";
     case "interrupted":
     case "cancelled":
     case "canceled":
@@ -272,6 +276,7 @@ function resolveDiscoveredStatus(
 export function mergeDiscoveredSubagents(
   existing: Record<string, SubagentRecord> | undefined,
   summaries: readonly SubagentSummary[],
+  options: { preferDiscoveredStatus?: boolean } = {},
 ): Record<string, SubagentRecord> {
   let next = existing ? { ...existing } : {};
   for (const summary of summaries) {
@@ -282,7 +287,9 @@ export function mergeDiscoveredSubagents(
         (summary.toolUseId && (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId)),
     );
     const targetId = matched?.id ?? summary.id;
-    const status = resolveDiscoveredStatus(matched, summary.status, summary.updatedAtMs);
+    const status = options.preferDiscoveredStatus
+      ? normalizeSubagentStatus(summary.status, matched?.status ?? "running")
+      : resolveDiscoveredStatus(matched, summary.status, summary.updatedAtMs);
     next = upsertSubagent(next, {
       id: targetId,
       sessionId: summary.sessionId || matched?.sessionId,
@@ -470,6 +477,8 @@ export function subagentStatusLabel(status: SubagentStatus): string {
   switch (status) {
     case "running":
       return "工作中";
+    case "waiting":
+      return "等待消息";
     case "completed":
       return "已完成";
     case "interrupted":

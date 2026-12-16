@@ -1,4 +1,6 @@
-import type { HarnessId, PluginId } from "../harness";
+import type { BuiltinHarnessId, HarnessId, PluginId } from "../harness";
+export type { BuiltinHarnessId };
+import type { UsageHistory } from "../usage";
 
 export type UiMode = "default" | "auto" | "acceptEdits" | "plan" | "bypass";
 
@@ -187,7 +189,7 @@ export interface SubagentSummary {
   role?: string | null;
   model?: string | null;
   effort?: string | null;
-  status: "running" | "completed" | "interrupted" | "failed";
+  status: "running" | "waiting" | "completed" | "interrupted" | "failed";
   createdAtMs?: number | null;
   updatedAtMs?: number | null;
   prompt?: string | null;
@@ -203,10 +205,17 @@ export interface LoadedSubagentSession {
   role?: string | null;
   model?: string | null;
   effort?: string | null;
-  status?: "running" | "completed" | "interrupted" | "failed" | null;
+  status?: "running" | "waiting" | "completed" | "interrupted" | "failed" | null;
   durationMs?: number | null;
   updates: unknown[];
   claudeLines: Record<string, unknown>[];
+}
+
+export interface SwarmBoard {
+  goal: { title?: string; line?: string };
+  tasks: Record<string, string>;
+  threads: { id: string; title: string; goal?: string; tasks: string[] }[];
+  messages: { seq: number; agent: string; time: string; text: string; kind?: string }[];
 }
 
 export interface PluginInfo {
@@ -254,6 +263,33 @@ export interface HarnessUsage {
     description: string | null;
     buckets: { id: string; name: string; window: string | null; remainingFraction: number; resetTime: string | null }[];
   }[];
+}
+
+export interface HarnessUpdateCheck {
+  id: BuiltinHarnessId;          // "claude" | "codex" | "antigravity" | "pi" | "opencode"
+  name: string;                  // "Claude Code" | "Codex" | "Google Antigravity" | "Pi" | "OpenCode"
+  installed: boolean;
+  currentVersion: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  releaseUrl: string;
+  error: string | null;
+}
+
+export interface HarnessUpdateResult {
+  id: BuiltinHarnessId;
+  success: boolean;
+  previousVersion: string | null;
+  newVersion: string | null;
+  message: string | null;
+}
+
+export interface HarnessChangelog {
+  id: BuiltinHarnessId;
+  version: string | null;
+  notes: string | null;
+  releaseUrl: string;
+  error: string | null;
 }
 
 export interface SessionEventPayload {
@@ -715,6 +751,11 @@ export interface Bridge {
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;
+  usageHistory(): Promise<UsageHistory>;
+  pluginUsageHistory(id: PluginId): Promise<{ at: number; tokens: number }[]>;
+  harnessCheckUpdates(harnesses?: BuiltinHarnessId[]): Promise<HarnessUpdateCheck[]>;
+  harnessRunUpdate(harness: BuiltinHarnessId): Promise<HarnessUpdateResult>;
+  harnessChangelog(harness: BuiltinHarnessId, targetVersion?: string | null): Promise<HarnessChangelog>;
   acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
   listSubagents?(harness: string, sessionId: string, cwd: string, tabId?: string): Promise<SubagentSummary[]>;
   loadSubagentSession?(
@@ -724,6 +765,7 @@ export interface Bridge {
     cwd: string,
     tabId?: string,
   ): Promise<LoadedSubagentSession>;
+  getSwarmBoard?(sessionId: string): Promise<SwarmBoard | null>;
   initClaudeMode(existingInstall: boolean): Promise<boolean>;
   setClaudeGuardEnabled(enabled: boolean): Promise<void>;
   localClaudeBin(): Promise<string | null>;

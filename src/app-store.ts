@@ -6,10 +6,14 @@ import { codexIds, codexOptions, linkCodex, mergeCodex, unlinkCodex } from "./co
 import { create } from "zustand";
 import { bridge } from "./bridge";
 import type {
+  BuiltinHarnessId,
   ExtensionsSnapshot,
   FileMeta,
   GuardStatus,
+  HarnessChangelog,
   HarnessStatus,
+  HarnessUpdateCheck,
+  HarnessUpdateResult,
   PluginInfo,
   PluginRequest,
   InitResponse,
@@ -40,6 +44,7 @@ import {
   type AttachmentKind,
   type DraftSegment,
 } from "./chat/composer-model";
+import { collectUsage, recordUsage, type UsageBucket } from "./usage";
 import { createChatState, isInterruptedUserText, parseRateLimitEvent, reduceChat } from "./chat/reducer";
 import {
   buildAntigravityOptions,
@@ -53,12 +58,14 @@ import {
   sortThoughtLevels,
 } from "./chat/acp-thought";
 import type { ChatState, Item, LocalAction, RateLimitWindow, UserImage } from "./chat/types";
+import { extractLatestUsageTurnReply, harnessUsageToWindows, parseAcpUsageMarkdown } from "./chat/acp-usage";
 import { t } from "./locale";
 import { pluginController, pluginMessage } from "./plugins";
-import { ACP_TURBO_MODE, BUILTINS, HARNESSES, hasCapability, isPluginId, nativeSessionId, registerPlugins, sessionKeyFor, harnessLabel, isAcp, isExternalAcp, removesLocally, supportsCompact, type HarnessId } from "./harness";
+import { ACP_TURBO_MODE, BUILTINS, HARNESSES, hasCapability, isPluginId, nativeSessionId, registerPlugins, sessionKeyFor, harnessLabel, isAcp, isExternalAcp, removesLocally, supportsCompact, supportsUsage, type HarnessId } from "./harness";
 import {
   applyTheme,
   hasExistingHelmPreferences,
+  loadDismissedUpdates,
   loadInitModelCache,
   loadAcpDefaults,
   loadAcpModelThoughts,
@@ -70,6 +77,7 @@ import {
   loadRecentProjects,
   loadSettings,
   loadWorkspaceMeta,
+  saveDismissedUpdates,
   saveInitModelCache,
   saveAcpDefaults,
   saveAcpModelThoughts,
@@ -83,6 +91,7 @@ import {
   type CachedModelInit,
   type AcpDefaults,
   type AcpModelThoughts,
+  type DismissedUpdates,
   type HarnessCatalog,
   type RecentModelPref,
   type Settings,
@@ -123,6 +132,12 @@ const COMMIT_GEN_PREFIX = "btw:commit-gen:";
 // The CLI retries on its own (up to 10 times, with backoff) when the provider accepts a request
 // but never answers. A quiet wait is therefore normal; this is the ceiling for those retries.
 const DEFAULT_COMMIT_GEN_TIMEOUT_MS = 150_000;
+
+function normalizeCliVersion(version?: string | null): string | null {
+  const trimmed = version?.trim();
+  if (!trimmed) return null;
+  return trimmed.match(/\b\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?\b/)?.[0] ?? trimmed;
+}
 
 export interface GenerateCommitMessageParams {
   purpose?: "commit" | "merge";
@@ -263,6 +278,14 @@ export interface AppState {
   managePlugins: (request?: PluginRequest) => Promise<void>;
   harnessStatuses: Partial<Record<HarnessId, HarnessStatus>>;
   harnessUsage: Partial<Record<HarnessId, { windows: RateLimitWindow[]; fetchedAtMs: number; error?: string }>>;
+  harnessUpdates: Partial<Record<BuiltinHarnessId, HarnessUpdateCheck>>;
+  harnessUpdateChecking: boolean;
+  harnessUpdating: Partial<Record<BuiltinHarnessId, boolean>>;
+  harnessUpdateResults: Partial<Record<BuiltinHarnessId, HarnessUpdateResult>>;
+  harnessChangelogs: Partial<
+    Record<BuiltinHarnessId, { loading: boolean; targetVersion: string | null; data?: HarnessChangelog }>
+  >;
+  dismissedUpdates: DismissedUpdates;
   tabs: Record<string, TabState>;
   welcomeTab: TabState;
   sideChats: Record<string, SideChatPanelState>;
@@ -292,7 +315,9 @@ export interface AppState {
   completedTasks: Record<string, CompletedTask>;
   tasksOpen: boolean;
   taskTarget?: string;
+  globalPage: 'tasks' | 'usage';
   showTasks: (target?:string) => void;
+  showUsage: () => void;
   leaveTasks: () => void;
   setTaskDraft: (tabId:string, draft:string) => void;
   setTaskDraftImages: (tabId: string, images: UserImage[]) => void;
@@ -310,6 +335,15 @@ export interface AppState {
   refreshEnvironments: () => Promise<void>;
   refreshHarnessModels: (harness: HarnessId, force?: boolean) => Promise<void>;
   refreshHarnessUsage: (harness: HarnessId, force?: boolean) => Promise<void>;
+  checkHarnessUpdates: (
+    harnesses?: BuiltinHarnessId[],
+    opts?: { manual?: boolean },
+  ) => Promise<HarnessUpdateCheck[]>;
+  runHarnessUpdate: (id: BuiltinHarnessId) => Promise<HarnessUpdateResult>;
+  runAllHarnessUpdates: (ids?: BuiltinHarnessId[]) => Promise<void>;
+  loadHarnessChangelog: (id: BuiltinHarnessId, targetVersion?: string | null) => Promise<void>;
+  dismissHarnessUpdates: (ids: BuiltinHarnessId[]) => void;
+  clearHarnessUpdateResult: (id: BuiltinHarnessId) => void;
   setHarness: (harness: HarnessId) => void;
   setAcpConfig: (configId: string, value: string) => Promise<void>;
   setAcpDefault: (harness: HarnessId, configId: string, value: string | null) => void;
@@ -460,6 +494,8 @@ let acpListInFlightPromise: Promise<void> | null = null;
 let codexSyncInFlight: Promise<void> | null = null;
 const usageInFlight = new Set<HarnessId>();
 const modelsInFlight = new Set<HarnessId>();
+let harnessUpdateCheckDepth = 0;
+const harnessUpdateInFlight = new Map<BuiltinHarnessId, Promise<HarnessUpdateResult>>();
 const knownSideSessionIds = new Set<string>();
 const sideAttachInFlight = new Map<string, Promise<void>>();
 const sideStopInFlight = new Map<string, Promise<boolean>>();
@@ -878,6 +914,7 @@ function flushEvents() {
   const sessionsToMigrate: { fromKey: string; toKey: string }[] = [];
   const turnsToFinish: { sessionKey: string; cwd: string }[] = [];
   const subagentsToSync = new Set<string>();
+  const usageBatch: UsageBucket[] = [];
 
   useApp.setState((state) => {
     let tabs = state.tabs;
@@ -891,6 +928,8 @@ function flushEvents() {
     let rateLimitsChanged = false;
     let harnessCatalog = state.harnessCatalog;
     let catalogChanged = false;
+    let harnessUsage = state.harnessUsage;
+    let harnessUsageChanged = false;
 
     const recordInit = (response: InitResponse) => {
       lastInit = response;
@@ -944,6 +983,7 @@ function flushEvents() {
           now - state.harnessUsage[thread.chat.harness]!.fetchedAtMs > 300_000) usageToRefresh.add(thread.chat.harness);
         const nextThreads = panel.threads.slice();
         let chat = reduceChat(thread.chat, event, now);
+        collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd);
         if (event.kind === "acp_ready" && thread.acpWaitingPrompt) chat = { ...chat, status: "running" };
         let deniedToolIds = thread.deniedToolIds ?? [];
         if (event.kind === "acp_permission") {
@@ -978,8 +1018,9 @@ function flushEvents() {
       const tab = tabs[tabId];
       if (!tab) continue;
       if (event.kind === "init") recordInit(event.response);
-      const chat = reduceChat(tab.chat, event.kind === "acp_ready" && isPluginId(tab.harness)
+      let chat = reduceChat(tab.chat, event.kind === "acp_ready" && isPluginId(tab.harness)
         ? { ...event, sessionId: sessionKeyFor(tab.harness, event.sessionId) } : event, now);
+      collectUsage(usageBatch, tab.chat, chat, event, now, tab.cwd);
       if (tab.harness === "codex" && event.kind === "acp_ready") {
         try { linkCodex([event.sessionId]); } catch {
           queueMicrotask(() => useApp.getState().showToast("无法保存 Codex 会话关联", "error"));
@@ -989,8 +1030,23 @@ function flushEvents() {
         subagentsToSync.add(tabId);
       }
       if (event.kind === "acp_update") {
-        const upd = event.update as { sessionUpdate?: unknown; subagentId?: unknown } | null;
+        const upd = event.update as {
+          sessionUpdate?: unknown;
+          subagentId?: unknown;
+          name?: unknown;
+          title?: unknown;
+        } | null;
         if (upd?.sessionUpdate === "subagent_update" && typeof upd.subagentId === "string" && !tab.chat.subagents?.[upd.subagentId]) {
+          subagentsToSync.add(tabId);
+        }
+        const swarmTool = [upd?.name, upd?.title].some(
+          (value) => typeof value === "string" && /\bswarm\b/i.test(value),
+        );
+        if (
+          tab.harness === "antigravity" &&
+          !tab.chat.acp?.replay &&
+          (chat.subagents !== tab.chat.subagents || swarmTool)
+        ) {
           subagentsToSync.add(tabId);
         }
       }
@@ -1062,7 +1118,55 @@ function flushEvents() {
         if (!isAcpEnd && !isError && !turnEnd?.interrupted) authOk = true;
         nextLastError = (isError && !stopped) || !!unexpectedInterruption;
         if (unexpectedInterruption) task=failure(tab,"执行意外中断",now);
-        if (event.kind === "acp_turn_end" && state.harnessUsage[tab.harness] &&
+        let syncedUsageFromReply = false;
+        if (event.kind === "acp_turn_end" && tab.harness === "antigravity" && !stopped && !isError) {
+          const usageReply = extractLatestUsageTurnReply(chat.items);
+          if (usageReply) {
+            const parsed = parseAcpUsageMarkdown(usageReply);
+            if (parsed.contextUsage) {
+              chat = {
+                ...chat,
+                contextUsage: {
+                  inputTokens: parsed.contextUsage.used,
+                  cacheReadTokens: 0,
+                  cacheCreationTokens: 0,
+                  outputTokens: 0,
+                  contextWindow: parsed.contextUsage.size,
+                },
+              };
+            }
+            if (parsed.sessionUsage) {
+              const prevTotal =
+                chat.sessionUsage.inputTokens +
+                chat.sessionUsage.cacheTokens +
+                chat.sessionUsage.outputTokens;
+              if (parsed.sessionUsage.totalTokens > prevTotal) {
+                chat = {
+                  ...chat,
+                  sessionUsage: {
+                    ...chat.sessionUsage,
+                    inputTokens: parsed.sessionUsage.inputTokens,
+                    cacheTokens: parsed.sessionUsage.cacheTokens,
+                    outputTokens: parsed.sessionUsage.outputTokens,
+                    turns: Math.max(chat.sessionUsage.turns, 1),
+                  },
+                };
+              }
+            }
+            if (parsed.usage) {
+              harnessUsage = {
+                ...harnessUsage,
+                [tab.harness]: {
+                  windows: harnessUsageToWindows(tab.harness, parsed.usage, now),
+                  fetchedAtMs: now,
+                },
+              };
+              harnessUsageChanged = true;
+              syncedUsageFromReply = true;
+            }
+          }
+        }
+        if (!syncedUsageFromReply && event.kind === "acp_turn_end" && state.harnessUsage[tab.harness] &&
           now - state.harnessUsage[tab.harness]!.fetchedAtMs > 300_000) usageToRefresh.add(tab.harness);
         if (!stopped && !isError) nextUnread = unseen;
       }
@@ -1198,11 +1302,13 @@ function flushEvents() {
       ...(rateLimitsChanged ? { rateLimits: nextRateLimits } : {}),
       ...(initModelCacheChanged ? { initModelCache } : {}),
       ...(catalogChanged ? { harnessCatalog } : {}),
+      ...(harnessUsageChanged ? { harnessUsage } : {}),
       lastInit,
       ...(authOk ? { authLoggedIn: true } : {}),
     };
   });
 
+  if (usageBatch.length) recordUsage(usageBatch);
   for (const row of completed) persistCompletion(row);
   for (const item of sessionsToMigrate) {
     useReviewStore.getState().migrateSessionKey(item.fromKey, item.toKey);
@@ -1846,6 +1952,13 @@ export const useApp = create<AppState>((set, get) => {
   }, message => get().showToast(message, "warn"));
   const refreshPlugins = () => void managePlugins().catch(error =>
     get().showToast("运行环境插件检测失败：" + errorText(error), "warn"));
+  const maybeCheckClaudeUpdateOnGuardReady = (wasReady: boolean, status: GuardStatus) => {
+    if (get().guardEnabled !== true || wasReady || !status.canLaunch) return;
+    const existing = get().harnessUpdates.claude;
+    if ((!existing || existing.error != null) && !get().harnessUpdateChecking) {
+      void get().checkHarnessUpdates(["claude"]);
+    }
+  };
   const updateWorkspace = (updater: (prev: WorkspaceMeta) => WorkspaceMeta) => {
     set((state) => {
       const next = updater(state.workspace);
@@ -2079,6 +2192,12 @@ export const useApp = create<AppState>((set, get) => {
     plugins: [],
     managePlugins,
     harnessUsage: {},
+    harnessUpdates: {},
+    harnessUpdateChecking: false,
+    harnessUpdating: {},
+    harnessUpdateResults: {},
+    harnessChangelogs: {},
+    dismissedUpdates: loadDismissedUpdates(),
     tabs: restoredTabs,
     welcomeTab: makeTab(
       { id: WELCOME_TAB_ID, cwd: initialWelcomeCwd },
@@ -2111,7 +2230,9 @@ export const useApp = create<AppState>((set, get) => {
     booted: false,
     completedTasks: {},
     tasksOpen:false,
-    showTasks: (taskTarget) => set({tasksOpen:true,taskTarget}),
+    globalPage:'tasks',
+    showTasks: (taskTarget) => set({tasksOpen:true,globalPage:'tasks',taskTarget}),
+    showUsage: () => set({tasksOpen:true,globalPage:'usage',taskTarget:undefined}),
     leaveTasks: () => set(state => ({
       tasksOpen:false, taskTarget:undefined,
       ...(state.activeTabId ? withTab(state,state.activeTabId,t=>({...t,unread:false})) : {}),
@@ -2246,6 +2367,7 @@ export const useApp = create<AppState>((set, get) => {
         });
         if (shouldFetchVersion) void get().refreshCliVersion();
         if (!wasReady && status.canLaunch) void get().checkAuth(get().welcomeTab.cwd);
+        maybeCheckClaudeUpdateOnGuardReady(wasReady, status);
       });
       refreshPlugins();
       const harnessInitPromise = get().refreshHarnessStatus();
@@ -2278,13 +2400,7 @@ export const useApp = create<AppState>((set, get) => {
       try {
         const usage = await bridge.harnessUsage(harness);
         const now = Date.now();
-        const windows = usage.groups.flatMap((group) => group.buckets.map((bucket): RateLimitWindow => {
-          const reset = bucket.resetTime ? (harness === "codex" ? Number(bucket.resetTime) * 1000 : Date.parse(bucket.resetTime)) : 0;
-          return { key: bucket.id, group: group.name,
-            label: bucket.window === "weekly" ? "每周额度" : bucket.window === "5h" ? "5 小时额度" : bucket.name,
-            usedPercent: Math.max(0, Math.min(100, (1 - bucket.remainingFraction) * 100)),
-            ...(reset > 0 ? { resetsAtMs: reset } : {}), updatedAtMs: now };
-        }));
+        const windows = harnessUsageToWindows(harness, usage, now);
         set((state) => ({ harnessUsage: { ...state.harnessUsage, [harness]: { windows, fetchedAtMs: now } } }));
       } catch (error) {
         set((state) => ({ harnessUsage: { ...state.harnessUsage, [harness]: {
@@ -2343,6 +2459,7 @@ export const useApp = create<AppState>((set, get) => {
         const wasReady = get().guard?.canLaunch === true;
         set({ guard: status, guardReceivedAt: Date.now() });
         if (!wasReady && status.canLaunch) void get().checkAuth(get().welcomeTab.cwd);
+        maybeCheckClaudeUpdateOnGuardReady(wasReady, status);
         if (status.reachable) {
           void get().refreshCliVersion();
         } else {
@@ -2406,14 +2523,234 @@ export const useApp = create<AppState>((set, get) => {
 
     refreshHarnessStatus: async () => {
       await Promise.allSettled(BUILTINS.filter(h => isAcp(h.id)).map(async ({ id }) => {
+        const prevVersion = normalizeCliVersion(get().harnessStatuses[id]?.version);
         const status = await bridge.harnessStatus(id);
         if (status.id !== id) return;
         set((state) => ({ harnessStatuses: { ...state.harnessStatuses, [id]: status } }));
         if (!status.installed) return;
         if (id === "codex") void refreshCodexSessions();
-        if (!isExternalAcp(id)) void get().refreshHarnessModels(id);
+        if (!isExternalAcp(id)) {
+          const nextVersion = normalizeCliVersion(status.version);
+          const versionChanged = Boolean(prevVersion && nextVersion && prevVersion !== nextVersion);
+          void get().refreshHarnessModels(id, versionChanged);
+        }
       }));
       scheduleAcpList();
+    },
+
+    checkHarnessUpdates: async (harnesses, opts) => {
+      harnessUpdateCheckDepth += 1;
+      set({ harnessUpdateChecking: true });
+      try {
+        const results = await bridge.harnessCheckUpdates(harnesses);
+        set((state) => {
+          const nextUpdates = { ...state.harnessUpdates };
+          let nextDismissed = state.dismissedUpdates;
+          let dismissedChanged = false;
+          for (const item of results) {
+            nextUpdates[item.id] = item;
+            if (opts?.manual && item.updateAvailable && nextDismissed[item.id] !== undefined) {
+              if (!dismissedChanged) {
+                nextDismissed = { ...nextDismissed };
+                dismissedChanged = true;
+              }
+              delete nextDismissed[item.id];
+            }
+          }
+          if (dismissedChanged) saveDismissedUpdates(nextDismissed);
+          return {
+            harnessUpdates: nextUpdates,
+            ...(dismissedChanged ? { dismissedUpdates: nextDismissed } : {}),
+          };
+        });
+        if (opts?.manual) {
+          const anyAvailable = results.some((item) => item.updateAvailable);
+          if (!anyAvailable) {
+            const firstError = results.find((item) => item.error)?.error;
+            if (firstError) {
+              get().showToast(firstError, "warn");
+            } else {
+              get().showToast("当前已是最新版本", "info");
+            }
+          }
+        }
+        return results;
+      } catch (error) {
+        if (opts?.manual) {
+          get().showToast(errorText(error), "warn");
+        }
+        return [];
+      } finally {
+        harnessUpdateCheckDepth = Math.max(0, harnessUpdateCheckDepth - 1);
+        set({ harnessUpdateChecking: harnessUpdateCheckDepth > 0 });
+      }
+    },
+
+    runHarnessUpdate: async (id) => {
+      if (get().harnessUpdating[id]) {
+        const existingPromise = harnessUpdateInFlight.get(id);
+        if (existingPromise) return existingPromise;
+        return {
+          id,
+          success: false,
+          previousVersion: get().harnessUpdates[id]?.currentVersion ?? null,
+          newVersion: null,
+          message: "正在更新中",
+        };
+      }
+      const task = (async (): Promise<HarnessUpdateResult> => {
+        set((state) => {
+          const nextResults = { ...state.harnessUpdateResults };
+          delete nextResults[id];
+          return {
+            harnessUpdating: { ...state.harnessUpdating, [id]: true },
+            harnessUpdateResults: nextResults,
+          };
+        });
+        try {
+          const result = await bridge.harnessRunUpdate(id);
+          if (result.success) {
+            set((state) => {
+              const prev = state.harnessUpdates[id];
+              const nextVersion = result.newVersion ?? prev?.latestVersion ?? null;
+              const nextUpdates = prev
+                ? {
+                    ...state.harnessUpdates,
+                    [id]: {
+                      ...prev,
+                      currentVersion: nextVersion,
+                      updateAvailable: false,
+                      error: null,
+                    },
+                  }
+                : state.harnessUpdates;
+              let nextDismissed = state.dismissedUpdates;
+              if (nextDismissed[id] !== undefined) {
+                nextDismissed = { ...nextDismissed };
+                delete nextDismissed[id];
+                saveDismissedUpdates(nextDismissed);
+              }
+              return {
+                harnessUpdates: nextUpdates,
+                harnessUpdateResults: { ...state.harnessUpdateResults, [id]: result },
+                ...(nextDismissed !== state.dismissedUpdates ? { dismissedUpdates: nextDismissed } : {}),
+              };
+            });
+            await (id === "claude" ? get().refreshCliVersion() : get().refreshHarnessStatus());
+          } else {
+            set((state) => ({
+              harnessUpdateResults: { ...state.harnessUpdateResults, [id]: result },
+            }));
+          }
+          return result;
+        } catch (error) {
+          const failureResult: HarnessUpdateResult = {
+            id,
+            success: false,
+            previousVersion: get().harnessUpdates[id]?.currentVersion ?? null,
+            newVersion: null,
+            message: errorText(error),
+          };
+          set((state) => ({
+            harnessUpdateResults: { ...state.harnessUpdateResults, [id]: failureResult },
+          }));
+          return failureResult;
+        } finally {
+          harnessUpdateInFlight.delete(id);
+          set((state) => {
+            const nextUpdating = { ...state.harnessUpdating };
+            delete nextUpdating[id];
+            return { harnessUpdating: nextUpdating };
+          });
+        }
+      })();
+      harnessUpdateInFlight.set(id, task);
+      return task;
+    },
+
+    runAllHarnessUpdates: async (ids) => {
+      const state = get();
+      const candidates = ids ?? (Object.keys(state.harnessUpdates) as BuiltinHarnessId[]);
+      const targets = [...new Set(candidates)].filter((id) => {
+        const item = state.harnessUpdates[id];
+        return Boolean(item?.installed && item.updateAvailable && !state.harnessUpdating[id]);
+      });
+      for (const id of targets) {
+        if (get().harnessUpdating[id]) continue;
+        await get().runHarnessUpdate(id);
+      }
+    },
+
+    loadHarnessChangelog: async (id, targetVersion) => {
+      const normalizedTarget = targetVersion ?? null;
+      const existing = get().harnessChangelogs[id];
+      if (existing?.loading) return;
+      const effectiveTarget =
+        normalizedTarget ?? get().harnessUpdates[id]?.latestVersion ?? existing?.data?.version ?? null;
+      if (existing?.data && !existing.data.error && existing.targetVersion === effectiveTarget) {
+        return;
+      }
+      set((state) => ({
+        harnessChangelogs: {
+          ...state.harnessChangelogs,
+          [id]: { loading: true, targetVersion: normalizedTarget },
+        },
+      }));
+      try {
+        const data = await bridge.harnessChangelog(id, targetVersion);
+        set((state) => ({
+          harnessChangelogs: {
+            ...state.harnessChangelogs,
+            [id]: {
+              loading: false,
+              targetVersion: normalizedTarget ?? data.version ?? null,
+              data,
+            },
+          },
+        }));
+      } catch (error) {
+        set((state) => ({
+          harnessChangelogs: {
+            ...state.harnessChangelogs,
+            [id]: {
+              loading: false,
+              targetVersion: normalizedTarget,
+              data: {
+                id,
+                version: normalizedTarget,
+                notes: null,
+                releaseUrl: state.harnessUpdates[id]?.releaseUrl ?? "",
+                error: errorText(error),
+              },
+            },
+          },
+        }));
+      }
+    },
+
+    dismissHarnessUpdates: (ids) => {
+      if (ids.length === 0) return;
+      set((state) => {
+        let next: DismissedUpdates | null = null;
+        for (const id of ids) {
+          const latestVersion = state.harnessUpdates[id]?.latestVersion;
+          if (!latestVersion || state.dismissedUpdates[id] === latestVersion) continue;
+          if (!next) next = { ...state.dismissedUpdates };
+          next[id] = latestVersion;
+        }
+        if (!next) return {};
+        saveDismissedUpdates(next);
+        return { dismissedUpdates: next };
+      });
+    },
+
+    clearHarnessUpdateResult: (id) => {
+      set((state) => {
+        if (!(id in state.harnessUpdateResults)) return {};
+        const next = { ...state.harnessUpdateResults };
+        delete next[id];
+        return { harnessUpdateResults: next };
+      });
     },
 
     refreshEnvironments: async () => {
@@ -2435,8 +2772,11 @@ export const useApp = create<AppState>((set, get) => {
     refreshHarnessModels: async (harness, force = false) => {
       if (!isAcp(harness) || isExternalAcp(harness) || modelsInFlight.has(harness)) return;
       const existing = get().harnessCatalog[harness];
+      const cliVersion = normalizeCliVersion(get().harnessStatuses[harness]?.version);
+      const cachedVersion = normalizeCliVersion(existing?.agentVersion);
+      const versionChanged = Boolean(cliVersion && cachedVersion && cliVersion !== cachedVersion);
       const hasModelOpt = Boolean(findAcpConfigOption(existing?.configOptions, "model")?.options.length);
-      if (!force && existing?.modelCapabilities && existing.modelCapabilities.length > 0 && Date.now() - existing.updatedAtMs < 300_000) {
+      if (!force && !versionChanged && existing?.modelCapabilities && existing.modelCapabilities.length > 0 && Date.now() - existing.updatedAtMs < 300_000) {
         if (!hasModelOpt) {
           set((state) => {
             const prev = state.harnessCatalog[harness];
@@ -2465,6 +2805,7 @@ export const useApp = create<AppState>((set, get) => {
         if (!Array.isArray(capabilities) || capabilities.length === 0) return;
         set((state) => {
           const prev = state.harnessCatalog[harness];
+          const nextAgentVersion = state.harnessStatuses[harness]?.version ?? prev?.agentVersion;
           const nextCatalog: HarnessCatalog = {
             ...state.harnessCatalog,
             [harness]: {
@@ -2478,7 +2819,7 @@ export const useApp = create<AppState>((set, get) => {
                       preferredThought: state.acpDefaults[harness]?.thought_level,
                       preferCapabilities: true,
                     }),
-              ...(prev?.agentVersion ? { agentVersion: prev.agentVersion } : {}),
+              ...(nextAgentVersion ? { agentVersion: nextAgentVersion } : {}),
               ...(prev?.thoughtLevelsByModel ? { thoughtLevelsByModel: prev.thoughtLevelsByModel } : {}),
               modelCapabilities: capabilities,
               updatedAtMs: Date.now(),
@@ -2730,6 +3071,7 @@ export const useApp = create<AppState>((set, get) => {
       let nextThoughtToApply: string | undefined;
       let clearThought = false;
       let supportedLevels: string[] | null = null;
+      let deferToServerDefaultThought = false;
 
       if (isThoughtChange) {
         const currentModel = liveHasModel
@@ -2754,11 +3096,14 @@ export const useApp = create<AppState>((set, get) => {
         const currentThought = liveHasThought
           ? (thoughtOption?.currentValue ?? tab.acpConfig[thoughtId])
           : (tab.acpConfig[thoughtId] ?? thoughtOption?.currentValue);
+        deferToServerDefaultThought = Boolean(
+          tabId && tab.live && harness === "antigravity" && !remembered,
+        );
 
         if (supportedLevels !== null) {
           if (supportedLevels.length === 0) {
             clearThought = true;
-          } else {
+          } else if (!deferToServerDefaultThought) {
             nextThoughtToApply = clampThoughtLevel(
               remembered ?? currentThought,
               supportedLevels,
@@ -2793,7 +3138,32 @@ export const useApp = create<AppState>((set, get) => {
         try {
           await bridge.acpSetConfig(tabId, configId, value);
           flushEvents();
-          if (isModelChange && nextThoughtToApply !== undefined) {
+          if (isModelChange && deferToServerDefaultThought) {
+            if (get().tabs[tabId]?.acpConfig[modelId] !== value) return;
+            const latestOptions = get().tabs[tabId]?.chat.acp?.configOptions ?? [];
+            const latestModel = findAcpConfigOption(latestOptions, "model");
+            const latestThought = findAcpConfigOption(latestOptions, "thought_level");
+            if (latestModel?.currentValue === value) {
+              const serverThought = latestThought?.currentValue;
+              const serverThoughtId = latestThought?.id ?? thoughtId;
+              set((s) => {
+                const updatedDefaults = { ...(s.acpDefaults[harness] ?? {}) };
+                if (serverThought) updatedDefaults[serverThoughtId] = serverThought;
+                else delete updatedDefaults[serverThoughtId];
+                const nextDefaults = { ...s.acpDefaults, [harness]: updatedDefaults };
+                saveAcpDefaults(nextDefaults);
+                return {
+                  ...withTab(s, tabId, (t) => {
+                    const nextCfg = { ...t.acpConfig };
+                    if (serverThought) nextCfg[serverThoughtId] = serverThought;
+                    else delete nextCfg[serverThoughtId];
+                    return { ...t, acpConfig: nextCfg };
+                  }),
+                  acpDefaults: nextDefaults,
+                };
+              });
+            }
+          } else if (isModelChange && nextThoughtToApply !== undefined) {
             if (get().tabs[tabId]?.acpConfig[modelId] !== value) return;
             const latestOptions = get().tabs[tabId]?.chat.acp?.configOptions ?? [];
             const latestModel = findAcpConfigOption(latestOptions, "model");
@@ -3675,6 +4045,17 @@ export const useApp = create<AppState>((set, get) => {
         } else get().showToast("请在支持压缩的空闲会话中单独执行 /compact", "warn");
         return;
       }
+      if (/^\/usage$/i.test(trimmedDraft) && isAcp(tab.harness)) {
+        if (!supportsUsage(tab.harness, tab.chat.acp?.commands)) {
+          get().showToast("请使用 Helm 界面操作此功能", "warn");
+          return;
+        }
+        if (tab.attachments.length || !tab.live || !tab.chat.sessionId || tab.chat.status !== "idle" ||
+            tab.chat.pending.length || tab.injectedPrompts.length || !canLaunchTab(get(), tab)) {
+          get().showToast("请在空闲会话中单独执行 /usage", "warn");
+          return;
+        }
+      }
       const btwMatch = trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
       if (btwMatch) {
         if (!hasCapability(tab.harness, "chat.side")) return get().showToast("当前运行环境不支持侧边会话", "warn");
@@ -3690,7 +4071,11 @@ export const useApp = create<AppState>((set, get) => {
         }
         return;
       }
-      if (isAcp(tab.harness) && /^\/(?:usage|rewind|fork)(?:\s|$)/.test(trimmedDraft)) {
+      if (isAcp(tab.harness) && (
+        /^\/(?:rewind|fork)(?:\s|$)/i.test(trimmedDraft) ||
+        (/^\/usage(?:\s|$)/i.test(trimmedDraft) &&
+          !(trimmedDraft.toLowerCase() === "/usage" && supportsUsage(tab.harness, tab.chat.acp?.commands)))
+      )) {
         get().showToast("请使用 Helm 界面操作此功能", "warn");
         return;
       }
@@ -6034,8 +6419,13 @@ async function sendQueuedPrompt(
       }),0),
     );
   };
-  if (isAcp(tab.harness) && (/^\/(?:btw|usage|rewind|fork)(?:\s|$)/.test(prompt.trim()) ||
-      (prompt.trim() === "/compact" && !supportsCompact(tab.harness, tab.chat.acp?.commands)))) {
+  const trimmedPrompt = prompt.trim();
+  if (isAcp(tab.harness) && (
+    /^\/(?:btw|rewind|fork)(?:\s|$)/i.test(trimmedPrompt) ||
+    (/^\/usage(?:\s|$)/i.test(trimmedPrompt) &&
+      !(trimmedPrompt.toLowerCase() === "/usage" && supportsUsage(tab.harness, tab.chat.acp?.commands))) ||
+    (trimmedPrompt === "/compact" && !supportsCompact(tab.harness, tab.chat.acp?.commands))
+  )) {
     restorePrompt();
     failTask(tabId,"请在原会话使用 Helm 界面操作此功能");
     notice(tabId, "请使用 Helm 界面操作此功能", "warn");

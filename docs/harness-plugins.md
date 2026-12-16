@@ -48,7 +48,7 @@ node --test examples/harness-plugins/adapter-echo/adapter.test.mjs
 | `id` | 保留 `plugin.` 前缀，后缀为 1 到 96 个字符，以小写字母或数字开头，也可包含连字符和下划线。Helm 用它关联设置和历史，发布后应保持不变。 |
 | `name` | 界面显示名称。 |
 | `version` | 插件自身的语义化版本，供识别发布版本。 |
-| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.2.0`，继续兼容 `1.0.0` 和 `1.1.0` 插件。 |
+| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.3.0`，继续兼容 `1.0.0` 至 `1.2.0` 插件。 |
 | `runtime.type` | `acp` 直接启动 ACP CLI，`adapter` 启动自行编写的适配器。两者与 Helm 使用同一协议。 |
 | `runtime.command` / `args` | 可执行文件和参数数组。命令可以从 `PATH` 查找。插件自带的相对路径写为 `./路径`，相对于导入的插件根目录。 |
 | `capabilities` | 声明该插件支持的可选功能。基本对话只需空数组 `[]`。 |
@@ -75,10 +75,34 @@ Helm 和插件通过标准输入和标准输出交换逐行 JSON-RPC 2.0。标�
 | `chat.images` | 在握手中公布 `agentCapabilities.promptCapabilities.image: true`，并接受图像内容块。 |
 | `chat.files` | 允许在输入区插入文本形式的文件引用，由 CLI 解释。 |
 | `chat.plan` | 在握手中公布 `agentCapabilities._meta.helm.plan: true`，通过 ACP `plan` 更新显示执行进度。 |
+| `chat.usage` | 在握手中公布 `agentCapabilities._meta.helm.turnUsage: true`，并在 `session/prompt` 结果中上报本轮 Token 总量。 |
+| `usage.history` | 在握手中公布 `agentCapabilities._meta.helm.usageHistory: true`，并实现 `_helm/usage/history`。 |
 | `chat.subagents` | 在握手中公布 `agentCapabilities._meta.helm.subagents: true`（或配置对象），通过 `session/update` 发送 `subagent_update` / `subagent_session_update`，并按需实现 `_helm/subagents/list` 与只读 `session/load`。 |
 | `model.switch` | 返回 `category: "model"` 的 ACP 会话配置，并用 `session/set_config_option` 应用模型选择。 |
 
 会话选项、工具进度和授权也可以通过 ACP 提供。Helm 不提供外部插件专用的 Router Worker、ClaudeGuard、账户额度、撤回和自定义界面。需要历史、分叉或压缩时，应调用对应 CLI 真实能力。对于未支持的请求，返回清晰的 JSON-RPC 错误。
+
+### 用量上报和历史（API 1.3.0）
+
+在清单中设置 `"apiVersion": "1.3.0"`，在 `capabilities` 中按需声明 `"chat.usage"`、`"usage.history"`，并在握手中确认。两项可独立启用。使用[示例 SDK](../examples/harness-plugins/adapter-echo/sdk.mjs) 时，下面的选项负责握手，`runAgent` 和 `readAuthorizedTotals` 由适配器实现：
+
+```js
+serve({
+  agentInfo: { name: "my-cli", version: "1.0.0" },
+  turnUsage: true,
+  async onPrompt(context) {
+    const result = await runAgent(context);
+    return { totalTokens: result.turnTokens };
+  },
+  async onUsageHistory({ fromMs, toMs, bucketMs }) {
+    return { rows: await readAuthorizedTotals(fromMs, toMs, bucketMs) };
+  },
+});
+```
+
+- 本轮用量：在 `session/prompt` 的结果中附加 `"_meta":{"helm":{"turnUsage":{"totalTokens":42}}}`。仅上报该轮实际总量，缓存只计一次。没有可靠数值时省略，不要用上下文占用、累计值或剩余额度代替。
+- 历史：用户在用量页确认「仅本次读取」后，Helm 在插件目录启动独立进程，握手后调用 `_helm/usage/history`，不创建会话或发送提示。参数为 UTC 毫秒时间区间 `[fromMs, toMs)` 和 `bucketMs: 900000`，覆盖最近 90 天已结束的 15 分钟时间段。返回 `{"rows":[{"at":1800000,"tokens":42}]}`（示意）。`at` 必须为区间内对齐的起始时间，每段至多一行，`tokens` 和总和必须为正的安全整数；无记录时返回空数组。
+- 只返回本插件的完整分段总量（包含通过 Helm 产生的用量）。同一插件同一时间段用历史替换实时记录，未返回的时间段保留实时记录。离开页面后不保留查询结果。只使用用户授权且来源允许的数据，不返回凭据、路径或对话内容。插件以本机用户权限运行，并非沙箱。
 
 ### 计划进度（`chat.plan`）
 

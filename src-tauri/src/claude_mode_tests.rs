@@ -45,6 +45,7 @@ impl Sandbox {
             projects_root: self.0.join("projects"),
             provider: ProviderStore::new(self.0.join("settings.json"), state_dir.join("provider")),
             provider_lock: tokio::sync::Mutex::new(()),
+            updating_harnesses: Mutex::new(HashSet::new()),
         }
     }
 

@@ -2,7 +2,7 @@ import type { TabState } from "./app-store";
 import type { SessionSummary } from "./bridge/types";
 import type { HarnessId } from "./harness";
 import type { SidebarSort, WorkspaceMeta } from "./settings";
-import { nestWorktreeSpaces } from "./worktree/worktree-form";
+import { nestWorktreeSpaces, validateSpaceName } from "./worktree/worktree-form";
 
 export type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
 
@@ -237,18 +237,42 @@ export function applyPreviewOrder<T>(
   return next;
 }
 
+type SpacePath = { path: string; parentCwd: string; name?: string };
+
+export function resolveProjectLocation(cwd: string, spaces: readonly SpacePath[]) {
+  let projectCwd = cwd;
+  let spaceName: string | undefined;
+  const visited = new Set<string>();
+  while (!visited.has(projectCwd)) {
+    visited.add(projectCwd);
+    let registered: SpacePath | undefined;
+    for (const space of spaces) {
+      if (
+        (projectCwd === space.path || projectCwd.startsWith(space.path + "/")) &&
+        (!registered || space.path.length > registered.path.length)
+      ) {
+        registered = space;
+      }
+    }
+    if (registered) {
+      spaceName ??= registered.name || projectNameOf(registered.path);
+      projectCwd = registered.parentCwd;
+      continue;
+    }
+    // Removing a space drops its registration, but history keeps the original cwd.
+    const match = /^(.*)\/\.worktree\/([^/]+)(?:\/|$)/.exec(projectCwd);
+    if (!match || !projectCwd.startsWith("/") || validateSpaceName(match[2])) break;
+    spaceName ??= match[2];
+    projectCwd = match[1] || "/";
+  }
+  return { projectCwd, spaceName };
+}
+
 export function resolveTopLevelProjectCwd(
   cwd: string,
-  worktreeSpaces: readonly { path: string; parentCwd: string }[],
+  worktreeSpaces: readonly SpacePath[],
 ): string {
-  const parentByPath = new Map(worktreeSpaces.map((s) => [s.path, s.parentCwd]));
-  let current = cwd;
-  const visited = new Set<string>();
-  while (parentByPath.has(current) && !visited.has(current)) {
-    visited.add(current);
-    current = parentByPath.get(current)!;
-  }
-  return current;
+  return resolveProjectLocation(cwd, worktreeSpaces).projectCwd;
 }
 
 export function groupEntriesByProject(
@@ -259,6 +283,7 @@ export function groupEntriesByProject(
     harnessFilter?: "all" | HarnessId;
     sidebarSort: SidebarSort;
     manualOrder: string[];
+    projectCwd?: (cwd: string) => string;
   },
 ): ProjectGroup[] {
   const filter = opts.filter ?? "";
@@ -278,15 +303,16 @@ export function groupEntriesByProject(
   }
 
   for (const entry of entries) {
-    const group = byCwd.get(entry.cwd) ?? {
-      cwd: entry.cwd,
-      projectName: entry.projectName,
+    const cwd = opts.projectCwd?.(entry.cwd) ?? entry.cwd;
+    const group = byCwd.get(cwd) ?? {
+      cwd,
+      projectName: cwd === entry.cwd ? entry.projectName : projectNameOf(cwd),
       time: 0,
       entries: [],
     };
     group.entries.push(entry);
     group.time = Math.max(group.time, entry.time);
-    byCwd.set(entry.cwd, group);
+    byCwd.set(cwd, group);
   }
 
   if (filter && harnessFilter === "all") {

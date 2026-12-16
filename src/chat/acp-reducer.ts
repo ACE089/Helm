@@ -29,6 +29,31 @@ const object = (value: unknown): Record<string, unknown> =>
 const strProp = (value: unknown): string | undefined =>
   typeof value === "string" && value.trim() ? value.trim() : undefined;
 
+function swarmChildSessionId(raw: unknown): string | undefined {
+  const fromObject = (value: unknown): string | undefined => {
+    const id = strProp(object(value).conversation_id);
+    return id && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+      ? id
+      : undefined;
+  };
+  const direct = fromObject(raw);
+  if (direct) return direct;
+  const wrapped = object(raw);
+  const text = typeof raw === "string"
+    ? raw
+    : typeof wrapped.output === "string"
+      ? wrapped.output
+      : "";
+  const start = text.indexOf("{");
+  const end = text.lastIndexOf("}");
+  if (start < 0 || end <= start) return undefined;
+  try {
+    return fromObject(JSON.parse(text.slice(start, end + 1)));
+  } catch {
+    return undefined;
+  }
+}
+
 const VALID_SUBAGENT_ACTIONS = new Set<SubagentEventKind>([
   "started",
   "interacted",
@@ -459,6 +484,43 @@ function correlateAcpToolCall(
   if (!tool || tool.pluginTool) return state;
 
   const currentMap = replay ? replay.subagents : state.subagents;
+
+  if (
+    state.harness === "antigravity" &&
+    tool.name === "swarm" &&
+    tool.input.action === "add"
+  ) {
+    if (tool.status !== "done" || tool.result?.isError === true) return state;
+    const childSessionId =
+      swarmChildSessionId(update.rawOutput) ??
+      swarmChildSessionId(tool.result?.text);
+    if (!childSessionId) return state;
+    const existing = Object.values(currentMap ?? {}).find(
+      (record) => record.id === childSessionId || record.sessionId === childSessionId,
+    );
+    const baseMap =
+      existing && existing.id !== childSessionId && currentMap
+        ? Object.fromEntries(
+            Object.entries(currentMap).filter(([id]) => id !== existing.id),
+          )
+        : currentMap;
+    const name = strProp(tool.input.name) ?? "worker";
+    const nextSubagents = upsertSubagent(baseMap, {
+      id: childSessionId,
+      sessionId: childSessionId,
+      toolUseId: toolId,
+      name,
+      role: "worker",
+      status: existing?.status ?? "running",
+      ...(existing?.createdAtMs === undefined && !replay ? { createdAtMs: now } : {}),
+      ...(!replay ? { updatedAtMs: now } : {}),
+      inspectable: true,
+    });
+    if (replay) {
+      return { ...state, acp: { ...state.acp!, replay: { ...replay, subagents: nextSubagents } } };
+    }
+    return { ...state, subagents: nextSubagents };
+  }
 
   if (tool.name === "send_message") {
     const recipient = strProp(tool.input.Recipient);

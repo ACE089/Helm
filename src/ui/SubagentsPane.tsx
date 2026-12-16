@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import type { LoadedSubagentSession } from "../bridge/types";
@@ -15,6 +15,7 @@ import { groupChatItems, type AssistantTurnGroup } from "../chat/turn-groups";
 import type { Block, Item } from "../chat/types";
 import { relativeTime } from "../format";
 import { nativeSessionId } from "../harness";
+import { t } from "../locale";
 import {
   IconAlertCircle,
   IconArrowLeft,
@@ -118,10 +119,14 @@ function SubagentDetailView({
   tab,
   selectedSubagentId,
   onSelectSubagent,
+  swarmTask,
+  swarmActions,
 }: {
   tab: TabState;
   selectedSubagentId: string;
   onSelectSubagent: (id: string | null) => void;
+  swarmTask?: string;
+  swarmActions?: ReactNode;
 }) {
   const record = tab.chat.subagents?.[selectedSubagentId];
   const [loaded, setLoaded] = useState<LoadedSubagentSession | null>(null);
@@ -141,7 +146,7 @@ function SubagentDetailView({
   const canFetchRemote = Boolean(
     childSessionId &&
       bridge?.loadSubagentSession &&
-      record?.inspectable !== false,
+      (record?.inspectable !== false || tab.harness === "antigravity"),
   );
 
   const fetchDetail = useCallback(
@@ -196,14 +201,15 @@ function SubagentDetailView({
   const effectiveStatus =
     record?.status ?? (loaded?.status ? normalizeSubagentStatus(loaded.status, "completed") : "completed");
   const isRunning = effectiveStatus === "running";
+  const isActive = isRunning || effectiveStatus === "waiting";
 
   useEffect(() => {
-    if (!isRunning || !canFetchRemote || tab.harness === "claude") return;
+    if (!isActive || !canFetchRemote || tab.harness === "claude") return;
     const timer = setInterval(() => {
       void fetchDetail(true);
     }, LIVE_POLL_INTERVAL_MS);
     return () => clearInterval(timer);
-  }, [isRunning, canFetchRemote, tab.harness, fetchDetail]);
+  }, [isActive, canFetchRemote, tab.harness, fetchDetail]);
 
   const loadedItems: Item[] = useMemo(() => {
     if (!loaded) return [];
@@ -227,9 +233,9 @@ function SubagentDetailView({
       (u): u is Record<string, unknown> => Boolean(u && typeof u === "object" && !Array.isArray(u)),
     );
     return replayAcpUpdates(tab.harness, safeUpdates, {
-      settleRunning: effectiveStatus !== "running",
+      settleRunning: !isActive,
     }).items;
-  }, [loaded, tab.cwd, tab.harness, effectiveStatus]);
+  }, [loaded, tab.cwd, tab.harness, isActive]);
 
   const effectiveItems: Item[] = useMemo(() => {
     if (tab.harness === "claude" && isRunning && record?.liveItems?.length) {
@@ -328,6 +334,14 @@ function SubagentDetailView({
           </button>
         )}
       </div>
+
+      {swarmTask && (
+        <div className="shrink-0 border-b border-line px-3 py-2">
+          <div className="mb-0.5 text-ui-xs font-medium text-subtle">{t("swarmTasks")}</div>
+          <div className="max-h-16 overflow-y-auto break-words text-ui-sm leading-5 text-ink">{swarmTask}</div>
+        </div>
+      )}
+      {swarmActions}
 
       <MarkdownNavigationProvider value={{ tabId: tab.id, cwd: tab.cwd, sessionId: tab.chat.sessionId }}>
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
@@ -457,10 +471,14 @@ export function SubagentsPane({
   tab,
   selectedSubagentId,
   onSelectSubagent,
+  swarmTask,
+  swarmActions,
 }: {
   tab: TabState;
   selectedSubagentId: string | null;
   onSelectSubagent: (id: string | null) => void;
+  swarmTask?: string;
+  swarmActions?: ReactNode;
 }) {
   const now = useNow(15_000);
   const [refreshing, setRefreshing] = useState(false);
@@ -472,8 +490,8 @@ export function SubagentsPane({
   const { active, finished } = useMemo(() => {
     const sorted = sortSubagents(Object.values(tab.chat.subagents ?? {}));
     return {
-      active: sorted.filter((item) => item.status === "running"),
-      finished: sorted.filter((item) => item.status !== "running"),
+      active: sorted.filter((item) => item.status === "running" || item.status === "waiting"),
+      finished: sorted.filter((item) => item.status !== "running" && item.status !== "waiting"),
     };
   }, [tab.chat.subagents]);
 
@@ -483,6 +501,8 @@ export function SubagentsPane({
         tab={tab}
         selectedSubagentId={selectedSubagentId}
         onSelectSubagent={onSelectSubagent}
+        swarmTask={swarmTask}
+        swarmActions={swarmActions}
       />
     );
   }
@@ -530,7 +550,12 @@ export function SubagentsPane({
                   title={sub.path ?? sub.role ?? sub.name}
                   className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-hover"
                 >
-                  <SubagentAvatar seed={sub.id || sub.name} size={20} active className="shrink-0" />
+                  <SubagentAvatar
+                    seed={sub.id || sub.name}
+                    size={20}
+                    active={sub.status === "running"}
+                    className="shrink-0"
+                  />
                   <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
                     {sub.name}
                   </span>
@@ -539,7 +564,11 @@ export function SubagentsPane({
                       {subtitle}
                     </span>
                   )}
-                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                  {sub.status === "running" ? (
+                    <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                  ) : (
+                    <span className="shrink-0 text-ui-xs text-warn">{t("swarmWaiting")}</span>
+                  )}
                   {ts !== undefined && (
                     <span className="shrink-0 text-ui-xs text-subtle">
                       {relativeTime(ts, now)}

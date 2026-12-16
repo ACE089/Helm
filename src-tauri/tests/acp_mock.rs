@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use helm_lib::acp::{fork_session, list_sessions, probe, AcpConfigChoice, AcpManager, AcpStartArgs};
+use helm_lib::acp::{fork_session, plugin_usage_history, list_sessions, probe, AcpConfigChoice, AcpManager, AcpStartArgs};
 use helm_lib::harness::AcpLaunch;
 use helm_lib::protocol::SessionEvent;
 use helm_lib::session::{EventSink, SessionError};
@@ -468,6 +468,38 @@ async fn external_plugin_plan_requires_manifest_and_handshake() {
 }
 
 #[tokio::test]
+async fn external_plugin_usage_requires_manifest_and_handshake() {
+    for (declared, advertised) in [(true, "1"), (true, "0"), (false, "1")] {
+        let mut h = plugin_harness(&[("MOCK_ACP_USAGE", advertised)]);
+        if declared {
+            h.launch.env.insert("HELM_PLUGIN_CAPABILITIES".into(), r#"["chat.usage","usage.history"]"#.into());
+        }
+        let allowed = declared && advertised == "1";
+        h.start(None, vec![]).await;
+        let (ready, _) = h.ready().await;
+        h.manager.prompt("tab", "usage", &[]).await.unwrap();
+        h.wait(ready, "turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+        let usage = h.events().into_iter().find_map(|e| match e {
+            SessionEvent::AcpTurnEnd { usage, .. } => usage,
+            _ => None,
+        }).unwrap();
+        if allowed {
+            assert_eq!(usage["helmTurnTokens"], 42);
+        } else {
+            assert!(usage.get("helmTurnTokens").is_none(), "{usage}");
+        }
+        h.manager.stop_all();
+
+        let history = plugin_usage_history(&h.launch, 1_000, 2_000).await;
+        if allowed {
+            assert_eq!(history.unwrap()["rows"][0]["tokens"], 42);
+        } else {
+            assert!(history.is_err());
+        }
+    }
+}
+
+#[tokio::test]
 async fn external_plugin_probes_and_runs_without_builtin_driver_privileges() {
     let mut h = plugin_harness(&[]);
     // A plugin's argv and agentInfo do not select native driver features.
@@ -571,4 +603,77 @@ async fn external_plugin_start_failure_clears_the_tab_process() {
     args.tab_id = "tab".into();
     args.dangerously_skip_permissions = true;
     assert!(h.manager.start(args, &h.launch).await.is_err());
+}
+
+#[tokio::test]
+async fn antigravity_usage_fast_path_reuses_idle_session_silently() {
+    let h = Harness::new(&[("MOCK_ACP_ADVERTISE_USAGE", "1")]);
+    h.start(None, vec![]).await;
+    h.ready().await;
+    let (cmd_index, _) = h.wait(0, "usage command advertised", |e| has_update(e, "available_commands_update")).await;
+
+    let usage = h.manager.query_antigravity_usage().await
+        .expect("should hit ACP fast path")
+        .expect("should parse usage report");
+    assert_eq!(usage.groups.len(), 2);
+    assert_eq!(usage.groups[0].name, "Antigravity Pro");
+    assert_eq!(usage.groups[0].buckets.len(), 2);
+    assert!((usage.groups[0].buckets[0].remaining_fraction - 0.82).abs() < 1e-6);
+    assert_eq!(usage.groups[0].buckets[0].reset_time.as_deref(), Some("2026-12-20T08:00:00"));
+    assert_eq!(usage.groups[1].buckets[0].reset_time, None);
+
+    // Silent probe must not leak agent_message_chunk or AcpTurnEnd to the tab.
+    let events = h.events();
+    let leaked: Vec<_> = events[cmd_index + 1..].iter().filter(|e| match e {
+        SessionEvent::AcpTurnEnd { .. } => true,
+        SessionEvent::AcpUpdate { update } => matches!(
+            update["sessionUpdate"].as_str(),
+            Some("agent_message_chunk" | "agent_thought_chunk" | "user_message_chunk")
+        ),
+        _ => false,
+    }).collect();
+    assert!(leaked.is_empty(), "silent usage probe leaked events: {leaked:?}");
+
+    // Busy session is skipped so caller falls back to CLI.
+    h.manager.prompt("tab", "slow", &[]).await.unwrap();
+    h.wait(cmd_index, "slow update", |e| has_update(e, "agent_message_chunk")).await;
+    assert!(h.manager.query_antigravity_usage().await.is_none());
+    h.manager.cancel("tab").await.unwrap();
+    h.wait(cmd_index, "cancelled", |e| matches!(e, SessionEvent::AcpTurnEnd { stop_reason, .. } if stop_reason == "cancelled")).await;
+    h.manager.stop_all();
+}
+
+#[tokio::test]
+async fn antigravity_usage_fast_path_respects_advertised_command_and_errors() {
+    // Older CLI without advertised /usage command -> None (CLI fallback).
+    let legacy = Harness::new(&[]);
+    legacy.start(None, vec![]).await;
+    legacy.ready().await;
+    assert!(legacy.manager.query_antigravity_usage().await.is_none());
+    legacy.manager.stop_all();
+
+    // Explicit reported quota error -> Some(Err(...)).
+    let unavailable = Harness::new(&[
+        ("MOCK_ACP_ADVERTISE_USAGE", "1"),
+        ("MOCK_ACP_USAGE_REPORT", "No account quota summary is available for this account."),
+    ]);
+    unavailable.start(None, vec![]).await;
+    unavailable.ready().await;
+    unavailable.wait(0, "usage command advertised", |e| has_update(e, "available_commands_update")).await;
+    let err = unavailable.manager.query_antigravity_usage().await
+        .expect("should return explicit reported error")
+        .expect_err("should be Err");
+    assert!(err.contains("No account quota summary"), "unexpected error: {err}");
+    unavailable.manager.stop_all();
+
+    // Unrecognized reply -> None (CLI fallback).
+    let unrecognized = Harness::new(&[
+        ("MOCK_ACP_ADVERTISE_USAGE", "1"),
+        ("MOCK_ACP_USAGE_REPORT", "unexpected plain text without quota section"),
+    ]);
+    unrecognized.start(None, vec![]).await;
+    unrecognized.ready().await;
+    unrecognized.wait(0, "usage command advertised", |e| has_update(e, "available_commands_update")).await;
+    assert!(unrecognized.manager.query_antigravity_usage().await.is_none());
+    unrecognized.manager.stop_all();
 }

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginInfo, PluginRequest } from "./bridge/types";
-import { HARNESSES, hasCapability, isAcp, isHarnessId, nativeSessionId, registerPlugins, sessionKeyFor, supportsCompact } from "./harness";
+import { HARNESSES, hasCapability, isAcp, isHarnessId, nativeSessionId, registerPlugins, sessionKeyFor, supportsCompact, supportsUsage } from "./harness";
 import { pluginController } from "./plugins";
 
 function plugin(data: Partial<PluginInfo> = {}): PluginInfo {
@@ -91,5 +91,15 @@ describe("external plugin lifecycle", () => {
     expect(supportsCompact("plugin.echo", [{ name: "compact" }])).toBe(false);
     registerPlugins([plugin({ capabilities: ["chat.compact"] })]);
     expect(supportsCompact("plugin.echo")).toBe(true);
+  });
+
+  it("only allows /usage on Antigravity when advertised in ACP commands", () => {
+    expect(supportsUsage("antigravity")).toBe(false);
+    expect(supportsUsage("antigravity", [{ name: "compact" }])).toBe(false);
+    expect(supportsUsage("antigravity", [{ name: "usage" }])).toBe(true);
+    expect(supportsUsage("antigravity", [{ name: "/USAGE" }])).toBe(true);
+    for (const id of ["claude", "codex", "pi", "opencode"] as const) {
+      expect(supportsUsage(id, [{ name: "usage" }])).toBe(false);
+    }
   });
 });

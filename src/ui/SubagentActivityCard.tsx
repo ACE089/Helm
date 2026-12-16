@@ -4,6 +4,7 @@ import {
   formatSubagentModelEffort,
   normalizeSubagentStatus,
   subagentStatusLabel,
+  type SubagentLifecycleKind,
   type SubagentRecord,
   type SubagentStatus,
   type SubagentTimelineEvent,
@@ -67,7 +68,7 @@ function strVal(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }
 
-function statusFromTool(status: ToolBlock["status"]): SubagentStatus {
+function statusFromTool(status: ToolBlock["status"]): Exclude<SubagentStatus, "waiting"> {
   if (status === "done") return "completed";
   if (status === "error" || status === "denied") return "failed";
   if (status === "interrupted") return "interrupted";
@@ -175,8 +176,12 @@ function deriveFromSteps(
   const events = record?.events?.length ? record.events : derivedEvents;
   const resolvedStatus = status ?? "running";
   const resolvedName = name?.trim() || "子智能体";
+  const terminalKind: SubagentLifecycleKind | undefined =
+    resolvedStatus === "completed" || resolvedStatus === "interrupted" || resolvedStatus === "failed"
+      ? resolvedStatus
+      : undefined;
   const finalEvents =
-    resolvedStatus !== "running" &&
+    terminalKind &&
     events.length > 0 &&
     !events.some(
       (ev) => ev.kind === "completed" || ev.kind === "interrupted" || ev.kind === "failed",
@@ -185,7 +190,7 @@ function deriveFromSteps(
           ...events,
           {
             id: `${subagentId}:${resolvedStatus}:tail`,
-            kind: resolvedStatus,
+            kind: terminalKind,
           } satisfies SubagentTimelineEvent,
         ]
       : events;

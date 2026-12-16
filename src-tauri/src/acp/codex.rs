@@ -34,6 +34,12 @@ struct Turn {
     question_items: HashSet<String>,
     failed: bool,
     usage: Option<Value>,
+    last_total_tokens: Option<u64>,
+    turn_input: u64,
+    turn_cache_read: u64,
+    turn_cache_write: u64,
+    turn_output: u64,
+    turn_requests: u64,
 }
 
 fn initialize() -> Value {
@@ -1933,9 +1939,22 @@ impl State {
                     shared,
                     json!({"sessionUpdate":"usage_update","used":last["totalTokens"],"size":u["modelContextWindow"]}),
                 );
-                turn.usage = Some(
-                    json!({"inputTokens":last["inputTokens"],"cachedReadTokens":last["cachedInputTokens"],"outputTokens":last["outputTokens"]}),
-                );
+                let total_tokens = u["total"]["totalTokens"].as_u64();
+                if total_tokens.is_none() || turn.last_total_tokens != total_tokens {
+                    turn.turn_input = turn.turn_input.saturating_add(last["inputTokens"].as_u64().unwrap_or(0));
+                    turn.turn_cache_read = turn.turn_cache_read.saturating_add(last["cachedInputTokens"].as_u64().unwrap_or(0));
+                    turn.turn_cache_write = turn.turn_cache_write.saturating_add(last["cacheWriteInputTokens"].as_u64().unwrap_or(0));
+                    turn.turn_output = turn.turn_output.saturating_add(last["outputTokens"].as_u64().unwrap_or(0));
+                    turn.turn_requests = turn.turn_requests.saturating_add(1);
+                    turn.last_total_tokens = total_tokens;
+                    turn.usage = Some(json!({
+                        "inputTokens": turn.turn_input,
+                        "cachedReadTokens": turn.turn_cache_read,
+                        "cacheWriteTokens": turn.turn_cache_write,
+                        "outputTokens": turn.turn_output,
+                        "requests": turn.turn_requests
+                    }));
+                }
             }
             "turn/completed" => {
                 if let Some(router) = &shared.router { router.end_turn(); }

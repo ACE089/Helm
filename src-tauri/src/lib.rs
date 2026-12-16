@@ -1,4 +1,5 @@
 pub mod acp;
+pub mod antigravity_subagents;
 pub mod cli_env;
 pub mod extensions;
 mod commit_context;
@@ -17,16 +18,18 @@ pub mod worktree;
 mod atomic_file;
 mod commands;
 mod external_links;
+mod harness_update;
 mod plugins;
 mod project_files;
 mod terminal;
 mod task_notifications;
 mod terminal_git;
 mod terminal_path;
+mod usage;
 #[cfg(debug_assertions)]
 mod selftest;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -126,6 +129,7 @@ pub fn run() {
                 projects_root: projects_root(),
                 provider: provider::ProviderStore::production(),
                 provider_lock: tokio::sync::Mutex::new(()),
+                updating_harnesses: Mutex::new(HashSet::new()),
             };
             app.manage(state);
             task_notifications::install(app.handle().clone());
@@ -137,6 +141,8 @@ pub fn run() {
         task_notifications::task_notification,
         task_notifications::task_badge,
         task_notifications::take_task_target,
+        usage::usage_history,
+        usage::plugin_usage_history,
         terminal_git::terminal_git_context,
         terminal_path::terminal_path_entries,
         terminal::terminal_open,
@@ -168,6 +174,9 @@ pub fn run() {
         commands::stop_session,
         commands::acp_stop_wait,
         commands::harness_status,
+        harness_update::harness_check_updates,
+        harness_update::harness_run_update,
+        harness_update::harness_changelog,
         plugins::plugin_manage,
         commands::acp_start,
         commands::acp_prompt,
@@ -185,6 +194,7 @@ pub fn run() {
         commands::acp_delete_sessions,
         commands::list_subagents,
         commands::load_subagent_session,
+        commands::get_swarm_board,
         commands::list_sessions,
         commands::load_session,
         commands::fork_session,
@@ -230,6 +240,8 @@ pub fn run() {
         task_notifications::task_notification,
         task_notifications::task_badge,
         task_notifications::take_task_target,
+        usage::usage_history,
+        usage::plugin_usage_history,
         terminal_git::terminal_git_context,
         terminal_path::terminal_path_entries,
         terminal::terminal_open,
@@ -261,6 +273,9 @@ pub fn run() {
         commands::stop_session,
         commands::acp_stop_wait,
         commands::harness_status,
+        harness_update::harness_check_updates,
+        harness_update::harness_run_update,
+        harness_update::harness_changelog,
         plugins::plugin_manage,
         commands::acp_start,
         commands::acp_prompt,
@@ -278,6 +293,7 @@ pub fn run() {
         commands::acp_delete_sessions,
         commands::list_subagents,
         commands::load_subagent_session,
+        commands::get_swarm_board,
         commands::list_sessions,
         commands::load_session,
         commands::fork_session,

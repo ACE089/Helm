@@ -9,7 +9,7 @@ export type HarnessId = BuiltinHarnessId | PluginId;
 export const capabilityLabels = {
   "session.list": "会话列表", "session.resume": "恢复会话", "session.fork": "末尾分叉",
   "session.forkAt": "中途分叉", "chat.side": "侧边会话", "chat.compact": "压缩上下文",
-  "chat.subagents": "子智能体", "chat.plan": "计划进度", "model.switch": "切换模型", "chat.images": "图片",
+  "chat.subagents": "子智能体", "chat.plan": "计划进度", "chat.usage": "本轮用量", "usage.history": "用量历史", "model.switch": "切换模型", "chat.images": "图片",
   "chat.files": "文件引用", "chat.steer": "插入追问", "router": "Router", "quota": "额度",
 } as const;
 type Capability = keyof typeof capabilityLabels;
@@ -52,6 +52,11 @@ export function harnessLabel(id: HarnessId): string {
 export function supportsCompact(id: HarnessId, commands: readonly { name: string }[] = []) {
   return hasCapability(id, "chat.compact") || (id === "antigravity" &&
     commands.some(c => c.name.replace(/^\//, "") === "compact"));
+}
+
+export function supportsUsage(id: HarnessId, commands: readonly { name: string }[] = []) {
+  return id === "antigravity" &&
+    commands.some(c => c.name.replace(/^\//, "").toLowerCase() === "usage");
 }
 
 export const ACP_TURBO_MODE = "bypass";

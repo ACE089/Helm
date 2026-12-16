@@ -462,6 +462,14 @@ export function IconArrowDown(props: IconProps) {
   );
 }
 
+export function IconBarChart(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 19V9M9 19V4M14 19v-7M19 19V7" />
+    </Svg>
+  );
+}
+
 export function IconList(props: IconProps) {
   return (
     <Svg {...props}>

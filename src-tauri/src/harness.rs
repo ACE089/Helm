@@ -240,6 +240,226 @@ pub fn parse_usage_output(stdout: &str) -> Result<HarnessUsage, String> {
     Ok(HarnessUsage { groups })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AcpUsageParseError {
+    Reported(String),
+    Unrecognized,
+}
+
+fn slugify_usage_key(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+fn infer_usage_window(bucket_name: &str) -> Option<String> {
+    let lower = bucket_name.to_ascii_lowercase();
+    if lower.contains("weekly") || lower.contains("7-day") || lower.contains("7 day") {
+        Some("weekly".to_string())
+    } else if lower.contains("five hour")
+        || lower.contains("5-hour")
+        || lower.contains("5 hour")
+        || lower.contains("5h")
+    {
+        Some("5h".to_string())
+    } else {
+        None
+    }
+}
+
+fn is_valid_date_parts(year: u32, month: u32, day: u32, hour: u32, minute: u32) -> bool {
+    (1..=12).contains(&month) && (1..=31).contains(&day) && hour <= 23 && minute <= 59 && year >= 1970
+}
+
+fn normalize_acp_reset_time(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    // Already ISO-8601 (e.g. 2026-12-13T08:09:08Z)
+    if s.len() >= 16 && s.as_bytes().get(10) == Some(&b'T') {
+        let year = s.get(0..4)?.parse::<u32>().ok()?;
+        return (year > 1970).then(|| s.to_string());
+    }
+    // Go FormatResetLocal: "2006-01-02 15:04 MST" (local timezone)
+    let bytes = s.as_bytes();
+    if bytes.len() < 16
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b' '
+        || bytes[13] != b':'
+    {
+        return None;
+    }
+    let year: u32 = s.get(0..4)?.parse().ok()?;
+    let month: u32 = s.get(5..7)?.parse().ok()?;
+    let day: u32 = s.get(8..10)?.parse().ok()?;
+    let hour: u32 = s.get(11..13)?.parse().ok()?;
+    let minute: u32 = s.get(14..16)?.parse().ok()?;
+    if !is_valid_date_parts(year, month, day, hour, minute) || year <= 1970 {
+        return None;
+    }
+    let date_part = &s[0..10];
+    let time_part = &s[11..16];
+    let tz = s.get(16..).map(str::trim).unwrap_or("");
+    if tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") || tz.eq_ignore_ascii_case("Z") {
+        return Some(format!("{date_part}T{time_part}:00Z"));
+    }
+    if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() == 6 && tz.as_bytes()[3] == b':'
+        && tz[1..3].bytes().all(|b| b.is_ascii_digit())
+        && tz[4..6].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(format!("{date_part}T{time_part}:00{tz}"));
+    }
+    if (tz.starts_with('+') || tz.starts_with('-')) && tz.len() == 5
+        && tz[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(format!("{date_part}T{time_part}:00{}:{}", &tz[..3], &tz[3..]));
+    }
+    // Local ISO-8601 without timezone suffix: parsed in OS local time by JS Date.parse,
+    // avoiding ambiguous abbreviations like "CST" (China vs US Central).
+    Some(format!("{date_part}T{time_part}:00"))
+}
+
+fn is_reported_quota_error(line: &str) -> bool {
+    line.starts_with("Unable to retrieve account quota:")
+        || line == "No account quota summary is available for this account."
+        || line == "Account quota is unavailable."
+}
+
+/// Parses the Markdown report emitted by `agy acp` >= 1.5.31 for `/usage`.
+pub fn parse_acp_usage_report(report: &str) -> Result<HarnessUsage, AcpUsageParseError> {
+    let mut groups: Vec<UsageGroup> = Vec::new();
+    let mut current_group: Option<UsageGroup> = None;
+    let mut reported_error: Option<String> = None;
+
+    for raw_line in report.lines() {
+        let trimmed_end = raw_line.trim_end();
+        let trimmed = trimmed_end.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = trimmed_end.len() - trimmed.len();
+
+        let plain = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+        if indent < 2 && is_reported_quota_error(plain) {
+            reported_error = Some(plain.to_string());
+            continue;
+        }
+
+        if indent < 2 {
+            if let Some(rest) = trimmed.strip_prefix("- **") {
+                if let Some(end_bold) = rest.find("**") {
+                    if let Some(group) = current_group.take() {
+                        if !group.buckets.is_empty() {
+                            groups.push(group);
+                        }
+                    }
+                    let name = rest[..end_bold].trim().to_string();
+                    let after = rest[end_bold + 2..].trim();
+                    let description = after
+                        .strip_prefix(':')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                    if !name.is_empty() {
+                        current_group = Some(UsageGroup {
+                            name,
+                            description,
+                            buckets: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        let Some(group) = current_group.as_mut() else {
+            continue;
+        };
+        let Some(rest) = trimmed.strip_prefix("- ") else {
+            continue;
+        };
+        let Some((raw_name, raw_val)) = rest.split_once(':') else {
+            continue;
+        };
+        let bucket_name = raw_name.trim();
+        let val = raw_val.trim();
+        if bucket_name.is_empty() || val.is_empty() {
+            continue;
+        }
+
+        let (remaining_str, reset_str) = if val.ends_with(')') {
+            if let Some(idx) = val.rfind(" (resets ") {
+                (val[..idx].trim(), val[idx + " (resets ".len()..val.len() - 1].trim())
+            } else {
+                (val, "")
+            }
+        } else {
+            (val, "")
+        };
+
+        let Some(pct_str) = remaining_str.strip_suffix('%') else {
+            continue;
+        };
+        let Ok(pct) = pct_str.trim().parse::<f64>() else {
+            continue;
+        };
+        if !pct.is_finite() {
+            continue;
+        }
+
+        let window = infer_usage_window(bucket_name);
+        let group_slug = slugify_usage_key(&group.name);
+        let bucket_slug = window
+            .clone()
+            .unwrap_or_else(|| slugify_usage_key(bucket_name));
+        let base_id = match (group_slug.is_empty(), bucket_slug.is_empty()) {
+            (false, false) => format!("{group_slug}-{bucket_slug}"),
+            (false, true) => format!("{group_slug}-{}", group.buckets.len()),
+            (true, false) => bucket_slug,
+            (true, true) => format!("acp-{}-{}", groups.len(), group.buckets.len()),
+        };
+        let id = if group.buckets.iter().any(|b| b.id == base_id) {
+            format!("{base_id}-{}", group.buckets.len())
+        } else {
+            base_id
+        };
+
+        group.buckets.push(UsageBucket {
+            id,
+            name: bucket_name.to_string(),
+            window,
+            remaining_fraction: (pct / 100.0).clamp(0.0, 1.0),
+            reset_time: normalize_acp_reset_time(reset_str),
+        });
+    }
+
+    if let Some(group) = current_group.take() {
+        if !group.buckets.is_empty() {
+            groups.push(group);
+        }
+    }
+
+    if !groups.is_empty() {
+        return Ok(HarnessUsage { groups });
+    }
+    if let Some(msg) = reported_error {
+        return Err(AcpUsageParseError::Reported(msg));
+    }
+    Err(AcpUsageParseError::Unrecognized)
+}
+
 pub fn parse_deleted_count(output: &str) -> Option<usize> {
     output.lines().find_map(|line| {
         let rest = line.trim().strip_prefix("Deleted ")?;
@@ -303,6 +523,69 @@ mod tests {
         assert_eq!(buckets[3].reset_time.as_deref(), Some("1970-01-01T00:00:00Z"));
         assert!(parse_usage_output(r#"{"command":{"data":{"groups":[]}}}"#).is_err());
         assert!(parse_usage_output(&format!("{output}\n{{\"other\":true}}\nnot json")).is_err());
+    }
+
+    #[test]
+    fn parses_acp_usage_markdown_report_and_normalizes_resets() {
+        let report = "\
+- Context: 12000 / 1000000 tokens (1%)
+- Total tokens: 45000 (input: 30000, cached read: 10000, output: 5000, incl. 1200 thinking)
+- **Gemini Models**: Models within this group: Gemini 4 Neon
+  - Weekly Limit Remaining: 28% (resets 2026-12-13 16:09 CST)
+  - Five Hour Limit Remaining: 82% (resets 2026-12-08 12:08 UTC)
+- **Claude and GPT models**
+  - Weekly Limit Remaining: 47% (resets 2026-12-10 04:21 +0800)
+  - Five Hour Limit Remaining: 100% (resets 1970-01-01 08:00 CST)
+  - Counted Bucket: 42
+  - Missing Bucket: quota info unavailable
+";
+        let parsed = parse_acp_usage_report(report).unwrap();
+        assert_eq!(parsed.groups.len(), 2);
+        assert_eq!(parsed.groups[0].name, "Gemini Models");
+        assert_eq!(
+            parsed.groups[0].description.as_deref(),
+            Some("Models within this group: Gemini 4 Neon")
+        );
+        assert_eq!(parsed.groups[0].buckets.len(), 2);
+        assert_eq!(parsed.groups[0].buckets[0].window.as_deref(), Some("weekly"));
+        assert!((parsed.groups[0].buckets[0].remaining_fraction - 0.28).abs() < 1e-6);
+        assert_eq!(
+            parsed.groups[0].buckets[0].reset_time.as_deref(),
+            Some("2026-12-13T16:09:00")
+        );
+        assert_eq!(parsed.groups[0].buckets[1].window.as_deref(), Some("5h"));
+        assert!((parsed.groups[0].buckets[1].remaining_fraction - 0.82).abs() < 1e-6);
+        assert_eq!(
+            parsed.groups[0].buckets[1].reset_time.as_deref(),
+            Some("2026-12-08T12:08:00Z")
+        );
+
+        assert_eq!(parsed.groups[1].name, "Claude and GPT models");
+        assert_eq!(parsed.groups[1].description, None);
+        assert_eq!(parsed.groups[1].buckets.len(), 2);
+        assert_eq!(
+            parsed.groups[1].buckets[0].reset_time.as_deref(),
+            Some("2026-12-10T04:21:00+08:00")
+        );
+        assert_eq!(parsed.groups[1].buckets[1].remaining_fraction, 1.0);
+        assert_eq!(parsed.groups[1].buckets[1].reset_time, None);
+
+        assert_eq!(
+            parse_acp_usage_report("- Context: 0 / 100 tokens (0%)\n- No account quota summary is available for this account.").unwrap_err(),
+            AcpUsageParseError::Reported(
+                "No account quota summary is available for this account.".into()
+            )
+        );
+        assert_eq!(
+            parse_acp_usage_report("- Unable to retrieve account quota: offline").unwrap_err(),
+            AcpUsageParseError::Reported(
+                "Unable to retrieve account quota: offline".into()
+            )
+        );
+        assert_eq!(
+            parse_acp_usage_report("- Context: 0 / 100 tokens (0%)\n- Total tokens: 0").unwrap_err(),
+            AcpUsageParseError::Unrecognized
+        );
     }
 
     #[test]

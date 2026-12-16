@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Mutex;
@@ -62,6 +62,7 @@ pub struct AppState {
     pub projects_root: PathBuf,
     pub provider: ProviderStore,
     pub provider_lock: tokio::sync::Mutex<()>,
+    pub(crate) updating_harnesses: Mutex<HashSet<String>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,7 +73,7 @@ pub struct CommandError {
 }
 
 impl CommandError {
-    fn new(code: &str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: &str, message: impl Into<String>) -> Self {
         Self {
             code: code.to_string(),
             message: message.into(),
@@ -126,6 +127,10 @@ impl From<ProjectFileError> for CommandError {
 
 fn io_error(error: impl std::fmt::Display) -> CommandError {
     CommandError::new("io", error.to_string())
+}
+
+fn antigravity_brain_root() -> Option<PathBuf> {
+    dirs::home_dir().map(|home| home.join(".gemini/antigravity-cli/brain"))
 }
 
 fn ensure_launchable(state: &AppState) -> Result<(), CommandError> {
@@ -218,7 +223,7 @@ async fn change_claude_mode(state: &AppState, enabled: bool) -> Result<(), Comma
     Ok(())
 }
 
-async fn claude_mode(state: &AppState) -> Result<RwLockReadGuard<'_, Option<bool>>, CommandError> {
+pub(crate) async fn claude_mode(state: &AppState) -> Result<RwLockReadGuard<'_, Option<bool>>, CommandError> {
     let mode = state.claude_mode.read().await;
     if mode.is_none() {
         return Err(CommandError::new("claude_initializing", "正在初始化 Claude 运行环境"));
@@ -272,9 +277,9 @@ pub async fn open_guard_app(state: State<'_, AppState>) -> Result<(), CommandErr
     }
 }
 
-struct ClaudeLaunch {
-    bin: PathBuf,
-    env: HashMap<String, String>,
+pub(crate) struct ClaudeLaunch {
+    pub(crate) bin: PathBuf,
+    pub(crate) env: HashMap<String, String>,
     guarded: bool,
     supports_login_config_dir: bool,
 }
@@ -284,7 +289,7 @@ impl ClaudeLaunch {
         if self.guarded { CliEnvironment::Guarded(&self.env) } else { CliEnvironment::Local(&self.env) }
     }
 
-    fn command(&self, args: &[String], cwd: &Path) -> Result<tokio::process::Command, CommandError> {
+    pub(crate) fn command(&self, args: &[String], cwd: &Path) -> Result<tokio::process::Command, CommandError> {
         self.environment().command(&self.bin, args, cwd).map_err(|error| {
             if self.guarded { CommandError::new("guard_rejected", error.to_string()) } else { io_error(error) }
         })
@@ -314,7 +319,7 @@ fn is_executable(path: &Path) -> bool {
     path.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
 }
 
-async fn prepare_claude(
+pub(crate) async fn prepare_claude(
     state: &AppState,
     guarded: bool,
     session: Option<(&str, Option<&str>)>,
@@ -409,7 +414,7 @@ fn quote_shell_word(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn cli_working_dir(cwd: &str) -> PathBuf {
+pub(crate) fn cli_working_dir(cwd: &str) -> PathBuf {
     std::fs::canonicalize(cwd).ok().filter(|path| path.is_dir())
         .or_else(|| dirs::home_dir().filter(|path| path.is_dir()))
         .unwrap_or_else(|| PathBuf::from("/tmp"))
@@ -703,7 +708,7 @@ pub async fn acp_stop_wait(state: State<'_, AppState>, tab_id: String) -> Result
     Ok(state.acp.stop_and_wait(&tab_id, Duration::from_secs(3)).await)
 }
 
-async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, CommandError> {
+pub(crate) async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, CommandError> {
     let plugin = crate::plugins::is_plugin(id);
     let spec = harness::acp_harness(id);
     if !plugin && spec.is_none() {
@@ -749,7 +754,7 @@ pub struct HarnessStatus {
     version: Option<String>,
 }
 
-fn version_in_output(text: &str) -> Option<String> {
+pub(crate) fn version_in_output(text: &str) -> Option<String> {
     let bytes = text.as_bytes();
     for start in 0..bytes.len() {
         if !bytes[start].is_ascii_digit() { continue; }
@@ -947,6 +952,11 @@ pub async fn harness_models(state: State<'_, AppState>, harness: String) -> Resu
 #[tauri::command]
 pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Result<harness::HarnessUsage, CommandError> {
     let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    if harness == "antigravity" {
+        if let Some(result) = state.acp.query_antigravity_usage().await {
+            return result.map_err(|message| CommandError::new("usage_unavailable", message));
+        }
+    }
     let launch = acp_launch(&state, &harness).await?;
     if harness == "codex" { return acp::codex::usage(&launch).await.map_err(CommandError::from); }
     if spec.usage_args.is_empty() { return Err(CommandError::new("usage_unavailable", "此环境未提供账户额度")); }
@@ -1013,6 +1023,22 @@ pub async fn list_subagents(
             .await
             .map_err(CommandError::from);
     }
+    if harness == "antigravity" {
+        let Some(root) = antigravity_brain_root() else {
+            return Ok(Vec::new());
+        };
+        let parent = session_id.clone();
+        let (known_swarm, summaries) = tokio::task::spawn_blocking(move || {
+            let known_swarm = crate::antigravity_subagents::is_swarm(&root, &parent);
+            let summaries = crate::antigravity_subagents::list(&root, &parent);
+            (known_swarm, summaries)
+        })
+        .await
+        .map_err(io_error)?;
+        if known_swarm || !summaries.is_empty() {
+            return Ok(summaries);
+        }
+    }
     if crate::plugins::is_plugin(&harness) {
         let launch = acp_launch(&state, &harness).await?;
         let dir = if Path::new(&cwd).is_dir() {
@@ -1065,6 +1091,25 @@ pub async fn load_subagent_session(
         .await
         .map_err(CommandError::from);
     }
+    if harness == "antigravity" {
+        if let Some(root) = antigravity_brain_root() {
+            let parent = parent_session_id.clone();
+            let child = subagent_session_id.clone();
+            let (known_swarm, local_session) = tokio::task::spawn_blocking(move || {
+                let known_swarm = crate::antigravity_subagents::is_swarm(&root, &parent);
+                let local_session = crate::antigravity_subagents::load(&root, &parent, &child);
+                (known_swarm, local_session)
+            })
+            .await
+            .map_err(io_error)?;
+            if let Some(session) = local_session {
+                return Ok(session);
+            }
+            if known_swarm {
+                return Err(CommandError::new("bad_request", "无法读取该成员的 Swarm 会话"));
+            }
+        }
+    }
     if harness == "antigravity" || harness == "opencode" || crate::plugins::is_plugin(&harness) {
         let launch = acp_launch(&state, &harness).await?;
         let dir = if Path::new(&cwd).is_dir() {
@@ -1082,6 +1127,16 @@ pub async fn load_subagent_session(
         "unsupported",
         "当前运行环境不支持查看子代理独立会话",
     ))
+}
+
+#[tauri::command]
+pub async fn get_swarm_board(session_id: String) -> Result<Option<Value>, CommandError> {
+    let Some(root) = antigravity_brain_root() else {
+        return Ok(None);
+    };
+    tokio::task::spawn_blocking(move || crate::antigravity_subagents::board(&root, &session_id))
+        .await
+        .map_err(io_error)
 }
 
 #[tauri::command]

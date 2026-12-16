@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { applyTypography } from "./typography";
 import { TaskCenter } from "./ui/TaskCenter";
+import { UsageDashboard } from "./ui/UsageDashboard";
 import { bridge } from "./bridge";
 import { canLaunchClaude, useApp, type TabState } from "./app-store";
 import { isAcp } from "./harness";
@@ -31,7 +32,9 @@ export default function App() {
   useLayoutEffect(() => applyTypography(settings), [settings]);
 
   const tasksOpen = useApp(s=>s.tasksOpen);
+  const globalPage = useApp(s=>s.globalPage);
   const boot = useApp((state) => state.boot);
+  const booted = useApp((state) => state.booted);
   const activeTab = useApp((state) =>
     state.activeTabId ? state.tabs[state.activeTabId] : undefined,
   );
@@ -42,10 +45,57 @@ export default function App() {
   const { dismissToast } = useApp.getState();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
+  const swarmSyncEnabled = Boolean(
+    activeTab?.harness === "antigravity" &&
+      (
+        activeTab.chat.status === "running" ||
+        activeTab.chat.status === "starting" ||
+        Object.values(activeTab.chat.subagents ?? {}).some(
+          (member) => member.status === "running" || member.status === "waiting",
+        )
+      ),
+  );
 
   useEffect(() => {
     void boot().then(installRouter);
   }, [boot]);
+
+  useEffect(() => {
+    if (!booted) return;
+    const initialTimer = setTimeout(() => {
+      void useApp.getState().checkHarnessUpdates();
+    }, 2500);
+    const interval = setInterval(() => {
+      void useApp.getState().checkHarnessUpdates();
+    }, 4 * 60 * 60 * 1000);
+    return () => {
+      clearTimeout(initialTimer);
+      clearInterval(interval);
+    };
+  }, [booted]);
+
+  useEffect(() => {
+    const tabId = activeTab?.id;
+    if (!tabId || !activeTab?.chat.sessionId || !swarmSyncEnabled) return;
+    let inFlight = false;
+    const sync = () => {
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
+      void useApp.getState().syncTabSubagents(tabId).finally(() => {
+        inFlight = false;
+      });
+    };
+    sync();
+    const interval = setInterval(sync, 4000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") sync();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [activeTab?.id, activeTab?.chat.sessionId, activeTab?.harness, swarmSyncEnabled]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -172,7 +222,7 @@ export default function App() {
           </div>
           {tasksOpen && (
             <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
-              <TaskCenter />
+              {globalPage === 'usage' ? <UsageDashboard /> : <TaskCenter />}
             </div>
           )}
         </main>

@@ -613,6 +613,161 @@ describe("ACP model catalog resilience", () => {
     setSpy.mockRestore();
     await useApp.getState().stopProcess(tabId);
   });
+
+  it("honors Antigravity server default thought_level on live model switch when no preference is saved", async () => {
+    useApp.getState().newChat("/Users/demo/app");
+    useApp.getState().setHarness("antigravity");
+    const tabId = useApp.getState().activeTabId!;
+    useApp.setState((s) => ({
+      acpModelThoughts: { ...s.acpModelThoughts, antigravity: {} },
+    }));
+    await useApp.getState().setAcpConfig("model", "gemini-neon");
+    await useApp.getState().setAcpConfig("thought_level", "high");
+    // Clear remembered preference for target model gemini-carbon so server default applies.
+    useApp.setState((s) => ({
+      acpModelThoughts: { ...s.acpModelThoughts, antigravity: { "gemini-neon": "high" } },
+    }));
+    useApp.getState().setDraft("hi");
+    await useApp.getState().send();
+    await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+
+    const setSpy = vi.spyOn(mockBridge, "acpSetConfig").mockImplementationOnce(async (id, configId, value) => {
+      expect(id).toBe(tabId);
+      expect(configId).toBe("model");
+      expect(value).toBe("gemini-carbon");
+      dispatchSessionEvent?.({
+        tabId,
+        event: {
+          kind: "acp_config",
+          configOptions: [
+            {
+              id: "model",
+              name: "模型",
+              category: "model",
+              type: "select",
+              currentValue: "gemini-carbon",
+              options: [
+                { value: "gemini-neon", name: "Gemini Neon" },
+                { value: "gemini-carbon", name: "Gemini Carbon" },
+              ],
+            },
+            {
+              id: "thought_level",
+              name: "思考强度",
+              category: "thought_level",
+              type: "select",
+              currentValue: "medium",
+              options: [
+                { value: "low", name: "Low" },
+                { value: "medium", name: "Medium" },
+                { value: "high", name: "High" },
+              ],
+            },
+          ],
+        },
+      });
+    });
+
+    await useApp.getState().setAcpConfig("model", "gemini-carbon");
+    expect(setSpy).toHaveBeenCalledTimes(1);
+    expect(setSpy).toHaveBeenCalledWith(tabId, "model", "gemini-carbon");
+    expect(useApp.getState().tabs[tabId].acpConfig.thought_level).toBe("medium");
+    expect(useApp.getState().acpDefaults.antigravity?.thought_level).toBe("medium");
+    setSpy.mockRestore();
+    await useApp.getState().stopProcess(tabId);
+  });
+
+  it("bypasses the 5-minute catalog cache when CLI version changes", async () => {
+    const modelsSpy = vi.spyOn(mockBridge, "harnessModels");
+    useApp.setState((s) => ({
+      harnessStatuses: {
+        ...s.harnessStatuses,
+        codex: { id: "codex", label: "Codex", installed: true, binPath: "/usr/bin/codex", version: "codex-cli 0.177.4" },
+      },
+      harnessCatalog: {},
+    }));
+    await useApp.getState().refreshHarnessModels("codex", true);
+    expect(modelsSpy).toHaveBeenCalledTimes(1);
+    expect(useApp.getState().harnessCatalog.codex?.agentVersion).toBe("codex-cli 0.177.4");
+
+    // Same version within TTL -> cache hit.
+    await useApp.getState().refreshHarnessModels("codex");
+    expect(modelsSpy).toHaveBeenCalledTimes(1);
+
+    // Semver equivalent without prefix -> still cache hit.
+    useApp.setState((s) => ({
+      harnessStatuses: {
+        ...s.harnessStatuses,
+        codex: { id: "codex", label: "Codex", installed: true, binPath: "/usr/bin/codex", version: "0.177.4" },
+      },
+    }));
+    await useApp.getState().refreshHarnessModels("codex");
+    expect(modelsSpy).toHaveBeenCalledTimes(1);
+
+    // Upgraded CLI version -> immediately bypasses TTL cache.
+    useApp.setState((s) => ({
+      harnessStatuses: {
+        ...s.harnessStatuses,
+        codex: { id: "codex", label: "Codex", installed: true, binPath: "/usr/bin/codex", version: "codex-cli 0.178.0" },
+      },
+    }));
+    await useApp.getState().refreshHarnessModels("codex");
+    expect(modelsSpy).toHaveBeenCalledTimes(2);
+    expect(useApp.getState().harnessCatalog.codex?.agentVersion).toBe("codex-cli 0.178.0");
+    modelsSpy.mockRestore();
+  });
+
+  it("allows /usage in an idle live Antigravity tab when advertised and syncs usage state from the reply", async () => {
+    useApp.getState().newChat("/Users/demo/usage");
+    useApp.getState().setHarness("antigravity");
+    const tabId = useApp.getState().activeTabId!;
+    useApp.getState().setDraft("hello");
+    await useApp.getState().send();
+    await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+
+    dispatchSessionEvent?.({
+      tabId,
+      event: {
+        kind: "acp_update",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [
+            { name: "compact", description: "压缩上下文" },
+            { name: "usage", description: "Show session token usage and account quota" },
+          ],
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(useApp.getState().tabs[tabId].chat.acp?.commands.some((c) => c.name === "usage")).toBe(true),
+    );
+
+    const promptSpy = vi.spyOn(mockBridge, "acpPrompt");
+    const usageSpy = vi.spyOn(mockBridge, "harnessUsage");
+    useApp.setState({ harnessUsage: {} });
+
+    useApp.getState().setDraft("/usage");
+    await useApp.getState().send();
+    expect(promptSpy).toHaveBeenCalledWith(tabId, "/usage", []);
+
+    await vi.waitFor(() => {
+      const state = useApp.getState();
+      const tab = state.tabs[tabId];
+      expect(tab.chat.status).toBe("idle");
+      expect(tab.chat.contextUsage?.inputTokens).toBe(32000);
+      expect(tab.chat.contextUsage?.contextWindow).toBe(200000);
+      expect(tab.chat.sessionUsage.inputTokens).toBe(30000);
+      expect(tab.chat.sessionUsage.cacheTokens).toBe(20000);
+      expect(tab.chat.sessionUsage.outputTokens).toBe(14000);
+      expect(state.harnessUsage.antigravity?.windows).toHaveLength(2);
+      expect(state.harnessUsage.antigravity?.windows[0].usedPercent).toBeCloseTo(22, 4);
+    }, { timeout: 3000 });
+
+    expect(usageSpy).not.toHaveBeenCalled();
+    promptSpy.mockRestore();
+    usageSpy.mockRestore();
+    await useApp.getState().stopProcess(tabId);
+  });
 });
 
 describe("ACP immediate follow-ups", () => {

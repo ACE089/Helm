@@ -1,15 +1,9 @@
 import { useId, useState, type ReactNode } from "react";
 import type { TurnPlan } from "../chat/plan";
 import { t } from "../locale";
-import { IconCheckCircle, IconChevronDown, IconChevronRight, IconCircle, IconClock, IconMinus } from "./Icons";
+import { IconChevronDown, IconChevronRight } from "./Icons";
 import { Markdown } from "./Markdown";
-
-const statusIcons = {
-  completed: IconCheckCircle,
-  pending: IconCircle,
-  in_progress: IconClock,
-  cancelled: IconMinus,
-} as const;
+import { TimelineMark } from "./TimelineMark";
 
 export function TurnPlanCard({ plan, live, children }: {
   plan?: TurnPlan;
@@ -24,47 +18,99 @@ export function TurnPlanCard({ plan, live, children }: {
   const total = steps.length;
   const label = total ? t("planSteps", undefined, { done, total }) : t("planTitle");
   const Chevron = open ? IconChevronDown : IconChevronRight;
+  const progressColor = done === total && total > 0 ? "text-ok" : live ? "text-blue" : "text-muted";
   return (
-    <div className="mb-2 min-w-0">
-      <div className="flex flex-wrap items-baseline gap-x-2">
-        {children}
+    <div className="mb-2 min-w-0 rounded-xl border border-line bg-surface-2/40 select-text">
+      <div className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 px-3 ${open ? "pb-1 pt-2.5" : "py-1.5"}`}>
+        {children && <div className="min-w-0">{children}</div>}
         <button
           type="button"
-          className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-ui font-medium text-ink hover:bg-hover"
+          className="inline-flex min-w-0 items-center gap-2 rounded-lg px-1.5 py-1 text-ui font-medium text-ink transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/40"
           aria-expanded={open}
           aria-controls={id}
           onClick={() => setOpen(!open)}
         >
-          {total > 0 && (
-            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.5" aria-hidden>
-              <circle cx="8" cy="8" r="6" opacity=".2" />
-              <circle cx="8" cy="8" r="6" transform="rotate(-90 8 8)" pathLength="1" strokeDasharray={`${done / total} 1`} />
-            </svg>
+          {total > 0 ? (
+            <>
+              <span className="text-muted">{t("planTitle")}</span>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.5" className={progressColor} aria-hidden="true">
+                <circle cx="8" cy="8" r="6" className="opacity-20" />
+                <circle cx="8" cy="8" r="6" transform="rotate(-90 8 8)" pathLength="1" strokeDasharray={`${done / total} 1`} />
+              </svg>
+              <span aria-live="polite" className={`tabular-nums ${progressColor}`}>{label}</span>
+            </>
+          ) : (
+            <span aria-live="polite" className={`tabular-nums ${progressColor}`}>{label}</span>
           )}
-          <span aria-live="polite" className="tabular-nums">{label}</span>
           <Chevron size={13} className="text-muted" />
         </button>
       </div>
-      <div hidden={!open} id={id} className="mt-1.5 rounded-xl border border-line px-3.5 py-2.5 select-text">
-        {description && (total ? (
-          <details className="mb-2 text-ui text-muted">
-            <summary className="cursor-pointer">{t("planTitle")}</summary>
-            <Markdown text={description} />
-          </details>
-        ) : <Markdown text={description} />)}
+      <div hidden={!open} id={id} className="min-w-0 px-0 pb-2.5 pt-2">
         {total > 0 && (
-          <ol className="flex flex-col gap-2 text-ui leading-5">
+          <div className="flex gap-1 px-3 pb-2" aria-hidden="true">
+            {steps.map((step, index) => (
+              <span
+                key={`${index}-${step.title}`}
+                className={`h-[3px] flex-1 rounded-full ${
+                  step.status === "completed"
+                    ? "bg-ok/70"
+                    : step.status === "in_progress" && live
+                      ? "bg-blue/70"
+                      : step.status === "cancelled"
+                        ? "bg-line-strong/60"
+                        : "bg-line"
+                }`}
+              />
+            ))}
+          </div>
+        )}
+        {description && (total > 0 ? (
+          <details className="mb-2 px-3 text-ui-sm text-muted">
+            <summary className="cursor-pointer">{t("planDescription")}</summary>
+            <div className="mt-1 min-w-0"><Markdown text={description} /></div>
+          </details>
+        ) : (
+          <div className="min-w-0 px-3 text-ui-sm text-muted">
+            <Markdown text={description} />
+          </div>
+        ))}
+        {total > 0 && (
+          <ol className="flex min-w-0 flex-col text-ui leading-5">
             {steps.map(({ title, status }, index) => {
-              const Icon = statusIcons[status];
               const active = status === "in_progress" && live;
               const state = status === "in_progress" && !live ? "unfinished" : status;
+              const markState = status === "completed"
+                ? "completed"
+                : status === "cancelled"
+                  ? "cancelled"
+                  : active
+                    ? "current"
+                    : "pending";
+              const showState = status === "in_progress" || status === "cancelled";
               return (
-                <li key={index} className={`flex items-start gap-2.5 ${active ? "font-medium text-ink" : "text-muted"}`}>
-                  <span title={t(state)} className={`mt-0.5 shrink-0 ${active ? "text-blue" : ""}`}>
-                    <Icon size={16} />
-                    <span className="sr-only">{t(state)}</span>
+                <li
+                  key={index}
+                  className={`relative grid min-w-0 grid-cols-[16px_minmax(0,1fr)_auto] items-start gap-x-2.5 px-3 py-1.5 ${
+                    active ? "bg-blue/5 font-medium text-ink" : "text-muted"
+                  }`}
+                >
+                  {index + 1 < total && (
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-[-7px] left-[20px] top-[22px] w-px bg-line"
+                    />
+                  )}
+                  <TimelineMark state={markState} className="relative z-[1]" />
+                  <span className={`min-w-0 [overflow-wrap:anywhere] ${status === "cancelled" ? "line-through" : ""}`}>
+                    {title}
                   </span>
-                  <span className={`min-w-0 [overflow-wrap:anywhere] ${status === "cancelled" ? "line-through" : ""}`}>{title}</span>
+                  <span className={`shrink-0 pl-2 text-ui-xs ${
+                    showState
+                      ? active ? "text-blue" : "text-subtle"
+                      : "sr-only"
+                  }`}>
+                    {t(state)}
+                  </span>
                 </li>
               );
             })}

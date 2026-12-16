@@ -1,0 +1,219 @@
+import type { HarnessUsage } from "../bridge/types";
+import type { HarnessId } from "../harness";
+import type { Item, RateLimitWindow } from "./types";
+
+type UsageGroup = HarnessUsage["groups"][number];
+type UsageBucket = UsageGroup["buckets"][number];
+
+export interface ParsedAcpUsage {
+  contextUsage?: { used: number; size: number };
+  sessionUsage?: {
+    inputTokens: number;
+    cacheTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+  };
+  usage?: HarnessUsage;
+}
+
+export function harnessUsageToWindows(
+  harness: HarnessId,
+  usage: HarnessUsage,
+  now: number,
+): RateLimitWindow[] {
+  return usage.groups.flatMap((group) =>
+    group.buckets.map((bucket): RateLimitWindow => {
+      const reset = bucket.resetTime
+        ? harness === "codex"
+          ? Number(bucket.resetTime) * 1000
+          : Date.parse(bucket.resetTime)
+        : 0;
+      return {
+        key: bucket.id,
+        group: group.name,
+        label:
+          bucket.window === "weekly"
+            ? "每周额度"
+            : bucket.window === "5h"
+              ? "5 小时额度"
+              : bucket.name,
+        usedPercent: Math.max(0, Math.min(100, (1 - bucket.remainingFraction) * 100)),
+        ...(reset > 0 ? { resetsAtMs: reset } : {}),
+        updatedAtMs: now,
+      };
+    }),
+  );
+}
+
+function parseIntTokens(raw: string): number | null {
+  const cleaned = raw.replace(/,/g, "").trim();
+  if (!/^\d+$/.test(cleaned)) return null;
+  const value = Number.parseInt(cleaned, 10);
+  return Number.isSafeInteger(value) ? value : null;
+}
+
+function slugifyUsageKey(input: string): string {
+  const slug = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "quota";
+}
+
+function inferUsageWindow(label: string): string | undefined {
+  const lower = label.toLowerCase();
+  if (lower.includes("weekly") || lower.includes("7d") || lower.includes("week")) return "weekly";
+  if (
+    lower.includes("five hour") ||
+    lower.includes("5 hour") ||
+    lower.includes("5-hour") ||
+    lower.includes("5h")
+  ) {
+    return "5h";
+  }
+  return undefined;
+}
+
+function normalizeAcpResetTime(raw: string): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const isoMatch = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})T/);
+  if (isoMatch) {
+    const year = Number.parseInt(isoMatch[1], 10);
+    return year <= 1970 ? undefined : trimmed;
+  }
+  const localMatch = trimmed.match(/^(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2})(?::(\d{2}))?(?:\s+(\S+))?$/);
+  if (!localMatch) return undefined;
+  const [, date, hm, sec = "00", tz] = localMatch;
+  const year = Number.parseInt(date.slice(0, 4), 10);
+  if (year <= 1970) return undefined;
+  if (tz && /^(?:UTC|GMT|Z)$/i.test(tz)) {
+    return `${date}T${hm}:${sec}Z`;
+  }
+  // Omit ambiguous local zone abbreviations (e.g. CST) so Date.parse uses OS local time.
+  return `${date}T${hm}:${sec}`;
+}
+
+export function parseAcpUsageMarkdown(report: string): ParsedAcpUsage {
+  const result: ParsedAcpUsage = {};
+  const groups: UsageGroup[] = [];
+  let currentGroup: UsageGroup | null = null;
+
+  for (const rawLine of report.split(/\r?\n/)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    const contextMatch = trimmed.match(/^-\s*Context:\s*([\d,]+)\s*\/\s*([\d,]+)\s*tokens\b/i);
+    if (contextMatch) {
+      const used = parseIntTokens(contextMatch[1]);
+      const size = parseIntTokens(contextMatch[2]);
+      if (used !== null && size !== null && size > 0) {
+        result.contextUsage = { used, size };
+      }
+      continue;
+    }
+
+    const totalMatch = trimmed.match(/^-\s*Total tokens:\s*([\d,]+)(?:\s*\((.+)\))?/i);
+    if (totalMatch) {
+      const totalTokens = parseIntTokens(totalMatch[1]);
+      if (totalTokens !== null) {
+        let inputTokens = 0;
+        let cacheTokens = 0;
+        let outputTokens = 0;
+        let standaloneThinking = 0;
+        let hasBreakdown = false;
+        const breakdown = totalMatch[2];
+        if (breakdown) {
+          for (const kv of breakdown.matchAll(/\b(input|cached read|cached write|cache|output|thinking):\s*([\d,]+)/gi)) {
+            const key = kv[1].trim().toLowerCase();
+            const val = parseIntTokens(kv[2]);
+            if (val === null) continue;
+            if (key === "input") {
+              inputTokens += val;
+              hasBreakdown = true;
+            } else if (key === "cached read" || key === "cached write" || key === "cache") {
+              cacheTokens += val;
+              hasBreakdown = true;
+            } else if (key === "output") {
+              outputTokens += val;
+              hasBreakdown = true;
+            } else if (key === "thinking") {
+              standaloneThinking += val;
+              hasBreakdown = true;
+            }
+          }
+        }
+        if (outputTokens === 0 && standaloneThinking > 0) {
+          outputTokens = standaloneThinking;
+        }
+        if (!hasBreakdown && totalTokens > 0) {
+          inputTokens = totalTokens;
+        }
+        result.sessionUsage = { inputTokens, cacheTokens, outputTokens, totalTokens };
+      }
+      continue;
+    }
+
+    const groupMatch = trimmed.match(/^-\s*\*\*([^*]+)\*\*(?::\s*(.*))?$/);
+    if (groupMatch) {
+      const name = groupMatch[1].trim();
+      if (name) {
+        const description = groupMatch[2]?.trim() || null;
+        currentGroup = { name, description, buckets: [] };
+        groups.push(currentGroup);
+      }
+      continue;
+    }
+
+    if (currentGroup && /^-\s+/.test(trimmed)) {
+      const body = trimmed.replace(/^-\s+/, "");
+      const colonIdx = body.indexOf(":");
+      if (colonIdx <= 0) continue;
+      const label = body.slice(0, colonIdx).trim();
+      const rest = body.slice(colonIdx + 1).trim();
+      const pctMatch = rest.match(/^([\d.]+)%(?:\s*\(resets\s+([^)]+)\))?/i);
+      if (!pctMatch) continue;
+      const pct = Number.parseFloat(pctMatch[1]);
+      if (!Number.isFinite(pct)) continue;
+      const remainingFraction = Math.max(0, Math.min(1, pct / 100));
+      const resetTime = pctMatch[2] ? (normalizeAcpResetTime(pctMatch[2]) ?? null) : null;
+      const windowKind = inferUsageWindow(label) ?? null;
+      const bucket: UsageBucket = {
+        id: `${slugifyUsageKey(currentGroup.name)}:${slugifyUsageKey(label)}`,
+        name: label,
+        window: windowKind,
+        remainingFraction,
+        resetTime,
+      };
+      currentGroup.buckets.push(bucket);
+    }
+  }
+
+  const nonEmptyGroups = groups.filter((group) => group.buckets.length > 0);
+  if (nonEmptyGroups.length > 0) {
+    result.usage = { groups: nonEmptyGroups };
+  }
+  return result;
+}
+
+export function extractLatestUsageTurnReply(items: readonly Item[]): string | null {
+  let i = items.length - 1;
+  while (i >= 0 && items[i].kind === "turn_end") i -= 1;
+  const parts: string[] = [];
+  for (; i >= 0; i -= 1) {
+    const item = items[i];
+    if (item.kind === "user") {
+      if (item.text.trim().toLowerCase() !== "/usage") return null;
+      const combined = parts.reverse().join("").trim();
+      return combined || null;
+    }
+    if (item.kind === "assistant") {
+      const text = item.blocks
+        .filter((block): block is { kind: "text"; text: string } => block.kind === "text")
+        .map((block) => block.text)
+        .join("");
+      if (text) parts.push(text);
+    }
+  }
+  return null;
+}

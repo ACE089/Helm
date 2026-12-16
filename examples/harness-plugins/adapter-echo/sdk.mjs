@@ -29,7 +29,7 @@ function promptText(blocks) {
   }).join("\n");
 }
 
-export function serve({ agentInfo, onPrompt, subagents, plan = false }) {
+export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage = false, onUsageHistory }) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const sessions = new Map();
   let initialized = false;
@@ -54,13 +54,16 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false }) {
       if (params.protocolVersion !== 1) throw new RpcError(-32602, "This adapter requires ACP v1");
       initialized = true;
       const supportsSubagents = Boolean(subagents);
+      const usageHistory = typeof onUsageHistory === "function";
       const canLoadSession = Boolean(supportsSubagents && typeof subagents?.onLoadSession === "function");
       const agentCapabilities = {
         loadSession: canLoadSession,
         sessionCapabilities: { close: {} },
-        ...(supportsSubagents || plan ? { _meta: { helm: {
+        ...(supportsSubagents || plan || turnUsage || usageHistory ? { _meta: { helm: {
           ...(supportsSubagents ? { subagents: true } : {}),
           ...(plan ? { plan: true } : {}),
+          ...(turnUsage ? { turnUsage: true } : {}),
+          ...(usageHistory ? { usageHistory: true } : {}),
         } } } : {}),
       };
       return {
@@ -91,7 +94,7 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false }) {
         session.turn = turn;
         const activeTurn = () => !turn.signal.aborted && session.turn === turn;
         try {
-          await onPrompt({
+          const answer = await onPrompt({
             sessionId,
             cwd: session.cwd,
             text,
@@ -116,6 +119,10 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false }) {
               emitSessionUpdate(sessionId, { sessionUpdate: "subagent_session_update", subagentId, innerUpdate });
             },
           });
+          const total = answer?.totalTokens;
+          if (turnUsage && !turn.signal.aborted && Number.isSafeInteger(total) && total > 0) {
+            return { stopReason: "end_turn", _meta: { helm: { turnUsage: { totalTokens: total } } } };
+          }
           return { stopReason: turn.signal.aborted ? "cancelled" : "end_turn" };
         } catch (error) {
           if (turn.signal.aborted) return { stopReason: "cancelled" };
@@ -130,6 +137,12 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false }) {
         }
         const items = await subagents.onList(params);
         return { subagents: Array.isArray(items) ? items : [] };
+      }
+      case "_helm/usage/history": {
+        if (typeof onUsageHistory !== "function") throw new RpcError(-32601, "Method not found");
+        const { fromMs, toMs, bucketMs } = params;
+        const found = await onUsageHistory({ fromMs, toMs, bucketMs });
+        return { rows: Array.isArray(found?.rows) ? found.rows : [] };
       }
       case "session/load": {
         if (!subagents || typeof subagents?.onLoadSession !== "function") {

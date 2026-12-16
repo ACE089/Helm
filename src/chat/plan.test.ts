@@ -1,8 +1,11 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 import { replayAcpUpdates } from "./acp-reducer";
 import { createChatState, reduceChat } from "./reducer";
 import { groupChatItems } from "./turn-groups";
 import type { Block, Item } from "./types";
+import { TurnPlanCard } from "../ui/TurnPlanCard";
 
 const group = (items: Item[]) => {
   const entry = groupChatItems(items, true).at(-1);
@@ -16,6 +19,39 @@ const tool = (name: string, rawInput: object, toolCallId = "tool") => ({
 const chunk = (text: string) => ({ sessionUpdate: "agent_message_chunk", content: { type: "text", text } });
 
 describe("turn plans", () => {
+  it("renders an expanded, connected task timeline with localized progress", () => {
+    const markup = renderToStaticMarkup(createElement(TurnPlanCard, {
+      live: false,
+      plan: {
+        description: "## Verification\nKeep the release path clear.",
+        steps: [
+          { title: "Inspect the workspace layout", status: "completed" },
+          { title: "Review the full member transcript", status: "in_progress" },
+          { title: "Confirm edge cases", status: "pending" },
+        ],
+      },
+    }));
+    expect(markup).toContain('aria-expanded="true"');
+    expect(markup).toMatch(/执行计划|Plan/);
+    expect(markup).toMatch(/1\/3 (?:步|steps)/);
+    expect(markup).toMatch(/已完成|Completed/);
+    expect(markup).toMatch(/未完成|Unfinished/);
+    expect(markup).toContain("Verification");
+    expect(markup).toContain("bg-surface-2/40");
+    expect(markup).toContain("absolute bottom-[-7px]");
+    expect(markup).toContain("<details");
+  });
+
+  it("renders a zero-step plan title once and leaves its description expanded", () => {
+    const markup = renderToStaticMarkup(createElement(TurnPlanCard, {
+      live: false,
+      plan: { description: "A plan without steps.", steps: [] },
+    }));
+    expect(markup.match(/执行计划|Plan/g)).toHaveLength(1);
+    expect(markup).toContain("A plan without steps.");
+    expect(markup).not.toContain("<details");
+  });
+
   it("presents the latest agy steps and separate Markdown plan without duplicate tool rows", () => {
     const { items } = replayAcpUpdates("antigravity", [
       tool("exit_plan_mode", { plan: "## Scope" }, "exit"),

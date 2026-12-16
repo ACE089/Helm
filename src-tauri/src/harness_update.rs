@@ -1,0 +1,2227 @@
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::{Output, Stdio};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
+use serde_json::Value;
+use tauri::State;
+use tokio::process::Command;
+use tokio::task::JoinSet;
+
+use crate::commands::{
+    acp_launch, claude_mode, cli_working_dir, prepare_claude, version_in_output, AppState,
+    ClaudeLaunch, CommandError,
+};
+use crate::harness::{self, AcpLaunch};
+
+const BUILTIN_HARNESSES: [&str; 5] = ["claude", "codex", "antigravity", "pi", "opencode"];
+
+const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const CHECK_CURL_TIMEOUT_SECS: u64 = 10;
+const CLAUDE_CHANGELOG_TIMEOUT_SECS: u64 = 12;
+const GITHUB_CHANGELOG_TIMEOUT_SECS: u64 = 12;
+const ANTIGRAVITY_CHANGELOG_TIMEOUT_SECS: u64 = 15;
+const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
+const ANTIGRAVITY_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_ERROR_CHARS: usize = 300;
+const MAX_CHANGELOG_CHARS: usize = 3500;
+
+const CLAUDE_GCS_LATEST_URL: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest";
+const CLAUDE_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest";
+const CLAUDE_CHANGELOG_RAW_URL: &str =
+    "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md";
+const CLAUDE_RELEASE_URL: &str = "https://github.com/anthropics/claude-code/blob/main/CHANGELOG.md";
+
+const CODEX_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@openai/codex/latest";
+const CODEX_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/openai/codex/releases?per_page=8";
+const CODEX_RELEASE_URL: &str = "https://github.com/openai/codex/releases";
+
+const ANTIGRAVITY_CHANGELOG_RAW_URL: &str = "https://antigravity.google/docs/changelog.md";
+const ANTIGRAVITY_RELEASE_URL: &str = "https://antigravity.google/docs/changelog";
+
+const PI_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@mariozechner/pi-coding-agent/latest";
+const PI_RELEASES_API_URL: &str = "https://api.github.com/repos/badlogic/pi-mono/releases/latest";
+const PI_RELEASE_URL: &str = "https://github.com/badlogic/pi-mono/releases";
+
+const OPENCODE_NPM_LATEST_URL: &str = "https://registry.npmjs.org/opencode-ai/latest";
+const OPENCODE_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/anomalyco/opencode/releases/latest";
+const OPENCODE_RELEASE_URL: &str = "https://github.com/anomalyco/opencode/releases";
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUpdateCheck {
+    pub id: String,
+    pub name: String,
+    pub installed: bool,
+    pub current_version: Option<String>,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUpdateResult {
+    pub id: String,
+    pub success: bool,
+    pub previous_version: Option<String>,
+    pub new_version: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessChangelog {
+    pub id: String,
+    pub version: Option<String>,
+    pub notes: Option<String>,
+    pub release_url: String,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+struct HarnessMeta {
+    id: &'static str,
+    name: &'static str,
+    release_url: &'static str,
+}
+
+fn harness_meta(id: &str) -> Option<HarnessMeta> {
+    match id {
+        "claude" => Some(HarnessMeta {
+            id: "claude",
+            name: "Claude Code",
+            release_url: CLAUDE_RELEASE_URL,
+        }),
+        "codex" => Some(HarnessMeta {
+            id: "codex",
+            name: "Codex",
+            release_url: CODEX_RELEASE_URL,
+        }),
+        "antigravity" => Some(HarnessMeta {
+            id: "antigravity",
+            name: "Google Antigravity",
+            release_url: ANTIGRAVITY_RELEASE_URL,
+        }),
+        "pi" => Some(HarnessMeta {
+            id: "pi",
+            name: "Pi",
+            release_url: PI_RELEASE_URL,
+        }),
+        "opencode" => Some(HarnessMeta {
+            id: "opencode",
+            name: "OpenCode",
+            release_url: OPENCODE_RELEASE_URL,
+        }),
+        _ => None,
+    }
+}
+
+/// RAII lock guard preventing concurrent updates for the same harness ID.
+struct UpdateGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl<'a> UpdateGuard<'a> {
+    fn acquire(set: &'a Mutex<HashSet<String>>, id: &str) -> Result<Self, CommandError> {
+        let mut guard = set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !guard.insert(id.to_string()) {
+            return Err(CommandError::new(
+                "already_updating",
+                "该运行环境正在更新中，请稍候",
+            ));
+        }
+        Ok(Self {
+            set,
+            id: id.to_string(),
+        })
+    }
+}
+
+impl Drop for UpdateGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&self.id);
+    }
+}
+
+#[tauri::command]
+pub async fn harness_check_updates(
+    state: State<'_, AppState>,
+    harnesses: Option<Vec<String>>,
+) -> Result<Vec<HarnessUpdateCheck>, CommandError> {
+    let targets = resolve_target_harnesses(harnesses)?;
+    if targets.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut claude_index = None;
+    let mut other_targets = Vec::new();
+    for (idx, meta) in targets.iter().enumerate() {
+        if meta.id == "claude" {
+            claude_index = Some(idx);
+        } else {
+            other_targets.push((idx, *meta));
+        }
+    }
+
+    let claude_fut = async {
+        match claude_index {
+            Some(idx) => Some((idx, check_claude(&state).await)),
+            None => None,
+        }
+    };
+
+    let others_fut = async {
+        let mut immediate = Vec::new();
+        let mut join_set = JoinSet::new();
+
+        for (idx, meta) in other_targets {
+            match acp_launch(&state, meta.id).await {
+                Ok(launch) => {
+                    let version_bin = resolve_acp_version_bin(meta.id, &launch);
+                    join_set.spawn(async move {
+                        let check = check_acp_harness(meta, &version_bin, &launch.env).await;
+                        (idx, check)
+                    });
+                }
+                Err(err) if err.code == "harness_missing" => {
+                    immediate.push((idx, uninstalled_check(meta)));
+                }
+                Err(err) => {
+                    immediate.push((idx, error_check(meta, false, &err.message)));
+                }
+            }
+        }
+
+        while let Some(joined) = join_set.join_next().await {
+            if let Ok(item) = joined {
+                immediate.push(item);
+            }
+        }
+        immediate
+    };
+
+    let (claude_result, other_results) = tokio::join!(claude_fut, others_fut);
+
+    let mut ordered: Vec<Option<HarnessUpdateCheck>> = vec![None; targets.len()];
+    if let Some((idx, check)) = claude_result {
+        ordered[idx] = Some(check);
+    }
+    for (idx, check) in other_results {
+        ordered[idx] = Some(check);
+    }
+
+    Ok(ordered.into_iter().flatten().collect())
+}
+
+#[tauri::command]
+pub async fn harness_run_update(
+    state: State<'_, AppState>,
+    harness: String,
+) -> Result<HarnessUpdateResult, CommandError> {
+    let meta =
+        harness_meta(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let _guard = UpdateGuard::acquire(&state.updating_harnesses, meta.id)?;
+
+    let result = match meta.id {
+        "claude" => update_claude(&state).await,
+        "codex" => update_codex(&state).await,
+        "antigravity" => update_antigravity(&state).await,
+        "pi" => update_pi(&state).await,
+        "opencode" => update_opencode(&state).await,
+        _ => unreachable!(),
+    };
+    Ok(result)
+}
+
+#[tauri::command]
+pub async fn harness_changelog(
+    state: State<'_, AppState>,
+    harness: String,
+    target_version: Option<String>,
+) -> Result<HarnessChangelog, CommandError> {
+    let meta =
+        harness_meta(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let target = target_version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+
+    let result = match meta.id {
+        "claude" => changelog_claude(&state, target).await,
+        "codex" => changelog_codex(&state, target).await,
+        "antigravity" => changelog_antigravity(&state, target).await,
+        "pi" => changelog_github_latest(&state, meta, PI_RELEASES_API_URL, target).await,
+        "opencode" => changelog_github_latest(&state, meta, OPENCODE_RELEASES_API_URL, target).await,
+        _ => unreachable!(),
+    };
+    Ok(result)
+}
+
+fn resolve_target_harnesses(
+    harnesses: Option<Vec<String>>,
+) -> Result<Vec<HarnessMeta>, CommandError> {
+    let ids = match harnesses {
+        None => BUILTIN_HARNESSES
+            .iter()
+            .map(|id| (*id).to_string())
+            .collect::<Vec<_>>(),
+        Some(list) => list,
+    };
+
+    let mut seen = HashSet::new();
+    let mut resolved = Vec::with_capacity(ids.len());
+    for id in ids {
+        let meta = harness_meta(&id)
+            .ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+        if seen.insert(meta.id) {
+            resolved.push(meta);
+        }
+    }
+    Ok(resolved)
+}
+
+fn uninstalled_check(meta: HarnessMeta) -> HarnessUpdateCheck {
+    HarnessUpdateCheck {
+        id: meta.id.to_string(),
+        name: meta.name.to_string(),
+        installed: false,
+        current_version: None,
+        latest_version: None,
+        update_available: false,
+        release_url: meta.release_url.to_string(),
+        error: None,
+    }
+}
+
+fn error_check(meta: HarnessMeta, installed: bool, message: &str) -> HarnessUpdateCheck {
+    HarnessUpdateCheck {
+        id: meta.id.to_string(),
+        name: meta.name.to_string(),
+        installed,
+        current_version: None,
+        latest_version: None,
+        update_available: false,
+        release_url: meta.release_url.to_string(),
+        error: Some(sanitize_error(message)),
+    }
+}
+
+fn resolve_acp_version_bin(id: &str, launch: &AcpLaunch) -> PathBuf {
+    let path_var = launch.env.get("PATH").map(String::as_str).unwrap_or("");
+    harness::acp_harness(id)
+        .and_then(|spec| spec.runtime.cli)
+        .and_then(|cli| harness::find_in_path(cli, path_var))
+        .unwrap_or_else(|| launch.bin.clone())
+}
+
+async fn prepare_claude_launch(state: &AppState) -> Result<ClaudeLaunch, CommandError> {
+    let guarded = {
+        let mode = claude_mode(state).await?;
+        *mode == Some(true)
+    };
+    prepare_claude(state, guarded, None).await
+}
+
+async fn acp_user_env(state: &AppState, id: &str) -> Result<HashMap<String, String>, CommandError> {
+    match acp_launch(state, id).await {
+        Ok(launch) => Ok(launch.env),
+        Err(err) if err.code == "harness_missing" => {
+            let shell = state
+                .base_env
+                .get("SHELL")
+                .map(String::as_str)
+                .unwrap_or("/bin/zsh");
+            let login = state
+                .login_env
+                .get_or_init(|| harness::read_login_env(shell))
+                .await;
+            Ok(harness::user_env(&state.base_env, login.as_ref()))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn check_claude(state: &AppState) -> HarnessUpdateCheck {
+    let meta = harness_meta("claude").unwrap();
+    let launch = match prepare_claude_launch(state).await {
+        Ok(launch) => launch,
+        Err(err) if err.code == "claude_not_found" => return uninstalled_check(meta),
+        Err(err) if err.code == "claude_initializing" => {
+            return error_check(meta, false, &err.message)
+        }
+        Err(_) => {
+            return error_check(meta, true, "ClaudeGuard 未放行，暂无法检查 Claude 更新");
+        }
+    };
+
+    let current_version = read_claude_version(&launch).await;
+    let latest_result = fetch_claude_latest(&launch.env).await;
+    build_check_result(meta, current_version, latest_result)
+}
+
+async fn check_acp_harness(
+    meta: HarnessMeta,
+    version_bin: &Path,
+    env: &HashMap<String, String>,
+) -> HarnessUpdateCheck {
+    let current_version = read_acp_version(version_bin, env).await;
+    let latest_result = match meta.id {
+        "codex" => fetch_npm_latest(CODEX_NPM_LATEST_URL, env).await,
+        "antigravity" => fetch_antigravity_latest(env).await,
+        "pi" => fetch_npm_latest(PI_NPM_LATEST_URL, env).await,
+        "opencode" => fetch_npm_latest(OPENCODE_NPM_LATEST_URL, env).await,
+        _ => Err("未知的运行环境".to_string()),
+    };
+    build_check_result(meta, current_version, latest_result)
+}
+
+fn build_check_result(
+    meta: HarnessMeta,
+    current_version: Option<String>,
+    latest_result: Result<String, String>,
+) -> HarnessUpdateCheck {
+    match latest_result {
+        Ok(latest) => {
+            let update_available = current_version
+                .as_deref()
+                .is_some_and(|cur| is_newer_version(cur, &latest));
+            HarnessUpdateCheck {
+                id: meta.id.to_string(),
+                name: meta.name.to_string(),
+                installed: true,
+                current_version,
+                latest_version: Some(latest),
+                update_available,
+                release_url: meta.release_url.to_string(),
+                error: None,
+            }
+        }
+        Err(err) => HarnessUpdateCheck {
+            id: meta.id.to_string(),
+            name: meta.name.to_string(),
+            installed: true,
+            current_version,
+            latest_version: None,
+            update_available: false,
+            release_url: meta.release_url.to_string(),
+            error: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+async fn read_claude_version(launch: &ClaudeLaunch) -> Option<String> {
+    let cwd = cli_working_dir("");
+    let args = ["--version".to_string()];
+    let mut cmd = launch.command(&args, &cwd).ok()?;
+    cmd.stdin(Stdio::null()).stderr(Stdio::null());
+    let output = tokio::time::timeout(CLI_VERSION_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    version_in_output(&text).filter(|ver| parse_version(ver).is_some())
+}
+
+async fn read_acp_version(bin: &Path, env: &HashMap<String, String>) -> Option<String> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
+        .env_clear()
+        .envs(env.iter().filter(|(k, _)| k.as_str() != "CLAUDE_HELM_CLI"))
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(CLI_VERSION_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    version_in_output(&text).filter(|ver| parse_version(ver).is_some())
+}
+
+async fn fetch_claude_latest(env: &HashMap<String, String>) -> Result<String, String> {
+    match curl_get(CLAUDE_GCS_LATEST_URL, env, CHECK_CURL_TIMEOUT_SECS, &[]).await {
+        Ok(body) => {
+            if let Some(ver) = normalize_version_display(&body) {
+                return Ok(ver);
+            }
+            fetch_npm_latest(CLAUDE_NPM_LATEST_URL, env).await
+        }
+        Err(primary_err) => fetch_npm_latest(CLAUDE_NPM_LATEST_URL, env)
+            .await
+            .map_err(|_| primary_err),
+    }
+}
+
+async fn fetch_npm_latest(url: &str, env: &HashMap<String, String>) -> Result<String, String> {
+    let body = curl_get(url, env, CHECK_CURL_TIMEOUT_SECS, &[]).await?;
+    let json: Value = serde_json::from_str(&body).map_err(|_| "无法解析版本信息".to_string())?;
+    let raw = json
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "响应中缺少版本号".to_string())?;
+    normalize_version_display(raw).ok_or_else(|| "版本号格式无效".to_string())
+}
+
+fn antigravity_manifest_url() -> Result<&'static str, String> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        Ok("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_arm64.json")
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        Ok("https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/darwin_amd64.json")
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        Err("暂不支持当前系统架构的更新检查".to_string())
+    }
+}
+
+async fn fetch_antigravity_latest(env: &HashMap<String, String>) -> Result<String, String> {
+    let url = antigravity_manifest_url()?;
+    fetch_npm_latest(url, env).await
+}
+
+async fn curl_get(
+    url: &str,
+    env: &HashMap<String, String>,
+    timeout_secs: u64,
+    extra_headers: &[(&str, &str)],
+) -> Result<String, String> {
+    let mut cmd = Command::new("/usr/bin/curl");
+    cmd.args([
+        "-fsSL",
+        "--compressed",
+        "--max-time",
+        &timeout_secs.to_string(),
+        "-H",
+        "User-Agent: Helm",
+    ]);
+    for (name, value) in extra_headers {
+        cmd.args(["-H", &format!("{name}: {value}")]);
+    }
+    cmd.args(["--", url])
+        .env_clear()
+        .envs(env.iter().filter(|(k, _)| k.as_str() != "CLAUDE_HELM_CLI"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(Duration::from_secs(timeout_secs + 3), cmd.output())
+        .await
+        .map_err(|_| "网络请求超时".to_string())?
+        .map_err(|err| format!("网络请求失败：{err}"))?;
+
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        let stderr = sanitize_error(&String::from_utf8_lossy(&output.stderr));
+        if stderr.is_empty() {
+            Err(format!(
+                "请求失败（退出码 {}）",
+                output.status.code().unwrap_or(-1)
+            ))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+async fn update_claude(state: &AppState) -> HarnessUpdateResult {
+    let launch = match prepare_claude_launch(state).await {
+        Ok(launch) => launch,
+        Err(err) if err.code == "claude_not_found" || err.code == "claude_initializing" => {
+            return failed_update_result("claude", None, &err.message);
+        }
+        Err(_) => {
+            return failed_update_result(
+                "claude",
+                None,
+                "ClaudeGuard 未放行，暂无法更新 Claude",
+            );
+        }
+    };
+
+    let previous_version = read_claude_version(&launch).await;
+    let cwd = cli_working_dir("");
+    let args = ["update".to_string()];
+    let mut cmd = match launch.command(&args, &cwd) {
+        Ok(cmd) => cmd,
+        Err(err) => return failed_update_result("claude", previous_version, &err.message),
+    };
+    cmd.stdin(Stdio::null());
+
+    let output = run_command_with_timeout(cmd, UPDATE_TIMEOUT).await;
+    let new_version = read_claude_version(&launch).await;
+
+    match output {
+        Ok(out) if out.status.success() => HarnessUpdateResult {
+            id: "claude".to_string(),
+            success: true,
+            previous_version,
+            new_version,
+            message: None,
+        },
+        Ok(out) => HarnessUpdateResult {
+            id: "claude".to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(extract_process_error(&out)),
+        },
+        Err(err) => HarnessUpdateResult {
+            id: "claude".to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+async fn update_codex(state: &AppState) -> HarnessUpdateResult {
+    let launch = match acp_launch(state, "codex").await {
+        Ok(launch) => launch,
+        Err(err) => return failed_update_result("codex", None, &err.message),
+    };
+
+    let previous_version = read_acp_version(&launch.bin, &launch.env).await;
+    let cwd = cli_working_dir("");
+    let first = run_bin_command(&launch.bin, &["update"], &launch.env, &cwd).await;
+
+    let final_outcome = match first {
+        Ok(out) if out.status.success() => Ok(out),
+        Ok(out) => {
+            let npm_bin = find_npm(&launch.env);
+            if is_npm_package_bin(&launch.bin, "node_modules/@openai/codex") {
+                if let Some(npm) = npm_bin {
+                    run_npm_install_global(&npm, "@openai/codex@latest", &launch.env, &cwd).await
+                } else {
+                    Ok(out)
+                }
+            } else {
+                Ok(out)
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    let new_version = read_acp_version(&launch.bin, &launch.env).await;
+    finish_update_result("codex", previous_version, new_version, final_outcome)
+}
+
+async fn update_antigravity(state: &AppState) -> HarnessUpdateResult {
+    let launch = match acp_launch(state, "antigravity").await {
+        Ok(launch) => launch,
+        Err(err) => return failed_update_result("antigravity", None, &err.message),
+    };
+
+    let cwd = cli_working_dir("");
+    let lock_path = antigravity_updater_lock_path(&launch.env);
+    run_antigravity_update_with_timing(
+        &launch.bin,
+        &launch.env,
+        &cwd,
+        lock_path.as_deref(),
+        UPDATE_TIMEOUT,
+        ANTIGRAVITY_LOCK_POLL_INTERVAL,
+    )
+    .await
+}
+
+fn antigravity_updater_lock_path(env: &HashMap<String, String>) -> Option<PathBuf> {
+    env.get("HOME")
+        .filter(|home| !home.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map(|home| home.join(".gemini/antigravity-cli/updater/update.lock"))
+}
+
+fn version_advanced(previous: Option<&str>, current: Option<&str>) -> bool {
+    match (previous, current) {
+        (Some(prev), Some(next)) => is_newer_version(prev, next),
+        _ => false,
+    }
+}
+
+fn output_indicates_update_in_progress(out: &Output) -> bool {
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("update already in progress")
+}
+
+#[cfg(unix)]
+fn is_file_locked(path: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(path) else {
+        return false;
+    };
+    let fd = file.as_raw_fd();
+
+    // Check BSD flock lock first (used by Go's syscall.Flock on macOS/Linux).
+    let flock_rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    if flock_rc == 0 {
+        unsafe {
+            libc::flock(fd, libc::LOCK_UN);
+        }
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EWOULDBLOCK)
+            || err.raw_os_error() == Some(libc::EAGAIN)
+        {
+            return true;
+        }
+    }
+
+    // Also probe POSIX fcntl advisory lock in case the updater uses fcntl.
+    let mut fl: libc::flock = unsafe { std::mem::zeroed() };
+    fl.l_type = libc::F_WRLCK as _;
+    fl.l_whence = libc::SEEK_SET as _;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    if unsafe { libc::fcntl(fd, libc::F_GETLK, &mut fl) } == 0
+        && fl.l_type != (libc::F_UNLCK as libc::c_short)
+    {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(not(unix))]
+fn is_file_locked(_path: &Path) -> bool {
+    false
+}
+
+async fn run_antigravity_update_with_timing(
+    bin: &Path,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    lock_path: Option<&Path>,
+    total_timeout: Duration,
+    poll_interval: Duration,
+) -> HarnessUpdateResult {
+    let previous_version = read_acp_version(bin, env).await;
+    let deadline = Instant::now() + total_timeout;
+    let mut saw_in_progress = false;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let new_version = read_acp_version(bin, env).await;
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: "antigravity".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                };
+            }
+            let msg = if saw_in_progress {
+                "Antigravity 正在后台自动更新，等待超时，请稍后重试".to_string()
+            } else {
+                format_timeout_error(total_timeout)
+            };
+            return HarnessUpdateResult {
+                id: "antigravity".to_string(),
+                success: false,
+                previous_version,
+                new_version,
+                message: Some(msg),
+            };
+        }
+
+        let outcome = run_bin_command_with_timeout(bin, &["update"], env, cwd, remaining).await;
+        let new_version = read_acp_version(bin, env).await;
+        let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
+
+        match outcome {
+            Ok(out) if !advanced && output_indicates_update_in_progress(&out) => {
+                saw_in_progress = true;
+                // Wait for agy's background auto-updater to release update.lock before re-checking
+                // version or taking over the update.
+                let mut waited_on_lock = false;
+                if let Some(lock) = lock_path {
+                    while is_file_locked(lock) {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            break;
+                        }
+                        waited_on_lock = true;
+                        tokio::time::sleep(poll_interval.min(left)).await;
+                    }
+                }
+                if !waited_on_lock {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if !left.is_zero() {
+                        tokio::time::sleep(poll_interval.min(left)).await;
+                    }
+                }
+                let post_wait_version = read_acp_version(bin, env).await;
+                if version_advanced(previous_version.as_deref(), post_wait_version.as_deref()) {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: true,
+                        previous_version,
+                        new_version: post_wait_version,
+                        message: None,
+                    };
+                }
+                continue;
+            }
+            Ok(out) if out.status.success() => {
+                if output_indicates_failure(&out) && !advanced {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: false,
+                        previous_version,
+                        new_version,
+                        message: Some(extract_process_error(&out)),
+                    };
+                }
+                return HarnessUpdateResult {
+                    id: "antigravity".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                };
+            }
+            Ok(out) => {
+                return HarnessUpdateResult {
+                    id: "antigravity".to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(extract_process_error(&out)),
+                };
+            }
+            Err(err) => {
+                if advanced {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: true,
+                        previous_version,
+                        new_version,
+                        message: None,
+                    };
+                }
+                let message = if saw_in_progress
+                    && deadline.saturating_duration_since(Instant::now()).is_zero()
+                {
+                    "Antigravity 正在后台自动更新，等待超时，请稍后重试".to_string()
+                } else {
+                    sanitize_error(&err)
+                };
+                return HarnessUpdateResult {
+                    id: "antigravity".to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(message),
+                };
+            }
+        }
+    }
+}
+
+async fn update_pi(state: &AppState) -> HarnessUpdateResult {
+    let launch = match acp_launch(state, "pi").await {
+        Ok(launch) => launch,
+        Err(err) => return failed_update_result("pi", None, &err.message),
+    };
+
+    let version_bin = resolve_acp_version_bin("pi", &launch);
+    let previous_version = read_acp_version(&version_bin, &launch.env).await;
+    let Some(npm) = find_npm(&launch.env) else {
+        return failed_update_result(
+            "pi",
+            previous_version,
+            "未找到 npm，请先安装 Node.js 或手动执行 npm install -g @mariozechner/pi-coding-agent@latest",
+        );
+    };
+
+    let cwd = cli_working_dir("");
+    let outcome = run_npm_install_global(
+        &npm,
+        "@mariozechner/pi-coding-agent@latest",
+        &launch.env,
+        &cwd,
+    )
+    .await;
+    let new_version = read_acp_version(&version_bin, &launch.env).await;
+    finish_update_result("pi", previous_version, new_version, outcome)
+}
+
+async fn update_opencode(state: &AppState) -> HarnessUpdateResult {
+    let launch = match acp_launch(state, "opencode").await {
+        Ok(launch) => launch,
+        Err(err) => return failed_update_result("opencode", None, &err.message),
+    };
+
+    let previous_version = read_acp_version(&launch.bin, &launch.env).await;
+    let cwd = cli_working_dir("");
+    let npm_bin = find_npm(&launch.env);
+
+    let outcome = if is_npm_package_bin(&launch.bin, "node_modules/opencode-ai") {
+        if let Some(npm) = npm_bin.as_deref() {
+            run_npm_install_global(npm, "opencode-ai@latest", &launch.env, &cwd).await
+        } else {
+            run_opencode_upgrade_with_fallback(&launch.bin, None, &launch.env, &cwd).await
+        }
+    } else {
+        run_opencode_upgrade_with_fallback(&launch.bin, npm_bin.as_deref(), &launch.env, &cwd).await
+    };
+
+    let new_version = read_acp_version(&launch.bin, &launch.env).await;
+    finish_update_result("opencode", previous_version, new_version, outcome)
+}
+
+async fn run_opencode_upgrade_with_fallback(
+    bin: &Path,
+    npm_bin: Option<&Path>,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+) -> Result<Output, String> {
+    let first = run_bin_command(bin, &["upgrade"], env, cwd).await;
+    match first {
+        Ok(out) if out.status.success() => Ok(out),
+        Ok(out) => {
+            if let Some(npm) = npm_bin {
+                run_npm_install_global(npm, "opencode-ai@latest", env, cwd).await
+            } else {
+                Ok(out)
+            }
+        }
+        Err(err) => {
+            if let Some(npm) = npm_bin {
+                run_npm_install_global(npm, "opencode-ai@latest", env, cwd).await
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+fn finish_update_result(
+    id: &str,
+    previous_version: Option<String>,
+    new_version: Option<String>,
+    outcome: Result<Output, String>,
+) -> HarnessUpdateResult {
+    match outcome {
+        Ok(out) if out.status.success() => HarnessUpdateResult {
+            id: id.to_string(),
+            success: true,
+            previous_version,
+            new_version,
+            message: None,
+        },
+        Ok(out) => HarnessUpdateResult {
+            id: id.to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(extract_process_error(&out)),
+        },
+        Err(err) => HarnessUpdateResult {
+            id: id.to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+fn failed_update_result(
+    id: &str,
+    previous_version: Option<String>,
+    message: &str,
+) -> HarnessUpdateResult {
+    HarnessUpdateResult {
+        id: id.to_string(),
+        success: false,
+        previous_version,
+        new_version: None,
+        message: Some(sanitize_error(message)),
+    }
+}
+
+async fn run_npm_install_global(
+    npm: &Path,
+    package_spec: &str,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+) -> Result<Output, String> {
+    run_bin_command(npm, &["install", "-g", package_spec], env, cwd).await
+}
+
+async fn run_bin_command(
+    bin: &Path,
+    args: &[&str],
+    env: &HashMap<String, String>,
+    cwd: &Path,
+) -> Result<Output, String> {
+    run_bin_command_with_timeout(bin, args, env, cwd, UPDATE_TIMEOUT).await
+}
+
+async fn run_bin_command_with_timeout(
+    bin: &Path,
+    args: &[&str],
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().filter(|(k, _)| k.as_str() != "CLAUDE_HELM_CLI"))
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    run_command_with_timeout(cmd, timeout).await
+}
+
+fn format_timeout_error(timeout: Duration) -> String {
+    let secs = timeout.as_secs().max(1);
+    if secs >= 60 && secs % 60 == 0 {
+        format!("更新超时（超过 {} 分钟）", secs / 60)
+    } else {
+        format!("更新超时（超过 {} 秒）", secs)
+    }
+}
+
+async fn run_command_with_timeout(
+    mut cmd: Command,
+    timeout: Duration,
+) -> Result<Output, String> {
+    tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| format_timeout_error(timeout))?
+        .map_err(|err| format!("执行更新命令失败：{err}"))
+}
+
+fn find_npm(env: &HashMap<String, String>) -> Option<PathBuf> {
+    let path_var = env.get("PATH").map(String::as_str).unwrap_or("");
+    harness::find_in_path("npm", path_var)
+}
+
+fn is_npm_package_bin(bin: &Path, package_subpath: &str) -> bool {
+    std::fs::canonicalize(bin)
+        .map(|resolved| resolved.to_string_lossy().contains(package_subpath))
+        .unwrap_or(false)
+}
+
+fn output_indicates_failure(out: &Output) -> bool {
+    let stdout = strip_ansi(&String::from_utf8_lossy(&out.stdout));
+    let stderr = strip_ansi(&String::from_utf8_lossy(&out.stderr));
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.lines().any(|line| {
+        let trimmed = line.trim();
+        trimmed.starts_with("error:")
+            || trimmed.starts_with("error ")
+            || trimmed.starts_with("failed")
+            || trimmed.contains("update failed")
+            || trimmed.contains("failed to ")
+            || trimmed.contains("unable to ")
+            || trimmed.contains("permission denied")
+            || trimmed.contains("eacces")
+            || trimmed.contains("eperm")
+    })
+}
+
+fn extract_process_error(out: &Output) -> String {
+    let stderr = sanitize_error(&String::from_utf8_lossy(&out.stderr));
+    if !stderr.is_empty() {
+        return stderr;
+    }
+    let stdout = sanitize_error(&String::from_utf8_lossy(&out.stdout));
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("更新失败（退出码 {}）", out.status.code().unwrap_or(-1))
+}
+
+async fn changelog_claude(state: &AppState, target: Option<String>) -> HarnessChangelog {
+    let launch = match prepare_claude_launch(state).await {
+        Ok(launch) => launch,
+        Err(err) if err.code == "claude_not_found" || err.code == "claude_initializing" => {
+            return HarnessChangelog {
+                id: "claude".to_string(),
+                version: target,
+                notes: None,
+                release_url: CLAUDE_RELEASE_URL.to_string(),
+                error: Some(sanitize_error(&err.message)),
+            };
+        }
+        Err(_) => {
+            return HarnessChangelog {
+                id: "claude".to_string(),
+                version: target,
+                notes: None,
+                release_url: CLAUDE_RELEASE_URL.to_string(),
+                error: Some("ClaudeGuard 未放行，暂无法获取 Claude 更新说明".to_string()),
+            };
+        }
+    };
+
+    match curl_get(
+        CLAUDE_CHANGELOG_RAW_URL,
+        &launch.env,
+        CLAUDE_CHANGELOG_TIMEOUT_SECS,
+        &[],
+    )
+    .await
+    {
+        Ok(markdown) => {
+            let (version, notes) = parse_claude_changelog(&markdown, target.as_deref());
+            HarnessChangelog {
+                id: "claude".to_string(),
+                version: version.or(target),
+                notes,
+                release_url: CLAUDE_RELEASE_URL.to_string(),
+                error: None,
+            }
+        }
+        Err(err) => HarnessChangelog {
+            id: "claude".to_string(),
+            version: target,
+            notes: None,
+            release_url: CLAUDE_RELEASE_URL.to_string(),
+            error: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+async fn changelog_codex(state: &AppState, target: Option<String>) -> HarnessChangelog {
+    let env = match acp_user_env(state, "codex").await {
+        Ok(env) => env,
+        Err(err) => {
+            return HarnessChangelog {
+                id: "codex".to_string(),
+                version: target,
+                notes: None,
+                release_url: CODEX_RELEASE_URL.to_string(),
+                error: Some(sanitize_error(&err.message)),
+            };
+        }
+    };
+
+    match curl_get(
+        CODEX_RELEASES_API_URL,
+        &env,
+        GITHUB_CHANGELOG_TIMEOUT_SECS,
+        &[("Accept", "application/vnd.github+json")],
+    )
+    .await
+    {
+        Ok(body) => match parse_codex_releases(&body, target.as_deref()) {
+            Ok((version, notes, release_url)) => HarnessChangelog {
+                id: "codex".to_string(),
+                version: version.or(target),
+                notes,
+                release_url,
+                error: None,
+            },
+            Err(err) => HarnessChangelog {
+                id: "codex".to_string(),
+                version: target,
+                notes: None,
+                release_url: CODEX_RELEASE_URL.to_string(),
+                error: Some(sanitize_error(&err)),
+            },
+        },
+        Err(err) => HarnessChangelog {
+            id: "codex".to_string(),
+            version: target,
+            notes: None,
+            release_url: CODEX_RELEASE_URL.to_string(),
+            error: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+async fn changelog_antigravity(state: &AppState, target: Option<String>) -> HarnessChangelog {
+    let env = match acp_user_env(state, "antigravity").await {
+        Ok(env) => env,
+        Err(err) => {
+            return HarnessChangelog {
+                id: "antigravity".to_string(),
+                version: target,
+                notes: None,
+                release_url: ANTIGRAVITY_RELEASE_URL.to_string(),
+                error: Some(sanitize_error(&err.message)),
+            };
+        }
+    };
+
+    match curl_get(
+        ANTIGRAVITY_CHANGELOG_RAW_URL,
+        &env,
+        ANTIGRAVITY_CHANGELOG_TIMEOUT_SECS,
+        &[],
+    )
+    .await
+    {
+        Ok(markdown) => {
+            let (version, notes) = parse_antigravity_changelog(&markdown, target.as_deref());
+            HarnessChangelog {
+                id: "antigravity".to_string(),
+                version: version.or(target),
+                notes,
+                release_url: ANTIGRAVITY_RELEASE_URL.to_string(),
+                error: None,
+            }
+        }
+        Err(err) => HarnessChangelog {
+            id: "antigravity".to_string(),
+            version: target,
+            notes: None,
+            release_url: ANTIGRAVITY_RELEASE_URL.to_string(),
+            error: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+async fn changelog_github_latest(
+    state: &AppState,
+    meta: HarnessMeta,
+    api_url: &str,
+    target: Option<String>,
+) -> HarnessChangelog {
+    let env = match acp_user_env(state, meta.id).await {
+        Ok(env) => env,
+        Err(err) => {
+            return HarnessChangelog {
+                id: meta.id.to_string(),
+                version: target,
+                notes: None,
+                release_url: meta.release_url.to_string(),
+                error: Some(sanitize_error(&err.message)),
+            };
+        }
+    };
+
+    match curl_get(
+        api_url,
+        &env,
+        GITHUB_CHANGELOG_TIMEOUT_SECS,
+        &[("Accept", "application/vnd.github+json")],
+    )
+    .await
+    {
+        Ok(body) => match parse_github_latest_release(&body, meta.release_url) {
+            Ok((version, notes, release_url)) => HarnessChangelog {
+                id: meta.id.to_string(),
+                version: version.or(target),
+                notes,
+                release_url,
+                error: None,
+            },
+            Err(err) => HarnessChangelog {
+                id: meta.id.to_string(),
+                version: target,
+                notes: None,
+                release_url: meta.release_url.to_string(),
+                error: Some(sanitize_error(&err)),
+            },
+        },
+        Err(err) => HarnessChangelog {
+            id: meta.id.to_string(),
+            version: target,
+            notes: None,
+            release_url: meta.release_url.to_string(),
+            error: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+/// Parses Claude's `CHANGELOG.md` and extracts the section matching `target_version`,
+/// or up to 2 newest `## ` sections capped at `MAX_CHANGELOG_CHARS`.
+fn parse_claude_changelog(
+    markdown: &str,
+    target_version: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    struct Section {
+        heading: String,
+        version: Option<String>,
+        body: String,
+    }
+
+    let mut sections: Vec<Section> = Vec::new();
+    let mut current_heading: Option<String> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for line in markdown.lines() {
+        if let Some(heading) = line.strip_prefix("## ") {
+            if let Some(prev_heading) = current_heading.take() {
+                let body = current_lines.join("\n").trim().to_string();
+                let version = extract_heading_version(&prev_heading);
+                sections.push(Section {
+                    heading: prev_heading,
+                    version,
+                    body,
+                });
+            }
+            current_heading = Some(heading.trim().to_string());
+            current_lines.clear();
+        } else if current_heading.is_some() {
+            current_lines.push(line);
+        }
+    }
+
+    if let Some(prev_heading) = current_heading {
+        let body = current_lines.join("\n").trim().to_string();
+        let version = extract_heading_version(&prev_heading);
+        sections.push(Section {
+            heading: prev_heading,
+            version,
+            body,
+        });
+    }
+
+    if sections.is_empty() {
+        return (None, None);
+    }
+
+    if let Some(target) = target_version.and_then(normalize_version_display) {
+        if let Some(matched) = sections
+            .iter()
+            .find(|sec| sec.version.as_deref() == Some(target.as_str()))
+        {
+            let notes = if matched.body.is_empty() {
+                None
+            } else {
+                Some(truncate_markdown(&matched.body, MAX_CHANGELOG_CHARS))
+            };
+            return (matched.version.clone().or(Some(target)), notes);
+        }
+    }
+
+    let first = &sections[0];
+    let version = first.version.clone();
+    let mut combined = String::new();
+    for (idx, sec) in sections.iter().take(2).enumerate() {
+        if sec.body.is_empty() {
+            continue;
+        }
+        let chunk = format!("## {}\n{}", sec.heading, sec.body);
+        if idx == 0 {
+            combined = truncate_markdown(&chunk, MAX_CHANGELOG_CHARS);
+        } else {
+            let candidate = format!("{combined}\n\n{chunk}");
+            if candidate.chars().count() <= MAX_CHANGELOG_CHARS {
+                combined = candidate;
+            }
+        }
+    }
+
+    let notes = (!combined.trim().is_empty()).then_some(combined);
+    (version, notes)
+}
+
+fn parse_codex_releases(
+    json_body: &str,
+    target_version: Option<&str>,
+) -> Result<(Option<String>, Option<String>, String), String> {
+    let releases: Vec<Value> =
+        serde_json::from_str(json_body).map_err(|_| "无法解析 Codex 发布说明".to_string())?;
+    let non_drafts: Vec<&Value> = releases
+        .iter()
+        .filter(|rel| rel.get("draft").and_then(Value::as_bool) != Some(true))
+        .collect();
+    if non_drafts.is_empty() {
+        return Err("未找到 Codex 发布说明".to_string());
+    }
+
+    let normalized_target = target_version.and_then(normalize_tag_version);
+    let chosen = normalized_target
+        .as_deref()
+        .and_then(|tv| {
+            let rust_tag = format!("rust-v{tv}");
+            let v_tag = format!("v{tv}");
+            non_drafts.iter().copied().find(|rel| {
+                rel.get("tag_name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|tag| tag == rust_tag || tag == v_tag || tag == tv)
+            })
+        })
+        .or_else(|| {
+            non_drafts
+                .iter()
+                .copied()
+                .find(|rel| rel.get("prerelease").and_then(Value::as_bool) != Some(true))
+        })
+        .unwrap_or(non_drafts[0]);
+
+    let version = chosen
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .and_then(normalize_tag_version);
+    let notes = chosen
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_markdown(s, MAX_CHANGELOG_CHARS));
+    let release_url = chosen
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CODEX_RELEASE_URL)
+        .to_string();
+
+    Ok((version, notes, release_url))
+}
+
+fn parse_github_latest_release(
+    json_body: &str,
+    default_url: &str,
+) -> Result<(Option<String>, Option<String>, String), String> {
+    let release: Value =
+        serde_json::from_str(json_body).map_err(|_| "无法解析 GitHub 发布说明".to_string())?;
+    if !release.is_object() {
+        return Err("GitHub 发布说明格式无效".to_string());
+    }
+    let version = release
+        .get("tag_name")
+        .and_then(Value::as_str)
+        .and_then(normalize_tag_version);
+    let notes = release
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_markdown(s, MAX_CHANGELOG_CHARS));
+    let release_url = release
+        .get("html_url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_url)
+        .to_string();
+
+    Ok((version, notes, release_url))
+}
+
+/// Locates `## Antigravity CLI` in `changelog.md` and extracts the entry matching
+/// `target_version` (or the newest `### [v...]` entry under that section).
+fn parse_antigravity_changelog(
+    markdown: &str,
+    target_version: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    struct Entry {
+        version: Option<String>,
+        body: String,
+    }
+
+    let mut in_cli_section = false;
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut current_version: Option<Option<String>> = None;
+    let mut current_lines: Vec<&str> = Vec::new();
+
+    for line in markdown.lines() {
+        let trimmed = line.trim();
+        if let Some(section_title) = trimmed.strip_prefix("## ") {
+            if in_cli_section {
+                if let Some(ver) = current_version.take() {
+                    entries.push(Entry {
+                        version: ver,
+                        body: current_lines.join("\n").trim().to_string(),
+                    });
+                }
+                break;
+            }
+            if section_title
+                .trim()
+                .eq_ignore_ascii_case("Antigravity CLI")
+            {
+                in_cli_section = true;
+            }
+            continue;
+        }
+
+        if !in_cli_section {
+            continue;
+        }
+
+        if let Some(sub_heading) = trimmed.strip_prefix("### ") {
+            let entry_version = extract_heading_version(sub_heading);
+            if trimmed.starts_with("### [v") || entry_version.is_some() {
+                if let Some(ver) = current_version.take() {
+                    entries.push(Entry {
+                        version: ver,
+                        body: current_lines.join("\n").trim().to_string(),
+                    });
+                }
+                current_version = Some(entry_version);
+                current_lines.clear();
+            } else if current_version.is_some() {
+                current_lines.push(line);
+            }
+        } else if current_version.is_some() {
+            current_lines.push(line);
+        }
+    }
+
+    if in_cli_section {
+        if let Some(ver) = current_version {
+            entries.push(Entry {
+                version: ver,
+                body: current_lines.join("\n").trim().to_string(),
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        return (None, None);
+    }
+
+    let target_norm = target_version.and_then(normalize_version_display);
+    let chosen = target_norm
+        .as_deref()
+        .and_then(|tv| {
+            entries
+                .iter()
+                .find(|entry| entry.version.as_deref() == Some(tv))
+        })
+        .unwrap_or(&entries[0]);
+
+    let notes = (!chosen.body.is_empty())
+        .then(|| truncate_markdown(&chosen.body, MAX_CHANGELOG_CHARS));
+    (chosen.version.clone(), notes)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedVersion {
+    Semver(semver::Version),
+    Tuple(Vec<u64>),
+}
+
+impl ParsedVersion {
+    fn as_tuple_and_pre(&self) -> (Vec<u64>, bool) {
+        match self {
+            Self::Semver(v) => (vec![v.major, v.minor, v.patch], !v.pre.is_empty()),
+            Self::Tuple(parts) => (parts.clone(), false),
+        }
+    }
+}
+
+impl Ord for ParsedVersion {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (Self::Semver(a), Self::Semver(b)) => a.cmp(b),
+            _ => {
+                let (parts_a, pre_a) = self.as_tuple_and_pre();
+                let (parts_b, pre_b) = other.as_tuple_and_pre();
+                let len = parts_a.len().max(parts_b.len());
+                for idx in 0..len {
+                    let a = parts_a.get(idx).copied().unwrap_or(0);
+                    let b = parts_b.get(idx).copied().unwrap_or(0);
+                    match a.cmp(&b) {
+                        Ordering::Equal => continue,
+                        ord => return ord,
+                    }
+                }
+                // Release (> pre-release) when numeric parts are identical.
+                (!pre_a).cmp(&(!pre_b))
+            }
+        }
+    }
+}
+
+impl PartialOrd for ParsedVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn extract_version_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_digit() {
+            continue;
+        }
+        // Only start on token boundary or right after 'v'/'V' or '['.
+        if start > 0 {
+            let prev = bytes[start - 1];
+            if prev.is_ascii_alphanumeric() && !matches!(prev, b'v' | b'V') {
+                continue;
+            }
+        }
+
+        let mut pos = start;
+        let mut dot_count = 0;
+        let mut valid_segment = true;
+        while pos < bytes.len() {
+            let seg_start = pos;
+            while pos < bytes.len() && bytes[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            if pos == seg_start {
+                valid_segment = false;
+                break;
+            }
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                dot_count += 1;
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+        if !valid_segment || dot_count == 0 {
+            continue;
+        }
+
+        // Consume optional semver prerelease (-...) and build metadata (+...).
+        while pos < bytes.len() {
+            let ch = bytes[pos];
+            if ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'+' | b'.') {
+                pos += 1;
+            } else {
+                break;
+            }
+        }
+
+        let token = trimmed[start..pos].trim_end_matches(['.', '-', '+']);
+        if !token.is_empty() {
+            return Some(token.to_string());
+        }
+    }
+    None
+}
+
+fn parse_version(raw: &str) -> Option<ParsedVersion> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("rust-v")
+        .or_else(|| trimmed.strip_prefix('v'))
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+
+    if let Ok(v) = semver::Version::parse(stripped) {
+        return Some(ParsedVersion::Semver(v));
+    }
+
+    let token = extract_version_token(stripped)?;
+    if let Ok(v) = semver::Version::parse(&token) {
+        return Some(ParsedVersion::Semver(v));
+    }
+
+    // Numeric tuple fallback for non-strict versions (e.g. `1.2`, `1.2.3.4`, `02.1.3`).
+    let numeric_head = token.split(['-', '+']).next().unwrap_or(&token);
+    let parts: Option<Vec<u64>> = numeric_head
+        .split('.')
+        .map(|part| part.parse::<u64>().ok())
+        .collect();
+    let parts = parts.filter(|p| p.len() >= 2)?;
+    Some(ParsedVersion::Tuple(parts))
+}
+
+fn normalize_version_display(raw: &str) -> Option<String> {
+    let token = extract_version_token(raw)?;
+    parse_version(&token).map(|_| token)
+}
+
+fn normalize_tag_version(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    let stripped = trimmed.strip_prefix("rust-v").unwrap_or(trimmed);
+    normalize_version_display(stripped)
+}
+
+fn extract_heading_version(heading: &str) -> Option<String> {
+    normalize_version_display(heading)
+}
+
+fn is_newer_version(current: &str, latest: &str) -> bool {
+    match (parse_version(current), parse_version(latest)) {
+        (Some(cur), Some(lat)) => lat > cur,
+        _ => false,
+    }
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' {
+                            break;
+                        }
+                        if c == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if (' '..='~').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn sanitize_error(raw: &str) -> String {
+    let no_ansi = strip_ansi(raw);
+    let mut segments = Vec::new();
+
+    for line in no_ansi.lines() {
+        let cleaned_line = line.trim_end_matches('\r');
+        let last_frame = cleaned_line
+            .rsplit('\r')
+            .map(str::trim)
+            .find(|seg| !seg.is_empty());
+        if let Some(frame) = last_frame {
+            let filtered: String = frame
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect();
+            let collapsed = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !collapsed.is_empty() {
+                segments.push(collapsed);
+            }
+        }
+    }
+
+    let joined = segments.join(" ");
+    truncate_chars(&joined, MAX_ERROR_CHARS)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 3 {
+        return text.chars().take(max_chars).collect();
+    }
+    let mut truncated: String = text.chars().take(max_chars - 3).collect();
+    truncated.push_str("...");
+    truncated
+}
+
+fn truncate_markdown(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let mut out = String::new();
+    for line in trimmed.lines() {
+        let next_len = if out.is_empty() {
+            line.chars().count()
+        } else {
+            out.chars().count() + 1 + line.chars().count()
+        };
+        if next_len > max_chars.saturating_sub(4) {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.is_empty() {
+        return truncate_chars(trimmed, max_chars);
+    }
+    out.push_str("\n...");
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_and_comparison_handles_standard_prerelease_and_non_strict() {
+        assert!(is_newer_version("2.1.337", "2.1.348"));
+        assert!(is_newer_version("v1.5.21", "1.5.31"));
+        assert!(!is_newer_version("0.174.0", "0.174.0"));
+        assert!(!is_newer_version("2.1.350", "2.1.348"));
+
+        assert!(is_newer_version("1.5.0-beta.1", "1.5.0"));
+        assert!(!is_newer_version("1.5.0", "1.5.0-beta.1"));
+        assert!(is_newer_version("1.5.0-alpha.1", "1.5.0-beta.1"));
+
+        // Non-strict tuple fallbacks
+        assert!(is_newer_version("1.2", "1.2.1"));
+        assert!(!is_newer_version("1.2", "1.2.0"));
+        assert!(is_newer_version("1.2.3.4", "1.2.3.5"));
+        assert!(!is_newer_version("1.2.3.5", "1.2.3.4"));
+        assert!(is_newer_version("02.01.03", "2.1.4"));
+
+        // Invalid versions never falsely report an update
+        assert!(!is_newer_version("unknown", "1.0.0"));
+        assert!(!is_newer_version("1.0.0", "unknown"));
+        assert_eq!(normalize_version_display("  v2.1.348\n").as_deref(), Some("2.1.348"));
+    }
+
+    #[test]
+    fn sanitize_error_strips_ansi_control_chars_spinner_and_truncates() {
+        let raw = "\r⠋ Checking...\r\x1b[31mError:\x1b[0m request\x07 failed\n\x1b]0;title\x07details\x00here\tline2";
+        assert_eq!(sanitize_error(raw), "Error: request failed details here line2");
+
+        let long = format!("\x1b[33m{}\x1b[0m", "a".repeat(350));
+        let sanitized = sanitize_error(&long);
+        assert_eq!(sanitized.chars().count(), 300);
+        assert!(sanitized.ends_with("..."));
+    }
+
+    #[test]
+    fn parses_claude_changelog_target_and_newest_sections() {
+        let md = r#"# Changelog
+
+## 2.1.348
+
+### Features
+- Added update check
+
+## 2.1.347
+
+- Fixed crash
+
+## 2.1.346
+
+- Older item
+"#;
+        let (ver, notes) = parse_claude_changelog(md, Some("v2.1.347"));
+        assert_eq!(ver.as_deref(), Some("2.1.347"));
+        assert_eq!(notes.as_deref(), Some("- Fixed crash"));
+
+        let (ver, notes) = parse_claude_changelog(md, None);
+        assert_eq!(ver.as_deref(), Some("2.1.348"));
+        let notes = notes.unwrap();
+        assert!(notes.contains("## 2.1.348"));
+        assert!(notes.contains("## 2.1.347"));
+        assert!(!notes.contains("2.1.346"));
+
+        let (ver, notes) = parse_claude_changelog(md, Some("9.9.9"));
+        assert_eq!(ver.as_deref(), Some("2.1.348"));
+        assert!(notes.unwrap().contains("Added update check"));
+    }
+
+    #[test]
+    fn parses_codex_github_releases_preferring_non_draft_matching_tag() {
+        let json = r#"[
+            {
+                "tag_name": "rust-v0.179.0-alpha.1",
+                "draft": false,
+                "prerelease": true,
+                "body": "Alpha notes",
+                "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.179.0-alpha.1"
+            },
+            {
+                "tag_name": "rust-v0.178.0",
+                "draft": true,
+                "prerelease": false,
+                "body": "Draft notes",
+                "html_url": "https://github.com/openai/codex/releases/tag/draft"
+            },
+            {
+                "tag_name": "rust-v0.178.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "Stable release notes",
+                "html_url": "https://github.com/openai/codex/releases/tag/rust-v0.178.0"
+            },
+            {
+                "tag_name": "v0.177.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "Previous notes",
+                "html_url": "https://github.com/openai/codex/releases/tag/v0.177.0"
+            }
+        ]"#;
+
+        let (ver, notes, url) = parse_codex_releases(json, Some("0.178.0")).unwrap();
+        assert_eq!(ver.as_deref(), Some("0.178.0"));
+        assert_eq!(notes.as_deref(), Some("Stable release notes"));
+        assert_eq!(
+            url,
+            "https://github.com/openai/codex/releases/tag/rust-v0.178.0"
+        );
+
+        let (ver, notes, url) = parse_codex_releases(json, Some("0.177.0")).unwrap();
+        assert_eq!(ver.as_deref(), Some("0.177.0"));
+        assert_eq!(notes.as_deref(), Some("Previous notes"));
+        assert_eq!(url, "https://github.com/openai/codex/releases/tag/v0.177.0");
+
+        // Fallback picks latest non-draft non-prerelease
+        let (ver, notes, _) = parse_codex_releases(json, None).unwrap();
+        assert_eq!(ver.as_deref(), Some("0.178.0"));
+        assert_eq!(notes.as_deref(), Some("Stable release notes"));
+    }
+
+    #[test]
+    fn parses_antigravity_changelog_under_cli_section() {
+        let md = r#"# Changelog
+
+## Antigravity IDE
+
+### [v9.9.9] - 2026-12-15
+- Should be ignored
+
+## Antigravity CLI
+
+### [v1.5.31] - 2026-12-12
+#### Highlights
+- Faster startup
+- Improved reliability
+
+### [v1.5.21] - 2026-12-01
+- Older CLI entry
+
+## Other Section
+
+### [v1.0.0]
+- Ignored trailing section
+"#;
+
+        let (ver, notes) = parse_antigravity_changelog(md, None);
+        assert_eq!(ver.as_deref(), Some("1.5.31"));
+        let notes = notes.unwrap();
+        assert!(notes.contains("Faster startup"));
+        assert!(!notes.contains("Older CLI entry"));
+        assert!(!notes.contains("Should be ignored"));
+
+        let md_with_subheadings = r#"## Antigravity CLI
+### [v1.6.0] - 2026-12-14
+### Bug Fixes
+- Keep subheading inside version entry
+### [v1.5.31] - 2026-12-12
+- Previous
+"#;
+        let (ver, notes) = parse_antigravity_changelog(md_with_subheadings, None);
+        assert_eq!(ver.as_deref(), Some("1.6.0"));
+        let notes = notes.unwrap();
+        assert!(notes.contains("### Bug Fixes"));
+        assert!(notes.contains("Keep subheading inside version entry"));
+        assert!(!notes.contains("Previous"));
+
+        let (ver, notes) = parse_antigravity_changelog(md, Some("1.5.21"));
+        assert_eq!(ver.as_deref(), Some("1.5.21"));
+        assert_eq!(notes.as_deref(), Some("- Older CLI entry"));
+    }
+
+    #[test]
+    fn json_serialization_matches_camel_case_contract() {
+        let check = HarnessUpdateCheck {
+            id: "claude".into(),
+            name: "Claude Code".into(),
+            installed: true,
+            current_version: Some("2.1.346".into()),
+            latest_version: Some("2.1.348".into()),
+            update_available: true,
+            release_url: CLAUDE_RELEASE_URL.into(),
+            error: None,
+        };
+        let v = serde_json::to_value(&check).unwrap();
+        assert_eq!(v["currentVersion"], "2.1.346");
+        assert_eq!(v["latestVersion"], "2.1.348");
+        assert_eq!(v["updateAvailable"], true);
+        assert_eq!(v["releaseUrl"], CLAUDE_RELEASE_URL);
+
+        let res = HarnessUpdateResult {
+            id: "codex".into(),
+            success: true,
+            previous_version: Some("0.174.0".into()),
+            new_version: Some("0.178.0".into()),
+            message: None,
+        };
+        let v = serde_json::to_value(&res).unwrap();
+        assert_eq!(v["previousVersion"], "0.174.0");
+        assert_eq!(v["newVersion"], "0.178.0");
+
+        let log = HarnessChangelog {
+            id: "antigravity".into(),
+            version: Some("1.5.31".into()),
+            notes: Some("- Fix".into()),
+            release_url: ANTIGRAVITY_RELEASE_URL.into(),
+            error: None,
+        };
+        let v = serde_json::to_value(&log).unwrap();
+        assert_eq!(v["releaseUrl"], ANTIGRAVITY_RELEASE_URL);
+    }
+
+    #[tokio::test]
+    async fn claude_operations_fail_closed_when_guard_is_unreachable() {
+        let dir = std::env::temp_dir().join(format!(
+            "helm-update-guard-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let login_env = tokio::sync::OnceCell::new();
+        login_env.set(Some(HashMap::new())).unwrap();
+        let login_path = tokio::sync::OnceCell::new();
+        login_path.set(None).unwrap();
+
+        let state = AppState {
+            claude_mode_path: state_dir.join("claude-mode.json"),
+            claude_mode: tokio::sync::RwLock::new(Some(true)),
+            claude_mode_changed: tokio::sync::Notify::new(),
+            guard: crate::guard::GuardClient::with_endpoint(
+                dir.join("missing.token"),
+                "http://127.0.0.1:1".into(),
+            ),
+            sessions: crate::session::SessionManager::new(std::sync::Arc::new(|_, _| {})),
+            acp: crate::acp::AcpManager::new(std::sync::Arc::new(|_, _| {})),
+            router: crate::router::Hub::new(
+                state_dir.join("router-workspaces.json"),
+                std::sync::Arc::new(|_| Ok(())),
+            ),
+            status: Mutex::new(None),
+            login_path,
+            login_env,
+            base_env: HashMap::new(),
+            projects_root: dir.join("projects"),
+            provider: crate::provider::ProviderStore::new(
+                dir.join("settings.json"),
+                state_dir.join("provider"),
+            ),
+            provider_lock: tokio::sync::Mutex::new(()),
+            updating_harnesses: Mutex::new(HashSet::new()),
+        };
+
+        let check = check_claude(&state).await;
+        assert!(check.installed);
+        assert!(!check.update_available);
+        assert_eq!(
+            check.error.as_deref(),
+            Some("ClaudeGuard 未放行，暂无法检查 Claude 更新")
+        );
+
+        let update = update_claude(&state).await;
+        assert!(!update.success);
+        assert!(update
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("ClaudeGuard 未放行"));
+
+        let log = changelog_claude(&state, Some("2.1.348".into())).await;
+        assert_eq!(log.release_url, CLAUDE_RELEASE_URL);
+        assert!(log
+            .error
+            .as_deref()
+            .unwrap()
+            .contains("ClaudeGuard 未放行"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raii_update_guard_prevents_same_harness_concurrency_but_allows_others() {
+        let set = Mutex::new(HashSet::new());
+
+        let codex_guard = UpdateGuard::acquire(&set, "codex").unwrap();
+        assert_eq!(
+            UpdateGuard::acquire(&set, "codex").err().unwrap().code,
+            "already_updating"
+        );
+
+        let claude_guard = UpdateGuard::acquire(&set, "claude").unwrap();
+        drop(codex_guard);
+
+        let codex_reacquired = UpdateGuard::acquire(&set, "codex");
+        assert!(codex_reacquired.is_ok());
+
+        drop(codex_reacquired);
+        drop(claude_guard);
+        assert!(set.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn resolves_and_validates_target_harnesses_preserving_order() {
+        let default_list = resolve_target_harnesses(None).unwrap();
+        let default_ids: Vec<&str> = default_list.iter().map(|m| m.id).collect();
+        assert_eq!(
+            default_ids,
+            vec!["claude", "codex", "antigravity", "pi", "opencode"]
+        );
+
+        let custom = resolve_target_harnesses(Some(vec![
+            "opencode".into(),
+            "claude".into(),
+            "opencode".into(),
+        ]))
+        .unwrap();
+        let custom_ids: Vec<&str> = custom.iter().map(|m| m.id).collect();
+        assert_eq!(custom_ids, vec!["opencode", "claude"]);
+
+        let unknown = resolve_target_harnesses(Some(vec!["unknown".into()]));
+        assert_eq!(unknown.err().unwrap().code, "bad_request");
+    }
+
+    #[test]
+    fn formats_timeout_errors_for_minutes_and_seconds() {
+        assert_eq!(format_timeout_error(Duration::from_secs(600)), "更新超时（超过 10 分钟）");
+        assert_eq!(format_timeout_error(Duration::from_secs(180)), "更新超时（超过 3 分钟）");
+        assert_eq!(format_timeout_error(Duration::from_secs(45)), "更新超时（超过 45 秒）");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn antigravity_update_waits_for_background_updater_and_handles_completion_takeover_and_timeout() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!(
+            "helm-agy-lock-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_file = dir.join("update.lock");
+        std::fs::write(&lock_file, b"").unwrap();
+        let version_file = dir.join("version.txt");
+        let mode_file = dir.join("mode.txt");
+        let update_called_file = dir.join("update-called.flag");
+        let bin = dir.join("fake-agy");
+
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  cat \"{}\"\n  exit 0\nfi\ntouch \"{}\"\nmode=$(cat \"{}\")\nif [ \"$mode\" = \"busy\" ]; then\n  echo \"Error: update already in progress\" >&2\n  exit 1\nfi\nif [ \"$mode\" = \"takeover\" ]; then\n  echo \"1.5.31\" > \"{}\"\n  echo \"Updated to 1.5.31\"\n  exit 0\nfi\necho \"unexpected\" >&2\nexit 1\n",
+            version_file.display(),
+            update_called_file.display(),
+            mode_file.display(),
+            version_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+
+        // Case 1: background updater holds flock, finishes upgrade, and releases lock.
+        let _ = std::fs::remove_file(&update_called_file);
+        std::fs::write(&version_file, "1.5.30\n").unwrap();
+        std::fs::write(&mode_file, "busy").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).open(&lock_file).unwrap();
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(is_file_locked(&lock_file));
+
+        let ver_clone = version_file.clone();
+        let flag_clone = update_called_file.clone();
+        let releaser = tokio::spawn(async move {
+            while !flag_clone.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(&ver_clone, "1.5.31\n").unwrap();
+            drop(held);
+        });
+
+        let res1 = run_antigravity_update_with_timing(
+            &bin,
+            &env,
+            &dir,
+            Some(&lock_file),
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        releaser.await.unwrap();
+        assert!(!is_file_locked(&lock_file));
+        assert!(res1.success, "expected success when bg updater finished: {:?}", res1);
+        assert_eq!(res1.previous_version.as_deref(), Some("1.5.30"));
+        assert_eq!(res1.new_version.as_deref(), Some("1.5.31"));
+
+        // Case 2: background updater holds flock then fails without upgrading -> Helm takes over.
+        let _ = std::fs::remove_file(&update_called_file);
+        std::fs::write(&version_file, "1.5.30\n").unwrap();
+        std::fs::write(&mode_file, "busy").unwrap();
+        let held2 = std::fs::OpenOptions::new().read(true).open(&lock_file).unwrap();
+        assert_eq!(unsafe { libc::flock(held2.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let mode_clone = mode_file.clone();
+        let flag_clone2 = update_called_file.clone();
+        let releaser2 = tokio::spawn(async move {
+            while !flag_clone2.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            std::fs::write(&mode_clone, "takeover").unwrap();
+            drop(held2);
+        });
+
+        let res2 = run_antigravity_update_with_timing(
+            &bin,
+            &env,
+            &dir,
+            Some(&lock_file),
+            Duration::from_secs(5),
+            Duration::from_millis(20),
+        )
+        .await;
+        releaser2.await.unwrap();
+        assert!(res2.success, "expected takeover success: {:?}", res2);
+        assert_eq!(res2.new_version.as_deref(), Some("1.5.31"));
+
+        // Case 3: background updater stays locked past timeout -> friendly Chinese message.
+        let _ = std::fs::remove_file(&update_called_file);
+        std::fs::write(&version_file, "1.5.30\n").unwrap();
+        std::fs::write(&mode_file, "busy").unwrap();
+        let held3 = std::fs::OpenOptions::new().read(true).open(&lock_file).unwrap();
+        assert_eq!(unsafe { libc::flock(held3.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+
+        let res3 = run_antigravity_update_with_timing(
+            &bin,
+            &env,
+            &dir,
+            Some(&lock_file),
+            Duration::from_millis(200),
+            Duration::from_millis(25),
+        )
+        .await;
+        drop(held3);
+        assert!(!res3.success);
+        assert!(
+            res3.message.as_deref().unwrap_or("").contains("Antigravity 正在后台自动更新"),
+            "unexpected message: {:?}",
+            res3.message
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

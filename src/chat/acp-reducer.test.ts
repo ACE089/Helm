@@ -301,4 +301,106 @@ describe("ACP reducer", () => {
     expect(replayedAssistants).toMatchObject([{ acpMessageId: "step-2" }, { acpMessageId: "step-7" }]);
   });
 
+  it("correlates successful Antigravity swarm additions without inventing failed or cross-harness members", () => {
+    const childId = "22222222-2222-4222-8222-222222222222";
+    const add = {
+      sessionUpdate: "tool_call",
+      toolCallId: "swarm-add-1",
+      name: "swarm",
+      status: "in_progress",
+      rawInput: { action: "add", name: "tester" },
+    };
+    let state = reduce(
+      createChatState({ harness: "antigravity" }),
+      { kind: "local_user", text: "start checks", images: [] },
+    );
+    state = reduce(state, update(add));
+    state = reduce(state, update({
+      ...add,
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      rawOutput: { conversation_id: childId },
+    }));
+    expect(state.subagents).toMatchObject({
+      [childId]: {
+        id: childId,
+        sessionId: childId,
+        toolUseId: "swarm-add-1",
+        name: "tester",
+        role: "worker",
+        status: "running",
+        inspectable: true,
+      },
+    });
+
+    let replayed = reduce(
+      createChatState({ harness: "antigravity" }),
+      { kind: "local_acp_replay" },
+    );
+    replayed = reduce(replayed, update(add));
+    replayed = reduce(replayed, update({
+      ...add,
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      rawOutput: { conversation_id: childId },
+    }));
+    expect(replayed.subagents).toBeUndefined();
+    expect(replayed.acp?.replay?.subagents).toMatchObject({
+      [childId]: { id: childId, sessionId: childId, status: "running" },
+    });
+
+    const existing = {
+      id: childId,
+      sessionId: childId,
+      name: "tester",
+      status: "waiting" as const,
+      inspectable: true,
+    };
+    let discovered = reduce(
+      createChatState({ harness: "antigravity" }),
+      { kind: "local_subagents_sync", summaries: [existing] },
+    );
+    discovered = reduce(discovered, update({ ...add, toolCallId: "swarm-add-2" }));
+    discovered = reduce(discovered, update({
+      ...add,
+      toolCallId: "swarm-add-2",
+      sessionUpdate: "tool_call_update",
+      status: "completed",
+      content: [{
+        type: "content",
+        content: {
+          type: "text",
+          text: `Created At: now\nCompleted At: now\n{"conversation_id":"${childId}"}`,
+        },
+      }],
+    }));
+    expect(Object.keys(discovered.subagents ?? {})).toEqual([childId]);
+    expect(discovered.subagents?.[childId]).toMatchObject({
+      status: "waiting",
+      toolUseId: "swarm-add-2",
+    });
+
+    const failed = reduce(
+      reduce(createChatState({ harness: "antigravity" }), update(add)),
+      update({
+        ...add,
+        sessionUpdate: "tool_call_update",
+        status: "failed",
+        rawOutput: { conversation_id: childId },
+      }),
+    );
+    expect(failed.subagents).toBeUndefined();
+
+    const otherHarness = reduce(
+      reduce(createChatState({ harness: "codex" }), update(add)),
+      update({
+        ...add,
+        sessionUpdate: "tool_call_update",
+        status: "completed",
+        rawOutput: { conversation_id: childId },
+      }),
+    );
+    expect(otherHarness.subagents).toBeUndefined();
+  });
+
 });

@@ -8,6 +8,9 @@ import {
   formatSubagentDuration,
   formatSubagentModelEffort,
   mergeDiscoveredSubagents,
+  normalizeSubagentStatus,
+  settleRunningSubagents,
+  subagentStatusLabel,
   upsertSubagent,
 } from "./subagents";
 import { groupChatItems, processParts, type ProcessStep } from "./turn-groups";
@@ -162,6 +165,47 @@ describe("subagents helpers", () => {
       },
     ]);
     expect(mergedStaleCompleted.abc.status).toBe("running");
+  });
+
+  it("keeps waiting members nonterminal and trusts local Antigravity status over replay state", () => {
+    expect(normalizeSubagentStatus("waiting")).toBe("waiting");
+    expect(normalizeSubagentStatus("parked")).toBe("waiting");
+    expect(subagentStatusLabel("waiting")).toBe("等待消息");
+    const waiting = upsertSubagent(undefined, {
+      id: "child",
+      sessionId: "child",
+      name: "tester",
+      status: "waiting",
+    });
+    expect(settleRunningSubagents(waiting)).toEqual(waiting);
+
+    const replayState = upsertSubagent(undefined, {
+      id: "child",
+      sessionId: "child",
+      name: "tester",
+      status: "interrupted",
+      updatedAtMs: 5000,
+    });
+    const summary = {
+      id: "child",
+      sessionId: "child",
+      name: "tester",
+      status: "waiting" as const,
+      inspectable: true,
+    };
+    const antigravity = reduceChat(
+      createChatState({ harness: "antigravity", subagents: replayState }),
+      { kind: "local_subagents_sync", summaries: [summary] },
+      6000,
+    );
+    expect(antigravity.subagents?.child.status).toBe("waiting");
+
+    const codex = reduceChat(
+      createChatState({ harness: "codex", subagents: replayState }),
+      { kind: "local_subagents_sync", summaries: [summary] },
+      6000,
+    );
+    expect(codex.subagents?.child.status).toBe("interrupted");
   });
 });
 
@@ -547,6 +591,22 @@ describe("turn-groups and UI SSR rendering", () => {
     expect(cardHtml).toContain("已向 Backend 发送消息");
     expect(cardHtml).toContain("Backend 已完成");
     expect(cardHtml).toContain("查看会话");
+
+    const waitingHtml = renderToStaticMarkup(
+      createElement(SubagentActivityCard, {
+        subagentId: "sub-waiting",
+        tabId: "tab-1",
+        record: {
+          id: "sub-waiting",
+          name: "Tester",
+          status: "waiting",
+          inspectable: false,
+          events: [{ id: "e1", kind: "started" }],
+        },
+      }),
+    );
+    expect(waitingHtml).toContain("等待消息");
+    expect(waitingHtml).not.toContain("Tester 已完成");
 
     const baseTab = {
       id: "tab-1",

@@ -170,3 +170,56 @@ serve({
   child.stdin.end();
   assert.deepEqual(await closed, [0, null]);
 });
+
+test("sdk reports turn usage and usage history only when opted in", { timeout: 5000 }, async (t) => {
+  const sdkUrl = new URL("sdk.mjs", import.meta.url).href;
+  const cwd = await mkdtemp(join(tmpdir(), "helm-usage-sdk-test-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  async function run(options) {
+    const scriptPath = join(cwd, `usage-${Math.random().toString(16).slice(2)}.mjs`);
+    await writeFile(scriptPath, `
+import { serve } from ${JSON.stringify(sdkUrl)};
+serve({
+  agentInfo: { name: "usage-sdk-test", version: "1.0.0" },
+  ${options}
+});
+`, "utf8");
+    const child = spawn(process.execPath, [scriptPath], { cwd, stdio: ["pipe", "pipe", "inherit"] });
+    const closed = once(child, "close");
+    t.after(async () => { child.stdin.end(); await closed; });
+    const pending = new Map();
+    let id = 0;
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      const message = JSON.parse(line);
+      pending.get(message.id)?.(message);
+      pending.delete(message.id);
+    });
+    return (method, params) => new Promise((resolve) => {
+      id += 1;
+      pending.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params, id })}\n`);
+    });
+  }
+
+  const optedIn = await run(`
+  turnUsage: true,
+  async onPrompt() { return { totalTokens: 42 }; },
+  async onUsageHistory({ fromMs, toMs, bucketMs }) { return { rows: [{ at: fromMs, tokens: bucketMs / 900000 }] }; },`);
+  const hello = await optedIn("initialize", { protocolVersion: 1 });
+  assert.equal(hello.result.agentCapabilities._meta.helm.turnUsage, true);
+  assert.equal(hello.result.agentCapabilities._meta.helm.usageHistory, true);
+  const { result: { sessionId } } = await optedIn("session/new", { cwd, mcpServers: [] });
+  const done = await optedIn("session/prompt", { sessionId, prompt: [{ type: "text", text: "x" }] });
+  assert.deepEqual(done.result._meta.helm.turnUsage, { totalTokens: 42 });
+  const history = await optedIn("_helm/usage/history", { fromMs: 900000, toMs: 1800000, bucketMs: 900000 });
+  assert.deepEqual(history.result, { rows: [{ at: 900000, tokens: 1 }] });
+
+  const plain = await run(`async onPrompt() { return { totalTokens: 42 }; },`);
+  const plainHello = await plain("initialize", { protocolVersion: 1 });
+  assert.equal(plainHello.result.agentCapabilities._meta, undefined);
+  const plainSession = (await plain("session/new", { cwd, mcpServers: [] })).result.sessionId;
+  const plainDone = await plain("session/prompt", { sessionId: plainSession, prompt: [{ type: "text", text: "x" }] });
+  assert.deepEqual(plainDone.result, { stopReason: "end_turn" });
+  assert.equal((await plain("_helm/usage/history", {})).error.code, -32601);
+});

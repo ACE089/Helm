@@ -226,7 +226,9 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
     case "local_subagents_sync":
       return {
         ...state,
-        subagents: mergeDiscoveredSubagents(state.subagents, event.summaries),
+        subagents: mergeDiscoveredSubagents(state.subagents, event.summaries, {
+          preferDiscoveredStatus: state.harness === "antigravity",
+        }),
       };
     case "local_mode":
       return { ...state, cliMode: event.mode === "bypass" ? "default" : event.mode };

@@ -1,4 +1,4 @@
-import { TaskEntry } from "./TaskEntry";
+import { TaskEntry, UsageEntry } from "./TaskEntry";
 import {
   useEffect,
   useLayoutEffect,
@@ -19,6 +19,7 @@ import {
   buildEntries,
   groupEntriesByProject,
   projectNameOf,
+  resolveTopLevelProjectCwd,
   sortEntries,
   sortProjectGroups,
   sortProjectsTabList,
@@ -59,6 +60,7 @@ import { startColumnDrag } from "./column-drag";
 import { startListReorderDrag } from "./list-drag";
 import { isImeComposing } from "./ime";
 import { maxSidebarWidth } from "./sidebar-width";
+import { HarnessUpdateCard } from "./HarnessUpdateCard";
 
 interface RowMenuAnchor {
   entry: Entry;
@@ -120,12 +122,13 @@ function StatusIndicator({ status }: { status: EntryStatus }) {
   return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-transparent" />;
 }
 
-function ProviderFooterRow({ guardText, guardDot }: { guardText: string | null; guardDot: string }) {
+function CustomProviderCompactRow() {
   const provider = useApp((state) => state.provider);
   const { openProvider } = useApp.getState();
   const active = provider?.activeProfileId
     ? provider.profiles.find((p) => p.id === provider.activeProfileId)
     : null;
+  if (!active) return null;
   return (
     <div className="group/prov flex items-center justify-between gap-1 rounded-[8px] px-2 py-1.5 transition-colors hover:bg-hover">
       <button
@@ -133,24 +136,16 @@ function ProviderFooterRow({ guardText, guardDot }: { guardText: string | null; 
         onClick={() => openProvider()}
         className="flex min-w-0 flex-1 items-center gap-2 text-left sidebar-caption text-muted transition-colors group-hover/prov:text-ink"
       >
-        <IconHarnessClaude size={14} className="shrink-0" />
-        <span className="shrink-0">Claude</span>
-        <span className="truncate">· {active?.name ?? "官方登录"}</span>
-        {guardText && <>
-          <span className="shrink-0">·</span>
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${guardDot}`} />
-          <span className="truncate">{guardText}</span>
-        </>}
+        <IconHarnessClaude size={13} className="shrink-0" />
+        <span className="truncate">模型来源 · {active.name}</span>
       </button>
-      {active && (
-        <button
-          type="button"
-          onClick={() => openProvider("restore")}
-          className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/prov:opacity-100"
-        >
-          恢复
-        </button>
-      )}
+      <button
+        type="button"
+        onClick={() => openProvider("restore")}
+        className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/prov:opacity-100"
+      >
+        恢复
+      </button>
     </div>
   );
 }
@@ -415,9 +410,6 @@ export function Sidebar() {
   const forkingTabs = useApp((state) => state.forkingTabs);
   const plugins = useApp(state => state.plugins);
   const problems = plugins.filter(pluginProblem);
-  const statuses = useApp((state) => state.harnessStatuses);
-  const guard = useApp((state) => state.guard);
-  const guardEnabled = useApp((state) => state.guardEnabled === true);
   const recentProjects = useApp((state) => state.recentProjects);
   const workspace = useApp((state) => state.workspace);
   const {
@@ -543,12 +535,17 @@ export function Sidebar() {
       seen.add(cwd);
       list.push(cwd);
     };
+    const spaces = new Map(workspace.worktreeSpaces.map((space) => [space.path, space]));
+    const pushHistory = (cwd: string) =>
+      push(spaces.has(cwd) ? cwd : resolveTopLevelProjectCwd(cwd, workspace.worktreeSpaces));
     if (activeCwd) push(activeCwd);
     for (const cwd of workspace.managedProjects) push(cwd);
-    for (const cwd of recentProjects) push(cwd);
-    for (const entry of allEntries) push(entry.cwd);
+    for (const cwd of recentProjects) pushHistory(cwd);
+    for (const entry of allEntries) {
+      if (entry.archived) pushHistory(entry.cwd);
+      else push(entry.cwd);
+    }
     for (const space of workspace.worktreeSpaces) { push(space.parentCwd); push(space.path); }
-    const spaces = new Map(workspace.worktreeSpaces.map((space) => [space.path, space]));
     return list.filter((cwd) => !spaces.has(cwd)).flatMap((cwd) =>
       [cwd, ...list.filter((path) => spaces.get(path)?.parentCwd === cwd)]);
   }, [activeCwd, workspace.managedProjects, recentProjects, allEntries, workspace.worktreeSpaces]);
@@ -655,11 +652,12 @@ export function Sidebar() {
         groupEntriesByProject(archivedEntries, {
           sidebarSort: workspace.sidebarSort,
           manualOrder: workspace.manualOrder,
+          projectCwd: (cwd) => resolveTopLevelProjectCwd(cwd, workspace.worktreeSpaces),
         }),
         workspace.sidebarSort,
         workspace.manualProjectOrder,
       ),
-    [archivedEntries, workspace.sidebarSort, workspace.manualOrder, workspace.manualProjectOrder],
+    [archivedEntries, workspace.sidebarSort, workspace.manualOrder, workspace.manualProjectOrder, workspace.worktreeSpaces],
   );
 
   const projectCountMap = useMemo(() => {
@@ -987,17 +985,6 @@ export function Sidebar() {
           ? "平铺列表"
           : "项目";
 
-  const guardText = !guard
-    ? "检查中"
-    : !guard.reachable
-      ? "ClaudeGuard 未运行"
-      : guard.gateOpen && !guard.canLaunch
-        ? "需处理"
-        : guard.gateOpen
-          ? `已放行 · ${guard.exitCountry ?? "--"}`
-          : "闸门关闭";
-  const guardDot = !guard || !guard.reachable ? "bg-muted" : guard.gateOpen && !guard.canLaunch ? "bg-warn" : guard.gateOpen ? "bg-ok" : "bg-danger";
-
   const renderSessionList = (entries: Entry[], scopeKey: string) => {
     const isDraggingThisScope = dragState?.kind === "session" && dragState.scopeKey === scopeKey;
     const displayEntries = isDraggingThisScope
@@ -1151,6 +1138,7 @@ export function Sidebar() {
         </div>
 
         <TaskEntry />
+        <UsageEntry />
         {/* Seamless search row */}
         <div className="group/search flex h-9 items-center rounded-[8px] px-2.5 text-muted transition-colors hover:bg-hover focus-within:bg-hover">
           <IconSearch size={15} className="shrink-0 text-muted transition-colors group-hover/search:text-ink group-focus-within/search:text-ink" />
@@ -2020,16 +2008,8 @@ export function Sidebar() {
 
       {/* Bottom footer */}
       <div className="flex flex-col gap-0.5 border-t border-line px-2 py-2">
-        <ProviderFooterRow guardText={guardEnabled ? guardText : null} guardDot={guardDot} />
-        {(["codex", "antigravity", "pi", "opencode"] as const).map(id => {
-          const status = statuses[id];
-          if ((id === "pi" || id === "opencode") && !status?.installed) return null;
-          return <button key={id} type="button" onClick={() => setSettingsOpen(true, id)} className="flex min-w-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-left sidebar-caption text-muted transition-colors hover:bg-hover hover:text-ink">
-            <HarnessIcon id={id} size={14} />
-            <span>{harnessLabel(id)}</span>
-            <span className="truncate">· {status ? status.installed ? status.version ?? "已安装" : "未安装" : "检测中"}</span>
-          </button>;
-        })}
+        <HarnessUpdateCard />
+        <CustomProviderCompactRow />
         <div className="flex items-center justify-between gap-1">
           <button
             type="button"

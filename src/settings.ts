@@ -1,7 +1,7 @@
 import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typography";
 import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
 import type { RateLimitWindow } from "./chat/types";
-import { isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
+import { BUILTINS, isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -49,6 +49,7 @@ const RECENT_HARNESS_KEY = "claude-helm.recent-harness";
 const HARNESS_CATALOG_KEY = "claude-helm.harness-catalog";
 const ACP_DEFAULTS_KEY = "claude-helm.acp-defaults";
 const ACP_MODEL_THOUGHTS_KEY = "claude-helm.acp-model-thoughts";
+export const DISMISSED_UPDATES_KEY = "claude-helm.dismissed-updates";
 
 export function hasExistingHelmPreferences(): boolean {
   try {
@@ -70,6 +71,41 @@ export interface HarnessCatalogEntry {
 export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>>;
 export type AcpDefaults = Partial<Record<HarnessId, Record<string, string>>>;
 export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>>;
+export type DismissedUpdates = Partial<Record<BuiltinHarnessId, string>>;
+
+function isBuiltinHarnessId(value: unknown): value is BuiltinHarnessId {
+  return typeof value === "string" && BUILTINS.some((h) => h.id === value);
+}
+
+function sanitizeDismissedUpdates(raw: unknown): DismissedUpdates {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const result: DismissedUpdates = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (!isBuiltinHarnessId(key) || typeof value !== "string") continue;
+    const trimmed = value.trim();
+    if (!trimmed) continue;
+    result[key] = trimmed;
+  }
+  return result;
+}
+
+export function loadDismissedUpdates(): DismissedUpdates {
+  try {
+    const raw = localStorage.getItem(DISMISSED_UPDATES_KEY);
+    if (!raw) return {};
+    return sanitizeDismissedUpdates(JSON.parse(raw));
+  } catch {
+    return {};
+  }
+}
+
+export function saveDismissedUpdates(updates: DismissedUpdates): void {
+  try {
+    localStorage.setItem(DISMISSED_UPDATES_KEY, JSON.stringify(sanitizeDismissedUpdates(updates)));
+  } catch {
+    // ignore storage quota / inaccessible storage errors
+  }
+}
 
 export function savedRecentHarness(): HarnessId | null {
   try {

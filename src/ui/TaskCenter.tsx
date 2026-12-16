@@ -8,6 +8,7 @@ import { relativeTime } from "../format";
 import { BUILTINS, harnessLabel } from "../harness";
 import type { TurnFile } from "../review/types";
 import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
+import { projectNameOf as projectName, resolveProjectLocation } from "../sidebar-order";
 import { resolveSessionKey, useReviewStore } from "../review/store";
 import { RouterPanel } from "../router/Panel";
 import { findShellCommand, type ShellTask } from "../chat/shell-tasks";
@@ -137,11 +138,13 @@ export function TaskCenter() {
   const liveTabs = useMemo(() => new Map(Object.values(tabs).map((tab) => [taskKey(tab), tab])), [tabs]);
   const summaries = useMemo(() => new Map(sessions.map((s) => [s.harness + ":" + s.id, s])), [sessions]);
   const all = Object.values(tabs).filter((t) => groupOf(t) || t.chat.shellTasks.some((c) => c.backgrounded));
-  const project = (tab: { cwd: string }) =>
-    workspace.worktreeSpaces.find((s) => s.path === tab.cwd)?.parentCwd ?? tab.cwd;
-  const projectName = (cwd: string) => cwd.split("/").filter(Boolean).at(-1) || cwd;
-  const space = (tab: { cwd: string }) => workspace.worktreeSpaces.find((s) => s.path === tab.cwd);
-  const location = (tab: { cwd: string }) => [projectName(project(tab)), space(tab)?.name].filter(Boolean).join(" / ");
+  const resolve = (cwd: string) => resolveProjectLocation(cwd, workspace.worktreeSpaces);
+  const project = (tab: { cwd: string }) => resolve(tab.cwd).projectCwd;
+  const location = (tab: { cwd: string }) => {
+    const { projectCwd, spaceName } = resolve(tab.cwd);
+    return [projectName(projectCwd), spaceName].filter(Boolean).join(" / ");
+  };
+  const selectedProject = resolve(view.project).projectCwd;
   const title = (tab: TabState) =>
     workspace.sessionAliases[resolveSessionKey(tab)] ||
     tab.title ||
@@ -153,16 +156,16 @@ export function TaskCenter() {
     summaries.get(row.key)?.title ||
     row.title;
   const projects = [...new Set([...all.map(project), ...completed.map(project)])];
-  if (view.project && !projects.includes(view.project)) projects.push(view.project);
+  if (selectedProject && !projects.includes(selectedProject)) projects.push(selectedProject);
   const names = new Map<string, number>();
   for (const cwd of projects) names.set(projectName(cwd), (names.get(projectName(cwd)) ?? 0) + 1);
   const matches = (tab: TabState | CompletedTask, name: string) =>
     (!view.agent || tab.harness === view.agent) &&
-    (!view.project || project(tab) === view.project) &&
+    (!selectedProject || project(tab) === selectedProject) &&
     (name + " " + location(tab) + " " + tab.cwd).toLowerCase().includes(view.query.trim().toLowerCase());
   const filtered = all.filter((tab) => matches(tab, title(tab)));
   const results =
-    view.agent || view.project || view.query.trim()
+    view.agent || selectedProject || view.query.trim()
       ? completed.filter((row) => matches(row, completedTitle(row)))
       : completed;
   const sections = keys.map((key) => ({ key, tabs: sortTasks(filtered, key) }));
@@ -299,7 +302,7 @@ export function TaskCenter() {
             </label>
             <SettingSelect
               filterLabel="筛选项目"
-              value={view.project}
+              value={selectedProject}
               options={[
                 { value: "", label: "全部项目" },
                 ...projects.map((p) => ({
@@ -401,14 +404,14 @@ export function TaskCenter() {
             )}
             {empty && (
               <div className="surface-label flex h-full min-h-48 flex-col items-center justify-center gap-3 text-ink/75">
-                {view.filter === "all" && !view.query && !view.project && !view.agent ? (
+                {view.filter === "all" && !view.query && !selectedProject && !view.agent ? (
                   <IconCheckCircle size={34} className="text-muted" />
                 ) : view.filter === "completed" && !completed.length ? (
                   <IconCheckCircle size={34} className="text-muted" />
                 ) : (
                   <IconSearch size={34} className="text-muted" />
                 )}
-                {view.filter === "all" && !view.query && !view.project && !view.agent
+                {view.filter === "all" && !view.query && !selectedProject && !view.agent
                   ? "当前没有需要处理的任务"
                   : view.filter === "completed" && !completed.length
                     ? "暂无已完成的任务"

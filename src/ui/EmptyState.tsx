@@ -7,7 +7,7 @@ import { t } from "../locale";
 import { AuthCard } from "./AuthCard";
 import { Composer } from "./Composer";
 import { GuardPill, useLeaseRemaining } from "./GuardPill";
-import { HarnessIcon, IconRefresh, IconSidebar } from "./Icons";
+import { IconRefresh, IconSidebar } from "./Icons";
 import { WorkspacePicker, collectKnownProjects } from "./WorkspacePicker";
 import { shortcutLabel } from "./shortcuts";
 import { WelcomeGreeting } from "./WelcomeGreeting";
@@ -18,31 +18,24 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
   const guard = useApp((state) => state.guard);
   const guardEnabled = useApp((state) => state.guardEnabled === true);
   const harnessStatuses = useApp((state) => state.harnessStatuses);
-  const needsHarnessChoice = useApp((state) => state.needsHarnessChoice);
   const detecting = useApp((state) => state.detectingHarnesses);
   const claudeAvailability = useApp((state): "yes" | "no" | "unknown" =>
     state.guardEnabled === true ? "yes"
       : state.guardEnabled === false ? (state.localClaudeBin ? "yes" : state.localClaudeBin === null ? "no" : "unknown")
         : "unknown");
-  const guardMode = useApp((state) => state.guardEnabled === true);
-  const guardCanLaunch = useApp((state) => state.guard?.canLaunch === true);
   const welcomeTab = useApp((state) => state.welcomeTab);
   const recentProjects = useApp((state) => state.recentProjects);
   const managedProjects = useApp((state) => state.workspace.managedProjects);
   const sessions = useApp((state) => state.sessions);
   const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
-  const { setWelcomeCwd, addProject, toggleSidebarCollapsed, setHarness, refreshEnvironments, setSettingsOpen } = useApp.getState();
+  const { setWelcomeCwd, addProject, toggleSidebarCollapsed, refreshEnvironments, setSettingsOpen } = useApp.getState();
   const availability = (id: HarnessId): "yes" | "no" | "unknown" =>
     id === "claude" ? claudeAvailability : harnessStatuses[id] === undefined ? "unknown" : harnessStatuses[id]?.installed ? "yes" : "no";
-  const showChooser = needsHarnessChoice || (isPluginId(welcomeTab.harness) && !harnessStatuses[welcomeTab.harness]?.installed) || availability(welcomeTab.harness) === "no";
   const allUnavailable = HARNESSES.every((item) => availability(item.id) === "no");
-  const stateLabel = (id: HarnessId, state: "yes" | "no" | "unknown") =>
-    state === "no" ? t("statusMissing")
-      : state === "unknown" ? (detecting ? t("statusDetecting") : t("statusUnconfirmed"))
-        : id === "claude" && guardMode && !guardCanLaunch ? t("statusNeedsCheck") : t("statusDetected");
+  const currentUnavailable =
+    (isPluginId(welcomeTab.harness) && harnessStatuses[welcomeTab.harness]?.installed === false) ||
+    availability(welcomeTab.harness) === "no";
   const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy", pi: "pi 和 pi-acp", opencode: "opencode" };
-  const harnessIcon = (id: HarnessId) =>
-    <HarnessIcon id={id} size={14} />;
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(welcomeTab.harness));
 
   const knownProjects = useMemo(
@@ -107,40 +100,10 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
             />
           </div>
 
-          {showChooser && (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5 text-[12px]" role="group" aria-label={t("chooserLabel")}>
-              {HARNESSES.map((item) => {
-                const state = availability(item.id);
-                const active = welcomeTab.harness === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    disabled={state === "no"}
-                    aria-pressed={active}
-                    onClick={() => setHarness(item.id)}
-                    title={state === "no" ? t("missingTitle", undefined, { label: item.label, command: INSTALL_COMMAND[item.id] }) : undefined}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
-                      active ? "border-line-strong bg-active text-ink" : "border-line text-muted hover:bg-hover hover:text-ink"
-                    }`}
-                  >
-                    {harnessIcon(item.id)}
-                    <span>{item.label}</span>
-                    <span className="text-[11px] text-subtle">{stateLabel(item.id, state)}</span>
-                  </button>
-                );
-              })}
-              <button
-                type="button"
-                disabled={detecting}
-                onClick={() => void refreshEnvironments()}
-                className="inline-flex items-center gap-1 rounded-full px-2 py-1 text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
-              >
-                <IconRefresh size={12} className={detecting ? "animate-spin" : ""} />
-                {detecting ? t("rescanning") : t("rescan")}
-              </button>
+          {(allUnavailable || currentUnavailable) && (
+            <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted">
               {HARNESSES.filter((item) => availability(item.id) === "no" && (allUnavailable || item.id === welcomeTab.harness)).map((item) => (
-                <span key={item.id} className="basis-full text-[11.5px] text-muted">
+                <span key={item.id}>
                   {t("installHint", undefined, { label: item.label, command: INSTALL_COMMAND[item.id] })}
                   <button
                     type="button"
@@ -151,6 +114,15 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
                   </button>
                 </span>
               ))}
+              <button
+                type="button"
+                disabled={detecting}
+                onClick={() => void refreshEnvironments()}
+                className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
+              >
+                <IconRefresh size={11} className={detecting ? "animate-spin" : ""} />
+                {detecting ? t("rescanning") : t("rescan")}
+              </button>
             </div>
           )}
 
