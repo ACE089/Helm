@@ -1800,6 +1800,50 @@ fn combined_sync_output(res: &GitOutput, fallback: &str) -> String {
     fallback.to_string()
 }
 
+/// One-line pull result: git's own output lists every changed file, which is
+/// unbounded and unreadable in a toast.
+fn pull_success_summary(stdout: &str) -> String {
+    let stat = stdout.lines().rev().find(|line| {
+        let line = line.trim_start();
+        line.starts_with(|c: char| c.is_ascii_digit())
+            && (line.contains(" files changed") || line.contains(" file changed"))
+    });
+    let Some(stat) = stat else {
+        return if stdout.contains("Already up to date") {
+            "已是最新".into()
+        } else {
+            "拉取成功".into()
+        };
+    };
+    let count = |key: &str| {
+        stat.split(',')
+            .find(|part| part.contains(key))
+            .and_then(|part| part.split_whitespace().next())
+            .unwrap_or("0")
+    };
+    format!(
+        "拉取成功 · {} 个文件变更，+{} −{}",
+        count("changed"),
+        count("insertion"),
+        count("deletion")
+    )
+}
+
+/// Drop the fetched-ref list git prints before the actual pull error.
+fn pull_error(res: &GitOutput) -> String {
+    let text = non_empty_error(res, "Pull 失败");
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.iter().any(|line| line.starts_with("From ")) {
+        if let Some(start) = lines
+            .iter()
+            .position(|line| line.starts_with("error:") || line.starts_with("fatal:"))
+        {
+            return lines[start..].join("\n");
+        }
+    }
+    text
+}
+
 pub async fn perform_git_sync(
     git_bin: &Path,
     cwd: &Path,
@@ -1847,11 +1891,12 @@ pub async fn perform_git_sync(
                 };
                 return Ok(GitSyncResult { ok: false, output: output.into() });
             }
-            let fallback = if ok { "Pull 完成" } else { "Pull 失败" };
-            Ok(GitSyncResult {
-                ok,
-                output: combined_sync_output(&res, fallback),
-            })
+            let output = if ok {
+                pull_success_summary(&res.stdout_lossy())
+            } else {
+                pull_error(&res)
+            };
+            Ok(GitSyncResult { ok, output })
         }
         "push" => {
             let push_res = run_git(git_bin, &repo_abs_path, &["push"], GIT_SYNC_TIMEOUT).await;
@@ -2356,6 +2401,29 @@ index 111..222 100644
             .unwrap();
         assert!(pull_res.ok, "{}", pull_res.output);
         assert_eq!(fs::read_to_string(local2.join("a.txt")).unwrap(), "v2\n");
+        assert_eq!(pull_res.output, "拉取成功 · 1 个文件变更，+1 −1");
+
+        // A large pull still reports a single line.
+        for i in 0..300 {
+            fs::write(local1.join(format!("f{i}.txt")), "x\n").unwrap();
+        }
+        git_sync_cmd(&local1, &["add", "-A"]);
+        git_sync_cmd(&local1, &["commit", "-m", "many"]);
+        git_sync_cmd(&local1, &["push"]);
+        let large = perform_git_sync(&git_bin, &root.path, "local2", "pull").await.unwrap();
+        assert!(large.ok, "{}", large.output);
+        assert_eq!(large.output, "拉取成功 · 300 个文件变更，+300 −0");
+
+        // A blocked pull leads with the reason, not the fetched refs.
+        fs::write(local1.join("new.txt"), "remote\n").unwrap();
+        git_sync_cmd(&local1, &["add", "-A"]);
+        git_sync_cmd(&local1, &["commit", "-m", "new"]);
+        git_sync_cmd(&local1, &["push"]);
+        fs::write(local2.join("new.txt"), "untracked\n").unwrap();
+        let blocked = perform_git_sync(&git_bin, &root.path, "local2", "pull").await.unwrap();
+        assert!(!blocked.ok);
+        assert!(blocked.output.starts_with("error:"), "{}", blocked.output);
+        assert!(blocked.output.contains("new.txt"), "{}", blocked.output);
     }
 
     #[tokio::test]

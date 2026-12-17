@@ -3501,7 +3501,7 @@ ${">>>>>>> incoming"}
         repo.behind = 0;
         return {
           ok: true,
-          output: pulled > 0 ? `Fast-forward (${pulled} commit${pulled > 1 ? "s" : ""})` : "Already up to date.",
+          output: pulled > 0 ? "拉取成功 · 3 个文件变更，+42 −7" : "已是最新",
         };
       }
       const pushed = repo.ahead;

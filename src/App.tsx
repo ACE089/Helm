@@ -264,7 +264,7 @@ export default function App() {
           aria-live="polite"
           onClick={() => dismissToast()}
           title="点击关闭"
-          className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-2 rounded-full px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
+          className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-2 rounded-2xl px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
         >
           {toast.level === "error" ? (
             <IconAlertCircle size={14} className="shrink-0 text-danger" />
@@ -273,7 +273,7 @@ export default function App() {
           ) : (
             <IconCheckCircle size={14} className="shrink-0 text-ok" />
           )}
-          <span className="min-w-0 text-left">{toast.text}</span>
+          <span className="line-clamp-4 min-w-0 text-left [overflow-wrap:anywhere]">{toast.text}</span>
         </button>
       )}
     </div>
