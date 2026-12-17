@@ -472,7 +472,7 @@ describe("ACP usage and commands", () => {
     useApp.setState({ harnessUsage: { antigravity: { ...cached, fetchedAtMs: Date.now() - 61_000 } } });
     await useApp.getState().refreshHarnessUsage("antigravity");
     expect(usage).toHaveBeenCalledTimes(2);
-    await useApp.getState().refreshHarnessUsage("antigravity", true);
+    await useApp.getState().refreshHarnessUsage("antigravity", "force");
     expect(usage).toHaveBeenCalledTimes(3);
     usage.mockRestore();
   });

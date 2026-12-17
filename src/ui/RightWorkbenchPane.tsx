@@ -9,6 +9,7 @@ import {
   IconChevronRight,
   IconFile,
   IconGitGraph,
+  IconList,
   IconMaximize,
   IconMinimize,
   IconPanelRight,
@@ -21,6 +22,7 @@ import {
   IconTerminal,
   IconX,
 } from "./Icons";
+import { BackgroundTasksPane } from "./BackgroundTasksPane";
 import { FilesPane } from "./FilesPane";
 import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
@@ -85,6 +87,8 @@ function tabIcon(kind: RightWorkbenchTab["kind"]) {
       return <IconFile size={13} className="shrink-0 opacity-80" />;
     case "subagents":
       return <IconSubagent size={13} className="shrink-0 opacity-80" />;
+    case "tasks":
+      return <IconList size={13} className="shrink-0 opacity-80" />;
     case "terminal":
       return <IconTerminal size={13} className="shrink-0 opacity-80" />;
     case "launcher":
@@ -452,6 +456,8 @@ export function RightWorkbenchPane({
             onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
           />
         )
+      ) : activeTab?.kind === "tasks" ? (
+        <BackgroundTasksPane tab={tab} taskId={activeTab.shellTask?.id} threadId={activeTab.shellTask?.threadId} />
       ) : activeTab?.kind === "terminal" ? (
         <Suspense fallback={null}>
           <TerminalPane mainId={tab.id} tabId={activeTab.id} cwd={tab.cwd} />

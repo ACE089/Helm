@@ -2,13 +2,20 @@ import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { reduceAcpEvent } from "./acp-reducer";
 import { normalizeQuestions } from "./questions";
-import { isTerminalTaskStatus, reduceShellTasks, removeShellTask } from "./shell-tasks";
+import { findShellCommand, isTerminalTaskStatus, recordFinishedTask, reduceShellTasks, removeShellTask, shellTaskName, shellTaskOutcome } from "./shell-tasks";
 import { extractChildSessionId, mergeDiscoveredSubagents, settleRunningSubagents, upsertSubagent } from "./subagents";
 import type { Block, ChatState, ContextUsage, Item, LocalAction, RateLimitWindow, SessionUsage, SubagentEntry, UserImage } from "./types";
 
 export type ChatEvent = SessionEvent | LocalAction;
 
-const HIDDEN_USER_PREFIXES = ["<local-command", "<system-reminder", "<command-"];
+const COMPACT_SUMMARY_PREFIX =
+  "This session is being continued from a previous conversation that ran out of context.";
+const HIDDEN_USER_PREFIXES = [
+  "<local-command",
+  "<system-reminder",
+  "<command-",
+  COMPACT_SUMMARY_PREFIX,
+];
 export const INTERRUPTED_TURN_LABEL = "用户已取消执行";
 const INTERRUPTED_USER_MARKER_RE = /^\[Request interrupted by user(?:\b[^\]]*)?\]$/i;
 const INTERRUPTED_TERMINAL_REASONS = new Set([
@@ -99,6 +106,25 @@ export function toUiMode(permissionMode: unknown): UiMode {
 }
 
 export function reduceChat(state: ChatState, event: ChatEvent, now: number): ChatState {
+  const next = reduceEvent(state, event, now);
+  if (next.shellTasks === state.shellTasks || event.kind === "local_history") return next;
+  return keepFinishedTasks(state, next, event, now);
+}
+
+/** Commands leave the running list in many ways; all of them end up in the finished list here. */
+function keepFinishedTasks(previous: ChatState, next: ChatState, event: ChatEvent, now: number): ChatState {
+  let finished = next.finishedShellTasks;
+  for (const task of previous.shellTasks) {
+    if (!task.backgrounded || next.shellTasks.some((entry) => entry.id === task.id)) continue;
+    if (finished?.some((entry) => entry.id === task.id)) continue;
+    const status = event.kind === "cli" ? (event.value.patch as { status?: unknown } | undefined)?.status
+      : event.kind === "acp_update" ? (event.update as { status?: unknown }).status : "stopped";
+    finished = recordFinishedTask(finished, { ...task, outcome: shellTaskOutcome(status), endedAt: now });
+  }
+  return finished === next.finishedShellTasks ? next : { ...next, finishedShellTasks: finished };
+}
+
+function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState {
   switch (event.kind) {
     case "acp_ready":
     case "acp_update":
@@ -340,6 +366,8 @@ function reduceStreamEvent(state: ChatState, event: StreamEvent, now: number): C
   switch (event.type) {
     case "message_start": {
       const messageId = event.message?.id ?? "";
+      const progressNotes = writesProgressNotes(event.message?.model);
+      if (progressNotes !== (state.progressNotes === true)) state = { ...state, progressNotes };
       const nextUsage = extractContextUsage(
         event.message?.usage,
         typeof event.message?.model === "string" ? event.message.model : state.model,
@@ -356,13 +384,13 @@ function reduceStreamEvent(state: ChatState, event: StreamEvent, now: number): C
       return nextUsage !== state.contextUsage ? { ...state, contextUsage: nextUsage } : state;
     }
     case "content_block_start": {
-      const block = blockFromContent(event.content_block ?? {}, now);
+      const block = blockFromContent(event.content_block ?? {}, now, state.progressNotes === true);
       const next = updateStreamedMessage(state, (item) => ({ ...item, blocks: setBlock(item.blocks, event.index ?? 0, block) }));
       return syncClaudeAgentBlocks(next, [block], now);
     }
     case "content_block_delta": {
       const at = event.index ?? 0;
-      return updateStreamedMessage(state, (item) => ({ ...item, blocks: patchBlock(item.blocks, at, event.delta ?? {}) }));
+      return updateStreamedMessage(state, (item) => ({ ...item, blocks: patchBlock(item.blocks, at, event.delta ?? {}, state.progressNotes === true) }));
     }
     case "content_block_stop": {
       const at = event.index ?? 0;
@@ -396,7 +424,7 @@ function reduceAssistant(state: ChatState, message: Record<string, unknown>, now
   };
   const parentId = message.parent_tool_use_id;
   if (typeof parentId === "string") {
-    const updated = reduceSubagentAssistant(state, parentId, body?.content);
+    const updated = reduceSubagentAssistant(state, parentId, body?.content, body?.model);
     return reduceClaudeSubagentLiveMessage(updated, parentId, message, now);
   }
   if (message.isSidechain === true) return state;
@@ -429,7 +457,7 @@ function reduceAssistant(state: ChatState, message: Record<string, unknown>, now
         ? syncClaudeAgentBlocks(nextState, updatedItem.blocks, subagentTs)
         : nextState;
     }
-    const mappedBlocks = mapContent(body.content, now);
+    const mappedBlocks = mapContent(body.content, now, body.model);
     const nextState = replaceItem(baseState, index, (item) => ({
       ...item,
       blocks: [...(item.kind === "assistant" ? item.blocks : []), ...mappedBlocks],
@@ -438,7 +466,7 @@ function reduceAssistant(state: ChatState, message: Record<string, unknown>, now
     }));
     return syncClaudeAgentBlocks(nextState, mappedBlocks, subagentTs);
   }
-  const mappedBlocks = mapContent(body.content, now);
+  const mappedBlocks = mapContent(body.content, now, body.model);
   const nextState = appendItem(baseState, (id) => ({
     kind: "assistant",
     id,
@@ -655,13 +683,28 @@ function reduceUser(state: ChatState, message: Record<string, unknown>, now?: nu
       /<status>\s*([\w-]+)\s*<\/status>/.exec(text)?.[1],
       /<summary>([^<]*)<\/summary>/.exec(text)?.[1],
       typeof message.uuid === "string" ? message.uuid : undefined,
+      now,
+      /<tool-use-id>\s*([^<]+)\s*<\/tool-use-id>/.exec(text)?.[1].trim(),
+      /<output-file>\s*([^<]+)\s*<\/output-file>/.exec(text)?.[1].trim(),
     );
   }
-  if (message.isMeta === true) return state;
+  if (
+    message.isMeta === true ||
+    message.isCompactSummary === true ||
+    message.isVisibleInTranscriptOnly === true
+  ) {
+    return state;
+  }
   if (message.isSynthetic === true) {
     const { text } = extractUserPayload(message);
-    // Claude's live stream uses isSynthetic for skill content stored as isMeta in history.
-    if (text.trimStart().startsWith("Base directory for this skill:")) return state;
+    const trimmedStart = text.trimStart();
+    // Claude's live stream uses isSynthetic for skill content and compaction summaries.
+    if (
+      trimmedStart.startsWith("Base directory for this skill:") ||
+      trimmedStart.startsWith(COMPACT_SUMMARY_PREFIX)
+    ) {
+      return state;
+    }
   }
 
   const uuid = typeof message.uuid === "string" ? message.uuid : undefined;
@@ -935,9 +978,9 @@ const RATE_LIMIT_LABELS: Record<string, string> = {
   overage: "超额用量",
 };
 
-function normalizeUsedPercent(raw: unknown): number | null {
+function normalizeUsedPercent(raw: unknown, scale = 1): number | null {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
-  const pct = raw <= 1 ? raw * 100 : raw;
+  const pct = raw * scale;
   return Math.max(0, Math.min(100, Math.round(pct * 10) / 10));
 }
 
@@ -958,7 +1001,8 @@ export function parseRateLimitEvent(message: Record<string, unknown>, now: numbe
     const usedPercent =
       normalizeUsedPercent(info.used_percentage) ??
       normalizeUsedPercent(info.usedPercentage) ??
-      normalizeUsedPercent(info.utilization);
+      // Only `utilization` is a 0-1 fraction here; 1 in the percentage fields means 1%.
+      normalizeUsedPercent(info.utilization, 100);
     if (usedPercent === null) return;
     const resetsAtMs = normalizeResetMs(info.resets_at ?? info.resetsAt);
     const status = typeof info.status === "string" ? info.status : undefined;
@@ -998,6 +1042,9 @@ function reduceSystem(state: ChatState, message: Record<string, unknown>, now: n
       typeof message.status === "string" ? message.status : undefined,
       typeof message.summary === "string" ? message.summary : undefined,
       typeof message.uuid === "string" ? message.uuid : undefined,
+      now,
+      typeof message.tool_use_id === "string" ? message.tool_use_id : undefined,
+      typeof message.output_file === "string" ? message.output_file : undefined,
     );
   }
   if (message.subtype === "init") {
@@ -1033,7 +1080,21 @@ function addTaskNotice(
   status?: string,
   summary?: string,
   uuid?: string,
+  now?: number,
+  toolUseId?: string,
+  outputFile?: string,
 ): ChatState {
+  // Subagents send the same notification; only shell commands have something to open here.
+  const command = findShellCommand(state.items, toolUseId);
+  const shell = state.shellTasks.find((entry) => entry.id === taskId) ??
+    state.finishedShellTasks?.find((entry) => entry.id === taskId) ??
+    (taskId && command ? { id: taskId, toolUseId, command, startedAt: 0, backgrounded: true } : undefined);
+  if (shell && isTerminalTaskStatus(status)) {
+    state = { ...state, finishedShellTasks: recordFinishedTask(state.finishedShellTasks, {
+      ...shell, outcome: shellTaskOutcome(status), outputFile, ...(shell.startedAt ? { endedAt: now } : {}),
+    }) };
+  }
+  const task = shell && { id: shell.id, name: shellTaskName(shell) };
   if (isTerminalTaskStatus(status)) {
     const shellTasks = removeShellTask(state.shellTasks, taskId);
     if (shellTasks !== state.shellTasks) state = { ...state, shellTasks };
@@ -1067,7 +1128,7 @@ function addTaskNotice(
         : state;
     }
   }
-  return appendItem(state, (id) => ({ kind: "notice", id: key ?? id, text, level, taskNotification: true }));
+  return appendItem(state, (id) => ({ kind: "notice", id: key ?? id, text, level, taskNotification: true, ...(task ? { task } : {}) }));
 }
 
 function appendItem(state: ChatState, build: (id: string) => Item): ChatState {
@@ -1104,11 +1165,23 @@ function updateStreamedMessage(state: ChatState, update: (item: Extract<Item, { 
   return replaceItem(state, index, (item) => (item.kind === "assistant" ? update(item) : item));
 }
 
-function blockFromContent(content: Record<string, unknown>, now: number): Block {
+// These models return the notes they write between tool calls as `thinking` blocks, and the
+// CLI asks for those notes only (`display: "updates"`), leaving real reasoning empty. Other
+// models behind the same CLI put raw reasoning there, so the model decides, not the text.
+const PROGRESS_NOTE_MODEL = /claude-(?:(?:fable|mythos)-[5-9]|(?:opus|sonnet)-(?:5-[5-9]|[6-9]))/i;
+
+function writesProgressNotes(model: unknown): boolean {
+  return typeof model === "string" && PROGRESS_NOTE_MODEL.test(model);
+}
+
+function blockFromContent(content: Record<string, unknown>, now: number, progressNotes: boolean): Block {
   switch (content.type) {
     case "text":
       return { kind: "text", text: String(content.text ?? "") };
     case "thinking":
+      if (progressNotes && String(content.thinking ?? "").trim()) {
+        return { kind: "text", text: String(content.thinking) };
+      }
       return { kind: "thinking", text: String(content.thinking ?? ""), done: false, startedAt: now };
     case "tool_use":
       return {
@@ -1125,7 +1198,7 @@ function blockFromContent(content: Record<string, unknown>, now: number): Block 
   }
 }
 
-function mapContent(content: Record<string, unknown>[], now: number): Block[] {
+function mapContent(content: Record<string, unknown>[], now: number, model: unknown): Block[] {
   const blocks: Block[] = [];
   for (const entry of content) {
     if (entry.type === "tool_use") {
@@ -1139,7 +1212,9 @@ function mapContent(content: Record<string, unknown>[], now: number): Block[] {
         childCount: 0,
       });
     } else if (entry.type === "thinking") {
-      blocks.push({ kind: "thinking", text: String(entry.thinking ?? ""), done: true, startedAt: now });
+      if (writesProgressNotes(model) && String(entry.thinking ?? "").trim()) {
+        blocks.push({ kind: "text", text: String(entry.thinking) });
+      } else blocks.push({ kind: "thinking", text: String(entry.thinking ?? ""), done: true, startedAt: now });
     } else if (entry.type === "text") {
       blocks.push({ kind: "text", text: String(entry.text ?? "") });
     } else {
@@ -1177,14 +1252,15 @@ function setBlock(blocks: Block[], index: number, block: Block): Block[] {
   return next;
 }
 
-function patchBlock(blocks: Block[], index: number, delta: Record<string, unknown>): Block[] {
+function patchBlock(blocks: Block[], index: number, delta: Record<string, unknown>, progressNotes: boolean): Block[] {
   const block = blocks[index];
   if (!block) return blocks;
   if (block.kind === "text" && delta.type === "text_delta") {
     return setBlock(blocks, index, { ...block, text: block.text + String(delta.text ?? "") });
   }
-  if (block.kind === "thinking" && delta.type === "thinking_delta") {
-    return setBlock(blocks, index, { ...block, text: block.text + String(delta.thinking ?? "") });
+  if (delta.type === "thinking_delta" && (block.kind === "thinking" || (progressNotes && block.kind === "text"))) {
+    const text = block.text + String(delta.thinking ?? "");
+    return setBlock(blocks, index, progressNotes && text.trim() ? { kind: "text", text } : { ...block, text });
   }
   if (block.kind === "tool" && delta.type === "input_json_delta") {
     return setBlock(blocks, index, { ...block, inputJson: block.inputJson + String(delta.partial_json ?? "") });
@@ -1299,7 +1375,9 @@ function reduceSubagentAssistant(
   state: ChatState,
   parentId: string,
   content: Record<string, unknown>[] | undefined,
+  model: unknown,
 ): ChatState {
+  const progressNotes = writesProgressNotes(model);
   return updateTool(state, parentId, (tool) => {
     let log = tool.subagentLog ?? [];
     if (Array.isArray(content)) {
@@ -1333,16 +1411,14 @@ function reduceSubagentAssistant(
           } else {
             log = pushSubagentEntry(log, call);
           }
-        } else if (entry.type === "text") {
-          const text = String(entry.text ?? "").trim();
+        } else if (entry.type === "text" || (progressNotes && entry.type === "thinking")) {
+          const text = String((entry.type === "text" ? entry.text : entry.thinking) ?? "").trim();
           if (!text) continue;
-          const tailStart = Math.max(0, log.length - 6);
-          const alreadyStreamed = log
-            .slice(tailStart)
-            .some((item) => item.kind === "text" && item.text.trim() === text);
-          if (!alreadyStreamed) {
-            log = pushSubagentEntry(log, { kind: "text", text });
-          }
+          // Streamed subagent deltas carry no model, so a note can already sit in the log as thinking.
+          const at = log.findIndex((item, i) => i >= log.length - 6 &&
+            (item.kind === "text" || item.kind === entry.type) && item.text.trim() === text);
+          if (at < 0) log = pushSubagentEntry(log, { kind: "text", text });
+          else if (log[at].kind !== "text") log = log.map((item, i) => i === at ? { kind: "text", text } : item);
         }
       }
     }

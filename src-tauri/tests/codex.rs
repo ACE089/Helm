@@ -131,6 +131,7 @@ fn mock() -> AcpLaunch {
 #[tokio::test]
 async fn chat_approval_image_usage_and_cancel() {
     let (manager, mut rx) = client();
+    assert!(manager.query_codex_usage().await.is_none());
     manager.start(args(), &mock()).await.unwrap();
     assert!(matches!(
         event(&mut rx).await,
@@ -139,6 +140,8 @@ async fn chat_approval_image_usage_and_cancel() {
             ..
         }
     ));
+    let quota = manager.query_codex_usage().await.expect("a running session answers");
+    assert!((quota.groups[0].buckets[0].remaining_fraction - 0.66).abs() < 1e-9);
     manager
         .set_config("main", "thought_level", "ultra")
         .await

@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import type { TabState } from "../app-store";
 import { useApp } from "../app-store";
 import type { PermissionDecision, QuestionField, QuestionResponse, QuestionValue } from "../bridge/types";
@@ -6,7 +6,7 @@ import type { ChatState, PermissionRequest } from "../chat/types";
 import { questionValue, validQuestionValue } from "../chat/questions";
 import { harnessLabel } from "../harness";
 import { diffCounts, lineDiff } from "../chat/tool-summary";
-import { IconCheck, IconChevronDown, IconShieldQuestion, IconX } from "./Icons";
+import { HarnessIcon, IconCheck, IconChevronDown, IconShieldQuestion, IconX } from "./Icons";
 import { Markdown } from "./Markdown";
 import { SimpleDiffPre } from "./SimpleDiffPre";
 import { isImeComposing } from "./ime";
@@ -180,9 +180,15 @@ function Frame({
   agentId,
   decisionReason,
   focus = true,
+  icon = <IconShieldQuestion size={15} className="shrink-0 text-warn" />,
+  aside,
+  onKeyDown,
   children,
 }: {
   title: ReactNode;
+  icon?: ReactNode;
+  aside?: ReactNode;
+  onKeyDown?: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
   agentId?: string | null;
   decisionReason?: unknown;
   focus?: boolean;
@@ -197,16 +203,18 @@ function Frame({
     <div
       ref={ref}
       tabIndex={-1}
-      className="helm-card mb-2.5 flex min-w-0 flex-col gap-3 rounded-[14px] bg-surface-elevated p-4 shadow-[var(--popover-shadow)] outline-none"
+      onKeyDown={onKeyDown}
+      className="helm-card relative z-10 mb-2.5 flex min-w-0 flex-col gap-3 rounded-[14px] bg-surface-elevated p-4 shadow-[var(--popover-shadow)] outline-none"
     >
-      <div className="flex flex-wrap items-center gap-2 font-mono text-ui-sm font-medium text-warn">
-        <IconShieldQuestion size={14} />
+      <div className="flex flex-wrap items-center gap-2 text-ui font-medium text-ink">
+        {icon}
         <span>{title}</span>
         {agentId && (
           <span className="rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 text-code-sm font-normal text-blue">
             子 Agent · {agentId}
           </span>
         )}
+        {aside && <span className="ml-auto">{aside}</span>}
       </div>
       {formattedReason && (
         <div className="rounded-[9px] border border-line bg-surface px-3 py-1.5 text-ui-sm leading-[1.5] text-muted">
@@ -346,7 +354,15 @@ function DiffPreview({ oldText, newText, file }: { oldText: string; newText: str
 function QuestionDock({ request, tabId, threadId, harness, idle=false }: { request: PermissionRequest; tabId: string; threadId?: string; harness: ChatState["harness"]; idle?: boolean }) {
   const question = request.question!;
   const fields = question.fields;
-  const codex = question.source === "codex";
+  // ACP forms are short settings shown together; Claude and Codex ask one question at a time.
+  const paged = question.source !== "acp";
+  const root = useRef<HTMLDivElement>(null);
+  // Taking the focus mid-sentence would turn the next keystrokes into an answer.
+  const [typing] = useState(() => {
+    const active = document.activeElement as HTMLElement | null;
+    if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return active.value !== "";
+    return Boolean(active?.isContentEditable && active.textContent?.trim());
+  });
   const optional = !question.blocking;
   const [values, setValues] = useState<Record<string, QuestionValue>>(() => Object.fromEntries(fields
     .filter(field => field.default !== undefined).map(field => [field.id, field.default!])));
@@ -371,70 +387,158 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
     setSubmitting(true);
     void useApp.getState().answerQuestion(tabId, request.requestId, response, threadId).finally(() => setSubmitting(false));
   };
-  const toggle = (field: QuestionField, index: number) => {
-    setTouched(current => new Set(current).add(field.id));
-    setSelected(current => {
-      const picked = own(current, field.id) ?? [];
-      return { ...current, [field.id]: picked.includes(index) ? picked.filter(item => item !== index)
+  const current = paged ? fields[page] : undefined;
+  const last = !current || page >= fields.length - 1;
+  const ready = current && !last ? validQuestionValue(current, answerFor(current), question.source) : complete;
+  const submit = () => send({ action: "accept",
+    content: Object.fromEntries(fields.flatMap(field => { const value = answerFor(field); return value === undefined ? [] : [[field.id, value]]; })) });
+  const advance = () => {
+    if (!ready || submitting) return;
+    if (last) submit();
+    else setPage(value => value + 1);
+  };
+  const pick = (field: QuestionField, index: number) => {
+    setTouched(touchedNow => new Set(touchedNow).add(field.id));
+    setSelected(record => {
+      const picked = own(record, field.id) ?? [];
+      return { ...record, [field.id]: picked.includes(index) ? picked.filter(item => item !== index)
         : field.type === "array" ? [...picked, index] : [index] };
     });
   };
-  const title = optional ? <button type="button" aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}
-    className="flex items-center gap-1 text-warn"><IconChevronDown size={13} className={collapsed ? "-rotate-90 transition-transform" : "transition-transform"} />
-    <span>{harnessLabel(harness)} 提问 · 可稍后回答</span></button> : `${harnessLabel(harness)} 等待你的回答`;
+  // The next question replaces the focused option, so keep the keyboard inside the card.
+  useEffect(() => {
+    if (page > 0) root.current?.parentElement?.focus();
+  }, [page]);
+
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || isImeComposing(event) || event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target as HTMLElement;
+    if (event.key === "Enter" && !target.closest("[data-action]")) {
+      event.preventDefault();
+      // A form can arrive already filled in; sending it takes a deliberate step into the card.
+      if (question.source !== "acp" || target !== event.currentTarget) advance();
+      return;
+    }
+    if (target.tagName === "INPUT") return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      const options = [...root.current?.querySelectorAll<HTMLElement>("[data-option]") ?? []];
+      if (!options.length) return;
+      event.preventDefault();
+      const at = options.indexOf(target);
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      options[at < 0 ? (step > 0 ? 0 : options.length - 1) : (at + step + options.length) % options.length].focus();
+    } else if (current && /^[1-9]$/.test(event.key)) {
+      const index = Number(event.key) - 1;
+      if (index < current.options.length) {
+        event.preventDefault();
+        pick(current, index);
+      }
+    }
+  };
+
+  const title = optional ? <button type="button" data-action aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}
+    className="flex items-center gap-1 text-ink">
+    <span>{harnessLabel(harness)} 有个问题，可稍后回答</span>
+    <IconChevronDown size={13} className={`text-muted transition-transform ${collapsed ? "-rotate-90" : ""}`} /></button>
+    : `${harnessLabel(harness)} 想确认一下`;
+
   const renderField = (field: QuestionField) => {
     const picked = own(selected, field.id) ?? [];
-    return <div key={field.id} className="flex flex-col gap-2">
-      <div className="text-ui font-medium text-ink whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{field.question}{!field.required && "（可选）"}</div>
-      {field.description && <div className="text-ui text-muted whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{field.description}</div>}
-      {field.options.length > 0 && <div className="flex flex-wrap gap-2">
-        {field.options.map((option, index) => <Chip key={index} active={picked.includes(index)} long title={option.description}
-          onClick={() => toggle(field, index)}>{option.label}</Chip>)}
-        {field.isOther && <Chip active={picked.includes(-1)} long onClick={() => toggle(field, -1)}>其他</Chip>}
+    const multiple = field.type === "array";
+    const free = !field.options.length && field.type !== "boolean" && (!multiple || field.isOther);
+    return <div key={field.id} className="flex flex-col gap-2.5">
+      <div>
+        <div className="text-prose !leading-[1.5] text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{field.question}
+          {(multiple || !field.required) && <span className="ml-1.5 text-ui-sm text-subtle">{[multiple && "可多选", !field.required && "可选"].filter(Boolean).join(" · ")}</span>}</div>
+        {field.description && <div className="mt-1 text-ui-sm text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">{field.description}</div>}
+      </div>
+      {field.options.length > 0 && <div role={multiple ? "group" : "radiogroup"} aria-label={field.question} className="flex flex-col gap-1">
+        {field.options.map((option, index) => <OptionRow key={index} active={picked.includes(index)} multiple={multiple}
+          label={option.label} description={option.description} hint={paged && index < 9 ? index + 1 : undefined}
+          onClick={() => pick(field, index)} />)}
+        {field.isOther && <label className={optionRowClass(picked.includes(-1))}>
+          <OptionMark active={picked.includes(-1)} multiple={multiple} />
+          <input type={field.isSecret ? "password" : "text"} data-option autoComplete="off" aria-label={`${field.question}：其他回答`}
+            value={own(other, field.id) ?? ""} placeholder="其他，直接输入…"
+            onChange={event => {
+              const value = event.currentTarget.value;
+              setOther(record => ({ ...record, [field.id]: value }));
+              // Typing chooses this row; clearing the text gives the choice back.
+              if (Boolean(value.trim()) !== picked.includes(-1)) pick(field, -1);
+            }}
+            onFocus={() => {
+              if (own(other, field.id)?.trim() && !picked.includes(-1)) pick(field, -1);
+            }}
+            className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle" />
+        </label>}
       </div>}
-      {field.type === "boolean" && <div className="flex flex-wrap gap-2">{[true, false].map(value =>
-        <Chip key={String(value)} active={own(values, field.id) === value} onClick={() => setValues(current => {
-          if (!field.required && own(current, field.id) === value) {
-            const next = { ...current };
-            delete next[field.id];
-            return next;
-          }
-          return { ...current, [field.id]: value };
-        })}>{value ? "是" : "否"}</Chip>)}</div>}
-      {((!field.options.length && field.type !== "boolean" && (field.type !== "array" || field.isOther)) || picked.includes(-1)) &&
-        <input type={field.isSecret ? "password" : field.type === "number" || field.type === "integer" ? "number" : "text"}
-          aria-label={field.question} autoComplete="off"
-          value={picked.includes(-1) ? own(other, field.id) ?? "" : String(own(values, field.id) ?? "")}
-          onChange={event => {
-            const value = event.currentTarget.value;
-            if (picked.includes(-1)) setOther(current => ({ ...current, [field.id]: value }));
-            else setValues(current => ({ ...current, [field.id]: value }));
-          }}
-          placeholder={field.isSecret ? "输入密钥（不会显示）" : "输入你的回答"}
-          className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong" />}
+      {field.type === "boolean" && <div role="radiogroup" aria-label={field.question} className="flex flex-col gap-1">{[true, false].map(value =>
+        <OptionRow key={String(value)} active={own(values, field.id) === value} multiple={false} label={value ? "是" : "否"}
+          onClick={() => setValues(record => {
+            if (!field.required && own(record, field.id) === value) {
+              const next = { ...record };
+              delete next[field.id];
+              return next;
+            }
+            return { ...record, [field.id]: value };
+          })} />)}</div>}
+      {free && <input type={field.isSecret ? "password" : field.type === "number" || field.type === "integer" ? "number" : "text"}
+        aria-label={field.question} autoComplete="off" value={String(own(values, field.id) ?? "")}
+        onChange={event => {
+          const value = event.currentTarget.value;
+          setValues(record => ({ ...record, [field.id]: value }));
+        }}
+        placeholder={field.isSecret ? "输入密钥（不会显示）" : "输入你的回答"}
+        className="rounded-[10px] border border-line-default bg-canvas px-3 py-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong" />}
     </div>;
   };
-  return <Frame title={title} agentId={request.agentId} decisionReason={request.decisionReason} focus={!optional}>
-    {!(optional && collapsed) && <>
-      <div className="max-h-[min(42vh,360px)] overflow-y-auto">
-        {question.message && <div className="mb-3 text-ui text-muted whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{question.message}</div>}
-        {codex ? fields[page] && <div className="flex flex-col gap-2"><div className="text-code-sm text-subtle">{page + 1} / {fields.length}</div>{renderField(fields[page])}</div>
-          : <div className="flex flex-col gap-3">{fields.map(renderField)}</div>}
+
+  const quiet = "rounded-[9px] px-3 py-1.5 text-ui text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50";
+  return <Frame title={title} icon={<HarnessIcon id={harness} size={15} className="shrink-0" />} agentId={request.agentId}
+    decisionReason={request.decisionReason} focus={!optional && !typing} onKeyDown={onKeyDown}
+    aside={paged && fields.length > 1 && <span className="text-ui-sm font-normal tabular-nums text-muted">{page + 1} / {fields.length}</span>}>
+    {!(optional && collapsed) && <div ref={root} className="contents">
+      <div className="-mx-1 max-h-[min(46vh,420px)] overflow-y-auto px-1">
+        {question.message && <div className="mb-3 text-ui text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">{question.message}</div>}
+        {paged ? current && renderField(current) : <div className="flex flex-col gap-4">{fields.map(renderField)}</div>}
       </div>
-      <div className="flex justify-end gap-2">
+      <div className="flex items-center justify-end gap-1.5" data-action>
         <button type="button" disabled={submitting} onClick={() => send({ action: question.source === "acp" ? "decline" : "cancel" })}
-          className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50">{question.source === "acp" ? "拒绝" : "跳过"}</button>
-        {question.source === "acp" && <button type="button" disabled={submitting} onClick={() => send({ action: "cancel" })}
-          className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50">取消</button>}
-        {codex && page > 0 && <button type="button" onClick={() => setPage(value => value - 1)} className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink">上一题</button>}
-        {codex && page < fields.length - 1 ? <button type="button" disabled={!validQuestionValue(fields[page], answerFor(fields[page]), question.source)}
-          onClick={() => setPage(value => value + 1)} className="rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink disabled:opacity-50">下一题</button>
-          : <button type="button" disabled={!complete || submitting} onClick={() => send({ action: "accept",
-            content: Object.fromEntries(fields.flatMap(field => { const value = answerFor(field); return value === undefined ? [] : [[field.id, value]]; })) })}
-            className="rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50">{codex && idle && question.asyncMessage ? "发送并继续" : "提交"}</button>}
+          className={quiet}>{question.source === "acp" ? "拒绝" : "跳过"}</button>
+        {question.source === "acp" && <button type="button" disabled={submitting} onClick={() => send({ action: "cancel" })} className={quiet}>取消</button>}
+        {page > 0 && <button type="button" onClick={() => setPage(value => value - 1)} className={quiet}>上一题</button>}
+        <button type="button" disabled={!ready || submitting} onClick={advance}
+          className="rounded-[9px] bg-accent px-3.5 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-40">
+          {!last ? "下一题" : idle && question.asyncMessage ? "发送并继续" : "提交"}</button>
       </div>
-    </>}
+    </div>}
   </Frame>;
+}
+
+function optionRowClass(active: boolean): string {
+  return `flex w-full min-w-0 items-start gap-2.5 rounded-[10px] border px-3 py-2 text-left transition-colors ${
+    active ? "border-line-strong bg-hover" : "border-line hover:bg-hover focus-within:border-line-strong"}`;
+}
+
+function OptionMark({ active, multiple }: { active: boolean; multiple: boolean }) {
+  return <span aria-hidden="true" className={`mt-[2px] flex size-[15px] shrink-0 items-center justify-center border transition-colors ${
+    multiple ? "rounded-[4px]" : "rounded-full"} ${active ? "border-accent bg-accent text-accent-ink" : "border-line-strong"}`}>
+    {active && (multiple ? <IconCheck size={10} /> : <span className="size-[5px] rounded-full bg-accent-ink" />)}
+  </span>;
+}
+
+function OptionRow({ active, multiple, label, description, hint, onClick }: {
+  active: boolean; multiple: boolean; label: string; description?: string; hint?: number; onClick: () => void;
+}) {
+  return <button type="button" data-option role={multiple ? "checkbox" : "radio"} aria-checked={active} onClick={onClick}
+    className={`${optionRowClass(active)} outline-none focus-visible:border-line-strong`}>
+    <OptionMark active={active} multiple={multiple} />
+    <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+      <span className="block text-ui text-ink">{label}</span>
+      {description && <span className="mt-0.5 block text-ui-sm text-muted">{description}</span>}
+    </span>
+    {hint !== undefined && <span aria-hidden="true" className="mt-px shrink-0 text-ui-xs tabular-nums text-subtle">{hint}</span>}
+  </button>;
 }
 
 function PlanDock({ request }: { request: PermissionRequest }) {
@@ -482,38 +586,6 @@ function PlanDock({ request }: { request: PermissionRequest }) {
         </button>
       </div>
     </Frame>
-  );
-}
-
-function Chip({
-  active,
-  onClick,
-  title,
-  long = false,
-  children,
-}: {
-  active: boolean;
-  onClick: () => void;
-  title?: string;
-  long?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <button
-      type="button"
-      aria-pressed={active}
-      title={title}
-      onClick={onClick}
-      className={`rounded-full border px-3 py-1 text-ui transition-colors ${
-        long ? "max-w-full whitespace-normal [overflow-wrap:anywhere]" : ""
-      } ${
-        active
-          ? "border-accent bg-accent text-accent-ink"
-          : "border-line bg-surface-2 text-ink hover:bg-hover"
-      }`}
-    >
-      {children}
-    </button>
   );
 }
 

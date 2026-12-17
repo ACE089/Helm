@@ -152,6 +152,7 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
   const assistant = next[index] as Assistant;
   const blocks = assistant.blocks.slice();
   let acpMessageId = assistant.acpMessageId;
+  let acpItemId = assistant.acpItemId;
   if (steps) {
     const plan: Block = { kind: "plan", steps, description: steps.length ? strProp(update.explanation) : undefined };
     const previous = blocks.findIndex(block => block.kind === "plan");
@@ -171,7 +172,11 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
     }
     const blockKind = kind === "agent_message_chunk" ? "text" : "thinking";
     const last = blocks.at(-1);
-    if (last?.kind === blockKind && (last.kind !== "thinking" || !last.done)) {
+    // Codex can send two messages back to back; without a break they read as one sentence.
+    const itemId = blockKind === "text" && typeof update.itemId === "string" ? update.itemId : undefined;
+    const newMessage = itemId !== undefined && acpItemId !== undefined && itemId !== acpItemId;
+    if (itemId) acpItemId = itemId;
+    if (last?.kind === blockKind && !newMessage && (last.kind !== "thinking" || !last.done)) {
       blocks[blocks.length - 1] = { ...last, text: last.text + content.text };
     } else if (blockKind === "text") {
       blocks.push({ kind: "text", text: content.text as string });
@@ -179,7 +184,7 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
       blocks.push({ kind: "thinking", text: content.text as string, done: false, startedAt: now });
     }
   }
-  next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}) };
+  next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
   return { items: next, seq };
 }
 

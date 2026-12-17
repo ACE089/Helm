@@ -128,7 +128,7 @@ export async function runSelfTest(plan: SelfTestPlan): Promise<void> {
         let sideClosed = false;
         try {
           if (name === "usage") {
-            await beforeDeadline(() => useApp.getState().refreshHarnessUsage(tab.harness, true), deadline, "timeout reading usage");
+            await beforeDeadline(() => useApp.getState().refreshHarnessUsage(tab.harness, "force"), deadline, "timeout reading usage");
             const usage = useApp.getState().harnessUsage[tab.harness];
             if (!usage) throw new Error("usage unavailable");
             Object.assign(details, { ok: !usage.error,

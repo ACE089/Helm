@@ -538,6 +538,11 @@ describe("processParts", () => {
     expect(flattened).toEqual(steps.filter((s) => s.block.kind !== "text" || s.block.text.trim()));
   });
 
+  it("skips thinking without visible content", () => {
+    const parts = processParts([step(makeThinking("")), step(makeTool("t1")), step(makeThinking("")), step(makeTool("t2"))]);
+    expect(parts).toMatchObject([{ kind: "details", tools: 2, thoughts: 0 }]);
+  });
+
   it("handles leading text, trailing text, other blocks and empty input", () => {
     expect(processParts([])).toEqual([]);
     const parts = processParts([

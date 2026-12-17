@@ -112,6 +112,9 @@ fn scan_head(path: &Path) -> Option<Head> {
     (!head.first_prompt.is_empty()).then_some(head)
 }
 
+const COMPACT_SUMMARY_PREFIX: &str =
+    "This session is being continued from a previous conversation that ran out of context.";
+
 fn is_task_notification(record: &Value) -> bool {
     match record.get("type").and_then(Value::as_str) {
         Some("user") => {
@@ -122,9 +125,23 @@ fn is_task_notification(record: &Value) -> bool {
     }
 }
 
+fn is_compact_boundary(record: &Value) -> bool {
+    record.get("type").and_then(Value::as_str) == Some("system")
+        && matches!(
+            record.get("subtype").and_then(Value::as_str),
+            Some("compact_boundary" | "compact")
+        )
+}
+
+fn is_hidden_transcript_record(record: &Value) -> bool {
+    record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || record.get("isCompactSummary").and_then(Value::as_bool) == Some(true)
+        || record.get("isVisibleInTranscriptOnly").and_then(Value::as_bool) == Some(true)
+}
+
 fn real_user_prompt(record: &Value) -> Option<String> {
     if record.get("type").and_then(Value::as_str) != Some("user")
-        || record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || is_hidden_transcript_record(record)
         || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
         || record.get("interruptedByCancel").and_then(Value::as_bool) == Some(true)
         || is_task_notification(record)
@@ -139,12 +156,21 @@ fn real_user_prompt(record: &Value) -> Option<String> {
             .filter(|block| block.get("type").and_then(Value::as_str) == Some("text"))
             .filter_map(|block| block.get("text").and_then(Value::as_str))
             .map(str::trim)
-            .find(|t| !t.is_empty() && !t.starts_with('<') && !is_interrupted_marker(t))?
+            .find(|t| {
+                !t.is_empty()
+                    && !t.starts_with('<')
+                    && !is_hidden_prompt_prefix(t)
+                    && !is_interrupted_marker(t)
+            })?
             .to_string(),
         _ => return None,
     };
     let text = text.trim().to_string();
-    (!text.is_empty() && !text.starts_with('<') && !is_interrupted_marker(&text)).then_some(text)
+    (!text.is_empty()
+        && !text.starts_with('<')
+        && !is_hidden_prompt_prefix(&text)
+        && !is_interrupted_marker(&text))
+        .then_some(text)
 }
 
 fn scan_tail(path: &Path) -> (Option<String>, Option<String>) {
@@ -219,8 +245,12 @@ pub fn load_session(projects_root: &Path, path: &Path) -> Result<LoadedSession, 
         let kind = record.get("type").and_then(Value::as_str);
         let is_chat = matches!(kind, Some("user") | Some("assistant"));
         let sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
-        let meta = record.get("isMeta").and_then(Value::as_bool) == Some(true);
-        if !sidechain && (is_task_notification(&record) || (is_chat && !meta)) {
+        let hidden = is_hidden_transcript_record(&record);
+        if !sidechain
+            && (is_task_notification(&record)
+                || is_compact_boundary(&record)
+                || (is_chat && !hidden))
+        {
             lines.push(record);
         }
     }
@@ -289,7 +319,10 @@ pub(crate) fn search_claude_history(
             Err(_) => return false,
         }
         let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue; };
-        if record["isMeta"] == true || record["isSidechain"] == true || is_task_notification(&record) {
+        if is_hidden_transcript_record(&record)
+            || record["isSidechain"] == true
+            || is_task_notification(&record)
+        {
             continue;
         }
         let role = match record["type"].as_str() {
@@ -394,6 +427,7 @@ fn is_hidden_prompt_prefix(text: &str) -> bool {
     text.starts_with("<local-command")
         || text.starts_with("<system-reminder")
         || text.starts_with("<command-")
+        || text.starts_with(COMPACT_SUMMARY_PREFIX)
 }
 
 fn is_interrupted_marker(text: &str) -> bool {
@@ -413,7 +447,7 @@ fn is_interrupted_marker(text: &str) -> bool {
 
 fn is_visible_user_message(record: &Value) -> bool {
     if record.get("type").and_then(Value::as_str) != Some("user")
-        || record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || is_hidden_transcript_record(record)
         || record.get("isSidechain").and_then(Value::as_bool) == Some(true)
         || record.get("interruptedByCancel").and_then(Value::as_bool) == Some(true)
         || is_task_notification(record)
@@ -451,7 +485,7 @@ fn is_visible_user_message(record: &Value) -> bool {
 
 fn is_visible_chat_record(record: &Value) -> bool {
     if record.get("isSidechain").and_then(Value::as_bool) == Some(true)
-        || record.get("isMeta").and_then(Value::as_bool) == Some(true)
+        || is_hidden_transcript_record(record)
     {
         return false;
     }
@@ -902,7 +936,7 @@ fn summarize_claude_subagent_file(
         }
         if kind == Some("user")
             && first_prompt.is_none()
-            && record.get("isMeta").and_then(Value::as_bool) != Some(true)
+            && !is_hidden_transcript_record(&record)
         {
             if let Some(content) = record.pointer("/message/content") {
                 let text = match content {
@@ -1053,8 +1087,8 @@ pub fn load_claude_subagent(
         }
         let kind = record.get("type").and_then(Value::as_str);
         let is_chat = matches!(kind, Some("user") | Some("assistant"));
-        let meta = record.get("isMeta").and_then(Value::as_bool) == Some(true);
-        if is_chat && !meta {
+        let hidden = is_hidden_transcript_record(&record);
+        if is_compact_boundary(&record) || (is_chat && !hidden) {
             if kind == Some("assistant") && model.is_none() {
                 if let Some(m) = record
                     .pointer("/message/model")
@@ -1208,6 +1242,47 @@ mod tests {
         assert_eq!(real_user_prompt(&notification_without_meta), None);
         assert!(!is_visible_user_message(&notification_without_meta));
         assert_eq!(fs::read_to_string(&path).unwrap(), body);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_drops_compact_summary_and_keeps_compact_boundary() {
+        let dir = temp_projects_dir("compact-summary");
+        let path = dir.join("-Users-demo-app").join("compact-summary.jsonl");
+        let first = json!({"type":"user","uuid":"u1","sessionId":"compact-summary","cwd":"/Users/demo/app","message":{"role":"user","content":"first prompt"}});
+        let boundary = json!({"type":"system","subtype":"compact_boundary","uuid":"cb1","sessionId":"compact-summary","cwd":"/Users/demo/app","isSidechain":false});
+        let summary = json!({
+            "type":"user",
+            "uuid":"cs1",
+            "sessionId":"compact-summary",
+            "cwd":"/Users/demo/app",
+            "isSidechain":false,
+            "isCompactSummary":true,
+            "isVisibleInTranscriptOnly":true,
+            "message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\nSummary:\n- Task"}
+        });
+        let second = json!({"type":"user","uuid":"u2","sessionId":"compact-summary","cwd":"/Users/demo/app","message":{"role":"user","content":"next prompt"}});
+        let body = format!("{first}\n{boundary}\n{summary}\n{second}\n");
+        fs::write(&path, &body).unwrap();
+
+        let loaded = load_session(&dir, &path).unwrap();
+        assert_eq!(loaded.lines, [first, boundary, second]);
+        assert_eq!(real_user_prompt(&summary), None);
+        assert!(!is_visible_user_message(&summary));
+        assert!(!is_visible_chat_record(&summary));
+
+        let mut summary_without_flags = summary;
+        summary_without_flags.as_object_mut().unwrap().remove("isCompactSummary");
+        summary_without_flags.as_object_mut().unwrap().remove("isVisibleInTranscriptOnly");
+        assert_eq!(real_user_prompt(&summary_without_flags), None);
+        assert!(!is_visible_user_message(&summary_without_flags));
+
+        let rewound = rewind_session(&dir, "compact-summary", None, Some(1)).unwrap();
+        let rewound_loaded = load_session(&dir, Path::new(rewound.path.as_deref().unwrap())).unwrap();
+        assert_eq!(rewound_loaded.lines.len(), 2);
+        assert_eq!(rewound_loaded.lines[0]["uuid"], "u1");
+        assert_eq!(rewound_loaded.lines[1]["subtype"], "compact_boundary");
+
         let _ = fs::remove_dir_all(&dir);
     }
 

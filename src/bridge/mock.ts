@@ -2846,15 +2846,18 @@ export function createMockBridge(scenario: string): Bridge {
       : [],
     usageHistory: async () => ({ rows: scenario === "usage-empty" ? [] : demoUsage(Date.now(), ["claude", "codex", "antigravity", "pi"], 7), partial: false }),
     usagePricingCatalog: async () => ({ asOf: "2026-12-16", checkedAtMs: Date.now(), fromCache: true, refreshed: false, models: {} }),
-    harnessUsage: async harness => harness === "codex" ? { groups: [{ name: "Codex", description: null, buckets: [
+    harnessUsage: async harness => harness === "claude" ? (await delay(600), guardEnabled ? { groups: [{ name: "Claude 订阅额度", description: null, buckets: [
+      { id: "five_hour", name: "5 小时额度", window: "5h", remainingFraction: 0.67, resetTime: new Date(Date.now() + 4 * 3_600_000).toISOString() },
+      { id: "seven_day", name: "每周额度", window: "weekly", remainingFraction: 0.25, resetTime: new Date(Date.now() + 4 * 86_400_000).toISOString() },
+    ] }] } : Promise.reject({ code: "usage_unavailable", message: "未接入 ClaudeGuard，不查询 Claude 额度" })) : harness === "codex" ? { groups: [{ name: "Codex", description: null, buckets: [
       { id: "codex-primary", name: "5 小时额度", window: "5h", remainingFraction: 0.8, resetTime: String(Math.floor(Date.now() / 1000) + 3600) },
     ] }] } : ({ groups: [
       { name: "Gemini Models", description: "Models within this group: Gemini 4 Neon, …", buckets: [
-        { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.2816830575466156, resetTime: "2026-12-13T08:09:08Z" },
-        { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 0.8173426389694214, resetTime: "2026-12-08T12:08:19Z" },
+        { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.2816830575466156, resetTime: new Date(Date.now() + 3 * 86_400_000).toISOString() },
+        { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 0.8173426389694214, resetTime: new Date(Date.now() + 2 * 3_600_000).toISOString() },
       ] },
       { name: "Claude and GPT models", description: null, buckets: [
-        { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.4667809009552002, resetTime: "2026-12-10T04:21:51Z" },
+        { id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remainingFraction: 0.4667809009552002, resetTime: new Date(Date.now() + 5 * 86_400_000).toISOString() },
         { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: "1970-01-01T00:00:00Z" },
       ] },
     ] }),
@@ -3187,7 +3190,15 @@ export function createMockBridge(scenario: string): Bridge {
       if (cut < 0) {
         let seen = 0;
         cut = existing.lines.findIndex((line) => {
-          if (line.type !== "user" || line.isMeta === true || line.isSidechain === true) return false;
+          if (
+            line.type !== "user" ||
+            line.isMeta === true ||
+            line.isCompactSummary === true ||
+            line.isVisibleInTranscriptOnly === true ||
+            line.isSidechain === true
+          ) {
+            return false;
+          }
           const content = (line.message as { content?: unknown } | undefined)?.content;
           const isVisible =
             typeof content === "string" ||

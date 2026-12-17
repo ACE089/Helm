@@ -14,7 +14,15 @@ export function relativeTime(ms: number, now: number = Date.now(), tag?: string)
 }
 
 export function formatSeconds(ms: number): string {
-  return ms < 10_000 ? `${(ms / 1000).toFixed(1)}s` : `${Math.round(ms / 1000)}s`;
+  if (!Number.isFinite(ms) || ms <= 0) return "0.0s";
+  if (ms < 9_950) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
 
 export function formatTokens(count: number): string {

@@ -50,7 +50,7 @@ describe("flushEvents tabs identity", () => {
     const tabId = useApp.getState().activeTabId!;
     await settleFlush();
     const tabsBefore = useApp.getState().tabs;
-    const rateLimitsBefore = useApp.getState().rateLimits;
+    const usageBefore = useApp.getState().harnessUsage;
 
     // Side-chat-only traffic for a real main tab (no side panel yet).
     handleEvent!({ tabId: `btw:${tabId}:sc-noise`, event: { kind: "stderr", line: "side noise" } });
@@ -63,8 +63,8 @@ describe("flushEvents tabs identity", () => {
 
     expect(useApp.getState().tabs).toBe(tabsBefore);
     // The batch was actually flushed: only the rate limits changed identity.
-    expect(useApp.getState().rateLimits).not.toBe(rateLimitsBefore);
-    expect(useApp.getState().rateLimits.five_hour?.usedPercent).toBe(42);
+    expect(useApp.getState().harnessUsage).not.toBe(usageBefore);
+    expect(useApp.getState().harnessUsage.claude?.windows).toMatchObject([{ key: "five_hour", usedPercent: 42 }]);
     expect(useApp.getState().tabs[tabId]).toBe(tabsBefore[tabId]);
   });
 

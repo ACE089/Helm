@@ -80,6 +80,7 @@ export function processParts(steps: readonly ProcessStep[]): ProcessPart[] {
       currentSubagent.steps.push(step);
       continue;
     }
+    if (block.kind === "thinking" && !block.text.trim()) continue;
     if (block.kind === "tool" || block.kind === "thinking") {
       currentSubagent = null;
       if (!currentDetails) {

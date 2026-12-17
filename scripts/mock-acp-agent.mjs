@@ -203,7 +203,7 @@ input.on("line", (line) => {
     supportsForms = params.clientCapabilities?.elicitation?.form != null;
     if (process.env.MOCK_ACP_EXPECT_NO_FORMS === "1") assert.equal(supportsForms, false);
     if (plugin) {
-      assert.equal(params._meta?.helm?.apiVersion, "1.4.0");
+      assert.equal(params._meta?.helm?.apiVersion, "1.5.0");
       assert(!process.argv.includes("--dangerously-skip-permissions"));
     }
     if (process.env.MOCK_ACP_ONLY_PROBE === "1") assert.equal(process.cwd(), process.env.HELM_PLUGIN_ROOT);
@@ -223,7 +223,7 @@ input.on("line", (line) => {
       agentCapabilities: {
         loadSession: true,
         ...(process.env.MOCK_ACP_PLAN === "1" ? { _meta: { helm: { plan: true } } } : {}),
-        ...(process.env.MOCK_ACP_USAGE === "1" ? { _meta: { helm: { turnUsage: true, usageHistory: true } } } : {}),
+        ...(process.env.MOCK_ACP_USAGE === "1" ? { _meta: { helm: { turnUsage: true, usageHistory: true, quota: true } } } : {}),
         promptCapabilities: { image: true },
         ...(plugin ? { sessionCapabilities: { list: {}, fork: {} } } : {}),
       },
@@ -327,6 +327,9 @@ input.on("line", (line) => {
     assert.deepEqual(Object.keys(params).sort(), ["bucketMs", "fromMs", "toMs"]);
     assert.equal(params.bucketMs, 900000);
     result(id, { rows: [{ at: params.fromMs, tokens: 42 }] });
+  } else if (method === "_helm/usage/quota") {
+    assert.deepEqual(params, {});
+    result(id, { groups: [{ name: "Plan", buckets: [{ id: "daily", name: "Daily", remainingFraction: 0.4 }] }] });
   } else if (method === "session/list") {
     const first = [
       { sessionId: "s1", cwd: "/one", title: "First", updatedAt: "2026-01-01" },

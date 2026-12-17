@@ -50,7 +50,7 @@ import { useRouter } from "../router/ledger";
 import { MemorySettings } from "../router/MemorySettings";
 import { CodexImport } from "./CodexImport";
 import { codexMode, confirmCodexFullAccess } from "../codex";
-import { QuotaRows } from "./QuotaRows";
+import { QuotaPanel } from "./QuotaPanel";
 
 const MODE_LABELS: Record<UiMode, string> = {
   default: "必要时询问",
@@ -435,7 +435,6 @@ export function SettingsPage() {
   const antigravityCatalog = useApp((state) => state.harnessCatalog.antigravity);
   const defaults = useApp((state) => state.acpDefaults[agent]);
   const antigravityDefaults = useApp((state) => state.acpDefaults.antigravity);
-  const usage = useApp((state) => state.harnessUsage[agent]);
   const harnessUpdates = useApp((state) => state.harnessUpdates);
   const harnessUpdateChecking = useApp((state) => state.harnessUpdateChecking);
   const harnessUpdating = useApp((state) => state.harnessUpdating);
@@ -1337,9 +1336,7 @@ export function SettingsPage() {
                 {catalog && <div className="text-[11.5px] text-subtle">模型列表更新于 {relativeTime(catalog.updatedAtMs)}</div>}
                 {!isExternalAcp(agent) && <><h3 className="text-ink">剩余额度</h3>
                 <SettingCard><div className="py-3">
-                  <div className="mb-2 flex justify-end"><button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void useApp.getState().refreshHarnessUsage(agent, true)} className="rounded-md p-1 text-muted hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button></div>
-                  {usage?.windows.length ? <QuotaRows windows={usage.windows} /> : null}
-                  {usage?.error ? <div className="text-[12px] text-danger">{usage.error}</div> : !usage ? <div className="text-[12px] text-subtle">打开额度面板后读取</div> : null}
+                  <QuotaPanel harness={agent} title={false} />
                 </div></SettingCard></>}
                 <h3 className="text-ink">限制</h3>
                 <ul className="list-inside list-disc space-y-1 text-[12px] text-muted">

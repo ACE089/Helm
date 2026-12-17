@@ -2,7 +2,7 @@ import type { TurnPlan } from "./plan";
 import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
-import type { ShellTask } from "./shell-tasks";
+import type { FinishedShellTask, ShellTask } from "./shell-tasks";
 import type { SubagentEventKind, SubagentRecord } from "./subagents";
 
 export type ToolStatus = "streaming" | "running" | "done" | "error" | "denied" | "interrupted";
@@ -68,6 +68,7 @@ export type Item =
       id: string;
       messageId: string;
       acpMessageId?: string;
+      acpItemId?: string;
       blocks: Block[];
       streamed: boolean;
       uuid?: string;
@@ -85,7 +86,7 @@ export type Item =
       interrupted?: boolean;
       text?: string;
     }
-  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean; taskNotification?: true };
+  | { kind: "notice"; id: string; level: "info" | "warn" | "error"; text: string; detail?: string; divider?: boolean; taskNotification?: true; task?: { id: string; name: string } };
 
 export interface PermissionRequest {
   requestId: string;
@@ -129,16 +130,28 @@ export interface RateLimitWindow {
   updatedAtMs: number;
 }
 
+/** Last known account quota of one runtime. `fetchedAtMs` is the last success (0: none yet). */
+export interface HarnessQuota {
+  windows: RateLimitWindow[];
+  fetchedAtMs: number;
+  triedAtMs?: number;
+  loading?: boolean;
+  error?: string;
+}
+
 export interface ChatState {
   harness: HarnessId;
   acp?: AcpChatState;
   items: Item[];
   shellTasks: ShellTask[];
+  finishedShellTasks?: FinishedShellTask[];
   subagents?: Record<string, SubagentRecord>;
   status: ChatStatus;
   sessionId?: string;
   cwd?: string;
   model?: string;
+  /** The streaming message comes from a model that puts progress notes in `thinking` blocks. */
+  progressNotes?: boolean;
   cliMode: UiMode;
   pending: PermissionRequest[];
   init?: InitResponse;

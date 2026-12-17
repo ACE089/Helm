@@ -39,7 +39,7 @@ export function hasCapability(id: HarnessId, capability: Capability): boolean {
   if (!caps?.includes(capability)) return false;
   if (!isPluginId(id)) return true;
   // Host-only operations never become available through a manifest declaration.
-  if (["router", "quota", "chat.steer"].includes(capability)) return false;
+  if (["router", "chat.steer"].includes(capability)) return false;
   if (["session.list", "session.fork", "chat.side", "session.forkAt"].includes(capability)
       && !caps.includes("session.resume")) return false;
   return !["chat.side", "session.forkAt"].includes(capability) || caps.includes("session.fork");

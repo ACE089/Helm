@@ -324,7 +324,7 @@ function ChatPane({
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {showAuth && <AuthCard tab={tab} custom={providerApplied} />}
         <PermissionDock tab={tab} />
-        <BackgroundTasks key={tab.id} chat={tab.chat} />
+        <BackgroundTasks key={tab.id} chat={tab.chat} tabId={tab.id} />
         <Composer tab={tab} draggingOver={draggingFiles} visible={!hideMainChat} />
       </div>
     </div>

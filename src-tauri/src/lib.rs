@@ -22,6 +22,8 @@ mod external_links;
 mod harness_update;
 mod plugins;
 mod project_files;
+mod quota;
+mod task_output;
 mod terminal;
 mod task_notifications;
 mod terminal_git;
@@ -173,6 +175,7 @@ pub fn run() {
         commands::respond_permission,
         commands::set_permission_mode,
         commands::set_model,
+        commands::read_task_output,
         commands::shell_task,
         commands::interrupt,
         commands::stop_session,
@@ -283,6 +286,7 @@ pub fn run() {
         commands::respond_permission,
         commands::set_permission_mode,
         commands::set_model,
+        commands::read_task_output,
         commands::shell_task,
         commands::interrupt,
         commands::stop_session,

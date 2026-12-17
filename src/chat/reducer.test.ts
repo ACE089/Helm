@@ -57,6 +57,47 @@ function toolBlocks(items: Item[]) {
   return items.flatMap((item) => (item.kind === "assistant" ? item.blocks : [])).filter((block) => block.kind === "tool");
 }
 
+describe("progress notes between tool calls", () => {
+  const stream = (event: Record<string, unknown>): ChatEvent =>
+    ({ kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event } });
+  const streamNote = (model: string) => [
+    stream({ type: "message_start", message: { id: "m1", model } }),
+    stream({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+    stream({ type: "content_block_stop", index: 0 }),
+    stream({ type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" } }),
+    stream({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "Found `a`." } }),
+    stream({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: " Next: b." } }),
+    stream({ type: "content_block_stop", index: 1 }),
+  ].reduce((state, event) => reduceChat(state, event, 1), createChatState());
+  const history = (model: string) => reduceChat(createChatState(), { kind: "cli", value: {
+    type: "assistant", message: { id: "h1", model, content: [
+      { type: "thinking", thinking: "" }, { type: "thinking", thinking: "Found `a`. Next: b." },
+    ] },
+  } }, 1);
+  const blocks = (state: ChatState) => state.items[0].kind === "assistant" ? state.items[0].blocks : [];
+
+  it.each(["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"])("shows them as text for %s", (model) => {
+    for (const state of [streamNote(model), history(model)]) {
+      expect(blocks(state)).toMatchObject([{ kind: "thinking", done: true }, { kind: "text", text: "Found `a`. Next: b." }]);
+    }
+  });
+
+  it.each(["claude-opus-4-6", "claude-haiku-4-5", "other-model"])("keeps reasoning folded for %s", (model) => {
+    for (const state of [streamNote(model), history(model)]) {
+      expect(blocks(state).map((block) => block.kind)).toEqual(["thinking", "thinking"]);
+    }
+  });
+
+  it("turns a subagent note streamed as thinking into text", () => {
+    const state = [
+      { type: "assistant", message: { id: "p", content: [{ type: "tool_use", id: "agent", name: "Agent", input: {} }] } },
+      { type: "stream_event", parent_tool_use_id: "agent", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Checking" } } },
+      { type: "assistant", parent_tool_use_id: "agent", message: { id: "c", model: "claude-opus-5-5", content: [{ type: "thinking", thinking: "Checking" }] } },
+    ].reduce((acc, value) => reduceChat(acc, { kind: "cli", value }, 1), createChatState());
+    expect(toolBlocks(state.items)[0]).toMatchObject({ subagentLog: [{ kind: "text", text: "Checking" }] });
+  });
+});
+
 describe("recorded mock turns", () => {
   it("builds thinking, text, tool and final text from the default scenario", () => {
     const state = replayTurn(defaultTurn);
@@ -227,7 +268,40 @@ describe("robustness", () => {
       message: { content: "<task-notification><task-id>build</task-id><status>failed</status></task-notification>" },
     });
     expect(chat.shellTasks).toEqual([]);
-    expect(chat.items.at(-1)).toMatchObject({ kind: "notice", text: "后台任务执行失败" });
+    expect(chat.items.at(-1)).toMatchObject({ kind: "notice", text: "后台任务执行失败", task: { id: "build", name: "pnpm build" } });
+    expect(chat.finishedShellTasks).toMatchObject([
+      { id: "test", outcome: "completed", startedAt: 1000 },
+      { id: "build", outcome: "failed", startedAt: 1000 },
+    ]);
+  });
+
+  it("keeps a finished background command whose outcome and log arrive later", () => {
+    const system = (state: ChatState, value: Record<string, unknown>, now: number) =>
+      reduceChat(state, { kind: "cli", value: { type: "system", ...value } }, now);
+    const started = { subtype: "task_started", task_type: "local_bash", task_id: "dev", description: "Start dev server", is_backgrounded: true };
+    const running = system(createChatState(), started, 1000);
+    let chat = system(running, { subtype: "background_tasks_changed", tasks: [] }, 4000);
+    expect(chat.finishedShellTasks).toMatchObject([{ id: "dev", outcome: "ended", endedAt: 4000 }]);
+    chat = system(chat, { subtype: "task_notification", task_id: "dev", status: "failed", output_file: "/tmp/claude-1/p/s/tasks/dev.output" }, 4100);
+    expect(chat.finishedShellTasks).toMatchObject([
+      { id: "dev", outcome: "failed", endedAt: 4000, outputFile: "/tmp/claude-1/p/s/tasks/dev.output" },
+    ]);
+    expect(chat.items.at(-1)).toMatchObject({ task: { id: "dev", name: "Start dev server" } });
+    expect(reduceChat(running, { kind: "exit", code: 0 }, 5000).finishedShellTasks).toMatchObject([{ id: "dev", outcome: "stopped" }]);
+  });
+
+  it("restores finished commands from saved history but leaves subagent notifications alone", () => {
+    const note = (id: string, tool: string) => ({ type: "user", origin: { kind: "task-notification" }, message: { content:
+      `<task-notification><task-id>${id}</task-id><tool-use-id>${tool}</tool-use-id><output-file>/tmp/claude-1/p/s/tasks/${id}.output</output-file><status>completed</status></task-notification>` } });
+    const chat = reduceChat(createChatState(), { kind: "local_history", sessionId: "h", cwd: "/", truncated: false, lines: [
+      { type: "assistant", message: { id: "m", content: [{ type: "tool_use", id: "call", name: "Bash", input: { command: "pnpm build" } }] } },
+      note("b1", "call"), note("a1", "agent-call"),
+    ] }, 9000);
+    expect(chat.shellTasks).toEqual([]);
+    expect(chat.finishedShellTasks).toMatchObject([{ id: "b1", command: "pnpm build", outcome: "completed" }]);
+    expect(chat.finishedShellTasks?.[0].endedAt).toBeUndefined();
+    const notices = chat.items.filter((item) => item.kind === "notice");
+    expect(notices.map((item) => item.task?.id)).toEqual(["b1", undefined]);
   });
 
   it("uses the live background snapshot, retains command links, and clears running tasks on exit or history load", () => {
@@ -925,6 +999,92 @@ describe("P0 & P1 upgrades", () => {
       text: "上下文已压缩",
       divider: true,
     });
+  });
+
+  it("ignores Claude compact summary user messages in both live streams and history", () => {
+    const summaryText =
+      "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<system-reminder>\n<tools-used-before-summary>Read</tools-used-before-summary>\n</system-reminder>\nSummary:\n1. Task";
+
+    let live = createChatState();
+    live = reduceChat(live, { kind: "local_user", text: "继续修复", images: [] }, 10);
+    live = reduceChat(live, { kind: "cli", value: { type: "system", subtype: "compact_boundary" } }, 20);
+    live = reduceChat(
+      live,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          uuid: "cs-live-1",
+          isCompactSummary: true,
+          isVisibleInTranscriptOnly: true,
+          message: { role: "user", content: summaryText },
+        },
+      },
+      25,
+    );
+    live = reduceChat(
+      live,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          uuid: "cs-live-2",
+          isReplay: true,
+          isSynthetic: true,
+          message: { role: "user", content: summaryText },
+        },
+      },
+      26,
+    );
+    live = reduceChat(
+      live,
+      {
+        kind: "cli",
+        value: {
+          type: "user",
+          uuid: "cs-live-3",
+          isReplay: true,
+          message: { role: "user", content: summaryText },
+        },
+      },
+      27,
+    );
+    expect(live.items.filter((item) => item.kind === "user")).toHaveLength(1);
+    expect(live.items.at(-1)).toMatchObject({ kind: "notice", text: "上下文已压缩", divider: true });
+
+    const history = reduceChat(
+      createChatState(),
+      {
+        kind: "local_history",
+        sessionId: "s-compact",
+        cwd: "/tmp/project",
+        truncated: false,
+        lines: [
+          { type: "user", uuid: "u1", message: { role: "user", content: "先查一下问题" } },
+          { type: "system", subtype: "compact_boundary" },
+          {
+            type: "user",
+            uuid: "cs-hist-1",
+            isCompactSummary: true,
+            isVisibleInTranscriptOnly: true,
+            message: { role: "user", content: summaryText },
+          },
+          {
+            type: "user",
+            uuid: "cs-hist-2",
+            message: { role: "user", content: [{ type: "text", text: summaryText }] },
+          },
+          { type: "user", uuid: "u2", message: { role: "user", content: "好的继续" } },
+        ],
+      },
+      30,
+    );
+    expect(history.items.map((item) => item.kind)).toEqual(["user", "notice", "user"]);
+    expect(history.items.filter((item) => item.kind === "user").map((item) => item.text)).toEqual([
+      "先查一下问题",
+      "好的继续",
+    ]);
+    expect(history.items[1]).toMatchObject({ kind: "notice", text: "上下文已压缩", divider: true });
   });
 
   it("summarizes both Agent and Task tool blocks with childCount", () => {

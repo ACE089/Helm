@@ -29,7 +29,7 @@ function promptText(blocks) {
   }).join("\n");
 }
 
-export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage = false, onUsageHistory }) {
+export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage = false, onUsageHistory, onQuota }) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const sessions = new Map();
   const forms = new Map();
@@ -59,15 +59,17 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
         && typeof params.clientCapabilities.elicitation.form === "object";
       const supportsSubagents = Boolean(subagents);
       const usageHistory = typeof onUsageHistory === "function";
+      const quota = typeof onQuota === "function";
       const canLoadSession = Boolean(supportsSubagents && typeof subagents?.onLoadSession === "function");
       const agentCapabilities = {
         loadSession: canLoadSession,
         sessionCapabilities: { close: {} },
-        ...(supportsSubagents || plan || turnUsage || usageHistory ? { _meta: { helm: {
+        ...(supportsSubagents || plan || turnUsage || usageHistory || quota ? { _meta: { helm: {
           ...(supportsSubagents ? { subagents: true } : {}),
           ...(plan ? { plan: true } : {}),
           ...(turnUsage ? { turnUsage: true } : {}),
           ...(usageHistory ? { usageHistory: true } : {}),
+          ...(quota ? { quota: true } : {}),
         } } } : {}),
       };
       return {
@@ -167,6 +169,11 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
         const { fromMs, toMs, bucketMs } = params;
         const found = await onUsageHistory({ fromMs, toMs, bucketMs });
         return { rows: Array.isArray(found?.rows) ? found.rows : [] };
+      }
+      case "_helm/usage/quota": {
+        if (typeof onQuota !== "function") throw new RpcError(-32601, "Method not found");
+        const found = await onQuota();
+        return { groups: Array.isArray(found?.groups) ? found.groups : [] };
       }
       case "session/load": {
         if (!subagents || typeof subagents?.onLoadSession !== "function") {

@@ -157,6 +157,7 @@ export function createTauriBridge(): Bridge {
       invoke("respond_permission", { tabId, requestId, decision, rememberTool }),
     setPermissionMode: (tabId, mode: UiMode) => invoke("set_permission_mode", { tabId, mode }),
     setModel: (tabId, model) => invoke("set_model", { tabId, model }),
+    readTaskOutput: (path, taskId) => invoke("read_task_output", { path, taskId }),
     shellTask: (tabId,taskId,stop)=>invoke("shell_task",{tabId,taskId,stop}),
     interrupt: (tabId) => invoke<string>("interrupt", { tabId }),
     stopSession: (tabId) => invoke("stop_session", { tabId }),

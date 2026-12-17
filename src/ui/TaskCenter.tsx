@@ -11,7 +11,9 @@ import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, sortTasks, tas
 import { projectNameOf as projectName, resolveProjectLocation } from "../sidebar-order";
 import { resolveSessionKey, useReviewStore } from "../review/store";
 import { RouterPanel } from "../router/Panel";
-import { findShellCommand, type ShellTask } from "../chat/shell-tasks";
+import { findShellCommand, findToolResult, type ShellTask } from "../chat/shell-tasks";
+import { StopTaskButton } from "./BackgroundTasks";
+import { useTaskOutput } from "./task-output";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { useImeGuard } from "./ime";
 import { extractClipboardImageFiles, readUserImagesFromFiles } from "./image-files";
@@ -389,12 +391,12 @@ export function TaskCenter() {
                         </p>
                       </div>
                       <span className="tabular-nums">{duration(now - shell.startedAt)}</span>
-                      {(shellLog(tab, shell) || (supportsCommands && tab.harness === "claude")) && (
+                      {(findToolResult(tab.chat.items, shell.toolUseId) || (supportsCommands && tab.harness === "claude")) && (
                         <button className={action} onClick={() => setDialog({ id: tab.id, shell })}>
                           日志
                         </button>
                       )}
-                      {supportsCommands && tab.harness === "claude" && <StopCommand tab={tab} shell={shell} />}
+                      {supportsCommands && <StopTaskButton chat={tab.chat} task={shell} tabId={tab.id} label />}
                       <button className={action} onClick={() => selectTab(tab.id)}>
                         查看会话
                       </button>
@@ -1007,83 +1009,14 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   );
 }
 
-function StopCommand({ tab, shell }: { tab: TabState; shell: ShellTask }) {
-  const [stopping, setStopping] = useState(false);
-  return (
-    <button
-      className={action + " hover:text-danger"}
-      disabled={stopping}
-      onClick={async () => {
-        if (
-          !bridge.shellTask ||
-          !useApp.getState().tabs[tab.id]?.chat.shellTasks.some((t) => t.id === shell.id && t.backgrounded)
-        )
-          return;
-        setStopping(true);
-        try {
-          await bridge.shellTask(tab.id, shell.id, true);
-          useApp.setState((s) => {
-            const current = s.tabs[tab.id];
-            if (!current) return {};
-            return {
-              tabs: {
-                ...s.tabs,
-                [tab.id]: {
-                  ...current,
-                  chat: {
-                    ...current.chat,
-                    shellTasks: current.chat.shellTasks.filter(
-                      (t) => t.id !== shell.id || t.startedAt !== shell.startedAt,
-                    ),
-                  },
-                },
-              },
-            };
-          });
-        } catch (error) {
-          useApp.getState().showToast((error as Error)?.message || "无法停止后台命令", "error");
-          setStopping(false);
-        }
-      }}
-    >
-      {stopping ? "停止中" : "停止"}
-    </button>
-  );
-}
-
 function CommandLog({ tab, shell }: { tab: TabState; shell: ShellTask }) {
-  const [log, setLog] = useState(shellLog(tab, shell) || "");
   const running = tab.chat.shellTasks.some((t) => t.id === shell.id);
-  useEffect(() => {
-    if (!bridge.shellTask || tab.harness !== "claude") return;
-    let disposed = false;
-    let timer: number;
-    const poll = async () => {
-      try {
-        const result = await bridge.shellTask!(tab.id, shell.id, false);
-        if (disposed) return;
-        setLog((result.truncated ? "…\n" : "") + (result.output || "暂无输出"));
-        if (running) timer = window.setTimeout(poll, 2000);
-      } catch (error) {
-        if (!disposed) setLog((old) => old || (error as Error)?.message || "无法读取日志");
-      }
-    };
-    void poll();
-    return () => {
-      disposed = true;
-      clearTimeout(timer);
-    };
-  }, [tab.id, tab.harness, shell.id, running]);
-  return <pre className="select-text whitespace-pre-wrap break-all">{log || "正在读取…"}</pre>;
-}
-
-function shellLog(tab: TabState, shell: ShellTask) {
-  if (!shell.toolUseId) return;
-  for (const item of tab.chat.items) {
-    if (item.kind !== "assistant") continue;
-    for (const block of item.blocks)
-      if (block.kind === "tool" && block.id === shell.toolUseId) return block.result?.text;
-  }
+  const output = useTaskOutput(tab.id, tab.chat, shell, running);
+  return (
+    <pre className="select-text whitespace-pre-wrap break-all">
+      {output.truncated && "…\n"}{output.text || (output.loading ? "正在读取…" : "暂无输出")}
+    </pre>
+  );
 }
 
 function TaskDialog({

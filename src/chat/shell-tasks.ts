@@ -9,6 +9,58 @@ export interface ShellTask {
   backgrounded: boolean;
 }
 
+export type ShellTaskOutcome = "completed" | "failed" | "stopped" | "ended";
+
+export interface FinishedShellTask extends ShellTask {
+  outcome: ShellTaskOutcome;
+  /** Missing when the task came from saved history. */
+  endedAt?: number;
+  outputFile?: string;
+}
+
+const MAX_FINISHED = 30;
+
+export function shellTaskOutcome(status: unknown): ShellTaskOutcome {
+  if (status === "completed" || status === "failed") return status;
+  return isTerminalTaskStatus(status) ? "stopped" : "ended";
+}
+
+/** Adds the task, or fills in details that arrive after it already left the running list. */
+export function recordFinishedTask(tasks: FinishedShellTask[] = [], task: FinishedShellTask): FinishedShellTask[] {
+  const known = tasks.find((entry) => entry.id === task.id);
+  if (!known) return [...tasks, task].slice(-MAX_FINISHED);
+  const merged: FinishedShellTask = {
+    ...known,
+    outcome: task.outcome === "ended" ? known.outcome : task.outcome,
+    outputFile: task.outputFile ?? known.outputFile,
+  };
+  return tasks.map((entry) => entry === known ? merged : entry);
+}
+
+export function shellTaskName(task: ShellTask): string {
+  const firstLine = task.command?.split("\n").find((line) => line.trim())?.trim();
+  return task.description?.trim() || firstLine || task.id;
+}
+
+/** Claude names the log file in the result of the call that started the command. */
+export function shellOutputFile(items: Item[], task: ShellTask & { outputFile?: string }): string | undefined {
+  if (task.outputFile) return task.outputFile;
+  const text = findToolResult(items, task.toolUseId);
+  return text && /written to:?\s+(\/.*?\.output)\b/.exec(text)?.[1];
+}
+
+export function findToolResult(items: Item[], toolUseId?: string): string | undefined {
+  if (!toolUseId) return undefined;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (item.kind !== "assistant") continue;
+    for (const block of item.blocks) {
+      if (block.kind === "tool" && block.id === toolUseId) return block.result?.text;
+    }
+  }
+  return undefined;
+}
+
 export function isTerminalTaskStatus(status: unknown): boolean {
   return status === "completed" || status === "failed" || status === "stopped" ||
     status === "killed" || status === "cancelled" || status === "canceled";

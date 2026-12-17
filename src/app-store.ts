@@ -58,7 +58,8 @@ import {
   resolveAcpThoughtChoices,
   sortThoughtLevels,
 } from "./chat/acp-thought";
-import type { ChatState, Item, LocalAction, RateLimitWindow, UserImage } from "./chat/types";
+import { recordFinishedTask, removeShellTask } from "./chat/shell-tasks";
+import type { ChatState, Item, LocalAction, HarnessQuota, UserImage } from "./chat/types";
 import { extractLatestUsageTurnReply, harnessUsageToWindows, parseAcpUsageMarkdown } from "./chat/acp-usage";
 import { t } from "./locale";
 import { pluginController, pluginMessage } from "./plugins";
@@ -73,7 +74,7 @@ import {
   loadHarnessCatalog,
   loadRecentHarness,
   savedRecentHarness,
-  loadRateLimits,
+  loadHarnessUsage,
   loadRecentModelPrefs,
   loadRecentProjects,
   loadSettings,
@@ -84,7 +85,7 @@ import {
   saveAcpModelThoughts,
   saveHarnessCatalog,
   saveRecentHarness,
-  saveRateLimits,
+  saveHarnessUsage,
   saveRecentModelPrefs,
   saveRecentProjects,
   saveSettings,
@@ -110,6 +111,7 @@ import {
   providerSourceKey,
   resolveCatalogModels,
   resolveNewChatModelAndEffort,
+  activeProviderProfile,
 } from "./provider/model-catalog";
 import { createAbortError, isAbortError } from "./abort-error";
 import { disposeCommitGen } from "./git/commit-gen";
@@ -207,7 +209,7 @@ export interface SideChatPanelState {
 }
 
 export type LauncherKind = "side_chat" | "review" | "files" | "terminal" | "subagents";
-export type RightWorkbenchTabKind = LauncherKind | "launcher";
+export type RightWorkbenchTabKind = LauncherKind | "launcher" | "tasks";
 
 export interface RightWorkbenchTab {
   id: string;
@@ -215,6 +217,8 @@ export interface RightWorkbenchTab {
   title: string;
   threadId?: string;
   subagentId?: string | null;
+  /** Selected background command, and the side chat that started it. */
+  shellTask?: { id: string; threadId?: string };
   fileRevealRequest?: FileRevealRequest | null;
 }
 
@@ -279,7 +283,7 @@ export interface AppState {
   plugins: PluginInfo[];
   managePlugins: (request?: PluginRequest) => Promise<void>;
   harnessStatuses: Partial<Record<HarnessId, HarnessStatus>>;
-  harnessUsage: Partial<Record<HarnessId, { windows: RateLimitWindow[]; fetchedAtMs: number; error?: string }>>;
+  harnessUsage: Partial<Record<HarnessId, HarnessQuota>>;
   harnessUpdates: Partial<Record<BuiltinHarnessId, HarnessUpdateCheck>>;
   harnessUpdateChecking: boolean;
   harnessUpdating: Partial<Record<BuiltinHarnessId, boolean>>;
@@ -300,7 +304,6 @@ export interface AppState {
   extensions: ExtensionsSnapshot | null;
   settings: Settings;
   workspace: WorkspaceMeta;
-  rateLimits: Record<string, RateLimitWindow>;
   recentProjects: string[];
   settingsOpen: boolean;
   settingsSection: SettingsSection;
@@ -337,7 +340,8 @@ export interface AppState {
   refreshHarnessStatus: () => Promise<void>;
   refreshEnvironments: () => Promise<void>;
   refreshHarnessModels: (harness: HarnessId, force?: boolean) => Promise<void>;
-  refreshHarnessUsage: (harness: HarnessId, force?: boolean) => Promise<void>;
+  /** `background` is for automatic triggers, `open` for a panel the user looks at, `force` for a click. */
+  refreshHarnessUsage: (harness: HarnessId, reason?: "background" | "open" | "force") => Promise<void>;
   checkHarnessUpdates: (
     harnesses?: BuiltinHarnessId[],
     opts?: { manual?: boolean },
@@ -423,6 +427,8 @@ export interface AppState {
   chooseLauncherEntry: (kind: LauncherKind, tabId?: string, launcherTabId?: string) => void;
   openReviewTab: (tabId?: string) => void;
   openSubagentsTab: (tabId?: string, subagentId?: string | null) => void;
+  openShellTask: (tabId: string, taskId: string, threadId?: string) => void;
+  stopShellTask: (tabId: string, taskId: string, threadId?: string) => Promise<void>;
   selectSubagentInWorkbench: (tabId: string, subagentId: string | null) => void;
   syncTabSubagents: (tabId: string) => Promise<void>;
   openReviewInWorkbench: (opts?: {
@@ -515,6 +521,18 @@ const modeSwitchInFlight = new Set<string>();
 let sideStartSeq = 0;
 const previewAgy = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("scenario") === "agy";
 let recentHarness: HarnessId = previewAgy ? "antigravity" : loadRecentHarness();
+const QUOTA_FRESH_MS = 60_000;
+const QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"];
+
+function quotaOrder(key: string): number {
+  const index = QUOTA_ORDER.indexOf(key);
+  return index < 0 ? QUOTA_ORDER.length : index;
+}
+
+function isTurnEnd(event: SessionEventPayload["event"]): boolean {
+  return event.kind === "acp_turn_end" || (event.kind === "cli" && event.value.type === "result");
+}
+
 let toastSeq = 0;
 let fileRevealSeq = 0;
 let reviewRevealSeq = 0;
@@ -932,8 +950,6 @@ function flushEvents() {
     let lastInit = state.lastInit;
     let initModelCache = state.initModelCache;
     let initModelCacheChanged = false;
-    let nextRateLimits = state.rateLimits;
-    let rateLimitsChanged = false;
     let harnessCatalog = state.harnessCatalog;
     let catalogChanged = false;
     let harnessUsage = state.harnessUsage;
@@ -960,13 +976,15 @@ function flushEvents() {
       if (event.kind === "cli") {
         const parsedLimits = parseRateLimitEvent(event.value, now);
         if (parsedLimits.length > 0) {
-          if (!rateLimitsChanged) {
-            nextRateLimits = { ...nextRateLimits };
-            rateLimitsChanged = true;
-          }
-          for (const win of parsedLimits) {
-            nextRateLimits[win.key] = win;
-          }
+          // A pushed event covers only some windows, so it never counts as a full refresh.
+          const keys = new Set(parsedLimits.map((win) => win.key));
+          const known = harnessUsage.claude;
+          harnessUsage = { ...harnessUsage, claude: {
+            fetchedAtMs: 0, ...known,
+            windows: [...(known?.windows ?? []).filter((win) => !keys.has(win.key)), ...parsedLimits]
+              .sort((a, b) => quotaOrder(a.key) - quotaOrder(b.key)),
+          } };
+          harnessUsageChanged = true;
         }
       }
 
@@ -987,8 +1005,7 @@ function flushEvents() {
         if (event.kind === "cli" && event.value.type === "result" && event.value.is_error !== true) authOk = true;
         const thread = panel.threads[threadIdx];
         if (!thread.live) continue;
-        if (event.kind === "acp_turn_end" && state.harnessUsage[thread.chat.harness] &&
-          now - state.harnessUsage[thread.chat.harness]!.fetchedAtMs > 300_000) usageToRefresh.add(thread.chat.harness);
+        if (isTurnEnd(event)) usageToRefresh.add(thread.chat.harness);
         const nextThreads = panel.threads.slice();
         let chat = reduceChat(thread.chat, event, now);
         collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd);
@@ -1179,8 +1196,7 @@ function flushEvents() {
             }
           }
         }
-        if (!syncedUsageFromReply && event.kind === "acp_turn_end" && state.harnessUsage[tab.harness] &&
-          now - state.harnessUsage[tab.harness]!.fetchedAtMs > 300_000) usageToRefresh.add(tab.harness);
+        if (!syncedUsageFromReply && isTurnEnd(event)) usageToRefresh.add(tab.harness);
         if (!stopped && !isError) nextUnread = unseen;
       }
       if (event.kind === "acp_error" && event.during === "start" && !tab.chat.interruptRequested) {
@@ -1295,9 +1311,7 @@ function flushEvents() {
       tabsChanged = true;
     }
 
-    if (rateLimitsChanged) {
-      saveRateLimits(nextRateLimits);
-    }
+    if (harnessUsageChanged) saveHarnessUsage(harnessUsage);
     if (initModelCacheChanged) {
       saveInitModelCache(initModelCache);
     }
@@ -1312,7 +1326,6 @@ function flushEvents() {
         },
       } : {}),
       ...(sideChatsChanged ? { sideChats } : {}),
-      ...(rateLimitsChanged ? { rateLimits: nextRateLimits } : {}),
       ...(initModelCacheChanged ? { initModelCache } : {}),
       ...(catalogChanged ? { harnessCatalog } : {}),
       ...(harnessUsageChanged ? { harnessUsage } : {}),
@@ -1359,7 +1372,7 @@ function flushEvents() {
   for (const item of sidePermissions) void bridge.acpRespondPermission(item.tabId, item.requestId, item.optionId).catch(() => undefined);
   for (const item of sideClaudePermissions) void bridge.respondPermission(item.tabId, item.requestId,
     { behavior: "deny", message: "侧边会话不允许使用工具。" }, false).catch(() => undefined);
-  for (const harness of usageToRefresh) void useApp.getState().refreshHarnessUsage(harness, true);
+  for (const harness of usageToRefresh) void useApp.getState().refreshHarnessUsage(harness, "background");
   for (const id of subagentsToSync) void useApp.getState().syncTabSubagents(id);
   for (const item of queuedToSend) {
     void sendQueuedPrompt(item.tabId, item.prompt, true, item.operation, item.images);
@@ -1567,7 +1580,7 @@ function newSideChatId(): string {
   return `sc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function sideChatProcessId(mainId: string, threadId: string): string {
+export function sideChatProcessId(mainId: string, threadId: string): string {
   return `${BTW_PREFIX}${mainId}:${threadId}`;
 }
 
@@ -1699,7 +1712,7 @@ function withActiveOrWelcomeTab(state: AppState, patch: (tab: TabState) => TabSt
   return { welcomeTab: patch(state.welcomeTab) };
 }
 
-function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch" | "sub"): string {
+function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch" | "sub" | "task"): string {
   return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
@@ -1708,6 +1721,7 @@ const WORKBENCH_TAB_DEFAULTS = {
   files: { prefix: "files", title: "查看文件" },
   terminal: { prefix: "term", title: "终端" },
   subagents: { prefix: "sub", title: "子智能体" },
+  tasks: { prefix: "task", title: "后台任务" },
 } as const;
 
 function openWorkbenchTab(
@@ -2240,7 +2254,7 @@ export const useApp = create<AppState>((set, get) => {
     harnessStatuses: {},
     plugins: [],
     managePlugins,
-    harnessUsage: {},
+    harnessUsage: loadHarnessUsage(),
     harnessUpdates: {},
     harnessUpdateChecking: false,
     harnessUpdating: {},
@@ -2263,7 +2277,6 @@ export const useApp = create<AppState>((set, get) => {
     extensions: null,
     settings: initialSettings,
     workspace: initialWorkspace,
-    rateLimits: loadRateLimits(),
     recentProjects: initialRecentProjects,
     settingsOpen: false,
     settingsSection: "general",
@@ -2453,21 +2466,32 @@ export const useApp = create<AppState>((set, get) => {
       });
     },
 
-    refreshHarnessUsage: async (harness, force = false) => {
-      if (!hasCapability(harness, "quota")) return;
+    refreshHarnessUsage: async (harness, reason = "open") => {
+      if (!hasCapability(harness, "quota") || usageInFlight.has(harness)) return;
+      // A third-party endpoint has no subscription quota to ask for.
+      if (harness === "claude" && activeProviderProfile(get().provider)) return;
       const previous = get().harnessUsage[harness];
-      if (!isAcp(harness) || usageInFlight.has(harness) ||
-        (!force && previous && Date.now() - previous.fetchedAtMs < 60_000)) return;
+      const now = Date.now();
+      if (reason === "open" && previous && !previous.error && now - previous.fetchedAtMs < QUOTA_FRESH_MS) return;
+      if (reason === "background" && !get().booted) return;
+      if (reason === "background" && previous) {
+        // Asking Antigravity costs an idle session a `/usage` request, so do it less often.
+        const interval = harness === "antigravity" ? 300_000 : QUOTA_FRESH_MS;
+        if (now - Math.max(previous.fetchedAtMs, previous.triedAtMs ?? 0) < interval) return;
+      }
+      const update = (change: Partial<HarnessQuota>) => set((state) => ({ harnessUsage: {
+        ...state.harnessUsage,
+        [harness]: { windows: [], fetchedAtMs: 0, ...state.harnessUsage[harness], ...change },
+      } }));
       usageInFlight.add(harness);
+      update({ loading: true, triedAtMs: now });
       try {
         const usage = await bridge.harnessUsage(harness);
-        const now = Date.now();
-        const windows = harnessUsageToWindows(harness, usage, now);
-        set((state) => ({ harnessUsage: { ...state.harnessUsage, [harness]: { windows, fetchedAtMs: now } } }));
+        const fetchedAtMs = Date.now();
+        update({ windows: harnessUsageToWindows(harness, usage, fetchedAtMs), fetchedAtMs, loading: false, error: undefined });
+        saveHarnessUsage(get().harnessUsage);
       } catch (error) {
-        set((state) => ({ harnessUsage: { ...state.harnessUsage, [harness]: {
-          windows: state.harnessUsage[harness]?.windows ?? [], fetchedAtMs: Date.now(), error: errorText(error),
-        } } }));
+        update({ loading: false, error: errorText(error) });
       } finally {
         usageInFlight.delete(harness);
       }
@@ -5350,6 +5374,45 @@ export const useApp = create<AppState>((set, get) => {
       if (kind === "subagents") {
         void get().syncTabSubagents(mainId);
       }
+    },
+
+    openShellTask: (tabId, taskId, threadId) => {
+      if (!get().tabs[tabId]) return;
+      set((state) =>
+        withPanels(state, tabId, (sidePanel, rightPanel) => {
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "tasks");
+          return {
+            ...opened,
+            rightPanel: {
+              ...opened.rightPanel,
+              tabs: opened.rightPanel.tabs.map((rt) =>
+                rt.kind === "tasks" ? { ...rt, shellTask: { id: taskId, threadId } } : rt,
+              ),
+            },
+          };
+        }),
+      );
+    },
+
+    stopShellTask: async (tabId, taskId, threadId) => {
+      if (!bridge.shellTask) return;
+      try {
+        await bridge.shellTask(threadId ? sideChatProcessId(tabId, threadId) : tabId, taskId, true);
+      } catch (error) {
+        get().showToast((error as Error)?.message || "无法停止后台命令", "error");
+        return;
+      }
+      const settle = (chat: ChatState): ChatState => {
+        const task = chat.shellTasks.find((entry) => entry.id === taskId);
+        return task ? {
+          ...chat,
+          shellTasks: removeShellTask(chat.shellTasks, taskId),
+          finishedShellTasks: recordFinishedTask(chat.finishedShellTasks, { ...task, outcome: "stopped", endedAt: Date.now() }),
+        } : chat;
+      };
+      set((state) => threadId
+        ? withSideChatThread(state, tabId, threadId, (thread) => ({ ...thread, chat: settle(thread.chat) }))
+        : withTab(state, tabId, (tab) => ({ ...tab, chat: settle(tab.chat) })));
     },
 
     openSubagentsTab: (tabId, subagentId) => {

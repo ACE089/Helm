@@ -1,6 +1,6 @@
 import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typography";
 import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
-import type { RateLimitWindow } from "./chat/types";
+import type { HarnessQuota } from "./chat/types";
 import { BUILTINS, isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
 
@@ -42,7 +42,7 @@ export interface Settings extends Typography {
 const SETTINGS_KEY = "claude-helm.settings";
 const RECENT_KEY = "claude-helm.recent-projects";
 const WORKSPACE_META_KEY = "claude-helm.workspace-meta";
-const RATE_LIMITS_KEY = "claude-helm.rate-limits";
+const HARNESS_USAGE_KEY = "claude-helm.harness-usage";
 const INIT_MODEL_CACHE_KEY = "claude-helm.init-model-cache";
 const RECENT_MODEL_PREFS_KEY = "claude-helm.recent-model-prefs";
 const RECENT_HARNESS_KEY = "claude-helm.recent-harness";
@@ -465,27 +465,16 @@ export function saveWorkspaceMeta(meta: WorkspaceMeta): void {
   }
 }
 
-export function loadRateLimits(): Record<string, RateLimitWindow> {
+export function loadHarnessUsage(): Partial<Record<HarnessId, HarnessQuota>> {
   try {
-    const raw = localStorage.getItem(RATE_LIMITS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== "object") return {};
-    const out: Record<string, RateLimitWindow> = {};
-    for (const [key, value] of Object.entries(parsed)) {
-      if (!value || typeof value !== "object") continue;
-      const w = value as Partial<RateLimitWindow>;
-      if (typeof w.key === "string" && typeof w.label === "string" && typeof w.usedPercent === "number") {
-        out[key] = {
-          key: w.key,
-          label: w.label,
-          group: typeof w.group === "string" ? w.group : "Claude 订阅额度",
-          usedPercent: Math.max(0, Math.min(100, w.usedPercent)),
-          ...(typeof w.resetsAtMs === "number" ? { resetsAtMs: w.resetsAtMs } : {}),
-          ...(typeof w.status === "string" ? { status: w.status } : {}),
-          updatedAtMs: typeof w.updatedAtMs === "number" ? w.updatedAtMs : Date.now(),
-        };
-      }
+    const parsed = JSON.parse(localStorage.getItem(HARNESS_USAGE_KEY) ?? "{}") as Record<string, unknown>;
+    const out: Partial<Record<HarnessId, HarnessQuota>> = {};
+    for (const [harness, value] of Object.entries(parsed ?? {})) {
+      const saved = value as Partial<HarnessQuota> | null;
+      if (!isHarnessId(harness) || !Array.isArray(saved?.windows) || typeof saved.fetchedAtMs !== "number") continue;
+      const windows = saved.windows.filter((w) => w && typeof w.key === "string" && typeof w.label === "string" &&
+        typeof w.group === "string" && Number.isFinite(w.usedPercent));
+      if (windows.length) out[harness] = { windows, fetchedAtMs: saved.fetchedAtMs };
     }
     return out;
   } catch {
@@ -493,9 +482,12 @@ export function loadRateLimits(): Record<string, RateLimitWindow> {
   }
 }
 
-export function saveRateLimits(limits: Record<string, RateLimitWindow>): void {
+export function saveHarnessUsage(usage: Partial<Record<HarnessId, HarnessQuota>>): void {
   try {
-    localStorage.setItem(RATE_LIMITS_KEY, JSON.stringify(limits));
+    localStorage.setItem(HARNESS_USAGE_KEY, JSON.stringify(Object.fromEntries(
+      Object.entries(usage).flatMap(([harness, quota]) => quota?.windows.length
+        ? [[harness, { windows: quota.windows, fetchedAtMs: quota.fetchedAtMs }]] : []),
+    )));
   } catch {
     // ignore storage quota errors
   }

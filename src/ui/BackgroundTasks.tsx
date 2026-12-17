@@ -1,64 +1,167 @@
-import { useEffect, useState } from "react";
-import { findShellCommand } from "../chat/shell-tasks";
-import type { ChatState } from "../chat/types";
-import { IconChevronRight, IconTerminal } from "./Icons";
+import { useEffect, useRef, useState } from "react";
+import { useApp } from "../app-store";
+import { shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
+import type { ChatState, Item } from "../chat/types";
+import { IconAlertCircle, IconCheckCircle, IconChevronRight, IconMinus, IconStop } from "./Icons";
+import { isImeComposing } from "./ime";
+import { useNow } from "./use-now";
 
-export function BackgroundTasks({ chat }: { chat: ChatState }) {
-  const tasks = chat.shellTasks.filter((task) => task.backgrounded);
-  if (!tasks.length) return null;
-  return <TaskDetails tasks={tasks} items={chat.items} />;
+const RECENT = 4;
+
+export const OUTCOME_LABELS = { completed: "已完成", failed: "失败", stopped: "已停止", ended: "已结束" } as const;
+
+export function taskDuration(task: ShellTask & { endedAt?: number }, now: number): string {
+  if (!task.startedAt) return "";
+  const seconds = Math.max(0, Math.floor(((task.endedAt ?? now) - task.startedAt) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+  return minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
 }
 
-function TaskDetails({
-  tasks,
-  items,
-}: {
-  tasks: ChatState["shellTasks"];
-  items: ChatState["items"];
+export function TaskStatusIcon({ task }: { task: ShellTask | FinishedShellTask }) {
+  const outcome = "outcome" in task ? task.outcome : null;
+  return (
+    <span className="flex size-4 shrink-0 items-center justify-center">
+      {outcome === null ? <span className="pulse-dot bg-blue" aria-label="运行中" />
+        : outcome === "failed" ? <IconAlertCircle size={14} className="text-danger" />
+          : outcome === "stopped" ? <IconMinus size={14} className="text-subtle" />
+            : <IconCheckCircle size={14} className="text-ok" />}
+    </span>
+  );
+}
+
+export function StopTaskButton({ chat, task, tabId, threadId, label = false }: {
+  chat: ChatState; task: ShellTask; tabId: string; threadId?: string; label?: boolean;
 }) {
-  const [expanded, setExpanded] = useState(false);
-  const [now, setNow] = useState(Date.now);
+  const [stopping, setStopping] = useState(false);
+  if (chat.harness !== "claude" || "outcome" in task) return null;
+  return (
+    <button
+      type="button"
+      disabled={stopping}
+      title="停止"
+      aria-label={`停止 ${shellTaskName(task)}`}
+      onClick={(event) => {
+        event.stopPropagation();
+        setStopping(true);
+        void useApp.getState().stopShellTask(tabId, task.id, threadId).finally(() => setStopping(false));
+      }}
+      className="inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-md px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-danger disabled:opacity-50"
+    >
+      <IconStop size={12} />
+      {label && <span>{stopping ? "停止中" : "停止"}</span>}
+    </button>
+  );
+}
+
+/** "Finished" line in the chat; it opens the command's output. */
+export function TaskNotice({ item, tabId, threadId }: { item: Extract<Item, { kind: "notice" }>; tabId: string; threadId?: string }) {
+  if (!item.task) return null;
+  const { id, name } = item.task;
+  return (
+    <button
+      type="button"
+      onClick={() => useApp.getState().openShellTask(tabId, id, threadId)}
+      title="查看输出"
+      className="group -mx-2 flex max-w-full items-center gap-2 self-start rounded-lg px-2 py-1 text-left text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+    >
+      {item.level === "error" ? <IconAlertCircle size={14} className="shrink-0 text-danger" />
+        : item.level === "warn" ? <IconMinus size={14} className="shrink-0" />
+          : <IconCheckCircle size={14} className="shrink-0 text-ok" />}
+      <span className="shrink-0">{item.text}</span>
+      <span className="min-w-0 truncate text-ink">{name}</span>
+      <IconChevronRight size={12} className="shrink-0 opacity-0 transition-opacity group-hover:opacity-100" />
+    </button>
+  );
+}
+
+/** One quiet line above the composer while commands run; it opens a list and, from there, their output. */
+export function BackgroundTasks({ chat, tabId, threadId }: { chat: ChatState; tabId: string; threadId?: string }) {
+  const tasks = chat.shellTasks.filter((task) => task.backgrounded);
+  if (!tasks.length) return null;
+  return <RunningTasks tasks={tasks} chat={chat} tabId={tabId} threadId={threadId} />;
+}
+
+function RunningTasks({ tasks, chat, tabId, threadId }: { tasks: ShellTask[]; chat: ChatState; tabId: string; threadId?: string }) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  const now = useNow(1000);
+  const single = tasks.length === 1 ? tasks[0] : null;
+  const recent = (chat.finishedShellTasks ?? []).slice(-RECENT).reverse();
 
   useEffect(() => {
-    if (!expanded) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [expanded]);
+    if (!open) return;
+    const onPointer = (event: PointerEvent) => {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || isImeComposing(event)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointer);
+    document.addEventListener("keydown", onKey, true);
+    return () => {
+      document.removeEventListener("pointerdown", onPointer);
+      document.removeEventListener("keydown", onKey, true);
+    };
+  }, [open]);
+
+  const show = (task: ShellTask) => {
+    setOpen(false);
+    useApp.getState().openShellTask(tabId, task.id, threadId);
+  };
+  const row = (task: ShellTask | FinishedShellTask) => {
+    const name = shellTaskName(task);
+    return (
+      <li key={task.id} className="group flex items-center rounded-lg pr-1 transition-colors hover:bg-hover">
+        <button type="button" onClick={() => show(task)} title={task.command}
+          className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left">
+          <TaskStatusIcon task={task} />
+          <span className="min-w-0 flex-1">
+            <span className="block truncate text-ui text-ink">{name}</span>
+            {task.command && task.command.trim() !== name &&
+              <span className="block truncate font-mono text-ui-xs text-subtle">{task.command.trim().split("\n")[0]}</span>}
+          </span>
+          <span className="shrink-0 text-ui-xs tabular-nums text-muted">
+            {"outcome" in task && task.outcome !== "completed" ? OUTCOME_LABELS[task.outcome] : taskDuration(task, now)}
+          </span>
+        </button>
+        <StopTaskButton chat={chat} task={task} tabId={tabId} threadId={threadId} />
+      </li>
+    );
+  };
 
   return (
-    <details
-      className="group mb-2 min-w-0"
-      onToggle={(event) => {
-        const open = event.currentTarget.open;
-        if (open) setNow(Date.now());
-        setExpanded(open);
-      }}
-    >
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 rounded-md px-2 py-1.5 text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink [&::-webkit-details-marker]:hidden">
-        <IconChevronRight size={12} className="shrink-0 transition-transform group-open:rotate-90" />
-        <IconTerminal size={13} className="shrink-0" />
-        <span>正在运行 {tasks.length} 个后台任务</span>
-      </summary>
-      {expanded && (
-        <ul className="mt-1 max-h-40 divide-y divide-line overflow-y-auto rounded-lg border border-line bg-surface">
-          {tasks.map((task) => {
-            const command = findShellCommand(items, task.toolUseId) ?? task.command;
-            const elapsed = Math.max(0, Math.floor((now - task.startedAt) / 1000));
-            const minutes = Math.floor(elapsed / 60);
-            const duration = minutes ? `${minutes} 分 ${elapsed % 60} 秒` : `${elapsed} 秒`;
-            return (
-              <li key={task.id} className="flex min-w-0 items-start gap-3 px-2.5 py-2">
-                {command ? (
-                  <code className="min-w-0 flex-1 select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-code leading-relaxed text-ink">{command}</code>
-                ) : (
-                  <span className="min-w-0 flex-1 select-text break-words text-[12px] text-ink">{task.description || task.id}</span>
-                )}
-                <span className="shrink-0 text-[11px] tabular-nums text-muted" aria-label={`已运行 ${duration}`}>{duration}</span>
-              </li>
-            );
-          })}
-        </ul>
+    <div ref={root} className="relative z-20 mb-2 min-w-0">
+      {open && (
+        <div role="dialog" aria-label="后台任务" className="popover-panel absolute bottom-full left-0 mb-1.5 w-[min(440px,100%)] p-1.5">
+          <div className="max-h-[min(50vh,360px)] overflow-y-auto">
+            <div className="px-2 pb-1 pt-1 text-ui-xs text-muted">运行中</div>
+            <ul>{tasks.map(row)}</ul>
+            {recent.length > 0 && <>
+              <div className="mt-1.5 border-t border-line px-2 pb-1 pt-2.5 text-ui-xs text-muted">最近结束</div>
+              <ul>{recent.map(row)}</ul>
+            </>}
+          </div>
+        </div>
       )}
-    </details>
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-haspopup="dialog"
+        onClick={() => setOpen((value) => !value)}
+        className="flex max-w-full items-center gap-2 rounded-lg bg-canvas px-2 py-1 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+      >
+        <span className="pulse-dot shrink-0 bg-blue" aria-hidden="true" />
+        <span className="shrink-0">{tasks.length} 个后台任务运行中</span>
+        {single && <>
+          <span className="min-w-0 truncate text-ink">{shellTaskName(single)}</span>
+          <span className="shrink-0 tabular-nums">{taskDuration(single, now)}</span>
+        </>}
+        <IconChevronRight size={12} className={`shrink-0 transition-transform ${open ? "rotate-90" : "-rotate-90"}`} />
+      </button>
+    </div>
   );
 }

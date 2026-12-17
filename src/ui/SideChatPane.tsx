@@ -22,7 +22,7 @@ import {
   IconX,
 } from "./Icons";
 import { Markdown } from "./Markdown";
-import { BackgroundTasks } from "./BackgroundTasks";
+import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
 import { AgentQuestionDock } from "./PermissionDock";
 import { ComposerWeather } from "./ComposerWeather";
 import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
@@ -30,7 +30,7 @@ import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
 function hasVisibleAssistantOutput(item: Extract<Item, { kind: "assistant" }>): boolean {
   return item.blocks.some(
     (block) =>
-      block.kind === "thinking" ||
+      (block.kind === "thinking" && (!block.done || block.text.length > 0)) ||
       (block.kind === "text" && block.text.length > 0),
   );
 }
@@ -267,6 +267,8 @@ export function SideChatView({
                 <SideChatItem
                   key={item.id}
                   item={item}
+                  tabId={tab.id}
+                  threadId={activeThread?.id}
                   live={index === items.length - 1 && status === "running"}
                   hasAssistant={
                     item.kind === "turn_end" ? turnHasAssistantBefore(items, index) : undefined
@@ -300,7 +302,7 @@ export function SideChatView({
           </div>
         )}
         {activeThread && <AgentQuestionDock key={`dock:${activeThread.id}`} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
-        {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} />}
+        {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
         <div className="composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5">
           <ComposerWeather quiet={items.length > 0 || !canLaunch || running} />
           <textarea
@@ -606,10 +608,14 @@ export function SideChatPane({
 
 function SideChatItem({
   item,
+  tabId,
+  threadId,
   live,
   hasAssistant = true,
 }: {
   item: Item;
+  tabId: string;
+  threadId?: string;
   live: boolean;
   hasAssistant?: boolean;
 }) {
@@ -675,6 +681,7 @@ function SideChatItem({
         </div>
       );
     case "notice":
+      if (item.task) return <div data-sidechat-interactive className="flex"><TaskNotice item={item} tabId={tabId} threadId={threadId} /></div>;
       return (
         <div
           data-sidechat-interactive
@@ -713,6 +720,7 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
     );
   }
   if (block.kind === "thinking") {
+    if (block.done && !block.text) return null;
     return (
       <div className="flex flex-col items-start">
         <button
@@ -744,7 +752,7 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
               !block.done ? "max-h-[180px] overflow-y-auto pr-1" : ""
             } ${caret && !block.done ? "streaming-caret" : ""}`}
           >
-            {block.text || "（无可见思考内容）"}
+            {block.text}
           </div>
         )}
       </div>

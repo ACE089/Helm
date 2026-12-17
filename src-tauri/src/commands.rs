@@ -687,6 +687,14 @@ pub async fn set_model(state: State<'_, AppState>, tab_id: String, model: Option
 }
 
 #[tauri::command]
+pub async fn read_task_output(path: String, task_id: String) -> Result<Value, CommandError> {
+    tokio::task::spawn_blocking(move || crate::task_output::read(std::path::Path::new(&path), &task_id))
+        .await
+        .map_err(|error| CommandError::new("task_output", error.to_string()))?
+        .map_err(|error| CommandError::new("task_output", error))
+}
+
+#[tauri::command]
 pub async fn shell_task(
     state: State<'_, AppState>, tab_id: String, task_id: String, stop: bool,
 ) -> Result<Value, CommandError> {
@@ -956,9 +964,30 @@ pub async fn harness_models(state: State<'_, AppState>, harness: String) -> Resu
     Ok(parsed)
 }
 
+/// Claude quota goes out through ClaudeGuard or not at all; local mode never asks.
+async fn claude_quota(state: &AppState) -> Result<harness::HarnessUsage, CommandError> {
+    let mode = claude_mode(state).await?;
+    if *mode != Some(true) {
+        return Err(CommandError::new("usage_unavailable", "未接入 ClaudeGuard，不查询 Claude 额度"));
+    }
+    let launch = prepare_claude(state, true, None).await?;
+    let command = launch.command(&crate::quota::claude_args(), &cli_working_dir(""))?;
+    crate::quota::claude(command).await.map_err(|message| CommandError::new("usage_unavailable", message))
+}
+
 #[tauri::command]
 pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Result<harness::HarnessUsage, CommandError> {
+    let unavailable = |message: String| CommandError::new("usage_unavailable", message);
+    if harness == "claude" { return claude_quota(&state).await; }
+    if crate::plugins::is_plugin(&harness) {
+        let launch = acp_launch(&state, &harness).await?;
+        let value = acp::plugin_quota(&launch).await.map_err(unavailable)?;
+        return crate::quota::parse_plugin(value).map_err(unavailable);
+    }
     let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    if harness == "codex" {
+        if let Some(usage) = state.acp.query_codex_usage().await { return Ok(usage); }
+    }
     if harness == "antigravity" {
         if let Some(result) = state.acp.query_antigravity_usage().await {
             return result.map_err(|message| CommandError::new("usage_unavailable", message));

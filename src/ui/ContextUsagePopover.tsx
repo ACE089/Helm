@@ -1,75 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
-import type { RateLimitWindow } from "../chat/types";
-import { isAcp, isExternalAcp } from "../harness";
+import { hasCapability, isAcp } from "../harness";
 import { formatTokens } from "../format";
 import { activeProviderProfile } from "../provider/model-catalog";
-import { useNow } from "./use-now";
 import { isImeComposing } from "./ime";
-import { IconRefresh } from "./Icons";
-import { QuotaRows, remainingQuotaPercent } from "./QuotaRows";
-
-function formatResetCountdown(resetsAtMs: number | undefined, now: number): string | null {
-  if (!resetsAtMs) return null;
-  const diffSec = Math.max(0, Math.floor((resetsAtMs - now) / 1000));
-  if (diffSec < 60) return "即将重置";
-  const totalMinutes = Math.floor(diffSec / 60);
-  const days = Math.floor(totalMinutes / (24 * 60));
-  const hours = Math.floor((totalMinutes % (24 * 60)) / 60);
-  const minutes = totalMinutes % 60;
-  if (days > 0) return `约 ${days}d ${hours}h 后重置`;
-  if (hours > 0) return `约 ${hours}h ${minutes}m 后重置`;
-  return `约 ${minutes}m 后重置`;
-}
-
-function ringColorForRemaining(leftPercent: number): string {
-  if (leftPercent <= 10) return "var(--danger)";
-  if (leftPercent <= 30) return "var(--warn)";
-  return "var(--ok)";
-}
-
-function QuotaDonut({ leftPercent }: { leftPercent: number }) {
-  const clamped = Math.max(0, Math.min(100, leftPercent));
-  const r = 7;
-  const circumference = 2 * Math.PI * r;
-  const offset = circumference * (1 - clamped / 100);
-  const stroke = ringColorForRemaining(clamped);
-
-  return (
-    <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true" className="shrink-0">
-      <circle
-        cx="10"
-        cy="10"
-        r={r}
-        fill="none"
-        stroke="var(--line-strong)"
-        strokeWidth="2.2"
-      />
-      {clamped > 0 && (
-        <circle
-          cx="10"
-          cy="10"
-          r={r}
-          fill="none"
-          stroke={stroke}
-          strokeWidth="2.2"
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={offset}
-          transform="rotate(-90 10 10)"
-        />
-      )}
-    </svg>
-  );
-}
-
-const WINDOW_ORDER: Record<string, number> = {
-  seven_day: 0,
-  five_hour: 1,
-  seven_day_sonnet: 2,
-  seven_day_opus: 3,
-};
+import { QuotaPanel } from "./QuotaPanel";
 
 export interface PopoverRect {
   left: number;
@@ -181,18 +117,15 @@ export function ContextUsageTrigger({
   onClose: () => void;
   onCompact: () => void;
 }) {
-  const rateLimits = useApp((state) => state.rateLimits);
   const provider = useApp((state) => state.provider);
-  const harnessUsage = useApp((state) => state.harnessUsage[tab.harness]);
-  const refreshHarnessUsage = useApp((state) => state.refreshHarnessUsage);
   const rootRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<ContextUsagePopoverLayout | null>(null);
-  const now = useNow(60_000);
 
   useEffect(() => {
-    if (open && isAcp(tab.harness)) void refreshHarnessUsage(tab.harness);
-  }, [open, tab.harness, refreshHarnessUsage]);
+    // Refresh ahead of the click, so the panel usually opens on current numbers.
+    void useApp.getState().refreshHarnessUsage(tab.harness, open ? "open" : "background");
+  }, [open, tab.id, tab.harness]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -258,7 +191,7 @@ export function ContextUsageTrigger({
     };
   }, [open, onClose]);
 
-  const details = isExternalAcp(tab.harness) ? "上下文窗口详情" : "上下文窗口与额度详情";
+  const details = !hasCapability(tab.harness, "quota") ? "上下文窗口详情" : "上下文窗口与额度详情";
   const contextUsage = tab.chat.contextUsage;
   const sessionUsage = tab.chat.sessionUsage;
   const activeProfile = activeProviderProfile(provider);
@@ -284,15 +217,6 @@ export function ContextUsageTrigger({
   const triggerOffset = triggerCirc * (1 - triggerRatio);
   const triggerStroke =
     triggerRatio > 0.9 ? "var(--danger)" : triggerRatio > 0.75 ? "var(--warn)" : "var(--ink)";
-
-  const sortedLimits = useMemo<RateLimitWindow[]>(() => {
-    return Object.values(rateLimits).sort((a, b) => {
-      const oa = WINDOW_ORDER[a.key] ?? 99;
-      const ob = WINDOW_ORDER[b.key] ?? 99;
-      if (oa !== ob) return oa - ob;
-      return a.label.localeCompare(b.label);
-    });
-  }, [rateLimits]);
 
   const isBrowser = typeof document !== "undefined";
   const shouldRenderPanel = open && (!isBrowser || layout !== null);
@@ -415,10 +339,9 @@ export function ContextUsageTrigger({
       </div>
 
       {/* Section 2: Usage / Quota */}
-      {!isAcp(tab.harness) && <div className={`border-t border-line bg-surface/40 ${sectionPadding}`}>
-        <div className="text-[12.5px] font-medium text-muted">剩余额度</div>
-
-        {activeProfile ? (
+      {hasCapability(tab.harness, "quota") && <div className={`border-t border-line bg-surface/40 ${sectionPadding}`}>
+        {activeProfile && !isAcp(tab.harness) ? (<>
+          <div className="text-[12.5px] font-medium text-muted">剩余额度</div>
           <div className="mt-2.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="min-w-0 truncate text-[13px] font-medium text-ink">
@@ -444,53 +367,7 @@ export function ContextUsageTrigger({
               第三方端点的账户剩余额度请在对应服务商控制台查看
             </div>
           </div>
-        ) : sortedLimits.length > 0 ? (
-          <div className="mt-2.5 space-y-3">
-            <div className="text-[13px] font-semibold text-ink">Claude 订阅额度</div>
-            <div className="space-y-2.5">
-              {sortedLimits.map((win) => {
-                const leftPct = remainingQuotaPercent(win.usedPercent);
-                const resetText = formatResetCountdown(win.resetsAtMs, now);
-                const pctColor =
-                  leftPct <= 10
-                    ? "text-danger"
-                    : leftPct <= 30
-                      ? "text-warn"
-                      : "text-ink";
-                return (
-                  <div key={win.key} className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] text-ink/90">{win.label}</div>
-                      {resetText && (
-                        <div className="text-[11.5px] text-muted">{resetText}</div>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className={`font-mono text-[12.5px] font-medium tabular-nums ${pctColor}`}>
-                        {leftPct}% 剩余
-                      </span>
-                      <QuotaDonut leftPercent={leftPct} />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        ) : (
-          <div className="mt-2 text-[12px] text-subtle">
-            发送消息后自动同步额度
-          </div>
-        )}
-      </div>}
-      {(tab.harness === "codex" || tab.harness === "antigravity") && <div className={`border-t border-line bg-surface/40 ${sectionPadding}`}>
-        <div className="flex items-center justify-between">
-          <span className="text-[12.5px] font-medium text-muted">剩余额度</span>
-          <button type="button" title="刷新额度" aria-label="刷新额度" onClick={() => void refreshHarnessUsage(tab.harness, true)}
-            className="rounded-md p-1 text-muted transition-colors hover:bg-hover hover:text-ink"><IconRefresh size={13} /></button>
-        </div>
-        {harnessUsage?.windows.length ? <div className="mt-2.5"><QuotaRows windows={harnessUsage.windows} /></div> : null}
-        {harnessUsage?.error ? <div className="mt-2 text-[12px] text-danger">{harnessUsage.error}</div> :
-          !harnessUsage ? <div className="mt-2 text-[12px] text-subtle">打开额度面板后读取</div> : null}
+        </>) : <QuotaPanel harness={tab.harness} />}
       </div>}
     </div>
   ) : null;

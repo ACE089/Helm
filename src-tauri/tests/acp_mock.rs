@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use helm_lib::acp::{fork_session, plugin_usage_history, list_sessions, probe, AcpConfigChoice, AcpManager, AcpStartArgs};
+use helm_lib::acp::{fork_session, plugin_quota, plugin_usage_history, list_sessions, probe, AcpConfigChoice, AcpManager, AcpStartArgs};
 use helm_lib::harness::AcpLaunch;
 use helm_lib::protocol::SessionEvent;
 use helm_lib::session::{EventSink, SessionError};
@@ -551,7 +551,7 @@ async fn external_plugin_usage_requires_manifest_and_handshake() {
     for (declared, advertised) in [(true, "1"), (true, "0"), (false, "1")] {
         let mut h = plugin_harness(&[("MOCK_ACP_USAGE", advertised)]);
         if declared {
-            h.launch.env.insert("HELM_PLUGIN_CAPABILITIES".into(), r#"["chat.usage","usage.history"]"#.into());
+            h.launch.env.insert("HELM_PLUGIN_CAPABILITIES".into(), r#"["chat.usage","usage.history","quota"]"#.into());
         }
         let allowed = declared && advertised == "1";
         h.start(None, vec![]).await;
@@ -574,6 +574,13 @@ async fn external_plugin_usage_requires_manifest_and_handshake() {
             assert_eq!(history.unwrap()["rows"][0]["tokens"], 42);
         } else {
             assert!(history.is_err());
+        }
+
+        let quota = plugin_quota(&h.launch).await;
+        if allowed {
+            assert_eq!(quota.unwrap()["groups"][0]["buckets"][0]["remainingFraction"], 0.4);
+        } else {
+            assert!(quota.is_err());
         }
     }
 }

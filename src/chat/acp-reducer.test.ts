@@ -13,6 +13,14 @@ const daemon = (id: string, command: string) => ({
 });
 
 describe("ACP reducer", () => {
+  it("separates consecutive Codex messages", () => {
+    let state = createChatState({ harness: "codex" });
+    for (const [itemId, text] of [["a", "先"], ["a", "看看"], ["b", "找到了"]]) {
+      state = reduce(state, update({ sessionUpdate: "agent_message_chunk", itemId, content: { type: "text", text } }));
+    }
+    expect(state.items.at(-1)).toMatchObject({ blocks: [{ kind: "text", text: "先看看" }, { kind: "text", text: "找到了" }] });
+  });
+
   it("counts concurrent daemon commands across replies and correlates nonzero and successful exits", () => {
     const first = daemon("fail", "printf 'start'\n/bin/sh ./fail.sh");
     const second = daemon("ok", "/bin/sh ./ok.sh");

@@ -25,6 +25,7 @@ import {
   IconX,
 } from "./Icons";
 import { isImeComposing } from "./ime";
+import { TaskNotice } from "./BackgroundTasks";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ToolRow } from "./ToolRow";
@@ -217,8 +218,10 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
 function formatTurnElapsed(ms: number): string {
   const sec = Math.max(0, Math.floor(ms / 1000));
   if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
+  const hours = Math.floor(sec / 3600);
+  const min = Math.floor((sec % 3600) / 60);
   const rem = sec % 60;
+  if (hours > 0) return `${hours}h ${min}m ${rem}s`;
   return `${min}m ${rem}s`;
 }
 
@@ -604,7 +607,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                   );
                 }
                 if (entry.kind === "notice") {
-                  return <NoticeItemView key={entry.item.id} item={entry.item} />;
+                  return <NoticeItemView key={entry.item.id} item={entry.item} tabId={tab.id} />;
                 }
                 const isHighlighted = Boolean(
                   highlightedAnchor &&
@@ -900,9 +903,12 @@ const UserItemView = memo(function UserItemView({
 
 const NoticeItemView = memo(function NoticeItemView({
   item,
+  tabId,
 }: {
   item: Extract<Item, { kind: "notice" }>;
+  tabId: string;
 }) {
+  if (item.task) return <TaskNotice item={item} tabId={tabId} />;
   if (item.divider) {
     return (
       <div className="my-1 flex items-center gap-3">

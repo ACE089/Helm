@@ -119,7 +119,7 @@ it("runs usage, side chat, fork and deletion extras with the mock bridge", async
 it("records a failed extra without stopping subsequent extras", async () => {
   reportInvoke.mockClear();
   useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null, harnessUsage: {} });
-  const usage = vi.spyOn(mockBridge, "harnessUsage").mockRejectedValueOnce(new Error("quota offline"));
+  const usage = vi.spyOn(mockBridge, "harnessUsage").mockRejectedValue(new Error("quota offline"));
   await runSelfTest({ cwd: "/Users/demo/app", prompt: "hello again", harness: "antigravity",
     timeoutMs: 10_000, reopen: false, extras: ["usage", "fork", "delete"], sidePrompt: "question" });
   const report = JSON.parse(reportInvoke.mock.calls[0][1].json);

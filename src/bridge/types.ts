@@ -863,6 +863,8 @@ export interface Bridge {
   respondPermission(tabId: string, requestId: string, decision: PermissionDecision, rememberTool: boolean): Promise<void>;
   setPermissionMode(tabId: string, mode: UiMode): Promise<void>;
   setModel(tabId: string, model: string | null): Promise<void>;
+  /** The end of a Claude background command's log file, also after the command has finished. */
+  readTaskOutput?(path: string, taskId: string): Promise<{ output: string; truncated: boolean }>;
   shellTask?(tabId:string,taskId:string,stop:boolean): Promise<{output?:string;truncated?:boolean}>;
   interrupt(tabId: string): Promise<string | void>;
   stopSession(tabId: string): Promise<void>;

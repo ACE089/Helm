@@ -510,6 +510,19 @@ impl AcpManager {
     /// Queries account quota through an already-idle Antigravity ACP session when
     /// the CLI advertises `/usage`, avoiding a cold CLI spawn. Returns `None` to
     /// signal fallback to the CLI JSON path.
+    /// Reuses a running Codex process; `None` means the caller has to start one.
+    pub async fn query_codex_usage(&self) -> Option<crate::harness::HarnessUsage> {
+        let shared = self.tabs.lock().unwrap().values().find(|shared| {
+            shared.codex.is_some()
+                && shared.alive.load(Ordering::SeqCst)
+                && !shared.stopped.load(Ordering::SeqCst)
+                && *shared.ready.borrow() == ReadyState::Ready
+        }).cloned()?;
+        let request = shared.request("account/rateLimits/read", json!({}));
+        let result = tokio::time::timeout(Duration::from_secs(8), request).await.ok()?.ok()?;
+        codex::parse_usage(&result).ok()
+    }
+
     pub async fn query_antigravity_usage(&self) -> Option<Result<crate::harness::HarnessUsage, String>> {
         let mut candidates: Vec<Arc<Shared>> = {
             let tabs = self.tabs.lock().unwrap();
@@ -1522,6 +1535,28 @@ pub async fn plugin_usage_history(launch: &AcpLaunch, from: i64, to: i64) -> Res
     })
     .await
     .map_err(|_| "插件用量查询超时".to_string())?
+}
+
+/// Account quota from a plugin's `_helm/usage/quota`. Runs in its own process, so it never
+/// touches an open conversation.
+pub async fn plugin_quota(launch: &AcpLaunch) -> Result<Value, String> {
+    if !external_plugin(launch) || !plugin_declares(launch, "quota") {
+        return Err("插件未启用额度查询".into());
+    }
+    let root = launch.env.get("HELM_PLUGIN_ROOT").ok_or("插件目录不可用")?;
+    tokio::time::timeout(PLUGIN_START_TIMEOUT, async {
+        let mut rpc = UtilityAcp::spawn(launch, Path::new(root)).map_err(|_| "无法启动插件")?;
+        let init = rpc.initialize().await.map_err(|_| "插件握手失败")?;
+        if init["agentCapabilities"]["_meta"]["helm"]["quota"] != true {
+            rpc.stop().await;
+            return Err("插件未提供额度查询".to_string());
+        }
+        let response = rpc.request(2, "_helm/usage/quota", json!({})).await;
+        rpc.stop().await;
+        response.map_err(|_| "插件额度查询失败".to_string())
+    })
+    .await
+    .map_err(|_| "插件额度查询超时".to_string())?
 }
 
 pub(crate) async fn list_plugin_subagents(

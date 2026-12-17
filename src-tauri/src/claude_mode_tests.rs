@@ -325,3 +325,38 @@ async fn local_launches_and_provider_edits_make_zero_guard_requests_and_reenable
         .is_ok());
     assert_eq!(*requests.lock().unwrap(), calls);
 }
+
+#[tokio::test]
+async fn claude_quota_goes_through_guard_or_not_at_all() {
+    let sandbox = Sandbox::new();
+    let cli = sandbox.cli();
+    std::fs::write(&cli, r#"#!/bin/sh
+printf '%s|%s|%s|%s\n' "${HTTPS_PROXY:-}" "${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-}" "${DISABLE_TELEMETRY:-}" "$*" >> "$HOME/launches"
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"user"'*) exit 1;;
+    *get_usage*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"quota","response":{"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":24,"resets_at":"2030-01-01T00:00:00Z"}}}}}';;
+  esac
+done
+"#).unwrap();
+    let (guard, _, guard_mode, server) = mock_guard(&sandbox.0, cli).await;
+    let state = sandbox.state(guard);
+    let launches = sandbox.0.join("launches");
+
+    initialize_claude_mode(&state, false).await.unwrap();
+    assert!(claude_quota(&state).await.is_err(), "local mode must not ask");
+    change_claude_mode(&state, true).await.unwrap();
+    for mode in [0, 2, 3] {
+        guard_mode.store(mode, Ordering::SeqCst);
+        assert!(claude_quota(&state).await.is_err());
+    }
+    assert!(!launches.exists(), "a failed Guard check must not start the CLI");
+
+    guard_mode.store(1, Ordering::SeqCst);
+    let usage = claude_quota(&state).await.unwrap();
+    assert!((usage.groups[0].buckets[0].remaining_fraction - 0.76).abs() < 1e-9);
+    let launch = sandbox.launches();
+    assert!(launch.starts_with("http://127.0.0.1:9001||1|"), "{launch}");
+    assert!(launch.contains("--no-session-persistence"));
+    server.abort();
+}

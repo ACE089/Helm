@@ -30,7 +30,7 @@ describe("external plugin lifecycle", () => {
     expect(hasCapability("plugin.echo", "chat.side")).toBe(false);
     expect(hasCapability("plugin.echo", "session.fork")).toBe(false);
     expect(hasCapability("plugin.echo", "router")).toBe(false);
-    expect(hasCapability("plugin.echo", "quota")).toBe(false);
+    expect(hasCapability("plugin.echo", "quota")).toBe(true);
     expect(hasCapability("plugin.echo", "model.switch")).toBe(true);
     registerPlugins([plugin({ capabilities: [...capabilities, "session.resume"] })]);
     expect(hasCapability("plugin.echo", "chat.side")).toBe(true);

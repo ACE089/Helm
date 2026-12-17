@@ -588,7 +588,10 @@ pub async fn models(launch: &AcpLaunch) -> Result<Vec<HarnessModelCapability>, S
 }
 
 pub async fn usage(launch: &AcpLaunch) -> Result<HarnessUsage, SessionError> {
-    let result = query(launch, None, "account/rateLimits/read", json!({})).await?;
+    parse_usage(&query(launch, None, "account/rateLimits/read", json!({})).await?)
+}
+
+pub(super) fn parse_usage(result: &Value) -> Result<HarnessUsage, SessionError> {
     let mut limits: Vec<_> = result["rateLimitsByLimitId"]
         .as_object()
         .into_iter()
@@ -1114,7 +1117,7 @@ fn item_to_updates(
             if done && !streamed {
                 let text = string(&item["text"]);
                 if !text.is_empty() {
-                    out.push(json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}));
+                    out.push(json!({"sessionUpdate":"agent_message_chunk","itemId":item["id"],"content":{"type":"text","text":text}}));
                 }
             }
             return;
@@ -1897,15 +1900,15 @@ impl State {
                 let text = string(&p["delta"]);
                 if !text.is_empty() {
                     turn.streamed.insert(string(&p["itemId"]).to_owned());
-                    chunk(
-                        shared,
-                        if method.contains("reasoning") {
-                            "agent_thought_chunk"
-                        } else {
-                            "agent_message_chunk"
-                        },
-                        text,
-                    );
+                    if method.contains("reasoning") {
+                        chunk(shared, "agent_thought_chunk", text);
+                    } else {
+                        update(
+                            shared,
+                            json!({"sessionUpdate":"agent_message_chunk","itemId":p["itemId"],
+                                "content":{"type":"text","text":text}}),
+                        );
+                    }
                 }
             }
             "item/started" | "item/completed" => {
