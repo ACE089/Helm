@@ -212,7 +212,10 @@ function HarnessUpdateControls({
   updateInfo?: HarnessUpdateCheck;
   result?: HarnessUpdateResult;
   onCheck: (harnesses?: BuiltinHarnessId[], opts?: { manual?: boolean }) => Promise<HarnessUpdateCheck[]>;
-  onUpdate: (id: BuiltinHarnessId) => Promise<HarnessUpdateResult>;
+  onUpdate: (
+    id: BuiltinHarnessId,
+    options?: { bypassGuard?: boolean; noTimeout?: boolean },
+  ) => Promise<HarnessUpdateResult>;
 }) {
   const canUpdate = Boolean(updateInfo?.updateAvailable && updateInfo.latestVersion);
   const failed = Boolean(result && !result.success);
@@ -224,6 +227,24 @@ function HarnessUpdateControls({
             <span className="font-mono text-[11.5px] text-blue">
               可更新至 {updateInfo?.latestVersion}
             </span>
+          )}
+          {failed && !updating && result?.canRetryWithoutTimeout && (
+            <button
+              type="button"
+              onClick={() => void onUpdate(id, { noTimeout: true })}
+              className="inline-flex items-center gap-1.5 rounded-[7px] bg-blue-soft px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
+            >
+              不限超时下载
+            </button>
+          )}
+          {failed && !updating && result?.canFallbackDirect && (
+            <button
+              type="button"
+              onClick={() => void onUpdate(id, { bypassGuard: true })}
+              className="inline-flex items-center gap-1.5 rounded-[7px] bg-blue-soft px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
+            >
+              改用本机网络安装
+            </button>
           )}
           <button
             type="button"
@@ -649,7 +670,7 @@ export function SettingsPage() {
                     }
                   />
                   <SettingRow
-                    title="改动 / Review 展示模式"
+                    title="Git 改动展示模式"
                     description="按 Git 仓库分组并支持提交操作，或切换为纯文件手风琴 Diff 列表"
                     control={
                       <div className="seg-track flex flex-wrap p-0.5">

@@ -1,5 +1,5 @@
 import type { TurnPlan } from "./plan";
-import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, SubagentSummary, UiMode } from "../bridge/types";
+import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
 import type { ShellTask } from "./shell-tasks";
@@ -97,7 +97,7 @@ export interface PermissionRequest {
   permissionSuggestions?: unknown;
   agentId?: string | null;
   acpOptions?: { optionId: string; name: string; kind: string }[];
-  codexQuestion?: { blocking: boolean; asyncMessage: boolean };
+  question?: { source: "claude" | "codex" | "acp"; fields: QuestionField[]; message?: string; blocking: boolean; asyncMessage: boolean };
 }
 
 export type ChatStatus = "idle" | "starting" | "running" | "exited";

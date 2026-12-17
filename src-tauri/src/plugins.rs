@@ -21,7 +21,7 @@ use crate::atomic_file::write_file_atomic;
 use crate::commands::AppState;
 use crate::harness::{self, AcpLaunch};
 
-pub(crate) const API_VERSION: Version = Version::new(1, 3, 0);
+pub(crate) const API_VERSION: Version = Version::new(1, 4, 0);
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 static CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -166,6 +166,10 @@ impl Manifest {
     }
 
     fn validate(&self) -> Result<(), Problem> {
+        if self.capabilities.iter().any(|cap| cap == "chat.questions")
+            && Version::parse(&self.api_version).map_or(true, |version| version < Version::new(1, 4, 0)) {
+            return Err(Problem::error("chat.questions 需要 Harness API 1.4.0"));
+        }
         if !is_plugin(&self.id) {
             return Err(Problem::error(
                 "插件 ID 必须使用 plugin. 前缀及小写字母、数字、短横线或下划线",
@@ -1285,8 +1289,23 @@ mod tests {
         fixture.registry.probe("plugin.subagents", HashMap::new()).await;
         assert_eq!(fixture.registry.info("plugin.subagents").capabilities, ["chat.compact"]);
 
-        manifest["apiVersion"] = json!("1.4.0");
+        manifest["apiVersion"] = json!("1.5.0");
         write_manifest(&root, &manifest);
         assert_eq!(fixture.registry.info("plugin.subagents").status, Status::Incompatible);
+    }
+
+    #[test]
+    fn questions_require_api_1_4() {
+        let fixture = Fixture::new();
+        let root = fixture.plugin_root("questions", "plugin.questions");
+        let mut manifest = read_manifest_json(&root);
+        manifest["capabilities"] = json!(["chat.questions"]);
+        manifest["apiVersion"] = json!("1.3.0");
+        write_manifest(&root, &manifest);
+        assert!(Manifest::read(&root).is_err());
+        manifest["apiVersion"] = json!("1.4.0");
+        write_manifest(&root, &manifest);
+        assert!(Manifest::read(&root).is_ok());
+        assert!(supports("chat.questions", &json!({"agentCapabilities":{}}), &["chat.questions".into()]));
     }
 }

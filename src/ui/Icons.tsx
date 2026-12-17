@@ -574,6 +574,39 @@ export function IconGitBranch(props: IconProps) {
   );
 }
 
+export function IconGitGraph(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="6" cy="5" r="2.6" />
+      <circle cx="6" cy="19" r="2.6" />
+      <circle cx="18" cy="6" r="2.6" />
+      <path d="M6 8v8" />
+      <path d="M18 9C18 15 6 10 6 16" />
+    </Svg>
+  );
+}
+
+export function IconGitBranchPlus(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="6" cy="6" r="2.6" />
+      <circle cx="6" cy="18" r="2.6" />
+      <path d="M6 8.6v6.8" />
+      <path d="M18 3v6" />
+      <path d="M15 6h6" />
+      <path d="M18 9C18 15 6 10 6 15.4" />
+    </Svg>
+  );
+}
+
+export function IconCloud(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />
+    </Svg>
+  );
+}
+
 export function IconTerminal(props: IconProps) {
   return (
     <Svg {...props}>

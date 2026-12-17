@@ -18,7 +18,7 @@ import {
   type UsageRange,
   type UsageUnit,
 } from "../usage";
-import { formatUsd } from "../usage-pricing";
+import { formatUsd, getRuntimePricingAsOf, setRuntimePricingCatalog } from "../usage-pricing";
 import {
   loadUsageTheme,
   resolveUsagePalette,
@@ -46,12 +46,12 @@ import { UsageHeatmap } from "./UsageHeatmap";
 import "./usage.css";
 
 const SOURCE_KEY = "helm.usage.source";
-const OPT_IN_NOTE = "只读 Claude Code、Codex、Pi 本机会话中的用量（近 53 周）；同一智能体优先采用本机记录。";
+const OPT_IN_NOTE = "只读 Claude Code、Codex、Google Antigravity、Pi 本机会话中的历史用量；同一智能体优先采用本机记录。";
 const RANGES: { value: UsageRange; label: string; title: string }[] = [
   { value: 7, label: "7 天", title: "近 7 天" },
   { value: 30, label: "30 天", title: "近 30 天" },
   { value: 90, label: "90 天", title: "近 90 天" },
-  { value: 371, label: "53 周", title: "近 53 周" },
+  { value: "all", label: "历史", title: "全部历史" },
 ];
 const DIMENSIONS: { value: UsageDimension; label: string }[] = [
   { value: "model", label: "模型" },
@@ -122,6 +122,7 @@ export function UsageDashboard() {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [load, setLoad] = useState<Load>({ status: "idle", data: null });
+  const [pricingVersion, setPricingVersion] = useState(0);
   const [demo, setDemo] = useState<UsageBucket[] | null>(null);
   const [themeConfig, setThemeConfig] = useState<UsageThemeConfig>(loadUsageTheme);
   const [colorMode, setColorMode] = useState<UsageColorMode>(readColorMode);
@@ -244,6 +245,23 @@ export function UsageDashboard() {
   const pluginLoading = Object.values(pluginLoads).some((l) => l.status === "loading");
   const pluginFailed = Object.values(pluginLoads).some((l) => l.status === "error");
 
+  const fetchPricing = useCallback((force = false) => {
+    bridge
+      .usagePricingCatalog?.(force)
+      .then((catalog) => {
+        if (!catalog) return;
+        setRuntimePricingCatalog(catalog);
+        setPricingVersion((v) => v + 1);
+      })
+      .catch(() => {
+        /* fallback to built-in pricing table */
+      });
+  }, []);
+
+  useEffect(() => {
+    fetchPricing(false);
+  }, [fetchPricing]);
+
   const fetchHistory = useCallback(() => {
     const id = ++request.current;
     setLoad((s) => ({ status: "loading", data: s.data }));
@@ -308,12 +326,6 @@ export function UsageDashboard() {
     setConfirm(false);
   };
 
-  const handleRangeChange = (next: UsageRange) => {
-    setRange(next);
-    if (next === 371) setUnit("week");
-    else if (range === 371) setUnit("day");
-  };
-
   const local = preview ? (demo ?? []) : stored;
   const history = source === "history" ? load.data : null;
   const allRows = useMemo(() => {
@@ -325,13 +337,30 @@ export function UsageDashboard() {
     return overlayPluginUsage(base, overlay);
   }, [local, history, pluginLoads, now]);
 
+  const allSpanDays = useMemo(() => {
+    let earliestAt = Infinity;
+    for (const r of allRows) {
+      if (r.tokens > 0 && r.at < earliestAt) earliestAt = r.at;
+    }
+    return Number.isFinite(earliestAt) ? Math.max(1, Math.round((now - earliestAt) / 86_400_000) + 1) : 30;
+  }, [allRows, now]);
+
+  const handleRangeChange = (next: UsageRange) => {
+    setRange(next);
+    if (next === "all") setUnit(allSpanDays > 90 ? "week" : "day");
+    else if (range === "all") setUnit("day");
+  };
+
   const filteredRows = useMemo(() => filterUsageRows(allRows, filter), [allRows, filter]);
-  const fullSummary = useMemo(() => summarizeUsage(allRows, now, range, unit), [allRows, now, range, unit]);
+  const fullSummary = useMemo(
+    () => summarizeUsage(allRows, now, range, unit),
+    [allRows, now, range, unit, pricingVersion],
+  );
   const summary = useMemo(
     () => (filter ? summarizeUsage(filteredRows, now, range, unit) : fullSummary),
-    [filter, filteredRows, fullSummary, now, range, unit],
+    [filter, filteredRows, fullSummary, now, range, unit, pricingVersion],
   );
-  const calendar = useMemo(() => usageCalendar(filteredRows, now), [filteredRows, now]);
+  const calendar = useMemo(() => usageCalendar(filteredRows, now), [filteredRows, now, pricingVersion]);
   const fullCalendarTotal = useMemo(
     () => usageCalendar(allRows, now).reduce((sum, d) => sum + d.tokens, 0),
     [allRows, now],
@@ -355,7 +384,7 @@ export function UsageDashboard() {
   const shown = hourHover ?? peak;
   const loading = source === "history" && load.status === "loading";
   const pluginNames = eligible.length > 0;
-  const hasData = fullCalendarTotal > 0 || fullSummary.total > 0;
+  const hasData = allRows.some((r) => r.tokens > 0) || fullCalendarTotal > 0 || fullSummary.total > 0;
   const rangeMeta = RANGES.find((r) => r.value === range) ?? RANGES[2];
 
   const status = loading
@@ -526,10 +555,13 @@ export function UsageDashboard() {
           {source === "history" && (
             <button
               className="u-ghost"
-              onClick={fetchHistory}
+              onClick={() => {
+                fetchHistory();
+                fetchPricing(true);
+              }}
               disabled={loading}
               aria-label="刷新本机记录"
-              title="刷新本机记录"
+              title="刷新本机记录与价格表"
             >
               <IconRefresh size={14} className={loading ? "u-spin" : ""} />
             </button>
@@ -625,7 +657,10 @@ export function UsageDashboard() {
                     )}
                   </div>
                 )}
-                <p className="u-menu-note">仅读取本机聚合计数与模型/项目短名；费用按内置 API 公开单价估算。</p>
+                <p className="u-menu-note">
+                  仅读取本机聚合计数与模型/项目短名；费用按公开单价估算
+                  {getRuntimePricingAsOf() ? `（价格更新至 ${getRuntimePricingAsOf()}）` : ""}。
+                </p>
               </div>
             )}
           </div>
@@ -825,11 +860,11 @@ export function UsageDashboard() {
                 />
               </section>
 
-              {/* 53-week Heatmap */}
+              {/* 1-year Heatmap */}
               <section className="u-card u-heatmap" aria-label="活动热力图">
                 <div className="u-card-head">
                   <h2>活动热力图</h2>
-                  <span className="u-count">近 53 周</span>
+                  <span className="u-count">近一年</span>
                 </div>
                 <UsageHeatmap
                   days={calendar}

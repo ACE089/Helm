@@ -383,6 +383,7 @@ async fn exercise_router_mcp(guarded: bool) {
         fork_session: true,
         no_session_persistence: true,
         disable_tools: false,
+        allow_questions: false,
         forward_subagent_text: true,
         prompt_suggestions: true,
         disable_slash_commands: false,

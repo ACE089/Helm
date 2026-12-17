@@ -54,7 +54,7 @@ Pi 使用 [pi-acp](https://www.npmjs.com/package/pi-acp) 启动本地 Pi。可�
 | 默认跟随主模型、每个线程自行选模 | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 已有线程换模型 | 下条消息 | 下条消息 | 下条消息 | 下条消息 | 下条消息 |
 | 单独选思考强度 | 首次发送前 | 按模型 | 按模型 | 按模型 | 有可用变体时 |
-| 侧边工具 | 禁用 | 拒绝手动审批请求 | 拒绝手动审批请求 | 拒绝转交的授权请求 | 拒绝转交的授权请求 |
+| 侧边工具 | 仅允许 AskUserQuestion | 拒绝手动审批请求 | 拒绝手动审批请求 | 拒绝转交的授权请求 | 拒绝转交的授权请求 |
 | 关闭后的原生记录 | 不持久化 | 不持久化 | 请求 CLI 删除 | 可能保留，侧栏隐藏 | 可能保留，侧栏隐藏 |
 | 从另一个 CLI 借用模型或转换上下文 | — | — | — | — | — |
 
@@ -94,10 +94,12 @@ Pi 使用 [pi-acp](https://www.npmjs.com/package/pi-acp) 启动本地 Pi。可�
 | 命令和编辑授权对话框 | ✓ | ✓ | 有请求时 | 有请求时 | 有请求时 |
 | 权限模式 | Claude 模式 | 审批策略与沙箱 | ACP 模式和 Turbo | CLI 自行配置 | CLI 自行配置 |
 | 规划交互 | Plan 与退出确认 | 规划协作模式 | 按模式列表 | — | 按 Agent 列表 |
-| 结构化提问与回答 | AskUserQuestion | 同步与异步提问 | — | — | — |
+| 结构化提问与回答 | AskUserQuestion | 同步与异步提问 | Agent 发起 ACP 表单时 | Agent 发起 ACP 表单时 | Agent 发起 ACP 表单时 |
 | 计划与步骤进度 | TodoWrite、同轮 TaskCreate / TaskUpdate、ExitPlanMode | turn/plan/updated 实时进度 | update_steps、exit_plan_mode | 取决于适配器是否发送 ACP plan | ACP plan 或 todowrite |
 | 子智能体独立过程展示 | ✓ | ✓ | 有独立会话 ID 时只读回放 | — | 有独立会话 ID 时只读回放 |
 | 后台命令跟踪 | 原生任务 | 取决于事件 | 守护命令事件 | 取决于事件 | 取决于事件 |
+
+结构化表单仅在 Agent 实际发起 ACP `elicitation/create` 请求时显示。Pi 的权限提示仍按权限请求处理。
 
 ## 工作台、任务中心和 Git
 

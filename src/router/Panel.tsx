@@ -75,7 +75,7 @@ function Permission() {
         <button type="button" className={action + " px-3 py-1.5"} onClick={() => respond(false)}>
           拒绝
         </button>
-        {!pending.codexQuestion &&
+        {pending.question?.source !== "codex" &&
           (pending.acpOptions ? (
             pending.acpOptions
               .filter((o) => o.kind === "allow_once")

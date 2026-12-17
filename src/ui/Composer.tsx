@@ -53,7 +53,7 @@ import {
 } from "../chat/composer-model";
 import { ContextUsageTrigger } from "./ContextUsagePopover";
 import { ComposerWeather } from "./ComposerWeather";
-import { EffortParticleSlider, type EffortParticleOption } from "./EffortParticleSlider";
+import { EFFORT_LABELS, UnifiedModelEffortPill } from "./ModelEffortPill";
 import { extractClipboardImageFiles, isImageFile, readImageAttachment } from "./image-files";
 import { UserImageLightbox } from "./MessageList";
 import { isImeComposing, useImeGuard } from "./ime";
@@ -92,14 +92,6 @@ const MODE_OPTIONS: PillOption[] = PERMISSION_MODE_META.map((item) => ({
   ...item,
   icon: <PermissionModeIcon mode={item.value} size={16} />,
 }));
-
-const EFFORT_LABELS: Record<string, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-};
 
 const ACP_PERMISSION_MODES: Record<string, UiMode> = {
   default: "default",
@@ -731,174 +723,6 @@ function QueuedPromptsDock({
           onChangeIndex={(index) => setPreview((prev) => (prev ? { ...prev, index } : null))}
           onClose={() => setPreview(null)}
         />
-      )}
-    </div>
-  );
-}
-
-interface UnifiedModelOption {
-  value: string;
-  label: string;
-  description?: string;
-}
-
-function UnifiedModelEffortPill({
-  modelLabel,
-  modelValue,
-  modelOptions,
-  onModelChange,
-  effortLabel,
-  effortValue,
-  effortOptions,
-  onEffortChange,
-  onEffortReset,
-  effortResetDisabled = false,
-  disabled = false,
-  open,
-  onOpenChange,
-}: {
-  modelLabel: string;
-  modelValue?: string;
-  modelOptions: UnifiedModelOption[];
-  onModelChange?: (value: string) => void;
-  effortLabel?: string;
-  effortValue?: string;
-  effortOptions: EffortParticleOption[];
-  onEffortChange?: (value: string) => void;
-  onEffortReset?: () => void;
-  effortResetDisabled?: boolean;
-  disabled?: boolean;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-}) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const hasEffort = effortOptions.length > 0 && Boolean(onEffortChange);
-  const hasModels = modelOptions.length > 0 && Boolean(onModelChange);
-  const [view, setView] = useState<"slider" | "models">(hasEffort ? "slider" : "models");
-
-  // Reset popover view whenever it opens or when effort availability changes.
-  useEffect(() => {
-    if (open) {
-      setView(hasEffort ? "slider" : "models");
-    }
-  }, [open, hasEffort]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (event: MouseEvent) => {
-      if (!rootRef.current?.contains(event.target as Node)) onOpenChange(false);
-    };
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        if (view === "models" && hasEffort) {
-          setView("slider");
-        } else {
-          onOpenChange(false);
-        }
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey, true);
-    };
-  }, [open, view, hasEffort, onOpenChange]);
-
-  const triggerTitle = effortLabel ? `${modelLabel} ${effortLabel}` : modelLabel;
-
-  return (
-    <div ref={rootRef} className="relative min-w-0 shrink">
-      <button
-        type="button"
-        aria-haspopup="dialog"
-        aria-expanded={open}
-        disabled={disabled}
-        title={triggerTitle}
-        onClick={() => onOpenChange(!open)}
-        className={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[min(100%,220px)] shrink whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50`}
-      >
-        <span className="truncate font-normal text-ink">{modelLabel}</span>
-        {effortLabel && (
-          <span className="shrink-0 rounded-[5px] bg-hover px-1.5 py-px text-ui-xs font-medium leading-[15px] text-muted">
-            {effortLabel}
-          </span>
-        )}
-        <IconChevronDown size={13} className="shrink-0 opacity-65" />
-      </button>
-
-      {open && (
-        <div
-          role="dialog"
-          aria-label={view === "models" ? "选择模型" : "模型与思考强度"}
-          className="popover-panel absolute bottom-full right-0 z-30 mb-2 w-[280px] max-w-[calc(100vw-24px)] p-2.5"
-        >
-          {view === "slider" && hasEffort && onEffortChange ? (
-            <EffortParticleSlider
-              label="思考强度"
-              subtitle={modelLabel}
-              onSubtitleClick={hasModels ? () => setView("models") : undefined}
-              options={effortOptions}
-              value={effortValue ?? ""}
-              onReset={onEffortReset}
-              resetDisabled={effortResetDisabled}
-              onChange={onEffortChange}
-            />
-          ) : (
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center gap-1.5 px-1 pb-0.5">
-                {hasEffort && (
-                  <button
-                    type="button"
-                    onClick={() => setView("slider")}
-                    title="返回思考强度"
-                    aria-label="返回思考强度"
-                    className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-                  >
-                    <IconChevronRight size={14} className="rotate-180" />
-                  </button>
-                )}
-                <span className="px-1 text-ui-sm font-medium text-muted">选择模型</span>
-              </div>
-              <div className="flex max-h-[260px] flex-col gap-0.5 overflow-y-auto">
-                {modelOptions.map((item) => {
-                  const active = item.value === modelValue;
-                  return (
-                    <button
-                      key={item.value}
-                      type="button"
-                      onClick={() => {
-                        onModelChange?.(item.value);
-                        if (hasEffort) {
-                          setView("slider");
-                        } else {
-                          onOpenChange(false);
-                        }
-                      }}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover ${
-                        active ? "bg-hover/70" : ""
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <div className={`truncate text-ui ${active ? "font-medium text-ink" : "font-normal text-ink/90"}`}>
-                          {item.label}
-                        </div>
-                        {item.description && (
-                          <div className="truncate text-ui-xs text-muted">
-                            {item.description}
-                          </div>
-                        )}
-                      </div>
-                      {active && <IconCheck size={14} className="shrink-0 text-ink" />}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-        </div>
       )}
     </div>
   );

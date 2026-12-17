@@ -138,6 +138,7 @@
     --prose-size: 15px;
     --ui-size: clamp(12px, calc(var(--prose-size) - 2px), 15px);
     --code-size: 14px;
+    --code-line-height: 22px;
     --ui-offset: calc(var(--ui-size) - 13px);
   }
 
@@ -169,6 +170,7 @@
     --accent-ink: #ffffff;
     --blue: #2563eb;
     --blue-soft: rgb(37 99 235 / 0.10);
+    --code-selection: rgb(37 99 235 / 0.18);
     --ok: #15803d;
     --ok-soft: rgb(21 128 61 / 0.10);
     --warn: #d97706;
@@ -209,9 +211,9 @@
     --git-deleted: #6c707e;
     --git-renamed: #00627a;
     --git-conflicted: #dc2626;
-    --test-file-bg: #eefaf1;
-    --test-file-bg-hover: #e2f5e7;
-    --test-file-bg-active: #d5eedc;
+    --test-file-bg: #f1f6f3;
+    --test-file-bg-hover: #e8f0eb;
+    --test-file-bg-active: #dfeae3;
   }
 
   [data-theme="dark"] {
@@ -236,6 +238,7 @@
     --accent-ink: #141416;
     --blue: #3b82f6;
     --blue-soft: rgb(59 130 246 / 0.15);
+    --code-selection: rgb(59 130 246 / 0.30);
     --ok: #34d399;
     --ok-soft: rgb(52 211 153 / 0.14);
     --warn: #f59e0b;
@@ -276,9 +279,9 @@
     --git-deleted: #7a7e85;
     --git-renamed: #56c2c2;
     --git-conflicted: #f87171;
-    --test-file-bg: rgb(63 185 120 / 0.11);
-    --test-file-bg-hover: rgb(63 185 120 / 0.17);
-    --test-file-bg-active: rgb(63 185 120 / 0.24);
+    --test-file-bg: #19201c;
+    --test-file-bg-hover: #1f2823;
+    --test-file-bg-active: #26322b;
   }
 
   html,
@@ -806,6 +809,22 @@
   ::highlight(helm-find-active) {
     background-color: color-mix(in srgb, var(--warn) 75%, transparent);
     color: var(--ink);
+  }
+
+  .code-viewer ::selection,
+  .code-viewer::selection {
+    background: var(--code-selection);
+    color: inherit;
+  }
+
+  .code-viewer-pre {
+    line-height: var(--code-line-height);
+    tab-size: 4;
+  }
+
+  .code-viewer-gutter-row {
+    height: var(--code-line-height);
+    line-height: var(--code-line-height);
   }
 
   .settings-sections > div + div,

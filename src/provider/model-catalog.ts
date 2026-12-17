@@ -54,7 +54,10 @@ export function activeProviderProfile(provider: ProviderState | null): ProviderP
 
 export function providerConfigFingerprint(provider: ProviderState | null): string {
   const active = activeProviderProfile(provider);
-  if (!active) return "official";
+  const settingsFp = provider?.settingsFingerprint?.trim() ?? "";
+  if (!active) {
+    return settingsFp ? `official:${settingsFp}` : "official";
+  }
   return JSON.stringify([
     active.id,
     active.model,
@@ -63,6 +66,7 @@ export function providerConfigFingerprint(provider: ProviderState | null): strin
     active.haikuModel ?? "",
     active.effortLevel ?? "",
     active.modelCapabilities ?? "",
+    ...(settingsFp ? [settingsFp] : []),
   ]);
 }
 

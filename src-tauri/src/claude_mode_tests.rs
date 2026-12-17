@@ -224,6 +224,7 @@ async fn local_launches_and_provider_edits_make_zero_guard_requests_and_reenable
         fork_session: false,
         no_session_persistence: false,
         disable_tools: false,
+        allow_questions: false,
         forward_subagent_text: false,
         prompt_suggestions: false,
         disable_slash_commands: false,

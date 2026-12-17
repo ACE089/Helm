@@ -1,17 +1,24 @@
 import { beforeAll, afterAll, expect, it, vi } from "vitest";
 import { createMockBridge } from "./bridge/mock";
 import type { Bridge } from "./bridge/types";
+import type { SessionEventPayload } from "./bridge/types";
 import { codexIds, codexMode, codexOptions, linkCodex, mergeCodex } from "./codex";
 import { loadAcpDefaults } from "./settings";
 import { useApp } from "./app-store";
 import { useReviewStore } from "./review/store";
 
 const mock = createMockBridge("codex");
+let sessionListener: (payload: SessionEventPayload) => void;
 vi.mock("./bridge", () => ({
   bridge: new Proxy({} as Bridge, { get: (_, key) => mock[key as keyof Bridge] }),
 }));
 
 beforeAll(async () => {
+  const listen = mock.onSessionEvent.bind(mock);
+  vi.spyOn(mock, "onSessionEvent").mockImplementation(async handler => {
+    sessionListener = handler;
+    return listen(handler);
+  });
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => storage.get(key) ?? null,
@@ -155,12 +162,12 @@ it("answers blocking Codex questions by question id through the explicitly owned
   answer.mockClear();
   app().setDraft("/mock-question");
   await app().send();
-  await vi.waitFor(() => expect(app().tabs[tabId].chat.pending[0]?.codexQuestion?.blocking).toBe(true), { timeout: 3000 });
+  await vi.waitFor(() => expect(app().tabs[tabId].chat.pending[0]?.question?.blocking).toBe(true), { timeout: 3000 });
   const requestId = app().tabs[tabId].chat.pending[0].requestId;
   app().newChat("/tmp/helm-other-tab");
   expect(app().activeTabId).not.toBe(tabId);
   const answers = { "mock-q-scope": "[推荐] 完整接入", "mock-q-note": "补充" };
-  await app().answerCodex(tabId, requestId, answers);
+  await app().answerQuestion(tabId, requestId, { action: "accept", content: answers });
   expect(answer).toHaveBeenCalledWith(tabId, requestId, answers, false);
   await vi.waitFor(() => expect(app().tabs[tabId].chat.items.some((item) => item.kind === "turn_end")).toBe(true), { timeout: 3000 });
   expect(app().tabs[tabId].chat.pending).toEqual([]);
@@ -217,7 +224,7 @@ it("routes Codex side-chat answers to the btw process without auto-denying them"
   await app().sendSideChat("/mock-question", mainId, threadId);
   await vi.waitFor(() => {
     const thread = app().sideChats[mainId].threads.find((item) => item.id === threadId)!;
-    expect(thread.chat.pending[0]?.codexQuestion?.blocking).toBe(true);
+    expect(thread.chat.pending[0]?.question?.blocking).toBe(true);
   }, { timeout: 3000 });
   const thread = app().sideChats[mainId].threads.find((item) => item.id === threadId)!;
   const requestId = thread.chat.pending[0].requestId;
@@ -225,7 +232,7 @@ it("routes Codex side-chat answers to the btw process without auto-denying them"
   const permission = vi.spyOn(mock, "acpRespondPermission");
   answer.mockClear();
   permission.mockClear();
-  await app().answerCodex(mainId, requestId, { "mock-q-scope": "基础聊天", "mock-q-note": "侧边" }, threadId);
+  await app().answerQuestion(mainId, requestId, { action: "accept", content: { "mock-q-scope": "基础聊天", "mock-q-note": "侧边" } }, threadId);
   expect(answer).toHaveBeenCalledWith(expect.stringMatching(/^btw:/), requestId, expect.any(Object), false);
   expect(answer.mock.calls[0][0]).toContain(threadId);
   expect(permission).not.toHaveBeenCalled();
@@ -234,6 +241,57 @@ it("routes Codex side-chat answers to the btw process without auto-denying them"
   await app().stopProcess(mainId);
   answer.mockRestore();
   permission.mockRestore();
+});
+
+it("adapts Claude multi-select responses and isolates side-chat permissions", async () => {
+  const app = useApp.getState;
+  app().newChat("/path/to/workspace");
+  app().setHarness("claude");
+  const tabId = app().activeTabId!;
+  useApp.setState(state => ({ tabs: { ...state.tabs, [tabId]: { ...state.tabs[tabId], live: true } } }));
+  const answer = vi.spyOn(mock, "respondPermission").mockResolvedValue();
+  const input = { questions: [{ question: "Features?", multiSelect: true, options: [{ label: "A" }] }] };
+  sessionListener({ tabId, event: { kind: "permission_request", requestId: "claude-q", toolName: "AskUserQuestion", toolUseId: "tool-q", input } });
+  await app().answerQuestion(tabId, "claude-q", { action: "accept", content: { "Features?": ["A", "Other"] } });
+  expect(answer).toHaveBeenCalledWith(tabId, "claude-q", {
+    behavior: "allow", updatedInput: { ...input, answers: { "Features?": "A, Other" } },
+  }, false);
+  const threadId = app().createSideChatThread(tabId)!;
+  useApp.setState(state => ({ sideChats: { ...state.sideChats, [tabId]: { ...state.sideChats[tabId],
+    threads: state.sideChats[tabId].threads.map(thread => thread.id === threadId ? { ...thread, live: true } : thread) } } }));
+  const sideId = `btw:${tabId}:${threadId}`;
+  sessionListener({ tabId: sideId, event: { kind: "permission_request", requestId: "side-tool", toolName: "Bash", toolUseId: "tool-b", input: {} } });
+  sessionListener({ tabId: sideId, event: { kind: "permission_request", requestId: "side-q", toolName: "AskUserQuestion", toolUseId: "tool-q", input } });
+  await app().answerQuestion(tabId, "side-q", { action: "cancel" }, threadId);
+  expect(answer).toHaveBeenCalledWith(sideId, "side-tool", expect.objectContaining({ behavior: "deny" }), false);
+  expect(answer).toHaveBeenCalledWith(sideId, "side-q", expect.objectContaining({ behavior: "deny" }), false);
+  useApp.getState().closeSideChatThread(threadId, tabId);
+  await app().stopProcess(tabId);
+  answer.mockRestore();
+});
+
+it("routes ACP form replies to the side process and permits retry after invalid input", async () => {
+  const app = useApp.getState;
+  app().newChat("/path/to/workspace");
+  app().setHarness("antigravity");
+  const mainId = app().activeTabId!;
+  app().setDraft("hello");
+  await app().send();
+  await vi.waitFor(() => expect(app().tabs[mainId].chat.status).toBe("idle"), { timeout: 3000 });
+  const threadId = app().createSideChatThread(mainId)!;
+  await app().sendSideChat("/mock-form", mainId, threadId);
+  await vi.waitFor(() => expect(app().sideChats[mainId].threads.find(item => item.id === threadId)?.chat.pending[0]?.question?.source).toBe("acp"), { timeout: 3000 });
+  const requestId = app().sideChats[mainId].threads.find(item => item.id === threadId)!.chat.pending[0].requestId;
+  const answer = vi.spyOn(mock, "acpAnswerForm");
+  await app().answerQuestion(mainId, requestId, { action: "accept", content: { enabled: false } }, threadId);
+  expect(app().sideChats[mainId].threads.find(item => item.id === threadId)!.chat.pending).toHaveLength(1);
+  await app().answerQuestion(mainId, requestId, { action: "accept", content: { enabled: false, count: 0 } }, threadId);
+  expect(answer).toHaveBeenLastCalledWith(expect.stringMatching(/^btw:/), requestId, { action: "accept", content: { enabled: false, count: 0 } });
+  expect(app().tabs[mainId].chat.pending).toEqual([]);
+  expect(app().sideChats[mainId].threads.find(item => item.id === threadId)!.chat.pending).toHaveLength(0);
+  useApp.getState().closeSideChatThread(threadId, mainId);
+  await app().stopProcess(mainId);
+  answer.mockRestore();
 });
 
 it("forks through a completed Codex turn and reverts only after server success", async () => {
@@ -319,7 +377,7 @@ it("launches a Claude side chat with its own choices and keeps its tools disable
   await app().sendSideChat("side", main, side);
   expect(start).toHaveBeenCalledWith(expect.objectContaining({
     tabId: "btw:" + main + ":" + side, model: "sonnet", effort: "high",
-    pinEffort: true, disableTools: true, noSessionPersistence: true,
+    pinEffort: true, disableTools: true, allowQuestions: true, noSessionPersistence: true,
   }));
   expect(app().tabs[main].model).toBe(model);
   app().setHarness("opencode");

@@ -4,14 +4,14 @@
     "protocol": "claude",
     "runtime": { "command": "claude" },
     "installHint": "未找到 Claude Code CLI",
-    "capabilities": ["session.list", "session.resume", "session.fork", "session.forkAt", "chat.side", "chat.compact", "chat.steer", "chat.subagents", "chat.plan", "model.switch", "chat.images", "chat.files", "router", "quota"]
+    "capabilities": ["session.list", "session.resume", "session.fork", "session.forkAt", "chat.side", "chat.compact", "chat.steer", "chat.subagents", "chat.plan", "chat.questions", "model.switch", "chat.images", "chat.files", "router", "quota"]
   },
   "codex": {
     "name": "Codex",
     "protocol": "app-server",
     "runtime": { "command": "codex", "args": ["app-server", "--stdio"] },
     "installHint": "未找到 codex，请先安装 Codex CLI 并运行 codex login",
-    "capabilities": ["session.list", "session.resume", "session.fork", "session.forkAt", "chat.side", "chat.compact", "chat.steer", "chat.subagents", "chat.plan", "model.switch", "chat.images", "chat.files", "router", "quota"]
+    "capabilities": ["session.list", "session.resume", "session.fork", "session.forkAt", "chat.side", "chat.compact", "chat.steer", "chat.subagents", "chat.plan", "chat.questions", "model.switch", "chat.images", "chat.files", "router", "quota"]
   },
   "antigravity": {
     "name": "Antigravity",
@@ -21,20 +21,20 @@
     "usageArgs": ["-p", "/usage", "--output-format", "json"],
     "deleteArgs": ["conversations", "clean", "--yes"],
     "installHint": "未找到 agy，请先安装 Antigravity CLI 并完成登录",
-    "capabilities": ["session.list", "session.resume", "session.fork", "session.forkAt", "chat.side", "chat.steer", "chat.subagents", "chat.plan", "model.switch", "chat.images", "chat.files", "router", "quota", "turbo"]
+    "capabilities": ["session.list", "session.resume", "session.fork", "session.forkAt", "chat.side", "chat.steer", "chat.subagents", "chat.plan", "chat.questions", "model.switch", "chat.images", "chat.files", "router", "quota", "turbo"]
   },
   "pi": {
     "name": "Pi",
     "protocol": "acp",
     "runtime": { "command": "pi-acp", "cli": "pi" },
     "installHint": "请安装 Pi CLI 和 pi-acp 适配器，并在 pi 中完成登录",
-    "capabilities": ["session.list", "session.resume", "session.fork", "chat.side", "chat.compact", "chat.steer", "model.switch", "chat.images", "chat.files"]
+    "capabilities": ["session.list", "session.resume", "session.fork", "chat.side", "chat.compact", "chat.steer", "chat.questions", "model.switch", "chat.images", "chat.files"]
   },
   "opencode": {
     "name": "OpenCode",
     "protocol": "acp",
     "runtime": { "command": "opencode", "args": ["acp"] },
     "installHint": "请安装 OpenCode CLI 并运行 opencode auth login",
-    "capabilities": ["session.list", "session.resume", "session.fork", "chat.side", "chat.compact", "chat.subagents", "chat.plan", "model.switch", "chat.images", "chat.files"]
+    "capabilities": ["session.list", "session.resume", "session.fork", "chat.side", "chat.compact", "chat.subagents", "chat.plan", "chat.questions", "model.switch", "chat.images", "chat.files"]
   }
 }

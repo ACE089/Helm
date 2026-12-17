@@ -32,7 +32,7 @@ impl Harness {
     }
 
     async fn start(&self, tab: &str, mode: UiMode) {
-        self.start_with(tab, mode, None, false, false, false).await;
+        self.start_with(tab, mode, None, false, false, false, false).await;
     }
 
     async fn start_with(
@@ -43,6 +43,7 @@ impl Harness {
         fork_session: bool,
         no_session_persistence: bool,
         disable_tools: bool,
+        allow_questions: bool,
     ) {
         let env: HashMap<String, String> = [
             ("PATH", std::env::var("PATH").unwrap_or_default()),
@@ -63,6 +64,7 @@ impl Harness {
             fork_session,
             no_session_persistence,
             disable_tools,
+            allow_questions,
             forward_subagent_text: false,
             prompt_suggestions: false,
             disable_slash_commands: false,
@@ -349,6 +351,7 @@ async fn fork_ephemeral_and_disable_tools_skips_permissions_and_returns_text() {
             true,
             true,
             true,
+            false,
         )
         .await;
     harness.wait_for("init", is_init).await;
@@ -369,6 +372,31 @@ async fn fork_ephemeral_and_disable_tools_skips_permissions_and_returns_text() {
         .any(|kind| kind == "permission_request"));
 
     harness.manager.stop("tab-btw");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn side_session_can_ask_without_enabling_other_tools() {
+    let harness = Harness::new("side-question");
+    harness.start_with("side", UiMode::Default, None, false, true, true, true).await;
+    harness.wait_for("init", is_init).await;
+    harness.manager.send_user("side", "ask", &[]).await.unwrap();
+    let SessionEvent::PermissionRequest(request) = harness.wait_for("question", |e| matches!(e, SessionEvent::PermissionRequest(_))).await else { unreachable!() };
+    assert_eq!(request.tool_name, "AskUserQuestion");
+    let mut input = request.input.clone();
+    input["answers"] = serde_json::json!({"Which database?":"SQLite","Which features?":"Auth, Billing"});
+    harness.manager.respond_permission("side", &request.request_id, Decision {
+        behavior: "allow".into(), updated_input: Some(input), updated_permissions: None, message: None, interrupt: false,
+    }, false).await.unwrap();
+    let SessionEvent::Cli { value } = harness.wait_for("result", is_result).await else { unreachable!() };
+    assert_eq!(value["result"], "Thanks for the answers.");
+    harness.manager.stop("side");
+    let restricted = Harness::new("side-no-tools");
+    restricted.start_with("side", UiMode::Default, None, false, true, true, true).await;
+    restricted.wait_for("init", is_init).await;
+    restricted.manager.send_user("side", "edit", &[]).await.unwrap();
+    restricted.wait_for("result", is_result).await;
+    assert!(!restricted.kinds().iter().any(|kind| kind == "permission_request"));
+    restricted.manager.stop("side");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -394,6 +422,7 @@ async fn auto_mode_and_cli_2_1_337_flags_reach_cli() {
         fork_session: false,
         no_session_persistence: false,
         disable_tools: false,
+        allow_questions: false,
         forward_subagent_text: true,
         prompt_suggestions: true,
         disable_slash_commands: true,

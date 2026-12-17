@@ -38,21 +38,25 @@ function niceTicks(max: number): number[] {
   return ticks;
 }
 
-const md = (t: number) => {
+const md = (t: number, showYear = false) => {
   const d = new Date(t);
-  return `${d.getMonth() + 1}/${d.getDate()}`;
+  return showYear ? `${String(d.getFullYear()).slice(-2)}/${d.getMonth() + 1}/${d.getDate()}` : `${d.getMonth() + 1}/${d.getDate()}`;
 };
-const mdZh = (t: number) => {
+const mdZh = (t: number, showYear = false) => {
   const d = new Date(t);
-  return `${d.getMonth() + 1}月${d.getDate()}日`;
+  return showYear ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日` : `${d.getMonth() + 1}月${d.getDate()}日`;
 };
 
 export function barLabel(bar: UsageFocus, long: boolean): string {
+  const nowYear = new Date().getFullYear();
+  const fromYear = new Date(bar.from).getFullYear();
+  const toYear = new Date(bar.to).getFullYear();
+  const showYear = fromYear !== nowYear || toYear !== nowYear;
   if (bar.from === bar.to) {
     const weekday = "日一二三四五六"[new Date(bar.from).getDay()];
-    return long ? `${mdZh(bar.from)} 周${weekday}` : md(bar.from);
+    return long ? `${mdZh(bar.from, showYear)} 周${weekday}` : md(bar.from, showYear);
   }
-  return long ? `${mdZh(bar.from)} – ${mdZh(bar.to)}` : md(bar.from);
+  return long ? `${mdZh(bar.from, showYear)} – ${mdZh(bar.to, showYear)}` : md(bar.from, showYear);
 }
 
 function curve(points: [number, number][]): string {

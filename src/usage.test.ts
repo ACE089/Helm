@@ -8,13 +8,14 @@ import {
   filterUsageRows,
   overlayPluginUsage,
   projectBasename,
+  rangeStart,
   reportedTokens,
   selectUsage,
   summarizeUsage,
   usageCalendar,
   type UsageBucket,
 } from "./usage";
-import { estimateUsageCost } from "./usage-pricing";
+import { estimateUsageCost, lookupModelPricing, setRuntimePricingCatalog } from "./usage-pricing";
 import { defaultUsageTheme, loadUsageTheme, resolveUsagePalette, saveUsageTheme, usageThemeVars } from "./usage-theme";
 
 afterEach(() => {
@@ -187,9 +188,10 @@ it("summarizes breakdown dimensions and filters rows accurately", () => {
       requests: 5,
     },
   ];
-  const full = summarizeUsage(rows, now, 371, "week");
+  const full = summarizeUsage(rows, now, "all", "week");
   expect(full.total).toBe(1_500_000);
   expect(full.requests).toBe(15);
+  expect(full.rangeDays).toBe(2);
   expect(full.cacheRate).toBeCloseTo(1_200_000 / 1_500_000, 5);
   expect(full.breakdown.model.map((i) => i.key)).toEqual(["claude-sonnet-4-6", "gpt-5.4"]);
   expect(full.breakdown.project.map((i) => i.key)).toEqual(["Helm", "Studio"]);
@@ -221,4 +223,77 @@ it("persists usage theme presets and custom color overrides per color mode", () 
   expect(resolveUsagePalette(loaded, "light").colors.barHot).toBe("#112233");
   expect(usageThemeVars(loaded, "light")["--u-bar-hot"]).toBe("#112233");
   expect(usageThemeVars(loaded, "light")["--u-t4"]).toBe("#112233");
+});
+
+it("uses runtime pricing catalog, normalizes suffixes/prefixes, and avoids mispricing unknown gpt-5 variants", () => {
+  setRuntimePricingCatalog({
+    asOf: "2026-12-16",
+    checkedAtMs: Date.now(),
+    fromCache: false,
+    refreshed: true,
+    models: {
+      "minimax-m4": { input: 0.3, output: 1.2, cacheRead: 0.03, cacheWrite: 0.375 },
+      "gemini-4-neon": { input: 2, output: 12, cacheRead: 0.2, cacheWrite: 0 },
+    },
+  });
+  expect(lookupModelPricing("qwenwork/minimax-m4")).toEqual({
+    input: 0.3,
+    output: 1.2,
+    cacheRead: 0.03,
+    cacheWrite: 0.375,
+  });
+  expect(lookupModelPricing("gemini-4-neon-high")).toEqual({
+    input: 2,
+    output: 12,
+    cacheRead: 0.2,
+    cacheWrite: 0,
+  });
+  expect(lookupModelPricing("gpt-6.2-sol")).not.toBeNull();
+  expect(lookupModelPricing("gpt-5-unknown-custom")).toBeNull();
+});
+
+it("collects live Antigravity turn usage from acp_turn_end", () => {
+  const before: ChatState = {
+    ...createChatState({ harness: "antigravity", status: "running" }),
+    sessionUsage: { inputTokens: 0, cacheTokens: 0, outputTokens: 0, totalCostUsd: 0, turns: 0 },
+  };
+  const after: ChatState = {
+    ...before,
+    status: "idle",
+    sessionUsage: { inputTokens: 100, cacheTokens: 850, outputTokens: 50, totalCostUsd: 0, turns: 1 },
+  };
+  const batch: UsageBucket[] = [];
+  collectUsage(
+    batch,
+    before,
+    after,
+    {
+      kind: "acp_turn_end",
+      stopReason: "end_turn",
+      usage: { inputTokens: 100, outputTokens: 50, cachedReadTokens: 850 },
+    },
+    local(2026, 12, 16, 15),
+    "/path/to/workspace/SampleApp",
+  );
+  expect(batch).toHaveLength(1);
+  expect(batch[0].agent).toBe("antigravity");
+  expect(batch[0].tokens).toBe(1000);
+  expect(batch[0].input).toBe(100);
+  expect(batch[0].output).toBe(50);
+  expect(batch[0].cacheRead).toBe(850);
+  expect(batch[0].project).toBe("SampleApp");
+});
+
+it("summarizes full multi-year history when range is all", () => {
+  const now = local(2026, 11, 16, 18);
+  const rows: UsageBucket[] = [
+    row(local(2025, 2, 1, 10), 100, "claude"),
+    row(local(2026, 11, 16, 12), 250, "antigravity"),
+  ];
+  expect(rangeStart(now, "all")).toBe(0);
+  const all = summarizeUsage(rows, now, "all", "week");
+  expect(all.total).toBe(350);
+  expect(all.activeDays).toBe(2);
+  expect(all.rangeDays).toBeGreaterThan(600);
+  expect(all.firstAt).toBe(local(2025, 2, 1, 10));
 });

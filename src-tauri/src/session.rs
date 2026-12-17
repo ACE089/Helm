@@ -54,6 +54,7 @@ pub struct StartArgs {
     pub fork_session: bool,
     pub no_session_persistence: bool,
     pub disable_tools: bool,
+    pub allow_questions: bool,
     pub forward_subagent_text: bool,
     pub prompt_suggestions: bool,
     pub disable_slash_commands: bool,
@@ -149,6 +150,7 @@ impl SessionManager {
         if router.is_some() {
             args.mode = UiMode::Default;
             args.disable_tools = true;
+            args.allow_questions = false;
             args.fork_session = false;
             args.no_session_persistence = false;
             args.forward_subagent_text = false;
@@ -164,6 +166,7 @@ impl SessionManager {
             fork_session: args.fork_session,
             no_session_persistence: args.no_session_persistence,
             disable_tools: args.disable_tools,
+            allow_questions: args.allow_questions,
             forward_subagent_text: args.forward_subagent_text,
             prompt_suggestions: args.prompt_suggestions,
             disable_slash_commands: args.disable_slash_commands,

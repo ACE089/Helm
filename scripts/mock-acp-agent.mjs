@@ -30,6 +30,7 @@ const error = (id, code, message, data) => write({ id, error: { code, message, .
 let sessionId = router ? "a67d3854-f15a-46be-880e-3c040e44a512" : "mock-session";
 let forkSource = null;
 let slowPrompt = null;
+let supportsForms = false;
 const waiting = new Map();
 const configs = [
   { id: "model", name: "模型", category: "model", type: "select", currentValue: "mock-fast", options: [{ value: "mock-fast", name: "Mock Fast" }, { value: "mock-deep", name: "Mock Deep" }] },
@@ -51,7 +52,35 @@ const finish = (id, stopReason = "end_turn") => result(id, { stopReason, usage }
 
 function prompt(id, params) {
   const text = (params.prompt || []).filter((part) => part.type === "text").map((part) => part.text).join("\n");
-  if (plugin && text === "usage") {
+  if (text.startsWith("form-")) {
+    if (text === "form-ok") assert.equal(supportsForms, true);
+    const form = { sessionId, mode: "form", message: "Choose", requestedSchema: { type: "object", required: ["choice", "values", "flag", "count"], properties: {
+      choice: { type: "string", oneOf: [{ const: "wire", title: "Visible label" }] },
+      values: { type: "array", items: { anyOf: [{ const: "a,b", title: "Comma" }, { const: "c", title: "C" }] } },
+      flag: { type: "boolean", default: false }, count: { type: "integer", default: 0 },
+    } } };
+    if (text === "form-wrong-session") form.sessionId = "wrong";
+    if (text === "form-url") form.mode = "url";
+    if (text === "form-cancel") slowPrompt = id;
+    const wireId = 731;
+    const onReply = reply => {
+      if (text === "form-duplicate" && reply.error) {
+        assert.equal(reply.error.code, -32602);
+        waiting.set(wireId, onReply);
+        chunk("agent_message_chunk", "duplicate rejected");
+        return;
+      }
+      if (text === "form-ok" || text === "form-duplicate") assert.deepEqual(reply.result, { action: "accept", content: { choice: "wire", values: ["a,b", "c"], flag: false, count: 0 } });
+      else if (text === "form-cancel" || text === "form-wire-cancel") assert.equal(reply.result?.action, "cancel");
+      else assert.equal(reply.error?.code, -32602);
+      if (text !== "form-cancel") finish(id);
+    };
+    waiting.set(wireId, onReply);
+    write({ id: wireId, method: "elicitation/create", params: form });
+    if (text === "form-duplicate") write({ id: wireId, method: "elicitation/create", params: form });
+    if (text === "form-wire-cancel") write({ method: "$/cancel_request", params: { requestId: wireId } });
+    if (text === "form-disabled") assert.equal(supportsForms, false);
+  } else if (plugin && text === "usage") {
     result(id, { stopReason: "end_turn", usage: { ...usage, helmTurnTokens: 999 }, _meta: { helm: { turnUsage: { totalTokens: 42 } } } });
   } else if (plugin && text === "plan") {
     update({ sessionUpdate: "plan", entries: [{ content: "Build", status: "in_progress", priority: "medium" }] });
@@ -171,8 +200,10 @@ input.on("line", (line) => {
   }
   const { id, method, params = {} } = message;
   if (method === "initialize") {
+    supportsForms = params.clientCapabilities?.elicitation?.form != null;
+    if (process.env.MOCK_ACP_EXPECT_NO_FORMS === "1") assert.equal(supportsForms, false);
     if (plugin) {
-      assert.equal(params._meta?.helm?.apiVersion, "1.3.0");
+      assert.equal(params._meta?.helm?.apiVersion, "1.4.0");
       assert(!process.argv.includes("--dangerously-skip-permissions"));
     }
     if (process.env.MOCK_ACP_ONLY_PROBE === "1") assert.equal(process.cwd(), process.env.HELM_PLUGIN_ROOT);

@@ -207,7 +207,7 @@ pub fn validate_space_name(name: &str) -> Result<&str, GitError> {
     Ok(trimmed)
 }
 
-async fn repo_info(git_bin: &Path, repo: DiscoveredRepo) -> WorktreeRepoInfo {
+pub(crate) async fn repo_info(git_bin: &Path, repo: DiscoveredRepo) -> WorktreeRepoInfo {
     let branch_res = run_git(
         git_bin,
         &repo.abs_path,

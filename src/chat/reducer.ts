@@ -1,6 +1,7 @@
 import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
 import { reduceAcpEvent } from "./acp-reducer";
+import { normalizeQuestions } from "./questions";
 import { isTerminalTaskStatus, reduceShellTasks, removeShellTask } from "./shell-tasks";
 import { extractChildSessionId, mergeDiscoveredSubagents, settleRunningSubagents, upsertSubagent } from "./subagents";
 import type { Block, ChatState, ContextUsage, Item, LocalAction, RateLimitWindow, SessionUsage, SubagentEntry, UserImage } from "./types";
@@ -103,6 +104,7 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
     case "acp_update":
     case "acp_config":
     case "acp_permission":
+    case "acp_question":
     case "acp_turn_end":
     case "acp_error":
       return reduceAcpEvent(state, event, now);
@@ -122,6 +124,7 @@ export function reduceChat(state: ChatState, event: ChatEvent, now: number): Cha
             requestId: event.requestId,
             toolName: event.toolName,
             input: event.input,
+            ...(event.toolName === "AskUserQuestion" ? { question: { source: "claude" as const, fields: normalizeQuestions(event.input.questions, "claude"), blocking: true, asyncMessage: false } } : {}),
             toolUseId: event.toolUseId,
             description: event.description,
             ...(event.decisionReason !== undefined ? { decisionReason: event.decisionReason } : {}),

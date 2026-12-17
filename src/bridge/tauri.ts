@@ -8,9 +8,13 @@ import type {
   ExtensionsSnapshot,
   FileMeta,
   GitActionResult,
+  GitBranchInfo,
   GitCommitResult,
+  GitCreatePlan,
   GitCommitContext,
   GitFileDiff,
+  GitPushPreview,
+  GitPushTarget,
   GitSyncResult,
   MergeConflict,
   GuardStatus,
@@ -79,6 +83,7 @@ export function createTauriBridge(): Bridge {
     acpPrompt: (tabId, text, images, routerMode) => invoke("acp_prompt", { tabId, text, images, routerMode }),
     acpSteer: (tabId, text, images) => invoke("acp_steer", { tabId, text, images }),
     acpRespondPermission: (tabId, requestId, optionId) => invoke("acp_respond_permission", { tabId, requestId, optionId }),
+    acpAnswerForm: (tabId, requestId, response) => invoke("acp_answer_form", { tabId, requestId, response }),
     codexAnswer: (tabId, requestId, answers, followUp) => invoke("codex_answer", { tabId, requestId, answers, followUp }),
     acpSetConfig: (tabId, configId, value) => invoke("acp_set_config", { tabId, configId, value }),
     acpCancel: (tabId) => invoke("acp_cancel", { tabId }),
@@ -91,10 +96,19 @@ export function createTauriBridge(): Bridge {
     harnessModels: (harness) => invoke("harness_models", { harness }),
     harnessUsage: (harness) => invoke("harness_usage", { harness }),
     usageHistory: () => invoke("usage_history"),
+    usagePricingCatalog: (force) => invoke("usage_pricing_catalog", { force: force ?? false }),
     pluginUsageHistory: (id) => invoke("plugin_usage_history", { id }),
     harnessCheckUpdates: (harnesses) =>
       invoke<HarnessUpdateCheck[]>("harness_check_updates", { harnesses: harnesses ?? null }),
-    harnessRunUpdate: (harness) => invoke<HarnessUpdateResult>("harness_run_update", { harness }),
+    harnessRunUpdate: (harness, options) =>
+      invoke<HarnessUpdateResult>("harness_run_update", {
+        harness,
+        targetVersion: options?.targetVersion ?? null,
+        bypassGuard: options?.bypassGuard ?? false,
+        noTimeout: options?.noTimeout ?? false,
+      }),
+    onHarnessUpdateProgress: (handler) =>
+      listen("harness-update-progress", ({ payload }) => handler(payload as import("./types").HarnessUpdateProgress)),
     harnessChangelog: (harness, targetVersion) =>
       invoke<HarnessChangelog>("harness_changelog", { harness, targetVersion: targetVersion ?? null }),
     acpDeleteSessions: (harness, sessionIds) => invoke("acp_delete_sessions", { harness, sessionIds }),
@@ -129,6 +143,7 @@ export function createTauriBridge(): Bridge {
         forkSession: args.forkSession ?? false,
         noSessionPersistence: args.noSessionPersistence ?? false,
         disableTools: args.disableTools ?? false,
+        allowQuestions: args.allowQuestions ?? false,
         forwardSubagentText: args.forwardSubagentText ?? false,
         promptSuggestions: args.promptSuggestions ?? false,
         disableSlashCommands: args.disableSlashCommands ?? false,
@@ -172,6 +187,10 @@ export function createTauriBridge(): Bridge {
       }),
     readWorkspaceFile: (cwd, relPath) =>
       invoke<WorkspaceFileContent>("read_workspace_file", { cwd, relPath }),
+    workspaceFileStamps: (cwd, relPaths) =>
+      invoke<(string | null)[]>("workspace_file_stamps", { cwd, relPaths }),
+    revealInFinder: (cwd, relPath) =>
+      invoke<void>("reveal_in_finder", { cwd, relPath }),
     openExternal: (url) => invoke("open_external", { url }),
     pickDirectory: async () => {
       const picked = await open({ directory: true, multiple: false });
@@ -213,6 +232,7 @@ export function createTauriBridge(): Bridge {
       message: string,
       stageAllIfEmpty?: boolean,
       files?: string[],
+      expectedBranch?: string,
     ) =>
       invoke<GitCommitResult>("git_commit", {
         cwd,
@@ -220,12 +240,26 @@ export function createTauriBridge(): Bridge {
         message,
         stageAllIfEmpty: stageAllIfEmpty ?? false,
         files: files ?? null,
+        expectedBranch: expectedBranch ?? null,
       }),
     gitIndexStamps: (cwd, repos) => invoke<string[]>("git_index_stamps", { cwd, repos }),
     gitMerge: (cwd, repoRelPath, request) =>
       invoke<MergeConflict | null>("git_merge", { cwd, repoRelPath, request }),
     gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
       invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action }),
+    gitBranches: (cwd: string, repoRelPath: string) =>
+      invoke<GitBranchInfo>("git_branches", { cwd, repoRelPath }),
+    gitPrepareBranch: (cwd: string, repoRelPath: string, plan: GitCreatePlan) =>
+      invoke<string>("git_prepare_branch", { cwd, repoRelPath, plan }),
+    gitCreateBranch: (cwd: string, repoRelPath: string, plan: GitCreatePlan, oid: string) =>
+      invoke<void>("git_create_branch", { cwd, repoRelPath, plan, oid }),
+    gitSwitchBranch: (cwd: string, repoRelPath: string, refName: string) =>
+      invoke<void>("git_switch_branch", { cwd, repoRelPath, refName }),
+    gitPushPreview: (cwd: string, repoRelPath: string, target: GitPushTarget) =>
+      invoke<GitPushPreview>("git_push_preview", { cwd, repoRelPath, target }),
+    gitPushTarget: (cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string) =>
+      invoke<GitSyncResult>("git_push_target", { cwd, repoRelPath, target, expectedHead }),
+    gitChangedCount: (cwd: string) => invoke<number>("git_changed_count", { cwd }),
     reviewCaptureTrees: (cwd: string) => invoke<WorkspaceTreeCapture>("review_capture_trees", { cwd }),
     reviewTreeDiffFiles: (cwd: string, repoRelPath: string, baseTree: string, targetTree: string | null) =>
       invoke<TreeDiffFiles>("review_tree_diff_files", { cwd, repoRelPath, baseTree, targetTree }),

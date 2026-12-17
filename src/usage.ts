@@ -19,7 +19,7 @@ export type UsageBucket = {
 };
 
 export type UsageHistory = { rows: UsageBucket[]; partial: boolean };
-export type UsageRange = 7 | 30 | 90 | 371;
+export type UsageRange = 7 | 30 | 90 | "all";
 export type UsageUnit = "day" | "week";
 export type UsageDimension = "model" | "project" | "agent" | "type";
 export type UsageTypeKey = "cacheRead" | "input" | "output" | "cacheWrite";
@@ -82,7 +82,9 @@ export const UNKNOWN_KEY = "__unknown__";
 
 const STORAGE_KEY = "helm.usage.v1";
 const QUARTER_MS = 900_000;
-const KEEP_DAYS = 371;
+const DAY_MS = 86_400_000;
+const MAX_HISTORY_YEARS = 10;
+const MAX_HISTORY_DAYS = 3660;
 const FINE_DAYS = 90;
 const SAVE_DELAY_MS = 3000;
 
@@ -150,10 +152,20 @@ export function reportedTokens(agent: HarnessId, event: SessionEvent): number | 
       optionalCount(usage.cache_creation_input_tokens),
     );
   }
-  if (agent === "codex") {
-    if (event.kind !== "acp_turn_end") return null;
-    const usage = object(event.usage);
-    return usage ? positive(count(usage.inputTokens), count(usage.outputTokens)) : null;
+  if (agent === "codex" || agent === "antigravity") {
+    if (event.kind === "acp_turn_end") {
+      const usage = object(event.usage);
+      if (!usage) return null;
+      return agent === "antigravity"
+        ? positive(
+            optionalCount(usage.inputTokens),
+            optionalCount(usage.outputTokens),
+            optionalCount(usage.cachedReadTokens),
+            optionalCount(usage.cacheWriteTokens),
+          )
+        : positive(count(usage.inputTokens), count(usage.outputTokens));
+    }
+    if (agent === "codex") return null;
   }
   if (isPluginId(agent)) {
     return event.kind === "acp_turn_end" ? positive(count(object(event.usage)?.helmTurnTokens)) : null;
@@ -234,20 +246,21 @@ function reportedBuckets(
     ];
   }
 
-  if (agent === "codex" && event.kind === "acp_turn_end") {
+  if ((agent === "codex" || agent === "antigravity") && event.kind === "acp_turn_end") {
     const usage = object(event.usage);
     const rawIn = count(usage?.inputTokens) ?? 0;
     const out = count(usage?.outputTokens) ?? 0;
     const cr = optionalCount(usage?.cachedReadTokens) ?? 0;
     const cw = optionalCount(usage?.cacheWriteTokens) ?? 0;
-    const inp = Math.max(0, rawIn - cr - cw);
+    const inp = agent === "codex" ? Math.max(0, rawIn - cr - cw) : rawIn;
+    const total = agent === "antigravity" ? inp + out + cr + cw : tokens;
     const reqs = count(usage?.requests);
     const model = acpSelectedModel(after);
     return [
       compactBucket({
         at,
         agent,
-        tokens,
+        tokens: total,
         input: inp,
         output: out,
         cacheRead: cr,
@@ -353,7 +366,8 @@ export function filterUsageRows(rows: UsageBucket[], filter: UsageFilter): Usage
 
 const startOfDay = (y: number, m: number, d: number) => new Date(y, m, d).getTime();
 
-export function rangeStart(now: number, range: number): number {
+export function rangeStart(now: number, range: UsageRange): number {
+  if (range === "all") return 0;
   const today = new Date(now);
   return startOfDay(today.getFullYear(), today.getMonth(), today.getDate() + 1 - range);
 }
@@ -428,19 +442,40 @@ export function summarizeUsage(
   const y = today.getFullYear();
   const m = today.getMonth();
   const d = today.getDate();
+  const todayStart = startOfDay(y, m, d);
+  const end = startOfDay(y, m, d + 1);
+  let spanDays: number;
+  if (range === "all") {
+    const minAllowed = startOfDay(y - MAX_HISTORY_YEARS, m, d);
+    let earliestAt = Infinity;
+    for (const row of rows) {
+      if (row.tokens > 0 && row.at >= minAllowed && row.at < end && row.at < earliestAt) {
+        earliestAt = row.at;
+      }
+    }
+    if (Number.isFinite(earliestAt)) {
+      const earliestDate = new Date(earliestAt);
+      const earliestDay = startOfDay(earliestDate.getFullYear(), earliestDate.getMonth(), earliestDate.getDate());
+      const diffDays = Math.round((todayStart - earliestDay) / DAY_MS) + 1;
+      spanDays = Math.max(1, Math.min(MAX_HISTORY_DAYS, diffDays));
+    } else {
+      spanDays = 30;
+    }
+  } else {
+    spanDays = range;
+  }
   const days: number[] = [];
   const index = new Map<string, number>();
   const keyOf = (date: Date) => `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
-  for (let i = 0; i < range; i++) {
-    const day = new Date(y, m, d + 1 - range + i);
+  for (let i = 0; i < spanDays; i++) {
+    const day = new Date(y, m, d + 1 - spanDays + i);
     index.set(keyOf(day), days.length);
     days.push(day.getTime());
   }
   const start = days[0];
-  const end = startOfDay(y, m, d + 1);
-  const dailyTokens = new Array<number>(range).fill(0);
-  const dailyRequests = new Array<number>(range).fill(0);
-  const dailyCost = new Array<number>(range).fill(0);
+  const dailyTokens = new Array<number>(spanDays).fill(0);
+  const dailyRequests = new Array<number>(spanDays).fill(0);
+  const dailyCost = new Array<number>(spanDays).fill(0);
   const hours = new Array<number>(24).fill(0);
   const perAgent = new Map<
     HarnessId,
@@ -492,7 +527,7 @@ export function summarizeUsage(
 
     let agent = perAgent.get(row.agent);
     if (!agent) {
-      agent = { tokens: 0, requests: 0, costUsd: 0, unpricedTokens: 0, days: new Array<number>(range).fill(0) };
+      agent = { tokens: 0, requests: 0, costUsd: 0, unpricedTokens: 0, days: new Array<number>(spanDays).fill(0) };
       perAgent.set(row.agent, agent);
     }
     agent.tokens += row.tokens;
@@ -594,7 +629,7 @@ export function summarizeUsage(
     hasBreakdown: knownParts > 0,
     firstAt,
     activeDays: dailyTokens.filter((v) => v > 0).length,
-    rangeDays: range,
+    rangeDays: spanDays,
     hours,
     agents,
     breakdown: {
@@ -686,15 +721,13 @@ function restore(): UsageBucket[] {
 }
 
 function prune(rows: UsageBucket[], now: number): UsageBucket[] {
-  const cutoff = rangeStart(now, KEEP_DAYS);
   const fine = rangeStart(now, FINE_DAYS);
-  const kept = rows.filter((r) => r.at >= cutoff);
-  if (!kept.some((r) => r.at < fine)) return kept;
-  const old = kept.filter((r) => r.at < fine).map((r) => {
+  if (!rows.some((r) => r.at < fine)) return rows;
+  const old = rows.filter((r) => r.at < fine).map((r) => {
     const d = new Date(r.at);
     return { ...r, at: startOfDay(d.getFullYear(), d.getMonth(), d.getDate()) };
   });
-  return merge([], old).concat(kept.filter((r) => r.at >= fine));
+  return merge([], old).concat(rows.filter((r) => r.at >= fine));
 }
 
 function merge(rows: UsageBucket[], batch: UsageBucket[]): UsageBucket[] {

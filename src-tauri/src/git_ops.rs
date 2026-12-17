@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -219,6 +220,62 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
+static GIT_LOGIN_PATH: OnceLock<String> = OnceLock::new();
+
+#[cfg(test)]
+tokio::task_local! {
+    static TEST_GIT_PATH_OVERRIDE: String;
+}
+
+/// Caches the user's login-shell `PATH` so all `git` child processes inherit it
+/// (e.g. for hooks calling `node` or external credential helpers).
+pub fn cache_login_path(login_path: &str) {
+    if !login_path.trim().is_empty() {
+        let _ = GIT_LOGIN_PATH.set(login_path.to_string());
+    }
+}
+
+pub(crate) fn cached_login_path() -> Option<&'static str> {
+    GIT_LOGIN_PATH.get().map(String::as_str)
+}
+
+/// Builds the `PATH` for `git` child processes by combining `~/.local/bin`,
+/// the user's login-shell `PATH`, macOS fallback directories (including
+/// `/opt/homebrew/bin` and `/usr/local/bin`), and any additional entries from
+/// the current process `PATH`.
+pub fn build_git_path(
+    home: Option<&str>,
+    login_path: Option<&str>,
+    process_path: Option<&str>,
+) -> String {
+    let mut entries: Vec<String> = crate::cli_env::build_path(home, login_path)
+        .split(':')
+        .filter(|entry| !entry.is_empty())
+        .map(String::from)
+        .collect();
+    if let Some(process_path) = process_path {
+        entries.extend(
+            process_path
+                .split(':')
+                .filter(|entry| !entry.is_empty())
+                .map(String::from),
+        );
+    }
+    let mut seen = HashSet::new();
+    entries.retain(|entry| seen.insert(entry.clone()));
+    entries.join(":")
+}
+
+pub(crate) fn effective_git_path() -> String {
+    #[cfg(test)]
+    if let Ok(overridden) = TEST_GIT_PATH_OVERRIDE.try_with(Clone::clone) {
+        return overridden;
+    }
+    let home = std::env::var("HOME").ok();
+    let process_path = std::env::var("PATH").ok();
+    build_git_path(home.as_deref(), cached_login_path(), process_path.as_deref())
+}
+
 pub(crate) async fn run_git(
     git_bin: &Path,
     cwd: &Path,
@@ -228,6 +285,7 @@ pub(crate) async fn run_git(
     let mut cmd = Command::new(git_bin);
     cmd.args(args)
         .current_dir(cwd)
+        .env("PATH", effective_git_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -615,14 +673,14 @@ fn parse_numstat(output: &[u8]) -> HashMap<String, NumstatEntry> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ParsedPorcelainStatus {
+pub(crate) struct ParsedPorcelainStatus {
     branch: String,
     detached: bool,
     upstream: Option<String>,
     ahead: u32,
     behind: u32,
-    staged: Vec<RepoFileChange>,
-    unstaged: Vec<RepoFileChange>,
+    pub(crate) staged: Vec<RepoFileChange>,
+    pub(crate) unstaged: Vec<RepoFileChange>,
 }
 
 fn parse_branch_ab(record: &str) -> Option<(u32, u32)> {
@@ -639,7 +697,7 @@ fn parse_branch_ab(record: &str) -> Option<(u32, u32)> {
     Some((ahead?, behind?))
 }
 
-fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcelainStatus {
+pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> ParsedPorcelainStatus {
     let mut branch = "HEAD".to_string();
     let mut detached = false;
     let mut upstream: Option<String> = None;
@@ -1553,9 +1611,27 @@ pub async fn perform_git_commit(
     message: &str,
     stage_all_if_empty: Option<bool>,
     files: Option<Vec<String>>,
+    expected_branch: Option<&str>,
 ) -> Result<GitCommitResult, GitError> {
     let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
     ensure_not_merging(git_bin, &repo_abs_path).await?;
+    if let Some(expected) = expected_branch {
+        let current_res = run_git(
+            git_bin,
+            &repo_abs_path,
+            &["symbolic-ref", "--quiet", "--short", "HEAD"],
+            GIT_OP_TIMEOUT,
+        )
+        .await;
+        let current = if current_res.exit_code == 0 {
+            current_res.stdout_lossy().trim().to_string()
+        } else {
+            String::new()
+        };
+        if current.is_empty() || current != expected.trim() {
+            return Err(GitError::bad_request("分支已变化，请刷新后重试"));
+        }
+    }
     let trimmed_message = message.trim();
     if trimmed_message.is_empty() {
         return Ok(GitCommitResult {
@@ -2151,6 +2227,7 @@ index 111..222 100644
             "initial beta commit",
             Some(true),
             None,
+            None,
         )
         .await
         .unwrap();
@@ -2313,6 +2390,7 @@ index 111..222 100644
                 "mod_selected.txt".to_string(),
                 "untracked_selected.txt".to_string(),
             ]),
+            None,
         )
         .await
         .unwrap();
@@ -2356,6 +2434,7 @@ index 111..222 100644
             "msg",
             None,
             Some(vec!["  ".to_string(), "".to_string()]),
+            None,
         )
         .await
         .unwrap();
@@ -2370,6 +2449,7 @@ index 111..222 100644
             "msg",
             None,
             Some(vec!["../escape.txt".to_string()]),
+            None,
         )
         .await;
         assert!(traversal.is_err());
@@ -2382,6 +2462,7 @@ index 111..222 100644
             "initial partial",
             None,
             Some(vec!["pick.txt".to_string()]),
+            None,
         )
         .await
         .unwrap();
@@ -2477,5 +2558,108 @@ index 111..222 100644
             "{}",
             refused.output
         );
+    }
+
+    #[test]
+    fn build_git_path_merges_login_fallback_and_process_paths_in_priority_order() {
+        let with_login = build_git_path(
+            Some("/Users/dev"),
+            Some("/Users/dev/.nvm/versions/node/v20/bin:/opt/homebrew/bin:/usr/bin"),
+            Some("/usr/bin:/custom/extra"),
+        );
+        assert_eq!(
+            with_login,
+            "/Users/dev/.local/bin:/Users/dev/.nvm/versions/node/v20/bin:/opt/homebrew/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin:/sbin:/custom/extra"
+        );
+
+        // Even when login_path is unavailable, Homebrew fallback directories must precede /usr/bin.
+        let without_login = build_git_path(
+            Some("/Users/dev"),
+            None,
+            Some("/usr/bin:/bin:/custom/extra"),
+        );
+        assert_eq!(
+            without_login,
+            "/Users/dev/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/custom/extra"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn pre_commit_hook_finds_tool_from_injected_git_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TempDir::new("git-hook-path");
+        let repo = root.path.join("frontend");
+        let fake_bin_dir = root.path.join("fake-node-bin");
+        fs::create_dir_all(&fake_bin_dir).unwrap();
+        init_repo(&repo);
+
+        // Create a fake `node`-like executable outside standard system directories.
+        let marker = root.path.join("hook-ran.txt");
+        let fake_tool = fake_bin_dir.join("helm-fake-node");
+        fs::write(
+            &fake_tool,
+            format!("#!/bin/sh\necho \"$1\" > \"{}\"\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Install a pre-commit hook that invokes the tool via PATH (like husky calling `node`).
+        let hook = repo.join(".git/hooks/pre-commit");
+        fs::write(&hook, "#!/bin/sh\nhelm-fake-node checked\n").unwrap();
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+        fs::write(repo.join("app.ts"), "export const ok = true;\n").unwrap();
+        let git_bin = resolve_git_bin(None);
+
+        // 1. Minimal GUI PATH without login PATH fails to locate the tool.
+        let failed = TEST_GIT_PATH_OVERRIDE
+            .scope("/usr/bin:/bin".to_string(), async {
+                perform_git_commit(
+                    &git_bin,
+                    &root.path,
+                    "frontend",
+                    "test hook failure",
+                    Some(true),
+                    Some(vec!["app.ts".to_string()]),
+                    None,
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+        assert!(!failed.ok, "commit should fail when hook tool is not on PATH");
+        assert!(
+            failed.message.contains("helm-fake-node"),
+            "unexpected error: {}",
+            failed.message
+        );
+        assert!(!marker.exists());
+
+        // 2. Merged login PATH lets the pre-commit hook locate and execute the tool.
+        let injected_path = build_git_path(
+            None,
+            Some(fake_bin_dir.to_str().unwrap()),
+            Some("/usr/bin:/bin"),
+        );
+        let succeeded = TEST_GIT_PATH_OVERRIDE
+            .scope(injected_path, async {
+                perform_git_commit(
+                    &git_bin,
+                    &root.path,
+                    "frontend",
+                    "test hook success",
+                    Some(true),
+                    Some(vec!["app.ts".to_string()]),
+                    None,
+                )
+                .await
+                .unwrap()
+            })
+            .await;
+        assert!(succeeded.ok, "commit should succeed: {}", succeeded.message);
+        assert!(succeeded.commit_hash.is_some());
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "checked");
     }
 }

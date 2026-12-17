@@ -16,10 +16,14 @@ import type {
   FileChange,
   FileMeta,
   GitActionResult,
+  GitBranchInfo,
   GitCommitResult,
+  GitCreatePlan,
   GitDiffHunk,
   GitFileDiff,
   GitFileStatus,
+  GitPushPreview,
+  GitPushTarget,
   GitSyncResult,
   GuardStatus,
   HarnessChangelog,
@@ -926,6 +930,10 @@ interface MockGitRepo {
   ahead: number;
   behind: number;
   entries: MockGitEntry[];
+  remotes: string[];
+  localBranches: string[];
+  remoteBranches: string[];
+  occupied: string[];
 }
 
 function createInitialMockRepos(): MockGitRepo[] {
@@ -1067,6 +1075,15 @@ function createInitialMockRepos(): MockGitRepo[] {
           ].join("\n"),
         },
       ],
+      remotes: ["origin"],
+      localBranches: ["main", "feat/order-validation"],
+      remoteBranches: [
+        "origin/main",
+        "origin/dev",
+        "origin/feat/order-validation",
+        "origin/feature/reports",
+      ],
+      occupied: [],
     },
     {
       relPath: "payment-gateway",
@@ -1148,6 +1165,10 @@ function createInitialMockRepos(): MockGitRepo[] {
           ].join("\n"),
         },
       ],
+      remotes: ["origin"],
+      localBranches: ["main"],
+      remoteBranches: ["origin/main", "origin/dev"],
+      occupied: [],
     },
   ];
 }
@@ -1237,6 +1258,9 @@ export function createMockBridge(scenario: string): Bridge {
     let repos = mockReposByCwd.get(cwd);
     if (!repos) {
       repos = createInitialMockRepos();
+      if (scenario === "git-single") {
+        repos = [{ ...repos[0], relPath: ".", name: "workspace" }];
+      }
       if (scenario === "merge") {
         repos[0].mergeHead = "abc123";
         repos[0].entries = ["validator.ts", "rules.ts", "validator.test.ts"].map(path => ({
@@ -1313,6 +1337,7 @@ export function createMockBridge(scenario: string): Bridge {
     dangerouslySkipPermissions?: boolean;
     harness?: string;
     permission?: { id: string; resolve: (value: string | null) => void };
+    form?: { id: string; resolve: () => void };
     question?: {
       id: string;
       asyncMessage: boolean;
@@ -2294,13 +2319,19 @@ export function createMockBridge(scenario: string): Bridge {
     if (!active) return [];
     return [settingsChangeFor(active), ...(!guardEnabled || active.loopback ? [] : [grantChangeFor(active)])];
   };
-  const providerState = (): ProviderState => ({
-    profiles,
-    activeProfileId: appliedId,
-    appliedAtMs: appliedId ? Date.now() - 3600_000 : null,
-    changes: activeChanges(),
-    drift: [],
-  });
+  const providerState = (): ProviderState => {
+    const active = appliedId ? profiles.find((p) => p.id === appliedId) : null;
+    return {
+      profiles,
+      activeProfileId: appliedId,
+      appliedAtMs: appliedId ? Date.now() - 3600_000 : null,
+      changes: activeChanges(),
+      drift: [],
+      settingsFingerprint: active
+        ? `mock:${active.id}:${active.model}:${active.opusModel ?? ""}:${active.sonnetModel ?? ""}:${active.haikuModel ?? ""}`
+        : "mock:official",
+    };
+  };
   const publicProfile = (input: ProviderProfileInput, id: string): ProviderProfile => {
     const base = profiles.find((p) => p.id === id);
     let host = "";
@@ -2338,6 +2369,10 @@ export function createMockBridge(scenario: string): Bridge {
       if (acp.question) {
         emit(tabId, { kind: "permission_cancelled", requestId: acp.question.id });
         acp.question.resolve?.();
+      }
+      if (acp.form) {
+        emit(tabId, { kind: "permission_cancelled", requestId: acp.form.id });
+        acp.form.resolve();
       }
       acpRuns.delete(tabId);
     }
@@ -2457,6 +2492,16 @@ export function createMockBridge(scenario: string): Bridge {
           return;
         }
         const mockKind = state.harness === "codex" && text === "/mock-question" ? "sync" : state.harness === "codex" && text === "/mock-async" ? "async" : null;
+        if (state.harness !== "codex" && text === "/mock-form") {
+          const requestId = `mock-form-${++acpPermissionSeq}`;
+          const answer = new Promise<void>(resolve => { state.form = { id: requestId, resolve }; });
+          emit(tabId, { kind: "acp_question", requestId, message: "选择配置", questions: [
+            { id: "enabled", question: "启用", type: "boolean", required: true, options: [], default: false },
+            { id: "count", question: "数量", type: "integer", required: true, options: [], default: 0 },
+          ] });
+          await answer;
+          if (!current()) return;
+        }
         if (mockKind) {
           const question = emitMockQuestion(tabId, state, mockKind === "async");
           if (mockKind === "sync") {
@@ -2503,7 +2548,7 @@ export function createMockBridge(scenario: string): Bridge {
     },
     acpSteer: async (tabId, text, images) => {
       const state = acpRuns.get(tabId);
-      if (!state?.active || state.permission || state.question?.resolve) {
+      if (!state?.active || state.permission || state.form || state.question?.resolve) {
         throw { code: "guard_rejected", message: "当前无法插入消息" };
       }
       const content = { type: "text", text: text || `[${images.length} 张图片]` };
@@ -2530,6 +2575,16 @@ export function createMockBridge(scenario: string): Bridge {
       state.permission.resolve(optionId);
       delete state.permission;
     },
+    acpAnswerForm: async (tabId, requestId, response) => {
+      const state = acpRuns.get(tabId);
+      if (!state?.form || state.form.id !== requestId) throw { code: "unknown_request", message: "请求不存在" };
+      if (response.action === "accept" && (typeof response.content.enabled !== "boolean"
+        || !Number.isSafeInteger(response.content.count) || Object.keys(response.content).length !== 2)) {
+        throw { code: "invalid_request", message: "无效的表单回答" };
+      }
+      state.form.resolve();
+      delete state.form;
+    },
     acpSetConfig: async (tabId, configId, value) => {
       const state = acpRuns.get(tabId);
       if (!state) throw { code: "not_running", message: "session is not running" };
@@ -2549,6 +2604,11 @@ export function createMockBridge(scenario: string): Bridge {
         emit(tabId, { kind: "permission_cancelled", requestId: state.question.id });
         state.question.resolve?.();
         delete state.question;
+      }
+      if (state.form) {
+        emit(tabId, { kind: "permission_cancelled", requestId: state.form.id });
+        state.form.resolve();
+        delete state.form;
       }
       if (state.active) {
         state.active = false;
@@ -2784,7 +2844,8 @@ export function createMockBridge(scenario: string): Bridge {
     pluginUsageHistory: async (id) => id === "plugin.demo"
       ? demoUsage(Date.now(), ["plugin.demo"], 3).map(({ at, tokens }) => ({ at, tokens }))
       : [],
-    usageHistory: async () => ({ rows: scenario === "usage-empty" ? [] : demoUsage(Date.now(), ["claude", "codex", "pi"], 7), partial: false }),
+    usageHistory: async () => ({ rows: scenario === "usage-empty" ? [] : demoUsage(Date.now(), ["claude", "codex", "antigravity", "pi"], 7), partial: false }),
+    usagePricingCatalog: async () => ({ asOf: "2026-12-16", checkedAtMs: Date.now(), fromCache: true, refreshed: false, models: {} }),
     harnessUsage: async harness => harness === "codex" ? { groups: [{ name: "Codex", description: null, buckets: [
       { id: "codex-primary", name: "5 小时额度", window: "5h", remainingFraction: 0.8, resetTime: String(Math.floor(Date.now() / 1000) + 3600) },
     ] }] } : ({ groups: [
@@ -2843,16 +2904,17 @@ export function createMockBridge(scenario: string): Bridge {
         };
       });
     },
-    harnessRunUpdate: async (harness): Promise<HarnessUpdateResult> => {
+    harnessRunUpdate: async (harness, options): Promise<HarnessUpdateResult> => {
       await delay(900);
       const currentScenario = activeScenario();
-      if (harness === "claude" && guardEnabled && !guard.canLaunch) {
+      if (harness === "claude" && guardEnabled && !guard.canLaunch && !options?.bypassGuard) {
         return {
           id: harness,
           success: false,
           previousVersion: null,
           newVersion: null,
           message: "ClaudeGuard 未放行，暂无法更新 Claude",
+          canFallbackDirect: true,
         };
       }
       const previousVersion = mockVersions[harness];
@@ -2875,6 +2937,7 @@ export function createMockBridge(scenario: string): Bridge {
         message: null,
       };
     },
+    onHarnessUpdateProgress: async () => () => {},
     harnessChangelog: async (harness, targetVersion): Promise<HarnessChangelog> => {
       await delay(180);
       const meta = MOCK_HARNESS_UPDATE_META[harness];
@@ -3171,6 +3234,10 @@ export function createMockBridge(scenario: string): Bridge {
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
     searchWorkspaceSymbol: async () => [],
     readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
+    workspaceFileStamps: async (_cwd, relPaths) => relPaths.map((rel) => `mock:${rel}`),
+    revealInFinder: async (_cwd, relPath) => {
+      console.info("reveal in finder (mock):", relPath);
+    },
     readImageFile: async () => {
       throw { code: "bad_request", message: "浏览器预览不支持读取本地图片" };
     },
@@ -3328,12 +3395,16 @@ export function createMockBridge(scenario: string): Bridge {
       message: string,
       stageAllIfEmpty?: boolean,
       files?: string[],
+      expectedBranch?: string,
     ): Promise<GitCommitResult> => {
       const trimmed = message.trim();
       if (!trimmed) return { ok: false, commitHash: null, message: "提交信息不能为空" };
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
       const repo = repos.find((r) => r.relPath === repoRelPath);
       if (!repo) return { ok: false, commitHash: null, message: `未找到仓库 ${repoRelPath}` };
+      if (expectedBranch !== undefined && repo.branch !== expectedBranch) {
+        throw { code: "bad_request", message: "分支已变化，请刷新后重试" };
+      }
 
       if (files !== undefined) {
         const selected = new Set(files.map((f) => f.trim()).filter(Boolean));
@@ -3440,6 +3511,146 @@ ${">>>>>>> incoming"}
         ok: true,
         output: pushed > 0 ? `To ${repo.upstream}\n   ${repo.branch} -> ${repo.branch}` : "Everything up-to-date",
       };
+    },
+    gitBranches: async (cwd: string, repoRelPath: string): Promise<GitBranchInfo> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
+      const defaultRemote = repo.remoteBranches.find((b) => b.endsWith("/main")) ?? repo.remoteBranches[0];
+      return {
+        relPath: repo.relPath,
+        name: repo.name,
+        currentBranch: repo.detached ? "HEAD (detached)" : repo.branch,
+        defaultBase: defaultRemote ? `refs/remotes/${defaultRemote}` : null,
+        remoteBranches: repo.remoteBranches.map((b) => `refs/remotes/${b}`),
+        localBranches: repo.localBranches.map((b) => `refs/heads/${b}`),
+        error: null,
+        remotes: [...repo.remotes].sort(),
+        pushRemote: repo.remotes[0] ?? null,
+        occupied: repo.occupied.map((b) => `refs/heads/${b}`),
+        upstream: repo.upstream,
+        defaultBranches: defaultRemote ? [`refs/remotes/${defaultRemote}`] : [],
+      };
+    },
+    gitPrepareBranch: async (
+      cwd: string,
+      repoRelPath: string,
+      plan: GitCreatePlan,
+    ): Promise<string> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
+      const name = plan.branch.trim();
+      if (!name || name.startsWith("-") || name === "HEAD") {
+        throw { code: "bad_request", message: `分支名不合法：${plan.branch}` };
+      }
+      if (repo.localBranches.some((b) => b === name || b.startsWith(`${name}/`) || name.startsWith(`${b}/`))) {
+        throw { code: "bad_request", message: `分支 ${name} 与已有分支冲突` };
+      }
+      const base = plan.baseRef;
+      const known =
+        base === "HEAD" ||
+        repo.localBranches.some((b) => `refs/heads/${b}` === base) ||
+        repo.remoteBranches.some((b) => `refs/remotes/${b}` === base);
+      if (!known) throw { code: "bad_request", message: `不存在基线 ${base}` };
+      return Math.random().toString(16).slice(2, 10).padEnd(8, "0").repeat(5).slice(0, 40);
+    },
+    gitCreateBranch: async (
+      cwd: string,
+      repoRelPath: string,
+      plan: GitCreatePlan,
+      _oid: string,
+    ): Promise<void> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
+      if (repo.localBranches.includes(plan.branch)) {
+        throw { code: "bad_request", message: `分支 ${plan.branch} 与已有分支冲突` };
+      }
+      repo.localBranches.push(plan.branch);
+      if (plan.checkout) {
+        repo.branch = plan.branch;
+        repo.upstream = null;
+        repo.ahead = 0;
+        repo.behind = 0;
+      }
+    },
+    gitSwitchBranch: async (cwd: string, repoRelPath: string, refName: string): Promise<void> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
+      const local = refName.startsWith("refs/heads/") ? refName.slice("refs/heads/".length) : null;
+      const remote = refName.startsWith("refs/remotes/") ? refName.slice("refs/remotes/".length) : null;
+      const name = local ?? remote?.split("/").slice(1).join("/");
+      if (!name) throw { code: "bad_request", message: `引用不合法：${refName}` };
+      if (local && !repo.localBranches.includes(local)) {
+        throw { code: "bad_request", message: `分支 ${local} 不存在` };
+      }
+      if (repo.occupied.includes(name)) {
+        throw { code: "bad_request", message: `分支 ${name} 已在其他 Worktree 检出` };
+      }
+      if (remote) {
+        if (!repo.remoteBranches.includes(remote)) {
+          throw { code: "bad_request", message: `引用不合法：${refName}` };
+        }
+        if (!repo.localBranches.includes(name)) repo.localBranches.push(name);
+      }
+      repo.branch = name;
+      repo.detached = false;
+      repo.upstream = repo.remoteBranches.find((b) => b === `origin/${name}`) ?? null;
+      repo.ahead = 0;
+      repo.behind = 0;
+    },
+    gitPushPreview: async (
+      cwd: string,
+      repoRelPath: string,
+      target: GitPushTarget,
+    ): Promise<GitPushPreview> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
+      const exists = repo.remoteBranches.includes(`${target.remote}/${target.target}`);
+      const subjects = ["提交校验修复", "更新订单流程", "调整接口字段"];
+      const commits = Array.from({ length: Math.min(repo.ahead, subjects.length) }, (_, i) => ({
+        hash: Math.random().toString(16).slice(2, 9).padEnd(7, "0"),
+        subject: subjects[i],
+      }));
+      return {
+        exists,
+        count: repo.ahead,
+        commits,
+        behind: exists ? repo.behind : 0,
+        head: "1a2b3c4d5e6f".repeat(3).slice(0, 40) + "0000",
+      };
+    },
+    gitPushTarget: async (
+      cwd: string,
+      repoRelPath: string,
+      target: GitPushTarget,
+      _expectedHead: string,
+    ): Promise<GitSyncResult> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
+      if (!repo.localBranches.includes(target.branch) || repo.branch !== target.branch) {
+        return { ok: false, output: `分支已在外部更新，请刷新后重试` };
+      }
+      const ref = `${target.remote}/${target.target}`;
+      if (!repo.remoteBranches.includes(ref)) repo.remoteBranches.push(ref);
+      if (target.track) repo.upstream = ref;
+      const pushed = repo.ahead;
+      repo.ahead = 0;
+      repo.behind = 0;
+      return {
+        ok: true,
+        output: pushed > 0 ? `To ${ref}\n   ${target.branch} -> ${target.target}` : "Everything up-to-date",
+      };
+    },
+    gitChangedCount: async (cwd: string): Promise<number> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      let total = 0;
+      for (const repo of repos) total += new Set(repo.entries.map((e) => e.path)).size;
+      return total;
     },
     worktreeCandidates: async (cwd: string): Promise<WorktreeCandidates> => ({
       cwd,

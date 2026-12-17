@@ -332,6 +332,7 @@ function formatVersionBadge(version: string): string {
 export function HarnessUpdateCard() {
   const harnessUpdates = useApp((state) => state.harnessUpdates);
   const harnessUpdating = useApp((state) => state.harnessUpdating);
+  const harnessUpdateProgress = useApp((state) => state.harnessUpdateProgress);
   const harnessUpdateResults = useApp((state) => state.harnessUpdateResults);
   const harnessChangelogs = useApp((state) => state.harnessChangelogs);
   const dismissedUpdates = useApp((state) => state.dismissedUpdates);
@@ -386,6 +387,47 @@ export function HarnessUpdateCard() {
   const anyUpdating = useMemo(
     () => HARNESS_UPDATE_ORDER.some((id) => harnessUpdating[id] === true),
     [harnessUpdating],
+  );
+
+  const activeProgressDetail = useMemo(() => {
+    for (const id of HARNESS_UPDATE_ORDER) {
+      if (harnessUpdating[id] && harnessUpdateProgress[id]) {
+        return harnessUpdateProgress[id];
+      }
+    }
+    return null;
+  }, [harnessUpdating, harnessUpdateProgress]);
+
+  const noTimeoutItem = useMemo(
+    () =>
+      visibleItems.find(
+        (item) =>
+          !harnessUpdating[item.id] &&
+          harnessUpdateResults[item.id]?.success === false &&
+          harnessUpdateResults[item.id]?.canRetryWithoutTimeout === true,
+      ) ?? null,
+    [visibleItems, harnessUpdating, harnessUpdateResults],
+  );
+
+  const fallbackItem = useMemo(
+    () =>
+      visibleItems.find(
+        (item) =>
+          !harnessUpdating[item.id] &&
+          harnessUpdateResults[item.id]?.success === false &&
+          harnessUpdateResults[item.id]?.canFallbackDirect === true,
+      ) ?? null,
+    [visibleItems, harnessUpdating, harnessUpdateResults],
+  );
+
+  const failedItem = useMemo(
+    () =>
+      visibleItems.find(
+        (item) =>
+          !harnessUpdating[item.id] &&
+          harnessUpdateResults[item.id]?.success === false,
+      ) ?? null,
+    [visibleItems, harnessUpdating, harnessUpdateResults],
   );
 
   const closePopover = useCallback(() => {
@@ -507,8 +549,11 @@ export function HarnessUpdateCard() {
     closePopover();
   };
 
-  const handleUpdateOne = async (id: BuiltinHarnessId) => {
-    const result = await runHarnessUpdate(id);
+  const handleUpdateOne = async (
+    id: BuiltinHarnessId,
+    options?: { bypassGuard?: boolean; noTimeout?: boolean },
+  ) => {
+    const result = await runHarnessUpdate(id, options);
     if (result.success && openRef.current) {
       setSessionCompletedIds((current) => {
         if (current.has(id)) return current;
@@ -550,10 +595,16 @@ export function HarnessUpdateCard() {
 
   const titleText = anyUpdating
     ? "正在更新…"
-    : pendingCount === 0
-      ? "已全部更新"
-      : `${pendingCount} 个更新`;
-  const subtitleText = visibleItems.map((item) => item.name).join(", ");
+    : failedItem
+      ? `${failedItem.name} 更新失败`
+      : pendingCount === 0
+        ? "已全部更新"
+        : `${pendingCount} 个更新`;
+  const subtitleText = anyUpdating
+    ? (activeProgressDetail ?? visibleItems.map((item) => item.name).join(", "))
+    : failedItem
+      ? (harnessUpdateResults[failedItem.id]?.message || "更新失败，点击查看详情")
+      : visibleItems.map((item) => item.name).join(", ");
   const iconItems = visibleItems.slice(0, 3);
 
   const activeChangelogItem =
@@ -641,12 +692,17 @@ export function HarnessUpdateCard() {
                       </div>
                       <div className="mt-0.5">
                         {isUpdating ? (
-                          <span className="inline-flex items-center gap-1.5 text-[12px] text-blue">
+                          <span
+                            className="inline-flex max-w-full items-center gap-1.5 text-[12px] text-blue"
+                            title={harnessUpdateProgress[item.id] ?? undefined}
+                          >
                             <span
-                              className="spinner !h-2.5 !w-2.5 !border-blue !border-t-transparent"
+                              className="spinner !h-2.5 !w-2.5 shrink-0 !border-blue !border-t-transparent"
                               aria-hidden="true"
                             />
-                            <span>正在后台安装…</span>
+                            <span className="truncate">
+                              {harnessUpdateProgress[item.id] || "正在后台安装…"}
+                            </span>
                           </span>
                         ) : isCompleted ? (
                           <span className="text-[12px] text-ok">
@@ -654,7 +710,7 @@ export function HarnessUpdateCard() {
                           </span>
                         ) : failed ? (
                           <p
-                            className="line-clamp-2 text-[12px] text-danger"
+                            className="line-clamp-3 text-[12px] text-danger"
                             title={result?.message ?? undefined}
                           >
                             {result?.message || "更新失败"}
@@ -663,6 +719,28 @@ export function HarnessUpdateCard() {
                           <span className="text-[12px] text-subtle">在后台安装</span>
                         )}
                       </div>
+                      {failed && !isUpdating && (result?.canRetryWithoutTimeout || result?.canFallbackDirect) && (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          {result?.canRetryWithoutTimeout && (
+                            <button
+                              type="button"
+                              onClick={() => void handleUpdateOne(item.id, { noTimeout: true })}
+                              className="rounded-[7px] bg-blue-soft px-2.5 py-1 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue/15"
+                            >
+                              不限超时下载
+                            </button>
+                          )}
+                          {result?.canFallbackDirect && (
+                            <button
+                              type="button"
+                              onClick={() => void handleUpdateOne(item.id, { bypassGuard: true })}
+                              className="rounded-[7px] bg-blue-soft px-2.5 py-1 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue/15"
+                            >
+                              改用本机网络安装
+                            </button>
+                          )}
+                        </div>
+                      )}
                     </div>
                     <div className="shrink-0">
                       {isCompleted ? (
@@ -833,7 +911,7 @@ export function HarnessUpdateCard() {
               </span>
               {subtitleText && (
                 <span
-                  className="block truncate text-[11.5px] text-muted"
+                  className={`block truncate text-[11.5px] ${!anyUpdating && failedItem ? "text-danger" : "text-muted"}`}
                   title={subtitleText}
                 >
                   {subtitleText}
@@ -878,6 +956,40 @@ export function HarnessUpdateCard() {
             />
             <span>正在更新…</span>
           </button>
+        ) : noTimeoutItem ? (
+          <div className="mt-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleUpdateOne(noTimeoutItem.id, { noTimeout: true })}
+              className="flex-1 rounded-[8px] bg-blue-soft px-2.5 py-1.5 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
+            >
+              不限超时下载
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleUpdateOne(noTimeoutItem.id)}
+              className="rounded-[8px] bg-hover/80 px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-active"
+            >
+              重试
+            </button>
+          </div>
+        ) : fallbackItem ? (
+          <div className="mt-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleUpdateOne(fallbackItem.id, { bypassGuard: true })}
+              className="flex-1 rounded-[8px] bg-blue-soft px-2.5 py-1.5 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
+            >
+              改用本机网络安装
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleUpdateOne(fallbackItem.id)}
+              className="rounded-[8px] bg-hover/80 px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-active"
+            >
+              重试
+            </button>
+          </div>
         ) : pendingCount > 0 ? (
           <button
             type="button"

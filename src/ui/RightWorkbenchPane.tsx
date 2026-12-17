@@ -8,7 +8,7 @@ import { isImeComposing } from "./ime";
 import {
   IconChevronRight,
   IconFile,
-  IconFileDiff,
+  IconGitGraph,
   IconMaximize,
   IconMinimize,
   IconPanelRight,
@@ -47,8 +47,8 @@ interface LauncherEntry {
 const LAUNCHER_ENTRIES: LauncherEntry[] = [
   {
     kind: "review",
-    title: "改动 / Review",
-    subtitle: "查看多仓库 Git 状态与逐行 Diff，或本会话文件改动",
+    title: "Git",
+    subtitle: "管理分支、提交与推送，查看工作区和会话改动",
     keywords: "改动 review git diff changes 代码 审查 多仓库",
   },
   {
@@ -80,7 +80,7 @@ const LAUNCHER_ENTRIES: LauncherEntry[] = [
 function tabIcon(kind: RightWorkbenchTab["kind"]) {
   switch (kind) {
     case "review":
-      return <IconFileDiff size={13} className="shrink-0 opacity-80" />;
+      return <IconGitGraph size={13} className="shrink-0 opacity-80" />;
     case "files":
       return <IconFile size={13} className="shrink-0 opacity-80" />;
     case "subagents":
@@ -341,7 +341,7 @@ export function RightWorkbenchPane({
                     selectRightTab(rt.id, tab.id);
                   }
                 }}
-                title={rt.fileRevealRequest?.path ?? rt.title}
+                title={rt.fileRevealRequest?.path ?? (rt.kind === "review" ? "Git" : rt.title)}
                 className={`group flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
                   isActive
                     ? "bg-active font-medium text-ink-strong"
@@ -349,7 +349,7 @@ export function RightWorkbenchPane({
                 }`}
               >
                 {tabIcon(rt.kind)}
-                <span className="max-w-[140px] truncate">{rt.title}</span>
+                <span className="max-w-[140px] truncate">{rt.kind === "review" ? "Git" : rt.title}</span>
                 {(threadRunning || subagentsRunning) && (
                   <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
                 )}
@@ -623,7 +623,7 @@ function LauncherView({
                 >
                   <span className="flex h-7 w-7 shrink-0 items-center justify-center text-muted">
                     {entry.kind === "review" ? (
-                      <IconFileDiff size={18} />
+                      <IconGitGraph size={18} />
                     ) : entry.kind === "files" ? (
                       <IconFile size={18} />
                     ) : entry.kind === "subagents" ? (

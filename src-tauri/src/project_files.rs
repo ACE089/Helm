@@ -76,6 +76,8 @@ pub struct WorkspaceFileContent {
     pub media_type: Option<String>,
     pub image_data: Option<String>,
     pub language: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -581,6 +583,7 @@ fn read_jdk_source(source: &str) -> Result<WorkspaceFileContent, ProjectFileErro
         media_type: None,
         image_data: None,
         language: Some("java".to_string()),
+        stamp: Some("virtual".to_string()),
     })
 }
 
@@ -1235,6 +1238,85 @@ pub fn search_workspace_symbol(
     Ok(ranked.into_iter().map(|r| r.item).collect())
 }
 
+fn metadata_stamp(meta: &fs::Metadata) -> String {
+    let kind = if meta.is_dir() {
+        'd'
+    } else if meta.is_file() {
+        'f'
+    } else {
+        'o'
+    };
+    let (secs, nanos) = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| (d.as_secs(), d.subsec_nanos()))
+        .unwrap_or((0, 0));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        format!("{kind}:{secs}.{nanos}:{}:{}", meta.len(), meta.ino())
+    }
+    #[cfg(not(unix))]
+    {
+        format!("{kind}:{secs}.{nanos}:{}", meta.len())
+    }
+}
+
+pub fn workspace_file_stamps(
+    cwd: &Path,
+    rel_paths: &[String],
+) -> Result<Vec<Option<String>>, ProjectFileError> {
+    let canon_cwd = canonicalize_cwd(cwd)?;
+    let mut stamps = Vec::with_capacity(rel_paths.len());
+    for raw_rel in rel_paths {
+        if raw_rel.starts_with("jdk:/") {
+            stamps.push(Some("virtual".to_string()));
+            continue;
+        }
+        let Ok(clean_rel) = validate_clean_rel_path(raw_rel, true) else {
+            stamps.push(None);
+            continue;
+        };
+        let candidate = if clean_rel.as_os_str().is_empty() {
+            canon_cwd.clone()
+        } else {
+            canon_cwd.join(&clean_rel)
+        };
+        let Ok(canon_target) = fs::canonicalize(&candidate) else {
+            stamps.push(None);
+            continue;
+        };
+        if !canon_target.starts_with(&canon_cwd) {
+            stamps.push(None);
+            continue;
+        }
+        stamps.push(fs::metadata(&canon_target).ok().map(|m| metadata_stamp(&m)));
+    }
+    Ok(stamps)
+}
+
+pub fn reveal_workspace_path(cwd: &Path, rel_path: &str) -> Result<(), ProjectFileError> {
+    let (_canon_cwd, _clean_rel, canon_target) = resolve_inside_cwd(cwd, rel_path, true)?;
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&canon_target)
+            .status()
+            .map_err(|err| ProjectFileError::io(format!("无法打开 Finder: {err}")))?;
+        if !status.success() {
+            return Err(ProjectFileError::io("无法在 Finder 中显示该路径"));
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = canon_target;
+        Err(ProjectFileError::bad_request("当前系统不支持在 Finder 中打开"))
+    }
+}
+
 pub fn read_workspace_file(
     cwd: &Path,
     rel_path: &str,
@@ -1263,6 +1345,7 @@ pub fn read_workspace_file(
 
     if let Some(mime) = image_media_type(ext.as_deref()) {
         let size = path_meta.len();
+        let stamp = Some(metadata_stamp(&path_meta));
         if size <= MAX_IMAGE_BYTES {
             let bytes = fs::read(&canon_file)
                 .map_err(|err| ProjectFileError::io(format!("读取图片失败: {err}")))?;
@@ -1277,6 +1360,7 @@ pub fn read_workspace_file(
                 media_type: Some(mime.to_string()),
                 image_data: Some(STANDARD.encode(bytes)),
                 language: None,
+                stamp,
             });
         }
         return Ok(WorkspaceFileContent {
@@ -1290,6 +1374,7 @@ pub fn read_workspace_file(
             media_type: Some(mime.to_string()),
             image_data: None,
             language: None,
+            stamp,
         });
     }
 
@@ -1311,6 +1396,7 @@ pub fn read_workspace_file(
         )));
     }
     let size = meta.len();
+    let stamp = Some(metadata_stamp(&meta));
 
     let mut buf = Vec::with_capacity(size.min(MAX_TEXT_BYTES as u64) as usize);
     file.take(MAX_TEXT_BYTES as u64)
@@ -1330,6 +1416,7 @@ pub fn read_workspace_file(
             media_type,
             image_data: None,
             language: None,
+            stamp,
         });
     }
 
@@ -1353,6 +1440,7 @@ pub fn read_workspace_file(
                     media_type,
                     image_data: None,
                     language: None,
+                    stamp,
                 });
             }
         }
@@ -1369,6 +1457,7 @@ pub fn read_workspace_file(
         media_type,
         image_data: None,
         language,
+        stamp,
     })
 }
 
@@ -1792,6 +1881,49 @@ public class SessionSearchFilterTest {
         assert_eq!(find_jdk_source_zip(&home), Some(root.join("jdk 21/Contents/src.zip")));
         fs::write(home.join("lib/src.zip"), b"zip").unwrap();
         assert_eq!(find_jdk_source_zip(&home), Some(home.join("lib/src.zip")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_file_stamps_detect_edits_deletions_and_reject_traversal() {
+        let root = temp_workspace("stamps");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let file = root.join("src/app.sql");
+        fs::write(&file, "select 1;").unwrap();
+
+        let initial_content = read_workspace_file(&root, "src/app.sql").unwrap();
+        assert!(initial_content.stamp.is_some());
+
+        let stamps = workspace_file_stamps(
+            &root,
+            &[
+                "src/app.sql".to_string(),
+                "src".to_string(),
+                "".to_string(),
+                "../escape".to_string(),
+                "missing.txt".to_string(),
+                "jdk:/java/lang/String.java".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(stamps[0], initial_content.stamp);
+        assert!(stamps[1].is_some());
+        assert!(stamps[2].is_some());
+        assert_eq!(stamps[3], None);
+        assert_eq!(stamps[4], None);
+        assert_eq!(stamps[5].as_deref(), Some("virtual"));
+
+        fs::write(&file, "select 1;\nselect 2;").unwrap();
+        let after_edit = workspace_file_stamps(&root, &["src/app.sql".to_string()]).unwrap();
+        assert_ne!(after_edit[0], initial_content.stamp);
+
+        fs::remove_file(&file).unwrap();
+        let after_delete = workspace_file_stamps(&root, &["src/app.sql".to_string()]).unwrap();
+        assert_eq!(after_delete[0], None);
+
+        assert!(reveal_workspace_path(&root, "../escape").is_err());
+        assert!(reveal_workspace_path(&root, "missing.txt").is_err());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

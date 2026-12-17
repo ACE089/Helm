@@ -628,4 +628,131 @@ describe("changelogs, dismissHarnessUpdates, and Guard integration", () => {
     await useApp.getState().refreshGuard();
     await vi.waitFor(() => expect(checkSpy).toHaveBeenCalledTimes(2));
   });
+
+  it("exposes canFallbackDirect on Claude Guard failure and passes bypassGuard when user confirms direct install", async () => {
+    const runSpy = vi
+      .spyOn(mockBridge, "harnessRunUpdate")
+      .mockResolvedValueOnce({
+        id: "claude",
+        success: false,
+        previousVersion: "2.1.346",
+        newVersion: null,
+        message: "更新超时（可能受 ClaudeGuard 代理拦截 downloads.claude.ai 影响）",
+        canFallbackDirect: true,
+      })
+      .mockResolvedValueOnce({
+        id: "claude",
+        success: true,
+        previousVersion: "2.1.346",
+        newVersion: "2.1.348",
+        message: null,
+      });
+    vi.spyOn(mockBridge, "cliVersion").mockResolvedValue("2.1.348 (Claude Code)");
+
+    useApp.setState({
+      guardEnabled: true,
+      harnessUpdates: {
+        claude: makeUpdateCheck("claude", { currentVersion: "2.1.346", latestVersion: "2.1.348", updateAvailable: true }),
+      },
+    });
+
+    const first = await useApp.getState().runHarnessUpdate("claude");
+    expect(first.success).toBe(false);
+    expect(first.canFallbackDirect).toBe(true);
+    expect(runSpy).toHaveBeenNthCalledWith(1, "claude", { targetVersion: "2.1.348" });
+
+    const fallback = await useApp.getState().runHarnessUpdate("claude", { bypassGuard: true });
+    expect(fallback.success).toBe(true);
+    expect(runSpy).toHaveBeenNthCalledWith(2, "claude", {
+      targetVersion: "2.1.348",
+      bypassGuard: true,
+    });
+    expect(useApp.getState().harnessUpdates.claude?.updateAvailable).toBe(false);
+  });
+
+  it("exposes canRetryWithoutTimeout on slow-network timeout and passes noTimeout on retry", async () => {
+    const runSpy = vi
+      .spyOn(mockBridge, "harnessRunUpdate")
+      .mockResolvedValueOnce({
+        id: "claude",
+        success: false,
+        previousVersion: "2.1.348",
+        newVersion: "2.1.348",
+        message: "更新超时（超过 10 分钟），检测到网络连通正常，可能是下载较慢导致，可选择不限超时下载",
+        canFallbackDirect: true,
+        canRetryWithoutTimeout: true,
+      })
+      .mockResolvedValueOnce({
+        id: "claude",
+        success: true,
+        previousVersion: "2.1.348",
+        newVersion: "2.1.351",
+        message: null,
+      })
+      .mockResolvedValueOnce({
+        id: "codex",
+        success: true,
+        previousVersion: "0.174.0",
+        newVersion: "0.178.0",
+        message: null,
+      });
+    vi.spyOn(mockBridge, "cliVersion").mockResolvedValue("2.1.351 (Claude Code)");
+    vi.spyOn(mockBridge, "harnessStatus").mockResolvedValue(makeHarnessStatus("codex", "0.178.0", true));
+
+    useApp.setState({
+      guardEnabled: true,
+      harnessUpdates: {
+        claude: makeUpdateCheck("claude", { currentVersion: "2.1.348", latestVersion: "2.1.351", updateAvailable: true }),
+        codex: makeUpdateCheck("codex", { currentVersion: "0.174.0", latestVersion: "0.178.0", updateAvailable: true }),
+      },
+    });
+
+    const first = await useApp.getState().runHarnessUpdate("claude");
+    expect(first.success).toBe(false);
+    expect(first.canRetryWithoutTimeout).toBe(true);
+
+    const retry = await useApp.getState().runHarnessUpdate("claude", { noTimeout: true });
+    expect(retry.success).toBe(true);
+    expect(runSpy).toHaveBeenNthCalledWith(2, "claude", {
+      targetVersion: "2.1.351",
+      noTimeout: true,
+    });
+
+    const codexRetry = await useApp.getState().runHarnessUpdate("codex", { noTimeout: true });
+    expect(codexRetry.success).toBe(true);
+    expect(runSpy).toHaveBeenNthCalledWith(3, "codex", { noTimeout: true });
+  });
+
+  it("clears stale Claude update results when toggling ClaudeGuard", async () => {
+    vi.spyOn(mockBridge, "setClaudeGuardEnabled").mockResolvedValue(undefined);
+    vi.spyOn(mockBridge, "guardStatus").mockResolvedValue(makeGuardStatus({ canLaunch: true }));
+    vi.spyOn(mockBridge, "cliAuthStatus").mockResolvedValue({ loggedIn: true, authMethod: "claude.ai" });
+    vi.spyOn(mockBridge, "cliVersion").mockResolvedValue("2.1.348 (Claude Code)");
+    vi.spyOn(mockBridge, "harnessCheckUpdates").mockResolvedValue([]);
+
+    useApp.setState({
+      guardEnabled: false,
+      harnessUpdateResults: {
+        claude: {
+          id: "claude",
+          success: false,
+          previousVersion: "2.1.348",
+          newVersion: "2.1.348",
+          message: "更新超时（超过 10 分钟），检测到网络连通正常，可能是下载较慢导致，可选择不限超时下载",
+          canRetryWithoutTimeout: true,
+        },
+        codex: {
+          id: "codex",
+          success: false,
+          previousVersion: "0.174.0",
+          newVersion: null,
+          message: "模拟失败",
+        },
+      },
+    });
+
+    await useApp.getState().setGuardEnabled(true);
+    expect(useApp.getState().harnessUpdateResults.claude).toBeUndefined();
+    expect(useApp.getState().harnessUpdateResults.codex?.message).toBe("模拟失败");
+  });
 });

@@ -76,6 +76,85 @@ impl Harness {
 }
 
 #[tokio::test]
+async fn form_roundtrip_and_lifecycle() {
+    let h = Harness::new(&[]);
+    h.start(None, vec![]).await;
+    h.ready().await;
+    h.manager.prompt("tab", "form-ok", &[]).await.unwrap();
+    let (i, event) = h.wait(0, "form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id, questions, .. } = event else { unreachable!() };
+    assert!(questions.as_array().unwrap().iter().any(|f| f["id"] == "choice" && f["options"][0]["value"] == "wire"));
+    assert!(h.manager.answer_form("tab", &request_id, serde_json::json!({"action":"accept","content":{"choice":"Visible label"}})).await.is_err());
+    let response = serde_json::json!({"action":"accept","content":{"choice":"wire","values":["a,b","c"],"flag":false,"count":0}});
+    h.manager.answer_form("tab", &request_id, response.clone()).await.unwrap();
+    assert!(h.manager.answer_form("tab", &request_id, response).await.is_err());
+    let (mut end, _) = h.wait(i, "form turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    for text in ["form-wrong-session", "form-url"] {
+        h.manager.prompt("tab", text, &[]).await.unwrap();
+        (end, _) = h.wait(end + 1, "invalid form turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    }
+    h.manager.prompt("tab", "form-duplicate", &[]).await.unwrap();
+    let (duplicate, event) = h.wait(end + 1, "duplicate form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id, .. } = event else { unreachable!() };
+    h.wait(duplicate + 1, "duplicate rejected", |e| matches!(e, SessionEvent::AcpUpdate { update } if update["content"]["text"] == "duplicate rejected")).await;
+    assert_eq!(h.events().iter().skip(duplicate + 1).filter(|e| matches!(e, SessionEvent::AcpQuestion { .. })).count(), 0);
+    h.manager.answer_form("tab", &request_id, serde_json::json!({"action":"accept","content":{"choice":"wire","values":["a,b","c"],"flag":false,"count":0}})).await.unwrap();
+    (end, _) = h.wait(duplicate + 1, "duplicate turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    h.manager.prompt("tab", "form-wire-cancel", &[]).await.unwrap();
+    let (wire, event) = h.wait(end + 1, "wire cancelled form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id, .. } = event else { unreachable!() };
+    h.wait(wire + 1, "wire cancellation", |e| matches!(e, SessionEvent::PermissionCancelled { request_id: id } if id == &request_id)).await;
+    (end, _) = h.wait(wire + 1, "wire cancellation end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    assert!(h.manager.answer_form("tab", &request_id, serde_json::json!({"action":"cancel"})).await.is_err());
+    h.manager.prompt("tab", "form-cancel", &[]).await.unwrap();
+    let (i, event) = h.wait(end + 1, "cancel form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id, .. } = event else { unreachable!() };
+    h.manager.cancel("tab").await.unwrap();
+    h.wait(i, "cancel form event", |e| matches!(e, SessionEvent::PermissionCancelled { request_id: id } if id == &request_id)).await;
+    assert!(h.manager.answer_form("tab", &request_id, serde_json::json!({"action":"cancel"})).await.is_err());
+}
+
+#[tokio::test]
+async fn form_plugin_capability_and_utility() {
+    let disabled = Harness::new(&[("HELM_HARNESS_PLUGIN_ID", "plugin.test")]);
+    disabled.start(None, vec![]).await;
+    disabled.ready().await;
+    disabled.manager.prompt("tab", "form-disabled", &[]).await.unwrap();
+    disabled.wait(0, "disabled end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    assert!(!disabled.events().iter().any(|e| matches!(e, SessionEvent::AcpQuestion { .. })));
+    let enabled = Harness::new(&[("HELM_HARNESS_PLUGIN_ID", "plugin.test"), ("HELM_PLUGIN_CAPABILITIES", "[\"chat.questions\"]")]);
+    enabled.start(None, vec![]).await;
+    enabled.ready().await;
+    enabled.manager.prompt("tab", "form-ok", &[]).await.unwrap();
+    let (_, event) = enabled.wait(0, "enabled form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id, .. } = event else { unreachable!() };
+    enabled.manager.answer_form("tab", &request_id, serde_json::json!({"action":"accept","content":{"choice":"wire","values":["a,b","c"],"flag":false,"count":0}})).await.unwrap();
+    enabled.wait(0, "enabled end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+    let utility = Harness::new(&[("MOCK_ACP_EXPECT_NO_FORMS", "1")]);
+    list_sessions(&utility.launch, &std::env::temp_dir()).await.unwrap();
+}
+
+#[tokio::test]
+async fn form_ids_do_not_survive_process_restart() {
+    let h = Harness::new(&[]);
+    h.start(None, vec![]).await;
+    h.ready().await;
+    h.manager.prompt("tab", "form-ok", &[]).await.unwrap();
+    let (i, old) = h.wait(0, "old form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id: old, .. } = old else { unreachable!() };
+    assert!(h.manager.stop_and_wait("tab", Duration::from_secs(5)).await);
+    h.start(None, vec![]).await;
+    let (ready, _) = h.wait(i + 1, "restart", |e| matches!(e, SessionEvent::AcpReady { .. })).await;
+    h.manager.prompt("tab", "form-ok", &[]).await.unwrap();
+    let (_, new) = h.wait(ready + 1, "new form", |e| matches!(e, SessionEvent::AcpQuestion { .. })).await;
+    let SessionEvent::AcpQuestion { request_id: new, .. } = new else { unreachable!() };
+    assert_ne!(old, new);
+    assert!(h.manager.answer_form("tab", &old, serde_json::json!({"action":"cancel"})).await.is_err());
+    h.manager.answer_form("tab", &new, serde_json::json!({"action":"accept","content":{"choice":"wire","values":["a,b","c"],"flag":false,"count":0}})).await.unwrap();
+    h.wait(ready + 1, "new turn end", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+}
+
+#[tokio::test]
 async fn fork_and_resume_without_replay() {
     let h = Harness::new(&[]);
     let fork = fork_session(&h.launch, &std::env::temp_dir(), "source-session", None).await.unwrap();

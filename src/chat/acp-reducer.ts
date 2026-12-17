@@ -3,6 +3,7 @@ import type { AcpConfigOption, SessionEvent } from "../bridge/types";
 import { codexMode } from "../codex";
 import { harnessLabel, hasCapability, isPluginId } from "../harness";
 import { mapAcpToolCall } from "./acp-tool-mapping";
+import { normalizeQuestions } from "./questions";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
 import {
   extractChildSessionId,
@@ -646,6 +647,11 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
     }
     case "acp_config":
       return { ...state, acp: { ...acp, configOptions: event.configOptions } };
+    case "acp_question":
+      if (acp.replay || state.status === "exited" || state.harness === "codex" || state.pending.some(item => item.requestId === event.requestId)) return state;
+      return { ...state, pending: [...state.pending, { requestId: event.requestId, toolUseId: event.requestId,
+        toolName: "AskUserQuestion", input: {}, question: { source: "acp", fields: event.questions,
+          message: event.message, blocking: true, asyncMessage: false } }] };
     case "acp_update": {
       const update = object(event.update);
       switch (update.sessionUpdate) {
@@ -679,7 +685,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
             toolUseId: id,
             toolName: "AskUserQuestion",
             input: { questions: update.questions },
-            codexQuestion: { blocking, asyncMessage: update.asyncMessage === true },
+            question: { source: "codex", fields: normalizeQuestions(update.questions, "codex"), blocking, asyncMessage: update.asyncMessage === true },
           };
           return blocking
             ? { ...state, pending: [...state.pending, request] }

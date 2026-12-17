@@ -1,0 +1,506 @@
+/* Shared styles for the Git dialogs: branch menu, branch creation and push. */
+
+.git-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgb(0 0 0 / 0.32);
+  animation: git-dialog-fade 140ms ease-out;
+}
+
+.git-modal {
+  display: flex;
+  max-height: min(78vh, 720px);
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 15px;
+  background: var(--surface-elevated);
+  box-shadow:
+    0 0 0 0.5px var(--line-default),
+    0 18px 50px -12px rgb(0 0 0 / 0.35),
+    0 4px 16px rgb(0 0 0 / 0.12);
+  animation: git-dialog-enter 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes git-dialog-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes git-dialog-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.99);
+  }
+}
+
+.git-modal:focus,
+.git-modal:focus-visible {
+  outline: none;
+}
+
+.git-modal-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 18px 22px 14px;
+}
+
+.git-modal-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink-strong);
+}
+
+.git-modal-close {
+  display: flex;
+  height: 26px;
+  width: 26px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.git-modal-close:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.git-modal-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 12px;
+  overflow-y: auto;
+  padding: 0 22px 18px;
+}
+
+/* On short windows the body scrolls instead of squashing fields. */
+.git-modal-body > * {
+  flex-shrink: 0;
+}
+
+.git-modal-body > .git-repo-list {
+  flex: 1 1 auto;
+  min-height: 72px;
+}
+
+.git-modal-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding: 12px 22px 14px;
+}
+
+.git-field-label {
+  display: block;
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.git-field {
+  width: 100%;
+  height: 34px;
+  border-radius: 8px;
+  border: none;
+  background: var(--surface);
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-default);
+  outline: none;
+  transition: box-shadow 120ms ease;
+}
+
+.git-field:focus {
+  box-shadow:
+    inset 0 0 0 1px var(--blue),
+    0 0 0 3px var(--blue-soft);
+}
+
+.git-field::placeholder {
+  color: var(--subtle);
+}
+
+.git-field-mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+/* Field-styled trigger that opens an anchored picker (base branch, target). */
+.git-field-trigger {
+  display: flex;
+  width: 100%;
+  height: 34px;
+  align-items: center;
+  gap: 7px;
+  border: none;
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 0 10px;
+  font-size: 13px;
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-default);
+  cursor: pointer;
+  text-align: left;
+  transition: box-shadow 120ms ease;
+}
+
+.git-field-trigger:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.git-field-trigger:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1px var(--blue),
+    0 0 0 3px var(--blue-soft);
+}
+
+.git-field-trigger:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.git-field-trigger .git-field-value {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-btn {
+  display: inline-flex;
+  height: 30px;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  border: none;
+  padding: 0 13px;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition:
+    background 120ms ease,
+    opacity 120ms ease;
+}
+
+.git-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.git-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--blue-soft);
+}
+
+.git-btn-ghost {
+  background: transparent;
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-default);
+}
+
+.git-btn-ghost:hover:not(:disabled) {
+  background: var(--hover);
+}
+
+.git-btn-primary {
+  background: var(--blue);
+  color: #ffffff;
+}
+
+.git-btn-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+
+.git-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.git-note-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.git-note-error {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.git-note-info {
+  background: var(--hover);
+  color: var(--muted);
+}
+
+/* Anchored menus (branch list, pickers) */
+
+.git-menu {
+  position: fixed;
+  z-index: 95;
+  display: flex;
+  max-height: 380px;
+  min-height: 0;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 12px;
+  background: var(--surface-elevated);
+  box-shadow:
+    0 0 0 0.5px var(--line-default),
+    0 12px 32px -8px rgb(0 0 0 / 0.30);
+  animation: git-dialog-enter 110ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.git-menu-search {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 6px;
+  margin: 8px 8px 6px;
+  height: 30px;
+  border-radius: 7px;
+  background: var(--surface);
+  padding: 0 9px;
+  color: var(--muted);
+  box-shadow: inset 0 0 0 1px var(--line-default);
+}
+
+.git-menu-search input {
+  min-width: 0;
+  flex: 1;
+  border: none;
+  background: transparent;
+  font-size: 12.5px;
+  color: var(--ink);
+  outline: none;
+}
+
+.git-menu-search input::placeholder {
+  color: var(--subtle);
+}
+
+.git-menu-list {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  overflow-y: auto;
+  padding: 4px 6px 6px;
+}
+
+.git-menu-caption {
+  padding: 7px 8px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--subtle);
+}
+
+.git-menu-item {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 8px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  padding: 6px 8px;
+  font-size: 12.5px;
+  color: var(--ink);
+  cursor: pointer;
+  text-align: left;
+  transition: background 90ms ease;
+}
+
+.git-menu-item:hover:not(:disabled),
+.git-menu-item[data-active="true"] {
+  background: var(--hover);
+}
+
+.git-menu-item:focus-visible {
+  outline: none;
+  background: var(--hover);
+  box-shadow: inset 0 0 0 1px var(--blue);
+}
+
+.git-menu-item:disabled {
+  cursor: default;
+  color: var(--subtle);
+}
+
+.git-menu-item .git-menu-tick {
+  display: flex;
+  width: 14px;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  color: var(--blue);
+}
+
+.git-menu-item .git-menu-label {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-menu-item .git-menu-trail {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--subtle);
+}
+
+.git-menu-foot {
+  flex-shrink: 0;
+  border-top: 1px solid var(--line);
+  padding: 4px 6px 6px;
+}
+
+/* Repo rows inside the create-branch modal: flat rows with hairline separators. */
+
+.git-repo-list {
+  display: flex;
+  flex-direction: column;
+  max-height: min(32vh, 264px);
+  overflow-y: auto;
+  border-radius: 9px;
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.git-repo-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 9px;
+  transition: opacity 120ms ease;
+}
+
+.git-repo-row + .git-repo-row {
+  border-top: 1px solid var(--line);
+}
+
+.git-repo-row[data-off="true"] {
+  opacity: 0.7;
+}
+
+.git-repo-row[data-state="error"] {
+  background: var(--danger-soft);
+}
+
+.git-repo-row[data-state="done"] {
+  background: var(--ok-soft);
+}
+
+/* Compact base selector on the right side of a repo row. */
+.git-repo-base {
+  display: inline-flex;
+  height: 24px;
+  max-width: 46%;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 0 7px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11.5px;
+  color: var(--ink);
+  box-shadow: inset 0 0 0 1px var(--line-default);
+  cursor: pointer;
+  transition: box-shadow 120ms ease;
+}
+
+.git-repo-base:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
+}
+
+.git-repo-base:focus-visible {
+  outline: none;
+  box-shadow:
+    inset 0 0 0 1px var(--blue),
+    0 0 0 3px var(--blue-soft);
+}
+
+.git-repo-base:disabled {
+  cursor: default;
+}
+
+.git-repo-base .git-field-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Push dialog: stacked source → destination selector. */
+
+.git-push-src {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  border-radius: 9px;
+  padding: 7px 10px;
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--line);
+  font-size: 12.5px;
+  color: var(--ink);
+}
+
+.git-push-arrow {
+  display: flex;
+  justify-content: center;
+  padding: 1px 0;
+  color: var(--subtle);
+}
+
+.git-push-dst {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.git-push-dst > * {
+  min-width: 0;
+  flex: 1;
+}
+
+.git-push-dst > :first-child {
+  flex: 0 1 30%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .git-modal-backdrop,
+  .git-modal,
+  .git-menu {
+    animation: none;
+  }
+}

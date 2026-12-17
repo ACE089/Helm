@@ -300,7 +300,7 @@ export async function respondRouter(requestId:string, approve:boolean,optionId?:
   if(!proc||!request) return;
   try {
     if(request.acpOptions) await bridge.acpRespondPermission(proc.tabId,requestId,optionId??null);
-    else if(request.codexQuestion) await bridge.codexAnswer(proc.tabId,requestId,null,false);
+    else if(request.question?.source === "codex") await bridge.codexAnswer(proc.tabId,requestId,null,false);
     else await bridge.respondPermission(proc.tabId,requestId,approve?{behavior:"allow"}:{behavior:"deny"},false);
     if(proc===live && proc.chat.pending.includes(request)) {
       proc.chat=reduceChat(proc.chat,{kind:"local_resolve",requestId},Date.now());

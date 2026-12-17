@@ -155,6 +155,12 @@ describe("provider source helpers", () => {
     expect(providerSourceKey(state1)).toBe("profile:p1");
     expect(activeProviderProfile(state1)).toEqual(p1);
     expect(providerConfigFingerprint(state1)).not.toBe(providerConfigFingerprint(state2));
+
+    const officialA: ProviderState = { ...makeProvider(null), settingsFingerprint: "fp-router-on" };
+    const officialB: ProviderState = { ...makeProvider(null), settingsFingerprint: "fp-router-off" };
+    expect(providerConfigFingerprint(officialA)).toBe("official:fp-router-on");
+    expect(providerConfigFingerprint(officialA)).not.toBe("official");
+    expect(providerConfigFingerprint(officialA)).not.toBe(providerConfigFingerprint(officialB));
   });
 });
 
@@ -295,6 +301,50 @@ describe("resolveCatalogModels", () => {
       "high",
       "max",
     ]);
+  });
+
+  it("rejects legacy official and stale external-router cache entries when settingsFingerprint changes", () => {
+    const staleRouterModels: ModelInfo[] = [
+      { value: "default", displayName: "Default (recommended)", supportedEffortLevels: ["high"] },
+      { value: "opus", displayName: "custom/routed-model[1m]", description: "Custom Opus model (1M context)" },
+    ];
+    const cleanOfficial: ProviderState = {
+      ...makeProvider(null),
+      settingsFingerprint: "fp-clean-official",
+    };
+
+    const legacyCache: Record<string, CachedModelInit> = {
+      official: {
+        fingerprint: "official",
+        models: staleRouterModels,
+        updatedAtMs: 1,
+      },
+    };
+    expect(
+      resolveCatalogModels({
+        tabInit: null,
+        lastInit: null,
+        initModelCache: legacyCache,
+        provider: cleanOfficial,
+      }),
+    ).toBe(OFFICIAL_FALLBACK_MODELS);
+
+    const routedCache: Record<string, CachedModelInit> = {
+      "local:official": {
+        fingerprint: "official:fp-external-router",
+        models: staleRouterModels,
+        updatedAtMs: 2,
+      },
+    };
+    expect(
+      resolveCatalogModels({
+        tabInit: null,
+        lastInit: null,
+        initModelCache: routedCache,
+        provider: cleanOfficial,
+        guardEnabled: false,
+      }),
+    ).toBe(OFFICIAL_FALLBACK_MODELS);
   });
 });
 

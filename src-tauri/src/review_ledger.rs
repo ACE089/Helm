@@ -133,6 +133,7 @@ async fn run_git_env(
     let mut cmd = Command::new(git_bin);
     cmd.args(args)
         .current_dir(cwd)
+        .env("PATH", crate::git_ops::effective_git_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

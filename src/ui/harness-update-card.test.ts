@@ -226,4 +226,27 @@ describe("HarnessUpdateCard", () => {
     expect(html).toContain("Claude Code, Codex");
     expect(html).toContain("全部更新");
   });
+
+  it("renders slow-network timeout prompt and no-timeout download button", () => {
+    useApp.setState({
+      harnessUpdates: {
+        claude: makeCheck("claude", { currentVersion: "2.1.348", latestVersion: "2.1.351" }),
+      },
+      harnessUpdateResults: {
+        claude: {
+          id: "claude",
+          success: false,
+          previousVersion: "2.1.348",
+          newVersion: "2.1.348",
+          message: "更新超时（超过 10 分钟），检测到网络连通正常，可能是下载较慢导致，可选择不限超时下载",
+          canRetryWithoutTimeout: true,
+        },
+      },
+    });
+    const html = renderToStaticMarkup(createElement(HarnessUpdateCard));
+    expect(html).toContain("Claude Code 更新失败");
+    expect(html).toContain("检测到网络连通正常");
+    expect(html).toContain("不限超时下载");
+    expect(html).toContain("重试");
+  });
 });

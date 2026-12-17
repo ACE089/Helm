@@ -253,7 +253,7 @@ async function runTurn(prompt) {
   }
 
   messageStart(currentMessageId);
-  if (toolsFlag === "") {
+  if (toolsFlag === "" || (toolsFlag === "AskUserQuestion" && scenario !== "ask")) {
     const reply = `Side-chat answer: ${prompt}`;
     await streamText(0, reply);
     messageStop("end_turn");

@@ -48,7 +48,7 @@ node --test examples/harness-plugins/adapter-echo/adapter.test.mjs
 | `id` | 保留 `plugin.` 前缀，后缀为 1 到 96 个字符，以小写字母或数字开头，也可包含连字符和下划线。Helm 用它关联设置和历史，发布后应保持不变。 |
 | `name` | 界面显示名称。 |
 | `version` | 插件自身的语义化版本，供识别发布版本。 |
-| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.3.0`，继续兼容 `1.0.0` 至 `1.2.0` 插件。 |
+| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.4.0`，继续兼容 `1.0.0` 至 `1.3.0` 插件。 |
 | `runtime.type` | `acp` 直接启动 ACP CLI，`adapter` 启动自行编写的适配器。两者与 Helm 使用同一协议。 |
 | `runtime.command` / `args` | 可执行文件和参数数组。命令可以从 `PATH` 查找。插件自带的相对路径写为 `./路径`，相对于导入的插件根目录。 |
 | `capabilities` | 声明该插件支持的可选功能。基本对话只需空数组 `[]`。 |
@@ -75,10 +75,29 @@ Helm 和插件通过标准输入和标准输出交换逐行 JSON-RPC 2.0。标�
 | `chat.images` | 在握手中公布 `agentCapabilities.promptCapabilities.image: true`，并接受图像内容块。 |
 | `chat.files` | 允许在输入区插入文本形式的文件引用，由 CLI 解释。 |
 | `chat.plan` | 在握手中公布 `agentCapabilities._meta.helm.plan: true`，通过 ACP `plan` 更新显示执行进度。 |
+| `chat.questions` | API 1.4.0：使用客户端提供的 ACP 表单能力，Agent 实际请求时显示问题。 |
 | `chat.usage` | 在握手中公布 `agentCapabilities._meta.helm.turnUsage: true`，并在 `session/prompt` 结果中上报本轮 Token 总量。 |
 | `usage.history` | 在握手中公布 `agentCapabilities._meta.helm.usageHistory: true`，并实现 `_helm/usage/history`。 |
 | `chat.subagents` | 在握手中公布 `agentCapabilities._meta.helm.subagents: true`（或配置对象），通过 `session/update` 发送 `subagent_update` / `subagent_session_update`，并按需实现 `_helm/subagents/list` 与只读 `session/load`。 |
 | `model.switch` | 返回 `category: "model"` 的 ACP 会话配置，并用 `session/set_config_option` 应用模型选择。 |
+
+### 结构化表单（`chat.questions`）
+
+在清单中声明 API `1.4.0` 和 `chat.questions`。客户端在 `initialize.clientCapabilities.elicitation.form` 公布支持，适配器仅在用户轮次内发起 `elicitation/create`，无需私有握手。支持平面字符串、选项、多选、布尔和数字字段；不支持嵌套、密码或 URL 模式。只有 Agent 实际请求时才显示卡片，Pi 的权限提示仍为权限请求。
+
+```js
+async onPrompt({ canElicitForm, elicitForm, emitText }) {
+  if (!canElicitForm) return;
+  const result = await elicitForm("Choose a mode", {
+    type: "object",
+    properties: { mode: { type: "string", enum: ["fast", "safe"] } },
+    required: ["mode"],
+  });
+  if (result.action === "accept") emitText("Selection received.");
+}
+```
+
+SDK 返回 `accept`（含类型化 `content`）、`decline` 或 `cancel`；不要输出或持久化回答。
 
 会话选项、工具进度和授权也可以通过 ACP 提供。Helm 不提供外部插件专用的 Router Worker、ClaudeGuard、账户额度、撤回和自定义界面。需要历史、分叉或压缩时，应调用对应 CLI 真实能力。对于未支持的请求，返回清晰的 JSON-RPC 错误。
 

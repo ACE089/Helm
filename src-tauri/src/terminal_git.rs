@@ -5,7 +5,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tauri::State;
 
-use crate::git_ops::{resolve_git_bin, run_git};
+use crate::git_ops::{cached_login_path, resolve_git_bin, run_git};
 use crate::terminal::Terminals;
 
 #[derive(Default, Serialize)]
@@ -20,7 +20,7 @@ pub struct GitContext {
 }
 
 pub(crate) async fn read_context(cwd: &Path) -> GitContext {
-    let git = resolve_git_bin(None);
+    let git = resolve_git_bin(cached_login_path());
     let timeout = Duration::from_secs(2);
     let (commands, refs, remotes, log) = tokio::join!(
         run_git(&git, cwd, &["--list-cmds=main,others,alias,nohelpers"], timeout),

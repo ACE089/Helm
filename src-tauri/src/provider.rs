@@ -178,6 +178,128 @@ pub struct ProviderState {
     pub applied_at_ms: Option<u64>,
     pub changes: Vec<FileChange>,
     pub drift: Vec<String>,
+    pub settings_fingerprint: String,
+}
+
+const FNV1A_128_OFFSET: u128 = 0x6c62272e07bb014262b821756295c58d;
+const FNV1A_128_PRIME: u128 = 0x0000000001000000000000000000013b;
+
+struct Fnv1a128(u128);
+
+impl Fnv1a128 {
+    fn new() -> Self {
+        Self(FNV1A_128_OFFSET)
+    }
+
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 ^= u128::from(byte);
+            self.0 = self.0.wrapping_mul(FNV1A_128_PRIME);
+        }
+    }
+
+    fn write_tagged(&mut self, tag: u8, bytes: &[u8]) {
+        self.write_bytes(&[tag]);
+        self.write_bytes(&(bytes.len() as u64).to_le_bytes());
+        self.write_bytes(bytes);
+    }
+
+    fn finish_hex(self) -> String {
+        format!("{:032x}", self.0)
+    }
+}
+
+fn hash_canonical_json(hasher: &mut Fnv1a128, value: &Value) {
+    match value {
+        Value::Null => hasher.write_bytes(b"N"),
+        Value::Bool(b) => hasher.write_bytes(if *b { b"T" } else { b"F" }),
+        Value::Number(n) => hasher.write_tagged(b'D', n.to_string().as_bytes()),
+        Value::String(s) => hasher.write_tagged(b'S', s.as_bytes()),
+        Value::Array(items) => {
+            hasher.write_bytes(b"[");
+            hasher.write_bytes(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_canonical_json(hasher, item);
+            }
+            hasher.write_bytes(b"]");
+        }
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+            hasher.write_bytes(b"{");
+            hasher.write_bytes(&(entries.len() as u64).to_le_bytes());
+            for (key, val) in entries {
+                hasher.write_tagged(b'K', key.as_bytes());
+                hash_canonical_json(hasher, val);
+            }
+            hasher.write_bytes(b"}");
+        }
+    }
+}
+
+fn is_non_empty_json_value(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::String(s) => !s.trim().is_empty(),
+        _ => true,
+    }
+}
+
+fn is_sensitive_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASS", "AUTH", "CREDENTIAL"]
+        .iter()
+        .any(|needle| upper.contains(needle))
+}
+
+/// Computes a deterministic, non-sensitive fingerprint of the model- and routing-relevant
+/// fields in Claude's `settings.json`. Secret values are never hashed (only their presence).
+pub fn settings_model_fingerprint(settings_text: Option<&str>) -> String {
+    let mut hasher = Fnv1a128::new();
+    let Some(raw) = settings_text.map(str::trim).filter(|s| !s.is_empty()) else {
+        hasher.write_bytes(b"v1:empty");
+        return hasher.finish_hex();
+    };
+    let Ok(Value::Object(root)) = serde_json::from_str::<Value>(raw) else {
+        hasher.write_bytes(b"v1:invalid");
+        return hasher.finish_hex();
+    };
+    hasher.write_bytes(b"v1:obj");
+
+    const TOP_MODEL_KEYS: &[&str] = &[
+        "availableModels",
+        "customModels",
+        "effortLevel",
+        "extraModels",
+        "model",
+        "modelOverrides",
+        "modelProviders",
+    ];
+    for key in TOP_MODEL_KEYS {
+        if let Some(value) = root.get(*key).filter(|v| is_non_empty_json_value(v)) {
+            hasher.write_tagged(b'M', key.as_bytes());
+            hash_canonical_json(&mut hasher, value);
+        }
+    }
+    if root.get("apiKeyHelper").is_some_and(is_non_empty_json_value) {
+        hasher.write_bytes(b"H:apiKeyHelper=set");
+    }
+    if let Some(Value::Object(env)) = root.get("env") {
+        let mut entries: Vec<(&String, &Value)> = env
+            .iter()
+            .filter(|(_, value)| is_non_empty_json_value(value))
+            .collect();
+        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (key, value) in entries {
+            hasher.write_tagged(b'E', key.as_bytes());
+            if is_sensitive_env_key(key) {
+                hasher.write_bytes(b"P:set");
+            } else {
+                hash_canonical_json(&mut hasher, value);
+            }
+        }
+    }
+    hasher.finish_hex()
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1042,6 +1164,7 @@ impl ProviderStore {
             applied_at_ms: record.as_ref().map(|r| r.applied_at_ms),
             changes,
             drift,
+            settings_fingerprint: settings_model_fingerprint(current.as_deref()),
         })
     }
 }
@@ -1816,5 +1939,64 @@ mod tests {
         assert_eq!(custom.settings_path, custom_root.join("settings.json"));
         assert_eq!(custom.data_dir, custom_root.join(".helm-provider"));
         assert_ne!(custom.data_dir, default.data_dir);
+    }
+
+    #[test]
+    fn settings_model_fingerprint_tracks_external_router_changes_without_hashing_secrets() {
+        let empty = settings_model_fingerprint(None);
+        let blank_obj = settings_model_fingerprint(Some("{}"));
+        assert_ne!(empty, blank_obj);
+        assert_eq!(empty.len(), 32);
+
+        let clean = settings_model_fingerprint(Some(r#"{"model":"opus","editorMode":"vim","env":{}}"#));
+        let clean_reordered_ui = settings_model_fingerprint(Some(
+            r#"{"env":{},"language":"zh","permissions":{"allow":["Bash"]},"model":"opus"}"#,
+        ));
+        assert_eq!(clean, clean_reordered_ui);
+
+        let routed = settings_model_fingerprint(Some(
+            r#"{
+                "model": "opus",
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://router.example.com",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-secret-one",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "custom/model-a[1m]",
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "custom/model-a[1m]"
+                }
+            }"#,
+        ));
+        let routed_rotated_token = settings_model_fingerprint(Some(
+            r#"{
+                "model": "opus",
+                "env": {
+                    "ANTHROPIC_DEFAULT_SONNET_MODEL": "custom/model-a[1m]",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "custom/model-a[1m]",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-secret-two",
+                    "ANTHROPIC_BASE_URL": "https://router.example.com"
+                }
+            }"#,
+        ));
+        assert_ne!(routed, clean);
+        assert_eq!(routed, routed_rotated_token);
+
+        let helper_a = settings_model_fingerprint(Some(r#"{"apiKeyHelper":"/bin/helper-a"}"#));
+        let helper_b = settings_model_fingerprint(Some(r#"{"apiKeyHelper":"/bin/helper-b"}"#));
+        assert_eq!(helper_a, helper_b);
+        assert_ne!(helper_a, blank_obj);
+
+        let store = store("fingerprint-external-change");
+        write_settings(
+            &store,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://router.example.com","ANTHROPIC_DEFAULT_OPUS_MODEL":"custom/model-a"}}"#,
+        );
+        let state_routed = store.state_for_mode(false).unwrap();
+        assert!(state_routed.active_profile_id.is_none());
+
+        write_settings(&store, r#"{"env":{}}"#);
+        let state_clean = store.state_for_mode(false).unwrap();
+        assert!(state_clean.active_profile_id.is_none());
+        assert_ne!(state_routed.settings_fingerprint, state_clean.settings_fingerprint);
+
+        let _ = fs::remove_dir_all(store.settings_path.parent().unwrap().parent().unwrap());
     }
 }

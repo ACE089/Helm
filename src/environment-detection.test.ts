@@ -47,6 +47,11 @@ function resetStore(patch: Partial<ReturnType<typeof useApp.getState>> = {}) {
     guard: null,
     localClaudeBin: undefined,
     authLoggedIn: null,
+    authMethod: null,
+    provider: null,
+    lastInit: null,
+    initModelCache: {},
+    tabs: {},
     settings: { ...useApp.getState().settings, defaultHarness: "recent" },
     welcomeTab: { ...baseWelcome },
     ...patch,
@@ -290,5 +295,128 @@ describe("Claude login check", () => {
     useApp.setState({ guardEnabled: true, authLoggedIn: false });
     await useApp.getState().checkAuth("/Users/demo/app");
     expect(useApp.getState().authLoggedIn).toBeNull();
+  });
+});
+
+describe("Claude model cache invalidation", () => {
+  const staleModels = [
+    { value: "default", displayName: "Default (recommended)", supportedEffortLevels: ["high"] },
+    { value: "opus", displayName: "custom/routed-model[1m]", description: "Custom Opus model (1M context)" },
+  ];
+
+  it("clears stale init cache, lastInit, and non-live tab init when settingsFingerprint changes externally", async () => {
+    const routedProvider = {
+      profiles: [],
+      activeProfileId: null,
+      appliedAtMs: null,
+      changes: [],
+      drift: [],
+      settingsFingerprint: "fp-external-router",
+    };
+    const cleanProvider = {
+      ...routedProvider,
+      settingsFingerprint: "fp-official-clean",
+    };
+    const idleTab = {
+      ...baseWelcome,
+      id: "tab-idle",
+      live: false,
+      harness: "claude" as const,
+      chat: { ...baseWelcome.chat, init: { models: staleModels } },
+    };
+    const liveTab = {
+      ...baseWelcome,
+      id: "tab-live",
+      live: true,
+      harness: "claude" as const,
+      chat: { ...baseWelcome.chat, init: { models: staleModels } },
+    };
+
+    useApp.setState({
+      guardEnabled: false,
+      provider: routedProvider,
+      lastInit: { models: staleModels },
+      initModelCache: {
+        "local:official": {
+          fingerprint: "official:fp-external-router",
+          models: staleModels,
+          updatedAtMs: 100,
+        },
+      },
+      tabs: { [idleTab.id]: idleTab, [liveTab.id]: liveTab },
+    });
+
+    vi.spyOn(mockBridge, "providerState").mockResolvedValue(cleanProvider);
+    await useApp.getState().refreshProvider();
+
+    const state = useApp.getState();
+    expect(state.provider?.settingsFingerprint).toBe("fp-official-clean");
+    expect(state.lastInit).toBeNull();
+    expect(state.initModelCache["local:official"]).toBeUndefined();
+    expect(state.tabs[idleTab.id]?.chat.init).toBeUndefined();
+    expect(state.tabs[liveTab.id]?.chat.init?.models).toEqual(staleModels);
+  });
+
+  it("prunes legacy official cache on first provider load", async () => {
+    useApp.setState({
+      guardEnabled: true,
+      provider: null,
+      initModelCache: {
+        official: {
+          fingerprint: "official",
+          models: staleModels,
+          updatedAtMs: 100,
+        },
+      },
+    });
+
+    vi.spyOn(mockBridge, "providerState").mockResolvedValue({
+      profiles: [],
+      activeProfileId: null,
+      appliedAtMs: null,
+      changes: [],
+      drift: [],
+      settingsFingerprint: "fp-official-clean",
+    });
+    await useApp.getState().refreshProvider();
+
+    expect(useApp.getState().initModelCache.official).toBeUndefined();
+  });
+
+  it("invalidates stale model cache when auth transitions to logged in or switches auth method", async () => {
+    const cleanProvider = {
+      profiles: [],
+      activeProfileId: null,
+      appliedAtMs: null,
+      changes: [],
+      drift: [],
+      settingsFingerprint: "fp-official-clean",
+    };
+    useApp.setState({
+      guardEnabled: false,
+      provider: cleanProvider,
+      authLoggedIn: false,
+      authMethod: "api_key",
+      lastInit: { models: staleModels },
+      initModelCache: {
+        "local:official": {
+          fingerprint: "official:fp-official-clean",
+          models: staleModels,
+          updatedAtMs: 100,
+        },
+      },
+    });
+
+    vi.spyOn(mockBridge, "cliAuthStatus").mockResolvedValue({
+      loggedIn: true,
+      authMethod: "claude.ai",
+    });
+    await useApp.getState().checkAuth("/Users/demo/app");
+
+    const state = useApp.getState();
+    expect(state.authLoggedIn).toBe(true);
+    expect(state.authMethod).toBe("claude.ai");
+    expect(state.lastInit).toBeNull();
+    expect(state.initModelCache["local:official"]).toBeUndefined();
   });
 });

@@ -60,4 +60,5 @@ export function applyTypography({ uiFont, codeFont, uiFontSize, codeFontSize }: 
   style.setProperty("--font-mono", codeFamily(codeFont));
   style.setProperty("--prose-size", uiFontSize + "px");
   style.setProperty("--code-size", codeFontSize + "px");
+  style.setProperty("--code-line-height", Math.round(codeFontSize * 1.6) + "px");
 }

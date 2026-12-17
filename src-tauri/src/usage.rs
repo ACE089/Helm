@@ -1,8 +1,9 @@
-//! Read-only token history from the local session files of Claude Code, Codex and Pi.
+//! Read-only token history from the local session files of Claude Code, Codex, Antigravity and Pi.
 //!
 //! Only documented formats are read:
 //! - https://code.claude.com/docs/en/claude-directory
-//! - https://github.com/openai/codex (local ~/.codex/sessions JSONL)
+//! - https://github.com/openai/codex (local ~/.codex/{sessions,archived_sessions} JSONL / JSONL.ZST)
+//! - Google Antigravity (~/.gemini/antigravity*/conversations/*.db & transcript fallback)
 //! - https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md
 //!
 //! Only aggregated quarter-hour counts leave this module: no message text, ids or full paths.
@@ -11,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -19,13 +21,14 @@ use serde_json::Value;
 const QUARTER_MS: i64 = 900_000;
 const DAY_MS: i64 = 86_400_000;
 const WINDOW_DAYS: i64 = 90;
-const LOCAL_DAYS: i64 = 372;
+const LOCAL_DAYS: i64 = 3650;
 const ID_CAP: usize = 256;
 const MODEL_CAP: usize = 128;
 const PROJECT_CAP: usize = 64;
 const CODEX_MAX_DEPTH: usize = 4;
 const LINE_CAP: usize = 4 * 1024 * 1024;
-const BYTE_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ZSTD_INFLATED: u64 = 1024 * 1024 * 1024;
+const BYTE_BUDGET: u64 = 8 * 1024 * 1024 * 1024;
 const JS_SAFE: u64 = 9_007_199_254_740_991;
 
 #[derive(Serialize)]
@@ -171,19 +174,60 @@ enum Source {
     Codex,
 }
 
+fn codex_home(home: Option<&Path>) -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("CODEX_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                return Some(p);
+            }
+            if let Some(h) = home {
+                return Some(h.join(p));
+            }
+        }
+    }
+    home.map(|h| h.join(".codex"))
+}
+
+#[derive(Clone)]
+struct CachedCodexFile {
+    size: u64,
+    mtime_ms: i64,
+    tur: Vec<(Option<String>, Entry)>,
+    tc: Vec<Entry>,
+}
+
+fn codex_cache() -> &'static Mutex<HashMap<PathBuf, CachedCodexFile>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedCodexFile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 #[tauri::command]
 pub async fn usage_history() -> Result<UsageHistory, String> {
     let claude = crate::projects_root();
     let home = dirs::home_dir();
     let pi = home.as_ref().map(|h| h.join(".pi/agent/sessions"));
-    let codex = home.as_ref().map(|h| h.join(".codex/sessions"));
+    let codex_root = codex_home(home.as_deref());
+    let codex_sessions = codex_root.as_ref().map(|r| r.join("sessions"));
+    let codex_archived = codex_root.as_ref().map(|r| r.join("archived_sessions"));
+    let gemini = crate::usage_antigravity::default_gemini_dir(home.as_deref());
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
-    tokio::task::spawn_blocking(move || scan_all(&claude, pi.as_deref(), codex.as_deref(), now))
-        .await
-        .map_err(|_| "用量读取被中断".to_string())
+    tokio::task::spawn_blocking(move || {
+        scan_sources(
+            &claude,
+            pi.as_deref(),
+            codex_sessions.as_deref(),
+            codex_archived.as_deref(),
+            gemini.as_deref(),
+            now,
+        )
+    })
+    .await
+    .map_err(|_| "用量读取被中断".to_string())
 }
 
 #[derive(Deserialize, Serialize, Debug, PartialEq)]
@@ -265,10 +309,22 @@ fn checked_add_safe(target: &mut u64, delta: u64, partial: &mut bool) {
 
 #[cfg(test)]
 fn scan(claude: &Path, pi: Option<&Path>, now_ms: i64) -> UsageHistory {
-    scan_all(claude, pi, None, now_ms)
+    scan_sources(claude, pi, None, None, None, now_ms)
 }
 
+#[cfg(test)]
 fn scan_all(claude: &Path, pi: Option<&Path>, codex: Option<&Path>, now_ms: i64) -> UsageHistory {
+    scan_sources(claude, pi, codex, None, None, now_ms)
+}
+
+fn scan_sources(
+    claude: &Path,
+    pi: Option<&Path>,
+    codex_sessions: Option<&Path>,
+    codex_archived: Option<&Path>,
+    gemini: Option<&Path>,
+    now_ms: i64,
+) -> UsageHistory {
     let mut state = Scan::default();
     let oldest = now_ms - LOCAL_DAYS * DAY_MS;
     let stale = SystemTime::UNIX_EPOCH + Duration::from_millis((oldest - DAY_MS).max(0) as u64);
@@ -282,11 +338,14 @@ fn scan_all(claude: &Path, pi: Option<&Path>, codex: Option<&Path>, now_ms: i64)
             read_file(pi, &file, Source::Pi, fallback_project, stale, oldest, now_ms, &mut state);
         }
     }
-    if let Some(codex) = codex.filter(|p| p.is_absolute() && plain_dir(p)) {
-        for file in codex_files(codex, &mut state) {
-            read_file(codex, &file, Source::Codex, None, stale, oldest, now_ms, &mut state);
-        }
+    for (root, file) in collect_codex_files(codex_sessions, codex_archived, &mut state) {
+        read_file(&root, &file, Source::Codex, None, stale, oldest, now_ms, &mut state);
     }
+    let antigravity_entries = if let Some(gemini_dir) = gemini {
+        crate::usage_antigravity::scan_antigravity(gemini_dir, oldest, now_ms, &mut state.partial)
+    } else {
+        Vec::new()
+    };
 
     let mut sums: HashMap<(&'static str, i64, Option<String>, Option<String>), Agg> = HashMap::new();
     let mut partial = state.partial;
@@ -323,6 +382,22 @@ fn scan_all(claude: &Path, pi: Option<&Path>, codex: Option<&Path>, now_ms: i64)
     }
     for entry in &state.codex_anon {
         add("codex", entry, &mut partial);
+    }
+    for agy in &antigravity_entries {
+        let entry = Entry {
+            at: agy.at,
+            tokens: agy.tokens,
+            input: agy.input,
+            output: agy.output,
+            cache_read: agy.cache_read,
+            cache_write: agy.cache_write,
+            requests: agy.requests,
+            model: agy.model.clone(),
+            project: agy.project.clone(),
+            cost_usd: None,
+            done: true,
+        };
+        add("antigravity", &entry, &mut partial);
     }
     let mut rows: Vec<Bucket> = sums
         .into_iter()
@@ -457,20 +532,130 @@ fn pi_files(root: &Path, state: &mut Scan) -> Vec<(PathBuf, Option<String>)> {
     files
 }
 
-fn walk_codex(dir: &Path, depth: usize, files: &mut Vec<PathBuf>, partial: &mut bool) {
-    files.extend(jsonl_files(dir, "", partial));
-    if depth >= CODEX_MAX_DEPTH {
+fn codex_log_files(dir: &Path, partial: &mut bool) -> Vec<PathBuf> {
+    if !plain_dir(dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        if dir.exists() {
+            *partial = true;
+        }
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+                && !name.contains(".orphaned-")
+                && !name.contains(".superseded-")
+        })
+        .map(|e| e.path())
+        .collect()
+}
+
+fn walk_codex(dir: &Path, depth: usize, max_depth: usize, files: &mut Vec<PathBuf>, partial: &mut bool) {
+    files.extend(codex_log_files(dir, partial));
+    if depth >= max_depth {
         return;
     }
     for child in subdirs(dir, partial) {
-        walk_codex(&child, depth + 1, files, partial);
+        walk_codex(&child, depth + 1, max_depth, files, partial);
     }
 }
 
-fn codex_files(root: &Path, state: &mut Scan) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    walk_codex(root, 0, &mut files, &mut state.partial);
-    files
+fn logical_codex_name(path: &Path) -> Option<(String, bool)> {
+    let raw = path.file_name()?.to_string_lossy();
+    if let Some(base) = raw.strip_suffix(".zst") {
+        Some((base.to_string(), true))
+    } else {
+        Some((raw.into_owned(), false))
+    }
+}
+
+fn file_mtime_ms(path: &Path) -> i64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn collect_codex_files(
+    sessions: Option<&Path>,
+    archived: Option<&Path>,
+    state: &mut Scan,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(root) = sessions.filter(|p| p.is_absolute() && plain_dir(p)) {
+        let mut files = Vec::new();
+        walk_codex(root, 0, CODEX_MAX_DEPTH, &mut files, &mut state.partial);
+        for file in files {
+            candidates.push((root.to_path_buf(), file));
+        }
+    }
+    if let Some(root) = archived.filter(|p| p.is_absolute() && plain_dir(p)) {
+        let mut files = Vec::new();
+        walk_codex(root, 0, 1, &mut files, &mut state.partial);
+        for file in files {
+            candidates.push((root.to_path_buf(), file));
+        }
+    }
+
+    // Deduplicate copies across `sessions` and `archived_sessions` and `.jsonl` vs `.jsonl.zst`:
+    // plain `.jsonl` wins over compressed `.jsonl.zst`; ties prefer the newer mtime.
+    let mut picked: HashMap<String, (PathBuf, PathBuf, bool, i64)> = HashMap::new();
+    for (root, file) in candidates {
+        let Some((logical, compressed)) = logical_codex_name(&file) else {
+            continue;
+        };
+        let mtime = file_mtime_ms(&file);
+        match picked.get(&logical) {
+            None => {
+                picked.insert(logical, (root, file, compressed, mtime));
+            }
+            Some((_, _, prev_compressed, prev_mtime)) => {
+                let replace = (*prev_compressed && !compressed)
+                    || (*prev_compressed == compressed && mtime > *prev_mtime);
+                if replace {
+                    picked.insert(logical, (root, file, compressed, mtime));
+                }
+            }
+        }
+    }
+    let mut result: Vec<(PathBuf, PathBuf)> = picked
+        .into_values()
+        .map(|(root, file, _, _)| (root, file))
+        .collect();
+    result.sort_by(|a, b| a.1.cmp(&b.1));
+    result
+}
+
+fn read_lines<R: Read>(
+    reader_src: R,
+    source: Source,
+    oldest: i64,
+    now_ms: i64,
+    ctx: &mut FileCtx,
+    state: &mut Scan,
+) {
+    let mut reader = BufReader::with_capacity(64 * 1024, reader_src);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match read_capped(&mut reader, &mut buf) {
+            Ok(None) => break,
+            Ok(Some(true)) => state.partial = true,
+            Ok(Some(false)) => accept(&buf, source, oldest, now_ms, ctx, state),
+            Err(_) => {
+                state.partial = true;
+                break;
+            }
+        }
+    }
 }
 
 fn read_file(
@@ -502,51 +687,122 @@ fn read_file(
     if !contained {
         return;
     }
+
+    let mtime_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+
+    if source == Source::Codex {
+        if let Ok(cache) = codex_cache().lock() {
+            if let Some(hit) = cache
+                .get(path)
+                .filter(|c| c.size == meta.len() && c.mtime_ms == mtime_ms)
+            {
+                commit_codex_entries(&hit.tur, &hit.tc, oldest, now_ms, state);
+                return;
+            }
+        }
+    }
+
     let Ok(file) = File::open(path) else {
         state.partial = true;
         return;
     };
-    let mut reader = BufReader::with_capacity(64 * 1024, file.take(meta.len()));
-    let mut buf = Vec::new();
     let mut ctx = FileCtx {
         project: fallback_project,
         ..FileCtx::default()
     };
-    loop {
-        buf.clear();
-        match read_capped(&mut reader, &mut buf) {
-            Ok(None) => break,
-            Ok(Some(true)) => state.partial = true,
-            Ok(Some(false)) => accept(&buf, source, oldest, now_ms, &mut ctx, state),
+    let is_zst = source == Source::Codex
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".zst"));
+    let scan_oldest = if source == Source::Codex { i64::MIN } else { oldest };
+    let scan_now = if source == Source::Codex { i64::MAX } else { now_ms };
+
+    if is_zst {
+        match zstd::stream::read::Decoder::new(file.take(meta.len())) {
+            Ok(decoder) => {
+                read_lines(
+                    decoder.take(MAX_ZSTD_INFLATED),
+                    source,
+                    scan_oldest,
+                    scan_now,
+                    &mut ctx,
+                    state,
+                );
+            }
             Err(_) => {
                 state.partial = true;
-                break;
-            }
-        }
-    }
-    if source == Source::Codex {
-        commit_codex_file(ctx, state);
-    }
-}
-
-fn commit_codex_file(ctx: FileCtx, state: &mut Scan) {
-    if !ctx.codex_tur.is_empty() {
-        for (id, mut entry) in ctx.codex_tur {
-            if entry.project.is_none() {
-                entry.project = ctx.project.clone();
-            }
-            if let Some(id) = id {
-                state.codex_by_id.entry(id).or_insert(entry);
-            } else {
-                state.codex_anon.push(entry);
+                return;
             }
         }
     } else {
-        for mut entry in ctx.codex_tc {
+        read_lines(file.take(meta.len()), source, scan_oldest, scan_now, &mut ctx, state);
+    }
+
+    if source == Source::Codex {
+        let (tur, tc) = finalize_codex_file(ctx);
+        commit_codex_entries(&tur, &tc, oldest, now_ms, state);
+        if let Ok(mut cache) = codex_cache().lock() {
+            cache.insert(
+                path.to_path_buf(),
+                CachedCodexFile {
+                    size: meta.len(),
+                    mtime_ms,
+                    tur,
+                    tc,
+                },
+            );
+        }
+    }
+}
+
+fn finalize_codex_file(mut ctx: FileCtx) -> (Vec<(Option<String>, Entry)>, Vec<Entry>) {
+    if !ctx.codex_tur.is_empty() {
+        for (_, entry) in &mut ctx.codex_tur {
             if entry.project.is_none() {
                 entry.project = ctx.project.clone();
             }
-            state.codex_anon.push(entry);
+        }
+        (ctx.codex_tur, Vec::new())
+    } else {
+        for entry in &mut ctx.codex_tc {
+            if entry.project.is_none() {
+                entry.project = ctx.project.clone();
+            }
+        }
+        (Vec::new(), ctx.codex_tc)
+    }
+}
+
+fn commit_codex_entries(
+    tur: &[(Option<String>, Entry)],
+    tc: &[Entry],
+    oldest: i64,
+    now_ms: i64,
+    state: &mut Scan,
+) {
+    if !tur.is_empty() {
+        for (id, entry) in tur {
+            if entry.at < oldest || entry.at > now_ms {
+                continue;
+            }
+            if let Some(id) = id {
+                state.codex_by_id.entry(id.clone()).or_insert_with(|| entry.clone());
+            } else {
+                state.codex_anon.push(entry.clone());
+            }
+        }
+    } else {
+        for entry in tc {
+            if entry.at < oldest || entry.at > now_ms {
+                continue;
+            }
+            state.codex_anon.push(entry.clone());
         }
     }
 }
@@ -915,7 +1171,7 @@ mod tests {
             r#"{"type":"assistant","timestamp":"2026-05-10T10:00:00Z","message":{"usage":{"input_tokens":1,"output_tokens":2}}}"#,
             r#"{"type":"user","timestamp":"2026-05-10T10:00:00Z","message":{"id":"u","usage":{"input_tokens":1,"output_tokens":2}}}"#,
             r#"{"type":"assistant","timestamp":"2026-05-11T10:00:00Z","message":{"id":"future","usage":{"input_tokens":1,"output_tokens":2}}}"#,
-            r#"{"type":"assistant","timestamp":"2025-01-01T10:00:00Z","message":{"id":"old","usage":{"input_tokens":1,"output_tokens":2}}}"#,
+            r#"{"type":"assistant","timestamp":"2015-01-01T10:00:00Z","message":{"id":"old","usage":{"input_tokens":1,"output_tokens":2}}}"#,
             r#"{"type":"assistant","timestamp":"2026-05-10T10:00:00Z","message":{"id":"ok","usage":{"input_tokens":1,"output_tokens":2}}}"#,
         ];
         t.write("projects/a/s.jsonl", &lines.join("\n"));
@@ -1024,6 +1280,50 @@ mod tests {
         assert_eq!(r1.requests, 2);
         assert_eq!(r1.model.as_deref(), Some("gpt-5.2"));
         assert_eq!(r1.project.as_deref(), Some("LegacyApp"));
+    }
+
+    #[test]
+    fn codex_reads_zst_and_archived_sessions_without_double_counting() {
+        let t = Temp::new();
+        let archived_lines = [
+            r#"{"type":"session_meta","timestamp":"2026-03-10T09:00:00Z","payload":{"cwd":"/Users/dev/OldProj"}}"#,
+            r#"{"type":"token_usage_record","timestamp":"2026-03-10T09:05:00Z","payload":{"response_id":"arch-1","model":"gpt-5.6-sol","usage":{"input_tokens":2000,"cached_input_tokens":1500,"output_tokens":100,"total_tokens":2100}}}"#,
+        ]
+        .join("\n");
+        let dup_lines = [
+            r#"{"type":"session_meta","timestamp":"2026-05-10T09:00:00Z","payload":{"cwd":"/Users/dev/LiveProj"}}"#,
+            r#"{"type":"token_usage_record","timestamp":"2026-05-10T09:05:00Z","payload":{"response_id":"dup-1","model":"gpt-6.1-sol","usage":{"input_tokens":400,"cached_input_tokens":300,"output_tokens":20,"total_tokens":420}}}"#,
+        ]
+        .join("\n");
+
+        let archived_path = t.0.join("archived/rollout-2026-03-10-old.jsonl.zst");
+        fs::create_dir_all(archived_path.parent().unwrap()).unwrap();
+        let compressed_arch = zstd::stream::encode_all(archived_lines.as_bytes(), 0).unwrap();
+        fs::write(&archived_path, compressed_arch).unwrap();
+
+        // Same rollout present as plain .jsonl in sessions and .jsonl.zst in archived -> counted once
+        t.write("sessions/2026/05/10/rollout-dup.jsonl", &dup_lines);
+        let compressed_dup = zstd::stream::encode_all(dup_lines.as_bytes(), 0).unwrap();
+        fs::write(t.0.join("archived/rollout-dup.jsonl.zst"), compressed_dup).unwrap();
+
+        let h = scan_sources(
+            &t.0.join("none"),
+            None,
+            Some(&t.0.join("sessions")),
+            Some(&t.0.join("archived")),
+            None,
+            now_ms(),
+        );
+        assert_eq!(h.rows.len(), 2);
+        let old = h.rows.iter().find(|r| r.model.as_deref() == Some("gpt-5.6-sol")).unwrap();
+        assert_eq!(old.tokens, 2100);
+        assert_eq!(old.input, 500);
+        assert_eq!(old.cache_read, 1500);
+        assert_eq!(old.project.as_deref(), Some("OldProj"));
+
+        let live = h.rows.iter().find(|r| r.model.as_deref() == Some("gpt-6.1-sol")).unwrap();
+        assert_eq!(live.tokens, 420);
+        assert_eq!(live.requests, 1);
     }
 
     #[test]

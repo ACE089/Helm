@@ -34,6 +34,7 @@ pub struct SpawnOptions<'a> {
     pub fork_session: bool,
     pub no_session_persistence: bool,
     pub disable_tools: bool,
+    pub allow_questions: bool,
     pub forward_subagent_text: bool,
     pub prompt_suggestions: bool,
     pub disable_slash_commands: bool,
@@ -85,7 +86,7 @@ pub fn spawn_args(options: &SpawnOptions) -> Vec<String> {
         args.push("--no-session-persistence".to_string());
     }
     if options.disable_tools {
-        args.extend(["--tools".to_string(), String::new()]);
+        args.extend(["--tools".to_string(), if options.allow_questions { "AskUserQuestion".into() } else { String::new() }]);
     }
     if options.forward_subagent_text {
         args.push("--forward-subagent-text".to_string());
@@ -227,6 +228,8 @@ pub enum SessionEvent {
     AcpConfig { config_options: Value },
     #[serde(rename = "acp_permission")]
     AcpPermission { request_id: String, tool_call: Value, options: Value },
+    #[serde(rename = "acp_question")]
+    AcpQuestion { request_id: String, message: String, questions: Value },
     #[serde(rename = "acp_turn_end")]
     AcpTurnEnd { stop_reason: String, usage: Option<Value> },
     #[serde(rename = "acp_error")]
@@ -427,6 +430,9 @@ mod tests {
         assert!(with_resume.contains(&"--no-session-persistence".to_string()));
         let tools_pos = with_resume.iter().position(|arg| arg == "--tools").unwrap();
         assert_eq!(with_resume[tools_pos + 1], "");
+        let questions = spawn_args(&SpawnOptions { disable_tools: true, allow_questions: true, ..Default::default() });
+        let tools_pos = questions.iter().position(|arg| arg == "--tools").unwrap();
+        assert_eq!(questions[tools_pos + 1], "AskUserQuestion");
         assert!(!with_resume.iter().any(|arg| arg.contains("dangerously-skip-permissions")));
 
         let without_resume = spawn_args(&SpawnOptions {

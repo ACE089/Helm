@@ -1,15 +1,12 @@
 import { TaskEntry } from "./TaskEntry";
-import { useRef, useState, useMemo } from "react";
+import { useRef, useState } from "react";
 import type { TabState } from "../app-store";
 import { useApp } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
-import { resolveSessionKey, useReviewStore, type TurnRecord } from "../review/store";
-import { aggregateSessionTurnFiles, filterActiveSessionTurns } from "../review/session-changes";
-import { extractChangedFiles } from "./ChangesDrawer";
-
-const EMPTY_TURNS: TurnRecord[] = [];
+import { resolveSessionKey } from "../review/store";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
-import { IconChevronRight, IconGitBranch, IconPanelRight, IconSidebar } from "./Icons";
+import { useGitChangedCount } from "../git/changed-count";
+import { IconChevronRight, IconGitBranch, IconGitGraph, IconPanelRight, IconSidebar } from "./Icons";
 import { isImeComposing } from "./ime";
 import { shortcutLabel } from "./shortcuts";
 
@@ -81,12 +78,11 @@ export function Header({ tab }: { tab: TabState }) {
   const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
-  const { toggleSidebarCollapsed, toggleRightPanel } = useApp.getState();
+  const { toggleSidebarCollapsed, toggleRightPanel, openReviewInWorkbench } = useApp.getState();
 
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(tab.harness));
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = resolveSessionKey(tab);
-  const sessionTurns = useReviewStore((state) => state.turnsBySession[sessionKey]) ?? EMPTY_TURNS;
   const alias = sessionAliases[sessionKey];
   const title =
     alias ??
@@ -96,16 +92,14 @@ export function Header({ tab }: { tab: TabState }) {
   const isRunning = tab.chat.status === "running" || tab.chat.status === "starting";
   const hasPending = tab.chat.pending.length > 0;
   const rightPanelOpen = rightPanel?.open === true;
+  const activeRightTab =
+    rightPanel?.tabs.find((item) => item.id === rightPanel.activeId) ?? rightPanel?.tabs[0];
+  const gitActive = rightPanelOpen && activeRightTab?.kind === "review";
   const sideChatRunning =
     sideChat?.threads.some(
       (thread) => thread.chat.status === "running" || thread.chat.status === "starting",
     ) ?? false;
-  const changedCount = useMemo(() => {
-    const ledgerCount = aggregateSessionTurnFiles(
-      filterActiveSessionTurns(sessionTurns, tab.chat.items),
-    ).length;
-    return ledgerCount > 0 ? ledgerCount : extractChangedFiles(tab.chat.items, tab.cwd).length;
-  }, [sessionTurns, tab.chat.items, tab.cwd]);
+  const changedCount = useGitChangedCount(tab.cwd, tab.chat.status);
   const space = worktreeSpaces.find((s) => s.path === tab.cwd);
   const projectLabel = space
     ? (space.parentCwd.split("/").filter(Boolean).pop() ?? space.parentCwd)
@@ -172,6 +166,25 @@ export function Header({ tab }: { tab: TabState }) {
             <span className="@max-[520px]:hidden"> {tab.chat.acp?.agentVersion ?? ""}</span>
           </span>
         ) : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}
+        <button
+          type="button"
+          aria-label="打开 Git"
+          title="打开 Git · 全部改动"
+          aria-pressed={gitActive}
+          onClick={() =>
+            openReviewInWorkbench({ tabId: tab.id, source: "header", scopeHint: "all" })
+          }
+          className={`relative flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md transition-colors hover:bg-hover hover:text-ink ${
+            changedCount > 0 ? "px-2" : "w-7"
+          } ${gitActive ? "bg-active text-ink" : "text-muted"}`}
+        >
+          <IconGitGraph size={16} />
+          {changedCount > 0 && (
+            <span className="rounded-full bg-hover px-1.5 py-px font-mono text-[10px] leading-[13px] tabular-nums text-ink">
+              {changedCount}
+            </span>
+          )}
+        </button>
         {!rightPanelOpen && (
           <button
             type="button"
@@ -179,16 +192,9 @@ export function Header({ tab }: { tab: TabState }) {
             title={`打开右侧工作台 (${shortcutLabel("workbench", shortcuts)})`}
             aria-label="右侧工作台"
             aria-pressed={false}
-            className={`relative flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-md text-muted transition-colors hover:bg-hover hover:text-ink ${
-              changedCount > 0 ? "px-2" : "w-7"
-            }`}
+            className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconPanelRight size={15} />
-            {changedCount > 0 && (
-              <span className="rounded-full bg-hover px-1.5 py-px font-mono text-[10px] leading-[13px] tabular-nums text-ink">
-                {changedCount}
-              </span>
-            )}
             {sideChatRunning && (
               <span
                 aria-label="侧边聊天运行中"

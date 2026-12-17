@@ -3,6 +3,7 @@ pub mod antigravity_subagents;
 pub mod cli_env;
 pub mod extensions;
 mod commit_context;
+pub mod git_branches;
 pub mod git_ops;
 mod git_merge;
 pub mod guard;
@@ -26,6 +27,8 @@ mod task_notifications;
 mod terminal_git;
 mod terminal_path;
 mod usage;
+mod usage_antigravity;
+mod usage_pricing;
 #[cfg(debug_assertions)]
 mod selftest;
 
@@ -143,6 +146,7 @@ pub fn run() {
         task_notifications::take_task_target,
         usage::usage_history,
         usage::plugin_usage_history,
+        usage_pricing::usage_pricing_catalog,
         terminal_git::terminal_git_context,
         terminal_path::terminal_path_entries,
         terminal::terminal_open,
@@ -182,6 +186,7 @@ pub fn run() {
         commands::acp_prompt,
         commands::acp_steer,
         commands::acp_respond_permission,
+        commands::acp_answer_form,
         commands::codex_answer,
         commands::acp_set_config,
         commands::acp_cancel,
@@ -207,6 +212,8 @@ pub fn run() {
         commands::search_workspace_files,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
+        commands::workspace_file_stamps,
+        commands::reveal_in_finder,
         commands::read_image_file,
         commands::inspect_file,
         commands::open_external,
@@ -232,6 +239,13 @@ pub fn run() {
         commands::worktree_create,
         commands::worktree_status,
         commands::worktree_remove,
+        commands::git_branches,
+        commands::git_prepare_branch,
+        commands::git_create_branch,
+        commands::git_switch_branch,
+        commands::git_push_preview,
+        commands::git_push_target,
+        commands::git_changed_count,
         selftest::selftest_plan,
         selftest::selftest_report,
     ]);
@@ -242,6 +256,7 @@ pub fn run() {
         task_notifications::take_task_target,
         usage::usage_history,
         usage::plugin_usage_history,
+        usage_pricing::usage_pricing_catalog,
         terminal_git::terminal_git_context,
         terminal_path::terminal_path_entries,
         terminal::terminal_open,
@@ -281,6 +296,7 @@ pub fn run() {
         commands::acp_prompt,
         commands::acp_steer,
         commands::acp_respond_permission,
+        commands::acp_answer_form,
         commands::codex_answer,
         commands::acp_set_config,
         commands::acp_cancel,
@@ -306,6 +322,8 @@ pub fn run() {
         commands::search_workspace_files,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
+        commands::workspace_file_stamps,
+        commands::reveal_in_finder,
         commands::read_image_file,
         commands::inspect_file,
         commands::open_external,
@@ -331,6 +349,13 @@ pub fn run() {
         commands::worktree_create,
         commands::worktree_status,
         commands::worktree_remove,
+        commands::git_branches,
+        commands::git_prepare_branch,
+        commands::git_create_branch,
+        commands::git_switch_branch,
+        commands::git_push_preview,
+        commands::git_push_target,
+        commands::git_changed_count,
     ]);
     let app = builder
         .build(tauri::generate_context!())

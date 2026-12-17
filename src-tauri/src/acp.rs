@@ -1,4 +1,5 @@
 pub mod codex;
+mod elicitation;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -121,6 +122,8 @@ pub(crate) struct Shared {
     has_usage_command: AtomicBool,
     usage_probe: Mutex<Option<String>>,
     agy_prompts: tokio::sync::Mutex<AntigravityPrompts>,
+    forms_enabled: bool,
+    forms: Mutex<HashMap<String, elicitation::Pending>>,
     agy_steering: AtomicBool,
     pi_steering: AtomicBool,
     suppress_replay: AtomicBool,
@@ -286,6 +289,8 @@ impl AcpManager {
             plugin_usage: AtomicBool::new(external && plugin_declares(launch, "chat.usage")),
             plugin_subagents: AtomicBool::new(external && plugin_declares(launch, "chat.subagents")),
             accept_updates: AtomicBool::new(false),
+            forms_enabled: !codex && router.is_none() && (!external || plugin_declares(launch, "chat.questions")),
+            forms: Default::default(),
             router,
             is_antigravity: AtomicBool::new(false),
             has_usage_command: AtomicBool::new(false),
@@ -429,6 +434,7 @@ impl AcpManager {
             }
             requests.pending -= 1;
             if requests.pending == 0 {
+                elicitation::drain(&shared).await;
                 requests.cancelling = false;
                 if shared.external { shared.permissions.lock().unwrap().clear(); }
                 if let Some(router) = &shared.router { router.end_turn(); }
@@ -464,6 +470,11 @@ impl AcpManager {
             None => json!({"outcome":"cancelled"}),
         };
         shared.write(&json!({"jsonrpc":"2.0","id":id,"result":{"outcome":outcome}})).await
+    }
+
+    pub async fn answer_form(&self, tab_id: &str, request_id: &str, response: Value) -> Result<(), SessionError> {
+        let shared = self.live(tab_id)?;
+        elicitation::answer(&shared, request_id, response).await
     }
 
     pub async fn revert_codex(&self, tab_id: &str, thread: &str, before: &str) -> Result<(), SessionError> {
@@ -580,6 +591,7 @@ impl AcpManager {
             let mut requests = shared.agy_prompts.lock().await;
             shared.write(&json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session_id}})).await?;
             requests.cancelling = requests.pending > 0;
+            elicitation::drain(&shared).await;
             (shared.external && requests.cancelling).then_some(requests.next)
         };
         if let Some(sequence) = cancellation {
@@ -729,12 +741,13 @@ fn spawn_with_args(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions:
         .map_err(|e| SessionError::Io(format!("无法启动 {}：{e}", launch.bin.display())))
 }
 
-fn initialize_params(external: bool) -> Value {
+fn initialize_params(external: bool, forms: bool) -> Value {
     let mut params = json!({
         "protocolVersion":1,
         "clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},
         "clientInfo":{"name":"helm","title":"Helm","version":env!("CARGO_PKG_VERSION")}
     });
+    if forms { params["clientCapabilities"]["elicitation"] = json!({"form":{}}); }
     if external {
         params["_meta"] = json!({"helm":{"apiVersion":crate::plugins::API_VERSION.to_string()}});
     }
@@ -781,7 +794,7 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         return tokio::time::timeout(Duration::from_secs(85), codex::start(shared, args))
             .await.map_err(|_| RpcError::io("Codex 启动超时"))?;
     }
-    let init = shared.request("initialize", initialize_params(shared.external)).await
+    let init = shared.request("initialize", initialize_params(shared.external, shared.forms_enabled)).await
         .map_err(|error| if shared.external { plugin_initialize_error(error) } else { error })?;
     if shared.external {
         check_plugin_protocol(&init).map_err(RpcError::io)?;
@@ -1189,7 +1202,9 @@ async fn read_messages(stdout: ChildStdout, shared: &Arc<Shared>) {
                 continue;
             }
             if let Some(id) = message.get("id") {
-                if method == "session/request_permission" {
+                if method == "elicitation/create" {
+                    elicitation::receive(shared, id, &message["params"]).await;
+                } else if method == "session/request_permission" {
                     let params = &message["params"];
                     if shared.external && (!valid_plugin_permission(shared, params) ||
                         shared.permissions.lock().unwrap().len() >= 32)
@@ -1217,6 +1232,8 @@ async fn read_messages(stdout: ChildStdout, shared: &Arc<Shared>) {
                 } else {
                     let _ = shared.write(&json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})).await;
                 }
+            } else if method == "$/cancel_request" {
+                elicitation::cancel_request(shared, &message["params"]["requestId"]).await;
             } else if method == "session/update" {
                 let params = &message["params"];
                 let mut update = params["update"].clone();
@@ -1304,6 +1321,8 @@ fn close_shared(shared: &Shared) {
     shared.alive.store(false, Ordering::SeqCst);
     shared.ready.send_replace(ReadyState::Failed);
     shared.pending.lock().unwrap().clear();
+    let forms: Vec<_> = shared.forms.lock().unwrap().drain().map(|(id, _)| id).collect();
+    for request_id in forms { shared.emit(SessionEvent::PermissionCancelled { request_id }); }
 }
 
 pub async fn list_sessions(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {
@@ -1701,7 +1720,7 @@ impl UtilityAcp {
     }
 
     async fn initialize(&mut self) -> Result<Value, SessionError> {
-        let init = self.request(1, "initialize", initialize_params(self.external)).await?;
+        let init = self.request(1, "initialize", initialize_params(self.external, false)).await?;
         if self.external { check_plugin_protocol(&init).map_err(SessionError::Io)?; }
         Ok(init)
     }
@@ -1741,6 +1760,8 @@ impl UtilityAcp {
                 if let Some(request_id) = message.get("id") {
                     let response = if message["method"] == "session/request_permission" {
                         json!({"jsonrpc":"2.0","id":request_id,"result":{"outcome":{"outcome":"cancelled"}}})
+                    } else if message["method"] == "elicitation/create" {
+                        json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32602,"message":"Invalid form request"}})
                     } else {
                         json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32601,"message":"Method not found"}})
                     };

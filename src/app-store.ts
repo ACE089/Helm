@@ -18,6 +18,7 @@ import type {
   PluginRequest,
   InitResponse,
   PermissionDecision,
+  QuestionResponse,
   ProviderProfileInput,
   ProviderResult,
   ProviderState,
@@ -270,6 +271,7 @@ export interface AppState {
   guardReceivedAt: number;
   cliVersion: string | null;
   authLoggedIn: boolean | null;
+  authMethod: string | null;
   sessions: SessionSummary[];
   harnessCatalog: HarnessCatalog;
   acpDefaults: AcpDefaults;
@@ -281,6 +283,7 @@ export interface AppState {
   harnessUpdates: Partial<Record<BuiltinHarnessId, HarnessUpdateCheck>>;
   harnessUpdateChecking: boolean;
   harnessUpdating: Partial<Record<BuiltinHarnessId, boolean>>;
+  harnessUpdateProgress: Partial<Record<BuiltinHarnessId, string>>;
   harnessUpdateResults: Partial<Record<BuiltinHarnessId, HarnessUpdateResult>>;
   harnessChangelogs: Partial<
     Record<BuiltinHarnessId, { loading: boolean; targetVersion: string | null; data?: HarnessChangelog }>
@@ -339,7 +342,10 @@ export interface AppState {
     harnesses?: BuiltinHarnessId[],
     opts?: { manual?: boolean },
   ) => Promise<HarnessUpdateCheck[]>;
-  runHarnessUpdate: (id: BuiltinHarnessId) => Promise<HarnessUpdateResult>;
+  runHarnessUpdate: (
+    id: BuiltinHarnessId,
+    options?: { bypassGuard?: boolean; noTimeout?: boolean },
+  ) => Promise<HarnessUpdateResult>;
   runAllHarnessUpdates: (ids?: BuiltinHarnessId[]) => Promise<void>;
   loadHarnessChangelog: (id: BuiltinHarnessId, targetVersion?: string | null) => Promise<void>;
   dismissHarnessUpdates: (ids: BuiltinHarnessId[]) => void;
@@ -349,6 +355,7 @@ export interface AppState {
   setAcpDefault: (harness: HarnessId, configId: string, value: string | null) => void;
   respondAcp: (requestId: string, optionId: string | null, target?:string) => Promise<void>;
   answerCodex: (tabId: string, requestId: string, answers: Record<string, string> | null, threadId?: string) => Promise<void>;
+  answerQuestion: (tabId: string, requestId: string, response: QuestionResponse, threadId?: string) => Promise<void>;
   refreshExtensions: (cwd?: string | null) => Promise<void>;
   checkAuth: (cwd: string) => Promise<void>;
   setGuardEnabled: (enabled: boolean) => Promise<void>;
@@ -910,6 +917,7 @@ function flushEvents() {
   const queuedToSend: { tabId: string; prompt: string; images?: UserImage[]; operation?: string | null }[] = [];
   const sideReady: { harness: HarnessId; tabId: string; id: string; orphan: boolean }[] = [];
   const sidePermissions: { tabId: string; requestId: string; optionId: string | null }[] = [];
+  const sideClaudePermissions: { tabId: string; requestId: string }[] = [];
   const usageToRefresh = new Set<HarnessId>();
   const sessionsToMigrate: { fromKey: string; toKey: string }[] = [];
   const turnsToFinish: { sessionKey: string; cwd: string }[] = [];
@@ -996,6 +1004,11 @@ function flushEvents() {
             chat = reduceChat(chat, { kind: "local_denied", toolUseId: pending.toolUseId }, now);
           }
           sidePermissions.push({ tabId, requestId: event.requestId, optionId: reject?.optionId ?? null });
+        }
+        if (event.kind === "permission_request" && event.toolName !== "AskUserQuestion") {
+          chat = reduceChat(chat, { kind: "local_resolve", requestId: event.requestId }, now);
+          chat = reduceChat(chat, { kind: "local_denied", toolUseId: event.toolUseId }, now);
+          sideClaudePermissions.push({ tabId, requestId: event.requestId });
         }
         if (event.kind === "acp_update" && event.update && typeof event.update === "object" &&
           "toolCallId" in event.update && typeof event.update.toolCallId === "string" &&
@@ -1344,6 +1357,8 @@ function flushEvents() {
       .then((stopped) => stopped ? deleteSideSession(item.harness, item.id) : undefined).catch(() => undefined);
   }
   for (const item of sidePermissions) void bridge.acpRespondPermission(item.tabId, item.requestId, item.optionId).catch(() => undefined);
+  for (const item of sideClaudePermissions) void bridge.respondPermission(item.tabId, item.requestId,
+    { behavior: "deny", message: "侧边会话不允许使用工具。" }, false).catch(() => undefined);
   for (const harness of usageToRefresh) void useApp.getState().refreshHarnessUsage(harness, true);
   for (const id of subagentsToSync) void useApp.getState().syncTabSubagents(id);
   for (const item of queuedToSend) {
@@ -1416,6 +1431,36 @@ function syncSingleUntouchedTab(
     };
   }
   return null;
+}
+
+function clearClaudeTabInit(
+  tabs: Record<string, TabState>,
+  onlyNonLive: boolean,
+): Record<string, TabState> | null {
+  let changed = false;
+  const next: Record<string, TabState> = {};
+  for (const [id, tab] of Object.entries(tabs)) {
+    if (tab.harness === "claude" && tab.chat.init && (!onlyNonLive || !tab.live)) {
+      next[id] = { ...tab, chat: { ...tab.chat, init: undefined } };
+      changed = true;
+    } else {
+      next[id] = tab;
+    }
+  }
+  return changed ? next : null;
+}
+
+function pruneInitModelCacheEntry(
+  cache: Record<string, CachedModelInit>,
+  sourceKey: string,
+  expectedFingerprint: string | null,
+): Record<string, CachedModelInit> | null {
+  const existing = cache[sourceKey];
+  if (!existing) return null;
+  if (expectedFingerprint !== null && existing.fingerprint === expectedFingerprint) return null;
+  const next = { ...cache };
+  delete next[sourceKey];
+  return next;
 }
 
 function syncUntouchedTabsForProvider(
@@ -1568,7 +1613,9 @@ export function sideChatOptions(
     tabInit: tab.chat.init, lastInit: state.lastInit, provider: state.provider,
     initModelCache: state.initModelCache, guardEnabled: state.guardEnabled,
   }) : [];
-  const models = claude ? claudeModels.map(m => ({ value: m.value, name: m.displayName })) : sideModel?.options ?? [];
+  const models = claude
+    ? claudeModels.map(m => ({ value: m.value, name: m.displayName, ...(m.description ? { description: m.description } : {}) }))
+    : sideModel?.options ?? [];
   const mainModel = claude ? tab.model ?? "default"
     : findAcpConfigOption(primary, "model")?.currentValue ?? tab.acpConfig[modelOpt?.id ?? "model"] ?? modelOpt?.currentValue;
   const model = switchModel ? thread.model || mainModel : undefined;
@@ -1579,6 +1626,7 @@ export function sideChatOptions(
         modelCapabilities: catalog?.modelCapabilities, thoughtLevelsByModel: catalog?.thoughtLevelsByModel });
   const mainEffort = claude ? tab.effort : findAcpConfigOption(primary, "thought_level")?.currentValue
     ?? tab.acpConfig[thought?.id ?? "thought_level"] ?? thought?.currentValue;
+  const autoEffort = mainEffort && efforts.some(e => e.value === mainEffort) ? mainEffort : undefined;
   const requested = thread.effort || mainEffort;
   const effort = requested && efforts.some(e => e.value === requested) ? requested : undefined;
   const config: Record<string, string> = {};
@@ -1586,7 +1634,7 @@ export function sideChatOptions(
   if (effort) config[sideThought?.id ?? "thought_level"] = effort;
   const initial = { ...tab.acpConfig };
   delete initial[thought?.id ?? "thought_level"];
-  return { models, efforts, model, mainModel, effort, config, initial: orderAcpInitialConfig({ ...initial, ...config }) };
+  return { models, efforts, model, mainModel, effort, autoEffort, config, initial: orderAcpInitialConfig({ ...initial, ...config }) };
 }
 
 function makeSideChatThread(cwd?: string, index = 1, harness: HarnessId = "claude"): SideChatThread {
@@ -1656,7 +1704,7 @@ function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch" | "sub
 }
 
 const WORKBENCH_TAB_DEFAULTS = {
-  review: { prefix: "rev", title: "改动 Review" },
+  review: { prefix: "rev", title: "Git" },
   files: { prefix: "files", title: "查看文件" },
   terminal: { prefix: "term", title: "终端" },
   subagents: { prefix: "sub", title: "子智能体" },
@@ -2184,6 +2232,7 @@ export const useApp = create<AppState>((set, get) => {
     guardReceivedAt: 0,
     cliVersion: null,
     authLoggedIn: null,
+    authMethod: null,
     sessions: [],
     harnessCatalog: loadHarnessCatalog(),
     acpDefaults: loadAcpDefaults(),
@@ -2195,6 +2244,7 @@ export const useApp = create<AppState>((set, get) => {
     harnessUpdates: {},
     harnessUpdateChecking: false,
     harnessUpdating: {},
+    harnessUpdateProgress: {},
     harnessUpdateResults: {},
     harnessChangelogs: {},
     dismissedUpdates: loadDismissedUpdates(),
@@ -2356,6 +2406,19 @@ export const useApp = create<AppState>((set, get) => {
         eventQueue.push(payload);
         scheduleFlush();
       });
+      await bridge.onHarnessUpdateProgress?.((progress) => {
+        if (!progress?.id || !progress.detail) return;
+        set((state) => {
+          if (!state.harnessUpdating[progress.id]) return state;
+          if (state.harnessUpdateProgress[progress.id] === progress.detail) return state;
+          return {
+            harnessUpdateProgress: {
+              ...state.harnessUpdateProgress,
+              [progress.id]: progress.detail,
+            },
+          };
+        });
+      });
       await bridge.onGuardStatus((status) => {
         if (get().guardEnabled !== true || get().switchingGuard) return;
         const shouldFetchVersion = status.reachable && get().cliVersion === null;
@@ -2380,8 +2443,7 @@ export const useApp = create<AppState>((set, get) => {
       } catch (error) {
         get().showToast(`无法初始化 Claude 运行环境：${errorText(error)}`, "error");
       }
-      await get().refreshSessions();
-      void get().refreshProvider();
+      await Promise.all([get().refreshSessions(), get().refreshProvider()]);
       void get().refreshExtensions();
       set({ booted: true });
       void harnessInitPromise.then(async () => {
@@ -2416,15 +2478,25 @@ export const useApp = create<AppState>((set, get) => {
       set({ switchingGuard: true });
       try {
         await bridge.setClaudeGuardEnabled(enabled);
-        set((state) => ({
-          guardEnabled: enabled, guard: null, guardReceivedAt: 0,
-          localClaudeBin: undefined, cliVersion: null, authLoggedIn: null,
-          lastInit: null,
-          tabs: Object.fromEntries(Object.entries(state.tabs).map(([id, tab]) => [
-            id, tab.harness === "claude" && tab.chat.init
-              ? { ...tab, chat: { ...tab.chat, init: undefined } } : tab,
-          ])),
-        }));
+        set((state) => {
+          let nextUpdateResults = state.harnessUpdateResults;
+          if (nextUpdateResults.claude !== undefined) {
+            nextUpdateResults = { ...nextUpdateResults };
+            delete nextUpdateResults.claude;
+          }
+          return {
+            guardEnabled: enabled, guard: null, guardReceivedAt: 0,
+            localClaudeBin: undefined, cliVersion: null, authLoggedIn: null, authMethod: null,
+            lastInit: null,
+            ...(nextUpdateResults !== state.harnessUpdateResults
+              ? { harnessUpdateResults: nextUpdateResults }
+              : {}),
+            tabs: Object.fromEntries(Object.entries(state.tabs).map(([id, tab]) => [
+              id, tab.harness === "claude" && tab.chat.init
+                ? { ...tab, chat: { ...tab.chat, init: undefined } } : tab,
+            ])),
+          };
+        });
       } catch (error) {
         get().showToast(errorText(error), "warn");
         return;
@@ -2444,8 +2516,16 @@ export const useApp = create<AppState>((set, get) => {
         const path = await bridge.localClaudeBin();
         if (get().guardEnabled !== false || get().switchingGuard) return;
         set({ localClaudeBin: path });
-        if (path) await Promise.all([get().refreshCliVersion(), get().checkAuth(get().welcomeTab.cwd)]);
-        else set({ cliVersion: null, authLoggedIn: null });
+        if (path) {
+          await Promise.all([
+            get().refreshCliVersion(),
+            get().checkAuth(get().welcomeTab.cwd),
+            get().refreshProvider(),
+          ]);
+        } else {
+          set({ cliVersion: null, authLoggedIn: null, authMethod: null });
+          void get().refreshProvider();
+        }
       } catch (error) {
         get().showToast(`无法检测 Claude Code CLI：${errorText(error)}`, "warn");
       }
@@ -2586,7 +2666,7 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
-    runHarnessUpdate: async (id) => {
+    runHarnessUpdate: async (id, options) => {
       if (get().harnessUpdating[id]) {
         const existingPromise = harnessUpdateInFlight.get(id);
         if (existingPromise) return existingPromise;
@@ -2598,17 +2678,29 @@ export const useApp = create<AppState>((set, get) => {
           message: "正在更新中",
         };
       }
+      const targetVersion = get().harnessUpdates[id]?.latestVersion ?? null;
+      const runOptions = {
+        ...(id === "claude" && targetVersion ? { targetVersion } : {}),
+        ...(options?.bypassGuard ? { bypassGuard: true } : {}),
+        ...(options?.noTimeout ? { noTimeout: true } : {}),
+      };
+      const hasRunOptions = Object.keys(runOptions).length > 0;
       const task = (async (): Promise<HarnessUpdateResult> => {
         set((state) => {
           const nextResults = { ...state.harnessUpdateResults };
           delete nextResults[id];
+          const nextProgress = { ...state.harnessUpdateProgress };
+          delete nextProgress[id];
           return {
             harnessUpdating: { ...state.harnessUpdating, [id]: true },
+            harnessUpdateProgress: nextProgress,
             harnessUpdateResults: nextResults,
           };
         });
         try {
-          const result = await bridge.harnessRunUpdate(id);
+          const result = hasRunOptions
+            ? await bridge.harnessRunUpdate(id, runOptions)
+            : await bridge.harnessRunUpdate(id);
           if (result.success) {
             set((state) => {
               const prev = state.harnessUpdates[id];
@@ -2660,7 +2752,12 @@ export const useApp = create<AppState>((set, get) => {
           set((state) => {
             const nextUpdating = { ...state.harnessUpdating };
             delete nextUpdating[id];
-            return { harnessUpdating: nextUpdating };
+            const nextProgress = { ...state.harnessUpdateProgress };
+            delete nextProgress[id];
+            return {
+              harnessUpdating: nextUpdating,
+              harnessUpdateProgress: nextProgress,
+            };
           });
         }
       })();
@@ -3192,6 +3289,62 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
+    answerQuestion: async (tabId, requestId, response, threadId) => {
+      flushEvents();
+      const tab = get().tabs[tabId];
+      const thread = threadId ? get().sideChats[tabId]?.threads.find(item => item.id === threadId) : undefined;
+      if (!tab || !(threadId ? thread?.live : tab.live)) return;
+      const chat = threadId ? thread?.chat : tab.chat;
+      const request = [...(chat?.pending ?? []), ...(chat?.acp?.optionalQuestions ?? [])].find(item => item.requestId === requestId);
+      const question = request?.question;
+      if (!request || !question || replies.has(request)) return;
+      if (question.source === "claude") {
+        const answers = response.action === "accept" ? Object.fromEntries(question.fields.map(field => {
+          const value = response.content[field.id];
+          return [field.id, Array.isArray(value) ? value.join(", ") : String(value ?? "")];
+        })) : null;
+        const decision: PermissionDecision = answers
+          ? { behavior: "allow", updatedInput: { ...request.input, answers } }
+          : { behavior: "deny", message: "用户未回答这些问题。" };
+        if (!threadId) {
+          await get().respond(requestId, decision, false, tabId);
+          return;
+        }
+        replies.add(request);
+        try {
+          await bridge.respondPermission(sideChatProcessId(tabId, threadId), requestId, decision, false);
+          flushEvents();
+          const current = get().sideChats[tabId]?.threads.find(item => item.id === threadId)?.chat;
+          if (current?.pending.includes(request)) {
+            dispatchSideChatLocal(tabId, threadId, { kind: "local_resolve", requestId });
+            if (!answers) dispatchSideChatLocal(tabId, threadId, { kind: "local_denied", toolUseId: request.toolUseId });
+          }
+        } catch (error) {
+          replies.delete(request);
+          get().showToast(`无法提交回答：${errorText(error)}`, "error");
+        }
+        return;
+      }
+      if (question.source === "codex") {
+        const answers = response.action === "accept" ? Object.fromEntries(question.fields.map(field =>
+          [field.id, String(response.content[field.id] ?? "")])) : null;
+        await get().answerCodex(tabId, requestId, answers, threadId);
+        return;
+      }
+      replies.add(request);
+      try {
+        await bridge.acpAnswerForm(threadId ? sideChatProcessId(tabId, threadId) : tabId, requestId, response);
+        flushEvents();
+        const current = threadId ? get().sideChats[tabId]?.threads.find(item => item.id === threadId)?.chat : get().tabs[tabId]?.chat;
+        if (!current?.pending.includes(request)) return;
+        if (threadId) dispatchSideChatLocal(tabId, threadId, { kind: "local_resolve", requestId });
+        else dispatchLocal(tabId, { kind: "local_resolve", requestId });
+      } catch (error) {
+        replies.delete(request);
+        get().showToast(`无法提交回答：${errorText(error)}`, "error");
+      }
+    },
+
     answerCodex: async (tabId, requestId, answers, threadId) => {
       flushEvents();
       const mainTab = get().tabs[tabId];
@@ -3200,10 +3353,10 @@ export const useApp = create<AppState>((set, get) => {
       const chat = threadId ? thread?.chat : mainTab.chat;
       if (!chat) return;
       const request = [...chat.pending, ...(chat.acp?.optionalQuestions ?? [])].find((item) => item.requestId === requestId);
-      if (!request?.codexQuestion || replies.has(request)) return;
+      if (request?.question?.source !== "codex" || replies.has(request)) return;
       replies.add(request);
       const processId = threadId ? sideChatProcessId(tabId, threadId) : tabId;
-      const followUp = Boolean(answers && request.codexQuestion.asyncMessage && chat.status === "idle");
+      const followUp = Boolean(answers && request.question.asyncMessage && chat.status === "idle");
       const setIdle = () => {
         if (threadId) dispatchSideChatLocal(tabId, threadId, { kind: "local_status", status: "idle" });
         else dispatchLocal(tabId, { kind: "local_status", status: "idle" });
@@ -3278,7 +3431,37 @@ export const useApp = create<AppState>((set, get) => {
       const mode = get().guardEnabled;
       try {
         const status = await bridge.cliAuthStatus(cwd);
-        if (mode === get().guardEnabled && !get().switchingGuard) set({ authLoggedIn: status.loggedIn });
+        if (mode !== get().guardEnabled || get().switchingGuard) return;
+        const nextMethod = status.authMethod ?? null;
+        let cacheToSave: Record<string, CachedModelInit> | null = null;
+        set((state) => {
+          const authChanged =
+            (state.authLoggedIn === false && status.loggedIn) ||
+            (state.authMethod !== null && state.authMethod !== nextMethod);
+          if (!authChanged) {
+            return { authLoggedIn: status.loggedIn, authMethod: nextMethod };
+          }
+          const sourceKey = claudeModelCacheKey(state.provider, state.guardEnabled);
+          const prunedCache = pruneInitModelCacheEntry(state.initModelCache, sourceKey, null);
+          const initModelCache = prunedCache ?? state.initModelCache;
+          if (prunedCache) cacheToSave = prunedCache;
+          const nextTabs = clearClaudeTabInit(state.tabs, true);
+          const synced = syncUntouchedTabsForProvider(
+            { ...state, tabs: nextTabs ?? state.tabs, initModelCache },
+            state.provider,
+            null,
+            true,
+          );
+          return {
+            authLoggedIn: status.loggedIn,
+            authMethod: nextMethod,
+            lastInit: null,
+            ...(prunedCache ? { initModelCache } : {}),
+            ...(nextTabs ? { tabs: nextTabs } : {}),
+            ...synced,
+          };
+        });
+        if (cacheToSave) saveInitModelCache(cacheToSave);
       } catch {
         if (mode === get().guardEnabled && !get().switchingGuard) set({ authLoggedIn: null });
       }
@@ -3287,13 +3470,35 @@ export const useApp = create<AppState>((set, get) => {
     refreshProvider: async () => {
       try {
         const provider = await bridge.providerState();
+        let cacheToSave: Record<string, CachedModelInit> | null = null;
         set((state) => {
-          const synced = syncUntouchedTabsForProvider(state, provider, state.lastInit, false);
+          const prevFingerprint = state.provider ? providerConfigFingerprint(state.provider) : null;
+          const nextFingerprint = providerConfigFingerprint(provider);
+          const prevSourceKey = state.provider ? claudeModelCacheKey(state.provider, state.guardEnabled) : null;
+          const nextSourceKey = claudeModelCacheKey(provider, state.guardEnabled);
+          const configChanged =
+            prevFingerprint !== null &&
+            (prevFingerprint !== nextFingerprint || prevSourceKey !== nextSourceKey);
+          const prunedCache = pruneInitModelCacheEntry(state.initModelCache, nextSourceKey, nextFingerprint);
+          const initModelCache = prunedCache ?? state.initModelCache;
+          if (prunedCache) cacheToSave = prunedCache;
+          const nextTabs = configChanged ? clearClaudeTabInit(state.tabs, true) : null;
+          const nextLastInit = configChanged ? null : state.lastInit;
+          const synced = syncUntouchedTabsForProvider(
+            { ...state, tabs: nextTabs ?? state.tabs, initModelCache },
+            provider,
+            nextLastInit,
+            configChanged,
+          );
           return {
             provider,
+            ...(prunedCache ? { initModelCache } : {}),
+            ...(configChanged ? { lastInit: null } : {}),
+            ...(nextTabs ? { tabs: nextTabs } : {}),
             ...synced,
           };
         });
+        if (cacheToSave) saveInitModelCache(cacheToSave);
       } catch {
         set({ provider: null });
       }
@@ -3324,15 +3529,31 @@ export const useApp = create<AppState>((set, get) => {
       for (const tabId of stopped) {
         notice(tabId, "模型来源已切换，下一条消息以新配置续接", "info");
       }
+      let cacheToSave: Record<string, CachedModelInit> | null = null;
       set((state) => {
-        const synced = syncUntouchedTabsForProvider(state, result.state, null, true);
+        const nextSourceKey = claudeModelCacheKey(result.state, state.guardEnabled);
+        const nextFingerprint = providerConfigFingerprint(result.state);
+        const prunedCache = pruneInitModelCacheEntry(state.initModelCache, nextSourceKey, nextFingerprint);
+        const initModelCache = prunedCache ?? state.initModelCache;
+        if (prunedCache) cacheToSave = prunedCache;
+        const nextTabs = clearClaudeTabInit(state.tabs, false);
+        const synced = syncUntouchedTabsForProvider(
+          { ...state, tabs: nextTabs ?? state.tabs, initModelCache },
+          result.state,
+          null,
+          true,
+        );
         return {
           provider: result.state,
           authLoggedIn: null,
+          authMethod: null,
           lastInit: null,
+          ...(prunedCache ? { initModelCache } : {}),
+          ...(nextTabs ? { tabs: nextTabs } : {}),
           ...synced,
         };
       });
+      if (cacheToSave) saveInitModelCache(cacheToSave);
       return result;
     },
 
@@ -3342,15 +3563,31 @@ export const useApp = create<AppState>((set, get) => {
       for (const tabId of stopped) {
         notice(tabId, "模型来源已切换，下一条消息以新配置续接", "info");
       }
+      let cacheToSave: Record<string, CachedModelInit> | null = null;
       set((state) => {
-        const synced = syncUntouchedTabsForProvider(state, result.state, null, true);
+        const nextSourceKey = claudeModelCacheKey(result.state, state.guardEnabled);
+        const nextFingerprint = providerConfigFingerprint(result.state);
+        const prunedCache = pruneInitModelCacheEntry(state.initModelCache, nextSourceKey, nextFingerprint);
+        const initModelCache = prunedCache ?? state.initModelCache;
+        if (prunedCache) cacheToSave = prunedCache;
+        const nextTabs = clearClaudeTabInit(state.tabs, false);
+        const synced = syncUntouchedTabsForProvider(
+          { ...state, tabs: nextTabs ?? state.tabs, initModelCache },
+          result.state,
+          null,
+          true,
+        );
         return {
           provider: result.state,
           authLoggedIn: null,
+          authMethod: null,
           lastInit: null,
+          ...(prunedCache ? { initModelCache } : {}),
+          ...(nextTabs ? { tabs: nextTabs } : {}),
           ...synced,
         };
       });
+      if (cacheToSave) saveInitModelCache(cacheToSave);
       return result;
     },
 
@@ -4807,6 +5044,7 @@ export const useApp = create<AppState>((set, get) => {
               forkSession: Boolean(mainTab.chat.sessionId),
               noSessionPersistence: true,
               disableTools: true,
+              allowQuestions: true,
               disableSlashCommands: true,
               strictMcpConfig: true,
               forwardSubagentText: false,

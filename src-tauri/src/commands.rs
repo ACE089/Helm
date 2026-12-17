@@ -296,7 +296,7 @@ impl ClaudeLaunch {
     }
 }
 
-async fn local_claude_launch(state: &AppState) -> Result<ClaudeLaunch, CommandError> {
+pub(crate) async fn local_claude_launch(state: &AppState) -> Result<ClaudeLaunch, CommandError> {
     let shell = state.base_env.get("SHELL").map(String::as_str).unwrap_or("/bin/zsh");
     let login = state.login_env.get_or_init(|| harness::read_login_env(shell)).await;
     let mut env = harness::user_env(&state.base_env, login.as_ref());
@@ -584,6 +584,7 @@ pub async fn start_session(
     fork_session: Option<bool>,
     no_session_persistence: Option<bool>,
     disable_tools: Option<bool>,
+    allow_questions: Option<bool>,
     forward_subagent_text: Option<bool>,
     prompt_suggestions: Option<bool>,
     disable_slash_commands: Option<bool>,
@@ -611,6 +612,7 @@ pub async fn start_session(
                 fork_session: fork_session.unwrap_or(false),
                 no_session_persistence: no_session_persistence.unwrap_or(false),
                 disable_tools: disable_tools.unwrap_or(false),
+                allow_questions: allow_questions.unwrap_or(false),
                 forward_subagent_text: forward_subagent_text.unwrap_or(false),
                 prompt_suggestions: prompt_suggestions.unwrap_or(false),
                 disable_slash_commands: disable_slash_commands.unwrap_or(false),
@@ -839,6 +841,11 @@ pub async fn acp_steer(state: State<'_, AppState>, tab_id: String, text: String,
 #[tauri::command]
 pub async fn acp_respond_permission(state: State<'_, AppState>, tab_id: String, request_id: String, option_id: Option<String>) -> Result<(), CommandError> {
     state.acp.respond_permission(&tab_id, &request_id, option_id.as_deref()).await.map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn acp_answer_form(state: State<'_, AppState>, tab_id: String, request_id: String, response: serde_json::Value) -> Result<(), CommandError> {
+    state.acp.answer_form(&tab_id, &request_id, response).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1321,6 +1328,32 @@ pub async fn read_workspace_file(
     .map_err(CommandError::from)
 }
 
+#[tauri::command]
+pub async fn workspace_file_stamps(
+    cwd: String,
+    rel_paths: Vec<String>,
+) -> Result<Vec<Option<String>>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::workspace_file_stamps(Path::new(&cwd), &rel_paths)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn reveal_in_finder(
+    cwd: String,
+    rel_path: String,
+) -> Result<(), CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::reveal_workspace_path(Path::new(&cwd), &rel_path)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
 // Adds the profile's host to the matching Guard domain list when decide_grant
 // says it must be appended; a grant identical to the previous profile's is
 // carried over.
@@ -1726,9 +1759,37 @@ pub async fn open_external(state: State<'_, AppState>, url: String) -> Result<()
         })
 }
 
-fn cached_git_bin(state: &AppState) -> PathBuf {
-    let login_path = state.login_path.get().and_then(|p| p.as_deref());
-    git_ops::resolve_git_bin(login_path)
+async fn cached_git_bin(state: &AppState) -> PathBuf {
+    let login_path: Option<String> = if let Some(path) = state
+        .login_path
+        .get()
+        .and_then(|p| p.as_deref())
+    {
+        Some(path.to_string())
+    } else if let Some(path) = state
+        .login_env
+        .get()
+        .and_then(|env| env.as_ref())
+        .and_then(|env| env.get("PATH"))
+    {
+        let _ = state.login_path.set(Some(path.clone()));
+        Some(path.clone())
+    } else {
+        let shell = state
+            .base_env
+            .get("SHELL")
+            .cloned()
+            .unwrap_or_else(|| "/bin/zsh".into());
+        state
+            .login_path
+            .get_or_init(|| async { read_login_path(&shell).await })
+            .await
+            .clone()
+    };
+    if let Some(ref lp) = login_path {
+        git_ops::cache_login_path(lp);
+    }
+    git_ops::resolve_git_bin(login_path.as_deref())
 }
 
 #[tauri::command]
@@ -1737,7 +1798,7 @@ pub async fn git_workspace_snapshot(
     cwd: String,
     max_depth: Option<u32>,
 ) -> Result<WorkspaceGitSnapshot, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     git_ops::read_workspace_git_snapshot(&git_bin, Path::new(&cwd), max_depth)
         .await
         .map_err(CommandError::from)
@@ -1749,7 +1810,8 @@ pub async fn git_commit_context(
     cwd: String,
     repo_rel_path: String,
 ) -> Result<crate::commit_context::CommitContext, CommandError> {
-    crate::commit_context::collect(&cached_git_bin(&state), Path::new(&cwd), &repo_rel_path)
+    let git_bin = cached_git_bin(&state).await;
+    crate::commit_context::collect(&git_bin, Path::new(&cwd), &repo_rel_path)
         .await
         .map_err(CommandError::from)
 }
@@ -1764,7 +1826,7 @@ pub async fn git_file_diff(
     untracked: bool,
     commit_context: Option<bool>,
 ) -> Result<GitFileDiff, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     git_ops::read_file_diff_with_context(
         &git_bin,
         Path::new(&cwd),
@@ -1787,7 +1849,7 @@ pub async fn git_file_action(
     file_path: Option<String>,
     untracked: Option<bool>,
 ) -> Result<GitActionResult, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     git_ops::perform_git_file_action(
         &git_bin,
         Path::new(&cwd),
@@ -1808,8 +1870,9 @@ pub async fn git_commit(
     message: String,
     stage_all_if_empty: Option<bool>,
     files: Option<Vec<String>>,
+    expected_branch: Option<String>,
 ) -> Result<GitCommitResult, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     git_ops::perform_git_commit(
         &git_bin,
         Path::new(&cwd),
@@ -1817,6 +1880,7 @@ pub async fn git_commit(
         &message,
         stage_all_if_empty,
         files,
+        expected_branch.as_deref(),
     )
     .await
     .map_err(CommandError::from)
@@ -1840,7 +1904,8 @@ pub async fn git_merge(
     repo_rel_path: String,
     request: crate::git_merge::Request,
 ) -> Result<Option<crate::git_merge::Conflict>, CommandError> {
-    crate::git_merge::execute(&cached_git_bin(&state), Path::new(&cwd), &repo_rel_path, request)
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_merge::execute(&git_bin, Path::new(&cwd), &repo_rel_path, request)
         .await
         .map_err(CommandError::from)
 }
@@ -1852,7 +1917,7 @@ pub async fn git_sync(
     repo_rel_path: String,
     action: String,
 ) -> Result<GitSyncResult, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     git_ops::perform_git_sync(&git_bin, Path::new(&cwd), &repo_rel_path, &action)
         .await
         .map_err(CommandError::from)
@@ -1863,7 +1928,7 @@ pub async fn review_capture_trees(
     state: State<'_, AppState>,
     cwd: String,
 ) -> Result<WorkspaceTreeCapture, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     review_ledger::capture_workspace_trees(&git_bin, Path::new(&cwd))
         .await
         .map_err(CommandError::from)
@@ -1877,7 +1942,7 @@ pub async fn review_tree_diff_files(
     base_tree: String,
     target_tree: Option<String>,
 ) -> Result<TreeDiffFiles, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     review_ledger::diff_tree_files(
         &git_bin,
         Path::new(&cwd),
@@ -1899,7 +1964,7 @@ pub async fn review_tree_file_diff(
     file_path: String,
     old_path: Option<String>,
 ) -> Result<TreeFileDiff, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     review_ledger::diff_tree_file(
         &git_bin,
         Path::new(&cwd),
@@ -1922,7 +1987,7 @@ pub async fn review_restore_tree(
     files: Option<Vec<String>>,
     excluded_paths: Option<Vec<String>>,
 ) -> Result<TreeRestoreResult, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     review_ledger::restore_tree(
         &git_bin,
         Path::new(&cwd),
@@ -1940,7 +2005,7 @@ pub async fn worktree_candidates(
     state: State<'_, AppState>,
     cwd: String,
 ) -> Result<WorktreeCandidates, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     worktree::list_candidates(&git_bin, Path::new(&cwd))
         .await
         .map_err(CommandError::from)
@@ -1951,7 +2016,7 @@ pub async fn worktree_create(
     state: State<'_, AppState>,
     args: WorktreeCreateArgs,
 ) -> Result<WorktreeCreateResult, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     worktree::create(&git_bin, args)
         .await
         .map_err(CommandError::from)
@@ -1965,7 +2030,7 @@ pub async fn worktree_status(
     branch: String,
     repos: Vec<String>,
 ) -> Result<Vec<WorktreeRepoStatus>, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     worktree::status(&git_bin, Path::new(&cwd), &name, &branch, &repos)
         .await
         .map_err(CommandError::from)
@@ -1976,8 +2041,104 @@ pub async fn worktree_remove(
     state: State<'_, AppState>,
     args: WorktreeRemoveArgs,
 ) -> Result<WorktreeRemoveResult, CommandError> {
-    let git_bin = cached_git_bin(&state);
+    let git_bin = cached_git_bin(&state).await;
     worktree::remove(&git_bin, args)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_branches(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+) -> Result<crate::git_branches::GitBranchInfo, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::info(&git_bin, Path::new(&cwd), &repo_rel_path)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_prepare_branch(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    plan: crate::git_branches::GitCreatePlan,
+) -> Result<String, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::prepare(&git_bin, Path::new(&cwd), &repo_rel_path, plan)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_create_branch(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    plan: crate::git_branches::GitCreatePlan,
+    oid: String,
+) -> Result<(), CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::create(&git_bin, Path::new(&cwd), &repo_rel_path, plan, &oid)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_switch_branch(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    ref_name: String,
+) -> Result<(), CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::switch(&git_bin, Path::new(&cwd), &repo_rel_path, &ref_name)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_push_preview(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    target: crate::git_branches::GitPushTarget,
+) -> Result<crate::git_branches::GitPushPreview, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::push_preview(&git_bin, Path::new(&cwd), &repo_rel_path, target)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_push_target(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    target: crate::git_branches::GitPushTarget,
+    expected_head: String,
+) -> Result<GitSyncResult, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::push_target(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        target,
+        &expected_head,
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_changed_count(
+    state: State<'_, AppState>,
+    cwd: String,
+) -> Result<usize, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::changed_count(&git_bin, Path::new(&cwd))
         .await
         .map_err(CommandError::from)
 }

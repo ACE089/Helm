@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatThread, type TabState } from "../app-store";
-import { hasCapability } from "../harness";
+import { harnessLabel, hasCapability } from "../harness";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { INTERRUPTED_TURN_LABEL, isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
@@ -23,8 +23,9 @@ import {
 } from "./Icons";
 import { Markdown } from "./Markdown";
 import { BackgroundTasks } from "./BackgroundTasks";
-import { CodexQuestionDock } from "./PermissionDock";
+import { AgentQuestionDock } from "./PermissionDock";
 import { ComposerWeather } from "./ComposerWeather";
+import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
 
 function hasVisibleAssistantOutput(item: Extract<Item, { kind: "assistant" }>): boolean {
   return item.blocks.some(
@@ -58,24 +59,104 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
   const initModelCache = useApp(s => s.initModelCache);
   const provider = useApp(s => s.provider);
   const guardEnabled = useApp(s => s.guardEnabled);
-  const { models, efforts, mainModel } = sideChatOptions({ harnessCatalog: catalog, lastInit, initModelCache, provider, guardEnabled }, tab, thread);
-  const choose = (key: "model" | "effort", value: string) => useApp.getState().setSideChoice(tab.id, thread.id, key, value);
-  const style = "min-w-0 truncate rounded-md bg-transparent px-1 py-1 text-[11.5px] text-muted hover:bg-hover hover:text-ink disabled:opacity-60";
+  const [open, setOpen] = useState(false);
+
+  useEffect(() => {
+    setOpen(false);
+  }, [tab.id, thread.id]);
+
+  useEffect(() => {
+    if (busy) setOpen(false);
+  }, [busy]);
+
+  const { models, efforts, mainModel, effort, autoEffort } = sideChatOptions(
+    { harnessCatalog: catalog, lastInit, initModelCache, provider, guardEnabled },
+    tab,
+    thread,
+  );
+  const choose = (key: "model" | "effort", value: string) =>
+    useApp.getState().setSideChoice(tab.id, thread.id, key, value);
   const locked = thread.live && tab.harness === "claude";
-  return <>
-    {models.length > 0 && <select className={style + " max-w-40"} aria-label="侧边模型"
-      title={thread.model || ("跟随主会话 · " + mainModel)} disabled={busy} value={thread.model ?? ""}
-      onChange={e => choose("model", e.target.value)}>
-      <option value="">跟随主会话</option>
-      {models.map(m => <option key={m.value} value={m.value}>{m.name}</option>)}
-    </select>}
-    {efforts.length > 0 && <select className={style + " max-w-24"} aria-label="侧边思考强度"
-      title={locked ? "Claude 思考强度在启动时确定，清空后可重新选择" : "侧边思考强度"}
-      disabled={busy || locked} value={thread.effort ?? ""} onChange={e => choose("effort", e.target.value)}>
-      <option value="">自动强度</option>
-      {efforts.map(e => <option key={e.value} value={e.value}>{e.name}</option>)}
-    </select>}
-  </>;
+
+  if (models.length === 0 && efforts.length === 0) return null;
+
+  const mainModelName =
+    models.find((m) => m.value === mainModel)?.name ??
+    (mainModel && mainModel !== "default" ? mainModel : undefined);
+  const selectedModelName = thread.model
+    ? (models.find((m) => m.value === thread.model)?.name ?? thread.model)
+    : undefined;
+  const modelLabel =
+    selectedModelName ?? mainModelName ?? (models.length > 0 ? "跟随主会话" : harnessLabel(tab.harness));
+
+  const modelOptions =
+    models.length > 0
+      ? [
+          {
+            value: "",
+            label: "跟随主会话",
+            ...(mainModelName ? { description: mainModelName } : {}),
+          },
+          ...models.map((m) => ({
+            value: m.value,
+            label: m.name,
+            ...("description" in m && typeof m.description === "string" && m.description
+              ? { description: m.description }
+              : {}),
+          })),
+        ]
+      : [];
+
+  const autoEffortLabel = autoEffort ? formatEffortLabel(autoEffort) : undefined;
+  const effortLabel = effort ? formatEffortLabel(effort) : undefined;
+  const effortOptions =
+    efforts.length > 0
+      ? [
+          {
+            value: "",
+            label: "自动",
+            headerLabel: autoEffortLabel ? `自动 · ${autoEffortLabel}` : "自动",
+            description: autoEffortLabel
+              ? `跟随主会话（当前：${autoEffortLabel}）`
+              : "使用模型默认思考强度",
+          },
+          ...efforts.map((e) => ({
+            value: e.value,
+            label: formatEffortLabel(e.value, e.name),
+            ...("description" in e && typeof e.description === "string" && e.description
+              ? { description: e.description }
+              : {}),
+          })),
+        ]
+      : [];
+
+  const baseTitle = !thread.model && mainModelName ? `跟随主会话 · ${mainModelName}` : modelLabel;
+  const withEffortTitle = effortLabel ? `${baseTitle} · ${effortLabel}` : baseTitle;
+  const triggerTitle = locked
+    ? `${withEffortTitle}（Claude 思考强度在启动时确定，清空后可重新选择）`
+    : withEffortTitle;
+
+  return (
+    <UnifiedModelEffortPill
+      sideChat
+      modelLabel={modelLabel}
+      modelSubtitle={baseTitle}
+      modelValue={thread.model ?? ""}
+      modelOptions={modelOptions}
+      onModelChange={models.length > 0 ? (value) => choose("model", value) : undefined}
+      effortLabel={effortLabel}
+      effortValue={thread.effort ?? ""}
+      effortOptions={effortOptions}
+      onEffortChange={efforts.length > 0 && !locked ? (value) => choose("effort", value) : undefined}
+      onEffortReset={efforts.length > 0 && !locked ? () => choose("effort", "") : undefined}
+      effortResetDisabled={!thread.effort}
+      disabled={busy || (models.length === 0 && locked)}
+      align="left"
+      triggerTitle={triggerTitle}
+      open={open}
+      onOpenChange={setOpen}
+    />
+  );
 }
 
 export function SideChatView({
@@ -133,8 +214,12 @@ export function SideChatView({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    if (!draft) {
+      el.style.height = "";
+      return;
+    }
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 240)}px`;
   }, [draft, tab.id, activeThreadId]);
 
   const handleSend = () => {
@@ -164,8 +249,8 @@ export function SideChatView({
         className="min-h-0 flex-1 overflow-y-auto"
       >
         <div
-          className={`flex min-h-full flex-col gap-4 px-4 py-4 ${
-            fullscreen ? "mx-auto w-full max-w-[780px] px-6 py-6" : ""
+          className={`mx-auto flex min-h-full w-full max-w-[760px] flex-col gap-4 px-6 ${
+            fullscreen ? "py-6" : "py-4"
           }`}
         >
           {items.length === 0 && !running ? (
@@ -207,16 +292,16 @@ export function SideChatView({
       </div>
 
       {/* Composer Footer */}
-      <div className={fullscreen ? "mx-auto w-full max-w-[780px] px-6 pb-5 pt-2" : "p-3.5 pt-2"}>
+      <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {!canLaunch && (
           <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
             <IconAlertCircle size={13} />
             <span>{unavailableReason}</span>
           </div>
         )}
-        {activeThread && <CodexQuestionDock key={`dock:${activeThread.id}`} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
+        {activeThread && <AgentQuestionDock key={`dock:${activeThread.id}`} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
         {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} />}
-        <div className="composer-card relative isolate flex flex-col gap-2 p-2.5">
+        <div className="composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5">
           <ComposerWeather quiet={items.length > 0 || !canLaunch || running} />
           <textarea
             ref={textareaRef}
@@ -288,10 +373,10 @@ export function SideChatView({
               }
             }}
             placeholder="随时提问…"
-            className="max-h-32 w-full resize-none bg-transparent px-1 py-0.5 text-[13.5px] leading-[1.55] text-ink outline-none placeholder:text-subtle"
+            className="block max-h-[240px] min-h-[24px] w-full resize-none bg-transparent p-0 text-prose leading-[1.6] text-ink outline-none placeholder:text-subtle"
           />
-          <div className="flex items-center justify-between pt-0.5">
-            <div className="flex min-w-0 items-center gap-1">
+          <div className="mt-3.5 flex items-center justify-between gap-x-2">
+            <div className="-ml-1.5 flex min-w-0 flex-1 items-center gap-0.5">
               {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running} />}
               {items.length > 0 && !running && (
                 <button
@@ -299,33 +384,33 @@ export function SideChatView({
                   onClick={() => clearSideChat(tab.id, activeThreadId)}
                   title="清空当前侧边聊天并同步最新主会话上下文"
                   aria-label="清空当前侧边聊天并同步最新主会话上下文"
-                  className="flex h-7 w-7 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
                 >
-                  <IconRefresh size={13.5} />
+                  <IconRefresh size={14} />
                 </button>
               )}
             </div>
-            <div>
+            <div className="-mr-1.5 flex shrink-0 items-center gap-1.5">
               {running ? (
                 <button
                   type="button"
                   onClick={() => void stopSideChat(tab.id, activeThreadId)}
                   title="停止"
                   aria-label="停止侧边聊天"
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line-strong bg-hover text-ink transition-colors hover:bg-active"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
                 >
-                  <IconStop size={13} />
+                  <IconStop size={14} />
                 </button>
               ) : (
                 <button
                   type="button"
                   disabled={!draft.trim() || !canLaunch}
                   onClick={handleSend}
-                  title="发送"
+                  title="发送 (Enter)"
                   aria-label="发送"
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-opacity hover:opacity-90"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[background-color,color,opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
                 >
-                  <IconSend size={14} />
+                  <IconSend size={15} />
                 </button>
               )}
             </div>
@@ -544,7 +629,7 @@ function SideChatItem({
         <div className="flex justify-end">
           <div
             data-sidechat-interactive
-            className="max-w-[88%] select-text whitespace-pre-wrap rounded-[14px] border border-line bg-user-bubble px-3 py-2 text-[13.5px] leading-[1.55] text-user-bubble-ink"
+            className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink"
           >
             {item.text}
           </div>
@@ -622,7 +707,7 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
 
   if (block.kind === "text") {
     return (
-      <div className={`text-[13.5px] ${caret ? "streaming-caret" : ""}`}>
+      <div className={`text-prose ${caret ? "streaming-caret" : ""}`}>
         <Markdown text={block.text} />
       </div>
     );

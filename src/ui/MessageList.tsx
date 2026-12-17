@@ -146,7 +146,7 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
     (it): it is Extract<Item, { kind: "assistant" }> => it.kind === "assistant",
   );
 
-  if (pending[0]?.codexQuestion) return { label: "等待你的回答", tone: "waiting" };
+  if (pending[0]?.question) return { label: "等待你的回答", tone: "waiting" };
   if (status === "starting" || (!init && !tab.chat.acp?.agentName && assistantItems.length === 0)) {
     return {
       label: sessionId ? "正在恢复会话" : "正在创建聊天",

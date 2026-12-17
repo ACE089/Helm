@@ -32,11 +32,14 @@ import {
   ancestorDirPaths,
   beginDirLoad,
   buildVisibleTreeNodes,
+  clampContextMenuPosition,
   createDirLoadingTracker,
   finishDirLoad,
   formatFileSize,
   hasHiddenSegment,
   isMarkdownFile,
+  isSameFileContent,
+  joinAbsoluteWorkspacePath,
   resetDirLoadingTracker,
   sortSearchEntries,
   sortWorkspaceEntries,
@@ -172,6 +175,38 @@ describe("FilesPane pure helpers", () => {
       dirs: [],
       fileName: "package.json",
     });
+
+    expect(joinAbsoluteWorkspacePath("/Users/demo/project/", "src/assets/sample-skill.zip")).toBe(
+      "/Users/demo/project/src/assets/sample-skill.zip",
+    );
+    expect(joinAbsoluteWorkspacePath("/", "etc/hosts")).toBe("/etc/hosts");
+    expect(joinAbsoluteWorkspacePath("/Users/demo/project", "")).toBe("/Users/demo/project");
+
+    expect(clampContextMenuPosition(1200, 760, 176, 140, 1280, 800)).toEqual({
+      left: 1096,
+      top: 652,
+    });
+    expect(clampContextMenuPosition(2, 4, 176, 140, 1280, 800)).toEqual({
+      left: 8,
+      top: 8,
+    });
+
+    const sampleFile: WorkspaceFileContent = {
+      path: "a.sql",
+      name: "a.sql",
+      size: 10,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "select 1;",
+      mediaType: null,
+      imageData: null,
+      language: "sql",
+      stamp: "f:1.0:10:1",
+    };
+    expect(isSameFileContent(sampleFile, { ...sampleFile })).toBe(true);
+    expect(isSameFileContent(sampleFile, { ...sampleFile, stamp: "f:2.0:10:1" })).toBe(false);
+    expect(isSameFileContent(sampleFile, { ...sampleFile, content: "select 2;" })).toBe(false);
   });
 });
 
@@ -315,11 +350,25 @@ describe("FileViewerPanel rendering", () => {
     expect(html).toContain("typescript");
     expect(html).toContain("hljs-keyword");
     expect(html).toContain("hljs-number");
+    expect(html).toContain("code-viewer-pre");
+    expect(html).toContain('data-line-number="1"');
+    expect(html).toContain('data-code-line="1"');
     const plainText = html.replace(/<[^>]+>/g, "");
     expect(plainText).toContain("const alpha = 1;");
     expect(plainText).toContain("const beta = 2;");
     expect(html).toContain("仅展示前段内容");
     expect(html).toContain('aria-label="复制路径"');
+
+    const wrappedHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: content.path,
+        fileContent: content,
+        wrapLines: true,
+      }),
+    );
+    expect(wrappedHtml).toContain("whitespace-pre-wrap");
+    expect(wrappedHtml).not.toContain("code-viewer-pre");
   });
 
   it("renders markdown toggle and rich markdown preview", () => {
@@ -462,7 +511,7 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     const tab = useApp.getState().tabs[tabId];
 
     const launcherHtml = renderToStaticMarkup(createElement(RightWorkbenchPane, { tab }));
-    expect(launcherHtml).toContain("改动 / Review");
+    expect(launcherHtml).toContain("Git");
     expect(launcherHtml).toContain("查看文件");
     expect(launcherHtml).toContain("浏览工作区目录树、搜索并预览文件内容");
 

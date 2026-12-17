@@ -75,6 +75,27 @@ export default function App() {
   }, [booted]);
 
   useEffect(() => {
+    if (!booted) return;
+    let inFlight = false;
+    const syncProvider = () => {
+      if (inFlight || document.visibilityState === "hidden") return;
+      inFlight = true;
+      void useApp.getState().refreshProvider().finally(() => {
+        inFlight = false;
+      });
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") syncProvider();
+    };
+    window.addEventListener("focus", syncProvider);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      window.removeEventListener("focus", syncProvider);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [booted]);
+
+  useEffect(() => {
     const tabId = activeTab?.id;
     if (!tabId || !activeTab?.chat.sessionId || !swarmSyncEnabled) return;
     let inFlight = false;

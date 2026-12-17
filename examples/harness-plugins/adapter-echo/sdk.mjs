@@ -32,8 +32,10 @@ function promptText(blocks) {
 export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage = false, onUsageHistory }) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const sessions = new Map();
+  const forms = new Map();
   let initialized = false;
   let closed = false;
+  let canElicitForm = false;
 
   function send(message) {
     if (!closed) process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
@@ -53,6 +55,8 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
     if (method === "initialize") {
       if (params.protocolVersion !== 1) throw new RpcError(-32602, "This adapter requires ACP v1");
       initialized = true;
+      canElicitForm = params.clientCapabilities?.elicitation?.form != null
+        && typeof params.clientCapabilities.elicitation.form === "object";
       const supportsSubagents = Boolean(subagents);
       const usageHistory = typeof onUsageHistory === "function";
       const canLoadSession = Boolean(supportsSubagents && typeof subagents?.onLoadSession === "function");
@@ -93,12 +97,30 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
         const turn = new AbortController();
         session.turn = turn;
         const activeTurn = () => !turn.signal.aborted && session.turn === turn;
+        const cancelForms = () => {
+          for (const [id, pending] of forms) {
+            if (pending.turn !== turn) continue;
+            forms.delete(id);
+            pending.resolve({ action: "cancel" });
+            send({ method: "$/cancel_request", params: { requestId: id } });
+          }
+        };
+        turn.signal.addEventListener("abort", cancelForms, { once: true });
         try {
           const answer = await onPrompt({
             sessionId,
             cwd: session.cwd,
             text,
             signal: turn.signal,
+            canElicitForm,
+            elicitForm(message, requestedSchema) {
+              if (!canElicitForm || !activeTurn()) return Promise.resolve({ action: "cancel" });
+              const id = randomUUID();
+              return new Promise((resolve, reject) => {
+                forms.set(id, { turn, resolve, reject });
+                send({ id, method: "elicitation/create", params: { sessionId, mode: "form", message, requestedSchema } });
+              });
+            },
             emitText(chunk) {
               if (!activeTurn() || typeof chunk !== "string" || !chunk) return;
               emitSessionUpdate(sessionId, {
@@ -128,6 +150,8 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
           if (turn.signal.aborted) return { stopReason: "cancelled" };
           throw error;
         } finally {
+          turn.signal.removeEventListener("abort", cancelForms);
+          cancelForms();
           session.turn = null;
         }
       }
@@ -176,6 +200,14 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
       message = JSON.parse(line);
     } catch {
       send({ id: null, error: { code: -32700, message: "Parse error" } });
+      return;
+    }
+    if (message?.jsonrpc === "2.0" && !("method" in message) && "id" in message && ("result" in message || "error" in message)) {
+      const pending = forms.get(message.id);
+      if (!pending) return;
+      forms.delete(message.id);
+      if (message.error) pending.reject(new RpcError(message.error.code, message.error.message));
+      else pending.resolve(message.result);
       return;
     }
     if (message?.jsonrpc !== "2.0" || typeof message.method !== "string") {

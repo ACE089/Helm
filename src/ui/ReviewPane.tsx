@@ -29,7 +29,10 @@ import {
   useCommitGenTasks,
   useCommitFocusRequest,
 } from "../git/commit-gen";
-import { merging } from "../git/merge";
+import { conflicts, merging } from "../git/merge";
+import { publishGitChangedCount } from "../git/changed-count";
+import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
+import { GitPushDialog } from "./GitPushDialog";
 import { RecoveredMergeDrafts } from "./MergeEditor";
 import { MergePanel } from "./MergePanel";
 import { formatDisplayPath } from "../git/path-format";
@@ -90,6 +93,7 @@ import {
   IconFileDiff,
   IconFolderTree,
   IconGitBranch,
+  IconGitBranchPlus,
   IconHistory,
   IconJumpToSource,
   IconList,
@@ -112,6 +116,10 @@ export interface ReviewPaneProps {
 }
 
 type LiveReviewScope = "session" | "all";
+
+type GitDialog =
+  | { kind: "create"; repo?: RepoSummary; name?: string }
+  | { kind: "push"; repo: RepoSummary; commit?: { paths: string[]; message: string } };
 
 const EMPTY_TURNS: TurnRecord[] = [];
 const EMPTY_CHECKPOINTS: Checkpoint[] = [];
@@ -1259,6 +1267,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
+  const [gitDialog, setGitDialog] = useState<GitDialog | null>(null);
+  const [branchMenu, setBranchMenu] = useState<{ repo: RepoSummary; anchor: DOMRect } | null>(null);
   const [onlyChangedRepos, setOnlyChangedRepos] = useState(false);
   /** Narrow mode: files whose inline diff card is expanded (`repoRelPath::path`). */
   const [inlineExpanded, setInlineExpanded] = useState<Record<string, boolean>>({});
@@ -1275,7 +1285,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const [busyAction, setBusyAction] = useState<{
     repo: string;
-    kind: "pull" | "push" | "commit" | "commit_push";
+    kind: "pull" | "commit";
   } | null>(null);
   const busyRepo = busyAction?.repo ?? null;
 
@@ -1357,6 +1367,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const showSessionEdits =
     !isHistoricalTurn && liveScope === "session" && !isSessionLedgerView;
   const isTreeDiffView = isHistoricalTurn || isSessionLedgerView;
+  // Branch / push controls exist only in the live "全部" scope.
+  const liveGitScope = !isTreeDiffView && !showSessionEdits && liveScope === "all";
+  const aiBusy = useApp((s) =>
+    Object.values(s.tabs).some(
+      (t) => t.cwd === tab.cwd && (t.chat.status === "running" || t.chat.status === "starting"),
+    ),
+  );
 
   const handleSelectLiveScope = useCallback(
     (next: LiveReviewScope) => {
@@ -1461,6 +1478,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       if (activeCwdRef.current === targetCwd) {
         setSnapshot(data);
         setSnapshotError(null);
+        publishGitChangedCount(targetCwd, data);
       }
     } catch (err) {
       if (activeCwdRef.current === targetCwd) {
@@ -1525,6 +1543,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setCollapsedUntrackedRepos({});
       setInlineExpanded({});
       setCommitTargetRepo(null);
+      setGitDialog(null);
+      setBranchMenu(null);
       const remembered = tabLastScopeMemory.get(tab.id);
       if (remembered) {
         userChoseScopeRef.current = true;
@@ -1609,6 +1629,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       if (reviewRevealRequest.source === "launcher" || reviewRevealRequest.scopeHint === "all") {
         userChoseScopeRef.current = true;
         setLiveScope("all");
+        // Back from a historical/diff view: drop selection and filters so the
+        // full repo list shows.
+        setSelected(null);
+        setFocused(null);
+        setSearchQuery("");
+        setOnlyChangedRepos(false);
       } else if (reviewRevealRequest.source === "turn") {
         userChoseScopeRef.current = true;
         setLiveScope("session");
@@ -2103,12 +2129,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const runCommit = async (
     repo: RepoSummary,
     checkedPaths: string[],
-    andPush: boolean,
   ) => {
     const message = (commitDrafts[repo.relPath] ?? "").trim();
     if (!tab.cwd || !message || checkedPaths.length === 0 || busyRepo) return;
     cancelCommitGeneration(tab.id, repo.relPath);
-    setBusyAction({ repo: repo.relPath, kind: andPush ? "commit_push" : "commit" });
+    setBusyAction({ repo: repo.relPath, kind: "commit" });
     try {
       const res = await bridge.gitCommit(
         tab.cwd,
@@ -2116,6 +2141,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         message,
         false,
         checkedPaths,
+        repo.detached ? undefined : repo.branch,
       );
       if (!res.ok) {
         showToast(res.message, "error");
@@ -2124,22 +2150,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
       showToast(res.message, "info");
       setCommitDraft(tab.id, repo.relPath, "");
-      setUncheckedByRepo((prev) => {
-        const repoMap = prev[repo.relPath];
-        if (!repoMap) return prev;
-        const nextRepoMap = { ...repoMap };
-        for (const p of checkedPaths) delete nextRepoMap[p];
-        return { ...prev, [repo.relPath]: nextRepoMap };
-      });
-
-      if (andPush) {
-        const pushRes = await bridge.gitSync(tab.cwd, repo.relPath, "push");
-        if (pushRes.ok) {
-          showToast(pushRes.output || "推送成功", "info");
-        } else {
-          showToast(pushRes.output || "推送失败", "error");
-        }
-      }
+      clearCheckedPaths(repo.relPath, checkedPaths);
 
       await refreshGit();
     } catch (err) {
@@ -2149,15 +2160,25 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     }
   };
 
-  const runSync = async (repo: RepoSummary, action: "pull" | "push") => {
+  const clearCheckedPaths = (repoRelPath: string, paths: string[]) => {
+    setUncheckedByRepo((prev) => {
+      const repoMap = prev[repoRelPath];
+      if (!repoMap) return prev;
+      const nextRepoMap = { ...repoMap };
+      for (const p of paths) delete nextRepoMap[p];
+      return { ...prev, [repoRelPath]: nextRepoMap };
+    });
+  };
+
+  const runSync = async (repo: RepoSummary) => {
     if (!tab.cwd || busyRepo) return;
-    setBusyAction({ repo: repo.relPath, kind: action });
+    setBusyAction({ repo: repo.relPath, kind: "pull" });
     try {
-      const res = await bridge.gitSync(tab.cwd, repo.relPath, action);
+      const res = await bridge.gitSync(tab.cwd, repo.relPath, "pull");
       if (res.ok) {
-        showToast(res.output || `${action} 成功`, "info");
+        showToast(res.output || "拉取成功", "info");
       } else {
-        showToast(res.output || `${action} 失败`, "error");
+        showToast(res.output || "拉取失败", "error");
       }
     } catch (err) {
       showToast(formatError(err), "error");
@@ -2166,6 +2187,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       await refreshGit();
     }
   };
+
+  // A branch switch/create mutates refs the list displays; drop stale selection.
+  const afterBranchChanged = useCallback(() => {
+    setSelected(null);
+    setFocused(null);
+    setInlineExpanded({});
+    void refreshGit();
+  }, [refreshGit]);
 
   const showSplitDiff = isWide && selectedTarget !== null;
   const isMultiRepo = repoEntries.length > 1;
@@ -2235,91 +2264,140 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   ) => {
     const isRepoBusy = busyRepo === repo.relPath;
     const isPullingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "pull";
-    const isPushingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "push";
     const branchLabel = repo.detached ? `detached@${repo.branch}` : repo.branch;
 
+    const upstreamBranch = repo.upstream?.includes("/")
+      ? repo.upstream.slice(repo.upstream.indexOf("/") + 1)
+      : repo.upstream;
+    const showUpstreamAlias = Boolean(
+      repo.upstream && upstreamBranch && upstreamBranch !== repo.branch,
+    );
+    const branchTitle =
+      `分支 ${branchLabel}` +
+      (repo.upstream ? ` · 上游 ${repo.upstream}` : "") +
+      (repo.ahead > 0 || repo.behind > 0 ? ` · ↑${repo.ahead} ↓${repo.behind}` : "");
+
+    const chips = !isTreeDiffView && merging(repo) ? (
+      <span
+        className={`shrink-0 rounded-full px-1.5 py-px text-ui-xs font-medium leading-[1.3] ${
+          conflicts(repo).length > 0 ? "bg-warn-soft text-warn" : "bg-ok-soft text-ok"
+        }`}
+      >
+        {conflicts(repo).length > 0 ? "合并中" : "待提交"}
+      </span>
+    ) : allFiles.length > 0 ? (
+      <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-mono text-ui-xs font-medium leading-[1.3] tabular-nums text-blue">
+        {allFiles.length}
+      </span>
+    ) : (
+      <span className="shrink-0 font-mono text-ui-xs text-subtle">clean</span>
+    );
+
+    const branchDisabled = merging(repo) || isRepoBusy;
+
     return (
-      <div className="flex items-center justify-between gap-1.5 px-2.5 py-2">
-        <button
-          type="button"
-          onClick={
-            collapsible
-              ? () => {
-                  if (isCollapsed && allFiles.length > 0) setCommitTargetRepo(repo.relPath);
-                  toggleRepoCollapse(repo.relPath);
-                }
-              : undefined
-          }
-          aria-expanded={collapsible ? !isCollapsed : undefined}
-          className={`flex min-w-0 flex-1 items-start gap-1.5 text-left ${
-            collapsible ? "cursor-pointer" : "cursor-default"
-          }`}
-        >
-          {collapsible && (
-            <span className="mt-[3px] shrink-0 text-muted">
-              <IconChevronRight
-                size={13}
-                className={`transition-transform duration-150 ${isCollapsed ? "" : "rotate-90"}`}
-              />
-            </span>
-          )}
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-1.5">
+      <div className="flex items-start justify-between gap-1.5 px-2.5 py-2">
+        <div className="min-w-0 flex-1">
+          {collapsible ? (
+            <button
+              type="button"
+              onClick={() => {
+                if (isCollapsed && allFiles.length > 0) setCommitTargetRepo(repo.relPath);
+                toggleRepoCollapse(repo.relPath);
+              }}
+              aria-expanded={!isCollapsed}
+              aria-label={`${isCollapsed ? "展开" : "折叠"} ${repo.name}`}
+              title={repo.name}
+              className="-mx-1 flex w-[calc(100%+8px)] items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-hover"
+            >
+              <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted">
+                <IconChevronRight
+                  size={13}
+                  className={`transition-transform duration-150 ${isCollapsed ? "" : "rotate-90"}`}
+                />
+              </span>
               <span className="truncate text-ui font-semibold text-ink-strong">{repo.name}</span>
-              {allFiles.length > 0 ? (
-                <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-mono text-ui-xs font-medium leading-[1.3] tabular-nums text-blue">
-                  {allFiles.length}
-                </span>
-              ) : (
-                <span className="shrink-0 font-mono text-ui-xs text-subtle">clean</span>
-              )}
+              {chips}
+            </button>
+          ) : (
+            <div className="flex items-center gap-1.5 px-1 py-0.5">
+              <span className="truncate text-ui font-semibold text-ink-strong">{repo.name}</span>
+              {chips}
             </div>
-            <div
-              title={branchLabel}
-              className="mt-0.5 flex items-center gap-1 font-mono text-ui-xs text-muted"
+          )}
+          {liveGitScope ? (
+            <button
+              type="button"
+              disabled={branchDisabled}
+              onClick={(event) =>
+                setBranchMenu({ repo, anchor: event.currentTarget.getBoundingClientRect() })
+              }
+              title={
+                merging(repo)
+                  ? `${branchTitle} · 合并进行中，暂不能切换分支`
+                  : branchTitle
+              }
+              aria-label={`${repo.name} 分支 ${branchLabel}，点击管理分支`}
+              className={`mt-0.5 flex max-w-full items-center gap-1 rounded-md px-1 py-0.5 text-left font-mono text-ui-xs text-muted transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-50 ${
+                collapsible ? "ml-[22px]" : ""
+              }`}
             >
               <IconGitBranch size={10} className="shrink-0 text-subtle" />
               <span className="truncate">{branchLabel}</span>
-            </div>
-          </div>
-        </button>
-
-        {!isTreeDiffView && !merging(repo) && (
-          <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              disabled={isRepoBusy}
-              aria-busy={isPullingRepo}
-              onClick={() => void runSync(repo, "pull")}
-              title="拉取远程更新（优先快进，分叉时合并并自动暂存本地修改）"
-              aria-label={`拉取 ${repo.name}`}
-              className={syncButtonClass}
-            >
-              {isPullingRepo ? (
-                <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
-              ) : (
-                <IconCloudDownload size={12.5} />
-              )}
-              <span>拉取</span>
-              {repo.behind > 0 && (
-                <span className="font-mono text-ui-xs tabular-nums text-warn">↓{repo.behind}</span>
+              <IconChevronDown size={10} className="shrink-0 text-subtle" />
+              {showUpstreamAlias && (
+                <span className="max-w-[45%] truncate text-subtle">→ {repo.upstream}</span>
               )}
             </button>
+          ) : (
+            <div
+              title={branchTitle}
+              className={`mt-0.5 flex items-center gap-1 px-1 font-mono text-ui-xs text-muted ${
+                collapsible ? "ml-[22px]" : ""
+              }`}
+            >
+              <IconGitBranch size={10} className="shrink-0 text-subtle" />
+              <span className="truncate">{branchLabel}</span>
+              {showUpstreamAlias && (
+                <span className="max-w-[45%] truncate text-subtle">→ {repo.upstream}</span>
+              )}
+            </div>
+          )}
+        </div>
+
+        {liveGitScope && !merging(repo) && (
+          <div className="flex shrink-0 items-center gap-0.5">
+            {repo.upstream && (
+              <button
+                type="button"
+                disabled={isRepoBusy}
+                aria-busy={isPullingRepo}
+                onClick={() => void runSync(repo)}
+                title="拉取远程更新（优先快进，分叉时合并并自动暂存本地修改）"
+                aria-label={`拉取 ${repo.name}`}
+                className={syncButtonClass}
+              >
+                {isPullingRepo ? (
+                  <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
+                ) : (
+                  <IconCloudDownload size={12.5} />
+                )}
+                <span className="@max-[340px]:hidden">拉取</span>
+                {repo.behind > 0 && (
+                  <span className="font-mono text-ui-xs tabular-nums text-warn">↓{repo.behind}</span>
+                )}
+              </button>
+            )}
             <button
               type="button"
-              disabled={isRepoBusy}
-              aria-busy={isPushingRepo}
-              onClick={() => void runSync(repo, "push")}
-              title="推送到远程 (git push)"
-              aria-label={`推送 ${repo.name}`}
+              disabled={isRepoBusy || repo.detached}
+              onClick={() => setGitDialog({ kind: "push", repo })}
+              title={repo.detached ? "HEAD 处于分离状态，无法推送" : "推送到远程分支"}
+              aria-label={`${repo.upstream ? "推送" : "发布"} ${repo.name}`}
               className={syncButtonClass}
             >
-              {isPushingRepo ? (
-                <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
-              ) : (
-                <IconCloudUpload size={12.5} />
-              )}
-              <span>推送</span>
+              <IconCloudUpload size={12.5} />
+              <span className="@max-[340px]:hidden">{repo.upstream ? "推送" : "发布"}</span>
               {repo.ahead > 0 && (
                 <span className="font-mono text-ui-xs tabular-nums text-ok">↑{repo.ahead}</span>
               )}
@@ -2489,8 +2567,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const commitMsg = commitDrafts[repo.relPath] ?? "";
     const isRepoBusy = busyRepo === repo.relPath;
     const isCommittingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "commit";
-    const isCommitPushingRepo =
-      busyAction?.repo === repo.relPath && busyAction.kind === "commit_push";
     const genTask = commitGenTasks[repo.relPath];
     const isGeneratingRepo = genTask !== undefined;
     const genRetrying = (genTask?.retries ?? 0) > 0;
@@ -2580,7 +2656,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               if (isImeComposing(e)) return;
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
-                void runCommit(repo, checkedPaths, false);
+                void runCommit(repo, checkedPaths);
               }
             }}
             aria-label={`${repo.name} 提交信息`}
@@ -2633,21 +2709,24 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
-              disabled={commitDisabled}
-              aria-busy={isCommitPushingRepo}
-              onClick={() => void runCommit(repo, checkedPaths, true)}
+              disabled={commitDisabled || repo.detached}
+              title={repo.detached ? "HEAD 处于分离状态，无法推送" : undefined}
+              onClick={() =>
+                setGitDialog({
+                  kind: "push",
+                  repo,
+                  commit: { paths: checkedPaths, message: commitMsg },
+                })
+              }
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-default bg-surface-2 px-2.5 text-ui-sm font-medium text-ink-strong transition-colors hover:bg-hover disabled:opacity-50"
             >
-              {isCommitPushingRepo && (
-                <span className="spinner !h-2.5 !w-2.5" aria-hidden="true" />
-              )}
               <span>提交并推送</span>
             </button>
             <button
               type="button"
               disabled={commitDisabled}
               aria-busy={isCommittingRepo}
-              onClick={() => void runCommit(repo, checkedPaths, false)}
+              onClick={() => void runCommit(repo, checkedPaths)}
               className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-ui-sm font-medium text-accent-ink transition-colors hover:opacity-90 disabled:bg-surface disabled:text-subtle disabled:shadow-[inset_0_0_0_1px_var(--line)] disabled:opacity-100 disabled:hover:opacity-100"
             >
               {isCommittingRepo && (
@@ -2835,7 +2914,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       </div>
 
       {/* Docked CommitBox (live working-tree views only) */}
-      {!isTreeDiffView && renderCommitBox()}
+      {liveGitScope && renderCommitBox()}
     </div>
   );
 
@@ -3048,6 +3127,18 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         </div>
 
         <div className="flex shrink-0 items-center gap-0.5">
+          {liveGitScope && (snapshot?.repos.length ?? 0) > 0 && (
+            <button
+              type="button"
+              disabled={Boolean(busyRepo)}
+              onClick={() => setGitDialog({ kind: "create" })}
+              title="新建分支"
+              aria-label="新建分支"
+              className={iconButtonClass(false)}
+            >
+              <IconGitBranchPlus size={15} />
+            </button>
+          )}
           {showRepoSearch && (
             <button
               type="button"
@@ -3215,6 +3306,57 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         />
       ) : (
         renderGitTree()
+      )}
+
+      {/* Git branch / push dialogs live at the pane root so they also work from
+          the flat files view and standalone diff view. */}
+      {liveGitScope && branchMenu && tab.cwd && (
+        <GitBranchMenu
+          cwd={tab.cwd}
+          repo={branchMenu.repo}
+          anchor={branchMenu.anchor}
+          aiBusy={aiBusy}
+          onClose={() => setBranchMenu(null)}
+          onSwitched={() => {
+            setBranchMenu(null);
+            afterBranchChanged();
+          }}
+          onRequestCreate={(name) => {
+            setBranchMenu(null);
+            setGitDialog({ kind: "create", repo: branchMenu.repo, name });
+          }}
+        />
+      )}
+
+      {liveGitScope && gitDialog?.kind === "create" && tab.cwd && (
+        <GitCreateBranchDialog
+          cwd={tab.cwd}
+          repos={snapshot?.repos ?? []}
+          initialRepo={gitDialog.repo}
+          initialName={gitDialog.name}
+          aiBusy={aiBusy}
+          onClose={() => setGitDialog(null)}
+          onChanged={afterBranchChanged}
+        />
+      )}
+
+      {liveGitScope && gitDialog?.kind === "push" && tab.cwd && (
+        <GitPushDialog
+          cwd={tab.cwd}
+          repo={gitDialog.repo}
+          commit={gitDialog.commit}
+          onClose={() => setGitDialog(null)}
+          onCommitted={
+            gitDialog.commit
+              ? () => {
+                  const { paths } = gitDialog.commit!;
+                  setCommitDraft(tab.id, gitDialog.repo.relPath, "");
+                  clearCheckedPaths(gitDialog.repo.relPath, paths);
+                }
+              : undefined
+          }
+          onDone={() => void refreshGit()}
+        />
       )}
     </div>
   );

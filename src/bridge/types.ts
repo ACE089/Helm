@@ -66,6 +66,7 @@ export interface StartSessionArgs {
   forkSession?: boolean;
   noSessionPersistence?: boolean;
   disableTools?: boolean;
+  allowQuestions?: boolean;
   forwardSubagentText?: boolean;
   promptSuggestions?: boolean;
   disableSlashCommands?: boolean;
@@ -135,11 +136,32 @@ export interface PermissionRequestEvent {
   agentId?: string | null;
 }
 
+export type QuestionValue = string | string[] | number | boolean;
+export type QuestionResponse = { action: "accept"; content: Record<string, QuestionValue> } | { action: "decline" | "cancel" };
+export interface QuestionField {
+  id: string;
+  question: string;
+  description?: string;
+  options: { label: string; value: string; description?: string }[];
+  type: "string" | "array" | "integer" | "number" | "boolean";
+  required: boolean;
+  isOther?: boolean;
+  isSecret?: boolean;
+  default?: QuestionValue;
+  minLength?: number;
+  maxLength?: number;
+  minItems?: number;
+  maxItems?: number;
+  minimum?: number;
+  maximum?: number;
+}
+
 export type SessionEvent =
   | { kind: "acp_ready"; sessionId: string; loaded: boolean; agentName: string | null; agentVersion: string | null; configOptions: AcpConfigOption[]; supportsImages: boolean }
   | { kind: "acp_update"; update: unknown }
   | { kind: "acp_config"; configOptions: AcpConfigOption[] }
   | { kind: "acp_permission"; requestId: string; toolCall: unknown; options: unknown }
+  | { kind: "acp_question"; requestId: string; message: string; questions: QuestionField[] }
   | { kind: "acp_turn_end"; stopReason: string; usage: unknown | null }
   | { kind: "acp_error"; during: "start" | "prompt" | "config"; code: number | null; message: string; authRequired: boolean }
   | { kind: "cli"; value: Record<string, unknown> }
@@ -282,6 +304,34 @@ export interface HarnessUpdateResult {
   previousVersion: string | null;
   newVersion: string | null;
   message: string | null;
+  canFallbackDirect?: boolean;
+  canRetryWithoutTimeout?: boolean;
+}
+
+export interface HarnessUpdateProgress {
+  id: BuiltinHarnessId;
+  detail: string;
+}
+
+export interface HarnessRunUpdateOptions {
+  targetVersion?: string | null;
+  bypassGuard?: boolean;
+  noTimeout?: boolean;
+}
+
+export interface UsagePricingEntry {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface UsagePricingCatalog {
+  asOf: string;
+  checkedAtMs: number;
+  fromCache: boolean;
+  refreshed: boolean;
+  models: Record<string, UsagePricingEntry>;
 }
 
 export interface HarnessChangelog {
@@ -358,6 +408,7 @@ export interface WorkspaceFileContent {
   mediaType: string | null;   // MIME for png/jpeg/gif/webp/svg
   imageData: string | null;   // base64 for raster images <= 5 MB
   language: string | null;    // hint e.g. "typescript", "tsx", "rust", "json", "markdown", etc.
+  stamp?: string | null;      // lightweight metadata stamp (mtime + size + inode) for change detection
 }
 
 export type ProviderRoute = "residential" | "direct";
@@ -419,6 +470,7 @@ export interface ProviderState {
   appliedAtMs: number | null;
   changes: FileChange[];
   drift: string[];
+  settingsFingerprint?: string;
 }
 
 export interface ProviderPreview {
@@ -548,6 +600,35 @@ export interface GitCommitResult {
 export interface GitSyncResult {
   ok: boolean;
   output: string;
+}
+
+export interface GitBranchInfo extends WorktreeRepoInfo {
+  remotes: string[];
+  pushRemote: string | null;
+  occupied: string[];
+  upstream: string | null;
+  defaultBranches: string[];
+}
+
+export interface GitCreatePlan {
+  branch: string;
+  baseRef: string;
+  checkout: boolean;
+}
+
+export interface GitPushTarget {
+  branch: string;
+  remote: string;
+  target: string;
+  track: boolean;
+}
+
+export interface GitPushPreview {
+  exists: boolean;
+  count: number;
+  commits: { hash: string; subject: string }[];
+  behind: number;
+  head: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -741,6 +822,7 @@ export interface Bridge {
   acpPrompt(tabId: string, text: string, images: ImagePayload[], routerMode?: RouterMode): Promise<void>;
   acpSteer(tabId: string, text: string, images: ImagePayload[]): Promise<void>;
   acpRespondPermission(tabId: string, requestId: string, optionId: string | null): Promise<void>;
+  acpAnswerForm(tabId: string, requestId: string, response: QuestionResponse): Promise<void>;
   codexAnswer(tabId: string, requestId: string, answers: Record<string, string> | null, followUp: boolean): Promise<void>;
   acpSetConfig(tabId: string, configId: string, value: string): Promise<void>;
   acpCancel(tabId: string): Promise<void>;
@@ -752,9 +834,11 @@ export interface Bridge {
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;
   usageHistory(): Promise<UsageHistory>;
+  usagePricingCatalog?(force?: boolean): Promise<UsagePricingCatalog>;
   pluginUsageHistory(id: PluginId): Promise<{ at: number; tokens: number }[]>;
   harnessCheckUpdates(harnesses?: BuiltinHarnessId[]): Promise<HarnessUpdateCheck[]>;
-  harnessRunUpdate(harness: BuiltinHarnessId): Promise<HarnessUpdateResult>;
+  harnessRunUpdate(harness: BuiltinHarnessId, options?: HarnessRunUpdateOptions): Promise<HarnessUpdateResult>;
+  onHarnessUpdateProgress?(handler: (event: HarnessUpdateProgress) => void): Promise<() => void>;
   harnessChangelog(harness: BuiltinHarnessId, targetVersion?: string | null): Promise<HarnessChangelog>;
   acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
   listSubagents?(harness: string, sessionId: string, cwd: string, tabId?: string): Promise<SubagentSummary[]>;
@@ -801,6 +885,8 @@ export interface Bridge {
     opts?: SearchWorkspaceSymbolOpts,
   ): Promise<WorkspaceSymbolMatch[]>;
   readWorkspaceFile(cwd: string, relPath: string): Promise<WorkspaceFileContent>;
+  workspaceFileStamps?(cwd: string, relPaths: string[]): Promise<(string | null)[]>;
+  revealInFinder?(cwd: string, relPath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
   pickFiles(): Promise<string[]>;
@@ -826,10 +912,18 @@ export interface Bridge {
     message: string,
     stageAllIfEmpty?: boolean,
     files?: string[],
+    expectedBranch?: string,
   ): Promise<GitCommitResult>;
   gitIndexStamps(cwd: string, repos: string[]): Promise<string[]>;
   gitMerge(cwd: string, repoRelPath: string, request: MergeRequest): Promise<MergeConflict | null>;
   gitSync(cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push"): Promise<GitSyncResult>;
+  gitBranches(cwd: string, repoRelPath: string): Promise<GitBranchInfo>;
+  gitPrepareBranch(cwd: string, repoRelPath: string, plan: GitCreatePlan): Promise<string>;
+  gitCreateBranch(cwd: string, repoRelPath: string, plan: GitCreatePlan, oid: string): Promise<void>;
+  gitSwitchBranch(cwd: string, repoRelPath: string, refName: string): Promise<void>;
+  gitPushPreview(cwd: string, repoRelPath: string, target: GitPushTarget): Promise<GitPushPreview>;
+  gitPushTarget(cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string): Promise<GitSyncResult>;
+  gitChangedCount(cwd: string): Promise<number>;
   /**
    * Capture every repo's working tree as tree objects. `targetTree: null` in the calls below means
    * "capture the working tree now".

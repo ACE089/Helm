@@ -5,6 +5,7 @@ import { IconAlertCircle } from "./Icons";
 export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
   const guardEnabled = useApp((state) => state.guardEnabled === true);
   const checkAuth = useApp((state) => state.checkAuth);
+  const refreshProvider = useApp((state) => state.refreshProvider);
   const { openProvider } = useApp.getState();
 
   if (custom) {
@@ -42,7 +43,10 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
       <div className="flex shrink-0 gap-2">
         <button
           type="button"
-          onClick={() => void checkAuth(tab.cwd)}
+          onClick={() => {
+            void checkAuth(tab.cwd);
+            void refreshProvider();
+          }}
           className="whitespace-nowrap rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
         >
           重新检查

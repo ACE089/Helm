@@ -8,6 +8,50 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+test("form requests route replies, cancel and unsupported capability", { timeout: 5000 }, async (t) => {
+  const sdk = new URL("sdk.mjs", import.meta.url).href;
+  const script = `
+    import { serve } from ${JSON.stringify(sdk)};
+    serve({ agentInfo: { name: "test", version: "1" }, async onPrompt({ text, canElicitForm, elicitForm, emitText }) {
+      const result = await elicitForm("Choose", { type: "object", properties: { flag: { type: "boolean" } } });
+      emitText(JSON.stringify({ canElicitForm, action: result.action }));
+    } });
+  `;
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["pipe", "pipe", "inherit"] });
+  const closed = once(child, "close");
+  t.after(async () => { child.stdin.end(); await closed; });
+  const queued = [];
+  let wake;
+  createInterface({ input: child.stdout }).on("line", line => { queued.push(JSON.parse(line)); wake?.(); wake = undefined; });
+  async function next() {
+    while (!queued.length) await new Promise(resolve => { wake = resolve; });
+    return queued.shift();
+  }
+  const send = message => child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
+  send({ id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: { elicitation: { form: {} } } } });
+  assert.equal((await next()).id, 1);
+  send({ id: 2, method: "session/new", params: { cwd: "/path/to/workspace" } });
+  const sessionId = (await next()).result.sessionId;
+  const prompt = id => send({ id, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "go" }] } });
+  prompt(3);
+  const form = await next();
+  assert.equal(form.method, "elicitation/create");
+  send({ id: form.id, result: { action: "accept", content: { flag: false } } });
+  assert.match((await next()).params.update.content.text, /"action":"accept"/);
+  assert.equal((await next()).result.stopReason, "end_turn");
+  prompt(4);
+  const cancelled = await next();
+  send({ method: "session/cancel", params: { sessionId } });
+  assert.equal((await next()).params.requestId, cancelled.id);
+  assert.equal((await next()).result.stopReason, "cancelled");
+  send({ id: cancelled.id, result: { action: "cancel" } });
+  send({ id: 5, method: "initialize", params: { protocolVersion: 1 } });
+  assert.equal((await next()).id, 5);
+  prompt(6);
+  assert.match((await next()).params.update.content.text, /"canElicitForm":false/);
+  assert.equal((await next()).result.stopReason, "end_turn");
+});
+
 test("starts from the manifest, streams CLI output, and cancels a turn", { timeout: 5000 }, async (t) => {
   const root = new URL("./", import.meta.url);
   const manifest = JSON.parse(await readFile(new URL("manifest.json", root), "utf8"));

@@ -12,6 +12,7 @@ import { isImeComposing } from "./ime";
 export interface EffortParticleOption {
   value: string;
   label: string;
+  headerLabel?: string;
   description?: string;
 }
 
@@ -31,8 +32,8 @@ export interface EffortParticleSliderProps {
   className?: string;
 }
 
-export const EFFORT_TRACK_HEIGHT = 32;
-export const EFFORT_THUMB_SIZE = 26;
+export const EFFORT_TRACK_HEIGHT = 24;
+export const EFFORT_THUMB_SIZE = 20;
 export const EFFORT_TRACK_INSET = EFFORT_TRACK_HEIGHT / 2;
 
 export function clampStopIndex(index: number, count: number): number {
@@ -520,6 +521,7 @@ export function EffortParticleSlider({
         rectLeft: rect.left,
         rectWidth: rect.width,
         optionCount,
+        trackInset: EFFORT_TRACK_INSET,
       });
     },
     [displayIndex, optionCount],
@@ -595,18 +597,6 @@ export function EffortParticleSlider({
       ? "linear-gradient(90deg, #1d4ed8 0%, #3b4fe4 35%, #6366f1 65%, #a855f7 100%)"
       : "linear-gradient(90deg, #1d4ed8 0%, #3b4fe4 38%, #6366f1 68%, #9333ea 100%)";
 
-  const titleStyle = isLowBaseline
-    ? undefined
-    : {
-        backgroundImage: "linear-gradient(125deg, #2563eb 0%, #6366f1 48%, #a855f7 100%)",
-        WebkitBackgroundClip: "text",
-        backgroundClip: "text",
-        color: "transparent",
-        filter: energy >= 0.72
-          ? `drop-shadow(0 0 8px rgb(139 92 246 / ${(0.18 + energy * 0.16).toFixed(2)}))`
-          : undefined,
-      };
-
   const boltColorClass = fastActive
     ? "text-[#8b5cf6]"
     : "text-muted";
@@ -618,12 +608,12 @@ export function EffortParticleSlider({
 
   return (
     <div
-      className={`flex flex-col gap-2.5 ${className ?? ""}`}
+      className={`flex flex-col gap-1 ${className ?? ""}`}
       data-effort-energy={energy.toFixed(2)}
       data-reduced-motion={reducedMotion ? "true" : "false"}
     >
-      {/* Header Row: Optional Fast Toggle | Glowing Active Label (+ Clickable Model Selector) | Reset */}
-      <div className="grid grid-cols-[26px_1fr_26px] items-center gap-1 px-0.5">
+      {/* Header Row: Optional Fast Toggle | Active Label (+ Clickable Model Selector) | Reset */}
+      <div className="grid grid-cols-[26px_minmax(0,1fr)_26px] items-center gap-1 px-0.5">
         {showFastToggle ? (
           <button
             type="button"
@@ -647,18 +637,13 @@ export function EffortParticleSlider({
             onClick={onSubtitleClick}
             title="点击切换模型"
             aria-label={subtitle ? `切换模型（当前 ${subtitle}）` : "切换模型"}
-            className="mx-auto flex max-w-full min-w-0 flex-col items-center rounded-[10px] px-3 py-1 text-center transition-colors hover:bg-hover active:bg-active/70"
+            className="mx-auto flex max-w-full min-w-0 flex-col items-center rounded-[10px] px-2 py-0.5 text-center transition-colors hover:bg-hover active:bg-active/70"
           >
-            <span
-              className={`max-w-full truncate text-[15.5px] font-semibold leading-tight tracking-tight ${
-                isLowBaseline ? "text-ink" : ""
-              }`}
-              style={titleStyle}
-            >
-              {activeOption?.label ?? value}
+            <span className="max-w-full truncate text-[14px] font-medium leading-tight text-ink">
+              {activeOption?.headerLabel ?? activeOption?.label ?? value}
             </span>
             {subtitle && (
-              <span className="mt-0.5 inline-flex max-w-full items-center gap-0.5 text-[11.5px] font-medium leading-tight text-muted">
+              <span className="inline-flex max-w-full items-center gap-0.5 text-ui leading-tight text-muted">
                 <span className="truncate">{subtitle}</span>
                 <svg
                   width={11}
@@ -679,16 +664,11 @@ export function EffortParticleSlider({
           </button>
         ) : (
           <div className="flex min-w-0 flex-col items-center py-0.5 text-center">
-            <span
-              className={`max-w-full truncate text-[15.5px] font-semibold leading-tight tracking-tight ${
-                isLowBaseline ? "text-ink" : ""
-              }`}
-              style={titleStyle}
-            >
-              {activeOption?.label ?? value}
+            <span className="max-w-full truncate text-[14px] font-medium leading-tight text-ink">
+              {activeOption?.headerLabel ?? activeOption?.label ?? value}
             </span>
             {subtitle && (
-              <span className="mt-0.5 max-w-full truncate text-[11.5px] font-medium leading-tight text-muted">
+              <span className="max-w-full truncate text-ui leading-tight text-muted">
                 {subtitle}
               </span>
             )}
@@ -727,10 +707,11 @@ export function EffortParticleSlider({
         onPointerUp={handlePointerUp}
         onPointerCancel={handlePointerCancel}
         onKeyDown={handleKeyDown}
-        className={`group/track relative h-8 w-full select-none rounded-full outline-none touch-none ${
+        className={`group/track relative w-full select-none rounded-full outline-none touch-none ${
           disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer"
         } focus-visible:ring-2 focus-visible:ring-[#6366f1]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface-elevated)]`}
         style={{
+          height: EFFORT_TRACK_HEIGHT,
           background: "color-mix(in srgb, var(--ink) 7%, var(--surface))",
           boxShadow: "inset 0 1px 2px rgb(0 0 0 / 0.11), inset 0 0 0 1px var(--line-strong)",
         }}
@@ -781,13 +762,15 @@ export function EffortParticleSlider({
         {/* Glowing White Thumb */}
         <span
           aria-hidden="true"
-          className={`pointer-events-none absolute top-1/2 h-[26px] w-[26px] -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-1 ring-black/10 ${
+          className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-1 ring-black/10 ${
             dragIndex !== null
               ? "scale-[1.06]"
               : "transition-[left,transform,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover/track:scale-[1.03]"
           }`}
           style={{
             left: `calc(${EFFORT_TRACK_INSET}px + (100% - ${EFFORT_TRACK_HEIGHT}px) * ${activeRatio})`,
+            height: EFFORT_THUMB_SIZE,
+            width: EFFORT_THUMB_SIZE,
             boxShadow: thumbShadow,
           }}
         />
@@ -808,9 +791,9 @@ export function EffortParticleSlider({
               disabled={disabled}
               title={option.description ?? option.label}
               onClick={() => commitIndex(idx)}
-              className={`min-w-[28px] rounded-md px-1 py-0.5 text-center text-[11px] leading-tight transition-colors ${
+              className={`min-w-[28px] rounded-md px-1 py-0.5 text-center text-ui-sm leading-tight transition-colors ${
                 active
-                  ? "font-semibold text-ink"
+                  ? "font-medium text-ink"
                   : "text-muted hover:bg-hover hover:text-ink"
               }`}
             >

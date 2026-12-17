@@ -2,18 +2,19 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::Value;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
 use crate::commands::{
-    acp_launch, claude_mode, cli_working_dir, prepare_claude, version_in_output, AppState,
-    ClaudeLaunch, CommandError,
+    acp_launch, claude_mode, cli_working_dir, local_claude_launch, prepare_claude,
+    version_in_output, AppState, ClaudeLaunch, CommandError,
 };
 use crate::harness::{self, AcpLaunch};
 
@@ -25,11 +26,17 @@ const CLAUDE_CHANGELOG_TIMEOUT_SECS: u64 = 12;
 const GITHUB_CHANGELOG_TIMEOUT_SECS: u64 = 12;
 const ANTIGRAVITY_CHANGELOG_TIMEOUT_SECS: u64 = 15;
 const UPDATE_TIMEOUT: Duration = Duration::from_secs(600);
+const NETWORK_PROBE_TIMEOUT_SECS: u64 = 8;
+const PROGRESS_THROTTLE: Duration = Duration::from_millis(150);
+const MAX_CAPTURE_BYTES: usize = 256 * 1024;
+const MAX_PROGRESS_CHARS: usize = 120;
 const ANTIGRAVITY_LOCK_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_ERROR_CHARS: usize = 300;
 const MAX_CHANGELOG_CHARS: usize = 3500;
 
-const CLAUDE_GCS_LATEST_URL: &str = "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/latest";
+const CLAUDE_OFFICIAL_BASE_URL: &str = "https://downloads.claude.ai/claude-code-releases";
+const CLAUDE_GCS_BASE_URL: &str =
+    "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 const CLAUDE_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@anthropic-ai/claude-code/latest";
 const CLAUDE_CHANGELOG_RAW_URL: &str =
     "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md";
@@ -73,6 +80,17 @@ pub struct HarnessUpdateResult {
     pub previous_version: Option<String>,
     pub new_version: Option<String>,
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_fallback_direct: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub can_retry_without_timeout: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HarnessUpdateProgress {
+    pub id: String,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -224,19 +242,36 @@ pub async fn harness_check_updates(
 
 #[tauri::command]
 pub async fn harness_run_update(
+    app: AppHandle,
     state: State<'_, AppState>,
     harness: String,
+    target_version: Option<String>,
+    bypass_guard: Option<bool>,
+    no_timeout: Option<bool>,
 ) -> Result<HarnessUpdateResult, CommandError> {
     let meta =
         harness_meta(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let _guard = UpdateGuard::acquire(&state.updating_harnesses, meta.id)?;
+    let target = target_version
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty());
+    let disable_timeout = no_timeout.unwrap_or(false);
 
     let result = match meta.id {
-        "claude" => update_claude(&state).await,
-        "codex" => update_codex(&state).await,
-        "antigravity" => update_antigravity(&state).await,
-        "pi" => update_pi(&state).await,
-        "opencode" => update_opencode(&state).await,
+        "claude" => {
+            update_claude_with_options(
+                &state,
+                target.as_deref(),
+                bypass_guard.unwrap_or(false),
+                disable_timeout,
+                Some(&app),
+            )
+            .await
+        }
+        "codex" => update_codex(&state, disable_timeout, Some(&app)).await,
+        "antigravity" => update_antigravity(&state, disable_timeout, Some(&app)).await,
+        "pi" => update_pi(&state, disable_timeout, Some(&app)).await,
+        "opencode" => update_opencode(&state, disable_timeout, Some(&app)).await,
         _ => unreachable!(),
     };
     Ok(result)
@@ -452,18 +487,46 @@ async fn read_acp_version(bin: &Path, env: &HashMap<String, String>) -> Option<S
     version_in_output(&text).filter(|ver| parse_version(ver).is_some())
 }
 
-async fn fetch_claude_latest(env: &HashMap<String, String>) -> Result<String, String> {
-    match curl_get(CLAUDE_GCS_LATEST_URL, env, CHECK_CURL_TIMEOUT_SECS, &[]).await {
-        Ok(body) => {
-            if let Some(ver) = normalize_version_display(&body) {
-                return Ok(ver);
-            }
-            fetch_npm_latest(CLAUDE_NPM_LATEST_URL, env).await
-        }
-        Err(primary_err) => fetch_npm_latest(CLAUDE_NPM_LATEST_URL, env)
-            .await
-            .map_err(|_| primary_err),
+fn read_claude_update_channel_from(settings_path: &Path) -> &'static str {
+    let Ok(bytes) = std::fs::read(settings_path) else {
+        return "latest";
+    };
+    let Ok(val) = serde_json::from_slice::<Value>(&bytes) else {
+        return "latest";
+    };
+    match val.get("autoUpdatesChannel").and_then(Value::as_str) {
+        Some("stable") => "stable",
+        _ => "latest",
     }
+}
+
+fn claude_update_channel() -> &'static str {
+    read_claude_update_channel_from(&crate::claude_root().join("settings.json"))
+}
+
+async fn fetch_claude_latest(env: &HashMap<String, String>) -> Result<String, String> {
+    let channel = claude_update_channel();
+    let official_url = format!("{CLAUDE_OFFICIAL_BASE_URL}/{channel}");
+    let gcs_url = format!("{CLAUDE_GCS_BASE_URL}/{channel}");
+
+    let mut first_err: Option<String> = None;
+    for url in [&official_url, &gcs_url] {
+        match curl_get(url, env, CHECK_CURL_TIMEOUT_SECS, &[]).await {
+            Ok(body) => {
+                if let Some(ver) = normalize_version_display(&body) {
+                    return Ok(ver);
+                }
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    fetch_npm_latest(CLAUDE_NPM_LATEST_URL, env)
+        .await
+        .map_err(|npm_err| first_err.unwrap_or(npm_err))
 }
 
 async fn fetch_npm_latest(url: &str, env: &HashMap<String, String>) -> Result<String, String> {
@@ -540,67 +603,468 @@ async fn curl_get(
     }
 }
 
-async fn update_claude(state: &AppState) -> HarnessUpdateResult {
-    let launch = match prepare_claude_launch(state).await {
-        Ok(launch) => launch,
-        Err(err) if err.code == "claude_not_found" || err.code == "claude_initializing" => {
-            return failed_update_result("claude", None, &err.message);
+fn emit_progress(app: Option<&AppHandle>, id: &str, detail: &str) {
+    let Some(app) = app else { return };
+    let cleaned = sanitize_progress_line(detail);
+    if cleaned.is_empty() {
+        return;
+    }
+    let _ = app.emit(
+        "harness-update-progress",
+        HarnessUpdateProgress {
+            id: id.to_string(),
+            detail: cleaned,
+        },
+    );
+}
+
+fn sanitize_progress_line(raw: &str) -> String {
+    let stripped = strip_ansi(raw);
+    let trimmed = stripped
+        .trim()
+        .trim_start_matches(|ch: char| {
+            matches!(
+                ch,
+                '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | '◐' | '◓' | '◑' | '◒' | '·' | '•' | '✔' | '✓'
+            ) || ch.is_whitespace()
+        })
+        .trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let single_line: String = trimmed
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ' || *ch == '\t')
+        .collect();
+    truncate_chars(single_line.trim(), MAX_PROGRESS_CHARS)
+}
+
+fn is_native_claude_bin(bin: &Path) -> bool {
+    let resolved = std::fs::canonicalize(bin).unwrap_or_else(|_| bin.to_path_buf());
+    let resolved_str = resolved.to_string_lossy();
+    if resolved_str.contains("node_modules") {
+        return false;
+    }
+    if resolved_str.contains("/claude/versions/") || resolved_str.contains("\\claude\\versions\\") {
+        return true;
+    }
+    let bin_str = bin.to_string_lossy();
+    bin_str.ends_with("/.local/bin/claude") || bin_str.ends_with("\\.local\\bin\\claude")
+}
+
+fn build_claude_update_args(
+    bin: &Path,
+    previous_version: Option<&str>,
+    target_version: Option<&str>,
+) -> Vec<String> {
+    if is_native_claude_bin(bin) {
+        if let Some(target) = target_version.and_then(normalize_version_display) {
+            let should_pin = previous_version
+                .map(|prev| is_newer_version(prev, &target))
+                .unwrap_or(true);
+            if should_pin {
+                return vec!["install".to_string(), target];
+            }
         }
-        Err(_) => {
-            return failed_update_result(
-                "claude",
-                None,
-                "ClaudeGuard 未放行，暂无法更新 Claude",
-            );
+    }
+    vec!["update".to_string()]
+}
+
+fn claude_guard_failure_hint(base_msg: &str) -> String {
+    let lower = base_msg.to_ascii_lowercase();
+    let looks_network = lower.contains("超时")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("econn")
+        || lower.contains("enotfound")
+        || lower.contains("proxy")
+        || lower.contains("403")
+        || lower.contains("blocked")
+        || lower.contains("ssl")
+        || lower.contains("tls")
+        || lower.contains("certificate")
+        || lower.contains("fetch failed")
+        || lower.contains("network")
+        || lower.contains("downloads.claude.ai");
+    if looks_network && !base_msg.contains("downloads.claude.ai") {
+        format!("{base_msg}（可能受 ClaudeGuard 代理拦截 downloads.claude.ai 影响，可改用本机网络安装）")
+    } else {
+        base_msg.to_string()
+    }
+}
+
+#[derive(Debug)]
+enum CommandRunError {
+    TimedOut(Duration),
+    Failed(String),
+}
+
+fn format_slow_network_timeout_error(timeout: Duration) -> String {
+    format!(
+        "{}，检测到网络连通正常，可能是下载较慢导致，可选择不限超时下载",
+        format_timeout_error(timeout)
+    )
+}
+
+fn build_timeout_result(
+    id: &str,
+    previous_version: Option<String>,
+    new_version: Option<String>,
+    elapsed: Duration,
+    network_reachable: bool,
+    via_guard: bool,
+) -> HarnessUpdateResult {
+    let can_fallback_direct = via_guard.then_some(true);
+    if network_reachable {
+        HarnessUpdateResult {
+            id: id.to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(format_slow_network_timeout_error(elapsed)),
+            can_fallback_direct,
+            can_retry_without_timeout: Some(true),
+        }
+    } else {
+        let base = format_timeout_error(elapsed);
+        let msg = if via_guard {
+            claude_guard_failure_hint(&base)
+        } else {
+            base
+        };
+        HarnessUpdateResult {
+            id: id.to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(sanitize_error(&msg)),
+            can_fallback_direct,
+            can_retry_without_timeout: None,
+        }
+    }
+}
+
+async fn probe_urls_reachable(urls: &[&str], env: &HashMap<String, String>) -> bool {
+    for url in urls {
+        if curl_get(url, env, NETWORK_PROBE_TIMEOUT_SECS, &[])
+            .await
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+async fn probe_claude_update_reachable(
+    bin: &Path,
+    via_guard: bool,
+    env: &HashMap<String, String>,
+) -> bool {
+    if is_native_claude_bin(bin) {
+        let channel = claude_update_channel();
+        let official_url = format!("{CLAUDE_OFFICIAL_BASE_URL}/{channel}");
+        if via_guard {
+            probe_urls_reachable(&[official_url.as_str()], env).await
+        } else {
+            let gcs_url = format!("{CLAUDE_GCS_BASE_URL}/{channel}");
+            probe_urls_reachable(&[official_url.as_str(), gcs_url.as_str()], env).await
+        }
+    } else {
+        probe_urls_reachable(&[CLAUDE_NPM_LATEST_URL], env).await
+    }
+}
+
+async fn probe_codex_update_reachable(bin: &Path, env: &HashMap<String, String>) -> bool {
+    if is_npm_package_bin(bin, "node_modules/@openai/codex") {
+        probe_urls_reachable(&[CODEX_NPM_LATEST_URL], env).await
+    } else {
+        probe_urls_reachable(&[CODEX_NPM_LATEST_URL, CODEX_RELEASES_API_URL], env).await
+    }
+}
+
+async fn probe_antigravity_update_reachable(env: &HashMap<String, String>) -> bool {
+    let Ok(url) = antigravity_manifest_url() else {
+        return false;
+    };
+    probe_urls_reachable(&[url], env).await
+}
+
+async fn probe_pi_update_reachable(env: &HashMap<String, String>) -> bool {
+    probe_urls_reachable(&[PI_NPM_LATEST_URL], env).await
+}
+
+async fn probe_opencode_update_reachable(env: &HashMap<String, String>) -> bool {
+    probe_urls_reachable(&[OPENCODE_NPM_LATEST_URL, OPENCODE_RELEASES_API_URL], env).await
+}
+
+#[cfg(test)]
+async fn update_claude(state: &AppState) -> HarnessUpdateResult {
+    update_claude_with_options(state, None, false, false, None).await
+}
+
+async fn update_claude_with_options(
+    state: &AppState,
+    target_version: Option<&str>,
+    bypass_guard: bool,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
+    let guarded_mode = match claude_mode(state).await {
+        Ok(mode) => *mode == Some(true),
+        Err(err) => return failed_update_result("claude", None, &err.message),
+    };
+    let via_guard = guarded_mode && !bypass_guard;
+    let can_fallback_direct = via_guard.then_some(true);
+
+    emit_progress(
+        app,
+        "claude",
+        if via_guard {
+            "正在通过 ClaudeGuard 准备更新环境…"
+        } else {
+            "正在通过本机网络准备更新环境…"
+        },
+    );
+
+    let launch = if via_guard {
+        match prepare_claude(state, true, None).await {
+            Ok(launch) => launch,
+            Err(err) if err.code == "claude_not_found" || err.code == "claude_initializing" => {
+                return failed_update_result("claude", None, &err.message);
+            }
+            Err(err) => {
+                let reason = if err.message.contains("未放行") {
+                    err.message
+                } else {
+                    format!("ClaudeGuard 未放行，暂无法更新 Claude：{}", err.message)
+                };
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: false,
+                    previous_version: None,
+                    new_version: None,
+                    message: Some(sanitize_error(&reason)),
+                    can_fallback_direct,
+                    can_retry_without_timeout: None,
+                };
+            }
+        }
+    } else {
+        match local_claude_launch(state).await {
+            Ok(launch) => launch,
+            Err(err) => return failed_update_result("claude", None, &err.message),
         }
     };
 
     let previous_version = read_claude_version(&launch).await;
+    let mut resolved_target = target_version.and_then(normalize_version_display);
+    if resolved_target.is_none() && is_native_claude_bin(&launch.bin) {
+        if let Ok(latest) = fetch_claude_latest(&launch.env).await {
+            resolved_target = Some(latest);
+        }
+    }
+
+    let args = build_claude_update_args(
+        &launch.bin,
+        previous_version.as_deref(),
+        resolved_target.as_deref(),
+    );
+    let timeout_hint = if no_timeout { "不限超时" } else { "" };
+    let stage_hint = match (&args[..], via_guard) {
+        ([cmd, ver], true) if cmd == "install" => {
+            format!("正在通过 ClaudeGuard {timeout_hint}安装 Claude Code {ver}…")
+        }
+        ([cmd, ver], false) if cmd == "install" => {
+            format!("正在通过本机网络{timeout_hint}安装 Claude Code {ver}…")
+        }
+        (_, true) => format!("正在通过 ClaudeGuard {timeout_hint}检查并更新 Claude Code…"),
+        (_, false) => format!("正在通过本机网络{timeout_hint}检查并更新 Claude Code…"),
+    };
+    emit_progress(app, "claude", &stage_hint);
+
     let cwd = cli_working_dir("");
-    let args = ["update".to_string()];
     let mut cmd = match launch.command(&args, &cwd) {
         Ok(cmd) => cmd,
-        Err(err) => return failed_update_result("claude", previous_version, &err.message),
+        Err(err) => {
+            return HarnessUpdateResult {
+                id: "claude".to_string(),
+                success: false,
+                previous_version,
+                new_version: None,
+                message: Some(sanitize_error(&err.message)),
+                can_fallback_direct,
+                can_retry_without_timeout: None,
+            };
+        }
     };
     cmd.stdin(Stdio::null());
 
-    let output = run_command_with_timeout(cmd, UPDATE_TIMEOUT).await;
+    let timeout = (!no_timeout).then_some(UPDATE_TIMEOUT);
+    let output = run_command_with_progress(cmd, timeout, app, "claude").await;
+    emit_progress(app, "claude", "正在校验安装版本…");
     let new_version = read_claude_version(&launch).await;
+    let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
+    let expected_advance = previous_version
+        .as_deref()
+        .zip(resolved_target.as_deref())
+        .is_some_and(|(prev, target)| is_newer_version(prev, target));
 
     match output {
-        Ok(out) if out.status.success() => HarnessUpdateResult {
-            id: "claude".to_string(),
-            success: true,
-            previous_version,
-            new_version,
-            message: None,
-        },
-        Ok(out) => HarnessUpdateResult {
-            id: "claude".to_string(),
-            success: false,
-            previous_version,
-            new_version,
-            message: Some(extract_process_error(&out)),
-        },
-        Err(err) => HarnessUpdateResult {
-            id: "claude".to_string(),
-            success: false,
-            previous_version,
-            new_version,
-            message: Some(sanitize_error(&err)),
-        },
+        Ok(out) if out.status.success() => {
+            if output_indicates_failure(&out) && !advanced {
+                let raw_err = extract_process_error(&out);
+                let msg = if via_guard {
+                    claude_guard_failure_hint(&raw_err)
+                } else {
+                    raw_err
+                };
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(sanitize_error(&msg)),
+                    can_fallback_direct,
+                    can_retry_without_timeout: None,
+                };
+            }
+            if expected_advance && !advanced {
+                let cur = new_version
+                    .as_deref()
+                    .or(previous_version.as_deref())
+                    .unwrap_or("当前版本");
+                let target = resolved_target.as_deref().unwrap_or("最新版本");
+                let msg = if via_guard {
+                    format!(
+                        "更新命令已结束，但版本仍为 {cur}（目标 {target}），可能受 ClaudeGuard 代理拦截 downloads.claude.ai 影响"
+                    )
+                } else {
+                    format!("更新命令已结束，但版本仍为 {cur}（目标 {target}），请检查网络或手动执行 claude install {target}")
+                };
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(msg),
+                    can_fallback_direct,
+                    can_retry_without_timeout: None,
+                };
+            }
+            HarnessUpdateResult {
+                id: "claude".to_string(),
+                success: true,
+                previous_version,
+                new_version,
+                message: None,
+                can_fallback_direct: None,
+                can_retry_without_timeout: None,
+            }
+        }
+        Ok(out) => {
+            let raw_err = extract_process_error(&out);
+            let msg = if via_guard {
+                claude_guard_failure_hint(&raw_err)
+            } else {
+                raw_err
+            };
+            HarnessUpdateResult {
+                id: "claude".to_string(),
+                success: false,
+                previous_version,
+                new_version,
+                message: Some(sanitize_error(&msg)),
+                can_fallback_direct,
+                can_retry_without_timeout: None,
+            }
+        }
+        Err(CommandRunError::TimedOut(elapsed)) => {
+            if advanced {
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            emit_progress(app, "claude", "更新超时，正在检测更新源网络连通性…");
+            let reachable = probe_claude_update_reachable(&launch.bin, via_guard, &launch.env).await;
+            build_timeout_result(
+                "claude",
+                previous_version,
+                new_version,
+                elapsed,
+                reachable,
+                via_guard,
+            )
+        }
+        Err(CommandRunError::Failed(err)) => {
+            if advanced {
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            let msg = if via_guard {
+                claude_guard_failure_hint(&err)
+            } else {
+                err
+            };
+            HarnessUpdateResult {
+                id: "claude".to_string(),
+                success: false,
+                previous_version,
+                new_version,
+                message: Some(sanitize_error(&msg)),
+                can_fallback_direct,
+                can_retry_without_timeout: None,
+            }
+        }
     }
 }
 
-async fn update_codex(state: &AppState) -> HarnessUpdateResult {
+async fn update_codex(
+    state: &AppState,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
     let launch = match acp_launch(state, "codex").await {
         Ok(launch) => launch,
         Err(err) => return failed_update_result("codex", None, &err.message),
     };
 
     let previous_version = read_acp_version(&launch.bin, &launch.env).await;
+    emit_progress(
+        app,
+        "codex",
+        if no_timeout {
+            "正在不限超时更新 Codex…"
+        } else {
+            "正在更新 Codex…"
+        },
+    );
     let cwd = cli_working_dir("");
-    let first = run_bin_command(&launch.bin, &["update"], &launch.env, &cwd).await;
+    let timeout = (!no_timeout).then_some(UPDATE_TIMEOUT);
+    let first = run_bin_command_with_timeout_and_progress(
+        &launch.bin,
+        &["update"],
+        &launch.env,
+        &cwd,
+        timeout,
+        app,
+        "codex",
+    )
+    .await;
 
     let final_outcome = match first {
         Ok(out) if out.status.success() => Ok(out),
@@ -608,7 +1072,25 @@ async fn update_codex(state: &AppState) -> HarnessUpdateResult {
             let npm_bin = find_npm(&launch.env);
             if is_npm_package_bin(&launch.bin, "node_modules/@openai/codex") {
                 if let Some(npm) = npm_bin {
-                    run_npm_install_global(&npm, "@openai/codex@latest", &launch.env, &cwd).await
+                    emit_progress(
+                        app,
+                        "codex",
+                        if no_timeout {
+                            "正在通过 npm 不限超时安装最新 Codex…"
+                        } else {
+                            "正在通过 npm 安装最新 Codex…"
+                        },
+                    );
+                    run_npm_install_global_with_progress(
+                        &npm,
+                        "@openai/codex@latest",
+                        &launch.env,
+                        &cwd,
+                        timeout,
+                        app,
+                        "codex",
+                    )
+                    .await
                 } else {
                     Ok(out)
                 }
@@ -619,25 +1101,47 @@ async fn update_codex(state: &AppState) -> HarnessUpdateResult {
         Err(err) => Err(err),
     };
 
+    emit_progress(app, "codex", "正在校验安装版本…");
     let new_version = read_acp_version(&launch.bin, &launch.env).await;
-    finish_update_result("codex", previous_version, new_version, final_outcome)
+    match final_outcome {
+        Err(CommandRunError::TimedOut(elapsed)) => {
+            emit_progress(app, "codex", "更新超时，正在检测更新源网络连通性…");
+            let reachable = probe_codex_update_reachable(&launch.bin, &launch.env).await;
+            build_timeout_result("codex", previous_version, new_version, elapsed, reachable, false)
+        }
+        other => finish_update_result("codex", previous_version, new_version, other),
+    }
 }
 
-async fn update_antigravity(state: &AppState) -> HarnessUpdateResult {
+async fn update_antigravity(
+    state: &AppState,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
     let launch = match acp_launch(state, "antigravity").await {
         Ok(launch) => launch,
         Err(err) => return failed_update_result("antigravity", None, &err.message),
     };
 
+    emit_progress(
+        app,
+        "antigravity",
+        if no_timeout {
+            "正在不限超时更新 Google Antigravity…"
+        } else {
+            "正在更新 Google Antigravity…"
+        },
+    );
     let cwd = cli_working_dir("");
     let lock_path = antigravity_updater_lock_path(&launch.env);
-    run_antigravity_update_with_timing(
+    run_antigravity_update_with_timing_and_progress(
         &launch.bin,
         &launch.env,
         &cwd,
         lock_path.as_deref(),
-        UPDATE_TIMEOUT,
+        (!no_timeout).then_some(UPDATE_TIMEOUT),
         ANTIGRAVITY_LOCK_POLL_INTERVAL,
+        app,
     )
     .await
 }
@@ -708,69 +1212,140 @@ fn is_file_locked(_path: &Path) -> bool {
     false
 }
 
+#[cfg(test)]
 async fn run_antigravity_update_with_timing(
     bin: &Path,
     env: &HashMap<String, String>,
     cwd: &Path,
     lock_path: Option<&Path>,
-    total_timeout: Duration,
+    total_timeout: Option<Duration>,
     poll_interval: Duration,
 ) -> HarnessUpdateResult {
+    run_antigravity_update_with_timing_and_progress(
+        bin,
+        env,
+        cwd,
+        lock_path,
+        total_timeout,
+        poll_interval,
+        None,
+    )
+    .await
+}
+
+async fn run_antigravity_update_with_timing_and_progress(
+    bin: &Path,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    lock_path: Option<&Path>,
+    total_timeout: Option<Duration>,
+    poll_interval: Duration,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
     let previous_version = read_acp_version(bin, env).await;
-    let deadline = Instant::now() + total_timeout;
+    let deadline = total_timeout.map(|timeout| Instant::now() + timeout);
     let mut saw_in_progress = false;
 
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            let new_version = read_acp_version(bin, env).await;
-            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+        let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
+        if let Some(left) = remaining {
+            if left.is_zero() {
+                let new_version = read_acp_version(bin, env).await;
+                if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: true,
+                        previous_version,
+                        new_version,
+                        message: None,
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
+                    };
+                }
+                if saw_in_progress {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: false,
+                        previous_version,
+                        new_version,
+                        message: Some(
+                            "Antigravity 正在后台自动更新，等待超时，请稍后重试".to_string(),
+                        ),
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
+                    };
+                }
+                emit_progress(app, "antigravity", "更新超时，正在检测更新源网络连通性…");
+                let reachable = probe_antigravity_update_reachable(env).await;
+                return build_timeout_result(
+                    "antigravity",
+                    previous_version,
+                    new_version,
+                    total_timeout.unwrap_or(UPDATE_TIMEOUT),
+                    reachable,
+                    false,
+                );
+            }
+        }
+
+        let outcome = run_bin_command_with_timeout_and_progress(
+            bin,
+            &["update"],
+            env,
+            cwd,
+            remaining,
+            app,
+            "antigravity",
+        )
+        .await;
+        let new_version = read_acp_version(bin, env).await;
+        let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
+
+        match outcome {
+            Ok(out) if advanced && output_indicates_update_in_progress(&out) => {
                 return HarnessUpdateResult {
                     id: "antigravity".to_string(),
                     success: true,
                     previous_version,
                     new_version,
                     message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
                 };
             }
-            let msg = if saw_in_progress {
-                "Antigravity 正在后台自动更新，等待超时，请稍后重试".to_string()
-            } else {
-                format_timeout_error(total_timeout)
-            };
-            return HarnessUpdateResult {
-                id: "antigravity".to_string(),
-                success: false,
-                previous_version,
-                new_version,
-                message: Some(msg),
-            };
-        }
-
-        let outcome = run_bin_command_with_timeout(bin, &["update"], env, cwd, remaining).await;
-        let new_version = read_acp_version(bin, env).await;
-        let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
-
-        match outcome {
             Ok(out) if !advanced && output_indicates_update_in_progress(&out) => {
                 saw_in_progress = true;
+                emit_progress(app, "antigravity", "等待 Antigravity 后台自动更新完成…");
                 // Wait for agy's background auto-updater to release update.lock before re-checking
                 // version or taking over the update.
                 let mut waited_on_lock = false;
                 if let Some(lock) = lock_path {
                     while is_file_locked(lock) {
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            break;
-                        }
+                        let sleep_dur = match deadline {
+                            Some(d) => {
+                                let left = d.saturating_duration_since(Instant::now());
+                                if left.is_zero() {
+                                    break;
+                                }
+                                poll_interval.min(left)
+                            }
+                            None => poll_interval,
+                        };
                         waited_on_lock = true;
-                        tokio::time::sleep(poll_interval.min(left)).await;
+                        tokio::time::sleep(sleep_dur).await;
                     }
                 }
                 if !waited_on_lock {
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if !left.is_zero() {
-                        tokio::time::sleep(poll_interval.min(left)).await;
+                    match deadline {
+                        Some(d) => {
+                            let left = d.saturating_duration_since(Instant::now());
+                            if !left.is_zero() {
+                                tokio::time::sleep(poll_interval.min(left)).await;
+                            }
+                        }
+                        None => {
+                            tokio::time::sleep(poll_interval).await;
+                        }
                     }
                 }
                 let post_wait_version = read_acp_version(bin, env).await;
@@ -781,6 +1356,8 @@ async fn run_antigravity_update_with_timing(
                         previous_version,
                         new_version: post_wait_version,
                         message: None,
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
                     };
                 }
                 continue;
@@ -793,6 +1370,8 @@ async fn run_antigravity_update_with_timing(
                         previous_version,
                         new_version,
                         message: Some(extract_process_error(&out)),
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
                     };
                 }
                 return HarnessUpdateResult {
@@ -801,6 +1380,8 @@ async fn run_antigravity_update_with_timing(
                     previous_version,
                     new_version,
                     message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
                 };
             }
             Ok(out) => {
@@ -810,9 +1391,11 @@ async fn run_antigravity_update_with_timing(
                     previous_version,
                     new_version,
                     message: Some(extract_process_error(&out)),
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
                 };
             }
-            Err(err) => {
+            Err(CommandRunError::TimedOut(elapsed)) => {
                 if advanced {
                     return HarnessUpdateResult {
                         id: "antigravity".to_string(),
@@ -820,28 +1403,65 @@ async fn run_antigravity_update_with_timing(
                         previous_version,
                         new_version,
                         message: None,
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
                     };
                 }
-                let message = if saw_in_progress
-                    && deadline.saturating_duration_since(Instant::now()).is_zero()
-                {
-                    "Antigravity 正在后台自动更新，等待超时，请稍后重试".to_string()
-                } else {
-                    sanitize_error(&err)
-                };
+                if saw_in_progress {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: false,
+                        previous_version,
+                        new_version,
+                        message: Some(
+                            "Antigravity 正在后台自动更新，等待超时，请稍后重试".to_string(),
+                        ),
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
+                    };
+                }
+                emit_progress(app, "antigravity", "更新超时，正在检测更新源网络连通性…");
+                let reachable = probe_antigravity_update_reachable(env).await;
+                return build_timeout_result(
+                    "antigravity",
+                    previous_version,
+                    new_version,
+                    total_timeout.unwrap_or(elapsed),
+                    reachable,
+                    false,
+                );
+            }
+            Err(CommandRunError::Failed(err)) => {
+                if advanced {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: true,
+                        previous_version,
+                        new_version,
+                        message: None,
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
+                    };
+                }
                 return HarnessUpdateResult {
                     id: "antigravity".to_string(),
                     success: false,
                     previous_version,
                     new_version,
-                    message: Some(message),
+                    message: Some(sanitize_error(&err)),
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
                 };
             }
         }
     }
 }
 
-async fn update_pi(state: &AppState) -> HarnessUpdateResult {
+async fn update_pi(
+    state: &AppState,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
     let launch = match acp_launch(state, "pi").await {
         Ok(launch) => launch,
         Err(err) => return failed_update_result("pi", None, &err.message),
@@ -857,40 +1477,108 @@ async fn update_pi(state: &AppState) -> HarnessUpdateResult {
         );
     };
 
+    emit_progress(
+        app,
+        "pi",
+        if no_timeout {
+            "正在通过 npm 不限超时安装最新 Pi…"
+        } else {
+            "正在通过 npm 安装最新 Pi…"
+        },
+    );
     let cwd = cli_working_dir("");
-    let outcome = run_npm_install_global(
+    let timeout = (!no_timeout).then_some(UPDATE_TIMEOUT);
+    let outcome = run_npm_install_global_with_progress(
         &npm,
         "@mariozechner/pi-coding-agent@latest",
         &launch.env,
         &cwd,
+        timeout,
+        app,
+        "pi",
     )
     .await;
+    emit_progress(app, "pi", "正在校验安装版本…");
     let new_version = read_acp_version(&version_bin, &launch.env).await;
-    finish_update_result("pi", previous_version, new_version, outcome)
+    match outcome {
+        Err(CommandRunError::TimedOut(elapsed)) => {
+            emit_progress(app, "pi", "更新超时，正在检测更新源网络连通性…");
+            let reachable = probe_pi_update_reachable(&launch.env).await;
+            build_timeout_result("pi", previous_version, new_version, elapsed, reachable, false)
+        }
+        other => finish_update_result("pi", previous_version, new_version, other),
+    }
 }
 
-async fn update_opencode(state: &AppState) -> HarnessUpdateResult {
+async fn update_opencode(
+    state: &AppState,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
     let launch = match acp_launch(state, "opencode").await {
         Ok(launch) => launch,
         Err(err) => return failed_update_result("opencode", None, &err.message),
     };
 
     let previous_version = read_acp_version(&launch.bin, &launch.env).await;
+    emit_progress(
+        app,
+        "opencode",
+        if no_timeout {
+            "正在不限超时更新 OpenCode…"
+        } else {
+            "正在更新 OpenCode…"
+        },
+    );
     let cwd = cli_working_dir("");
     let npm_bin = find_npm(&launch.env);
+    let timeout = (!no_timeout).then_some(UPDATE_TIMEOUT);
 
     let outcome = if is_npm_package_bin(&launch.bin, "node_modules/opencode-ai") {
         if let Some(npm) = npm_bin.as_deref() {
-            run_npm_install_global(npm, "opencode-ai@latest", &launch.env, &cwd).await
+            run_npm_install_global_with_progress(
+                npm,
+                "opencode-ai@latest",
+                &launch.env,
+                &cwd,
+                timeout,
+                app,
+                "opencode",
+            )
+            .await
         } else {
-            run_opencode_upgrade_with_fallback(&launch.bin, None, &launch.env, &cwd).await
+            run_opencode_upgrade_with_fallback(&launch.bin, None, &launch.env, &cwd, timeout, app)
+                .await
         }
     } else {
-        run_opencode_upgrade_with_fallback(&launch.bin, npm_bin.as_deref(), &launch.env, &cwd).await
+        run_opencode_upgrade_with_fallback(
+            &launch.bin,
+            npm_bin.as_deref(),
+            &launch.env,
+            &cwd,
+            timeout,
+            app,
+        )
+        .await
     };
 
+    emit_progress(app, "opencode", "正在校验安装版本…");
     let new_version = read_acp_version(&launch.bin, &launch.env).await;
-    finish_update_result("opencode", previous_version, new_version, outcome)
+    match outcome {
+        Err(CommandRunError::TimedOut(elapsed)) => {
+            emit_progress(app, "opencode", "更新超时，正在检测更新源网络连通性…");
+            let reachable = probe_opencode_update_reachable(&launch.env).await;
+            build_timeout_result(
+                "opencode",
+                previous_version,
+                new_version,
+                elapsed,
+                reachable,
+                false,
+            )
+        }
+        other => finish_update_result("opencode", previous_version, new_version, other),
+    }
 }
 
 async fn run_opencode_upgrade_with_fallback(
@@ -898,22 +1586,63 @@ async fn run_opencode_upgrade_with_fallback(
     npm_bin: Option<&Path>,
     env: &HashMap<String, String>,
     cwd: &Path,
-) -> Result<Output, String> {
-    let first = run_bin_command(bin, &["upgrade"], env, cwd).await;
+    timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+) -> Result<Output, CommandRunError> {
+    let first =
+        run_bin_command_with_timeout_and_progress(bin, &["upgrade"], env, cwd, timeout, app, "opencode")
+            .await;
     match first {
         Ok(out) if out.status.success() => Ok(out),
         Ok(out) => {
             if let Some(npm) = npm_bin {
-                run_npm_install_global(npm, "opencode-ai@latest", env, cwd).await
+                emit_progress(
+                    app,
+                    "opencode",
+                    if timeout.is_none() {
+                        "正在通过 npm 不限超时安装最新 OpenCode…"
+                    } else {
+                        "正在通过 npm 安装最新 OpenCode…"
+                    },
+                );
+                run_npm_install_global_with_progress(
+                    npm,
+                    "opencode-ai@latest",
+                    env,
+                    cwd,
+                    timeout,
+                    app,
+                    "opencode",
+                )
+                .await
             } else {
                 Ok(out)
             }
         }
-        Err(err) => {
+        Err(CommandRunError::TimedOut(elapsed)) => Err(CommandRunError::TimedOut(elapsed)),
+        Err(CommandRunError::Failed(err)) => {
             if let Some(npm) = npm_bin {
-                run_npm_install_global(npm, "opencode-ai@latest", env, cwd).await
+                emit_progress(
+                    app,
+                    "opencode",
+                    if timeout.is_none() {
+                        "正在通过 npm 不限超时安装最新 OpenCode…"
+                    } else {
+                        "正在通过 npm 安装最新 OpenCode…"
+                    },
+                );
+                run_npm_install_global_with_progress(
+                    npm,
+                    "opencode-ai@latest",
+                    env,
+                    cwd,
+                    timeout,
+                    app,
+                    "opencode",
+                )
+                .await
             } else {
-                Err(err)
+                Err(CommandRunError::Failed(err))
             }
         }
     }
@@ -923,7 +1652,7 @@ fn finish_update_result(
     id: &str,
     previous_version: Option<String>,
     new_version: Option<String>,
-    outcome: Result<Output, String>,
+    outcome: Result<Output, CommandRunError>,
 ) -> HarnessUpdateResult {
     match outcome {
         Ok(out) if out.status.success() => HarnessUpdateResult {
@@ -932,6 +1661,8 @@ fn finish_update_result(
             previous_version,
             new_version,
             message: None,
+            can_fallback_direct: None,
+            can_retry_without_timeout: None,
         },
         Ok(out) => HarnessUpdateResult {
             id: id.to_string(),
@@ -939,13 +1670,26 @@ fn finish_update_result(
             previous_version,
             new_version,
             message: Some(extract_process_error(&out)),
+            can_fallback_direct: None,
+            can_retry_without_timeout: None,
         },
-        Err(err) => HarnessUpdateResult {
+        Err(CommandRunError::TimedOut(elapsed)) => HarnessUpdateResult {
+            id: id.to_string(),
+            success: false,
+            previous_version,
+            new_version,
+            message: Some(format_timeout_error(elapsed)),
+            can_fallback_direct: None,
+            can_retry_without_timeout: None,
+        },
+        Err(CommandRunError::Failed(err)) => HarnessUpdateResult {
             id: id.to_string(),
             success: false,
             previous_version,
             new_version,
             message: Some(sanitize_error(&err)),
+            can_fallback_direct: None,
+            can_retry_without_timeout: None,
         },
     }
 }
@@ -961,34 +1705,41 @@ fn failed_update_result(
         previous_version,
         new_version: None,
         message: Some(sanitize_error(message)),
+        can_fallback_direct: None,
+        can_retry_without_timeout: None,
     }
 }
 
-async fn run_npm_install_global(
+async fn run_npm_install_global_with_progress(
     npm: &Path,
     package_spec: &str,
     env: &HashMap<String, String>,
     cwd: &Path,
-) -> Result<Output, String> {
-    run_bin_command(npm, &["install", "-g", package_spec], env, cwd).await
+    timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+    id: &str,
+) -> Result<Output, CommandRunError> {
+    run_bin_command_with_timeout_and_progress(
+        npm,
+        &["install", "-g", package_spec],
+        env,
+        cwd,
+        timeout,
+        app,
+        id,
+    )
+    .await
 }
 
-async fn run_bin_command(
+async fn run_bin_command_with_timeout_and_progress(
     bin: &Path,
     args: &[&str],
     env: &HashMap<String, String>,
     cwd: &Path,
-) -> Result<Output, String> {
-    run_bin_command_with_timeout(bin, args, env, cwd, UPDATE_TIMEOUT).await
-}
-
-async fn run_bin_command_with_timeout(
-    bin: &Path,
-    args: &[&str],
-    env: &HashMap<String, String>,
-    cwd: &Path,
-    timeout: Duration,
-) -> Result<Output, String> {
+    timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+    id: &str,
+) -> Result<Output, CommandRunError> {
     let mut cmd = Command::new(bin);
     cmd.args(args)
         .current_dir(cwd)
@@ -996,7 +1747,7 @@ async fn run_bin_command_with_timeout(
         .envs(env.iter().filter(|(k, _)| k.as_str() != "CLAUDE_HELM_CLI"))
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    run_command_with_timeout(cmd, timeout).await
+    run_command_with_progress(cmd, timeout, app, id).await
 }
 
 fn format_timeout_error(timeout: Duration) -> String {
@@ -1008,14 +1759,146 @@ fn format_timeout_error(timeout: Duration) -> String {
     }
 }
 
-async fn run_command_with_timeout(
+async fn read_stream_with_progress<R: AsyncRead + Unpin>(
+    mut reader: R,
+    app: Option<AppHandle>,
+    id: String,
+    last_emit: Arc<Mutex<Instant>>,
+) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut line_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let slice = &chunk[..n];
+                if captured.len() < MAX_CAPTURE_BYTES {
+                    let take = (MAX_CAPTURE_BYTES - captured.len()).min(n);
+                    captured.extend_from_slice(&slice[..take]);
+                }
+                for &b in slice {
+                    if b == b'\n' || b == b'\r' {
+                        if !line_buf.is_empty() {
+                            let text = String::from_utf8_lossy(&line_buf);
+                            maybe_emit_throttled(app.as_ref(), &id, &text, &last_emit);
+                            line_buf.clear();
+                        }
+                    } else if line_buf.len() < 1024 {
+                        line_buf.push(b);
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !line_buf.is_empty() {
+        let text = String::from_utf8_lossy(&line_buf);
+        emit_progress(app.as_ref(), &id, &text);
+    }
+    captured
+}
+
+fn maybe_emit_throttled(
+    app: Option<&AppHandle>,
+    id: &str,
+    raw_line: &str,
+    last_emit: &Mutex<Instant>,
+) {
+    let Some(app) = app else { return };
+    let cleaned = sanitize_progress_line(raw_line);
+    if cleaned.is_empty() {
+        return;
+    }
+    let now = Instant::now();
+    if let Ok(mut last) = last_emit.lock() {
+        if now.duration_since(*last) < PROGRESS_THROTTLE {
+            return;
+        }
+        *last = now;
+    }
+    let _ = app.emit(
+        "harness-update-progress",
+        HarnessUpdateProgress {
+            id: id.to_string(),
+            detail: cleaned,
+        },
+    );
+}
+
+async fn run_command_with_progress(
     mut cmd: Command,
-    timeout: Duration,
-) -> Result<Output, String> {
-    tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| format_timeout_error(timeout))?
-        .map_err(|err| format!("执行更新命令失败：{err}"))
+    timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+    id: &str,
+) -> Result<Output, CommandRunError> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| CommandRunError::Failed(format!("执行更新命令失败：{err}")))?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let last_emit = Arc::new(Mutex::new(
+        Instant::now()
+            .checked_sub(PROGRESS_THROTTLE)
+            .unwrap_or_else(Instant::now),
+    ));
+
+    let out_task = tokio::spawn({
+        let app = app.cloned();
+        let id = id.to_string();
+        let last_emit = Arc::clone(&last_emit);
+        async move {
+            match stdout_pipe {
+                Some(pipe) => read_stream_with_progress(pipe, app, id, last_emit).await,
+                None => Vec::new(),
+            }
+        }
+    });
+    let err_task = tokio::spawn({
+        let app = app.cloned();
+        let id = id.to_string();
+        let last_emit = Arc::clone(&last_emit);
+        async move {
+            match stderr_pipe {
+                Some(pipe) => read_stream_with_progress(pipe, app, id, last_emit).await,
+                None => Vec::new(),
+            }
+        }
+    });
+
+    let wait_res = match timeout {
+        Some(limit) => match tokio::time::timeout(limit, child.wait()).await {
+            Ok(res) => Ok(res),
+            Err(_) => Err(limit),
+        },
+        None => Ok(child.wait().await),
+    };
+    match wait_res {
+        Ok(Ok(status)) => {
+            let stdout = out_task.await.unwrap_or_default();
+            let stderr = err_task.await.unwrap_or_default();
+            Ok(Output {
+                status,
+                stdout,
+                stderr,
+            })
+        }
+        Ok(Err(err)) => {
+            out_task.abort();
+            err_task.abort();
+            Err(CommandRunError::Failed(format!("执行更新命令失败：{err}")))
+        }
+        Err(limit) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            out_task.abort();
+            err_task.abort();
+            Err(CommandRunError::TimedOut(limit))
+        }
+    }
 }
 
 fn find_npm(env: &HashMap<String, String>) -> Option<PathBuf> {
@@ -1967,10 +2850,13 @@ mod tests {
             previous_version: Some("0.174.0".into()),
             new_version: Some("0.178.0".into()),
             message: None,
+            can_fallback_direct: None,
+            can_retry_without_timeout: Some(true),
         };
         let v = serde_json::to_value(&res).unwrap();
         assert_eq!(v["previousVersion"], "0.174.0");
         assert_eq!(v["newVersion"], "0.178.0");
+        assert_eq!(v["canRetryWithoutTimeout"], true);
 
         let log = HarnessChangelog {
             id: "antigravity".into(),
@@ -2033,6 +2919,7 @@ mod tests {
 
         let update = update_claude(&state).await;
         assert!(!update.success);
+        assert_eq!(update.can_fallback_direct, Some(true));
         assert!(update
             .message
             .as_deref()
@@ -2100,6 +2987,37 @@ mod tests {
         assert_eq!(format_timeout_error(Duration::from_secs(45)), "更新超时（超过 45 秒）");
     }
 
+    #[test]
+    fn claude_native_args_pin_newer_version_and_channel_reader_respects_stable() {
+        let dir = std::env::temp_dir().join(format!(
+            "helm-claude-chan-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.json");
+        assert_eq!(read_claude_update_channel_from(&settings), "latest");
+        std::fs::write(&settings, r#"{"autoUpdatesChannel":"stable"}"#).unwrap();
+        assert_eq!(read_claude_update_channel_from(&settings), "stable");
+        std::fs::write(&settings, r#"{"autoUpdatesChannel":"latest"}"#).unwrap();
+        assert_eq!(read_claude_update_channel_from(&settings), "latest");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let native_bin = Path::new("/Users/dev/.local/bin/claude");
+        assert_eq!(
+            build_claude_update_args(native_bin, Some("2.1.346"), Some("2.1.348")),
+            vec!["install".to_string(), "2.1.348".to_string()]
+        );
+        assert_eq!(
+            build_claude_update_args(native_bin, Some("2.1.348"), Some("2.1.346")),
+            vec!["update".to_string()]
+        );
+        let npm_bin = Path::new("/opt/homebrew/lib/node_modules/@anthropic-ai/claude-code/cli.js");
+        assert_eq!(
+            build_claude_update_args(npm_bin, Some("2.1.346"), Some("2.1.348")),
+            vec!["update".to_string()]
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn antigravity_update_waits_for_background_updater_and_handles_completion_takeover_and_timeout() {
@@ -2157,7 +3075,7 @@ mod tests {
             &env,
             &dir,
             Some(&lock_file),
-            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
             Duration::from_millis(20),
         )
         .await;
@@ -2190,7 +3108,7 @@ mod tests {
             &env,
             &dir,
             Some(&lock_file),
-            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
             Duration::from_millis(20),
         )
         .await;
@@ -2210,7 +3128,7 @@ mod tests {
             &env,
             &dir,
             Some(&lock_file),
-            Duration::from_millis(200),
+            Some(Duration::from_millis(200)),
             Duration::from_millis(25),
         )
         .await;
@@ -2223,5 +3141,90 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeout_result_offers_no_timeout_retry_only_when_network_is_reachable() {
+        let slow_guarded = build_timeout_result(
+            "claude",
+            Some("2.1.348".into()),
+            Some("2.1.348".into()),
+            Duration::from_secs(600),
+            true,
+            true,
+        );
+        assert!(!slow_guarded.success);
+        assert_eq!(slow_guarded.can_retry_without_timeout, Some(true));
+        assert_eq!(slow_guarded.can_fallback_direct, Some(true));
+        let slow_msg = slow_guarded.message.as_deref().unwrap();
+        assert!(slow_msg.contains("更新超时（超过 10 分钟）"));
+        assert!(slow_msg.contains("网络连通正常"));
+        assert!(slow_msg.contains("不限超时下载"));
+
+        let blocked_guarded = build_timeout_result(
+            "claude",
+            Some("2.1.348".into()),
+            Some("2.1.348".into()),
+            Duration::from_secs(600),
+            false,
+            true,
+        );
+        assert!(!blocked_guarded.success);
+        assert_eq!(blocked_guarded.can_retry_without_timeout, None);
+        assert_eq!(blocked_guarded.can_fallback_direct, Some(true));
+        assert!(blocked_guarded
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("ClaudeGuard"));
+
+        let slow_direct = build_timeout_result(
+            "codex",
+            Some("0.174.0".into()),
+            None,
+            Duration::from_secs(600),
+            true,
+            false,
+        );
+        assert_eq!(slow_direct.can_retry_without_timeout, Some(true));
+        assert_eq!(slow_direct.can_fallback_direct, None);
+
+        let unreachable_direct = build_timeout_result(
+            "codex",
+            Some("0.174.0".into()),
+            None,
+            Duration::from_secs(600),
+            false,
+            false,
+        );
+        assert_eq!(unreachable_direct.can_retry_without_timeout, None);
+        assert_eq!(
+            unreachable_direct.message.as_deref(),
+            Some("更新超时（超过 10 分钟）")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_with_progress_supports_timeout_and_unlimited_mode() {
+        let mut timed_cmd = Command::new("/bin/sleep");
+        timed_cmd.arg("2").kill_on_drop(true);
+        let timed = run_command_with_progress(
+            timed_cmd,
+            Some(Duration::from_millis(80)),
+            None,
+            "claude",
+        )
+        .await;
+        assert!(matches!(timed, Err(CommandRunError::TimedOut(d)) if d == Duration::from_millis(80)));
+
+        let mut unlimited_cmd = Command::new("/bin/sh");
+        unlimited_cmd
+            .args(["-c", "sleep 0.1; echo ok"])
+            .kill_on_drop(true);
+        let unlimited = run_command_with_progress(unlimited_cmd, None, None, "claude").await;
+        let out = unlimited.expect("unlimited command should complete");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
     }
 }
