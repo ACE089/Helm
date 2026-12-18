@@ -13,7 +13,12 @@ export function createMockRouter(emit:(tab:string,event:SessionEvent)=>void) {
     const [message,binding]=text.split("\n\n[Helm 当前");
     const bound=binding?.match(/"sessionId":"([^"]+)"/)?.[1];
     let result="";
-    if(mode==="summary") {
+    if (mode === "summary" && text.startsWith("为最近会话拟定")) {
+      const { sessions } = JSON.parse(text.slice(text.indexOf("{"))) as { sessions: { id: number; context: string[] }[] };
+      result = JSON.stringify(sessions.map(({ id, context }) => ({
+        id, title: (context.find(line => line.startsWith("用户 ")) ?? context[0]).slice(3).replace(/^请|帮我/g, "").slice(0, 18),
+      })));
+    } else if(mode==="summary") {
       const parsed = JSON.parse(text.slice(text.indexOf("{"))) as {results:{title:string;status:string;result:string}[]};
       result=parsed.results.map(r=>r.title+" · "+r.status+"\n"+r.result).join("\n");
     } else if(/创建|新建|安排|开个|派给/.test(message)|| (bound && /继续|追加/.test(message))) {

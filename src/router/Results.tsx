@@ -1,4 +1,5 @@
 import { memo, useState } from "react";
+import { useApp } from "../app-store";
 import { harnessLabel, type HarnessId } from "../harness";
 import { useReviewStore } from "../review/store";
 import {
@@ -54,31 +55,37 @@ function TargetButton({ target, className = "" }: { target: Reference; className
   );
 }
 
+export function useReferenceTitle(target?: Reference) {
+  return useApp(s => target && (s.workspace.sessionAliases[target.nativeId ?? target.tabId ?? ""] || target.title));
+}
+
 function SessionLink({ target }: { target: Reference }) {
+  const title = useReferenceTitle(target);
   return (
     <button
       type="button"
-      className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-blue/8 px-1.5 align-text-bottom font-medium text-blue transition-colors hover:bg-blue/15"
-      title={target.title + " · " + where(target)}
+      className="mx-0.5 inline-flex max-w-[min(100%,16em)] items-center gap-1 rounded-md bg-hover px-1.5 align-middle text-ui font-normal text-muted transition-colors hover:bg-blue-soft hover:text-blue"
+      title={title + " · " + where(target)}
       onClick={() => void openReference(target)}
     >
       <AgentIcon id={target.harness} size={13} />
-      <span className="truncate">{target.title || "查看会话"}</span>
+      <span className="truncate">{title || "查看会话"}</span>
     </button>
   );
 }
 
 function SessionRow({ target }: { target: Reference }) {
+  const title = useReferenceTitle(target);
   return (
     <span className="flex items-center rounded-lg transition-colors hover:bg-hover">
       <button
         type="button"
         className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
-        title={target.title + " · " + where(target)}
+        title={title + " · " + where(target)}
         onClick={() => void openReference(target)}
       >
         <AgentIcon id={target.harness} />
-        <span className="min-w-0 flex-1 truncate">{target.title || "查看会话"}</span>
+        <span className="min-w-0 flex-1 truncate">{title || "查看会话"}</span>
         <span className="max-w-[40%] shrink-0 truncate text-xs text-muted">{projectName(target.cwd)}</span>
       </button>
       <TargetButton target={target} className="mr-1" />
@@ -146,6 +153,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
   const turn = useReviewStore((s) =>
     s.turnsBySession[job.nativeId ?? job.tabId ?? ""]?.find((t) => t.turnIndex === job.turnIndex && t.status === "done"),
   );
+  const title = useReferenceTitle(job);
   const removed = job.status === "removed";
   const tone = job.status === "error" ? "text-danger" : job.status === "pending" ? "text-warn" : "text-muted";
   const agent = (
@@ -166,7 +174,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
             title={where(job)}
             onClick={() => void openReference(job)}
           >
-            {job.title}
+            {title}
           </button>
         )}
         {!detail && !removed && (
@@ -281,12 +289,13 @@ export function Report({ row }: { row: Exchange }) {
 function Proposal({ row }: { row: Exchange }) {
   const busy = useRouter((s) => !!s.busy);
   const { target, message, create } = row.proposal!;
+  const title = useReferenceTitle(target);
   return (
     <div className="rounded-xl border border-line p-3 text-[13px]">
       <div className="flex items-center gap-1.5 text-xs text-muted" title={target.title + " · " + where(target)}>
         <span className="shrink-0">{create ? "新建会话" : "发送到"}</span>
         <AgentIcon id={target.harness} size={13} />
-        <span className="min-w-0 truncate text-ink">{create ? harnessLabel(target.harness) : target.title}</span>
+        <span className="min-w-0 truncate text-ink">{create ? harnessLabel(target.harness) : title}</span>
         <span className="shrink-0">· {projectName(target.cwd)}</span>
       </div>
       <p className={prose + " mt-2 border-l-2 border-line-strong pl-3"}>{message}</p>

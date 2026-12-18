@@ -523,8 +523,10 @@ pub fn router_reply(
 
 #[tauri::command]
 pub async fn router_search_history(
-    state: State<'_, AppState>, query: String, sessions: Vec<router::search::Target>,
+    state: State<'_, AppState>, query: String, sessions: Vec<router::search::Target>, recent: Option<bool>,
 ) -> Result<router::search::ResultSet, CommandError> {
+    let recent = recent.unwrap_or(false) && query.trim().is_empty();
+    let limit = if recent { router::search::MAX_RECENT_SESSIONS } else { router::search::MAX_SESSIONS };
     let mut claude = Vec::new();
     let mut codex = Vec::new();
     let mut result = router::search::ResultSet::default();
@@ -532,7 +534,8 @@ pub async fn router_search_history(
     for session in sessions {
         if !seen.insert(session.session_id.clone()) { continue; }
         let cwd = session.path.as_deref().map(Path::new).unwrap_or(Path::new(""));
-        if seen.len() > router::search::MAX_SESSIONS || query.len() > 2_048
+        if seen.len() > limit || query.len() > 2_048
+            || (recent && session.native_id.as_deref().unwrap_or_default().is_empty())
             || state.router.workspaces.is_router(cwd, &session.harness, session.native_id.as_deref()) {
             result.unavailable.push(session.session_id);
         } else {
@@ -545,10 +548,20 @@ pub async fn router_search_history(
     }
     let root = state.projects_root.clone();
     let claude_query = query.clone();
-    let claude_results = tokio::task::spawn_blocking(move || router::search::claude(&root, &claude_query, claude));
+    let claude_results = tokio::task::spawn_blocking(move || {
+        if recent {
+            router::search::recent_claude(&root, claude)
+        } else {
+            router::search::claude(&root, &claude_query, claude)
+        }
+    });
     if !codex.is_empty() {
         if let Ok(launch) = acp_launch(&state, "codex").await {
-            result.merge(acp::codex::search_history(&launch, &query, codex).await);
+            result.merge(if recent {
+                acp::codex::recent_history(&launch, codex).await
+            } else {
+                acp::codex::search_history(&launch, &query, codex).await
+            });
         } else {
             result.unavailable.extend(codex.into_iter().map(|target| target.session_id));
         }

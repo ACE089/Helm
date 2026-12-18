@@ -230,6 +230,85 @@ fn agy_mcp_is_session_scoped_and_legacy_workspaces_remain_valid() {
 }
 
 #[test]
+fn upgrades_the_legacy_router_skill_and_preserves_managed_configuration() {
+    use super::workspace::{legacy_skill, SKILL};
+
+    let fixture = Fixture::new();
+    let cwd = fixture.workspace();
+    let workspaces = &fixture.hub.workspaces;
+    let skill = cwd.join(SKILL);
+    let current = fs::read_to_string(&skill).unwrap();
+    assert!(current.ends_with(&format!("\n\n{}\n", super::system_instructions())));
+    assert_ne!(current, legacy_skill());
+
+    let configs = [
+        ".mcp.json",
+        ".agents/hooks.json",
+        ".agents/agents/helm-router.md",
+        ".helm-router.json",
+    ]
+    .map(|name| {
+        let path = cwd.join(name);
+        let bytes = fs::read(&path).unwrap();
+        (path, bytes)
+    });
+
+    fs::write(&skill, legacy_skill()).unwrap();
+    assert!(workspaces
+        .check_router(&cwd, "claude", Some("native-1"))
+        .is_err());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), legacy_skill());
+    workspaces
+        .record_session("claude", "native-1", &cwd)
+        .unwrap();
+    workspaces
+        .check_router(&cwd, "claude", Some("native-1"))
+        .unwrap();
+    assert_eq!(fs::read_to_string(&skill).unwrap(), current);
+
+    fs::write(&skill, legacy_skill()).unwrap();
+    workspaces.setup(&cwd, None, true, vec![]).unwrap();
+    workspaces.validate(&cwd, &[]).unwrap();
+    assert_eq!(fs::read_to_string(&skill).unwrap(), current);
+    for (path, bytes) in configs {
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn leaves_the_legacy_router_skill_untouched_in_an_invalid_workspace() {
+    use super::workspace::{legacy_skill, SKILL};
+
+    let fixture = Fixture::new();
+    let cwd = fixture.workspace();
+    let skill = cwd.join(SKILL);
+    let marker = cwd.join(".helm-router.json");
+    let original_marker = fs::read(&marker).unwrap();
+    let old_skill = legacy_skill();
+    let validate = || fixture.hub.workspaces.validate(&cwd, &[]);
+
+    fs::write(&skill, &old_skill).unwrap();
+    fs::write(&marker, "changed").unwrap();
+    assert!(validate().is_err());
+    assert_eq!(fs::read_to_string(&skill).unwrap(), old_skill);
+    fs::write(&marker, original_marker).unwrap();
+
+    let mut edited = old_skill.clone().into_bytes();
+    edited[0] = b' ';
+    fs::write(&skill, &edited).unwrap();
+    assert!(validate().is_err());
+    assert_eq!(fs::read(&skill).unwrap(), edited);
+
+    let outside = fixture.root.join("outside.md");
+    fs::write(&outside, &old_skill).unwrap();
+    fs::remove_file(&skill).unwrap();
+    std::os::unix::fs::symlink(&outside, &skill).unwrap();
+    assert!(validate().is_err());
+    assert_eq!(fs::read_link(&skill).unwrap(), outside);
+    assert_eq!(fs::read_to_string(outside).unwrap(), old_skill);
+}
+
+#[test]
 fn validates_workspace_and_keeps_native_sessions_private() {
     let fixture = Fixture::new();
     let workspaces = &fixture.hub.workspaces;

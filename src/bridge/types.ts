@@ -21,6 +21,7 @@ export interface GuardStatus {
 }
 
 export interface SessionSummary {
+  customTitle?: boolean;
   harness: HarnessId;
   id: string;
   path: string;
@@ -188,6 +189,7 @@ export interface AcpConfigChoice {
 }
 
 export interface CodexThread {
+  customTitle?: boolean;
   id: string;
   cwd: string;
   title: string;
@@ -834,7 +836,7 @@ export interface Bridge {
   routerWorkspaceSetup(args: {parent: string; name?: string; existing: boolean; protectedPaths: string[]}): Promise<string>;
   routerWorkspaceValidate(path: string, protectedPaths: string[]): Promise<string>;
   routerMemory(args: RouterMemoryArgs): Promise<{files: string[]; text: string; sensitive?: boolean}>;
-  routerSearchHistory(query: string, sessions: HistoryTarget[]): Promise<RouterHistory>;
+  routerSearchHistory(query: string, sessions: HistoryTarget[], recent?: boolean): Promise<RouterHistory>;
   onRouterCall(handler: (event: RouterCall) => void): Promise<() => void>;
   routerReply(tabId: string, requestId: string, result: unknown, isError: boolean): Promise<void>;
   openTerminal(cwd: string, cols: number, rows: number): Promise<TerminalSession>;

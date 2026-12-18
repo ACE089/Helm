@@ -2159,7 +2159,9 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       const nextAliases = { ...state.workspace.sessionAliases };
+      const routerTitleAt = { ...state.workspace.routerTitleAt };
       for (const removeKey of keysToRemove) {
+        delete routerTitleAt[removeKey];
         delete nextAliases[removeKey];
       }
       const nextWorkspace: WorkspaceMeta = {
@@ -2168,6 +2170,7 @@ export const useApp = create<AppState>((set, get) => {
         pinnedIds: state.workspace.pinnedIds.filter((k) => !keysToRemove.has(k)),
         manualOrder: state.workspace.manualOrder.filter((k) => !keysToRemove.has(k)),
         sessionAliases: nextAliases,
+        routerTitleAt,
       };
       saveWorkspaceMeta(nextWorkspace);
 
@@ -6581,7 +6584,9 @@ export const useApp = create<AppState>((set, get) => {
         const nextAliases = { ...w.sessionAliases };
         if (trimmed) nextAliases[key] = trimmed;
         else delete nextAliases[key];
-        return { ...w, sessionAliases: nextAliases };
+        const routerTitleAt = { ...w.routerTitleAt };
+        delete routerTitleAt[key];
+        return { ...w, sessionAliases: nextAliases, routerTitleAt };
       });
       const state = get();
       const matchingTab = state.tabs[key] ?? Object.values(state.tabs).find((t) => t.chat.sessionId === key);

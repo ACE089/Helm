@@ -238,6 +238,7 @@ export interface WorkspaceMeta {
   archivedIds: string[];
   managedProjects: string[];
   sessionAliases: Record<string, string>;
+  routerTitleAt?: Record<string, number>;
   collapsedProjects: string[];
   sidebarTab: SidebarTab;
   sidebarView: SidebarView;
@@ -418,6 +419,7 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
       archivedIds: Array.isArray(parsed.archivedIds) ? parsed.archivedIds : [],
       managedProjects: Array.isArray(parsed.managedProjects) ? parsed.managedProjects : [],
       sessionAliases: parsed.sessionAliases && typeof parsed.sessionAliases === "object" ? parsed.sessionAliases : {},
+      routerTitleAt: parsed.routerTitleAt && typeof parsed.routerTitleAt === "object" ? parsed.routerTitleAt : undefined,
       collapsedProjects: Array.isArray(parsed.collapsedProjects) ? parsed.collapsedProjects : [],
       sidebarTab: parsed.sidebarTab === "archived" || parsed.sidebarTab === "projects" ? parsed.sidebarTab : "active",
       sidebarView: parsed.sidebarView === "flat" ? "flat" : "grouped",
@@ -460,11 +462,12 @@ export function loadWorkspaceMeta(): WorkspaceMeta {
   }
 }
 
-export function saveWorkspaceMeta(meta: WorkspaceMeta): void {
+export function saveWorkspaceMeta(meta: WorkspaceMeta): boolean {
   try {
     localStorage.setItem(WORKSPACE_META_KEY, JSON.stringify(meta));
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 

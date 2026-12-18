@@ -155,6 +155,7 @@ const sampleSessions: SessionSummary[] = [
     path: "/mock/titled.jsonl",
     cwd: "/Users/demo/app",
     projectName: "app",
+    customTitle: true,
     title: "Renamed by user",
     modifiedAtMs: Date.now() - 2 * 3600_000,
   },
@@ -2435,7 +2436,13 @@ export function createMockBridge(scenario: string): Bridge {
       const body=file===undefined?"":files.get(file)??"";
       return {files:[...files.keys()].sort(),text:body,sensitive:/(password|token|secret)\s*[:=]/i.test(body)};
     },
-    routerSearchHistory:async (_query,sessions)=>({covered:[],unavailable:sessions.map(s=>s.sessionId),matches:[]}),
+    routerSearchHistory: async (_query, sessions, recent) => {
+      const samples: Record<string, string> = { "mock-a": "优化轮询的重试间隔", "mock-c": "整理会议决议和后续分工" };
+      const matches = sessions.flatMap(s => recent && samples[s.nativeId]
+        ? [{ sessionId: s.sessionId, role: "user" as const, snippet: samples[s.nativeId] }] : []);
+      const covered = matches.map(m => m.sessionId);
+      return { covered, unavailable: sessions.map(s => s.sessionId).filter(id => !covered.includes(id)), matches };
+    },
     onRouterCall:router.onRouterCall,
     routerReply:router.routerReply,
     async openTerminal() {

@@ -565,10 +565,6 @@
     animation: pulse-dot 1.6s ease-in-out infinite;
   }
 
-  .composer-editor:not(:empty) + .composer-placeholder {
-    display: none;
-  }
-
   .prose-chat {
     font-size: var(--prose-size);
     line-height: 1.68;
@@ -1249,4 +1245,56 @@
   .router-prose li + li { margin-top: 0.25em; }
   .router-prose li::marker { color: var(--muted); }
   .router-prose hr { margin-block: 1em; border-color: var(--line); }
+}
+
+@layer components {
+  .task-center {
+    container: tasks / inline-size;
+  }
+  .router-panel {
+    flex: none;
+    margin-inline: auto;
+    width: min(100%, 1040px);
+    padding: 8px 20px 16px;
+  }
+  .router-panel[data-expanded="true"] {
+    height: min(65%, 720px);
+    padding: 0;
+    border-top: 1px solid var(--line-default);
+  }
+  .router-panel[data-expanded="true"] .router-composer {
+    margin: 8px 18px 16px;
+  }
+  .router-transcript {
+    scrollbar-gutter: stable;
+  }
+  .router-transcript .router-prose {
+    font-size: max(var(--ui-size), calc(var(--prose-size) - 1px));
+    line-height: 1.75;
+  }
+  .router-prose :is(p, li) > button {
+    vertical-align: -0.24em;
+  }
+}
+
+/* Layout state must override the flex and padding utilities on the same elements. */
+@layer utilities {
+  @container tasks (min-width: 1060px) {
+    .task-layout:has(.router-panel[data-expanded="true"]) {
+      flex-direction: row;
+    }
+    .router-panel[data-expanded="true"] {
+      width: 53%;
+      height: 100%;
+      border-top: 0;
+      border-left: 1px solid var(--line-default);
+    }
+    .router-panel[data-expanded="true"] .router-composer {
+      width: min(calc(100% - 40px), 800px);
+      margin-inline: auto;
+    }
+    .router-panel[data-expanded="true"] .router-transcript {
+      padding: 24px clamp(20px, 2.5cqw, 48px);
+    }
+  }
 }

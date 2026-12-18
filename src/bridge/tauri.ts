@@ -64,7 +64,7 @@ export function createTauriBridge(): Bridge {
     routerWorkspaceSetup: (args) => invoke("router_workspace_setup", args),
     routerWorkspaceValidate: (path, protectedPaths) => invoke("router_workspace_validate", {path, protectedPaths}),
     routerMemory: (args) => invoke("router_memory", args),
-    routerSearchHistory: (query, sessions) => invoke("router_search_history", {query, sessions}),
+    routerSearchHistory: (query, sessions, recent) => invoke("router_search_history", {query, sessions, recent}),
     onRouterCall: (handler) => listen<RouterCall>("router-call", ({payload}) => handler(payload)),
     routerReply: (tabId, requestId, result, isError) => invoke("router_reply", {tabId, requestId, result, isError}),
     async openTerminal(cwd, cols, rows) {

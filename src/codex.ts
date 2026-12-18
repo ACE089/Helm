@@ -57,7 +57,7 @@ export function codexSummary(thread: CodexThread): SessionSummary {
   return {
     harness: "codex", id: thread.id, path: "", cwd: thread.cwd,
     projectName: thread.cwd.split("/").filter(Boolean).at(-1) ?? thread.cwd,
-    title: thread.title || "新会话", modifiedAtMs: thread.modifiedAtMs,
+    customTitle: thread.customTitle, title: thread.title || "新会话", modifiedAtMs: thread.modifiedAtMs,
   };
 }
 

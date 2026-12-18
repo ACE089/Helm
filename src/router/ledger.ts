@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { TabState } from "../app-store";
 import type { HarnessId } from "../harness";
 import type { ChatState } from "../chat/types";
+import type { TitleSuggestion } from "./titles";
 import { recentSteps } from "../tasks";
 import { safeText } from "./catalog";
 
@@ -87,6 +88,7 @@ export const useRouter = create<{
   chat?: ChatState;
   activity?: string;
   report?: string;
+  titlePreview?: { suggestions: TitleSuggestion[]; message?: string };
   issue?: string;
   loaded: boolean;
   hasMore: boolean;

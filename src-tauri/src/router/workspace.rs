@@ -15,6 +15,7 @@ use super::INSTRUCTIONS;
 const MARKER: &str = ".helm-router.json";
 const MARKER_BYTES: &[u8] = b"{\"owner\":\"Helm\",\"version\":1}\n";
 const LEGACY_AGY_MCP: &str = ".agents/mcp_config.json";
+pub(super) const SKILL: &str = ".agents/skills/helm-router/SKILL.md";
 
 pub(crate) const AGENT: &str = "helm-router";
 
@@ -120,15 +121,15 @@ impl Workspaces {
     }
 
     pub fn validate(&self, directory: &Path, protected: &[PathBuf]) -> Result<PathBuf, String> {
-        self.validate_selected(directory, protected)
-            .map(|(directory, _)| directory)
+        self.validate_selected(directory, protected, None)
     }
 
     fn validate_selected(
         &self,
         directory: &Path,
         protected: &[PathBuf],
-    ) -> Result<(PathBuf, Registry), String> {
+        resume: Option<(&str, &str)>,
+    ) -> Result<PathBuf, String> {
         let _lock = self.lock.lock().unwrap();
         let directory = canonical_dir(directory)?;
         check_location(&directory, protected)?;
@@ -136,8 +137,14 @@ impl Workspaces {
         if current.selected.as_ref() != Some(&directory) {
             return Err("请先在 Helm 确认关联此 Router 工作区".into());
         }
+        if let Some((harness, id)) = resume {
+            let key = format!("{harness}:{id}");
+            if current.sessions.get(&key) != Some(&directory) {
+                return Err("该原生会话未绑定到当前 Router 工作区".into());
+            }
+        }
         validate_contents(&directory, &config_files()?)?;
-        Ok((directory, current))
+        Ok(directory)
     }
 
     pub fn check_router(
@@ -146,14 +153,8 @@ impl Workspaces {
         harness: &str,
         resume: Option<&str>,
     ) -> Result<(), String> {
-        let (directory, registry) = self.validate_selected(cwd, &[])?;
-        if let Some(id) = resume {
-            let key = format!("{harness}:{id}");
-            if registry.sessions.get(&key) != Some(&directory) {
-                return Err("该原生会话未绑定到当前 Router 工作区".into());
-            }
-        }
-        Ok(())
+        self.validate_selected(cwd, &[], resume.map(|id| (harness, id)))
+            .map(|_| ())
     }
 
     pub fn check_worker(
@@ -321,6 +322,10 @@ pub(super) fn legacy_agy_mcp() -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())
 }
 
+pub(super) fn legacy_skill() -> String {
+    format!("---\nname: helm-router\ndescription: Search Helm sessions and dispatch authorized work.\n---\n\n{INSTRUCTIONS}\n")
+}
+
 fn config_files() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
     let exe = helper_exe()?;
     let mcp = serde_json::to_vec_pretty(&json!({"mcpServers":{AGENT:{
@@ -335,13 +340,17 @@ fn config_files() -> Result<Vec<(&'static str, Vec<u8>)>, String> {
         "matcher":".*","hooks":[{"type":"command","command":policy,"timeout":3}]
     }]}}))
     .map_err(|e| e.to_string())?;
-    let skill = format!("---\nname: helm-router\ndescription: Search Helm sessions and dispatch authorized work.\n---\n\n{INSTRUCTIONS}\n");
+    let description = serde_json::to_string(super::SKILL_DESCRIPTION).map_err(|e| e.to_string())?;
+    let skill = format!(
+        "---\nname: helm-router\ndescription: {description}\n---\n\n{}\n",
+        super::system_instructions()
+    );
     let agent = format!("---\nname: helm-router\ndescription: Helm task dispatch conversation\nmainAgent: true\nsubagent: false\nmodel: inherit\ntools: []\ninheritMcp: true\ninheritCustomizations: true\ncommandExecutionPolicy: off\n---\n\n{INSTRUCTIONS}\n");
     Ok(vec![
         (".mcp.json", mcp),
         (".agents/hooks.json", hooks),
         (".agents/agents/helm-router.md", agent.into_bytes()),
-        (".agents/skills/helm-router/SKILL.md", skill.into_bytes()),
+        (SKILL, skill.into_bytes()),
         (MARKER, MARKER_BYTES.to_vec()),
     ])
 }
@@ -414,14 +423,25 @@ fn validate_contents(root: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), Strin
     }
 
     walk(root, Path::new(""), files)?;
-    for (path, expected) in files {
-        let path = root.join(path);
-        if !path
-            .symlink_metadata()
-            .is_ok_and(|meta| meta.is_file() && meta.len() == expected.len() as u64)
-            || fs::read(&path).map_err(err)? != *expected
-        {
-            return Err(format!("Router 配置缺失或已变更：{}", path.display()));
+    let legacy_skill = legacy_skill();
+    let mut upgrade = None;
+    for (name, expected) in files {
+        let path = root.join(name);
+        let legacy = (*name == SKILL).then_some(legacy_skill.as_bytes());
+        let invalid = || format!("Router 配置缺失或已变更：{}", path.display());
+        if !path.symlink_metadata().is_ok_and(|meta| {
+            meta.is_file()
+                && (meta.len() == expected.len() as u64
+                    || legacy.is_some_and(|bytes| meta.len() == bytes.len() as u64))
+        }) {
+            return Err(invalid());
+        }
+        let actual = fs::read(&path).map_err(err)?;
+        if actual != *expected {
+            if legacy != Some(actual.as_slice()) {
+                return Err(invalid());
+            }
+            upgrade = Some((path, expected));
         }
     }
     #[cfg(unix)]
@@ -431,6 +451,17 @@ fn validate_contents(root: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), Strin
         if unsafe { libc::access(root.as_ptr(), libc::W_OK | libc::X_OK) } != 0 {
             return Err("Router 工作区不可写".into());
         }
+    }
+    if let Some((path, expected)) = upgrade {
+        // Upgrade only after the entire workspace passes validation.
+        if !path
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.len() == legacy_skill.len() as u64)
+            || fs::read(&path).map_err(err)? != legacy_skill.as_bytes()
+        {
+            return Err(format!("Router 配置缺失或已变更：{}", path.display()));
+        }
+        write_file_atomic(&path, expected, None).map_err(err)?;
     }
     Ok(())
 }

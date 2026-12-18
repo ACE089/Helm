@@ -1,24 +1,16 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harness";
-import { IconChevronDown, IconFolderPlus, IconPlus, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
+import { IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
 import { SettingSelect } from "../ui/SettingSelect";
 import { useImeGuard } from "../ui/ime";
 import { modelsFor, openReference } from "./catalog";
-import { newRouterConversation, respondRouter, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
+import { newRouterConversation, previewTitles, respondRouter, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
 import { effortOptionsFor, resolveRouterEffort } from "./effort";
 import { configure, loadOlder, pagedEntries, useRouter, type Exchange } from "./ledger";
-import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader } from "./Results";
+import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader, useReferenceTitle } from "./Results";
+import { TitlePreview } from "./TitlePreview";
 import { shouldLoadOlderOnScroll, showNewer, showOlder, tailWindow, visibleRange, type Window } from "./window";
-
-function RouterMark() {
-  return (
-    <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4 shrink-0 text-blue" fill="none" stroke="currentColor" strokeWidth="1.7">
-      <path d="M5 10h2c4 0 2-6 6-6h1M7 10c4 0 2 6 6 6h1" />
-      <circle cx="3.5" cy="10" r="2" /><circle cx="16" cy="4" r="2" /><circle cx="16" cy="16" r="2" />
-    </svg>
-  );
-}
 
 function ModelPicker() {
   const { harness, models, efforts } = useRouter((s) => s.prefs);
@@ -234,10 +226,7 @@ function Transcript({ selected }: { selected?: Exchange }) {
           newer();
         }
       }}
-      className={
-        "relative min-h-0 space-y-6 overflow-y-auto overscroll-contain px-4 py-4 text-[length:var(--prose-size)] leading-[1.68] @min-[720px]:px-7 [&>[data-row]]:mx-auto [&>[data-row]]:max-w-[820px] " +
-        (selected ? "max-h-[55vh]" : "max-h-[51vh]")
-      }
+      className="router-transcript relative min-h-0 flex-1 space-y-7 overflow-y-auto overscroll-contain px-5 py-5 text-prose [&>[data-row]]:mx-auto [&>[data-row]]:max-w-[780px]"
     >
       {selected ? (
         <Report row={selected} />
@@ -254,15 +243,16 @@ function Transcript({ selected }: { selected?: Exchange }) {
             </div>
           ))}
           {!rows.length && !busy && (
-            <div className="py-6 text-center">
-              <p className="font-medium text-ink">想了解哪个任务的进展？</p>
-              <p className="mt-1 text-[13px] text-muted">说出会话标题或项目名，也可以直接安排新任务。</p>
+            <div className="flex h-full flex-col items-center justify-center gap-2 py-4 text-center">
+              <IconRouter size={28} className="mb-1 text-muted" />
+              <p className="font-medium text-ink">想跟进哪个任务？</p>
+              <p className="text-ui text-muted">告诉我项目名或会话主题，我可以查进展、找会话或安排新任务。</p>
             </div>
           )}
           {busy && (
             <div role="status" className="mx-auto max-w-[820px] space-y-2.5">
               <div className="flex items-center gap-2 text-[13px]">
-                <RouterMark />
+                <IconRouter size={17} />
                 <span className="status-shimmer font-medium">{activity || "正在回复"}</span>
               </div>
               <Permission />
@@ -275,11 +265,12 @@ function Transcript({ selected }: { selected?: Exchange }) {
 }
 
 export function RouterPanel() {
-  const { expanded, prefs, draft, busy, loaded, issue, entries, report } = useRouter();
+  const { expanded, prefs, draft, busy, loaded, issue, entries, report, titlePreview } = useRouter();
   const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
   const input = useRef<HTMLTextAreaElement>(null);
   const ready = !!prefs.path;
   const bound = prefs.bound;
+  const boundTitle = useReferenceTitle(bound);
   const selected = entries.find((e) => e.id === report);
   const toggle = () => {
     useRouter.setState({ expanded: !expanded, report: undefined });
@@ -301,7 +292,7 @@ export function RouterPanel() {
     const observer = new ResizeObserver(fit);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [draft, expanded]);
+  }, [draft, expanded, titlePreview]);
   const submit = !ready ? (
     <button type="button" disabled={!loaded} onClick={setup} className={primary + " h-8"}>
       <IconFolderPlus size={14} />
@@ -330,11 +321,12 @@ export function RouterPanel() {
     </button>
   );
   return (
-    <div className="mx-auto flex max-h-[72%] w-full max-w-[1040px] shrink-0 flex-col px-5 pb-4 pt-2">
-      <section aria-label="Router 主会话" className="composer-card flex min-h-0 flex-col">
+    <section aria-label="Router 主会话" data-expanded={expanded} className="router-panel flex min-h-0 min-w-0 flex-col">
+      {titlePreview ? <TitlePreview /> : (
+        <>
         {expanded && (
           <>
-            <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
+            <header className="flex h-12 shrink-0 items-center gap-1 border-b border-line px-3">
               {selected ? (
                 <ReportHeader row={selected} />
               ) : (
@@ -346,22 +338,37 @@ export function RouterPanel() {
                   title="收起 (Esc)"
                   onClick={toggle}
                 >
-                  <RouterMark />
+                  <IconRouter size={17} />
                   <span className="mx-1 font-semibold">Router</span>
                   <IconChevronDown size={13} className="text-muted" />
                 </button>
               )}
               {!selected && (
+                <div className="ml-auto flex items-center gap-1">
+                  {ready && (
+                    <button
+                      type="button"
+                      className={action}
+                      aria-label="整理最近会话标题"
+                      title="使用当前 Router 模型预览最近 8 个会话的短标题"
+                      disabled={!!busy || !loaded}
+                      onClick={() => void previewTitles()}
+                    >
+                      <IconPencil size={14} />
+                      整理标题
+                    </button>
+                  )}
                 <button
                   type="button"
-                  className="ml-auto inline-flex size-7 disabled:opacity-40 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="inline-flex size-7 disabled:opacity-40 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
                   aria-label="新对话"
                   title="新对话"
                   disabled={!!busy}
                   onClick={() => { newRouterConversation(); input.current?.focus(); }}
                 >
-                  <IconPlus size={14} />
+                  <IconPlus size={16} />
                 </button>
+                </div>
               )}
             </header>
             <Transcript selected={selected} />
@@ -372,19 +379,19 @@ export function RouterPanel() {
             {issue}
           </p>
         )}
-        <div className={"shrink-0 px-3 py-2 " + (expanded ? "border-t border-line bg-hover/30 rounded-b-2xl" : "")}>
+        <div className="router-composer composer-card shrink-0 px-3 py-2">
           {bound && (
             <div className="mb-1 flex">
               <span className="inline-flex min-w-0 items-center gap-1 rounded-full bg-hover py-0.5 pl-2 pr-0.5 text-xs">
                 <IconTarget size={13} active className="text-blue" />
-                <span className="shrink-0 text-muted">发往</span>
+                <span className="shrink-0 text-muted">关联会话</span>
                 <button
                   type="button"
                   className="min-w-0 truncate hover:underline"
                   title={harnessLabel(bound.harness) + " · " + bound.cwd}
                   onClick={() => void openReference(bound)}
                 >
-                  {bound.title}
+                  {boundTitle}
                 </button>
                 <button
                   type="button"
@@ -409,9 +416,9 @@ export function RouterPanel() {
                 title="展开 Router 对话"
                 onClick={toggle}
               >
-                <RouterMark />
+                <IconRouter size={17} />
                 <span className="mx-1 font-semibold">Router</span>
-                <IconChevronDown size={13} className="rotate-180 text-muted" />
+                <IconChevronDown size={12} className="rotate-180 text-muted" />
                 {(busy || entries.at(-1)?.proposal) && (
                   <span className={"size-1.5 rounded-full bg-blue" + (busy ? " pulse-dot" : "")} />
                 )}
@@ -419,12 +426,13 @@ export function RouterPanel() {
             )}
             <textarea
               ref={input}
+              id="router-message"
               rows={1}
               value={draft}
               aria-label="给 Router 发消息"
               className="surface-label min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 outline-none placeholder:text-subtle"
               placeholder={
-                busy ? "可以先写下一条消息…" : bound ? "发给「" + bound.title + "」…" : expanded ? "询问进度，或安排新任务…" : "查找会话、询问进度，或安排新任务…"
+                busy ? "可以先写下一条消息…" : bound ? "询问此会话的进度，或交代下一步…" : expanded ? "询问进度，或安排新任务…" : "查找会话、询问进度，或安排新任务…"
               }
               onCompositionStart={onCompositionStart}
               onCompositionEnd={onCompositionEnd}
@@ -451,7 +459,8 @@ export function RouterPanel() {
             </div>
           )}
         </div>
-      </section>
-    </div>
+        </>
+      )}
+    </section>
   );
 }

@@ -23,6 +23,8 @@ pub struct SessionSummary {
     pub cwd: String,
     pub project_name: String,
     pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_title: Option<bool>,
     pub modified_at_ms: u64,
 }
 
@@ -66,6 +68,7 @@ fn summarize(path: &Path) -> Option<SessionSummary> {
         .map(|name| name.to_string_lossy().into_owned())
         .or_else(|| path.parent()?.file_name().map(|name| name.to_string_lossy().into_owned()))
         .unwrap_or_default();
+    let has_custom_title = custom_title.is_some();
     let title = custom_title
         .or(ai_title)
         .unwrap_or_else(|| truncate_chars(&head.first_prompt, TITLE_CHARS));
@@ -81,6 +84,7 @@ fn summarize(path: &Path) -> Option<SessionSummary> {
         cwd,
         project_name,
         title,
+        custom_title: has_custom_title.then_some(true),
         modified_at_ms,
     })
 }
@@ -292,6 +296,26 @@ pub(crate) fn search_claude_history(
     };
     let Some(file) = locate().and_then(|path| File::open(path).ok()) else { return false; };
     let mut reader = BufReader::new(file);
+    if matcher.is_recent() {
+        let Ok(len) = reader.get_ref().metadata().map(|metadata| metadata.len()) else { return false; };
+        if len > TAIL_BYTES {
+            // Discard the partial first record, then read the latest complete records.
+            let mut partial = Vec::new();
+            if reader.seek(SeekFrom::Start(len - TAIL_BYTES)).is_err()
+                || Read::take(&mut reader, TAIL_BYTES).read_until(b'\n', &mut partial).is_err()
+                || !scan_claude_history(&mut reader, matcher, false)
+            {
+                return false;
+            }
+            if matcher.has_recent_context() { return true; }
+            matcher.clear_recent_context();
+            if reader.seek(SeekFrom::Start(0)).is_err() { return false; }
+        }
+    }
+    scan_claude_history(reader, matcher, true)
+}
+
+fn scan_claude_history(mut reader: impl BufRead, matcher: &mut crate::router::search::Matcher, absolute_index: bool) -> bool {
     let mut line = Vec::new();
     let mut index = None;
     let mut turn_id = None;
@@ -335,12 +359,15 @@ pub(crate) fn search_claude_history(
             _ => continue,
         };
         let content = &record["message"]["content"];
+        let recent = matcher.is_recent();
         let text = if let Some(text) = content.as_str() { text.to_owned() } else {
             content.as_array().into_iter().flatten().filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str()).filter(|text| !is_hidden_prompt_prefix(text.trim()))
+                .filter_map(|block| block["text"].as_str())
+                .filter(|text| !is_hidden_prompt_prefix(text.trim()) && (!recent || !is_interrupted_marker(text)))
                 .collect::<Vec<_>>().join("\n")
         };
-        matcher.add(role, &text, record["timestamp"].as_str().map(str::to_owned), turn_id.clone(), index);
+        if recent && (is_hidden_prompt_prefix(text.trim()) || is_interrupted_marker(&text)) { continue; }
+        matcher.add(role, &text, record["timestamp"].as_str().map(str::to_owned), turn_id.clone(), index.filter(|_| absolute_index));
     }
 }
 
@@ -1151,6 +1178,7 @@ mod tests {
         assert!(!ids.contains(&"no-prompt"));
         let titled = sessions.iter().find(|s| s.id == "titled").unwrap();
         assert_eq!(titled.title, "Renamed by user");
+        assert_eq!(titled.custom_title, Some(true));
         assert_eq!(titled.cwd, "/Users/demo/app");
         assert_eq!(titled.project_name, "app");
     }
@@ -1160,6 +1188,7 @@ mod tests {
         let sessions = list_sessions(&fixture_root());
         let ai = sessions.iter().find(|s| s.id == "ai-titled").unwrap();
         assert_eq!(ai.title, "Fix login redirect");
+        assert_eq!(ai.custom_title, None);
         let untitled = sessions.iter().find(|s| s.id == "untitled").unwrap();
         assert_eq!(untitled.title, "list the failing tests please");
     }

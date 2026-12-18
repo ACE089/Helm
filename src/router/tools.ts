@@ -51,7 +51,10 @@ export function currentBinding() {
   const bound = useRouter.getState().prefs.bound;
   if (!bound) return;
   const tab = findTab(bound);
-  if (tab) return {...bound, nativeId:tab.chat.sessionId, title:tab.title||bound.title};
+  if (tab) {
+    const alias = useApp.getState().workspace.sessionAliases[tab.chat.sessionId ?? tab.id];
+    return {...bound, nativeId:tab.chat.sessionId, title:alias || tab.title || bound.title};
+  }
   const target = catalog().find(({ref})=>sameTarget(ref,bound));
   if (target) return {...target.ref,id:bound.id};
   configure({bound:undefined});
@@ -113,7 +116,9 @@ export async function runTool(id:string, call:RouterCall) {
   const noDispatch=/(?:不要|别|禁止|不用|不需要|无需)(?:再|给.{0,15})?(?:发|派|转发|新建|创建|执行|调用)|\b(?:do not|don't|never) (?:send|dispatch|create)\b/i.test(row.prompt);
   const query=/只(?:查|看|问)|查(?:找|询)|在哪个会话|总结|进度|到哪了|修好了吗|\b(status|progress|locate|find|summarize)\b/i.test(row.prompt);
   const direct=/发给|转发|请发|派给|安排|新建|创建|让.{0,20}(?:继续|检查|修复)|\b(send|dispatch|create)\b/i.test(row.prompt);
-  if (noDispatch || (query && !direct))
+  const declined = /^(?:先?不用了?|先?不要了?|不需要了?|算了|先不做|以后再说|no(?: thanks)?|not now)[。！.! ]*$/i.test(row.prompt.trim());
+  const recommendation = /(?:是否|要不要|值不值得|适不适合|建议|有哪些|哪个会话|能不能推荐|should I|would you recommend)/i.test(row.prompt);
+  if (noDispatch || declined || ((query || recommendation) && !direct))
     throw new Error("本轮是查询，请勿派发任务");
   if(row.proposal) throw new Error("等待用户选择，不可重复派发");
   const message=args.message?.trim();

@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -855,6 +856,7 @@ export function Composer({
   const historyIndexRef = useRef(-1);
   const savedDraftRef = useRef("");
 
+  const [showPlaceholder, setShowPlaceholder] = useState(tab.segments.length === 0);
   const [localDragOver, setLocalDragOver] = useState(false);
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
@@ -1008,7 +1010,7 @@ export function Composer({
   }, []);
 
   // Sync external segment updates (tab switch, send clear, recall, removeAttachment) to DOM
-  useEffect(() => {
+  useLayoutEffect(() => {
     const editor = editorRef.current;
     if (!editor || isComposingRef.current) return;
     lastSegmentsRef.current = tab.segments;
@@ -1016,6 +1018,7 @@ export function Composer({
     if (key === lastSyncedKeyRef.current) return;
     const wasFocused = document.activeElement === editor;
     renderSegmentsToDom(editor, tab.segments);
+    setShowPlaceholder(!editor.hasChildNodes());
     lastSyncedKeyRef.current = key;
     if (wasFocused) {
       placeCaretAtEnd(editor);
@@ -1024,7 +1027,7 @@ export function Composer({
     }
     setTrigger(null);
     setHoveredChip(null);
-  }, [tab.id, tab.segments, placeCaretAtEnd]);
+  }, [tab.id, tab.segments, isComposingRef, placeCaretAtEnd]);
 
   // Close plus popover on outside click / Escape
   useEffect(() => {
@@ -1186,8 +1189,9 @@ export function Composer({
     const nextKey = `${tab.id}\0${segmentsKey(parsed)}`;
     lastSegmentsRef.current = parsed;
     lastSyncedKeyRef.current = nextKey;
+    setShowPlaceholder(isEffectivelyEmpty);
     setDraftSegments(parsed);
-  }, [tab.id, setDraftSegments, placeCaretAtEnd]);
+  }, [tab.id, isComposingRef, setDraftSegments, placeCaretAtEnd]);
 
   const refreshTrigger = useCallback(() => {
     const editor = editorRef.current;
@@ -2201,7 +2205,10 @@ export function Composer({
               syncDomToStore();
               refreshTrigger();
             }}
-            onCompositionStart={ime.onCompositionStart}
+            onCompositionStart={() => {
+              ime.onCompositionStart();
+              setShowPlaceholder(false);
+            }}
             onCompositionEnd={() => {
               ime.onCompositionEnd();
               resetHistory();
@@ -2231,14 +2238,16 @@ export function Composer({
             onPaste={onPaste}
             onMouseOver={handleEditorMouseOver}
             onMouseOut={handleEditorMouseOut}
-            className="composer-editor col-start-1 row-start-1 max-h-[240px] min-h-[24px] min-w-0 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-prose leading-[1.6] text-ink outline-none"
+            className="col-start-1 row-start-1 max-h-[240px] min-h-[24px] min-w-0 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-prose leading-[1.6] text-ink outline-none"
           />
-          <div
-            aria-hidden="true"
-            className="composer-placeholder pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-pre-wrap break-words text-prose leading-[1.6] text-subtle"
-          >
-            {placeholderText}
-          </div>
+          {showPlaceholder && (
+            <div
+              aria-hidden="true"
+              className="pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-pre-wrap break-words text-prose leading-[1.6] text-subtle"
+            >
+              {placeholderText}
+            </div>
+          )}
         </div>
 
         {/* Hidden browser fallback file input */}

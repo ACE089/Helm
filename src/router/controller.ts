@@ -7,13 +7,19 @@ import { protectedPaths, safeText } from "./catalog";
 import { acpRouterInitialConfig, resolveRouterEffort } from "./effort";
 import { addRequest, configure, jobLabels, loadLedger, updateRequest, useRouter, type Exchange } from "./ledger";
 import { memoryContext, memoryGuidance, relevantProjects } from "./memory";
+import { parseTitles, prepareTitles } from "./titles";
 import { currentBinding, describeError, runTool } from "./tools";
 
 export const IDLE_RELEASE = 5 * 60_000, IDLE_ROTATE = 30 * 60_000;
 const TURN_FALLBACK = 30;
 const HANDOFF = { rows: 5, prompt: 200, answer: 400, total: 2400 };
 
-type Process = {tabId:string; harness:HarnessId; chat:ChatState};
+type Process = {
+  tabId: string;
+  harness: HarnessId;
+  chat: ChatState;
+  titleTargets?: Awaited<ReturnType<typeof prepareTitles>>["candidates"];
+};
 let live:Process|undefined;
 let idleTimer:ReturnType<typeof setTimeout>|undefined;
 let shuttingDown=Promise.resolve();
@@ -84,7 +90,7 @@ export function newRouterConversation() {
   configure({...freshSession,bound:undefined,handoff:undefined,topic:undefined});
   for(const row of useRouter.getState().entries) if(row.proposal) updateRequest(row.id,e=>({...e,proposal:undefined}));
   const latestAt=useRouter.getState().entries.at(-1)?.at??0;
-  useRouter.setState({draft:"",report:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
+  useRouter.setState({draft:"",report:undefined,titlePreview:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
 }
 
 export function setRouterModel(harness:HarnessId, model?:string) {
@@ -111,7 +117,7 @@ export async function setupWorkspace(parent:string,name?:string) {
   await close();
   const path=await bridge.routerWorkspaceSetup({parent,name,existing:name===undefined,protectedPaths:protectedPaths()});
   configure({path,roots:[...new Set([...prefs.roots,path])],...(prefs.path===path?{}:{...freshSession,bound:undefined,handoff:undefined,topic:undefined})});
-  useRouter.setState({setup:false,expanded:true,issue:undefined});
+  useRouter.setState({setup:false,expanded:true,titlePreview:undefined,issue:undefined});
 }
 
 export function needsRotation(chat:ChatState|undefined,turns:number) {
@@ -121,9 +127,22 @@ export function needsRotation(chat:ChatState|undefined,turns:number) {
   return turns>=TURN_FALLBACK;
 }
 
-function finish(error?:string,exhausted=false) {
-  const {busy,chat,prefs}=useRouter.getState();
+function finish(error?:string,exhausted=false,answer="") {
+  const {busy,chat,prefs,titlePreview}=useRouter.getState();
   if(!busy) return;
+  if (titlePreview) {
+    let suggestions = titlePreview.suggestions;
+    if (!error && live?.titleTargets) {
+      try {
+        suggestions = parseTitles(answer, live.titleTargets);
+      } catch {
+        error = "没有收到可用的标题建议，请重试";
+      }
+    }
+    void close();
+    useRouter.setState({ busy: undefined, activity: undefined, titlePreview: { suggestions, message: error } });
+    return;
+  }
   updateRequest(busy,e=>({...e,finished:true,error,proposal:error?undefined:e.proposal}));
   const turns=(prefs.turns??0)+1;
   configure({lastActivity:Date.now(),turns});
@@ -135,6 +154,10 @@ function finish(error?:string,exhausted=false) {
 
 export function stopRouter() {
   if(!useRouter.getState().busy) return;
+  if (useRouter.getState().titlePreview) {
+    finish("已停止生成标题");
+    return;
+  }
   finish("本次对话已停止，已派发的任务将继续执行");
 }
 
@@ -161,7 +184,7 @@ function receive({tabId,event}:SessionEventPayload) {
   }
   const chat=reduceChat(live.chat,event,Date.now());
   live.chat=chat;
-  if (chat.sessionId && chat.sessionId!==prefs.threads[live.harness]) {
+  if (!live.titleTargets && chat.sessionId && chat.sessionId!==prefs.threads[live.harness]) {
     configure({threads:{...prefs.threads,[live.harness]:chat.sessionId}});
   }
   if (injecting && injecting.harness===live.harness && chat.sessionId) {
@@ -171,7 +194,7 @@ function receive({tabId,event}:SessionEventPayload) {
   useRouter.setState({chat});
   const cliResult=event.kind==="cli" && event.value.type==="result" && !event.value.is_error && typeof event.value.result==="string" ? event.value.result : "";
   const text=cliResult.trim() || responseText(chat);
-  if(text) updateRequest(busy,e=>e.answer===text?e:{...e,answer:text},false);
+  if(text && !live.titleTargets) updateRequest(busy,e=>e.answer===text?e:{...e,answer:text},false);
   if(event.kind==="exit") return finish("Router 进程已退出，请检查所选 Agent 及工作区");
   if(event.kind==="acp_error") return finish(event.message);
   if(event.kind==="control_error") return finish(event.error);
@@ -180,7 +203,7 @@ function receive({tabId,event}:SessionEventPayload) {
     if(last?.kind==="turn_end" && last.isError) return finish(last.text||"本轮未能完成");
     if(event.kind==="acp_turn_end" && ["cancelled","refusal","max_tokens","max_turn_requests"].includes(event.stopReason))
       return finish("本次对话未正常结束",event.stopReason==="max_tokens");
-    finish();
+    finish(undefined, false, text);
   }
 }
 
@@ -224,6 +247,57 @@ function summaryPrompt(row:Exchange) {
     JSON.stringify({request:row.prompt,results});
 }
 
+async function connect(cwd: string, thread: string | undefined, stale: () => boolean, titleTargets?: Process["titleTargets"]) {
+  if (live) return live;
+  const { prefs } = useRouter.getState();
+  const { harness } = prefs;
+  const model = prefs.models[harness] || "";
+  const requestedEffort = prefs.efforts[harness] ?? "";
+  const tabId = "router:" + crypto.randomUUID();
+  const resumeSessionId = thread ?? null;
+  const chat = createChatState({ cwd, harness, sessionId: thread });
+  live = { tabId, harness, chat, titleTargets };
+  if (isAcp(harness)) {
+    await bridge.acpStart({tabId,cwd,harness,router:true,resumeSessionId,resumeWithoutReplay:true,
+      initialConfig:acpRouterInitialConfig(useApp.getState(),harness,model,requestedEffort)});
+  } else {
+    const effort=resolveRouterEffort(useApp.getState(),harness,model,requestedEffort);
+    await bridge.startSession({tabId,cwd,router:true,resumeSessionId,model:model||null,effort:effort||null,mode:"default",sessionName:"Helm Router",pinEffort:!!effort});
+  }
+  if (stale()) {
+    if (isAcp(harness)) await bridge.acpStopWait(tabId);
+    else await bridge.stopSession(tabId);
+    return;
+  }
+  return live;
+}
+
+// A separate, tool-disabled turn keeps the batch out of the conversation and its memory.
+export async function previewTitles() {
+  const { busy, loaded, prefs } = useRouter.getState();
+  if (busy || !loaded || !prefs.path) return;
+  const id = crypto.randomUUID();
+  const stale = () => useRouter.getState().busy !== id;
+  useRouter.setState({ busy: id, titlePreview: { suggestions: [] }, issue: undefined,
+    report: undefined, expanded: true, activity: "正在读取最近的会话" });
+  try {
+    await close();
+    if (stale()) return;
+    const cwd = await bridge.routerWorkspaceValidate(prefs.path, protectedPaths());
+    if (stale()) return;
+    const { candidates, prompt } = await prepareTitles();
+    if (stale()) return;
+    if (!candidates.length) return finish("暂无可整理的近期会话");
+    useRouter.setState({ activity: "正在为 " + candidates.length + " 个会话拟标题" });
+    const proc = await connect(cwd, undefined, stale, candidates);
+    if (!proc || stale()) return;
+    if (isAcp(proc.harness)) await bridge.acpPrompt(proc.tabId, prompt, [], "summary");
+    else await bridge.sendUserMessage(proc.tabId, prompt, [], "summary");
+  } catch (error) {
+    if (!stale()) finish(describeError(error));
+  }
+}
+
 export async function sendRouter(prompt:string,summary?:Exchange) {
   const {busy,loaded}=useRouter.getState();
   if(busy||!loaded||!prompt.trim()||!useRouter.getState().prefs.path) return;
@@ -235,14 +309,12 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
   const id=crypto.randomUUID();
   const gen=generation;
   const harness=prefs.harness;
-  const model=prefs.models[harness]||"";
-  const requestedEffort=prefs.efforts[harness]??"";
   clearTimeout(idleTimer);
   const bound=currentBinding();
   const entry:Exchange={id,at:now,prompt:prompt.trim(),harness,answer:"",refs:[],jobs:[],summaryOf:summary?.id};
   addRequest(entry);
   const stale=()=>useRouter.getState().busy!==id||gen!==generation;
-  useRouter.setState({activity:"正在连接 "+(harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity"),
+  useRouter.setState({titlePreview:undefined,activity:"正在连接 "+(harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity"),
     ...(summary?{}:{draft:""})});
   try {
     const cwd=await bridge.routerWorkspaceValidate(prefs.path,protectedPaths());
@@ -260,25 +332,8 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
       memory=context+recap+(injected ? "" : memoryGuidance);
       if (stale()) return;
     }
-    if (!live) {
-      const tabId="router:"+crypto.randomUUID();
-      const resumeSessionId=thread??null;
-      const chat=createChatState({cwd,harness,sessionId:resumeSessionId??undefined});
-      live={tabId,harness,chat};
-      if(isAcp(harness)) {
-        await bridge.acpStart({tabId,cwd,harness,router:true,resumeSessionId,resumeWithoutReplay:true,
-          initialConfig:acpRouterInitialConfig(useApp.getState(),harness,model,requestedEffort)});
-      } else {
-        const effort=resolveRouterEffort(useApp.getState(),harness,model,requestedEffort);
-        await bridge.startSession({tabId,cwd,router:true,resumeSessionId,model:model||null,effort:effort||null,mode:"default",sessionName:"Helm Router",pinEffort:!!effort});
-      }
-      if(stale()) {
-        if (isAcp(harness)) await bridge.acpStopWait(tabId);
-        else await bridge.stopSession(tabId);
-        return;
-      }
-    }
-    const proc=live;
+    const proc = await connect(cwd, thread, stale);
+    if (!proc || stale()) return;
     const message=summary ? summaryPrompt(summary) : entry.prompt+(bound ?
       "\n\n[Helm 当前唯一绑定，仅适用于指向它的后续请求] "+JSON.stringify({sessionId:bound.id,project:bound.cwd,title:bound.title,agent:bound.harness}):
       "\n\n[Helm 当前未绑定目标。使用工具查找，目标不明确时先询问。]")+memory;

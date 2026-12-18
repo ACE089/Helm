@@ -563,17 +563,21 @@ pub async fn history(
         "includedThreadIds":ids,"limit":if recent {16}else{100},"cursor":cursor,"searchTerm":search});
     let result = query(launch, None, "thread/list", params).await?;
     let data: Vec<_> = items(&result["data"]).iter().filter_map(|t| {
-        let title = t["name"].as_str().filter(|s| !s.trim().is_empty())
-            .unwrap_or(string(&t["preview"])).trim();
+        let name = t["name"].as_str().filter(|s| !s.trim().is_empty());
+        let title = name.unwrap_or(string(&t["preview"])).trim();
         let source = if t["originator"] == "helm" { "Helm" }
             else if t["source"] == "cli" { "CLI" } else { "Codex" };
-        Some(json!({
+        let mut thread = json!({
             "id": t["id"].as_str()?,
             "cwd": t["cwd"].as_str()?,
             "title": title.lines().next().unwrap_or_default().chars().take(160).collect::<String>(),
             "modifiedAtMs": t["updatedAt"].as_i64()?.saturating_mul(1000),
             "source": source
-        }))
+        });
+        if name.is_some() {
+            thread["customTitle"] = json!(true);
+        }
+        Some(thread)
     }).collect();
     Ok(json!({"data":data,"nextCursor":result["nextCursor"]}))
 }
@@ -581,7 +585,19 @@ pub async fn history(
 pub(crate) async fn search_history(
     launch: &AcpLaunch, query: &str, targets: Vec<router::search::Target>,
 ) -> router::search::ResultSet {
-    use router::search::{codex_turn, Matcher, ResultSet};
+    match_history(launch, query, targets, false).await
+}
+
+pub(crate) async fn recent_history(
+    launch: &AcpLaunch, targets: Vec<router::search::Target>,
+) -> router::search::ResultSet {
+    match_history(launch, "", targets, true).await
+}
+
+async fn match_history(
+    launch: &AcpLaunch, query: &str, targets: Vec<router::search::Target>, recent: bool,
+) -> router::search::ResultSet {
+    use router::search::{codex_turn, Matcher, RecentOrder, ResultSet};
 
     let mut result = ResultSet::default();
     if targets.is_empty() { return result; }
@@ -603,26 +619,40 @@ pub(crate) async fn search_history(
     }
     let mut request_id = 2;
     for target in targets {
-        let mut matcher = Matcher::new(query, &target.session_id);
+        let mut matcher = if recent {
+            Matcher::recent(&target.session_id, RecentOrder::NewestFirst)
+        } else {
+            Matcher::new(query, &target.session_id)
+        };
         let mut covered = false;
         if let Some(id) = target.native_id.filter(|id| initialized && crate::harness::valid_session_id(id)) {
             let mut cursor = Value::Null;
             let mut index = 0;
             let mut turn_indices = HashMap::new();
+            let mut pages = 0;
             while tokio::time::Instant::now() < deadline {
-                let params = json!({"threadId":id,"sortDirection":"asc","itemsView":"full","limit":8,"cursor":cursor});
+                let direction = if recent { "desc" } else { "asc" };
+                let params = json!({"threadId":id,"sortDirection":direction,"itemsView":"full","limit":8,"cursor":cursor});
                 let page = tokio::time::timeout_at(deadline, list_request(
                     &mut stdin, &mut lines, request_id, "thread/turns/list", params,
                 )).await;
                 request_id += 1;
                 let Ok(Ok(page)) = page else { break; };
                 for turn in items(&page["data"]) {
-                    let turn_index = turn_indices.entry(string(&turn["id"]).to_owned()).or_insert_with(|| {
-                        let next = index;
-                        index += 1;
-                        next
+                    let turn_index = (!recent).then(|| {
+                        *turn_indices.entry(string(&turn["id"]).to_owned()).or_insert_with(|| {
+                            let next = index;
+                            index += 1;
+                            next
+                        })
                     });
-                    codex_turn(&mut matcher, turn, *turn_index);
+                    codex_turn(&mut matcher, turn, turn_index);
+                }
+                if recent {
+                    // The newest page may contain partial turns or only tool output.
+                    pages += 1;
+                    covered = page["data"].is_array();
+                    if matcher.has_recent_context() || pages == 3 { break; }
                 }
                 if !page["nextCursor"].is_string() {
                     covered = true;

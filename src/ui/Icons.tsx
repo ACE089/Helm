@@ -410,6 +410,16 @@ export function IconSideChat(props: IconProps) {
   );
 }
 
+export function IconRouter(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="9.25" />
+      <path d="m16.6 7.4-2.9 6.3-6.3 2.9 2.9-6.3z" strokeWidth="1.4" />
+      <path d="m16.6 7.4-2.9 6.3-3.4-3.4z" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
 export function IconSparkles(props: IconProps) {
   return (
     <Svg {...props}>
