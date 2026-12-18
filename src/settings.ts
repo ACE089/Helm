@@ -35,6 +35,7 @@ export interface Settings extends Typography {
   defaultEffort: string | null;
   theme: ThemeMode;
   composerWeather: ComposerWeatherMode;
+  composerMascot: boolean;
   translation: TranslationSettings;
   promptSuggestions: boolean;
   reviewViewMode: ReviewViewMode;
@@ -298,6 +299,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultEffort: null,
   theme: "system",
   composerWeather: "snow",
+  composerMascot: true,
   translation: defaultTranslation,
   promptSuggestions: true,
   reviewViewMode: "repo",
@@ -318,6 +320,7 @@ export function loadSettings(): Settings {
         ? parsed.maxLiveProcesses! : DEFAULT_SETTINGS.maxLiveProcesses,
       composerWeather: COMPOSER_WEATHER.find(({ value }) => value === parsed.composerWeather)?.value
         ?? DEFAULT_SETTINGS.composerWeather,
+      composerMascot: parsed.composerMascot !== false,
       commitLanguage: ["en", "zh", "custom"].includes(parsed.commitLanguage ?? "") ? parsed.commitLanguage! : "auto",
       commitCustomLanguage: typeof parsed.commitCustomLanguage === "string" ? parsed.commitCustomLanguage : "",
       commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",

@@ -1,8 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 import { useApp } from "../app-store";
-import { drawCorners, drawSky } from "./composer-weather";
+import { drawCorners, drawSky, type SkyCover } from "./composer-weather";
 
-function fitCanvas(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D) {
+export function fitCanvas(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D) {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -12,7 +12,7 @@ function fitCanvas(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D) {
   return { width, height };
 }
 
-export function ComposerWeather({ quiet = false, preview = false }: { quiet?: boolean; preview?: boolean }) {
+export function ComposerWeather({ quiet = false, preview = false, cover }: { quiet?: boolean; preview?: boolean; cover?: RefObject<SkyCover | null> }) {
   const mode = useApp((s) => s.settings.composerWeather);
   const paused = useApp((s) => !preview && (s.tasksOpen || s.settingsOpen));
   const skyRef = useRef<HTMLCanvasElement>(null);
@@ -36,7 +36,7 @@ export function ComposerWeather({ quiet = false, preview = false }: { quiet?: bo
     const tick = (now: number) => {
       if (now - last >= interval - 1) {
         last = now;
-        drawSky(ctx, mode, width, height, now / 1000, dark);
+        drawSky(ctx, mode, width, height, now / 1000, dark, cover?.current);
       }
       frame = requestAnimationFrame(tick);
     };
@@ -51,7 +51,7 @@ export function ComposerWeather({ quiet = false, preview = false }: { quiet?: bo
       // Frost and condensation stay on the glass and only repaint on resize/theme changes.
       drawCorners(detail, mode, size.width, size.height, dark);
       last = performance.now();
-      drawSky(ctx, mode, width, height, reduced.matches ? 0 : last / 1000, dark);
+      drawSky(ctx, mode, width, height, reduced.matches ? 0 : last / 1000, dark, cover?.current);
       if (!paused && !reduced.matches) frame = requestAnimationFrame(tick);
     };
 
@@ -70,7 +70,7 @@ export function ComposerWeather({ quiet = false, preview = false }: { quiet?: bo
       reduced.removeEventListener("change", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [mode, paused]);
+  }, [mode, paused, cover]);
 
   if (mode === "off") return null;
   return (

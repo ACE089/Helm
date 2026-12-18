@@ -2,6 +2,8 @@ import type { ComposerWeatherMode } from "../settings";
 
 type Weather = Exclude<ComposerWeatherMode, "off">;
 type Brush = CanvasRenderingContext2D;
+export interface SkyCover { left: number; right: number; top: number }
+type Sky = (ctx: Brush, w: number, h: number, t: number, dark: boolean, cover?: SkyCover | null) => void;
 const TAU = Math.PI * 2;
 const fraction = (n: number) => n - Math.floor(n);
 const clamp = (n: number) => Math.max(0, Math.min(1, n));
@@ -100,8 +102,9 @@ function snow(ctx: Brush, w: number, h: number, t: number, dark: boolean) {
   ctx.stroke();
 }
 
-function rain(ctx: Brush, w: number, h: number, t: number, dark: boolean) {
+function rain(ctx: Brush, w: number, h: number, t: number, dark: boolean, cover?: SkyCover | null) {
   const slant = 0.18 + Math.sin(t * 0.75) * 0.09;
+  const roof = cover ? h + 1 - cover.top : 0;
   const count = Math.min(particles.length, Math.ceil(w * h / 1000));
   ctx.strokeStyle = ctx.fillStyle = dark ? "#96cee9" : "#498fc3";
   ctx.lineCap = "round";
@@ -113,7 +116,14 @@ function rain(ctx: Brush, w: number, h: number, t: number, dark: boolean) {
     const px = landing + (h - py) * slant;
     ctx.globalAlpha = (0.24 + depth * 0.39) * (0.84 + 0.16 * Math.sin(t + phase));
     ctx.lineWidth = 0.55 + depth * 0.55;
-    if (py <= h) {
+    if (cover && py > roof && px > cover.left && px < cover.right) {
+      const p = (py - roof) / 24;
+      if (p < 1) {
+        ctx.globalAlpha *= 1 - p;
+        dot(ctx, px - 5 * p, roof - 12 * p * (1 - p), 0.75);
+        dot(ctx, px + 4 * p, roof - 8 * p * (1 - p), 0.6);
+      }
+    } else if (py <= h) {
       const length = 5 + depth * 10;
       ctx.beginPath();
       ctx.moveTo(px + slant * length, py - length);
@@ -192,12 +202,12 @@ function clouds(ctx: Brush, w: number, h: number, t: number, dark: boolean) {
   }
 }
 
-const skies = { snow, rain, sunny: sunlight, cloudy: clouds };
+const skies: Record<Weather, Sky> = { snow, rain, sunny: sunlight, cloudy: clouds };
 
-export function drawSky(ctx: Brush, mode: Weather, width: number, height: number, time: number, dark: boolean) {
+export function drawSky(ctx: Brush, mode: Weather, width: number, height: number, time: number, dark: boolean, cover?: SkyCover | null) {
   ctx.clearRect(0, 0, width, height);
   ctx.save();
-  skies[mode](ctx, width, height - 4, time, dark);
+  skies[mode](ctx, width, height - 4, time, dark, cover);
   ctx.restore();
 }
 

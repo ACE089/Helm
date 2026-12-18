@@ -17,7 +17,7 @@ Helm 可从仓库外的独立目录接入新的 CLI。已经提供 ACP v1 服务
 | 示例 | 接入方式 | 依赖 |
 | --- | --- | --- |
 | [OpenCode](../examples/harness-plugins/acp-opencode/) | `manifest.json` 直接启动 `opencode acp` | 已安装的 OpenCode |
-| [Echo](../examples/harness-plugins/adapter-echo/) | Node.js 适配器用标准输入调用示例 CLI，并转发流式输出 | Node.js 20 或更新版本 |
+| [Echo](../examples/harness-plugins/adapter-echo/) | Node.js 适配器用标准输入调用示例 CLI，并转发流式输出，附带一份桌宠素材包 | Node.js 20 或更新版本 |
 
 把其中一个目录完整复制到仓库外，修改 `manifest.json` 中的 `id` 和 `name`，再导入目录。导入 OpenCode 示例后，它会以单独的运行环境出现在列表里。安装和登录依照对应 CLI 的说明。Echo 只在本机回显输入，适合验证设置、流式消息和停止回复。 [OpenCode ACP 文档](https://opencode.ai/docs/cli/acp/)
 
@@ -48,10 +48,11 @@ node --test examples/harness-plugins/adapter-echo/adapter.test.mjs
 | `id` | 保留 `plugin.` 前缀，后缀为 1 到 96 个字符，以小写字母或数字开头，也可包含连字符和下划线。Helm 用它关联设置和历史，发布后应保持不变。 |
 | `name` | 界面显示名称。 |
 | `version` | 插件自身的语义化版本，供识别发布版本。 |
-| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.6.0`，继续兼容 `1.0.0` 至 `1.5.0` 插件。 |
+| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.7.0`，继续兼容 `1.0.0` 至 `1.6.0` 插件。 |
 | `runtime.type` | `acp` 直接启动 ACP CLI，`adapter` 启动自行编写的适配器。两者与 Helm 使用同一协议。 |
 | `runtime.command` / `args` | 可执行文件和参数数组。命令可以从 `PATH` 查找。插件自带的相对路径写为 `./路径`，相对于导入的插件根目录。 |
 | `capabilities` | 声明该插件支持的可选功能。基本对话只需空数组 `[]`。 |
+| `mascot` | API 1.7.0，可选。以 `./` 开头、位于插件目录内的桌宠素材包路径，例如 `"./mascot.json"`。格式见[输入框桌宠](#输入框桌宠mascotapi-170)。 |
 | `settings` | 可选设置数组。每项包含 `key`、`label` 和 `type`。支持 `string`、`boolean` 和 `select`，可用 `default` 指定默认值。`select` 需提供非空字符串数组 `options`。未指定 `default` 时，三种类型分别使用空字符串、`false` 和首个选项。 |
 
 进程可以读取 `HELM_HARNESS_PLUGIN_ID`、`HELM_PLUGIN_ROOT` 和 JSON 对象 `HELM_PLUGIN_SETTINGS`。设置用于普通配置，会保存在本机。账号密钥应由对应 CLI 或凭据管理器保存。
@@ -101,7 +102,7 @@ async onPrompt({ canElicitForm, elicitForm, emitText }) {
 
 SDK 返回 `accept`（含类型化 `content`）、`decline` 或 `cancel`；不要输出或持久化回答。
 
-会话选项、工具进度和授权也可以通过 ACP 提供。Helm 不提供外部插件专用的 Router Worker、ClaudeGuard、撤回和自定义界面。需要历史、分叉或压缩时，应调用对应 CLI 真实能力。对于未支持的请求，返回清晰的 JSON-RPC 错误。
+会话选项、工具进度和授权也可以通过 ACP 提供。Helm 不提供外部插件专用的 Router Worker、ClaudeGuard、撤回和自定义界面，输入框桌宠除外。需要历史、分叉或压缩时，应调用对应 CLI 真实能力。对于未支持的请求，返回清晰的 JSON-RPC 错误。
 
 ### 用量上报和历史（API 1.3.0）
 
@@ -221,6 +222,111 @@ serve({
 - **`subagent_session_update`**（通过 `session/update` 发送）：携带 `{ sessionUpdate: "subagent_session_update", subagentId, innerUpdate }`，实时推送该子智能体内部的文本、思考与工具调用增量，无需等待后台拉取。
 - **`_helm/subagents/list`**（可选 RPC）：接收 `{ sessionId, cwd }`，返回 `{ subagents: SubagentSummary[] }`。未实现时可返回标准 `-32601 Method not found`。
 - **只读会话加载**：当子智能体拥有 `inspectable: true` 与有效 `sessionId`，且插件在 `initialize` 中声明 `agentCapabilities.loadSession: true` 时，Helm 会触发只读 `initialize -> session/load（携带 _meta.helm.subagentReadOnly: true）-> session/close`，且不会向子会话发送新的 `session/prompt`。
+
+## 输入框桌宠（`mascot`，API 1.7.0）
+
+插件可以给自己的运行环境配一只像素桌宠。它站在输入框上沿，随「设置 → 外观」里的输入框天气换装，切换运行环境时和上一只换班，并对发送、运行、完成、报错和点击作出反应。桌宠是一份声明式的 JSON 素材包，Helm 只读取并绘制其中的像素，不执行插件提供的任何界面代码。
+
+在清单中设置 `"apiVersion": "1.7.0"` 并加入 `"mascot": "./mascot.json"`。文件须是插件目录内不超过 128 KiB 的普通文件。Helm 在插件启用后读取它，本地插件修改后在设置页选择「重新检测」即可生效。素材包无效时插件照常可用，设置页会显示原因，输入框上不出现桌宠。没有 `mascot` 的插件同样不显示桌宠。
+
+可以从 [Echo 示例的素材包](../examples/harness-plugins/adapter-echo/mascot.json) 改起。内置运行环境的桌宠使用同一格式，写法见 [`src/mascot/packs/`](../src/mascot/packs/)。
+
+### 素材包结构
+
+```json
+{
+  "format": 1,
+  "name": "Echo",
+  "size": [12, 9],
+  "peek": 5,
+  "palette": { "#": "#3fc1c9", "o": "#0f2a33" },
+  "sprites": {
+    "body.calm": { "rows": ["..########..", ".##########.", "############"] },
+    "eyes.open": { "x": 3, "y": 3, "rows": ["o....o", "o....o"] },
+    "eyes.shut": { "x": 2, "y": 4, "rows": ["oo....oo"] }
+  },
+  "poses": { "calm": ["body.calm", "eyes.open"] },
+  "clips": {
+    "idle": [{ "draw": "@calm", "ticks": 30 }, { "draw": ["@calm", "eyes.shut"] }]
+  },
+  "on": { "idle": "idle" }
+}
+```
+
+| 字段 | 约定 |
+| --- | --- |
+| `format` | 固定为 `1`。 |
+| `name` | 可选，桌宠名字，最多 64 个字符。 |
+| `size` | 身体包围盒 `[宽, 高]`，单位为格，各 4 到 48。盒子底边站在输入框上沿，画到底边以下的部分会被上沿挡住。 |
+| `cell` | 可选，每格的 CSS 像素数，2 到 4，默认 3。 |
+| `peek` | 可选，输入框上方被其他内容占用时桌宠会缩到上沿后面，只露出顶部这么多行。默认为高度的一半。 |
+| `palette` | 色键到颜色的映射，最多 64 种。色键是除 `.` 以外的单个可见 ASCII 字符，颜色为 `#rgb`、`#rgba`、`#rrggbb` 或 `#rrggbbaa`。 |
+| `themes` | 可选，`light` 和 `dark` 可分别覆盖 `palette` 中已有的色键，用来保证两种主题下都看得清。 |
+| `sprites` | 具名精灵。`rows` 的每个字符是一格，`.` 为透明，其余须是 `palette` 中的色键。`x`、`y` 是精灵左上角在包围盒内的位置，可以为负或超出盒子，用来画头顶和身侧的道具。每个精灵最多 64×64 格。 |
+| `poses` | 可选，具名的图层列表，可在帧里用 `@名称` 引用，也可以互相引用。 |
+| `clips` | 具名片段，每个片段是一组帧。 |
+| `on` | 事件到片段的绑定，见下文。必须绑定 `idle`。 |
+| `gear` | 可选，各天气下的装备，见下文。 |
+
+名称由字母、数字、`.`、`_`、`-` 组成，最多 48 个字符。未列出的字段会被拒绝，方便及早发现拼写错误。
+
+### 图层与槽位
+
+一帧由若干图层自下而上叠成。图层可以是精灵名、`@姿势名`，或带偏移的对象：
+
+```json
+{ "sprite": "heart.one", "dx": 0, "dy": -2, "flip": false, "back": false }
+```
+
+`dx`、`dy` 以格为单位，`dy` 为正表示向下。`flip` 把精灵沿包围盒的竖直中线镜像，`back` 把它垫到最底层。
+
+精灵名第一个 `.` 之前的部分是它的**槽位**。同一帧里后出现的图层会原位替换同槽位的图层，所以可以先引用姿势再改其中一部分：`["@calm", "eyes.shut"]` 会用闭眼替换 `@calm` 里的 `eyes.open`，其余不变。需要同时出现的精灵要放在不同槽位。
+
+### 帧
+
+| 字段 | 约定 |
+| --- | --- |
+| `draw` | 图层列表，只有一层时可以直接写字符串。 |
+| `ticks` | 持续时间，每个节拍 100 毫秒，1 到 600，默认 1。 |
+| `dx` / `dy` | 整只桌宠相对站位的偏移，单位为格。`dy` 为正时沉到上沿以下，可用来做从上沿后面冒出来或跳起落下的动作。 |
+| `bob` | `[dx, dy]`，这一帧里上半身相对站姿的位移。穿戴中的装备会跟着移动，例如下蹲两格时写 `[0, 2]`。 |
+| `gear` | 设为 `false` 时这一帧不画穿戴中的装备，由片段自己画，例如摘下墨镜的过程。 |
+
+### 事件绑定
+
+`on` 的值可以是一个片段名，也可以是带权重的候选列表，Helm 每次从中随机选一个：`[{ "clip": "idle", "weight": 4 }, "call"]`。权重为 1 到 100 的整数，默认 1。列表的第一项是该状态的基础片段。
+
+| 事件 | 触发时机 |
+| --- | --- |
+| `idle` | 必填。空闲时循环播放，每播完一个片段重新挑选。 |
+| `work` | 当前会话的智能体正在运行时循环播放。 |
+| `sleep` / `wake` | 空闲约两分半后入睡并循环播放 `sleep`，被任何事件唤醒时先播放一次 `wake`。 |
+| `walk` | 绑定后桌宠会偶尔沿上沿散步，Helm 负责移动和朝向，朝左时整体镜像。 |
+| `enter` / `exit` | 运行环境切换到本插件、或从本插件切走时各播放一次。未绑定时从上沿后面升起和沉下。`enter` 的最后一帧应回到 `dx`、`dy` 为 0 的站姿。 |
+| `send` | 用户发出消息。 |
+| `type` | 空闲时用户在输入框里打字。 |
+| `done` / `error` | 一轮回复正常结束或出错。用户中断的回合不触发。 |
+| `pet` / `trick` | 点击桌宠，以及短时间内连续点击三次。 |
+
+未绑定的事件会被忽略。进场、退场、换装和一次性的反应总会播完，循环状态可以被新事件立即打断。
+
+### 天气装备
+
+`gear` 的键是 `rain`、`sunny`、`snow`、`cloudy`，对应输入框天气。没有声明的天气下桌宠保持原样。
+
+```json
+"gear": {
+  "rain": { "wear": ["brolly.open"], "on": "brollyUp", "off": "brollyDown", "idle": ["twirl"], "cover": [-1, 13, -4] },
+  "snow": { "wear": [{ "draw": ["scarf.a"], "ticks": 6 }, { "draw": ["scarf.b"], "ticks": 6 }] }
+}
+```
+
+| 字段 | 约定 |
+| --- | --- |
+| `wear` | 该天气下叠在每一帧上的图层。也可以写成一组帧，装备会按自己的节奏循环，例如飘动的围巾。装备同样遵守槽位规则：与当前帧同槽位的图层会被装备替换，例如用 `eyes.shades` 盖住任何表情的眼睛。 |
+| `on` / `off` | 可选，戴上和取下时各播放一次的片段。播放期间不叠加 `wear`，由片段自己画出过程。进场后、以及天气变化时触发。 |
+| `idle` | 可选，仅在该天气下加入空闲候选的片段。 |
+| `cover` | 可选，`[左, 右, 顶]`，单位为格。下雨时这一列在顶边以下不再落雨，雨滴会在伞面上溅开。 |
 
 ## 兼容性与排查
 

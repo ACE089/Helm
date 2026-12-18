@@ -22,6 +22,8 @@ import {
 import { COMPOSER_WEATHER, type CommitLanguage, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
 import { UI_FONTS, CODE_FONTS, FONT_SIZES, DEFAULT_TYPOGRAPHY, type Typography } from "../typography";
 import { ComposerWeather } from "./ComposerWeather";
+import { ComposerMascot } from "./ComposerMascot";
+import type { MascotCover } from "../mascot/stage";
 import {
   IconAlertCircle,
   IconArrowLeft,
@@ -226,9 +228,9 @@ function TranslationSettingsCard() {
   const appleHint = caps?.appleReason || "当前系统不支持 Apple 本机翻译";
   const supported = (value: string) => value === "auto" || !caps?.appleLanguages || caps.appleLanguages.includes(value);
   const serviceDescription = local
-    ? caps?.appleAvailable === false ? appleHint : "在本机翻译，首次使用可能需要下载语言包。"
+    ? caps?.appleAvailable === false ? appleHint : "在本机离线翻译，关闭语言包下载窗后会在后台继续下载并在完成后自动生效。"
     : custom ? "独立调用所选模型，不会切换聊天模型。"
-    : "无需 API Key，匿名服务可能限制请求。";
+    : "无需 API Key，按段落自动翻译（匿名服务高频请求可能受限）。";
 
   return (
     <SettingCard>
@@ -547,6 +549,7 @@ export function SettingsPage() {
   const [search, setSearch] = useState("");
   const [refreshingGuard, setRefreshingGuard] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
+  const mascotCover = useRef<MascotCover | null>(null);
   useEffect(() => {
     contentRef.current?.scrollTo({ top: 0 });
   }, [section]);
@@ -1010,9 +1013,31 @@ export function SettingsPage() {
                       </div>
                     }
                   />
+                  <SettingRow
+                    title="输入框桌宠"
+                    description="站在输入框上沿，随天气换装，切换运行环境时换班"
+                    control={
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={settings.composerMascot}
+                        onClick={() => updateSettings({ composerMascot: !settings.composerMascot })}
+                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
+                          settings.composerMascot ? "border-blue bg-blue" : "border-line-strong bg-hover"
+                        }`}
+                      >
+                        <span
+                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+                            settings.composerMascot ? "translate-x-[18px]" : "translate-x-[2px]"
+                          }`}
+                        />
+                      </button>
+                    }
+                  />
                   <div aria-hidden="true" className="overflow-hidden rounded-b-[12px] bg-canvas px-8 pb-5 pt-24">
                     <div className="composer-card relative isolate flex h-14 items-center justify-between px-4">
-                      <ComposerWeather preview />
+                      <ComposerWeather preview cover={mascotCover} />
+                      <ComposerMascot preview cover={mascotCover} />
                       <div className="h-1.5 w-1/3 rounded-full bg-ink/10" />
                       <span className="size-5 rounded-full bg-ink/25" />
                     </div>

@@ -55,6 +55,8 @@ import {
 } from "../chat/composer-model";
 import { ContextUsageTrigger } from "./ContextUsagePopover";
 import { ComposerWeather } from "./ComposerWeather";
+import { ComposerMascot } from "./ComposerMascot";
+import type { MascotCover } from "../mascot/stage";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { EFFORT_LABELS, UnifiedModelEffortPill } from "./ModelEffortPill";
 import { extractClipboardImageFiles, isImageFile, readImageAttachment } from "./image-files";
@@ -842,6 +844,7 @@ export function Composer({
   const editorRef = useRef<HTMLDivElement>(null);
   const editorWrapRef = useRef<HTMLDivElement>(null);
   const suggestionListRef = useRef<HTMLDivElement>(null);
+  const mascotCover = useRef<MascotCover | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRootRef = useRef<HTMLDivElement>(null);
 
@@ -2046,7 +2049,8 @@ export function Composer({
             : ""
         }`}
       >
-        {visible && <ComposerWeather quiet={tab.chat.items.length > 0 || !canLaunch || running} />}
+        {visible && <ComposerWeather quiet={tab.chat.items.length > 0 || !canLaunch || running} cover={mascotCover} />}
+        {visible && <ComposerMascot tab={tab} running={running} cover={mascotCover} />}
         {isDragging && (
           <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
             <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">

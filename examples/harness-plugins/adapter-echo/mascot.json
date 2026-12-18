@@ -1,0 +1,126 @@
+{
+  "format": 1,
+  "name": "Echo",
+  "size": [12, 9],
+  "peek": 5,
+  "palette": {
+    "#": "#3fc1c9",
+    "o": "#0f2a33",
+    "w": "#a5ecf0",
+    "k": "#23252b",
+    "r": "#f76b5c",
+    "h": "#f26d85"
+  },
+  "themes": {
+    "light": { "w": "#2a9aa3" }
+  },
+  "sprites": {
+    "body.calm": {
+      "rows": [
+        "..########..",
+        ".##########.",
+        "############",
+        "############",
+        "############",
+        "############",
+        "############",
+        "############",
+        "##.##..##.##"
+      ]
+    },
+    "body.sway": {
+      "rows": [
+        "..########..",
+        ".##########.",
+        "############",
+        "############",
+        "############",
+        "############",
+        "############",
+        "############",
+        ".##.####.##."
+      ]
+    },
+    "eyes.open": { "x": 3, "y": 3, "rows": ["o....o", "o....o"] },
+    "eyes.shut": { "x": 2, "y": 4, "rows": ["oo....oo"] },
+    "eyes.happy": { "x": 2, "y": 3, "rows": [".o....o.", "o.o..o.o"] },
+    "eyes.shades": { "x": 2, "y": 3, "rows": ["kkkkkkkk", "kkk..kkk"] },
+    "ring.near": { "x": 13, "y": 2, "rows": ["w.", ".w", ".w", ".w", "w."] },
+    "wave.far": { "x": 15, "y": 1, "rows": ["w.", ".w", ".w", ".w", ".w", ".w", "w."] },
+    "heart.one": { "x": 4, "y": -5, "rows": ["h.h", "hhh", ".h."] },
+    "brolly.open": {
+      "x": -1,
+      "y": -5,
+      "rows": [
+        "......kk......",
+        "...rrrrrrrr...",
+        ".rrrrrrrrrrrr.",
+        "rrrrrrrrrrrrrr",
+        "......kk......"
+      ]
+    },
+    "scarf.on": { "y": 6, "rows": ["rrrrrrrrrrrr", ".........rr."] }
+  },
+  "poses": {
+    "calm": ["body.calm", "eyes.open"],
+    "sway": ["body.sway", "eyes.open"]
+  },
+  "clips": {
+    "idle": [
+      { "draw": "@calm", "ticks": 8 },
+      { "draw": "@sway", "ticks": 8 },
+      { "draw": "@calm", "ticks": 8 },
+      { "draw": ["@sway", "eyes.shut"] },
+      { "draw": "@sway", "ticks": 7 }
+    ],
+    "call": [
+      { "draw": ["@calm", "ring.near"], "ticks": 3 },
+      { "draw": ["@sway", "ring.near", "wave.far"], "ticks": 3 },
+      { "draw": ["@calm", "wave.far"], "ticks": 3 },
+      { "draw": "@sway", "ticks": 4 }
+    ],
+    "enter": [
+      { "draw": "@calm", "dy": 9 },
+      { "draw": "@calm", "dy": 5 },
+      { "draw": "@calm", "dy": 2 },
+      { "draw": "@calm", "dy": -2 },
+      { "draw": "@calm", "dy": -3 },
+      { "draw": "@calm", "dy": -1 },
+      { "draw": ["@calm", "eyes.happy", "ring.near"], "ticks": 3 },
+      { "draw": ["@sway", "eyes.happy", "ring.near", "wave.far"], "ticks": 3 },
+      { "draw": "@calm", "ticks": 2 }
+    ],
+    "work": [
+      { "draw": ["@calm", "ring.near"], "ticks": 2 },
+      { "draw": ["@sway", "ring.near", "wave.far"], "ticks": 2 },
+      { "draw": ["@calm", "wave.far"], "ticks": 2 },
+      { "draw": "@sway", "ticks": 2 }
+    ],
+    "cheer": [
+      { "draw": ["@calm", "eyes.happy"], "dy": -2 },
+      { "draw": ["@calm", "eyes.happy"], "dy": -4, "ticks": 2 },
+      { "draw": ["@calm", "eyes.happy"], "dy": -2 },
+      { "draw": ["@sway", "eyes.happy"], "ticks": 4 }
+    ],
+    "hug": [
+      { "draw": ["@sway", "eyes.happy", "heart.one"], "ticks": 3 },
+      { "draw": ["@calm", "eyes.happy", { "sprite": "heart.one", "dy": -2 }], "ticks": 4 }
+    ],
+    "brollyUp": [
+      { "draw": ["@calm", "eyes.shut"], "ticks": 3 },
+      { "draw": ["@calm", "eyes.happy", "brolly.open"], "ticks": 4 }
+    ]
+  },
+  "on": {
+    "idle": [{ "clip": "idle", "weight": 4 }, "call"],
+    "enter": "enter",
+    "work": "work",
+    "done": "cheer",
+    "pet": "hug"
+  },
+  "gear": {
+    "rain": { "wear": ["brolly.open"], "on": "brollyUp", "cover": [-1, 13, -4] },
+    "sunny": { "wear": ["eyes.shades"] },
+    "snow": { "wear": ["scarf.on"] }
+  }
+}

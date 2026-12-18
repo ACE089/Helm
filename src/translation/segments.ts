@@ -1,8 +1,19 @@
 // Mask literal fragments before translation. Long literals and code blocks stay local.
 const code = /~~~[\s\S]*?(?:~~~|$)|```[\s\S]*?(?:```|$)|``[^`]*(?:``|$)|`[^`]*(?:`|$)|(?:^|\n)[ \t]*\$ [^\n]+/;
 const path = /https?:\/\/[^\s<>"，。]*[\w/#=-]|(?:\b[\w.@-]+|[.~]*)\/[\w./@-]*[\w-]|\b(?:[\w-]+\.)+[\w-]+\b/;
-const identifier = /\b(?:\w*_\w+|[a-z]+[A-Z]\w*|[A-Z][A-Z_0-9]+)\b(?:\(\))?|\b[A-Za-z_]\w*\([^()\n]*\)|\*\*|~~/;
+const identifier = /\b(?:\w*_\w+|[a-z]+[A-Z]\w*|[A-Z][A-Z0-9]*_[A-Z0-9_]+)\b(?:\(\))?|\b[A-Za-z_]\w*\([^()\n]*\)/;
 const literal = new RegExp([code, path, identifier].map(r => r.source).join("|"), "g");
+const placeholder = /(?:_|＿){1,2}\s*[HhＨｈ]\s*([0-9０-９]+)\s*(?:_|＿){1,2}/g;
+
+function normalizeDigits(raw: string): number {
+  let value = 0;
+  for (const ch of raw) {
+    const codePoint = ch.charCodeAt(0);
+    const digit = codePoint >= 0xff10 && codePoint <= 0xff19 ? codePoint - 0xff10 : codePoint - 48;
+    value = value * 10 + digit;
+  }
+  return value;
+}
 
 export function prepare(text: string) {
   const fragments: string[] = [];
@@ -13,10 +24,12 @@ export function prepare(text: string) {
   if (!/\p{L}/u.test(masked.replace(/__H\d+__/g, ""))) return null;
   return {
     masked,
+    hasPlaceholders: fragments.length > 0,
+    hasCode: fragments.some(fragment => /^(?:```|~~~|`|\s*\$ )/.test(fragment)),
     restore(output: string) {
       const used = new Set<number>();
-      const restored = output.trim().replace(/__H(\d+)__/g, (_, id) => {
-        const index = Number(id);
+      const restored = output.trim().replace(placeholder, (_, id: string) => {
+        const index = normalizeDigits(id);
         if (index >= fragments.length || used.has(index)) throw new Error("Invalid placeholder");
         used.add(index);
         return fragments[index];
@@ -28,7 +41,8 @@ export function prepare(text: string) {
 }
 
 // Return only complete units. The caller retains the remaining suffix until idle or done.
-export function splitSegments(text: string, paragraph: boolean, flush: boolean): string[] {
+export function splitSegments(text: string, paragraph: boolean, flush: boolean, maxChunk?: number): string[] {
+  const limitSize = maxChunk ?? (paragraph ? 1200 : 500);
   const parts: string[] = [];
   const boundaries = paragraph ? /\n+/gu : /\n+|[。！？…]+|[.!?]+(?=\s|$)/gu;
   let start = 0;
@@ -37,9 +51,16 @@ export function splitSegments(text: string, paragraph: boolean, flush: boolean):
     start = end;
   }
   function limit(end: number) {
-    while (end - start > 500) {
-      const space = text.lastIndexOf(" ", start + 500);
-      let cut = space > start + 250 ? space : start + 500;
+    while (end - start > limitSize) {
+      const windowEnd = start + limitSize;
+      const sentence = paragraph ? text.lastIndexOf(". ", windowEnd) : -1;
+      const space = text.lastIndexOf(" ", windowEnd);
+      let cut =
+        sentence > start + Math.floor(limitSize * 0.45)
+          ? sentence + 1
+          : space > start + Math.floor(limitSize * 0.5)
+            ? space
+            : windowEnd;
       if (/[\uD800-\uDBFF]/.test(text[cut - 1])) cut--;
       take(cut);
     }
@@ -62,10 +83,29 @@ export function splitSegments(text: string, paragraph: boolean, flush: boolean):
       take(match.index);
       return parts;
     }
-    if (offset - start > 500 || fence?.length === 3) take(match.index);
-    if (token.length > 500 || fence?.length === 3) take(offset);
+    if (offset - start > limitSize || fence?.length === 3) take(match.index);
+    if (token.length > limitSize || fence?.length === 3) take(offset);
   }
   prose(text.length);
   if (flush) take(text.length);
   return parts;
+}
+
+const cjkTail = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}。！？；：，、）】》」』]$/u;
+const cjkHead = /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}（【《「『]/u;
+
+export function joinSegments(parts: string[], targetLanguage: string): string {
+  if (parts.length <= 1) return parts[0] ?? "";
+  const isCjk = targetLanguage === "zh-CN" || targetLanguage === "zh-TW" || targetLanguage === "ja";
+  if (!isCjk) return parts.join("");
+  let out = parts[0];
+  for (let i = 1; i < parts.length; i++) {
+    const part = parts[i];
+    if (part.startsWith(" ") && !part.startsWith("  ") && cjkTail.test(out) && cjkHead.test(part.slice(1))) {
+      out += part.slice(1);
+    } else {
+      out += part;
+    }
+  }
+  return out;
 }

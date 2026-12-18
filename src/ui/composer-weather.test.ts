@@ -26,6 +26,13 @@ describe("composer weather", () => {
     }
   });
 
+  it("keeps the mascot on unless it was switched off", () => {
+    for (const [composerMascot, expected] of [[undefined, true], [null, true], [true, true], [false, false]]) {
+      vi.stubGlobal("localStorage", { getItem: () => JSON.stringify({ composerMascot }) });
+      expect(loadSettings().composerMascot).toBe(expected);
+    }
+  });
+
   it("varies snowfall smoothly between steady snow and flurries without dying out", () => {
     const samples = Array.from({ length: 900 }, (_, frame) => snowIntensity(frame / 30));
     expect(Math.min(...samples)).toBeGreaterThanOrEqual(0.5);

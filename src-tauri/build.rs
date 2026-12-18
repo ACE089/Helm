@@ -5,13 +5,16 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(helm_apple_translation)");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rerun-if-changed=src/task_notifications.m");
+        println!("cargo:rerun-if-changed=src/macos_proxy.m");
         cc::Build::new()
             .file("src/task_notifications.m")
+            .file("src/macos_proxy.m")
             .flag("-fobjc-arc")
             .flag("-fblocks")
             .compile("task_notifications");
         println!("cargo:rustc-link-lib=framework=UserNotifications");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=CFNetwork");
         build_apple_translation();
     }
     tauri_build::build()
@@ -57,13 +60,18 @@ fn build_apple_translation() {
         .join("lib/swift/macosx");
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo output directory"));
     let object = out.join("apple_translation.o");
-    let status = Command::new("xcrun")
+    let mut swift = Command::new("xcrun");
+    swift
         .args(["--sdk", "macosx", "swiftc", "-target"])
         .arg(format!("{arch}-apple-macosx13.0"))
         .arg("-sdk")
         .arg(&sdk)
         .arg("-module-cache-path")
-        .arg(out.join("swift-module-cache"))
+        .arg(out.join("swift-module-cache"));
+    if major.unwrap_or_default() >= 26 {
+        swift.args(["-D", "HELM_MACOS_26_SDK"]);
+    }
+    let status = swift
         .args([
             "-module-name",
             "HelmAppleTranslation",

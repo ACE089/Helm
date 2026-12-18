@@ -2,8 +2,9 @@
   "id": "plugin.echo",
   "name": "Echo · 适配器示例",
   "version": "1.0.0",
-  "apiVersion": "1.0.0",
+  "apiVersion": "1.7.0",
   "runtime": { "type": "adapter", "command": "node", "args": ["./adapter.mjs"] },
+  "mascot": "./mascot.json",
   "capabilities": [],
   "settings": [
     { "key": "prefix", "label": "回复前缀", "type": "string", "default": "Echo" },

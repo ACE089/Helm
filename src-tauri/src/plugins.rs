@@ -21,7 +21,7 @@ use crate::atomic_file::write_file_atomic;
 use crate::commands::AppState;
 use crate::harness::{self, AcpLaunch};
 
-pub(crate) const API_VERSION: Version = Version::new(1, 6, 0);
+pub(crate) const API_VERSION: Version = Version::new(1, 7, 0);
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 static CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -135,6 +135,8 @@ struct Manifest {
     capabilities: Vec<String>,
     #[serde(default)]
     settings: Vec<Setting>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mascot: Option<String>,
 }
 
 impl Manifest {
@@ -173,6 +175,15 @@ impl Manifest {
         if self.capabilities.iter().any(|cap| cap == "updates")
             && Version::parse(&self.api_version).map_or(true, |version| version < Version::new(1, 6, 0)) {
             return Err(Problem::error("updates 需要 Harness API 1.6.0"));
+        }
+        if let Some(mascot) = &self.mascot {
+            if Version::parse(&self.api_version).map_or(true, |version| version < Version::new(1, 7, 0)) {
+                return Err(Problem::error("mascot 需要 Harness API 1.7.0"));
+            }
+            let relative = mascot
+                .strip_prefix("./")
+                .ok_or_else(|| Problem::error("mascot 必须是以 ./ 开头的插件内路径"))?;
+            validate_relative_path(relative)?;
         }
         if !is_plugin(&self.id) {
             return Err(Problem::error(
@@ -284,6 +295,10 @@ pub struct PluginInfo {
     capabilities: Vec<String>,
     settings: Vec<Setting>,
     values: HashMap<String, Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mascot: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mascot_error: Option<String>,
 }
 
 impl PluginInfo {
@@ -310,6 +325,8 @@ impl PluginInfo {
             capabilities: Vec::new(),
             settings: Vec::new(),
             values: HashMap::new(),
+            mascot: None,
+            mascot_error: None,
         }
     }
 }
@@ -441,6 +458,14 @@ impl Registry {
             }
         }
         let values = manifest.values(&record.values);
+        let enabled = record.approved.as_ref() == Some(&manifest.runtime);
+        let (mascot, mascot_error) = match manifest.mascot.as_deref().filter(|_| enabled) {
+            Some(path) => match read_mascot(&record.root, path) {
+                Ok(pack) => (Some(pack), None),
+                Err(error) => (None, Some(error)),
+            },
+            None => (None, None),
+        };
         PluginInfo {
             id: manifest.id,
             source: record.source,
@@ -448,13 +473,15 @@ impl Registry {
             name: manifest.name,
             version: manifest.version,
             api_version: manifest.api_version,
-            enabled: record.approved.as_ref() == Some(&manifest.runtime),
+            enabled,
             status,
             message,
             runtime: Some(manifest.runtime),
             capabilities,
             settings: manifest.settings,
             values,
+            mascot,
+            mascot_error,
         }
     }
 
@@ -727,6 +754,21 @@ fn resolve_relative(root: &Path, relative: &str) -> Result<PathBuf, Problem> {
         return Err(Problem::error("插件的相对启动文件必须位于插件目录内"));
     }
     Ok(resolved)
+}
+
+fn read_mascot(root: &Path, path: &str) -> Result<Value, String> {
+    let file = fs::canonicalize(root.join(path.trim_start_matches("./")))
+        .map_err(|error| format!("无法读取桌宠文件：{error}"))?;
+    if !file.starts_with(root) {
+        return Err("桌宠文件必须位于插件目录内".into());
+    }
+    let bytes = read_document(&file).map_err(|error| format!("无法读取桌宠文件：{error}"))?;
+    let pack: Value =
+        serde_json::from_slice(&bytes).map_err(|error| format!("桌宠文件格式错误：{error}"))?;
+    if !pack.is_object() {
+        return Err("桌宠文件必须是 JSON 对象".into());
+    }
+    Ok(pack)
 }
 
 fn read_document(path: &Path) -> io::Result<Vec<u8>> {
@@ -1341,7 +1383,7 @@ mod tests {
         fixture.registry.probe("plugin.subagents", HashMap::new()).await;
         assert_eq!(fixture.registry.info("plugin.subagents").capabilities, ["chat.compact"]);
 
-        manifest["apiVersion"] = json!("1.7.0");
+        manifest["apiVersion"] = json!("1.8.0");
         write_manifest(&root, &manifest);
         assert_eq!(fixture.registry.info("plugin.subagents").status, Status::Incompatible);
     }
@@ -1381,6 +1423,58 @@ mod tests {
             &json!({"agentCapabilities":{}}),
             &declared,
         ));
+    }
+
+    #[test]
+    fn mascot_requires_api_1_7_and_is_read_from_the_enabled_plugin_directory() {
+        let fixture = Fixture::new();
+        let root = fixture.plugin_root("mascot", "plugin.mascot");
+        let mut manifest = read_manifest_json(&root);
+        manifest["mascot"] = json!("./mascot.json");
+        manifest["apiVersion"] = json!("1.6.0");
+        write_manifest(&root, &manifest);
+        assert!(Manifest::read(&root).is_err());
+
+        manifest["apiVersion"] = json!("1.7.0");
+        for outside in ["mascot.json", "../mascot.json", "./../mascot.json", "/tmp/mascot.json"] {
+            manifest["mascot"] = json!(outside);
+            write_manifest(&root, &manifest);
+            assert!(Manifest::read(&root).is_err(), "{outside}");
+        }
+        manifest["mascot"] = json!("./mascot.json");
+        write_manifest(&root, &manifest);
+        fs::write(root.join("mascot.json"), r#"{"format":1}"#).unwrap();
+        fixture.import(&root);
+
+        let info = fixture.registry.info("plugin.mascot");
+        assert!(info.mascot.is_none() && info.mascot_error.is_none());
+
+        fixture.enable("plugin.mascot");
+        let info = fixture.registry.info("plugin.mascot");
+        assert_eq!(info.mascot, Some(json!({ "format": 1 })));
+        assert_eq!(info.mascot_error, None);
+
+        for (content, expected) in [("[1]", "JSON 对象"), ("{", "格式错误")] {
+            fs::write(root.join("mascot.json"), content).unwrap();
+            let info = fixture.registry.info("plugin.mascot");
+            assert_eq!(info.status, Status::Ready, "{}", info.message);
+            assert!(info.mascot.is_none());
+            assert!(info.mascot_error.unwrap().contains(expected));
+        }
+
+        fs::write(root.join("mascot.json"), vec![b' '; MAX_DOCUMENT_BYTES as usize + 1]).unwrap();
+        assert!(fixture.registry.info("plugin.mascot").mascot_error.unwrap().contains("128 KiB"));
+
+        fs::remove_file(root.join("mascot.json")).unwrap();
+        #[cfg(unix)]
+        {
+            let secret = fixture.directory.join("secret.json");
+            fs::write(&secret, r#"{"format":1}"#).unwrap();
+            std::os::unix::fs::symlink(&secret, root.join("mascot.json")).unwrap();
+            let info = fixture.registry.info("plugin.mascot");
+            assert!(info.mascot.is_none());
+            assert!(info.mascot_error.unwrap().contains("插件目录内"));
+        }
     }
 
     #[test]

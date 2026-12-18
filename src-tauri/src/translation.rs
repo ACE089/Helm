@@ -2,10 +2,10 @@
 mod apple;
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use reqwest::{Client, Proxy, RequestBuilder, StatusCode, Url};
+use reqwest::{Client, NoProxy, Proxy, RequestBuilder, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, State};
@@ -16,11 +16,16 @@ use crate::commands::{claude_mode, AppState, CommandError};
 use crate::provider::{parse_base_url, StoredProfile};
 
 const BING_URL: &str = "https://edge.microsoft.com/translate/translatetext";
+const BING_AUTH_URL: &str = "https://edge.microsoft.com/translate/auth";
+const BING_API_URL: &str = "https://api-edge.cognitive.microsofttranslator.com/translate";
 const GOOGLE_URL: &str = "https://translate.googleapis.com/translate_a/single";
+const TRANSLATION_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const MAX_TEXT_CHARS: usize = 4_000;
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
-const NETWORK_TIMEOUT: Duration = Duration::from_secs(30);
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
 const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
+const BING_TOKEN_TTL: Duration = Duration::from_secs(8 * 60);
+const RETRY_DELAY: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
@@ -98,6 +103,10 @@ pub(crate) struct TranslationRequest {
     profile_id: Option<String>,
     profile_host: Option<String>,
     model: Option<String>,
+    #[serde(default)]
+    pub(super) allow_download_prompt: bool,
+    #[serde(default)]
+    pub(super) probe_only: bool,
 }
 
 #[derive(Serialize)]
@@ -250,6 +259,18 @@ async fn translate(
     state: &AppState,
     request: &TranslationRequest,
 ) -> Result<String, CommandError> {
+    if request.probe_only && request.provider == Provider::Apple {
+        #[cfg(helm_apple_translation)]
+        return apple::translate(app, request).await;
+        #[cfg(not(helm_apple_translation))]
+        {
+            let _ = app;
+            return Err(CommandError::new(
+                "translation_unavailable",
+                "当前系统无法使用 Apple 端侧翻译",
+            ));
+        }
+    }
     if request.text.trim().is_empty() {
         return Ok(request.text.clone());
     }
@@ -286,7 +307,7 @@ async fn translate(
     } else {
         None
     };
-    let client = translation_client(guard.as_ref())?;
+    let client = cached_translation_client(guard.as_ref())?;
     match request.provider {
         Provider::Bing => translate_bing(&client, request).await,
         Provider::Google => translate_google(&client, request).await,
@@ -304,6 +325,71 @@ async fn translate(
             translate_custom(&client, request, &profile).await
         }
         Provider::Apple => unreachable!(),
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ClientKey {
+    Protected { http: String, https: String },
+    Local { http: Option<String>, https: Option<String> },
+}
+
+static CLIENT_CACHE: OnceLock<Mutex<Option<(ClientKey, Client)>>> = OnceLock::new();
+static BING_TOKEN_CACHE: OnceLock<Mutex<Option<(String, Instant)>>> = OnceLock::new();
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn helm_macos_system_proxy(
+        http_buf: *mut std::ffi::c_char,
+        http_len: usize,
+        https_buf: *mut std::ffi::c_char,
+        https_len: usize,
+    ) -> bool;
+}
+
+fn env_has_proxy() -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|name| {
+        std::env::var(name)
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+    })
+}
+
+fn local_system_proxy() -> (Option<String>, Option<String>) {
+    if env_has_proxy() {
+        return (None, None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut http = [0 as std::ffi::c_char; 512];
+        let mut https = [0 as std::ffi::c_char; 512];
+        let ok = unsafe {
+            helm_macos_system_proxy(http.as_mut_ptr(), http.len(), https.as_mut_ptr(), https.len())
+        };
+        if !ok {
+            return (None, None);
+        }
+        let parse = |buf: &[std::ffi::c_char]| {
+            let s = unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
+                .to_string_lossy()
+                .trim()
+                .to_owned();
+            if s.is_empty() { None } else { Some(s) }
+        };
+        (parse(&http), parse(&https))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        (None, None)
     }
 }
 
@@ -330,45 +416,111 @@ fn guard_proxy_url(raw: &str) -> Result<Url, CommandError> {
     Ok(url)
 }
 
-fn translation_client(guard: Option<&HashMap<String, String>>) -> Result<Client, CommandError> {
+fn build_translation_client(
+    guard: Option<&HashMap<String, String>>,
+    local_proxy: &(Option<String>, Option<String>),
+) -> Result<Client, CommandError> {
     let mut builder = Client::builder()
-        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(NETWORK_TIMEOUT);
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(NETWORK_TIMEOUT)
+        .pool_idle_timeout(Duration::from_secs(60));
     if let Some(env) = guard {
         require_guard_proxy(env).map_err(|_| invalid_proxy())?;
         let http = guard_proxy_url(&env["HTTP_PROXY"])?;
         let https = guard_proxy_url(&env["HTTPS_PROXY"])?;
         builder = builder
+            .no_proxy()
             .proxy(Proxy::http(http).map_err(|_| invalid_proxy())?)
             .proxy(Proxy::https(https).map_err(|_| invalid_proxy())?);
+    } else if local_proxy.0.is_some() || local_proxy.1.is_some() {
+        let bypass = NoProxy::from_string("localhost,127.0.0.1,::1");
+        if let Some(raw) = &local_proxy.0 {
+            if let Ok(proxy) = Proxy::http(raw) {
+                builder = builder.proxy(proxy.no_proxy(bypass.clone()));
+            }
+        }
+        if let Some(raw) = &local_proxy.1 {
+            if let Ok(proxy) = Proxy::https(raw) {
+                builder = builder.proxy(proxy.no_proxy(bypass));
+            }
+        }
     }
     builder
         .build()
         .map_err(|_| CommandError::new("translation_network", "无法初始化翻译网络连接"))
 }
 
-fn response_error(status: StatusCode) -> CommandError {
-    let message = match status.as_u16() {
-        401 | 403 => "翻译服务拒绝了请求，请检查模型来源或网络权限",
-        429 => "翻译服务请求过多，请稍后重试",
-        _ => "翻译服务暂时无法处理请求",
+fn cached_translation_client(guard: Option<&HashMap<String, String>>) -> Result<Client, CommandError> {
+    let (key, local_proxy) = if let Some(env) = guard {
+        require_guard_proxy(env).map_err(|_| invalid_proxy())?;
+        let http = guard_proxy_url(&env["HTTP_PROXY"])?.to_string();
+        let https = guard_proxy_url(&env["HTTPS_PROXY"])?.to_string();
+        (ClientKey::Protected { http, https }, (None, None))
+    } else {
+        let local_proxy = local_system_proxy();
+        (
+            ClientKey::Local {
+                http: local_proxy.0.clone(),
+                https: local_proxy.1.clone(),
+            },
+            local_proxy,
+        )
     };
-    CommandError::new("translation_service", message)
+    let cache = CLIENT_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard_cache) = cache.lock() {
+        if let Some((cached_key, client)) = guard_cache.as_ref() {
+            if *cached_key == key {
+                return Ok(client.clone());
+            }
+        }
+    }
+    let client = build_translation_client(guard, &local_proxy)?;
+    if let Ok(mut guard_cache) = cache.lock() {
+        *guard_cache = Some((key, client.clone()));
+    }
+    Ok(client)
+}
+
+#[cfg(test)]
+fn translation_client(guard: Option<&HashMap<String, String>>) -> Result<Client, CommandError> {
+    build_translation_client(guard, &(None, None))
+}
+
+fn response_error(status: StatusCode) -> CommandError {
+    match status.as_u16() {
+        401 | 403 => CommandError::new(
+            "translation_auth",
+            "翻译服务拒绝了请求，请检查模型来源或网络权限",
+        ),
+        302 | 429 => CommandError::new(
+            "translation_rate_limited",
+            "翻译服务请求过于频繁，请稍后重试或切换其他翻译服务",
+        ),
+        500..=599 => CommandError::new("translation_transient", "翻译服务暂时繁忙，请稍后重试"),
+        _ => CommandError::new("translation_service", "翻译服务暂时无法处理请求"),
+    }
 }
 
 fn invalid_response() -> CommandError {
     CommandError::new("translation_response", "翻译服务未返回完整译文")
 }
 
-async fn response_json(request: RequestBuilder) -> Result<Value, CommandError> {
+fn should_retry(error: &CommandError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "translation_network" | "translation_transient"
+    )
+}
+
+async fn response_bytes(request: RequestBuilder) -> Result<Vec<u8>, CommandError> {
     let network_error = |error: reqwest::Error| {
         if error.is_timeout() {
             CommandError::new("translation_timeout", "翻译请求超时")
         } else {
             CommandError::new(
                 "translation_network",
-                "无法连接翻译服务，请检查网络或 ClaudeGuard 设置",
+                "无法连接翻译服务，请检查网络或代理设置",
             )
         }
     };
@@ -383,7 +535,25 @@ async fn response_json(request: RequestBuilder) -> Result<Value, CommandError> {
         }
         bytes.extend_from_slice(&chunk);
     }
+    Ok(bytes)
+}
+
+async fn response_json(request: RequestBuilder) -> Result<Value, CommandError> {
+    let bytes = response_bytes(request).await?;
     serde_json::from_slice(&bytes).map_err(|_| invalid_response())
+}
+
+async fn response_json_with_retry(
+    build: impl Fn() -> RequestBuilder,
+) -> Result<Value, CommandError> {
+    match response_json(build()).await {
+        Ok(value) => Ok(value),
+        Err(error) if should_retry(&error) => {
+            tokio::time::sleep(RETRY_DELAY).await;
+            response_json(build()).await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 fn translated_text(text: String) -> Result<String, CommandError> {
@@ -393,13 +563,43 @@ fn translated_text(text: String) -> Result<String, CommandError> {
     Ok(text)
 }
 
-async fn translate_bing(
-    client: &Client,
-    request: &TranslationRequest,
-) -> Result<String, CommandError> {
-    let target = request.target_language.script_code();
-    let url = format!("{BING_URL}?from=&to={target}&isEnterpriseClient=false");
-    let value = response_json(client.post(url).json(&[request.text.as_str()])).await?;
+async fn bing_auth_token(client: &Client) -> Result<String, CommandError> {
+    let cache = BING_TOKEN_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((token, at)) = guard.as_ref() {
+            if at.elapsed() < BING_TOKEN_TTL {
+                return Ok(token.clone());
+            }
+        }
+    }
+    let bytes = response_bytes(
+        client
+            .get(BING_AUTH_URL)
+            .header(reqwest::header::USER_AGENT, TRANSLATION_USER_AGENT),
+    )
+    .await?;
+    let token = String::from_utf8(bytes)
+        .map_err(|_| invalid_response())?
+        .trim()
+        .to_owned();
+    if token.is_empty() {
+        return Err(invalid_response());
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((token.clone(), Instant::now()));
+    }
+    Ok(token)
+}
+
+fn clear_bing_auth_token() {
+    if let Some(cache) = BING_TOKEN_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            *guard = None;
+        }
+    }
+}
+
+fn parse_bing_response(value: &Value) -> Result<String, CommandError> {
     value
         .pointer("/0/translations/0/text")
         .and_then(Value::as_str)
@@ -407,13 +607,46 @@ async fn translate_bing(
         .and_then(|text| translated_text(text.to_owned()))
 }
 
-async fn translate_google(
+async fn translate_bing(
     client: &Client,
     request: &TranslationRequest,
 ) -> Result<String, CommandError> {
-    let target = request.target_language.code();
-    let url = format!("{GOOGLE_URL}?client=gtx&sl=auto&tl={target}&dt=t");
-    let value = response_json(client.post(url).form(&[("q", request.text.as_str())])).await?;
+    let target = request.target_language.script_code();
+    let url = format!("{BING_URL}?from=&to={target}&isEnterpriseClient=false");
+    let primary = response_json_with_retry(|| {
+        client
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, TRANSLATION_USER_AGENT)
+            .json(&[request.text.as_str()])
+    })
+    .await;
+
+    match primary {
+        Ok(value) => parse_bing_response(&value),
+        Err(error) if error.code == "translation_auth" => {
+            // Fallback to Edge cognitive endpoint with a short-lived auth token.
+            let token = bing_auth_token(client).await?;
+            let api_url = format!("{BING_API_URL}?from=&to={target}&api-version=3.0");
+            let reply = response_json(
+                client
+                    .post(&api_url)
+                    .header(reqwest::header::USER_AGENT, TRANSLATION_USER_AGENT)
+                    .bearer_auth(&token)
+                    .json(&[json!({ "Text": request.text })]),
+            )
+            .await;
+            if let Err(ref err) = reply {
+                if err.code == "translation_auth" {
+                    clear_bing_auth_token();
+                }
+            }
+            parse_bing_response(&reply?)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn parse_google_response(value: &Value) -> Result<String, CommandError> {
     let segments = value
         .get(0)
         .and_then(Value::as_array)
@@ -423,6 +656,22 @@ async fn translate_google(
         .filter_map(|segment| segment.get(0).and_then(Value::as_str))
         .collect();
     translated_text(text)
+}
+
+async fn translate_google(
+    client: &Client,
+    request: &TranslationRequest,
+) -> Result<String, CommandError> {
+    let target = request.target_language.code();
+    let url = format!("{GOOGLE_URL}?client=gtx&sl=auto&tl={target}&dt=t");
+    let value = response_json_with_retry(|| {
+        client
+            .post(&url)
+            .header(reqwest::header::USER_AGENT, TRANSLATION_USER_AGENT)
+            .form(&[("q", request.text.as_str())])
+    })
+    .await?;
+    parse_google_response(&value)
 }
 
 fn messages_url(base_url: &str, expected_host: Option<&str>) -> Result<Url, CommandError> {
@@ -609,6 +858,8 @@ mod tests {
             profile_id: Some(profile.id.clone()),
             profile_host: Some("127.0.0.1".into()),
             model: Some("unsaved-model".into()),
+            allow_download_prompt: false,
+            probe_only: false,
         };
         let client = translation_client(None).unwrap();
         assert!(matches!(
@@ -671,5 +922,35 @@ mod tests {
             "Il fait beau aujourd’hui, __H0__."
         );
         mock.await.unwrap();
+    }
+
+    #[test]
+    fn maps_rate_limit_and_parses_google_and_bing_payloads() {
+        assert_eq!(
+            response_error(StatusCode::TOO_MANY_REQUESTS).code,
+            "translation_rate_limited"
+        );
+        assert_eq!(
+            response_error(StatusCode::FOUND).code,
+            "translation_rate_limited"
+        );
+        assert_eq!(
+            response_error(StatusCode::SERVICE_UNAVAILABLE).code,
+            "translation_transient"
+        );
+        let google_payload = json!([
+            [
+                ["第一句。", "First sentence.", null, null, 3],
+                ["第二句。", "Second sentence.", null, null, 3]
+            ],
+            null,
+            "en"
+        ]);
+        assert_eq!(
+            parse_google_response(&google_payload).unwrap(),
+            "第一句。第二句。"
+        );
+        let bing_payload = json!([{ "translations": [{ "text": "你好世界", "to": "zh-Hans" }] }]);
+        assert_eq!(parse_bing_response(&bing_payload).unwrap(), "你好世界");
     }
 }

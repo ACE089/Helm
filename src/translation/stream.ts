@@ -1,46 +1,294 @@
 import { bridge } from "../bridge";
-import type { TranslationTarget } from "./config";
-import { prepare, splitSegments } from "./segments";
+import type { TranslationService, TranslationTarget } from "./config";
+import { joinSegments, prepare, splitSegments } from "./segments";
+
+const CACHE_LIMIT = 1024;
+const APPLE_PROBE_INTERVAL_MS = 3000;
 
 const cache = new Map<string, string>();
-function remember(key: string, value: string) {
-  if (key.length + value.length > 32000) return;
+function readCache(key: string): string | undefined {
+  const value = cache.get(key);
+  if (value === undefined) return undefined;
+  cache.delete(key);
   cache.set(key, value);
-  if (cache.size > 256) cache.delete(cache.keys().next().value!);
+  return value;
 }
 
-const queue = new Set<() => void>();
-let running = 0;
+function remember(key: string, value: string) {
+  if (key.length + value.length > 32000) return;
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
+}
 
-function request(target: TranslationTarget, text: string, signal: AbortSignal): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const requestId = crypto.randomUUID();
-    function cancel() {
-      if (!queue.delete(start)) void bridge.cancelTranslation(requestId).catch(() => {});
-      reject(signal.reason);
-    }
-    function start() {
-      if (running >= (target.provider === "custom" ? 1 : 2)) return;
-      queue.delete(start);
-      running++;
-      bridge.translateThinking({ ...target, requestId, text }).then(resolve, reject).finally(() => {
-        signal.removeEventListener("abort", cancel);
-        running--;
-        for (const next of queue) {
-          next();
-          if (running >= 2) break;
+export function targetCacheKey(target: TranslationTarget): string {
+  return JSON.stringify(target);
+}
+
+export function peekCachedTranslation(target: TranslationTarget, source: string): string | undefined {
+  if (!source) return undefined;
+  return readCache(targetCacheKey(target) + "block:" + source);
+}
+
+interface QueuedTask {
+  provider: TranslationService;
+  start: () => void;
+}
+
+interface SharedFlight {
+  key: string;
+  requestId: string;
+  task: QueuedTask;
+  started: boolean;
+  settled: boolean;
+  waiters: Set<{
+    resolve: (value: string) => void;
+    reject: (reason: unknown) => void;
+    cleanup: () => void;
+  }>;
+}
+
+const queue = new Set<QueuedTask>();
+const inFlight = new Map<string, SharedFlight>();
+const runningByProvider: Record<TranslationService, number> = {
+  apple: 0,
+  bing: 0,
+  google: 0,
+  custom: 0,
+};
+
+function concurrencyLimit(provider: TranslationService): number {
+  switch (provider) {
+    case "custom":
+      return 1;
+    case "bing":
+      return 3;
+    case "google":
+    case "apple":
+      return 2;
+  }
+}
+
+function drainQueue(provider?: TranslationService) {
+  for (const item of [...queue]) {
+    if (provider && item.provider !== provider) continue;
+    if (runningByProvider[item.provider] >= concurrencyLimit(item.provider)) continue;
+    item.start();
+  }
+}
+
+interface AppleDownloadWatcher {
+  target: TranslationTarget;
+  sample: string;
+  listeners: Set<() => void>;
+  timer?: ReturnType<typeof setInterval>;
+  probing: boolean;
+  onFocus?: () => void;
+}
+
+const appleDownloadWatchers = new Map<string, AppleDownloadWatcher>();
+
+function appleWatcherKey(target: TranslationTarget): string {
+  return target.targetLanguage;
+}
+
+function stopAppleWatcher(key: string) {
+  const watcher = appleDownloadWatchers.get(key);
+  if (!watcher) return;
+  if (watcher.timer !== undefined) clearInterval(watcher.timer);
+  if (watcher.onFocus && typeof window !== "undefined") {
+    window.removeEventListener("focus", watcher.onFocus);
+  }
+  appleDownloadWatchers.delete(key);
+}
+
+function notifyAppleDownloadReady(target: TranslationTarget) {
+  if (target.provider !== "apple") return;
+  const key = appleWatcherKey(target);
+  const current = appleDownloadWatchers.get(key);
+  if (!current) return;
+  const listeners = [...current.listeners];
+  stopAppleWatcher(key);
+  for (const resume of listeners) resume();
+}
+
+function probeAppleDownload(key: string) {
+  const watcher = appleDownloadWatchers.get(key);
+  if (!watcher || watcher.probing || watcher.listeners.size === 0) return;
+  watcher.probing = true;
+  const requestId = crypto.randomUUID();
+  bridge
+    .translateThinking({
+      ...watcher.target,
+      requestId,
+      text: watcher.sample,
+      probeOnly: true,
+    })
+    .then(() => {
+      notifyAppleDownloadReady(watcher.target);
+    })
+    .catch((error: { code?: string } | undefined) => {
+      const current = appleDownloadWatchers.get(key);
+      if (!current) return;
+      current.probing = false;
+      if (error?.code !== "translation_downloading") {
+        // Stop polling on non-download errors (e.g. unsupported/unavailable).
+        if (error?.code === "translation_unavailable" || error?.code === "translation_language") {
+          stopAppleWatcher(key);
         }
-      });
+      }
+    });
+}
+
+function watchAppleDownload(target: TranslationTarget, sample: string, onReady: () => void): () => void {
+  const key = appleWatcherKey(target);
+  let watcher = appleDownloadWatchers.get(key);
+  if (!watcher) {
+    const onFocus = () => probeAppleDownload(key);
+    watcher = {
+      target,
+      sample: sample.slice(0, 240) || "Hello world.",
+      listeners: new Set(),
+      probing: false,
+      onFocus,
+    };
+    watcher.timer = setInterval(() => probeAppleDownload(key), APPLE_PROBE_INTERVAL_MS);
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus);
     }
-    signal.addEventListener("abort", cancel, { once: true });
-    queue.add(start);
-    start();
+    appleDownloadWatchers.set(key, watcher);
+  } else if (sample.length > watcher.sample.length) {
+    watcher.sample = sample.slice(0, 240);
+  }
+  watcher.listeners.add(onReady);
+  return () => {
+    const current = appleDownloadWatchers.get(key);
+    if (!current) return;
+    current.listeners.delete(onReady);
+    if (current.listeners.size === 0) {
+      stopAppleWatcher(key);
+    }
+  };
+}
+
+function isAppleDownloading(target: TranslationTarget): boolean {
+  return target.provider === "apple" && appleDownloadWatchers.has(appleWatcherKey(target));
+}
+
+function extractError(error: unknown): { code?: string; message: string } {
+  if (
+    typeof error === "object" &&
+    error !== null &&
+    "code" in error &&
+    "message" in error &&
+    typeof (error as { code: unknown }).code === "string" &&
+    typeof (error as { message: unknown }).message === "string"
+  ) {
+    return {
+      code: (error as { code: string }).code,
+      message: (error as { message: string }).message,
+    };
+  }
+  return { message: "翻译失败，请重试" };
+}
+
+function request(
+  target: TranslationTarget,
+  text: string,
+  signal: AbortSignal,
+  opts?: { allowDownloadPrompt?: boolean },
+): Promise<string> {
+  if (signal.aborted) return Promise.reject(signal.reason);
+
+  const allowDownloadPrompt = opts?.allowDownloadPrompt === true;
+  const dedupeKey = allowDownloadPrompt ? null : `${targetCacheKey(target)}\0${text}`;
+
+  return new Promise((resolve, reject) => {
+    let flight = dedupeKey ? inFlight.get(dedupeKey) : undefined;
+    if (!flight) {
+      const requestId = crypto.randomUUID();
+      const created: SharedFlight = {
+        key: dedupeKey ?? requestId,
+        requestId,
+        started: false,
+        settled: false,
+        waiters: new Set(),
+        task: {
+          provider: target.provider,
+          start: () => {
+            if (created.settled || created.started) return;
+            if (runningByProvider[target.provider] >= concurrencyLimit(target.provider)) return;
+            queue.delete(created.task);
+            created.started = true;
+            runningByProvider[target.provider]++;
+            const payload = allowDownloadPrompt
+              ? { ...target, requestId, text, allowDownloadPrompt: true }
+              : { ...target, requestId, text };
+            bridge
+              .translateThinking(payload)
+              .then(
+                value => {
+                  created.settled = true;
+                  if (dedupeKey) inFlight.delete(dedupeKey);
+                  if (target.provider === "apple") notifyAppleDownloadReady(target);
+                  for (const waiter of [...created.waiters]) {
+                    waiter.cleanup();
+                    waiter.resolve(value);
+                  }
+                  created.waiters.clear();
+                },
+                error => {
+                  created.settled = true;
+                  if (dedupeKey) inFlight.delete(dedupeKey);
+                  for (const waiter of [...created.waiters]) {
+                    waiter.cleanup();
+                    waiter.reject(error);
+                  }
+                  created.waiters.clear();
+                },
+              )
+              .finally(() => {
+                runningByProvider[target.provider]--;
+                drainQueue(target.provider);
+              });
+          },
+        },
+      };
+      flight = created;
+      if (dedupeKey) inFlight.set(dedupeKey, created);
+      queue.add(created.task);
+    }
+
+    const activeFlight = flight;
+    const onAbort = () => {
+      activeFlight.waiters.delete(waiter);
+      if (activeFlight.waiters.size === 0 && !activeFlight.settled) {
+        activeFlight.settled = true;
+        if (dedupeKey) inFlight.delete(dedupeKey);
+        if (!queue.delete(activeFlight.task) && activeFlight.started) {
+          void bridge.cancelTranslation(activeFlight.requestId).catch(() => {});
+        }
+      }
+      reject(signal.reason);
+    };
+    const waiter = {
+      resolve,
+      reject,
+      cleanup: () => signal.removeEventListener("abort", onAbort),
+    };
+    activeFlight.waiters.add(waiter);
+    signal.addEventListener("abort", onAbort, { once: true });
+    activeFlight.task.start();
   });
 }
 
 export interface TranslationView {
   source: string;
   text: string;
+  translating?: boolean;
+  translated?: boolean;
+  partialError?: boolean;
+  downloading?: boolean;
   error?: string;
 }
 
@@ -49,92 +297,245 @@ export class TranslationStream {
   private source = "";
   private consumed = 0;
   private parts: string[] = [];
+  private translatedIndices = new Set<number>();
+  private failedIndices = new Set<number>();
   private pending = 0;
   private done = false;
   private idle?: ReturnType<typeof setTimeout>;
   private deadline?: ReturnType<typeof setTimeout>;
+  private unwatchApple?: () => void;
+  private downloading = false;
+  private errorMessage?: string;
+  private allowDownloadPrompt: boolean;
   private readonly prefix: string;
 
-  constructor(private target: TranslationTarget, private publish: (view: TranslationView) => void) {
-    this.prefix = JSON.stringify(target);
+  constructor(
+    private target: TranslationTarget,
+    private publish: (view: TranslationView) => void,
+    options?: { allowDownloadPrompt?: boolean },
+  ) {
+    this.prefix = targetCacheKey(target);
+    this.allowDownloadPrompt = options?.allowDownloadPrompt === true;
   }
 
   cancel() {
     clearTimeout(this.idle);
     clearTimeout(this.deadline);
+    this.idle = undefined;
+    this.deadline = undefined;
+    this.unwatchApple?.();
+    this.unwatchApple = undefined;
     this.controller.abort();
   }
 
   update(source: string, done: boolean) {
     if (!source.startsWith(this.source)) {
-      this.cancel();
-      this.controller = new AbortController();
-      this.consumed = this.pending = 0;
-      this.parts = [];
-      this.deadline = undefined;
+      this.reset();
     }
     this.source = source;
     this.done = done;
     if (this.controller.signal.aborted) return;
     if (done && !this.consumed) {
-      const saved = cache.get(this.prefix + "block:" + source);
+      const saved = readCache(this.prefix + "block:" + source);
       if (saved !== undefined) {
-        this.publish({ source, text: saved });
+        this.publish({
+          source,
+          text: saved,
+          translating: false,
+          translated: saved !== source,
+        });
         return;
       }
+    }
+    if (!this.allowDownloadPrompt && isAppleDownloading(this.target)) {
+      this.enterAppleDownloading(source);
+      return;
     }
     this.flush(done);
   }
 
+  private reset() {
+    this.cancel();
+    this.controller = new AbortController();
+    this.consumed = 0;
+    this.pending = 0;
+    this.parts = [];
+    this.translatedIndices.clear();
+    this.failedIndices.clear();
+    this.downloading = false;
+    this.errorMessage = undefined;
+  }
+
+  private enterAppleDownloading(sample: string) {
+    clearTimeout(this.idle);
+    clearTimeout(this.deadline);
+    this.idle = undefined;
+    this.deadline = undefined;
+    this.controller.abort();
+    this.pending = 0;
+    this.downloading = true;
+    this.errorMessage = undefined;
+    this.unwatchApple?.();
+    this.unwatchApple = watchAppleDownload(this.target, sample, () => {
+      if (!this.downloading) return;
+      const currentSource = this.source;
+      const currentDone = this.done;
+      this.allowDownloadPrompt = false;
+      this.reset();
+      this.source = currentSource;
+      this.done = currentDone;
+      this.flush(currentDone);
+    });
+    this.emit();
+  }
+
   private flush(force: boolean) {
     clearTimeout(this.idle);
+    this.idle = undefined;
     const rest = this.source.slice(this.consumed);
-    const segments = splitSegments(rest, this.target.provider === "custom", force);
+    // Completed blocks translate by whole paragraphs for better quality and far fewer requests.
+    const paragraphMode = this.target.provider === "custom" || (this.done && this.consumed === 0);
+    const segments = splitSegments(rest, paragraphMode, force);
+
     for (const segment of segments) {
       this.consumed += segment.length;
       const index = this.parts.push(segment) - 1;
       const input = segment.trim();
       if (!input) continue;
       const key = this.prefix + "part:" + input;
-      const saved = cache.get(key);
+      const saved = readCache(key);
       if (saved !== undefined) {
         this.parts[index] = segment.replace(input, () => saved);
+        if (saved !== input) this.translatedIndices.add(index);
         continue;
       }
       const task = prepare(input);
       if (!task) continue;
       const { signal } = this.controller;
+      const usePrompt = this.allowDownloadPrompt;
+      this.allowDownloadPrompt = false;
       this.pending++;
-      request(this.target, task.masked, signal).then(result => {
-        if (signal.aborted) return;
-        const translated = task.restore(result);
-        remember(key, translated);
-        this.parts[index] = segment.replace(input, () => translated);
-        this.pending--;
-        this.emit();
-      }).catch(error => {
-        if (signal.aborted) return;
-        this.cancel();
-        this.publish({ source: this.source, text: this.source,
-          error: typeof error?.code === "string" && typeof error.message === "string" ? error.message : "翻译失败，请重试" });
-      });
+      this.translateSegment(segment, input, index, key, task, signal, usePrompt);
     }
 
     if (segments.length || force) {
       clearTimeout(this.deadline);
       this.deadline = undefined;
     }
-    if (!force && this.source.length > this.consumed) {
-      const delay = { apple: 300, bing: 500, google: 500, custom: 1000 }[this.target.provider];
+    if (!force && this.source.length > this.consumed && !this.downloading) {
+      const delay = { apple: 260, bing: 380, google: 420, custom: 900 }[this.target.provider];
       this.idle = setTimeout(() => this.flush(true), delay);
-      this.deadline ??= setTimeout(() => this.flush(true), 1500);
+      this.deadline ??= setTimeout(() => this.flush(true), 1400);
     }
     this.emit();
   }
 
+  private translateSegment(
+    segment: string,
+    input: string,
+    index: number,
+    cacheKey: string,
+    task: NonNullable<ReturnType<typeof prepare>>,
+    signal: AbortSignal,
+    allowDownloadPrompt: boolean,
+  ) {
+    request(this.target, task.masked, signal, { allowDownloadPrompt })
+      .then(async result => {
+        if (signal.aborted) return;
+        let translated: string;
+        try {
+          translated = task.restore(result);
+        } catch {
+          // If the translation engine damaged placeholders and the segment has no code block,
+          // gracefully fall back to translating the plain text once instead of failing the whole block.
+          if (task.hasPlaceholders && !task.hasCode) {
+            try {
+              translated = (await request(this.target, input, signal)).trim() || input;
+            } catch {
+              translated = input;
+            }
+          } else {
+            translated = input;
+          }
+          if (signal.aborted) return;
+        }
+        remember(cacheKey, translated);
+        this.parts[index] = segment.replace(input, () => translated);
+        if (translated !== input) this.translatedIndices.add(index);
+        this.pending = Math.max(0, this.pending - 1);
+        this.emit();
+      })
+      .catch(error => {
+        if (signal.aborted) return;
+        const parsed = extractError(error);
+        if (parsed.code === "translation_downloading" && this.target.provider === "apple") {
+          this.enterAppleDownloading(input);
+          return;
+        }
+        this.pending = Math.max(0, this.pending - 1);
+        this.failedIndices.add(index);
+        this.errorMessage = parsed.message;
+        // Stop pending follow-up work on hard errors while preserving already translated segments.
+        if (
+          parsed.code === "translation_rate_limited" ||
+          parsed.code === "translation_auth" ||
+          parsed.code === "guard_unreachable" ||
+          parsed.code === "gate_closed" ||
+          parsed.code === "guard_rejected" ||
+          parsed.code === "translation_unavailable" ||
+          parsed.code === "translation_profile" ||
+          parsed.code === "translation_profile_changed" ||
+          parsed.code === "translation_model"
+        ) {
+          clearTimeout(this.idle);
+          clearTimeout(this.deadline);
+          this.idle = undefined;
+          this.deadline = undefined;
+          this.controller.abort();
+          this.pending = 0;
+        } else if (this.translatedIndices.size === 0) {
+          clearTimeout(this.idle);
+          clearTimeout(this.deadline);
+          this.idle = undefined;
+          this.deadline = undefined;
+          this.controller.abort();
+          this.pending = 0;
+        }
+        this.emit();
+      });
+  }
+
   private emit() {
-    const text = this.parts.join("") + this.source.slice(this.consumed);
-    if (this.done && !this.pending) remember(this.prefix + "block:" + this.source, text);
-    this.publish({ source: this.source, text });
+    const joined = joinSegments(this.parts, this.target.targetLanguage);
+    const tail = this.source.slice(this.consumed);
+    const text = tail ? joinSegments([joined, tail], this.target.targetLanguage) : joined;
+    const translated = this.translatedIndices.size > 0 && text !== this.source;
+    const translating = !this.downloading && (this.pending > 0 || this.idle !== undefined);
+    const hasError = this.failedIndices.size > 0 && !!this.errorMessage;
+    if (this.done && !this.pending && !hasError && !this.downloading) {
+      remember(this.prefix + "block:" + this.source, text);
+    }
+    this.publish({
+      source: this.source,
+      text: hasError && !translated ? this.source : text,
+      translating,
+      translated,
+      partialError: hasError && translated,
+      downloading: this.downloading || undefined,
+      error: hasError ? this.errorMessage : undefined,
+    });
+  }
+}
+
+export function resetTranslationStateForTests() {
+  cache.clear();
+  queue.clear();
+  inFlight.clear();
+  runningByProvider.apple = 0;
+  runningByProvider.bing = 0;
+  runningByProvider.google = 0;
+  runningByProvider.custom = 0;
+  for (const key of [...appleDownloadWatchers.keys()]) {
+    stopAppleWatcher(key);
   }
 }

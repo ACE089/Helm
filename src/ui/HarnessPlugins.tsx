@@ -3,6 +3,7 @@ import { useApp } from "../app-store";
 import { bridge, type PluginInfo, type PluginRequest } from "../bridge";
 import { type BuiltinHarnessId, BUILTINS, capabilityLabels, hasCapability } from "../harness";
 import { pluginMessage, pluginProblem } from "../plugins";
+import { pluginMascot } from "../mascot/registry";
 import { HarnessIcon, IconRefresh } from "./Icons";
 
 const button = "rounded-lg border border-line px-3 py-1.5 text-ui-sm text-ink hover:bg-hover disabled:opacity-50";
@@ -27,6 +28,8 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
   const capabilities = Object.entries(capabilityLabels).filter(([key]) =>
     hasCapability(id, key as keyof typeof capabilityLabels));
   const supportsUpdates = row.status === "ready" && hasCapability(id, "updates");
+  const mascot = row.enabled ? pluginMascot(row) : null;
+  const mascotError = row.mascotError ?? mascot?.error;
   const hasAvailableUpdate = Boolean(supportsUpdates && updateInfo?.updateAvailable && updateInfo.latestVersion);
   const canAutoUpdate = hasAvailableUpdate && updateInfo?.canUpdate !== false;
   const updateFailed = Boolean(updateResult && !updateResult.success);
@@ -58,9 +61,10 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
         {pluginMessage(row)}{!git && row.status !== "reapprove" && " 修复本地目录后，点击「重新检测」。"}
       </p>}
       {row.status === "ready" && <div className="flex flex-wrap gap-1.5">
-        {["对话", ...capabilities.map(([, label]) => label)].map(label =>
+        {["对话", ...capabilities.map(([, label]) => label), ...(mascot?.pack ? ["桌宠"] : [])].map(label =>
           <span key={label} className="rounded-md bg-hover px-2 py-0.5 text-ui-xs text-muted">{label}</span>)}
       </div>}
+      {row.enabled && mascotError && <p className="break-words text-ui-xs text-warn">桌宠未加载：{mascotError}</p>}
       {supportsUpdates && (hasAvailableUpdate || updating || updateFailed || updateInfo?.error) && (
         <div className="flex flex-wrap items-center gap-2 text-ui-xs">
           {updating ? (

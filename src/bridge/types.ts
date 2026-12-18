@@ -256,6 +256,8 @@ export interface PluginInfo {
   capabilities: string[];
   settings: { key: string; label: string; type: "string" | "boolean" | "select"; default?: string | boolean; options?: string[] }[];
   values: Record<string, string | boolean>;
+  mascot?: unknown;
+  mascotError?: string | null;
 }
 
 export interface PluginRequest {
@@ -912,7 +914,14 @@ export interface Bridge {
   pickDirectory(): Promise<string | null>;
   pickFiles(): Promise<string[]>;
   translationCapabilities(): Promise<TranslationCapabilities>;
-  translateThinking(request: TranslationTarget & { requestId: string; text: string }): Promise<string>;
+  translateThinking(
+    request: TranslationTarget & {
+      requestId: string;
+      text: string;
+      allowDownloadPrompt?: boolean;
+      probeOnly?: boolean;
+    },
+  ): Promise<string>;
   cancelTranslation(requestId: string): Promise<void>;
   providerState(): Promise<ProviderState>;
   providerSaveProfile(input: ProviderProfileInput): Promise<ProviderState>;
