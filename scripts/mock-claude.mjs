@@ -22,6 +22,12 @@ const model = flag("--model") ?? "mock-model";
 const toolsFlag = flag("--tools");
 const sessionId = hasFlag("--fork-session") ? crypto.randomUUID() : (flag("--resume") ?? flag("--session-id") ?? crypto.randomUUID());
 const router = flag("--mcp-config") !== undefined;
+const commandsOnly = process.env.MOCK_CLAUDE_COMMANDS_ONLY === "1";
+if (commandsOnly) {
+  assert(hasFlag("--no-session-persistence"));
+  assert(!hasFlag("--disable-slash-commands"));
+  assert.equal(JSON.parse(flag("--settings")).disableAllHooks, true);
+}
 if (router) {
   assert.equal(toolsFlag, "");
   assert.equal(permissionMode, "default");
@@ -433,6 +439,10 @@ const rl = readline.createInterface({ input: process.stdin });
 rl.on("line", (line) => {
   if (!line.trim()) return;
   const message = JSON.parse(line);
+  if (commandsOnly) {
+    assert.equal(message.type, "control_request");
+    assert.equal(message.request.subtype, "initialize");
+  }
   if (message.type === "control_request") handleControl(message);
   else if (message.type === "control_response") {
     const resolve = pendingPermissions.get(message.response?.request_id);

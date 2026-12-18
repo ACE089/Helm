@@ -1412,6 +1412,15 @@ export function createMockBridge(scenario: string): Bridge {
         ? { ...openGuard, gateOpen: false, gateCode: "exit_policy_failed", reason: "出口 IP 校验未通过", canLaunch: false, leaseRemainingSec: 0 }
         : openGuard;
 
+  const mockCommands = (harness: string) => [
+    { name: "goal", description: "设置目标" },
+    { name: "compact", description: "压缩上下文" },
+    { name: "plan", description: "规划任务" },
+    ...(["codex", "antigravity"].includes(harness)
+      ? [{ name: "code-review", description: "审查代码变更", kind: "skill" as const }]
+      : []),
+  ];
+
   const initFromFixture = (): InitResponse => {
     const first = parseLines(turnScript).find((line) => line.type === "control_response") as
       | { response: { response: InitResponse } }
@@ -2445,6 +2454,13 @@ export function createMockBridge(scenario: string): Bridge {
       : harness === "codex"
         ? { id: harness, label: "Codex", installed: true, binPath: "/mock/codex", version: mockVersions.codex }
         : { id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: mockVersions.antigravity },
+    listSlashCommands: async (harness) => {
+      if (harness === "claude") {
+        ensureClaudeReady();
+        return initFromFixture().commands ?? [];
+      }
+      return mockCommands(harness);
+    },
     harnessModels: async harness => harness === "codex" ? codexModels : [
       { id: "gemini-neon", name: "Gemini 4 Neon", thoughtLevels: ["low", "medium", "high", "xhigh"] },
       { id: "gemini-carbon", name: "Gemini 4 Carbon", thoughtLevels: ["low", "medium", "high"] },
@@ -2472,9 +2488,7 @@ export function createMockBridge(scenario: string): Bridge {
           acpSessions.push({ sessionId, cwd: args.cwd, title: "新会话", updatedAt: new Date().toISOString() });
         }
         emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "codex" ? "Codex" : args.harness === "antigravity" ? "Antigravity" : args.harness, agentVersion: args.harness === "codex" ? mockVersions.codex : args.harness === "antigravity" ? mockVersions.antigravity : "1.0.0", configOptions: state.config, supportsImages: true });
-        acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: [
-          { name: "goal", description: "设置目标" }, { name: "compact", description: "压缩上下文" }, { name: "plan", description: "规划任务" },
-        ] });
+        acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: mockCommands(args.harness) });
         acpUpdate(args.tabId, { sessionUpdate: "usage_update", used: 0, size: 1048576 });
       })();
     },

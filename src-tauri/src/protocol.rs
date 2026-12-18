@@ -4,6 +4,30 @@ use serde_json::{json, Value};
 pub const INIT_REQUEST_ID: &str = "init-1";
 pub const TOOLS_NEEDING_HUMAN: [&str; 2] = ["AskUserQuestion", "ExitPlanMode"];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommandInfo {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub argument_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+}
+
+impl CommandInfo {
+    pub(crate) fn from_value(value: &Value, argument_hint: Option<&str>) -> Option<Self> {
+        let name = value["name"].as_str()?.trim_start_matches('/');
+        if name.is_empty() { return None; }
+        Some(Self {
+            name: name.to_owned(),
+            description: value["description"].as_str().unwrap_or_default().to_owned(),
+            argument_hint: argument_hint.map(str::to_owned),
+            kind: None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum UiMode {

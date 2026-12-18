@@ -40,11 +40,14 @@ import type { AcpConfigOption } from "../bridge/types";
 import type { UserImage } from "../chat/types";
 import { isUntouchedNewChat } from "../provider/model-catalog";
 import { resolveCatalogModels } from "../provider/model-catalog";
+import { SCOPE_LABELS, slashSuggestionsFor, type SlashSuggestion } from "../chat/slash-commands";
+import { useSlashCommands } from "./use-slash-commands";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import {
   attachmentDisplayLabel,
   matchComposerTrigger,
   matchesAttachmentQuery,
+  normalizeAfterEditorInput,
   reconcileEditingQueueIndex,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
@@ -109,12 +112,6 @@ const ACP_PERMISSION_MODES: Record<string, UiMode> = {
   "bypass-permissions": "bypass",
 };
 
-const SCOPE_LABELS: Record<string, string> = {
-  user: "用户",
-  project: "项目",
-  plugin: "插件",
-};
-
 interface ActiveTrigger {
   kind: "at" | "slash";
   query: string;
@@ -126,13 +123,6 @@ interface ActiveTrigger {
 type AtSuggestion =
   | { kind: "attachment"; key: string; attachment: AttachmentItem }
   | { kind: "projectFile"; key: string; relPath: string };
-
-interface SlashSuggestion {
-  key: string;
-  name: string;
-  description: string;
-  badge: string;
-}
 
 interface HoveredChip {
   text: string;
@@ -280,7 +270,7 @@ function parseDomToSegments(root: HTMLElement): DraftSegment[] {
     for (let i = 0; i < children.length; i += 1) {
       const node = children[i];
       if (node.nodeType === Node.TEXT_NODE) {
-        pushText(node.textContent ?? "");
+        pushText((node.textContent ?? "").replace(/\u200B/g, ""));
         continue;
       }
       if (node.nodeType !== Node.ELEMENT_NODE) continue;
@@ -301,9 +291,14 @@ function parseDomToSegments(root: HTMLElement): DraftSegment[] {
         if (isRoot) {
           if (children.length === 1) continue;
           const prev = children[i - 1];
+          const prevIsChip =
+            prev &&
+            prev.nodeType === Node.ELEMENT_NODE &&
+            ((prev as HTMLElement).classList.contains("mention-chip") ||
+              Boolean((prev as HTMLElement).dataset.attachmentId));
           const isTrailingSentinel =
             i === children.length - 1 &&
-            ((prev && prev.nodeName === "BR") || endsWithNewline());
+            ((prev && prev.nodeName === "BR") || prevIsChip || endsWithNewline());
           if (isTrailingSentinel) continue;
         } else if (children.length === 1) {
           continue;
@@ -815,7 +810,7 @@ export function Composer({
   const lastInit = useApp((state) => state.lastInit);
   const initModelCache = useApp((state) => state.initModelCache);
   const provider = useApp((state) => state.provider);
-  const extensions = useApp((state) => state.extensions);
+  const extensions = useApp((state) => state.extensions?.cwd === (tab.cwd || null) ? state.extensions : null);
   const harnessCatalog = useApp((state) => state.harnessCatalog);
   const acpDefaults = useApp((state) => state.acpDefaults);
   const harnessStatuses = useApp((state) => state.harnessStatuses);
@@ -853,6 +848,7 @@ export function Composer({
   const savedRangeRef = useRef<Range | null>(null);
   const dismissedTriggerRef = useRef(false);
   const lastSyncedKeyRef = useRef<string>("");
+  const lastSegmentsRef = useRef<DraftSegment[]>(tab.segments);
   const dragDepthRef = useRef(0);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -887,7 +883,6 @@ export function Composer({
     : -1;
   const previewImage = previewIndex >= 0 ? previewableImages[previewIndex] : null;
 
-  const init = tab.chat.init ?? lastInit;
   const models = useMemo(
     () =>
       resolveCatalogModels({
@@ -907,7 +902,6 @@ export function Composer({
   const allowFiles = hasCapability(tab.harness, "chat.files");
   const allowUploads = allowFiles || !rejectsImages(tab);
   const allowCompact = supportsCompact(tab.harness, tab.chat.acp?.commands);
-  const commands = useMemo(() => acpTab ? tab.chat.acp?.commands ?? [] : init?.commands ?? [], [acpTab, tab.chat.acp?.commands, init]);
   const acpCatalogEntry = harnessCatalog[tab.harness];
   const effectiveAcp = useMemo(
     () =>
@@ -945,6 +939,7 @@ export function Composer({
     tab.chat.status === "starting" ||
     tab.injectedPrompts.length > 0;
   const canLaunch = acpTab ? acpMissing === null : claudeReady;
+  const commands = useSlashCommands(tab, visible && canLaunch, guardEnabled, provider?.appliedAtMs);
   const lockReason = acpTab ? acpMissing ?? "" : claudeLockReason;
   const blocked = tab.chat.pending.length > 0;
   const isDragging = draggingOver || localDragOver;
@@ -1001,18 +996,35 @@ export function Composer({
     return () => document.removeEventListener("keydown", onKey, true);
   }, [previewImage, previewIndex, previewableImages]);
 
+  const placeCaretAtEnd = useCallback((editor: HTMLElement) => {
+    const sel = window.getSelection();
+    if (!sel) return;
+    const range = document.createRange();
+    range.selectNodeContents(editor);
+    range.collapse(false);
+    sel.removeAllRanges();
+    sel.addRange(range);
+    savedRangeRef.current = range.cloneRange();
+  }, []);
+
   // Sync external segment updates (tab switch, send clear, recall, removeAttachment) to DOM
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor || isComposingRef.current) return;
+    lastSegmentsRef.current = tab.segments;
     const key = `${tab.id}\0${segmentsKey(tab.segments)}`;
     if (key === lastSyncedKeyRef.current) return;
+    const wasFocused = document.activeElement === editor;
     renderSegmentsToDom(editor, tab.segments);
     lastSyncedKeyRef.current = key;
-    savedRangeRef.current = null;
+    if (wasFocused) {
+      placeCaretAtEnd(editor);
+    } else {
+      savedRangeRef.current = null;
+    }
     setTrigger(null);
     setHoveredChip(null);
-  }, [tab.id, tab.segments]);
+  }, [tab.id, tab.segments, placeCaretAtEnd]);
 
   // Close plus popover on outside click / Escape
   useEffect(() => {
@@ -1102,64 +1114,10 @@ export function Composer({
     return [...matchedAttachments, ...matchedFiles];
   }, [trigger, tab.attachments, tab.cwd, projectFiles, allowFiles]);
 
-  const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
-    if (!trigger || trigger.kind !== "slash") return [];
-    const q = trigger.query.trim().toLowerCase();
-    const seen = new Set<string>();
-    const all: SlashSuggestion[] = [];
-
-    const addEntry = (entry: SlashSuggestion) => {
-      const normalized = entry.name.replace(/^\//, "");
-      if (!normalized || seen.has(normalized) || (normalized === "btw" && !allowSide) ||
-          (normalized === "compact" && !allowCompact)) return;
-      seen.add(normalized);
-      all.push({ ...entry, name: normalized });
-    };
-
-    if (acpTab && allowCompact && tab.chat.sessionId) addEntry({
-      key: "builtin:compact", name: "compact", description: "压缩当前会话的上下文", badge: "命令",
-    });
-    if (allowSide) addEntry({
-      key: "builtin:btw",
-      name: "btw",
-      description: "侧边聊天 · 不污染主上下文",
-      badge: "内置",
-    });
-
-    for (const skill of acpTab ? [] : extensions?.skills ?? []) {
-      addEntry({
-        key: `skill:${skill.scope}:${skill.slug}`,
-        name: skill.slug,
-        description: skill.description || skill.name,
-        badge: SCOPE_LABELS[skill.scope] ?? skill.scope,
-      });
-    }
-
-    for (const cmd of commands) {
-      addEntry({
-        key: `cmd:${cmd.name}`,
-        name: cmd.name,
-        description: cmd.description || "斜杠命令",
-        badge: "命令",
-      });
-    }
-
-    const filtered = q
-      ? all.filter(
-          (item) =>
-            item.name.toLowerCase().includes(q) ||
-            item.description.toLowerCase().includes(q),
-        )
-      : all;
-
-    filtered.sort((a, b) => {
-      const aStarts = q && a.name.toLowerCase().startsWith(q) ? 0 : 1;
-      const bStarts = q && b.name.toLowerCase().startsWith(q) ? 0 : 1;
-      return aStarts - bStarts;
-    });
-
-    return filtered.slice(0, 14);
-  }, [trigger, extensions, commands, acpTab, allowSide, allowCompact, tab.chat.sessionId]);
+  const slashSuggestions = useMemo(() => {
+    if (trigger?.kind !== "slash") return [];
+    return slashSuggestionsFor(tab.harness, commands, extensions?.skills ?? [], trigger.query, !!tab.chat.sessionId);
+  }, [trigger, extensions, commands, tab.harness, tab.chat.sessionId]);
 
   const activeSuggestionCount =
     trigger?.kind === "at"
@@ -1200,14 +1158,36 @@ export function Composer({
   const syncDomToStore = useCallback(() => {
     const editor = editorRef.current;
     if (!editor || isComposingRef.current) return;
-    const parsed = parseDomToSegments(editor);
-    if (parsed.length === 0 && !editor.querySelector(".mention-chip") && (editor.textContent ?? "") === "") {
-      editor.innerHTML = "";
+    const rawParsed = parseDomToSegments(editor);
+    const parsed = normalizeAfterEditorInput(lastSegmentsRef.current, rawParsed);
+    const isEffectivelyEmpty =
+      parsed.length === 0 &&
+      (rawParsed.length > 0 ||
+        (!editor.querySelector(".mention-chip") &&
+          (editor.textContent ?? "").replace(/\u200B/g, "") === ""));
+    if (isEffectivelyEmpty) {
+      const hadChildren = editor.childNodes.length > 0;
+      if (hadChildren) {
+        editor.innerHTML = "";
+      }
+      if (document.activeElement === editor) {
+        const sel = window.getSelection();
+        if (
+          hadChildren ||
+          !sel ||
+          sel.rangeCount === 0 ||
+          !sel.anchorNode ||
+          !editor.contains(sel.anchorNode)
+        ) {
+          placeCaretAtEnd(editor);
+        }
+      }
     }
     const nextKey = `${tab.id}\0${segmentsKey(parsed)}`;
+    lastSegmentsRef.current = parsed;
     lastSyncedKeyRef.current = nextKey;
     setDraftSegments(parsed);
-  }, [tab.id, setDraftSegments]);
+  }, [tab.id, setDraftSegments, placeCaretAtEnd]);
 
   const refreshTrigger = useCallback(() => {
     const editor = editorRef.current;
@@ -1259,17 +1239,6 @@ export function Composer({
     endRange.selectNodeContents(editor);
     endRange.collapse(false);
     return endRange;
-  }, []);
-
-  const placeCaretAtEnd = useCallback((editor: HTMLElement) => {
-    const sel = window.getSelection();
-    if (!sel) return;
-    const range = document.createRange();
-    range.selectNodeContents(editor);
-    range.collapse(false);
-    sel.removeAllRanges();
-    sel.addRange(range);
-    savedRangeRef.current = range.cloneRange();
   }, []);
 
   const insertMentionAtCaret = useCallback(
@@ -1327,11 +1296,15 @@ export function Composer({
         return;
       }
       editor.focus();
+      isComposingRef.current = false;
       const range = document.createRange();
       const maxLen = active.textNode.length;
       range.setStart(active.textNode, Math.min(active.startOffset, maxLen));
       range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
       range.deleteContents();
+      if (active.textNode.parentNode && active.textNode.data === "") {
+        active.textNode.remove();
+      }
 
       const chip = createMentionChipElement({
         type: "mention",
@@ -1351,7 +1324,7 @@ export function Composer({
       syncDomToStore();
       setTrigger(null);
     },
-    [insertMentionAtCaret, placeCaretAfterNode, resetHistory, syncDomToStore],
+    [insertMentionAtCaret, isComposingRef, placeCaretAfterNode, resetHistory, syncDomToStore],
   );
 
   const replaceTriggerWithCommand = useCallback(
@@ -1363,11 +1336,15 @@ export function Composer({
         return;
       }
       editor.focus();
+      isComposingRef.current = false;
       const range = document.createRange();
       const maxLen = active.textNode.length;
       range.setStart(active.textNode, Math.min(active.startOffset, maxLen));
       range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
       range.deleteContents();
+      if (active.textNode.parentNode && active.textNode.data === "") {
+        active.textNode.remove();
+      }
       const textNode = document.createTextNode(inserted);
       range.insertNode(textNode);
       resetHistory();
@@ -1375,7 +1352,7 @@ export function Composer({
       syncDomToStore();
       setTrigger(null);
     },
-    [insertTextAtCaret, placeCaretAfterNode, resetHistory, syncDomToStore],
+    [insertTextAtCaret, isComposingRef, placeCaretAfterNode, resetHistory, syncDomToStore],
   );
 
   const chooseAtSuggestion = useCallback(
@@ -2180,7 +2157,7 @@ export function Composer({
         )}
 
         {/* Rich ContentEditable Editor + Chip Hover Tooltip */}
-        <div ref={editorWrapRef} className="relative">
+        <div ref={editorWrapRef} className="relative grid min-w-0">
           {hoveredChip && (
             <div
               onMouseEnter={() => {
@@ -2218,7 +2195,6 @@ export function Composer({
             role="textbox"
             aria-multiline="true"
             aria-label="消息输入框"
-            data-placeholder={placeholderText}
             spellCheck={false}
             onInput={() => {
               resetHistory();
@@ -2255,8 +2231,14 @@ export function Composer({
             onPaste={onPaste}
             onMouseOver={handleEditorMouseOver}
             onMouseOut={handleEditorMouseOut}
-            className="max-h-[240px] min-h-[24px] w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-prose leading-[1.6] text-ink outline-none"
+            className="composer-editor col-start-1 row-start-1 max-h-[240px] min-h-[24px] min-w-0 w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent text-prose leading-[1.6] text-ink outline-none"
           />
+          <div
+            aria-hidden="true"
+            className="composer-placeholder pointer-events-none col-start-1 row-start-1 min-w-0 select-none whitespace-pre-wrap break-words text-prose leading-[1.6] text-subtle"
+          >
+            {placeholderText}
+          </div>
         </div>
 
         {/* Hidden browser fallback file input */}

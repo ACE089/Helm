@@ -95,6 +95,7 @@ export function createTauriBridge(): Bridge {
     codexRevert: (tabId, sessionId, turnId) => invoke("codex_revert", { tabId, sessionId, turnId }),
     acpForkSession: (harness, sessionId, cwd, messageId) =>
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
+    listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),
     harnessModels: (harness) => invoke("harness_models", { harness }),
     harnessUsage: (harness) => invoke("harness_usage", { harness }),
     usageHistory: () => invoke("usage_history"),

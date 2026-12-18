@@ -2,16 +2,23 @@
 //! process lifetime and UI events, keeping wire messages local to this adapter.
 use super::*;
 use crate::harness::{HarnessModelCapability, HarnessUsage, UsageBucket, UsageGroup};
-use crate::protocol::{LoadedSubagentSession, SubagentSummary};
+use crate::protocol::{CommandInfo, LoadedSubagentSession, SubagentSummary};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct State {
+    cwd: PathBuf,
     paginated: AtomicBool,
     turn: Mutex<Turn>,
     models: Mutex<Vec<Value>>,
     questions: Mutex<HashMap<String, PendingQuestion>>,
     subagents: Mutex<HashSet<String>>,
+}
+
+impl State {
+    pub(super) fn new(cwd: PathBuf) -> Self {
+        Self { cwd, ..Self::default() }
+    }
 }
 
 struct PendingQuestion {
@@ -131,6 +138,43 @@ async fn query(
     let result = client.request(method, params).await;
     client.close().await;
     result
+}
+
+struct Skill {
+    command: CommandInfo,
+    path: Option<String>,
+}
+
+fn listed_skills(result: &Value) -> impl Iterator<Item = Skill> + '_ {
+    items(&result["data"]).iter().flat_map(|entry| items(&entry["skills"]))
+        .filter(|skill| skill["enabled"] == true)
+        .filter_map(|skill| {
+            let mut command = CommandInfo::from_value(skill, None)?;
+            command.kind = Some("skill");
+            let path = skill["path"].as_str().filter(|path| Path::new(path).is_absolute()).map(str::to_owned);
+            Some(Skill { command, path })
+        })
+}
+
+pub(crate) async fn list_slash_commands(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<CommandInfo>, SessionError> {
+    let result = tokio::time::timeout(Duration::from_secs(10),
+        query(launch, Some(cwd), "skills/list", json!({"cwds":[cwd],"forceReload":true})),
+    ).await.map_err(|_| io("读取 Codex 技能超时"))??;
+    Ok(listed_skills(&result).map(|skill| skill.command).collect())
+}
+
+async fn live_skills(shared: &Shared) -> Result<Value, RpcError> {
+    let cwd = &shared.codex.as_ref().unwrap().cwd;
+    shared.metadata_request("skills/list", json!({"cwds":[cwd]})).await
+}
+
+pub(super) async fn advertise_skills(shared: &Shared) {
+    if let Ok(result) = live_skills(shared).await {
+        let commands: Vec<_> = listed_skills(&result).map(|skill| skill.command).collect();
+        shared.emit(SessionEvent::AcpUpdate { update: json!({
+            "sessionUpdate":"available_commands_update", "availableCommands":commands
+        }) });
+    }
 }
 
 fn path_leaf(path: &str) -> Option<&str> {
@@ -778,8 +822,9 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
                 .flat_map(|items| items.keys()).map(|name| (name.clone(), json!({"enabled":false}))).collect();
             config[key] = Value::Object(disabled);
         }
+        let instructions = router::system_instructions();
         json!({"permissions":"helm_router","approvalPolicy":"never","approvalsReviewer":"user",
-            "baseInstructions":router::INSTRUCTIONS,"developerInstructions":router::INSTRUCTIONS,"config":config})
+            "baseInstructions":instructions,"developerInstructions":instructions,"config":config})
     } else {
         permissions(mode)?
     };
@@ -943,6 +988,26 @@ fn prompt_input(text: &str, images: &[ImageInput]) -> Vec<Value> {
     input
 }
 
+async fn user_prompt_input(shared: &Shared, text: &str, images: &[ImageInput]) -> Vec<Value> {
+    let Some(slash_text) = text.strip_prefix('/').filter(|_| shared.router.is_none()) else {
+        return prompt_input(text, images);
+    };
+    let Some(name) = slash_text.split(char::is_whitespace).next().filter(|name| !name.is_empty()) else {
+        return prompt_input(text, images);
+    };
+    let Ok(result) = live_skills(shared).await else {
+        return prompt_input(text, images);
+    };
+    let Some(skill) = listed_skills(&result).find(|skill| skill.command.name == name) else {
+        return prompt_input(text, images);
+    };
+    let mut input = prompt_input(&format!("${slash_text}"), images);
+    if let Some(path) = skill.path {
+        input.push(json!({"type":"skill","name":name,"path":path}));
+    }
+    input
+}
+
 pub(super) async fn steer(shared: &Shared, session_id: String, text: &str, images: &[ImageInput]) -> Result<(), SessionError> {
     let turn_id = {
         let turn = shared.codex.as_ref().unwrap().turn.lock().unwrap();
@@ -952,7 +1017,7 @@ pub(super) async fn steer(shared: &Shared, session_id: String, text: &str, image
         turn.id.clone().ok_or_else(|| SessionError::Refused("当前轮次仍在启动".into()))?
     };
     shared.request("turn/steer", json!({
-        "threadId": session_id, "expectedTurnId": turn_id, "input": prompt_input(text, images),
+        "threadId": session_id, "expectedTurnId": turn_id, "input": user_prompt_input(shared, text, images).await,
     })).await.map_err(|error| SessionError::Refused(error.message))?;
     Ok(())
 }
@@ -983,7 +1048,7 @@ pub(super) async fn prompt(
         }
         return Ok(());
     }
-    let input = prompt_input(text, images);
+    let input = user_prompt_input(&shared, text, images).await;
     let mut params = json!({"threadId":session_id,"input":input});
     let options = shared.config.lock().unwrap().0.clone();
     let mut collaboration = "default";
@@ -1761,6 +1826,11 @@ impl State {
     }
 
     pub(super) async fn receive(&self, shared: &Arc<Shared>, method: &str, msg: &Value) {
+        if method == "skills/changed" && msg.get("id").is_none() && shared.router.is_none() && shared.session_id().is_ok() {
+            let shared = shared.clone();
+            tokio::spawn(async move { advertise_skills(&shared).await; });
+            return;
+        }
         let p = &msg["params"];
         let thread = shared.session_id.lock().unwrap().clone();
         let own = thread.as_deref().is_some_and(|id| p["threadId"] == id);

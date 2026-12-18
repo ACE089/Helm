@@ -361,6 +361,7 @@ export interface ModelInfo {
 }
 
 export interface CommandInfo {
+  kind?: "skill";
   name: string;
   description: string;
   argumentHint?: string;
@@ -852,6 +853,7 @@ export interface Bridge {
   acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
   codexRevert(tabId: string, sessionId: string, turnId: string): Promise<void>;
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
+  listSlashCommands(harness: string, cwd: string): Promise<CommandInfo[]>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
   harnessUsage(harness: string): Promise<HarnessUsage>;
   usageHistory(): Promise<UsageHistory>;

@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { diffCounts, lineDiff, toolSummary } from "../chat/tool-summary";
+import { diffCounts, toolSummary } from "../chat/tool-summary";
+import { toolFileEdits, type ExtractedEdit } from "../chat/tool-edits";
 import type { Block, SubagentEntry } from "../chat/types";
 import { useApp } from "../app-store";
 import { displayPath } from "../format";
@@ -197,18 +198,14 @@ function StatusMark({ status }: { status: ToolBlock["status"] }) {
 }
 
 function EditDetail({
-  input,
+  edit: { path: filePath, lines },
   cwd,
   tabId,
 }: {
-  input: Record<string, unknown>;
+  edit: ExtractedEdit;
   cwd: string;
   tabId: string;
 }) {
-  const filePath = String(input.file_path ?? "");
-  const oldText = String(input.old_string ?? "");
-  const newText = String(input.new_string ?? "");
-  const lines = useMemo(() => lineDiff(oldText, newText), [oldText, newText]);
   const hlClassName = useMemo(() => highlightContainerClass({ filePath }), [filePath]);
   const highlighted = useMemo(
     () => highlightSimpleDiffLines(lines, filePath),
@@ -227,7 +224,11 @@ function EditDetail({
           <IconJumpToSource size={11.5} className="shrink-0" />
         </button>
       )}
-      <SimpleDiffPre lines={lines} highlighted={highlighted} className={`${hlClassName} max-h-72`} />
+      {lines.length ? (
+        <SimpleDiffPre lines={lines} highlighted={highlighted} className={`${hlClassName} max-h-72`} />
+      ) : (
+        <span className="text-xs text-muted">暂无可展示的行级差异</span>
+      )}
     </div>
   );
 }
@@ -260,7 +261,7 @@ function WriteDetail({ input }: { input: Record<string, unknown> }) {
   );
 }
 
-function ToolDetail({ tool, cwd, tabId }: { tool: ToolBlock; cwd: string; tabId: string }) {
+function ToolDetail({ tool }: { tool: ToolBlock }) {
   const input = tool.input;
   let body: ReactNode;
   if (tool.name === "Bash") {
@@ -269,8 +270,6 @@ function ToolDetail({ tool, cwd, tabId }: { tool: ToolBlock; cwd: string; tabId:
         $ {String(input.command ?? "")}
       </div>
     );
-  } else if (tool.name === "Edit") {
-    body = <EditDetail input={input} cwd={cwd} tabId={tabId} />;
   } else if (tool.name === "Write") {
     body = <WriteDetail input={input} />;
   } else {
@@ -314,12 +313,15 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
   const [open, setOpen] = useState(false);
   const cwd = useApp((state) => state.tabs[tabId]?.cwd ?? "");
   const summary = toolSummary(tool, cwd);
-  const editOld = tool.name === "Edit" ? String(tool.input.old_string ?? "") : null;
-  const editNew = tool.name === "Edit" ? String(tool.input.new_string ?? "") : null;
-  const counts = useMemo(
-    () => (editOld !== null && editNew !== null ? diffCounts(lineDiff(editOld, editNew)) : null),
-    [editOld, editNew],
-  );
+  const edits = useMemo(() =>
+    tool.name === "Edit" || tool.name === "MultiEdit" || (tool.name === "Write" && Array.isArray(tool.input.fileChanges))
+      ? toolFileEdits(tool) : [], [tool]);
+  const counts = useMemo(() => edits.length && edits.every(edit => edit.lines.length)
+    ? diffCounts(edits.flatMap(edit => edit.lines)) : null, [edits]);
+  const changes = tool.input.fileChanges;
+  const duplicatePatch = open && counts && Array.isArray(changes) && !tool.result?.isError &&
+    changes.every(change => typeof change?.diff === "string") &&
+    changes.map(change => change.path + "\n" + change.diff).join("\n").trim() === tool.result?.text.trim();
 
   const isSubagent = SUBAGENT_TOOLS.has(tool.name);
   const showStepBadge =
@@ -327,7 +329,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
   const subagentLog = tool.subagentLog;
   const isRunning = tool.status === "running" || tool.status === "streaming";
   const actionLabel = toolActionLabel(tool.name, isRunning);
-  const fileTarget = getToolFileTarget(tool);
+  const fileTarget = edits[0]?.path || getToolFileTarget(tool);
   const liveSnippet = useMemo(
     () => (isRunning && !open && subagentLog?.length ? lastSubagentPreview(subagentLog) : null),
     [isRunning, open, subagentLog],
@@ -353,6 +355,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
           <span className="min-w-0 flex-1 truncate font-mono text-ui-sm text-muted/90 group-hover:text-ink">
             {summary}
           </span>
+          {edits.length > 1 && <span className="shrink-0 text-code-sm text-muted">{edits.length} 个文件</span>}
           {showStepBadge && (
             <span className="shrink-0 text-code-sm text-subtle">
               {tool.childCount} 步
@@ -394,11 +397,18 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
       {open && (
         <div className="my-1.5 ml-4 flex min-w-0 flex-col gap-2 border-l border-line-default pl-3">
           <div className="helm-card flex min-w-0 flex-col gap-2 bg-code-block p-2.5 select-text">
-            <ToolDetail tool={tool} cwd={cwd} tabId={tabId} />
+            {edits.length ? edits.map((edit, index) => (
+              <EditDetail key={index} edit={edit} cwd={cwd} tabId={tabId} />
+            )) : <ToolDetail tool={tool} />}
             {subagentLog && subagentLog.length > 0 && (
               <SubagentLogView entries={subagentLog} running={isRunning} />
             )}
-            {tool.result && <ToolResult text={tool.result.text} isError={tool.result.isError} />}
+            {tool.result && (duplicatePatch ? (
+              <details className="text-xs text-muted">
+                <summary className="cursor-pointer hover:text-ink">查看原始补丁</summary>
+                <ToolResult text={tool.result.text} isError={false} />
+              </details>
+            ) : <ToolResult text={tool.result.text} isError={tool.result.isError} />)}
           </div>
         </div>
       )}

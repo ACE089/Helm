@@ -11,6 +11,15 @@ import { configure, loadOlder, pagedEntries, useRouter, type Exchange } from "./
 import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader } from "./Results";
 import { shouldLoadOlderOnScroll, showNewer, showOlder, tailWindow, visibleRange, type Window } from "./window";
 
+function RouterMark() {
+  return (
+    <svg aria-hidden="true" viewBox="0 0 20 20" className="size-4 shrink-0 text-blue" fill="none" stroke="currentColor" strokeWidth="1.7">
+      <path d="M5 10h2c4 0 2-6 6-6h1M7 10c4 0 2 6 6 6h1" />
+      <circle cx="3.5" cy="10" r="2" /><circle cx="16" cy="4" r="2" /><circle cx="16" cy="16" r="2" />
+    </svg>
+  );
+}
+
 function ModelPicker() {
   const { harness, models, efforts } = useRouter((s) => s.prefs);
   const busy = useRouter((s) => !!s.busy);
@@ -95,12 +104,18 @@ function Permission() {
 }
 
 function Transcript({ selected }: { selected?: Exchange }) {
-  const { report, busy, activity, hasMore, topicSince } = useRouter();
+  const pending = useRouter(s => s.chat?.pending[0]?.requestId);
+  const report = useRouter(s => s.report);
+  const busy = useRouter(s => s.busy);
+  const activity = useRouter(s => s.activity);
+  const hasMore = useRouter(s => s.hasMore);
+  const topicSince = useRouter(s => s.topicSince);
   const all = useRouter((s) => s.entries);
   const pageStart = useRouter((s) => s.pageStart);
   const entries = useMemo(() => pagedEntries({ entries: all, pageStart }), [all, pageStart]);
   const ref = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  const readingStart = useRef(true);
   const prevScrollTop = useRef(0);
   const anchor = useRef<{ id: string; offset: number } | undefined>(undefined);
   const paging = useRef(false);
@@ -151,16 +166,21 @@ function Transcript({ selected }: { selected?: Exchange }) {
     el.scrollTop = selected ? 0 : el.scrollHeight;
     prevScrollTop.current = el.scrollTop;
     follow.current = true;
+    readingStart.current = true;
     setWin(tailWindow);
   }, [report, tail, topicSince]);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (el && follow.current && !selected) {
-      el.scrollTop = el.scrollHeight;
+    if (el && follow.current && !selected && !pending) {
+      // Keep the conclusion visible even if a long answer arrives in one event.
+      const answer = el.querySelector<HTMLElement>("[data-latest] [data-answer]");
+      const start = readingStart.current && answer ? answer.offsetTop - 12 : el.scrollHeight;
+      el.scrollTop = Math.min(start, el.scrollHeight);
       prevScrollTop.current = el.scrollTop;
     }
+    if (el && !selected && pending) el.scrollTop = el.scrollHeight;
     if (el) setScrollable(el.scrollHeight > el.clientHeight + 1);
-  }, [entries, activity, selected, win, topicSince]);
+  }, [entries, activity, selected, win, topicSince, pending]);
   const older = async () => {
     if (paging.current || selected) return;
     paging.current = true;
@@ -195,6 +215,7 @@ function Transcript({ selected }: { selected?: Exchange }) {
       onScroll={(e) => {
         const el = e.currentTarget;
         const prev = prevScrollTop.current;
+        if (Math.abs(prev - el.scrollTop) > 1) readingStart.current = false;
         prevScrollTop.current = el.scrollTop;
         const canScroll = el.scrollHeight > el.clientHeight + 1;
         follow.current = !canScroll || el.scrollTop + el.clientHeight >= el.scrollHeight - 45;
@@ -214,8 +235,8 @@ function Transcript({ selected }: { selected?: Exchange }) {
         }
       }}
       className={
-        "relative min-h-0 space-y-5 overflow-y-auto overscroll-contain px-4 pb-4 pt-1 text-[13.5px] leading-[1.65] " +
-        (selected ? "max-h-[46vh]" : "max-h-[41vh]")
+        "relative min-h-0 space-y-6 overflow-y-auto overscroll-contain px-4 py-4 text-[length:var(--prose-size)] leading-[1.68] @min-[720px]:px-7 [&>[data-row]]:mx-auto [&>[data-row]]:max-w-[820px] " +
+        (selected ? "max-h-[55vh]" : "max-h-[51vh]")
       }
     >
       {selected ? (
@@ -228,22 +249,20 @@ function Transcript({ selected }: { selected?: Exchange }) {
             </button>
           )}
           {rows.map((row) => (
-            <div key={row.id} data-row={row.id}>
+            <div key={row.id} data-row={row.id} data-latest={row.id === tail ? "" : undefined}>
               <ConversationRow row={row} />
             </div>
           ))}
-          {!rows.length && !entries.length && (
-            <p className="py-5 text-center text-[13px] text-muted">查找会话、查看任务进度，或向指定项目派发新任务。</p>
-          )}
-          {!rows.length && !!entries.length && !busy && (
-            <p className="py-5 text-center text-[13px] text-muted">新的对话已开始。</p>
+          {!rows.length && !busy && (
+            <div className="py-6 text-center">
+              <p className="font-medium text-ink">想了解哪个任务的进展？</p>
+              <p className="mt-1 text-[13px] text-muted">说出会话标题或项目名，也可以直接安排新任务。</p>
+            </div>
           )}
           {busy && (
-            <div role="status" className="space-y-2.5">
-              <div className="flex items-center gap-1.5 font-mono text-[12px] leading-none">
-                <span aria-hidden="true" className="turn-glyph text-[11px] text-muted">
-                  ✦
-                </span>
+            <div role="status" className="mx-auto max-w-[820px] space-y-2.5">
+              <div className="flex items-center gap-2 text-[13px]">
+                <RouterMark />
                 <span className="status-shimmer font-medium">{activity || "正在回复"}</span>
               </div>
               <Permission />
@@ -262,7 +281,10 @@ export function RouterPanel() {
   const ready = !!prefs.path;
   const bound = prefs.bound;
   const selected = entries.find((e) => e.id === report);
-  const toggle = () => useRouter.setState({ expanded: !expanded, report: undefined });
+  const toggle = () => {
+    useRouter.setState({ expanded: !expanded, report: undefined });
+    input.current?.focus();
+  };
   const setup = () => useRouter.setState({ setup: true });
   const send = () => {
     if (!ready) return setup();
@@ -308,11 +330,11 @@ export function RouterPanel() {
     </button>
   );
   return (
-    <div className="mx-auto flex max-h-[65%] w-full max-w-[1040px] shrink-0 flex-col px-5 pb-4 pt-2">
+    <div className="mx-auto flex max-h-[72%] w-full max-w-[1040px] shrink-0 flex-col px-5 pb-4 pt-2">
       <section aria-label="Router 主会话" className="composer-card flex min-h-0 flex-col">
         {expanded && (
           <>
-            <header className="flex h-10 shrink-0 items-center gap-1.5 px-2">
+            <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-line px-2.5">
               {selected ? (
                 <ReportHeader row={selected} />
               ) : (
@@ -324,17 +346,19 @@ export function RouterPanel() {
                   title="收起 (Esc)"
                   onClick={toggle}
                 >
-                  <IconChevronDown size={14} className="text-muted" />
-                  Router
+                  <RouterMark />
+                  <span className="mx-1 font-semibold">Router</span>
+                  <IconChevronDown size={13} className="text-muted" />
                 </button>
               )}
               {!selected && (
                 <button
                   type="button"
-                  className="ml-auto inline-flex size-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
+                  className="ml-auto inline-flex size-7 disabled:opacity-40 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
                   aria-label="新对话"
                   title="新对话"
-                  onClick={newRouterConversation}
+                  disabled={!!busy}
+                  onClick={() => { newRouterConversation(); input.current?.focus(); }}
                 >
                   <IconPlus size={14} />
                 </button>
@@ -348,7 +372,7 @@ export function RouterPanel() {
             {issue}
           </p>
         )}
-        <div className={"shrink-0 px-3 py-2 " + (expanded ? "border-t border-line" : "")}>
+        <div className={"shrink-0 px-3 py-2 " + (expanded ? "border-t border-line bg-hover/30 rounded-b-2xl" : "")}>
           {bound && (
             <div className="mb-1 flex">
               <span className="inline-flex min-w-0 items-center gap-1 rounded-full bg-hover py-0.5 pl-2 pr-0.5 text-xs">
@@ -385,8 +409,9 @@ export function RouterPanel() {
                 title="展开 Router 对话"
                 onClick={toggle}
               >
-                <IconChevronDown size={14} className="rotate-180 text-muted" />
-                Router
+                <RouterMark />
+                <span className="mx-1 font-semibold">Router</span>
+                <IconChevronDown size={13} className="rotate-180 text-muted" />
                 {(busy || entries.at(-1)?.proposal) && (
                   <span className={"size-1.5 rounded-full bg-blue" + (busy ? " pulse-dot" : "")} />
                 )}
@@ -399,7 +424,7 @@ export function RouterPanel() {
               aria-label="给 Router 发消息"
               className="surface-label min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 outline-none placeholder:text-subtle"
               placeholder={
-                busy ? "可以先写下一条消息…" : expanded ? "给 Router 发消息…" : "查找会话、询问进度，或安排新任务…"
+                busy ? "可以先写下一条消息…" : bound ? "发给「" + bound.title + "」…" : expanded ? "询问进度，或安排新任务…" : "查找会话、询问进度，或安排新任务…"
               }
               onCompositionStart={onCompositionStart}
               onCompositionEnd={onCompositionEnd}

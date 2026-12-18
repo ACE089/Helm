@@ -565,10 +565,8 @@
     animation: pulse-dot 1.6s ease-in-out infinite;
   }
 
-  [data-placeholder]:empty::before {
-    content: attr(data-placeholder);
-    color: var(--subtle);
-    pointer-events: none;
+  .composer-editor:not(:empty) + .composer-placeholder {
+    display: none;
   }
 
   .prose-chat {
@@ -1237,4 +1235,18 @@
     background: transparent;
     box-shadow: 0 0 0 6px transparent;
   }
+}
+
+@layer components {
+  .router-prose {
+    max-width: none;
+    font-size: inherit;
+    color: inherit;
+  }
+  .router-prose > :first-child { margin-top: 0; }
+  .router-prose > :last-child { margin-bottom: 0; }
+  .router-prose :is(ul, ol) :is(ul, ol) { margin-block: 0.2em; }
+  .router-prose li + li { margin-top: 0.25em; }
+  .router-prose li::marker { color: var(--muted); }
+  .router-prose hr { margin-block: 1em; border-color: var(--line); }
 }

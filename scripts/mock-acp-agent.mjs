@@ -199,6 +199,8 @@ input.on("line", (line) => {
     return;
   }
   const { id, method, params = {} } = message;
+  const commandsOnly = process.env.MOCK_ACP_COMMANDS_ONLY;
+  if (commandsOnly) assert(["initialize", "session/new", "session/close"].includes(method));
   if (method === "initialize") {
     supportsForms = params.clientCapabilities?.elicitation?.form != null;
     if (process.env.MOCK_ACP_EXPECT_NO_FORMS === "1") assert.equal(supportsForms, false);
@@ -258,6 +260,7 @@ input.on("line", (line) => {
     sessionId = `fork-${BigInt(`0x${Buffer.from(payload).toString("hex")}`)}`;
     result(id, sessionShape());
   } else if (method === "session/close") {
+    if (commandsOnly) assert.equal(params.sessionId, sessionId);
     if (process.env.MOCK_ACP_CLOSE_NO_RESPONSE !== "1") result(id, {});
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     if (process.env.MOCK_ACP_NEW_ERROR === "1") {
@@ -291,7 +294,15 @@ input.on("line", (line) => {
       update({ sessionUpdate: "tool_call", toolCallId: "old-tool", kind: "execute", status: "completed", title: "Run" });
     }
     const respond = () => {
+      const commandUpdate = { sessionUpdate: "available_commands_update", availableCommands: [
+        { name: "/test-skill", description: "Run the test skill", input: { hint: "what to check" } },
+      ] };
+      if (commandsOnly) write({ method: "session/update", params: {
+        sessionId: "other-session", update: { ...commandUpdate, availableCommands: [] },
+      } });
+      if (commandsOnly === "before") update(commandUpdate);
       result(id, sessionShape());
+      if (commandsOnly === "after") setTimeout(() => update(commandUpdate), 50);
       if (process.env.MOCK_ACP_ADVERTISE_USAGE === "1") {
         update({
           sessionUpdate: "available_commands_update",

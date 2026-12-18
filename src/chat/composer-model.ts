@@ -104,6 +104,89 @@ export function segmentsToPlainText(segments: DraftSegment[]): string {
     .join("");
 }
 
+/**
+ * Remove all mention segments referencing `attachmentId`, tidying adjacent
+ * auto-inserted separator spaces and collapsing leftover whitespace if the
+ * removed mention(s) were the only non-whitespace content.
+ */
+export function removeMentionSegments(
+  segments: DraftSegment[],
+  attachmentId: string,
+): DraftSegment[] {
+  let removedAny = false;
+  const out: DraftSegment[] = [];
+
+  const pushText = (text: string) => {
+    if (!text) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += text;
+    } else {
+      out.push({ type: "text", text });
+    }
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "mention" && seg.attachmentId === attachmentId) {
+      removedAny = true;
+      continue;
+    }
+    const prevSeg = i > 0 ? segments[i - 1] : null;
+    if (
+      seg.type === "text" &&
+      prevSeg?.type === "mention" &&
+      prevSeg.attachmentId === attachmentId &&
+      seg.text.startsWith(" ")
+    ) {
+      const prevOut = out[out.length - 1];
+      const atBoundary =
+        out.length === 0 || (prevOut?.type === "text" && /\s$/.test(prevOut.text));
+      pushText(atBoundary ? seg.text.slice(1) : seg.text);
+      continue;
+    }
+    if (seg.type === "text") {
+      pushText(seg.text);
+    } else {
+      out.push(seg);
+    }
+  }
+
+  if (!removedAny) return segments;
+
+  const hasMention = out.some((seg) => seg.type === "mention");
+  if (!hasMention && segmentsToPlainText(out).trim() === "") {
+    return [];
+  }
+  return out;
+}
+
+/**
+ * When all mentions have been deleted directly in the editor and the previous
+ * draft held only mentions and whitespace (such as the auto-inserted trailing
+ * space), collapse leftover whitespace to an empty draft so the placeholder reappears.
+ */
+export function normalizeAfterEditorInput(
+  prevSegments: DraftSegment[],
+  nextSegments: DraftSegment[],
+): DraftSegment[] {
+  if (nextSegments.length === 0) return nextSegments;
+  const prevHadMention = prevSegments.some((seg) => seg.type === "mention");
+  const prevHadNonWhitespaceText = prevSegments.some(
+    (seg) => seg.type === "text" && seg.text.trim() !== "",
+  );
+  const nextHasMention = nextSegments.some((seg) => seg.type === "mention");
+  if (
+    prevHadMention &&
+    !prevHadNonWhitespaceText &&
+    !nextHasMention &&
+    segmentsToPlainText(nextSegments).trim() === ""
+  ) {
+    return [];
+  }
+  return nextSegments;
+}
+
 function formatRelativeOrFullPath(path: string, cwd: string): string {
   const cleanCwd = cwd.endsWith("/") && cwd.length > 1 ? cwd.slice(0, -1) : cwd;
   if (cleanCwd && path.startsWith(`${cleanCwd}/`)) {

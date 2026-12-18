@@ -5,8 +5,10 @@ import {
   editQueuedPrompt,
   matchComposerTrigger,
   matchesAttachmentQuery,
+  normalizeAfterEditorInput,
   normalizeAttachments,
   reconcileEditingQueueIndex,
+  removeMentionSegments,
   removeQueuedPromptAt,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
@@ -347,5 +349,53 @@ describe("composer-model", () => {
     expect(matchesAttachmentQuery(img, "m")).toBe(false);
     expect(matchesAttachmentQuery(file, "img")).toBe(false);
     expect(matchesAttachmentQuery(file, "src/ui")).toBe(true);
+  });
+
+  it("removes mention segments without leaving stray separator spaces or whitespace-only drafts", () => {
+    const m1: DraftSegment = { type: "mention", attachmentId: "a1", label: "a.ts", kind: "code" };
+    const m2: DraftSegment = { type: "mention", attachmentId: "a2", label: "b.ts", kind: "code" };
+
+    // Single @ mention followed by auto-inserted trailing space -> collapses to empty
+    expect(removeMentionSegments([m1, { type: "text", text: " " }], "a1")).toEqual([]);
+    // Leading mention with trailing newline artifact -> collapses to empty
+    expect(removeMentionSegments([m1, { type: "text", text: "\n" }], "a1")).toEqual([]);
+    // Preserves surrounding text without double spaces
+    expect(
+      removeMentionSegments(
+        [{ type: "text", text: "check " }, m1, { type: "text", text: " please" }],
+        "a1",
+      ),
+    ).toEqual([{ type: "text", text: "check please" }]);
+    expect(
+      removeMentionSegments([{ type: "text", text: "check " }, m1, { type: "text", text: " " }], "a1"),
+    ).toEqual([{ type: "text", text: "check " }]);
+    // Removing one of two mentions keeps the remaining mention cleanly
+    expect(
+      removeMentionSegments(
+        [m1, { type: "text", text: " " }, m2, { type: "text", text: " " }],
+        "a1",
+      ),
+    ).toEqual([m2, { type: "text", text: " " }]);
+    // Unmentioned attachment leaves user whitespace untouched
+    const spaces: DraftSegment[] = [{ type: "text", text: "   " }];
+    expect(removeMentionSegments(spaces, "a1")).toBe(spaces);
+  });
+
+  it("collapses leftover whitespace after deleting the last mention chip in the editor", () => {
+    const m1: DraftSegment = { type: "mention", attachmentId: "a1", label: "a.ts", kind: "code" };
+
+    expect(
+      normalizeAfterEditorInput([m1, { type: "text", text: " " }], [{ type: "text", text: " " }]),
+    ).toEqual([]);
+    // Preserves user-typed non-whitespace text or intentional whitespace when no mention existed
+    expect(
+      normalizeAfterEditorInput(
+        [{ type: "text", text: "hello " }, m1, { type: "text", text: " " }],
+        [{ type: "text", text: "hello  " }],
+      ),
+    ).toEqual([{ type: "text", text: "hello  " }]);
+    expect(normalizeAfterEditorInput([], [{ type: "text", text: " " }])).toEqual([
+      { type: "text", text: " " },
+    ]);
   });
 });

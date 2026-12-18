@@ -4,7 +4,6 @@ import { useApp, type TabState } from "../app-store";
 import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
 import { INTERRUPTED_TURN_LABEL } from "../chat/reducer";
 import { hasCapability } from "../harness";
-import { confirmCodexRevert } from "../codex";
 import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, type ProcessPart, type ProcessStep } from "../chat/turn-groups";
 import { type SubagentRecord } from "../chat/subagents";
 import { navigationTurns } from "../chat/turn-navigation";
@@ -783,6 +782,39 @@ export function UserImageLightbox({
   );
 }
 
+function RevertDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+
+  return (
+    <dialog
+      ref={ref}
+      aria-label="撤回这轮及后续对话？"
+      onCancel={onCancel}
+      onKeyDown={(event) => event.stopPropagation()}
+      onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}
+      className="popover-panel m-auto w-[min(320px,90vw)] p-0 text-ui text-ink backdrop:bg-black/15"
+    >
+      <div className="p-4">
+        <h2 className="font-medium">撤回这轮及后续对话？</h2>
+        <p className="mt-1 text-ui-sm text-muted">文件改动会保留。</p>
+        <div className="mt-4 flex justify-end gap-2 text-ui-sm">
+          <button type="button" onClick={onCancel} className="rounded-lg px-3 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink">
+            取消
+          </button>
+          <button type="button" onClick={onConfirm} className="rounded-lg bg-danger px-3 py-1.5 font-medium text-white transition-colors hover:bg-danger/90">
+            撤回
+          </button>
+        </div>
+      </div>
+    </dialog>
+  );
+}
+
 const UserItemView = memo(function UserItemView({
   item,
   turnIndex,
@@ -801,6 +833,11 @@ const UserItemView = memo(function UserItemView({
   recallingItemId: string | null;
 }) {
   const { recallMessage } = useApp.getState();
+  const [confirming, setConfirming] = useState(false);
+  const canRecall = allowRecall && !tabRunning && recallingItemId === null;
+  useEffect(() => {
+    if (!canRecall) setConfirming(false);
+  }, [canRecall]);
   const [previewImageIndex, setPreviewImageIndex] = useState<number | null>(null);
   const isThisRecalling = recallingItemId === item.id;
   const isAnyRecalling = recallingItemId !== null;
@@ -859,6 +896,16 @@ const UserItemView = memo(function UserItemView({
         </div>
       )}
 
+      {confirming && canRecall && (
+        <RevertDialog
+          onCancel={() => setConfirming(false)}
+          onConfirm={() => {
+            setConfirming(false);
+            void recallMessage(tabId, item.id);
+          }}
+        />
+      )}
+
       {previewImageIndex !== null && (
         <UserImageLightbox
           images={item.images}
@@ -881,9 +928,9 @@ const UserItemView = memo(function UserItemView({
           type="button"
           disabled={tabRunning || isAnyRecalling}
           aria-busy={isThisRecalling}
-          onClick={async () => {
-            if (item.codexRevertId && !await confirmCodexRevert()) return;
-            void recallMessage(tabId, item.id);
+          onClick={() => {
+            if (item.codexRevertId) setConfirming(true);
+            else void recallMessage(tabId, item.id);
           }}
           title={tabRunning ? "运行中不可撤回，请先停止" : "撤回消息"}
           aria-label="撤回消息"

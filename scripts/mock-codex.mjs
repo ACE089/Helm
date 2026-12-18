@@ -9,6 +9,8 @@ let activeTurn = false;
 let router = false;
 let steered = false;
 let asyncCall = "";
+const skillsOnly = process.env.MOCK_CODEX_SKILLS_ONLY === "1";
+const hasSkills = skillsOnly || process.env.MOCK_CODEX_SKILLS === "1";
 const notify = (method, data) => send({ method, params: { threadId, turnId, ...data } });
 const finish = status => {
   activeTurn = false;
@@ -43,6 +45,7 @@ for await (const line of createInterface({input: process.stdin})) {
     ready = true;
   } else {
     assert(ready);
+    if (skillsOnly) assert.equal(method, "skills/list");
     switch (method) {
       case "config/read":
         reply({config:{mcp_servers:{unrelated:{enabled:true}}}});
@@ -50,6 +53,15 @@ for await (const line of createInterface({input: process.stdin})) {
       case "model/list":
         reply({data:[{model:"demo",displayName:"Demo",isDefault:true,inputModalities:["text","image"],
           defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}]}]});
+        break;
+      case "skills/list":
+        if (hasSkills) {
+          assert.equal(p.cwds[0], process.env.MOCK_CODEX_SKILL_CWD);
+          reply({data:[{cwd:p.cwds[0],skills:[
+            {name:"test-skill",description:"Run the test skill",path:"/mock/skills/test-skill/SKILL.md",enabled:true},
+            {name:"disabled-skill",description:"Disabled",path:"/mock/skills/disabled-skill/SKILL.md",enabled:false},
+          ]}]});
+        } else send({id,error:{code:-32601,message:"Method not found"}});
         break;
       case "account/rateLimits/read":
         reply({rateLimits:{limitId:"codex",primary:{usedPercent:34,windowDurationMins:300,resetsAt:2000000000}}});
@@ -120,6 +132,14 @@ for await (const line of createInterface({input: process.stdin})) {
       }
       case "turn/start": {
         const text = p.input[0].text;
+        if (hasSkills) {
+          assert.equal(text, "$test-skill check the project");
+          assert.deepEqual(p.input[1], {type:"skill",name:"test-skill",path:"/mock/skills/test-skill/SKILL.md"});
+          reply({turn:{id:"skill-turn"}});
+          turnId = "skill-turn";
+          finish("completed");
+          break;
+        }
         const followUp = text.startsWith("<send_user_message_question_reply>");
         turnId = followUp ? "followup-turn" : text;
         activeTurn = true;

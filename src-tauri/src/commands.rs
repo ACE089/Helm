@@ -25,7 +25,7 @@ use crate::project_files::{
     self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
     WorkspaceSymbolMatch,
 };
-use crate::protocol::{ImageInput, LoadedSubagentSession, SubagentSummary, UiMode};
+use crate::protocol::{CommandInfo, ImageInput, LoadedSubagentSession, SubagentSummary, UiMode};
 use crate::provider::{
     decide_grant, guard_change, now_ms, parse_base_url, plan_apply, plan_restore, settings_change,
     validate_input, AppliedRecord, GrantDecision, GuardGrant, ParsedBaseUrl, ProfileInput,
@@ -569,6 +569,31 @@ async fn reserve_router(
         state.router.workspaces.check_worker(cwd, harness, resume).map_err(router_error)?;
         Ok(None)
     }
+}
+
+#[tauri::command]
+pub async fn list_slash_commands(state: State<'_, AppState>, harness: String, cwd: String) -> Result<Vec<CommandInfo>, CommandError> {
+    let cwd = Path::new(&cwd);
+    if !cwd.is_dir() {
+        return Err(CommandError::new("bad_request", "工作目录不存在"));
+    }
+    let commands = match harness.as_str() {
+        "claude" => {
+            let mode = claude_mode(&state).await?;
+            let launch = prepare_claude(&state, *mode == Some(true), None).await?;
+            crate::session::list_slash_commands(launch.environment(), &launch.bin, cwd).await
+        }
+        "codex" => {
+            let launch = acp_launch(&state, &harness).await?;
+            acp::codex::list_slash_commands(&launch, cwd).await
+        }
+        "antigravity" => {
+            let launch = acp_launch(&state, &harness).await?;
+            acp::list_slash_commands(&launch, cwd).await
+        }
+        _ => return Err(CommandError::new("bad_request", "此运行环境不支持预加载命令")),
+    };
+    commands.map_err(CommandError::from)
 }
 
 #[tauri::command]

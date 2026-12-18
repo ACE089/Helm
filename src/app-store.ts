@@ -35,6 +35,7 @@ import {
   editQueuedPrompt,
   imagesToAttachments,
   normalizeAttachments,
+  removeMentionSegments,
   removeQueuedPromptAt,
   segmentsToPlainText,
   serializeDraftForSend,
@@ -299,7 +300,7 @@ export interface AppState {
   lastInit: InitResponse | null;
   initModelCache: Record<string, CachedModelInit>;
   recentModelPrefs: Record<string, RecentModelPref>;
-  extensions: ExtensionsSnapshot | null;
+  extensions: (ExtensionsSnapshot & { cwd: string | null }) | null;
   settings: Settings;
   workspace: WorkspaceMeta;
   recentProjects: string[];
@@ -517,6 +518,7 @@ const forkInFlight = new Set<string>();
 const recallInFlight = new Set<string>();
 const openSessionInFlight = new Set<string>();
 const modeSwitchInFlight = new Set<string>();
+let extensionsRequest = 0;
 let sideStartSeq = 0;
 const previewAgy = typeof window !== "undefined" && new URLSearchParams(window.location.search).get("scenario") === "agy";
 let recentHarness: HarnessId = previewAgy ? "antigravity" : loadRecentHarness();
@@ -3486,7 +3488,9 @@ export const useApp = create<AppState>((set, get) => {
               ? get().tabs[get().activeTabId!]?.cwd ?? null
               : get().welcomeTab.cwd || null);
       try {
-        set({ extensions: await bridge.listExtensions(targetCwd) });
+        const request = ++extensionsRequest;
+        const snapshot = await bridge.listExtensions(targetCwd);
+        if (request === extensionsRequest) set({ extensions: { ...snapshot, cwd: targetCwd } });
       } catch {
         // preserve existing extensions snapshot on transient errors
       }
@@ -4093,9 +4097,7 @@ export const useApp = create<AppState>((set, get) => {
       set((state) =>
         withActiveOrWelcomeTab(state, (tab) => {
           const attachments = tab.attachments.filter((item) => item.id !== attachmentId);
-          const segments = tab.segments.filter(
-            (segment) => !(segment.type === "mention" && segment.attachmentId === attachmentId),
-          );
+          const segments = removeMentionSegments(tab.segments, attachmentId);
           return {
             ...tab,
             attachments,
@@ -6506,7 +6508,7 @@ export const useApp = create<AppState>((set, get) => {
           })),
         );
 
-        get().showToast("已撤回消息并放回输入框，可编辑后重新发送", "info");
+        get().showToast("已撤回，提问已放回输入框", "info");
         if (tab.chat.sessionId) {
           if (tab.harness === "codex") void refreshCodexSessions([tab.chat.sessionId]);
           else scheduleSessionRefresh();

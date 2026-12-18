@@ -1,12 +1,6 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
 import type { AcpConfigOption, CodexThread, HarnessModelCapability, SessionSummary } from "./bridge/types";
 
-export async function confirmCodexRevert() {
-  const message = "将从 Codex 会话历史中移除这轮对话及后续所有轮次，并把提问放回输入框。文件改动会保留。";
-  if (!("__TAURI_INTERNALS__" in window)) return window.confirm(message);
-  return confirm(message, { title: "撤回这轮及后续对话？", kind: "warning", okLabel: "撤回", cancelLabel: "取消" });
-}
-
 export async function confirmCodexFullAccess(asDefault: boolean): Promise<boolean> {
   const message = asDefault
     ? "将完全访问权限设为默认值？后续 Codex 会话可不受限制地访问互联网和电脑上的任何文件。"

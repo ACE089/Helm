@@ -727,8 +727,20 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
         case "session_info_update":
           return typeof update.title === "string" ? { ...state, acp: { ...acp, title: update.title } } : state;
-        case "available_commands_update":
-          return { ...state, acp: { ...acp, commands: Array.isArray(update.availableCommands) ? update.availableCommands.map(object).filter((item) => typeof item.name === "string").map((item) => ({ name: item.name as string, description: typeof item.description === "string" ? item.description : "" })) : [] } };
+        case "available_commands_update": {
+          const commands = Array.isArray(update.availableCommands) ? update.availableCommands.flatMap(value => {
+            const item = object(value);
+            if (typeof item.name !== "string") return [];
+            const hint = object(item.input).hint;
+            return [{
+              name: item.name,
+              description: typeof item.description === "string" ? item.description : "",
+              ...(typeof hint === "string" ? { argumentHint: hint } : {}),
+              ...(item.kind === "skill" ? { kind: "skill" as const } : {}),
+            }];
+          }) : [];
+          return { ...state, acp: { ...acp, commands } };
+        }
         case "config_option_update":
           return Array.isArray(update.configOptions) ? { ...state, acp: { ...acp, configOptions: update.configOptions as AcpConfigOption[] } } : state;
         case "current_mode_update":

@@ -16,7 +16,8 @@ use crate::router::{self, RouterSession, TurnMode};
 use crate::protocol::{
     allow_response, classify, deny_response, error_response, initialize_request, interrupt,
     set_model, set_permission_mode, spawn_args, success_response, user_message, ImageInput,
-    PermissionRequest, Routed, SessionEvent, SpawnOptions, UiMode, TOOLS_NEEDING_HUMAN,
+    CommandInfo, PermissionRequest, Routed, SessionEvent, SpawnOptions, UiMode, INIT_REQUEST_ID,
+    TOOLS_NEEDING_HUMAN,
 };
 
 const STDOUT_BUFFER_BYTES: usize = 1024 * 1024;
@@ -28,6 +29,51 @@ const TERMINATE_GRACE: Duration = Duration::from_secs(2);
 pub(crate) const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 
 pub type EventSink = Arc<dyn Fn(&str, SessionEvent) + Send + Sync>;
+
+pub(crate) async fn list_slash_commands(
+    env: CliEnvironment<'_>, claude_bin: &Path, cwd: &Path,
+) -> Result<Vec<CommandInfo>, SessionError> {
+    let mut args = spawn_args(&SpawnOptions {
+        no_session_persistence: true,
+        ..Default::default()
+    });
+    args.extend(["--settings".into(), json!({"disableAllHooks":true}).to_string()]);
+    let mut child = env.command(claude_bin, &args, cwd).map_err(|error| SessionError::Refused(error.to_string()))?
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .map_err(|error| SessionError::Io(format!("无法启动 Claude CLI：{error}")))?;
+    let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
+    let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
+    let mut reader = BufReader::new(stdout);
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let request = format!("{}\n", initialize_request());
+        stdin.write_all(request.as_bytes()).await.map_err(|error| SessionError::Io(error.to_string()))?;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            match read_capped_line(&mut reader, &mut line).await {
+                Ok(LineRead::Line) => {},
+                Ok(LineRead::Eof) => return Err(SessionError::Io("Claude CLI 已退出".into())),
+                Ok(LineRead::Oversized) => return Err(SessionError::Io("Claude 初始化响应超过单行长度限制".into())),
+                Err(error) => return Err(SessionError::Io(error.to_string())),
+            }
+            let Ok(message) = serde_json::from_slice(&line) else { continue };
+            match classify(&message) {
+                Routed::InitResponse(response) => {
+                    return Ok(response["commands"].as_array().into_iter().flatten()
+                        .filter_map(|command| CommandInfo::from_value(command, command["argumentHint"].as_str()))
+                        .collect());
+                }
+                Routed::ControlError { request_id, .. } if request_id.as_deref() == Some(INIT_REQUEST_ID) => {
+                    return Err(SessionError::Io("Claude 初始化失败".into()));
+                }
+                _ => {}
+            }
+        }
+    }).await;
+    drop(stdin);
+    let _ = child.kill().await;
+    result.map_err(|_| SessionError::Io("读取 Claude 命令超时".into()))?
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -180,7 +226,7 @@ impl SessionManager {
             argv.extend([
                 "--setting-sources".into(), "user".into(),
                 "--mcp-config".into(), args.cwd.join(".mcp.json").to_string_lossy().into_owned(),
-                "--system-prompt".into(), router::INSTRUCTIONS.into(),
+                "--system-prompt".into(), router::system_instructions(),
             ]);
             let mut settings = json!({"disableAllHooks": true, "autoMemoryEnabled": false, "env":{"ENABLE_TOOL_SEARCH":"false"}});
             if let Some(effort) = args.effort.as_ref().filter(|_| args.pin_effort) {
@@ -710,6 +756,20 @@ mod tests {
     use super::*;
     // tokio implements AsyncRead/AsyncBufRead for the std cursor.
     use std::io::Cursor;
+
+    #[tokio::test]
+    async fn slash_commands_initialize_without_a_claude_prompt() {
+        let mock = Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/mock-claude.mjs");
+        let cwd = std::env::temp_dir();
+        let env = HashMap::from([
+            ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+            ("MOCK_CLAUDE_COMMANDS_ONLY".into(), "1".into()),
+        ]);
+        assert!(matches!(list_slash_commands(CliEnvironment::Guarded(&env), &mock, &cwd).await, Err(SessionError::Refused(_))));
+        let commands = list_slash_commands(CliEnvironment::Local(&env), &mock, &cwd).await.unwrap();
+        assert_eq!(commands.iter().map(|command| command.name.as_str()).collect::<Vec<_>>(), ["clear", "compact"]);
+        assert_eq!(commands[1].argument_hint.as_deref(), Some("[instructions]"));
+    }
 
     #[tokio::test]
     async fn capped_reader_returns_lines_then_eof() {

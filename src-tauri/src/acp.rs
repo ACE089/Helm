@@ -15,7 +15,7 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, watch};
 
 use crate::harness::AcpLaunch;
-use crate::protocol::{ImageInput, LoadedSubagentSession, SessionEvent, SubagentSummary};
+use crate::protocol::{CommandInfo, ImageInput, LoadedSubagentSession, SessionEvent, SubagentSummary};
 use crate::router::{self, RouterSession, TurnMode};
 use crate::session::{
     process_exists, read_capped_line, read_capped_lines, terminate_pid, terminate_pids, EventSink,
@@ -179,6 +179,10 @@ impl Shared {
     }
 
     async fn begin_request(&self, method: &str, params: Value) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
+        self.send_request(method, params).await.map(|(_, response)| response)
+    }
+
+    async fn send_request(&self, method: &str, params: Value) -> Result<(u64, oneshot::Receiver<Result<Value, RpcError>>), RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (tx, rx) = oneshot::channel();
         self.pending.lock().unwrap().insert(id, tx);
@@ -186,7 +190,18 @@ impl Shared {
             self.pending.lock().unwrap().remove(&id);
             return Err(RpcError::io(error));
         }
-        Ok(rx)
+        Ok((id, rx))
+    }
+
+    async fn metadata_request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let (id, response) = self.send_request(method, params).await?;
+        match tokio::time::timeout(Duration::from_secs(5), response).await {
+            Ok(result) => result.map_err(|_| RpcError::io("ACP 进程已退出"))?,
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                Err(RpcError::io(format!("读取 {method} 超时")))
+            }
+        }
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<Value, RpcError> {
@@ -299,7 +314,7 @@ impl AcpManager {
             agy_steering: AtomicBool::new(false),
             pi_steering: AtomicBool::new(false),
             suppress_replay: AtomicBool::new(false),
-            codex: codex.then(codex::State::default),
+            codex: codex.then(|| codex::State::new(args.cwd.clone())),
             stdin: tokio::sync::Mutex::new(stdin), alive: AtomicBool::new(true), exited: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false), in_flight: AtomicBool::new(false),
             next_id: AtomicU64::new(0), next_permission: AtomicU64::new(0),
@@ -394,7 +409,11 @@ impl AcpManager {
         }
         let mut prompt = Vec::new();
         if !text.is_empty() {
-            let text = if shared.router.is_some() { format!("User request:\n{text}") } else { text.to_owned() };
+            let text = if shared.router.is_some() {
+                format!("Helm Router response guidance:\n{}\n\nUser request:\n{text}", router::RESPONSE_GUIDANCE)
+            } else {
+                text.to_owned()
+            };
             prompt.push(json!({"type":"text","text":text}));
         }
         prompt.extend(images.iter().map(|image| json!({"type":"image","mimeType":image.media_type,"data":image.data})));
@@ -799,6 +818,8 @@ async fn startup(shared: Arc<Shared>, args: AcpStartArgs) {
         if shared.alive.load(Ordering::SeqCst) && !shared.stopped.load(Ordering::SeqCst) {
             shared.terminate_process();
         }
+    } else if shared.codex.is_some() && shared.router.is_none() {
+        codex::advertise_skills(&shared).await;
     }
 }
 
@@ -1336,6 +1357,51 @@ fn close_shared(shared: &Shared) {
     shared.pending.lock().unwrap().clear();
     let forms: Vec<_> = shared.forms.lock().unwrap().drain().map(|(id, _)| id).collect();
     for request_id in forms { shared.emit(SessionEvent::PermissionCancelled { request_id }); }
+}
+
+fn slash_commands_update(message: &Value) -> Option<(&str, Vec<CommandInfo>)> {
+    let params = &message["params"];
+    let update = &params["update"];
+    if message["method"] != "session/update" || update["sessionUpdate"] != "available_commands_update" {
+        return None;
+    }
+    let session_id = params["sessionId"].as_str()?;
+    let commands = update["availableCommands"].as_array()?.iter().filter_map(|command| {
+        CommandInfo::from_value(command, command.pointer("/input/hint").and_then(Value::as_str))
+    }).collect();
+    Some((session_id, commands))
+}
+
+pub(crate) async fn list_slash_commands(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<CommandInfo>, SessionError> {
+    let mut rpc = UtilityAcp::spawn(launch, cwd)?;
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        rpc.initialize().await?;
+        let mut early = HashMap::new();
+        let result = rpc.request_raw(2, "session/new", json!({"cwd":cwd,"mcpServers":[]}), |message| {
+            if let Some((id, commands)) = slash_commands_update(message) {
+                early.insert(id.to_owned(), commands);
+            }
+        }).await.map_err(|error| SessionError::Io(error.message))?;
+        let session_id = result["sessionId"].as_str().filter(|id| !id.is_empty())
+            .ok_or_else(|| SessionError::Io("ACP 未返回会话 ID".into()))?;
+        let commands = match early.remove(session_id) {
+            Some(commands) => Ok(commands),
+            None => tokio::time::timeout(Duration::from_secs(3), async {
+                let mut buf = Vec::new();
+                loop {
+                    let message = rpc.read_message(&mut buf).await.map_err(|error| SessionError::Io(error.message))?;
+                    if let Some((_, commands)) = slash_commands_update(&message).filter(|(id, _)| *id == session_id) {
+                        return Ok(commands);
+                    }
+                }
+            }).await.unwrap_or_else(|_| Ok(Vec::new())),
+        };
+        let _ = tokio::time::timeout(Duration::from_millis(500),
+            rpc.request(3, "session/close", json!({"sessionId":session_id}))).await;
+        commands
+    }).await;
+    rpc.stop().await;
+    result.map_err(|_| SessionError::Io("读取 Antigravity 命令超时".into()))?
 }
 
 pub async fn list_sessions(launch: &AcpLaunch, cwd: &Path) -> Result<Vec<AcpSessionInfo>, SessionError> {
@@ -1959,19 +2025,7 @@ impl UtilityAcp {
             .map_err(|e| RpcError::io(e))?;
         let mut buf = Vec::new();
         loop {
-            buf.clear();
-            match read_capped_line(&mut self.stdout, &mut buf)
-                .await
-                .map_err(RpcError::io)?
-            {
-                LineRead::Line => {},
-                LineRead::Eof => break,
-                LineRead::Oversized => {
-                    return Err(RpcError::io("ACP 响应超过单行长度限制"));
-                }
-            }
-            let Ok(message) = serde_json::from_slice::<Value>(&buf) else { continue };
-            if self.external && message["jsonrpc"] != "2.0" { continue; }
+            let message = self.read_message(&mut buf).await?;
             if message.get("method").is_some() {
                 if let Some(request_id) = message.get("id") {
                     let response = if message["method"] == "session/request_permission" {
@@ -1996,7 +2050,19 @@ impl UtilityAcp {
                 return Ok(message["result"].clone());
             }
         }
-        Err(RpcError::io("ACP 进程已退出"))
+    }
+
+    async fn read_message(&mut self, buf: &mut Vec<u8>) -> Result<Value, RpcError> {
+        loop {
+            buf.clear();
+            match read_capped_line(&mut self.stdout, buf).await.map_err(RpcError::io)? {
+                LineRead::Line => {},
+                LineRead::Eof => return Err(RpcError::io("ACP 进程已退出")),
+                LineRead::Oversized => return Err(RpcError::io("ACP 响应超过单行长度限制")),
+            }
+            let Ok(message) = serde_json::from_slice::<Value>(buf) else { continue };
+            if !self.external || message["jsonrpc"] == "2.0" { return Ok(message); }
+        }
     }
 
     async fn write(&mut self, value: Value) -> Result<(), SessionError> {
@@ -2059,6 +2125,72 @@ async fn list_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn slash_commands_accept_acp_notifications_before_and_after_session_creation() {
+        let cwd = std::env::temp_dir();
+        let mut launch = AcpLaunch {
+            bin: Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/mock-acp-agent.mjs"),
+            args: Vec::new(),
+            env: HashMap::from([("PATH".into(), std::env::var("PATH").unwrap_or_default())]),
+        };
+        for order in ["before", "after"] {
+            launch.env.insert("MOCK_ACP_COMMANDS_ONLY".into(), order.into());
+            let commands = list_slash_commands(&launch, &cwd).await.unwrap();
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].name, "test-skill");
+            assert_eq!(commands[0].argument_hint.as_deref(), Some("what to check"));
+        }
+    }
+
+    #[tokio::test]
+    async fn slash_commands_list_and_invoke_enabled_codex_skills() {
+        let cwd = std::env::temp_dir().canonicalize().unwrap();
+        let mut launch = AcpLaunch {
+            bin: Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/mock-codex.mjs"),
+            args: vec!["app-server".into()],
+            env: HashMap::from([
+                ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
+                ("MOCK_CODEX_SKILLS_ONLY".into(), "1".into()),
+                ("MOCK_CODEX_SKILL_CWD".into(), cwd.to_string_lossy().into_owned()),
+            ]),
+        };
+        let commands = codex::list_slash_commands(&launch, &cwd).await.unwrap();
+        assert_eq!(serde_json::to_value(commands).unwrap(), json!([
+            {"name":"test-skill", "description":"Run the test skill", "kind":"skill"}
+        ]));
+
+        launch.env.remove("MOCK_CODEX_SKILLS_ONLY");
+        launch.env.insert("MOCK_CODEX_SKILLS".into(), "1".into());
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let manager = AcpManager::new(Arc::new(move |_, event| { let _ = send.send(event); }));
+        let tab_id = "tab";
+        manager.start(AcpStartArgs {
+            tab_id: tab_id.into(), cwd, resume_session_id: None, resume_without_replay: false,
+            dangerously_skip_permissions: false, initial_config: Vec::new(),
+        }, &launch).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    SessionEvent::AcpUpdate { update } if update["sessionUpdate"] == "available_commands_update" => {
+                        assert_eq!(update["availableCommands"][0]["name"], "test-skill");
+                        break;
+                    }
+                    SessionEvent::AcpError { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+            manager.prompt(tab_id, "/test-skill check the project", &[]).await.unwrap();
+            loop {
+                match events.recv().await.unwrap() {
+                    SessionEvent::AcpTurnEnd { .. } => break,
+                    SessionEvent::AcpError { message, .. } => panic!("{message}"),
+                    _ => {}
+                }
+            }
+        }).await.unwrap();
+        assert!(manager.stop_and_wait(tab_id, Duration::from_secs(3)).await);
+    }
 
     #[test]
     fn initial_config_matches_effort_aliases_to_the_agent_option() {

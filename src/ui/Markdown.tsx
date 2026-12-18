@@ -216,7 +216,7 @@ function markdownUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
-function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
+export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const text = extractText(props.children);
@@ -273,7 +273,7 @@ type TableBlockProps = ComponentPropsWithoutRef<"table"> & {
   node?: HastNodeLike;
 };
 
-function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
+export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -505,7 +505,7 @@ function extractText(node: unknown): string {
   return "";
 }
 
-function openLink(href: string) {
+export function openLink(href: string) {
   bridge.openExternal(href).catch((error: { code?: string; message?: string }) => {
     const { notify } = useApp.getState();
     if (error.code === "guard_required") {

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import { harnessLabel, type HarnessId } from "../harness";
 import { useReviewStore } from "../review/store";
 import {
@@ -15,6 +15,7 @@ import {
 import { openReference, sameTarget } from "./catalog";
 import { sendRouter } from "./controller";
 import { configure, jobLabels, useRouter, type Exchange, type Job, type Reference } from "./ledger";
+import { RouterMarkdown } from "./RouterMarkdown";
 import { decideProposal } from "./tools";
 
 export const action =
@@ -22,7 +23,7 @@ export const action =
 export const primary =
   "inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-medium text-accent-ink hover:opacity-85 disabled:opacity-40";
 const bubble =
-  "ml-auto w-fit max-w-[86%] select-text whitespace-pre-wrap rounded-2xl border border-line bg-user-bubble px-3.5 py-2 text-user-bubble-ink [overflow-wrap:anywhere]";
+  "ml-auto w-fit max-w-[86%] select-text whitespace-pre-wrap rounded-2xl rounded-br-md bg-user-bubble px-3.5 py-2 text-user-bubble-ink [overflow-wrap:anywhere]";
 const prose = "select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere]";
 
 export function AgentIcon({ id, size = 15, className = "shrink-0" }: { id: HarnessId; size?: number; className?: string }) {
@@ -57,8 +58,8 @@ function SessionLink({ target }: { target: Reference }) {
   return (
     <button
       type="button"
-      className="chat-file-link inline-flex max-w-full items-center gap-1 align-bottom"
-      title={where(target)}
+      className="inline-flex max-w-full items-center gap-1.5 rounded-md bg-blue/8 px-1.5 align-text-bottom font-medium text-blue transition-colors hover:bg-blue/15"
+      title={target.title + " · " + where(target)}
       onClick={() => void openReference(target)}
     >
       <AgentIcon id={target.harness} size={13} />
@@ -69,11 +70,11 @@ function SessionLink({ target }: { target: Reference }) {
 
 function SessionRow({ target }: { target: Reference }) {
   return (
-    <li className="flex items-center rounded-lg transition-colors hover:bg-hover">
+    <span className="flex items-center rounded-lg transition-colors hover:bg-hover">
       <button
         type="button"
         className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left"
-        title={where(target)}
+        title={target.title + " · " + where(target)}
         onClick={() => void openReference(target)}
       >
         <AgentIcon id={target.harness} />
@@ -81,70 +82,27 @@ function SessionRow({ target }: { target: Reference }) {
         <span className="max-w-[40%] shrink-0 truncate text-xs text-muted">{projectName(target.cwd)}</span>
       </button>
       <TargetButton target={target} className="mr-1" />
-    </li>
+    </span>
   );
-}
-
-const reference = /(\[\[session:[^\]\n]+\]\])/g;
-const referenceLine = /^\s*(?:[-*•·]|\d+[.、)])?\s*\[\[session:([^\]\n]+)\]\]\s*[，,。.；;、]?\s*$/;
-type Block = { text: string } | { ids: string[] };
-
-function blocksOf(answer: string) {
-  const blocks: Block[] = [];
-  for (const line of answer.split("\n")) {
-    const id = referenceLine.exec(line)?.[1];
-    const last = blocks.at(-1);
-    if (id) {
-      if (last && "ids" in last) last.ids.push(id);
-      else blocks.push({ ids: [id] });
-    } else if (last && "text" in last) last.text += "\n" + line;
-    else blocks.push({ text: line });
-  }
-  return blocks;
 }
 
 function Answer({ row }: { row: Exchange }) {
   const [open, setOpen] = useState(false);
-  const links = [...row.refs, ...row.jobs.filter((j) => j.status !== "removed")];
-  const find = (id: string) => links.find((r) => r.id === id);
-  const blocks = blocksOf(row.answer);
-  const listed = blocks.flatMap((block) => ("ids" in block ? block.ids : []));
-  const cited = (ref: Reference) => row.answer.includes("[[session:" + ref.id + "]]");
-  const related = row.refs
-    .filter((ref) => !listed.includes(ref.id) && !row.jobs.some((job) => sameTarget(ref, job)))
-    .sort((a, b) => Number(cited(b)) - Number(cited(a)));
-  const stale = <span className="text-muted">引用已失效</span>;
+  const links = new Map([...row.refs, ...row.jobs.filter((j) => j.status !== "removed")].map(r => [r.id, r]));
+  const listed = new Set(row.answer.split("\n").map(line => line.trim()));
+  const related = row.refs.filter((ref) =>
+    !listed.has("[[session:" + ref.id + "]]") &&
+    !row.jobs.some((job) => sameTarget(ref, job))
+  );
   return (
     <>
-      {blocks.map((block, i) => {
-        if ("ids" in block)
-          return (
-            <ul key={i} className="-mx-2">
-              {block.ids.map((id, n) => {
-                const ref = find(id);
-                return ref ? (
-                  <SessionRow key={n} target={ref} />
-                ) : (
-                  <li key={n} className="px-2 py-1.5 text-xs">
-                    {stale}
-                  </li>
-                );
-              })}
-            </ul>
-          );
-        const text = block.text.trim();
-        return (
-          text && (
-            <p key={i} className={prose}>
-              {text.split(reference).map((part, n) => {
-                if (n % 2 === 0) return part;
-                const ref = find(part.slice(10, -2));
-                return ref ? <SessionLink key={n} target={ref} /> : <span key={n}>{stale}</span>;
-              })}
-            </p>
-          )
-        );
-      })}
+      {row.answer && (
+        <RouterMarkdown text={row.answer} session={(id, standalone) => {
+          const target = links.get(id);
+          if (!target) return <span className="text-muted">引用已失效</span>;
+          return standalone ? <SessionRow target={target} /> : <SessionLink target={target} />;
+        }} />
+      )}
       {(related.length > 0 || !!row.incompleteHistory) && (
         <div className="flex flex-wrap items-center gap-x-3 text-xs">
           {related.length > 0 && (
@@ -164,7 +122,7 @@ function Answer({ row }: { row: Exchange }) {
       {open && related.length > 0 && (
         <ul className="-mx-2 !mt-0">
           {related.map((ref) => (
-            <SessionRow key={ref.id} target={ref} />
+            <li key={ref.id}><SessionRow target={ref} /></li>
           ))}
         </ul>
       )}
@@ -241,7 +199,9 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
           <p className={prose + " mt-2 border-l-2 border-line pl-3 text-xs text-muted"}>{job.message}</p>
         )}
         {job.result && (
-          <p className={prose + (detail ? " mt-2" : " mt-1 line-clamp-2 text-xs text-muted")}>{job.result}</p>
+          <div className={detail ? "mt-2" : "mt-1 line-clamp-2 text-xs text-muted"}>
+            <RouterMarkdown text={job.result} />
+          </div>
         )}
         {!removed && turn && turn.files.length > 0 && (
           <button type="button" className={action + " -ml-2 mt-1"} onClick={() => void openReference(job, turn.key)}>
@@ -323,7 +283,7 @@ function Proposal({ row }: { row: Exchange }) {
   const { target, message, create } = row.proposal!;
   return (
     <div className="rounded-xl border border-line p-3 text-[13px]">
-      <div className="flex items-center gap-1.5 text-xs text-muted" title={where(target)}>
+      <div className="flex items-center gap-1.5 text-xs text-muted" title={target.title + " · " + where(target)}>
         <span className="shrink-0">{create ? "新建会话" : "发送到"}</span>
         <AgentIcon id={target.harness} size={13} />
         <span className="min-w-0 truncate text-ink">{create ? harnessLabel(target.harness) : target.title}</span>
@@ -342,10 +302,19 @@ function Proposal({ row }: { row: Exchange }) {
   );
 }
 
-export function ConversationRow({ row }: { row: Exchange }) {
+export const ConversationRow = memo(function ConversationRow({ row }: { row: Exchange }) {
   return (
     <div className="space-y-2.5">
       <p className={bubble}>{row.prompt}</p>
+      {(row.answer || row.error || row.jobs.length > 0 || row.proposal) && (
+        <div data-answer className="flex items-center gap-2 pt-1 text-xs text-muted">
+          <AgentIcon id={row.harness} size={16} />
+          <span className="font-medium text-ink">{harnessLabel(row.harness)}</span>
+          <time className="tabular-nums text-subtle" title={new Date(row.at).toLocaleString()}>
+            {new Date(row.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+          </time>
+        </div>
+      )}
       <Answer row={row} />
       {row.error && (
         <p className="flex items-start gap-1.5 break-all text-xs text-danger">
@@ -365,4 +334,4 @@ export function ConversationRow({ row }: { row: Exchange }) {
       {row.jobs.length > 0 && <Batch row={row} />}
     </div>
   );
-}
+});
