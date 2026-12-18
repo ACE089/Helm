@@ -22,6 +22,8 @@ import type {
   GitDiffHunk,
   GitFileDiff,
   GitFileStatus,
+  GitMergePlan,
+  GitMergePreview,
   GitPushPreview,
   GitPushTarget,
   GitSyncResult,
@@ -2200,9 +2202,7 @@ export function createMockBridge(scenario: string): Bridge {
     }
 
     const messageId = `btw-commit-${Date.now().toString(36)}`;
-    const commitMsg = prompt.startsWith("分析 Git 冲突块")
-      ? JSON.stringify({ reason: "先检查限购数量，再检查库存，保留两项校验。", text: "  checkLimit(items)\n  checkStock(items)\n" })
-      : synthesizeMockCommitMessage(prompt);
+    const commitMsg = synthesizeMockCommitMessage(prompt);
     const chunks = commitMsg.match(/[\s\S]{1,18}/g) ?? [commitMsg];
 
     emit(tabId, {
@@ -3671,6 +3671,26 @@ ${">>>>>>> incoming"}
       repo.upstream = repo.remoteBranches.find((b) => b === `origin/${name}`) ?? null;
       repo.ahead = 0;
       repo.behind = 0;
+    },
+    gitMergePreview: async (cwd, repoRelPath, branch, source): Promise<GitMergePreview> => {
+      const repo = getMockRepos(cwd).find((r) => r.relPath === repoRelPath);
+      if (!repo || repo.branch !== branch) throw new Error("分支已变化，请刷新后重试");
+      const count = source === `refs/remotes/${repo.upstream}` ? repo.behind : 1;
+      return {
+        plan: { branch, source, head: "a".repeat(40), sourceOid: "b".repeat(40) },
+        count,
+        commits: count ? [{ hash: "bbbbbbb", subject: "更新接口文档" }] : [],
+        files: count * 2,
+        fastForward: !repo.ahead,
+        conflicts: [],
+      };
+    },
+    gitMergeBranch: async (cwd, repoRelPath, plan: GitMergePlan) => {
+      const repo = getMockRepos(cwd).find((r) => r.relPath === repoRelPath);
+      if (!repo || repo.branch !== plan.branch) throw new Error("分支已变化，请刷新后重试");
+      if (plan.source === `refs/remotes/${repo.upstream}`) repo.behind = 0;
+      else repo.ahead++;
+      return { ok: true, output: `已合入 ${plan.branch}` };
     },
     gitPushPreview: async (
       cwd: string,

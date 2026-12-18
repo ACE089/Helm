@@ -23,6 +23,7 @@ import {
   IconChevronDown,
   IconCloud,
   IconGitBranch,
+  IconGitGraph,
   IconGitBranchPlus,
   IconRefresh,
   IconSearch,
@@ -41,6 +42,7 @@ export interface GitBranchMenuProps {
   aiBusy: boolean;
   onClose: () => void;
   onSwitched: () => void;
+  onRequestMerge: () => void;
   onRequestCreate: (name?: string) => void;
 }
 
@@ -51,6 +53,7 @@ export function GitBranchMenu({
   aiBusy,
   onClose,
   onSwitched,
+  onRequestMerge,
   onRequestCreate,
 }: GitBranchMenuProps) {
   const { showToast } = useApp.getState();
@@ -212,6 +215,19 @@ export function GitBranchMenu({
       )}
 
       <div className="git-menu-foot">
+        {!repo.detached && (
+          <button
+            type="button"
+            disabled={switching}
+            onClick={onRequestMerge}
+            className="git-menu-item"
+          >
+            <span className="git-menu-tick">
+              <IconGitGraph size={12} className="text-muted" />
+            </span>
+            <span className="git-menu-label">合并其他分支到当前分支…</span>
+          </button>
+        )}
         <button
           type="button"
           disabled={switching}

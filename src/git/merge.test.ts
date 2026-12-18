@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MergeConflict, RepoSummary } from "../bridge/types";
-import { blockPrompt, chatPrompt, choiceText, editsFor, mergeText, merging, parseAdvice, parseMerge } from "./merge";
+import { chatPrompt, choiceText, editsFor, mergeText, merging, parseMerge } from "./merge";
 
 function conflict(working: string): MergeConflict {
   return { version:"v", base:"base", ours:"ours", theirs:"theirs", hasOurs:true, hasTheirs:true, binary:false, working };
@@ -44,15 +44,13 @@ describe("merge editor", () => {
     expect(merging({unstaged:[]} as unknown as RepoSummary)).toBe(false);
   });
 
-  it("limits AI requests to selected paths or block and rejects malformed responses", () => {
-    const repo={relPath:"app",branch:"feature"} as RepoSummary;
-    expect(chatPrompt(repo,["foo.ts"])).toContain('"foo.ts"');
-    expect(chatPrompt(repo,["foo.ts"])).toContain("不要改动其他文件、提交");
-    const parts=parseMerge(conflict("<<<<<<< local\nleft\n=======\nright\n>>>>>>> incoming\n"));
-    expect(blockPrompt("f.ts",parts,0)).toContain('"ours":"left\\n"');
-    const advice={reason:"保留两项",text:"  first\n  second\n"};
-    expect(parseAdvice("```json\n"+JSON.stringify(advice)+"\n```")).toEqual(advice);
-    expect(()=>parseAdvice("not json")).toThrow();
-    expect(()=>parseAdvice(JSON.stringify({...advice,text:"<<<<< HEAD"}))).toThrow();
+  it.each([
+    { relPath: ".", paths: ["foo.ts"] },
+    { relPath: "packages/app", paths: ["foo.ts", "src/bar.ts"] },
+  ])("scopes AI conflict resolution to the selected paths in $relPath", ({ relPath, paths }) => {
+    const prompt = chatPrompt({ relPath, branch: "feature" } as RepoSummary, paths);
+    expect(prompt).toContain(`仓库 "${relPath}"（feature）`);
+    expect(prompt.split("\n\n")[0].split("\n").slice(1)).toEqual(paths.map(path => JSON.stringify(path)));
+    expect(prompt).toContain("不要改动其他文件、提交");
   });
 });

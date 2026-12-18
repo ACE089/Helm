@@ -142,7 +142,6 @@ function normalizeCliVersion(version?: string | null): string | null {
 }
 
 export interface GenerateCommitMessageParams {
-  purpose?: "commit" | "merge";
   cwd: string;
   prompt: string;
   model?: string | null;
@@ -6091,8 +6090,7 @@ export const useApp = create<AppState>((set, get) => {
     generateCommitMessage: async (params) => {
       const state = get();
       const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
-      const merging = params.purpose === "merge";
-      if (sourceTab && isAcp(sourceTab.harness)) throw new Error(merging ? "此环境请使用 AI 会话解决冲突" : "此运行环境不支持生成提交信息");
+      if (sourceTab && isAcp(sourceTab.harness)) throw new Error("此运行环境不支持生成提交信息");
       if (!canLaunchClaude(state)) throw new Error(claudeUnavailableReason(state));
       if (params.signal?.aborted) {
         throw createAbortError();
@@ -6204,7 +6202,7 @@ export const useApp = create<AppState>((set, get) => {
           }
           const raw = assistantText || resultText;
           if (!raw.trim()) {
-            finishReject(new Error(merging ? "模型未返回合并建议" : "模型未返回可用的提交信息"));
+            finishReject(new Error("模型未返回可用的提交信息"));
             return;
           }
           finishResolve(raw);
@@ -6236,7 +6234,7 @@ export const useApp = create<AppState>((set, get) => {
 
         const timeoutMs = params.timeoutMs ?? DEFAULT_COMMIT_GEN_TIMEOUT_MS;
         timeoutHandle = setTimeout(() => {
-          finishReject(new Error(merging ? "分析冲突超时，请重试" : "生成提交信息超时，请重试"));
+          finishReject(new Error("生成提交信息超时，请重试"));
         }, timeoutMs);
 
         activeEphemeralProcesses.add(ephemeralTabId);
@@ -6269,7 +6267,6 @@ export const useApp = create<AppState>((set, get) => {
 
         await bridge.sendUserMessage(ephemeralTabId, params.prompt, []);
         const rawText = await turnPromise;
-        if (merging) return rawText;
         const normalized = normalizeGeneratedCommitMessage(rawText);
         if (!normalized) {
           throw new Error("未能提取到有效的提交信息");

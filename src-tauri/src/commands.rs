@@ -2129,6 +2129,33 @@ pub async fn git_switch_branch(
 }
 
 #[tauri::command]
+pub async fn git_merge_preview(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    branch: String,
+    source: String,
+) -> Result<crate::git_branches::merge::Preview, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::merge::preview(&git_bin, Path::new(&cwd), &repo_rel_path, &branch, &source)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_merge_branch(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    plan: crate::git_branches::merge::Plan,
+) -> Result<GitSyncResult, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_branches::merge::execute(&git_bin, Path::new(&cwd), &repo_rel_path, plan)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn git_push_preview(
     state: State<'_, AppState>,
     cwd: String,

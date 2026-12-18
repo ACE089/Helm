@@ -13,6 +13,8 @@ import type {
   GitCreatePlan,
   GitCommitContext,
   GitFileDiff,
+  GitMergePlan,
+  GitMergePreview,
   GitPushPreview,
   GitPushTarget,
   GitSyncResult,
@@ -259,6 +261,10 @@ export function createTauriBridge(): Bridge {
       invoke<void>("git_create_branch", { cwd, repoRelPath, plan, oid }),
     gitSwitchBranch: (cwd: string, repoRelPath: string, refName: string) =>
       invoke<void>("git_switch_branch", { cwd, repoRelPath, refName }),
+    gitMergePreview: (cwd: string, repoRelPath: string, branch: string, source: string) =>
+      invoke<GitMergePreview>("git_merge_preview", { cwd, repoRelPath, branch, source }),
+    gitMergeBranch: (cwd: string, repoRelPath: string, plan: GitMergePlan) =>
+      invoke<GitSyncResult>("git_merge_branch", { cwd, repoRelPath, plan }),
     gitPushPreview: (cwd: string, repoRelPath: string, target: GitPushTarget) =>
       invoke<GitPushPreview>("git_push_preview", { cwd, repoRelPath, target }),
     gitPushTarget: (cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string) =>

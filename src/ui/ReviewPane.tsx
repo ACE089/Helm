@@ -32,6 +32,7 @@ import {
 import { conflicts, merging } from "../git/merge";
 import { publishGitChangedCount } from "../git/changed-count";
 import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
+import { GitMergeDialog } from "./GitMergeDialog";
 import { GitPushDialog } from "./GitPushDialog";
 import { RecoveredMergeDrafts } from "./MergeEditor";
 import { MergePanel } from "./MergePanel";
@@ -119,6 +120,7 @@ type LiveReviewScope = "session" | "all";
 
 type GitDialog =
   | { kind: "create"; repo?: RepoSummary; name?: string }
+  | { kind: "merge" | "pull"; repo: RepoSummary }
   | { kind: "push"; repo: RepoSummary; commit?: { paths: string[]; message: string } };
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -2367,13 +2369,15 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
         {liveGitScope && !merging(repo) && (
           <div className="flex shrink-0 items-center gap-0.5">
-            {repo.upstream && (
+            {!repo.detached && (
               <button
                 type="button"
                 disabled={isRepoBusy}
                 aria-busy={isPullingRepo}
-                onClick={() => void runSync(repo)}
-                title="拉取远程更新（优先快进，分叉时合并并自动暂存本地修改）"
+                onClick={() => repo.upstream ? void runSync(repo) : setGitDialog({ kind: "pull", repo })}
+                title={repo.upstream
+                  ? `拉取 ${repo.upstream}（优先快进，分叉时合并并自动暂存本地修改）`
+                  : "选择远程分支拉取到当前分支，不设置上游"}
                 aria-label={`拉取 ${repo.name}`}
                 className={syncButtonClass}
               >
@@ -2869,7 +2873,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   {renderRepoHeader(repo, allFiles, isMultiRepo, isCollapsed)}
 
                   {!isTreeDiffView && merging(repo) && (
-                    <MergePanel key={repo.absPath + repo.mergeHead} cwd={tab.cwd} tabId={tab.id}
+                    <MergePanel key={repo.absPath + repo.mergeHead} cwd={tab.cwd}
                       repo={repo} refresh={refreshGit} />
                   )}
                   {repo.error && (
@@ -3224,7 +3228,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         snapshot?.repos.some(merging) && !isHistoricalTurn && (
           <div className="max-h-[35%] shrink-0 overflow-auto pt-2">
             {snapshot.repos.filter(merging).map(repo =>
-              <MergePanel key={repo.absPath + repo.mergeHead} compact cwd={tab.cwd} tabId={tab.id}
+              <MergePanel key={repo.absPath + repo.mergeHead} compact cwd={tab.cwd}
                 repo={repo} refresh={refreshGit} />)}
           </div>
         )}
@@ -3321,6 +3325,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             setBranchMenu(null);
             afterBranchChanged();
           }}
+          onRequestMerge={() => {
+            setBranchMenu(null);
+            setGitDialog({ kind: "merge", repo: branchMenu.repo });
+          }}
           onRequestCreate={(name) => {
             setBranchMenu(null);
             setGitDialog({ kind: "create", repo: branchMenu.repo, name });
@@ -3334,6 +3342,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           repos={snapshot?.repos ?? []}
           initialRepo={gitDialog.repo}
           initialName={gitDialog.name}
+          aiBusy={aiBusy}
+          onClose={() => setGitDialog(null)}
+          onChanged={afterBranchChanged}
+        />
+      )}
+
+      {liveGitScope && (gitDialog?.kind === "merge" || gitDialog?.kind === "pull") && tab.cwd && (
+        <GitMergeDialog
+          cwd={tab.cwd}
+          repo={gitDialog.repo}
+          pull={gitDialog.kind === "pull"}
           aiBusy={aiBusy}
           onClose={() => setGitDialog(null)}
           onChanged={afterBranchChanged}

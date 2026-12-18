@@ -20,7 +20,6 @@
   --merge-resolved-bg: color-mix(in srgb, var(--ok) 4.5%, transparent);
   --merge-resolved-bar: color-mix(in srgb, var(--ok) 8%, var(--surface));
   --merge-dim-bg: color-mix(in srgb, var(--surface) 55%, transparent);
-  --merge-dock-shadow: 0 -8px 24px rgb(0 0 0 / 0.06), 0 -1px 0 var(--line-default);
 }
 
 [data-theme="dark"] .merge-ui {
@@ -32,7 +31,6 @@
   --merge-pending-bar: color-mix(in srgb, var(--warn) 13%, var(--surface));
   --merge-resolved-bg: color-mix(in srgb, var(--ok) 6.5%, transparent);
   --merge-resolved-bar: color-mix(in srgb, var(--ok) 11%, var(--surface));
-  --merge-dock-shadow: 0 -10px 28px rgb(0 0 0 / 0.32), 0 -1px 0 var(--line-default);
 }
 
 /* ---------- Shared buttons & rows ---------- */
@@ -137,23 +135,6 @@
   background: var(--surface);
   color: var(--ink-strong);
   box-shadow: var(--merge-ring-strong), 0 1px 2px rgb(0 0 0 / 0.05);
-}
-
-/* Compact secondary button (for hunk bars) */
-.merge-ui button.merge-pill-btn {
-  height: 24px;
-  padding: 0 8px;
-  border-radius: 6px;
-  font-size: calc(var(--ui-size) - 2px);
-  color: var(--ink);
-  background: var(--surface-elevated);
-  box-shadow: var(--raised-shadow);
-}
-
-.merge-ui button.merge-pill-btn:not(:disabled):hover {
-  background: var(--canvas);
-  color: var(--ink-strong);
-  box-shadow: var(--merge-ring-strong), 0 1px 2px rgb(0 0 0 / 0.06);
 }
 
 /* Destructive actions */
@@ -1231,75 +1212,6 @@
 
 .merge-keep-initial {
   margin: 6px 10px 0 3.35em;
-}
-
-/* ---------- AI Suggestion Dock ---------- */
-
-.merge-advice {
-  background: var(--surface);
-  box-shadow: var(--merge-dock-shadow);
-  max-height: 38vh;
-  overflow: auto;
-  padding: 13px 18px 15px;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  flex: none;
-  position: relative;
-  z-index: 2;
-}
-
-.merge-advice-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.merge-advice-tile {
-  width: 24px;
-  height: 24px;
-  border-radius: 7px;
-  display: grid;
-  place-items: center;
-  flex: none;
-  background: var(--blue-soft);
-  color: var(--blue);
-}
-
-.merge-advice-pill {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 500;
-  background: var(--hover);
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.merge-advice-reason {
-  margin: 0;
-  font-size: calc(var(--ui-size) - 1px);
-  color: var(--ink);
-  line-height: 1.55;
-  user-select: text;
-}
-
-.merge-advice-code {
-  border-radius: 9px;
-  background: var(--canvas);
-  box-shadow: var(--merge-ring);
-  padding: 8px 10px 8px 0;
-  overflow: auto;
-  max-height: 180px;
-  user-select: text;
-}
-
-.merge-advice-empty {
-  padding: 10px 14px;
-  font-size: calc(var(--ui-size) - 1.5px);
-  color: var(--muted);
-  font-style: italic;
 }
 
 /* ---------- Special States (Binary / One-side Deleted / Stale / Loading) ---------- */

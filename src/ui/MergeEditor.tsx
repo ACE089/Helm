@@ -3,15 +3,12 @@ import { createPortal } from "react-dom";
 import { bridge, type MergeConflict, type MergeResolution, type RepoSummary } from "../bridge";
 import { useApp } from "../app-store";
 import {
-  blockPrompt,
   choiceText,
   conflicts,
   editsFor,
   mergeError,
   mergeText,
-  parseAdvice,
   parseMerge,
-  type Advice,
   type Edit,
   type Part,
 } from "../git/merge";
@@ -37,7 +34,6 @@ import { highlightCodeLines, highlightContainerClass } from "./syntax-highlight"
 
 interface Props {
   cwd: string;
-  tabId: string;
   repo: RepoSummary;
   path: string;
   open: (path: string) => void;
@@ -490,7 +486,7 @@ function Input({
 }
 
 function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivElement | null }) {
-  const { file, repo, path, cwd, tabId, close, open, refresh, busy, setBusy, headerSlot } = props;
+  const { file, repo, path, cwd, close, open, refresh, busy, setBusy, headerSlot } = props;
   const key = draftKey(repo.absPath, path);
   const parts = useMemo(() => parseMerge(file), [file]);
   const blocks = useMemo(() => parts.flatMap((p, i) => (p.conflict ? [i] : [])), [parts]);
@@ -500,9 +496,6 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
   const remaining = blocks.filter((i) => !edits[i].choice);
   const [focus, setFocus] = useState(remaining[0] ?? blocks[0]);
   const [error, setError] = useState("");
-  const [advice, setAdvice] = useState<(Advice & { index: number }) | null>(null);
-  const [thinking, setThinking] = useState<number | null>(null);
-  const controller = useRef<AbortController | null>(null);
   const past = useRef<Edit[][]>([]);
   const future = useRef<Edit[][]>([]);
   const area = useRef<HTMLDivElement>(null);
@@ -522,8 +515,6 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
         return "已保留双方";
       case "manual":
         return "手动编辑";
-      case "ai":
-        return "已应用 AI 建议";
     }
   };
 
@@ -552,22 +543,16 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
   useEffect(() => {
     past.current = [];
     future.current = [];
-    setAdvice(null);
-    setThinking(null);
     if (remaining[0] !== undefined || blocks[0] !== undefined) {
       jump(remaining[0] ?? blocks[0]);
     }
-    return () => controller.current?.abort();
   }, [file.version]);
 
   function record(changes: Edit[]) {
-    controller.current?.abort();
-    setThinking(null);
     const draft = { version: file.version, edits: changes };
     drafts.set(key, draft);
     setSaved(draft);
     setError("");
-    setAdvice(null);
   }
 
   function edit(i: number, value: Edit) {
@@ -616,33 +601,6 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   });
-
-  async function analyse(i: number) {
-    controller.current?.abort();
-    const abort = new AbortController();
-    controller.current = abort;
-    setFocus(i);
-    setThinking(i);
-    setError("");
-    setAdvice(null);
-    try {
-      const raw = await useApp.getState().generateCommitMessage({
-        cwd,
-        tabId,
-        prompt: blockPrompt(path, parts, i),
-        purpose: "merge",
-        signal: abort.signal,
-      });
-      if (!abort.signal.aborted) {
-        setAdvice({ ...parseAdvice(raw), index: i });
-        jump(i);
-      }
-    } catch (e) {
-      if (!abort.signal.aborted) setError(mergeError(e));
-    } finally {
-      if (!abort.signal.aborted) setThinking(null);
-    }
-  }
 
   async function save(result: MergeResolution) {
     if (busy || stale) return;
@@ -876,24 +834,6 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                 保留双方
               </button>
             )}
-
-            <button
-              type="button"
-              title="使用 AI 分析这一处冲突"
-              className="merge-pill-btn"
-              disabled={thinking !== null}
-              onClick={(e) => {
-                e.stopPropagation();
-                void analyse(i);
-              }}
-            >
-              {thinking === i ? (
-                <span className="merge-spin" aria-hidden="true" />
-              ) : (
-                <IconSparkles size={12} />
-              )}
-              {thinking === i ? "分析中…" : "AI 分析"}
-            </button>
           </div>
 
           <div className="merge-hunk-code">
@@ -1106,44 +1046,6 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
       ) : (
         <div className="merge-scroll" ref={area}>
           {parts.map(renderPart)}
-        </div>
-      )}
-
-      {/* AI Suggestion Dock */}
-      {advice && !stale && (
-        <div className="merge-advice">
-          <div className="merge-advice-head">
-            <span className="merge-advice-tile" aria-hidden="true">
-              <IconSparkles size={13} />
-            </span>
-            <strong className="text-ui font-semibold text-ink-strong">AI 合并建议</strong>
-            <span className="merge-advice-pill">第 {blocks.indexOf(advice.index) + 1} 处冲突</span>
-            <span className="flex-1" />
-            <button type="button" className="merge-ghost" onClick={() => setAdvice(null)}>
-              忽略
-            </button>
-            <button
-              type="button"
-              className="merge-primary"
-              onClick={() => {
-                const i = advice.index;
-                const text = advice.text.replace(/\r?\n/g, eol);
-                edit(i, { choice: "ai", text });
-                jump(i);
-              }}
-            >
-              <IconCheck size={13} />
-              应用建议
-            </button>
-          </div>
-          <p className="merge-advice-reason">{advice.reason}</p>
-          <div className="merge-advice-code">
-            {advice.text ? (
-              <Code path={path} text={advice.text} start={1} />
-            ) : (
-              <div className="merge-advice-empty">建议删除此冲突块</div>
-            )}
-          </div>
         </div>
       )}
 

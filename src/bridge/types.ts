@@ -619,6 +619,22 @@ export interface GitCreatePlan {
   checkout: boolean;
 }
 
+export interface GitMergePlan {
+  branch: string;
+  source: string;
+  head: string;
+  sourceOid: string;
+}
+
+export interface GitMergePreview {
+  plan: GitMergePlan;
+  count: number;
+  commits: { hash: string; subject: string }[];
+  files: number;
+  fastForward: boolean;
+  conflicts: string[] | null;
+}
+
 export interface GitPushTarget {
   branch: string;
   remote: string;
@@ -929,6 +945,8 @@ export interface Bridge {
   gitPrepareBranch(cwd: string, repoRelPath: string, plan: GitCreatePlan): Promise<string>;
   gitCreateBranch(cwd: string, repoRelPath: string, plan: GitCreatePlan, oid: string): Promise<void>;
   gitSwitchBranch(cwd: string, repoRelPath: string, refName: string): Promise<void>;
+  gitMergePreview(cwd: string, repoRelPath: string, branch: string, source: string): Promise<GitMergePreview>;
+  gitMergeBranch(cwd: string, repoRelPath: string, plan: GitMergePlan): Promise<GitSyncResult>;
   gitPushPreview(cwd: string, repoRelPath: string, target: GitPushTarget): Promise<GitPushPreview>;
   gitPushTarget(cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string): Promise<GitSyncResult>;
   gitChangedCount(cwd: string): Promise<number>;

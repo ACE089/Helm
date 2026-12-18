@@ -4,6 +4,8 @@
 //! passed to git only as validated `refs/heads/...` / `refs/remotes/...` names, remotes
 //! only as configured remote names, and never as URLs or option-looking strings.
 
+pub mod merge;
+
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -52,7 +54,7 @@ pub struct GitPushTarget {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct GitPushCommit {
+pub struct GitPreviewCommit {
     pub hash: String,
     pub subject: String,
 }
@@ -62,7 +64,7 @@ pub struct GitPushCommit {
 pub struct GitPushPreview {
     pub exists: bool,
     pub count: u32,
-    pub commits: Vec<GitPushCommit>,
+    pub commits: Vec<GitPreviewCommit>,
     pub behind: u32,
     pub head: Option<String>,
 }
@@ -664,6 +666,19 @@ async fn require_current(git_bin: &Path, repo: &Path, branch: &str) -> Result<()
     Ok(())
 }
 
+fn parse_commits(out: &GitOutput) -> Vec<GitPreviewCommit> {
+    out.stdout_lossy()
+        .lines()
+        .filter_map(|line| {
+            let (hash, subject) = line.split_once('\t')?;
+            Some(GitPreviewCommit {
+                hash: hash.trim().to_string(),
+                subject: subject.trim().to_string(),
+            })
+        })
+        .collect()
+}
+
 /// Counts and lists what an explicit `git push` of the current HEAD would send,
 /// using only the locally cached remote-tracking refs (the UI labels it as such).
 pub async fn push_preview(
@@ -686,19 +701,6 @@ pub async fn push_preview(
 
     let target_ref = format!("refs/remotes/{remote}/{target_name}");
     let exists = ref_exists(git_bin, &abs, &target_ref).await?;
-
-    let parse_commits = |out: &GitOutput| -> Vec<GitPushCommit> {
-        out.stdout_lossy()
-            .lines()
-            .filter_map(|line| {
-                let (hash, subject) = line.split_once('\t')?;
-                Some(GitPushCommit {
-                    hash: hash.trim().to_string(),
-                    subject: subject.trim().to_string(),
-                })
-            })
-            .collect()
-    };
 
     let Some(head) = head else {
         return Ok(GitPushPreview {
@@ -922,7 +924,7 @@ mod tests {
         }
     }
 
-    fn setup_repo_with_remote() -> (TempDir, TempDir, PathBuf) {
+    pub(super) fn setup_repo_with_remote() -> (TempDir, TempDir, PathBuf) {
         let ws = TempDir::new("branches");
         let remote_dir = TempDir::new("branches-remote");
         let bare = remote_dir.path.join("remote.git");

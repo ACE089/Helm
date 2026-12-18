@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bridge, GitBranchInfo } from "../bridge/types";
 import {
   createSelectedBranches,
+  defaultPullSource,
   defaultPushSelection,
   defaultTrackForTarget,
   type BranchRowState,
@@ -58,6 +59,21 @@ function info(overrides: Partial<GitBranchInfo> = {}): GitBranchInfo {
 beforeEach(() => {
   gitPrepareBranch.mockReset();
   gitCreateBranch.mockReset();
+});
+
+describe("defaultPullSource", () => {
+  it("keeps publication independent of the default remote branch", () => {
+    const base = "refs/remotes/origin/develop";
+    const branch = info({ currentBranch: "topic", defaultBase: base, remoteBranches: [base] });
+    expect(defaultPullSource(branch)).toBe(base);
+    expect(defaultPushSelection(branch, "topic")).toEqual({ remote: "origin", target: "topic" });
+  });
+
+  it("allows main on a sole remote without a symbolic HEAD and avoids guessing between remotes", () => {
+    expect(defaultPullSource(info({ defaultBase: null }))).toBe("refs/remotes/origin/main");
+    expect(defaultPullSource(info({ defaultBase: null, remotes: ["origin", "fork"] }))).toBeNull();
+    expect(defaultPullSource(info({ remoteBranches: [] }))).toBeNull();
+  });
 });
 
 describe("createSelectedBranches", () => {

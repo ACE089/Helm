@@ -16,7 +16,6 @@ import "./merge.css";
 
 interface Props {
   cwd: string;
-  tabId: string;
   repo: RepoSummary;
   refresh: () => Promise<void>;
   compact?: boolean;
@@ -55,7 +54,7 @@ function splitFilePath(fullPath: string): { name: string; dir: string } {
   };
 }
 
-export function MergePanel({ cwd, tabId, repo, refresh, compact }: Props) {
+export function MergePanel({ cwd, repo, refresh, compact }: Props) {
   const files = conflicts(repo);
   const [dialog, setDialog] = useState<"editor" | "abort" | "finish" | null>(null);
   const [path, setPath] = useState("");
@@ -126,7 +125,7 @@ export function MergePanel({ cwd, tabId, repo, refresh, compact }: Props) {
             {!compact && (
               <p className="merge-card-sub">
                 {remaining
-                  ? "打开三方对比逐块处理，或交给 AI 分析合并"
+                  ? "打开三方对比逐块处理，或在 AI 会话中解决冲突"
                   : "冲突文件已暂存，确认后生成本地合并提交"}
               </p>
             )}
@@ -225,7 +224,7 @@ export function MergePanel({ cwd, tabId, repo, refresh, compact }: Props) {
       {dialog && (
         <Overlay close={close} editor={dialog === "editor"}>
           {dialog === "editor" ? (
-            <MergeEditor {...{ cwd, tabId, repo, refresh, path, open, close, ask, busy, setBusy }} />
+            <MergeEditor {...{ cwd, repo, refresh, path, open, close, ask, busy, setBusy }} />
           ) : (
             <div>
               <div className="merge-confirm-head">

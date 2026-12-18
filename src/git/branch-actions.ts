@@ -62,6 +62,15 @@ export async function createSelectedBranches(
   return allSucceeded;
 }
 
+/** Pulling once must never change the branch's publication target. */
+export function defaultPullSource(info: GitBranchInfo): string | null {
+  if (info.defaultBase && info.remoteBranches.includes(info.defaultBase)) return info.defaultBase;
+  if (info.remotes.length !== 1) return null;
+  const prefix = `refs/remotes/${info.remotes[0]}/`;
+  return ["main", "master"].map((name) => prefix + name)
+    .find((ref) => info.remoteBranches.includes(ref)) ?? null;
+}
+
 export interface PushSelection {
   remote: string | null;
   target: string;
