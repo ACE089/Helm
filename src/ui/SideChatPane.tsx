@@ -21,6 +21,7 @@ import {
   IconStop,
   IconX,
 } from "./Icons";
+import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
 import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
 import { AgentQuestionDock } from "./PermissionDock";
@@ -697,21 +698,6 @@ function SideChatItem({
 
 function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const pinnedRef = useRef(true);
-
-  const isThinking = block.kind === "thinking";
-  const thinkingDone = isThinking ? block.done : true;
-  const thinkingText = isThinking ? block.text : "";
-  const open = manualOpen ?? !thinkingDone;
-  const showBody = isThinking && open && (thinkingText.length > 0 || thinkingDone);
-
-  useEffect(() => {
-    if (!showBody || thinkingDone || !pinnedRef.current) return;
-    const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [thinkingText, showBody, thinkingDone]);
-
   if (block.kind === "text") {
     return (
       <div className={`text-prose ${caret ? "streaming-caret" : ""}`}>
@@ -721,15 +707,13 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
   }
   if (block.kind === "thinking") {
     if (block.done && !block.text) return null;
+    const open = manualOpen ?? !block.done;
+    const showBody = open && block.text.length > 0;
     return (
       <div className="flex flex-col items-start">
         <button
           type="button"
-          onClick={() => {
-            const next = !open;
-            if (next) pinnedRef.current = true;
-            setManualOpen(next);
-          }}
+          onClick={() => setManualOpen(!open)}
           className="-ml-2 inline-flex items-center gap-1.5 rounded-[8px] px-2 py-1 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink"
         >
           <span className={!block.done ? "status-shimmer font-medium" : undefined}>
@@ -741,20 +725,7 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
             <IconChevronRight size={13} className="opacity-70" />
           )}
         </button>
-        {showBody && (
-          <div
-            ref={bodyRef}
-            onScroll={(event) => {
-              const el = event.currentTarget;
-              pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-            }}
-            className={`mt-1.5 ml-1 w-full select-text whitespace-pre-wrap border-l border-line/70 pl-3 text-[12.5px] leading-[1.6] text-muted ${
-              !block.done ? "max-h-[180px] overflow-y-auto pr-1" : ""
-            } ${caret && !block.done ? "streaming-caret" : ""}`}
-          >
-            {block.text}
-          </div>
-        )}
+        {showBody && <ThinkingContent block={block} caret={caret} variant="side" />}
       </div>
     );
   }

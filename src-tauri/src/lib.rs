@@ -28,6 +28,7 @@ mod terminal;
 mod task_notifications;
 mod terminal_git;
 mod terminal_path;
+mod translation;
 mod usage;
 mod usage_antigravity;
 mod usage_pricing;
@@ -99,6 +100,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(terminal::Terminals::default())
+        .manage(translation::TranslationJobs::default())
         .on_page_load(|view, payload| {
             if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
                 view.state::<terminal::Terminals>().stop_all();
@@ -226,6 +228,9 @@ pub fn run() {
         commands::provider_preview,
         commands::provider_apply,
         commands::provider_restore,
+        translation::translation_capabilities,
+        translation::translate_thinking,
+        translation::cancel_translation,
         commands::git_workspace_snapshot,
         commands::git_commit_context,
         commands::git_file_diff,
@@ -337,6 +342,9 @@ pub fn run() {
         commands::provider_preview,
         commands::provider_apply,
         commands::provider_restore,
+        translation::translation_capabilities,
+        translation::translate_thinking,
+        translation::cancel_translation,
         commands::git_workspace_snapshot,
         commands::git_commit_context,
         commands::git_file_diff,

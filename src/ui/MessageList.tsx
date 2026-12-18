@@ -28,6 +28,7 @@ import { isImeComposing } from "./ime";
 import { TaskNotice } from "./BackgroundTasks";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { SubagentActivityCard } from "./SubagentActivityCard";
+import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { TurnNavigation } from "./TurnNavigation";
@@ -559,7 +560,8 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   };
 
   return (
-    <MarkdownNavigationProvider value={markdownNavValue}>
+    <TranslationVisible value={visible}>
+      <MarkdownNavigationProvider value={markdownNavValue}>
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollRef}
@@ -674,7 +676,8 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
           </button>
         )}
       </div>
-    </MarkdownNavigationProvider>
+      </MarkdownNavigationProvider>
+    </TranslationVisible>
   );
 }
 
@@ -1174,7 +1177,8 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       {showingProcessBody ? (
         singleThinkingStep ? (
           <div className="mb-3 flex flex-col">
-            <ThinkingBody block={singleThinkingStep.block} caret={singleThinkingStep.isStreamLive} />
+            <ThinkingContent block={singleThinkingStep.block} caret={singleThinkingStep.isStreamLive}
+              allowTranslation={group.isLive || manualOpen === true} />
           </div>
         ) : (
           <ProcessTimeline
@@ -1291,46 +1295,6 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   );
 });
 
-const ThinkingBody = memo(function ThinkingBody({
-  block,
-  caret,
-  embedded = false,
-}: {
-  block: Extract<Block, { kind: "thinking" }>;
-  caret: boolean;
-  embedded?: boolean;
-}) {
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const pinnedRef = useRef(true);
-
-  useEffect(() => {
-    if (embedded || block.done || !pinnedRef.current) return;
-    const el = bodyRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-  }, [block.text, block.done, embedded]);
-
-  return (
-    <div
-      ref={bodyRef}
-      onScroll={
-        embedded
-          ? undefined
-          : (event) => {
-              const el = event.currentTarget;
-              pinnedRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
-            }
-      }
-      className={`select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-ui leading-[1.65] text-muted ${
-        embedded
-          ? "w-full min-w-0"
-          : "mt-1.5 ml-1 w-full min-w-0 max-h-[min(320px,40vh)] overflow-y-auto border-l border-line/70 pl-3 pr-1"
-      } ${caret && !block.done ? "streaming-caret" : ""}`}
-    >
-      {block.text || "（无可见思考内容）"}
-    </div>
-  );
-});
-
 function processSummary(tools: number, thoughts: number): string {
   const parts: string[] = [];
   if (tools > 0) parts.push(`${tools} 次工具调用`);
@@ -1371,7 +1335,7 @@ const ProcessDetails = memo(function ProcessDetails({
             step.block.kind === "tool" ? (
               <ToolRow key={`${step.itemId}-tool-${step.block.id}`} tool={step.block} tabId={tabId} />
             ) : step.block.kind === "thinking" ? (
-              <ThinkingBody key={`${step.itemId}-think-${idx}`} block={step.block} caret={step.isStreamLive} embedded />
+              <ThinkingContent key={`${step.itemId}-think-${idx}`} block={step.block} caret={step.isStreamLive} variant="embedded" />
             ) : null,
           )}
         </div>

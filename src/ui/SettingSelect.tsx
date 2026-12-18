@@ -20,7 +20,7 @@ export function SettingSelect({
   menuWidth?: string;
   align?: "start" | "end";
   value: string;
-  options: readonly { value: string; label: string; icon?: ReactNode; fontFamily?: string }[];
+  options: readonly { value: string; label: string; icon?: ReactNode; fontFamily?: string; disabled?: boolean; hint?: string }[];
   onChange: (value: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -32,7 +32,8 @@ export function SettingSelect({
 
   useEffect(() => {
     if (!open) return;
-    optionRefs.current[index]?.focus();
+    const option = optionRefs.current[index];
+    (option?.disabled ? optionRefs.current.find(item => item && !item.disabled) : option)?.focus();
   }, [open, index]);
   useEffect(() => {
     if (!open) return;
@@ -110,7 +111,11 @@ export function SettingSelect({
               root.current?.querySelector("button")?.focus();
             } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
-              setIndex((current) => (current + (event.key === "ArrowDown" ? 1 : options.length - 1)) % options.length);
+              const delta = event.key === "ArrowDown" ? 1 : -1;
+              for (let step = 1; step <= options.length; step++) {
+                const next = (index + delta * step + options.length) % options.length;
+                if (!options[next].disabled) { setIndex(next); break; }
+              }
             }
           }}
         >
@@ -123,7 +128,8 @@ export function SettingSelect({
               type="button"
               role="option"
               tabIndex={-1}
-              title={filterLabel ? option.label : undefined}
+              disabled={option.disabled}
+              title={option.hint ?? (filterLabel ? option.label : undefined)}
               aria-selected={option.value === value}
               onFocus={() => setIndex(i)}
               onClick={() => {
@@ -133,7 +139,7 @@ export function SettingSelect({
               }}
               className={`flex w-full items-center ${
                 up ? "gap-6 py-[7px] text-[13px]" : "gap-3 py-1.5 text-[12.5px]"
-              } rounded-lg px-2.5 text-left text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus:outline-none`}
+              } rounded-lg px-2.5 text-left text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus:outline-none disabled:opacity-50 disabled:hover:bg-transparent`}
             >
               {option.icon}
               <span className="min-w-0 flex-1 truncate" style={{ fontFamily: option.fontFamily }}>{option.label}</span>

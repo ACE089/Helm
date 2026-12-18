@@ -3,6 +3,7 @@ import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from 
 import type { HarnessQuota } from "./chat/types";
 import { isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
+import { defaultTranslation, readTranslation, type TranslationSettings } from "./translation/config";
 
 export type ThemeMode = "system" | "light" | "dark";
 export const COMPOSER_WEATHER = [
@@ -34,6 +35,7 @@ export interface Settings extends Typography {
   defaultEffort: string | null;
   theme: ThemeMode;
   composerWeather: ComposerWeatherMode;
+  translation: TranslationSettings;
   promptSuggestions: boolean;
   reviewViewMode: ReviewViewMode;
   shortcuts: ShortcutOverrides;
@@ -212,7 +214,7 @@ export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
 }
 
 export type SidebarTab = "active" | "archived" | "projects";
-export type SettingsSection = "general" | "appearance" | "tasks" | "harness-plugins" | BuiltinHarnessId;
+export type SettingsSection = "general" | "experiments" | "appearance" | "tasks" | "harness-plugins" | BuiltinHarnessId;
 export type SidebarView = "grouped" | "flat";
 export type SidebarSort = "recent" | "manual";
 
@@ -296,6 +298,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultEffort: null,
   theme: "system",
   composerWeather: "snow",
+  translation: defaultTranslation,
   promptSuggestions: true,
   reviewViewMode: "repo",
   shortcuts: {},
@@ -310,6 +313,7 @@ export function loadSettings(): Settings {
       ...DEFAULT_SETTINGS,
       ...parsed,
       ...readTypography(parsed),
+      translation: readTranslation(parsed.translation),
       maxLiveProcesses: Number.isSafeInteger(parsed.maxLiveProcesses) && parsed.maxLiveProcesses! > 0
         ? parsed.maxLiveProcesses! : DEFAULT_SETTINGS.maxLiveProcesses,
       composerWeather: COMPOSER_WEATHER.find(({ value }) => value === parsed.composerWeather)?.value
