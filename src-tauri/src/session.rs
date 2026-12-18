@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 
 use crate::cli_env::CliEnvironment;
+use crate::external_subagent::{Bridge, Harness, History};
 use crate::router::{self, RouterSession, TurnMode};
 use crate::protocol::{
     allow_response, classify, deny_response, error_response, initialize_request, interrupt,
@@ -133,6 +134,7 @@ impl fmt::Display for SessionError {
 
 struct TabShared {
     router: Option<Arc<RouterSession>>,
+    subagent: Option<Bridge>,
     stdin: tokio::sync::Mutex<ChildStdin>,
     alive: AtomicBool,
     stopped_by_host: AtomicBool,
@@ -188,10 +190,21 @@ impl SessionManager {
 
     pub(crate) async fn start_with_router(
         &self,
+        args: StartArgs,
+        env: CliEnvironment<'_>,
+        claude_bin: &Path,
+        router: Option<Arc<RouterSession>>,
+    ) -> Result<(), SessionError> {
+        self.start_with_subagent(args, env, claude_bin, router, None).await
+    }
+
+    pub(crate) async fn start_with_subagent(
+        &self,
         mut args: StartArgs,
         env: CliEnvironment<'_>,
         claude_bin: &Path,
         router: Option<Arc<RouterSession>>,
+        subagent: Option<(History, Option<String>)>,
     ) -> Result<(), SessionError> {
         if router.is_some() {
             args.mode = UiMode::Default;
@@ -245,7 +258,15 @@ impl SessionManager {
                 return Err(SessionError::AlreadyRunning);
             }
             tabs.remove(&args.tab_id);
-            let mut child = env.spawn(claude_bin, &argv, &args.cwd).map_err(|e| {
+            let subagent = subagent.filter(|_| router.is_none() && !args.disable_tools
+                && !args.tab_id.starts_with("btw:")).map(|(history, path)| {
+                let persisted = (!args.no_session_persistence).then_some((history, Harness::Claude));
+                Bridge::bind(args.tab_id.clone(), self.sink.clone(), args.mode == UiMode::Bypass, path.as_deref(), persisted)
+            });
+            let mut child = env.command(claude_bin, &argv, &args.cwd).and_then(|mut command| {
+                Bridge::apply_for_launch(subagent.as_ref(), &mut command);
+                command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+            }).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     SessionError::Refused(e.to_string())
                 } else {
@@ -259,6 +280,7 @@ impl SessionManager {
             if let Some(router) = &router { router.bind_pid(pid); }
             let shared = Arc::new(TabShared {
                 router,
+                subagent: subagent.and_then(Result::ok),
                 stdin: tokio::sync::Mutex::new(stdin),
                 alive: AtomicBool::new(true),
                 stopped_by_host: AtomicBool::new(false),
@@ -346,9 +368,20 @@ impl SessionManager {
         if shared.router.is_some() {
             return Err(SessionError::Refused("Router 使用固定权限".into()));
         }
-        *shared.ui_mode.lock().unwrap() = mode;
+        {
+            let mut current = shared.ui_mode.lock().unwrap();
+            *current = mode;
+            if mode != UiMode::Bypass {
+                if let Some(bridge) = &shared.subagent { bridge.set_bypass(false); }
+            }
+        }
         let id = shared.next_request_id();
-        write_line(&shared, &set_permission_mode(&id, mode)).await
+        write_line(&shared, &set_permission_mode(&id, mode)).await?;
+        let current = shared.ui_mode.lock().unwrap();
+        if mode == UiMode::Bypass && *current == UiMode::Bypass {
+            if let Some(bridge) = &shared.subagent { bridge.set_bypass(true); }
+        }
+        Ok(())
     }
 
     pub async fn set_model(&self, tab_id: &str, model: Option<&str>) -> Result<(), SessionError> {
@@ -383,6 +416,7 @@ impl SessionManager {
 
     pub async fn interrupt(&self, tab_id: &str) -> Result<String, SessionError> {
         let shared = self.live(tab_id)?;
+        if let Some(bridge) = &shared.subagent { bridge.interrupt(); }
         if let Some(router) = &shared.router { router.revoke_turn(); }
         let id = shared.next_request_id();
         write_line(&shared, &interrupt(&id)).await?;
@@ -405,6 +439,7 @@ impl SessionManager {
         let pids: Vec<u32> = tabs.iter().filter_map(|tab| tab.pid).collect();
         for tab in &tabs {
             if let Some(router) = &tab.shared.router { router.close(); }
+            if let Some(bridge) = &tab.shared.subagent { bridge.close(); }
             tab.shared.stopped_by_host.store(true, Ordering::SeqCst);
         }
         terminate_pids(&pids);
@@ -422,6 +457,7 @@ impl SessionManager {
 
 fn terminate(tab: &Tab) {
     if let Some(router) = &tab.shared.router { router.close(); }
+    if let Some(bridge) = &tab.shared.subagent { bridge.close(); }
     tab.shared.stopped_by_host.store(true, Ordering::SeqCst);
     let Some(pid) = tab.pid else {
         return;
@@ -637,12 +673,18 @@ async fn read_stdout(
         }
     }
     if let Some(router) = &shared.router { router.close(); }
+    if let Some(bridge) = &shared.subagent { bridge.close(); }
     shared.alive.store(false, Ordering::SeqCst);
     let code = child.wait().await.ok().and_then(|status| status.code());
     sink(&tab_id, SessionEvent::Exit { code });
 }
 
 async fn handle_message(message: &Value, shared: &Arc<TabShared>, sink: &EventSink, tab_id: &str) {
+    if message["type"] == "system" && message["subtype"] == "init" {
+        if let (Some(bridge), Some(id)) = (&shared.subagent, message["session_id"].as_str()) {
+            bridge.bind_parent(id);
+        }
+    }
     if let Some(router) = &shared.router {
         if message["type"] == "result" && (message["is_error"] == true
             || message["terminal_reason"].is_string() || message["num_turns"].as_u64().unwrap_or(0) > 0) {

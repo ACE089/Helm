@@ -1,3 +1,4 @@
+import { externalCommandId } from "./external-subagents";
 import type { Item } from "./types";
 
 export interface ShellTask {
@@ -37,7 +38,12 @@ export function recordFinishedTask(tasks: FinishedShellTask[] = [], task: Finish
   return tasks.map((entry) => entry === known ? merged : entry);
 }
 
+export function isExternalTask(task: ShellTask): boolean {
+  return Boolean(task.command && externalCommandId(task.command, task.toolUseId ?? task.id));
+}
+
 export function shellTaskName(task: ShellTask): string {
+  if (isExternalTask(task)) return "Antigravity";
   const firstLine = task.command?.split("\n").find((line) => line.trim())?.trim();
   return task.description?.trim() || firstLine || task.id;
 }

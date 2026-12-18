@@ -158,7 +158,33 @@ export interface QuestionField {
   maximum?: number;
 }
 
+export type SkillHost = "claude" | "codex";
+export interface SkillInstallation {
+  state: "missing" | "installed" | "updateAvailable" | "conflict";
+  path: string;
+}
+
+export interface ExternalSubagentUpdate {
+  version: 1;
+  harness: HarnessId;
+  parentSessionId?: string;
+  runId: string;
+  timestampMs: number;
+  name: string;
+  status: "started" | "running" | "completed" | "failed" | "interrupted";
+  conversationId?: string;
+  model?: string;
+  effort?: string;
+  activity?: "working" | "tool";
+  stepIndex?: number;
+  stepStatus?: string;
+  toolName?: string;
+  text?: string;
+  summary?: string;
+}
+
 export type SessionEvent =
+  | { kind: "external_subagent"; update: ExternalSubagentUpdate }
   | { kind: "acp_ready"; sessionId: string; loaded: boolean; agentName: string | null; agentVersion: string | null; configOptions: AcpConfigOption[]; supportsImages: boolean }
   | { kind: "acp_update"; update: unknown }
   | { kind: "acp_config"; configOptions: AcpConfigOption[] }
@@ -899,6 +925,8 @@ export interface Bridge {
   rewindSession(sessionId: string, targetUuid: string | null, userTurnIndex: number): Promise<RewoundSession>;
   renameSession(sessionId: string, title: string): Promise<void>;
   deleteSession(sessionId: string): Promise<boolean>;
+  antigravitySkill(harness: SkillHost, action: "status" | "install" | "uninstall"): Promise<SkillInstallation>;
+  antigravitySubagentHistory(harness: SkillHost, sessionId: string): Promise<ExternalSubagentUpdate[]>;
   listExtensions(cwd: string | null): Promise<ExtensionsSnapshot>;
   inspectFile(path: string): Promise<FileMeta>;
   listProjectFiles(cwd: string, query: string): Promise<string[]>;

@@ -215,7 +215,7 @@ export function saveAcpModelThoughts(thoughts: AcpModelThoughts): void {
 }
 
 export type SidebarTab = "active" | "archived" | "projects";
-export type SettingsSection = "general" | "experiments" | "appearance" | "tasks" | "harness-plugins" | BuiltinHarnessId;
+export type SettingsSection = "general" | "experiments" | "appearance" | "tasks" | "skills" | "harness-plugins" | BuiltinHarnessId;
 export type SidebarView = "grouped" | "flat";
 export type SidebarSort = "recent" | "manual";
 

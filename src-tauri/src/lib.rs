@@ -19,6 +19,10 @@ pub mod worktree;
 mod atomic_file;
 mod commands;
 mod external_links;
+mod external_subagent;
+#[cfg(test)]
+mod runner_bridge_tests;
+mod antigravity_skill;
 mod harness_update;
 mod plugins;
 mod project_files;
@@ -134,6 +138,7 @@ pub fn run() {
                 login_env: OnceCell::new(),
                 base_env: std::env::vars().collect::<HashMap<String, String>>(),
                 projects_root: projects_root(),
+                external_subagent_history: external_subagent::History::new(app.path().app_data_dir()?.join("external-subagents")),
                 provider: provider::ProviderStore::production(),
                 provider_lock: tokio::sync::Mutex::new(()),
                 updating_harnesses: Mutex::new(HashSet::new()),
@@ -212,6 +217,10 @@ pub fn run() {
         commands::rewind_session,
         commands::rename_session,
         commands::delete_session,
+        commands::antigravity_subagent_history,
+        antigravity_skill::antigravity_skill_status,
+        antigravity_skill::antigravity_skill_install,
+        antigravity_skill::antigravity_skill_uninstall,
         commands::list_extensions,
         commands::list_project_files,
         commands::list_workspace_dir,
@@ -329,6 +338,10 @@ pub fn run() {
         commands::rewind_session,
         commands::rename_session,
         commands::delete_session,
+        commands::antigravity_subagent_history,
+        antigravity_skill::antigravity_skill_status,
+        antigravity_skill::antigravity_skill_install,
+        antigravity_skill::antigravity_skill_uninstall,
         commands::list_extensions,
         commands::list_project_files,
         commands::list_workspace_dir,

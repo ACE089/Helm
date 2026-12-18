@@ -1,6 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { sideChatProcessId, useApp, type TabState } from "../app-store";
-import { shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
+import { isExternalTask, shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
 import type { ChatState } from "../chat/types";
 import { OUTCOME_LABELS, StopTaskButton, TaskStatusIcon, taskDuration } from "./BackgroundTasks";
 import { IconTerminal } from "./Icons";
@@ -35,7 +35,7 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
         {tasks.length > 1 && (
           <nav aria-label="后台任务" className="max-h-[30%] shrink-0 overflow-y-auto border-b border-line p-1.5 @2xl:max-h-none @2xl:w-56 @2xl:border-b-0 @2xl:border-l">
             {tasks.map((task) => (
-              <button key={task.id} type="button" aria-current={task === selected || undefined} title={task.command}
+              <button key={task.id} type="button" aria-current={task === selected || undefined} title={isExternalTask(task) ? undefined : task.command}
                 onClick={() => useApp.getState().openShellTask(tab.id, task.id, threadId)}
                 className={`flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-ui-sm transition-colors ${
                   task === selected ? "bg-active text-ink-strong" : "text-muted hover:bg-hover hover:text-ink"}`}>
@@ -46,7 +46,13 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
             ))}
           </nav>
         )}
-        <TaskDetail key={selected.id} chat={chat} task={selected} tabId={tab.id} threadId={threadId} now={now} />
+        {isExternalTask(selected) ? (
+          <div className="flex items-center gap-2 self-start px-4 py-3 text-ui-sm text-muted">
+            <TaskStatusIcon task={selected} />
+            Antigravity · {"outcome" in selected ? OUTCOME_LABELS[(selected as FinishedShellTask).outcome] : "运行中"}{selected.startedAt ? ` · ${taskDuration(selected, now)}` : ""}
+            <StopTaskButton chat={chat} task={selected} tabId={tab.id} threadId={threadId} label />
+          </div>
+        ) : <TaskDetail key={selected.id} chat={chat} task={selected} tabId={tab.id} threadId={threadId} now={now} />}
       </div>
     </div>
   );

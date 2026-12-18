@@ -153,7 +153,7 @@ impl CliEnvironment<'_> {
             .args(args)
             .current_dir(cwd)
             .env_clear()
-            .envs(env.iter().filter(|(key, _)| key.as_str() != "CLAUDE_HELM_CLI"))
+            .envs(env.iter().filter(|(key, _)| !matches!(key.as_str(), "CLAUDE_HELM_CLI" | crate::external_subagent::SOCKET_ENV | crate::external_subagent::TOKEN_ENV)))
             .kill_on_drop(true);
         Ok(command)
     }

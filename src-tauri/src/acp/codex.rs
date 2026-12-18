@@ -911,6 +911,7 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
         router.save_native_id(&session_id).map_err(RpcError::io)?;
     }
     *shared.session_id.lock().unwrap() = Some(session_id.clone());
+    if let Some(bridge) = &shared.subagent { bridge.bind_parent(&session_id); }
     let state = shared.codex.as_ref().unwrap();
     state.paginated.store(!side && result["thread"]["historyMode"] == "paginated", Ordering::SeqCst);
     let loaded = method == "thread/resume" && !args.resume_without_replay;

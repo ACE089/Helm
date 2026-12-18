@@ -1,3 +1,4 @@
+import { observeExternalTool } from "./external-subagents";
 import { planSteps } from "./plan";
 import type { AcpConfigOption, SessionEvent } from "../bridge/types";
 import { codexMode } from "../codex";
@@ -490,6 +491,11 @@ function correlateAcpToolCall(
   if (!tool || tool.pluginTool) return state;
 
   const currentMap = replay ? replay.subagents : state.subagents;
+  if (tool.name === "Bash") {
+    const subagents = observeExternalTool(currentMap, tool, replay ? undefined : now);
+    if (subagents === currentMap) return state;
+    return replay ? { ...state, acp: { ...state.acp!, replay: { ...replay, subagents } } } : { ...state, subagents };
+  }
 
   if (
     state.harness === "antigravity" &&

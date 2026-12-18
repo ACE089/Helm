@@ -18,6 +18,7 @@ import { relativeTime } from "../format";
 import { nativeSessionId } from "../harness";
 import { t } from "../locale";
 import {
+  HarnessIcon,
   IconAlertCircle,
   IconArrowLeft,
   IconRefresh,
@@ -27,6 +28,7 @@ import {
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
 import { CopyButton, ProcessTimeline } from "./MessageList";
 import { TurnPlanCard } from "./TurnPlanCard";
+import { ExternalSubagentDetail, ExternalSubagentRow } from "./ExternalSubagent";
 import { useNow } from "./use-now";
 
 const LIVE_POLL_INTERVAL_MS = 1800;
@@ -139,7 +141,7 @@ function SubagentDetailView({
   const parentSessionId = tab.chat.sessionId
     ? nativeSessionId(tab.harness, tab.chat.sessionId)
     : "";
-  const childSessionId = record?.sessionId
+  const childSessionId = record?.source ? "" : record?.sessionId
     ? nativeSessionId(tab.harness, record.sessionId)
     : tab.harness === "codex"
       ? selectedSubagentId
@@ -295,7 +297,8 @@ function SubagentDetailView({
           <IconArrowLeft size={15} />
         </button>
 
-        <SubagentAvatar seed={avatarSeed} size={20} active={isRunning} className="shrink-0" />
+        {record?.source ? <HarnessIcon id={record.harness ?? "antigravity"} size={20} className="shrink-0" /> :
+          <SubagentAvatar seed={avatarSeed} size={20} active={isRunning} className="shrink-0" />}
         <span
           className="min-w-0 truncate text-ui font-medium text-ink-strong"
           title={[record?.path ?? loaded?.path, record?.role ?? loaded?.role, displayName]
@@ -353,7 +356,7 @@ function SubagentDetailView({
             <div className="mb-3 text-ui-sm text-muted">用时 {durationText}</div>
           )}
 
-          {entries.length > 0 ? (
+          {record?.source ? <ExternalSubagentDetail record={record} /> : entries.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-4">
               {entries.map((entry, idx) => {
                 if (entry.kind === "user") {
@@ -544,6 +547,7 @@ export function SubagentsPane({
         ) : (
           <div className="flex flex-col gap-0.5">
             {active.map((sub) => {
+              if (sub.source) return <ExternalSubagentRow key={sub.id} record={sub} inspect={() => onSelectSubagent(sub.id)} />;
               const ts = sub.updatedAtMs ?? sub.createdAtMs;
               const subtitle = sub.role && sub.role !== sub.name ? sub.role : undefined;
               return (
@@ -591,6 +595,7 @@ export function SubagentsPane({
             </div>
             <div className="flex flex-col gap-0.5">
               {finished.map((sub) => {
+                if (sub.source) return <ExternalSubagentRow key={sub.id} record={sub} inspect={() => onSelectSubagent(sub.id)} />;
                 const ts = sub.updatedAtMs ?? sub.createdAtMs;
                 const subtitle = sub.role && sub.role !== sub.name ? sub.role : undefined;
                 return (

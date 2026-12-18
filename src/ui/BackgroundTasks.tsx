@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useApp } from "../app-store";
-import { shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
+import { isExternalTask, shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
 import type { ChatState, Item } from "../chat/types";
 import { IconAlertCircle, IconCheckCircle, IconChevronRight, IconMinus, IconStop } from "./Icons";
 import { isImeComposing } from "./ime";
@@ -116,12 +116,12 @@ function RunningTasks({ tasks, chat, tabId, threadId }: { tasks: ShellTask[]; ch
     const name = shellTaskName(task);
     return (
       <li key={task.id} className="group flex items-center rounded-lg pr-1 transition-colors hover:bg-hover">
-        <button type="button" onClick={() => show(task)} title={task.command}
+        <button type="button" onClick={() => show(task)} title={isExternalTask(task) ? undefined : task.command}
           className="flex min-w-0 flex-1 items-center gap-2.5 px-2 py-1.5 text-left">
           <TaskStatusIcon task={task} />
           <span className="min-w-0 flex-1">
             <span className="block truncate text-ui text-ink">{name}</span>
-            {task.command && task.command.trim() !== name &&
+            {task.command && !isExternalTask(task) && task.command.trim() !== name &&
               <span className="block truncate font-mono text-ui-xs text-subtle">{task.command.trim().split("\n")[0]}</span>}
           </span>
           <span className="shrink-0 text-ui-xs tabular-nums text-muted">

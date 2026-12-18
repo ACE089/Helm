@@ -1,3 +1,4 @@
+import type { HarnessId } from "../harness";
 import type { SubagentSummary } from "../bridge/types";
 import type { Item } from "./types";
 
@@ -21,6 +22,9 @@ export interface SubagentTimelineEvent {
 }
 
 export interface SubagentRecord {
+  source?: "direct" | "runner";
+  harness?: HarnessId;
+  steps?: { index?: number; tool?: string; text?: string; status?: string }[];
   id: string;
   sessionId?: string;
   parentSubagentId?: string;
@@ -281,10 +285,11 @@ export function mergeDiscoveredSubagents(
   let next = existing ? { ...existing } : {};
   for (const summary of summaries) {
     const matched = Object.values(next).find(
-      (record) =>
+      (record) => !record.source && (
         record.id === summary.id ||
         (summary.sessionId && record.sessionId === summary.sessionId) ||
-        (summary.toolUseId && (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId)),
+        (summary.toolUseId && (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId))
+      ),
     );
     const targetId = matched?.id ?? summary.id;
     const status = options.preferDiscoveredStatus
@@ -324,7 +329,7 @@ export function settleRunningSubagents(
       next[id] = {
         ...record,
         status,
-        ...(now !== undefined && record.updatedAtMs === undefined ? { updatedAtMs: now } : {}),
+        ...(now !== undefined && (record.source || record.updatedAtMs === undefined) ? { updatedAtMs: now } : {}),
       };
     } else {
       next[id] = record;
@@ -422,7 +427,7 @@ export function findSubagentBySessionId(
 ): SubagentRecord | undefined {
   if (!map || !sessionId) return undefined;
   if (map[sessionId]) return map[sessionId];
-  return Object.values(map).find((item) => item.sessionId === sessionId);
+  return Object.values(map).find((item) => !item.source && item.sessionId === sessionId);
 }
 
 const EFFORT_LABELS: Record<string, string> = {
@@ -437,6 +442,9 @@ const EFFORT_LABELS: Record<string, string> = {
 export function formatSubagentModelName(model?: string): string {
   const clean = model?.trim();
   if (!clean) return "";
+  if (/^gemini-(?:4-)?(?:helium|hydrogen|neon|carbon)$/i.test(clean)) {
+    return clean.split("-").map(part => part[0].toUpperCase() + part.slice(1)).join(" ");
+  }
   if (/^gpt-/i.test(clean)) {
     const parts = clean.split("-");
     return parts
@@ -458,7 +466,9 @@ export function formatSubagentEffort(effort?: string): string {
 }
 
 export function formatSubagentModelEffort(model?: string, effort?: string): string {
-  const parts = [formatSubagentModelName(model), formatSubagentEffort(effort)].filter(Boolean);
+  const family = model?.startsWith("gemini-") && effort && model.endsWith(`-${effort}`)
+    ? model.slice(0, -effort.length - 1) : model;
+  const parts = [formatSubagentModelName(family), formatSubagentEffort(effort)].filter(Boolean);
   return parts.join(" · ");
 }
 

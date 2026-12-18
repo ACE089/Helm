@@ -60,6 +60,7 @@ pub struct AppState {
     pub login_env: OnceCell<Option<HashMap<String, String>>>,
     pub base_env: HashMap<String, String>,
     pub projects_root: PathBuf,
+    pub(crate) external_subagent_history: crate::external_subagent::History,
     pub provider: ProviderStore,
     pub provider_lock: tokio::sync::Mutex<()>,
     pub(crate) updating_harnesses: Mutex<HashSet<String>>,
@@ -637,9 +638,16 @@ pub async fn start_session(
     let integration = claude_mode(&state).await?;
     let routing = reserve_router(&state, &tab_id, "claude", Path::new(&cwd), resume_session_id.as_deref(), router.unwrap_or(false)).await?;
     let launch = prepare_claude(&state, *integration == Some(true), Some((&cwd, resume_session_id.as_deref()))).await?;
+    let enable_runner = routing.is_none() && !disable_tools.unwrap_or(false)
+        && crate::antigravity_skill::managed(crate::external_subagent::Harness::Claude).await;
+    let user_path = if launch.guarded {
+        state.login_path.get().and_then(|path| path.clone()).or_else(|| state.base_env.get("PATH").cloned())
+    } else {
+        launch.env.get("PATH").cloned()
+    };
     state
         .sessions
-        .start_with_router(
+        .start_with_subagent(
             StartArgs {
                 tab_id,
                 cwd: PathBuf::from(cwd),
@@ -661,6 +669,7 @@ pub async fn start_session(
             launch.environment(),
             &launch.bin,
             routing,
+            enable_runner.then(|| (state.external_subagent_history.clone(), user_path)),
         )
         .await
         .map_err(CommandError::from)
@@ -869,7 +878,19 @@ pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: Stri
         reserve_router(&state, &tab_id, spec.id, cwd_path, resume_session_id.as_deref(), router.unwrap_or(false)).await?
     };
     let launch = acp_launch(&state, &harness).await?;
-    state.acp.start_with_router(AcpStartArgs { tab_id, cwd: cwd.into(), resume_session_id, resume_without_replay: resume_without_replay.unwrap_or(false), dangerously_skip_permissions: dangerously_skip_permissions.unwrap_or(false), initial_config }, &launch, routing).await.map_err(CommandError::from)
+    let enable_runner = harness == "codex" && routing.is_none()
+        && crate::antigravity_skill::managed(crate::external_subagent::Harness::Codex).await;
+    state.acp.start_with_subagent(
+        AcpStartArgs {
+            tab_id, cwd: cwd.into(), resume_session_id,
+            resume_without_replay: resume_without_replay.unwrap_or(false),
+            dangerously_skip_permissions: dangerously_skip_permissions.unwrap_or(false),
+            initial_config,
+        },
+        &launch,
+        routing,
+        enable_runner.then(|| state.external_subagent_history.clone()),
+    ).await.map_err(CommandError::from)
 }
 
 #[tauri::command]
@@ -1300,10 +1321,29 @@ pub async fn delete_session(
     session_id: String,
 ) -> Result<bool, CommandError> {
     let root = state.projects_root.clone();
-    tokio::task::spawn_blocking(move || history::delete_session(&root, &session_id))
+    let subagents = state.external_subagent_history.clone();
+    tokio::task::spawn_blocking(move || -> Result<bool, String> {
+        let removed = history::delete_session(&root, &session_id)?;
+        if removed {
+            subagents.delete(crate::external_subagent::Harness::Claude, &session_id)
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(removed)
+    })
         .await
         .map_err(io_error)?
         .map_err(|message| CommandError::new("bad_request", message))
+}
+
+#[tauri::command]
+pub(crate) async fn antigravity_subagent_history(
+    state: State<'_, AppState>,
+    harness: crate::external_subagent::Harness,
+    session_id: String,
+) -> Result<Vec<Value>, CommandError> {
+    let history = state.external_subagent_history.clone();
+    tokio::task::spawn_blocking(move || history.load(harness, &session_id))
+        .await.map_err(io_error)?.map_err(io_error)
 }
 
 #[tauri::command]

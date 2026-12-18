@@ -43,6 +43,7 @@ impl Sandbox {
             login_env,
             base_env: HashMap::from([("HOME".into(), self.0.to_string_lossy().into_owned())]),
             projects_root: self.0.join("projects"),
+            external_subagent_history: crate::external_subagent::History::new(state_dir.join("external-subagents")),
             provider: ProviderStore::new(self.0.join("settings.json"), state_dir.join("provider")),
             provider_lock: tokio::sync::Mutex::new(()),
             updating_harnesses: Mutex::new(HashSet::new()),

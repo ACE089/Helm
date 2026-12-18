@@ -57,44 +57,43 @@ function toolBlocks(items: Item[]) {
   return items.flatMap((item) => (item.kind === "assistant" ? item.blocks : [])).filter((block) => block.kind === "tool");
 }
 
-describe("progress notes between tool calls", () => {
+describe("thinking blocks between tool calls", () => {
   const stream = (event: Record<string, unknown>): ChatEvent =>
     ({ kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event } });
-  const streamNote = (model: string) => [
+  const streamTurn = (model: string) => [
     stream({ type: "message_start", message: { id: "m1", model } }),
     stream({ type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } }),
+    stream({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Found `a`." } }),
+    stream({ type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: " Next: b." } }),
     stream({ type: "content_block_stop", index: 0 }),
-    stream({ type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" } }),
-    stream({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "Found `a`." } }),
-    stream({ type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: " Next: b." } }),
+    stream({ type: "content_block_start", index: 1, content_block: { type: "text", text: "" } }),
+    stream({ type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "进度汇报" } }),
     stream({ type: "content_block_stop", index: 1 }),
   ].reduce((state, event) => reduceChat(state, event, 1), createChatState());
   const history = (model: string) => reduceChat(createChatState(), { kind: "cli", value: {
     type: "assistant", message: { id: "h1", model, content: [
-      { type: "thinking", thinking: "" }, { type: "thinking", thinking: "Found `a`. Next: b." },
+      { type: "thinking", thinking: "Found `a`. Next: b." }, { type: "text", text: "进度汇报" },
     ] },
   } }, 1);
   const blocks = (state: ChatState) => state.items[0].kind === "assistant" ? state.items[0].blocks : [];
 
-  it.each(["claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-5-5"])("shows them as text for %s", (model) => {
-    for (const state of [streamNote(model), history(model)]) {
-      expect(blocks(state)).toMatchObject([{ kind: "thinking", done: true }, { kind: "text", text: "Found `a`. Next: b." }]);
+  it.each(["claude-opus-5-5", "claude-fable-5-2", "claude-opus-4-6"])("keeps thinking as thinking and text as text for %s", (model) => {
+    for (const state of [streamTurn(model), history(model)]) {
+      expect(blocks(state)).toMatchObject([
+        { kind: "thinking", text: "Found `a`. Next: b.", done: true },
+        { kind: "text", text: "进度汇报" },
+      ]);
     }
   });
 
-  it.each(["claude-opus-4-6", "claude-haiku-4-5", "other-model"])("keeps reasoning folded for %s", (model) => {
-    for (const state of [streamNote(model), history(model)]) {
-      expect(blocks(state).map((block) => block.kind)).toEqual(["thinking", "thinking"]);
-    }
-  });
-
-  it("turns a subagent note streamed as thinking into text", () => {
+  it("keeps subagent thinking out of the text log", () => {
     const state = [
       { type: "assistant", message: { id: "p", content: [{ type: "tool_use", id: "agent", name: "Agent", input: {} }] } },
-      { type: "stream_event", parent_tool_use_id: "agent", event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Checking" } } },
-      { type: "assistant", parent_tool_use_id: "agent", message: { id: "c", model: "claude-opus-5-5", content: [{ type: "thinking", thinking: "Checking" }] } },
+      { type: "assistant", parent_tool_use_id: "agent", message: { id: "c", model: "claude-opus-5-5", content: [
+        { type: "thinking", thinking: "Checking" }, { type: "text", text: "完成" },
+      ] } },
     ].reduce((acc, value) => reduceChat(acc, { kind: "cli", value }, 1), createChatState());
-    expect(toolBlocks(state.items)[0]).toMatchObject({ subagentLog: [{ kind: "text", text: "Checking" }] });
+    expect(toolBlocks(state.items)[0]).toMatchObject({ subagentLog: [{ kind: "text", text: "完成" }] });
   });
 });
 

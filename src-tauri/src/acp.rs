@@ -118,6 +118,7 @@ pub(crate) struct Shared {
     plugin_subagents: AtomicBool,
     accept_updates: AtomicBool,
     router: Option<Arc<RouterSession>>,
+    subagent: Option<crate::external_subagent::Bridge>,
     is_antigravity: AtomicBool,
     has_usage_command: AtomicBool,
     usage_probe: Mutex<Option<String>>,
@@ -265,7 +266,14 @@ impl AcpManager {
     }
 
     pub(crate) async fn start_with_router(
+        &self, args: AcpStartArgs, launch: &AcpLaunch, router: Option<Arc<RouterSession>>,
+    ) -> Result<(), SessionError> {
+        self.start_with_subagent(args, launch, router, None).await
+    }
+
+    pub(crate) async fn start_with_subagent(
         &self, mut args: AcpStartArgs, launch: &AcpLaunch, router: Option<Arc<RouterSession>>,
+        history: Option<crate::external_subagent::History>,
     ) -> Result<(), SessionError> {
         let external = external_plugin(launch);
         if external && (router.is_some() || args.dangerously_skip_permissions || router::reserved_tab(&args.tab_id)) {
@@ -292,7 +300,12 @@ impl AcpManager {
         } else {
             vec!["--agent", router::workspace::AGENT, "--include-default-customizations=false"]
         };
-        let mut child = spawn_with_args(launch, &args.cwd, !codex && args.dangerously_skip_permissions, &cli_args)?;
+        let subagent = history.filter(|_| router.is_none() && codex && !args.tab_id.starts_with("btw:"))
+            .map(|history| crate::external_subagent::Bridge::bind(
+                args.tab_id.clone(), self.sink.clone(), false, launch.env.get("PATH").map(String::as_str),
+                Some((history, crate::external_subagent::Harness::Codex)),
+            ));
+        let mut child = spawn_with_args(launch, &args.cwd, !codex && args.dangerously_skip_permissions, &cli_args, subagent.as_ref())?;
         if let Some(router) = &router { router.bind_pid(child.id()); }
         let stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
@@ -307,6 +320,7 @@ impl AcpManager {
             forms_enabled: !codex && router.is_none() && (!external || plugin_declares(launch, "chat.questions")),
             forms: Default::default(),
             router,
+            subagent: subagent.and_then(Result::ok),
             is_antigravity: AtomicBool::new(false),
             has_usage_command: AtomicBool::new(false),
             usage_probe: Mutex::new(None),
@@ -603,6 +617,7 @@ impl AcpManager {
 
     pub async fn cancel(&self, tab_id: &str) -> Result<(), SessionError> {
         let shared = self.live(tab_id)?;
+        if let Some(bridge) = &shared.subagent { bridge.interrupt(); }
         if let Some(router) = &shared.router { router.revoke_turn(); }
         if let Some(state) = &shared.codex {
             // Stop an outstanding startup before a waiting prompt can be forwarded.
@@ -647,6 +662,7 @@ impl AcpManager {
     pub fn stop(&self, tab_id: &str) {
         if let Some(shared) = self.tabs.lock().unwrap().remove(tab_id) {
             if let Some(router) = &shared.router { router.close(); }
+            if let Some(bridge) = &shared.subagent { bridge.close(); }
             shared.stopped.store(true, Ordering::SeqCst);
             let was_alive = shared.alive.swap(false, Ordering::SeqCst);
             shared.ready.send_replace(ReadyState::Failed);
@@ -683,6 +699,7 @@ impl AcpManager {
         let mut pids = Vec::new();
         for tab in tabs {
             if let Some(router) = &tab.router { router.close(); }
+            if let Some(bridge) = &tab.subagent { bridge.close(); }
             tab.stopped.store(true, Ordering::SeqCst);
             let was_alive = tab.alive.swap(false, Ordering::SeqCst);
             tab.ready.send_replace(ReadyState::Failed);
@@ -756,10 +773,10 @@ fn kill_plugin_group(pid: u32) {
 }
 
 fn spawn(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions: bool) -> Result<Child, SessionError> {
-    spawn_with_args(launch, cwd, dangerously_skip_permissions, &[])
+    spawn_with_args(launch, cwd, dangerously_skip_permissions, &[], None)
 }
 
-fn spawn_with_args(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions: bool, extra: &[&str]) -> Result<Child, SessionError> {
+fn spawn_with_args(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions: bool, extra: &[&str], subagent: Option<&std::io::Result<crate::external_subagent::Bridge>>) -> Result<Child, SessionError> {
     let mut cmd = Command::new(&launch.bin);
     #[cfg(unix)]
     if external_plugin(launch) { cmd.process_group(0); }
@@ -767,8 +784,10 @@ fn spawn_with_args(launch: &AcpLaunch, cwd: &Path, dangerously_skip_permissions:
     if dangerously_skip_permissions {
         cmd.arg("--dangerously-skip-permissions");
     }
-    cmd.current_dir(cwd)
-        .env_clear().envs(&launch.env).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
+    cmd.current_dir(cwd).env_clear().envs(&launch.env)
+        .env_remove(crate::external_subagent::SOCKET_ENV).env_remove(crate::external_subagent::TOKEN_ENV);
+    crate::external_subagent::Bridge::apply_for_launch(subagent, &mut cmd);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped())
         .kill_on_drop(true).spawn()
         .map_err(|e| SessionError::Io(format!("无法启动 {}：{e}", launch.bin.display())))
 }
@@ -1352,6 +1371,7 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
 
 fn close_shared(shared: &Shared) {
     if let Some(router) = &shared.router { router.close(); }
+    if let Some(bridge) = &shared.subagent { bridge.close(); }
     shared.alive.store(false, Ordering::SeqCst);
     shared.ready.send_replace(ReadyState::Failed);
     shared.pending.lock().unwrap().clear();

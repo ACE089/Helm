@@ -3577,6 +3577,7 @@ mod tests {
             login_env,
             base_env: HashMap::new(),
             projects_root: dir.join("projects"),
+            external_subagent_history: crate::external_subagent::History::new(state_dir.join("external-subagents")),
             provider: crate::provider::ProviderStore::new(
                 dir.join("settings.json"),
                 state_dir.join("provider"),
@@ -3661,6 +3662,7 @@ mod tests {
             login_env: tokio::sync::OnceCell::new(),
             base_env: HashMap::new(),
             projects_root: dir.join("projects"),
+            external_subagent_history: crate::external_subagent::History::new(state_dir.join("external-subagents")),
             provider: crate::provider::ProviderStore::new(
                 dir.join("settings.json"),
                 state_dir.join("provider"),

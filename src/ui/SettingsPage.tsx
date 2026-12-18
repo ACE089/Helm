@@ -10,6 +10,7 @@ import {
 import { relativeTime } from "../format";
 import { formatTokenSetting } from "../provider/context-window";
 import { HarnessIcon } from "./Icons";
+import { BuiltinSkills } from "./BuiltinSkills";
 import { HarnessPlugins } from "./HarnessPlugins";
 import { pluginProblem } from "../plugins";
 import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel, type HarnessId } from "../harness";
@@ -136,6 +137,13 @@ const SECTIONS: {
     subtitle: "体验开发中的功能，使用方式可能随版本调整",
     keywords: "思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
     icon: (active) => <IconFlask size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+  {
+    id: "skills",
+    label: "技能",
+    subtitle: "按运行环境安装内置技能，安装后在 Helm 和终端中均可使用",
+    keywords: "技能 skill skills 子代理 子智能体 Antigravity agy Claude Codex 安装 卸载",
+    icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
     id: "harness-plugins",
@@ -747,6 +755,7 @@ export function SettingsPage() {
           </div>
 
           <div className="settings-sections">
+            {section === "skills" && <BuiltinSkills />}
             {section === "harness-plugins" && <HarnessPlugins onBuiltin={id => { setSearch(""); setSection(id); }} />}
             {section === "experiments" && <TranslationSettingsCard />}
             {section === "general" && (

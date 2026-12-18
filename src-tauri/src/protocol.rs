@@ -244,6 +244,8 @@ pub struct PermissionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
 pub enum SessionEvent {
+    #[serde(rename = "external_subagent")]
+    ExternalSubagent { update: Value },
     #[serde(rename = "acp_ready")]
     AcpReady { session_id: String, loaded: bool, agent_name: Option<String>, agent_version: Option<String>, config_options: Value, supports_images: bool },
     #[serde(rename = "acp_update")]

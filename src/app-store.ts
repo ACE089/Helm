@@ -1,3 +1,4 @@
+import { setDirectToolStatus, restoreExternal } from "./chat/external-subagents";
 import { completedTask, loadCompleted, saveCompleted, type CompletedTask } from "./completed-tasks";
 import { bindNativeSession, forgetSession, observeWorker, routerPath, updateJob, type Reference } from "./router/ledger";
 import { acpRouterConfigKeys } from "./router/effort";
@@ -5517,7 +5518,7 @@ export const useApp = create<AppState>((set, get) => {
       const settle = (chat: ChatState): ChatState => {
         const task = chat.shellTasks.find((entry) => entry.id === taskId);
         return task ? {
-          ...chat,
+          ...setDirectToolStatus(chat, task.toolUseId, "interrupted", Date.now()),
           shellTasks: removeShellTask(chat.shellTasks, taskId),
           finishedShellTasks: recordFinishedTask(chat.finishedShellTasks, { ...task, outcome: "stopped", endedAt: Date.now() }),
         } : chat;
@@ -5577,20 +5578,22 @@ export const useApp = create<AppState>((set, get) => {
         if (!requestedSessionId || !bridge.listSubagents) return;
         if (!hasCapability(tab.harness, "chat.subagents")) return;
         try {
-          const summaries = await bridge.listSubagents(
-            tab.harness,
-            nativeSessionId(tab.harness, requestedSessionId),
-            tab.cwd,
-            tabId,
-          );
-          if (!summaries || summaries.length === 0) return;
+          const nativeId = nativeSessionId(tab.harness, requestedSessionId);
+          const [summaries, external] = await Promise.all([
+            bridge.listSubagents(tab.harness, nativeId, tab.cwd, tabId).catch(() => []),
+            (tab.harness === "claude" || tab.harness === "codex") && bridge.antigravitySubagentHistory
+              ? bridge.antigravitySubagentHistory(tab.harness, nativeId).catch(() => []) : [],
+          ]);
+          if (!summaries.length && !external.length) return;
           set((state) =>
             withTab(state, tabId, (current) =>
               current.chat.sessionId !== requestedSessionId
                 ? current
                 : {
                     ...current,
-                    chat: reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()),
+                    chat: restoreExternal(
+                      reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()), external,
+                    ),
                   },
             ),
           );

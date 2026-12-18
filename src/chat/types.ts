@@ -150,8 +150,6 @@ export interface ChatState {
   sessionId?: string;
   cwd?: string;
   model?: string;
-  /** The streaming message comes from a model that puts progress notes in `thinking` blocks. */
-  progressNotes?: boolean;
   cliMode: UiMode;
   pending: PermissionRequest[];
   init?: InitResponse;

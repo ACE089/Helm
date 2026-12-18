@@ -6,6 +6,8 @@ import type {
   AuthStatus,
   Bridge,
   ExtensionsSnapshot,
+  SkillInstallation,
+  ExternalSubagentUpdate,
   FileMeta,
   GitActionResult,
   GitBranchInfo,
@@ -171,6 +173,9 @@ export function createTauriBridge(): Bridge {
       invoke<RewoundSession>("rewind_session", { sessionId, targetUuid, userTurnIndex }),
     renameSession: (sessionId, title) => invoke("rename_session", { sessionId, title }),
     deleteSession: (sessionId) => invoke<boolean>("delete_session", { sessionId }),
+    antigravitySkill: (harness, action) => invoke<SkillInstallation>(`antigravity_skill_${action}`, { harness }),
+    antigravitySubagentHistory: (harness, sessionId) =>
+      invoke<ExternalSubagentUpdate[]>("antigravity_subagent_history", { harness, sessionId }),
     listExtensions: (cwd) => invoke<ExtensionsSnapshot>("list_extensions", { cwd }),
     inspectFile: (path) => invoke<FileMeta>("inspect_file", { path }),
     listProjectFiles: (cwd, query) => invoke<string[]>("list_project_files", { cwd, query }),

@@ -1,4 +1,5 @@
 import { memo, useMemo, useState } from "react";
+import { ExternalSubagentRow } from "./ExternalSubagent";
 import { useApp } from "../app-store";
 import {
   formatSubagentModelEffort,
@@ -295,6 +296,7 @@ export const SubagentActivityCard = memo(function SubagentActivityCard({
     useApp.getState().openSubagentsTab(tabId, subagentId);
   };
 
+  if (record?.source) return <ExternalSubagentRow record={record} inspect={inspect} />;
   return (
     <div className="group/sub flex min-w-0 flex-col py-0.5">
       <div className="-ml-1.5 flex min-w-0 items-center gap-1">

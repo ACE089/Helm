@@ -1177,6 +1177,7 @@ function createInitialMockRepos(): MockGitRepo[] {
 }
 
 export function createMockBridge(scenario: string): Bridge {
+  const installedSkills = new Set<string>();
   const demoPlugin = {
     id: "plugin.demo" as const, name: "示例助手", version: "1.0.0", apiVersion: "1.3.0", source: "demo", root: "/demo",
     enabled: true, status: "ready" as const, message: "", runtime: null, capabilities: ["chat.usage", "usage.history"], settings: [], values: {},
@@ -3310,6 +3311,15 @@ export function createMockBridge(scenario: string): Bridge {
       const hadRecorded = recordedSessions.delete(sessionId);
       return sessions.length < before || hadRecorded;
     },
+    antigravitySkill: async (harness, action) => {
+      if (action === "install") installedSkills.add(harness);
+      if (action === "uninstall") installedSkills.delete(harness);
+      return {
+        state: installedSkills.has(harness) ? "installed" : "missing",
+        path: `~/.${harness === "codex" ? "agents" : "claude"}/skills/antigravity-subagent`,
+      };
+    },
+    antigravitySubagentHistory: async () => [],
     listExtensions: async () => sampleExtensions,
     inspectFile: async (path) => inferFileMeta(path),
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),

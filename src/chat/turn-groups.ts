@@ -1,5 +1,6 @@
 import { TurnPlanBuilder, type TurnPlan } from "./plan";
 import { isInterruptedUserText } from "./reducer";
+import { externalToolId } from "./external-subagents";
 import { isSubagentToolName } from "./subagents";
 import type { Block, Item } from "./types";
 
@@ -53,7 +54,7 @@ export type ProcessPart =
 function stepSubagentId(block: Block): string | null {
   if (block.kind === "subagent") return block.subagentId;
   if (block.kind === "tool" && !block.pluginTool && isSubagentToolName(block.name)) return block.id;
-  return null;
+  return block.kind === "tool" ? externalToolId(block) ?? null : null;
 }
 
 export function processParts(steps: readonly ProcessStep[]): ProcessPart[] {
@@ -118,6 +119,7 @@ function buildAssistantTurnGroup(
       const block = assistant.blocks[blockIdx];
       if (block.kind === "other" || plan.consume(block)) continue;
       const subId = stepSubagentId(block);
+      if (subId?.startsWith("external:agy:") && subagentIdSet.has(subId)) continue;
       if (subId) subagentIdSet.add(subId);
       if (block.kind === "tool") toolCount += 1;
       if (block.kind === "thinking" && typeof block.durationMs === "number") {
