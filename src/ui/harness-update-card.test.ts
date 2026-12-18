@@ -16,7 +16,7 @@ vi.mock("../app-store", async (importOriginal) => {
 
 import { useApp } from "../app-store";
 import type { HarnessUpdateCheck } from "../bridge";
-import type { BuiltinHarnessId } from "../harness";
+import type { BuiltinHarnessId, HarnessId } from "../harness";
 import {
   HARNESS_UPDATE_ORDER,
   HarnessUpdateCard,
@@ -26,10 +26,10 @@ import {
 } from "./HarnessUpdateCard";
 
 function makeCheck(
-  id: BuiltinHarnessId,
+  id: HarnessId,
   overrides: Partial<HarnessUpdateCheck> = {},
 ): HarnessUpdateCheck {
-  const names: Record<BuiltinHarnessId, string> = {
+  const names: Partial<Record<BuiltinHarnessId, string>> = {
     claude: "Claude Code",
     codex: "Codex",
     antigravity: "Google Antigravity",
@@ -38,11 +38,12 @@ function makeCheck(
   };
   return {
     id,
-    name: names[id],
+    name: names[id as BuiltinHarnessId] ?? id,
     installed: true,
     currentVersion: "1.0.0",
     latestVersion: "1.1.0",
     updateAvailable: true,
+    canUpdate: true,
     releaseUrl: "https://example.com/releases",
     error: null,
     ...overrides,
@@ -248,5 +249,35 @@ describe("HarnessUpdateCard", () => {
     expect(html).toContain("检测到网络连通正常");
     expect(html).toContain("不限超时下载");
     expect(html).toContain("重试");
+  });
+
+  it("includes plugin updates after built-ins and shows 查看更新 for check-only plugins", () => {
+    const visible = visibleHarnessUpdates(
+      {
+        "plugin.zeta": makeCheck("plugin.zeta", { name: "Zeta CLI", canUpdate: false }),
+        codex: makeCheck("codex"),
+        "plugin.alpha": makeCheck("plugin.alpha", { name: "Alpha CLI", canUpdate: true }),
+      },
+      {},
+      {},
+      new Set(),
+    );
+    expect(visible.map((item) => item.id)).toEqual(["codex", "plugin.alpha", "plugin.zeta"]);
+
+    useApp.setState({
+      harnessUpdates: {
+        "plugin.checkonly": makeCheck("plugin.checkonly", {
+          name: "Custom CLI",
+          currentVersion: "1.0.0",
+          latestVersion: "2.0.0",
+          canUpdate: false,
+        }),
+      },
+    });
+    const html = renderToStaticMarkup(createElement(HarnessUpdateCard));
+    expect(html).toContain("1 个更新");
+    expect(html).toContain("Custom CLI");
+    expect(html).toContain("查看更新");
+    expect(html).not.toContain("全部更新");
   });
 });

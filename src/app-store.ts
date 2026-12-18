@@ -6,7 +6,6 @@ import { codexIds, codexOptions, linkCodex, mergeCodex, unlinkCodex } from "./co
 import { create } from "zustand";
 import { bridge } from "./bridge";
 import type {
-  BuiltinHarnessId,
   ExtensionsSnapshot,
   FileMeta,
   GuardStatus,
@@ -284,13 +283,13 @@ export interface AppState {
   managePlugins: (request?: PluginRequest) => Promise<void>;
   harnessStatuses: Partial<Record<HarnessId, HarnessStatus>>;
   harnessUsage: Partial<Record<HarnessId, HarnessQuota>>;
-  harnessUpdates: Partial<Record<BuiltinHarnessId, HarnessUpdateCheck>>;
+  harnessUpdates: Partial<Record<HarnessId, HarnessUpdateCheck>>;
   harnessUpdateChecking: boolean;
-  harnessUpdating: Partial<Record<BuiltinHarnessId, boolean>>;
-  harnessUpdateProgress: Partial<Record<BuiltinHarnessId, string>>;
-  harnessUpdateResults: Partial<Record<BuiltinHarnessId, HarnessUpdateResult>>;
+  harnessUpdating: Partial<Record<HarnessId, boolean>>;
+  harnessUpdateProgress: Partial<Record<HarnessId, string>>;
+  harnessUpdateResults: Partial<Record<HarnessId, HarnessUpdateResult>>;
   harnessChangelogs: Partial<
-    Record<BuiltinHarnessId, { loading: boolean; targetVersion: string | null; data?: HarnessChangelog }>
+    Record<HarnessId, { loading: boolean; targetVersion: string | null; data?: HarnessChangelog }>
   >;
   dismissedUpdates: DismissedUpdates;
   tabs: Record<string, TabState>;
@@ -343,17 +342,17 @@ export interface AppState {
   /** `background` is for automatic triggers, `open` for a panel the user looks at, `force` for a click. */
   refreshHarnessUsage: (harness: HarnessId, reason?: "background" | "open" | "force") => Promise<void>;
   checkHarnessUpdates: (
-    harnesses?: BuiltinHarnessId[],
+    harnesses?: HarnessId[],
     opts?: { manual?: boolean },
   ) => Promise<HarnessUpdateCheck[]>;
   runHarnessUpdate: (
-    id: BuiltinHarnessId,
+    id: HarnessId,
     options?: { bypassGuard?: boolean; noTimeout?: boolean },
   ) => Promise<HarnessUpdateResult>;
-  runAllHarnessUpdates: (ids?: BuiltinHarnessId[]) => Promise<void>;
-  loadHarnessChangelog: (id: BuiltinHarnessId, targetVersion?: string | null) => Promise<void>;
-  dismissHarnessUpdates: (ids: BuiltinHarnessId[]) => void;
-  clearHarnessUpdateResult: (id: BuiltinHarnessId) => void;
+  runAllHarnessUpdates: (ids?: HarnessId[]) => Promise<void>;
+  loadHarnessChangelog: (id: HarnessId, targetVersion?: string | null) => Promise<void>;
+  dismissHarnessUpdates: (ids: HarnessId[]) => void;
+  clearHarnessUpdateResult: (id: HarnessId) => void;
   setHarness: (harness: HarnessId) => void;
   setAcpConfig: (configId: string, value: string) => Promise<void>;
   setAcpDefault: (harness: HarnessId, configId: string, value: string | null) => void;
@@ -387,6 +386,7 @@ export interface AppState {
   removeImage: (id: string) => void;
   addAttachments: (items: AttachmentItem[]) => void;
   addFilePaths: (paths: string[]) => Promise<void>;
+  hydrateAttachment: (tabId: string, attachmentId: string, path: string) => Promise<void>;
   removeAttachment: (id: string) => void;
   enqueuePrompt: (text: string, tabId?: string, images?: UserImage[]) => void;
   updateQueuedPrompt: (index: number, text: string, tabId?: string, images?: UserImage[]) => void;
@@ -508,7 +508,7 @@ let codexSyncInFlight: Promise<void> | null = null;
 const usageInFlight = new Set<HarnessId>();
 const modelsInFlight = new Set<HarnessId>();
 let harnessUpdateCheckDepth = 0;
-const harnessUpdateInFlight = new Map<BuiltinHarnessId, Promise<HarnessUpdateResult>>();
+const harnessUpdateInFlight = new Map<HarnessId, Promise<HarnessUpdateResult>>();
 const knownSideSessionIds = new Set<string>();
 const sideAttachInFlight = new Map<string, Promise<void>>();
 const sideStopInFlight = new Map<string, Promise<boolean>>();
@@ -2001,15 +2001,48 @@ export const useApp = create<AppState>((set, get) => {
     for (const previous of state.plugins) delete statuses[previous.id];
     registerPlugins(plugins);
     const refreshHistory: HarnessId[] = [];
+    const activeUpdatePlugins = new Set<HarnessId>();
+    const checkUpdatesFor: HarnessId[] = [];
     for (const plugin of plugins) {
       const installed = plugin.enabled && plugin.status === "ready";
       statuses[plugin.id] = { id: plugin.id, label: plugin.name, version: plugin.version,
         installed, binPath: plugin.runtime?.command ?? null };
       if (installed && !state.harnessStatuses[plugin.id]?.installed && hasCapability(plugin.id, "session.list"))
         refreshHistory.push(plugin.id);
+      if (installed && hasCapability(plugin.id, "updates")) {
+        activeUpdatePlugins.add(plugin.id);
+        if (state.booted && !state.harnessUpdates[plugin.id]) {
+          checkUpdatesFor.push(plugin.id);
+        }
+      }
     }
-    set({ plugins, harnessStatuses: statuses });
+    let nextUpdates = state.harnessUpdates;
+    let nextResults = state.harnessUpdateResults;
+    let nextChangelogs = state.harnessChangelogs;
+    for (const key of Object.keys(state.harnessUpdates) as HarnessId[]) {
+      if (!isPluginId(key) || activeUpdatePlugins.has(key) || state.harnessUpdating[key]) continue;
+      if (nextUpdates === state.harnessUpdates) nextUpdates = { ...state.harnessUpdates };
+      delete nextUpdates[key];
+      if (key in nextResults) {
+        if (nextResults === state.harnessUpdateResults) nextResults = { ...state.harnessUpdateResults };
+        delete nextResults[key];
+      }
+      if (key in nextChangelogs) {
+        if (nextChangelogs === state.harnessChangelogs) nextChangelogs = { ...state.harnessChangelogs };
+        delete nextChangelogs[key];
+      }
+    }
+    set({
+      plugins,
+      harnessStatuses: statuses,
+      ...(nextUpdates !== state.harnessUpdates ? { harnessUpdates: nextUpdates } : {}),
+      ...(nextResults !== state.harnessUpdateResults ? { harnessUpdateResults: nextResults } : {}),
+      ...(nextChangelogs !== state.harnessChangelogs ? { harnessChangelogs: nextChangelogs } : {}),
+    });
     refreshHistory.forEach(refreshPluginHistory);
+    if (checkUpdatesFor.length > 0) {
+      void get().checkHarnessUpdates(checkUpdatesFor);
+    }
     if (state.booted) chooseWelcomeHarness();
   }, message => get().showToast(message, "warn"));
   const refreshPlugins = () => void managePlugins().catch(error =>
@@ -2704,7 +2737,7 @@ export const useApp = create<AppState>((set, get) => {
       }
       const targetVersion = get().harnessUpdates[id]?.latestVersion ?? null;
       const runOptions = {
-        ...(id === "claude" && targetVersion ? { targetVersion } : {}),
+        ...(targetVersion ? { targetVersion } : {}),
         ...(options?.bypassGuard ? { bypassGuard: true } : {}),
         ...(options?.noTimeout ? { noTimeout: true } : {}),
       };
@@ -2752,7 +2785,11 @@ export const useApp = create<AppState>((set, get) => {
                 ...(nextDismissed !== state.dismissedUpdates ? { dismissedUpdates: nextDismissed } : {}),
               };
             });
-            await (id === "claude" ? get().refreshCliVersion() : get().refreshHarnessStatus());
+            if (id === "claude") {
+              await get().refreshCliVersion();
+            } else if (!isPluginId(id)) {
+              await get().refreshHarnessStatus();
+            }
           } else {
             set((state) => ({
               harnessUpdateResults: { ...state.harnessUpdateResults, [id]: result },
@@ -2791,10 +2828,15 @@ export const useApp = create<AppState>((set, get) => {
 
     runAllHarnessUpdates: async (ids) => {
       const state = get();
-      const candidates = ids ?? (Object.keys(state.harnessUpdates) as BuiltinHarnessId[]);
+      const candidates = ids ?? (Object.keys(state.harnessUpdates) as HarnessId[]);
       const targets = [...new Set(candidates)].filter((id) => {
         const item = state.harnessUpdates[id];
-        return Boolean(item?.installed && item.updateAvailable && !state.harnessUpdating[id]);
+        return Boolean(
+          item?.installed &&
+            item.updateAvailable &&
+            item.canUpdate !== false &&
+            !state.harnessUpdating[id],
+        );
       });
       for (const id of targets) {
         if (get().harnessUpdating[id]) continue;
@@ -3980,6 +4022,72 @@ export const useApp = create<AppState>((set, get) => {
         });
       }
       get().addAttachments(built);
+    },
+
+    hydrateAttachment: async (tabId, attachmentId, path) => {
+      const findTab = (state: AppState): TabState | null =>
+        state.tabs[tabId] ?? (state.welcomeTab.id === tabId ? state.welcomeTab : null);
+
+      const initialTab = findTab(get());
+      const initialItem = initialTab?.attachments.find((item) => item.id === attachmentId);
+      if (!initialTab || !initialItem) return;
+
+      let meta: FileMeta | null = null;
+      try {
+        meta = await bridge.inspectFile(path);
+      } catch {
+        // keep basic metadata if file cannot be inspected
+      }
+
+      let mediaType = meta?.mediaType ?? initialItem.mediaType;
+      let data = initialItem.data;
+      const shouldReadImage =
+        (meta ? meta.isImage : initialItem.kind === "image") &&
+        !data &&
+        !rejectsImages(findTab(get()) ?? initialTab);
+
+      if (shouldReadImage) {
+        try {
+          const img = await bridge.readImageFile(path);
+          mediaType = img.mediaType;
+          data = img.data;
+        } catch {
+          // keep path-based attachment when image bytes cannot be read
+        }
+      }
+
+      set((state) => {
+        const patchTab = (tab: TabState): TabState => {
+          const idx = tab.attachments.findIndex((item) => item.id === attachmentId);
+          if (idx === -1) return tab;
+          const prev = tab.attachments[idx];
+          const allowImageBytes = !rejectsImages(tab);
+          const nextItem: AttachmentItem = {
+            ...prev,
+            ...(meta?.size !== undefined ? { size: meta.size } : {}),
+            ...(allowImageBytes && mediaType ? { mediaType } : {}),
+            ...(allowImageBytes && data ? { data } : {}),
+          };
+          const attachments = tab.attachments.slice();
+          attachments[idx] = nextItem;
+          return {
+            ...tab,
+            attachments,
+            images: attachmentsToUserImages(attachments),
+          };
+        };
+
+        if (state.tabs[tabId]) {
+          const current = state.tabs[tabId];
+          const next = patchTab(current);
+          return next === current ? {} : { tabs: { ...state.tabs, [tabId]: next } };
+        }
+        if (state.welcomeTab.id === tabId) {
+          const next = patchTab(state.welcomeTab);
+          return next === state.welcomeTab ? {} : { welcomeTab: next };
+        }
+        return {};
+      });
     },
 
     removeAttachment: (attachmentId) => {

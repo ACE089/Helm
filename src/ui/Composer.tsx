@@ -43,6 +43,8 @@ import { resolveCatalogModels } from "../provider/model-catalog";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import {
   attachmentDisplayLabel,
+  matchComposerTrigger,
+  matchesAttachmentQuery,
   reconcileEditingQueueIndex,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
@@ -53,6 +55,7 @@ import {
 } from "../chat/composer-model";
 import { ContextUsageTrigger } from "./ContextUsagePopover";
 import { ComposerWeather } from "./ComposerWeather";
+import { FileTypeBadge } from "./FileTypeBadge";
 import { EFFORT_LABELS, UnifiedModelEffortPill } from "./ModelEffortPill";
 import { extractClipboardImageFiles, isImageFile, readImageAttachment } from "./image-files";
 import { UserImageLightbox } from "./MessageList";
@@ -354,37 +357,31 @@ function detectEditorTrigger(editor: HTMLElement): ActiveTrigger | null {
   const sel = window.getSelection();
   if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
   const anchor = sel.anchorNode;
-  if (!anchor || !editor.contains(anchor) || anchor.nodeType !== Node.TEXT_NODE) return null;
+  if (!anchor || !editor.contains(anchor)) return null;
 
-  const textNode = anchor as Text;
-  const offset = sel.anchorOffset;
-  const before = (textNode.textContent ?? "").slice(0, offset);
-
-  const atMatch = before.match(/(^|\s)@([^\s]*)$/);
-  if (atMatch) {
-    return {
-      kind: "at",
-      query: atMatch[2],
-      textNode,
-      startOffset: offset - atMatch[2].length - 1,
-      endOffset: offset,
-    };
-  }
-
-  if (!hasContentBeforeNode(editor, textNode)) {
-    const slashMatch = before.match(/^\/([^\s]*)$/);
-    if (slashMatch) {
-      return {
-        kind: "slash",
-        query: slashMatch[1],
-        textNode,
-        startOffset: 0,
-        endOffset: offset,
-      };
+  let textNode: Text | null = null;
+  let offset = sel.anchorOffset;
+  if (anchor.nodeType === Node.TEXT_NODE) {
+    textNode = anchor as Text;
+  } else if (anchor.nodeType === Node.ELEMENT_NODE && offset > 0) {
+    const prev = anchor.childNodes[offset - 1];
+    if (prev && prev.nodeType === Node.TEXT_NODE) {
+      textNode = prev as Text;
+      offset = (textNode.textContent ?? "").length;
     }
   }
+  if (!textNode) return null;
 
-  return null;
+  const before = (textNode.textContent ?? "").slice(0, offset);
+  const matched = matchComposerTrigger(before, {
+    allowSlash: !hasContentBeforeNode(editor, textNode),
+  });
+  if (!matched) return null;
+
+  return {
+    ...matched,
+    textNode,
+  };
 }
 
 function KindIcon({ kind, size = 14 }: { kind: AttachmentKind; size?: number }) {
@@ -830,6 +827,7 @@ export function Composer({
     setDraftSegments,
     addAttachments,
     addFilePaths,
+    hydrateAttachment,
     removeAttachment,
     refreshExtensions,
     openSideChat,
@@ -843,12 +841,14 @@ export function Composer({
 
   const editorRef = useRef<HTMLDivElement>(null);
   const editorWrapRef = useRef<HTMLDivElement>(null);
+  const suggestionListRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRootRef = useRef<HTMLDivElement>(null);
 
   const ime = useImeGuard();
   const isComposingRef = ime.isComposingRef;
   const savedRangeRef = useRef<Range | null>(null);
+  const dismissedTriggerRef = useRef(false);
   const lastSyncedKeyRef = useRef<string>("");
   const dragDepthRef = useRef(0);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -1041,18 +1041,21 @@ export function Composer({
     };
   }, []);
 
+  const triggerKind = trigger?.kind ?? null;
+  const triggerQuery = trigger?.kind === "at" ? trigger.query : "";
+
   // Fetch project files for @ autocomplete
   useEffect(() => {
-    if (!allowFiles || !trigger || trigger.kind !== "at" || !tab.cwd) {
+    if (!allowFiles || triggerKind !== "at" || !tab.cwd) {
       setProjectFiles([]);
       return;
     }
     let cancelled = false;
     const timer = setTimeout(() => {
       bridge
-        .listProjectFiles(tab.cwd, trigger.query)
+        .listProjectFiles(tab.cwd, triggerQuery)
         .then((files) => {
-          if (!cancelled) setProjectFiles(files.slice(0, 12));
+          if (!cancelled) setProjectFiles(files.slice(0, 24));
         })
         .catch(() => {
           if (!cancelled) setProjectFiles([]);
@@ -1062,35 +1065,39 @@ export function Composer({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [trigger, tab.cwd, allowFiles]);
+  }, [triggerKind, triggerQuery, tab.cwd, allowFiles]);
 
   const atSuggestions = useMemo<AtSuggestion[]>(() => {
-    if (!allowFiles || !trigger || trigger.kind !== "at") return [];
-    const q = trigger.query.trim().toLowerCase();
+    if (!trigger || trigger.kind !== "at") return [];
     const matchedAttachments: AtSuggestion[] = tab.attachments
-      .filter((att) => {
-        if (!q) return true;
-        const label = attachmentDisplayLabel(att).toLowerCase();
-        return (
-          label.includes(q) ||
-          att.name.toLowerCase().includes(q) ||
-          (att.path?.toLowerCase().includes(q) ?? false)
-        );
-      })
+      .filter((att) => matchesAttachmentQuery(att, trigger.query))
       .map((attachment) => ({
         kind: "attachment",
         key: `att:${attachment.id}`,
         attachment,
       }));
 
-    const matchedFiles: AtSuggestion[] = projectFiles.map((relPath) => ({
-      kind: "projectFile",
-      key: `file:${relPath}`,
-      relPath,
-    }));
+    if (!allowFiles) return matchedAttachments;
+
+    const cleanCwd =
+      tab.cwd.endsWith("/") && tab.cwd.length > 1 ? tab.cwd.slice(0, -1) : tab.cwd;
+    const attachedPaths = new Set(
+      tab.attachments.map((att) => att.path).filter((p): p is string => Boolean(p)),
+    );
+    const matchedFiles: AtSuggestion[] = projectFiles
+      .filter((relPath) => {
+        const fullPath = cleanCwd ? `${cleanCwd}/${relPath}` : relPath;
+        return !attachedPaths.has(fullPath);
+      })
+      .slice(0, 12)
+      .map((relPath) => ({
+        kind: "projectFile",
+        key: `file:${relPath}`,
+        relPath,
+      }));
 
     return [...matchedAttachments, ...matchedFiles];
-  }, [trigger, tab.attachments, projectFiles, allowFiles]);
+  }, [trigger, tab.attachments, tab.cwd, projectFiles, allowFiles]);
 
   const slashSuggestions = useMemo<SlashSuggestion[]>(() => {
     if (!trigger || trigger.kind !== "slash") return [];
@@ -1160,7 +1167,22 @@ export function Composer({
 
   useEffect(() => {
     setSelectedIndex(0);
-  }, [trigger?.kind, trigger?.query, activeSuggestionCount]);
+  }, [trigger?.kind, trigger?.query]);
+
+  useEffect(() => {
+    if (activeSuggestionCount === 0) {
+      setSelectedIndex(0);
+      return;
+    }
+    setSelectedIndex((prev) => (prev >= activeSuggestionCount ? activeSuggestionCount - 1 : prev));
+  }, [activeSuggestionCount]);
+
+  useEffect(() => {
+    if (!trigger || activeSuggestionCount === 0) return;
+    suggestionListRef.current
+      ?.querySelector<HTMLElement>(`[data-suggestion-index="${selectedIndex}"]`)
+      ?.scrollIntoView({ block: "nearest" });
+  }, [trigger, selectedIndex, activeSuggestionCount]);
 
   const saveCaretPosition = useCallback(() => {
     const editor = editorRef.current;
@@ -1188,7 +1210,21 @@ export function Composer({
     const editor = editorRef.current;
     if (!editor || isComposingRef.current) return;
     saveCaretPosition();
-    setTrigger(detectEditorTrigger(editor));
+    const next = detectEditorTrigger(editor);
+    setTrigger((prev) => {
+      if (
+        prev &&
+        next &&
+        prev.kind === next.kind &&
+        prev.query === next.query &&
+        prev.textNode === next.textNode &&
+        prev.startOffset === next.startOffset &&
+        prev.endOffset === next.endOffset
+      ) {
+        return prev;
+      }
+      return next;
+    });
   }, [saveCaretPosition]);
 
   const placeCaretAfterNode = useCallback((node: Node) => {
@@ -1359,6 +1395,9 @@ export function Composer({
       const existing = currentAttachments().find((att) => att.path === fullPath);
       if (existing) {
         replaceTriggerWithMention(trigger, existing);
+        if (existing.kind === "image" && !existing.data && existing.path) {
+          void hydrateAttachment(tab.id, existing.id, existing.path);
+        }
         return;
       }
       const name = item.relPath.split("/").filter(Boolean).pop() ?? item.relPath;
@@ -1374,8 +1413,9 @@ export function Composer({
         currentAttachments().find((att) => att.id === draftAttachment.id) ??
         draftAttachment;
       replaceTriggerWithMention(trigger, added);
+      void hydrateAttachment(tab.id, added.id, fullPath);
     },
-    [trigger, tab.cwd, tab.id, addAttachments, replaceTriggerWithMention],
+    [trigger, tab.cwd, tab.id, addAttachments, hydrateAttachment, replaceTriggerWithMention],
   );
 
   const chooseSlashSuggestion = useCallback(
@@ -1516,6 +1556,7 @@ export function Composer({
       }
       if (event.key === "Escape") {
         event.preventDefault();
+        dismissedTriggerRef.current = true;
         setTrigger(null);
         return;
       }
@@ -1843,7 +1884,12 @@ export function Composer({
 
       {/* @ / Autocomplete Popup */}
       {trigger && activeSuggestionCount > 0 && (
-        <div className="popover-panel absolute bottom-full left-0 z-30 mb-2 max-h-[280px] w-full max-w-[460px] overflow-y-auto p-1.5">
+        <div
+          ref={suggestionListRef}
+          role="listbox"
+          aria-label={trigger.kind === "at" ? "选择文件或附件" : "选择命令或技能"}
+          className="popover-panel absolute bottom-full left-0 z-30 mb-2 max-h-[280px] w-full max-w-[460px] overflow-y-auto p-1.5"
+        >
           {trigger.kind === "at" ? (
             <>
               {atSuggestions.some((s) => s.kind === "attachment") && (
@@ -1856,6 +1902,66 @@ export function Composer({
                   item.kind === "projectFile" &&
                   (index === 0 || atSuggestions[index - 1]?.kind !== "projectFile");
                 const active = index === selectedIndex;
+                if (item.kind === "attachment") {
+                  const att = item.attachment;
+                  const displayLabel = attachmentDisplayLabel(att);
+                  const hasThumb = att.kind === "image" && Boolean(att.data && att.mediaType);
+                  const secondary =
+                    att.kind === "image"
+                      ? att.name && att.name !== displayLabel && att.name !== "图片"
+                        ? att.name
+                        : formatFileSize(att.size)
+                      : att.path
+                        ? att.path.startsWith(`${tab.cwd.replace(/\/+$/, "")}/`)
+                          ? att.path.slice(tab.cwd.replace(/\/+$/, "").length + 1)
+                          : att.path
+                        : formatFileSize(att.size);
+                  return (
+                    <div key={item.key}>
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={active}
+                        data-suggestion-index={index}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onMouseMove={() => setSelectedIndex(index)}
+                        onClick={() => chooseAtSuggestion(item)}
+                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                          active ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60"
+                        }`}
+                      >
+                        {hasThumb ? (
+                          <img
+                            src={`data:${att.mediaType};base64,${att.data}`}
+                            alt={displayLabel}
+                            draggable={false}
+                            className="h-7 w-7 shrink-0 rounded-md border border-line bg-surface object-cover"
+                          />
+                        ) : att.kind === "image" || att.kind === "video" ? (
+                          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-line bg-surface text-muted">
+                            <KindIcon kind={att.kind} size={13} />
+                          </span>
+                        ) : (
+                          <FileTypeBadge fileName={att.name} />
+                        )}
+                        <span className="min-w-0 flex-1 truncate font-mono text-ui-sm">
+                          {displayLabel}
+                        </span>
+                        {secondary && (
+                          <span
+                            className="max-w-[180px] truncate text-ui-xs text-subtle"
+                            title={att.path ?? secondary}
+                          >
+                            {secondary}
+                          </span>
+                        )}
+                      </button>
+                    </div>
+                  );
+                }
+                const slashIdx = item.relPath.lastIndexOf("/");
+                const fileName = slashIdx >= 0 ? item.relPath.slice(slashIdx + 1) : item.relPath;
+                const dirName = slashIdx >= 0 ? item.relPath.slice(0, slashIdx) : "";
                 return (
                   <div key={item.key}>
                     {isFirstProjectFile && (
@@ -1865,27 +1971,24 @@ export function Composer({
                     )}
                     <button
                       type="button"
+                      role="option"
+                      aria-selected={active}
+                      data-suggestion-index={index}
                       onMouseDown={(e) => e.preventDefault()}
+                      onMouseMove={() => setSelectedIndex(index)}
                       onClick={() => chooseAtSuggestion(item)}
-                      className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
+                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                         active ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60"
                       }`}
                     >
-                      <span className="shrink-0 text-muted">
-                        {item.kind === "attachment" ? (
-                          <KindIcon kind={item.attachment.kind} size={14} />
-                        ) : (
-                          <IconFile size={14} />
-                        )}
-                      </span>
-                      <span className="min-w-0 flex-1 truncate font-mono text-ui-sm">
-                        {item.kind === "attachment"
-                          ? attachmentDisplayLabel(item.attachment)
-                          : item.relPath}
-                      </span>
-                      {item.kind === "attachment" && item.attachment.path && (
-                        <span className="max-w-[160px] truncate text-ui-xs text-subtle">
-                          {item.attachment.name}
+                      <FileTypeBadge fileName={fileName} />
+                      <span className="shrink-0 font-mono text-ui-sm font-medium">{fileName}</span>
+                      {dirName && (
+                        <span
+                          className="min-w-0 flex-1 truncate font-mono text-ui-xs text-subtle"
+                          title={item.relPath}
+                        >
+                          {dirName}
                         </span>
                       )}
                     </button>
@@ -1904,7 +2007,11 @@ export function Composer({
                   <button
                     key={item.key}
                     type="button"
+                    role="option"
+                    aria-selected={active}
+                    data-suggestion-index={index}
                     onMouseDown={(e) => e.preventDefault()}
+                    onMouseMove={() => setSelectedIndex(index)}
                     onClick={() => chooseSlashSuggestion(item)}
                     className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
                       active ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60"
@@ -2122,7 +2229,23 @@ export function Composer({
               refreshTrigger();
             }}
             onKeyDown={onKeyDown}
-            onKeyUp={refreshTrigger}
+            onKeyUp={(event) => {
+              if (dismissedTriggerRef.current && event.key === "Escape") {
+                dismissedTriggerRef.current = false;
+                return;
+              }
+              if (
+                trigger &&
+                activeSuggestionCount > 0 &&
+                (event.key === "ArrowUp" ||
+                  event.key === "ArrowDown" ||
+                  event.key === "Enter" ||
+                  event.key === "Tab")
+              ) {
+                return;
+              }
+              refreshTrigger();
+            }}
             onMouseUp={refreshTrigger}
             onFocus={saveCaretPosition}
             onPaste={onPaste}

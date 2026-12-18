@@ -48,7 +48,7 @@ node --test examples/harness-plugins/adapter-echo/adapter.test.mjs
 | `id` | 保留 `plugin.` 前缀，后缀为 1 到 96 个字符，以小写字母或数字开头，也可包含连字符和下划线。Helm 用它关联设置和历史，发布后应保持不变。 |
 | `name` | 界面显示名称。 |
 | `version` | 插件自身的语义化版本，供识别发布版本。 |
-| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.5.0`，继续兼容 `1.0.0` 至 `1.4.0` 插件。 |
+| `apiVersion` | 插件所需 Helm 接口的语义化版本。目前为 `1.6.0`，继续兼容 `1.0.0` 至 `1.5.0` 插件。 |
 | `runtime.type` | `acp` 直接启动 ACP CLI，`adapter` 启动自行编写的适配器。两者与 Helm 使用同一协议。 |
 | `runtime.command` / `args` | 可执行文件和参数数组。命令可以从 `PATH` 查找。插件自带的相对路径写为 `./路径`，相对于导入的插件根目录。 |
 | `capabilities` | 声明该插件支持的可选功能。基本对话只需空数组 `[]`。 |
@@ -79,6 +79,7 @@ Helm 和插件通过标准输入和标准输出交换逐行 JSON-RPC 2.0。标�
 | `chat.usage` | 在握手中公布 `agentCapabilities._meta.helm.turnUsage: true`，并在 `session/prompt` 结果中上报本轮 Token 总量。 |
 | `usage.history` | 在握手中公布 `agentCapabilities._meta.helm.usageHistory: true`，并实现 `_helm/usage/history`。 |
 | `quota` | API 1.5.0：在握手中公布 `agentCapabilities._meta.helm.quota: true`，并实现 `_helm/usage/quota`，在额度面板显示账户剩余额度。 |
+| `updates` | API 1.6.0：在握手中公布 `agentCapabilities._meta.helm.updates`（`true` 或 `{ check: true, run?, changelog? }`），实现 `_helm/updates/check`，并按需实现 `_helm/updates/run` 与 `_helm/updates/changelog`。 |
 | `chat.subagents` | 在握手中公布 `agentCapabilities._meta.helm.subagents: true`（或配置对象），通过 `session/update` 发送 `subagent_update` / `subagent_session_update`，并按需实现 `_helm/subagents/list` 与只读 `session/load`。 |
 | `model.switch` | 返回 `category: "model"` 的 ACP 会话配置，并用 `session/set_config_option` 应用模型选择。 |
 
@@ -144,6 +145,45 @@ serve({
 - Helm 在插件目录启动独立进程，握手后调用 `_helm/usage/quota`（参数为空对象），不创建会话或发送提示，20 秒内未完成则视为失败。查询方式由插件自行决定。
 - `groups` 最多 16 组，每组最多 16 个 `buckets`。`id` 在整个结果中唯一，`remainingFraction` 是 0 到 1 的剩余比例，`resetTime` 为可选的 ISO 8601 时间。`window` 可选，`"5h"` 和 `"weekly"` 使用 Helm 的统一名称，其他情况显示 `name`。
 - 打开面板、切换会话和每轮结束时都可能触发查询，自动查询至少间隔一分钟。加载、更新时间、失败重试和过期提示由 Helm 处理，读取失败时返回 JSON-RPC 错误，不要返回估算值。返回内容不得包含凭据或账号信息。
+
+### 更新检测与升级（`updates`，API 1.6.0）
+
+在清单中设置 `"apiVersion": "1.6.0"`，将 `"updates"` 加入 `capabilities`，并在握手中公布 `agentCapabilities._meta.helm.updates`（仅检测可返回 `true`，支持自动更新或更新说明时返回 `{ "check": true, "run": true, "changelog": true }`）。使用[示例 SDK](../examples/harness-plugins/adapter-echo/sdk.mjs) 时，传入 `updates` 选项即可自动完成握手声明：
+
+```js
+serve({
+  agentInfo: { name: "my-cli", version: "1.0.0" },
+  onPrompt: runAgent,
+  updates: {
+    async onCheck() {
+      const { current, latest } = await checkCliVersion();
+      return {
+        installed: true,
+        currentVersion: current,
+        latestVersion: latest,
+        releaseUrl: "https://example.com/my-cli/releases",
+      };
+    },
+    async onRun({ targetVersion, noTimeout, emitProgress }) {
+      emitProgress(`正在安装 ${targetVersion ?? "最新版本"}…`);
+      await installCliUpdate({ targetVersion, noTimeout });
+      return { success: true };
+    },
+    async onChangelog({ targetVersion }) {
+      return {
+        version: targetVersion,
+        notes: await fetchReleaseNotes(targetVersion),
+        releaseUrl: "https://example.com/my-cli/releases",
+      };
+    },
+  },
+});
+```
+
+- **检测（`_helm/updates/check`，必填）**：Helm 在插件目录启动独立进程，握手后调用 `_helm/updates/check`（参数为空对象），20 秒内未完成视为超时。返回 `{ installed?, currentVersion, latestVersion, releaseUrl?, canUpdate?, error? }`。Helm 会统一解析和比较 `currentVersion` 与 `latestVersion` 来决定 `updateAvailable`，并只接受 `http://` / `https://` 格式的 `releaseUrl`。
+- **更新（`_helm/updates/run`，可选）**：接收 `{ targetVersion?, noTimeout }`，默认 10 分钟超时（`noTimeout: true` 时不限超时）。执行期间可发送通知 `{"jsonrpc":"2.0","method":"_helm/updates/progress","params":{"detail":"..."}}` 上报进度。命令返回后，Helm 会重新调用 `_helm/updates/check` 校验安装后的真实版本；若版本异常回退、无法读取版本或未推进到目标版本，会判定更新失败而非成功。未实现 `run` 时，更新卡片自动显示「查看发布」打开 `releaseUrl`。
+- **更新说明（`_helm/updates/changelog`，可选）**：接收 `{ targetVersion? }`，返回 `{ version?, notes?, releaseUrl? }`；未实现时仅提供发布页链接。
+- 插件的更新检测会自动接入左下角更新卡片以及「设置 → 运行环境插件」页面，并参与启动与定时自动检查。
 
 ### 计划进度（`chat.plan`）
 

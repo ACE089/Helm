@@ -462,6 +462,76 @@ export function formatSubagentModelEffort(model?: string, effort?: string): stri
   return parts.join(" · ");
 }
 
+function positiveMs(value: number | null | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function latestSubagentEventTimestampMs(
+  events: readonly SubagentTimelineEvent[] | undefined,
+  kinds: readonly SubagentLifecycleKind[],
+): number | undefined {
+  if (!events?.length) return undefined;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!kinds.includes(ev.kind)) continue;
+    const ts = positiveMs(ev.timestampMs);
+    if (ts !== undefined) return ts;
+  }
+  return undefined;
+}
+
+export function computeSubagentDurationMs(opts: {
+  isRunning: boolean;
+  nowMs: number;
+  loadedDurationMs?: number | null;
+  activeStartedAtMs?: number | null;
+  record?: Pick<SubagentRecord, "createdAtMs" | "updatedAtMs" | "events">;
+  items?: readonly Item[];
+}): number | undefined {
+  const { isRunning, nowMs, record, items } = opts;
+  const loadedCompleted = positiveMs(opts.loadedDurationMs);
+  let turnEndSum = 0;
+  if (items) {
+    for (const item of items) {
+      if (item.kind === "turn_end" && item.durationMs > 0) turnEndSum += item.durationMs;
+    }
+  }
+
+  if (isRunning) {
+    const completedBase = loadedCompleted ?? (turnEndSum > 0 ? turnEndSum : 0);
+    const activeStart =
+      positiveMs(opts.activeStartedAtMs) ??
+      (completedBase > 0
+        ? latestSubagentEventTimestampMs(record?.events, ["interacted"])
+        : positiveMs(record?.createdAtMs) ??
+          latestSubagentEventTimestampMs(record?.events, ["interacted", "started"]));
+    if (activeStart !== undefined) {
+      return completedBase + Math.max(0, nowMs - activeStart);
+    }
+    if (completedBase > 0) return completedBase;
+    if (
+      record?.createdAtMs !== undefined &&
+      record?.updatedAtMs !== undefined &&
+      record.updatedAtMs > record.createdAtMs
+    ) {
+      return record.updatedAtMs - record.createdAtMs;
+    }
+    return undefined;
+  }
+
+  if (loadedCompleted !== undefined) {
+    return loadedCompleted;
+  }
+  if (
+    record?.createdAtMs !== undefined &&
+    record?.updatedAtMs !== undefined &&
+    record.updatedAtMs > record.createdAtMs
+  ) {
+    return record.updatedAtMs - record.createdAtMs;
+  }
+  return turnEndSum > 0 ? turnEndSum : undefined;
+}
+
 export function formatSubagentDuration(ms?: number): string {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) return "";
   const totalSec = Math.floor(ms / 1000);

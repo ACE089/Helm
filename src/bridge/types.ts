@@ -229,6 +229,7 @@ export interface LoadedSubagentSession {
   effort?: string | null;
   status?: "running" | "waiting" | "completed" | "interrupted" | "failed" | null;
   durationMs?: number | null;
+  activeStartedAtMs?: number | null;
   updates: unknown[];
   claudeLines: Record<string, unknown>[];
 }
@@ -288,18 +289,19 @@ export interface HarnessUsage {
 }
 
 export interface HarnessUpdateCheck {
-  id: BuiltinHarnessId;          // "claude" | "codex" | "antigravity" | "pi" | "opencode"
-  name: string;                  // "Claude Code" | "Codex" | "Google Antigravity" | "Pi" | "OpenCode"
+  id: HarnessId;
+  name: string;
   installed: boolean;
   currentVersion: string | null;
   latestVersion: string | null;
   updateAvailable: boolean;
+  canUpdate?: boolean;
   releaseUrl: string;
   error: string | null;
 }
 
 export interface HarnessUpdateResult {
-  id: BuiltinHarnessId;
+  id: HarnessId;
   success: boolean;
   previousVersion: string | null;
   newVersion: string | null;
@@ -309,7 +311,7 @@ export interface HarnessUpdateResult {
 }
 
 export interface HarnessUpdateProgress {
-  id: BuiltinHarnessId;
+  id: HarnessId;
   detail: string;
 }
 
@@ -335,7 +337,7 @@ export interface UsagePricingCatalog {
 }
 
 export interface HarnessChangelog {
-  id: BuiltinHarnessId;
+  id: HarnessId;
   version: string | null;
   notes: string | null;
   releaseUrl: string;
@@ -836,10 +838,10 @@ export interface Bridge {
   usageHistory(): Promise<UsageHistory>;
   usagePricingCatalog?(force?: boolean): Promise<UsagePricingCatalog>;
   pluginUsageHistory(id: PluginId): Promise<{ at: number; tokens: number }[]>;
-  harnessCheckUpdates(harnesses?: BuiltinHarnessId[]): Promise<HarnessUpdateCheck[]>;
-  harnessRunUpdate(harness: BuiltinHarnessId, options?: HarnessRunUpdateOptions): Promise<HarnessUpdateResult>;
+  harnessCheckUpdates(harnesses?: HarnessId[]): Promise<HarnessUpdateCheck[]>;
+  harnessRunUpdate(harness: HarnessId, options?: HarnessRunUpdateOptions): Promise<HarnessUpdateResult>;
   onHarnessUpdateProgress?(handler: (event: HarnessUpdateProgress) => void): Promise<() => void>;
-  harnessChangelog(harness: BuiltinHarnessId, targetVersion?: string | null): Promise<HarnessChangelog>;
+  harnessChangelog(harness: HarnessId, targetVersion?: string | null): Promise<HarnessChangelog>;
   acpDeleteSessions(harness: string, sessionIds: string[]): Promise<number>;
   listSubagents?(harness: string, sessionId: string, cwd: string, tabId?: string): Promise<SubagentSummary[]>;
   loadSubagentSession?(

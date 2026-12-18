@@ -14,7 +14,7 @@ import {
   type HarnessUpdateCheck,
 } from "../bridge";
 import { useApp } from "../app-store";
-import type { BuiltinHarnessId } from "../harness";
+import { isPluginId, type BuiltinHarnessId, type HarnessId } from "../harness";
 import {
   HarnessIcon,
   IconArrowLeft,
@@ -35,16 +35,40 @@ export const HARNESS_UPDATE_ORDER: readonly BuiltinHarnessId[] = [
 const POPOVER_GAP = 10;
 const POPOVER_VIEWPORT_PADDING = 12;
 
+export function orderedHarnessUpdateIds(
+  updates: Partial<Record<HarnessId, HarnessUpdateCheck>>,
+  updating: Partial<Record<HarnessId, boolean>> = {},
+  completedSet: ReadonlySet<HarnessId> = new Set(),
+): HarnessId[] {
+  const builtinSet = new Set<string>(HARNESS_UPDATE_ORDER);
+  const pluginIds = new Set<HarnessId>();
+  for (const key of [
+    ...Object.keys(updates),
+    ...Object.keys(updating),
+    ...completedSet,
+  ] as HarnessId[]) {
+    if (!builtinSet.has(key) && isPluginId(key)) {
+      pluginIds.add(key);
+    }
+  }
+  const sortedPlugins = [...pluginIds].sort((a, b) => {
+    const nameA = updates[a]?.name ?? a;
+    const nameB = updates[b]?.name ?? b;
+    return nameA.localeCompare(nameB) || a.localeCompare(b);
+  });
+  return [...HARNESS_UPDATE_ORDER, ...sortedPlugins];
+}
+
 export function visibleHarnessUpdates(
-  updates: Partial<Record<BuiltinHarnessId, HarnessUpdateCheck>>,
-  dismissed: Partial<Record<BuiltinHarnessId, string>>,
-  updating: Partial<Record<BuiltinHarnessId, boolean>>,
-  sessionCompletedIds: ReadonlySet<BuiltinHarnessId> | readonly BuiltinHarnessId[] = new Set(),
+  updates: Partial<Record<HarnessId, HarnessUpdateCheck>>,
+  dismissed: Partial<Record<HarnessId, string>>,
+  updating: Partial<Record<HarnessId, boolean>>,
+  sessionCompletedIds: ReadonlySet<HarnessId> | readonly HarnessId[] = new Set(),
 ): HarnessUpdateCheck[] {
   const completedSet =
     sessionCompletedIds instanceof Set ? sessionCompletedIds : new Set(sessionCompletedIds);
   const result: HarnessUpdateCheck[] = [];
-  for (const id of HARNESS_UPDATE_ORDER) {
+  for (const id of orderedHarnessUpdateIds(updates, updating, completedSet)) {
     const item = updates[id];
     if (!item) continue;
     const hasPendingUpdate =
@@ -347,8 +371,8 @@ export function HarnessUpdateCard() {
 
   const [open, setOpen] = useState(false);
   const [viewMode, setViewMode] = useState<"list" | "changelog">("list");
-  const [selectedChangelogId, setSelectedChangelogId] = useState<BuiltinHarnessId | null>(null);
-  const [sessionCompletedIds, setSessionCompletedIds] = useState<Set<BuiltinHarnessId>>(
+  const [selectedChangelogId, setSelectedChangelogId] = useState<HarnessId | null>(null);
+  const [sessionCompletedIds, setSessionCompletedIds] = useState<Set<HarnessId>>(
     () => new Set(),
   );
   const [popoverPos, setPopoverPos] = useState<{ left: number; bottom: number } | null>(null);
@@ -383,20 +407,28 @@ export function HarnessUpdateCard() {
   );
 
   const pendingIds = useMemo(() => pendingItems.map((item) => item.id), [pendingItems]);
+  const updatablePendingIds = useMemo(
+    () => pendingItems.filter((item) => item.canUpdate !== false).map((item) => item.id),
+    [pendingItems],
+  );
   const pendingCount = pendingItems.length;
+  const allOrderedIds = useMemo(
+    () => orderedHarnessUpdateIds(harnessUpdates, harnessUpdating, sessionCompletedIds),
+    [harnessUpdates, harnessUpdating, sessionCompletedIds],
+  );
   const anyUpdating = useMemo(
-    () => HARNESS_UPDATE_ORDER.some((id) => harnessUpdating[id] === true),
-    [harnessUpdating],
+    () => allOrderedIds.some((id) => harnessUpdating[id] === true),
+    [allOrderedIds, harnessUpdating],
   );
 
   const activeProgressDetail = useMemo(() => {
-    for (const id of HARNESS_UPDATE_ORDER) {
+    for (const id of allOrderedIds) {
       if (harnessUpdating[id] && harnessUpdateProgress[id]) {
         return harnessUpdateProgress[id];
       }
     }
     return null;
-  }, [harnessUpdating, harnessUpdateProgress]);
+  }, [allOrderedIds, harnessUpdating, harnessUpdateProgress]);
 
   const noTimeoutItem = useMemo(
     () =>
@@ -437,13 +469,13 @@ export function HarnessUpdateCard() {
   }, []);
 
   // Track updates that succeed while the popover is open so rows stay visible showing "已更新".
-  const prevUpdatingRef = useRef<Partial<Record<BuiltinHarnessId, boolean>>>({});
+  const prevUpdatingRef = useRef<Partial<Record<HarnessId, boolean>>>({});
   useEffect(() => {
     const prev = prevUpdatingRef.current;
     prevUpdatingRef.current = harnessUpdating;
     if (!open) return;
-    const finished: BuiltinHarnessId[] = [];
-    for (const id of HARNESS_UPDATE_ORDER) {
+    const finished: HarnessId[] = [];
+    for (const id of allOrderedIds) {
       if (prev[id] && !harnessUpdating[id] && harnessUpdateResults[id]?.success) {
         finished.push(id);
       }
@@ -455,7 +487,7 @@ export function HarnessUpdateCard() {
         return next;
       });
     }
-  }, [open, harnessUpdating, harnessUpdateResults]);
+  }, [open, allOrderedIds, harnessUpdating, harnessUpdateResults]);
 
   useEffect(() => {
     if (settingsOpen && open) {
@@ -550,7 +582,7 @@ export function HarnessUpdateCard() {
   };
 
   const handleUpdateOne = async (
-    id: BuiltinHarnessId,
+    id: HarnessId,
     options?: { bypassGuard?: boolean; noTimeout?: boolean },
   ) => {
     const result = await runHarnessUpdate(id, options);
@@ -565,7 +597,7 @@ export function HarnessUpdateCard() {
   };
 
   const handleUpdateAll = async () => {
-    const targets = [...pendingIds];
+    const targets = [...updatablePendingIds];
     if (targets.length === 0) return;
     await runAllHarnessUpdates(targets);
     if (openRef.current) {
@@ -716,7 +748,9 @@ export function HarnessUpdateCard() {
                             {result?.message || "更新失败"}
                           </p>
                         ) : (
-                          <span className="text-[12px] text-subtle">在后台安装</span>
+                          <span className="text-[12px] text-subtle">
+                            {item.canUpdate === false ? "有新版本可用" : "在后台安装"}
+                          </span>
                         )}
                       </div>
                       {failed && !isUpdating && (result?.canRetryWithoutTimeout || result?.canFallbackDirect) && (
@@ -760,6 +794,18 @@ export function HarnessUpdateCard() {
                           />
                           <span>更新中</span>
                         </button>
+                      ) : item.canUpdate === false ? (
+                        item.releaseUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => openReleaseUrl(item.releaseUrl)}
+                            className="rounded-[8px] bg-hover/80 px-3 py-1.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-active"
+                          >
+                            查看发布
+                          </button>
+                        ) : (
+                          <span className="text-[12px] text-muted">手动更新</span>
+                        )
                       ) : (
                         <button
                           type="button"
@@ -778,7 +824,7 @@ export function HarnessUpdateCard() {
               <span className="text-[12px] text-muted">更新运行环境不会重启 Helm</span>
               <button
                 type="button"
-                disabled={anyUpdating || pendingCount === 0}
+                disabled={anyUpdating || updatablePendingIds.length === 0}
                 onClick={() => void handleUpdateAll()}
                 className="inline-flex shrink-0 items-center gap-1.5 rounded-[8px] bg-blue-soft px-3 py-1.5 text-[12.5px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-50"
               >
@@ -990,13 +1036,21 @@ export function HarnessUpdateCard() {
               重试
             </button>
           </div>
-        ) : pendingCount > 0 ? (
+        ) : updatablePendingIds.length > 0 ? (
           <button
             type="button"
             onClick={() => void handleUpdateAll()}
             className="mt-2 w-full rounded-[8px] bg-blue-soft px-3 py-1.5 text-[12.5px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-60"
           >
             全部更新
+          </button>
+        ) : pendingCount > 0 ? (
+          <button
+            type="button"
+            onClick={togglePopover}
+            className="mt-2 w-full rounded-[8px] bg-blue-soft px-3 py-1.5 text-[12.5px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-60"
+          >
+            查看更新
           </button>
         ) : (
           <button

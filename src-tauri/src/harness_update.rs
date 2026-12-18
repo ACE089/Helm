@@ -68,6 +68,7 @@ pub struct HarnessUpdateCheck {
     pub current_version: Option<String>,
     pub latest_version: Option<String>,
     pub update_available: bool,
+    pub can_update: bool,
     pub release_url: String,
     pub error: Option<String>,
 }
@@ -170,23 +171,30 @@ impl Drop for UpdateGuard<'_> {
     }
 }
 
+#[derive(Clone)]
+enum TargetHarness {
+    Builtin(HarnessMeta),
+    Plugin { id: String, name: String },
+}
+
 #[tauri::command]
 pub async fn harness_check_updates(
     state: State<'_, AppState>,
     harnesses: Option<Vec<String>>,
 ) -> Result<Vec<HarnessUpdateCheck>, CommandError> {
-    let targets = resolve_target_harnesses(harnesses)?;
+    let targets = resolve_target_harnesses(&state, harnesses)?;
     if targets.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut claude_index = None;
     let mut other_targets = Vec::new();
-    for (idx, meta) in targets.iter().enumerate() {
-        if meta.id == "claude" {
-            claude_index = Some(idx);
-        } else {
-            other_targets.push((idx, *meta));
+    for (idx, target) in targets.iter().enumerate() {
+        match target {
+            TargetHarness::Builtin(meta) if meta.id == "claude" => {
+                claude_index = Some(idx);
+            }
+            other => other_targets.push((idx, other.clone())),
         }
     }
 
@@ -201,20 +209,55 @@ pub async fn harness_check_updates(
         let mut immediate = Vec::new();
         let mut join_set = JoinSet::new();
 
-        for (idx, meta) in other_targets {
-            match acp_launch(&state, meta.id).await {
-                Ok(launch) => {
-                    let version_bin = resolve_acp_version_bin(meta.id, &launch);
-                    join_set.spawn(async move {
-                        let check = check_acp_harness(meta, &version_bin, &launch.env).await;
-                        (idx, check)
-                    });
-                }
-                Err(err) if err.code == "harness_missing" => {
-                    immediate.push((idx, uninstalled_check(meta)));
-                }
-                Err(err) => {
-                    immediate.push((idx, error_check(meta, false, &err.message)));
+        for (idx, target) in other_targets {
+            match target {
+                TargetHarness::Builtin(meta) => match acp_launch(&state, meta.id).await {
+                    Ok(launch) => {
+                        let version_bin = resolve_acp_version_bin(meta.id, &launch);
+                        join_set.spawn(async move {
+                            let check = check_acp_harness(meta, &version_bin, &launch.env).await;
+                            (idx, check)
+                        });
+                    }
+                    Err(err) if err.code == "harness_missing" => {
+                        immediate.push((idx, uninstalled_check(meta)));
+                    }
+                    Err(err) => {
+                        immediate.push((idx, error_check(meta, false, &err.message)));
+                    }
+                },
+                TargetHarness::Plugin { id, name } => {
+                    let plugin_info = crate::plugins::update_plugin(&state, &id);
+                    let Some(plugin_info) = plugin_info else {
+                        immediate.push((idx, plugin_error_check(&id, &name, false, "未找到该运行环境插件")));
+                        continue;
+                    };
+                    if !plugin_info.ready {
+                        immediate.push((idx, plugin_uninstalled_check(&id, &plugin_info.name)));
+                        continue;
+                    }
+                    if !plugin_info.supports_updates {
+                        immediate.push((
+                            idx,
+                            plugin_error_check(&id, &plugin_info.name, true, "该插件未声明更新检测能力"),
+                        ));
+                        continue;
+                    }
+                    match acp_launch(&state, &id).await {
+                        Ok(launch) => {
+                            let display_name = plugin_info.name;
+                            join_set.spawn(async move {
+                                let check = check_plugin_harness(&id, &display_name, &launch).await;
+                                (idx, check)
+                            });
+                        }
+                        Err(err) => {
+                            immediate.push((
+                                idx,
+                                plugin_error_check(&id, &plugin_info.name, false, &err.message),
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -249,32 +292,51 @@ pub async fn harness_run_update(
     bypass_guard: Option<bool>,
     no_timeout: Option<bool>,
 ) -> Result<HarnessUpdateResult, CommandError> {
-    let meta =
-        harness_meta(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
-    let _guard = UpdateGuard::acquire(&state.updating_harnesses, meta.id)?;
     let target = target_version
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
     let disable_timeout = no_timeout.unwrap_or(false);
 
-    let result = match meta.id {
-        "claude" => {
-            update_claude_with_options(
-                &state,
-                target.as_deref(),
-                bypass_guard.unwrap_or(false),
-                disable_timeout,
-                Some(&app),
-            )
-            .await
-        }
-        "codex" => update_codex(&state, disable_timeout, Some(&app)).await,
-        "antigravity" => update_antigravity(&state, disable_timeout, Some(&app)).await,
-        "pi" => update_pi(&state, disable_timeout, Some(&app)).await,
-        "opencode" => update_opencode(&state, disable_timeout, Some(&app)).await,
-        _ => unreachable!(),
-    };
-    Ok(result)
+    if let Some(meta) = harness_meta(&harness) {
+        let _guard = UpdateGuard::acquire(&state.updating_harnesses, meta.id)?;
+        let result = match meta.id {
+            "claude" => {
+                update_claude_with_options(
+                    &state,
+                    target.as_deref(),
+                    bypass_guard.unwrap_or(false),
+                    disable_timeout,
+                    Some(&app),
+                )
+                .await
+            }
+            "codex" => update_codex(&state, target.as_deref(), disable_timeout, Some(&app)).await,
+            "antigravity" => {
+                update_antigravity(&state, target.as_deref(), disable_timeout, Some(&app)).await
+            }
+            "pi" => update_pi(&state, target.as_deref(), disable_timeout, Some(&app)).await,
+            "opencode" => {
+                update_opencode(&state, target.as_deref(), disable_timeout, Some(&app)).await
+            }
+            _ => unreachable!(),
+        };
+        return Ok(result);
+    }
+
+    if crate::plugins::is_plugin(&harness) {
+        let _guard = UpdateGuard::acquire(&state.updating_harnesses, &harness)?;
+        let result = update_plugin(
+            &state,
+            &harness,
+            target.as_deref(),
+            disable_timeout,
+            Some(&app),
+        )
+        .await;
+        return Ok(result);
+    }
+
+    Err(CommandError::new("bad_request", "未知的运行环境"))
 }
 
 #[tauri::command]
@@ -283,44 +345,72 @@ pub async fn harness_changelog(
     harness: String,
     target_version: Option<String>,
 ) -> Result<HarnessChangelog, CommandError> {
-    let meta =
-        harness_meta(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     let target = target_version
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty());
 
-    let result = match meta.id {
-        "claude" => changelog_claude(&state, target).await,
-        "codex" => changelog_codex(&state, target).await,
-        "antigravity" => changelog_antigravity(&state, target).await,
-        "pi" => changelog_github_latest(&state, meta, PI_RELEASES_API_URL, target).await,
-        "opencode" => changelog_github_latest(&state, meta, OPENCODE_RELEASES_API_URL, target).await,
-        _ => unreachable!(),
-    };
-    Ok(result)
+    if let Some(meta) = harness_meta(&harness) {
+        let result = match meta.id {
+            "claude" => changelog_claude(&state, target).await,
+            "codex" => changelog_codex(&state, target).await,
+            "antigravity" => changelog_antigravity(&state, target).await,
+            "pi" => changelog_github_latest(&state, meta, PI_RELEASES_API_URL, target).await,
+            "opencode" => {
+                changelog_github_latest(&state, meta, OPENCODE_RELEASES_API_URL, target).await
+            }
+            _ => unreachable!(),
+        };
+        return Ok(result);
+    }
+
+    if crate::plugins::is_plugin(&harness) {
+        let result = changelog_plugin(&state, &harness, target).await;
+        return Ok(result);
+    }
+
+    Err(CommandError::new("bad_request", "未知的运行环境"))
 }
 
 fn resolve_target_harnesses(
+    state: &AppState,
     harnesses: Option<Vec<String>>,
-) -> Result<Vec<HarnessMeta>, CommandError> {
-    let ids = match harnesses {
-        None => BUILTIN_HARNESSES
-            .iter()
-            .map(|id| (*id).to_string())
-            .collect::<Vec<_>>(),
-        Some(list) => list,
-    };
-
-    let mut seen = HashSet::new();
-    let mut resolved = Vec::with_capacity(ids.len());
-    for id in ids {
-        let meta = harness_meta(&id)
-            .ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
-        if seen.insert(meta.id) {
-            resolved.push(meta);
+) -> Result<Vec<TargetHarness>, CommandError> {
+    match harnesses {
+        None => {
+            let mut resolved: Vec<TargetHarness> = BUILTIN_HARNESSES
+                .iter()
+                .filter_map(|id| harness_meta(id).map(TargetHarness::Builtin))
+                .collect();
+            for plugin in crate::plugins::update_plugins(state) {
+                resolved.push(TargetHarness::Plugin {
+                    id: plugin.id,
+                    name: plugin.name,
+                });
+            }
+            Ok(resolved)
+        }
+        Some(list) => {
+            let mut seen = HashSet::new();
+            let mut resolved = Vec::with_capacity(list.len());
+            for id in list {
+                if let Some(meta) = harness_meta(&id) {
+                    if seen.insert(meta.id.to_string()) {
+                        resolved.push(TargetHarness::Builtin(meta));
+                    }
+                } else if crate::plugins::is_plugin(&id) {
+                    if seen.insert(id.clone()) {
+                        let name = crate::plugins::update_plugin(state, &id)
+                            .map(|info| info.name)
+                            .unwrap_or_else(|| id.clone());
+                        resolved.push(TargetHarness::Plugin { id, name });
+                    }
+                } else {
+                    return Err(CommandError::new("bad_request", "未知的运行环境"));
+                }
+            }
+            Ok(resolved)
         }
     }
-    Ok(resolved)
 }
 
 fn uninstalled_check(meta: HarnessMeta) -> HarnessUpdateCheck {
@@ -331,6 +421,7 @@ fn uninstalled_check(meta: HarnessMeta) -> HarnessUpdateCheck {
         current_version: None,
         latest_version: None,
         update_available: false,
+        can_update: true,
         release_url: meta.release_url.to_string(),
         error: None,
     }
@@ -344,7 +435,41 @@ fn error_check(meta: HarnessMeta, installed: bool, message: &str) -> HarnessUpda
         current_version: None,
         latest_version: None,
         update_available: false,
+        can_update: true,
         release_url: meta.release_url.to_string(),
+        error: Some(sanitize_error(message)),
+    }
+}
+
+fn plugin_uninstalled_check(id: &str, name: &str) -> HarnessUpdateCheck {
+    HarnessUpdateCheck {
+        id: id.to_string(),
+        name: name.to_string(),
+        installed: false,
+        current_version: None,
+        latest_version: None,
+        update_available: false,
+        can_update: false,
+        release_url: String::new(),
+        error: None,
+    }
+}
+
+fn plugin_error_check(
+    id: &str,
+    name: &str,
+    installed: bool,
+    message: &str,
+) -> HarnessUpdateCheck {
+    HarnessUpdateCheck {
+        id: id.to_string(),
+        name: name.to_string(),
+        installed,
+        current_version: None,
+        latest_version: None,
+        update_available: false,
+        can_update: false,
+        release_url: String::new(),
         error: Some(sanitize_error(message)),
     }
 }
@@ -435,6 +560,7 @@ fn build_check_result(
                 current_version,
                 latest_version: Some(latest),
                 update_available,
+                can_update: true,
                 release_url: meta.release_url.to_string(),
                 error: None,
             }
@@ -446,9 +572,94 @@ fn build_check_result(
             current_version,
             latest_version: None,
             update_available: false,
+            can_update: true,
             release_url: meta.release_url.to_string(),
             error: Some(sanitize_error(&err)),
         },
+    }
+}
+
+fn sanitize_http_url(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 2048)
+    else {
+        return String::new();
+    };
+    match reqwest::Url::parse(trimmed) {
+        Ok(url) if matches!(url.scheme(), "http" | "https") && url.host_str().is_some() => {
+            url.into()
+        }
+        _ => String::new(),
+    }
+}
+
+fn normalize_plugin_version(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() || text.len() > 128 {
+        return None;
+    }
+    normalize_version_display(text)
+}
+
+fn parse_plugin_update_check(
+    id: &str,
+    name: &str,
+    caps: crate::acp::PluginUpdateCaps,
+    value: &Value,
+) -> HarnessUpdateCheck {
+    let Some(obj) = value.as_object() else {
+        return plugin_error_check(id, name, true, "插件返回的更新检测结果格式无效");
+    };
+    let installed = obj
+        .get("installed")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    let current_version = normalize_plugin_version(
+        obj.get("currentVersion").and_then(Value::as_str),
+    );
+    let latest_version = normalize_plugin_version(
+        obj.get("latestVersion").and_then(Value::as_str),
+    );
+    let release_url = sanitize_http_url(obj.get("releaseUrl").and_then(Value::as_str));
+    let can_update = caps.can_run
+        && obj
+            .get("canUpdate")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+    let error = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .map(sanitize_error)
+        .filter(|s| !s.is_empty());
+    let update_available = installed
+        && error.is_none()
+        && current_version
+            .as_deref()
+            .zip(latest_version.as_deref())
+            .is_some_and(|(cur, lat)| is_newer_version(cur, lat));
+
+    HarnessUpdateCheck {
+        id: id.to_string(),
+        name: name.to_string(),
+        installed,
+        current_version,
+        latest_version,
+        update_available,
+        can_update,
+        release_url,
+        error,
+    }
+}
+
+async fn check_plugin_harness(
+    id: &str,
+    name: &str,
+    launch: &AcpLaunch,
+) -> HarnessUpdateCheck {
+    match crate::acp::plugin_check_updates(launch).await {
+        Ok((caps, value)) => parse_plugin_update_check(id, name, caps, &value),
+        Err(err) => plugin_error_check(id, name, true, &err),
     }
 }
 
@@ -930,6 +1141,37 @@ async fn update_claude_with_options(
                     can_retry_without_timeout: None,
                 };
             }
+            if version_regressed(previous_version.as_deref(), new_version.as_deref()) {
+                let prev = previous_version.as_deref().unwrap_or("原版本");
+                let next = new_version.as_deref().unwrap_or("未知版本");
+                let msg = format!(
+                    "更新后 Claude Code 版本异常回退（{prev} → {next}），可能是依赖包未完整安装，请重试或手动重新安装"
+                );
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(msg),
+                    can_fallback_direct,
+                    can_retry_without_timeout: None,
+                };
+            }
+            if previous_version.is_some() && new_version.is_none() {
+                let prev = previous_version.as_deref().unwrap_or("原版本");
+                let msg = format!(
+                    "更新命令已结束，但无法读取 Claude Code 当前版本（原版本 {prev}），可能安装不完整，请重试或手动重新安装"
+                );
+                return HarnessUpdateResult {
+                    id: "claude".to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(msg),
+                    can_fallback_direct,
+                    can_retry_without_timeout: None,
+                };
+            }
             if expected_advance && !advanced {
                 let cur = new_version
                     .as_deref()
@@ -1035,6 +1277,7 @@ async fn update_claude_with_options(
 
 async fn update_codex(
     state: &AppState,
+    target_version: Option<&str>,
     no_timeout: bool,
     app: Option<&AppHandle>,
 ) -> HarnessUpdateResult {
@@ -1105,16 +1348,35 @@ async fn update_codex(
     let new_version = read_acp_version(&launch.bin, &launch.env).await;
     match final_outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: "codex".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
             emit_progress(app, "codex", "更新超时，正在检测更新源网络连通性…");
             let reachable = probe_codex_update_reachable(&launch.bin, &launch.env).await;
             build_timeout_result("codex", previous_version, new_version, elapsed, reachable, false)
         }
-        other => finish_update_result("codex", previous_version, new_version, other),
+        other => finish_update_result(
+            "codex",
+            "Codex",
+            previous_version,
+            new_version,
+            target_version,
+            other,
+        ),
     }
 }
 
 async fn update_antigravity(
     state: &AppState,
+    target_version: Option<&str>,
     no_timeout: bool,
     app: Option<&AppHandle>,
 ) -> HarnessUpdateResult {
@@ -1139,6 +1401,7 @@ async fn update_antigravity(
         &launch.env,
         &cwd,
         lock_path.as_deref(),
+        target_version,
         (!no_timeout).then_some(UPDATE_TIMEOUT),
         ANTIGRAVITY_LOCK_POLL_INTERVAL,
         app,
@@ -1159,6 +1422,50 @@ fn version_advanced(previous: Option<&str>, current: Option<&str>) -> bool {
         (Some(prev), Some(next)) => is_newer_version(prev, next),
         _ => false,
     }
+}
+
+fn version_regressed(previous: Option<&str>, current: Option<&str>) -> bool {
+    match (previous, current) {
+        (Some(prev), Some(next)) => is_newer_version(next, prev),
+        _ => false,
+    }
+}
+
+fn verify_post_update_version(
+    name: &str,
+    previous_version: Option<&str>,
+    new_version: Option<&str>,
+    target_version: Option<&str>,
+) -> Result<(), String> {
+    let normalized_target = target_version.and_then(normalize_version_display);
+    if version_regressed(previous_version, new_version) {
+        let prev = previous_version.unwrap_or("原版本");
+        let next = new_version.unwrap_or("未知版本");
+        return Err(format!(
+            "更新后 {name} 版本异常回退（{prev} → {next}），可能是依赖包未完整安装，请重试或手动重新安装"
+        ));
+    }
+    if previous_version.is_some() && new_version.is_none() {
+        let prev = previous_version.unwrap_or("原版本");
+        return Err(format!(
+            "更新命令已结束，但无法读取 {name} 当前版本（原版本 {prev}），可能安装不完整，请重试或手动重新安装"
+        ));
+    }
+    if let Some(target) = normalized_target.as_deref() {
+        if let Some(prev) = previous_version {
+            if is_newer_version(prev, target) && !version_advanced(Some(prev), new_version) {
+                let cur = new_version.unwrap_or(prev);
+                return Err(format!(
+                    "更新命令已结束，但 {name} 版本仍为 {cur}（目标 {target}），请检查网络后重试"
+                ));
+            }
+        } else if new_version.is_none() {
+            return Err(format!(
+                "更新命令已结束，但无法确认 {name} 已安装版本（目标 {target}），请重试"
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn output_indicates_update_in_progress(out: &Output) -> bool {
@@ -1226,6 +1533,7 @@ async fn run_antigravity_update_with_timing(
         env,
         cwd,
         lock_path,
+        None,
         total_timeout,
         poll_interval,
         None,
@@ -1238,6 +1546,7 @@ async fn run_antigravity_update_with_timing_and_progress(
     env: &HashMap<String, String>,
     cwd: &Path,
     lock_path: Option<&Path>,
+    target_version: Option<&str>,
     total_timeout: Option<Duration>,
     poll_interval: Duration,
     app: Option<&AppHandle>,
@@ -1374,6 +1683,22 @@ async fn run_antigravity_update_with_timing_and_progress(
                         can_retry_without_timeout: None,
                     };
                 }
+                if let Err(msg) = verify_post_update_version(
+                    "Google Antigravity",
+                    previous_version.as_deref(),
+                    new_version.as_deref(),
+                    target_version,
+                ) {
+                    return HarnessUpdateResult {
+                        id: "antigravity".to_string(),
+                        success: false,
+                        previous_version,
+                        new_version,
+                        message: Some(msg),
+                        can_fallback_direct: None,
+                        can_retry_without_timeout: None,
+                    };
+                }
                 return HarnessUpdateResult {
                     id: "antigravity".to_string(),
                     success: true,
@@ -1459,6 +1784,7 @@ async fn run_antigravity_update_with_timing_and_progress(
 
 async fn update_pi(
     state: &AppState,
+    target_version: Option<&str>,
     no_timeout: bool,
     app: Option<&AppHandle>,
 ) -> HarnessUpdateResult {
@@ -1502,16 +1828,35 @@ async fn update_pi(
     let new_version = read_acp_version(&version_bin, &launch.env).await;
     match outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: "pi".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
             emit_progress(app, "pi", "更新超时，正在检测更新源网络连通性…");
             let reachable = probe_pi_update_reachable(&launch.env).await;
             build_timeout_result("pi", previous_version, new_version, elapsed, reachable, false)
         }
-        other => finish_update_result("pi", previous_version, new_version, other),
+        other => finish_update_result(
+            "pi",
+            "Pi",
+            previous_version,
+            new_version,
+            target_version,
+            other,
+        ),
     }
 }
 
 async fn update_opencode(
     state: &AppState,
+    target_version: Option<&str>,
     no_timeout: bool,
     app: Option<&AppHandle>,
 ) -> HarnessUpdateResult {
@@ -1566,6 +1911,17 @@ async fn update_opencode(
     let new_version = read_acp_version(&launch.bin, &launch.env).await;
     match outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: "opencode".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
             emit_progress(app, "opencode", "更新超时，正在检测更新源网络连通性…");
             let reachable = probe_opencode_update_reachable(&launch.env).await;
             build_timeout_result(
@@ -1577,7 +1933,187 @@ async fn update_opencode(
                 false,
             )
         }
-        other => finish_update_result("opencode", previous_version, new_version, other),
+        other => finish_update_result(
+            "opencode",
+            "OpenCode",
+            previous_version,
+            new_version,
+            target_version,
+            other,
+        ),
+    }
+}
+
+async fn update_plugin(
+    state: &AppState,
+    id: &str,
+    target_version: Option<&str>,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
+    let Some(plugin_info) = crate::plugins::update_plugin(state, id) else {
+        return failed_update_result(id, None, "未找到该运行环境插件");
+    };
+    if !plugin_info.ready {
+        return failed_update_result(id, None, "请先在设置中启用该运行环境插件");
+    }
+    if !plugin_info.supports_updates {
+        return failed_update_result(id, None, "该插件未声明更新能力");
+    }
+    let launch = match acp_launch(state, id).await {
+        Ok(launch) => launch,
+        Err(err) => return failed_update_result(id, None, &err.message),
+    };
+    update_plugin_with_launch(
+        id,
+        &plugin_info.name,
+        &launch,
+        target_version,
+        (!no_timeout).then_some(UPDATE_TIMEOUT),
+        app,
+    )
+    .await
+}
+
+async fn update_plugin_with_launch(
+    id: &str,
+    name: &str,
+    launch: &AcpLaunch,
+    target_version: Option<&str>,
+    timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
+    let pre_check = check_plugin_harness(id, name, launch).await;
+    let previous_version = pre_check.current_version.clone();
+    let resolved_target = target_version
+        .and_then(normalize_version_display)
+        .or_else(|| pre_check.latest_version.clone());
+
+    if !pre_check.can_update && pre_check.error.is_none() {
+        return failed_update_result(
+            id,
+            previous_version,
+            "该插件仅支持更新检测，请前往发布页手动更新",
+        );
+    }
+
+    emit_progress(
+        app,
+        id,
+        if timeout.is_none() {
+            format!("正在不限超时更新 {name}…")
+        } else {
+            format!("正在更新 {name}…")
+        }
+        .as_str(),
+    );
+
+    let last_emit = Mutex::new(
+        Instant::now()
+            .checked_sub(PROGRESS_THROTTLE)
+            .unwrap_or_else(Instant::now),
+    );
+    let outcome = crate::acp::plugin_run_update(
+        launch,
+        resolved_target.as_deref(),
+        timeout,
+        |detail| maybe_emit_throttled(app, id, detail, &last_emit),
+    )
+    .await;
+
+    emit_progress(app, id, "正在校验安装版本…");
+    let post_check = check_plugin_harness(id, name, launch).await;
+    let new_version = post_check.current_version;
+
+    match outcome {
+        Ok(response) => {
+            if response.get("success").and_then(Value::as_bool) == Some(false) {
+                let message = response
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(sanitize_error)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{name} 更新失败"));
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(message),
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            if let Err(msg) = verify_post_update_version(
+                name,
+                previous_version.as_deref(),
+                new_version.as_deref(),
+                resolved_target.as_deref(),
+            ) {
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(msg),
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            HarnessUpdateResult {
+                id: id.to_string(),
+                success: true,
+                previous_version,
+                new_version,
+                message: None,
+                can_fallback_direct: None,
+                can_retry_without_timeout: None,
+            }
+        }
+        Err(crate::acp::PluginUpdateRunError::TimedOut(elapsed)) => {
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            HarnessUpdateResult {
+                id: id.to_string(),
+                success: false,
+                previous_version,
+                new_version,
+                message: Some(format!("{}，可选择不限超时下载", format_timeout_error(elapsed))),
+                can_fallback_direct: None,
+                can_retry_without_timeout: Some(true),
+            }
+        }
+        Err(crate::acp::PluginUpdateRunError::Failed(err)) => {
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            HarnessUpdateResult {
+                id: id.to_string(),
+                success: false,
+                previous_version,
+                new_version,
+                message: Some(sanitize_error(&err)),
+                can_fallback_direct: None,
+                can_retry_without_timeout: None,
+            }
+        }
     }
 }
 
@@ -1650,20 +2186,52 @@ async fn run_opencode_upgrade_with_fallback(
 
 fn finish_update_result(
     id: &str,
+    name: &str,
     previous_version: Option<String>,
     new_version: Option<String>,
+    target_version: Option<&str>,
     outcome: Result<Output, CommandRunError>,
 ) -> HarnessUpdateResult {
+    let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
     match outcome {
-        Ok(out) if out.status.success() => HarnessUpdateResult {
-            id: id.to_string(),
-            success: true,
-            previous_version,
-            new_version,
-            message: None,
-            can_fallback_direct: None,
-            can_retry_without_timeout: None,
-        },
+        Ok(out) if out.status.success() => {
+            if output_indicates_failure(&out) && !advanced {
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(extract_process_error(&out)),
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            if let Err(msg) = verify_post_update_version(
+                name,
+                previous_version.as_deref(),
+                new_version.as_deref(),
+                target_version,
+            ) {
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: false,
+                    previous_version,
+                    new_version,
+                    message: Some(msg),
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            HarnessUpdateResult {
+                id: id.to_string(),
+                success: true,
+                previous_version,
+                new_version,
+                message: None,
+                can_fallback_direct: None,
+                can_retry_without_timeout: None,
+            }
+        }
         Ok(out) => HarnessUpdateResult {
             id: id.to_string(),
             success: false,
@@ -1682,15 +2250,28 @@ fn finish_update_result(
             can_fallback_direct: None,
             can_retry_without_timeout: None,
         },
-        Err(CommandRunError::Failed(err)) => HarnessUpdateResult {
-            id: id.to_string(),
-            success: false,
-            previous_version,
-            new_version,
-            message: Some(sanitize_error(&err)),
-            can_fallback_direct: None,
-            can_retry_without_timeout: None,
-        },
+        Err(CommandRunError::Failed(err)) => {
+            if advanced {
+                return HarnessUpdateResult {
+                    id: id.to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            HarnessUpdateResult {
+                id: id.to_string(),
+                success: false,
+                previous_version,
+                new_version,
+                message: Some(sanitize_error(&err)),
+                can_fallback_direct: None,
+                can_retry_without_timeout: None,
+            }
+        }
     }
 }
 
@@ -2131,6 +2712,99 @@ async fn changelog_github_latest(
             version: target,
             notes: None,
             release_url: meta.release_url.to_string(),
+            error: Some(sanitize_error(&err)),
+        },
+    }
+}
+
+fn parse_plugin_changelog(
+    id: &str,
+    target: Option<String>,
+    value: Option<Value>,
+) -> HarnessChangelog {
+    let Some(val) = value else {
+        return HarnessChangelog {
+            id: id.to_string(),
+            version: target,
+            notes: None,
+            release_url: String::new(),
+            error: None,
+        };
+    };
+    let Some(obj) = val.as_object() else {
+        return HarnessChangelog {
+            id: id.to_string(),
+            version: target,
+            notes: None,
+            release_url: String::new(),
+            error: Some("插件返回的更新说明格式无效".to_string()),
+        };
+    };
+    let version = normalize_plugin_version(obj.get("version").and_then(Value::as_str)).or(target);
+    let notes = obj
+        .get("notes")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| truncate_markdown(s, MAX_CHANGELOG_CHARS));
+    let release_url = sanitize_http_url(obj.get("releaseUrl").and_then(Value::as_str));
+    let error = obj
+        .get("error")
+        .and_then(Value::as_str)
+        .map(sanitize_error)
+        .filter(|s| !s.is_empty());
+
+    HarnessChangelog {
+        id: id.to_string(),
+        version,
+        notes,
+        release_url,
+        error,
+    }
+}
+
+async fn changelog_plugin(
+    state: &AppState,
+    id: &str,
+    target: Option<String>,
+) -> HarnessChangelog {
+    let Some(plugin_info) = crate::plugins::update_plugin(state, id) else {
+        return HarnessChangelog {
+            id: id.to_string(),
+            version: target,
+            notes: None,
+            release_url: String::new(),
+            error: Some("未找到该运行环境插件".to_string()),
+        };
+    };
+    if !plugin_info.ready || !plugin_info.supports_updates {
+        return HarnessChangelog {
+            id: id.to_string(),
+            version: target,
+            notes: None,
+            release_url: String::new(),
+            error: Some("该插件未启用更新检测能力".to_string()),
+        };
+    }
+    let launch = match acp_launch(state, id).await {
+        Ok(launch) => launch,
+        Err(err) => {
+            return HarnessChangelog {
+                id: id.to_string(),
+                version: target,
+                notes: None,
+                release_url: String::new(),
+                error: Some(sanitize_error(&err.message)),
+            };
+        }
+    };
+    match crate::acp::plugin_changelog(&launch, target.as_deref()).await {
+        Ok(val) => parse_plugin_changelog(id, target, val),
+        Err(err) => HarnessChangelog {
+            id: id.to_string(),
+            version: target,
+            notes: None,
+            release_url: String::new(),
             error: Some(sanitize_error(&err)),
         },
     }
@@ -2835,6 +3509,7 @@ mod tests {
             current_version: Some("2.1.346".into()),
             latest_version: Some("2.1.348".into()),
             update_available: true,
+            can_update: true,
             release_url: CLAUDE_RELEASE_URL.into(),
             error: None,
         };
@@ -2842,6 +3517,7 @@ mod tests {
         assert_eq!(v["currentVersion"], "2.1.346");
         assert_eq!(v["latestVersion"], "2.1.348");
         assert_eq!(v["updateAvailable"], true);
+        assert_eq!(v["canUpdate"], true);
         assert_eq!(v["releaseUrl"], CLAUDE_RELEASE_URL);
 
         let res = HarnessUpdateResult {
@@ -2960,24 +3636,306 @@ mod tests {
 
     #[test]
     fn resolves_and_validates_target_harnesses_preserving_order() {
-        let default_list = resolve_target_harnesses(None).unwrap();
-        let default_ids: Vec<&str> = default_list.iter().map(|m| m.id).collect();
+        let dir = std::env::temp_dir().join(format!(
+            "helm-update-targets-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_dir = dir.join("state");
+        let state = AppState {
+            claude_mode_path: state_dir.join("claude-mode.json"),
+            claude_mode: tokio::sync::RwLock::new(Some(false)),
+            claude_mode_changed: tokio::sync::Notify::new(),
+            guard: crate::guard::GuardClient::with_endpoint(
+                dir.join("missing.token"),
+                "http://127.0.0.1:1".into(),
+            ),
+            sessions: crate::session::SessionManager::new(std::sync::Arc::new(|_, _| {})),
+            acp: crate::acp::AcpManager::new(std::sync::Arc::new(|_, _| {})),
+            router: crate::router::Hub::new(
+                state_dir.join("router-workspaces.json"),
+                std::sync::Arc::new(|_| Ok(())),
+            ),
+            status: Mutex::new(None),
+            login_path: tokio::sync::OnceCell::new(),
+            login_env: tokio::sync::OnceCell::new(),
+            base_env: HashMap::new(),
+            projects_root: dir.join("projects"),
+            provider: crate::provider::ProviderStore::new(
+                dir.join("settings.json"),
+                state_dir.join("provider"),
+            ),
+            provider_lock: tokio::sync::Mutex::new(()),
+            updating_harnesses: Mutex::new(HashSet::new()),
+        };
+
+        let target_id = |target: &TargetHarness| match target {
+            TargetHarness::Builtin(meta) => meta.id.to_string(),
+            TargetHarness::Plugin { id, .. } => id.clone(),
+        };
+
+        let default_list = resolve_target_harnesses(&state, None).unwrap();
+        let default_ids: Vec<String> = default_list.iter().map(target_id).collect();
         assert_eq!(
             default_ids,
             vec!["claude", "codex", "antigravity", "pi", "opencode"]
         );
 
-        let custom = resolve_target_harnesses(Some(vec![
-            "opencode".into(),
-            "claude".into(),
-            "opencode".into(),
-        ]))
+        let custom = resolve_target_harnesses(
+            &state,
+            Some(vec![
+                "opencode".into(),
+                "plugin.demo".into(),
+                "claude".into(),
+                "opencode".into(),
+                "plugin.demo".into(),
+            ]),
+        )
         .unwrap();
-        let custom_ids: Vec<&str> = custom.iter().map(|m| m.id).collect();
-        assert_eq!(custom_ids, vec!["opencode", "claude"]);
+        let custom_ids: Vec<String> = custom.iter().map(target_id).collect();
+        assert_eq!(custom_ids, vec!["opencode", "plugin.demo", "claude"]);
 
-        let unknown = resolve_target_harnesses(Some(vec!["unknown".into()]));
+        let unknown = resolve_target_harnesses(&state, Some(vec!["unknown".into()]));
         assert_eq!(unknown.err().unwrap().code, "bad_request");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_update_result_rejects_regression_unadvanced_target_missing_version_and_output_error() {
+        #[cfg(unix)]
+        fn ok_output(stdout: &str, stderr: &str) -> Output {
+            use std::os::unix::process::ExitStatusExt;
+            Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: stdout.as_bytes().to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            // Regression (0.178.0 -> 0.159.2) MUST fail even on exit code 0!
+            let regressed = finish_update_result(
+                "codex",
+                "Codex",
+                Some("0.178.0".into()),
+                Some("0.159.2".into()),
+                Some("0.179.0"),
+                Ok(ok_output("updated", "")),
+            );
+            assert!(!regressed.success);
+            assert!(regressed.message.as_deref().unwrap().contains("版本异常回退"));
+            assert!(regressed.message.as_deref().unwrap().contains("0.178.0 → 0.159.2"));
+
+            // Unchanged when a newer target was expected MUST fail!
+            let unchanged = finish_update_result(
+                "codex",
+                "Codex",
+                Some("0.178.0".into()),
+                Some("0.178.0".into()),
+                Some("0.179.0"),
+                Ok(ok_output("up to date", "")),
+            );
+            assert!(!unchanged.success);
+            assert!(unchanged.message.as_deref().unwrap().contains("版本仍为 0.178.0"));
+            assert!(unchanged.message.as_deref().unwrap().contains("0.179.0"));
+
+            // Binary broken / unreadable version after update MUST fail!
+            let missing_new = finish_update_result(
+                "codex",
+                "Codex",
+                Some("0.178.0".into()),
+                None,
+                Some("0.179.0"),
+                Ok(ok_output("", "")),
+            );
+            assert!(!missing_new.success);
+            assert!(missing_new.message.as_deref().unwrap().contains("无法读取 Codex 当前版本"));
+
+            // Error text in output without advancing MUST fail!
+            let err_output = finish_update_result(
+                "pi",
+                "Pi",
+                Some("1.0.0".into()),
+                Some("1.0.0".into()),
+                None,
+                Ok(ok_output("", "Error: permission denied")),
+            );
+            assert!(!err_output.success);
+
+            // Real upgrade succeeds!
+            let upgraded = finish_update_result(
+                "codex",
+                "Codex",
+                Some("0.178.0".into()),
+                Some("0.179.0".into()),
+                Some("0.179.0"),
+                Ok(ok_output("changed 1 package", "")),
+            );
+            assert!(upgraded.success);
+            assert_eq!(upgraded.new_version.as_deref(), Some("0.179.0"));
+        }
+    }
+
+    #[test]
+    fn parse_plugin_update_check_sanitizes_urls_and_computes_update_available() {
+        let caps_check_only = crate::acp::PluginUpdateCaps {
+            supported: true,
+            can_run: false,
+            can_changelog: false,
+        };
+        let check = parse_plugin_update_check(
+            "plugin.demo",
+            "Demo CLI",
+            caps_check_only,
+            &serde_json::json!({
+                "currentVersion": "v1.2.0",
+                "latestVersion": "1.3.0",
+                "releaseUrl": "javascript:alert(1)",
+                "canUpdate": true
+            }),
+        );
+        assert!(check.installed);
+        assert_eq!(check.current_version.as_deref(), Some("1.2.0"));
+        assert_eq!(check.latest_version.as_deref(), Some("1.3.0"));
+        assert!(check.update_available);
+        // Handshake did not advertise `run: true`, so `canUpdate` stays false.
+        assert!(!check.can_update);
+        // Non-http(s) URL must be stripped.
+        assert_eq!(check.release_url, "");
+
+        let caps_full = crate::acp::PluginUpdateCaps {
+            supported: true,
+            can_run: true,
+            can_changelog: true,
+        };
+        let check_full = parse_plugin_update_check(
+            "plugin.demo",
+            "Demo CLI",
+            caps_full,
+            &serde_json::json!({
+                "currentVersion": "1.3.0",
+                "latestVersion": "1.2.0",
+                "releaseUrl": "https://example.com/releases/v1.3.0"
+            }),
+        );
+        assert!(!check_full.update_available);
+        assert!(check_full.can_update);
+        assert_eq!(check_full.release_url, "https://example.com/releases/v1.3.0");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_updates_rpc_handles_check_run_regression_and_changelog() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "helm-plugin-updates-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let version_file = dir.join("version.txt");
+        let mode_file = dir.join("mode.txt");
+        let adapter = dir.join("adapter.sh");
+
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":1,"agentCapabilities":{{"_meta":{{"helm":{{"updates":{{"check":true,"run":true,"changelog":true}}}}}}}}}}}}'
+      ;;
+    *'"method":"_helm/updates/check"'*)
+      ver=$(cat "{}")
+      printf '%s\n' "{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"installed\":true,\"currentVersion\":\"$ver\",\"latestVersion\":\"2.0.0\",\"releaseUrl\":\"https://example.com/releases\"}}}}"
+      ;;
+    *'"method":"_helm/updates/run"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","method":"_helm/updates/progress","params":{{"detail":"Downloading 2.0.0..."}}}}'
+      mode=$(cat "{}")
+      if [ "$mode" = "upgrade" ]; then
+        printf '2.0.0' > "{}"
+      elif [ "$mode" = "regress" ]; then
+        printf '0.9.0' > "{}"
+      fi
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"success":true}}}}'
+      ;;
+    *'"method":"_helm/updates/changelog"'*)
+      printf '%s\n' '{{"jsonrpc":"2.0","id":2,"result":{{"version":"2.0.0","notes":"- Added plugin updates","releaseUrl":"https://example.com/releases/v2.0.0"}}}}'
+      ;;
+  esac
+done
+"#,
+            version_file.display(),
+            mode_file.display(),
+            version_file.display(),
+            version_file.display()
+        );
+        std::fs::write(&adapter, script).unwrap();
+        let mut perms = std::fs::metadata(&adapter).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&adapter, perms).unwrap();
+
+        let launch = AcpLaunch {
+            bin: adapter,
+            args: Vec::new(),
+            env: HashMap::from([
+                ("PATH".into(), "/usr/bin:/bin".into()),
+                ("HELM_HARNESS_PLUGIN_ID".into(), "plugin.demo".into()),
+                ("HELM_PLUGIN_ROOT".into(), dir.to_string_lossy().into_owned()),
+                ("HELM_PLUGIN_CAPABILITIES".into(), r#"["updates"]"#.into()),
+            ]),
+        };
+
+        std::fs::write(&version_file, "1.0.0").unwrap();
+        let check = check_plugin_harness("plugin.demo", "Demo CLI", &launch).await;
+        assert!(check.installed);
+        assert!(check.update_available);
+        assert!(check.can_update);
+        assert_eq!(check.current_version.as_deref(), Some("1.0.0"));
+        assert_eq!(check.latest_version.as_deref(), Some("2.0.0"));
+
+        // Regression must fail even when plugin reports success: true!
+        std::fs::write(&mode_file, "regress").unwrap();
+        let regressed = update_plugin_with_launch(
+            "plugin.demo",
+            "Demo CLI",
+            &launch,
+            Some("2.0.0"),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .await;
+        assert!(!regressed.success);
+        assert_eq!(regressed.previous_version.as_deref(), Some("1.0.0"));
+        assert_eq!(regressed.new_version.as_deref(), Some("0.9.0"));
+        assert!(regressed.message.as_deref().unwrap().contains("版本异常回退"));
+
+        // Real upgrade succeeds and updates version!
+        std::fs::write(&version_file, "1.0.0").unwrap();
+        std::fs::write(&mode_file, "upgrade").unwrap();
+        let upgraded = update_plugin_with_launch(
+            "plugin.demo",
+            "Demo CLI",
+            &launch,
+            Some("2.0.0"),
+            Some(Duration::from_secs(10)),
+            None,
+        )
+        .await;
+        assert!(upgraded.success, "expected upgrade success: {:?}", upgraded);
+        assert_eq!(upgraded.previous_version.as_deref(), Some("1.0.0"));
+        assert_eq!(upgraded.new_version.as_deref(), Some("2.0.0"));
+
+        let changelog = crate::acp::plugin_changelog(&launch, Some("2.0.0"))
+            .await
+            .unwrap();
+        let parsed = parse_plugin_changelog("plugin.demo", Some("2.0.0".into()), changelog);
+        assert_eq!(parsed.version.as_deref(), Some("2.0.0"));
+        assert_eq!(parsed.notes.as_deref(), Some("- Added plugin updates"));
+        assert_eq!(parsed.release_url, "https://example.com/releases/v2.0.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

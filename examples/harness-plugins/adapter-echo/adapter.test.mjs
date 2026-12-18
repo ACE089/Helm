@@ -267,3 +267,86 @@ serve({
   assert.deepEqual(plainDone.result, { stopReason: "end_turn" });
   assert.equal((await plain("_helm/usage/history", {})).error.code, -32601);
 });
+
+test("sdk exposes updates check, optional run with progress, and optional changelog", { timeout: 5000 }, async (t) => {
+  const sdkUrl = new URL("sdk.mjs", import.meta.url).href;
+  const cwd = await mkdtemp(join(tmpdir(), "helm-updates-sdk-test-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+
+  async function spawnAdapter(options) {
+    const scriptPath = join(cwd, `updates-${Math.random().toString(16).slice(2)}.mjs`);
+    await writeFile(scriptPath, `
+import { serve } from ${JSON.stringify(sdkUrl)};
+serve({
+  agentInfo: { name: "updates-sdk-test", version: "1.0.0" },
+  async onPrompt() {},
+  ${options}
+});
+`, "utf8");
+    const child = spawn(process.execPath, [scriptPath], { cwd, stdio: ["pipe", "pipe", "inherit"] });
+    const closed = once(child, "close");
+    t.after(async () => { child.stdin.end(); await closed; });
+    const pending = new Map();
+    const notifications = [];
+    let id = 0;
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      const message = JSON.parse(line);
+      if (message.method && message.id === undefined) {
+        notifications.push(message);
+        return;
+      }
+      pending.get(message.id)?.(message);
+      pending.delete(message.id);
+    });
+    const request = (method, params) => new Promise((resolve) => {
+      id += 1;
+      pending.set(id, resolve);
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params, id })}\n`);
+    });
+    return { request, notifications };
+  }
+
+  const checkOnly = await spawnAdapter(`
+  updates: {
+    async onCheck() {
+      return { currentVersion: "1.0.0", latestVersion: "1.2.0", releaseUrl: "https://example.com/releases" };
+    },
+  },`);
+  const checkOnlyHello = await checkOnly.request("initialize", { protocolVersion: 1 });
+  assert.deepEqual(checkOnlyHello.result.agentCapabilities._meta.helm.updates, {
+    check: true,
+    run: false,
+    changelog: false,
+  });
+  const checked = await checkOnly.request("_helm/updates/check", {});
+  assert.equal(checked.result.latestVersion, "1.2.0");
+  assert.equal((await checkOnly.request("_helm/updates/run", {})).error.code, -32601);
+  assert.equal((await checkOnly.request("_helm/updates/changelog", {})).error.code, -32601);
+
+  const full = await spawnAdapter(`
+  updates: {
+    async onCheck() {
+      return { currentVersion: "1.0.0", latestVersion: "2.0.0", releaseUrl: "https://example.com/releases" };
+    },
+    async onRun({ targetVersion, noTimeout, emitProgress }) {
+      emitProgress("Installing " + targetVersion + (noTimeout ? " (no timeout)" : ""));
+      return { success: true };
+    },
+    async onChangelog({ targetVersion }) {
+      return { version: targetVersion, notes: "- Improved speed", releaseUrl: "https://example.com/v2" };
+    },
+  },`);
+  const fullHello = await full.request("initialize", { protocolVersion: 1 });
+  assert.deepEqual(fullHello.result.agentCapabilities._meta.helm.updates, {
+    check: true,
+    run: true,
+    changelog: true,
+  });
+  const ran = await full.request("_helm/updates/run", { targetVersion: "2.0.0", noTimeout: true });
+  assert.deepEqual(ran.result, { success: true });
+  assert.deepEqual(full.notifications, [
+    { jsonrpc: "2.0", method: "_helm/updates/progress", params: { detail: "Installing 2.0.0 (no timeout)" } },
+  ]);
+  const log = await full.request("_helm/updates/changelog", { targetVersion: "2.0.0" });
+  assert.equal(log.result.notes, "- Improved speed");
+});

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { createChatState, reduceChat } from "./reducer";
 import { replayAcpUpdates } from "./acp-reducer";
 import {
+  computeSubagentDurationMs,
   extractChildSessionId,
   formatSubagentDuration,
   formatSubagentModelEffort,
@@ -690,5 +691,77 @@ describe("turn-groups and UI SSR rendering", () => {
     expect(detailHtml).toContain("GPT-6.2 Sol · 高");
     expect(detailHtml).toContain("用时 2m 3s");
     expect(detailHtml).toContain("All checks green.");
+  });
+
+  it("computes live elapsed duration while running and preserves multi-turn accuracy", () => {
+    // First turn running: advances live from createdAtMs even when updatedAtMs is <1s after createdAtMs.
+    const singleRunning = computeSubagentDurationMs({
+      isRunning: true,
+      nowMs: 1_036_400,
+      record: {
+        createdAtMs: 1_000_000,
+        updatedAtMs: 1_000_300,
+        events: [{ id: "e1", kind: "started", timestampMs: 1_000_000 }],
+      },
+    });
+    expect(singleRunning).toBe(36_400);
+    expect(formatSubagentDuration(singleRunning)).toBe("36s");
+
+    // Multi-turn running with activeStartedAtMs excludes idle wait time between turns.
+    const multiRunning = computeSubagentDurationMs({
+      isRunning: true,
+      nowMs: 1_205_000,
+      loadedDurationMs: 20_000,
+      activeStartedAtMs: 1_200_000,
+      record: {
+        createdAtMs: 1_000_000,
+        updatedAtMs: 1_020_000,
+        events: [{ id: "e1", kind: "started", timestampMs: 1_000_000 }],
+      },
+    });
+    expect(multiRunning).toBe(25_000);
+
+    // Multi-turn running without activeStartedAtMs falls back to latest interacted event, not initial started.
+    const multiInteracted = computeSubagentDurationMs({
+      isRunning: true,
+      nowMs: 1_208_000,
+      loadedDurationMs: 20_000,
+      record: {
+        createdAtMs: 1_000_000,
+        updatedAtMs: 1_200_000,
+        events: [
+          { id: "e1", kind: "started", timestampMs: 1_000_000 },
+          { id: "e2", kind: "interacted", timestampMs: 1_200_000 },
+        ],
+      },
+    });
+    expect(multiInteracted).toBe(28_000);
+
+    // When completed turns exist without activeStartedAtMs or interacted event, never double-count initial started.
+    const multiNoActiveStart = computeSubagentDurationMs({
+      isRunning: true,
+      nowMs: 1_208_000,
+      loadedDurationMs: 20_000,
+      record: {
+        createdAtMs: 1_000_000,
+        updatedAtMs: 1_020_000,
+        events: [{ id: "e1", kind: "started", timestampMs: 1_000_000 }],
+      },
+    });
+    expect(multiNoActiveStart).toBe(20_000);
+
+    // Waiting or completed subagents stay static and do not advance with nowMs.
+    const waitingDuration = computeSubagentDurationMs({
+      isRunning: false,
+      nowMs: 1_500_000,
+      loadedDurationMs: 20_000,
+      activeStartedAtMs: 1_200_000,
+      record: {
+        createdAtMs: 1_000_000,
+        updatedAtMs: 1_020_000,
+        events: [{ id: "e1", kind: "started", timestampMs: 1_000_000 }],
+      },
+    });
+    expect(waitingDuration).toBe(20_000);
   });
 });

@@ -622,6 +622,7 @@ pub fn load(root: &Path, parent: &str, child: &str) -> Option<LoadedSubagentSess
         effort: None,
         status: Some(summary.status),
         duration_ms: None,
+        active_started_at_ms: None,
         updates: transcript_updates(&log),
         claude_lines: Vec::new(),
     })

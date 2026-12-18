@@ -1559,6 +1559,186 @@ pub async fn plugin_quota(launch: &AcpLaunch) -> Result<Value, String> {
     .map_err(|_| "插件额度查询超时".to_string())?
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PluginUpdateCaps {
+    pub supported: bool,
+    pub can_run: bool,
+    pub can_changelog: bool,
+}
+
+pub fn parse_plugin_update_caps(init: &Value) -> PluginUpdateCaps {
+    let cap = &init["agentCapabilities"]["_meta"]["helm"]["updates"];
+    if cap.as_bool() == Some(true) {
+        return PluginUpdateCaps {
+            supported: true,
+            can_run: false,
+            can_changelog: false,
+        };
+    }
+    if cap.is_object() && cap["check"].as_bool() != Some(false) {
+        return PluginUpdateCaps {
+            supported: true,
+            can_run: cap["run"].as_bool().unwrap_or(false),
+            can_changelog: cap["changelog"].as_bool().unwrap_or(false),
+        };
+    }
+    PluginUpdateCaps {
+        supported: false,
+        can_run: false,
+        can_changelog: false,
+    }
+}
+
+#[derive(Debug)]
+pub enum PluginUpdateRunError {
+    TimedOut(Duration),
+    Failed(String),
+}
+
+/// Checks for updates via a plugin's `_helm/updates/check` in an isolated utility process.
+pub async fn plugin_check_updates(launch: &AcpLaunch) -> Result<(PluginUpdateCaps, Value), String> {
+    if !external_plugin(launch) || !plugin_declares(launch, "updates") {
+        return Err("插件未启用更新检测".into());
+    }
+    let root = launch.env.get("HELM_PLUGIN_ROOT").ok_or("插件目录不可用")?;
+    tokio::time::timeout(PLUGIN_START_TIMEOUT, async {
+        let mut rpc = UtilityAcp::spawn(launch, Path::new(root)).map_err(|_| "无法启动插件")?;
+        let init = rpc.initialize().await.map_err(|_| "插件握手失败")?;
+        let caps = parse_plugin_update_caps(&init);
+        if !caps.supported {
+            rpc.stop().await;
+            return Err("插件未提供更新检测".to_string());
+        }
+        let response = rpc
+            .request_raw(2, "_helm/updates/check", json!({}), |_| {})
+            .await;
+        rpc.stop().await;
+        match response {
+            Ok(value) => Ok((caps, value)),
+            Err(err) if err.code == Some(-32601) => Err("插件未实现更新检测接口".to_string()),
+            Err(err) => Err(if err.message.trim().is_empty() {
+                "插件更新检测失败".to_string()
+            } else {
+                err.message
+            }),
+        }
+    })
+    .await
+    .map_err(|_| "插件更新检测超时".to_string())?
+}
+
+/// Runs an update via a plugin's `_helm/updates/run` in an isolated utility process, forwarding
+/// `_helm/updates/progress` notifications to `on_progress`.
+pub async fn plugin_run_update(
+    launch: &AcpLaunch,
+    target_version: Option<&str>,
+    timeout: Option<Duration>,
+    mut on_progress: impl FnMut(&str),
+) -> Result<Value, PluginUpdateRunError> {
+    if !external_plugin(launch) || !plugin_declares(launch, "updates") {
+        return Err(PluginUpdateRunError::Failed("插件未启用更新能力".into()));
+    }
+    let root = launch
+        .env
+        .get("HELM_PLUGIN_ROOT")
+        .ok_or_else(|| PluginUpdateRunError::Failed("插件目录不可用".into()))?;
+    let mut rpc = UtilityAcp::spawn(launch, Path::new(root))
+        .map_err(|_| PluginUpdateRunError::Failed("无法启动插件".into()))?;
+    let init = match tokio::time::timeout(PLUGIN_START_TIMEOUT, rpc.initialize()).await {
+        Ok(Ok(init)) => init,
+        Ok(Err(_)) => {
+            rpc.stop().await;
+            return Err(PluginUpdateRunError::Failed("插件握手失败".into()));
+        }
+        Err(_) => {
+            rpc.stop().await;
+            return Err(PluginUpdateRunError::Failed("插件握手超时".into()));
+        }
+    };
+    let caps = parse_plugin_update_caps(&init);
+    if !caps.supported || !caps.can_run {
+        rpc.stop().await;
+        return Err(PluginUpdateRunError::Failed(
+            "该插件仅支持更新检测，请前往发布页手动更新".into(),
+        ));
+    }
+
+    let mut params = serde_json::Map::new();
+    if let Some(target) = target_version {
+        params.insert("targetVersion".into(), json!(target));
+    }
+    params.insert("noTimeout".into(), json!(timeout.is_none()));
+
+    let call = rpc.request_raw(2, "_helm/updates/run", Value::Object(params), |message| {
+        if message["method"].as_str() == Some("_helm/updates/progress") {
+            if let Some(detail) = message["params"]["detail"].as_str() {
+                on_progress(detail);
+            }
+        }
+    });
+
+    let outcome = match timeout {
+        Some(limit) => match tokio::time::timeout(limit, call).await {
+            Ok(res) => Ok(res),
+            Err(_) => Err(limit),
+        },
+        None => Ok(call.await),
+    };
+    rpc.stop().await;
+
+    match outcome {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) if err.code == Some(-32601) => Err(PluginUpdateRunError::Failed(
+            "该插件未实现自动更新接口，请前往发布页手动更新".into(),
+        )),
+        Ok(Err(err)) => Err(PluginUpdateRunError::Failed(if err.message.trim().is_empty() {
+            "插件更新失败".into()
+        } else {
+            err.message
+        })),
+        Err(limit) => Err(PluginUpdateRunError::TimedOut(limit)),
+    }
+}
+
+/// Fetches changelog notes via a plugin's optional `_helm/updates/changelog`.
+pub async fn plugin_changelog(
+    launch: &AcpLaunch,
+    target_version: Option<&str>,
+) -> Result<Option<Value>, String> {
+    if !external_plugin(launch) || !plugin_declares(launch, "updates") {
+        return Err("插件未启用更新检测".into());
+    }
+    let root = launch.env.get("HELM_PLUGIN_ROOT").ok_or("插件目录不可用")?;
+    tokio::time::timeout(PLUGIN_START_TIMEOUT, async {
+        let mut rpc = UtilityAcp::spawn(launch, Path::new(root)).map_err(|_| "无法启动插件")?;
+        let init = rpc.initialize().await.map_err(|_| "插件握手失败")?;
+        let caps = parse_plugin_update_caps(&init);
+        if !caps.supported || !caps.can_changelog {
+            rpc.stop().await;
+            return Ok(None);
+        }
+        let mut params = serde_json::Map::new();
+        if let Some(target) = target_version {
+            params.insert("targetVersion".into(), json!(target));
+        }
+        let response = rpc
+            .request_raw(2, "_helm/updates/changelog", Value::Object(params), |_| {})
+            .await;
+        rpc.stop().await;
+        match response {
+            Ok(value) => Ok(Some(value)),
+            Err(err) if err.code == Some(-32601) => Ok(None),
+            Err(err) => Err(if err.message.trim().is_empty() {
+                "获取插件更新说明失败".to_string()
+            } else {
+                err.message
+            }),
+        }
+    })
+    .await
+    .map_err(|_| "获取插件更新说明超时".to_string())?
+}
+
 pub(crate) async fn list_plugin_subagents(
     launch: &AcpLaunch,
     cwd: &Path,
@@ -1729,6 +1909,7 @@ pub(crate) async fn load_subagent_replay(
             effort: None,
             status: None,
             duration_ms: None,
+            active_started_at_ms: None,
             updates,
             claude_lines: Vec::new(),
         })

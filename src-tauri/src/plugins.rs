@@ -21,7 +21,7 @@ use crate::atomic_file::write_file_atomic;
 use crate::commands::AppState;
 use crate::harness::{self, AcpLaunch};
 
-pub(crate) const API_VERSION: Version = Version::new(1, 5, 0);
+pub(crate) const API_VERSION: Version = Version::new(1, 6, 0);
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 static CHANGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -169,6 +169,10 @@ impl Manifest {
         if self.capabilities.iter().any(|cap| cap == "chat.questions")
             && Version::parse(&self.api_version).map_or(true, |version| version < Version::new(1, 4, 0)) {
             return Err(Problem::error("chat.questions 需要 Harness API 1.4.0"));
+        }
+        if self.capabilities.iter().any(|cap| cap == "updates")
+            && Version::parse(&self.api_version).map_or(true, |version| version < Version::new(1, 6, 0)) {
+            return Err(Problem::error("updates 需要 Harness API 1.6.0"));
         }
         if !is_plugin(&self.id) {
             return Err(Problem::error(
@@ -656,6 +660,11 @@ fn supports(capability: &str, initialize: &Value, declared: &[String]) -> bool {
         "chat.usage" => caps["_meta"]["helm"]["turnUsage"] == true,
         "usage.history" => caps["_meta"]["helm"]["usageHistory"] == true,
         "quota" => caps["_meta"]["helm"]["quota"] == true,
+        "updates" => {
+            let value = &caps["_meta"]["helm"]["updates"];
+            value.as_bool() == Some(true)
+                || (value.is_object() && value["check"].as_bool() != Some(false))
+        }
         _ => true,
     }
 }
@@ -876,6 +885,48 @@ async fn checked_out_commit(root: &Path) -> Result<String, String> {
         return Err("无法确认插件 Git 版本".to_owned());
     }
     Ok(hash.to_owned())
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdatePluginInfo {
+    pub id: String,
+    pub name: String,
+    pub ready: bool,
+    pub supports_updates: bool,
+}
+
+impl From<PluginInfo> for UpdatePluginInfo {
+    fn from(info: PluginInfo) -> Self {
+        let ready = info.enabled && info.status == Status::Ready;
+        let supports_updates = info.capabilities.iter().any(|cap| cap == "updates");
+        Self {
+            id: info.id,
+            name: info.name,
+            ready,
+            supports_updates,
+        }
+    }
+}
+
+pub fn update_plugins(state: &AppState) -> Vec<UpdatePluginInfo> {
+    Registry::new(state)
+        .list()
+        .unwrap_or_default()
+        .into_iter()
+        .map(UpdatePluginInfo::from)
+        .filter(|info| info.ready && info.supports_updates)
+        .collect()
+}
+
+pub fn update_plugin(state: &AppState, id: &str) -> Option<UpdatePluginInfo> {
+    if !is_plugin(id) {
+        return None;
+    }
+    let registry = Registry::new(state);
+    if !registry.path(id).exists() {
+        return None;
+    }
+    Some(UpdatePluginInfo::from(registry.info(id)))
 }
 
 pub fn launch(
@@ -1290,9 +1341,46 @@ mod tests {
         fixture.registry.probe("plugin.subagents", HashMap::new()).await;
         assert_eq!(fixture.registry.info("plugin.subagents").capabilities, ["chat.compact"]);
 
-        manifest["apiVersion"] = json!("1.6.0");
+        manifest["apiVersion"] = json!("1.7.0");
         write_manifest(&root, &manifest);
         assert_eq!(fixture.registry.info("plugin.subagents").status, Status::Incompatible);
+    }
+
+    #[test]
+    fn updates_capability_requires_api_1_6_and_accepts_bool_or_object_handshake() {
+        let fixture = Fixture::new();
+        let root = fixture.plugin_root("updates", "plugin.updates");
+        let mut manifest = read_manifest_json(&root);
+        manifest["capabilities"] = json!(["updates"]);
+        manifest["apiVersion"] = json!("1.5.0");
+        write_manifest(&root, &manifest);
+        assert!(Manifest::read(&root).is_err());
+
+        manifest["apiVersion"] = json!("1.6.0");
+        write_manifest(&root, &manifest);
+        assert!(Manifest::read(&root).is_ok());
+
+        let declared = vec!["updates".to_string()];
+        assert!(supports(
+            "updates",
+            &json!({"agentCapabilities":{"_meta":{"helm":{"updates":true}}}}),
+            &declared,
+        ));
+        assert!(supports(
+            "updates",
+            &json!({"agentCapabilities":{"_meta":{"helm":{"updates":{"check":true,"run":true}}}}}),
+            &declared,
+        ));
+        assert!(!supports(
+            "updates",
+            &json!({"agentCapabilities":{"_meta":{"helm":{"updates":{"check":false}}}}}),
+            &declared,
+        ));
+        assert!(!supports(
+            "updates",
+            &json!({"agentCapabilities":{}}),
+            &declared,
+        ));
     }
 
     #[test]

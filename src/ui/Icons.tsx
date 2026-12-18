@@ -365,6 +365,24 @@ export function IconChevronDown(props: IconProps) {
   );
 }
 
+export function IconChevronsUpDown(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m7 15 5 5 5-5" />
+      <path d="m7 9 5-5 5 5" />
+    </Svg>
+  );
+}
+
+export function IconChevronsDownUp(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m7 20 5-5 5 5" />
+      <path d="m7 4 5 5 5-5" />
+    </Svg>
+  );
+}
+
 export function IconSidebar(props: IconProps) {
   return (
     <Svg {...props}>

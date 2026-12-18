@@ -12,7 +12,7 @@ import { formatTokenSetting } from "../provider/context-window";
 import { HarnessIcon } from "./Icons";
 import { HarnessPlugins } from "./HarnessPlugins";
 import { pluginProblem } from "../plugins";
-import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel, type BuiltinHarnessId } from "../harness";
+import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel, type HarnessId } from "../harness";
 import {
   acpOptionCategory,
   findAcpConfigOption,
@@ -205,15 +205,15 @@ function HarnessUpdateControls({
   onCheck,
   onUpdate,
 }: {
-  id: BuiltinHarnessId;
+  id: HarnessId;
   showVersionLabel?: boolean;
   checking: boolean;
   updating: boolean;
   updateInfo?: HarnessUpdateCheck;
   result?: HarnessUpdateResult;
-  onCheck: (harnesses?: BuiltinHarnessId[], opts?: { manual?: boolean }) => Promise<HarnessUpdateCheck[]>;
+  onCheck: (harnesses?: HarnessId[], opts?: { manual?: boolean }) => Promise<HarnessUpdateCheck[]>;
   onUpdate: (
-    id: BuiltinHarnessId,
+    id: HarnessId,
     options?: { bypassGuard?: boolean; noTimeout?: boolean },
   ) => Promise<HarnessUpdateResult>;
 }) {

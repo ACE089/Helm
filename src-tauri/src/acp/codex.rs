@@ -201,6 +201,68 @@ fn sec_to_ms(value: &Value) -> Option<u64> {
         .map(|s| (s as u64).saturating_mul(1000))
 }
 
+fn turn_started_at_ms(turn: &Value) -> Option<u64> {
+    turn["startedAtMs"]
+        .as_u64()
+        .filter(|&ms| ms > 0)
+        .or_else(|| sec_to_ms(&turn["startedAt"]))
+        .or_else(|| {
+            items(&turn["items"])
+                .iter()
+                .filter_map(|item| item["startedAtMs"].as_u64().filter(|&ms| ms > 0))
+                .min()
+        })
+}
+
+fn turn_completed_duration_ms(turn: &Value) -> Option<u64> {
+    if let Some(ms) = turn["durationMs"].as_u64() {
+        return Some(ms);
+    }
+    let (Some(start), Some(end)) = (turn["startedAt"].as_i64(), turn["completedAt"].as_i64())
+    else {
+        return None;
+    };
+    (end >= start).then_some(((end - start) as u64).saturating_mul(1000))
+}
+
+#[derive(Default)]
+struct SubagentTurnTiming {
+    completed_duration_ms: u64,
+    has_completed_duration: bool,
+    active_started_at_ms: Option<u64>,
+}
+
+impl SubagentTurnTiming {
+    fn record(&mut self, turn: &Value) {
+        if string(&turn["status"]) == "inProgress" {
+            if let Some(started) = turn_started_at_ms(turn) {
+                self.active_started_at_ms = Some(started);
+            }
+            return;
+        }
+        if let Some(ms) = turn_completed_duration_ms(turn) {
+            self.completed_duration_ms = self.completed_duration_ms.saturating_add(ms);
+            self.has_completed_duration = true;
+        }
+    }
+
+    fn finish(self, thread: &Value, status: &str) -> (Option<u64>, Option<u64>) {
+        let duration_ms = self
+            .has_completed_duration
+            .then_some(self.completed_duration_ms);
+        let active_started_at_ms = if status == "running" {
+            self.active_started_at_ms.or_else(|| {
+                (!self.has_completed_duration)
+                    .then(|| sec_to_ms(&thread["createdAt"]))
+                    .flatten()
+            })
+        } else {
+            None
+        };
+        (duration_ms, active_started_at_ms)
+    }
+}
+
 pub(crate) async fn list_subagents(
     live: Option<&Shared>,
     launch: Option<&AcpLaunch>,
@@ -342,8 +404,7 @@ pub(crate) async fn load_subagent_session(
     let mut status = map_thread_status(&thread["status"]).to_owned();
 
     let mut updates = Vec::new();
-    let mut duration_ms: u64 = 0;
-    let mut has_duration = false;
+    let mut timing = SubagentTurnTiming::default();
     let mut cursor = Value::Null;
     let mut seen_users = HashMap::new();
     let mut turn_active = false;
@@ -382,17 +443,7 @@ pub(crate) async fn load_subagent_session(
                 "interrupted" => turn_interrupted = true,
                 _ => {}
             }
-            if let Some(ms) = turn["durationMs"].as_u64() {
-                duration_ms = duration_ms.saturating_add(ms);
-                has_duration = true;
-            } else if let (Some(start), Some(end)) =
-                (turn["startedAt"].as_i64(), turn["completedAt"].as_i64())
-            {
-                if end >= start {
-                    duration_ms = duration_ms.saturating_add(((end - start) as u64).saturating_mul(1000));
-                    has_duration = true;
-                }
-            }
+            timing.record(turn);
             let mut seen_user = seen_users.get(&turn_key).copied().unwrap_or(false);
             let turn_done = turn["status"] != "inProgress";
             for item in items(&turn["items"]) {
@@ -437,6 +488,7 @@ pub(crate) async fn load_subagent_session(
     } else if turn_interrupted {
         status = "interrupted".to_owned();
     }
+    let (duration_ms, active_started_at_ms) = timing.finish(thread, &status);
 
     Ok(LoadedSubagentSession {
         protocol: "acp".to_owned(),
@@ -448,7 +500,8 @@ pub(crate) async fn load_subagent_session(
         model,
         effort,
         status: Some(status),
-        duration_ms: has_duration.then_some(duration_ms),
+        duration_ms,
+        active_started_at_ms,
         updates,
         claude_lines: Vec::new(),
     })
@@ -2097,4 +2150,47 @@ fn maps_codex_subagent_activity_and_collab_calls() {
     assert_eq!(collab_updates[0]["action"], "started");
     assert_eq!(collab_updates[0]["status"], "completed");
     assert_eq!(collab_updates[0]["detail"], "Done");
+}
+
+#[cfg(test)]
+#[test]
+fn tracks_subagent_turn_timing_across_in_progress_and_multi_turn() {
+    let thread = json!({ "createdAt": 1_700_000_100 });
+
+    // Single running turn without startedAt falls back to thread.createdAt.
+    let mut first = SubagentTurnTiming::default();
+    first.record(&json!({ "id": "t1", "status": "inProgress", "items": [] }));
+    assert_eq!(first.finish(&thread, "running"), (None, Some(1_700_000_100_000)));
+
+    // Single running turn with item startedAtMs uses item timestamp over thread.createdAt.
+    let mut item_ts = SubagentTurnTiming::default();
+    item_ts.record(&json!({
+        "id": "t1",
+        "status": "inProgress",
+        "items": [{ "startedAtMs": 1_700_000_105_500u64 }]
+    }));
+    assert_eq!(
+        item_ts.finish(&thread, "running"),
+        (None, Some(1_700_000_105_500))
+    );
+
+    // Multi-turn: completed first turn + in-progress second turn keeps both separate.
+    let mut multi = SubagentTurnTiming::default();
+    multi.record(&json!({ "id": "t1", "status": "completed", "durationMs": 20_000 }));
+    multi.record(&json!({ "id": "t2", "status": "inProgress", "startedAt": 1_700_000_300 }));
+    assert_eq!(
+        multi.finish(&thread, "running"),
+        (Some(20_000), Some(1_700_000_300_000))
+    );
+
+    // Finished thread clears active_started_at_ms and sums completed turns.
+    let mut done = SubagentTurnTiming::default();
+    done.record(&json!({ "id": "t1", "status": "completed", "durationMs": 20_000 }));
+    done.record(&json!({
+        "id": "t2",
+        "status": "completed",
+        "startedAt": 1_700_000_300,
+        "completedAt": 1_700_000_315
+    }));
+    assert_eq!(done.finish(&thread, "completed"), (Some(35_000), None));
 }

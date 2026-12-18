@@ -30,6 +30,70 @@ export function attachmentDisplayLabel(item: AttachmentItem): string {
   return item.name;
 }
 
+export interface TextTriggerMatch {
+  kind: "at" | "slash";
+  query: string;
+  startOffset: number;
+  endOffset: number;
+}
+
+/**
+ * Detect an active `@` or `/` trigger in the text immediately preceding the caret.
+ * `@` triggers at the start of text, after whitespace, or after non-ASCII / punctuation
+ * characters (such as Chinese text), while avoiding email-like tokens (`user@example.com`).
+ */
+export function matchComposerTrigger(
+  textBeforeCaret: string,
+  options: { allowSlash?: boolean } = {},
+): TextTriggerMatch | null {
+  const atMatch = textBeforeCaret.match(/(?:^|[^A-Za-z0-9._%+@-])@([^\s@]*)$/);
+  if (atMatch) {
+    const query = atMatch[1];
+    return {
+      kind: "at",
+      query,
+      startOffset: textBeforeCaret.length - query.length - 1,
+      endOffset: textBeforeCaret.length,
+    };
+  }
+
+  if (options.allowSlash) {
+    const slashMatch = textBeforeCaret.match(/^\/([^\s]*)$/);
+    if (slashMatch) {
+      return {
+        kind: "slash",
+        query: slashMatch[1],
+        startOffset: 0,
+        endOffset: textBeforeCaret.length,
+      };
+    }
+  }
+
+  return null;
+}
+
+/** Whether an attachment matches an `@` autocomplete query (supporting compact labels like `图片1`). */
+export function matchesAttachmentQuery(attachment: AttachmentItem, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const label = attachmentDisplayLabel(attachment).toLowerCase();
+  const compactLabel = label.replace(/\s+/g, "");
+  if (label.includes(q) || compactLabel.includes(q)) return true;
+  if (attachment.name.toLowerCase().includes(q)) return true;
+  if (attachment.path?.toLowerCase().includes(q)) return true;
+  if (
+    attachment.kind === "image" &&
+    q.length >= 2 &&
+    ("image".startsWith(q) || "img".startsWith(q))
+  ) {
+    return true;
+  }
+  if (attachment.kind === "video" && q.length >= 2 && "video".startsWith(q)) {
+    return true;
+  }
+  return false;
+}
+
 export function textToSegments(text: string): DraftSegment[] {
   return text ? [{ type: "text", text }] : [];
 }

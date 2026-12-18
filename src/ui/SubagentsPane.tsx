@@ -5,6 +5,7 @@ import type { LoadedSubagentSession } from "../bridge/types";
 import { replayAcpUpdates } from "../chat/acp-reducer";
 import { createChatState, reduceChat } from "../chat/reducer";
 import {
+  computeSubagentDurationMs,
   formatSubagentDuration,
   formatSubagentModelEffort,
   normalizeSubagentStatus,
@@ -202,6 +203,7 @@ function SubagentDetailView({
     record?.status ?? (loaded?.status ? normalizeSubagentStatus(loaded.status, "completed") : "completed");
   const isRunning = effectiveStatus === "running";
   const isActive = isRunning || effectiveStatus === "waiting";
+  const now = useNow(isRunning ? 1000 : null);
 
   useEffect(() => {
     if (!isActive || !canFetchRemote || tab.harness === "claude") return;
@@ -254,23 +256,25 @@ function SubagentDetailView({
   const modelEffortText = formatSubagentModelEffort(effectiveModel, effectiveEffort);
   const avatarSeed = selectedSubagentId || displayName;
 
-  const durationMs = useMemo((): number | undefined => {
-    if (typeof loaded?.durationMs === "number" && loaded.durationMs > 0) {
-      return loaded.durationMs;
-    }
-    if (
-      record?.createdAtMs !== undefined &&
-      record?.updatedAtMs !== undefined &&
-      record.updatedAtMs > record.createdAtMs
-    ) {
-      return record.updatedAtMs - record.createdAtMs;
-    }
-    let sum = 0;
-    for (const item of effectiveItems) {
-      if (item.kind === "turn_end" && item.durationMs > 0) sum += item.durationMs;
-    }
-    return sum > 0 ? sum : undefined;
-  }, [loaded?.durationMs, record?.createdAtMs, record?.updatedAtMs, effectiveItems]);
+  const durationMs = useMemo(
+    () =>
+      computeSubagentDurationMs({
+        isRunning,
+        nowMs: now,
+        loadedDurationMs: loaded?.durationMs,
+        activeStartedAtMs: loaded?.activeStartedAtMs,
+        record,
+        items: effectiveItems,
+      }),
+    [
+      isRunning,
+      now,
+      loaded?.durationMs,
+      loaded?.activeStartedAtMs,
+      record,
+      effectiveItems,
+    ],
+  );
 
   const durationText = durationMs !== undefined ? formatSubagentDuration(durationMs) : "";
   const entries = useMemo(

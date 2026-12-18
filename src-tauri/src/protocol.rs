@@ -301,6 +301,8 @@ pub struct LoadedSubagentSession {
     pub status: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_started_at_ms: Option<u64>,
     pub updates: Vec<Value>,
     pub claude_lines: Vec<Value>,
 }

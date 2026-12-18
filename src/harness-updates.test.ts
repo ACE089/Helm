@@ -123,6 +123,7 @@ describe("dismissed updates persistence", () => {
         opencode: "1.0.2",
         unknown: "9.9.9",
         "plugin.custom": "1.0.0",
+        "plugin.INVALID": "2.0.0",
         empty: "",
       }),
     );
@@ -132,6 +133,7 @@ describe("dismissed updates persistence", () => {
       antigravity: "1.5.31",
       pi: "1.0.1",
       opencode: "1.0.2",
+      "plugin.custom": "1.0.0",
     });
 
     storage.set(
@@ -450,7 +452,9 @@ describe("runHarnessUpdate and runAllHarnessUpdates", () => {
 
     const allPromise = useApp.getState().runAllHarnessUpdates();
     // Codex should have started immediately without waiting for Claude, while Claude is NOT started a second time
-    await vi.waitFor(() => expect(runSpy).toHaveBeenCalledWith("codex"));
+    await vi.waitFor(() =>
+      expect(runSpy).toHaveBeenCalledWith("codex", { targetVersion: "0.178.0" }),
+    );
     expect(runSpy.mock.calls.filter(([id]) => id === "claude")).toHaveLength(1);
     expect(runSpy).not.toHaveBeenCalledWith("antigravity");
     expect(runSpy).not.toHaveBeenCalledWith("pi");
@@ -720,7 +724,47 @@ describe("changelogs, dismissHarnessUpdates, and Guard integration", () => {
 
     const codexRetry = await useApp.getState().runHarnessUpdate("codex", { noTimeout: true });
     expect(codexRetry.success).toBe(true);
-    expect(runSpy).toHaveBeenNthCalledWith(3, "codex", { noTimeout: true });
+    expect(runSpy).toHaveBeenNthCalledWith(3, "codex", {
+      targetVersion: "0.178.0",
+      noTimeout: true,
+    });
+  });
+
+  it("supports plugin updates, passes targetVersion, and skips check-only plugins in runAll", async () => {
+    const runSpy = vi
+      .spyOn(mockBridge, "harnessRunUpdate")
+      .mockResolvedValueOnce({
+        id: "plugin.auto",
+        success: true,
+        previousVersion: "1.0.0",
+        newVersion: "1.2.0",
+        message: null,
+      });
+
+    useApp.setState({
+      harnessUpdates: {
+        "plugin.checkonly": makeUpdateCheck("plugin.checkonly", {
+          name: "Check Only",
+          currentVersion: "1.0.0",
+          latestVersion: "1.5.0",
+          updateAvailable: true,
+          canUpdate: false,
+        }),
+        "plugin.auto": makeUpdateCheck("plugin.auto", {
+          name: "Auto Plugin",
+          currentVersion: "1.0.0",
+          latestVersion: "1.2.0",
+          updateAvailable: true,
+          canUpdate: true,
+        }),
+      },
+    });
+
+    await useApp.getState().runAllHarnessUpdates();
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(runSpy).toHaveBeenCalledWith("plugin.auto", { targetVersion: "1.2.0" });
+    expect(useApp.getState().harnessUpdates["plugin.auto"]?.updateAvailable).toBe(false);
+    expect(useApp.getState().harnessUpdates["plugin.checkonly"]?.updateAvailable).toBe(true);
   });
 
   it("clears stale Claude update results when toggling ClaudeGuard", async () => {

@@ -29,7 +29,7 @@ function promptText(blocks) {
   }).join("\n");
 }
 
-export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage = false, onUsageHistory, onQuota }) {
+export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage = false, onUsageHistory, onQuota, updates }) {
   const input = createInterface({ input: process.stdin, crlfDelay: Infinity });
   const sessions = new Map();
   const forms = new Map();
@@ -60,16 +60,22 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
       const supportsSubagents = Boolean(subagents);
       const usageHistory = typeof onUsageHistory === "function";
       const quota = typeof onQuota === "function";
+      const supportsUpdates = typeof updates?.onCheck === "function";
       const canLoadSession = Boolean(supportsSubagents && typeof subagents?.onLoadSession === "function");
       const agentCapabilities = {
         loadSession: canLoadSession,
         sessionCapabilities: { close: {} },
-        ...(supportsSubagents || plan || turnUsage || usageHistory || quota ? { _meta: { helm: {
+        ...(supportsSubagents || plan || turnUsage || usageHistory || quota || supportsUpdates ? { _meta: { helm: {
           ...(supportsSubagents ? { subagents: true } : {}),
           ...(plan ? { plan: true } : {}),
           ...(turnUsage ? { turnUsage: true } : {}),
           ...(usageHistory ? { usageHistory: true } : {}),
           ...(quota ? { quota: true } : {}),
+          ...(supportsUpdates ? { updates: {
+            check: true,
+            run: typeof updates.onRun === "function",
+            changelog: typeof updates.onChangelog === "function",
+          } } : {}),
         } } } : {}),
       };
       return {
@@ -174,6 +180,31 @@ export function serve({ agentInfo, onPrompt, subagents, plan = false, turnUsage 
         if (typeof onQuota !== "function") throw new RpcError(-32601, "Method not found");
         const found = await onQuota();
         return { groups: Array.isArray(found?.groups) ? found.groups : [] };
+      }
+      case "_helm/updates/check": {
+        if (typeof updates?.onCheck !== "function") throw new RpcError(-32601, "Method not found");
+        const checked = await updates.onCheck();
+        return checked && typeof checked === "object" ? checked : {};
+      }
+      case "_helm/updates/run": {
+        if (typeof updates?.onRun !== "function") throw new RpcError(-32601, "Method not found");
+        const ran = await updates.onRun({
+          targetVersion: typeof params.targetVersion === "string" ? params.targetVersion : null,
+          noTimeout: Boolean(params.noTimeout),
+          emitProgress(detail) {
+            if (typeof detail === "string" && detail) {
+              send({ method: "_helm/updates/progress", params: { detail } });
+            }
+          },
+        });
+        return ran && typeof ran === "object" ? ran : {};
+      }
+      case "_helm/updates/changelog": {
+        if (typeof updates?.onChangelog !== "function") throw new RpcError(-32601, "Method not found");
+        const log = await updates.onChangelog({
+          targetVersion: typeof params.targetVersion === "string" ? params.targetVersion : null,
+        });
+        return log && typeof log === "object" ? log : {};
       }
       case "session/load": {
         if (!subagents || typeof subagents?.onLoadSession !== "function") {

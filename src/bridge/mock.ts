@@ -2866,42 +2866,59 @@ export function createMockBridge(scenario: string): Bridge {
       const currentScenario = activeScenario();
       const targets = harnesses ?? MOCK_HARNESS_ORDER;
       return targets.map((id) => {
-        const meta = MOCK_HARNESS_UPDATE_META[id];
-        if (id === "claude") {
+        if (!(id in MOCK_HARNESS_UPDATE_META)) {
+          return {
+            id,
+            name: id,
+            installed: true,
+            currentVersion: "1.0.0",
+            latestVersion: "1.0.0",
+            updateAvailable: false,
+            canUpdate: false,
+            releaseUrl: "",
+            error: null,
+          };
+        }
+        const builtinId = id as BuiltinHarnessId;
+        const meta = MOCK_HARNESS_UPDATE_META[builtinId];
+        if (builtinId === "claude") {
           if (guardEnabled && !guard.canLaunch) {
             return {
-              id,
+              id: builtinId,
               name: meta.name,
               installed: true,
               currentVersion: null,
               latestVersion: null,
               updateAvailable: false,
+              canUpdate: true,
               releaseUrl: meta.releaseUrl,
               error: "ClaudeGuard 未放行，暂无法检查 Claude 更新",
             };
           }
           if (!guardEnabled && currentScenario === "local-missing") {
             return {
-              id,
+              id: builtinId,
               name: meta.name,
               installed: false,
               currentVersion: null,
               latestVersion: null,
               updateAvailable: false,
+              canUpdate: true,
               releaseUrl: meta.releaseUrl,
               error: null,
             };
           }
         }
-        const currentVersion = mockVersions[id];
-        const latestVersion = latestMockVersion(id);
+        const currentVersion = mockVersions[builtinId];
+        const latestVersion = latestMockVersion(builtinId);
         return {
-          id,
+          id: builtinId,
           name: meta.name,
           installed: true,
           currentVersion,
           latestVersion,
           updateAvailable: compareSimpleVersion(latestVersion, currentVersion) > 0,
+          canUpdate: true,
           releaseUrl: meta.releaseUrl,
           error: null,
         };
@@ -2910,9 +2927,19 @@ export function createMockBridge(scenario: string): Bridge {
     harnessRunUpdate: async (harness, options): Promise<HarnessUpdateResult> => {
       await delay(900);
       const currentScenario = activeScenario();
-      if (harness === "claude" && guardEnabled && !guard.canLaunch && !options?.bypassGuard) {
+      if (!(harness in MOCK_HARNESS_UPDATE_META)) {
         return {
           id: harness,
+          success: false,
+          previousVersion: null,
+          newVersion: null,
+          message: "模拟模式不支持外部插件更新",
+        };
+      }
+      const builtinId = harness as BuiltinHarnessId;
+      if (builtinId === "claude" && guardEnabled && !guard.canLaunch && !options?.bypassGuard) {
+        return {
+          id: builtinId,
           success: false,
           previousVersion: null,
           newVersion: null,
@@ -2920,20 +2947,20 @@ export function createMockBridge(scenario: string): Bridge {
           canFallbackDirect: true,
         };
       }
-      const previousVersion = mockVersions[harness];
-      if (harness === "antigravity" && currentScenario === "update-error") {
+      const previousVersion = mockVersions[builtinId];
+      if (builtinId === "antigravity" && currentScenario === "update-error") {
         return {
-          id: harness,
+          id: builtinId,
           success: false,
           previousVersion,
           newVersion: null,
           message: "模拟更新失败：请检查网络或在终端运行 agy update",
         };
       }
-      const nextVersion = latestMockVersion(harness);
-      mockVersions[harness] = nextVersion;
+      const nextVersion = latestMockVersion(builtinId);
+      mockVersions[builtinId] = nextVersion;
       return {
-        id: harness,
+        id: builtinId,
         success: true,
         previousVersion,
         newVersion: nextVersion,
@@ -2943,10 +2970,20 @@ export function createMockBridge(scenario: string): Bridge {
     onHarnessUpdateProgress: async () => () => {},
     harnessChangelog: async (harness, targetVersion): Promise<HarnessChangelog> => {
       await delay(180);
-      const meta = MOCK_HARNESS_UPDATE_META[harness];
-      if (harness === "claude" && guardEnabled && !guard.canLaunch) {
+      if (!(harness in MOCK_HARNESS_UPDATE_META)) {
         return {
           id: harness,
+          version: targetVersion ?? null,
+          notes: null,
+          releaseUrl: "",
+          error: null,
+        };
+      }
+      const builtinId = harness as BuiltinHarnessId;
+      const meta = MOCK_HARNESS_UPDATE_META[builtinId];
+      if (builtinId === "claude" && guardEnabled && !guard.canLaunch) {
+        return {
+          id: builtinId,
           version: targetVersion ?? null,
           notes: null,
           releaseUrl: meta.releaseUrl,
@@ -2954,8 +2991,8 @@ export function createMockBridge(scenario: string): Bridge {
         };
       }
       return {
-        id: harness,
-        version: targetVersion ?? latestMockVersion(harness),
+        id: builtinId,
+        version: targetVersion ?? latestMockVersion(builtinId),
         notes: meta.notes,
         releaseUrl: meta.releaseUrl,
         error: null,

@@ -15,18 +15,35 @@ type Run = (request: PluginRequest) => Promise<boolean>;
 function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
   const [confirm, setConfirm] = useState<"enable" | "remove" | "update" | null>(null);
   const [values, setValues] = useState(row.values);
+  const updateInfo = useApp(state => state.harnessUpdates?.[row.id]);
+  const updateChecking = useApp(state => state.harnessUpdateChecking === true);
+  const updating = useApp(state => state.harnessUpdating?.[row.id] === true);
+  const updateProgress = useApp(state => state.harnessUpdateProgress?.[row.id]);
+  const updateResult = useApp(state => state.harnessUpdateResults?.[row.id]);
   const { id, runtime } = row;
   const git = row.source.startsWith("https://");
   const problem = pluginProblem(row);
   const command = runtime && [runtime.command, ...runtime.args].map(s => /\s/.test(s) ? JSON.stringify(s) : s).join(" ");
   const capabilities = Object.entries(capabilityLabels).filter(([key]) =>
     hasCapability(id, key as keyof typeof capabilityLabels));
+  const supportsUpdates = row.status === "ready" && hasCapability(id, "updates");
+  const hasAvailableUpdate = Boolean(supportsUpdates && updateInfo?.updateAvailable && updateInfo.latestVersion);
+  const canAutoUpdate = hasAvailableUpdate && updateInfo?.canUpdate !== false;
+  const updateFailed = Boolean(updateResult && !updateResult.success);
+  const openRelease = (url: string) => {
+    if (!url) return;
+    void bridge.openExternal(url).catch((err: { message?: string }) =>
+      useApp.getState().showToast(err?.message ?? String(err), "warn"));
+  };
   return (
     <article className="helm-card space-y-3 p-4">
       <div className="flex items-center gap-2">
         <HarnessIcon id={id} size={16} />
         <h4 className="setting-label min-w-0 truncate text-ink" title={row.name}>{row.name}</h4>
         <span className="truncate text-ui-xs text-muted">{row.version}</span>
+        {supportsUpdates && updateInfo?.currentVersion && (
+          <span className="truncate font-mono text-ui-xs text-subtle">CLI {updateInfo.currentVersion}</span>
+        )}
         <span className={'ml-auto shrink-0 text-ui-sm ' + (problem ? "text-warn" : row.status === "ready" ? "text-ok" : "text-muted")}>
           {statusLabels[row.status]}
         </span>
@@ -44,6 +61,22 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
         {["对话", ...capabilities.map(([, label]) => label)].map(label =>
           <span key={label} className="rounded-md bg-hover px-2 py-0.5 text-ui-xs text-muted">{label}</span>)}
       </div>}
+      {supportsUpdates && (hasAvailableUpdate || updating || updateFailed || updateInfo?.error) && (
+        <div className="flex flex-wrap items-center gap-2 text-ui-xs">
+          {updating ? (
+            <span className="inline-flex items-center gap-1.5 text-blue">
+              <span className="spinner !h-2.5 !w-2.5 !border-blue !border-t-transparent" aria-hidden="true" />
+              <span>{updateProgress || "正在更新…"}</span>
+            </span>
+          ) : updateFailed ? (
+            <span className="break-words text-danger">{updateResult?.message || "更新失败"}</span>
+          ) : updateInfo?.error ? (
+            <span className="break-words text-warn">{updateInfo.error}</span>
+          ) : hasAvailableUpdate ? (
+            <span className="font-mono text-blue">可更新至 {updateInfo?.latestVersion}</span>
+          ) : null}
+        </div>
+      )}
       {!!row.settings.length && <details className="text-ui-sm text-ink">
         <summary className="cursor-pointer">插件配置</summary>
         <p className="setting-note py-2">配置保存在本机，下一次启动插件进程时生效。请勿填入密钥。</p>
@@ -78,6 +111,48 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
           ? <button className={button} onClick={() => void run({ action: "disable", id })}>停用</button>
           : (row.status === "disabled" || row.status === "reapprove") && <button className={primary} onClick={() => setConfirm("enable")}>启用</button>}
         {git && <button className={button} onClick={() => setConfirm("update")}>从 Git 更新</button>}
+        {supportsUpdates && (
+          <>
+            {canAutoUpdate && (
+              <>
+                {updateFailed && !updating && updateResult?.canRetryWithoutTimeout && (
+                  <button
+                    type="button"
+                    className="rounded-lg bg-blue-soft px-3 py-1.5 text-ui-sm font-medium text-blue hover:bg-blue/15"
+                    onClick={() => void useApp.getState().runHarnessUpdate(id, { noTimeout: true })}
+                  >
+                    不限超时下载
+                  </button>
+                )}
+                <button
+                  type="button"
+                  disabled={updating}
+                  className="rounded-lg bg-blue-soft px-3 py-1.5 text-ui-sm font-medium text-blue hover:bg-blue/15 disabled:opacity-50"
+                  onClick={() => void useApp.getState().runHarnessUpdate(id)}
+                >
+                  {updating ? "更新中…" : updateFailed ? "重试更新" : "更新运行环境"}
+                </button>
+              </>
+            )}
+            {hasAvailableUpdate && !canAutoUpdate && updateInfo?.releaseUrl && (
+              <button
+                type="button"
+                className={button}
+                onClick={() => openRelease(updateInfo.releaseUrl)}
+              >
+                查看发布
+              </button>
+            )}
+            <button
+              type="button"
+              disabled={updateChecking || updating}
+              className={button}
+              onClick={() => void useApp.getState().checkHarnessUpdates([id], { manual: true })}
+            >
+              {updateChecking ? "检查中…" : "检查更新"}
+            </button>
+          </>
+        )}
         <button className="ml-auto px-2 py-1 text-ui-sm text-muted hover:text-danger" onClick={() => setConfirm("remove")}>移除</button>
       </div>}
     </article>

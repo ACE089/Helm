@@ -1109,7 +1109,14 @@ pub fn load_claude_subagent(
     if lines.len() > MAX_LOADED_LINES {
         lines.drain(..lines.len() - MAX_LOADED_LINES);
     }
-    let duration_ms = first_ts.zip(last_ts).and_then(|(s, e)| (e >= s).then_some(e - s));
+    let status = link.map(|l| l.status.clone());
+    let is_running = status.as_deref() == Some("running");
+    let duration_ms = if is_running {
+        None
+    } else {
+        first_ts.zip(last_ts).and_then(|(s, e)| (e >= s).then_some(e - s))
+    };
+    let active_started_at_ms = if is_running { first_ts } else { None };
 
     Ok(LoadedSubagentSession {
         protocol: "claude".to_owned(),
@@ -1120,8 +1127,9 @@ pub fn load_claude_subagent(
         role: link.and_then(|l| l.role.clone()),
         model: model.or_else(|| link.and_then(|l| l.model.clone())),
         effort: None,
-        status: link.map(|l| l.status.clone()),
+        status,
         duration_ms,
+        active_started_at_ms,
         updates: Vec::new(),
         claude_lines: lines,
     })

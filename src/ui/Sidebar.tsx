@@ -20,6 +20,7 @@ import {
   groupEntriesByProject,
   projectNameOf,
   resolveTopLevelProjectCwd,
+  sliceVisibleSessions,
   sortEntries,
   sortProjectGroups,
   sortProjectsTabList,
@@ -33,6 +34,8 @@ import {
   IconCheck,
   IconChevronDown,
   IconChevronRight,
+  IconChevronsDownUp,
+  IconChevronsUpDown,
   IconCopy,
   IconEdit,
   IconFolder,
@@ -441,6 +444,7 @@ export function Sidebar() {
   } = useApp.getState();
 
   const [query, setQuery] = useState("");
+  const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>({});
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<RowMenuAnchor | null>(null);
@@ -961,12 +965,21 @@ export function Sidebar() {
   const collapsedSet = new Set(workspace.collapsedProjects);
   const currentGroups =
     workspace.sidebarTab === "archived" ? groupedArchivedProjects : nestedActiveProjects;
-  const anyCollapsed = currentGroups.some((g) => collapsedSet.has(g.cwd));
+  const currentSpacePaths =
+    workspace.sidebarTab === "archived"
+      ? []
+      : nestedActiveProjects.flatMap((g) => g.spaces.map((s) => s.space.path));
+  const anyCollapsed =
+    currentGroups.some((g) => collapsedSet.has(g.cwd)) ||
+    currentSpacePaths.some((path) => collapsedSet.has(path));
 
   const toggleAllGroups = () => {
     if (anyCollapsed) {
       for (const g of currentGroups) {
         if (collapsedSet.has(g.cwd)) toggleProjectCollapsed(g.cwd);
+      }
+      for (const path of currentSpacePaths) {
+        if (collapsedSet.has(path)) toggleProjectCollapsed(path);
       }
     } else {
       for (const g of currentGroups) {
@@ -985,65 +998,100 @@ export function Sidebar() {
           ? "平铺列表"
           : "项目";
 
-  const renderSessionList = (entries: Entry[], scopeKey: string) => {
+  const renderSessionList = (
+    entries: Entry[],
+    scopeKey: string,
+    options?: { collapsible?: boolean },
+  ) => {
     const isDraggingThisScope = dragState?.kind === "session" && dragState.scopeKey === scopeKey;
     const displayEntries = isDraggingThisScope
       ? applyPreviewOrder(entries, dragState.sourceIndex, dragState.targetIndex)
       : entries;
+    const activeIndex = activeTabId
+      ? entries.findIndex((entry) => entry.tabId === activeTabId)
+      : -1;
+    const sliced = options?.collapsible
+      ? sliceVisibleSessions(displayEntries, {
+          expandedState: expandedScopes[scopeKey],
+          forceExpand: Boolean(filter),
+          activeIndex,
+        })
+      : { visible: displayEntries, hiddenCount: 0, expanded: false, canToggle: false };
     const reorderEnabled = workspace.sidebarSort === "manual" && entries.length >= 2;
-    return displayEntries.map((entry) => {
-      if (isDraggingThisScope && entry.key === dragState.sourceKey) {
-        return (
-          <div
-            key={entry.key}
-            ref={(el) => {
-              if (el) sessionRowElsRef.current.set(entry.key, el);
-              else sessionRowElsRef.current.delete(entry.key);
-            }}
-            style={{ height: Math.max(28, dragState.height) }}
-            className="w-full rounded-[9px] border border-dashed border-line-strong/80 bg-hover/35"
-          />
-        );
-      }
-      const active = entry.tabId !== null && entry.tabId === activeTabId;
-      const editing = renamingKey === entry.key;
-      return (
-        <SessionRow
-          key={entry.key}
-          entry={entry}
-          active={active}
-          editing={editing}
-          editingValue={editing ? renamingTitle : ""}
-          menuOpen={rowMenu?.entry.key === entry.key}
-          reorderEnabled={reorderEnabled}
-          now={now}
-          showHarness={showHarness}
-          outerRef={(el) => {
-            if (el) sessionRowElsRef.current.set(entry.key, el);
-            else sessionRowElsRef.current.delete(entry.key);
-          }}
-          flipRef={(el) => {
-            if (el) sessionFlipElsRef.current.set(entry.key, el);
-            else sessionFlipElsRef.current.delete(entry.key);
-          }}
-          onSelect={() => handleSelectEntry(entry)}
-          onToggleArchive={() => toggleArchive(entry.key)}
-          onRequestDelete={
-            workspace.sidebarTab === "archived" && entry.archived
-              ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title, localOnly: removesLocally(entry.harness) })
-              : undefined
+    return (
+      <>
+        {sliced.visible.map((entry) => {
+          if (isDraggingThisScope && entry.key === dragState.sourceKey) {
+            return (
+              <div
+                key={entry.key}
+                ref={(el) => {
+                  if (el) sessionRowElsRef.current.set(entry.key, el);
+                  else sessionRowElsRef.current.delete(entry.key);
+                }}
+                style={{ height: Math.max(28, dragState.height) }}
+                className="w-full rounded-[9px] border border-dashed border-line-strong/80 bg-hover/35"
+              />
+            );
           }
-          onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, entries, rect, alignLeft)}
-          onEditChange={setRenamingTitle}
-          onCommitRename={() => {
-            renameSession(entry.key, renamingTitle);
-            setRenamingKey(null);
-          }}
-          onCancelRename={() => setRenamingKey(null)}
-          onPointerDragStart={(event, rowEl) => startSessionDrag(entry, entries, scopeKey, event, rowEl)}
-        />
-      );
-    });
+          const active = entry.tabId !== null && entry.tabId === activeTabId;
+          const editing = renamingKey === entry.key;
+          return (
+            <SessionRow
+              key={entry.key}
+              entry={entry}
+              active={active}
+              editing={editing}
+              editingValue={editing ? renamingTitle : ""}
+              menuOpen={rowMenu?.entry.key === entry.key}
+              reorderEnabled={reorderEnabled}
+              now={now}
+              showHarness={showHarness}
+              outerRef={(el) => {
+                if (el) sessionRowElsRef.current.set(entry.key, el);
+                else sessionRowElsRef.current.delete(entry.key);
+              }}
+              flipRef={(el) => {
+                if (el) sessionFlipElsRef.current.set(entry.key, el);
+                else sessionFlipElsRef.current.delete(entry.key);
+              }}
+              onSelect={() => handleSelectEntry(entry)}
+              onToggleArchive={() => toggleArchive(entry.key)}
+              onRequestDelete={
+                workspace.sidebarTab === "archived" && entry.archived
+                  ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title, localOnly: removesLocally(entry.harness) })
+                  : undefined
+              }
+              onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, entries, rect, alignLeft)}
+              onEditChange={setRenamingTitle}
+              onCommitRename={() => {
+                renameSession(entry.key, renamingTitle);
+                setRenamingKey(null);
+              }}
+              onCancelRename={() => setRenamingKey(null)}
+              onPointerDragStart={(event, rowEl) => startSessionDrag(entry, entries, scopeKey, event, rowEl)}
+            />
+          );
+        })}
+        {sliced.canToggle && (
+          <button
+            type="button"
+            onClick={() =>
+              setExpandedScopes((prev) => ({ ...prev, [scopeKey]: !sliced.expanded }))
+            }
+            className="sidebar-caption flex w-full items-center gap-1.5 rounded-[7px] px-2 py-1 text-left text-muted transition-colors hover:bg-hover hover:text-ink"
+          >
+            <IconChevronDown
+              size={11.5}
+              className={`shrink-0 opacity-75 transition-transform ${sliced.expanded ? "rotate-180" : ""}`}
+            />
+            <span>
+              {sliced.expanded ? "收起会话" : `展开其余 ${sliced.hiddenCount} 个会话`}
+            </span>
+          </button>
+        )}
+      </>
+    );
   };
 
   return (
@@ -1192,6 +1240,19 @@ export function Sidebar() {
         <div className="relative mt-1 flex items-center justify-between px-1.5 pt-0.5">
           <span className="sidebar-caption text-muted">{modeLabel}</span>
           <div className="flex items-center gap-0.5">
+            {workspace.sidebarTab !== "projects" &&
+              workspace.sidebarView === "grouped" &&
+              currentGroups.length > 0 && (
+                <button
+                  type="button"
+                  onClick={toggleAllGroups}
+                  title={anyCollapsed ? "展开全部分组" : "收起全部分组"}
+                  aria-label={anyCollapsed ? "展开全部分组" : "收起全部分组"}
+                  className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  {anyCollapsed ? <IconChevronsUpDown size={13.5} /> : <IconChevronsDownUp size={13.5} />}
+                </button>
+              )}
             <button
               type="button"
               onClick={() => void handleNewProject()}
@@ -1548,7 +1609,7 @@ export function Sidebar() {
                           />
                           {!collapsed && (
                             <div className="mt-0.5 flex flex-col gap-0.5">
-                              {renderSessionList(group.entries, `archived:${group.cwd}`)}
+                              {renderSessionList(group.entries, `archived:${group.cwd}`, { collapsible: true })}
                             </div>
                           )}
                         </div>
@@ -1676,63 +1737,66 @@ export function Sidebar() {
                         {group.entries.length === 0 && group.spaces.length === 0 ? (
                           <div className="px-6 py-1 text-ui-xs text-subtle">暂无会话</div>
                         ) : (
-                          renderSessionList(group.entries, `active:${group.cwd}`)
-                        )}
-                        {group.spaces.length > 0 && (
-                          <div className="ml-3 mt-0.5 flex flex-col gap-0.5 border-l border-line/60 pl-2">
-                            {group.spaces.map(({ space, group: spaceGroup }) => {
-                              const spaceCollapsed = collapsedSet.has(space.path);
-                              return (
-                                <div key={space.path}>
-                                  <div className="group/shdr flex items-center justify-between px-1 py-0.5">
-                                    <button
-                                      type="button"
-                                      onClick={() => toggleProjectCollapsed(space.path)}
-                                      className="sidebar-caption flex min-w-0 flex-1 items-center gap-1 text-left text-muted transition-colors hover:text-ink"
-                                      title={`分支 ${space.branch} · ${space.path}`}
-                                    >
-                                      {spaceCollapsed ? (
-                                        <IconChevronRight size={11} />
-                                      ) : (
-                                        <IconChevronDown size={11} />
+                          <>
+                            {group.spaces.length > 0 && (
+                              <div className="ml-3 mb-0.5 flex flex-col gap-0.5 border-l border-line/60 pl-2">
+                                {group.spaces.map(({ space, group: spaceGroup }) => {
+                                  const spaceCollapsed = collapsedSet.has(space.path);
+                                  return (
+                                    <div key={space.path}>
+                                      <div className="group/shdr flex items-center justify-between px-1 py-0.5">
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleProjectCollapsed(space.path)}
+                                          className="sidebar-caption flex min-w-0 flex-1 items-center gap-1 text-left text-muted transition-colors hover:text-ink"
+                                          title={`分支 ${space.branch} · ${space.path}`}
+                                        >
+                                          {spaceCollapsed ? (
+                                            <IconChevronRight size={11} />
+                                          ) : (
+                                            <IconChevronDown size={11} />
+                                          )}
+                                          <IconGitBranch size={11} className="text-muted/80" />
+                                          <span className="truncate">{space.name}</span>
+                                        </button>
+                                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/shdr:opacity-100">
+                                          <button
+                                            type="button"
+                                            onClick={() => newChat(space.path)}
+                                            title={`在 ${space.name} 新建会话`}
+                                            aria-label={`在 ${space.name} 新建会话`}
+                                            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                                          >
+                                            <IconPlus size={11} />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={() => openWorktreeRemoveDialog(space)}
+                                            title={`移除 Worktree 空间 ${space.name}`}
+                                            aria-label={`移除 Worktree 空间 ${space.name}`}
+                                            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-danger"
+                                          >
+                                            <IconTrash size={10.5} />
+                                          </button>
+                                        </div>
+                                      </div>
+                                      {!spaceCollapsed && (
+                                        <div className="flex flex-col gap-0.5">
+                                          {spaceGroup.entries.length === 0 ? (
+                                            <div className="px-5 py-1 text-ui-xs text-subtle">暂无会话</div>
+                                          ) : (
+                                            renderSessionList(spaceGroup.entries, `space:${space.path}`, { collapsible: true })
+                                          )}
+                                        </div>
                                       )}
-                                      <IconGitBranch size={11} className="text-muted/80" />
-                                      <span className="truncate">{space.name}</span>
-                                    </button>
-                                    <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/shdr:opacity-100">
-                                      <button
-                                        type="button"
-                                        onClick={() => newChat(space.path)}
-                                        title={`在 ${space.name} 新建会话`}
-                                        aria-label={`在 ${space.name} 新建会话`}
-                                        className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
-                                      >
-                                        <IconPlus size={11} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => openWorktreeRemoveDialog(space)}
-                                        title={`移除 Worktree 空间 ${space.name}`}
-                                        aria-label={`移除 Worktree 空间 ${space.name}`}
-                                        className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-danger"
-                                      >
-                                        <IconTrash size={10.5} />
-                                      </button>
                                     </div>
-                                  </div>
-                                  {!spaceCollapsed && (
-                                    <div className="flex flex-col gap-0.5">
-                                      {spaceGroup.entries.length === 0 ? (
-                                        <div className="px-5 py-1 text-ui-xs text-subtle">暂无会话</div>
-                                      ) : (
-                                        renderSessionList(spaceGroup.entries, `space:${space.path}`)
-                                      )}
-                                    </div>
-                                  )}
-                                </div>
-                              );
-                            })}
-                          </div>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {group.entries.length > 0 &&
+                              renderSessionList(group.entries, `active:${group.cwd}`, { collapsible: true })}
+                          </>
                         )}
                       </div>
                     )}

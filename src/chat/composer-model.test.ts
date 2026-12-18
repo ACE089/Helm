@@ -3,6 +3,8 @@ import {
   appendQueuedPrompt,
   attachmentDisplayLabel,
   editQueuedPrompt,
+  matchComposerTrigger,
+  matchesAttachmentQuery,
   normalizeAttachments,
   reconcileEditingQueueIndex,
   removeQueuedPromptAt,
@@ -291,5 +293,59 @@ describe("composer-model", () => {
 
     // UI bypass mode always stays bypass even though CLI runs in default + backend auto-allow
     expect(resolveComposerPermissionMode({ mode: "bypass", cliMode: "default", live: true })).toBe("bypass");
+  });
+
+  it("detects @ triggers at start, after whitespace, and after Chinese/punctuation while ignoring emails", () => {
+    expect(matchComposerTrigger("@")).toEqual({ kind: "at", query: "", startOffset: 0, endOffset: 1 });
+    expect(matchComposerTrigger("hello @app")).toEqual({ kind: "at", query: "app", startOffset: 6, endOffset: 10 });
+    expect(matchComposerTrigger("帮我看下@")).toEqual({ kind: "at", query: "", startOffset: 4, endOffset: 5 });
+    expect(matchComposerTrigger("帮我看下@图片1")).toEqual({ kind: "at", query: "图片1", startOffset: 4, endOffset: 8 });
+    expect(matchComposerTrigger("对比(@src/App.tsx")).toEqual({ kind: "at", query: "src/App.tsx", startOffset: 3, endOffset: 15 });
+    expect(matchComposerTrigger("a@b.com 和@logo")).toEqual({ kind: "at", query: "logo", startOffset: 9, endOffset: 14 });
+
+    // Email-like tokens and doubled @ must not trigger
+    expect(matchComposerTrigger("user@example.com")).toBeNull();
+    expect(matchComposerTrigger("foo.bar@baz")).toBeNull();
+    expect(matchComposerTrigger("foo_bar@")).toBeNull();
+    expect(matchComposerTrigger("foo-bar@")).toBeNull();
+    expect(matchComposerTrigger("@@")).toBeNull();
+
+    // Slash commands only trigger when allowed at start of text
+    expect(matchComposerTrigger("/compact", { allowSlash: true })).toEqual({
+      kind: "slash",
+      query: "compact",
+      startOffset: 0,
+      endOffset: 8,
+    });
+    expect(matchComposerTrigger("/compact", { allowSlash: false })).toBeNull();
+  });
+
+  it("matches attachments by compact labels, filenames, paths, and media keywords", () => {
+    const img: AttachmentItem = {
+      id: "i1",
+      kind: "image",
+      index: 1,
+      name: "screenshot.png",
+      path: "/path/to/workspace/assets/screenshot.png",
+    };
+    const file: AttachmentItem = {
+      id: "f1",
+      kind: "code",
+      index: 1,
+      name: "Composer.tsx",
+      path: "/path/to/workspace/src/ui/Composer.tsx",
+    };
+
+    expect(matchesAttachmentQuery(img, "")).toBe(true);
+    expect(matchesAttachmentQuery(img, "图片1")).toBe(true);
+    expect(matchesAttachmentQuery(img, "图片")).toBe(true);
+    expect(matchesAttachmentQuery(img, "1")).toBe(true);
+    expect(matchesAttachmentQuery(img, "img")).toBe(true);
+    expect(matchesAttachmentQuery(img, "image")).toBe(true);
+    expect(matchesAttachmentQuery(img, "screen")).toBe(true);
+    // Single letters shouldn't spuriously match "image" keyword
+    expect(matchesAttachmentQuery(img, "m")).toBe(false);
+    expect(matchesAttachmentQuery(file, "img")).toBe(false);
+    expect(matchesAttachmentQuery(file, "src/ui")).toBe(true);
   });
 });

@@ -413,3 +413,58 @@ export function sortProjectsTabList(
     ...allProjects.filter((path) => spaceParentByPath.get(path) === cwd),
   ]);
 }
+
+export const DEFAULT_VISIBLE_SESSIONS = 5;
+
+export interface VisibleSessionsResult<T> {
+  visible: T[];
+  hiddenCount: number;
+  expanded: boolean;
+  canToggle: boolean;
+}
+
+/**
+ * Partition a group's session list into visible and folded items.
+ * Never folds when searching (`forceExpand`), or when folding would hide only 1 item.
+ * When `expandedState` is undefined (auto), automatically expands if the active item
+ * sits past `limit` so the active session stays visible.
+ */
+export function sliceVisibleSessions<T>(
+  entries: readonly T[],
+  options: {
+    limit?: number;
+    expandedState?: boolean;
+    forceExpand?: boolean;
+    activeIndex?: number;
+  } = {},
+): VisibleSessionsResult<T> {
+  const limit = options.limit ?? DEFAULT_VISIBLE_SESSIONS;
+  const forceExpand = options.forceExpand ?? false;
+  if (forceExpand || entries.length <= limit + 1) {
+    return {
+      visible: entries as T[],
+      hiddenCount: 0,
+      expanded: false,
+      canToggle: false,
+    };
+  }
+  const activeIndex = options.activeIndex ?? -1;
+  const expanded =
+    options.expandedState !== undefined
+      ? options.expandedState
+      : activeIndex >= limit;
+  if (expanded) {
+    return {
+      visible: entries as T[],
+      hiddenCount: 0,
+      expanded: true,
+      canToggle: true,
+    };
+  }
+  return {
+    visible: entries.slice(0, limit),
+    hiddenCount: entries.length - limit,
+    expanded: false,
+    canToggle: true,
+  };
+}

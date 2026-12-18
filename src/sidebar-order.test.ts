@@ -10,6 +10,7 @@ import {
   groupEntriesByProject,
   mergeMissingOrder,
   reorderManualList,
+  sliceVisibleSessions,
   sortEntries,
   sortProjectGroups,
   sortProjectsTabList,
@@ -566,5 +567,52 @@ describe("startListReorderDrag slider drag helper", () => {
     for (const fn of [...(listeners.get("keydown") ?? [])]) fn({ key: "Escape" });
 
     expect(events).toEqual(["start", "target:0", "end"]);
+  });
+});
+
+describe("sliceVisibleSessions", () => {
+  const items = Array.from({ length: 10 }, (_, i) => `s${i + 1}`);
+
+  it("does not fold lists at or below limit + 1", () => {
+    const six = items.slice(0, 6);
+    expect(sliceVisibleSessions(six, { limit: 5 })).toEqual({
+      visible: six,
+      hiddenCount: 0,
+      expanded: false,
+      canToggle: false,
+    });
+  });
+
+  it("folds long lists to limit and tracks remaining count", () => {
+    expect(sliceVisibleSessions(items, { limit: 5 })).toEqual({
+      visible: ["s1", "s2", "s3", "s4", "s5"],
+      hiddenCount: 5,
+      expanded: false,
+      canToggle: true,
+    });
+  });
+
+  it("expands automatically when the active session sits past limit unless explicitly collapsed", () => {
+    expect(sliceVisibleSessions(items, { limit: 5, activeIndex: 7 })).toEqual({
+      visible: items,
+      hiddenCount: 0,
+      expanded: true,
+      canToggle: true,
+    });
+    expect(sliceVisibleSessions(items, { limit: 5, activeIndex: 7, expandedState: false })).toEqual({
+      visible: ["s1", "s2", "s3", "s4", "s5"],
+      hiddenCount: 5,
+      expanded: false,
+      canToggle: true,
+    });
+  });
+
+  it("always shows all entries without toggle when searching", () => {
+    expect(sliceVisibleSessions(items, { limit: 5, forceExpand: true })).toEqual({
+      visible: items,
+      hiddenCount: 0,
+      expanded: false,
+      canToggle: false,
+    });
   });
 });

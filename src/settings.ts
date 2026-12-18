@@ -1,7 +1,7 @@
 import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typography";
 import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
 import type { HarnessQuota } from "./chat/types";
-import { BUILTINS, isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
+import { isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
 
 export type ThemeMode = "system" | "light" | "dark";
@@ -71,17 +71,13 @@ export interface HarnessCatalogEntry {
 export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>>;
 export type AcpDefaults = Partial<Record<HarnessId, Record<string, string>>>;
 export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>>;
-export type DismissedUpdates = Partial<Record<BuiltinHarnessId, string>>;
-
-function isBuiltinHarnessId(value: unknown): value is BuiltinHarnessId {
-  return typeof value === "string" && BUILTINS.some((h) => h.id === value);
-}
+export type DismissedUpdates = Partial<Record<HarnessId, string>>;
 
 function sanitizeDismissedUpdates(raw: unknown): DismissedUpdates {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const result: DismissedUpdates = {};
   for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (!isBuiltinHarnessId(key) || typeof value !== "string") continue;
+    if (!isHarnessId(key) || typeof value !== "string") continue;
     const trimmed = value.trim();
     if (!trimmed) continue;
     result[key] = trimmed;
