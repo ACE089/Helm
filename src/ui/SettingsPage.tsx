@@ -28,6 +28,7 @@ import {
   IconCheck,
   IconCheckCircle,
   IconCopy,
+  IconFlask,
   IconHarnessAntigravity,
   IconHarnessCodex,
   IconHarnessClaude,
@@ -50,6 +51,10 @@ import { useRouter } from "../router/ledger";
 import { MemorySettings } from "../router/MemorySettings";
 import { CodexImport } from "./CodexImport";
 import { codexMode, confirmCodexFullAccess } from "../codex";
+import {
+  destination, languages, services, translationModels,
+  type TranslationCapabilities, type TranslationService, type TranslationSettings,
+} from "../translation/config";
 import { QuotaRows } from "./QuotaRows";
 
 const MODE_LABELS: Record<UiMode, string> = {
@@ -124,6 +129,13 @@ const SECTIONS: {
     icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
   },
   {
+    id: "experiments",
+    label: "实验性功能",
+    subtitle: "体验开发中的功能，使用方式可能随版本调整",
+    keywords: "思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
+    icon: (active) => <IconFlask size={15} className={active ? "text-ink" : "text-muted"} />,
+  },
+  {
     id: "harness-plugins",
     label: "运行环境插件",
     subtitle: "接入其他 CLI，管理来源、配置和接口兼容性",
@@ -192,6 +204,88 @@ function SettingRow({
       </div>
       <div className="max-w-full shrink-0">{control}</div>
     </div>
+  );
+}
+
+function TranslationSettingsCard() {
+  const settings = useApp(state => state.settings.translation);
+  const profiles = useApp(state => state.provider?.profiles);
+  const { updateSettings, openProvider } = useApp.getState();
+  const [caps, setCaps] = useState<TranslationCapabilities>();
+  useEffect(() => {
+    void bridge.translationCapabilities().then(setCaps, () => setCaps({ appleAvailable: false }));
+  }, []);
+
+  const change = (patch: Partial<TranslationSettings>) => updateSettings({ translation: { ...settings, ...patch } });
+  const { enabled, provider, targetLanguage, model } = settings;
+  const profile = profiles?.find(p => p.id === settings.profileId);
+  const models = translationModels(profile);
+  const recipient = destination(settings, profile);
+  const custom = provider === "custom";
+  const local = provider === "apple";
+  const appleHint = caps?.appleReason || "当前系统不支持 Apple 本机翻译";
+  const supported = (value: string) => value === "auto" || !caps?.appleLanguages || caps.appleLanguages.includes(value);
+  const serviceDescription = local
+    ? caps?.appleAvailable === false ? appleHint : "在本机翻译，首次使用可能需要下载语言包。"
+    : custom ? "独立调用所选模型，不会切换聊天模型。"
+    : "无需 API Key，匿名服务可能限制请求。";
+
+  return (
+    <SettingCard>
+      <SettingRow title="思考过程翻译" description="实时翻译展开的思考内容，可随时查看原文。"
+        control={<button type="button" role="switch" aria-label="思考过程翻译" aria-checked={enabled}
+          disabled={!caps && !enabled}
+          onClick={() => change(!enabled && local && !caps?.appleAvailable
+            ? { enabled: true, provider: "bing", approvedDestination: undefined }
+            : { enabled: !enabled })}
+          className={`flex h-5 w-9 items-center rounded-full transition-colors ${enabled ? "bg-accent" : "bg-subtle"}`}>
+          <span className={`h-4 w-4 rounded-full bg-canvas shadow transition-transform ${enabled ? "translate-x-[18px]" : "translate-x-[2px]"}`} />
+        </button>} />
+      {enabled && <>
+        <SettingRow title="翻译服务" description={serviceDescription} control={
+          <SettingSelect ariaLabel="翻译服务" value={provider}
+            options={Object.entries(services).map(([value, label]) => ({
+              value, label, disabled: value === "apple" && !caps?.appleAvailable,
+              hint: value === "apple" && !caps?.appleAvailable ? appleHint : undefined,
+            }))}
+            onChange={value => change({
+              provider: value as TranslationService,
+              targetLanguage: value === "apple" && !supported(targetLanguage) ? "auto" : targetLanguage,
+            })} />
+        } />
+        {custom && <>
+          <SettingRow title="模型来源" description={
+            <button type="button" className="text-accent hover:underline" onClick={() => openProvider()}>管理模型来源</button>
+          } control={
+            <SettingSelect ariaLabel="模型来源" value={profile?.id ?? ""} disabled={!profiles?.length}
+              options={[
+                ...(!profile ? [{ value: "", label: settings.profileId ? "请重新选择来源" : "请选择模型来源", disabled: true }] : []),
+                ...(profiles ?? []).map(p => ({ value: p.id, label: p.name, hint: p.host })),
+              ]}
+              onChange={id => change({ profileId: id, model: translationModels(profiles?.find(p => p.id === id))[0] })} />
+          } />
+          {profile && <SettingRow title="翻译模型" description="每次翻译可能产生额外的 API 费用。" control={
+            <SettingSelect ariaLabel="翻译模型" value={model && models.includes(model) ? model : "请选择翻译模型"}
+              options={models.map(value => ({ value, label: value, hint: value }))}
+              onChange={value => change({ model: value })} />
+          } />}
+        </>}
+        <SettingRow title="目标语言" control={
+          <SettingSelect ariaLabel="目标语言" value={targetLanguage}
+            options={languages.filter(l => !local || supported(l.value))}
+            onChange={value => change({ targetLanguage: value as TranslationSettings["targetLanguage"] })} />
+        } />
+        {!local && recipient && <div className="flex flex-wrap items-center gap-3 py-4">
+          <p className="setting-note min-w-48 flex-1 [overflow-wrap:anywhere]">
+            自动展开和手动展开的思考内容会发送至{custom ? ` ${profile?.host}` : ` ${services[provider]}`}，可能包含私有代码或对话细节。
+            {recipient !== settings.approvedDestination && "确认前不会发送。"}
+          </p>
+          {recipient !== settings.approvedDestination &&
+            <button type="button" onClick={() => change({ approvedDestination: recipient })}
+              className="rounded-lg bg-accent px-3 py-1.5 text-ui-sm text-accent-ink">允许发送</button>}
+        </div>}
+      </>}
+    </SettingCard>
   );
 }
 
@@ -631,6 +725,7 @@ export function SettingsPage() {
 
           <div className="settings-sections">
             {section === "harness-plugins" && <HarnessPlugins onBuiltin={id => { setSearch(""); setSection(id); }} />}
+            {section === "experiments" && <TranslationSettingsCard />}
             {section === "general" && (
               <div>
                 <SettingCard>

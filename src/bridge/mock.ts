@@ -1448,6 +1448,7 @@ export function createMockBridge(scenario: string): Bridge {
     });
 
     const thoughtChunks = [
+      ...(scenario === "thinking" ? ["Check the timeout in `auth.ts`.\n"] : []),
       "正在全面梳理安全边界与代理链路证据位置…\n",
       "检查 HTTP_PROXY / HTTPS_PROXY 注入路径与子进程环境白名单…\n",
       "核对直连域名放行策略与本地 127.0.0.1 回环规则…\n",
@@ -2231,14 +2232,24 @@ export function createMockBridge(scenario: string): Bridge {
     const messageId = `btw-msg-${Date.now().toString(36)}`;
     const answer = `快速侧边回答（无工具、不写入主会话）：关于「${prompt}」— 这是基于当前上下文的即时解答。你可以继续追问，或关闭右侧边栏回到主对话。`;
     const chunks = answer.match(/.{1,12}/g) ?? [answer];
+    const thought = scenario === "thinking" ? "Check the timeout in `session.ts`." : "";
 
     emit(tabId, {
       kind: "cli",
       value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: messageId } } },
     });
+    if (thought) {
+      emit(tabId, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null,
+        event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: thought } } } });
+      await delay(1200);
+      if (state.stopped) return;
+      emit(tabId, { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null,
+        event: { type: "content_block_stop", index: 0 } } });
+    }
+    const index = thought ? 1 : 0;
     emit(tabId, {
       kind: "cli",
-      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } },
+      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index, content_block: { type: "text", text: "" } } },
     });
 
     for (const chunk of chunks) {
@@ -2247,14 +2258,14 @@ export function createMockBridge(scenario: string): Bridge {
       if (state.stopped) return;
       emit(tabId, {
         kind: "cli",
-        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: chunk } } },
+        value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index, delta: { type: "text_delta", text: chunk } } },
       });
     }
 
     if (state.stopped) return;
     emit(tabId, {
       kind: "cli",
-      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } },
+      value: { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index } },
     });
     emit(tabId, {
       kind: "cli",
@@ -2262,7 +2273,10 @@ export function createMockBridge(scenario: string): Bridge {
         type: "assistant",
         uuid: `btw-a-${Date.now().toString(36)}`,
         timestamp: new Date().toISOString(),
-        message: { id: messageId, role: "assistant", content: [{ type: "text", text: answer }] },
+        message: { id: messageId, role: "assistant", content: [
+          ...(thought ? [{ type: "thinking", thinking: thought }] : []),
+          { type: "text", text: answer },
+        ] },
       },
     });
     emit(tabId, {
@@ -3187,6 +3201,15 @@ export function createMockBridge(scenario: string): Bridge {
     },
     onFileDrop: async () => () => undefined,
     onFileDragState: async () => () => undefined,
+    translationCapabilities: async () => ({ appleAvailable: true }),
+    translateThinking: async ({ text, targetLanguage }) => {
+      await delay(180);
+      const sample = "Check the timeout in";
+      if (targetLanguage === "zh-CN" && text.includes(sample)) return text.replace(sample, "检查超时设置，文件为");
+      if (targetLanguage === "zh-CN" && /\p{Script=Han}/u.test(text)) return text;
+      return `[${targetLanguage}] ${text}`;
+    },
+    cancelTranslation: async () => {},
     providerState: async () => providerState(),
     providerSaveProfile: async (input) => {
       if (input.id && profiles.some((p) => p.id === input.id)) {

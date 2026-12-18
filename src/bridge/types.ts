@@ -1,5 +1,6 @@
 import type { BuiltinHarnessId, HarnessId, PluginId } from "../harness";
 export type { BuiltinHarnessId };
+import type { TranslationCapabilities, TranslationTarget } from "../translation/config";
 import type { UsageHistory } from "../usage";
 
 export type UiMode = "default" | "auto" | "acceptEdits" | "plan" | "bypass";
@@ -804,6 +805,9 @@ export interface Bridge {
   openExternal(url: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
   pickFiles(): Promise<string[]>;
+  translationCapabilities(): Promise<TranslationCapabilities>;
+  translateThinking(request: TranslationTarget & { requestId: string; text: string }): Promise<string>;
+  cancelTranslation(requestId: string): Promise<void>;
   providerState(): Promise<ProviderState>;
   providerSaveProfile(input: ProviderProfileInput): Promise<ProviderState>;
   providerDeleteProfile(id: string): Promise<ProviderState>;

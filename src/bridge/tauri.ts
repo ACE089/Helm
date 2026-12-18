@@ -182,6 +182,9 @@ export function createTauriBridge(): Bridge {
       if (Array.isArray(picked)) return picked;
       return typeof picked === "string" ? [picked] : [];
     },
+    translationCapabilities: () => invoke("translation_capabilities"),
+    translateThinking: (request) => invoke("translate_thinking", { request }),
+    cancelTranslation: (requestId) => invoke("cancel_translation", { requestId }),
     providerState: () => invoke<ProviderState>("provider_state"),
     providerSaveProfile: (input: ProviderProfileInput) => invoke<ProviderState>("provider_save_profile", { input }),
     providerDeleteProfile: (id: string) => invoke<ProviderState>("provider_delete_profile", { id }),

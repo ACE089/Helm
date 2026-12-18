@@ -35,6 +35,14 @@ function Svg({
   );
 }
 
+export function IconFlask(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3h8M10 3v6L4 18a2 2 0 0 0 1.7 3h12.6a2 2 0 0 0 1.7-3l-6-9V3M7 14h10" />
+    </Svg>
+  );
+}
+
 /** Shared SVG wrapper for multi-color brand marks that must ignore `currentColor`. */
 function BrandSvg({
   size = 16,
