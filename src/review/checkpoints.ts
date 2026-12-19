@@ -1,4 +1,5 @@
 import type { Bridge, TreeDiffStatus, TreeRestoreResult } from "../bridge/types";
+import { msg } from "../locale";
 import {
   hasValidTree,
   joinWorkspaceRelPath,
@@ -22,6 +23,18 @@ export interface UnifiedCheckpoint {
 }
 
 export type RestoreChangeOrigin = "later_ai_turns" | "outside_turns";
+
+// Generated labels are stored in the source language so saved checkpoints do not
+// depend on the interface language that was active when they were created.
+// Custom labels are returned as written.
+export function displayCheckpointLabel(label: string): string {
+  if (label === "会话开始") return msg("会话开始");
+  const manual = /^手动检查点 (\d{2}:\d{2})$/.exec(label);
+  if (manual) return msg("手动检查点 {time}", { time: manual[1] });
+  const backup = /^恢复前自动备份（.+）$/.exec(label);
+  if (backup) return msg("恢复前自动备份（{label}）", { label: displayCheckpointLabel(backup[1]) });
+  return label;
+}
 
 export interface RestorePreviewFile {
   repoRelPath: string;
@@ -81,8 +94,11 @@ export function listSessionCheckpoints(
     if (!hasValidTree(turn.start)) continue;
     const preview = turn.promptPreview.trim();
     const label = preview
-      ? `第 ${turn.turnIndex + 1} 轮前 · ${preview.slice(0, 32)}${preview.length > 32 ? "…" : ""}`
-      : `第 ${turn.turnIndex + 1} 轮前`;
+      ? msg("第 {turn} 轮前 · {preview}", {
+          turn: turn.turnIndex + 1,
+          preview: `${preview.slice(0, 32)}${preview.length > 32 ? "…" : ""}`,
+        })
+      : msg("第 {turn} 轮前", { turn: turn.turnIndex + 1 });
     list.push({
       id: `turn-start:${turn.key}`,
       sessionKey: turn.sessionKey,
@@ -358,7 +374,7 @@ export async function executeRestoreCheckpoint(
       }
       if (!res.ok) {
         allOk = false;
-        if (!errorMessage) errorMessage = res.message || "恢复检查点失败";
+        if (!errorMessage) errorMessage = res.message || msg("恢复检查点失败");
       }
     } catch (error) {
       allOk = false;

@@ -15,6 +15,7 @@ import {
   textRangeInElement,
   type FileReference,
 } from "./file-navigation";
+import { msg } from "../locale";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
@@ -222,7 +223,7 @@ export function useCodeNavigation({
         });
       } catch (err) {
         if (navSeqRef.current === seq) {
-          useApp.getState().showToast(`打开失败：${formatError(err)}`, "error");
+          useApp.getState().showToast(msg("打开失败：{error}", { error: formatError(err) }), "error");
         }
       }
     },
@@ -252,7 +253,7 @@ export function useCodeNavigation({
         });
       } catch (err) {
         if (navSeqRef.current === seq) {
-          useApp.getState().showToast(`打开失败：${formatError(err)}`, "error");
+          useApp.getState().showToast(msg("打开失败：{error}", { error: formatError(err) }), "error");
         }
       }
     },
@@ -321,7 +322,7 @@ export function useCodeNavigation({
           } else if (matches.length > 1) {
             setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "usages", matches });
           } else {
-            useApp.getState().showToast(`未找到「${symbol}」的用法`, "info");
+            useApp.getState().showToast(msg("未找到「{symbol}」的用法", { symbol }), "info");
           }
           return;
         }
@@ -336,7 +337,7 @@ export function useCodeNavigation({
           } else if (matches.length > 1) {
             setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "declarations", matches });
           } else {
-            useApp.getState().showToast(`工作区中未找到方法：${symbol}`, "warn");
+            useApp.getState().showToast(msg("工作区中未找到方法：{symbol}", { symbol }), "warn");
           }
           return;
         }
@@ -376,18 +377,18 @@ export function useCodeNavigation({
             });
           } else {
             const label = ref.typeName ? `${ref.typeName}.${ref.member}` : ref.member;
-            useApp.getState().showToast(`工作区中未找到：${label}`, "warn");
+            useApp.getState().showToast(msg("工作区中未找到：{label}", { label }), "warn");
           }
         } else {
           const label = ref.typeName ?? ref.query.split("/").pop() ?? ref.query;
-          useApp.getState().showToast(`工作区中未找到：${label}`, "warn");
+          useApp.getState().showToast(msg("工作区中未找到：{label}", { label }), "warn");
         }
       };
 
       resolve()
         .catch((err: unknown) => {
           if (navSeqRef.current === seq) {
-            useApp.getState().showToast(`跳转失败：${formatError(err)}`, "error");
+            useApp.getState().showToast(msg("跳转失败：{error}", { error: formatError(err) }), "error");
           }
         })
         .finally(done);

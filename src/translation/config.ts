@@ -1,8 +1,8 @@
 import type { ProviderProfile } from "../bridge/types";
-import { uiLanguage } from "../locale";
+import { msg, uiLanguage } from "../locale";
 
 export const languages = [
-  { value: "auto", label: "跟随界面语言" },
+  { value: "auto", get label() { return msg("跟随界面语言"); } },
   { value: "zh-CN", label: "简体中文" },
   { value: "zh-TW", label: "繁體中文" },
   { value: "en", label: "English" },
@@ -16,10 +16,10 @@ export const languages = [
 ] as const;
 
 export const services = {
-  bing: "Bing 翻译",
-  google: "Google 翻译",
-  apple: "Apple 本机翻译",
-  custom: "自定义模型来源",
+  get bing() { return msg("Bing 翻译"); },
+  get google() { return msg("Google 翻译"); },
+  get apple() { return msg("Apple 本机翻译"); },
+  get custom() { return msg("自定义模型来源"); },
 };
 
 export type TranslationService = keyof typeof services;

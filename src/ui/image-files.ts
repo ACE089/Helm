@@ -1,5 +1,6 @@
 import type { AttachmentItem } from "../chat/composer-model";
 import type { UserImage } from "../chat/types";
+import { msg } from "../locale";
 
 const IMAGE_MEDIA_BY_EXT: Record<string, string> = {
   png: "image/png",
@@ -57,7 +58,7 @@ function readDataUrlImage(
       const mediaType = rawMime && rawMime !== "application/octet-stream" ? rawMime : inferred;
       resolve({
         id: makeImageId(),
-        name: file.name || "图片",
+        name: file.name || msg("图片"),
         size: file.size,
         mediaType,
         data,

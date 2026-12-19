@@ -9,6 +9,8 @@
  * Unknown or custom models return null and are reported as unpriced ("无价格").
  */
 
+import { uiLanguage } from "./locale";
+
 export type ModelPricing = {
   input: number;
   output: number;
@@ -291,7 +293,7 @@ export function estimateUsageCost(input: {
 
 export function formatUsd(usd: number): string {
   if (!Number.isFinite(usd) || usd <= 0) return "$0";
-  if (usd >= 1000) return `$${Math.round(usd).toLocaleString("en-US")}`;
+  if (usd >= 1000) return `$${Math.round(usd).toLocaleString(uiLanguage())}`;
   if (usd >= 100) return `$${Math.round(usd)}`;
   if (usd >= 1) return `$${usd.toFixed(2)}`;
   if (usd >= 0.01) return `$${usd.toFixed(2)}`;

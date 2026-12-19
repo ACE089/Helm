@@ -381,6 +381,54 @@ describe("robustness", () => {
     expect(toolBlocks(live.items)).toMatchObject([{ name: "Skill", status: "done" }]);
   });
 
+  describe("Claude stream recovery", () => {
+    const text = "Your response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.";
+    const block = { type: "text", text };
+    const recovery = { type: "user", isSynthetic: true, isReplay: true, uuid: "retry", message: { role: "user", content: text } };
+
+    it("ignores the synthetic prompt before matching a local echo and keeps a manual copy", () => {
+      const pending = reduceChat(createChatState(), { kind: "local_user", text, images: [] }, 1);
+      expect(reduceChat(pending, { kind: "cli", value: recovery }, 2)).toBe(pending);
+      const manual = { type: "user", uuid: "manual", message: recovery.message };
+      const live = reduceChat(pending, { kind: "cli", value: { ...manual, isReplay: true } }, 3);
+      expect(live.items).toMatchObject([{ kind: "user", uuid: "manual", text }]);
+      const history = reduceChat(createChatState(), {
+        kind: "local_history", sessionId: "h", cwd: "/", truncated: false,
+        lines: [manual, { type: "user", isMeta: true, turnCompanion: true, ownNote: true, message: recovery.message }],
+      }, 4);
+      expect(history.items).toMatchObject([{ kind: "user", uuid: "manual", text }]);
+    });
+
+    it("only hides the exact standalone synthetic text", () => {
+      const initial = createChatState();
+      const receive = (content: unknown, extra = {}) => reduceChat(initial, {
+        kind: "cli", value: { ...recovery, message: { role: "user", content }, ...extra },
+      }, 1);
+      expect(receive([block])).toBe(initial);
+      expect(receive(text, { origin: { kind: "auto-continuation" }, isSynthetic: undefined })).toBe(initial);
+      expect(receive(text, { origin: { kind: "unclassified" } })).toBe(initial);
+      expect(receive(text, { isSynthetic: undefined }).items).toMatchObject([{ kind: "user", text }]);
+      expect(receive(text, { origin: { kind: "human" } }).items).toMatchObject([{ kind: "user", text }]);
+      expect(receive(text, { client_composed: true }).items).toMatchObject([{ kind: "user", text }]);
+      expect(receive(text, { tool_use_result: "ok" }).items).toMatchObject([{ kind: "user", text }]);
+      expect(receive(text + " Why?").items).toMatchObject([{ kind: "user", text: text + " Why?" }]);
+      const image = { type: "image", source: { media_type: "image/png", data: "AA==" } };
+      expect(receive([block, image]).items).toMatchObject([{ kind: "user", text, images: [{ data: "AA==" }] }]);
+    });
+
+    it("processes tool results even when the same text is present", () => {
+      const call = { type: "tool_use", id: "tool", name: "Read", input: {} };
+      const running = reduceChat(createChatState(), {
+        kind: "cli", value: { type: "assistant", message: { id: "a", content: [call] } },
+      }, 1);
+      const result = { type: "tool_result", tool_use_id: "tool", content: "ok" };
+      const next = reduceChat(running, { kind: "cli", value: {
+        type: "user", isSynthetic: true, message: { role: "user", content: [block, result] },
+      } }, 2);
+      expect(toolBlocks(next.items)).toMatchObject([{ id: "tool", status: "done" }]);
+    });
+  });
+
   it("keeps block indices dense when the CLI streams an unknown block type", () => {
     const events: ChatEvent[] = [
       { kind: "cli", value: { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "m9" } } } },

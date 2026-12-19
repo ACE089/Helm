@@ -1,5 +1,4 @@
 import { hasCapability } from "../harness";
-import { TaskEntry } from "./TaskEntry";
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
@@ -16,7 +15,6 @@ import {
   IconPlus,
   IconSearch,
   IconSideChat,
-  IconSidebar,
   IconSparkles,
   IconSubagent,
   IconTerminal,
@@ -36,6 +34,7 @@ import {
   RIGHT_PANEL_MIN,
   SPLIT_MAIN_MIN,
 } from "./right-panel-resize";
+import { msg, useUiLanguage } from "../locale";
 
 const TerminalPane = lazy(() => import("./TerminalPane"));
 
@@ -46,38 +45,55 @@ interface LauncherEntry {
   keywords: string;
 }
 
-const LAUNCHER_ENTRIES: LauncherEntry[] = [
-  {
-    kind: "review",
-    title: "Git",
-    subtitle: "管理分支、提交与推送，查看工作区和会话改动",
-    keywords: "改动 review git diff changes 代码 审查 多仓库",
-  },
-  {
-    kind: "files",
-    title: "查看文件",
-    subtitle: "浏览工作区目录树、搜索并预览文件内容",
-    keywords: "查看文件 files explorer tree 目录 文件 浏览 搜索 预览",
-  },
-  {
-    kind: "side_chat",
-    title: "侧边聊天",
-    subtitle: "在不打断主对话的情况下开启独立 /btw 对话",
-    keywords: "侧边聊天 side chat btw 提问 副对话",
-  },
-  {
-    kind: "subagents",
-    title: "子智能体",
-    subtitle: "查看当前会话中活跃与已结束的子智能体及完整对话",
-    keywords: "子智能体 子代理 subagent agent 协作 后台任务",
-  },
-  {
-    kind: "terminal",
-    title: "终端",
-    subtitle: "在当前工作区运行命令和交互式程序",
-    keywords: "终端 terminal shell zsh bash 命令行 控制台",
-  },
-];
+function getLauncherEntries(): LauncherEntry[] {
+  return [
+    {
+      kind: "review",
+      title: "Git",
+      subtitle: msg("管理分支、提交与推送，查看工作区和会话改动"),
+      keywords: "改动 review git diff changes 代码 审查 多仓库",
+    },
+    {
+      kind: "files",
+      title: msg("查看文件"),
+      subtitle: msg("浏览工作区目录树、搜索并预览文件内容"),
+      keywords: "查看文件 files explorer tree 目录 文件 浏览 搜索 预览",
+    },
+    {
+      kind: "side_chat",
+      title: msg("侧边聊天"),
+      subtitle: msg("在不打断主对话的情况下开启独立 /btw 对话"),
+      keywords: "侧边聊天 side chat btw 提问 副对话",
+    },
+    {
+      kind: "subagents",
+      title: msg("子智能体"),
+      subtitle: msg("查看当前会话中活跃与已结束的子智能体及完整对话"),
+      keywords: "子智能体 子代理 subagent agent 协作 后台任务",
+    },
+    {
+      kind: "terminal",
+      title: msg("终端"),
+      subtitle: msg("在当前工作区运行命令和交互式程序"),
+      keywords: "终端 terminal shell zsh bash 命令行 控制台",
+    },
+  ];
+}
+
+function displayRightTabTitle(rt: RightWorkbenchTab): string {
+  if (rt.kind === "review") return "Git";
+  if (rt.kind === "files" && rt.title === "查看文件") return msg("查看文件");
+  if (rt.kind === "terminal" && rt.title === "终端") return msg("终端");
+  if (rt.kind === "subagents" && rt.title === "子智能体") return msg("子智能体");
+  if (rt.kind === "tasks" && rt.title === "后台任务") return msg("后台任务");
+  if (rt.kind === "launcher" && rt.title === "新建标签") return msg("新建标签");
+  if (rt.kind === "side_chat") {
+    if (rt.title === "侧边聊天") return msg("侧边聊天");
+    const numbered = /^侧边聊天 (\d+)$/.exec(rt.title);
+    if (numbered) return msg("侧边聊天 {count}", { count: Number(numbered[1]) });
+  }
+  return rt.title;
+}
 
 function tabIcon(kind: RightWorkbenchTab["kind"]) {
   switch (kind) {
@@ -123,7 +139,6 @@ export function RightWorkbenchPane({
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanelWidth = useApp((state) => state.workspace.rightPanelWidth);
-  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
 
   const {
@@ -137,7 +152,6 @@ export function RightWorkbenchPane({
     selectFullscreenMain,
     selectSubagentInWorkbench,
     setRightPanelWidth,
-    toggleSidebarCollapsed,
   } = useApp.getState();
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
@@ -149,10 +163,13 @@ export function RightWorkbenchPane({
   const fullscreenMainActive = Boolean(fullscreen && rightPanel?.fullscreenMainActive);
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = tab.chat.sessionId ?? tab.id;
-  const mainTitle =
-    sessionAliases[sessionKey] ??
+  const alias = sessionAliases[sessionKey];
+  const rawMainTitle =
+    alias ??
     tab.title ??
-    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
+    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "");
+  const mainTitle =
+    alias !== undefined ? alias : !rawMainTitle || rawMainTitle === "新会话" ? msg("新会话") : rawMainTitle;
   const mainRunning = tab.chat.status === "running" || tab.chat.status === "starting";
   const mainPending = tab.chat.pending.length > 0;
 
@@ -213,7 +230,7 @@ export function RightWorkbenchPane({
 
   return (
     <aside
-      aria-label="右侧工作台"
+      aria-label={msg("右侧工作台")}
       style={
         fullscreen
           ? undefined
@@ -234,8 +251,8 @@ export function RightWorkbenchPane({
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整右侧工作台宽度"
-          title="拖动调整宽度，向左拉至边缘或双击进入全屏"
+          aria-label={msg("调整右侧工作台宽度")}
+          title={msg("拖动调整宽度，向左拉至边缘或双击进入全屏")}
           onMouseDown={handleResizeMouseDown}
           onDoubleClick={() => toggleRightPanelFullscreen(tab.id)}
           className="group absolute inset-y-2 -left-[10px] z-20 flex w-3 cursor-col-resize items-center justify-center"
@@ -256,27 +273,13 @@ export function RightWorkbenchPane({
       {/* Top Bar */}
       <div
         onDoubleClick={handleHeaderDoubleClick}
-        className={`workbench-tabs relative flex h-12 shrink-0 items-center gap-1.5 border-b border-line px-3 ${
-          fullscreen && sidebarCollapsed ? "pl-[72px]" : ""
-        }`}
+        className="workbench-tabs relative flex h-12 shrink-0 items-center gap-1.5 border-b border-line px-3"
       >
-        {fullscreen && sidebarCollapsed && (
-          <button
-            type="button"
-            onClick={() => toggleSidebarCollapsed()}
-            title={`展开侧边栏 (${shortcutLabel("sidebar", shortcuts)})`}
-            aria-label="展开侧边栏"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            <IconSidebar size={16} />
-          </button>
-        )}
-        {fullscreen && sidebarCollapsed && <TaskEntry compact />}
 
         {/* Multi-tab Strip */}
         <div
           role="tablist"
-          aria-label="右侧工作台标签"
+          aria-label={msg("右侧工作台标签")}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         >
           {fullscreen && (
@@ -293,7 +296,7 @@ export function RightWorkbenchPane({
                     selectFullscreenMain(tab.id, autoFullscreen);
                   }
                 }}
-                title={`主会话 · ${mainTitle}${autoFullscreen ? "" : "（双击退出全屏）"}`}
+                title={autoFullscreen ? msg("主会话 · {title}", { title: mainTitle }) : msg("主会话 · {title}（双击退出全屏）", { title: mainTitle })}
                 className={`flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
                   fullscreenMainActive
                     ? "bg-active font-medium text-ink-strong"
@@ -303,9 +306,9 @@ export function RightWorkbenchPane({
                 <IconSideChat size={13} className="shrink-0 opacity-80" />
                 <span className="max-w-[160px] truncate">{mainTitle}</span>
                 {mainPending ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label="待确认" />
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label={msg("待确认")} />
                 ) : mainRunning ? (
-                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                  <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
                 ) : null}
               </div>
               <div className="mx-0.5 h-4 w-px shrink-0 bg-line/80" aria-hidden="true" />
@@ -323,6 +326,7 @@ export function RightWorkbenchPane({
             const subagentsRunning =
               rt.kind === "subagents" &&
               Object.values(tab.chat.subagents ?? {}).some((item) => item.status === "running");
+            const rtTitle = displayRightTabTitle(rt);
 
             return (
               <div
@@ -345,7 +349,7 @@ export function RightWorkbenchPane({
                     selectRightTab(rt.id, tab.id);
                   }
                 }}
-                title={rt.fileRevealRequest?.path ?? (rt.kind === "review" ? "Git" : rt.title)}
+                title={rt.fileRevealRequest?.path ?? rtTitle}
                 className={`group flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
                   isActive
                     ? "bg-active font-medium text-ink-strong"
@@ -353,9 +357,9 @@ export function RightWorkbenchPane({
                 }`}
               >
                 {tabIcon(rt.kind)}
-                <span className="max-w-[140px] truncate">{rt.kind === "review" ? "Git" : rt.title}</span>
+                <span className="max-w-[140px] truncate">{rtTitle}</span>
                 {(threadRunning || subagentsRunning) && (
-                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                  <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
                 )}
                 <button
                   type="button"
@@ -364,8 +368,8 @@ export function RightWorkbenchPane({
                     closeRightTab(rt.id, tab.id);
                   }}
                   onDoubleClick={(event) => event.stopPropagation()}
-                  title="关闭标签"
-                  aria-label={`关闭 ${rt.title}`}
+                  title={msg("关闭标签")}
+                  aria-label={msg("关闭 {title}", { title: rtTitle })}
                   className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink ${
                     isActive ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
                   }`}
@@ -384,8 +388,8 @@ export function RightWorkbenchPane({
                 pane?.querySelector<HTMLInputElement>(".workbench-launcher input")?.focus(),
               );
             }}
-            title="新建标签"
-            aria-label="新建标签"
+            title={msg("新建标签")}
+            aria-label={msg("新建标签")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconPlus size={14} />
@@ -400,8 +404,8 @@ export function RightWorkbenchPane({
             <button
               type="button"
               onClick={() => autoFullscreen ? toggleRightPanel(tab.id) : setRightPanelFullscreen(false, tab.id)}
-              title={autoFullscreen ? `收起右侧工作台 (${shortcutLabel("workbench", shortcuts)})` : "退出全屏视图（也可双击标签栏切换）"}
-              aria-label={autoFullscreen ? "收起工作台" : "退出全屏"}
+              title={autoFullscreen ? msg("收起右侧工作台 ({shortcut})", { shortcut: shortcutLabel("workbench", shortcuts) }) : msg("退出全屏视图（也可双击标签栏切换）")}
+              aria-label={autoFullscreen ? msg("收起工作台") : msg("退出全屏")}
               className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               {autoFullscreen ? <IconPanelRight size={15} /> : <IconMinimize size={14} />}
@@ -412,8 +416,8 @@ export function RightWorkbenchPane({
             <button
               type="button"
               onClick={() => toggleRightPanelFullscreen(tab.id)}
-              title="全屏视图（也可双击标签栏切换）"
-              aria-label="全屏视图"
+              title={msg("全屏视图（也可双击标签栏切换）")}
+              aria-label={msg("全屏视图")}
               className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconMaximize size={14} />
@@ -421,8 +425,8 @@ export function RightWorkbenchPane({
             <button
               type="button"
               onClick={() => toggleRightPanel(tab.id)}
-              title={`收起右侧工作台 (${shortcutLabel("workbench", shortcuts)})`}
-              aria-label="收起右侧工作台"
+              title={msg("收起右侧工作台 ({shortcut})", { shortcut: shortcutLabel("workbench", shortcuts) })}
+              aria-label={msg("收起右侧工作台")}
               className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconPanelRight size={15} />
@@ -526,6 +530,7 @@ function LauncherView({
   onCancel: () => void;
   onToggleFullscreen: () => void;
 }) {
+  const lang = useUiLanguage();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -538,7 +543,7 @@ function LauncherView({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const entries = LAUNCHER_ENTRIES.filter((entry) => {
+    const entries = getLauncherEntries().filter((entry) => {
       if (entry.kind === "side_chat" && !allowSideChat) return false;
       if (entry.kind === "subagents" && !allowSubagents) return false;
       return true;
@@ -550,7 +555,7 @@ function LauncherView({
         entry.subtitle.toLowerCase().includes(q) ||
         entry.keywords.toLowerCase().includes(q),
     );
-  }, [query, allowSideChat, allowSubagents]);
+  }, [query, allowSideChat, allowSubagents, lang]);
 
   useEffect(() => {
     if (selectedIndex >= filtered.length) {
@@ -602,15 +607,15 @@ function LauncherView({
                 onCancel();
               }
             }}
-            placeholder="搜索功能或打开新标签…"
+            placeholder={msg("搜索功能或打开新标签…")}
             className="surface-label w-full bg-transparent text-ink outline-none placeholder:text-subtle"
           />
         </div>
 
-        <div className="mt-3 flex flex-col gap-0.5" role="listbox" aria-label="新建工作台标签选项">
+        <div className="mt-3 flex flex-col gap-0.5" role="listbox" aria-label={msg("新建工作台标签选项")}>
           {filtered.length === 0 ? (
             <div className="surface-meta px-3 py-4 text-center text-muted">
-              未找到匹配的工作台功能
+              {msg("未找到匹配的工作台功能")}
             </div>
           ) : (
             filtered.map((entry, idx) => {

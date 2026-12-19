@@ -62,7 +62,7 @@ import {
 import { recordFinishedTask, removeShellTask } from "./chat/shell-tasks";
 import type { ChatState, Item, LocalAction, HarnessQuota, UserImage } from "./chat/types";
 import { extractLatestUsageTurnReply, harnessUsageToWindows, parseAcpUsageMarkdown } from "./chat/acp-usage";
-import { t } from "./locale";
+import { msg } from "./locale";
 import { pluginController, pluginMessage } from "./plugins";
 import { ACP_TURBO_MODE, BUILTINS, HARNESSES, hasCapability, isPluginId, nativeSessionId, registerPlugins, sessionKeyFor, harnessLabel, isAcp, isExternalAcp, removesLocally, supportsCompact, supportsUsage, type HarnessId } from "./harness";
 import {
@@ -632,24 +632,24 @@ export function canLaunchClaude(state: AppState): boolean {
 }
 
 export function claudeUnavailableReason(state: AppState): string {
-  if (state.switchingGuard) return t("claudeSwitching");
+  if (state.switchingGuard) return msg("正在切换 Claude 运行环境");
   if (state.guardEnabled === false) {
-    return state.localClaudeBin === null ? t("claudeCliMissing") : t("claudeCliDetecting");
+    return state.localClaudeBin === null ? msg("未检测到 Claude Code CLI，请先安装 claude") : msg("正在检测本机 Claude Code CLI");
   }
-  if (state.guardEnabled === null && !state.guard) return t("claudeInitializing");
+  if (state.guardEnabled === null && !state.guard) return msg("正在初始化 Claude 运行环境");
   const guard = state.guard;
-  if (!guard) return t("guardChecking");
+  if (!guard) return msg("正在检查 ClaudeGuard 状态");
   const detail = guard.reason ? ` · ${guard.reason}` : "";
-  if (!guard.reachable) return guard.reason || t("guardUnavailable");
+  if (!guard.reachable) return guard.reason || msg("ClaudeGuard 暂不可用");
   switch (guard.gateCode) {
-    case "cli_missing": return t("claudeCliMissing");
-    case "proxy_incomplete": return t("guardProxyIncomplete");
-    case "manual_paused": return t("guardPaused");
+    case "cli_missing": return msg("未检测到 Claude Code CLI，请先安装 claude");
+    case "proxy_incomplete": return msg("ClaudeGuard 未提供完整的代理环境，请重启 ClaudeGuard 后重试");
+    case "manual_paused": return msg("ClaudeGuard 已手动暂停外网，请在 ClaudeGuard 中恢复");
     case "exit_not_selected":
-    case "setup_required": return t("guardSetupRequired");
-    case "core_offline": return t("guardCoreOffline", undefined, { detail });
-    case "exit_policy_failed": return t("guardExitFailed", undefined, { detail });
-    default: return t("guardGateClosed", undefined, { detail });
+    case "setup_required": return msg("ClaudeGuard 尚未完成出口设置，请打开 ClaudeGuard 选择出口节点");
+    case "core_offline": return msg("ClaudeGuard 独立核心未运行{detail}", { detail });
+    case "exit_policy_failed": return msg("ClaudeGuard 出口校验未通过{detail}", { detail });
+    default: return msg("Guard 闸门未开放{detail}", { detail });
   }
 }
 
@@ -664,16 +664,16 @@ export function claudeUnavailableAction(state: AppState): ClaudeUnavailableActio
   return guard.gateCode === "guard_not_installed" ? null : "open-guard";
 }
 
-const ACP_COMMANDS: Partial<Record<HarnessId, string>> = { codex: "codex", antigravity: "agy", pi: "pi 和 pi-acp", opencode: "opencode" };
+const ACP_COMMANDS: Partial<Record<HarnessId, string>> = { codex: "codex", antigravity: "agy", pi: "pi & pi-acp", opencode: "opencode" };
 
 export function acpMissingReason(state: AppState, harness: HarnessId): string | null {
   if (isPluginId(harness)) {
     const plugin = state.plugins.find(p => p.id === harness);
     if (plugin?.status === "ready" && plugin.enabled) return null;
-    return (plugin ? pluginMessage(plugin) : "插件未加载") + "，请查看设置中的运行环境插件";
+    return (plugin ? pluginMessage(plugin) : msg("插件未加载")) + msg("，请查看设置中的运行环境插件");
   }
   if (!isAcp(harness) || state.harnessStatuses[harness]?.installed !== false) return null;
-  return t("acpMissing", undefined, { label: harnessLabel(harness), command: ACP_COMMANDS[harness] ?? harness });
+  return msg("未检测到 {label} CLI，请安装 {command} 后点击重新检测", { label: harnessLabel(harness), command: ACP_COMMANDS[harness] ?? harness });
 }
 
 export function rejectsImages(tab: TabState) {
@@ -745,7 +745,7 @@ async function refreshCodexSessions(ids = codexIds()) {
         } while (cursor);
       }
     } catch (error) {
-      useApp.getState().showToast(`无法读取 Codex 历史：${errorText(error)}`, "warn");
+      useApp.getState().showToast(msg("无法读取 Codex 历史：{error}", { error: errorText(error) }), "warn");
     }
   })();
   codexSyncInFlight = running;
@@ -1056,7 +1056,7 @@ function flushEvents() {
       collectUsage(usageBatch, tab.chat, chat, event, now, tab.cwd, worktreeSpaces);
       if (tab.harness === "codex" && event.kind === "acp_ready") {
         try { linkCodex([event.sessionId]); } catch {
-          queueMicrotask(() => useApp.getState().showToast("无法保存 Codex 会话关联", "error"));
+          queueMicrotask(() => useApp.getState().showToast(msg("无法保存 Codex 会话关联"), "error"));
         }
       }
       if (event.kind === "acp_ready" && chat.sessionId && (tab.harness === "codex" || hasCapability(tab.harness, "chat.subagents"))) {
@@ -1133,7 +1133,7 @@ function flushEvents() {
       const unseen = state.tasksOpen || tabId !== state.activeTabId || document.hasFocus?.() === false;
       let task = trackTask(tab,chat,now,ended ? turnEnd : null,unseen,ended ? resolveLatestRealUserTurn(chat.items).turnIndex : 0);
       if (event.kind==="cli" && event.value.type==="system" && event.value.subtype==="api_retry") {
-        task = {...task,activity:now,retry:"正在重试请求"+(event.value.attempt ? " · 第 "+event.value.attempt+" 次":"")};
+        task = {...task,activity:now,retry:event.value.attempt ? msg("正在重试请求 · 第 {count} 次", { count: String(event.value.attempt) }) : msg("正在重试请求")};
       }
       let nextUnread = tab.unread;
       let nextLastError = tab.lastError;
@@ -1150,7 +1150,7 @@ function flushEvents() {
         const isError = Boolean(turnEnd?.isError);
         if (!isAcpEnd && !isError && !turnEnd?.interrupted) authOk = true;
         nextLastError = (isError && !stopped) || !!unexpectedInterruption;
-        if (unexpectedInterruption) task=failure(tab,"执行意外中断",now);
+        if (unexpectedInterruption) task=failure(tab,msg("执行意外中断"),now);
         let syncedUsageFromReply = false;
         if (event.kind === "acp_turn_end" && tab.harness === "antigravity" && !stopped && !isError) {
           const usageReply = extractLatestUsageTurnReply(chat.items);
@@ -1206,12 +1206,12 @@ function flushEvents() {
         task = failure(tab,event.message,now);
         nextLastError = true;
         if (isPluginId(tab.harness)) {
-          queueMicrotask(() => useApp.getState().showToast(harnessLabel(tab.harness) + " 启动失败 · " + event.message, "warn"));
+          queueMicrotask(() => useApp.getState().showToast(harnessLabel(tab.harness) + msg(" 启动失败 · ") + event.message, "warn"));
         }
       }
       if (event.kind === "exit" && tab.live && !tab.chat.interruptRequested && !tab.lastError &&
           (tab.chat.status === "running" || tab.chat.status === "starting" || tab.chat.pending.length || (event.code !== 0 && event.code !== null))) {
-        task = failure(tab, lastItem?.kind === "notice" ? lastItem.text + (lastItem.detail ? " · "+lastItem.detail.slice(-400) : "") : "进程意外退出",now);
+        task = failure(tab, lastItem?.kind === "notice" ? lastItem.text + (lastItem.detail ? " · "+lastItem.detail.slice(-400) : "") : msg("进程意外退出"),now);
         nextLastError = true;
       }
       if (event.kind === "exit" && tab.harness === "antigravity") shouldRefreshAcpSessions = true;
@@ -2049,7 +2049,7 @@ export const useApp = create<AppState>((set, get) => {
     if (state.booted) chooseWelcomeHarness();
   }, message => get().showToast(message, "warn"));
   const refreshPlugins = () => void managePlugins().catch(error =>
-    get().showToast("运行环境插件检测失败：" + errorText(error), "warn"));
+    get().showToast(msg("运行环境插件检测失败：") + errorText(error), "warn"));
   const maybeCheckClaudeUpdateOnGuardReady = (wasReady: boolean, status: GuardStatus) => {
     if (get().guardEnabled !== true || wasReady || !status.canLaunch) return;
     const existing = get().harnessUpdates.claude;
@@ -2111,7 +2111,7 @@ export const useApp = create<AppState>((set, get) => {
       : false;
     if (matchingTab && (isAcp(harness) || matchingTab.live || hasLiveSideChat)) {
       if (!await get().stopProcess(matchingTab.id) && isAcp(harness)) {
-        get().showToast("会话仍在退出，请稍后再删", "error");
+        get().showToast(msg("会话仍在退出，请稍后再删"), "error");
         return false;
       }
     }
@@ -2124,11 +2124,11 @@ export const useApp = create<AppState>((set, get) => {
         } else if (isExternalAcp(harness)) {
           hideAcpSession(harness, sessionId);
         } else if (isAcp(harness)) {
-          if (await bridge.acpDeleteSessions(harness, [sessionId]) !== 1) throw new Error("未删除会话");
+          if (await bridge.acpDeleteSessions(harness, [sessionId]) !== 1) throw new Error(msg("未删除会话"));
           scheduleAcpList(true);
         } else await bridge.deleteSession(sessionId);
       } catch (error) {
-        get().showToast(`删除会话失败：${errorText(error)}`, "error");
+        get().showToast(msg("删除会话失败：{error}", { error: errorText(error) }), "error");
         return false;
       }
     }
@@ -2201,7 +2201,7 @@ export const useApp = create<AppState>((set, get) => {
     });
 
     if (!silentSuccess) {
-      get().showToast(removesLocally(harness) ? "已从 Helm 移除，原会话已保留" : "已永久删除会话", "info");
+      get().showToast(removesLocally(harness) ? msg("已从 Helm 移除，原会话已保留") : msg("已永久删除会话"), "info");
     }
     return true;
   };
@@ -2352,7 +2352,7 @@ export const useApp = create<AppState>((set, get) => {
       const current = get().tabs[id];
       if (!current) return;
       if (rejectsImages(current)) {
-        get().showToast("此运行环境不支持图片", "warn");
+        get().showToast(msg("此运行环境不支持图片"), "warn");
         return;
       }
       set((s) =>
@@ -2377,7 +2377,7 @@ export const useApp = create<AppState>((set, get) => {
       const current = get().tabs[id];
       if (!current) return;
       if (rejectsImages(current)) {
-        get().showToast("此运行环境不支持图片", "warn");
+        get().showToast(msg("此运行环境不支持图片"), "warn");
         return;
       }
       const images: UserImage[] = [];
@@ -2396,7 +2396,7 @@ export const useApp = create<AppState>((set, get) => {
       }
       if (images.length > 0) get().addTaskDraftImages(id, images);
       if (skipped > 0) {
-        get().showToast(images.length > 0 ? "已跳过非图片或无法读取的文件" : "追加消息仅支持添加图片文件", "warn");
+        get().showToast(images.length > 0 ? msg("已跳过非图片或无法读取的文件") : msg("追加消息仅支持添加图片文件"), "warn");
       }
     },
     ignoreTaskError: id => set(s=>withTab(s,id,t=>({...t,lastError:false,task:{...t.task,error:undefined,failedAt:undefined}}))),
@@ -2405,8 +2405,8 @@ export const useApp = create<AppState>((set, get) => {
       const tab = get().tabs[id];
       if (!tab?.queuedPrompts.length || ["pending","running"].includes(groupOf(tab) || "")) return;
       if (tab.task?.routerQueue?.[0] && !canReserve(get(),id))
-        return get().showToast("运行名额已满，消息仍在队列中","info");
-      if (!canLaunchTab(get(),tab)) return get().showToast(`${tabUnavailableReason(get(),tab)}，消息已保留`,"warn");
+        return get().showToast(msg("运行名额已满，消息仍在队列中"),"info");
+      if (!canLaunchTab(get(),tab)) return get().showToast(msg("{value}，消息已保留", { value: tabUnavailableReason(get(),tab) }),"warn");
       if (!await restoreHistory(id)) return;
       flushEvents();
       const ready=get().tabs[id];
@@ -2440,7 +2440,7 @@ export const useApp = create<AppState>((set, get) => {
         }
         set({ completedTasks });
       } catch {
-        get().showToast("无法读取已完成任务记录", "error");
+        get().showToast(msg("无法读取已完成任务记录"), "error");
       }
       await bridge.onSessionEvent((payload) => {
         if (isEphemeralProcessId(payload.tabId) || payload.tabId.startsWith("router:")) return;
@@ -2493,7 +2493,7 @@ export const useApp = create<AppState>((set, get) => {
         if (guardEnabled) await get().refreshGuard();
         else await get().refreshLocalClaude();
       } catch (error) {
-        get().showToast(`无法初始化 Claude 运行环境：${errorText(error)}`, "error");
+        get().showToast(msg("无法初始化 Claude 运行环境：{error}", { error: errorText(error) }), "error");
       }
       await Promise.all([get().refreshSessions(), get().refreshProvider()]);
       void get().refreshExtensions();
@@ -2590,7 +2590,7 @@ export const useApp = create<AppState>((set, get) => {
           void get().refreshProvider();
         }
       } catch (error) {
-        get().showToast(`无法检测 Claude Code CLI：${errorText(error)}`, "warn");
+        get().showToast(msg("无法检测 Claude Code CLI：{error}", { error: errorText(error) }), "warn");
       }
     },
 
@@ -2713,7 +2713,7 @@ export const useApp = create<AppState>((set, get) => {
             if (firstError) {
               get().showToast(firstError, "warn");
             } else {
-              get().showToast("当前已是最新版本", "info");
+              get().showToast(msg("当前已是最新版本"), "info");
             }
           }
         }
@@ -2738,7 +2738,7 @@ export const useApp = create<AppState>((set, get) => {
           success: false,
           previousVersion: get().harnessUpdates[id]?.currentVersion ?? null,
           newVersion: null,
-          message: "正在更新中",
+          message: msg("正在更新中"),
         };
       }
       const targetVersion = get().harnessUpdates[id]?.latestVersion ?? null;
@@ -3011,7 +3011,7 @@ export const useApp = create<AppState>((set, get) => {
       const panel = state.sideChats[tab.id];
       if (tab.harness !== harness && panel) {
         if (panel.threads.some(t => t.live || t.chat.sessionId || t.chat.items.length || t.acpSessionId)) {
-          get().showToast("请先关闭已有侧边会话，或新建对话切换运行环境", "warn");
+          get().showToast(msg("请先关闭已有侧边会话，或新建对话切换运行环境"), "warn");
           return;
         }
         const threads = panel.threads.map(t => ({
@@ -3174,7 +3174,7 @@ export const useApp = create<AppState>((set, get) => {
                 acpSkipPermissions: previousSkip,
               })),
             );
-            notice(tabId, "会话进程尚未退出，暂无法切换权限模式", "warn");
+            notice(tabId, msg("会话进程尚未退出，暂无法切换权限模式"), "warn");
             return;
           }
 
@@ -3218,7 +3218,7 @@ export const useApp = create<AppState>((set, get) => {
             })),
           );
           dispatchLocal(tabId, { kind: "local_status", status: "idle" });
-          notice(tabId, `切换权限模式失败：${errorText(error)}`, "warn");
+          notice(tabId, msg("切换权限模式失败：{error}", { error: errorText(error) }), "warn");
         } finally {
           modeSwitchInFlight.delete(tabId);
           set((s) => {
@@ -3356,7 +3356,7 @@ export const useApp = create<AppState>((set, get) => {
             if (t.acpConfig[configId] !== value) return t;
             return { ...t, acpConfig: previousConfig };
           }));
-          notice(tabId, `设置未生效：${errorText(error)}`, "warn");
+          notice(tabId, msg("设置未生效：{error}", { error: errorText(error) }), "warn");
         }
       }
     },
@@ -3393,7 +3393,7 @@ export const useApp = create<AppState>((set, get) => {
           }
         } catch (error) {
           replies.delete(request);
-          get().showToast(`无法提交回答：${errorText(error)}`, "error");
+          get().showToast(msg("无法提交回答：{error}", { error: errorText(error) }), "error");
         }
         return;
       }
@@ -3413,7 +3413,7 @@ export const useApp = create<AppState>((set, get) => {
         else dispatchLocal(tabId, { kind: "local_resolve", requestId });
       } catch (error) {
         replies.delete(request);
-        get().showToast(`无法提交回答：${errorText(error)}`, "error");
+        get().showToast(msg("无法提交回答：{error}", { error: errorText(error) }), "error");
       }
     },
 
@@ -3446,7 +3446,7 @@ export const useApp = create<AppState>((set, get) => {
               task: startTask(tab, Date.now()),
             })));
             dispatchLocal(tabId, { kind: "local_status", status: "running" });
-            await triggerTurnStartCapture(tabId, "回答 Codex 提问", `codex-answer-${requestId}`);
+            await triggerTurnStartCapture(tabId, msg("回答 Codex 提问"), `codex-answer-${requestId}`);
             if (cancelBeforeSend(tabId)) {
               replies.delete(request);
               return;
@@ -3460,7 +3460,7 @@ export const useApp = create<AppState>((set, get) => {
           ? get().sideChats[tabId]?.threads.some((item) => item.id === threadId && item.live)
           : Boolean(get().tabs[tabId]?.live);
         if (stillLive && followUp) setIdle();
-        if (stillLive) get().showToast(`无法提交 Codex 回答：${errorText(error)}`, "error");
+        if (stillLive) get().showToast(msg("无法提交 Codex 回答：{error}", { error: errorText(error) }), "error");
       }
     },
 
@@ -3481,7 +3481,7 @@ export const useApp = create<AppState>((set, get) => {
       } catch (error) {
         replies.delete(request);
         if (get().tasksOpen) get().showToast(errorText(error),"error");
-        notice(tabId, `无法回复权限请求：${errorText(error)}`);
+        notice(tabId, msg("无法回复权限请求：{error}", { error: errorText(error) }));
       }
     },
 
@@ -3601,7 +3601,7 @@ export const useApp = create<AppState>((set, get) => {
       const stopped = await stopLiveTabs();
       const result = await bridge.providerApply(id);
       for (const tabId of stopped) {
-        notice(tabId, "模型来源已切换，下一条消息以新配置续接", "info");
+        notice(tabId, msg("模型来源已切换，下一条消息以新配置续接"), "info");
       }
       let cacheToSave: Record<string, CachedModelInit> | null = null;
       set((state) => {
@@ -3635,7 +3635,7 @@ export const useApp = create<AppState>((set, get) => {
       const stopped = await stopLiveTabs();
       const result = await bridge.providerRestore();
       for (const tabId of stopped) {
-        notice(tabId, "模型来源已切换，下一条消息以新配置续接", "info");
+        notice(tabId, msg("模型来源已切换，下一条消息以新配置续接"), "info");
       }
       let cacheToSave: Record<string, CachedModelInit> | null = null;
       set((state) => {
@@ -3666,7 +3666,7 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     newChat: (cwd, initialDraft) => {
-      if (routerPath(cwd)) return get().showToast("Router 工作区仅供全局任务使用", "warn");
+      if (routerPath(cwd)) return get().showToast(msg("Router 工作区仅供全局任务使用"), "warn");
       set({tasksOpen:false});
       freezeManualProjectOrder([cwd]);
       const state = get();
@@ -3764,7 +3764,7 @@ export const useApp = create<AppState>((set, get) => {
       if (result.warnings.length > 0) {
         get().showToast(result.warnings[0], "warn");
       } else {
-        get().showToast(`已创建 Worktree 空间 ${result.name}`, "info");
+        get().showToast(msg("已创建 Worktree 空间 {name}", { name: result.name }), "info");
       }
       return result;
     },
@@ -3776,7 +3776,7 @@ export const useApp = create<AppState>((set, get) => {
         const hasLiveSide = state.sideChats[tab.id]?.threads.some((t) => t.live) ?? false;
         if (tab.live || hasLiveSide || isAcp(tab.harness)) {
           if (!await get().stopProcess(tab.id) && isAcp(tab.harness)) {
-            get().showToast("会话仍在退出，请稍后再删", "error");
+            get().showToast(msg("会话仍在退出，请稍后再删"), "error");
             return;
           }
         }
@@ -3840,7 +3840,7 @@ export const useApp = create<AppState>((set, get) => {
       if (result.warnings.length > 0) {
         get().showToast(result.warnings[0], "warn");
       } else {
-        get().showToast(`已移除 Worktree 空间 ${space.name}`, "info");
+        get().showToast(msg("已移除 Worktree 空间 {name}", { name: space.name }), "info");
       }
     },
 
@@ -3858,7 +3858,7 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     openSession: async (summary) => {
-      if (routerPath(summary.cwd)) return get().showToast("请从全局任务进入 Router", "warn");
+      if (routerPath(summary.cwd)) return get().showToast(msg("请从全局任务进入 Router"), "warn");
       set({tasksOpen:false});
       const existing = Object.values(get().tabs).find((tab) => tab.chat.sessionId === summary.id && tab.harness === summary.harness);
       if (existing) {
@@ -3902,7 +3902,7 @@ export const useApp = create<AppState>((set, get) => {
           void get().syncTabSubagents(id);
         } catch (error) {
           const id = get().activeTabId;
-          if (id) notice(id, `无法打开会话：${errorText(error)}`);
+          if (id) notice(id, msg("无法打开会话：{error}", { error: errorText(error) }));
         }
       } finally {
         openSessionInFlight.delete(openKey);
@@ -3965,7 +3965,7 @@ export const useApp = create<AppState>((set, get) => {
             id: img.id,
             kind: "image",
             index: idx + 1,
-            name: `图片 ${idx + 1}`,
+            name: msg("图片 {value}", { value: idx + 1 }),
             mediaType: img.mediaType,
             data: img.data,
           }));
@@ -4122,7 +4122,7 @@ export const useApp = create<AppState>((set, get) => {
       const current = get().tabs[targetId];
       if (!current) return;
       if (rejectsImages(current) && imgs.length > 0) {
-        get().showToast("此运行环境不支持图片", "warn");
+        get().showToast(msg("此运行环境不支持图片"), "warn");
         return;
       }
       set((state) =>
@@ -4151,7 +4151,7 @@ export const useApp = create<AppState>((set, get) => {
       const allowEmpty = nextImages.length > 0;
       const op = current.task?.routerQueue?.[index];
       const keep = Boolean(text.trim() || allowEmpty);
-      updateJob(op, keep ? { message: text.trim() || `[${nextImages.length} 张图片]` } : { status: "cancelled", endedAt: Date.now() });
+      updateJob(op, keep ? { message: text.trim() || msg("[{count} 张图片]", { count: nextImages.length }) } : { status: "cancelled", endedAt: Date.now() });
       set((state) =>
         withTab(state, targetId, (tab) => {
           const nextQueue = editQueuedPrompt(tab.queuedPrompts, index, text, allowEmpty);
@@ -4202,7 +4202,7 @@ export const useApp = create<AppState>((set, get) => {
       const tab = get().tabs[targetId];
       if (!tab || !canLaunchTab(get(), tab)) return;
       if (rejectsImages(tab) && imgs.length > 0) {
-        get().showToast("此运行环境不支持图片", "warn");
+        get().showToast(msg("此运行环境不支持图片"), "warn");
         return;
       }
       freezeManualProjectOrder([tab.cwd]);
@@ -4241,7 +4241,7 @@ export const useApp = create<AppState>((set, get) => {
         if (!hasCapability(tab.harness, "chat.steer") || tab.chat.status !== "running" || tab.chat.pending.length > 0 || tab.chat.interruptRequested ||
             /^\/(?:btw|usage|rewind|fork)(?:\s|$)/.test(trimmed)) {
           requeue();
-          get().showToast("当前无法插入，消息仍在队列中", "info");
+          get().showToast(msg("当前无法插入，消息仍在队列中"), "info");
           return;
         }
 
@@ -4263,7 +4263,7 @@ export const useApp = create<AppState>((set, get) => {
             chat: { ...t.chat, items: t.chat.items.filter((item) => item !== message) },
           })));
           requeue();
-          get().showToast(`无法插入消息，已放回队列：${errorText(error)}`, "warn");
+          get().showToast(msg("无法插入消息，已放回队列：{error}", { error: errorText(error) }), "warn");
         }
         return;
       }
@@ -4279,7 +4279,7 @@ export const useApp = create<AppState>((set, get) => {
       );
       try {
         await bridge.sendUserMessage(targetId, trimmed, imgs);
-        get().showToast("已发送至 Claude，将在当前步骤完成后生效", "info");
+        get().showToast(msg("已发送至 Claude，将在当前步骤完成后生效"), "info");
       } catch (error) {
         set((state) =>
           withTab(state, targetId, (t) => {
@@ -4305,7 +4305,7 @@ export const useApp = create<AppState>((set, get) => {
             };
           }, 0),
         );
-        get().showToast(`无法发送消息：${errorText(error)}`, "error");
+        get().showToast(msg("无法发送消息：{error}", { error: errorText(error) }), "error");
       }
     },
 
@@ -4333,13 +4333,13 @@ export const useApp = create<AppState>((set, get) => {
       if (!taken) return;
       const images = tab.task?.queuedImages?.[currentIndex];
       if (rejectsImages(tab) && images?.length) {
-        return get().showToast("此运行环境不支持图片，消息仍在队列中", "warn");
+        return get().showToast(msg("此运行环境不支持图片，消息仍在队列中"), "warn");
       }
       const operation = tab.task?.routerQueue?.[currentIndex];
       if (operation && ["pending","running"].includes(groupOf(tab) ?? "")) {
-        return get().showToast("Router 派发的消息将在独立轮次执行，请等待当前轮结束", "info");
+        return get().showToast(msg("Router 派发的消息将在独立轮次执行，请等待当前轮结束"), "info");
       }
-      if (operation && !canReserve(get(),targetId)) return get().showToast("运行名额已满，消息仍在队列中","info");
+      if (operation && !canReserve(get(),targetId)) return get().showToast(msg("运行名额已满，消息仍在队列中"),"info");
       set((state) =>
         withTab(state, targetId, (t) => ({
           ...t,
@@ -4355,7 +4355,7 @@ export const useApp = create<AppState>((set, get) => {
       const tab = get().tabs[tabId];
       if (!tab?.chat.sessionId || tab.chat.status !== "idle" || !supportsCompact(tab.harness, tab.chat.acp?.commands) ||
           recallInFlight.has(tabId) || tab.chat.pending.length || tab.injectedPrompts.length || !canLaunchTab(get(), tab)) {
-        get().showToast("当前会话暂时无法压缩上下文", "warn");
+        get().showToast(msg("当前会话暂时无法压缩上下文"), "warn");
         return;
       }
       // Keep the user's draft, attachments and queued prompts separate from this command.
@@ -4386,7 +4386,7 @@ export const useApp = create<AppState>((set, get) => {
         if (!targetCwd) {
           const picked = await bridge.pickDirectory();
           if (!picked) {
-            get().showToast("请先选择一个项目文件夹", "warn");
+            get().showToast(msg("请先选择一个项目文件夹"), "warn");
             return;
           }
           get().addProject(picked);
@@ -4409,7 +4409,7 @@ export const useApp = create<AppState>((set, get) => {
 
       const trimmedDraft = tab.draft.trim();
       if (!hasCapability(tab.harness, "chat.files") && tab.attachments.some(a => a.kind !== "image")) {
-        get().showToast("此运行环境不支持文件引用", "warn");
+        get().showToast(msg("此运行环境不支持文件引用"), "warn");
         return;
       }
       if (trimmedDraft === "/compact" && isAcp(tab.harness)) {
@@ -4417,23 +4417,23 @@ export const useApp = create<AppState>((set, get) => {
             && tab.chat.status === "idle" && !tab.chat.pending.length && !tab.injectedPrompts.length && canLaunchTab(get(), tab)) {
           set(s => withTab(s, tabId, t => ({ ...t, draft: "", segments: [] })));
           await get().compactContext(tabId);
-        } else get().showToast("请在支持压缩的空闲会话中单独执行 /compact", "warn");
+        } else get().showToast(msg("请在支持压缩的空闲会话中单独执行 /compact"), "warn");
         return;
       }
       if (/^\/usage$/i.test(trimmedDraft) && isAcp(tab.harness)) {
         if (!supportsUsage(tab.harness, tab.chat.acp?.commands)) {
-          get().showToast("请使用 Helm 界面操作此功能", "warn");
+          get().showToast(msg("请使用 Helm 界面操作此功能"), "warn");
           return;
         }
         if (tab.attachments.length || !tab.live || !tab.chat.sessionId || tab.chat.status !== "idle" ||
             tab.chat.pending.length || tab.injectedPrompts.length || !canLaunchTab(get(), tab)) {
-          get().showToast("请在空闲会话中单独执行 /usage", "warn");
+          get().showToast(msg("请在空闲会话中单独执行 /usage"), "warn");
           return;
         }
       }
       const btwMatch = trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
       if (btwMatch) {
-        if (!hasCapability(tab.harness, "chat.side")) return get().showToast("当前运行环境不支持侧边会话", "warn");
+        if (!hasCapability(tab.harness, "chat.side")) return get().showToast(msg("当前运行环境不支持侧边会话"), "warn");
         const queryText = (btwMatch[1] ?? "").trim();
         set((current) => withTab(current, tabId, (t) => ({ ...t, draft: "", segments: [] })));
         get().openSideChat(tabId);
@@ -4451,7 +4451,7 @@ export const useApp = create<AppState>((set, get) => {
         (/^\/usage(?:\s|$)/i.test(trimmedDraft) &&
           !(trimmedDraft.toLowerCase() === "/usage" && supportsUsage(tab.harness, tab.chat.acp?.commands)))
       )) {
-        get().showToast("请使用 Helm 界面操作此功能", "warn");
+        get().showToast(msg("请使用 Helm 界面操作此功能"), "warn");
         return;
       }
 
@@ -4463,7 +4463,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!text && payloadImages.length === 0) return;
       if (!canLaunchTab(state, tab)) return;
       if (rejectsImages(tab) && payloadImages.length > 0) {
-        get().showToast("此运行环境不支持图片", "warn");
+        get().showToast(msg("此运行环境不支持图片"), "warn");
         return;
       }
       if (
@@ -4562,7 +4562,7 @@ export const useApp = create<AppState>((set, get) => {
       } catch (error) {
         if (get().tabs[tabId]?.task?.paused && !get().tabs[tabId]?.lastError) return;
         if (!(isAcp(tab.harness) && (error as { code?: string })?.code === "not_running")) {
-          notice(tabId, `消息未发出：${errorText(error)}`);
+          notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
         }
         failTask(tabId,errorText(error));
         dispatchLocal(tabId, { kind: "local_interrupt", active: false });
@@ -4602,7 +4602,7 @@ export const useApp = create<AppState>((set, get) => {
         dispatchLocal(tabId, { kind: "local_interrupt", active: false });
         set(state=>withTab(state,tabId,t=>({...t,task:{...t.task,paused:false}})));
         if (get().tasksOpen) get().showToast(errorText(error),"error");
-        notice(tabId, `无法中断：${errorText(error)}`);
+        notice(tabId, msg("无法中断：{error}", { error: errorText(error) }));
       }
     },
 
@@ -4628,7 +4628,7 @@ export const useApp = create<AppState>((set, get) => {
         await bridge.setPermissionMode(tabId, mode);
         dispatchLocal(tabId, { kind: "local_mode", mode });
       } catch (error) {
-        notice(tabId, `无法切换权限模式：${errorText(error)}`);
+        notice(tabId, msg("无法切换权限模式：{error}", { error: errorText(error) }));
       }
     },
 
@@ -4676,7 +4676,7 @@ export const useApp = create<AppState>((set, get) => {
         try {
           await bridge.setModel(tabId, model);
         } catch (error) {
-          notice(tabId, `无法切换模型：${errorText(error)}`);
+          notice(tabId, msg("无法切换模型：{error}", { error: errorText(error) }));
         }
       }
     },
@@ -4731,7 +4731,7 @@ export const useApp = create<AppState>((set, get) => {
             live: false,
           })),
         );
-        notice(tabId, "思考强度将在下一条消息生效（会话以 --resume 续接）", "info");
+        notice(tabId, msg("思考强度将在下一条消息生效（会话以 --resume 续接）"), "info");
       }
     },
 
@@ -4752,7 +4752,7 @@ export const useApp = create<AppState>((set, get) => {
       } catch (error) {
         replies.delete(request);
         if (get().tasksOpen) get().showToast(errorText(error),"error");
-        notice(tabId, `无法回复权限请求：${errorText(error)}`);
+        notice(tabId, msg("无法回复权限请求：{error}", { error: errorText(error) }));
       }
     },
 
@@ -4836,7 +4836,7 @@ export const useApp = create<AppState>((set, get) => {
         } else await bridge.stopSession(tabId);
       } catch (error) {
         stopped = false;
-        notice(tabId, `无法结束进程：${errorText(error)}`);
+        notice(tabId, msg("无法结束进程：{error}", { error: errorText(error) }));
       }
       return stopped;
     },
@@ -4852,7 +4852,7 @@ export const useApp = create<AppState>((set, get) => {
       if (mainId === WELCOME_TAB_ID || !mainId) {
         const promotedId = promoteWelcomeTab();
         if (!promotedId) {
-          get().showToast("请先选择一个项目文件夹", "warn");
+          get().showToast(msg("请先选择一个项目文件夹"), "warn");
           return;
         }
         mainId = promotedId;
@@ -5050,7 +5050,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!prompt) return;
       if (!canLaunchTab(get(), mainTab)) return;
       if (isAcp(mainTab.harness) && /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/.test(prompt)) {
-        get().showToast("请使用 Helm 界面操作此功能", "warn");
+        get().showToast(msg("请使用 Helm 界面操作此功能"), "warn");
         return;
       }
       if (targetThread.chat.status === "running" || targetThread.chat.status === "starting") return;
@@ -5123,7 +5123,7 @@ export const useApp = create<AppState>((set, get) => {
           if (!sameProcess()) return;
           set(s => withSideChatThread(s, mainId, resolvedThreadId, t => ({ ...t, draft: t.draft || prevDraft })));
           dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
-          dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_notice", level: "error", text: "切换侧边模型失败：" + errorText(error) });
+          dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_notice", level: "error", text: msg("切换侧边模型失败：") + errorText(error) });
           return;
         }
       } else {
@@ -5159,8 +5159,8 @@ export const useApp = create<AppState>((set, get) => {
                 initialConfig: selection.initial,
               });
               if (!stillStarting()) {
-                if (!currentThread() && sideStopFailed.has(btwTabId)) throw new Error("会话仍在退出，请稍后再删");
-                if (!await stopSideProcessAndWait(btwTabId)) throw new Error("会话仍在退出，请稍后再删");
+                if (!currentThread() && sideStopFailed.has(btwTabId)) throw new Error(msg("会话仍在退出，请稍后再删"));
+                if (!await stopSideProcessAndWait(btwTabId)) throw new Error(msg("会话仍在退出，请稍后再删"));
                 if (!currentThread() && forkId) await deleteSideSession(mainTab.harness, forkId);
               }
             })();
@@ -5261,7 +5261,7 @@ export const useApp = create<AppState>((set, get) => {
           dispatchSideChatLocal(mainId, resolvedThreadId, {
             kind: "local_notice",
             level: "error",
-            text: isAcp(mainTab.harness) ? `无法开启侧边聊天：${errorText(error)}` : startFailureText(error),
+            text: isAcp(mainTab.harness) ? msg("无法开启侧边聊天：{error}", { error: errorText(error) }) : startFailureText(error),
           });
           return;
         }
@@ -5280,7 +5280,7 @@ export const useApp = create<AppState>((set, get) => {
         dispatchSideChatLocal(mainId, resolvedThreadId, {
           kind: "local_notice",
           level: "error",
-          text: `消息未发出：${errorText(error)}`,
+          text: msg("消息未发出：{error}", { error: errorText(error) }),
         });
         dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
       }
@@ -5305,7 +5305,7 @@ export const useApp = create<AppState>((set, get) => {
           dispatchSideChatLocal(mainId, thread.id, {
             kind: "local_notice",
             level: "error",
-            text: `无法中断：${errorText(error)}`,
+            text: msg("无法中断：{error}", { error: errorText(error) }),
           });
         }
         return;
@@ -5513,7 +5513,7 @@ export const useApp = create<AppState>((set, get) => {
       try {
         await bridge.shellTask(threadId ? sideChatProcessId(tabId, threadId) : tabId, taskId, true);
       } catch (error) {
-        get().showToast((error as Error)?.message || "无法停止后台命令", "error");
+        get().showToast((error as Error)?.message || msg("无法停止后台命令"), "error");
         return;
       }
       const settle = (chat: ChatState): ChatState => {
@@ -5696,7 +5696,7 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       if (!targetTab) {
-        get().showToast("未找到对应的来源会话", "warn");
+        get().showToast(msg("未找到对应的来源会话"), "warn");
         return false;
       }
 
@@ -5787,7 +5787,7 @@ export const useApp = create<AppState>((set, get) => {
         }
       }
       if (!mainId || !mainTab || !mainTab.cwd) {
-        get().showToast("当前会话未关联工作区目录", "warn");
+        get().showToast(msg("当前会话未关联工作区目录"), "warn");
         return false;
       }
       const resolvedId = mainId;
@@ -5824,7 +5824,7 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       if (!relPath) {
-        get().showToast(`工作区中未找到文件：${rawPath}`, "warn");
+        get().showToast(msg("工作区中未找到文件：{rawPath}", { rawPath }), "warn");
         return false;
       }
 
@@ -6099,7 +6099,7 @@ export const useApp = create<AppState>((set, get) => {
     generateCommitMessage: async (params) => {
       const state = get();
       const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
-      if (sourceTab && isAcp(sourceTab.harness)) throw new Error("此运行环境不支持生成提交信息");
+      if (sourceTab && isAcp(sourceTab.harness)) throw new Error(msg("此运行环境不支持生成提交信息"));
       if (!canLaunchClaude(state)) throw new Error(claudeUnavailableReason(state));
       if (params.signal?.aborted) {
         throw createAbortError();
@@ -6192,26 +6192,26 @@ export const useApp = create<AppState>((set, get) => {
         }
 
         if (event.kind === "control_error") {
-          finishReject(new Error(event.error || "临时会话控制指令失败"));
+          finishReject(new Error(event.error || msg("临时会话控制指令失败")));
           return;
         }
 
         if (event.kind === "cli" && event.value.type === "result") {
           if (localChat.authRequired) {
-            finishReject(new Error("Claude 未登录，请先在终端完成登录"));
+            finishReject(new Error(msg("Claude 未登录，请先在终端完成登录")));
             return;
           }
           const resultText =
             typeof event.value.result === "string" ? event.value.result.trim() : "";
           const assistantText = extractFinalAssistantText(localChat);
           if (event.value.is_error === true) {
-            const detail = resultText || assistantText || localChat.stderrTail.at(-1) || "模型返回错误";
+            const detail = resultText || assistantText || localChat.stderrTail.at(-1) || msg("模型返回错误");
             finishReject(new Error(detail));
             return;
           }
           const raw = assistantText || resultText;
           if (!raw.trim()) {
-            finishReject(new Error("模型未返回可用的提交信息"));
+            finishReject(new Error(msg("模型未返回可用的提交信息")));
             return;
           }
           finishResolve(raw);
@@ -6220,7 +6220,7 @@ export const useApp = create<AppState>((set, get) => {
 
         if (event.kind === "exit") {
           if (localChat.authRequired) {
-            finishReject(new Error("Claude 未登录，请先在终端完成登录"));
+            finishReject(new Error(msg("Claude 未登录，请先在终端完成登录")));
             return;
           }
           const assistantText = extractFinalAssistantText(localChat);
@@ -6230,7 +6230,7 @@ export const useApp = create<AppState>((set, get) => {
           }
           const detail =
             localChat.stderrTail.at(-1) ||
-            `临时生成会话异常退出（退出码 ${event.code ?? "未知"}）`;
+            msg("临时生成会话异常退出（退出码 {value}）", { value: event.code ?? msg("未知") });
           finishReject(new Error(detail));
         }
       });
@@ -6243,7 +6243,7 @@ export const useApp = create<AppState>((set, get) => {
 
         const timeoutMs = params.timeoutMs ?? DEFAULT_COMMIT_GEN_TIMEOUT_MS;
         timeoutHandle = setTimeout(() => {
-          finishReject(new Error("生成提交信息超时，请重试"));
+          finishReject(new Error(msg("生成提交信息超时，请重试")));
         }, timeoutMs);
 
         activeEphemeralProcesses.add(ephemeralTabId);
@@ -6278,7 +6278,7 @@ export const useApp = create<AppState>((set, get) => {
         const rawText = await turnPromise;
         const normalized = normalizeGeneratedCommitMessage(rawText);
         if (!normalized) {
-          throw new Error("未能提取到有效的提交信息");
+          throw new Error(msg("未能提取到有效的提交信息"));
         }
         return normalized;
       } catch (error) {
@@ -6328,9 +6328,9 @@ export const useApp = create<AppState>((set, get) => {
         const fork = messageId
           ? await bridge.acpForkSession(tab.harness, nativeId, tab.cwd, messageId)
           : await bridge.acpForkSession(tab.harness, nativeId, tab.cwd);
-        if (!fork || fork === nativeId) throw new Error("运行环境未返回独立的分叉会话");
+        if (!fork || fork === nativeId) throw new Error(msg("运行环境未返回独立的分叉会话"));
         const id = sessionKeyFor(tab.harness, fork);
-        const title = `${tab.title ?? firstUserTitle(tab) ?? tab.projectName}（分叉）`;
+        const title = msg("{projectName}（分叉）", { projectName: tab.title ?? firstUserTitle(tab) ?? tab.projectName });
         if (tab.harness === "codex") {
           linkCodex([id]);
           set(state => ({ sessions: mergeCodex(state.sessions, [{ id, title, source: "Helm", cwd: tab.cwd, modifiedAtMs: Date.now() }]) }));
@@ -6340,7 +6340,7 @@ export const useApp = create<AppState>((set, get) => {
           projectName: tab.projectName, title, modifiedAtMs: Date.now() });
         if (tab.harness !== "codex") scheduleAcpList(true);
       } catch (error) {
-        notice(tabId, `无法分叉会话：${errorText(error)}`);
+        notice(tabId, msg("无法分叉会话：{error}", { error: errorText(error) }));
       } finally {
         forkInFlight.delete(tabId);
         set((state) => {
@@ -6375,7 +6375,7 @@ export const useApp = create<AppState>((set, get) => {
 
       try {
         const baseTitle = tab.title ?? firstUserTitle(tab) ?? tab.projectName;
-        const forkTitle = `${baseTitle} (分叉)`;
+        const forkTitle = msg("{baseTitle} (分叉)", { baseTitle });
         const newId = newTabId();
 
         if (tab.chat.sessionId) {
@@ -6448,7 +6448,7 @@ export const useApp = create<AppState>((set, get) => {
           activeTabId: newId,
           recentProjects: rememberProject(state.recentProjects, tab.cwd),
         }));
-        get().showToast("已从当前对话创建分叉会话", "info");
+        get().showToast(msg("已从当前对话创建分叉会话"), "info");
       } finally {
         forkInFlight.delete(tabId);
         set((state) => {
@@ -6484,7 +6484,7 @@ export const useApp = create<AppState>((set, get) => {
           try {
             await bridge.codexRevert(tabId, tab.chat.sessionId, item.codexRevertId);
           } catch (error) {
-            get().showToast("撤回失败：" + errorText(error), "error");
+            get().showToast(msg("撤回失败：") + errorText(error), "error");
             return;
           }
           if (get().tabs[tabId]?.chat.sessionId !== tab.chat.sessionId) return;
@@ -6515,7 +6515,7 @@ export const useApp = create<AppState>((set, get) => {
           })),
         );
 
-        get().showToast("已撤回，提问已放回输入框", "info");
+        get().showToast(msg("已撤回，提问已放回输入框"), "info");
         if (tab.chat.sessionId) {
           if (tab.harness === "codex") void refreshCodexSessions([tab.chat.sessionId]);
           else scheduleSessionRefresh();
@@ -6553,17 +6553,17 @@ export const useApp = create<AppState>((set, get) => {
         if (ok) deleted += 1;
         else {
           failed += 1;
-          if (get().toast?.text === "会话仍在退出，请稍后再删") waitingForExit = true;
+          if (get().toast?.text === msg("会话仍在退出，请稍后再删")) waitingForExit = true;
         }
       }
       if (waitingForExit) {
-        get().showToast("会话仍在退出，请稍后再删", "error");
+        get().showToast(msg("会话仍在退出，请稍后再删"), "error");
       } else if (failed > 0 && deleted > 0) {
-        get().showToast(`已删除 ${deleted} 个已归档会话，${failed} 个删除失败`, "warn");
+        get().showToast(msg("已删除 {deleted} 个已归档会话，{failed} 个删除失败", { deleted, failed }), "warn");
       } else if (failed > 0) {
-        get().showToast(`清空已归档会话失败（${failed} 个未能删除）`, "warn");
+        get().showToast(msg("清空已归档会话失败（{failed} 个未能删除）", { failed }), "warn");
       } else if (deleted > 0) {
-        get().showToast(`已删除 ${deleted} 个已归档会话`, "info");
+        get().showToast(msg("已删除 {deleted} 个已归档会话", { deleted }), "info");
       }
       return deleted;
     },
@@ -6699,21 +6699,21 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
   const tab = state.tabs[tabId];
   if (!tab) return false;
   if (isPluginId(tab.harness) && (!canLaunchTab(state, tab) || (tab.chat.sessionId && !hasCapability(tab.harness, "session.resume")))) {
-    const message = acpMissingReason(state, tab.harness) ?? "此插件不支持恢复会话，请新建对话";
+    const message = acpMissingReason(state, tab.harness) ?? msg("此插件不支持恢复会话，请新建对话");
     failTask(tabId, message);
     notice(tabId, message, "warn");
     return false;
   }
   if (routerPath(tab.cwd)) {
-    failTask(tabId,"Router 工作区仅供全局任务使用");
+    failTask(tabId,msg("Router 工作区仅供全局任务使用"));
     return false;
   }
   const limit = state.settings.maxLiveProcesses;
   const needed = Math.max(0,liveTabs(state).length + 1 - limit);
   const idle = needed ? reclaimable(state,tabId).slice(0,needed) : [];
   if (idle.length < needed) {
-    failTask(tabId,`已达到 ${limit} 个会话的运行上限`);
-    notice(tabId,`已达到 ${limit} 个主会话的运行上限，可在全局任务设置中调整`);
+    failTask(tabId,msg("已达到 {limit} 个会话的运行上限", { limit }));
+    notice(tabId,msg("已达到 {limit} 个主会话的运行上限，可在全局任务设置中调整", { limit }));
     return false;
   }
   // Reserve the slot before awaiting process termination. Concurrent sends see the reservation.
@@ -6784,7 +6784,7 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
     dispatchLocal(tabId, { kind: "local_status", status: "idle" });
     failTask(tabId,isAcp(tab.harness) ? errorText(error) : startFailureText(error));
     notice(tabId, isAcp(tab.harness)
-      ? ((error as { code?: string })?.code === "harness_missing" ? errorText(error) : `无法启动 ${harnessLabel(tab.harness)}：${errorText(error)}`)
+      ? ((error as { code?: string })?.code === "harness_missing" ? errorText(error) : msg("无法启动 {value}：{error}", { value: harnessLabel(tab.harness), error: errorText(error) }))
       : startFailureText(error));
     return false;
   }
@@ -6792,10 +6792,10 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
 
 function startFailureText(error: unknown): string {
   const code = (error as { code?: string } | null)?.code;
-  if (code === "gate_closed") return `Guard 闸门关闭，未启动 Claude：${errorText(error)}`;
-  if (code === "guard_unreachable") return `ClaudeGuard 不可用，未启动 Claude：${errorText(error)}`;
+  if (code === "gate_closed") return msg("Guard 闸门关闭，未启动 Claude：{error}", { error: errorText(error) });
+  if (code === "guard_unreachable") return msg("ClaudeGuard 不可用，未启动 Claude：{error}", { error: errorText(error) });
   if (code === "claude_not_found") return errorText(error);
-  return `无法启动 Claude：${errorText(error)}`;
+  return msg("无法启动 Claude：{error}", { error: errorText(error) });
 }
 
 function rememberProject(list: string[], cwd: string): string[] {
@@ -6844,14 +6844,14 @@ async function sendQueuedPrompt(
     (trimmedPrompt === "/compact" && !supportsCompact(tab.harness, tab.chat.acp?.commands))
   )) {
     restorePrompt();
-    failTask(tabId,"请在原会话使用 Helm 界面操作此功能");
-    notice(tabId, "请使用 Helm 界面操作此功能", "warn");
+    failTask(tabId,msg("请在原会话使用 Helm 界面操作此功能"));
+    notice(tabId, msg("请使用 Helm 界面操作此功能"), "warn");
     return;
   }
   if (rejectsImages(tab) && imgs.length > 0) {
     restorePrompt();
-    failTask(tabId, "此运行环境不支持图片");
-    notice(tabId, "此运行环境不支持图片", "warn");
+    failTask(tabId, msg("此运行环境不支持图片"));
+    notice(tabId, msg("此运行环境不支持图片"), "warn");
     return;
   }
   if (
@@ -6865,7 +6865,7 @@ async function sendQueuedPrompt(
     return;
   }
 
-  const displayPrompt = prompt || `[${imgs.length} 张图片]`;
+  const displayPrompt = prompt || msg("[{count} 张图片]", { count: imgs.length });
   useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,task:{...startTask(t,Date.now()),routerJob:operation ?? undefined}})));
   if (!tab.live) {
     useApp.setState((current) => withTab(current, tabId, (t) => ({ ...t, startingPrompt: displayPrompt })));
@@ -6914,7 +6914,7 @@ async function sendQueuedPrompt(
   } catch (error) {
     if (!useApp.getState().tabs[tabId]?.task?.paused) failTask(tabId,errorText(error));
     restorePrompt();
-    notice(tabId, `排队消息未发出：${errorText(error)}`);
+    notice(tabId, msg("排队消息未发出：{error}", { error: errorText(error) }));
     dispatchLocal(tabId, { kind: "local_interrupt", active: false });
     dispatchLocal(tabId, { kind: "local_status", status: "idle" });
   }
@@ -6957,9 +6957,9 @@ function restoreHistory(id:string): Promise<boolean> {
     } else {
       if (!useApp.getState().booted) await useApp.getState().refreshSessions();
       const summary = useApp.getState().sessions.find(s=>s.id===tab.chat.sessionId && s.harness===tab.harness);
-      if (!summary) throw new Error("找不到原会话记录，无法加载历史");
+      if (!summary) throw new Error(msg("找不到原会话记录，无法加载历史"));
       const loaded = await bridge.loadSession(summary.path);
-      if (loaded.sessionId!==tab.chat.sessionId) throw new Error("原会话与记录不匹配");
+      if (loaded.sessionId!==tab.chat.sessionId) throw new Error(msg("原会话与记录不匹配"));
       useApp.setState(s=>withTab(s,id,t=>({...t,chat:reduceChat(t.chat,{kind:"local_history",...loaded},Date.now())})));
       void useApp.getState().syncTabSubagents(id);
     }
@@ -6991,12 +6991,12 @@ useApp.subscribe((state,previous)=>{
     localStorage.setItem(TASK_STORAGE,value);
     lastSnapshot=value;
   } catch {
-    state.showToast("任务状态保存失败，请检查本地存储空间","error");
+    state.showToast(msg("任务状态保存失败，请检查本地存储空间"),"error");
   }
 });
 
 function persistCompletion(change: CompletedTask | string) {
-  void saveCompleted(change).catch(() => useApp.getState().showToast("无法保存已完成任务记录", "error"));
+  void saveCompleted(change).catch(() => useApp.getState().showToast(msg("无法保存已完成任务记录"), "error"));
 }
 
 // Review only needs the session identity. No live tab or process is created.
@@ -7013,18 +7013,18 @@ export function completedReviewTab(row: CompletedTask): TabState {
 export function prepareWorker(ref:Reference, model?:string, effort?:string): TabState {
   const state = useApp.getState();
   const {cwd,harness,nativeId} = ref;
-  if (!hasCapability(harness, "router")) throw new Error("此运行环境不支持 Router");
-  if (!cwd || routerPath(cwd)) throw new Error("无效的业务工作区");
+  if (!hasCapability(harness, "router")) throw new Error(msg("此运行环境不支持 Router"));
+  if (!cwd || routerPath(cwd)) throw new Error(msg("无效的业务工作区"));
   const current = ref.tabId ? state.tabs[ref.tabId] : undefined;
   const existing = current ?? (nativeId && Object.values(state.tabs).find(t=>t.harness===harness && t.chat.sessionId===nativeId));
   if (existing) {
     if (existing.cwd !== cwd || existing.harness !== harness || (nativeId && existing.chat.sessionId !== nativeId))
-      throw new Error("目标会话已变化，请重新选择");
+      throw new Error(msg("目标会话已变化，请重新选择"));
     return existing;
   }
   if (nativeId && !state.sessions.some(s=>s.harness===harness && s.id===nativeId && s.cwd===cwd))
-    throw new Error("目标会话已不存在");
-  if (!nativeId && ref.tabId) throw new Error("原会话已关闭");
+    throw new Error(msg("目标会话已不存在"));
+  if (!nativeId && ref.tabId) throw new Error(msg("原会话已关闭"));
   const tab = makeTab({ id:newTabId(), cwd, harness, title:ref.title },state.settings,defaultNewChatModelAndEffort(state));
   if (nativeId) {
     tab.chat = createChatState({harness,cwd,sessionId:nativeId});
@@ -7067,7 +7067,7 @@ async function drainWorkers() {
       try {
         await state.continueQueue(id);
         if (useApp.getState().tabs[id]?.task?.routerQueue?.[0]===op) {
-          updateJob(op,{status:"queued",result:"请在全局任务页继续发送"});
+          updateJob(op,{status:"queued",result:msg("请在全局任务页继续发送")});
         }
       } catch(error) {
         updateJob(op,{status:"error",result:errorText(error),endedAt:Date.now()});
@@ -7080,7 +7080,7 @@ export function dispatchWorker(id:string, message:string, operation:string) {
   flushEvents();
   const state = useApp.getState();
   const tab = state.tabs[id];
-  if (!tab || !message.trim()) throw new Error("目标会话或消息无效");
+  if (!tab || !message.trim()) throw new Error(msg("目标会话或消息无效"));
   const inQueue = !!(tab.queuedPrompts.length || groupOf(tab)==="pending" || groupOf(tab)==="running");
   const ready = canLaunchTab(state,tab);
   const wait = !inQueue && ready && !canReserve(state,id);
@@ -7095,7 +7095,7 @@ export function dispatchWorker(id:string, message:string, operation:string) {
     waitingWorkers.set(id,operation);
     void drainWorkers();
   }
-  return {operation,status, ...(!ready ? {reason:`${tabUnavailableReason(state,tab)}，已保留消息，请手动继续`}:{})};
+  return {operation,status, ...(!ready ? {reason:msg("{value}，已保留消息，请手动继续", { value: tabUnavailableReason(state,tab) })}:{})};
 }
 
 useApp.subscribe((state,prev)=>{

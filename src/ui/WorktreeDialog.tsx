@@ -7,6 +7,7 @@ import type {
 } from "../bridge/types";
 import type { WorktreeSpace } from "../settings";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import {
   displayRef,
   pickDefaultBase,
@@ -51,6 +52,7 @@ function BranchSelect({
   disabled,
   className,
 }: BranchSelectProps) {
+  const uiLanguage = useUiLanguage();
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const [rect, setRect] = useState<DOMRect | null>(null);
@@ -60,10 +62,10 @@ function BranchSelect({
 
   const items = useMemo(() => {
     const list: { ref: string; group: string }[] = [];
-    for (const ref of remoteBranches) list.push({ ref, group: "远程" });
-    for (const ref of localBranches) list.push({ ref, group: "本地" });
+    for (const ref of remoteBranches) list.push({ ref, group: msg("远程") });
+    for (const ref of localBranches) list.push({ ref, group: msg("本地") });
     return list;
-  }, [remoteBranches, localBranches]);
+  }, [remoteBranches, localBranches, uiLanguage]);
 
   const q = query.trim().toLowerCase();
   const matches = useMemo(() => {
@@ -142,7 +144,7 @@ function BranchSelect({
         className="flex h-[30px] w-full items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 text-left font-mono text-[12px] text-ink outline-none transition-colors hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-50"
       >
         <span className="min-w-0 flex-1 truncate">
-          {value ? displayRef(value) : followLabel ?? "选择分支"}
+          {value ? displayRef(value) : followLabel ?? msg("选择分支")}
         </span>
         <IconChevronDown size={12} className="shrink-0 text-subtle" />
       </button>
@@ -164,7 +166,7 @@ function BranchSelect({
                   pick(visible[0].ref);
                 }
               }}
-              placeholder="搜索分支"
+              placeholder={msg("搜索分支")}
               className="h-6 w-full bg-transparent text-[12px] text-ink outline-none placeholder:text-subtle"
             />
           </div>
@@ -203,12 +205,12 @@ function BranchSelect({
               );
             })}
             {visible.length === 0 && (
-              <div className="px-3 py-2 text-[12px] text-subtle">没有匹配的分支</div>
+              <div className="px-3 py-2 text-[12px] text-subtle">{msg("没有匹配的分支")}</div>
             )}
           </div>
           {hiddenCount > 0 && (
             <div className="border-t border-line/60 px-3 py-1.5 text-[11px] text-subtle">
-              继续输入以缩小范围（还有 {hiddenCount} 个匹配）
+              {msg("继续输入以缩小范围（还有 {count} 个匹配）", { count: hiddenCount })}
             </div>
           )}
         </div>
@@ -269,8 +271,8 @@ function DialogHeader({ title, subtitle, onClose, busy }: { title: string; subti
         type="button"
         onClick={onClose}
         disabled={busy}
-        title="关闭 (Esc)"
-        aria-label="关闭"
+        title={msg("关闭 (Esc)")}
+        aria-label={msg("关闭")}
         className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
       >
         <IconX size={16} />
@@ -280,6 +282,7 @@ function DialogHeader({ title, subtitle, onClose, busy }: { title: string; subti
 }
 
 function CreateDialog({ cwd }: { cwd: string }) {
+  const uiLanguage = useUiLanguage();
   const closeWorktreeDialog = useApp((s) => s.closeWorktreeDialog);
   const createWorktreeSpace = useApp((s) => s.createWorktreeSpace);
 
@@ -337,7 +340,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
       candidates
         ? resolveRepoBases(candidates.repos, selectedRels, unifiedBase, overrides, effectiveBranch.trim())
         : [],
-    [candidates, selectedRels, unifiedBase, overrides, effectiveBranch],
+    [candidates, selectedRels, unifiedBase, overrides, effectiveBranch, uiLanguage],
   );
   const rowErrorCount = resolutions.filter((r) => r.error).length;
 
@@ -364,19 +367,22 @@ function CreateDialog({ cwd }: { cwd: string }) {
   const blockingReason = !busy && name.trim()
     ? nameError ??
       (firstRowError
-        ? `${repos.find((r) => r.relPath === firstRowError.relPath)?.name ?? firstRowError.relPath}：${firstRowError.error}`
+        ? msg("{repo}：{error}", {
+            repo: repos.find((r) => r.relPath === firstRowError.relPath)?.name ?? firstRowError.relPath,
+            error: firstRowError.error ?? "",
+          })
         : !single && loadState === "ready" && selectedRels.length === 0
-          ? "请至少选择一个仓库"
+          ? msg("请至少选择一个仓库")
           : null)
     : null;
 
   const nameDisplay = name.trim() || "…";
-  const branchDisplay = effectiveBranch.trim() || "分支名";
+  const branchDisplay = effectiveBranch.trim() || msg("分支名");
   const previewLines = resolutions.map((r) => {
     const target = single
       ? `.worktree/${nameDisplay}`
       : `.worktree/${nameDisplay}/${r.relPath}`;
-    const base = r.baseRef ? displayRef(r.baseRef) : "（缺少基线）";
+    const base = r.baseRef ? displayRef(r.baseRef) : msg("（缺少基线）");
     return `git worktree add --no-track -b ${branchDisplay} ${target} ${base}`;
   });
 
@@ -442,7 +448,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
 
   return (
     <DialogShell
-      label="新建 Worktree 空间"
+      label={msg("新建 Worktree 空间")}
       onClose={closeWorktreeDialog}
       busy={busy}
       footer={
@@ -453,7 +459,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
               onClick={closeWorktreeDialog}
               className="rounded-md border border-line px-3 py-1.5 text-[13px] text-ink transition-colors hover:bg-hover"
             >
-              关闭
+              {msg("关闭")}
             </button>
           </div>
         ) : (
@@ -467,7 +473,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
               disabled={busy}
               className="rounded-md border border-line px-3 py-1.5 text-[13px] text-ink transition-colors hover:bg-hover disabled:opacity-50"
             >
-              取消
+              {msg("取消")}
             </button>
             <button
               type="button"
@@ -476,14 +482,14 @@ function CreateDialog({ cwd }: { cwd: string }) {
               className="flex items-center gap-1.5 rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {busy && <span className="spinner !h-3 !w-3 !border-accent-ink !border-t-transparent" />}
-              {busy ? "正在创建…" : "创建并开始会话"}
+              {busy ? msg("正在创建…") : msg("创建并开始会话")}
             </button>
           </div>
         )
       }
     >
       <DialogHeader
-        title="新建 Worktree 空间"
+        title={msg("新建 Worktree 空间")}
         subtitle={
           <>
             {projectNameOf(cwd)} <span className="font-mono text-[11.5px]">{cwd}</span>
@@ -495,24 +501,24 @@ function CreateDialog({ cwd }: { cwd: string }) {
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-4">
         {loadState === "loading" && (
           <div className="flex items-center justify-center py-16 text-[13px] text-muted">
-            正在读取仓库…
+            {msg("正在读取仓库…")}
           </div>
         )}
         {loadState === "error" && (
           <div className="flex flex-col items-center gap-3 py-16">
-            <div className="text-[13px] text-danger">{loadError || "无法读取仓库信息"}</div>
+            <div className="text-[13px] text-danger">{loadError || msg("无法读取仓库信息")}</div>
             <button
               type="button"
               onClick={() => void load()}
               className="rounded-md border border-line px-3 py-1.5 text-[13px] text-ink transition-colors hover:bg-hover"
             >
-              重试
+              {msg("重试")}
             </button>
           </div>
         )}
         {noRepos && (
           <div className="py-10 text-center text-[13px] leading-relaxed text-muted">
-            这个文件夹里没有找到 Git 仓库（向下查找 2 层）。Worktree 需要至少一个 Git 仓库。
+            {msg("这个文件夹里没有找到 Git 仓库（向下查找 2 层）。Worktree 需要至少一个 Git 仓库。")}
           </div>
         )}
         {loadState === "ready" && candidates && repos.length > 0 && (
@@ -520,7 +526,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
             <div className="grid grid-cols-2 gap-3">
               <label className="flex min-w-0 flex-col gap-1">
                 <span className="text-[12px] text-muted">
-                  空间名称 <span className="text-[11px] text-subtle">必填</span>
+                  {msg("空间名称")} <span className="text-[11px] text-subtle">{msg("必填")}</span>
                 </span>
                 <input
                   autoFocus
@@ -534,13 +540,13 @@ function CreateDialog({ cwd }: { cwd: string }) {
                 {nameError ? (
                   <span className="text-[11.5px] text-danger">{nameError}</span>
                 ) : (
-                  <span className="truncate text-[11.5px] text-subtle" title="用作目录名与侧边栏里的空间名，例如这次任务的简称">
-                    用作目录名与侧边栏里的空间名，例如这次任务的简称
+                  <span className="truncate text-[11.5px] text-subtle" title={msg("用作目录名与侧边栏里的空间名，例如这次任务的简称")}>
+                    {msg("用作目录名与侧边栏里的空间名，例如这次任务的简称")}
                   </span>
                 )}
               </label>
               <label className="flex min-w-0 flex-col gap-1">
-                <span className="text-[12px] text-muted">新分支名</span>
+                <span className="text-[12px] text-muted">{msg("新分支名")}</span>
                 <input
                   className={inputClass}
                   value={effectiveBranch}
@@ -550,17 +556,17 @@ function CreateDialog({ cwd }: { cwd: string }) {
                     setBranch(e.target.value);
                   }}
                   onKeyDown={onInputKeyDown}
-                  placeholder="默认与空间名称相同"
+                  placeholder={msg("默认与空间名称相同")}
                 />
-                <span className="text-[11.5px] text-subtle">每个选中的仓库都会创建这个分支</span>
+                <span className="text-[11.5px] text-subtle">{msg("每个选中的仓库都会创建这个分支")}</span>
               </label>
             </div>
             <div className="font-mono text-[11.5px] text-subtle">
-              位置&nbsp;&nbsp;.worktree/{nameDisplay}/
+              {msg("位置")}&nbsp;&nbsp;.worktree/{nameDisplay}/
             </div>
 
             <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <span className="w-[64px] shrink-0 text-[12px] text-muted">基线分支</span>
+              <span className="w-[64px] shrink-0 text-[12px] text-muted">{msg("基线分支")}</span>
               <div className="min-w-[180px] flex-1">
                 <BranchSelect
                   value={unifiedBase}
@@ -578,7 +584,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                   onChange={(e) => setFetch(e.target.checked)}
                   className="h-3.5 w-3.5 cursor-pointer accent-blue"
                 />
-                创建前先 fetch 远程（失败时用本地缓存继续）
+                {msg("创建前先 fetch 远程（失败时用本地缓存继续）")}
               </label>
             </div>
 
@@ -586,7 +592,10 @@ function CreateDialog({ cwd }: { cwd: string }) {
               {!single && (
                 <div className="mb-1.5 flex items-center justify-between">
                   <span className="text-[12px] text-muted">
-                    仓库（已选 {selectedRels.length}/{repos.length}）
+                    {msg("仓库（已选 {selected}/{total}）", {
+                      selected: selectedRels.length,
+                      total: repos.length,
+                    })}
                   </span>
                   <div className="flex gap-2">
                     <button
@@ -595,7 +604,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                       onClick={() => setSelected(new Set(repos.map((r) => r.relPath)))}
                       className="text-[11.5px] text-blue transition-opacity hover:opacity-80 disabled:opacity-50"
                     >
-                      全选
+                      {msg("全选")}
                     </button>
                     <button
                       type="button"
@@ -603,7 +612,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                       onClick={() => setSelected(new Set())}
                       className="text-[11.5px] text-blue transition-opacity hover:opacity-80 disabled:opacity-50"
                     >
-                      清空
+                      {msg("清空")}
                     </button>
                   </div>
                 </div>
@@ -632,7 +641,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                           <div className="truncate font-mono text-[12.5px] font-medium text-ink">
                             {repo.name}
                           </div>
-                          <div className="text-[11px] text-subtle">当前 {repo.currentBranch}</div>
+                          <div className="text-[11px] text-subtle">{msg("当前 {branch}", { branch: repo.currentBranch })}</div>
                           {isSelected && resolution?.error && (
                             <div className="text-[11px] text-warn">{resolution.error}</div>
                           )}
@@ -644,7 +653,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                           value={overrides[repo.relPath] ?? null}
                           remoteBranches={repo.remoteBranches}
                           localBranches={repo.localBranches}
-                          followLabel="跟随统一基线"
+                          followLabel={msg("跟随统一基线")}
                           onChange={(ref) => setOverride(repo.relPath, ref)}
                           disabled={busy || Boolean(repo.error)}
                           className="w-[190px] shrink-0"
@@ -658,7 +667,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
 
             {!single && candidates.sharedEntries.length > 0 && (
               <div>
-                <div className="mb-1.5 text-[12px] text-muted">链接到空间</div>
+                <div className="mb-1.5 text-[12px] text-muted">{msg("链接到空间")}</div>
                 <div className="flex flex-col gap-1">
                   {candidates.sharedEntries.map((entry) => (
                     <label
@@ -677,7 +686,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                   ))}
                 </div>
                 <div className="mt-1 text-[11px] text-subtle">
-                  以软链接共享工作区根目录的规则与技能
+                  {msg("以软链接共享工作区根目录的规则与技能")}
                 </div>
               </div>
             )}
@@ -690,7 +699,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                   </div>
                 ))}
                 {previewLines.length > 4 && (
-                  <div>… 另 {previewLines.length - 4} 个仓库</div>
+                  <div>{msg("… 另 {count} 个仓库", { count: previewLines.length - 4 })}</div>
                 )}
               </div>
             )}
@@ -704,12 +713,12 @@ function CreateDialog({ cwd }: { cwd: string }) {
 }
 
 function statusText(status: WorktreeRepoStatus): string {
-  if (!status.exists) return "目录已不存在";
+  if (!status.exists) return msg("目录已不存在");
   const parts: string[] = [];
-  if (status.changedFiles > 0) parts.push(`${status.changedFiles} 个未提交改动`);
-  if (status.unpushedCommits > 0) parts.push(`${status.unpushedCommits} 个未推送提交`);
+  if (status.changedFiles > 0) parts.push(msg("{count} 个未提交改动", { count: status.changedFiles }));
+  if (status.unpushedCommits > 0) parts.push(msg("{count} 个未推送提交", { count: status.unpushedCommits }));
   if (status.error) parts.push(status.error);
-  return parts.join(" · ") || "干净";
+  return parts.join(" · ") || msg("干净");
 }
 
 function RemoveDialog({ space }: { space: WorktreeSpace }) {
@@ -760,7 +769,7 @@ function RemoveDialog({ space }: { space: WorktreeSpace }) {
 
   return (
     <DialogShell
-      label="移除 Worktree 空间"
+      label={msg("移除 Worktree 空间")}
       onClose={closeWorktreeRemoveDialog}
       busy={busy}
       footer={
@@ -771,7 +780,7 @@ function RemoveDialog({ space }: { space: WorktreeSpace }) {
             disabled={busy}
             className="rounded-md border border-line px-3 py-1.5 text-[13px] text-ink transition-colors hover:bg-hover disabled:opacity-50"
           >
-            取消
+            {msg("取消")}
           </button>
           <button
             type="button"
@@ -780,27 +789,27 @@ function RemoveDialog({ space }: { space: WorktreeSpace }) {
             className="flex items-center gap-1.5 rounded-md border border-danger/40 bg-danger/10 px-3 py-1.5 text-[13px] font-medium text-danger transition-colors hover:bg-danger/15 disabled:cursor-not-allowed disabled:opacity-50"
           >
             {busy && <span className="spinner !h-3 !w-3 !border-danger !border-t-transparent" />}
-            移除 Worktree
+            {msg("移除 Worktree")}
           </button>
         </div>
       }
     >
       <DialogHeader
-        title="移除 Worktree 空间"
+        title={msg("移除 Worktree 空间")}
         subtitle={
           <>
             <IconGitBranch size={11} className="mr-1 inline text-muted" />
-            {space.name} · 分支 <span className="font-mono text-[11.5px]">{space.branch}</span>
+            {space.name} · {msg("分支")} <span className="font-mono text-[11.5px]">{space.branch}</span>
           </>
         }
         onClose={closeWorktreeRemoveDialog}
         busy={busy}
       />
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-4">
-        <p className="mb-3 text-[13px] text-muted">移除后，这个空间下的会话会移到「已归档」。</p>
+        <p className="mb-3 text-[13px] text-muted">{msg("移除后，这个空间下的会话会移到「已归档」。")}</p>
         {loadError && <div className="mb-3 text-[13px] text-danger">{loadError}</div>}
         {statuses === null && !loadError && (
-          <div className="py-8 text-center text-[13px] text-muted">正在检查工作区状态…</div>
+          <div className="py-8 text-center text-[13px] text-muted">{msg("正在检查工作区状态…")}</div>
         )}
         {statuses !== null && (
           <div className="mb-3 overflow-hidden rounded-[10px] border border-line/70">
@@ -832,10 +841,10 @@ function RemoveDialog({ space }: { space: WorktreeSpace }) {
               onChange={(e) => setDeleteBranch(e.target.checked)}
               className="h-3.5 w-3.5 cursor-pointer accent-blue"
             />
-            同时删除分支 {space.branch}
+            {msg("同时删除分支 {branch}", { branch: space.branch })}
           </label>
           {deleteBranch && anyUnpushed && (
-            <div className="pl-5 text-[11.5px] text-warn">未推送的提交将无法找回</div>
+            <div className="pl-5 text-[11.5px] text-warn">{msg("未推送的提交将无法找回")}</div>
           )}
           {anyDirty && (
             <>
@@ -847,9 +856,9 @@ function RemoveDialog({ space }: { space: WorktreeSpace }) {
                   onChange={(e) => setDiscard(e.target.checked)}
                   className="h-3.5 w-3.5 cursor-pointer accent-blue"
                 />
-                丢弃未提交改动并强制移除
+                {msg("丢弃未提交改动并强制移除")}
               </label>
-              <div className="pl-5 text-[11.5px] text-subtle">未勾选时无法移除包含未提交改动的空间</div>
+              <div className="pl-5 text-[11.5px] text-subtle">{msg("未勾选时无法移除包含未提交改动的空间")}</div>
             </>
           )}
         </div>

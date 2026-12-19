@@ -2,6 +2,7 @@ import { memo, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
+import { msg, useUiLanguage } from "../locale";
 import { CodeBlock, openLink, TableBlock } from "../ui/Markdown";
 
 type Node = { type: string; value?: string; url?: string; children?: Node[] };
@@ -30,6 +31,7 @@ export const RouterMarkdown = memo(function RouterMarkdown({ text, session }: {
   text: string;
   session?: (id: string, standalone: boolean) => ReactNode;
 }) {
+  useUiLanguage();
   return (
     <div className="prose-chat router-prose min-w-0 select-text text-ink">
       <ReactMarkdown
@@ -42,7 +44,7 @@ export const RouterMarkdown = memo(function RouterMarkdown({ text, session }: {
           img: ({ alt }) => alt || null,
           a: ({ href, children }) => {
             const match = href?.match(/^session(-row)?:(.+)$/);
-            if (match) return session?.(match[2], !!match[1]) ?? (children || "会话");
+            if (match) return session?.(match[2], !!match[1]) ?? (children || msg("会话"));
             if (!href || !/^https?:\/\//i.test(href)) return children;
             return <a href={href} onClick={(e) => { e.preventDefault(); openLink(href); }}>{children}</a>;
           },

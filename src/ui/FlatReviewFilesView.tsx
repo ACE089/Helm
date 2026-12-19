@@ -10,6 +10,7 @@ import type {
 } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
 import { applyWordHighlightsToHtml, computeHunkWordDiffs } from "../git/word-diff";
+import { msg, useUiLanguage } from "../locale";
 import {
   attributeFileToTurns,
   attributeHunkToTurns,
@@ -184,6 +185,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   onJumpToTurn?: (attrib: TurnAttribution) => void;
   hunkRead: boolean;
 }) {
+  useUiLanguage();
   const hlClassName = useMemo(
     () => highlightContainerClass({ filePath }),
     [filePath],
@@ -214,7 +216,9 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span className="shrink-0 tabular-nums text-muted">
-              {hiddenLines > 0 ? `已折叠 ${hiddenLines} 行未改动代码` : `第 ${hunk.newStart} 行起`}
+              {hiddenLines > 0
+                ? msg("已折叠 {count} 行未改动代码", { count: hiddenLines })
+                : msg("第 {line} 行起", { line: hunk.newStart })}
             </span>
             {sectionLabel && (
               <span className="min-w-0 truncate font-mono text-code-sm text-subtle">
@@ -231,12 +235,15 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
                   onClick={() => onJumpToTurn?.(attrib)}
                   title={
                     attrib.promptPreview
-                      ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
-                      : `跳回第 ${attrib.turnIndex + 1} 轮`
+                      ? msg("第 {turn} 轮：{preview}（点击跳回对话）", {
+                          turn: attrib.turnIndex + 1,
+                          preview: attrib.promptPreview,
+                        })
+                      : msg("跳回第 {turn} 轮", { turn: attrib.turnIndex + 1 })
                   }
                   className="inline-flex h-5 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
                 >
-                  第 {attrib.turnIndex + 1} 轮快照
+                  {msg("第 {turn} 轮快照", { turn: attrib.turnIndex + 1 })}
                 </button>
               ))}
             </span>
@@ -281,7 +288,9 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
                         if (onJumpToLine && lineNum !== null) onJumpToLine(lineNum);
                       }}
                       title={
-                        onJumpToLine && lineNum !== null ? `跳转到第 ${lineNum} 行` : undefined
+                        onJumpToLine && lineNum !== null
+                          ? msg("跳转到第 {line} 行", { line: lineNum })
+                          : undefined
                       }
                       className={`w-10 shrink-0 select-none px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
                         onJumpToLine && lineNum !== null ? "hover:text-blue" : ""
@@ -332,6 +341,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   readOnlySnapshot?: boolean;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
+  useUiLanguage();
   const [diff, setDiff] = useState<GitFileDiff | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -488,7 +498,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   if (!diff || diff.isBinary) {
     return (
       <div className="border-t border-line bg-code-block px-4 py-3 text-ui-sm text-subtle">
-        {diff?.isBinary ? "二进制文件，无法显示行级 Diff" : "无行级差异"}
+        {diff?.isBinary ? msg("二进制文件，无法显示行级 Diff") : msg("无行级差异")}
         {endMarker}
       </div>
     );
@@ -497,7 +507,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   if (diff.hunks.length === 0) {
     return (
       <div className="border-t border-line bg-code-block px-4 py-3 text-ui-sm text-subtle">
-        （无文本差异内容）
+        {msg("（无文本差异内容）")}
         {endMarker}
       </div>
     );
@@ -533,7 +543,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
       })}
       {diff.isTruncated && (
         <div className="border-t border-line bg-warn-soft/50 px-4 py-1.5 text-ui-xs text-warn">
-          内容较长，已截断部分 Diff
+          {msg("内容较长，已截断部分 Diff")}
         </div>
       )}
       {endMarker}
@@ -578,6 +588,7 @@ export function FlatReviewFilesView({
   readOnlySnapshot?: boolean;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
+  useUiLanguage();
   const { jumpToChatTurn } = useApp.getState();
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [searchOpen, setSearchOpen] = useState(false);
@@ -737,7 +748,7 @@ export function FlatReviewFilesView({
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
         <div className="flex min-w-0 items-center gap-2 text-ui-sm">
           <span className="font-medium text-ink-strong tabular-nums">
-            {filtered.length} 个文件
+            {msg("{count} 个文件", { count: filtered.length })}
           </span>
           <LineCounts additions={totals.additions} deletions={totals.deletions} />
           {readSummary && readSummary.totalCount > 0 && (
@@ -745,12 +756,15 @@ export function FlatReviewFilesView({
               className="inline-flex items-center gap-1 font-mono text-code-sm text-muted"
               title={
                 readSummary.updatedCount > 0
-                  ? `${readSummary.updatedCount} 个已读文件有新改动`
-                  : "文件已读进度"
+                  ? msg("{count} 个已读文件有新改动", { count: readSummary.updatedCount })
+                  : msg("文件已读进度")
               }
             >
               <span>
-                已读 {readSummary.readCount}/{readSummary.totalCount}
+                {msg("已读 {read}/{total}", {
+                  read: readSummary.readCount,
+                  total: readSummary.totalCount,
+                })}
               </span>
               {readSummary.updatedCount > 0 && (
                 <span className="h-1.5 w-1.5 rounded-full bg-warn" />
@@ -768,8 +782,8 @@ export function FlatReviewFilesView({
                 return !prev;
               });
             }}
-            title="搜索变更文件"
-            aria-label="搜索变更文件"
+            title={msg("搜索变更文件")}
+            aria-label={msg("搜索变更文件")}
             aria-pressed={searchOpen}
             className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
               searchOpen || query ? "text-blue" : "text-muted"
@@ -781,19 +795,19 @@ export function FlatReviewFilesView({
             <button
               type="button"
               onClick={toggleAll}
-              title={allExpanded ? "全部折叠" : "全部展开"}
-              aria-label={allExpanded ? "全部折叠" : "全部展开"}
+              title={allExpanded ? msg("全部折叠") : msg("全部展开")}
+              aria-label={allExpanded ? msg("全部折叠") : msg("全部展开")}
               className="flex h-6 items-center justify-center rounded-md px-2 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
             >
-              {allExpanded ? "折叠全部" : "展开全部"}
+              {allExpanded ? msg("折叠全部") : msg("展开全部")}
             </button>
           )}
           <button
             type="button"
             disabled={refreshing || !cwd}
             onClick={onRefresh}
-            title="刷新变更列表"
-            aria-label="刷新变更列表"
+            title={msg("刷新变更列表")}
+            aria-label={msg("刷新变更列表")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />
@@ -813,14 +827,14 @@ export function FlatReviewFilesView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="过滤文件名或路径…"
+              placeholder={msg("过滤文件名或路径…")}
               className="h-7 w-full rounded-md border border-line-default bg-surface pl-6.5 pr-6 text-ui-sm text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
             />
             {query && (
               <button
                 type="button"
                 onClick={() => setQuery("")}
-                aria-label="清空过滤"
+                aria-label={msg("清空过滤")}
                 className="absolute right-1.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-subtle hover:text-ink"
               >
                 <IconX size={11} />
@@ -837,15 +851,15 @@ export function FlatReviewFilesView({
         ) : !snapshot && refreshing ? (
           <div className="flex items-center justify-center gap-2 py-12 text-ui-sm text-muted">
             <span className="spinner" />
-            <span>正在扫描变更文件…</span>
+            <span>{msg("正在扫描变更文件…")}</span>
           </div>
         ) : filtered.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 px-6 py-14 text-center">
             <IconFileDiff size={22} className="text-subtle" />
             <p className="text-ui text-muted">
               {query
-                ? "没有匹配的变更文件"
-                : emptyMessage || "当前工作区暂无未提交的改动"}
+                ? msg("没有匹配的变更文件")
+                : emptyMessage || msg("当前工作区暂无未提交的改动")}
             </p>
             {!query && emptyAction ? (
               <button
@@ -861,7 +875,7 @@ export function FlatReviewFilesView({
                 onClick={onSwitchToSession}
                 className="mt-1 rounded-md px-2.5 py-1 text-ui-sm font-medium text-blue transition-colors hover:bg-blue-soft"
               >
-                查看本会话 ({sessionFileCount})
+                {msg("查看本会话 ({count})", { count: sessionFileCount })}
               </button>
             ) : null}
           </div>
@@ -926,7 +940,7 @@ export function FlatReviewFilesView({
                       </span>
                       {isUpdated && (
                         <span className="shrink-0 rounded-[4px] bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn">
-                          已更新
+                          {msg("已更新")}
                         </span>
                       )}
                       {entry.dirPath ? (
@@ -947,12 +961,15 @@ export function FlatReviewFilesView({
                         }}
                         title={
                           latestTurn.promptPreview
-                            ? `第 ${latestTurn.turnIndex + 1} 轮：${latestTurn.promptPreview}（点击跳回对话）`
-                            : `跳回第 ${latestTurn.turnIndex + 1} 轮`
+                            ? msg("第 {turn} 轮：{preview}（点击跳回对话）", {
+                                turn: latestTurn.turnIndex + 1,
+                                preview: latestTurn.promptPreview,
+                              })
+                            : msg("跳回第 {turn} 轮", { turn: latestTurn.turnIndex + 1 })
                         }
                         className="inline-flex h-5 shrink-0 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
                       >
-                        第 {latestTurn.turnIndex + 1} 轮快照
+                        {msg("第 {turn} 轮快照", { turn: latestTurn.turnIndex + 1 })}
                       </button>
                     )}
 
@@ -962,8 +979,8 @@ export function FlatReviewFilesView({
                         event.stopPropagation();
                         void handleCopyPath(entry.key, wsPath);
                       }}
-                      title={copiedKey === entry.key ? "已复制路径" : "复制文件路径"}
-                      aria-label={`复制 ${entry.fileName} 路径`}
+                      title={copiedKey === entry.key ? msg("已复制路径") : msg("复制文件路径")}
+                      aria-label={msg("复制 {name} 路径", { name: entry.fileName })}
                       className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100"
                     >
                       {copiedKey === entry.key ? (
@@ -979,8 +996,8 @@ export function FlatReviewFilesView({
                         event.stopPropagation();
                         onJumpToFile(wsPath);
                       }}
-                      title="跳转到源文件"
-                      aria-label={`跳转到 ${entry.fileName}`}
+                      title={msg("跳转到源文件")}
+                      aria-label={msg("跳转到 {name}", { name: entry.fileName })}
                       className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100"
                     >
                       <IconJumpToSource size={12.5} />

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import { isAbortError } from "../abort-error";
+import { msg } from "../locale";
 import type { Settings } from "../settings";
 import type { GitCommitContext, GitFileDiff } from "../bridge/types";
 import {
@@ -253,7 +254,7 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
   } catch (err) {
     // A cancelled or superseded generation is not a failure, and a closed tab hears nothing.
     if (!isCurrent() || isAbortError(err) || tabMoved()) return;
-    deps.notify(`生成提交信息失败：${errorText(err)}`, "error");
+    deps.notify(msg("生成提交信息失败：{error}", { error: errorText(err) }), "error");
   } finally {
     if (running.get(key) === task) {
       running.delete(key);

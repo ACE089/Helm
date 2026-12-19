@@ -2,27 +2,33 @@ import { useEffect, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { isExternalTask, shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
 import type { ChatState, Item } from "../chat/types";
+import { msg } from "../locale";
 import { IconAlertCircle, IconCheckCircle, IconChevronRight, IconMinus, IconStop } from "./Icons";
 import { isImeComposing } from "./ime";
 import { useNow } from "./use-now";
 
 const RECENT = 4;
 
-export const OUTCOME_LABELS = { completed: "已完成", failed: "失败", stopped: "已停止", ended: "已结束" } as const;
+export const OUTCOME_LABELS = {
+  get completed() { return msg("已完成"); },
+  get failed() { return msg("失败"); },
+  get stopped() { return msg("已停止"); },
+  get ended() { return msg("已结束"); },
+} as const;
 
 export function taskDuration(task: ShellTask & { endedAt?: number }, now: number): string {
   if (!task.startedAt) return "";
   const seconds = Math.max(0, Math.floor(((task.endedAt ?? now) - task.startedAt) / 1000));
   const minutes = Math.floor(seconds / 60);
-  if (minutes >= 60) return `${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
-  return minutes ? `${minutes} 分 ${seconds % 60} 秒` : `${seconds} 秒`;
+  if (minutes >= 60) return msg("{hours} 小时 {minutes} 分", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
+  return minutes ? msg("{minutes} 分 {seconds} 秒", { minutes, seconds: seconds % 60 }) : msg("{seconds} 秒", { seconds });
 }
 
 export function TaskStatusIcon({ task }: { task: ShellTask | FinishedShellTask }) {
   const outcome = "outcome" in task ? task.outcome : null;
   return (
     <span className="flex size-4 shrink-0 items-center justify-center">
-      {outcome === null ? <span className="pulse-dot bg-blue" aria-label="运行中" />
+      {outcome === null ? <span className="pulse-dot bg-blue" aria-label={msg("运行中")} />
         : outcome === "failed" ? <IconAlertCircle size={14} className="text-danger" />
           : outcome === "stopped" ? <IconMinus size={14} className="text-subtle" />
             : <IconCheckCircle size={14} className="text-ok" />}
@@ -39,8 +45,8 @@ export function StopTaskButton({ chat, task, tabId, threadId, label = false }: {
     <button
       type="button"
       disabled={stopping}
-      title="停止"
-      aria-label={`停止 ${shellTaskName(task)}`}
+      title={msg("停止")}
+      aria-label={msg("停止 {name}", { name: shellTaskName(task) })}
       onClick={(event) => {
         event.stopPropagation();
         setStopping(true);
@@ -49,7 +55,7 @@ export function StopTaskButton({ chat, task, tabId, threadId, label = false }: {
       className="inline-flex h-7 min-w-7 shrink-0 items-center justify-center gap-1 rounded-md px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-danger disabled:opacity-50"
     >
       <IconStop size={12} />
-      {label && <span>{stopping ? "停止中" : "停止"}</span>}
+      {label && <span>{stopping ? msg("停止中") : msg("停止")}</span>}
     </button>
   );
 }
@@ -62,7 +68,7 @@ export function TaskNotice({ item, tabId, threadId }: { item: Extract<Item, { ki
     <button
       type="button"
       onClick={() => useApp.getState().openShellTask(tabId, id, threadId)}
-      title="查看输出"
+      title={msg("查看输出")}
       className="group -mx-2 flex max-w-full items-center gap-2 self-start rounded-lg px-2 py-1 text-left text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
     >
       {item.level === "error" ? <IconAlertCircle size={14} className="shrink-0 text-danger" />
@@ -136,12 +142,12 @@ function RunningTasks({ tasks, chat, tabId, threadId }: { tasks: ShellTask[]; ch
   return (
     <div ref={root} className="relative z-20 mb-2 min-w-0">
       {open && (
-        <div role="dialog" aria-label="后台任务" className="popover-panel absolute bottom-full left-0 mb-1.5 w-[min(440px,100%)] p-1.5">
+        <div role="dialog" aria-label={msg("后台任务")} className="popover-panel absolute bottom-full left-0 mb-1.5 w-[min(440px,100%)] p-1.5">
           <div className="max-h-[min(50vh,360px)] overflow-y-auto">
-            <div className="px-2 pb-1 pt-1 text-ui-xs text-muted">运行中</div>
+            <div className="px-2 pb-1 pt-1 text-ui-xs text-muted">{msg("运行中")}</div>
             <ul>{tasks.map(row)}</ul>
             {recent.length > 0 && <>
-              <div className="mt-1.5 border-t border-line px-2 pb-1 pt-2.5 text-ui-xs text-muted">最近结束</div>
+              <div className="mt-1.5 border-t border-line px-2 pb-1 pt-2.5 text-ui-xs text-muted">{msg("最近结束")}</div>
               <ul>{recent.map(row)}</ul>
             </>}
           </div>
@@ -155,7 +161,7 @@ function RunningTasks({ tasks, chat, tabId, threadId }: { tasks: ShellTask[]; ch
         className="flex max-w-full items-center gap-2 rounded-lg bg-canvas px-2 py-1 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
       >
         <span className="pulse-dot shrink-0 bg-blue" aria-hidden="true" />
-        <span className="shrink-0">{tasks.length} 个后台任务运行中</span>
+        <span className="shrink-0">{msg("{count} 个后台任务运行中", { count: tasks.length })}</span>
         {single && <>
           <span className="min-w-0 truncate text-ink">{shellTaskName(single)}</span>
           <span className="shrink-0 tabular-nums">{taskDuration(single, now)}</span>

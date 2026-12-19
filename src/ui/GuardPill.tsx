@@ -2,6 +2,7 @@ import { bridge } from "../bridge";
 import type { GuardStatus } from "../bridge/types";
 import { useApp } from "../app-store";
 import { useNow } from "./use-now";
+import { msg } from "../locale";
 
 export function useLeaseRemaining(guard: GuardStatus | null, enabled: boolean): number {
   const now = useNow(enabled && guard?.gateOpen ? 1000 : null);
@@ -15,7 +16,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
     return (
       <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-1.5 py-0.5 font-mono text-code-sm text-muted">
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
-        <span className="truncate">检查 ClaudeGuard…</span>
+        <span className="truncate">{msg("检查 ClaudeGuard…")}</span>
       </span>
     );
   }
@@ -28,7 +29,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
         title={guard.reason ?? undefined}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" />
-        <span className="truncate">{known ? guard.reason : "ClaudeGuard 未运行"}</span>
+        <span className="truncate">{known ? guard.reason : msg("ClaudeGuard 未运行")}</span>
         {installed && (
           <button
             type="button"
@@ -37,7 +38,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
             })}
             className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 font-sans text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
           >
-            打开 ClaudeGuard
+            {msg("打开 ClaudeGuard")}
           </button>
         )}
       </span>
@@ -51,14 +52,14 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
         title={guard.reason ?? undefined}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />
-        <span className="truncate">{guard.reason ?? "暂不可启动"}</span>
+        <span className="truncate">{guard.reason ?? msg("暂不可启动")}</span>
         {cliMissing && (
           <button
             type="button"
             onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
             className="shrink-0 rounded-md border border-line bg-surface px-2 py-0.5 font-sans text-ui-xs font-medium text-ink transition-colors hover:bg-hover"
           >
-            打开 Claude 设置
+            {msg("打开 Claude 设置")}
           </button>
         )}
       </span>
@@ -71,7 +72,9 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
         title={guard.reason ?? undefined}
       >
         <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" />
-        <span className="truncate">闸门关闭{guard.reason ? ` · ${guard.reason}` : ""}</span>
+        <span className="truncate">
+          {guard.reason ? msg("闸门关闭 · {reason}", { reason: guard.reason }) : msg("闸门关闭")}
+        </span>
       </span>
     );
   }
@@ -79,7 +82,7 @@ export function GuardPill({ guard, leaseRemaining }: { guard: GuardStatus | null
     <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 px-1.5 py-0.5 font-mono text-code-sm text-ok">
       <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
       <span className="truncate">
-        已放行 · {guard.exitCountry ?? "--"} · {leaseRemaining}s
+        {msg("已放行 · {country} · {seconds}s", { country: guard.exitCountry ?? "--", seconds: leaseRemaining })}
       </span>
     </span>
   );

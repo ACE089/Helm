@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { EffortParticleSlider, type EffortParticleOption } from "./EffortParticleSlider";
 import { EFFORT_LABELS } from "../harness";
+import { msg } from "../locale";
 import { IconChevronDown, IconChevronRight } from "./Icons";
 import { ModelEffortList, type ModelEffortOption } from "./ModelEffortList";
 import { isImeComposing } from "./ime";
@@ -140,7 +141,7 @@ export function UnifiedModelEffortPill({
       {open && (
         <div
           role="dialog"
-          aria-label={showModels ? "选择模型" : "模型与思考强度"}
+          aria-label={showModels ? msg("选择模型") : msg("模型与思考强度")}
           className={`popover-panel absolute bottom-full z-30 mb-2 rounded-[14px] p-2 ${align === "left" ? "left-0" : "right-0"} ${sideChat ? "w-[248px]" : "w-[304px]"} max-w-[calc(100vw-24px)]`}
         >
           {!showModels && onEffortChange ? (
@@ -163,18 +164,18 @@ export function UnifiedModelEffortPill({
                     <button
                       type="button"
                       onClick={() => setChoosingModel(false)}
-                      title="返回思考强度"
-                      aria-label="返回思考强度"
+                      title={msg("返回思考强度")}
+                      aria-label={msg("返回思考强度")}
                       className="flex size-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink"
                     >
                       <IconChevronRight size={14} className="rotate-180" />
                     </button>
                   )}
-                  选择模型
+                  {msg("选择模型")}
                 </div>
               )}
               <ModelEffortList
-                label="选择模型"
+                label={msg("选择模型")}
                 options={modelOptions}
                 value={modelValue}
                 compact={sideChat}

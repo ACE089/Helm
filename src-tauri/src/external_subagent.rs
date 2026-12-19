@@ -1,7 +1,7 @@
 //! A capability scoped to one Helm-managed parent process and its chat tab.
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,6 +22,7 @@ pub(crate) const SOCKET_ENV: &str = "HELM_ANTIGRAVITY_SOCKET";
 pub(crate) const TOKEN_ENV: &str = "HELM_ANTIGRAVITY_CAPABILITY";
 const FRAME_BYTES: usize = 8192;
 const HISTORY_BYTES: u64 = 8 * 1024 * 1024;
+const HIDDEN_BYTES: u64 = 1024 * 1024;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_EVENTS_PER_RUN: usize = 1024;
 
@@ -51,6 +52,7 @@ pub(crate) struct History {
 struct HistoryState {
     deleted: HashSet<(Harness, String)>,
     runs: HashMap<(Harness, String), HashSet<String>>,
+    hidden: Option<HashSet<String>>,
 }
 
 impl History {
@@ -150,6 +152,72 @@ impl History {
             .map_while(Result::ok)
             .filter_map(|line| serde_json::from_str(&line).ok())
             .collect())
+    }
+
+    fn hidden_file(&self) -> PathBuf {
+        self.root.join("hidden-conversations")
+    }
+
+    fn load_hidden(&self) -> io::Result<HashSet<String>> {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(self.hidden_file())
+        {
+            Ok(file) if file.metadata()?.is_file() => file,
+            Ok(_) => return Ok(HashSet::new()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+            Err(error) => return Err(error),
+        };
+        // Only recent IDs matter, so oversized files keep the tail; the first
+        // line there may be cut short and carries no trustworthy ID.
+        let oversized = file.metadata()?.len() > HIDDEN_BYTES;
+        let mut file = file;
+        if oversized {
+            file.seek(io::SeekFrom::End(-(HIDDEN_BYTES as i64)))?;
+        }
+        let mut tail = Vec::new();
+        file.take(HIDDEN_BYTES).read_to_end(&mut tail)?;
+        Ok(String::from_utf8_lossy(&tail)
+            .lines()
+            .skip(usize::from(oversized))
+            .map(|line| line.trim().to_ascii_lowercase())
+            .filter(|line| valid_id(line))
+            .collect())
+    }
+
+    pub(crate) fn hide(&self, conversation_id: &str) {
+        if !valid_id(conversation_id) {
+            return;
+        }
+        let id = conversation_id.to_ascii_lowercase();
+        let mut state = self.state.lock().unwrap();
+        let hidden = state
+            .hidden
+            .get_or_insert_with(|| self.load_hidden().unwrap_or_default());
+        if hidden.insert(id.clone()) {
+            // Losing the record only costs one visible session, so write
+            // failures must not disrupt the parent or the running child.
+            let appended = fs::create_dir_all(&self.root).and_then(|()| {
+                OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                    .open(self.hidden_file())
+                    .and_then(|mut file| writeln!(file, "{id}"))
+            });
+            let _ = appended;
+        }
+    }
+
+    pub(crate) fn is_hidden(&self, conversation_id: &str) -> bool {
+        let id = conversation_id.to_ascii_lowercase();
+        let mut state = self.state.lock().unwrap();
+        state
+            .hidden
+            .get_or_insert_with(|| self.load_hidden().unwrap_or_default())
+            .contains(&id)
     }
 }
 
@@ -567,6 +635,11 @@ async fn connection(
                 if let Some(message) = task_message.filter(|text| valid_text(text, 6144, true)) {
                     update["taskMessage"] = json!(message);
                 }
+                // Delegated children are Helm-managed work, not resume
+                // targets, so keep them off the Antigravity session list.
+                if let Some((history, _)) = &state.history {
+                    history.hide(&id);
+                }
                 conversation_id = Some(id);
             }
             Some(Frame::Progress {
@@ -715,5 +788,38 @@ mod tests {
         assert_eq!(receive(&mut replacement).await.unwrap()["bypass"], false);
         bridge.close();
         assert_eq!(receive(&mut replacement).await, None);
+    }
+
+    #[test]
+    fn hides_delegated_conversations_independently_of_parent_history() {
+        struct TestRoot(PathBuf);
+        impl Drop for TestRoot {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TestRoot(std::env::temp_dir().join(crate::history::new_uuid_v4()));
+        let history = History::new(root.0.clone());
+        assert!(!history.is_hidden("conversation-one"));
+        history.hide("Conversation-One");
+        assert!(history.is_hidden("conversation-one"));
+        assert!(history.is_hidden("CONVERSATION-ONE"));
+
+        // A second handle over the same directory sees the persisted ID.
+        let reopened = History::new(root.0.clone());
+        assert!(reopened.is_hidden("conversation-one"));
+
+        // The hidden list outlives the parent session's own history.
+        history
+            .delete(Harness::Claude, "aaaaaaaa-0000-0000-0000-000000000000")
+            .unwrap();
+        assert!(history.is_hidden("conversation-one"));
+        assert!(reopened.is_hidden("conversation-one"));
+
+        // Invalid IDs are ignored and duplicates write only one line.
+        history.hide("has spaces!");
+        history.hide("conversation-one");
+        let file = fs::read_to_string(root.0.join("hidden-conversations")).unwrap();
+        assert_eq!(file, "conversation-one\n");
     }
 }

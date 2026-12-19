@@ -1,4 +1,3 @@
-import { TaskEntry } from "./TaskEntry";
 import { useRef, useState } from "react";
 import type { TabState } from "../app-store";
 import { useApp } from "../app-store";
@@ -6,9 +5,10 @@ import { harnessLabel, isAcp } from "../harness";
 import { resolveSessionKey } from "../review/store";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { useGitChangedCount } from "../git/changed-count";
-import { IconChevronRight, IconGitBranch, IconGitGraph, IconPanelRight, IconSidebar } from "./Icons";
+import { IconChevronRight, IconGitBranch, IconGitGraph, IconPanelRight } from "./Icons";
 import { isImeComposing } from "./ime";
 import { shortcutLabel } from "./shortcuts";
+import { msg } from "../locale";
 
 function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }) {
   const [editing, setEditing] = useState(false);
@@ -31,7 +31,7 @@ function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }
       <input
         autoFocus
         value={draft}
-        aria-label="重命名会话"
+        aria-label={msg("重命名会话")}
         onFocus={(event) => event.currentTarget.select()}
         onChange={(event) => setDraft(event.target.value)}
         onBlur={() => finish(true)}
@@ -55,8 +55,8 @@ function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }
   return (
     <button
       type="button"
-      title="点击重命名"
-      aria-label={`重命名会话：${title}`}
+      title={msg("点击重命名")}
+      aria-label={msg("重命名会话：{title}", { title })}
       onClick={() => {
         settled.current = false;
         setDraft(title);
@@ -73,21 +73,22 @@ export function Header({ tab }: { tab: TabState }) {
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const guard = useApp((state) => state.guard);
   const guardEnabled = useApp((state) => state.guardEnabled === true);
-  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
   const worktreeSpaces = useApp((state) => state.workspace.worktreeSpaces);
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const rightPanel = useApp((state) => state.rightPanels[tab.id]);
-  const { toggleSidebarCollapsed, toggleRightPanel, openReviewInWorkbench } = useApp.getState();
+  const { toggleRightPanel, openReviewInWorkbench } = useApp.getState();
 
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(tab.harness));
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = resolveSessionKey(tab);
   const alias = sessionAliases[sessionKey];
-  const title =
+  const rawTitle =
     alias ??
     tab.title ??
-    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
+    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "");
+  const title =
+    alias !== undefined ? alias : !rawTitle || rawTitle === "新会话" ? msg("新会话") : rawTitle;
 
   const isRunning = tab.chat.status === "running" || tab.chat.status === "starting";
   const hasPending = tab.chat.pending.length > 0;
@@ -103,25 +104,13 @@ export function Header({ tab }: { tab: TabState }) {
   const space = worktreeSpaces.find((s) => s.path === tab.cwd);
   const projectLabel = space
     ? (space.parentCwd.split("/").filter(Boolean).pop() ?? space.parentCwd)
-    : tab.projectName;
+    : tab.projectName === "未选择文件夹" ? msg("未选择文件夹") : tab.projectName;
 
   return (
     <header
       data-tauri-drag-region
-      className={`session-header @container relative flex h-12 shrink-0 items-center gap-3 border-b border-line px-4 ${sidebarCollapsed ? "pl-[72px]" : ""}`}
+      className="session-header @container relative flex h-12 shrink-0 items-center gap-3 border-b border-line px-4"
     >
-      {sidebarCollapsed && (
-        <button
-          type="button"
-          onClick={() => toggleSidebarCollapsed()}
-          title={`展开侧边栏 (${shortcutLabel("sidebar", shortcuts)})`}
-          aria-label="展开侧边栏"
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-        >
-          <IconSidebar size={16} />
-        </button>
-      )}
-      {sidebarCollapsed && <TaskEntry compact />}
 
       <div data-tauri-drag-region className="flex min-w-0 flex-1 items-center gap-2">
         <span className="surface-meta min-w-0 max-w-[140px] shrink truncate text-muted" title={projectLabel}>{projectLabel}</span>
@@ -130,7 +119,7 @@ export function Header({ tab }: { tab: TabState }) {
 
         {space && (
           <span
-            title={`分支 ${space.branch} · ${space.path}`}
+            title={msg("分支 {branch} · {path}", { branch: space.branch, path: space.path })}
             className="inline-flex min-w-0 max-w-[120px] items-center gap-1 rounded-full bg-ok-soft px-2 py-0.5 font-mono text-code-sm font-medium text-ok"
           >
             <IconGitBranch size={11} className="shrink-0" />
@@ -141,17 +130,17 @@ export function Header({ tab }: { tab: TabState }) {
         {hasPending ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-warn-soft px-2 py-0.5 text-ui-xs font-medium text-warn">
             <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-            <span>待确认</span>
+            <span>{msg("待确认")}</span>
           </span>
         ) : isRunning ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-blue-soft px-2 py-0.5 text-ui-xs font-medium text-blue">
             <span className="pulse-dot bg-blue" />
-            <span>运行中</span>
+            <span>{msg("运行中")}</span>
           </span>
         ) : tab.live ? (
           <span className="inline-flex shrink-0 items-center gap-1.5 px-1 text-ui-xs text-muted">
             <span className="h-1.5 w-1.5 rounded-full bg-ok" />
-            <span>已连接</span>
+            <span>{msg("已连接")}</span>
           </span>
         ) : null}
       </div>
@@ -168,8 +157,8 @@ export function Header({ tab }: { tab: TabState }) {
         ) : guardEnabled ? <GuardPill guard={guard} leaseRemaining={leaseRemaining} /> : null}
         <button
           type="button"
-          aria-label="打开 Git"
-          title="打开 Git · 全部改动"
+          aria-label={msg("打开 Git")}
+          title={msg("打开 Git · 全部改动")}
           aria-pressed={gitActive}
           onClick={() =>
             openReviewInWorkbench({ tabId: tab.id, source: "header", scopeHint: "all" })
@@ -189,15 +178,15 @@ export function Header({ tab }: { tab: TabState }) {
           <button
             type="button"
             onClick={() => toggleRightPanel(tab.id)}
-            title={`打开右侧工作台 (${shortcutLabel("workbench", shortcuts)})`}
-            aria-label="右侧工作台"
+            title={msg("打开右侧工作台 ({shortcut})", { shortcut: shortcutLabel("workbench", shortcuts) })}
+            aria-label={msg("右侧工作台")}
             aria-pressed={false}
             className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconPanelRight size={15} />
             {sideChatRunning && (
               <span
-                aria-label="侧边聊天运行中"
+                aria-label={msg("侧边聊天运行中")}
                 className="pulse-dot absolute right-0.5 top-0.5 bg-blue"
               />
             )}

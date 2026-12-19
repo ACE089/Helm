@@ -1,6 +1,7 @@
 import { create } from "zustand";
 import type { TabState } from "../app-store";
 import type { HarnessId } from "../harness";
+import { msg } from "../locale";
 import type { ChatState } from "../chat/types";
 import type { TitleSuggestion } from "./titles";
 import { recentSteps } from "../tasks";
@@ -113,7 +114,7 @@ export function routerPath(path: string) {
 }
 
 function storageError() {
-  useRouter.setState({ issue: "Router 本地记录保存失败，请检查存储空间" });
+  useRouter.setState({ issue: msg("Router 本地记录保存失败，请检查存储空间") });
 }
 const DATABASE = "helm-router", STORE = "requests", FIRST_PAGE = 10;
 export const PAGE = 10;

@@ -1,3 +1,5 @@
+import { msg } from "./locale";
+
 export type UsagePaletteId = "slate" | "ink" | "emerald" | "terracotta";
 export type UsageColorMode = "light" | "dark";
 export type UsageColorKey = "page" | "card" | "bar" | "barHot" | "line" | "ok";
@@ -35,19 +37,19 @@ export type UsageThemeConfig = {
 };
 
 export const USAGE_COLOR_FIELDS: { key: UsageColorKey; label: string }[] = [
-  { key: "page", label: "底色" },
-  { key: "card", label: "卡片" },
-  { key: "bar", label: "柱条" },
-  { key: "barHot", label: "高亮" },
-  { key: "line", label: "均线" },
-  { key: "ok", label: "节省" },
+  { key: "page", get label() { return msg("底色"); } },
+  { key: "card", get label() { return msg("卡片"); } },
+  { key: "bar", get label() { return msg("柱条"); } },
+  { key: "barHot", get label() { return msg("高亮"); } },
+  { key: "line", get label() { return msg("均线"); } },
+  { key: "ok", get label() { return msg("节省"); } },
 ];
 
 export const USAGE_PRESETS: UsagePalettePreset[] = [
   {
     id: "slate",
-    name: "清透石板蓝",
-    badge: "默认",
+    get name() { return msg("清透石板蓝"); },
+    get badge() { return msg("默认"); },
     light: {
       page: "#f7f8fa",
       card: "#ffffff",
@@ -81,8 +83,8 @@ export const USAGE_PRESETS: UsagePalettePreset[] = [
   },
   {
     id: "ink",
-    name: "极简墨黑",
-    badge: "原生",
+    get name() { return msg("极简墨黑"); },
+    get badge() { return msg("原生"); },
     light: {
       page: "#fafafa",
       card: "#ffffff",
@@ -116,8 +118,8 @@ export const USAGE_PRESETS: UsagePalettePreset[] = [
   },
   {
     id: "emerald",
-    name: "森林翠绿",
-    badge: "清爽",
+    get name() { return msg("森林翠绿"); },
+    get badge() { return msg("清爽"); },
     light: {
       page: "#f7faf8",
       card: "#ffffff",
@@ -151,8 +153,8 @@ export const USAGE_PRESETS: UsagePalettePreset[] = [
   },
   {
     id: "terracotta",
-    name: "暖砂陶土",
-    badge: "纸感",
+    get name() { return msg("暖砂陶土"); },
+    get badge() { return msg("纸感"); },
     light: {
       page: "#f6f4ef",
       card: "#fffefb",

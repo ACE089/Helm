@@ -1,158 +1,74 @@
-export type UiLanguage = "en" | "zh-CN";
+import { useSyncExternalStore } from "react";
 
-export function uiLanguage(tag: string | undefined = globalThis.navigator?.language): UiLanguage {
-  const normalized = (tag ?? "").toLowerCase();
-  return normalized === "en" || normalized.startsWith("en-") ? "en" : "zh-CN";
+export const uiLanguages = ["zh-CN", "en", "ja", "ko"] as const;
+export type UiLanguage = (typeof uiLanguages)[number];
+export type LanguagePreference = UiLanguage | "system";
+const storageKey = "helm.ui-language";
+const listeners = new Set<() => void>();
+
+function valid(value: unknown): value is LanguagePreference {
+  return value === "system" || uiLanguages.some(lang => lang === value);
 }
 
-const zh = {
-  planSteps: "{done}/{total} 步",
-  planTitle: "执行计划",
-  planDescription: "计划说明",
-  pending: "待处理",
-  completed: "已完成",
-  in_progress: "进行中",
-  cancelled: "已取消",
-  unfinished: "未完成",
-  swarmMembers: "成员",
-  swarmBoard: "消息板",
-  swarmTasks: "任务",
-  swarmWorking: "工作中",
-  swarmWaiting: "等待消息",
-  swarmEnded: "已结束",
-  swarmBrief: "协调说明",
-  swarmReply: "回复",
-  swarmDraftReply: "草拟回复",
-  swarmNoMessages: "消息板还没有消息",
-  swarmNoTasks: "暂无任务",
-  swarmNoMembers: "还没有成员",
-  swarmGoal: "Swarm 目标",
-  swarmNavigation: "Swarm 导航",
-  swarmFailed: "执行失败",
-  swarmCoordinator: "协调者",
-  swarmMemberCount: "{count} 位成员",
-  swarmManage: "成员管理",
-  swarmDraftNotice: "写入主会话草稿，确认发送后由协调者执行。",
-  swarmContact: "联系",
-  swarmAssign: "分派任务",
-  swarmStop: "停止成员",
-  swarmAdd: "添加成员",
-  swarmName: "成员名称",
-  swarmTaskInput: "任务说明",
-  swarmNamePlaceholder: "例如 tester",
-  swarmTaskPlaceholder: "写下要交给协调者的内容",
-  swarmNoTask: "未分配任务",
-  swarmContactRequest: "请联系成员「{name}」，确认当前进展和阻塞，并将回复同步到消息板。",
-  swarmReplyRequest: "请通过协调者回复 @{name}：",
-  swarmAssignRequest: "请为成员「{name}」分派任务：{task}",
-  swarmStopRequest: "请协调者停止成员「{name}」，并说明原因。",
-  swarmAddRequest: "请协调者添加一名新成员，名称建议为「{name}」，任务：{task}",
-  greetingMorning: "早上好，接下来想做什么？",
-  greetingAfternoon: "下午好，接下来想做什么？",
-  greetingEvening: "晚上好，接下来想做什么？",
-  greetingNight: "夜深了，接下来想做什么？",
-  chooserLabel: "选择运行环境",
-  statusDetected: "已检测",
-  statusNeedsCheck: "需检查",
-  statusUnconfirmed: "未确认",
-  statusDetecting: "检测中",
-  statusMissing: "未安装",
-  rescan: "重新检测",
-  rescanning: "检测中…",
-  missingTitle: "未检测到 {label}，请安装 {command}",
-  installHint: "{label} 未安装：请安装 {command} 命令后重新检测，",
-  viewSettings: "查看 {label} 设置",
-  claudeSwitching: "正在切换 Claude 运行环境",
-  claudeCliMissing: "未检测到 Claude Code CLI，请先安装 claude",
-  claudeCliDetecting: "正在检测本机 Claude Code CLI",
-  claudeInitializing: "正在初始化 Claude 运行环境",
-  guardChecking: "正在检查 ClaudeGuard 状态",
-  guardUnavailable: "ClaudeGuard 暂不可用",
-  guardProxyIncomplete: "ClaudeGuard 未提供完整的代理环境，请重启 ClaudeGuard 后重试",
-  guardPaused: "ClaudeGuard 已手动暂停外网，请在 ClaudeGuard 中恢复",
-  guardSetupRequired: "ClaudeGuard 尚未完成出口设置，请打开 ClaudeGuard 选择出口节点",
-  guardCoreOffline: "ClaudeGuard 独立核心未运行{detail}",
-  guardExitFailed: "ClaudeGuard 出口校验未通过{detail}",
-  guardGateClosed: "Guard 闸门未开放{detail}",
-  acpMissing: "未检测到 {label} CLI，请安装 {command} 后点击重新检测",
-} as const;
+function readPreference(): LanguagePreference {
+  try {
+    const stored = globalThis.localStorage?.getItem(storageKey);
+    if (valid(stored)) return stored;
+  } catch { /* Storage may be unavailable in the webview. */ }
+  return "system";
+}
 
-export type MessageKey = keyof typeof zh;
+let preference = readPreference();
+export function languagePreference() {
+  return preference;
+}
 
-const en: Partial<Record<MessageKey, string>> = {
-  planSteps: "{done}/{total} steps",
-  planTitle: "Plan",
-  planDescription: "Details",
-  pending: "Pending",
-  completed: "Completed",
-  in_progress: "In progress",
-  cancelled: "Cancelled",
-  unfinished: "Unfinished",
-  swarmMembers: "Members",
-  swarmBoard: "Message board",
-  swarmTasks: "Tasks",
-  swarmWorking: "Working",
-  swarmWaiting: "Waiting for a reply",
-  swarmEnded: "Ended",
-  swarmBrief: "Coordinator brief",
-  swarmReply: "Reply",
-  swarmDraftReply: "Draft a reply",
-  swarmNoMessages: "No messages yet",
-  swarmNoTasks: "No tasks yet",
-  swarmNoMembers: "No members yet",
-  swarmGoal: "Swarm goal",
-  swarmNavigation: "Swarm navigation",
-  swarmFailed: "Failed",
-  swarmCoordinator: "Coordinator",
-  swarmMemberCount: "{count} members",
-  swarmManage: "Member actions",
-  swarmDraftNotice: "Adds an editable draft to the main chat. The coordinator acts only after you send it.",
-  swarmContact: "Contact",
-  swarmAssign: "Assign task",
-  swarmStop: "Stop member",
-  swarmAdd: "Add member",
-  swarmName: "Member name",
-  swarmTaskInput: "Task",
-  swarmNamePlaceholder: "For example, tester",
-  swarmTaskPlaceholder: "Write what you want the coordinator to do",
-  swarmNoTask: "No task assigned",
-  swarmContactRequest: "Contact member “{name}” to confirm progress and blockers, then add the reply to the message board.",
-  swarmReplyRequest: "Ask the coordinator to reply to @{name}:",
-  swarmAssignRequest: "Assign this task to member “{name}”: {task}",
-  swarmStopRequest: "Ask the coordinator to stop member “{name}” and explain why.",
-  swarmAddRequest: "Ask the coordinator to add a member named “{name}” with this task: {task}",
-  greetingMorning: "Good morning. What would you like to do next?",
-  greetingAfternoon: "Good afternoon. What would you like to do next?",
-  greetingEvening: "Good evening. What would you like to do next?",
-  greetingNight: "It's late. What would you like to do next?",
-  chooserLabel: "Choose a runtime",
-  statusDetected: "Detected",
-  statusNeedsCheck: "Needs attention",
-  statusUnconfirmed: "Unconfirmed",
-  statusDetecting: "Detecting",
-  statusMissing: "Not installed",
-  rescan: "Detect again",
-  rescanning: "Detecting…",
-  missingTitle: "{label} was not found. Install {command}.",
-  installHint: "{label} is not installed. Install the {command} command and detect again. ",
-  viewSettings: "Open {label} settings",
-  claudeSwitching: "Switching the Claude runtime",
-  claudeCliMissing: "Claude Code CLI was not found. Install claude first.",
-  claudeCliDetecting: "Detecting the local Claude Code CLI",
-  claudeInitializing: "Initializing the Claude runtime",
-  guardChecking: "Checking ClaudeGuard",
-  guardUnavailable: "ClaudeGuard is unavailable",
-  guardProxyIncomplete: "ClaudeGuard did not provide a complete proxy environment. Restart ClaudeGuard and try again.",
-  guardPaused: "ClaudeGuard has paused outbound traffic. Resume it in ClaudeGuard.",
-  guardSetupRequired: "ClaudeGuard has no exit configured. Open ClaudeGuard and choose an exit node.",
-  guardCoreOffline: "The ClaudeGuard core is not running{detail}",
-  guardExitFailed: "ClaudeGuard exit verification failed{detail}",
-  guardGateClosed: "The Guard gate is closed{detail}",
-  acpMissing: "{label} CLI was not found. Install {command}, then detect again.",
-};
+export function uiLanguage(tag?: string): UiLanguage {
+  if (tag === undefined && preference !== "system") return preference;
+  const base = (tag ?? globalThis.navigator?.language ?? "").trim().toLowerCase().split(/[-_]/)[0];
+  return base === "en" || base === "ja" || base === "ko" ? base : "zh-CN";
+}
 
-export function t(key: MessageKey, tag?: string, values?: Record<string, string | number>): string {
-  const template = (uiLanguage(tag) === "en" ? en[key] : undefined) ?? zh[key];
-  if (!values) return template;
-  return template.replace(/\{(\w+)\}/g, (match, name: string) => (Object.hasOwn(values, name) ? String(values[name]) : match));
+function publish() {
+  if (globalThis.document?.documentElement) document.documentElement.lang = uiLanguage();
+  listeners.forEach(notify => notify());
+}
+
+export function setLanguagePreference(value: LanguagePreference) {
+  if (!valid(value) || value === preference) return;
+  preference = value;
+  try { globalThis.localStorage?.setItem(storageKey, value); } catch { /* Use in-memory preference. */ }
+  publish();
+}
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  publish();
+  window.addEventListener("languagechange", publish);
+}
+
+function subscribe(notify: () => void) {
+  listeners.add(notify);
+  return () => { listeners.delete(notify); };
+}
+
+// Changing between system and the same explicit language must also refresh the selector.
+const snapshot = () => preference + "/" + uiLanguage();
+export function useUiLanguage(): UiLanguage {
+  useSyncExternalStore(subscribe, snapshot, snapshot);
+  return uiLanguage();
+}
+
+type Catalog = Record<string, [string, string, string]>;
+const catalogs = import.meta.glob<Catalog>(["./i18n/*.json", "!./i18n/backend*.json"], {
+  eager: true, import: "default",
+});
+const messages = new Map(Object.values(catalogs).flatMap(catalog => Object.entries(catalog)));
+const index = { en: 0, ja: 1, ko: 2 } as const;
+
+export function msg(source: string, values?: Record<string, string | number>, tag?: string): string {
+  const lang = uiLanguage(tag);
+  const text = lang === "zh-CN" ? source : messages.get(source)?.[index[lang]] ?? source;
+  if (!values) return text;
+  return text.replace(/\{(\w+)\}/g, (match, name: string) =>
+    Object.hasOwn(values, name) ? String(values[name]) : match);
 }

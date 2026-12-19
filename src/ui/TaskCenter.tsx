@@ -6,6 +6,7 @@ import type { UserImage } from "../chat/types";
 import { formatDisplayPath } from "../git/path-format";
 import { relativeTime } from "../format";
 import { BUILTINS, harnessLabel, hasCapability } from "../harness";
+import { msg, uiLanguage } from "../locale";
 import type { TurnFile } from "../review/types";
 import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, summaryHeadline, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
 import { projectNameOf as projectName, resolveProjectLocation } from "../sidebar-order";
@@ -39,7 +40,6 @@ import {
   IconSearch,
   IconRouter,
   IconClock,
-  IconSidebar,
   IconTerminal,
   IconX,
 } from "./Icons";
@@ -63,8 +63,13 @@ const colors = {
   shell: "text-muted",
   completed: "text-ok",
 };
-const labels = { ...groups, shell: "后台命令", completed: "已完成" };
-type Filter = keyof typeof labels | "all";
+type LabelKey = Group | "shell" | "completed";
+type Filter = LabelKey | "all";
+function filterLabel(key: LabelKey): string {
+  if (key === "shell") return msg("后台命令");
+  if (key === "completed") return msg("已完成");
+  return groups[key];
+}
 const keys: Group[] = ["pending", "error", "running", "unread", "queued"];
 const defaults = { query: "", agent: "", project: "", filter: "all" as Filter, collapsed: [] as Filter[] };
 let memory = { ...defaults, scroll: 0 };
@@ -124,7 +129,7 @@ export function TaskCenter() {
   const [review, setReview] = useState<Review>();
   const [full, setFull] = useState(false);
   const [now, setNow] = useState(Date.now);
-  const { leaveTasks, toggleSidebarCollapsed, selectTab } = useApp.getState();
+  const { leaveTasks, selectTab } = useApp.getState();
   const history = useApp((s) => s.completedTasks);
   const completed = useMemo(() => Object.values(history).sort((a, b) => b.result.at - a.result.at), [history]);
   const liveTabs = useMemo(() => new Map(Object.values(tabs).map((tab) => [taskKey(tab), tab])), [tabs]);
@@ -137,16 +142,22 @@ export function TaskCenter() {
     return [projectName(projectCwd), spaceName].filter(Boolean).join(" / ");
   };
   const selectedProject = resolve(view.project).projectCwd;
-  const title = (tab: TabState) =>
-    workspace.sessionAliases[resolveSessionKey(tab)] ||
-    tab.title ||
-    sessions.find((s) => s.id === tab.chat.sessionId && s.harness === tab.harness)?.title ||
-    taskTitle(tab);
-  const completedTitle = (row: CompletedTask) =>
-    workspace.sessionAliases[row.sessionId ?? row.tabId] ||
-    liveTabs.get(row.key)?.title ||
-    summaries.get(row.key)?.title ||
-    row.title;
+  const title = (tab: TabState) => {
+    const raw =
+      workspace.sessionAliases[resolveSessionKey(tab)] ||
+      tab.title ||
+      sessions.find((s) => s.id === tab.chat.sessionId && s.harness === tab.harness)?.title ||
+      taskTitle(tab);
+    return raw === "新会话" ? msg("新会话") : raw;
+  };
+  const completedTitle = (row: CompletedTask) => {
+    const raw =
+      workspace.sessionAliases[row.sessionId ?? row.tabId] ||
+      liveTabs.get(row.key)?.title ||
+      summaries.get(row.key)?.title ||
+      row.title;
+    return raw === "新会话" ? msg("新会话") : raw;
+  };
   const projects = [...new Set([...all.map(project), ...completed.map(project)])];
   if (selectedProject && !projects.includes(selectedProject)) projects.push(selectedProject);
   const names = new Map<string, number>();
@@ -166,10 +177,10 @@ export function TaskCenter() {
     .flatMap((tab) => tab.chat.shellTasks.filter((t) => t.backgrounded).map((shell) => ({ tab, shell })))
     .sort((a, b) => a.shell.startedAt - b.shell.startedAt);
   const counts: [Filter, string, number][] = [
-    ["all", "全部", sections.reduce((n, s) => n + s.tabs.length, commands.length)],
-    ...sections.map(({ key, tabs }): [Filter, string, number] => [key, labels[key], tabs.length]),
-    ["shell", labels.shell, commands.length],
-    ["completed", labels.completed, results.length],
+    ["all", msg("全部"), sections.reduce((n, s) => n + s.tabs.length, commands.length)],
+    ...sections.map(({ key, tabs }): [Filter, string, number] => [key, filterLabel(key), tabs.length]),
+    ["shell", filterLabel("shell"), commands.length],
+    ["completed", filterLabel("completed"), results.length],
   ];
   const patch = (change: Partial<typeof defaults>) => {
     setView((v) => ({ ...v, ...change }));
@@ -199,7 +210,7 @@ export function TaskCenter() {
       if (row) {
         row.scrollIntoView({ block: "center" });
         row.focus({ preventScroll: true });
-      } else useApp.getState().showToast("这项任务已处理或不再可用", "info");
+      } else useApp.getState().showToast(msg("这项任务已处理或不再可用"), "info");
     });
   }, [target, tabs]);
   const active = dialog && tabs[dialog.id];
@@ -213,7 +224,7 @@ export function TaskCenter() {
     if (tab) return selectTab(tab.id);
     const summary = summaries.get(row.key);
     if (summary) return void useApp.getState().openSession(summary);
-    useApp.getState().showToast("暂时找不到对应会话，仍可查看完成摘要", "warn");
+    useApp.getState().showToast(msg("暂时找不到对应会话，仍可查看完成摘要"), "warn");
   };
   const toggle = (key: Filter) =>
     patch({
@@ -233,7 +244,7 @@ export function TaskCenter() {
     });
     setFull(false);
   };
-  const sectionTitle = (key: keyof typeof labels, count: number) => {
+  const sectionTitle = (key: LabelKey, count: number) => {
     const Chevron = view.collapsed.includes(key) ? IconChevronRight : IconChevronDown;
     return (
       <button
@@ -242,7 +253,7 @@ export function TaskCenter() {
         onClick={() => toggle(key)}
       >
         <span className={`size-1.5 shrink-0 rounded-full bg-current ${colors[key]} ${key === "running" ? "pulse-dot" : ""}`} />
-        <span className="font-semibold text-ink">{labels[key]}</span>
+        <span className="font-semibold text-ink">{filterLabel(key)}</span>
         <span className="min-w-[18px] rounded-md bg-active/80 px-1 text-center text-ui-xs tabular-nums text-muted">{count}</span>
         <Chevron size={12} className="ml-0.5 text-subtle transition-colors group-hover/sec:text-muted" />
       </button>
@@ -258,17 +269,12 @@ export function TaskCenter() {
         <div className="task-pane flex min-h-0 min-w-0 flex-1 flex-col bg-desk">
         <header
           data-tauri-drag-region
-          className={`flex h-12 shrink-0 items-center gap-2 border-b border-line bg-canvas px-4 ${workspace.sidebarCollapsed ? "pl-[76px]" : ""}`}
+          className="flex h-12 shrink-0 items-center gap-2 border-b border-line bg-canvas px-4"
         >
-          {workspace.sidebarCollapsed && (
-            <button className={action} onClick={toggleSidebarCollapsed} aria-label="展开侧边栏">
-              <IconSidebar size={16} />
-            </button>
-          )}
-          <button className={action} onClick={leaveTasks} aria-label="返回" title="返回会话">
+          <button className={action} onClick={leaveTasks} aria-label={msg("返回")} title={msg("返回会话")}>
             <IconArrowLeft size={16} />
           </button>
-          <h1 className="text-[15px] font-semibold tracking-tight text-ink" data-tauri-drag-region>全局任务</h1>
+          <h1 className="text-[15px] font-semibold tracking-tight text-ink" data-tauri-drag-region>{msg("全局任务")}</h1>
         </header>
         <div className="mx-auto flex min-h-0 w-full max-w-[1040px] flex-1 flex-col px-5">
           <div className="task-filters flex shrink-0 flex-wrap items-center gap-2 pb-2.5 pt-3.5">
@@ -277,17 +283,17 @@ export function TaskCenter() {
               <input
                 type="search"
                 value={view.query}
-                placeholder="搜索会话或项目"
-                aria-label="搜索任务"
+                placeholder={msg("搜索会话或项目")}
+                aria-label={msg("搜索任务")}
                 className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
                 onChange={(e) => patch({ query: e.target.value })}
               />
             </label>
             <SettingSelect
-              filterLabel="筛选项目"
+              filterLabel={msg("筛选项目")}
               value={selectedProject}
               options={[
-                { value: "", label: "全部项目", icon: <IconFolder size={14} className="text-muted" /> },
+                { value: "", label: msg("全部项目"), icon: <IconFolder size={14} className="text-muted" /> },
                 ...projects.map((p) => ({
                   value: p,
                   label: names.get(projectName(p)) === 1 ? projectName(p) : p,
@@ -296,16 +302,16 @@ export function TaskCenter() {
               onChange={(project) => patch({ project })}
             />
             <SettingSelect
-              filterLabel="筛选 Agent"
+              filterLabel={msg("筛选 Agent")}
               value={view.agent}
               options={[
-                { value: "", label: "全部 Agent", icon: <IconLayers size={14} className="shrink-0 text-muted" /> },
+                { value: "", label: msg("全部 Agent"), icon: <IconLayers size={14} className="shrink-0 text-muted" /> },
                 ...[...BUILTINS, ...plugins.map(p => ({ id: p.id, label: p.name }))].map(({ id, label }) => ({ value: id, label, icon: <AgentIcon id={id} /> })),
               ]}
               onChange={(agent) => patch({ agent })}
             />
           </div>
-          <div role="group" aria-label="任务筛选" className="mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line">
+          <div role="group" aria-label={msg("任务筛选")} className="mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line">
             {counts.filter(([key, , n]) => n || key === "all" || key === "completed" || view.filter === key).map(([key, label, n]) => {
               const active = view.filter === key;
               return (
@@ -399,12 +405,12 @@ export function TaskCenter() {
                       <div className="-mr-1 flex items-center gap-0.5">
                         {(findToolResult(tab.chat.items, shell.toolUseId) || (supportsCommands && tab.harness === "claude")) && (
                           <button className={action} onClick={() => setDialog({ id: tab.id, shell })}>
-                            日志
+                            {msg("日志")}
                           </button>
                         )}
                         {supportsCommands && <StopTaskButton chat={tab.chat} task={shell} tabId={tab.id} label />}
                         <button className={action} onClick={() => selectTab(tab.id)}>
-                          查看会话
+                          {msg("查看会话")}
                         </button>
                       </div>
                     </div>
@@ -424,13 +430,13 @@ export function TaskCenter() {
                 </div>
                 <p className="text-ui font-medium text-ink">
                   {view.filter === "all" && !view.query && !selectedProject && !view.agent
-                    ? "当前没有需要处理的任务"
+                    ? msg("当前没有需要处理的任务")
                     : view.filter === "completed" && !completed.length
-                      ? "暂无已完成的任务"
-                      : "没有匹配的任务"}
+                      ? msg("暂无已完成的任务")
+                      : msg("没有匹配的任务")}
                 </p>
                 {view.filter === "all" && !view.query && !selectedProject && !view.agent && (
-                  <p className="text-ui-sm text-muted">你可以在下方 Router 中查找历史会话或派发新任务</p>
+                  <p className="text-ui-sm text-muted">{msg("你可以在下方 Router 中查找历史会话或派发新任务")}</p>
                 )}
               </div>
             )}
@@ -446,16 +452,16 @@ export function TaskCenter() {
         >
           <header
             data-tauri-drag-region
-            className={`flex h-12 shrink-0 items-center gap-1 border-b border-line pr-3 text-ui ${workspace.sidebarCollapsed ? (full ? "pl-[76px]" : "pl-5 @max-[780px]:pl-[76px]") : "pl-5"}`}
+            className="flex h-12 shrink-0 items-center gap-1 border-b border-line pl-5 pr-3 text-ui"
           >
             <span className="flex-1 truncate font-medium text-ink">
-              <span className="font-normal text-muted">Review · </span>
+              <span className="font-normal text-muted">{msg("审查")} · </span>
               {title(reviewing)}
             </span>
-            <button className={action} onClick={() => setFull(!full)} aria-label={full ? "退出全屏" : "全屏"}>
+            <button className={action} onClick={() => setFull(!full)} aria-label={full ? msg("退出全屏") : msg("全屏")}>
               {full ? <IconMinimize size={14} /> : <IconMaximize size={14} />}
             </button>
-            <button className={action} onClick={() => setReview(undefined)} aria-label="关闭 Review">
+            <button className={action} onClick={() => setReview(undefined)} aria-label={msg("关闭 Review")}>
               <IconX size={16} />
             </button>
           </header>
@@ -487,8 +493,8 @@ function AskRouter({ tab }: { tab: TabState }) {
   return (
     <button
       type="button"
-      aria-label="在 Router 中询问此会话"
-      title="在 Router 中询问此会话"
+      aria-label={msg("在 Router 中询问此会话")}
+      title={msg("在 Router 中询问此会话")}
       className={`inline-flex size-7 items-center justify-center rounded-lg transition-colors hover:bg-hover focus-visible:opacity-100 ${bound ? "text-blue opacity-100" : "text-muted opacity-70 hover:text-ink group-hover/task:opacity-100"}`}
       onClick={() => {
         const target = catalog().find(c => c.ref.tabId === tab.id);
@@ -544,15 +550,15 @@ function TaskRow({
   const requestText =
     req &&
     (req.toolName === "AskUserQuestion"
-      ? "等待回答问题"
+      ? msg("等待回答问题")
       : req.toolName === "ExitPlanMode"
-        ? "等待计划审批"
+        ? msg("等待计划审批")
         : [req.toolName, req.input.command || req.input.file_path || req.description].filter(Boolean).join(" · "));
   const firstQueuedImages = tab.task?.queuedImages?.[0]?.length ?? 0;
   const queuedSummary = firstQueuedImages
     ? tab.queuedPrompts[0]
-      ? `[${firstQueuedImages} 张图片] ${tab.queuedPrompts[0]}`
-      : `[${firstQueuedImages} 张图片]`
+      ? msg("[{count} 张图片] {text}", { count: firstQueuedImages, text: tab.queuedPrompts[0] })
+      : msg("[{count} 张图片]", { count: firstQueuedImages })
     : tab.queuedPrompts[0];
   const text =
     group === "pending"
@@ -560,13 +566,13 @@ function TaskRow({
       : group === "running"
         ? task?.retry || current
         : group === "error"
-          ? task?.error || "运行异常"
+          ? task?.error || msg("运行异常")
           : group === "queued"
             ? queuedSummary
-            : result?.summary || reply || "本轮已完成";
+            : result?.summary || reply || msg("本轮已完成");
   const time =
     group === "pending"
-      ? "等待 " + duration(elapsed)
+      ? msg("等待 {duration}", { duration: duration(elapsed) })
       : group === "running"
         ? duration(elapsed)
         : relativeTime(rowTime, now);
@@ -591,7 +597,7 @@ function TaskRow({
         </button>
         <span
           className={`ml-auto flex shrink-0 items-center gap-1 text-ui-xs tabular-nums ${busy ? `font-medium ${colors[group]}` : "text-muted"}`}
-          title={group === "running" ? "上次活动 · " + relativeTime(lastActivityAt, now) : undefined}
+          title={group === "running" ? msg("上次活动 · {time}", { time: relativeTime(lastActivityAt, now) }) : undefined}
         >
           {busy && <IconClock size={12} />}{time}
         </span>
@@ -606,12 +612,12 @@ function TaskRow({
           >
             <IconChevronRight size={12} className={`mt-[3px] transition-transform motion-reduce:transition-none ${show ? "rotate-90" : ""}`} />
             <span className={show && group !== "unread" ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate"}>
-              {group === "unread" ? (show ? "本轮摘要" : summaryHeadline(text)) : text}
+              {group === "unread" ? (show ? msg("本轮摘要") : summaryHeadline(text)) : text}
             </span>
           </button>
           {group === "error" && task?.progress && (
             <p className={`min-w-0 basis-full ${compact ? "order-last" : ""} text-ui-xs text-muted ${show ? "break-all" : "truncate"}`} title={task.progress}>
-              中断前 · {task.progress}
+              {msg("中断前 · {progress}", { progress: task.progress })}
             </p>
           )}
           <span className={`flex min-w-0 items-center gap-1.5 text-ui-xs text-muted ${compact ? "order-first max-w-[30%]" : "flex-1"}`} title={location + " · " + harnessLabel(tab.harness)}>
@@ -622,12 +628,12 @@ function TaskRow({
           <AskRouter tab={tab} />
           {group === "pending" && (
             <button className={primary + " ml-0.5"} onClick={onProcess}>
-              处理{chat.pending.length > 1 ? " (" + chat.pending.length + ")" : ""}
+              {chat.pending.length > 1 ? msg("处理 ({count})", { count: chat.pending.length }) : msg("处理")}
             </button>
           )}
           {(busy || !!task?.draft || !!(task?.draftImages?.length) || tab.queuedPrompts.length > 0) && group !== "queued" && (
             <button className={action} onClick={() => setQueue(!queue)}>
-              {queue ? "收起" : busy ? "追加消息" : "查看队列"}
+              {queue ? msg("收起") : busy ? msg("追加消息") : msg("查看队列")}
             </button>
           )}
           {busy && (
@@ -636,35 +642,35 @@ function TaskRow({
               disabled={chat.interruptRequested}
               onClick={() => void stop(tab.id)}
             >
-              停止
+              {msg("停止")}
             </button>
           )}
           {!busy && (
             <button className={action} onClick={() => selectTab(tab.id)}>
-              查看会话
+              {msg("查看会话")}
             </button>
           )}
           {group === "error" && (
             <button className={action} onClick={() => ignoreTaskError(tab.id)}>
-              忽略
+              {msg("忽略")}
             </button>
           )}
           {group === "unread" && (
             <button className={action} onClick={() => onReview(turn?.key)}>
-              Review
+              {msg("审查")}
             </button>
           )}
           </div>
         </div>
         <div className="mt-1 flex flex-wrap items-center gap-x-3 text-ui-xs text-muted empty:hidden">
-          {group === "pending" && <span>已运行 {duration(now - taskTime(tab, "running"))}</span>}
+          {group === "pending" && <span>{msg("已运行 {duration}", { duration: duration(now - taskTime(tab, "running")) })}</span>}
           {group === "running" && inactive >= 600000 && (
-            <span className="text-warn">已有 {Math.floor(inactive / 60000)} 分钟无新活动</span>
+            <span className="text-warn">{msg("已有 {minutes} 分钟无新活动", { minutes: Math.floor(inactive / 60000) })}</span>
           )}
           {tab.queuedPrompts.length > 0 && (
-            <button className="hover:text-ink hover:underline" onClick={() => setQueue(true)}>排队 {tab.queuedPrompts.length} 条</button>
+            <button className="hover:text-ink hover:underline" onClick={() => setQueue(true)}>{msg("排队 {count} 条", { count: tab.queuedPrompts.length })}</button>
           )}
-          {group === "unread" && results && results.length > 1 && <span>{results.length} 轮未读</span>}
+          {group === "unread" && results && results.length > 1 && <span>{msg("{count} 轮未读", { count: results.length })}</span>}
           {group === "unread" && <ChangeStats files={files} />}
         </div>
         {show && (
@@ -699,7 +705,7 @@ function TaskRow({
                       className={action}
                       onClick={() => onReview(turns?.find((t) => t.turnIndex === r.turnIndex)?.key)}
                     >
-                      Review
+                      {msg("审查")}
                     </button>
                   </div>
                 ))}
@@ -739,16 +745,16 @@ function QueueImageStrip({
         <div key={image.id} className="group relative">
           <img
             src={`data:${image.mediaType};base64,${image.data}`}
-            alt={`图片 ${idx + 1}`}
-            title="双击查看大图"
+            alt={msg("图片 {index}", { index: idx + 1 })}
+            title={msg("双击查看大图")}
             onDoubleClick={() => onPreview(idx)}
             className="h-12 w-12 cursor-zoom-in rounded-lg border border-line bg-canvas object-cover transition-opacity hover:opacity-90"
           />
           {onRemove && (
             <button
               type="button"
-              aria-label="移除图片"
-              title="移除图片"
+              aria-label={msg("移除图片")}
+              title={msg("移除图片")}
               onClick={() => onRemove(image.id)}
               className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line bg-surface-elevated text-muted shadow-sm transition-colors hover:bg-hover hover:text-ink"
             >
@@ -800,7 +806,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
     const files = Array.from(fileList);
     if (files.length === 0) return;
     if (!supportsImages) {
-      showToast("此运行环境不支持图片", "warn");
+      showToast(msg("此运行环境不支持图片"), "warn");
       return;
     }
     const nativePaths: string[] = [];
@@ -816,7 +822,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
     if (browserFiles.length > 0) {
       const images = await readUserImagesFromFiles(browserFiles);
       if (images.length === 0) {
-        showToast("追加消息仅支持添加图片文件", "warn");
+        showToast(msg("追加消息仅支持添加图片文件"), "warn");
         return;
       }
       if (target === "edit") {
@@ -836,7 +842,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
 
   const handlePickImages = async () => {
     if (!supportsImages) {
-      showToast("此运行环境不支持图片", "warn");
+      showToast(msg("此运行环境不支持图片"), "warn");
       return;
     }
     try {
@@ -906,14 +912,14 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               {isEditing ? (
                 <>
                   <textarea
-                    aria-label="编辑排队消息"
+                    aria-label={msg("编辑排队消息")}
                     className={field + " flex-1"}
                     value={editing.value}
                     onPaste={(e) => handlePasteImages(e, "edit")}
                     onChange={(e) => setEditing({ ...editing, value: e.target.value })}
                   />
                   <button className={action} onClick={() => setEditing(undefined)}>
-                    取消
+                    {msg("取消")}
                   </button>
                   <button
                     className={action}
@@ -923,19 +929,19 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                       setEditing(undefined);
                     }}
                   >
-                    保存
+                    {msg("保存")}
                   </button>
                 </>
               ) : (
                 <>
                   <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
-                    {prompt || (itemImages.length > 0 ? `[${itemImages.length} 张图片]` : "")}
+                    {prompt || (itemImages.length > 0 ? msg("[{count} 张图片]", { count: itemImages.length }) : "")}
                   </span>
                   <button
                     className={action}
                     onClick={() => setEditing({ index: i, original: prompt, value: prompt, images: itemImages })}
                   >
-                    编辑
+                    {msg("编辑")}
                   </button>
                   <button
                     className={action}
@@ -944,7 +950,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                       setEditing(undefined);
                     }}
                   >
-                    删除
+                    {msg("删除")}
                   </button>
                 </>
               )}
@@ -977,8 +983,8 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
           />
           <div className="flex items-end gap-2">
             <textarea
-              aria-label="追加消息"
-              placeholder={supportsImages ? "输入后续指令，支持粘贴、拖拽或添加图片…" : "输入后续指令…"}
+              aria-label={msg("追加消息")}
+              placeholder={supportsImages ? msg("输入后续指令，支持粘贴、拖拽或添加图片…") : msg("输入后续指令…")}
               className={field + " flex-1"}
               value={draft}
               onPaste={(e) => handlePasteImages(e, "draft")}
@@ -1007,8 +1013,8 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
             <button
               type="button"
               disabled={!supportsImages}
-              title={supportsImages ? "添加图片" : "此运行环境不支持图片"}
-              aria-label="添加图片"
+              title={supportsImages ? msg("添加图片") : msg("此运行环境不支持图片")}
+              aria-label={msg("添加图片")}
               onClick={() => void handlePickImages()}
               className={action + " h-[34px] w-[34px] !p-0"}
             >
@@ -1019,7 +1025,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               disabled={!draft.trim() && draftImages.length === 0}
               onClick={submitDraft}
             >
-              加入排队
+              {msg("加入排队")}
             </button>
           </div>
         </div>
@@ -1034,7 +1040,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               void continueQueue(tab.id).finally(() => setSending(false));
             }}
           >
-            继续执行
+            {msg("继续执行")}
           </button>
         </div>
       )}
@@ -1055,7 +1061,7 @@ function CommandLog({ tab, shell }: { tab: TabState; shell: ShellTask }) {
   const output = useTaskOutput(tab.id, tab.chat, shell, running);
   return (
     <pre className="select-text whitespace-pre-wrap break-all">
-      {output.truncated && "…\n"}{output.text || (output.loading ? "正在读取…" : "暂无输出")}
+      {output.truncated && "…\n"}{output.text || (output.loading ? msg("正在读取…") : msg("暂无输出"))}
     </pre>
   );
 }
@@ -1089,7 +1095,7 @@ function TaskDialog({
         <span className="flex-1 break-all font-medium">
           <AgentIcon id={tab.harness} /> {harnessLabel(tab.harness)} · {title}
         </span>
-        <button className={action} onClick={close} aria-label="关闭">
+        <button className={action} onClick={close} aria-label={msg("关闭")}>
           <IconX size={16} />
         </button>
       </header>
@@ -1098,8 +1104,8 @@ function TaskDialog({
       ) : (
         <>
           <details className="mb-4 space-y-2 whitespace-pre-wrap break-words text-muted">
-            <summary className="cursor-pointer">查看上下文</summary>
-            {prompt && <p>你 · {prompt}</p>}
+            <summary className="cursor-pointer">{msg("查看上下文")}</summary>
+            {prompt && <p>{msg("你 · {prompt}", { prompt })}</p>}
             {reply && (
               <p>
                 {harnessLabel(tab.harness)} · {reply}
@@ -1120,7 +1126,7 @@ function ChangeStats({ files }: { files?: import("../review/types").TurnFile[] }
   if (!files?.length) return null;
   return (
     <span>
-      {files.length} 个文件
+      {msg("{count} 个文件", { count: files.length })}
       {files.every((f) => f.additions !== null && f.deletions !== null) && (
         <>
           {" "}
@@ -1155,7 +1161,7 @@ function TaskFileList({
             <button
               type="button"
               onClick={() => onOpenReviewFile(path)}
-              title={`在 Review 中查看 ${path}`}
+              title={msg("在 Review 中查看 {path}", { path })}
               className="flex min-w-0 flex-1 items-center gap-2 text-left text-ui-sm"
             >
               <FileTypeBadge fileName={formatted.fileName} />
@@ -1173,7 +1179,7 @@ function TaskFileList({
                 {formatted.compactDir || path}
               </span>
               {f.isBinary ? (
-                <span className="shrink-0 text-code-sm text-subtle">二进制</span>
+                <span className="shrink-0 text-code-sm text-subtle">{msg("二进制")}</span>
               ) : (
                 (f.additions !== null || f.deletions !== null) && (
                   <span className="shrink-0 text-code-sm tabular-nums">
@@ -1188,8 +1194,8 @@ function TaskFileList({
               <button
                 type="button"
                 onClick={() => onJumpToFile(path)}
-                title={`跳转到源文件 ${path}`}
-                aria-label={`跳转到 ${formatted.fileName}`}
+                title={msg("跳转到源文件 {path}", { path })}
+                aria-label={msg("跳转到 {name}", { name: formatted.fileName })}
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-active hover:text-ink"
               >
                 <IconJumpToSource size={13} />
@@ -1253,10 +1259,10 @@ function CompletedRow({
         >
           {title}
         </button>
-        {unread && <span className="shrink-0 rounded-md bg-blue-soft px-1.5 py-0.5 text-ui-xs font-medium text-blue">未读</span>}
+        {unread && <span className="shrink-0 rounded-md bg-blue-soft px-1.5 py-0.5 text-ui-xs font-medium text-blue">{msg("未读")}</span>}
         {compact && <span className="truncate text-ui-xs text-muted">{meta}</span>}
-        <time className="ml-auto shrink-0 text-ui-xs tabular-nums text-muted" title={date.toLocaleString()}>
-          {date.toLocaleString(undefined, {
+        <time className="ml-auto shrink-0 text-ui-xs tabular-nums text-muted" title={date.toLocaleString(uiLanguage())}>
+          {date.toLocaleString(uiLanguage(), {
             year: "numeric",
             month: "2-digit",
             day: "2-digit",
@@ -1280,15 +1286,15 @@ function CompletedRow({
           >
             <IconChevronRight size={12} className={`mt-[3px] shrink-0 text-subtle transition-transform motion-reduce:transition-none ${show ? "rotate-90" : ""}`} />
             <span className="line-clamp-1 break-all text-ui-sm text-ink/85">
-              {show ? "完成摘要" : headline}
+              {show ? msg("完成摘要") : headline}
             </span>
           </button>
           <div className="-mr-1.5 flex shrink-0 items-center gap-0.5">
             <button className={action} onClick={open}>
-              查看会话
+              {msg("查看会话")}
             </button>
             <button className={action} onClick={() => onReview(turn?.key)}>
-              Review
+              {msg("审查")}
             </button>
           </div>
         </div>

@@ -1,6 +1,7 @@
 import { useApp } from "../app-store";
 import { relativeTime } from "../format";
 import type { HarnessId } from "../harness";
+import { msg } from "../locale";
 import { IconRefresh } from "./Icons";
 import { QuotaRows } from "./QuotaRows";
 import { useNow } from "./use-now";
@@ -16,16 +17,16 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
   const age = quota?.fetchedAtMs ? relativeTime(quota.fetchedAtMs, Math.max(now, quota.fetchedAtMs)) : null;
 
   return (
-    <section aria-label="剩余额度" aria-busy={loading}>
+    <section aria-label={msg("剩余额度")} aria-busy={loading}>
       <div className="flex min-h-6 items-center gap-2">
-        {title && <span className="text-[12.5px] font-medium text-muted">剩余额度</span>}
+        {title && <span className="text-[12.5px] font-medium text-muted">{msg("剩余额度")}</span>}
         <span role="status" className="ml-auto text-[11.5px] text-subtle">
-          {loading ? (windows.length ? "正在更新…" : "正在查询额度…") : error ? null : age ? `${age}更新` : null}
+          {loading ? (windows.length ? msg("正在更新…") : msg("正在查询额度…")) : error ? null : age ? msg("{age}更新", { age }) : null}
         </span>
         <button
           type="button"
-          title="刷新额度"
-          aria-label="刷新额度"
+          title={msg("刷新额度")}
+          aria-label={msg("刷新额度")}
           disabled={loading}
           onClick={refresh}
           className="rounded-md p-1 text-muted transition-colors hover:bg-hover hover:text-ink disabled:hover:bg-transparent"
@@ -49,13 +50,13 @@ export function QuotaPanel({ harness, title = true }: { harness: HarnessId; titl
           ))}
         </div>
       ) : !error ? (
-        <div className="mt-2 text-[12px] text-subtle">暂无额度数据</div>
+        <div className="mt-2 text-[12px] text-subtle">{msg("暂无额度数据")}</div>
       ) : null}
       {error && (
         <div className="mt-2 text-[12px] leading-[1.5]">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-warn">{windows.length && age ? `更新失败 · 数据来自${age}` : "查询失败"}</span>
-            <button type="button" onClick={refresh} className="shrink-0 text-blue hover:underline">重试</button>
+            <span className="text-warn">{windows.length && age ? msg("更新失败 · 数据来自{age}", { age }) : msg("查询失败")}</span>
+            <button type="button" onClick={refresh} className="shrink-0 text-blue hover:underline">{msg("重试")}</button>
           </div>
           <div className="mt-0.5 text-muted [overflow-wrap:anywhere]">{error}</div>
         </div>

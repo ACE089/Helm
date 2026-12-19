@@ -497,6 +497,11 @@
     box-shadow: var(--composer-shadow-focus);
   }
 
+  /* Popovers need their isolated card above the background task row (z-20). */
+  .composer-card.isolate:has(.popover-panel) {
+    z-index: 30;
+  }
+
   .weather-sky {
     --sky-fade: linear-gradient(to bottom, transparent, black 36%);
     --sky-edge: 12px;
@@ -882,6 +887,63 @@
     font-size: calc(var(--ui-size) - 1px);
     font-weight: 400;
     line-height: 1.4;
+  }
+
+  .workspace-sidebar .sidebar-row {
+    --sidebar-row-bg: var(--desk);
+    background-color: transparent;
+  }
+
+  .workspace-sidebar .sidebar-row:hover,
+  .workspace-sidebar .sidebar-row:focus-visible,
+  .workspace-sidebar .sidebar-row:has(:focus-visible),
+  .workspace-sidebar .sidebar-row[data-menu-open="true"] {
+    --sidebar-row-bg: color-mix(in srgb, var(--desk) 96%, black);
+    background-color: var(--sidebar-row-bg);
+  }
+
+  [data-theme="dark"] .workspace-sidebar .sidebar-row:hover,
+  [data-theme="dark"] .workspace-sidebar .sidebar-row:focus-visible,
+  [data-theme="dark"] .workspace-sidebar .sidebar-row:has(:focus-visible),
+  [data-theme="dark"] .workspace-sidebar .sidebar-row[data-menu-open="true"] {
+    --sidebar-row-bg: color-mix(in srgb, var(--desk) 94.5%, white);
+  }
+
+  .workspace-sidebar .sidebar-row[data-active="true"],
+  .workspace-sidebar .sidebar-row[data-active="true"]:hover {
+    --sidebar-row-bg: color-mix(in srgb, var(--desk) 93.5%, black);
+    background-color: var(--sidebar-row-bg);
+  }
+
+  [data-theme="dark"] .workspace-sidebar .sidebar-row[data-active="true"],
+  [data-theme="dark"] .workspace-sidebar .sidebar-row[data-active="true"]:hover {
+    --sidebar-row-bg: color-mix(in srgb, var(--desk) 91.5%, white);
+  }
+
+  .workspace-sidebar .sidebar-row-actions {
+    opacity: 0;
+    pointer-events: none;
+    background: linear-gradient(
+      to right,
+      transparent 0%,
+      var(--sidebar-row-bg) 16px,
+      var(--sidebar-row-bg) 100%
+    );
+  }
+
+  .workspace-sidebar .sidebar-row:hover .sidebar-row-meta,
+  .workspace-sidebar .sidebar-row:focus-visible .sidebar-row-meta,
+  .workspace-sidebar .sidebar-row:has(:focus-visible) .sidebar-row-meta,
+  .workspace-sidebar .sidebar-row[data-menu-open="true"] .sidebar-row-meta {
+    opacity: 0;
+  }
+
+  .workspace-sidebar .sidebar-row:hover .sidebar-row-actions,
+  .workspace-sidebar .sidebar-row:focus-visible .sidebar-row-actions,
+  .workspace-sidebar .sidebar-row:has(:focus-visible) .sidebar-row-actions,
+  .workspace-sidebar .sidebar-row[data-menu-open="true"] .sidebar-row-actions {
+    opacity: 1;
+    pointer-events: auto;
   }
 
   .jump-flash {

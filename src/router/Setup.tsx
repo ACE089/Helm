@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from "react";
 import { bridge } from "../bridge";
+import { msg } from "../locale";
 import { IconChevronDown, IconFolder, IconX } from "../ui/Icons";
 import { isImeComposing } from "../ui/ime";
 import { setupWorkspace } from "./controller";
@@ -72,20 +73,20 @@ function WorkspaceDialog() {
         <header className="flex items-start gap-3">
           <div className="min-w-0 flex-1">
             <h2 id="router-setup-title" className="text-[15px] font-semibold">
-              {current ? "更换 Router 工作区" : "设置 Router 工作区"}
+              {current ? msg("更换 Router 工作区") : msg("设置 Router 工作区")}
             </h2>
             <p className="mt-1.5 text-[12.5px] leading-5 text-muted">
-              调度配置只写入这个文件夹，不影响项目和全局设置。
+              {msg("调度配置只写入这个文件夹，不影响项目和全局设置。")}
               <br />
               {current
-                ? "更换后开始新对话，原文件夹和派发记录保留。"
-                : "历史会话在本机检索，只把命中的片段发给 Router 模型。"}
+                ? msg("更换后开始新对话，原文件夹和派发记录保留。")
+                : msg("历史会话在本机检索，只把命中的片段发给 Router 模型。")}
             </p>
           </div>
           <button
             type="button"
             onClick={close}
-            aria-label="关闭"
+            aria-label={msg("关闭")}
             className="-mr-1 -mt-1 rounded-md p-1 text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconX size={16} />
@@ -102,26 +103,26 @@ function WorkspaceDialog() {
             <span dir="rtl" className="min-w-0 flex-1 truncate text-left">
               <bdi>{existing}</bdi>
             </span>
-            <span className="shrink-0 text-xs text-muted">更换</span>
+            <span className="shrink-0 text-xs text-muted">{msg("更换")}</span>
           </button>
         ) : (
           <div className="mt-4 flex h-10 overflow-hidden rounded-lg border border-line bg-canvas transition-colors focus-within:border-line-strong">
             <button
               type="button"
               onClick={() => void pick(false)}
-              title={parent ? "更改位置 · " + parent : "选择位置"}
+              title={parent ? msg("更改位置 · {path}", { path: parent }) : msg("选择位置")}
               className="flex min-w-0 max-w-[58%] shrink-0 items-center gap-1.5 border-r border-line pl-3 pr-2 text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolder size={14} />
               <span dir="rtl" className="min-w-0 truncate text-left">
-                <bdi>{parent ? parent.replace(/\/$/, "") + "/" : "选择位置"}</bdi>
+                <bdi>{parent ? parent.replace(/\/$/, "") + "/" : msg("选择位置")}</bdi>
               </span>
               <IconChevronDown size={12} />
             </button>
             <input
               value={name}
-              aria-label="文件夹名称"
-              placeholder="文件夹名称"
+              aria-label={msg("文件夹名称")}
+              placeholder={msg("文件夹名称")}
               spellCheck={false}
               className="min-w-0 flex-1 bg-transparent px-2.5 outline-none placeholder:text-subtle"
               onChange={(e) => {
@@ -139,7 +140,7 @@ function WorkspaceDialog() {
             {error}
           </p>
         ) : (
-          existing && <p className="mt-2 text-xs leading-5 text-muted">需为空文件夹，或此前创建的 Router 文件夹。</p>
+          existing && <p className="mt-2 text-xs leading-5 text-muted">{msg("需为空文件夹，或此前创建的 Router 文件夹。")}</p>
         )}
         <footer className="mt-5 flex items-center gap-1.5">
           <button
@@ -151,10 +152,10 @@ function WorkspaceDialog() {
               setError("");
             }}
           >
-            {existing ? "改为新建文件夹" : "使用已有文件夹…"}
+            {existing ? msg("改为新建文件夹") : msg("使用已有文件夹…")}
           </button>
           <button type="button" className={ghost} onClick={close}>
-            取消
+            {msg("取消")}
           </button>
           <button
             type="button"
@@ -162,7 +163,7 @@ function WorkspaceDialog() {
             onClick={() => void confirm()}
             className="rounded-lg bg-accent px-4 py-2 font-medium text-accent-ink hover:opacity-85 disabled:opacity-40"
           >
-            {saving ? "设置中…" : existing ? "使用此文件夹" : "创建并使用"}
+            {saving ? msg("设置中…") : existing ? msg("使用此文件夹") : msg("创建并使用")}
           </button>
         </footer>
       </fieldset>

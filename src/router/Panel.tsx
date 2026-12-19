@@ -1,6 +1,7 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harness";
+import { msg } from "../locale";
 import { IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
 import { UnifiedModelEffortPill } from "../ui/ModelEffortPill";
 import { SettingSelect } from "../ui/SettingSelect";
@@ -33,7 +34,7 @@ function ModelPicker() {
     <>
       <SettingSelect
         value={harness}
-        filterLabel="Router Agent"
+        filterLabel={msg("Router Agent")}
         up
         disabled={busy}
         options={HARNESSES.filter(h => hasCapability(h.id, "router")).map((h) => ({ value: h.id, label: h.label, icon: <AgentIcon id={h.id} /> }))}
@@ -45,13 +46,13 @@ function ModelPicker() {
         open={open}
         onOpenChange={setOpen}
         disabled={busy}
-        modelLabel={choices.find((choice) => choice.value === model)?.label ?? (model || "默认模型")}
+        modelLabel={choices.find((choice) => choice.value === model)?.label ?? (model || msg("默认模型"))}
         modelValue={model}
-        modelOptions={[{ value: "", label: "默认模型" }, ...choices]}
+        modelOptions={[{ value: "", label: msg("默认模型") }, ...choices]}
         onModelChange={(v) => setRouterModel(harness, v)}
-        effortLabel={effortChoices.length ? effortChoices.find((choice) => choice.value === effort)?.label ?? "默认" : undefined}
+        effortLabel={effortChoices.length ? effortChoices.find((choice) => choice.value === effort)?.label ?? msg("默认") : undefined}
         effortValue={effort}
-        effortOptions={effortChoices.length ? [{ value: "", label: "默认" }, ...effortChoices] : []}
+        effortOptions={effortChoices.length ? [{ value: "", label: msg("默认") }, ...effortChoices] : []}
         onEffortChange={(v) => setRouterEffort(harness, v)}
         onEffortReset={() => setRouterEffort(harness, "")}
         effortResetDisabled={!effort}
@@ -64,12 +65,19 @@ function Permission() {
   const pending = useRouter((s) => s.chat?.pending[0]);
   if (!pending) return null;
   const respond = (allow: boolean, id?: string) => void respondRouter(pending.requestId, allow, id);
+  const requestText = msg("Router 请求使用 {tool}", { tool: "\u0001tool\u0001" }).split("\u0001");
   return (
     <div className="router-proposal-card rounded-xl p-3.5 text-ui">
       <p className="flex items-center gap-2 text-ui-xs text-muted">
         <span className="size-1.5 shrink-0 rounded-full bg-warn" />
         <span>
-          Router 请求使用 <span className="font-medium text-ink">{pending.toolName}</span>
+          {requestText.map((part, i) =>
+            part === "tool" ? (
+              <span key={i} className="font-medium text-ink">{pending.toolName}</span>
+            ) : (
+              <Fragment key={i}>{part}</Fragment>
+            ),
+          )}
         </span>
       </p>
       <pre className="mt-2.5 max-h-28 select-text overflow-auto whitespace-pre-wrap break-all rounded-lg border border-line bg-canvas/85 p-2.5 font-mono text-code-sm text-muted">
@@ -77,7 +85,7 @@ function Permission() {
       </pre>
       <div className="mt-3 flex flex-wrap justify-end gap-1.5">
         <button type="button" className={action + " px-3 py-1.5"} onClick={() => respond(false)}>
-          拒绝
+          {msg("拒绝")}
         </button>
         {pending.question?.source !== "codex" &&
           (pending.acpOptions ? (
@@ -90,7 +98,7 @@ function Permission() {
               ))
           ) : (
             <button type="button" className={primary} onClick={() => respond(true)}>
-              允许一次
+              {msg("允许一次")}
             </button>
           ))}
       </div>
@@ -203,7 +211,7 @@ function Transcript({ selected }: { selected?: Exchange }) {
     <div
       ref={ref}
       role="region"
-      aria-label={selected ? "任务汇报" : "Router 对话"}
+      aria-label={selected ? msg("任务汇报") : msg("Router 对话")}
       onWheel={(e) => {
         const el = e.currentTarget;
         if (e.deltaY < 0 && (el.scrollHeight <= el.clientHeight + 1 || el.scrollTop <= 1) && hasEarlier) void older();
@@ -240,7 +248,7 @@ function Transcript({ selected }: { selected?: Exchange }) {
         <>
           {hasEarlier && !scrollable && (
             <button type="button" className={action + " mx-auto flex"} onClick={() => void older()}>
-              显示更早的对话
+              {msg("显示更早的对话")}
             </button>
           )}
           {rows.map((row) => (
@@ -254,9 +262,9 @@ function Transcript({ selected }: { selected?: Exchange }) {
                 <div className="router-emblem flex size-12 items-center justify-center rounded-2xl text-ink">
                   <IconRouter size={24} />
                 </div>
-                <p className="font-semibold tracking-tight text-ink">想跟进哪个任务？</p>
+                <p className="font-semibold tracking-tight text-ink">{msg("想跟进哪个任务？")}</p>
                 <p className="max-w-[24em] text-balance text-ui leading-relaxed text-muted">
-                  输入项目名或会话主题，查找会话、了解进度或安排下一步。
+                  {msg("输入项目名或会话主题，查找会话、了解进度或安排下一步。")}
                 </p>
               </div>
             </div>
@@ -265,7 +273,7 @@ function Transcript({ selected }: { selected?: Exchange }) {
             <div role="status" className="mx-auto max-w-[780px] space-y-3">
               <div className="flex items-center gap-2 text-ui-sm">
                 <IconRouter size={16} className="router-busy-icon text-ink" />
-                <span className="status-shimmer font-medium">{activity || "正在回复"}</span>
+                <span className="status-shimmer font-medium">{activity || msg("正在回复")}</span>
               </div>
               <Permission />
             </div>
@@ -308,14 +316,14 @@ export function RouterPanel() {
   const submit = !ready ? (
     <button type="button" disabled={!loaded} onClick={setup} className={primary + " h-8"}>
       <IconFolderPlus size={14} />
-      设置工作区
+      {msg("设置工作区")}
     </button>
   ) : busy ? (
     <button
       type="button"
       onClick={stopRouter}
-      aria-label="停止 Router"
-      title="停止"
+      aria-label={msg("停止 Router")}
+      title={msg("停止")}
       className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
     >
       <IconStop size={14} />
@@ -325,15 +333,15 @@ export function RouterPanel() {
       type="button"
       disabled={!loaded || !draft.trim()}
       onClick={send}
-      aria-label="发送给 Router"
-      title="发送 (Enter)"
+      aria-label={msg("发送给 Router")}
+      title={msg("发送 (Enter)")}
       className="flex size-8 shrink-0 items-center justify-center rounded-full bg-blue text-white transition-[opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-active disabled:text-muted disabled:opacity-100 disabled:active:scale-100"
     >
       <IconSend size={15} />
     </button>
   );
   return (
-    <section aria-label="Router 主会话" data-expanded={expanded} className="router-panel flex min-h-0 min-w-0 flex-col">
+    <section aria-label={msg("Router 主会话")} data-expanded={expanded} className="router-panel flex min-h-0 min-w-0 flex-col">
       {titlePreview ? <TitlePreview /> : (
         <>
         {expanded && (
@@ -345,9 +353,9 @@ export function RouterPanel() {
                 <button
                   type="button"
                   className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 py-1 text-ink transition-colors hover:bg-hover disabled:opacity-50"
-                  aria-label="收起 Router"
+                  aria-label={msg("收起 Router")}
                   aria-expanded="true"
-                  title="收起 (Esc)"
+                  title={msg("收起 (Esc)")}
                   onClick={toggle}
                 >
                   <IconRouter size={18} className="text-ink" />
@@ -361,20 +369,20 @@ export function RouterPanel() {
                     <button
                       type="button"
                       className={action}
-                      aria-label="整理最近会话标题"
-                      title="使用当前 Router 模型预览最近 8 个会话的短标题"
+                      aria-label={msg("整理最近会话标题")}
+                      title={msg("使用当前 Router 模型预览最近 8 个会话的短标题")}
                       disabled={!!busy || !loaded}
                       onClick={() => void previewTitles()}
                     >
                       <IconPencil size={13} />
-                      整理标题
+                      {msg("整理标题")}
                     </button>
                   )}
                   <button
                     type="button"
                     className="inline-flex size-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
-                    aria-label="新对话"
-                    title="新对话"
+                    aria-label={msg("新对话")}
+                    title={msg("新对话")}
                     disabled={!!busy}
                     onClick={() => { newRouterConversation(); input.current?.focus(); }}
                   >
@@ -396,7 +404,7 @@ export function RouterPanel() {
             <div className="mb-2 flex">
               <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg bg-blue-soft py-1 pl-2 pr-1 text-ui-xs">
                 <IconTarget size={13} active className="text-blue" />
-                <span className="shrink-0 font-medium text-blue">关联会话</span>
+                <span className="shrink-0 font-medium text-blue">{msg("关联会话")}</span>
                 <button
                   type="button"
                   className="min-w-0 truncate text-ink hover:underline"
@@ -410,8 +418,8 @@ export function RouterPanel() {
                   className="shrink-0 rounded-md p-0.5 text-muted transition-colors hover:bg-hover hover:text-ink"
                   disabled={!!busy}
                   onClick={() => configure({ bound: undefined })}
-                  aria-label="取消发送目标"
-                  title="取消发送目标"
+                  aria-label={msg("取消发送目标")}
+                  title={msg("取消发送目标")}
                 >
                   <IconX size={11} />
                 </button>
@@ -423,9 +431,9 @@ export function RouterPanel() {
               <button
                 type="button"
                 className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-ink transition-colors hover:bg-hover disabled:opacity-50"
-                aria-label="展开 Router"
+                aria-label={msg("展开 Router")}
                 aria-expanded="false"
-                title="展开 Router 对话"
+                title={msg("展开 Router 对话")}
                 onClick={toggle}
               >
                 <IconRouter size={17} className="text-ink" />
@@ -441,10 +449,10 @@ export function RouterPanel() {
               id="router-message"
               rows={1}
               value={draft}
-              aria-label="给 Router 发消息"
+              aria-label={msg("给 Router 发消息")}
               className="min-w-0 flex-1 resize-none bg-transparent px-1 py-1.5 text-[length:var(--ui-size)] leading-5 text-ink outline-none placeholder:text-subtle"
               placeholder={
-                busy ? "可以先写下一条消息…" : bound ? "询问此会话的进度，或交代下一步…" : expanded ? "询问进度，或安排新任务…" : "查找会话、询问进度，或安排新任务…"
+                busy ? msg("可以先写下一条消息…") : bound ? msg("询问此会话的进度，或交代下一步…") : expanded ? msg("询问进度，或安排新任务…") : msg("查找会话、询问进度，或安排新任务…")
               }
               onCompositionStart={onCompositionStart}
               onCompositionEnd={onCompositionEnd}

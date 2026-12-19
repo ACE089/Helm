@@ -1,14 +1,14 @@
 import { useId } from "react";
 
-import { t } from "../locale";
+import { msg } from "../locale";
 
 const HELM_SPOKE_ANGLES = [0, 60, 120, 180, 240, 300] as const;
 
 function greetingForHour(hour: number): string {
-  if (hour >= 5 && hour <= 11) return t("greetingMorning");
-  if (hour >= 12 && hour <= 17) return t("greetingAfternoon");
-  if (hour >= 18 && hour <= 22) return t("greetingEvening");
-  return t("greetingNight");
+  if (hour >= 5 && hour <= 11) return msg("早上好，接下来想做什么？");
+  if (hour >= 12 && hour <= 17) return msg("下午好，接下来想做什么？");
+  if (hour >= 18 && hour <= 22) return msg("晚上好，接下来想做什么？");
+  return msg("夜深了，接下来想做什么？");
 }
 
 function HelmMark() {

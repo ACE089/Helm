@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useMemo, useRef } from "react";
 import { sideChatProcessId, useApp, type TabState } from "../app-store";
 import { isExternalTask, shellTaskName, type FinishedShellTask, type ShellTask } from "../chat/shell-tasks";
 import type { ChatState } from "../chat/types";
+import { msg, useUiLanguage } from "../locale";
 import { OUTCOME_LABELS, StopTaskButton, TaskStatusIcon, taskDuration } from "./BackgroundTasks";
 import { IconTerminal } from "./Icons";
 import { CopyButton } from "./MessageList";
@@ -13,6 +14,7 @@ import { useNow } from "./use-now";
 const MAX_LINES = 3000;
 
 export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; taskId?: string; threadId?: string }) {
+  useUiLanguage();
   const thread = useApp((state) => threadId ? state.sideChats[tab.id]?.threads.find((entry) => entry.id === threadId) : undefined);
   const chat = threadId ? thread?.chat : tab.chat;
   const running = chat?.shellTasks.filter((task) => task.backgrounded) ?? [];
@@ -25,7 +27,7 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2.5 text-muted">
         <IconTerminal size={18} className="text-subtle" />
-        <p className="text-ui">没有后台任务</p>
+        <p className="text-ui">{msg("没有后台任务")}</p>
       </div>
     );
   }
@@ -33,7 +35,7 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
     <div className="@container flex min-h-0 flex-1">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col @2xl:flex-row-reverse">
         {tasks.length > 1 && (
-          <nav aria-label="后台任务" className="max-h-[30%] shrink-0 overflow-y-auto border-b border-line p-1.5 @2xl:max-h-none @2xl:w-56 @2xl:border-b-0 @2xl:border-l">
+          <nav aria-label={msg("后台任务")} className="max-h-[30%] shrink-0 overflow-y-auto border-b border-line p-1.5 @2xl:max-h-none @2xl:w-56 @2xl:border-b-0 @2xl:border-l">
             {tasks.map((task) => (
               <button key={task.id} type="button" aria-current={task === selected || undefined} title={isExternalTask(task) ? undefined : task.command}
                 onClick={() => useApp.getState().openShellTask(tab.id, task.id, threadId)}
@@ -49,7 +51,7 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
         {isExternalTask(selected) ? (
           <div className="flex items-center gap-2 self-start px-4 py-3 text-ui-sm text-muted">
             <TaskStatusIcon task={selected} />
-            Antigravity · {"outcome" in selected ? OUTCOME_LABELS[(selected as FinishedShellTask).outcome] : "运行中"}{selected.startedAt ? ` · ${taskDuration(selected, now)}` : ""}
+            Antigravity · {"outcome" in selected ? OUTCOME_LABELS[(selected as FinishedShellTask).outcome] : msg("运行中")}{selected.startedAt ? ` · ${taskDuration(selected, now)}` : ""}
             <StopTaskButton chat={chat} task={selected} tabId={tab.id} threadId={threadId} label />
           </div>
         ) : <TaskDetail key={selected.id} chat={chat} task={selected} tabId={tab.id} threadId={threadId} now={now} />}
@@ -61,6 +63,7 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
 function TaskDetail({ chat, task, tabId, threadId, now }: {
   chat: ChatState; task: ShellTask | FinishedShellTask; tabId: string; threadId?: string; now: number;
 }) {
+  useUiLanguage();
   const running = !("outcome" in task);
   const output = useTaskOutput(threadId ? sideChatProcessId(tabId, threadId) : tabId, chat, task, running);
   const duration = taskDuration(task, now);
@@ -80,7 +83,7 @@ function TaskDetail({ chat, task, tabId, threadId, now }: {
         <TaskStatusIcon task={task} />
         <h3 className="min-w-0 flex-1 truncate text-ui font-medium text-ink" title={name}>{name}</h3>
         <span className="shrink-0 text-ui-sm tabular-nums text-muted">
-          {"outcome" in task ? OUTCOME_LABELS[task.outcome] : "运行中"}{duration && ` · ${duration}`}
+          {"outcome" in task ? OUTCOME_LABELS[task.outcome] : msg("运行中")}{duration && ` · ${duration}`}
         </span>
         <StopTaskButton chat={chat} task={task} tabId={tabId} threadId={threadId} label />
       </header>
@@ -89,32 +92,33 @@ function TaskDetail({ chat, task, tabId, threadId, now }: {
           <pre className="hljs max-h-36 select-text overflow-auto whitespace-pre-wrap !bg-transparent py-2.5 pl-3 pr-10 font-mono text-code leading-[1.55] [overflow-wrap:anywhere]">
             {highlighted ? <code dangerouslySetInnerHTML={{ __html: highlighted.join("\n") }} /> : <code>{command}</code>}
           </pre>
-          <div className="absolute right-1 top-1"><CopyButton text={command} title="复制命令" /></div>
+          <div className="absolute right-1 top-1"><CopyButton text={command} title={msg("复制命令")} /></div>
         </div>
       )}
       <div className="flex h-8 shrink-0 items-center gap-2 border-t border-line px-4 text-ui-xs text-muted">
-        <span className="flex-1">输出{output.truncated && " · 仅显示末尾部分"}</span>
-        {output.text && <CopyButton text={output.text} title="复制输出" />}
+        <span className="flex-1">{output.truncated ? msg("输出 · 仅显示末尾部分") : msg("输出")}</span>
+        {output.text && <CopyButton text={output.text} title={msg("复制输出")} />}
       </div>
-      <div ref={scroller} tabIndex={0} aria-label="任务输出"
+      <div ref={scroller} tabIndex={0} aria-label={msg("任务输出")}
         onScroll={(event) => {
           const element = event.currentTarget;
           following.current = element.scrollHeight - element.scrollTop - element.clientHeight < 24;
         }}
         className="min-h-0 flex-1 overflow-auto pb-3 outline-none">
         {output.text ? <OutputLines text={output.text} truncated={output.truncated} />
-          : <p className="px-4 py-3 text-ui-sm text-subtle">{output.loading ? "正在读取…" : running ? "还没有输出" : "没有可显示的输出"}</p>}
+          : <p className="px-4 py-3 text-ui-sm text-subtle">{output.loading ? msg("正在读取…") : running ? msg("还没有输出") : msg("没有可显示的输出")}</p>}
       </div>
     </section>
   );
 }
 
 const OutputLines = memo(function OutputLines({ text, truncated }: { text: string; truncated: boolean }) {
+  useUiLanguage();
   const all = text.split("\n");
   const first = Math.max(0, all.length - MAX_LINES);
   return (
     <div className="select-text font-mono text-code leading-[1.55] text-ink">
-      {first > 0 && <p className="px-4 pb-1 text-ui-xs text-subtle">已省略前 {first} 行</p>}
+      {first > 0 && <p className="px-4 pb-1 text-ui-xs text-subtle">{msg("已省略前 {count} 行", { count: first })}</p>}
       {all.slice(first).map((line, index) => (
         <div key={first + index} className="flex hover:bg-hover/50">
           {/* The start of a truncated log is unknown, so its line numbers would be wrong. */}

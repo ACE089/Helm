@@ -1,3 +1,4 @@
+import { msg } from "../locale";
 import { attachmentDisplayLabel, segmentsToPlainText } from "./composer-model";
 import type { DisplayEntry, UserItem } from "./turn-groups";
 
@@ -9,8 +10,8 @@ export interface NavigationTurn {
 
 function questionText(item: UserItem): string {
   const text = item.segments?.length ? segmentsToPlainText(item.segments) : item.text;
-  return text.trim() || item.attachments?.map(attachmentDisplayLabel).join("、") ||
-    (item.images.length ? `图片 × ${item.images.length}` : "用户消息");
+  return text.trim() || item.attachments?.map(attachmentDisplayLabel).join(msg("、")) ||
+    (item.images.length ? msg("图片 × {count}", { count: item.images.length }) : msg("用户消息"));
 }
 
 // Use the displayed questions so interruption markers and notices never shift the anchors.

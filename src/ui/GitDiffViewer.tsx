@@ -10,6 +10,7 @@ import {
   computeSplitWordDiffs,
   type TextRange,
 } from "../git/word-diff";
+import { msg } from "../locale";
 import {
   attributeFileToTurns,
   attributeHunkToTurns,
@@ -151,7 +152,9 @@ function SplitCell({
               if (onJumpToLine && cell.lineNum !== null) onJumpToLine(cell.lineNum);
             }}
             title={
-              onJumpToLine && cell.lineNum !== null ? `跳转到第 ${cell.lineNum} 行` : undefined
+              onJumpToLine && cell.lineNum !== null
+                ? msg("跳转到第 {line} 行", { line: cell.lineNum })
+                : undefined
             }
             className={`inline-flex h-[calc(var(--code-size)*1.6)] w-10 shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
               onJumpToLine && cell.lineNum !== null ? "hover:text-blue" : ""
@@ -345,7 +348,9 @@ function UnifiedHunkRows({
                       if (onJumpToLine && jumpLine !== null) onJumpToLine(jumpLine);
                     }}
                     title={
-                      onJumpToLine && jumpLine !== null ? `跳转到第 ${jumpLine} 行` : undefined
+                      onJumpToLine && jumpLine !== null
+                        ? msg("跳转到第 {line} 行", { line: jumpLine })
+                        : undefined
                     }
                     className={`inline-flex h-[calc(var(--code-size)*1.6)] w-10 shrink-0 self-start select-none items-center justify-end px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
                       onJumpToLine && jumpLine !== null ? "hover:text-blue" : ""
@@ -413,8 +418,8 @@ function HunkSeparatorStrip({
 
   const contextLabel =
     hiddenLines > 0
-      ? `已折叠 ${hiddenLines} 行未改动代码`
-      : `第 ${hunk.newStart} 行起`;
+      ? msg("已折叠 {count} 行未改动代码", { count: hiddenLines })
+      : msg("第 {line} 行起", { line: hunk.newStart });
 
   return (
     <div
@@ -439,12 +444,15 @@ function HunkSeparatorStrip({
               onClick={() => onJumpToTurn(attrib)}
               title={
                 attrib.promptPreview
-                  ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
-                  : `跳回第 ${attrib.turnIndex + 1} 轮`
+                  ? msg("第 {turn} 轮：{preview}（点击跳回对话）", {
+                      turn: attrib.turnIndex + 1,
+                      preview: attrib.promptPreview,
+                    })
+                  : msg("跳回第 {turn} 轮", { turn: attrib.turnIndex + 1 })
               }
               className="inline-flex h-5 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
             >
-              第 {attrib.turnIndex + 1} 轮快照
+              {msg("第 {turn} 轮快照", { turn: attrib.turnIndex + 1 })}
             </button>
           ))}
         </span>
@@ -469,7 +477,7 @@ function formatError(err: unknown): string {
 function formatSectionHeading(heading: string): string {
   const trimmed = heading.trim();
   if (!trimmed) return "";
-  if (trimmed === "新文件（未跟踪）" || trimmed === "新文件 (未跟踪)") return "新文件";
+  if (trimmed === "新文件（未跟踪）" || trimmed === "新文件 (未跟踪)") return msg("新文件");
   return trimmed;
 }
 
@@ -601,7 +609,7 @@ export function InlineGitDiffPreview({
     return (
       <div className="flex items-start gap-2 bg-danger-soft/60 px-3 py-2.5 text-ui-sm text-danger">
         <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-        <span className="min-w-0 break-words">读取 Diff 失败：{error}</span>
+        <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
       </div>
     );
   }
@@ -609,7 +617,7 @@ export function InlineGitDiffPreview({
   if (diffData?.isBinary) {
     return (
       <div className="bg-code-block px-3 py-4 text-center text-ui-sm text-muted">
-        二进制文件，不支持文本 Diff 预览
+        {msg("二进制文件，不支持文本 Diff 预览")}
       </div>
     );
   }
@@ -617,7 +625,7 @@ export function InlineGitDiffPreview({
   if (!diffData || hunksRender.length === 0) {
     return (
       <div className="bg-code-block px-3 py-4 text-center text-ui-sm text-muted">
-        当前状态下暂无文本差异
+        {msg("当前状态下暂无文本差异")}
       </div>
     );
   }
@@ -649,14 +657,14 @@ export function InlineGitDiffPreview({
 
       {(diffData.isTruncated || onOpenFullDiff) && (
         <div className="flex items-center justify-between gap-2 border-t border-line bg-canvas px-3 py-1.5 text-ui-xs text-muted">
-          <span>{diffData.isTruncated ? "Diff 内容超过预览上限，已截断" : "行内对比预览"}</span>
+          <span>{diffData.isTruncated ? msg("Diff 内容超过预览上限，已截断") : msg("行内对比预览")}</span>
           {onOpenFullDiff && (
             <button
               type="button"
               onClick={onOpenFullDiff}
               className="font-medium text-ink-strong transition-colors hover:text-blue"
             >
-              展开完整对比
+              {msg("展开完整对比")}
             </button>
           )}
         </div>
@@ -864,7 +872,7 @@ export function GitDiffViewer({
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedDiff(false), 1400);
     } catch (err) {
-      showToast(`复制失败：${formatError(err)}`, "error");
+      showToast(msg("复制失败：{error}", { error: formatError(err) }), "error");
     }
   };
 
@@ -1050,8 +1058,8 @@ export function GitDiffViewer({
               <button
                 type="button"
                 onClick={onBack}
-                title="返回文件列表"
-                aria-label="返回文件列表"
+                title={msg("返回文件列表")}
+                aria-label={msg("返回文件列表")}
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <IconArrowLeft size={14} />
@@ -1078,17 +1086,17 @@ export function GitDiffViewer({
 
             {file.staged && (
               <span className="shrink-0 rounded-[4px] bg-ok-soft px-1.5 py-px text-ui-xs font-medium text-ok">
-                已暂存
+                {msg("已暂存")}
               </span>
             )}
 
             {fileReadStatus === "stale_updated" && (
               <span
-                title="上次已读后文件有新改动"
+                title={msg("上次已读后文件有新改动")}
                 className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn"
               >
                 <span className="h-1.5 w-1.5 rounded-full bg-warn" />
-                <span>已更新</span>
+                <span>{msg("已更新")}</span>
               </span>
             )}
 
@@ -1103,12 +1111,15 @@ export function GitDiffViewer({
                     onClick={() => handleJumpToTurn(attrib)}
                     title={
                       attrib.promptPreview
-                        ? `第 ${attrib.turnIndex + 1} 轮：${attrib.promptPreview}（点击跳回对话）`
-                        : `跳回第 ${attrib.turnIndex + 1} 轮`
+                        ? msg("第 {turn} 轮：{preview}（点击跳回对话）", {
+                            turn: attrib.turnIndex + 1,
+                            preview: attrib.promptPreview,
+                          })
+                        : msg("跳回第 {turn} 轮", { turn: attrib.turnIndex + 1 })
                     }
                     className="inline-flex h-5 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
                   >
-                    第 {attrib.turnIndex + 1} 轮快照
+                    {msg("第 {turn} 轮快照", { turn: attrib.turnIndex + 1 })}
                   </button>
                 ))}
               </span>
@@ -1125,8 +1136,8 @@ export function GitDiffViewer({
                   type="button"
                   disabled={clampedActiveHunk <= 0}
                   onClick={() => scrollToHunk(clampedActiveHunk - 1)}
-                  title="上一处改动"
-                  aria-label="上一处改动"
+                  title={msg("上一处改动")}
+                  aria-label={msg("上一处改动")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                 >
                   <IconArrowUp size={12.5} />
@@ -1135,8 +1146,8 @@ export function GitDiffViewer({
                   type="button"
                   disabled={clampedActiveHunk >= hunkCount - 1}
                   onClick={() => scrollToHunk(clampedActiveHunk + 1)}
-                  title="下一处改动"
-                  aria-label="下一处改动"
+                  title={msg("下一处改动")}
+                  aria-label={msg("下一处改动")}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                 >
                   <IconArrowDown size={12.5} />
@@ -1147,7 +1158,7 @@ export function GitDiffViewer({
             {isWide && (
               <div
                 role="group"
-                aria-label="Diff 视图模式"
+                aria-label={msg("Diff 视图模式")}
                 className="seg-track inline-flex h-6 items-center p-0.5"
               >
                 <button
@@ -1161,7 +1172,7 @@ export function GitDiffViewer({
                   }`}
                 >
                   <IconList size={11} />
-                  <span>Unified</span>
+                  <span>{msg("统一")}</span>
                 </button>
                 <button
                   type="button"
@@ -1174,7 +1185,7 @@ export function GitDiffViewer({
                   }`}
                 >
                   <IconColumns size={11} />
-                  <span>并排</span>
+                  <span>{msg("并排")}</span>
                 </button>
               </div>
             )}
@@ -1183,8 +1194,8 @@ export function GitDiffViewer({
               type="button"
               onClick={() => setReviewDiffWrap(!diffWrap)}
               aria-pressed={diffWrap}
-              title="自动换行"
-              aria-label="自动换行"
+              title={msg("自动换行")}
+              aria-label={msg("自动换行")}
               className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
                 diffWrap ? "bg-active text-ink-strong" : "text-muted"
               }`}
@@ -1197,8 +1208,8 @@ export function GitDiffViewer({
                 type="button"
                 disabled={isDeleted}
                 onClick={() => onJumpToFile(diffData?.firstChangedLine || undefined)}
-                title={isDeleted ? "文件已删除" : "跳转到源文件（在文件树中定位并打开）"}
-                aria-label="跳转到源文件"
+                title={isDeleted ? msg("文件已删除") : msg("跳转到源文件（在文件树中定位并打开）")}
+                aria-label={msg("跳转到源文件")}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <IconJumpToSource size={13} />
@@ -1209,8 +1220,8 @@ export function GitDiffViewer({
               type="button"
               disabled={!rawDiffText}
               onClick={() => void handleCopyDiff()}
-              title={copiedDiff ? "已复制 Diff" : "复制 Diff"}
-              aria-label="复制 Diff"
+              title={copiedDiff ? msg("已复制 Diff") : msg("复制 Diff")}
+              aria-label={msg("复制 Diff")}
               className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               {copiedDiff ? (
@@ -1225,8 +1236,8 @@ export function GitDiffViewer({
                 type="button"
                 disabled={mutating}
                 onClick={() => setConfirmDiscard((prev) => !prev)}
-                title="还原此文件改动"
-                aria-label="还原此文件改动"
+                title={msg("还原此文件改动")}
+                aria-label={msg("还原此文件改动")}
                 aria-pressed={confirmDiscard}
                 className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover ${
                   confirmDiscard ? "bg-danger-soft text-danger" : "text-muted hover:text-danger"
@@ -1240,8 +1251,8 @@ export function GitDiffViewer({
               <button
                 type="button"
                 onClick={onOpenFullscreen}
-                title="全屏对比"
-                aria-label="全屏对比"
+                title={msg("全屏对比")}
+                aria-label={msg("全屏对比")}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <IconMaximize size={13} />
@@ -1252,8 +1263,8 @@ export function GitDiffViewer({
               <button
                 type="button"
                 onClick={onClose}
-                title="关闭 Diff (Esc)"
-                aria-label="关闭 Diff"
+                title={msg("关闭 Diff (Esc)")}
+                aria-label={msg("关闭 Diff")}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <IconX size={13.5} />
@@ -1264,14 +1275,14 @@ export function GitDiffViewer({
 
         {!readOnlySnapshot && !file.staged && confirmDiscard && (
           <div className="mt-1.5 flex items-center justify-end gap-1.5 border-t border-line pt-1.5">
-            <span className="text-ui-xs text-muted">确认还原当前文件的未暂存改动？</span>
+            <span className="text-ui-xs text-muted">{msg("确认还原当前文件的未暂存改动？")}</span>
             <button
               type="button"
               disabled={mutating}
               onClick={() => void runDiscard()}
               className="inline-flex h-6 items-center rounded-md bg-danger-soft px-2 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/20"
             >
-              确认还原
+              {msg("确认还原")}
             </button>
             <button
               type="button"
@@ -1279,7 +1290,7 @@ export function GitDiffViewer({
               onClick={() => setConfirmDiscard(false)}
               className="inline-flex h-6 items-center rounded-md px-2 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
             >
-              取消
+              {msg("取消")}
             </button>
           </div>
         )}
@@ -1298,28 +1309,28 @@ export function GitDiffViewer({
         {loading ? (
           <div className="flex h-36 items-center justify-center gap-2 text-ui-sm text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
-            <span>正在加载 Diff…</span>
+            <span>{msg("正在加载 Diff…")}</span>
           </div>
         ) : error ? (
           <div className="m-3 flex items-start gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
             <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">读取 Diff 失败：{error}</span>
+            <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
           </div>
         ) : diffData?.isBinary ? (
           <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-ui-sm text-muted">
             <IconFileDiff size={22} className="text-subtle" />
-            <span>二进制文件，不支持文本 Diff 预览。</span>
+            <span>{msg("二进制文件，不支持文本 Diff 预览。")}</span>
           </div>
         ) : !diffData || hunkRenderData.length === 0 ? (
           <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-ui-sm text-muted">
             <IconFileDiff size={22} className="text-subtle" />
-            <span>当前状态下暂无文本差异（文件可能为空或仅权限变化）。</span>
+            <span>{msg("当前状态下暂无文本差异（文件可能为空或仅权限变化）。")}</span>
           </div>
         ) : (
           <div>
             {diffData.isTruncated && (
               <div className="border-b border-line bg-warn-soft/60 px-3 py-1.5 text-ui-xs text-warn">
-                Diff 内容超过截断上限，仅展示前段内容。
+                {msg("Diff 内容超过截断上限，仅展示前段内容。")}
               </div>
             )}
 

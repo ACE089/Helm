@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { hasCapability, isAcp } from "../harness";
 import { formatTokens } from "../format";
+import { msg } from "../locale";
 import { activeProviderProfile } from "../provider/model-catalog";
 import { isImeComposing } from "./ime";
 import { QuotaPanel } from "./QuotaPanel";
@@ -191,10 +192,13 @@ export function ContextUsageTrigger({
     };
   }, [open, onClose]);
 
-  const details = !hasCapability(tab.harness, "quota") ? "上下文窗口详情" : "上下文窗口与额度详情";
+  const hasQuota = hasCapability(tab.harness, "quota");
+  const details = hasQuota ? msg("上下文窗口与额度详情") : msg("上下文窗口详情");
   const contextUsage = tab.chat.contextUsage;
   const sessionUsage = tab.chat.sessionUsage;
   const activeProfile = activeProviderProfile(provider);
+  const totalSessionTokens =
+    sessionUsage.inputTokens + sessionUsage.cacheTokens + sessionUsage.outputTokens;
 
   const instructionsTokens =
     (contextUsage?.cacheReadTokens ?? 0) + (contextUsage?.cacheCreationTokens ?? 0);
@@ -250,25 +254,30 @@ export function ContextUsageTrigger({
       {/* Section 1: Context Window */}
       <div className={sectionPadding}>
         <div className="flex items-center justify-between gap-2">
-          <span className="text-[12.5px] font-medium text-muted">上下文窗口</span>
+          <span className="text-[12.5px] font-medium text-muted">{msg("上下文窗口")}</span>
           {canCompact && (
             <button
               type="button"
               onClick={onCompact}
               className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-blue transition-colors hover:bg-blue-soft"
             >
-              压缩上下文
+              {msg("压缩上下文")}
             </button>
           )}
         </div>
 
         {!contextUsage ? (
-          <p className="mt-2 text-ui-sm text-muted">当前运行环境尚未报告上下文用量</p>
+          <p className="mt-2 text-ui-sm text-muted">{msg("当前运行环境尚未报告上下文用量")}</p>
         ) : <>
         <div className="mt-2 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-          <span className="shrink-0 text-[14px] font-semibold text-ink">{usedPct}% 已用</span>
+          <span className="shrink-0 text-[14px] font-semibold text-ink">
+            {msg("{pct}% 已用", { pct: usedPct })}
+          </span>
           <span className="font-mono text-[12px] tabular-nums text-muted">
-            {formatTokens(usedTokens)} / {formatTokens(contextLimit)} tokens
+            {msg("{used} / {limit} tokens", {
+              used: formatTokens(usedTokens),
+              limit: formatTokens(contextLimit),
+            })}
           </span>
         </div>
 
@@ -292,7 +301,9 @@ export function ContextUsageTrigger({
           )}
         </div>
         {!isAcp(tab.harness) && activeProfile?.autoCompactWindow != null && (
-          <div className="mt-1 text-[11px] text-subtle">达到 {formatTokens(activeProfile.autoCompactWindow)} tokens 时自动压缩</div>
+          <div className="mt-1 text-[11px] text-subtle">
+            {msg("达到 {tokens} tokens 时自动压缩", { tokens: formatTokens(activeProfile.autoCompactWindow) })}
+          </div>
         )}
 
         {/* 3 Breakdown Rows */}
@@ -300,7 +311,7 @@ export function ContextUsageTrigger({
           <div className="flex items-center justify-between gap-3">
             <span className="flex min-w-0 items-center gap-2 text-ink/90">
               <span className="h-2 w-2 shrink-0 rounded-full bg-ink/85" />
-              <span>指令与缓存</span>
+              <span>{msg("指令与缓存")}</span>
             </span>
             <span className="shrink-0 font-mono text-[12px] tabular-nums text-ink/90">
               {formatTokens(instructionsTokens)}
@@ -309,7 +320,7 @@ export function ContextUsageTrigger({
           <div className="flex items-center justify-between gap-3">
             <span className="flex min-w-0 items-center gap-2 text-ink/90">
               <span className="h-2 w-2 shrink-0 rounded-full bg-muted" />
-              <span>对话与输出</span>
+              <span>{msg("对话与输出")}</span>
             </span>
             <span className="shrink-0 font-mono text-[12px] tabular-nums text-ink/90">
               {formatTokens(conversationTokens)}
@@ -318,7 +329,7 @@ export function ContextUsageTrigger({
           <div className="flex items-center justify-between gap-3">
             <span className="flex min-w-0 items-center gap-2 text-muted">
               <span className="h-2 w-2 shrink-0 rounded-full border border-line-strong bg-surface" />
-              <span>剩余可用</span>
+              <span>{msg("剩余可用")}</span>
             </span>
             <span className="shrink-0 font-mono text-[12px] tabular-nums text-muted">
               {formatTokens(freeTokens)}
@@ -330,41 +341,43 @@ export function ContextUsageTrigger({
 
         {sessionUsage.turns > 0 && (
           <div className="mt-3 flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11.5px] text-muted">
-            <span className="min-w-0 truncate">本会话累计 · {sessionUsage.turns} 轮</span>
+            <span className="min-w-0 truncate">
+              {msg("本会话累计 · {turns} 轮", { turns: sessionUsage.turns })}
+            </span>
             <span className="shrink-0 font-mono tabular-nums">
-              {sessionUsage.totalCostUsd > 0 ? `$${sessionUsage.totalCostUsd.toFixed(4)}` : `${formatTokens(sessionUsage.inputTokens + sessionUsage.cacheTokens + sessionUsage.outputTokens)} tok`}
+              {sessionUsage.totalCostUsd > 0
+                ? `$${sessionUsage.totalCostUsd.toFixed(4)}`
+                : msg("{tokens} tok", { tokens: formatTokens(totalSessionTokens) })}
             </span>
           </div>
         )}
       </div>
 
       {/* Section 2: Usage / Quota */}
-      {hasCapability(tab.harness, "quota") && <div className={`border-t border-line bg-surface/40 ${sectionPadding}`}>
+      {hasQuota && <div className={`border-t border-line bg-surface/40 ${sectionPadding}`}>
         {activeProfile && !isAcp(tab.harness) ? (<>
-          <div className="text-[12.5px] font-medium text-muted">剩余额度</div>
+          <div className="text-[12.5px] font-medium text-muted">{msg("剩余额度")}</div>
           <div className="mt-2.5 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <span className="min-w-0 truncate text-[13px] font-medium text-ink">
-                自配置 · {activeProfile.name}
+                {msg("自配置 · {name}", { name: activeProfile.name })}
               </span>
               <span className="shrink-0 rounded bg-warn/15 px-1.5 py-0.5 font-mono text-[11px] text-warn">
-                第三方端点
+                {msg("第三方端点")}
               </span>
             </div>
-            <div className="text-[12px] text-muted">
-              当前会话已消耗{" "}
-              <span className="font-mono text-ink">
-                {formatTokens(
-                  sessionUsage.inputTokens + sessionUsage.cacheTokens + sessionUsage.outputTokens,
-                )}
-              </span>{" "}
-              tokens
-              {sessionUsage.totalCostUsd > 0 && (
-                <span>（约 ${sessionUsage.totalCostUsd.toFixed(4)}）</span>
-              )}
+            <div className="text-[12px] text-muted tabular-nums">
+              {sessionUsage.totalCostUsd > 0
+                ? msg("当前会话已消耗 {tokens} tokens（约 ${cost}）", {
+                    tokens: formatTokens(totalSessionTokens),
+                    cost: sessionUsage.totalCostUsd.toFixed(4),
+                  })
+                : msg("当前会话已消耗 {tokens} tokens", {
+                    tokens: formatTokens(totalSessionTokens),
+                  })}
             </div>
             <div className="text-[11.5px] text-subtle">
-              第三方端点的账户剩余额度请在对应服务商控制台查看
+              {msg("第三方端点的账户剩余额度请在对应服务商控制台查看")}
             </div>
           </div>
         </>) : <QuotaPanel harness={tab.harness} />}
@@ -381,7 +394,17 @@ export function ContextUsageTrigger({
         aria-expanded={open}
         title={
           usedTokens > 0
-            ? `上下文窗口：${usedPct}% (${formatTokens(usedTokens)} / ${formatTokens(contextLimit)}) · 点击查看${details}`
+            ? hasQuota
+              ? msg("上下文窗口：{pct}% ({used} / {limit}) · 点击查看上下文窗口与额度详情", {
+                  pct: usedPct,
+                  used: formatTokens(usedTokens),
+                  limit: formatTokens(contextLimit),
+                })
+              : msg("上下文窗口：{pct}% ({used} / {limit}) · 点击查看上下文窗口详情", {
+                  pct: usedPct,
+                  used: formatTokens(usedTokens),
+                  limit: formatTokens(contextLimit),
+                })
             : details
         }
         aria-label={details}

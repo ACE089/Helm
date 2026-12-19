@@ -2,13 +2,24 @@ import type { TabState } from "./app-store";
 import type { ChatState, Item, UserImage } from "./chat/types";
 import { toolSummary } from "./chat/tool-summary";
 import { isHarnessId, type HarnessId } from "./harness";
+import { msg } from "./locale";
 
 export const groups = {
-  pending: "待处理",
-  running: "运行中",
-  error: "异常",
-  unread: "待查看",
-  queued: "待发送",
+  get pending() {
+    return msg("待处理");
+  },
+  get running() {
+    return msg("运行中");
+  },
+  get error() {
+    return msg("异常");
+  },
+  get unread() {
+    return msg("待查看");
+  },
+  get queued() {
+    return msg("待发送");
+  },
 };
 export type Group = keyof typeof groups;
 export interface Completion {
@@ -99,45 +110,57 @@ export function recentSteps(chat: ChatState, cwd: string) {
     for (let j = item.blocks.length - 1; j >= 0; j--) {
       const block = item.blocks[j];
       if (block.kind === "tool" && steps.length < 8) {
-        const label = (block.name + " " + toolSummary(block, cwd)).trim();
+        const target = toolSummary(block, cwd);
+        const label = (block.name + " " + target).trim();
         const active = block.status === "running" || block.status === "streaming";
-        const verbs: Record<string, string> = {
-          Read: "正在读取",
-          Write: "正在写入",
-          Edit: "正在修改",
-          MultiEdit: "正在修改",
-          Grep: "正在搜索",
-          Glob: "正在搜索",
-          Bash: "正在执行",
-        };
-        current ||= active
-          ? verbs[block.name]
-            ? verbs[block.name] + " " + toolSummary(block, cwd)
-            : "正在执行 " + label
-          : "等待模型响应";
+        if (active) {
+          switch (block.name) {
+            case "Read":
+              current ||= target ? msg("正在读取 {target}", { target }) : msg("正在读取");
+              break;
+            case "Write":
+              current ||= target ? msg("正在写入 {target}", { target }) : msg("正在写入");
+              break;
+            case "Edit":
+            case "MultiEdit":
+              current ||= target ? msg("正在修改 {target}", { target }) : msg("正在修改");
+              break;
+            case "Grep":
+            case "Glob":
+              current ||= target ? msg("正在搜索 {target}", { target }) : msg("正在搜索");
+              break;
+            case "Bash":
+              current ||= target ? msg("正在执行 {target}", { target }) : msg("正在执行");
+              break;
+            default:
+              current ||= msg("正在执行 {label}", { label });
+          }
+        } else {
+          current ||= msg("等待模型响应");
+        }
         steps.unshift(
           {
-            done: "已完成",
-            denied: "已拒绝",
-            interrupted: "已中断",
-            error: "失败",
-            running: "执行中",
-            streaming: "准备中",
+            done: msg("已完成"),
+            denied: msg("已拒绝"),
+            interrupted: msg("已中断"),
+            error: msg("失败"),
+            running: msg("执行中"),
+            streaming: msg("准备中"),
           }[block.status] +
             " · " +
             label,
         );
       } else if (block.kind === "text" && block.text.trim()) {
         reply ||= block.text.trim();
-        current ||= "正在生成回复";
-      } else if (block.kind === "thinking" && !block.done) current ||= "正在思考";
+        current ||= msg("正在生成回复");
+      } else if (block.kind === "thinking" && !block.done) current ||= msg("正在思考");
     }
   }
   return {
     steps,
     prompt,
     reply,
-    current: chat.interruptRequested ? "正在停止" : chat.status === "starting" ? "正在启动" : current || "等待模型响应",
+    current: chat.interruptRequested ? msg("正在停止") : chat.status === "starting" ? msg("正在启动") : current || msg("等待模型响应"),
   };
 }
 
@@ -167,7 +190,7 @@ export function failure(tab: TabState, error: string, now: number): TaskInfo {
   };
 }
 
-export function summaryHeadline(raw: string, fallback = "本轮已完成"): string {
+export function summaryHeadline(raw: string, fallback = msg("本轮已完成")): string {
   const firstLine = raw
     .split(/\r?\n/)
     .map((line) => line.trim())
@@ -230,9 +253,9 @@ export function trackTask(
   if (!end) return task;
   if (tab.chat.interruptRequested || end.interrupted) return { ...task, paused: true };
   if (end.isError)
-    return failure({ ...tab, chat }, end.text || recentSteps(chat, tab.cwd).reply || "本轮执行失败", now);
+    return failure({ ...tab, chat }, end.text || recentSteps(chat, tab.cwd).reply || msg("本轮执行失败"), now);
   const { prompt, reply } = recentSteps(chat, tab.cwd);
-  const summary = formatTaskSummary(end.text || reply || "本轮已完成");
+  const summary = formatTaskSummary(end.text || reply || msg("本轮已完成"));
   const result = { at: now, summary, turnIndex, prompt: prompt.slice(0, 320) };
   return {
     ...task,
@@ -285,7 +308,7 @@ export function snapshot(tab: TabState): SavedTask | undefined {
     completed: unread ? tab.task?.completed : undefined,
   };
   if ((group === "running" || group === "pending") && !tab.chat.interruptRequested) {
-    task.error = "Helm 退出时任务尚未完成，上一轮已中断";
+    task.error = msg("Helm 退出时任务尚未完成，上一轮已中断");
     task.failedAt = tab.task?.started ?? lastActiveAt;
     task.progress = tab.startingPrompt?.slice(0, 320) || recentSteps(tab.chat, tab.cwd).prompt.slice(0, 320);
   }

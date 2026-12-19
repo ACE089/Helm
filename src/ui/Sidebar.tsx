@@ -30,6 +30,7 @@ import {
 } from "../sidebar-order";
 import { nestWorktreeSpaces } from "../worktree/worktree-form";
 import {
+  IconAlertCircle,
   IconArchive,
   IconCheck,
   IconChevronDown,
@@ -64,6 +65,13 @@ import { startListReorderDrag } from "./list-drag";
 import { isImeComposing } from "./ime";
 import { maxSidebarWidth } from "./sidebar-width";
 import { HarnessUpdateCard } from "./HarnessUpdateCard";
+import { SidebarQuota } from "./SidebarQuota";
+import {
+  collectProjectGroupEntries,
+  summarizeGroupStatus,
+  type GroupStatusSummary,
+} from "./sidebar-entries";
+import { msg, useUiLanguage } from "../locale";
 
 interface RowMenuAnchor {
   entry: Entry;
@@ -106,23 +114,80 @@ type ActiveDragState =
       grabOffsetY: number;
     };
 
+function displayProjectName(name: string): string {
+  return name === "未选择文件夹" ? msg("未选择文件夹") : name;
+}
+
 function StatusIndicator({ status }: { status: EntryStatus }) {
   if (status === "pending") {
-    return <span className="pulse-dot shrink-0 bg-warn" title="等待确认" />;
+    return (
+      <span className="flex h-3 w-3 shrink-0 items-center justify-center" role="img" title={msg("等待确认")} aria-label={msg("等待确认")}>
+        <span className="pulse-dot bg-warn" />
+      </span>
+    );
   }
   if (status === "running") {
-    return <span className="spinner shrink-0 !border-blue !border-t-transparent" title="运行中" />;
+    return (
+      <span className="flex h-3 w-3 shrink-0 items-center justify-center" role="img" title={msg("运行中")} aria-label={msg("运行中")}>
+        <span className="spinner !border-blue !border-t-transparent" />
+      </span>
+    );
   }
   if (status === "error") {
-    return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger" title="出错" />;
+    return (
+      <span className="flex h-3 w-3 shrink-0 items-center justify-center text-danger" role="img" title={msg("出错")} aria-label={msg("出错")}>
+        <IconAlertCircle size={12} />
+      </span>
+    );
   }
   if (status === "unread") {
-    return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue" title="有新回复" />;
+    return (
+      <span className="flex h-3 w-3 shrink-0 items-center justify-center" role="img" title={msg("有新回复")} aria-label={msg("有新回复")}>
+        <span className="h-1.5 w-1.5 rounded-full bg-blue" />
+      </span>
+    );
   }
-  if (status === "live") {
-    return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" title="进程存活" />;
+  return <span className="h-3 w-3 shrink-0" aria-hidden="true" />;
+}
+
+function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
+  if (summary.status === "pending") {
+    const label = `${msg("等待确认")} · ${summary.count}`;
+    return (
+      <span
+        className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-warn-soft px-1 py-px text-ui-xs font-medium tabular-nums text-warn"
+        title={label}
+        aria-label={label}
+      >
+        <span className="pulse-dot !h-[5px] !w-[5px] bg-warn" aria-hidden="true" />
+        <span>{summary.count}</span>
+      </span>
+    );
   }
-  return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-transparent" />;
+  if (summary.status === "error") {
+    const label = `${msg("出错")} · ${summary.count}`;
+    return (
+      <span
+        className="inline-flex shrink-0 items-center gap-0.5 rounded-[5px] bg-danger-soft px-1 py-px text-ui-xs font-medium tabular-nums text-danger"
+        title={label}
+        aria-label={label}
+      >
+        <IconAlertCircle size={10.5} aria-hidden="true" />
+        <span>{summary.count}</span>
+      </span>
+    );
+  }
+  const label = `${msg("运行中")} · ${summary.count}`;
+  return (
+    <span
+      className="inline-flex shrink-0 items-center gap-1 rounded-[5px] bg-blue-soft px-1 py-px text-ui-xs font-medium tabular-nums text-blue"
+      title={label}
+      aria-label={label}
+    >
+      <span className="spinner !h-[9px] !w-[9px] !border-blue !border-t-transparent" aria-hidden="true" />
+      <span>{summary.count}</span>
+    </span>
+  );
 }
 
 function CustomProviderCompactRow() {
@@ -140,14 +205,14 @@ function CustomProviderCompactRow() {
         className="flex min-w-0 flex-1 items-center gap-2 text-left sidebar-caption text-muted transition-colors group-hover/prov:text-ink"
       >
         <IconHarnessClaude size={13} className="shrink-0" />
-        <span className="truncate">模型来源 · {active.name}</span>
+        <span className="truncate">{msg("模型来源 · {name}", { name: active.name })}</span>
       </button>
       <button
         type="button"
         onClick={() => openProvider("restore")}
         className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/prov:opacity-100"
       >
-        恢复
+        {msg("恢复")}
       </button>
     </div>
   );
@@ -155,6 +220,7 @@ function CustomProviderCompactRow() {
 
 interface SessionRowProps {
   entry: Entry;
+  title?: string;
   active: boolean;
   editing: boolean;
   editingValue: string;
@@ -176,6 +242,7 @@ interface SessionRowProps {
 
 function SessionRow({
   entry,
+  title,
   active,
   editing,
   editingValue,
@@ -211,6 +278,8 @@ function SessionRow({
         ref={flipRef}
         role="button"
         tabIndex={0}
+        data-active={active ? "true" : undefined}
+        data-menu-open={menuOpen ? "true" : undefined}
         onMouseDown={(event) => {
           if (!reorderEnabled || editing || event.button !== 0) return;
           if ((event.target as HTMLElement).closest("button, input, textarea, select, a")) return;
@@ -226,24 +295,24 @@ function SessionRow({
         }}
         onKeyDown={(event) => {
           if (isImeComposing(event)) return;
-          if (editing) return;
+          if (editing || event.target !== event.currentTarget) return;
           if (event.key === "Enter" || event.key === " ") {
             event.preventDefault();
             onSelect();
           }
         }}
-        className={`group relative flex min-h-[30px] w-full cursor-pointer items-center gap-2 rounded-[8px] px-2 py-1.5 text-left transition-colors ${
+        className={`sidebar-row relative flex min-h-[30px] w-full cursor-pointer items-center gap-1.5 rounded-[8px] px-1.5 py-1.5 text-left outline-none transition-colors focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue/60 ${
           reorderEnabled && !editing ? "select-none" : ""
         } ${
           active
-            ? "bg-surface-2 text-ink-strong shadow-[var(--raised-shadow)]"
+            ? "text-ink-strong"
             : menuOpen
-              ? "bg-hover text-ink"
-              : "text-ink/90 hover:bg-hover"
+              ? "text-ink"
+              : "text-ink/90"
         }`}
       >
       <StatusIndicator status={entry.status} />
-      {showHarness && <HarnessIcon id={entry.harness} size={11} className="text-subtle" />}
+      {showHarness && <HarnessIcon id={entry.harness} size={11} className="shrink-0 text-subtle" />}
 
       {editing ? (
         <input
@@ -269,75 +338,65 @@ function SessionRow({
           className="min-w-0 flex-1 rounded-md border border-line-strong bg-canvas px-1.5 py-0.5 text-ui text-ink-strong outline-none"
         />
       ) : (
-        <span className="sidebar-label min-w-0 flex-1 truncate">
-          {entry.title}
-        </span>
-      )}
+        <>
+          <span className="sidebar-label min-w-0 flex-1 truncate">
+            {title ?? entry.title}
+          </span>
 
-      {!editing && entry.status === "pending" && (
-        <span className="shrink-0 rounded-md bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn group-hover:hidden">
-          待确认
-        </span>
-      )}
+          <div className="sidebar-row-meta flex shrink-0 items-center gap-1 transition-opacity">
+            {entry.pinned && <IconPin size={11} className="shrink-0 text-muted/80" />}
+            {entry.status === "pending" ? (
+              <span className="shrink-0 whitespace-nowrap rounded-md bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn">
+                {msg("待确认")}
+              </span>
+            ) : entry.time !== 0 ? (
+              <span className="sidebar-time whitespace-nowrap tabular-nums text-subtle">
+                {relativeTime(entry.time, now)}
+              </span>
+            ) : null}
+          </div>
 
-      {!editing && (
-        <div
-          className={`shrink-0 items-center gap-0.5 ${
-            menuOpen ? "flex" : "hidden group-hover:flex"
-          }`}
-        >
-          <button
-            type="button"
-            title={entry.archived ? "取消归档" : "归档会话"}
-            aria-label={entry.archived ? "取消归档" : "归档会话"}
-            onClick={(event) => {
-              event.stopPropagation();
-              onToggleArchive();
-            }}
-            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
-          >
-            <IconArchive size={12} />
-          </button>
-          {onRequestDelete && (
+          <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-4 pr-1 transition-opacity">
             <button
               type="button"
-              title={removesLocally(entry.harness) ? "从 Helm 移除" : "永久删除会话"}
-              aria-label={removesLocally(entry.harness) ? "从 Helm 移除" : "永久删除会话"}
+              title={entry.archived ? msg("取消归档") : msg("归档会话")}
+              aria-label={entry.archived ? msg("取消归档") : msg("归档会话")}
               onClick={(event) => {
                 event.stopPropagation();
-                onRequestDelete();
+                onToggleArchive();
               }}
-              className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-danger"
+              className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
             >
-              <IconTrash size={12} />
+              <IconArchive size={12} />
             </button>
-          )}
-          <button
-            type="button"
-            title="更多操作"
-            aria-label="更多操作"
-            onClick={(event) => {
-              event.stopPropagation();
-              onOpenMenu(event.currentTarget.getBoundingClientRect());
-            }}
-            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
-          >
-            <IconMoreHorizontal size={13} />
-          </button>
-        </div>
-      )}
-
-      {!editing && (
-        <div
-          className={`shrink-0 items-center gap-1 ${
-            menuOpen ? "hidden" : "flex group-hover:hidden"
-          }`}
-        >
-          {entry.pinned && <IconPin size={11} className="text-muted/80" />}
-          {entry.time !== 0 && <span className="sidebar-time tabular-nums text-subtle">
-            {relativeTime(entry.time, now)}
-          </span>}
-        </div>
+            {onRequestDelete && (
+              <button
+                type="button"
+                title={removesLocally(entry.harness) ? msg("从 Helm 移除") : msg("永久删除会话")}
+                aria-label={removesLocally(entry.harness) ? msg("从 Helm 移除") : msg("永久删除会话")}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onRequestDelete();
+                }}
+                className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-danger"
+              >
+                <IconTrash size={12} />
+              </button>
+            )}
+            <button
+              type="button"
+              title={msg("更多操作")}
+              aria-label={msg("更多操作")}
+              onClick={(event) => {
+                event.stopPropagation();
+                onOpenMenu(event.currentTarget.getBoundingClientRect());
+              }}
+              className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
+            >
+              <IconMoreHorizontal size={13} />
+            </button>
+          </div>
+        </>
       )}
       </div>
     </div>
@@ -349,6 +408,8 @@ export interface ProjectGroupHeaderProps {
   projectName: string;
   collapsed: boolean;
   canReorder: boolean;
+  count?: number;
+  statusSummary?: GroupStatusSummary | null;
   onToggleCollapse: () => void;
   onPointerDragStart: (event: ReactMouseEvent<HTMLDivElement>, headerEl: HTMLDivElement) => void;
   extraActions?: ReactNode;
@@ -359,6 +420,8 @@ export function ProjectGroupHeader({
   projectName,
   collapsed,
   canReorder,
+  count,
+  statusSummary,
   onToggleCollapse,
   onPointerDragStart,
   extraActions,
@@ -367,6 +430,7 @@ export function ProjectGroupHeader({
     <div
       role="button"
       tabIndex={0}
+      aria-expanded={!collapsed}
       title={cwd}
       onMouseDown={(event) => {
         if (!canReorder || event.button !== 0) return;
@@ -376,22 +440,35 @@ export function ProjectGroupHeader({
       onClick={onToggleCollapse}
       onKeyDown={(event) => {
         if (isImeComposing(event)) return;
+        if (event.target !== event.currentTarget) return;
         if (event.key === "Enter" || event.key === " ") {
           event.preventDefault();
           onToggleCollapse();
         }
       }}
-      className={`group/hdr flex cursor-pointer items-center justify-between gap-1 rounded-[7px] px-1.5 py-1.5 transition-colors hover:bg-hover/60 ${
+      className={`sidebar-row relative flex cursor-pointer items-center justify-between gap-1.5 rounded-[7px] px-1.5 py-1.5 outline-none transition-colors focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-blue/60 ${
         canReorder ? "select-none" : ""
       }`}
     >
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 text-left sidebar-label text-ink transition-colors">
-        {collapsed ? <IconChevronRight size={13} className="text-muted" /> : <IconChevronDown size={13} className="text-muted" />}
-        <IconFolder size={14} className="text-muted" />
-        <span className="truncate">{projectName}</span>
+      <div className="sidebar-label flex min-w-0 flex-1 items-center gap-1.5 text-left text-ink-strong transition-colors">
+        {collapsed ? <IconChevronRight size={13} className="shrink-0 text-muted" /> : <IconChevronDown size={13} className="shrink-0 text-muted" />}
+        <IconFolder size={14} className="shrink-0 text-muted" />
+        <span className="min-w-0 truncate font-semibold">{projectName}</span>
       </div>
+      {(statusSummary || count !== undefined) && (
+        <div
+          className={`flex shrink-0 items-center gap-1 pr-0.5 transition-opacity ${
+            extraActions ? "sidebar-row-meta" : ""
+          }`}
+        >
+          {statusSummary && <GroupStatusBadge summary={statusSummary} />}
+          {count !== undefined && (
+            <span className="sidebar-caption shrink-0 tabular-nums text-subtle">{count}</span>
+          )}
+        </div>
+      )}
       {extraActions && (
-        <div className="hidden shrink-0 items-center gap-0.5 group-hover/hdr:flex">
+        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-4 pr-1 transition-opacity">
           {extraActions}
         </div>
       )}
@@ -399,13 +476,16 @@ export function ProjectGroupHeader({
   );
 }
 
-const TAB_LABELS: { id: SidebarTab; label: string }[] = [
-  { id: "active", label: "进行中" },
-  { id: "archived", label: "已归档" },
-  { id: "projects", label: "项目" },
-];
+function getSidebarTabs(): { id: SidebarTab; label: string }[] {
+  return [
+    { id: "active", label: msg("会话") },
+    { id: "archived", label: msg("已归档") },
+    { id: "projects", label: msg("项目") },
+  ];
+}
 
 export function Sidebar() {
+  const lang = useUiLanguage();
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
@@ -527,8 +607,14 @@ export function Sidebar() {
   const tabValues = Object.values(tabs);
   const allEntries = useMemo(
     () => buildEntries(sessions, tabValues, workspace),
-    [sessions, tabValues, workspace],
+    [sessions, tabValues, workspace, lang],
   );
+  const entryTitle = (entry: Entry) =>
+    workspace.sessionAliases[entry.key] !== undefined
+      ? entry.title
+      : entry.title === "新会话"
+        ? msg("新会话")
+        : entry.title;
   const showHarness = new Set(allEntries.map((entry) => entry.harness)).size > 1;
   const activeCwd = activeTabId ? tabs[activeTabId]?.cwd : undefined;
   const allProjects = useMemo(() => {
@@ -562,6 +648,7 @@ export function Sidebar() {
   const harnessFilter = workspace.sidebarHarnessFilter;
   const matchesFilter = (entry: Entry) =>
     (harnessFilter === "all" || entry.harness === harnessFilter) && (!filter ||
+    entryTitle(entry).toLowerCase().includes(filter) ||
     entry.title.toLowerCase().includes(filter) ||
     entry.projectName.toLowerCase().includes(filter) ||
     entry.cwd.toLowerCase().includes(filter) ||
@@ -991,12 +1078,12 @@ export function Sidebar() {
 
   const modeLabel =
     workspace.sidebarTab === "projects"
-      ? "项目"
+      ? msg("项目")
       : workspace.sidebarTab === "archived"
-        ? "已归档"
+        ? msg("已归档")
         : workspace.sidebarView === "flat"
-          ? "平铺列表"
-          : "项目";
+          ? msg("平铺列表")
+          : msg("项目");
 
   const renderSessionList = (
     entries: Entry[],
@@ -1040,6 +1127,7 @@ export function Sidebar() {
             <SessionRow
               key={entry.key}
               entry={entry}
+              title={entryTitle(entry)}
               active={active}
               editing={editing}
               editingValue={editing ? renamingTitle : ""}
@@ -1059,7 +1147,7 @@ export function Sidebar() {
               onToggleArchive={() => toggleArchive(entry.key)}
               onRequestDelete={
                 workspace.sidebarTab === "archived" && entry.archived
-                  ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entry.title, localOnly: removesLocally(entry.harness) })
+                  ? () => setDeleteConfirm({ kind: "single", key: entry.key, title: entryTitle(entry), localOnly: removesLocally(entry.harness) })
                   : undefined
               }
               onOpenMenu={(rect, alignLeft) => handleOpenRowMenu(entry, entries, rect, alignLeft)}
@@ -1086,7 +1174,7 @@ export function Sidebar() {
               className={`shrink-0 opacity-75 transition-transform ${sliced.expanded ? "rotate-180" : ""}`}
             />
             <span>
-              {sliced.expanded ? "收起会话" : `展开其余 ${sliced.hiddenCount} 个会话`}
+              {sliced.expanded ? msg("收起会话") : msg("展开其余 {count} 个会话", { count: sliced.hiddenCount })}
             </span>
           </button>
         )}
@@ -1101,8 +1189,8 @@ export function Sidebar() {
         <button
           type="button"
           onClick={toggleSidebarCollapsed}
-          title={`收起侧边栏 (${shortcutLabel("sidebar", shortcuts)})`}
-          aria-label="收起侧边栏"
+          title={msg("收起侧边栏 ({shortcut})", { shortcut: shortcutLabel("sidebar", shortcuts) })}
+          aria-label={msg("收起侧边栏")}
           className="flex h-7 w-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
         >
           <IconSidebar size={15} />
@@ -1116,17 +1204,23 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => void startPrimaryNewChat()}
-              title={`新建会话 (${shortcutLabel("new-chat", shortcuts)})`}
-              className="sidebar-label flex h-9 min-w-0 flex-1 items-center gap-2.5 px-2.5 text-left text-ink transition-colors"
+              title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
+              className="sidebar-label flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.5 pr-1 text-left text-ink transition-colors"
             >
               <IconPlus size={15} className="shrink-0 text-muted transition-colors group-hover/new:text-ink" />
-              <span className="truncate">新建会话</span>
+              <span className="min-w-0 flex-1 truncate">{msg("新建会话")}</span>
+              <kbd
+                aria-hidden="true"
+                className="pointer-events-none shrink-0 font-mono text-ui-xs leading-none tabular-nums text-subtle select-none"
+              >
+                {shortcutLabel("new-chat", shortcuts)}
+              </kbd>
             </button>
             <button
               type="button"
               onClick={() => setNewMenuOpen((open) => !open)}
-              title="选择项目新建会话"
-              aria-label="选择项目新建会话"
+              title={msg("选择项目新建会话")}
+              aria-label={msg("选择项目新建会话")}
               className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-all hover:bg-active hover:text-ink ${
                 newMenuOpen ? "bg-active text-ink opacity-100" : "opacity-60 group-hover/new:opacity-100"
               }`}
@@ -1152,7 +1246,7 @@ export function Sidebar() {
                     >
                       <span className="flex max-w-full items-center gap-1.5 text-ui-sm text-ink">
                         {spacePaths.has(cwd) ? <IconGitBranch size={13} className="shrink-0 text-muted" /> : <IconFolder size={13} className="shrink-0 text-muted" />}
-                        <span className="truncate">{cwd === activeCwd ? "当前项目 · " : ""}{projectLabel(cwd)}</span>
+                        <span className="truncate">{cwd === activeCwd ? msg("当前项目 · {name}", { name: projectLabel(cwd) }) : projectLabel(cwd)}</span>
                       </span>
                       <span className="max-w-full truncate font-mono text-code-sm text-muted">{cwd}</span>
                     </button>
@@ -1163,8 +1257,8 @@ export function Sidebar() {
                           setNewMenuOpen(false);
                           openWorktreeDialog(cwd);
                         }}
-                        title={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
-                        aria-label={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
+                        title={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
+                        aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
                         className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:opacity-100"
                       >
                         <IconGitBranch size={13} />
@@ -1179,7 +1273,7 @@ export function Sidebar() {
                 className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
               >
                 <IconFolderPlus size={14} className="text-muted" />
-                <span>选择文件夹…</span>
+                <span>{msg("选择文件夹…")}</span>
               </button>
             </div>
           )}
@@ -1192,28 +1286,35 @@ export function Sidebar() {
           <IconSearch size={15} className="shrink-0 text-muted transition-colors group-hover/search:text-ink group-focus-within/search:text-ink" />
           <input
             data-session-search
-            title={`搜索会话 (${shortcutLabel("search", shortcuts)})`}
+            title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="搜索"
+            placeholder={msg("搜索")}
             className="sidebar-label min-w-0 flex-1 bg-transparent pl-2.5 text-ink outline-none placeholder:text-muted"
           />
-          {query && (
+          {query ? (
             <button
               type="button"
               onClick={() => setQuery("")}
-              title="清除搜索"
-              aria-label="清除搜索"
-              className="ml-1 flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted hover:bg-active hover:text-ink"
+              title={msg("清除搜索")}
+              aria-label={msg("清除搜索")}
+              className="ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
             >
               <IconX size={12} />
             </button>
+          ) : (
+            <kbd
+              aria-hidden="true"
+              className="pointer-events-none ml-1.5 shrink-0 font-mono text-ui-xs leading-none tabular-nums text-subtle select-none"
+            >
+              {shortcutLabel("search", shortcuts)}
+            </kbd>
           )}
         </div>
 
         {/* Soft 3-Segment Control */}
         <div className="seg-track mt-1 grid grid-cols-3">
-          {TAB_LABELS.map((tab) => {
+          {getSidebarTabs().map((tab) => {
             const active = workspace.sidebarTab === tab.id;
             return (
               <button
@@ -1224,7 +1325,7 @@ export function Sidebar() {
                   setRowMenu(null);
                   setViewMenuOpen(false);
                 }}
-                className={`sidebar-caption rounded-[6px] py-1 text-center transition-all ${
+                className={`sidebar-caption rounded-[6px] py-1 text-center whitespace-nowrap transition-all ${
                   active
                     ? "seg-thumb font-medium text-ink-strong"
                     : "text-muted hover:text-ink"
@@ -1246,8 +1347,8 @@ export function Sidebar() {
                 <button
                   type="button"
                   onClick={toggleAllGroups}
-                  title={anyCollapsed ? "展开全部分组" : "收起全部分组"}
-                  aria-label={anyCollapsed ? "展开全部分组" : "收起全部分组"}
+                  title={anyCollapsed ? msg("展开全部分组") : msg("收起全部分组")}
+                  aria-label={anyCollapsed ? msg("展开全部分组") : msg("收起全部分组")}
                   className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
                 >
                   {anyCollapsed ? <IconChevronsUpDown size={13.5} /> : <IconChevronsDownUp size={13.5} />}
@@ -1256,8 +1357,8 @@ export function Sidebar() {
             <button
               type="button"
               onClick={() => void handleNewProject()}
-              title="新建项目"
-              aria-label="新建项目"
+              title={msg("新建项目")}
+              aria-label={msg("新建项目")}
               className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderPlus size={14} />
@@ -1266,8 +1367,8 @@ export function Sidebar() {
                 <button
                   type="button"
                   onClick={() => setViewMenuOpen((open) => !open)}
-                  title="视图与排序"
-                  aria-label="视图与排序"
+                  title={msg("视图与排序")}
+                  aria-label={msg("视图与排序")}
                   className={`relative flex h-6 w-6 items-center justify-center rounded-[6px] transition-colors hover:bg-hover hover:text-ink ${
                     viewMenuOpen ? "bg-hover text-ink" : "text-muted"
                   }`}
@@ -1277,17 +1378,17 @@ export function Sidebar() {
                 </button>
                 {viewMenuOpen && (
                   <div className="popover-panel absolute right-0 top-full z-20 mt-1.5 max-h-[60vh] w-[176px] overflow-y-auto p-1.5">
-                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">智能体</div>
+                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("智能体")}</div>
                     {["all" as const, ...BUILTINS.map(h => h.id), ...plugins.map(p => p.id)].map((id) => (
                       <button key={id} type="button" onClick={() => { setSidebarHarnessFilter(id); setViewMenuOpen(false); }}
                         className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover">
                         {id !== "all" ? <HarnessIcon id={id} size={13.5} className="text-muted" /> : <span className="w-[13.5px]" />}
-                        <span className="min-w-0 flex-1 truncate">{id === "all" ? "全部" : harnessLabel(id)}</span>
+                        <span className="min-w-0 flex-1 truncate">{id === "all" ? msg("全部") : harnessLabel(id)}</span>
                         {harnessFilter === id && <IconCheck size={13} className="text-ink-strong" />}
                       </button>
                     ))}
                     <div className="my-1 border-t border-line" />
-                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">视图</div>
+                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("视图")}</div>
                     <button
                       type="button"
                       onClick={() => {
@@ -1297,7 +1398,7 @@ export function Sidebar() {
                       className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <IconList size={13.5} className="text-muted" />
-                      <span className="flex-1">平铺列表</span>
+                      <span className="flex-1">{msg("平铺列表")}</span>
                       {workspace.sidebarView === "flat" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
                     <button
@@ -1309,12 +1410,12 @@ export function Sidebar() {
                       className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
                       <IconLayers size={13.5} className="text-muted" />
-                      <span className="flex-1">按项目分组</span>
+                      <span className="flex-1">{msg("按项目分组")}</span>
                       {workspace.sidebarView === "grouped" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
 
                     <div className="my-1 border-t border-line" />
-                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">排序</div>
+                    <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("排序")}</div>
                     <button
                       type="button"
                       onClick={() => {
@@ -1323,7 +1424,7 @@ export function Sidebar() {
                       }}
                       className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
-                      <span className="flex-1 pl-0.5">手动排序</span>
+                      <span className="flex-1 pl-0.5">{msg("手动排序")}</span>
                       {workspace.sidebarSort === "manual" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
                     <button
@@ -1334,7 +1435,7 @@ export function Sidebar() {
                       }}
                       className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
-                      <span className="flex-1 pl-0.5">按最近活动</span>
+                      <span className="flex-1 pl-0.5">{msg("按最近活动")}</span>
                       {workspace.sidebarSort === "recent" && <IconCheck size={13} className="text-ink-strong" />}
                     </button>
 
@@ -1346,7 +1447,7 @@ export function Sidebar() {
                           onClick={toggleAllGroups}
                           className="flex w-full items-center gap-2 rounded-[7px] px-2 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                         >
-                          <span className="flex-1 pl-0.5">{anyCollapsed ? "全部展开" : "全部折叠"}</span>
+                          <span className="flex-1 pl-0.5">{anyCollapsed ? msg("全部展开") : msg("全部折叠")}</span>
                         </button>
                       </>
                     )}
@@ -1361,8 +1462,8 @@ export function Sidebar() {
       <div ref={scrollListRef} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
         {harnessFilter !== "all" && <div className="mb-1 flex items-center px-1.5">
           <span className="inline-flex items-center gap-1 rounded-full bg-active px-2 py-0.5 text-ui-xs text-muted">
-            仅显示 {harnessLabel(harnessFilter)}
-            <button type="button" aria-label="显示全部智能体" onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
+            {msg("仅显示 {name}", { name: harnessLabel(harnessFilter) })}
+            <button type="button" aria-label={msg("显示全部智能体")} onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
           </span>
         </div>}
         {workspace.sidebarTab === "projects" ? (
@@ -1373,12 +1474,12 @@ export function Sidebar() {
               className="flex items-center gap-2 rounded-[8px] px-2.5 py-1.5 text-left text-ui text-ink/90 transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderPlus size={14.5} className="shrink-0 text-muted" />
-              <span>新建项目</span>
+              <span>{msg("新建项目")}</span>
             </button>
 
             {groupedTabProjects.length === 0 ? (
               <div className="px-2 py-6 text-center text-ui-sm text-subtle">
-                {filter ? "没有匹配的项目" : "暂无项目，点击上方新建"}
+                {filter ? msg("没有匹配的项目") : msg("暂无项目，点击上方新建")}
               </div>
             ) : (
               (() => {
@@ -1438,8 +1539,8 @@ export function Sidebar() {
                             event.stopPropagation();
                             newChat(cwd);
                           }}
-                          title={`在 ${projectNameOf(cwd)} 新建会话`}
-                          aria-label={`在 ${projectNameOf(cwd)} 新建会话`}
+                          title={msg("在 {name} 新建会话", { name: projectNameOf(cwd) })}
+                          aria-label={msg("在 {name} 新建会话", { name: projectNameOf(cwd) })}
                           className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ink"
                         >
                           <IconPlus size={13} />
@@ -1451,8 +1552,8 @@ export function Sidebar() {
                               event.stopPropagation();
                               openWorktreeDialog(cwd);
                             }}
-                            title={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
-                            aria-label={`在 ${projectNameOf(cwd)} 新建 Worktree 空间`}
+                            title={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
+                            aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
                             className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ok"
                           >
                             <IconGitBranch size={12.5} />
@@ -1465,8 +1566,8 @@ export function Sidebar() {
                               event.stopPropagation();
                               removeProject(cwd);
                             }}
-                            title="从项目列表移除"
-                            aria-label="从项目列表移除"
+                            title={msg("从项目列表移除")}
+                            aria-label={msg("从项目列表移除")}
                             className="flex h-6 w-6 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-danger"
                           >
                             <IconTrash size={12.5} />
@@ -1523,12 +1624,12 @@ export function Sidebar() {
         ) : workspace.sidebarTab === "archived" ? (
           flatArchivedEntries.length === 0 ? (
             <div className="px-3 py-8 text-center text-ui-sm text-subtle">
-              {harnessFilter !== "all" ? `没有 ${harnessLabel(harnessFilter)} 的会话` : filter ? "没有匹配的归档会话" : "暂无已归档会话"}
+              {harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : filter ? msg("没有匹配的归档会话") : msg("暂无已归档会话")}
             </div>
           ) : (
             <>
               <div className="sidebar-caption mb-1.5 flex items-center justify-between gap-2 px-1.5 py-0.5 text-muted">
-                <span>共 {archivedEntries.length} 个已归档会话</span>
+                <span>{msg("共 {count} 个已归档会话", { count: archivedEntries.length })}</span>
                 {!filter && totalArchivedCount > 0 && (
                   <button
                     type="button"
@@ -1538,7 +1639,7 @@ export function Sidebar() {
                     className="inline-flex items-center gap-1 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted transition-colors hover:bg-danger-soft hover:text-danger"
                   >
                     <IconTrash size={11.5} />
-                    <span>清空已归档</span>
+                    <span>{msg("清空已归档")}</span>
                   </button>
                 )}
               </div>
@@ -1563,7 +1664,7 @@ export function Sidebar() {
                             if (el) projectGroupElsRef.current.set(group.cwd, el);
                             else projectGroupElsRef.current.delete(group.cwd);
                           }}
-                          className="mb-2.5"
+                          className="mb-3"
                         >
                           <div
                             style={{ height: Math.max(28, Math.min(dragState.height, 44)) }}
@@ -1573,6 +1674,7 @@ export function Sidebar() {
                       );
                     }
                     const collapsed = collapsedSet.has(group.cwd);
+                    const statusSummary = collapsed ? summarizeGroupStatus(group.entries) : null;
                     return (
                       <div
                         key={group.cwd}
@@ -1580,7 +1682,7 @@ export function Sidebar() {
                           if (el) projectGroupElsRef.current.set(group.cwd, el);
                           else projectGroupElsRef.current.delete(group.cwd);
                         }}
-                        className="mb-2.5"
+                        className="mb-3"
                       >
                         <div
                           ref={(el) => {
@@ -1590,16 +1692,18 @@ export function Sidebar() {
                         >
                           <ProjectGroupHeader
                             cwd={group.cwd}
-                            projectName={group.projectName}
+                            projectName={displayProjectName(group.projectName)}
                             collapsed={collapsed}
                             canReorder={canReorderArchived}
+                            count={group.entries.length}
+                            statusSummary={statusSummary}
                             onToggleCollapse={() => toggleProjectCollapsed(group.cwd)}
                             onPointerDragStart={(event, headerEl) =>
                               startProjectDrag(
                                 {
                                   scope: "archived",
                                   cwd: group.cwd,
-                                  label: group.projectName,
+                                  label: displayProjectName(group.projectName),
                                   cwds: archivedCwds,
                                 },
                                 event,
@@ -1608,7 +1712,7 @@ export function Sidebar() {
                             }
                           />
                           {!collapsed && (
-                            <div className="mt-0.5 flex flex-col gap-0.5">
+                            <div className="ml-[12px] mt-0.5 flex flex-col gap-0.5 border-l border-line-default pl-2">
                               {renderSessionList(group.entries, `archived:${group.cwd}`, { collapsible: true })}
                             </div>
                           )}
@@ -1622,7 +1726,7 @@ export function Sidebar() {
           )
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-ui-sm text-subtle">
-            {harnessFilter !== "all" ? `没有 ${harnessLabel(harnessFilter)} 的会话` : filter ? "没有匹配的会话" : "点击上方「新建会话」开始"}
+            {harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : filter ? msg("没有匹配的会话") : msg("点击上方「新建会话」开始")}
           </div>
         ) : workspace.sidebarView === "flat" ? (
           <div className="flex flex-col gap-0.5">
@@ -1631,10 +1735,10 @@ export function Sidebar() {
         ) : (
           <>
             {pinnedActiveEntries.length > 0 && (
-              <div className="mb-2.5">
+              <div className="mb-3">
                 <div className="sidebar-caption flex items-center gap-1 px-2 pb-1 text-muted">
                   <IconPin size={11.5} className="text-muted/80" />
-                  <span>置顶会话</span>
+                  <span>{msg("置顶会话")}</span>
                 </div>
                 <div className="flex flex-col gap-0.5">
                   {renderSessionList(pinnedActiveEntries, "active-pinned")}
@@ -1658,7 +1762,7 @@ export function Sidebar() {
                         if (el) projectGroupElsRef.current.set(group.cwd, el);
                         else projectGroupElsRef.current.delete(group.cwd);
                       }}
-                      className="mb-2.5"
+                      className="mb-3"
                     >
                       <div
                         style={{ height: Math.max(28, Math.min(dragState.height, 44)) }}
@@ -1668,6 +1772,8 @@ export function Sidebar() {
                   );
                 }
                 const collapsed = collapsedSet.has(group.cwd);
+                const projectEntries = collectProjectGroupEntries(group);
+                const projectStatusSummary = collapsed ? summarizeGroupStatus(projectEntries) : null;
                 return (
                   <div
                     key={group.cwd}
@@ -1675,7 +1781,7 @@ export function Sidebar() {
                       if (el) projectGroupElsRef.current.set(group.cwd, el);
                       else projectGroupElsRef.current.delete(group.cwd);
                     }}
-                    className="mb-2.5"
+                    className="mb-3"
                   >
                     <div
                       ref={(el) => {
@@ -1685,16 +1791,18 @@ export function Sidebar() {
                     >
                       <ProjectGroupHeader
                         cwd={group.cwd}
-                        projectName={group.projectName}
+                        projectName={displayProjectName(group.projectName)}
                         collapsed={collapsed}
                         canReorder={canReorderActive}
+                        count={projectEntries.length}
+                        statusSummary={projectStatusSummary}
                         onToggleCollapse={() => toggleProjectCollapsed(group.cwd)}
                         onPointerDragStart={(event, headerEl) =>
                           startProjectDrag(
                             {
                               scope: "active",
                               cwd: group.cwd,
-                              label: group.projectName,
+                              label: displayProjectName(group.projectName),
                               cwds: activeCwds,
                             },
                             event,
@@ -1710,9 +1818,9 @@ export function Sidebar() {
                                   event.stopPropagation();
                                   openWorktreeDialog(group.cwd);
                                 }}
-                                title={`在 ${group.projectName} 新建 Worktree 空间`}
-                                aria-label={`在 ${group.projectName} 新建 Worktree 空间`}
-                                className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ok"
+                                title={msg("在 {name} 新建 Worktree 空间", { name: displayProjectName(group.projectName) })}
+                                aria-label={msg("在 {name} 新建 Worktree 空间", { name: displayProjectName(group.projectName) })}
+                                className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ok"
                               >
                                 <IconGitBranch size={11.5} />
                               </button>
@@ -1723,9 +1831,9 @@ export function Sidebar() {
                                 event.stopPropagation();
                                 newChat(group.cwd);
                               }}
-                              title={`在 ${group.projectName} 新建会话`}
-                              aria-label={`在 ${group.projectName} 新建会话`}
-                              className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                              title={msg("在 {name} 新建会话", { name: displayProjectName(group.projectName) })}
+                              aria-label={msg("在 {name} 新建会话", { name: displayProjectName(group.projectName) })}
+                              className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
                             >
                               <IconPlus size={12} />
                             </button>
@@ -1733,57 +1841,67 @@ export function Sidebar() {
                         }
                       />
                       {!collapsed && (
-                        <div className="mt-0.5 flex flex-col gap-0.5">
+                        <div className="ml-[12px] mt-0.5 flex flex-col gap-0.5 border-l border-line-default pl-2">
                         {group.entries.length === 0 && group.spaces.length === 0 ? (
-                          <div className="px-6 py-1 text-ui-xs text-subtle">暂无会话</div>
+                          <div className="px-2 py-1 text-ui-xs text-subtle">{msg("暂无会话")}</div>
                         ) : (
                           <>
                             {group.spaces.length > 0 && (
-                              <div className="ml-3 mb-0.5 flex flex-col gap-0.5 border-l border-line/60 pl-2">
+                              <div className="flex flex-col gap-0.5">
                                 {group.spaces.map(({ space, group: spaceGroup }) => {
                                   const spaceCollapsed = collapsedSet.has(space.path);
+                                  const spaceStatusSummary = spaceCollapsed
+                                    ? summarizeGroupStatus(spaceGroup.entries)
+                                    : null;
                                   return (
                                     <div key={space.path}>
-                                      <div className="group/shdr flex items-center justify-between px-1 py-0.5">
+                                      <div className="sidebar-row relative flex items-center gap-1 rounded-[7px] px-1 py-1 transition-colors">
                                         <button
                                           type="button"
+                                          aria-expanded={!spaceCollapsed}
                                           onClick={() => toggleProjectCollapsed(space.path)}
-                                          className="sidebar-caption flex min-w-0 flex-1 items-center gap-1 text-left text-muted transition-colors hover:text-ink"
-                                          title={`分支 ${space.branch} · ${space.path}`}
+                                          className="sidebar-caption flex min-w-0 flex-1 items-center gap-1 text-left text-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
+                                          title={msg("分支 {branch} · {path}", { branch: space.branch, path: space.path })}
                                         >
                                           {spaceCollapsed ? (
-                                            <IconChevronRight size={11} />
+                                            <IconChevronRight size={11} className="shrink-0" />
                                           ) : (
-                                            <IconChevronDown size={11} />
+                                            <IconChevronDown size={11} className="shrink-0" />
                                           )}
-                                          <IconGitBranch size={11} className="text-muted/80" />
-                                          <span className="truncate">{space.name}</span>
+                                          <IconGitBranch size={11} className="shrink-0 text-muted/80" />
+                                          <span className="min-w-0 flex-1 truncate">{space.name}</span>
                                         </button>
-                                        <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/shdr:opacity-100">
+                                        <div className="sidebar-row-meta flex shrink-0 items-center gap-1 pr-0.5 transition-opacity">
+                                          {spaceStatusSummary && <GroupStatusBadge summary={spaceStatusSummary} />}
+                                          <span className="sidebar-caption shrink-0 tabular-nums text-subtle">
+                                            {spaceGroup.entries.length}
+                                          </span>
+                                        </div>
+                                        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-4 pr-0.5 transition-opacity">
                                           <button
                                             type="button"
                                             onClick={() => newChat(space.path)}
-                                            title={`在 ${space.name} 新建会话`}
-                                            aria-label={`在 ${space.name} 新建会话`}
-                                            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                                            title={msg("在 {name} 新建会话", { name: space.name })}
+                                            aria-label={msg("在 {name} 新建会话", { name: space.name })}
+                                            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
                                           >
                                             <IconPlus size={11} />
                                           </button>
                                           <button
                                             type="button"
                                             onClick={() => openWorktreeRemoveDialog(space)}
-                                            title={`移除 Worktree 空间 ${space.name}`}
-                                            aria-label={`移除 Worktree 空间 ${space.name}`}
-                                            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-hover hover:text-danger"
+                                            title={msg("移除 Worktree 空间 {name}", { name: space.name })}
+                                            aria-label={msg("移除 Worktree 空间 {name}", { name: space.name })}
+                                            className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-danger"
                                           >
                                             <IconTrash size={10.5} />
                                           </button>
                                         </div>
                                       </div>
                                       {!spaceCollapsed && (
-                                        <div className="flex flex-col gap-0.5">
+                                        <div className="ml-[9px] mt-0.5 flex flex-col gap-0.5 border-l border-line-default pl-1.5">
                                           {spaceGroup.entries.length === 0 ? (
-                                            <div className="px-5 py-1 text-ui-xs text-subtle">暂无会话</div>
+                                            <div className="px-2 py-1 text-ui-xs text-subtle">{msg("暂无会话")}</div>
                                           ) : (
                                             renderSessionList(spaceGroup.entries, `space:${space.path}`, { collapsible: true })
                                           )}
@@ -1825,7 +1943,7 @@ export function Sidebar() {
             className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
           >
             <IconArchive size={13.5} className="text-muted" />
-            <span>{rowMenu.entry.archived ? "取消归档" : "归档会话"}</span>
+            <span>{rowMenu.entry.archived ? msg("取消归档") : msg("归档会话")}</span>
           </button>
 
           <button
@@ -1837,7 +1955,7 @@ export function Sidebar() {
             className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
           >
             <IconPin size={13.5} className="text-muted" />
-            <span>{rowMenu.entry.pinned ? "取消置顶" : "置顶会话"}</span>
+            <span>{rowMenu.entry.pinned ? msg("取消置顶") : msg("置顶会话")}</span>
           </button>
 
           {(rowMenu.entry.archived || isAcp(rowMenu.entry.harness)) && (
@@ -1846,12 +1964,12 @@ export function Sidebar() {
               onClick={() => {
                 const target = rowMenu.entry;
                 setRowMenu(null);
-                setDeleteConfirm({ kind: "single", key: target.key, title: target.title, localOnly: removesLocally(target.harness) });
+                setDeleteConfirm({ kind: "single", key: target.key, title: entryTitle(target), localOnly: removesLocally(target.harness) });
               }}
               className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-danger transition-colors hover:bg-danger-soft"
             >
               <IconTrash size={13.5} />
-              <span>{removesLocally(rowMenu.entry.harness) ? "从 Helm 移除" : "永久删除"}</span>
+              <span>{removesLocally(rowMenu.entry.harness) ? msg("从 Helm 移除") : msg("永久删除")}</span>
             </button>
           )}
 
@@ -1859,13 +1977,13 @@ export function Sidebar() {
             type="button"
             onClick={() => {
               setRenamingKey(rowMenu.entry.key);
-              setRenamingTitle(rowMenu.entry.title);
+              setRenamingTitle(entryTitle(rowMenu.entry));
               setRowMenu(null);
             }}
             className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
           >
             <IconEdit size={13.5} className="text-muted" />
-            <span>重命名</span>
+            <span>{msg("重命名")}</span>
           </button>
 
           {rowMenu.entry.sessionId && (
@@ -1878,13 +1996,13 @@ export function Sidebar() {
                 if (!sessionId) return;
                 void navigator.clipboard
                   .writeText(sessionId)
-                  .then(() => showToast("已复制会话 ID", "info"))
-                  .catch(() => showToast("复制会话 ID 失败", "error"));
+                  .then(() => showToast(msg("已复制会话 ID"), "info"))
+                  .catch(() => showToast(msg("复制会话 ID 失败"), "error"));
               }}
               className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
             >
               <IconCopy size={13.5} className="text-muted" />
-              <span>复制会话 ID</span>
+              <span>{msg("复制会话 ID")}</span>
             </button>
           )}
 
@@ -1904,7 +2022,7 @@ export function Sidebar() {
               ) : (
                 <IconFork size={13.5} className="text-muted" />
               )}
-              <span>从此处分叉</span>
+              <span>{msg("从此处分叉")}</span>
             </button>
           )}
 
@@ -1927,7 +2045,7 @@ export function Sidebar() {
                       }}
                       className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
-                      <span className="pl-5">上移</span>
+                      <span className="pl-5">{msg("上移")}</span>
                     </button>
                   )}
                   {next && (
@@ -1939,7 +2057,7 @@ export function Sidebar() {
                       }}
                       className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
                     >
-                      <span className="pl-5">下移</span>
+                      <span className="pl-5">{msg("下移")}</span>
                     </button>
                   )}
                 </>
@@ -1959,7 +2077,7 @@ export function Sidebar() {
                 className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-danger transition-colors hover:bg-hover"
               >
                 <IconX size={13.5} />
-                <span>结束进程</span>
+                <span>{msg("结束进程")}</span>
               </button>
             </>
           )}
@@ -2009,7 +2127,7 @@ export function Sidebar() {
               {showHarness &&
                 <HarnessIcon id={dragState.entry.harness} size={11} className="text-subtle" />}
               <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
-                {dragState.entry.title}
+                {entryTitle(dragState.entry)}
               </span>
             </div>
           )}
@@ -2028,18 +2146,24 @@ export function Sidebar() {
             role="dialog"
             aria-modal="true"
             aria-label={
-              deleteConfirm.kind === "single" ? deleteConfirm.localOnly ? "从 Helm 移除" : "永久删除会话" : "清空已归档"
+              deleteConfirm.kind === "single"
+                ? deleteConfirm.localOnly ? msg("从 Helm 移除") : msg("永久删除会话")
+                : msg("清空已归档")
             }
             onMouseDown={(event) => event.stopPropagation()}
             className="popover-panel flex w-[min(400px,92vw)] flex-col gap-3 rounded-[14px] p-5"
           >
             <h3 className="text-[15px] font-semibold text-ink">
-              {deleteConfirm.kind === "single" ? deleteConfirm.localOnly ? "从 Helm 移除" : "永久删除会话？" : "清空已归档？"}
+              {deleteConfirm.kind === "single"
+                ? deleteConfirm.localOnly ? msg("从 Helm 移除") : msg("永久删除会话？")
+                : msg("清空已归档？")}
             </h3>
             <p className="text-[13px] leading-[1.6] text-muted">
               {deleteConfirm.kind === "single"
-                ? deleteConfirm.localOnly ? "原会话会保留在对应的 CLI 中。" : `确定永久删除「${deleteConfirm.title}」吗？将同时删除本地会话记录文件，此操作无法恢复。`
-                : `确定清空 ${deleteConfirm.count} 个已归档会话吗？Codex、Pi 和 OpenCode 只会从 Helm 移除，Claude 和 Antigravity 的本地记录将永久删除。`}
+                ? deleteConfirm.localOnly
+                  ? msg("原会话会保留在对应的 CLI 中。")
+                  : msg("确定永久删除「{title}」吗？将同时删除本地会话记录文件，此操作无法恢复。", { title: deleteConfirm.title })
+                : msg("确定清空 {count} 个已归档会话吗？Codex、Pi 和 OpenCode 只会从 Helm 移除，Claude 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.count })}
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button
@@ -2048,7 +2172,7 @@ export function Sidebar() {
                 onClick={() => setDeleteConfirm(null)}
                 className="rounded-[9px] border border-line bg-surface-2 px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
               >
-                取消
+                {msg("取消")}
               </button>
               <button
                 type="button"
@@ -2059,10 +2183,14 @@ export function Sidebar() {
                 {deleting ? (
                   <>
                     <span className="spinner !border-white !border-t-transparent" />
-                    <span>删除中…</span>
+                    <span>{msg("删除中…")}</span>
                   </>
                 ) : (
-                  <span>{deleteConfirm.kind === "single" ? deleteConfirm.localOnly ? "移除" : "永久删除" : "全部删除"}</span>
+                  <span>
+                    {deleteConfirm.kind === "single"
+                      ? deleteConfirm.localOnly ? msg("移除") : msg("永久删除")
+                      : msg("全部删除")}
+                  </span>
                 )}
               </button>
             </div>
@@ -2074,29 +2202,42 @@ export function Sidebar() {
       <div className="flex flex-col gap-0.5 border-t border-line px-2 py-2">
         <HarnessUpdateCard />
         <CustomProviderCompactRow />
+        <SidebarQuota />
         <div className="flex items-center justify-between gap-1">
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
-            title={`设置 (${shortcutLabel("settings", shortcuts)})`}
-            aria-label="设置"
+            title={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
+            aria-label={msg("设置")}
             className="sidebar-label flex shrink-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconSettings size={14} />
-            <span>设置</span>
+            <span>{msg("设置")}</span>
           </button>
-          <button type="button" onClick={() => setSettingsOpen(true, "harness-plugins")}
-            title={problems.length ? problems.map(p => p.name + " · " + p.message).join("\n") : "导入或管理运行环境插件"}
-            className={"sidebar-caption flex min-w-0 items-center gap-1 rounded-lg px-2 py-1.5 hover:bg-hover " + (problems.length ? "text-warn" : "text-muted")}>
-            <HarnessIcon id="plugin.settings" size={14} />
-            <span className="truncate">{problems.some(p => p.status === "incompatible") ? "插件需更新" : problems.length ? "插件异常" : "运行环境插件"}</span>
+          <button
+            type="button"
+            onClick={() => setSettingsOpen(true, "harness-plugins")}
+            title={problems.length ? problems.map(p => p.name + " · " + p.message).join("\n") : msg("导入或管理运行环境插件")}
+            aria-label={problems.length ? (problems.some(p => p.status === "incompatible") ? msg("插件需更新") : msg("插件异常")) : msg("运行环境插件")}
+            className={
+              problems.length
+                ? "sidebar-caption flex min-w-0 items-center gap-1 rounded-[8px] px-2 py-1.5 text-warn transition-colors hover:bg-hover"
+                : "flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
+            }
+          >
+            <HarnessIcon id="plugin.settings" size={14} className="shrink-0" />
+            {problems.length > 0 && (
+              <span className="truncate">
+                {problems.some(p => p.status === "incompatible") ? msg("插件需更新") : msg("插件异常")}
+              </span>
+            )}
           </button>
         </div>
       </div>
       <div
         role="separator"
         aria-orientation="vertical"
-        aria-label="调整侧边栏宽度"
+        aria-label={msg("调整侧边栏宽度")}
         onMouseDown={(event) => {
           const max = maxSidebarWidth(window.innerWidth);
           startColumnDrag(event, {

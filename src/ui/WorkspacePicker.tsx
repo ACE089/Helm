@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { IconCheck, IconChevronDown, IconFolder, IconFolderPlus } from "./Icons";
 import { isImeComposing } from "./ime";
+import { msg } from "../locale";
 
 export function projectFolderName(cwd: string): string {
   return cwd.split("/").filter(Boolean).pop() ?? cwd;
@@ -70,7 +71,7 @@ export function WorkspacePicker({
     };
   }, [open]);
 
-  const label = selectedCwd ? projectFolderName(selectedCwd) : "选择工作区";
+  const label = selectedCwd ? projectFolderName(selectedCwd) : msg("选择工作区");
 
   return (
     <div ref={rootRef} className="relative inline-flex max-w-full">
@@ -78,8 +79,8 @@ export function WorkspacePicker({
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label={selectedCwd ? `当前工作区：${label}` : "选择工作区"}
-        title={selectedCwd ?? "选择一个本地项目文件夹"}
+        aria-label={selectedCwd ? msg("当前工作区：{name}", { name: label }) : msg("选择工作区")}
+        title={selectedCwd ?? msg("选择一个本地项目文件夹")}
         onClick={() => {
           if (!open && rootRef.current) {
             setMenuMaxHeight(Math.max(120, rootRef.current.getBoundingClientRect().top - 60));
@@ -105,13 +106,13 @@ export function WorkspacePicker({
       {open && (
         <div
           role="menu"
-          aria-label="选择工作区"
+          aria-label={msg("选择工作区")}
           style={{ maxHeight: menuMaxHeight }}
           className="popover-panel absolute bottom-full left-0 z-30 mb-1.5 w-[308px] max-w-[min(340px,calc(100vw-32px))] overflow-y-auto p-1.5"
         >
           {projects.length > 0 ? (
             <>
-              <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-muted">工作区</div>
+              <div className="px-2.5 pb-1 pt-0.5 text-[11px] font-medium text-muted">{msg("工作区")}</div>
               <div className="flex max-h-[240px] flex-col gap-0.5 overflow-y-auto">
                 {projects.map((cwd) => {
                   const active = cwd === selectedCwd;
@@ -151,7 +152,7 @@ export function WorkspacePicker({
               </div>
             </>
           ) : (
-            <div className="px-2.5 py-2 text-[12px] text-muted">暂无最近项目</div>
+            <div className="px-2.5 py-2 text-[12px] text-muted">{msg("暂无最近项目")}</div>
           )}
 
           <div className="my-1 border-t border-line" />
@@ -166,7 +167,7 @@ export function WorkspacePicker({
             className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-ink transition-colors hover:bg-hover"
           >
             <IconFolderPlus size={14} className="shrink-0 text-muted" />
-            <span>选择其他文件夹…</span>
+            <span>{msg("选择其他文件夹…")}</span>
           </button>
         </div>
       )}

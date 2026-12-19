@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { FileChange } from "../bridge/types";
 import { applyWordHighlightsToHtml, computeWordDiff, type TextRange } from "../git/word-diff";
+import { msg, useUiLanguage } from "../locale";
 import { fileTag, toRows, type DiffRow } from "../provider/diff-rows";
 
 const COLLAPSE_AFTER = 14;
@@ -81,7 +82,7 @@ function Row({ row, wordRanges }: { row: DiffRow; wordRanges: TextRange[] | null
       )}
       {row.kind === "back" && (
         <span className="ml-1 my-auto shrink-0 rounded-[4px] bg-ok-soft px-1.5 py-px text-ui-xs font-medium text-ok">
-          改回
+          {msg("改回")}
         </span>
       )}
     </div>
@@ -89,8 +90,9 @@ function Row({ row, wordRanges }: { row: DiffRow; wordRanges: TextRange[] | null
 }
 
 function FileBlock({ change, direction }: { change: FileChange; direction: "apply" | "restore" }) {
+  const lang = useUiLanguage();
   const [expanded, setExpanded] = useState(false);
-  const rows = useMemo(() => toRows(change, direction), [change, direction]);
+  const rows = useMemo(() => toRows(change, direction), [change, direction, lang]);
   const wordDiffs = useMemo(() => computeRowWordDiffs(rows), [rows]);
   const tag = fileTag(change, direction);
   const visible = expanded ? rows : rows.slice(0, COLLAPSE_AFTER);
@@ -115,7 +117,7 @@ function FileBlock({ change, direction }: { change: FileChange; direction: "appl
           onClick={() => setExpanded(true)}
           className="w-full border-t border-line bg-canvas px-3 py-1.5 text-left text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
         >
-          还有 {rows.length - COLLAPSE_AFTER} 行
+          {msg("还有 {count} 行", { count: rows.length - COLLAPSE_AFTER })}
         </button>
       )}
     </div>

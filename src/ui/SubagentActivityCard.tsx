@@ -12,6 +12,7 @@ import {
 } from "../chat/subagents";
 import type { ProcessStep } from "../chat/turn-groups";
 import type { Block, Item, SubagentEntry } from "../chat/types";
+import { msg, useUiLanguage } from "../locale";
 import {
   IconAlertCircle,
   IconArrowRight,
@@ -112,7 +113,7 @@ function deriveFromSteps(
   for (const step of steps) {
     const block = step.block;
     if (block.kind === "subagent") {
-      if (!name || name === "子智能体") name = block.name;
+      if (!name || name === "子智能体" || name === msg("子智能体")) name = block.name;
       role = role ?? block.role;
       path = path ?? block.path;
       model = model ?? block.model;
@@ -145,7 +146,7 @@ function deriveFromSteps(
       }
     } else if (block.kind === "tool") {
       const input = block.input ?? {};
-      if (!name || name === "子智能体") {
+      if (!name || name === "子智能体" || name === msg("子智能体")) {
         name =
           strVal(input.name) ??
           strVal(input.Role) ??
@@ -183,7 +184,7 @@ function deriveFromSteps(
   // Only the group containing the latest event can show an inferred end to the timeline.
   const canAppendTail = !hasLifecycleSteps || !latestEvent || events.some(({ id }) => id === latestEvent.id);
   const resolvedStatus = status ?? "running";
-  const resolvedName = name?.trim() || "子智能体";
+  const resolvedName = name?.trim() || msg("子智能体");
   const terminalKind: SubagentLifecycleKind | undefined =
     resolvedStatus === "completed" || resolvedStatus === "interrupted" || resolvedStatus === "failed"
       ? resolvedStatus
@@ -231,35 +232,35 @@ function timelineRow(
     case "started":
       return {
         icon: <SubagentAvatar seed={avatarSeed} size={14} className="shrink-0" />,
-        text: `${name} 开始工作`,
+        text: msg("{name} 开始工作", { name }),
         detail: undefined,
         toneClass: "text-muted",
       };
     case "interacted":
       return {
         icon: <IconSideChat size={13} className="shrink-0 text-muted/85" />,
-        text: `已向 ${name} 发送消息`,
+        text: msg("已向 {name} 发送消息", { name }),
         detail: showSubagentSnippet ? firstLine(ev.detail, 72) : undefined,
         toneClass: "text-muted",
       };
     case "completed":
       return {
         icon: <SubagentAvatar seed={avatarSeed} size={14} className="shrink-0" />,
-        text: `${name} 已完成`,
+        text: msg("{name} 已完成", { name }),
         detail: undefined,
         toneClass: "text-muted",
       };
     case "interrupted":
       return {
         icon: <IconAlertCircle size={13} className="shrink-0 text-warn" />,
-        text: `${name} 已中断`,
+        text: msg("{name} 已中断", { name }),
         detail: undefined,
         toneClass: "text-warn",
       };
     case "failed":
       return {
         icon: <IconAlertCircle size={13} className="shrink-0 text-danger" />,
-        text: `${name} 执行失败`,
+        text: msg("{name} 执行失败", { name }),
         detail: showSubagentSnippet ? firstLine(ev.detail, 72) : undefined,
         toneClass: "text-danger",
       };
@@ -283,15 +284,16 @@ export const SubagentActivityCard = memo(function SubagentActivityCard({
   defaultOpen?: boolean;
   onInspect?: (subagentId: string) => void;
 }) {
+  const lang = useUiLanguage();
   const { name, role, path, model, effort, status, events, liveSnippet } = useMemo(
     () => deriveFromSteps(subagentId, steps, record),
-    [subagentId, steps, record],
+    [subagentId, steps, record, lang],
   );
   const isRunning = status === "running";
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const open = manualOpen ?? defaultOpen ?? (isRunning || !compact);
   const avatarSeed = subagentId || name;
-  const statusText = isRunning ? "工作中…" : subagentStatusLabel(status);
+  const statusText = isRunning ? msg("工作中…") : subagentStatusLabel(status);
   const metaTitle = [path, role, formatSubagentModelEffort(model, effort)]
     .filter(Boolean)
     .join(" · ");
@@ -340,11 +342,11 @@ export const SubagentActivityCard = memo(function SubagentActivityCard({
         <button
           type="button"
           onClick={inspect}
-          title={`在右侧查看 ${name} 的子智能体会话`}
-          aria-label={`查看 ${name} 会话`}
+          title={msg("在右侧查看 {name} 的子智能体会话", { name })}
+          aria-label={msg("查看 {name} 会话", { name })}
           className="inline-flex shrink-0 items-center gap-1 rounded-[7px] px-2 py-0.5 text-ui-xs text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/sub:opacity-100 focus-visible:opacity-100"
         >
-          <span>查看会话</span>
+          <span>{msg("查看会话")}</span>
           <IconArrowRight size={11.5} className="shrink-0" />
         </button>
       </div>

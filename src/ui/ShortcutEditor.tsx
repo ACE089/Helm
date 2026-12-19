@@ -1,3 +1,4 @@
+import { msg } from "../locale";
 import { useEffect, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { isImeComposing } from "./ime";
@@ -52,12 +53,12 @@ export function ShortcutEditor() {
       }
       const binding = bindingFromEvent(event, IS_MAC);
       if (!binding) {
-        setError({ id: recording, text: `「${SHORTCUTS.find((s) => s.id === recording)!.description}」需要 ${IS_MAC ? "⌘" : "Ctrl"} 加字母、数字、标点或方向键` });
+        setError({ id: recording, text: msg("「{description}」需要 {value} 加字母、数字、标点或方向键", { description: SHORTCUTS.find((s) => s.id === recording)!.description, value: IS_MAC ? "⌘" : "Ctrl" }) });
         return;
       }
       const check = checkBinding(recording, binding, shortcutsRef.current);
       if (!check.ok) {
-        setError({ id: recording, text: `无法设置「${SHORTCUTS.find((s) => s.id === recording)!.description}」：${check.reason}` });
+        setError({ id: recording, text: msg("无法设置「{description}」：{reason}", { description: SHORTCUTS.find((s) => s.id === recording)!.description, reason: check.reason }) });
         return;
       }
       useApp.getState().updateSettings({ shortcuts: withBinding(shortcutsRef.current, recording, binding) });
@@ -72,7 +73,7 @@ export function ShortcutEditor() {
     const binding = defaultBinding(id);
     const check = checkBinding(id, binding, shortcutsRef.current);
     if (!check.ok) {
-      setError({ id, text: `无法恢复「${SHORTCUTS.find((s) => s.id === id)!.description}」的默认值：${check.reason}` });
+      setError({ id, text: msg("无法恢复「{description}」的默认值：{reason}", { description: SHORTCUTS.find((s) => s.id === id)!.description, reason: check.reason }) });
       return;
     }
     setError(null);
@@ -93,8 +94,8 @@ export function ShortcutEditor() {
                   <button
                     type="button"
                     onClick={() => resetOne(shortcut.id)}
-                    title="恢复默认"
-                    aria-label={`恢复「${shortcut.description}」默认快捷键`}
+                    title={msg("恢复默认")}
+                    aria-label={msg("恢复「{description}」默认快捷键", { description: shortcut.description })}
                     className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                   >
                     <IconUndo size={13} />
@@ -111,13 +112,13 @@ export function ShortcutEditor() {
                     buttonRefs.current[shortcut.id]?.focus();
                   }}
                   onBlur={() => setRecording((current) => (current === shortcut.id ? null : current))}
-                  title={isRecording ? "按 Esc 取消" : "点击修改快捷键"}
-                  aria-label={`${shortcut.description}：${shortcutParts(shortcut.id, shortcuts).join(" ")}，点击修改快捷键`}
+                  title={isRecording ? msg("按 Esc 取消") : msg("点击修改快捷键")}
+                  aria-label={msg("{description}：{value}，点击修改快捷键", { description: shortcut.description, value: shortcutParts(shortcut.id, shortcuts).join(" ") })}
                   className="-mr-0.5 inline-flex items-center gap-1 rounded-md p-0.5 outline-none transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:ring-1 focus-visible:ring-line-strong"
                 >
                   {isRecording ? (
                     <span className="inline-flex h-6 items-center rounded-md border border-blue bg-canvas px-2 text-[12px] text-blue">
-                      请按组合键
+                      {msg("请按组合键")}
                     </span>
                   ) : (
                     shortcutParts(shortcut.id, shortcuts).map((part, index) => (

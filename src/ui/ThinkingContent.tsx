@@ -1,6 +1,8 @@
+import { localizeBackendMessage } from "../bridge/localize";
 import { createContext, memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import type { Block } from "../chat/types";
+import { msg, useUiLanguage } from "../locale";
 import { translationTarget } from "../translation/config";
 import {
   peekCachedTranslation,
@@ -14,14 +16,15 @@ export const TranslationVisible = createContext(true);
 const TRANSLATING_INDICATOR_DELAY_MS = 220;
 
 function compactErrorLabel(message: string): string {
-  if (message.includes("频繁")) return "请求过于频繁";
-  if (message.includes("超时")) return "翻译超时";
-  if (message.includes("无法连接") || message.includes("网络")) return "网络连接失败";
-  if (message.includes("ClaudeGuard") || message.includes("闸门")) return "代理未就绪";
-  if (message.includes("暂不支持")) return "暂不支持此语言";
-  if (message.includes("无法识别")) return "无法识别语言";
-  if (message.includes("语言资源")) return "语言资源未就绪";
-  if (message.includes("拒绝")) return "服务拒绝请求";
+  if (message.includes("频繁")) return msg("请求过于频繁");
+  if (message.includes("超时")) return msg("翻译超时");
+  if (message.includes("无法连接") || message.includes("网络")) return msg("网络连接失败");
+  if (message.includes("ClaudeGuard") || message.includes("闸门")) return msg("代理未就绪");
+  if (message.includes("暂不支持")) return msg("暂不支持此语言");
+  if (message.includes("无法识别")) return msg("无法识别语言");
+  if (message.includes("语言资源")) return msg("语言资源未就绪");
+  if (message.includes("拒绝")) return msg("服务拒绝请求");
+  message = localizeBackendMessage(message);
   if (message.length > 16) return message.slice(0, 15) + "…";
   return message;
 }
@@ -34,13 +37,14 @@ export const ThinkingContent = memo(function ThinkingContent({
   variant?: "main" | "embedded" | "side";
   allowTranslation?: boolean;
 }) {
+  const lang = useUiLanguage();
   const visible = useContext(TranslationVisible);
   const settings = useApp(state => state.settings.translation);
   const profile = useApp(state => settings.provider === "custom"
     ? state.provider?.profiles.find(p => p.id === settings.profileId) : undefined);
   const hidden = useApp(state => state.tasksOpen || state.settingsOpen || state.switchingGuard);
   const active = visible && allowTranslation && !hidden && !!block.text;
-  const rawTarget = useMemo(() => active ? translationTarget(settings, profile) : null, [active, settings, profile]);
+  const rawTarget = useMemo(() => active ? translationTarget(settings, profile) : null, [active, settings, profile, lang]);
   const targetKey = rawTarget ? targetCacheKey(rawTarget) : "";
   const targetRef = useRef(rawTarget);
   targetRef.current = rawTarget;
@@ -122,49 +126,49 @@ export const ThinkingContent = memo(function ThinkingContent({
         <div className="flex w-full items-center justify-end gap-1.5 pb-0.5">
           {downloading ? (
             <>
-              <span className="status-shimmer select-none text-ui-xs">语言包下载中…</span>
+              <span className="status-shimmer select-none text-ui-xs">{msg("语言包下载中…")}</span>
               <button
                 type="button"
                 className={action}
-                title="系统正在后台下载 Apple 翻译语言包，完成后会自动开始翻译；点击可查看系统下载进度"
+                title={msg("系统正在后台下载 Apple 翻译语言包，完成后会自动开始翻译；点击可查看系统下载进度")}
                 onClick={() => setRetryState(prev => ({ count: prev.count + 1, prompt: true }))}
               >
-                查看进度
+                {msg("查看进度")}
               </button>
             </>
           ) : error ? (
             <>
-              <span className="select-none text-ui-xs text-muted/80" title={error}>
-                {translated ? `部分未译 · ${compactErrorLabel(error)}` : compactErrorLabel(error)}
+              <span className="select-none text-ui-xs text-muted/80" title={localizeBackendMessage(error)}>
+                {translated ? msg("部分未译 · {error}", { error: compactErrorLabel(error) }) : compactErrorLabel(error)}
               </span>
               <button
                 type="button"
                 className={action}
-                title={error}
+                title={localizeBackendMessage(error)}
                 onClick={() => setRetryState(prev => ({
                   count: prev.count + 1,
                   prompt: rawTarget?.provider === "apple",
                 }))}
               >
-                重试
+                {msg("重试")}
               </button>
               {translated && (
                 <button type="button" className={action} onClick={() => setOriginal(value => !value)}>
-                  {original ? "查看译文" : "查看原文"}
+                  {original ? msg("查看译文") : msg("查看原文")}
                 </button>
               )}
             </>
           ) : translated ? (
             <>
               {showTranslating && !original && (
-                <span className="status-shimmer select-none text-ui-xs">翻译中…</span>
+                <span className="status-shimmer select-none text-ui-xs">{msg("翻译中…")}</span>
               )}
               <button type="button" className={action} onClick={() => setOriginal(value => !value)}>
-                {original ? "查看译文" : "查看原文"}
+                {original ? msg("查看译文") : msg("查看原文")}
               </button>
             </>
           ) : showTranslating ? (
-            <span className="status-shimmer select-none text-ui-xs">翻译中…</span>
+            <span className="status-shimmer select-none text-ui-xs">{msg("翻译中…")}</span>
           ) : null}
         </div>
       )}
@@ -176,7 +180,7 @@ export const ThinkingContent = memo(function ThinkingContent({
         }}
         className={`w-full min-w-0 select-text whitespace-pre-wrap [overflow-wrap:anywhere] text-muted transition-opacity duration-200 ease-out ${pendingFirstTranslation ? "opacity-75" : "opacity-100"} ${style} ${caret && !block.done ? "streaming-caret" : ""}`}
       >
-        {text || "（无可见思考内容）"}
+        {text || msg("（无可见思考内容）")}
       </div>
     </>
   );

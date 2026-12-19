@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RepoSummary, GitBranchInfo, GitCreatePlan } from "../bridge/types";
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import {
   createSelectedBranches,
   formatGitError,
@@ -56,6 +57,7 @@ export function GitBranchMenu({
   onRequestMerge,
   onRequestCreate,
 }: GitBranchMenuProps) {
+  const uiLanguage = useUiLanguage();
   const { showToast } = useApp.getState();
   const [info, setInfo] = useState<GitBranchInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -91,21 +93,21 @@ export function GitBranchMenu({
       out.push({
         key: ref,
         label: name,
-        group: "本地分支",
+        group: msg("本地分支"),
         tick: name === info.currentBranch,
         disabled: info.occupied.includes(ref),
         trailing: info.occupied.includes(ref)
-          ? "其他工作树"
+          ? msg("其他工作树")
           : name === info.currentBranch
-            ? "当前"
+            ? msg("当前")
             : undefined,
       });
     }
     for (const ref of info.remoteBranches) {
-      out.push({ key: ref, label: displayRef(ref), group: "远程分支" });
+      out.push({ key: ref, label: displayRef(ref), group: msg("远程分支") });
     }
     return out;
-  }, [info]);
+  }, [info, uiLanguage]);
 
   const filtered = useRefFilter(options, query);
   const trimmed = query.trim();
@@ -130,12 +132,12 @@ export function GitBranchMenu({
         await bridge.gitSwitchBranch(cwd, repo.relPath, option.key);
         onSwitched();
       } catch (err) {
-        showToast(`切换分支失败：${formatGitError(err)}`, "error");
+        showToast(msg("切换分支失败：{error}", { error: formatGitError(err) }), "error");
         setSwitching(false);
         setConfirmKey(null);
       }
     },
-    [switching, aiBusy, confirmKey, cwd, repo.relPath, onSwitched, onClose, showToast],
+    [switching, aiBusy, confirmKey, cwd, repo.relPath, onSwitched, onClose, showToast, uiLanguage],
   );
 
   const { activeIndex, setActiveIndex, onKeyDown } = useOptionKeys(filtered, doSwitch, {
@@ -146,7 +148,7 @@ export function GitBranchMenu({
   const infoError = info?.error ?? error;
 
   return (
-    <AnchoredMenu anchor={anchor} width={312} onClose={onClose} ariaLabel={`${repo.name} 分支`}>
+    <AnchoredMenu anchor={anchor} width={312} onClose={onClose} ariaLabel={msg("{name} 分支", { name: repo.name })}>
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2">
         <span className="min-w-0 truncate text-ui-xs font-medium text-muted">
           {repo.name} · {info?.currentBranch ?? "…"}
@@ -158,15 +160,15 @@ export function GitBranchMenu({
             setFetching(true);
             try {
               const res = await bridge.gitSync(cwd, repo.relPath, "fetch");
-              if (!res.ok) showToast(res.output || "Fetch 失败", "error");
+              if (!res.ok) showToast(res.output || msg("Fetch 失败"), "error");
             } catch (err) {
-              showToast(`Fetch 失败：${formatGitError(err)}`, "error");
+              showToast(msg("Fetch 失败：{error}", { error: formatGitError(err) }), "error");
             }
             await load();
             setFetching(false);
           }}
-          title="获取远程更新 (git fetch)"
-          aria-label="获取远程更新"
+          title={msg("获取远程更新 (git fetch)")}
+          aria-label={msg("获取远程更新")}
           className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
         >
           <IconRefresh size={11} className={fetching ? "animate-spin" : ""} />
@@ -177,7 +179,7 @@ export function GitBranchMenu({
         value={query}
         onChange={setQuery}
         onKeyDown={onKeyDown}
-        placeholder="搜索或输入新分支名…"
+        placeholder={msg("搜索或输入新分支名…")}
       />
 
       {infoError ? (
@@ -187,7 +189,7 @@ export function GitBranchMenu({
       ) : !info ? (
         <div className="flex items-center justify-center gap-2 py-6 text-ui-xs text-muted">
           <span className="spinner !h-3 !w-3" />
-          <span>正在读取分支…</span>
+          <span>{msg("正在读取分支…")}</span>
         </div>
       ) : (
         <RefOptionList
@@ -195,21 +197,21 @@ export function GitBranchMenu({
           activeIndex={activeIndex}
           onHover={setActiveIndex}
           onPick={(option) => void doSwitch(option)}
-          emptyHint="没有匹配的分支"
+          emptyHint={msg("没有匹配的分支")}
         />
       )}
 
       {switching && (
         <div className="mx-2 mb-2 flex items-center gap-2 rounded-md bg-hover px-2.5 py-1.5 text-ui-xs text-muted">
           <span className="spinner !h-3 !w-3" />
-          <span>正在切换分支…</span>
+          <span>{msg("正在切换分支…")}</span>
         </div>
       )}
 
       {confirmKey && !switching && (
         <div className="mx-2 mb-2 flex items-center gap-2 rounded-md bg-warn-soft px-2.5 py-1.5 text-ui-xs text-warn">
           <span className="min-w-0 flex-1">
-            当前工作区有 AI 会话正在运行，再次点击确认切换
+            {msg("当前工作区有 AI 会话正在运行，再次点击确认切换")}
           </span>
         </div>
       )}
@@ -225,7 +227,7 @@ export function GitBranchMenu({
             <span className="git-menu-tick">
               <IconGitGraph size={12} className="text-muted" />
             </span>
-            <span className="git-menu-label">合并其他分支到当前分支…</span>
+            <span className="git-menu-label">{msg("合并其他分支到当前分支…")}</span>
           </button>
         )}
         <button
@@ -238,7 +240,7 @@ export function GitBranchMenu({
             <IconGitBranchPlus size={12} className="text-muted" />
           </span>
           <span className="git-menu-label">
-            {trimmed && !exactLocal ? `新建分支 "${trimmed}"` : "新建分支…"}
+            {trimmed && !exactLocal ? msg("新建分支 \"{name}\"", { name: trimmed }) : msg("新建分支…")}
           </span>
         </button>
       </div>
@@ -283,6 +285,7 @@ export function GitCreateBranchDialog({
   onClose,
   onChanged,
 }: GitCreateBranchDialogProps) {
+  const uiLanguage = useUiLanguage();
   const { showToast } = useApp.getState();
   const [repoList] = useState(() => repos);
   const multi = repoList.length > 1;
@@ -386,7 +389,7 @@ export function GitCreateBranchDialog({
         (ref) => ref === target || ref.startsWith(`${target}/`) || target.startsWith(`${ref}/`),
       )
     ) {
-      return "同名分支已存在";
+      return msg("同名分支已存在");
     }
     return null;
   };
@@ -397,7 +400,7 @@ export function GitCreateBranchDialog({
     const base = effectiveBase(row);
     if (!info || base === HEAD) return null;
     if (!info.localBranches.includes(base) && !info.remoteBranches.includes(base)) {
-      return "基线不存在";
+      return msg("基线不存在");
     }
     return null;
   };
@@ -413,7 +416,7 @@ export function GitCreateBranchDialog({
     rowCollision(row) ??
     rowBaseMissing(row) ??
     rowLoadError(row) ??
-    (row.state === "error" ? row.message ?? "创建失败" : null);
+    (row.state === "error" ? row.message ?? msg("创建失败") : null);
 
   const report = useCallback((relPath: string, state: BranchRowState, message?: string) => {
     setRows((prev) => prev.map((row) => (row.relPath === relPath ? { ...row, state, message } : row)));
@@ -444,7 +447,7 @@ export function GitCreateBranchDialog({
     onChanged();
     if (ok) {
       onClose();
-      showToast(`已创建分支 ${trimmedName}`, "info");
+      showToast(msg("已创建分支 {name}", { name: trimmedName }), "info");
     }
   };
 
@@ -466,10 +469,10 @@ export function GitCreateBranchDialog({
   const baseLabel = (ref: string, ownBranch?: string) => {
     if (ref === HEAD) {
       return multi
-        ? "各仓库当前分支"
+        ? msg("各仓库当前分支")
         : ownBranch
-          ? `当前分支 · ${ownBranch}`
-          : "当前分支";
+          ? msg("当前分支 · {branch}", { branch: ownBranch })
+          : msg("当前分支");
     }
     return displayRef(ref);
   };
@@ -478,8 +481,10 @@ export function GitCreateBranchDialog({
     const out: RefOption[] = [
       {
         key: HEAD,
-        label: multi ? "各仓库当前分支" : `当前分支 · ${rows[0]?.currentBranch ?? "…"}`,
-        group: "默认",
+        label: multi
+          ? msg("各仓库当前分支")
+          : msg("当前分支 · {branch}", { branch: rows[0]?.currentBranch ?? "…" }),
+        group: msg("默认"),
         tick: unifiedBase === HEAD,
       },
     ];
@@ -488,13 +493,13 @@ export function GitCreateBranchDialog({
         key: ref,
         label: displayRef(ref),
         group: ref.startsWith("refs/heads/")
-          ? "本地分支"
-          : "远程分支",
+          ? msg("本地分支")
+          : msg("远程分支"),
         tick: unifiedBase === ref,
       });
     }
     return out;
-  }, [allRefs, multi, rows, unifiedBase]);
+  }, [allRefs, multi, rows, unifiedBase, uiLanguage]);
 
   const rowOptions = useCallback(
     (row: RepoRow): RefOption[] => {
@@ -502,26 +507,26 @@ export function GitCreateBranchDialog({
       const out: RefOption[] = [
         {
           key: INHERIT,
-          label: `跟随统一基线（${baseLabel(unifiedBase, row.currentBranch)}）`,
-          group: "默认",
+          label: msg("跟随统一基线（{base}）", { base: baseLabel(unifiedBase, row.currentBranch) }),
+          group: msg("默认"),
           tick: row.baseRef === null,
         },
         {
           key: HEAD,
-          label: `当前分支 · ${row.currentBranch}`,
-          group: "默认",
+          label: msg("当前分支 · {branch}", { branch: row.currentBranch }),
+          group: msg("默认"),
           tick: row.baseRef === HEAD,
         },
       ];
       for (const ref of info?.localBranches ?? []) {
-        out.push({ key: ref, label: displayRef(ref), group: "本地分支", tick: row.baseRef === ref });
+        out.push({ key: ref, label: displayRef(ref), group: msg("本地分支"), tick: row.baseRef === ref });
       }
       for (const ref of info?.remoteBranches ?? []) {
-        out.push({ key: ref, label: displayRef(ref), group: "远程分支", tick: row.baseRef === ref });
+        out.push({ key: ref, label: displayRef(ref), group: msg("远程分支"), tick: row.baseRef === ref });
       }
       return out;
     },
-    [infos, unifiedBase],
+    [infos, unifiedBase, uiLanguage],
   );
 
   const pickerRowData =
@@ -541,7 +546,7 @@ export function GitCreateBranchDialog({
 
   return (
     <GitModal
-      title="新建分支"
+      title={msg("新建分支")}
       icon={<IconGitBranchPlus size={17} className="text-muted" />}
       width={multi ? 520 : 410}
       busy={running}
@@ -556,7 +561,7 @@ export function GitCreateBranchDialog({
                 disabled={running}
                 onClick={onClose}
               >
-                完成
+                {msg("完成")}
               </button>
               <button
                 type="button"
@@ -568,7 +573,7 @@ export function GitCreateBranchDialog({
                 }
                 onClick={() => void runCreate()}
               >
-                {running ? "创建中…" : "仅重试失败项"}
+                {running ? msg("创建中…") : msg("仅重试失败项")}
               </button>
             </>
           ) : (
@@ -579,7 +584,7 @@ export function GitCreateBranchDialog({
                 disabled={running}
                 onClick={onClose}
               >
-                取消
+                {msg("取消")}
               </button>
               <button
                 type="button"
@@ -587,7 +592,11 @@ export function GitCreateBranchDialog({
                 disabled={running || anyInvalid}
                 onClick={() => void runCreate()}
               >
-                {running ? "创建中…" : `创建分支${multi ? ` · ${selectedCount}` : ""}`}
+                {running
+                  ? msg("创建中…")
+                  : multi
+                    ? msg("创建分支 · {count}", { count: selectedCount })
+                    : msg("创建分支")}
               </button>
             </>
           )}
@@ -596,7 +605,7 @@ export function GitCreateBranchDialog({
     >
       <div>
         <label className="git-field-label" htmlFor="git-new-branch-name">
-          分支名
+          {msg("分支名")}
         </label>
         <input
           id="git-new-branch-name"
@@ -620,7 +629,7 @@ export function GitCreateBranchDialog({
 
       <div>
         <label className="git-field-label" htmlFor="git-unified-base">
-          基线分支
+          {msg("基线分支")}
         </label>
         <button
           id="git-unified-base"
@@ -643,17 +652,17 @@ export function GitCreateBranchDialog({
       {multi && (
         <div>
           <div className="mb-1.5 flex items-center justify-between gap-2">
-            <span className="git-field-label !mb-0">仓库</span>
+            <span className="git-field-label !mb-0">{msg("仓库")}</span>
             <div className="flex items-center gap-2">
               <span className="text-ui-xs text-muted">
-                已选 {selectedCount}/{rows.length}
+                {msg("已选 {selected}/{total}", { selected: selectedCount, total: rows.length })}
               </span>
               {rows.length > 6 && (
                 <div className="git-menu-search !m-0 !h-7 w-40">
                   <IconSearch size={11} className="shrink-0 text-subtle" />
                   <input
                     value={repoFilter}
-                    placeholder="筛选仓库…"
+                    placeholder={msg("筛选仓库…")}
                     onChange={(event) => setRepoFilter(event.target.value)}
                   />
                 </div>
@@ -672,7 +681,7 @@ export function GitCreateBranchDialog({
                   )
                 }
               >
-                全选
+                {msg("全选")}
               </button>
               <button
                 type="button"
@@ -688,7 +697,7 @@ export function GitCreateBranchDialog({
                   )
                 }
               >
-                清空
+                {msg("清空")}
               </button>
             </div>
           </div>
@@ -713,7 +722,7 @@ export function GitCreateBranchDialog({
                       type="checkbox"
                       checked={row.checked}
                       disabled={locked}
-                      aria-label={`选择 ${row.name}`}
+                      aria-label={msg("选择 {name}", { name: row.name })}
                       onChange={(event) =>
                         setRows((prev) =>
                           prev.map((r) =>
@@ -730,13 +739,13 @@ export function GitCreateBranchDialog({
                         )}
                       </span>
                       <span className="block truncate font-mono text-ui-xs text-subtle" title={row.currentBranch}>
-                        当前 {row.currentBranch}
+                        {msg("当前 {branch}", { branch: row.currentBranch })}
                       </span>
                     </span>
                   </label>
 
                   {loading && (
-                    <span className="shrink-0 text-ui-xs text-muted">正在读取分支…</span>
+                    <span className="shrink-0 text-ui-xs text-muted">{msg("正在读取分支…")}</span>
                   )}
                   {error && (
                     <span
@@ -757,8 +766,8 @@ export function GitCreateBranchDialog({
                           anchor: event.currentTarget.getBoundingClientRect(),
                         })
                       }
-                      title={`基线：${baseLabel(base, row.currentBranch)}`}
-                      aria-label={`${row.name} 基线分支`}
+                      title={msg("基线：{base}", { base: baseLabel(base, row.currentBranch) })}
+                      aria-label={msg("{name} 基线分支", { name: row.name })}
                       className="git-repo-base"
                     >
                       {baseIsRemote ? (
@@ -790,7 +799,7 @@ export function GitCreateBranchDialog({
       {!multi && rows[0] && rowLoading(rows[0]) && (
         <div className="flex items-center gap-2 text-ui-xs text-muted">
           <span className="spinner !h-3 !w-3" />
-          <span>正在读取分支…</span>
+          <span>{msg("正在读取分支…")}</span>
         </div>
       )}
 
@@ -807,13 +816,13 @@ export function GitCreateBranchDialog({
           disabled={locked}
           onChange={(event) => setCheckout(event.target.checked)}
         />
-        创建后切换到新分支
+        {msg("创建后切换到新分支")}
       </label>
 
       {aiBusy && checkout && (
         <div className="git-note git-note-warn">
           <IconAlertTriangle size={13} className="mt-px shrink-0" />
-          <span>当前工作区有 AI 会话正在运行，切换分支可能影响进行中的任务。</span>
+          <span>{msg("当前工作区有 AI 会话正在运行，切换分支可能影响进行中的任务。")}</span>
         </div>
       )}
 
@@ -822,7 +831,7 @@ export function GitCreateBranchDialog({
           anchor={picker.anchor}
           width={300}
           onClose={() => setPicker(null)}
-          ariaLabel={pickerRowData ? `${pickerRowData.name} 基线分支` : "统一基线分支"}
+          ariaLabel={pickerRowData ? msg("{name} 基线分支", { name: pickerRowData.name }) : msg("统一基线分支")}
         >
           <BasePickerList
             options={pickerOptions}
@@ -869,7 +878,7 @@ function BasePickerList({
         value={query}
         onChange={setQuery}
         onKeyDown={keys.onKeyDown}
-        placeholder="搜索基线…"
+        placeholder={msg("搜索基线…")}
       />
       <RefOptionList
         options={filtered}

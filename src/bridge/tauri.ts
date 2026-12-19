@@ -1,7 +1,8 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as invokeNative } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
+import { localizeBackendError, localizeBackendMessage } from "./localize";
 import type {
   AuthStatus,
   Bridge,
@@ -24,11 +25,14 @@ import type {
   GuardStatus,
   HarnessChangelog,
   HarnessUpdateCheck,
+  HarnessUpdateProgress,
   HarnessUpdateResult,
+  HarnessUsage,
   ImagePayload,
   LoadedSession,
   LoadedSubagentSession,
   PermissionDecision,
+  PluginInfo,
   ProjectFileImage,
   ProviderPreview,
   ProviderProfileInput,
@@ -60,13 +64,47 @@ import type {
   WorkspaceTreeCapture,
 } from "./types";
 
+function invoke<T>(command: string, args?: Parameters<typeof invokeNative>[1]): Promise<T> {
+  return invokeNative<T>(command, args).catch(error => {
+    throw localizeBackendError(error);
+  });
+}
+
+function nullableMessage(message: string | null): string | null {
+  return message === null ? null : localizeBackendMessage(message);
+}
+
+function localizeWithError<T extends { error: string | null }>(row: T): T {
+  return { ...row, error: nullableMessage(row.error) };
+}
+
+function localizeWithWarnings<T extends { warnings: string[] }>(result: T): T {
+  return { ...result, warnings: result.warnings.map(warning => localizeBackendMessage(warning)) };
+}
+
+function localizeGuardStatus(status: GuardStatus): GuardStatus {
+  return { ...status, reason: nullableMessage(status.reason) };
+}
+
+function localizeSessionEvent(payload: SessionEventPayload): SessionEventPayload {
+  const { event } = payload;
+  if (event.kind === "control_error") {
+    return { ...payload, event: { ...event, error: localizeBackendMessage(event.error) } };
+  }
+  if (event.kind === "acp_error") {
+    return { ...payload, event: { ...event, message: localizeBackendMessage(event.message) } };
+  }
+  return payload;
+}
+
 export function createTauriBridge(): Bridge {
   return {
     routerWorkspaceDefault: () => invoke("router_workspace_default"),
     routerWorkspaceSetup: (args) => invoke("router_workspace_setup", args),
     routerWorkspaceValidate: (path, protectedPaths) => invoke("router_workspace_validate", {path, protectedPaths}),
-    routerMemory: (args) => invoke("router_memory", args),
-    routerSearchHistory: (query, sessions, recent) => invoke("router_search_history", {query, sessions, recent}),
+    // The Router also returns these errors to its agent as tool results.
+    routerMemory: (args) => invokeNative("router_memory", args),
+    routerSearchHistory: (query, sessions, recent) => invokeNative("router_search_history", {query, sessions, recent}),
     onRouterCall: (handler) => listen<RouterCall>("router-call", ({payload}) => handler(payload)),
     routerReply: (tabId, requestId, result, isError) => invoke("router_reply", {tabId, requestId, result, isError}),
     async openTerminal(cwd, cols, rows) {
@@ -81,7 +119,8 @@ export function createTauriBridge(): Bridge {
         close: () => invoke<void>("terminal_close", { id }),
       };
     },
-    pluginManage: (request) => invoke("plugin_manage", { ...request }),
+    pluginManage: (request) => invoke<PluginInfo[]>("plugin_manage", { ...request }).then(rows =>
+      rows.map(row => row.mascotError ? { ...row, mascotError: localizeBackendMessage(row.mascotError) } : row)),
     harnessStatus: (harness) => invoke("harness_status", { harness }),
     acpStart: (args) => invoke("acp_start", { ...args }),
     acpPrompt: (tabId, text, images, routerMode) => invoke("acp_prompt", { tabId, text, images, routerMode }),
@@ -99,23 +138,33 @@ export function createTauriBridge(): Bridge {
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),
     harnessModels: (harness) => invoke("harness_models", { harness }),
-    harnessUsage: (harness) => invoke("harness_usage", { harness }),
+    async harnessUsage(harness) {
+      const result = await invoke<HarnessUsage>("harness_usage", { harness });
+      if (harness !== "claude") return result;
+      return { groups: result.groups.map(group => ({
+        ...group,
+        name: localizeBackendMessage(group.name),
+        buckets: group.buckets.map(bucket => ({ ...bucket, name: localizeBackendMessage(bucket.name) })),
+      })) };
+    },
     usageHistory: () => invoke("usage_history"),
     usagePricingCatalog: (force) => invoke("usage_pricing_catalog", { force: force ?? false }),
     pluginUsageHistory: (id) => invoke("plugin_usage_history", { id }),
     harnessCheckUpdates: (harnesses) =>
-      invoke<HarnessUpdateCheck[]>("harness_check_updates", { harnesses: harnesses ?? null }),
+      invoke<HarnessUpdateCheck[]>("harness_check_updates", { harnesses: harnesses ?? null })
+        .then(rows => rows.map(localizeWithError)),
     harnessRunUpdate: (harness, options) =>
       invoke<HarnessUpdateResult>("harness_run_update", {
         harness,
         targetVersion: options?.targetVersion ?? null,
         bypassGuard: options?.bypassGuard ?? false,
         noTimeout: options?.noTimeout ?? false,
-      }),
+      }).then(result => ({ ...result, message: nullableMessage(result.message) })),
     onHarnessUpdateProgress: (handler) =>
-      listen("harness-update-progress", ({ payload }) => handler(payload as import("./types").HarnessUpdateProgress)),
+      listen<HarnessUpdateProgress>("harness-update-progress", ({ payload }) =>
+        handler({ ...payload, detail: localizeBackendMessage(payload.detail) })),
     harnessChangelog: (harness, targetVersion) =>
-      invoke<HarnessChangelog>("harness_changelog", { harness, targetVersion: targetVersion ?? null }),
+      invoke<HarnessChangelog>("harness_changelog", { harness, targetVersion: targetVersion ?? null }).then(localizeWithError),
     acpDeleteSessions: (harness, sessionIds) => invoke("acp_delete_sessions", { harness, sessionIds }),
     listSubagents: (harness, sessionId, cwd, tabId) =>
       invoke<SubagentSummary[]>("list_subagents", { harness, sessionId, cwd, tabId: tabId ?? null }),
@@ -131,7 +180,7 @@ export function createTauriBridge(): Bridge {
     initClaudeMode: (existingInstall) => invoke("init_claude_mode", { existingInstall }),
     setClaudeGuardEnabled: (enabled) => invoke("set_claude_guard_enabled", { enabled }),
     localClaudeBin: () => invoke("local_claude_bin"),
-    guardStatus: () => invoke<GuardStatus>("guard_status"),
+    guardStatus: () => invoke<GuardStatus>("guard_status").then(localizeGuardStatus),
     openGuardApp: () => invoke("open_guard_app"),
     claudeLoginTerminal: (cwd) => invoke("claude_login_terminal", { cwd }),
     cliAuthStatus: (cwd) => invoke<AuthStatus>("cli_auth_status", { cwd }),
@@ -210,17 +259,27 @@ export function createTauriBridge(): Bridge {
       if (Array.isArray(picked)) return picked;
       return typeof picked === "string" ? [picked] : [];
     },
-    translationCapabilities: () => invoke("translation_capabilities"),
-    translateThinking: (request) => invoke("translate_thinking", { request }),
+    async translationCapabilities() {
+      const capabilities = await invoke<Awaited<ReturnType<Bridge["translationCapabilities"]>>>("translation_capabilities");
+      return capabilities.appleReason
+        ? { ...capabilities, appleReason: localizeBackendMessage(capabilities.appleReason) }
+        : capabilities;
+    },
+    // The compact translation error indicator uses the original wording.
+    translateThinking: (request) => invokeNative("translate_thinking", { request }),
     cancelTranslation: (requestId) => invoke("cancel_translation", { requestId }),
     providerState: () => invoke<ProviderState>("provider_state"),
     providerSaveProfile: (input: ProviderProfileInput) => invoke<ProviderState>("provider_save_profile", { input }),
     providerDeleteProfile: (id: string) => invoke<ProviderState>("provider_delete_profile", { id }),
-    providerPreview: (profileId: string | null) => invoke<ProviderPreview>("provider_preview", { profileId }),
-    providerApply: (profileId: string) => invoke<ProviderResult>("provider_apply", { profileId }),
-    providerRestore: () => invoke<ProviderResult>("provider_restore"),
+    providerPreview: (profileId: string | null) => invoke<ProviderPreview>("provider_preview", { profileId }).then(result => ({
+      ...localizeWithWarnings(result),
+      changes: result.changes.map(change => ({ ...change, path: localizeBackendMessage(change.path) })),
+    })),
+    providerApply: (profileId: string) => invoke<ProviderResult>("provider_apply", { profileId }).then(localizeWithWarnings),
+    providerRestore: () => invoke<ProviderResult>("provider_restore").then(localizeWithWarnings),
     gitWorkspaceSnapshot: (cwd: string, maxDepth?: number) =>
-      invoke<WorkspaceGitSnapshot>("git_workspace_snapshot", { cwd, maxDepth: maxDepth ?? null }),
+      invoke<WorkspaceGitSnapshot>("git_workspace_snapshot", { cwd, maxDepth: maxDepth ?? null })
+        .then(snapshot => ({ ...snapshot, repos: snapshot.repos.map(localizeWithError) })),
     gitCommitContext: (cwd, repoRelPath) => invoke<GitCommitContext>("git_commit_context", { cwd, repoRelPath }),
     gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext = false) =>
       invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked, commitContext }),
@@ -237,7 +296,7 @@ export function createTauriBridge(): Bridge {
         action,
         filePath: filePath ?? null,
         untracked: untracked ?? null,
-      }),
+      }).then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
     gitCommit: (
       cwd: string,
       repoRelPath: string,
@@ -253,12 +312,13 @@ export function createTauriBridge(): Bridge {
         stageAllIfEmpty: stageAllIfEmpty ?? false,
         files: files ?? null,
         expectedBranch: expectedBranch ?? null,
-      }),
+      }).then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
     gitIndexStamps: (cwd, repos) => invoke<string[]>("git_index_stamps", { cwd, repos }),
     gitMerge: (cwd, repoRelPath, request) =>
       invoke<MergeConflict | null>("git_merge", { cwd, repoRelPath, request }),
     gitSync: (cwd: string, repoRelPath: string, action: "fetch" | "pull" | "push") =>
-      invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action }),
+      invoke<GitSyncResult>("git_sync", { cwd, repoRelPath, action })
+        .then(result => ({ ...result, output: localizeBackendMessage(result.output) })),
     gitBranches: (cwd: string, repoRelPath: string) =>
       invoke<GitBranchInfo>("git_branches", { cwd, repoRelPath }),
     gitPrepareBranch: (cwd: string, repoRelPath: string, plan: GitCreatePlan) =>
@@ -270,13 +330,16 @@ export function createTauriBridge(): Bridge {
     gitMergePreview: (cwd: string, repoRelPath: string, branch: string, source: string) =>
       invoke<GitMergePreview>("git_merge_preview", { cwd, repoRelPath, branch, source }),
     gitMergeBranch: (cwd: string, repoRelPath: string, plan: GitMergePlan) =>
-      invoke<GitSyncResult>("git_merge_branch", { cwd, repoRelPath, plan }),
+      invoke<GitSyncResult>("git_merge_branch", { cwd, repoRelPath, plan })
+        .then(result => ({ ...result, output: localizeBackendMessage(result.output) })),
     gitPushPreview: (cwd: string, repoRelPath: string, target: GitPushTarget) =>
       invoke<GitPushPreview>("git_push_preview", { cwd, repoRelPath, target }),
     gitPushTarget: (cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string) =>
-      invoke<GitSyncResult>("git_push_target", { cwd, repoRelPath, target, expectedHead }),
+      invoke<GitSyncResult>("git_push_target", { cwd, repoRelPath, target, expectedHead })
+        .then(result => ({ ...result, output: localizeBackendMessage(result.output) })),
     gitChangedCount: (cwd: string) => invoke<number>("git_changed_count", { cwd }),
-    reviewCaptureTrees: (cwd: string) => invoke<WorkspaceTreeCapture>("review_capture_trees", { cwd }),
+    reviewCaptureTrees: (cwd: string) => invoke<WorkspaceTreeCapture>("review_capture_trees", { cwd })
+      .then(snapshot => ({ ...snapshot, repos: snapshot.repos.map(localizeWithError) })),
     reviewTreeDiffFiles: (cwd: string, repoRelPath: string, baseTree: string, targetTree: string | null) =>
       invoke<TreeDiffFiles>("review_tree_diff_files", { cwd, repoRelPath, baseTree, targetTree }),
     reviewTreeFileDiff: (
@@ -308,15 +371,20 @@ export function createTauriBridge(): Bridge {
         targetTree,
         files: files ?? null,
         excludedPaths: excludedPaths ?? null,
-      }),
-    worktreeCandidates: (cwd: string) => invoke<WorktreeCandidates>("worktree_candidates", { cwd }),
-    worktreeCreate: (args: WorktreeCreateArgs) => invoke<WorktreeCreateResult>("worktree_create", { args }),
+      }).then(result => ({
+        ...result,
+        message: localizeBackendMessage(result.message),
+        skipped: result.skipped.map(item => ({ ...item, reason: localizeBackendMessage(item.reason) })),
+      })),
+    worktreeCandidates: (cwd: string) => invoke<WorktreeCandidates>("worktree_candidates", { cwd })
+      .then(result => ({ ...result, repos: result.repos.map(localizeWithError) })),
+    worktreeCreate: (args: WorktreeCreateArgs) => invoke<WorktreeCreateResult>("worktree_create", { args }).then(localizeWithWarnings),
     worktreeStatus: (cwd: string, name: string, branch: string, repos: string[]) =>
-      invoke<WorktreeRepoStatus[]>("worktree_status", { cwd, name, branch, repos }),
-    worktreeRemove: (args: WorktreeRemoveArgs) => invoke<WorktreeRemoveResult>("worktree_remove", { args }),
+      invoke<WorktreeRepoStatus[]>("worktree_status", { cwd, name, branch, repos }).then(rows => rows.map(localizeWithError)),
+    worktreeRemove: (args: WorktreeRemoveArgs) => invoke<WorktreeRemoveResult>("worktree_remove", { args }).then(localizeWithWarnings),
     onSessionEvent: (handler) =>
-      listen<SessionEventPayload>("session-event", (event) => handler(event.payload)),
-    onGuardStatus: (handler) => listen<GuardStatus>("guard-status", (event) => handler(event.payload)),
+      listen<SessionEventPayload>("session-event", ({ payload }) => handler(localizeSessionEvent(payload))),
+    onGuardStatus: (handler) => listen<GuardStatus>("guard-status", ({ payload }) => handler(localizeGuardStatus(payload))),
     onFileDrop: (handler) =>
       getCurrentWebview().onDragDropEvent((event) => {
         if (event.payload.type === "drop") handler(event.payload.paths, event.payload.position);

@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
+import { msg } from "../locale";
 import { isImeComposing } from "./ime";
 import { IconChevronRight, IconList, IconSliders } from "./Icons";
 import { ModelEffortList, type ModelEffortOption } from "./ModelEffortList";
@@ -336,8 +337,8 @@ function EffortResetIcon({
 
 const MODE_KEY = "helm.effortPicker.mode";
 const modes = [
-  { value: "slider", title: "滑档选择", Icon: IconSliders },
-  { value: "list", title: "列表选择", Icon: IconList },
+  { value: "slider", Icon: IconSliders },
+  { value: "list", Icon: IconList },
 ] as const;
 type Mode = (typeof modes)[number]["value"];
 
@@ -362,7 +363,7 @@ export function EffortParticleSlider({
   compact,
   onReset,
   resetDisabled = false,
-  label = "思考强度",
+  label = msg("思考强度"),
   subtitle,
   onSubtitleClick,
   showFastToggle = false,
@@ -663,8 +664,8 @@ export function EffortParticleSlider({
             onClick={onToggleFast}
             disabled={disabled || !onToggleFast}
             aria-pressed={fastActive}
-            title={fastActive ? "关闭快速模式" : "开启快速模式"}
-            aria-label={fastActive ? "关闭快速模式" : "开启快速模式"}
+            title={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
+            aria-label={fastActive ? msg("关闭快速模式") : msg("开启快速模式")}
             className={`flex h-[26px] w-[26px] items-center justify-center rounded-md transition-colors hover:bg-hover ${boltColorClass}`}
           >
             <EffortBoltIcon size={15.5} />
@@ -675,28 +676,31 @@ export function EffortParticleSlider({
             type="button"
             onClick={onReset}
             disabled={disabled || resetDisabled}
-            title="重置为默认"
-            aria-label="重置为默认"
+            title={msg("重置为默认")}
+            aria-label={msg("重置为默认")}
             className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-30"
           >
             <EffortResetIcon size={14} />
           </button>
         )}
-        <div role="group" aria-label="档位选择方式" className="seg-track shrink-0">
-          {modes.map(({ value: view, title, Icon }) => (
-            <button
-              key={view}
-              type="button"
-              disabled={disabled}
-              title={title}
-              aria-label={title}
-              aria-pressed={mode === view}
-              onClick={() => changeMode(view)}
-              className={`flex h-[22px] w-7 items-center justify-center rounded-md transition-colors ${mode === view ? "seg-thumb" : "text-muted hover:text-ink"}`}
-            >
-              <Icon size={14} />
-            </button>
-          ))}
+        <div role="group" aria-label={msg("档位选择方式")} className="seg-track shrink-0">
+          {modes.map(({ value: view, Icon }) => {
+            const title = view === "slider" ? msg("滑档选择") : msg("列表选择");
+            return (
+              <button
+                key={view}
+                type="button"
+                disabled={disabled}
+                title={title}
+                aria-label={title}
+                aria-pressed={mode === view}
+                onClick={() => changeMode(view)}
+                className={`flex h-[22px] w-7 items-center justify-center rounded-md transition-colors ${mode === view ? "seg-thumb" : "text-muted hover:text-ink"}`}
+              >
+                <Icon size={14} />
+              </button>
+            );
+          })}
         </div>
       </div>
 
@@ -833,11 +837,11 @@ export function EffortParticleSlider({
               type="button"
               disabled={disabled}
               onClick={onSubtitleClick}
-              title={`切换模型 · ${subtitle}`}
-              aria-label={`切换模型（当前 ${subtitle}）`}
+              title={msg("切换模型 · {model}", { model: subtitle })}
+              aria-label={msg("切换模型（当前 {model}）", { model: subtitle })}
               className="flex h-7 w-full items-center gap-1 rounded-lg px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
             >
-              <span className="mr-auto shrink-0">模型</span>
+              <span className="mr-auto shrink-0">{msg("模型")}</span>
               <span className="truncate text-ink">{subtitle}</span>
               <IconChevronRight size={13} />
             </button>

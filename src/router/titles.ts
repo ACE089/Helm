@@ -1,6 +1,7 @@
 import { useApp, type AppState, type TabState } from "../app-store";
 import { bridge, type HistoryTarget } from "../bridge";
 import { hasCapability } from "../harness";
+import { msg } from "../locale";
 import { saveWorkspaceMeta } from "../settings";
 import { buildEntries, type Entry } from "../sidebar-order";
 import { safeText } from "./catalog";
@@ -114,7 +115,7 @@ export function applyTitles(selected: TitleSuggestion[]) {
   if (changed) {
     // Manual renaming can write native history. A Router title stays local to Helm.
     const workspace = { ...state.workspace, sessionAliases, routerTitleAt };
-    if (!saveWorkspaceMeta(workspace)) throw new Error("无法保存标题，请检查本地存储空间");
+    if (!saveWorkspaceMeta(workspace)) throw new Error(msg("无法保存标题，请检查本地存储空间"));
     useApp.setState({ workspace });
   }
   return changed;

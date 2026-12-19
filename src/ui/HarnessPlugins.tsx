@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useApp } from "../app-store";
 import { bridge, type PluginInfo, type PluginRequest } from "../bridge";
 import { type BuiltinHarnessId, BUILTINS, capabilityLabels, hasCapability } from "../harness";
+import { msg } from "../locale";
 import { pluginMessage, pluginProblem } from "../plugins";
 import { pluginMascot } from "../mascot/registry";
 import { HarnessIcon, IconRefresh } from "./Icons";
@@ -9,7 +10,17 @@ import { HarnessIcon, IconRefresh } from "./Icons";
 const button = "rounded-lg border border-line px-3 py-1.5 text-ui-sm text-ink hover:bg-hover disabled:opacity-50";
 const primary = "rounded-lg bg-blue px-3 py-1.5 text-ui-sm text-white hover:opacity-90 disabled:opacity-50";
 const field = "min-w-0 rounded-lg border border-line bg-canvas px-2.5 py-1.5 text-ui-sm text-ink focus:border-blue";
-const statusLabels = { ready: "可用", disabled: "未启用", reapprove: "待重新确认", checking: "检测中", incompatible: "需要更新", missing: "缺少文件", error: "无法运行" };
+function statusLabel(status: PluginInfo["status"]): string {
+  switch (status) {
+    case "ready": return msg("可用");
+    case "disabled": return msg("未启用");
+    case "reapprove": return msg("待重新确认");
+    case "checking": return msg("检测中");
+    case "incompatible": return msg("需要更新");
+    case "missing": return msg("缺少文件");
+    case "error": return msg("无法运行");
+  }
+}
 
 type Run = (request: PluginRequest) => Promise<boolean>;
 
@@ -48,42 +59,42 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
           <span className="truncate font-mono text-ui-xs text-subtle">CLI {updateInfo.currentVersion}</span>
         )}
         <span className={'ml-auto shrink-0 text-ui-sm ' + (problem ? "text-warn" : row.status === "ready" ? "text-ok" : "text-muted")}>
-          {statusLabels[row.status]}
+          {statusLabel(row.status)}
         </span>
       </div>
       <div className="space-y-1 break-all text-ui-xs text-muted">
-        <p>{id} · API {row.apiVersion || "未知"} · {runtime?.type === "acp" ? "ACP" : "适配器"}</p>
+        <p>{id} · API {row.apiVersion || msg("未知")} · {runtime?.type === "acp" ? "ACP" : msg("适配器")}</p>
         <p>{row.source}</p>
         {command && <code className="block rounded-md bg-surface px-2 py-1.5 text-ink">{command}</code>}
       </div>
       {row.status === "disabled" && !problem && row.message && <p className="setting-note">{row.message}</p>}
       {problem && <p role="alert" className="break-words rounded-lg bg-warn/10 px-3 py-2 text-ui-sm text-warn">
-        {pluginMessage(row)}{!git && row.status !== "reapprove" && " 修复本地目录后，点击「重新检测」。"}
+        {pluginMessage(row)}{!git && row.status !== "reapprove" && " " + msg("修复本地目录后，点击「重新检测」。")}
       </p>}
       {row.status === "ready" && <div className="flex flex-wrap gap-1.5">
-        {["对话", ...capabilities.map(([, label]) => label), ...(mascot?.pack ? ["桌宠"] : [])].map(label =>
+        {[msg("对话"), ...capabilities.map(([, label]) => label), ...(mascot?.pack ? [msg("桌宠")] : [])].map(label =>
           <span key={label} className="rounded-md bg-hover px-2 py-0.5 text-ui-xs text-muted">{label}</span>)}
       </div>}
-      {row.enabled && mascotError && <p className="break-words text-ui-xs text-warn">桌宠未加载：{mascotError}</p>}
+      {row.enabled && mascotError && <p className="break-words text-ui-xs text-warn">{msg("桌宠未加载：{error}", { error: mascotError })}</p>}
       {supportsUpdates && (hasAvailableUpdate || updating || updateFailed || updateInfo?.error) && (
         <div className="flex flex-wrap items-center gap-2 text-ui-xs">
           {updating ? (
             <span className="inline-flex items-center gap-1.5 text-blue">
               <span className="spinner !h-2.5 !w-2.5 !border-blue !border-t-transparent" aria-hidden="true" />
-              <span>{updateProgress || "正在更新…"}</span>
+              <span>{updateProgress || msg("正在更新…")}</span>
             </span>
           ) : updateFailed ? (
-            <span className="break-words text-danger">{updateResult?.message || "更新失败"}</span>
+            <span className="break-words text-danger">{updateResult?.message || msg("更新失败")}</span>
           ) : updateInfo?.error ? (
             <span className="break-words text-warn">{updateInfo.error}</span>
           ) : hasAvailableUpdate ? (
-            <span className="font-mono text-blue">可更新至 {updateInfo?.latestVersion}</span>
+            <span className="font-mono text-blue">{msg("可更新至 {version}", { version: updateInfo?.latestVersion ?? "" })}</span>
           ) : null}
         </div>
       )}
       {!!row.settings.length && <details className="text-ui-sm text-ink">
-        <summary className="cursor-pointer">插件配置</summary>
-        <p className="setting-note py-2">配置保存在本机，下一次启动插件进程时生效。请勿填入密钥。</p>
+        <summary className="cursor-pointer">{msg("插件配置")}</summary>
+        <p className="setting-note py-2">{msg("配置保存在本机，下一次启动插件进程时生效。请勿填入密钥。")}</p>
         {row.settings.map(item => {
           const value = values[item.key] ?? item.default ?? "";
           const change = (next: string | boolean) => setValues(v => ({ ...v, [item.key]: next }));
@@ -91,30 +102,30 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
             <span className="break-all">{item.label}</span>
             {item.type === "boolean" ? <input type="checkbox" checked={value === true} onChange={e => change(e.target.checked)} />
               : item.type === "select" ? <select className={field} value={String(value)} onChange={e => change(e.target.value)}>
-                {!value && <option value="">请选择</option>}
+                {!value && <option value="">{msg("请选择")}</option>}
                 {item.options?.map(option => <option key={option}>{option}</option>)}
               </select> : <input className={field} value={String(value)} onChange={e => change(e.target.value)} />}
           </label>;
         })}
-        <button className={button + " mt-2"} onClick={() => void run({ action: "save", id, values })}>保存配置</button>
+        <button className={button + " mt-2"} onClick={() => void run({ action: "save", id, values })}>{msg("保存配置")}</button>
       </details>}
       {confirm ? <div className="rounded-lg border border-warn/30 bg-warn/10 p-3">
         <p className="text-ui-sm leading-relaxed text-ink">
-          {confirm === "enable" ? "插件会以你的本机账户运行，可访问文件、环境变量和网络。启用后每次启动 Helm 都会检测它。请确认你信任此来源及目录内的代码。"
-            : confirm === "update" ? "将重新拉取并校验 Git 仓库。有新提交时需要重新确认信任，下载或校验失败时保留当前版本。"
-            : "仅移除 Helm 中的插件登记和配置。源目录和 CLI 会话历史会保留。"}
+          {confirm === "enable" ? msg("插件会以你的本机账户运行，可访问文件、环境变量和网络。启用后每次启动 Helm 都会检测它。请确认你信任此来源及目录内的代码。")
+            : confirm === "update" ? msg("将重新拉取并校验 Git 仓库。有新提交时需要重新确认信任，下载或校验失败时保留当前版本。")
+            : msg("仅移除 Helm 中的插件登记和配置。源目录和 CLI 会话历史会保留。")}
         </p>
         <div className="mt-3 flex justify-end gap-2">
-          <button className={button} onClick={() => setConfirm(null)}>取消</button>
+          <button className={button} onClick={() => setConfirm(null)}>{msg("取消")}</button>
           <button className={primary} onClick={async () => {
             if (await run({ action: confirm, id, ...(confirm === "enable" ? { runtime } : {}) })) setConfirm(null);
-          }}>{confirm === "enable" ? "信任并启用" : confirm === "update" ? "确认更新" : "确认移除"}</button>
+          }}>{confirm === "enable" ? msg("信任并启用") : confirm === "update" ? msg("确认更新") : msg("确认移除")}</button>
         </div>
       </div> : <div className="flex flex-wrap items-center gap-2">
         {row.enabled
-          ? <button className={button} onClick={() => void run({ action: "disable", id })}>停用</button>
-          : (row.status === "disabled" || row.status === "reapprove") && <button className={primary} onClick={() => setConfirm("enable")}>启用</button>}
-        {git && <button className={button} onClick={() => setConfirm("update")}>从 Git 更新</button>}
+          ? <button className={button} onClick={() => void run({ action: "disable", id })}>{msg("停用")}</button>
+          : (row.status === "disabled" || row.status === "reapprove") && <button className={primary} onClick={() => setConfirm("enable")}>{msg("启用")}</button>}
+        {git && <button className={button} onClick={() => setConfirm("update")}>{msg("从 Git 更新")}</button>}
         {supportsUpdates && (
           <>
             {canAutoUpdate && (
@@ -125,7 +136,7 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
                     className="rounded-lg bg-blue-soft px-3 py-1.5 text-ui-sm font-medium text-blue hover:bg-blue/15"
                     onClick={() => void useApp.getState().runHarnessUpdate(id, { noTimeout: true })}
                   >
-                    不限超时下载
+                    {msg("不限超时下载")}
                   </button>
                 )}
                 <button
@@ -134,7 +145,7 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
                   className="rounded-lg bg-blue-soft px-3 py-1.5 text-ui-sm font-medium text-blue hover:bg-blue/15 disabled:opacity-50"
                   onClick={() => void useApp.getState().runHarnessUpdate(id)}
                 >
-                  {updating ? "更新中…" : updateFailed ? "重试更新" : "更新运行环境"}
+                  {updating ? msg("更新中…") : updateFailed ? msg("重试更新") : msg("更新运行环境")}
                 </button>
               </>
             )}
@@ -144,7 +155,7 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
                 className={button}
                 onClick={() => openRelease(updateInfo.releaseUrl)}
               >
-                查看发布
+                {msg("查看发布")}
               </button>
             )}
             <button
@@ -153,11 +164,11 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
               className={button}
               onClick={() => void useApp.getState().checkHarnessUpdates([id], { manual: true })}
             >
-              {updateChecking ? "检查中…" : "检查更新"}
+              {updateChecking ? msg("检查中…") : msg("检查更新")}
             </button>
           </>
         )}
-        <button className="ml-auto px-2 py-1 text-ui-sm text-muted hover:text-danger" onClick={() => setConfirm("remove")}>移除</button>
+        <button className="ml-auto px-2 py-1 text-ui-sm text-muted hover:text-danger" onClick={() => setConfirm("remove")}>{msg("移除")}</button>
       </div>}
     </article>
   );
@@ -178,11 +189,11 @@ export function HarnessPlugins({ onBuiltin }: { onBuiltin: (id: BuiltinHarnessId
         const { tabs, sideChats } = useApp.getState();
         if (Object.values(tabs).some(t => t.harness === request.id &&
           (t.live || sideChats[t.id]?.threads.some(side => side.live)))) {
-          throw new Error("请先结束该插件正在运行的主会话和侧边会话");
+          throw new Error(msg("请先结束该插件正在运行的主会话和侧边会话"));
         }
       }
       await useApp.getState().managePlugins(request);
-      if (request.action === "save") useApp.getState().showToast("插件配置已保存", "info");
+      if (request.action === "save") useApp.getState().showToast(msg("插件配置已保存"), "info");
       return true;
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -193,41 +204,41 @@ export function HarnessPlugins({ onBuiltin }: { onBuiltin: (id: BuiltinHarnessId
   };
   return <fieldset disabled={busy} className="min-w-0 space-y-5">
     <section className="helm-card space-y-3 p-4">
-      <h3 className="setting-label text-ink">导入插件</h3>
-      <p className="setting-note">选择包含 manifest.json 的文件夹，或导入 HTTPS Git 仓库。导入后需手动启用。本地目录中的修改会直接生效，请只选择可信目录。</p>
+      <h3 className="setting-label text-ink">{msg("导入插件")}</h3>
+      <p className="setting-note">{msg("选择包含 manifest.json 的文件夹，或导入 HTTPS Git 仓库。导入后需手动启用。本地目录中的修改会直接生效，请只选择可信目录。")}</p>
       <div className="flex flex-wrap gap-2">
         <button className={primary} onClick={async () => {
           try {
             const source = await bridge.pickDirectory();
             if (source) await run({ action: "import", source });
           } catch (e) { setError(String(e)); }
-        }}>选择本地文件夹</button>
-        <button className={button} aria-expanded={git} onClick={() => setGit(!git)}>从 Git 导入</button>
+        }}>{msg("选择本地文件夹")}</button>
+        <button className={button} aria-expanded={git} onClick={() => setGit(!git)}>{msg("从 Git 导入")}</button>
       </div>
       {git && <form className="flex flex-wrap gap-2" onSubmit={async e => {
         e.preventDefault();
         if (await run({ action: "import", source: url.trim() })) { setUrl(""); setGit(false); }
       }}>
-        <input className={field + " flex-1"} type="url" required pattern="https://.+" aria-label="Git 仓库地址"
+        <input className={field + " flex-1"} type="url" required pattern="https://.+" aria-label={msg("Git 仓库地址")}
           placeholder="https://example.org/author/plugin.git" value={url} onChange={e => setUrl(e.target.value)} />
-        <button className={button} type="submit">导入</button>
+        <button className={button} type="submit">{msg("导入")}</button>
       </form>}
     </section>
-    {(busy || error) && <div role="status" className="sticky top-1 z-10 break-all rounded-lg border border-line bg-canvas p-3 text-ui-sm text-ink">{busy ? "正在处理…" : error}</div>}
+    {(busy || error) && <div role="status" className="sticky top-1 z-10 break-all rounded-lg border border-line bg-canvas p-3 text-ui-sm text-ink">{busy ? msg("正在处理…") : error}</div>}
     <div className="flex items-center justify-between">
-      <h3 className="text-ink">外部插件 · {plugins.length}</h3>
+      <h3 className="text-ink">{msg("外部插件 · {count}", { count: plugins.length })}</h3>
       <button className={button + " inline-flex items-center gap-1.5"} onClick={() => void run({ action: "list" })}>
-        <IconRefresh size={13} />重新检测
+        <IconRefresh size={13} />{msg("重新检测")}
       </button>
     </div>
-    {plugins.length === 0 && <p className="setting-note">尚未导入外部插件。启用后，可在新会话中选择对应的运行环境。</p>}
+    {plugins.length === 0 && <p className="setting-note">{msg("尚未导入外部插件。启用后，可在新会话中选择对应的运行环境。")}</p>}
     {plugins.map(row => <PluginRow key={JSON.stringify([row.id, row.root, row.version, row.runtime, row.values])} row={row} run={run} />)}
     <section>
-      <h3 className="mb-3 text-ink">内置运行环境</h3>
+      <h3 className="mb-3 text-ink">{msg("内置运行环境")}</h3>
       <div className="helm-card divide-y divide-line/70 px-4">
         {BUILTINS.map(h => <button key={h.id} className="flex w-full items-center gap-2 py-3 text-left text-ui-sm text-ink hover:text-blue"
           onClick={() => onBuiltin(h.id)}>
-          <HarnessIcon id={h.id} size={15} />{h.label}<span className="ml-auto text-muted">配置 ›</span>
+          <HarnessIcon id={h.id} size={15} />{h.label}<span className="ml-auto text-muted">{msg("配置 ›")}</span>
         </button>)}
       </div>
     </section>

@@ -1,15 +1,18 @@
 import { useState } from "react";
+import { msg, useUiLanguage } from "../locale";
 import type { UsageBreakdownItem, UsageDimension, UsageFilter } from "../usage";
 import { formatUsd } from "../usage-pricing";
 import { HarnessIcon } from "./Icons";
 import { formatShortCount } from "./UsageChart";
 
-const DIM_LABEL: Record<UsageDimension, string> = {
-  model: "模型",
-  project: "项目",
-  agent: "智能体",
-  type: "类型",
-};
+function dimLabel(dimension: UsageDimension): string {
+  switch (dimension) {
+    case "model": return msg("模型");
+    case "project": return msg("项目");
+    case "agent": return msg("智能体");
+    case "type": return msg("类型");
+  }
+}
 
 function colorVar(index: number): string {
   return `var(--u-c${Math.min(index, 5)})`;
@@ -33,11 +36,12 @@ export function UsageAgents({
   filter: UsageFilter;
   onSelect: (next: UsageFilter) => void;
 }) {
+  const lang = useUiLanguage();
   const [hover, setHover] = useState<string | null>(null);
   const activeKey = filter?.dim === dimension ? filter.value : null;
 
   if (items.length === 0) {
-    return <p className="u-none">所选范围内没有记录</p>;
+    return <p className="u-none">{msg("所选范围内没有记录")}</p>;
   }
 
   return (
@@ -63,18 +67,18 @@ export function UsageAgents({
       </div>
 
       <div className="u-table-head" aria-hidden="true">
-        <span>{DIM_LABEL[dimension]}</span>
-        <span className="u-col-num">Token</span>
-        <span className="u-col-num">费用</span>
-        <span className="u-col-pct">占比</span>
+        <span>{dimLabel(dimension)}</span>
+        <span className="u-col-num">{msg("Token")}</span>
+        <span className="u-col-num">{msg("费用")}</span>
+        <span className="u-col-pct">{msg("占比")}</span>
       </div>
 
-      <ul className="u-dist-list" role="listbox" aria-label={`按${DIM_LABEL[dimension]}分布，点击可筛选看板`}>
+      <ul className="u-dist-list" role="listbox" aria-label={msg("按{dimension}分布，点击可筛选看板", { dimension: dimLabel(dimension) })}>
         {items.map((item, i) => {
           const isSelected = activeKey === item.key;
           const isHover = hover === item.key;
           const isUnpriced = item.costUsd <= 0 && item.unpricedTokens > 0;
-          const costText = item.costUsd > 0 ? formatUsd(item.costUsd) : isUnpriced ? "无价格" : "—";
+          const costText = item.costUsd > 0 ? formatUsd(item.costUsd) : isUnpriced ? msg("无价格") : "—";
           return (
             <li key={item.key}>
               <button
@@ -82,7 +86,18 @@ export function UsageAgents({
                 role="option"
                 aria-selected={isSelected}
                 className={`u-dist-row ${isSelected ? "is-selected" : ""} ${isHover ? "is-hover" : ""}`}
-                title={`${item.label} · ${item.tokens.toLocaleString("zh-CN")} Token${item.requests > 0 ? ` · ${item.requests.toLocaleString("zh-CN")} 次请求` : ""}`}
+                title={
+                  item.requests > 0
+                    ? msg("{label} · {tokens} Token · {requests} 次请求", {
+                        label: item.label,
+                        tokens: item.tokens.toLocaleString(lang),
+                        requests: item.requests.toLocaleString(lang),
+                      })
+                    : msg("{label} · {tokens} Token", {
+                        label: item.label,
+                        tokens: item.tokens.toLocaleString(lang),
+                      })
+                }
                 onClick={() =>
                   onSelect(isSelected ? null : { dim: dimension, value: item.key })
                 }

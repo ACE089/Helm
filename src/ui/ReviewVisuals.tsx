@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { GitFileStatus } from "../bridge/types";
+import { msg } from "../locale";
 
 const TEST_DIR_SEGMENTS = new Set([
   "test",
@@ -68,19 +69,19 @@ export function gitStatusFileNameClass(status: GitFileStatus): string {
 export function gitStatusLabel(status: GitFileStatus): string {
   switch (status) {
     case "modified":
-      return "已修改";
+      return msg("已修改");
     case "added":
-      return "新增";
+      return msg("新增");
     case "untracked":
-      return "未跟踪";
+      return msg("未跟踪");
     case "deleted":
-      return "已删除";
+      return msg("已删除");
     case "renamed":
-      return "已重命名";
+      return msg("已重命名");
     case "copied":
-      return "已复制";
+      return msg("已复制");
     case "conflicted":
-      return "冲突";
+      return msg("冲突");
     default:
       return status;
   }

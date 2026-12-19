@@ -1,4 +1,5 @@
 import { bridge } from "../bridge";
+import { msg } from "../locale";
 import type { TranslationService, TranslationTarget } from "./config";
 import { joinSegments, prepare, splitSegments } from "./segments";
 
@@ -189,7 +190,7 @@ function extractError(error: unknown): { code?: string; message: string } {
       message: (error as { message: string }).message,
     };
   }
-  return { message: "翻译失败，请重试" };
+  return { message: msg("翻译失败，请重试") };
 }
 
 function request(

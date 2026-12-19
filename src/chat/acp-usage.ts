@@ -1,5 +1,6 @@
 import type { HarnessUsage } from "../bridge/types";
 import type { HarnessId } from "../harness";
+import { msg } from "../locale";
 import type { Item, RateLimitWindow } from "./types";
 
 type UsageGroup = HarnessUsage["groups"][number];
@@ -33,9 +34,9 @@ export function harnessUsageToWindows(
         group: group.name,
         label:
           bucket.window === "weekly"
-            ? "每周额度"
+            ? msg("每周额度")
             : bucket.window === "5h"
-              ? "5 小时额度"
+              ? msg("5 小时额度")
               : bucket.name,
         usedPercent: Math.max(0, Math.min(100, (1 - bucket.remainingFraction) * 100)),
         ...(reset > 0 ? { resetsAtMs: reset } : {}),

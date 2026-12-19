@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { useApp, type AppState } from "./app-store";
 import { taskKey } from "./tasks";
 import { harnessLabel } from "./harness";
+import { msg } from "./locale";
 
 export function taskNotifications(state: AppState, previous: AppState) {
   const notices: { key: string; title: string }[] = [];
@@ -12,8 +13,8 @@ export function taskNotifications(state: AppState, previous: AppState) {
     const { settings } = state;
     const add = (label: string) =>
       notices.push({ key: taskKey(tab), title: harnessLabel(tab.harness) + " · " + label });
-    if (settings.taskPending && tab.chat.pending.some((r) => !prev.chat.pending.includes(r))) add("有请求等待处理");
-    if (settings.taskErrors && tab.lastError && !prev.lastError) add("任务异常");
+    if (settings.taskPending && tab.chat.pending.some((r) => !prev.chat.pending.includes(r))) add(msg("有请求等待处理"));
+    if (settings.taskErrors && tab.lastError && !prev.lastError) add(msg("任务异常"));
     if (
       settings.taskDone &&
       tab.task?.finished &&
@@ -23,7 +24,7 @@ export function taskNotifications(state: AppState, previous: AppState) {
       !tab.injectedPrompts.length &&
       !tab.lastError
     )
-      add("任务完成");
+      add(msg("任务完成"));
   }
   return notices;
 }

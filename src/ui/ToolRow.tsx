@@ -4,6 +4,7 @@ import { toolFileEdits, type ExtractedEdit } from "../chat/tool-edits";
 import type { Block, SubagentEntry } from "../chat/types";
 import { useApp } from "../app-store";
 import { displayPath } from "../format";
+import { msg, useUiLanguage } from "../locale";
 import {
   IconAlertCircle,
   IconChevronDown,
@@ -71,22 +72,22 @@ function toolCategoryIcon(name: string) {
 function toolActionLabel(name: string, isRunning: boolean): string {
   switch (name) {
     case "Bash":
-      return isRunning ? "正在运行" : "已运行";
+      return isRunning ? msg("正在运行") : msg("已运行");
     case "Read":
-      return isRunning ? "正在读取" : "已读取";
+      return isRunning ? msg("正在读取") : msg("已读取");
     case "Edit":
     case "MultiEdit":
-      return isRunning ? "正在编辑" : "已编辑";
+      return isRunning ? msg("正在编辑") : msg("已编辑");
     case "Write":
     case "NotebookEdit":
-      return isRunning ? "正在写入" : "已写入";
+      return isRunning ? msg("正在写入") : msg("已写入");
     case "Grep":
     case "Glob":
     case "WebSearch":
-      return isRunning ? "正在搜索" : "已搜索";
+      return isRunning ? msg("正在搜索") : msg("已搜索");
     case "Task":
     case "Agent":
-      return "子任务";
+      return msg("子任务");
     default:
       return name;
   }
@@ -119,6 +120,7 @@ function lastSubagentPreview(entries: SubagentEntry[]): string | null {
 }
 
 function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; running: boolean }) {
+  useUiLanguage();
   const scrollRef = useRef<HTMLDivElement>(null);
   const pinnedRef = useRef(true);
 
@@ -131,8 +133,8 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
   return (
     <div className="flex flex-col gap-1.5 border-t border-line/70 pt-2">
       <div className="flex items-center justify-between text-ui-xs font-medium text-muted">
-        <span>子 Agent 实时轨迹</span>
-        <span className="text-code-sm text-subtle">{entries.length} 条记录</span>
+        <span>{msg("子 Agent 实时轨迹")}</span>
+        <span className="text-code-sm text-subtle">{msg("{count} 条记录", { count: entries.length })}</span>
       </div>
       <div
         ref={scrollRef}
@@ -147,7 +149,7 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
             return (
               <div key={idx} className="flex items-center gap-1.5 text-code-sm">
                 <span className="rounded bg-blue-soft px-1.5 py-0.5 font-medium text-blue">
-                  {entry.toolName || "Tool"}
+                  {entry.toolName || msg("工具")}
                 </span>
                 {entry.text && entry.text !== entry.toolName && (
                   <span className="min-w-0 flex-1 truncate text-muted">{entry.text}</span>
@@ -177,8 +179,9 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
 }
 
 function StatusMark({ status }: { status: ToolBlock["status"] }) {
+  useUiLanguage();
   if (status === "streaming" || status === "running") {
-    return <span className="spinner" aria-label="运行中" />;
+    return <span className="spinner" aria-label={msg("运行中")} />;
   }
   if (status === "error") {
     return <IconAlertCircle size={13.5} className="text-danger" />;
@@ -187,12 +190,12 @@ function StatusMark({ status }: { status: ToolBlock["status"] }) {
     return (
       <span className="inline-flex items-center gap-1 text-ui-xs text-subtle">
         <IconClock size={11.5} />
-        <span>未完成</span>
+        <span>{msg("未完成")}</span>
       </span>
     );
   }
   if (status === "denied") {
-    return <span className="text-ui-xs font-medium text-warn">已拒绝</span>;
+    return <span className="text-ui-xs font-medium text-warn">{msg("已拒绝")}</span>;
   }
   return null;
 }
@@ -206,6 +209,7 @@ function EditDetail({
   cwd: string;
   tabId: string;
 }) {
+  useUiLanguage();
   const hlClassName = useMemo(() => highlightContainerClass({ filePath }), [filePath]);
   const highlighted = useMemo(
     () => highlightSimpleDiffLines(lines, filePath),
@@ -217,7 +221,7 @@ function EditDetail({
         <button
           type="button"
           onClick={() => void useApp.getState().openFileInWorkbench(filePath, { tabId })}
-          title="在右侧工作台查看文件"
+          title={msg("在右侧工作台查看文件")}
           className="inline-flex max-w-full self-start items-center gap-1 rounded px-1 py-0.5 font-mono text-code leading-[1.6] text-muted transition-colors hover:bg-hover hover:text-blue"
         >
           <span className="truncate">{displayPath(filePath, cwd)}</span>
@@ -227,7 +231,7 @@ function EditDetail({
       {lines.length ? (
         <SimpleDiffPre lines={lines} highlighted={highlighted} className={`${hlClassName} max-h-72`} />
       ) : (
-        <span className="text-xs text-muted">暂无可展示的行级差异</span>
+        <span className="text-xs text-muted">{msg("暂无可展示的行级差异")}</span>
       )}
     </div>
   );
@@ -283,6 +287,7 @@ function ToolDetail({ tool }: { tool: ToolBlock }) {
 }
 
 function ToolResult({ text, isError }: { text: string; isError: boolean }) {
+  useUiLanguage();
   const [showAll, setShowAll] = useState(false);
   const lines = text.split("\n");
   const truncated = !showAll && lines.length > RESULT_PREVIEW_LINES;
@@ -294,7 +299,7 @@ function ToolResult({ text, isError }: { text: string; isError: boolean }) {
           isError ? "text-danger" : "text-muted"
         }`}
       >
-        {shown || "(无输出)"}
+        {shown || msg("(无输出)")}
       </pre>
       {truncated && (
         <button
@@ -302,7 +307,7 @@ function ToolResult({ text, isError }: { text: string; isError: boolean }) {
           onClick={() => setShowAll(true)}
           className="self-start text-code-sm text-muted transition-colors hover:text-ink"
         >
-          显示全部（{lines.length} 行）
+          {msg("显示全部（{count} 行）", { count: lines.length })}
         </button>
       )}
     </div>
@@ -310,6 +315,7 @@ function ToolResult({ text, isError }: { text: string; isError: boolean }) {
 }
 
 export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock; tabId: string }) {
+  useUiLanguage();
   const [open, setOpen] = useState(false);
   const cwd = useApp((state) => state.tabs[tabId]?.cwd ?? "");
   const summary = toolSummary(tool, cwd);
@@ -325,7 +331,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
 
   const isSubagent = SUBAGENT_TOOLS.has(tool.name);
   const showStepBadge =
-    isSubagent && tool.childCount > 0 && !summary.includes(`${tool.childCount} 步`);
+    isSubagent && tool.childCount > 0 && !summary.includes(msg("{count} 步", { count: tool.childCount }));
   const subagentLog = tool.subagentLog;
   const isRunning = tool.status === "running" || tool.status === "streaming";
   const actionLabel = toolActionLabel(tool.name, isRunning);
@@ -355,10 +361,10 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
           <span className="min-w-0 flex-1 truncate font-mono text-ui-sm text-muted/90 group-hover:text-ink">
             {summary}
           </span>
-          {edits.length > 1 && <span className="shrink-0 text-code-sm text-muted">{edits.length} 个文件</span>}
+          {edits.length > 1 && <span className="shrink-0 text-code-sm text-muted">{msg("{count} 个文件", { count: edits.length })}</span>}
           {showStepBadge && (
             <span className="shrink-0 text-code-sm text-subtle">
-              {tool.childCount} 步
+              {msg("{count} 步", { count: tool.childCount })}
             </span>
           )}
           {counts && (
@@ -379,8 +385,8 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
               event.stopPropagation();
               void useApp.getState().openFileInWorkbench(fileTarget, { tabId });
             }}
-            title={`在右侧打开 ${displayPath(fileTarget, cwd)}`}
-            aria-label="在右侧打开文件"
+            title={msg("在右侧打开 {path}", { path: displayPath(fileTarget, cwd) })}
+            aria-label={msg("在右侧打开文件")}
             className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover:opacity-100 focus-visible:opacity-100"
           >
             <IconJumpToSource size={12.5} />
@@ -405,7 +411,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
             )}
             {tool.result && (duplicatePatch ? (
               <details className="text-xs text-muted">
-                <summary className="cursor-pointer hover:text-ink">查看原始补丁</summary>
+                <summary className="cursor-pointer hover:text-ink">{msg("查看原始补丁")}</summary>
                 <ToolResult text={tool.result.text} isError={false} />
               </details>
             ) : <ToolResult text={tool.result.text} isError={tool.result.isError} />)}

@@ -3,6 +3,7 @@ import { planSteps } from "./plan";
 import type { AcpConfigOption, SessionEvent } from "../bridge/types";
 import { codexMode } from "../codex";
 import { harnessLabel, hasCapability, isPluginId } from "../harness";
+import { msg } from "../locale";
 import { mapAcpToolCall } from "./acp-tool-mapping";
 import { normalizeQuestions } from "./questions";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
@@ -249,7 +250,7 @@ function appendOrUpdateSubagentBlock(
       blocks[blockIdx] = {
         ...prev,
         ...block,
-        name: block.name === "子智能体" && prev.name ? prev.name : block.name,
+        name: (block.name === "子智能体" || block.name === msg("子智能体")) && prev.name ? prev.name : block.name,
         path: block.path ?? prev.path,
         role: block.role ?? prev.role,
         model: block.model ?? prev.model,
@@ -383,7 +384,7 @@ function applySubagentUpdate(
   let nextItems = replay ? replay.items : state.items;
 
   if (isSubagentLifecycleAction(action) && resolvedEventId) {
-    const resolvedName = nextSubagents[subagentId]?.name ?? strProp(update.name) ?? "子智能体";
+    const resolvedName = nextSubagents[subagentId]?.name ?? strProp(update.name) ?? msg("子智能体");
     const block: SubagentBlock = {
       kind: "subagent",
       id: resolvedEventId,
@@ -727,7 +728,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           return next;
         }
         case "context_compacted":
-          return append(state, id => ({ kind: "notice", id, level: "info", text: "上下文已压缩", divider: true }));
+          return append(state, id => ({ kind: "notice", id, level: "info", text: msg("上下文已压缩"), divider: true }));
         case "usage_update":
           if (typeof update.used !== "number" || typeof update.size !== "number") return state;
           return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
@@ -790,7 +791,13 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           turns: state.sessionUsage.turns + 1 } },
       (id) => ({ kind: "turn_end", id, durationMs: Math.max(0, now - (lastUser?.timestamp ?? now)),
         costUsd: 0, inputTokens, cacheTokens, outputTokens, isError: false, interrupted }));
-      const message = ({ refusal: "模型拒绝了这次请求", max_tokens: "已达到输出长度上限", max_turn_requests: "已达到单轮请求上限" } as Record<string, string>)[event.stopReason];
+      const message = event.stopReason === "refusal"
+        ? msg("模型拒绝了这次请求")
+        : event.stopReason === "max_tokens"
+          ? msg("已达到输出长度上限")
+          : event.stopReason === "max_turn_requests"
+            ? msg("已达到单轮请求上限")
+            : undefined;
       if (message) next = append(next, (id) => ({ kind: "notice", id, level: "warn", text: message }));
       return next;
     }
@@ -808,9 +815,17 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       if (event.during === "start") {
         const { replay: _replay, ...rest } = acp;
         return append({ ...state, status: "idle", acp: rest }, (id) => ({ kind: "notice", id, level: "error",
-          text: event.authRequired && (state.harness === "codex" || state.harness === "antigravity") ? `${harnessLabel(state.harness)} 尚未登录。请在终端运行 ${state.harness === "codex" ? "codex login" : "agy"} 完成登录后重新发送。` : `无法启动 ${harnessLabel(state.harness)}：${event.message}` }));
+          text: event.authRequired && (state.harness === "codex" || state.harness === "antigravity")
+            ? msg("{label} 尚未登录。请在终端运行 {command} 完成登录后重新发送。", {
+                label: harnessLabel(state.harness),
+                command: state.harness === "codex" ? "codex login" : "agy",
+              })
+            : msg("无法启动 {label}：{message}", {
+                label: harnessLabel(state.harness),
+                message: event.message,
+              }) }));
       }
-      return append(state, (id) => ({ kind: "notice", id, level: "warn", text: `设置未生效：${event.message}` }));
+      return append(state, (id) => ({ kind: "notice", id, level: "warn", text: msg("设置未生效：{message}", { message: event.message }) }));
   }
 }
 

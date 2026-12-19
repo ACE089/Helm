@@ -1,4 +1,5 @@
 import type { AcpConfigOption, PluginInfo } from "./bridge/types";
+import { msg } from "./locale";
 
 import builtinSpecs from "./harnesses.json";
 
@@ -7,10 +8,24 @@ export type PluginId = `plugin.${string}`;
 export type HarnessId = BuiltinHarnessId | PluginId;
 
 export const capabilityLabels = {
-  "session.list": "会话列表", "session.resume": "恢复会话", "session.fork": "末尾分叉",
-  "session.forkAt": "中途分叉", "chat.side": "侧边会话", "chat.compact": "压缩上下文",
-  "chat.subagents": "子智能体", "chat.plan": "计划进度", "chat.questions": "结构化提问", "chat.usage": "本轮用量", "usage.history": "用量历史", "model.switch": "切换模型", "chat.images": "图片",
-  "chat.files": "文件引用", "chat.steer": "插入追问", "router": "Router", "quota": "额度", "updates": "更新检测",
+  get "session.list"() { return msg("会话列表"); },
+  get "session.resume"() { return msg("恢复会话"); },
+  get "session.fork"() { return msg("末尾分叉"); },
+  get "session.forkAt"() { return msg("中途分叉"); },
+  get "chat.side"() { return msg("侧边会话"); },
+  get "chat.compact"() { return msg("压缩上下文"); },
+  get "chat.subagents"() { return msg("子智能体"); },
+  get "chat.plan"() { return msg("计划进度"); },
+  get "chat.questions"() { return msg("结构化提问"); },
+  get "chat.usage"() { return msg("本轮用量"); },
+  get "usage.history"() { return msg("用量历史"); },
+  get "model.switch"() { return msg("切换模型"); },
+  get "chat.images"() { return msg("图片"); },
+  get "chat.files"() { return msg("文件引用"); },
+  get "chat.steer"() { return msg("插入追问"); },
+  router: "Router",
+  get "quota"() { return msg("额度"); },
+  get "updates"() { return msg("更新检测"); },
 } as const;
 type Capability = keyof typeof capabilityLabels;
 interface Harness {
@@ -91,51 +106,73 @@ export function nativeSessionId(id: HarnessId, key: string) {
   return isPluginId(id) && key.startsWith(id + ":") ? key.slice(id.length + 1) : key;
 }
 
+export function harnessInstallHint(message: string): string {
+  switch (message) {
+    case "未找到 Claude Code CLI":
+      return msg("未找到 Claude Code CLI");
+    case "未找到 codex，请先安装 Codex CLI 并运行 codex login":
+      return msg("未找到 codex，请先安装 Codex CLI 并运行 codex login");
+    case "未找到 agy，请先安装 Antigravity CLI 并完成登录":
+      return msg("未找到 agy，请先安装 Antigravity CLI 并完成登录");
+    case "请安装 Pi CLI 和 pi-acp 适配器，并在 pi 中完成登录":
+      return msg("请安装 Pi CLI 和 pi-acp 适配器，并在 pi 中完成登录");
+    case "请安装 OpenCode CLI 并运行 opencode auth login":
+      return msg("请安装 OpenCode CLI 并运行 opencode auth login");
+    default:
+      return message;
+  }
+}
+
 export const EFFORT_LABELS: Record<string, string> = {
-  none: "关",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-  ultra: "极高",
-  persistent: "持续",
+  get none() { return msg("关"); },
+  get low() { return msg("低"); },
+  get medium() { return msg("中"); },
+  get high() { return msg("高"); },
+  get xhigh() { return msg("超高"); },
+  get max() { return msg("最大"); },
+  get ultra() { return msg("极高"); },
+  get persistent() { return msg("持续"); },
 };
 
 export function acpOptionValueLabel(option: AcpConfigOption, value: string): string {
-  const labels: Record<string, Record<string, string>> = {
-    mode: {
-      default: "询问",
-      "accept-edits": "自动编辑",
-      acceptEdits: "自动编辑",
-      auto: "自动",
-      plan: "计划",
-      bypass: "全放行",
-      "bypass-permissions": "全放行",
-    },
-    thought_level: EFFORT_LABELS,
-  };
-  return labels[option.category ?? option.id]?.[value] ??
-    option.options.find((item) => item.value === value)?.name ?? value;
+  const category = option.category ?? option.id;
+  if (category === "thought_level") {
+    return EFFORT_LABELS[value] ?? option.options.find((item) => item.value === value)?.name ?? value;
+  }
+  if (category === "mode") {
+    switch (value) {
+      case "default": return msg("询问");
+      case "accept-edits":
+      case "acceptEdits": return msg("自动编辑");
+      case "auto": return msg("自动");
+      case "plan": return msg("计划");
+      case "bypass":
+      case "bypass-permissions": return msg("全放行");
+    }
+  }
+  return option.options.find((item) => item.value === value)?.name ?? value;
 }
 
 export function acpOptionValueDescription(option: AcpConfigOption, value: string): string | undefined {
-  const descriptions: Record<string, Record<string, string>> = {
-    mode: {
-      default: "执行修改或命令前询问确认",
-      "accept-edits": "自动允许文件编辑，命令仍需确认",
-      acceptEdits: "自动允许文件编辑，命令仍需确认",
-      auto: "自动允许编辑与安全命令，不可逆操作前询问",
-      plan: "执行任务前先进行只读分析与规划",
-      bypass: "自动允许所有工具调用（Turbo），请谨慎使用",
-      "bypass-permissions": "自动允许所有工具调用（Turbo），请谨慎使用",
-    },
-  };
-  const mapped = descriptions[option.category ?? option.id]?.[value];
-  if (mapped) return mapped;
+  if ((option.category ?? option.id) === "mode") {
+    switch (value) {
+      case "default": return msg("执行修改或命令前询问确认");
+      case "accept-edits":
+      case "acceptEdits": return msg("自动允许文件编辑，命令仍需确认");
+      case "auto": return msg("自动允许编辑与安全命令，不可逆操作前询问");
+      case "plan": return msg("执行任务前先进行只读分析与规划");
+      case "bypass":
+      case "bypass-permissions": return msg("自动允许所有工具调用（Turbo），请谨慎使用");
+    }
+  }
   return option.options.find((item) => item.value === value)?.description ?? undefined;
 }
 
 export function acpOptionLabel(option: AcpConfigOption): string {
-  return ({ mode: "模式", model: "模型", thought_level: "思考强度" } as Record<string, string>)[option.category ?? option.id] ?? option.name;
+  switch (option.category ?? option.id) {
+    case "mode": return msg("模式");
+    case "model": return msg("模型");
+    case "thought_level": return msg("思考强度");
+    default: return option.name;
+  }
 }

@@ -1,5 +1,6 @@
 import type { SessionEvent, UiMode } from "../bridge/types";
 import { harnessLabel } from "../harness";
+import { msg } from "../locale";
 import { reduceAcpEvent } from "./acp-reducer";
 import { normalizeQuestions } from "./questions";
 import { setDirectToolStatus, observeExternalTool, receiveExternal } from "./external-subagents";
@@ -11,6 +12,8 @@ export type ChatEvent = SessionEvent | LocalAction;
 
 const COMPACT_SUMMARY_PREFIX =
   "This session is being continued from a previous conversation that ran out of context.";
+const STREAM_RECOVERY_PROMPT =
+  "Your response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.";
 const HIDDEN_USER_PREFIXES = [
   "<local-command",
   "<system-reminder",
@@ -203,7 +206,10 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
         kind: "notice",
         id,
         level: "warn",
-        text: `${harnessLabel(state.harness)} 进程已退出（退出码 ${event.code ?? "未知"}）`,
+        text: msg("{label} 进程已退出（退出码 {code}）", {
+          label: harnessLabel(state.harness),
+          code: event.code ?? msg("未知"),
+        }),
         ...(detail ? { detail } : {}),
       }));
     }
@@ -677,6 +683,17 @@ function extractUserPayload(message: Record<string, unknown>): {
   return { text: texts.join("\n"), images };
 }
 
+function isStreamRecoveryPrompt(message: Record<string, unknown>): boolean {
+  const origin = message.origin as { kind?: unknown } | undefined;
+  const synthetic = message.isSynthetic === true && (origin == null || origin.kind === "unclassified");
+  if (origin?.kind !== "auto-continuation" && !synthetic) return false;
+  if (message.client_composed === true || message.tool_use_result != null) return false;
+  // Inspect the original blocks so extracting text cannot hide an image or tool result.
+  const content = (message.message as { content?: unknown } | undefined)?.content;
+  return content === STREAM_RECOVERY_PROMPT ||
+    (Array.isArray(content) && content.length === 1 && content[0]?.type === "text" && content[0].text === STREAM_RECOVERY_PROMPT);
+}
+
 function reduceUser(state: ChatState, message: Record<string, unknown>, now?: number): ChatState {
   if (typeof message.parent_tool_use_id === "string") {
     return reduceClaudeSubagentLiveMessage(state, message.parent_tool_use_id, message, now ?? Date.now());
@@ -704,6 +721,8 @@ function reduceUser(state: ChatState, message: Record<string, unknown>, now?: nu
   ) {
     return state;
   }
+  // A recovery replay must never acknowledge a pending user prompt.
+  if (isStreamRecoveryPrompt(message)) return state;
   if (message.isSynthetic === true) {
     const { text } = extractUserPayload(message);
     const trimmedStart = text.trimStart();
@@ -984,13 +1003,16 @@ function reduceResult(state: ChatState, message: Record<string, unknown>, now: n
   }));
 }
 
-const RATE_LIMIT_LABELS: Record<string, string> = {
-  five_hour: "5 小时额度",
-  seven_day: "每周额度",
-  seven_day_sonnet: "Sonnet 每周额度",
-  seven_day_opus: "Opus 每周额度",
-  overage: "超额用量",
-};
+function rateLimitLabel(key: string): string | undefined {
+  switch (key) {
+    case "five_hour": return msg("5 小时额度");
+    case "seven_day": return msg("每周额度");
+    case "seven_day_sonnet": return msg("Sonnet 每周额度");
+    case "seven_day_opus": return msg("Opus 每周额度");
+    case "overage": return msg("超额用量");
+    default: return undefined;
+  }
+}
 
 function normalizeUsedPercent(raw: unknown, scale = 1): number | null {
   if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
@@ -1022,8 +1044,8 @@ export function parseRateLimitEvent(message: Record<string, unknown>, now: numbe
     const status = typeof info.status === "string" ? info.status : undefined;
     out.push({
       key,
-      label: RATE_LIMIT_LABELS[key] ?? key.replace(/_/g, " "),
-      group: "Claude 订阅额度",
+      label: rateLimitLabel(key) ?? key.replace(/_/g, " "),
+      group: msg("Claude 订阅额度"),
       usedPercent,
       ...(resetsAtMs !== undefined ? { resetsAtMs } : {}),
       ...(status ? { status } : {}),
@@ -1079,7 +1101,7 @@ function reduceSystem(state: ChatState, message: Record<string, unknown>, now: n
       kind: "notice",
       id,
       level: "info",
-      text: "上下文已压缩",
+      text: msg("上下文已压缩"),
       divider: true,
     }));
   }
@@ -1135,20 +1157,20 @@ function addTaskNotice(
   }
   if (shell && isExternalTask(shell)) return state;
   const unfinished = status === "stopped" && summary?.includes("before the previous session ended");
-  let text = "后台任务状态已更新";
+  let text = msg("后台任务状态已更新");
   let level: "info" | "warn" | "error" = "info";
   switch (status) {
     case "completed":
-      text = "后台任务已完成";
+      text = msg("后台任务已完成");
       break;
     case "failed":
-      text = "后台任务执行失败";
+      text = msg("后台任务执行失败");
       level = "error";
       break;
     case "stopped":
     case "killed":
     case "cancelled":
-      text = unfinished ? "上次会话结束时，后台任务未确认完成" : "后台任务已停止";
+      text = unfinished ? msg("上次会话结束时，后台任务未确认完成") : msg("后台任务已停止");
       level = "warn";
       break;
   }

@@ -1,14 +1,28 @@
+import { localizeBackendMessage } from "./bridge/localize";
 import type { PluginInfo, PluginRequest } from "./bridge/types";
 import { isPluginId } from "./harness";
+import { msg } from "./locale";
 
 export function pluginProblem(row: PluginInfo) {
   return row.status === "reapprove" || row.status === "incompatible" || row.status === "error" || row.status === "missing";
 }
 
 export function pluginMessage(row: PluginInfo) {
-  if (row.status === "incompatible") return row.message.includes("更新") ? row.message : "接口不兼容，请更新插件。" + row.message;
-  if (row.status === "checking") return "正在检测插件";
-  return row.message || ({ disabled: "尚未启用", reapprove: "启动命令变更，请重新确认", ready: "可用", missing: "找不到插件或 CLI", error: "插件启动失败" })[row.status];
+  if (row.status === "incompatible") {
+    if (row.message.includes("更新")) return localizeBackendMessage(row.message);
+    return row.message
+      ? msg("接口不兼容，请更新插件。{detail}", { detail: localizeBackendMessage(row.message) })
+      : msg("接口不兼容，请更新插件。");
+  }
+  if (row.status === "checking") return msg("正在检测插件");
+  if (row.message) return localizeBackendMessage(row.message);
+  switch (row.status) {
+    case "disabled": return msg("尚未启用");
+    case "reapprove": return msg("启动命令变更，请重新确认");
+    case "ready": return msg("可用");
+    case "missing": return msg("找不到插件或 CLI");
+    case "error": return msg("插件启动失败");
+  }
 }
 
 // The list is cheap and static. Only trusted entries run, independently, with
@@ -48,7 +62,7 @@ export function pluginController(
         try {
           const response = await invoke({ action: "probe", id: row.id });
           const match = response.find(item => item.id === row.id);
-          if (!match) throw new Error("未找到插件，请重新检测");
+          if (!match) throw new Error(msg("未找到插件，请重新检测"));
           result = match;
         } catch (error) {
           result = { ...row, status: "error", message: String(error) };

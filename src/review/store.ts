@@ -3,6 +3,7 @@ import { bridge } from "../bridge";
 import type { GitDiffHunk, GitFileDiff, TreeFileDiff } from "../bridge/types";
 import {
   buildRestorePreview,
+  displayCheckpointLabel,
   executeRestoreCheckpoint,
   listSessionCheckpoints,
   type RestoreExecutionResult,
@@ -62,6 +63,7 @@ export {
   attributeHunkToTurns,
   computeDiffFingerprint,
   computeHunkFingerprints,
+  displayCheckpointLabel,
   getFileReadStatus,
   getSessionBaselineRepos,
   hunkFingerprint,

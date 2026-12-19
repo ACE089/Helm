@@ -1,4 +1,5 @@
 import type { FileChange } from "../bridge/types";
+import { msg } from "../locale";
 
 export interface DiffRow {
   kind: "add" | "del" | "back";
@@ -22,7 +23,7 @@ export function toRows(change: FileChange, direction: "apply" | "restore"): Diff
     } else {
       if (line.op === "+") rows.push({ kind: "del", sign: "−", text: line.text });
       else if (line.op === "-") rows.push({ kind: "add", sign: "+", text: line.text });
-      else rows.push({ kind: "back", sign: "↺", text: line.was ?? line.text, title: `当前：${line.text}` });
+      else rows.push({ kind: "back", sign: "↺", text: line.was ?? line.text, title: msg("当前：{text}", { text: line.text }) });
     }
   }
   return rows;
@@ -31,7 +32,7 @@ export function toRows(change: FileChange, direction: "apply" | "restore"): Diff
 export function fileTag(change: FileChange, direction: "apply" | "restore"): string | null {
   const created = direction === "apply" ? change.created : change.removed;
   const removed = direction === "apply" ? change.removed : change.created;
-  if (created) return "新建";
-  if (removed) return "删除";
+  if (created) return msg("新建");
+  if (removed) return msg("删除");
   return null;
 }

@@ -5,6 +5,7 @@ import { IconFile, IconFolder, IconGitBranch, IconHistory, IconTerminal } from "
 import { isImeComposing } from "./ime";
 import { completionInput, gitCompletions, type GitChoice } from "./terminal-git";
 import { pathCompletions, pathQuery, type PathChoice } from "./terminal-path";
+import { msg } from "../locale";
 
 type Choice = GitChoice | PathChoice;
 
@@ -205,7 +206,7 @@ export function TerminalCompletionMenu({ menu }: { menu: CompletionMenu }) {
       style={{ width: menu.width, left: menu.left, top: menu.top, height: menu.height, animation: "none" }}
       onMouseDown={(event) => event.preventDefault()}
     >
-      <div ref={list} role="listbox" aria-label={paths ? "路径补全" : "Git 补全"} className="min-h-0 flex-1 overflow-y-auto p-1">
+      <div ref={list} role="listbox" aria-label={paths ? msg("路径补全") : msg("Git 补全")} className="min-h-0 flex-1 overflow-y-auto p-1">
         {menu.items.map(({ value, detail, kind }, index) => {
           const Icon = kind === "folder" ? IconFolder : kind === "file" ? IconFile
             : kind === "branch" || kind === "remote" ? IconGitBranch
@@ -235,12 +236,12 @@ export function TerminalCompletionMenu({ menu }: { menu: CompletionMenu }) {
       <div className="flex h-[30px] shrink-0 items-center gap-3 border-t border-line bg-surface px-3 text-[11px] text-muted">
         {paths ? (
           <>
-            <span><kbd className="rounded border border-line-strong px-1">Enter</kbd> 插入</span>
-            <span><kbd className="rounded border border-line-strong px-1">Tab</kbd> {menu.items[menu.index].kind === "folder" ? "下一级" : "插入"}</span>
-            <span className="ml-auto">Esc 关闭</span>
+            <span><kbd className="rounded border border-line-strong px-1">Enter</kbd> {msg("插入")}</span>
+            <span><kbd className="rounded border border-line-strong px-1">Tab</kbd> {menu.items[menu.index].kind === "folder" ? msg("下一级") : msg("插入")}</span>
+            <span className="ml-auto">{msg("Esc 关闭")}</span>
           </>
         ) : (
-          <><span>↑ ↓ 选择</span><span>Enter / Tab 插入</span><span>Esc 关闭</span></>
+          <><span>{msg("↑ ↓ 选择")}</span><span>{msg("Enter / Tab 插入")}</span><span>{msg("Esc 关闭")}</span></>
         )}
       </div>
     </div>

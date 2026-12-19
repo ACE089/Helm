@@ -15,6 +15,7 @@ export default defineConfig({
     sourcemap: false,
   },
   test: {
+    setupFiles: ["./src/test-locale.ts"],
     include: ["src/**/*.test.ts"],
   },
 });

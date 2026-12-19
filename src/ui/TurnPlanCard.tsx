@@ -1,9 +1,19 @@
 import { useId, useState, type ReactNode } from "react";
 import type { TurnPlan } from "../chat/plan";
-import { t } from "../locale";
+import { msg } from "../locale";
 import { IconChevronDown, IconChevronRight } from "./Icons";
 import { Markdown } from "./Markdown";
 import { TimelineMark } from "./TimelineMark";
+
+function planStepStateLabel(state: "pending" | "completed" | "in_progress" | "cancelled" | "unfinished"): string {
+  switch (state) {
+    case "pending": return msg("待处理");
+    case "completed": return msg("已完成");
+    case "in_progress": return msg("进行中");
+    case "cancelled": return msg("已取消");
+    case "unfinished": return msg("未完成");
+  }
+}
 
 export function TurnPlanCard({ plan, live, children }: {
   plan?: TurnPlan;
@@ -16,7 +26,7 @@ export function TurnPlanCard({ plan, live, children }: {
   const { steps, description } = plan;
   const done = steps.filter(step => step.status === "completed").length;
   const total = steps.length;
-  const label = total ? t("planSteps", undefined, { done, total }) : t("planTitle");
+  const label = total ? msg("{done}/{total} 步", { done, total }) : msg("执行计划");
   const Chevron = open ? IconChevronDown : IconChevronRight;
   const progressColor = done === total && total > 0 ? "text-ok" : live ? "text-blue" : "text-muted";
   return (
@@ -32,7 +42,7 @@ export function TurnPlanCard({ plan, live, children }: {
         >
           {total > 0 ? (
             <>
-              <span className="text-muted">{t("planTitle")}</span>
+              <span className="text-muted">{msg("执行计划")}</span>
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="2.5" className={progressColor} aria-hidden="true">
                 <circle cx="8" cy="8" r="6" className="opacity-20" />
                 <circle cx="8" cy="8" r="6" transform="rotate(-90 8 8)" pathLength="1" strokeDasharray={`${done / total} 1`} />
@@ -66,7 +76,7 @@ export function TurnPlanCard({ plan, live, children }: {
         )}
         {description && (total > 0 ? (
           <details className="mb-2 px-3 text-ui-sm text-muted">
-            <summary className="cursor-pointer">{t("planDescription")}</summary>
+            <summary className="cursor-pointer">{msg("计划说明")}</summary>
             <div className="mt-1 min-w-0"><Markdown text={description} /></div>
           </details>
         ) : (
@@ -109,7 +119,7 @@ export function TurnPlanCard({ plan, live, children }: {
                       ? active ? "text-blue" : "text-subtle"
                       : "sr-only"
                   }`}>
-                    {t(state)}
+                    {planStepStateLabel(state)}
                   </span>
                 </li>
               );

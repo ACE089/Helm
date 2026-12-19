@@ -2,16 +2,17 @@ import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typograph
 import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
 import type { HarnessQuota } from "./chat/types";
 import { isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
+import { msg } from "./locale";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
 import { defaultTranslation, readTranslation, type TranslationSettings } from "./translation/config";
 
 export type ThemeMode = "system" | "light" | "dark";
 export const COMPOSER_WEATHER = [
-  { value: "off", label: "关闭" },
-  { value: "snow", label: "下雪" },
-  { value: "rain", label: "下雨" },
-  { value: "sunny", label: "阳光" },
-  { value: "cloudy", label: "阴天" },
+  { value: "off", get label() { return msg("关闭"); } },
+  { value: "snow", get label() { return msg("下雪"); } },
+  { value: "rain", get label() { return msg("下雨"); } },
+  { value: "sunny", get label() { return msg("阳光"); } },
+  { value: "cloudy", get label() { return msg("阴天"); } },
 ] as const;
 export type ComposerWeatherMode = (typeof COMPOSER_WEATHER)[number]["value"];
 export type ReviewViewMode = "repo" | "files";

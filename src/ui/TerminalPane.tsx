@@ -6,6 +6,7 @@ import { attachCompletionMenu, TerminalCompletionMenu, type CompletionMenu } fro
 import { codeFamily } from "../typography";
 import { useApp } from "../app-store";
 import { bridge, type TerminalSession } from "../bridge";
+import { msg } from "../locale";
 
 interface TerminalProps {
   mainId: string;
@@ -57,7 +58,7 @@ function createScreen(host: HTMLElement, { mainId, tabId, cwd }: TerminalProps) 
     if (session) void session.close().catch(() => {});
     if (disposed) return;
     term.options.disableStdin = true;
-    term.write("\r\n" + (error ? String(error) : "终端已退出") + "\r\n");
+    term.write("\r\n" + (error ? String(error) : msg("终端已退出")) + "\r\n");
   }
 
   const unsubscribe = useApp.subscribe((state, prev) => {
@@ -152,7 +153,7 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
   return (
     <div className="min-h-0 min-w-0 flex-1 overflow-hidden p-3">
       <div className="relative h-full w-full">
-        <div ref={hostRef} className="h-full w-full" role="region" aria-label="终端" />
+        <div ref={hostRef} className="h-full w-full" role="region" aria-label={msg("终端")} />
         {menu && <TerminalCompletionMenu menu={menu} />}
       </div>
     </div>

@@ -1,6 +1,7 @@
 import { defaultNewChatModelAndEffort, useApp, type AppState, type TabState } from "../app-store";
 import { bridge, type HistoryTarget, type ModelInfo } from "../bridge";
 import { hasCapability, type HarnessId } from "../harness";
+import { msg } from "../locale";
 import { activeProviderProfile, profileModelAliases, resolveCatalogModels } from "../provider/model-catalog";
 import { groupOf, groups, recentSteps, taskTitle } from "../tasks";
 import { acpRouterConfigKeys, effortOptionsFor } from "./effort";
@@ -101,7 +102,7 @@ export async function openReference(ref:Reference, review?:string) {
     await state.openSession(summary);
     tab = findTab(ref);
   }
-  if (!tab) return state.showToast("暂时找不到原会话，可能已被移除","warn");
+  if (!tab) return state.showToast(msg("暂时找不到原会话，可能已被移除"),"warn");
   const id = tab.id;
   if (review) return state.openReviewInWorkbench({tabId:id,turnKey:review,source:"turn",scopeHint:"turn"});
   if (ref.turnIndex===undefined) return;
@@ -112,13 +113,13 @@ export async function openReference(ref:Reference, review?:string) {
     if (live.activeTabId!==id || live.tasksOpen || !t) return;
     if (t.chat.status!=="starting" && !t.chat.acp?.replay && !t.task?.restored) {
       if (t.chat.truncatedHistory || t.chat.items.filter(i=>i.kind==="user" && !i.inlineReply).length<=ref.turnIndex)
-        return state.showToast("已打开会话，无法定位原轮次","info");
+        return state.showToast(msg("已打开会话，无法定位原轮次"),"info");
       await state.jumpToChatTurn({tabId:id,sessionKey:t.chat.sessionId||id,turnIndex:ref.turnIndex});
       return;
     }
     await new Promise(resolve=>setTimeout(resolve,80));
   }
-  state.showToast("原会话仍在加载，暂时无法定位轮次","warn");
+  state.showToast(msg("原会话仍在加载，暂时无法定位轮次"),"warn");
 }
 
 const ids = new Map<string,string>();

@@ -15,6 +15,7 @@ import {
 } from "../bridge";
 import { useApp } from "../app-store";
 import { isPluginId, type BuiltinHarnessId, type HarnessId } from "../harness";
+import { msg } from "../locale";
 import {
   HarnessIcon,
   IconArrowLeft,
@@ -626,16 +627,18 @@ export function HarnessUpdateCard() {
   };
 
   const titleText = anyUpdating
-    ? "正在更新…"
+    ? msg("正在更新…")
     : failedItem
-      ? `${failedItem.name} 更新失败`
+      ? msg("{name} 更新失败", { name: failedItem.name })
       : pendingCount === 0
-        ? "已全部更新"
-        : `${pendingCount} 个更新`;
+        ? msg("已全部更新")
+        : pendingCount === 1
+          ? msg("1 个更新")
+          : msg("{count} 个更新", { count: pendingCount });
   const subtitleText = anyUpdating
     ? (activeProgressDetail ?? visibleItems.map((item) => item.name).join(", "))
     : failedItem
-      ? (harnessUpdateResults[failedItem.id]?.message || "更新失败，点击查看详情")
+      ? (harnessUpdateResults[failedItem.id]?.message || msg("更新失败，点击查看详情"))
       : visibleItems.map((item) => item.name).join(", ");
   const iconItems = visibleItems.slice(0, 3);
 
@@ -657,7 +660,7 @@ export function HarnessUpdateCard() {
       <div
         ref={popoverRef}
         role="dialog"
-        aria-label="运行环境更新"
+        aria-label={msg("运行环境更新")}
         style={{
           left: `${popoverPos.left}px`,
           bottom: `${popoverPos.bottom}px`,
@@ -669,14 +672,14 @@ export function HarnessUpdateCard() {
         <div className="flex shrink-0 items-center justify-between border-b border-line px-4 py-3">
           {viewMode === "list" ? (
             <>
-              <span className="text-[14px] font-semibold text-ink">更新</span>
+              <span className="text-[14px] font-semibold text-ink">{msg("更新")}</span>
               <button
                 type="button"
                 disabled={visibleItems.length === 0}
                 onClick={openChangelog}
                 className="rounded-[6px] px-1.5 py-0.5 text-[12.5px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
               >
-                更新内容
+                {msg("更新内容")}
               </button>
             </>
           ) : (
@@ -686,7 +689,7 @@ export function HarnessUpdateCard() {
               className="-ml-1.5 inline-flex items-center gap-1.5 rounded-[6px] px-1.5 py-0.5 text-[13.5px] font-semibold text-ink transition-colors hover:bg-hover"
             >
               <IconArrowLeft size={14} className="text-muted" />
-              <span>更新内容</span>
+              <span>{msg("更新内容")}</span>
             </button>
           )}
         </div>
@@ -733,23 +736,23 @@ export function HarnessUpdateCard() {
                               aria-hidden="true"
                             />
                             <span className="truncate">
-                              {harnessUpdateProgress[item.id] || "正在后台安装…"}
+                              {harnessUpdateProgress[item.id] || msg("正在后台安装…")}
                             </span>
                           </span>
                         ) : isCompleted ? (
                           <span className="text-[12px] text-ok">
-                            已更新至 {result?.newVersion ?? item.latestVersion ?? "?"}，新会话生效
+                            {msg("已更新至 {version}，新会话生效", { version: result?.newVersion ?? item.latestVersion ?? "?" })}
                           </span>
                         ) : failed ? (
                           <p
                             className="line-clamp-3 text-[12px] text-danger"
                             title={result?.message ?? undefined}
                           >
-                            {result?.message || "更新失败"}
+                            {result?.message || msg("更新失败")}
                           </p>
                         ) : (
                           <span className="text-[12px] text-subtle">
-                            {item.canUpdate === false ? "有新版本可用" : "在后台安装"}
+                            {item.canUpdate === false ? msg("有新版本可用") : msg("在后台安装")}
                           </span>
                         )}
                       </div>
@@ -761,7 +764,7 @@ export function HarnessUpdateCard() {
                               onClick={() => void handleUpdateOne(item.id, { noTimeout: true })}
                               className="rounded-[7px] bg-blue-soft px-2.5 py-1 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue/15"
                             >
-                              不限超时下载
+                              {msg("不限超时下载")}
                             </button>
                           )}
                           {result?.canFallbackDirect && (
@@ -770,7 +773,7 @@ export function HarnessUpdateCard() {
                               onClick={() => void handleUpdateOne(item.id, { bypassGuard: true })}
                               className="rounded-[7px] bg-blue-soft px-2.5 py-1 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue/15"
                             >
-                              改用本机网络安装
+                              {msg("改用本机网络安装")}
                             </button>
                           )}
                         </div>
@@ -780,7 +783,7 @@ export function HarnessUpdateCard() {
                       {isCompleted ? (
                         <span className="inline-flex items-center gap-1 text-[12px] font-medium text-ok">
                           <IconCheck size={13} />
-                          <span>已更新</span>
+                          <span>{msg("已更新")}</span>
                         </span>
                       ) : isUpdating ? (
                         <button
@@ -792,7 +795,7 @@ export function HarnessUpdateCard() {
                             className="spinner !h-2.5 !w-2.5 !border-muted !border-t-transparent"
                             aria-hidden="true"
                           />
-                          <span>更新中</span>
+                          <span>{msg("更新中")}</span>
                         </button>
                       ) : item.canUpdate === false ? (
                         item.releaseUrl ? (
@@ -801,10 +804,10 @@ export function HarnessUpdateCard() {
                             onClick={() => openReleaseUrl(item.releaseUrl)}
                             className="rounded-[8px] bg-hover/80 px-3 py-1.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-active"
                           >
-                            查看发布
+                            {msg("查看发布")}
                           </button>
                         ) : (
-                          <span className="text-[12px] text-muted">手动更新</span>
+                          <span className="text-[12px] text-muted">{msg("手动更新")}</span>
                         )
                       ) : (
                         <button
@@ -812,7 +815,7 @@ export function HarnessUpdateCard() {
                           onClick={() => void handleUpdateOne(item.id)}
                           className="rounded-[8px] bg-hover/80 px-3 py-1.5 text-[12.5px] font-medium text-ink transition-colors hover:bg-active"
                         >
-                          {failed ? "重试" : "更新"}
+                          {failed ? msg("重试") : msg("更新")}
                         </button>
                       )}
                     </div>
@@ -821,7 +824,7 @@ export function HarnessUpdateCard() {
               })}
             </div>
             <div className="flex shrink-0 items-center justify-between gap-3 border-t border-line bg-surface/60 px-4 py-2.5">
-              <span className="text-[12px] text-muted">更新运行环境不会重启 Helm</span>
+              <span className="text-[12px] text-muted">{msg("更新运行环境不会重启 Helm")}</span>
               <button
                 type="button"
                 disabled={anyUpdating || updatablePendingIds.length === 0}
@@ -834,10 +837,10 @@ export function HarnessUpdateCard() {
                       className="spinner !h-2.5 !w-2.5 !border-blue !border-t-transparent"
                       aria-hidden="true"
                     />
-                    <span>正在更新…</span>
+                    <span>{msg("正在更新…")}</span>
                   </>
                 ) : (
-                  <span>全部更新</span>
+                  <span>{msg("全部更新")}</span>
                 )}
               </button>
             </div>
@@ -873,7 +876,7 @@ export function HarnessUpdateCard() {
                     className="spinner !h-3.5 !w-3.5 !border-blue !border-t-transparent"
                     aria-hidden="true"
                   />
-                  <span>正在获取更新内容…</span>
+                  <span>{msg("正在获取更新内容…")}</span>
                 </div>
               ) : changelogData?.notes?.trim() ? (
                 <Fragment>
@@ -899,7 +902,7 @@ export function HarnessUpdateCard() {
               ) : (
                 <div className="flex flex-col items-start gap-2.5 py-6 text-[12.5px] text-muted">
                   <p className="break-words leading-[1.5]">
-                    {changelogData?.error || "暂无可展示的更新说明"}
+                    {changelogData?.error || msg("暂无可展示的更新说明")}
                   </p>
                   {releaseUrl && (
                     <button
@@ -907,7 +910,7 @@ export function HarnessUpdateCard() {
                       onClick={() => openReleaseUrl(releaseUrl)}
                       className="rounded-[7px] bg-blue-soft px-2.5 py-1 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
                     >
-                      在浏览器查看发布说明
+                      {msg("在浏览器查看发布说明")}
                     </button>
                   )}
                 </div>
@@ -920,7 +923,7 @@ export function HarnessUpdateCard() {
                 onClick={() => openReleaseUrl(releaseUrl)}
                 className="rounded-[7px] px-2 py-1 text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
               >
-                查看完整发布说明
+                {msg("查看完整发布说明")}
               </button>
             </div>
           </>
@@ -969,7 +972,7 @@ export function HarnessUpdateCard() {
             <button
               type="button"
               onClick={togglePopover}
-              aria-label={open ? "收起更新详情" : "展开更新详情"}
+              aria-label={open ? msg("收起更新详情") : msg("展开更新详情")}
               aria-expanded={open}
               className="grid size-6 place-items-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink"
             >
@@ -982,8 +985,8 @@ export function HarnessUpdateCard() {
               type="button"
               disabled={anyUpdating}
               onClick={handleDismiss}
-              aria-label="忽略本次更新提醒"
-              title="忽略本次更新"
+              aria-label={msg("忽略本次更新提醒")}
+              title={msg("忽略本次更新")}
               className="grid size-6 place-items-center rounded-[6px] text-muted transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-40"
             >
               <IconX size={13} />
@@ -1000,7 +1003,7 @@ export function HarnessUpdateCard() {
               className="spinner !h-3 !w-3 !border-blue !border-t-transparent"
               aria-hidden="true"
             />
-            <span>正在更新…</span>
+            <span>{msg("正在更新…")}</span>
           </button>
         ) : noTimeoutItem ? (
           <div className="mt-2 flex items-center gap-1.5">
@@ -1009,14 +1012,14 @@ export function HarnessUpdateCard() {
               onClick={() => void handleUpdateOne(noTimeoutItem.id, { noTimeout: true })}
               className="flex-1 rounded-[8px] bg-blue-soft px-2.5 py-1.5 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
             >
-              不限超时下载
+              {msg("不限超时下载")}
             </button>
             <button
               type="button"
               onClick={() => void handleUpdateOne(noTimeoutItem.id)}
               className="rounded-[8px] bg-hover/80 px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-active"
             >
-              重试
+              {msg("重试")}
             </button>
           </div>
         ) : fallbackItem ? (
@@ -1026,14 +1029,14 @@ export function HarnessUpdateCard() {
               onClick={() => void handleUpdateOne(fallbackItem.id, { bypassGuard: true })}
               className="flex-1 rounded-[8px] bg-blue-soft px-2.5 py-1.5 text-[12px] font-medium text-blue transition-colors hover:bg-blue/15"
             >
-              改用本机网络安装
+              {msg("改用本机网络安装")}
             </button>
             <button
               type="button"
               onClick={() => void handleUpdateOne(fallbackItem.id)}
               className="rounded-[8px] bg-hover/80 px-2.5 py-1.5 text-[12px] font-medium text-ink transition-colors hover:bg-active"
             >
-              重试
+              {msg("重试")}
             </button>
           </div>
         ) : updatablePendingIds.length > 0 ? (
@@ -1042,7 +1045,7 @@ export function HarnessUpdateCard() {
             onClick={() => void handleUpdateAll()}
             className="mt-2 w-full rounded-[8px] bg-blue-soft px-3 py-1.5 text-[12.5px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-60"
           >
-            全部更新
+            {msg("全部更新")}
           </button>
         ) : pendingCount > 0 ? (
           <button
@@ -1050,7 +1053,7 @@ export function HarnessUpdateCard() {
             onClick={togglePopover}
             className="mt-2 w-full rounded-[8px] bg-blue-soft px-3 py-1.5 text-[12.5px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-60"
           >
-            查看更新
+            {msg("查看更新")}
           </button>
         ) : (
           <button
@@ -1058,7 +1061,7 @@ export function HarnessUpdateCard() {
             onClick={closePopover}
             className="mt-2 w-full rounded-[8px] bg-blue-soft px-3 py-1.5 text-[12.5px] font-medium text-blue transition-colors hover:bg-blue/15 disabled:opacity-60"
           >
-            关闭
+            {msg("关闭")}
           </button>
         )}
       </div>

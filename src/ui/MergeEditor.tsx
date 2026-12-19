@@ -2,6 +2,7 @@ import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { bridge, type MergeConflict, type MergeResolution, type RepoSummary } from "../bridge";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import {
   choiceText,
   conflicts,
@@ -63,6 +64,7 @@ const draftKey = (repo: string, path: string) => repo + "\0" + path;
 
 // Only offer a copy after an external resolution. Never write over its result.
 export function RecoveredMergeDrafts({ repos }: { repos: RepoSummary[] }) {
+  useUiLanguage();
   const [, redraw] = useState(0);
   if (!drafts.size) return null;
   const recovered = [];
@@ -76,7 +78,7 @@ export function RecoveredMergeDrafts({ repos }: { repos: RepoSummary[] }) {
         <summary>
           <IconAlertTriangle size={13} className="shrink-0 text-warn" />
           <span className="min-w-0 flex-1 truncate">
-            {repo.name} / {path} 已在外部处理，查看保留的手动草稿
+            {msg("{repo} / {path} 已在外部处理，查看保留的手动草稿", { repo: repo.name, path })}
           </span>
         </summary>
         <pre>{text}</pre>
@@ -86,11 +88,11 @@ export function RecoveredMergeDrafts({ repos }: { repos: RepoSummary[] }) {
             className="merge-ghost"
             onClick={() => {
               void navigator.clipboard?.writeText(text);
-              useApp.getState().showToast("已复制保留的草稿内容", "info");
+              useApp.getState().showToast(msg("已复制保留的草稿内容"), "info");
             }}
           >
             <IconCopy size={12} />
-            复制草稿
+            {msg("复制草稿")}
           </button>
           <button
             type="button"
@@ -100,7 +102,7 @@ export function RecoveredMergeDrafts({ repos }: { repos: RepoSummary[] }) {
               redraw((n) => n + 1);
             }}
           >
-            移除草稿
+            {msg("移除草稿")}
           </button>
         </div>
       </details>,
@@ -122,6 +124,7 @@ function FilePickerPopover({
   disabled: boolean;
   onSelect: (path: string) => void;
 }) {
+  useUiLanguage();
   const [menuOpen, setMenuOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
 
@@ -152,7 +155,7 @@ function FilePickerPopover({
       <button
         type="button"
         className="merge-picker-trigger"
-        aria-label="切换冲突文件"
+        aria-label={msg("切换冲突文件")}
         aria-haspopup="listbox"
         aria-expanded={menuOpen}
         disabled={disabled}
@@ -168,7 +171,7 @@ function FilePickerPopover({
       </button>
 
       {menuOpen && (
-        <div role="listbox" aria-label="冲突文件列表" className="merge-picker-menu">
+        <div role="listbox" aria-label={msg("冲突文件列表")} className="merge-picker-menu">
           {paths.map((p) => {
             const done = !pendingPaths.has(p);
             const active = p === currentPath;
@@ -210,6 +213,7 @@ function FilePickerPopover({
 }
 
 export function MergeEditor(props: Props) {
+  useUiLanguage();
   const { repo, path, open, close, busy, ask } = props;
   const pending = conflicts(repo);
   const [initial] = useState(() => pending.map((f) => f.path));
@@ -251,7 +255,7 @@ export function MergeEditor(props: Props) {
       <header className="merge-header" data-tauri-drag-region>
         <button type="button" className="merge-ghost" disabled={busy} onClick={close}>
           <IconArrowLeft size={14} />
-          返回改动
+          {msg("返回改动")}
         </button>
 
         <span className="merge-divider-v" aria-hidden="true" />
@@ -277,8 +281,8 @@ export function MergeEditor(props: Props) {
         <button
           type="button"
           className="merge-icon-btn"
-          title="重新读取文件"
-          aria-label="重新读取文件"
+          title={msg("重新读取文件")}
+          aria-label={msg("重新读取文件")}
           disabled={busy}
           onClick={() => {
             setReload((x) => x + 1);
@@ -298,7 +302,7 @@ export function MergeEditor(props: Props) {
               onClick={() => ask([path])}
             >
               <IconSparkles size={13} />
-              AI 解决此文件
+              {msg("AI 解决此文件")}
             </button>
           </>
         )}
@@ -308,9 +312,9 @@ export function MergeEditor(props: Props) {
         <aside className="merge-aside">
           <div className="merge-aside-head">
             <div className="merge-aside-title-row">
-              <span className="merge-aside-title">冲突文件</span>
+              <span className="merge-aside-title">{msg("冲突文件")}</span>
               <span className="merge-aside-progress-text">
-                {resolvedCount} / {paths.length} 已解决
+                {msg("{resolved} / {total} 已解决", { resolved: resolvedCount, total: paths.length })}
               </span>
             </div>
             <div className="merge-progress-track" aria-hidden="true">
@@ -354,9 +358,9 @@ export function MergeEditor(props: Props) {
         {!current ? (
           <div className="merge-center-state">
             <IconCheck size={20} className="text-ok" />
-            <p className="text-ui font-medium text-ink-strong">此文件已在外部处理</p>
+            <p className="text-ui font-medium text-ink-strong">{msg("此文件已在外部处理")}</p>
             <button type="button" className="merge-secondary" onClick={close}>
-              返回改动
+              {msg("返回改动")}
             </button>
           </div>
         ) : selected?.data ? (
@@ -371,7 +375,7 @@ export function MergeEditor(props: Props) {
             ) : (
               <>
                 <span className="merge-spin" style={{ width: 18, height: 18 }} aria-hidden="true" />
-                <p className="text-ui-sm">正在读取冲突版本…</p>
+                <p className="text-ui-sm">{msg("正在读取冲突版本…")}</p>
               </>
             )}
           </div>
@@ -419,6 +423,7 @@ function Input({
   index: number;
   placeholder?: string;
 }) {
+  useUiLanguage();
   const ref = useRef<HTMLTextAreaElement>(null);
   const [editing, setEditing] = useState(false);
 
@@ -439,7 +444,7 @@ function Input({
         <span className="merge-num">{displayLines.map((_, i) => i + start).join("\n")}</span>
         <textarea
           autoFocus
-          aria-label={`编辑合并结果 ${index + 1}`}
+          aria-label={msg("编辑合并结果 {index}", { index: index + 1 })}
           ref={ref}
           spellCheck={false}
           onBlur={() => setEditing(false)}
@@ -462,7 +467,7 @@ function Input({
       className="merge-input"
       role="button"
       tabIndex={0}
-      title="点击直接编辑合并结果"
+      title={msg("点击直接编辑合并结果")}
       onClick={() => setEditing(true)}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
@@ -479,13 +484,14 @@ function Input({
           <span>{placeholder}</span>
         </div>
       ) : (
-        <div className="merge-empty-side">（空内容，点击编辑）</div>
+        <div className="merge-empty-side">{msg("（空内容，点击编辑）")}</div>
       )}
     </div>
   );
 }
 
 function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivElement | null }) {
+  useUiLanguage();
   const { file, repo, path, cwd, close, open, refresh, busy, setBusy, headerSlot } = props;
   const key = draftKey(repo.absPath, path);
   const parts = useMemo(() => parseMerge(file), [file]);
@@ -501,20 +507,19 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
   const area = useRef<HTMLDivElement>(null);
   const next = conflicts(repo).find((f) => f.path !== path);
   const eol = file.working?.includes("\r\n") ? "\r\n" : "\n";
-  const ours = repo.mergeHead ? "本地" : "当前";
-  const theirs = repo.mergeHead ? "远端" : "传入";
+  const isMergeHead = Boolean(repo.mergeHead);
   const special = file.binary || !file.hasOurs || !file.hasTheirs;
 
   const choiceLabel = (choice: NonNullable<Edit["choice"]>) => {
     switch (choice) {
       case "ours":
-        return `已采用${ours}`;
+        return isMergeHead ? msg("已采用本地") : msg("已采用当前");
       case "theirs":
-        return `已采用${theirs}`;
+        return isMergeHead ? msg("已采用远端") : msg("已采用传入");
       case "both":
-        return "已保留双方";
+        return msg("已保留双方");
       case "manual":
-        return "手动编辑";
+        return msg("手动编辑");
     }
   };
 
@@ -620,7 +625,10 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
         close();
         useApp
           .getState()
-          .showToast(repo.mergeHead ? "冲突已解决，等待确认合并" : "冲突已解决，文件已暂存", "info");
+          .showToast(
+            isMergeHead ? msg("冲突已解决，等待确认合并") : msg("冲突已解决，文件已暂存"),
+            "info",
+          );
       }
     } catch (e) {
       setError(mergeError(e));
@@ -644,8 +652,8 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                 type="button"
                 className="merge-icon-btn"
                 disabled={!past.current.length}
-                title="撤销 (⌘Z)"
-                aria-label="撤销"
+                title={msg("撤销 (⌘Z)")}
+                aria-label={msg("撤销")}
                 onClick={() => undo()}
               >
                 <IconUndo size={14} />
@@ -654,8 +662,8 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                 type="button"
                 className="merge-icon-btn"
                 disabled={!future.current.length}
-                title="重做 (⇧⌘Z)"
-                aria-label="重做"
+                title={msg("重做 (⇧⌘Z)")}
+                aria-label={msg("重做")}
                 onClick={() => undo(true)}
               >
                 <IconUndo size={14} className="-scale-x-100" />
@@ -669,8 +677,8 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   <button
                     type="button"
                     className="merge-icon-btn"
-                    title="上一处冲突 (⌥↑)"
-                    aria-label="上一处冲突"
+                    title={msg("上一处冲突 (⌥↑)")}
+                    aria-label={msg("上一处冲突")}
                     disabled={busy}
                     onClick={() => nav(-1)}
                   >
@@ -682,8 +690,8 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   <button
                     type="button"
                     className="merge-icon-btn"
-                    title="下一处冲突 (⌥↓)"
-                    aria-label="下一处冲突"
+                    title={msg("下一处冲突 (⌥↓)")}
+                    aria-label={msg("下一处冲突")}
                     disabled={busy}
                     onClick={() => nav(1)}
                   >
@@ -748,7 +756,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               <button
                 type="button"
                 className="merge-side-action ours"
-                title={`仅采用${ours}版本`}
+                title={isMergeHead ? msg("仅采用本地版本") : msg("仅采用当前版本")}
                 onClick={(e) => {
                   e.stopPropagation();
                   action("ours");
@@ -756,7 +764,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               >
                 <span className="merge-side-picked ours">
                   <IconCheck size={11} />
-                  已采用
+                  {msg("已采用")}
                 </span>
               </button>
             ) : (
@@ -768,7 +776,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   action("ours");
                 }}
               >
-                采用{ours}
+                {isMergeHead ? msg("采用本地") : msg("采用当前")}
                 <IconArrowRight size={13} />
               </button>
             )}
@@ -777,7 +785,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
             {p.ours ? (
               <Code path={path} text={p.ours} start={addresses[0]} />
             ) : (
-              <div className="merge-empty-side">（此侧已删除）</div>
+              <div className="merge-empty-side">{msg("（此侧已删除）")}</div>
             )}
           </div>
         </div>
@@ -792,7 +800,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                 <span className="merge-dot warn" aria-hidden="true" />
               )}
               <span className="truncate">
-                {current.choice ? choiceLabel(current.choice) : "待解决"}
+                {current.choice ? choiceLabel(current.choice) : msg("待解决")}
               </span>
             </span>
 
@@ -807,7 +815,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   manual(i, current.text);
                 }}
               >
-                保留工作区
+                {msg("保留工作区")}
               </button>
             )}
 
@@ -820,7 +828,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   edit(i, { text: p.initial });
                 }}
               >
-                重选
+                {msg("重选")}
               </button>
             ) : (
               <button
@@ -831,7 +839,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   action("both");
                 }}
               >
-                保留双方
+                {msg("保留双方")}
               </button>
             )}
           </div>
@@ -843,7 +851,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               index={i}
               path={path}
               start={addresses[1]}
-              placeholder={!current.choice ? "选择左侧或右侧方案，或点击此处直接编辑…" : undefined}
+              placeholder={!current.choice ? msg("选择左侧或右侧方案，或点击此处直接编辑…") : undefined}
             />
           </div>
         </div>
@@ -855,7 +863,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               <button
                 type="button"
                 className="merge-side-action theirs"
-                title={`仅采用${theirs}版本`}
+                title={isMergeHead ? msg("仅采用远端版本") : msg("仅采用传入版本")}
                 onClick={(e) => {
                   e.stopPropagation();
                   action("theirs");
@@ -863,7 +871,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               >
                 <span className="merge-side-picked theirs">
                   <IconCheck size={11} />
-                  已采用
+                  {msg("已采用")}
                 </span>
               </button>
             ) : (
@@ -876,7 +884,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                 }}
               >
                 <IconArrowLeft size={13} />
-                采用{theirs}
+                {isMergeHead ? msg("采用远端") : msg("采用传入")}
               </button>
             )}
           </div>
@@ -884,7 +892,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
             {p.theirs ? (
               <Code path={path} text={p.theirs} start={addresses[2]} />
             ) : (
-              <div className="merge-empty-side">（此侧已删除）</div>
+              <div className="merge-empty-side">{msg("（此侧已删除）")}</div>
             )}
           </div>
         </div>
@@ -901,7 +909,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
         <div className="merge-label-col">
           <span className="merge-label-title">
             <span className="merge-dot blue" aria-hidden="true" />
-            <span>{ours}版本</span>
+            <span>{isMergeHead ? msg("本地版本") : msg("当前版本")}</span>
           </span>
           <span className="merge-ref-chip" title={repo.branch}>
             {repo.branch}
@@ -911,18 +919,18 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
         <div className="merge-label-col">
           <span className="merge-label-title">
             <IconGitBranch size={13} className="shrink-0 text-muted" />
-            <span>合并结果</span>
+            <span>{msg("合并结果")}</span>
           </span>
           {special ? (
-            <span className="merge-result-badge neutral">选择保留版本</span>
+            <span className="merge-result-badge neutral">{msg("选择保留版本")}</span>
           ) : stale ? (
-            <span className="merge-result-badge warn">文件已更新</span>
+            <span className="merge-result-badge warn">{msg("文件已更新")}</span>
           ) : remaining.length > 0 ? (
-            <span className="merge-result-badge warn">{remaining.length} 处待解决</span>
+            <span className="merge-result-badge warn">{msg("{count} 处待解决", { count: remaining.length })}</span>
           ) : (
             <span className="merge-result-badge ok">
               <IconCheck size={11} />
-              全部已解决
+              {msg("全部已解决")}
             </span>
           )}
         </div>
@@ -930,7 +938,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
         <div className="merge-label-col">
           <span className="merge-label-title">
             <span className="merge-dot ok" aria-hidden="true" />
-            <span>{theirs}版本</span>
+            <span>{isMergeHead ? msg("远端版本") : msg("传入版本")}</span>
           </span>
           <span className="merge-ref-chip" title={repo.mergeHead ?? "Stage 3"}>
             {repo.mergeHead?.slice(0, 10) ?? "Stage 3"}
@@ -948,10 +956,10 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               </span>
               <div className="min-w-0 flex-1">
                 <h3 className="text-ui font-semibold text-ink-strong">
-                  文件已在外部修改，无法直接覆盖
+                  {msg("文件已在外部修改，无法直接覆盖")}
                 </h3>
                 <p className="mt-0.5 text-ui-xs text-muted">
-                  以下为此前保留的手动合并草稿。你可以先复制备份，再加载最新版本继续处理。
+                  {msg("以下为此前保留的手动合并草稿。你可以先复制备份，再加载最新版本继续处理。")}
                 </p>
               </div>
             </div>
@@ -962,11 +970,11 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                 className="merge-ghost"
                 onClick={() => {
                   void navigator.clipboard?.writeText(saved.edits.map((e) => e.text).join(""));
-                  useApp.getState().showToast("已复制草稿内容", "info");
+                  useApp.getState().showToast(msg("已复制草稿内容"), "info");
                 }}
               >
                 <IconCopy size={13} />
-                复制草稿
+                {msg("复制草稿")}
               </button>
               <button
                 type="button"
@@ -976,7 +984,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                   setSaved(undefined);
                 }}
               >
-                放弃草稿，加载最新版本
+                {msg("放弃草稿，加载最新版本")}
               </button>
             </div>
           </div>
@@ -991,20 +999,35 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
               <div>
                 <h2 className="text-[14px] font-semibold text-ink-strong">
                   {!file.hasOurs || !file.hasTheirs
-                    ? "一侧已删除此文件，请选择最终状态"
-                    : "二进制、大文件或非 UTF-8 文件，请选择保留版本"}
+                    ? msg("一侧已删除此文件，请选择最终状态")
+                    : msg("二进制、大文件或非 UTF-8 文件，请选择保留版本")}
                 </h2>
                 <p className="mt-1 text-ui-xs text-muted">
-                  无法逐行进行文本三方合并，请从下方选择要保留的完整版本。
+                  {msg("无法逐行进行文本三方合并，请从下方选择要保留的完整版本。")}
                 </p>
               </div>
             </div>
 
             <div className="merge-special-grid">
               {(["ours", "theirs"] as const).map((k) => {
-                const name = k === "ours" ? ours : theirs;
                 const exists = k === "ours" ? file.hasOurs : file.hasTheirs;
                 const selectedCard = side === k;
+                const cardLabel =
+                  k === "ours"
+                    ? exists
+                      ? isMergeHead
+                        ? msg("保留本地版本")
+                        : msg("保留当前版本")
+                      : isMergeHead
+                        ? msg("按本地版本删除文件")
+                        : msg("按当前版本删除文件")
+                    : exists
+                      ? isMergeHead
+                        ? msg("保留远端版本")
+                        : msg("保留传入版本")
+                      : isMergeHead
+                        ? msg("按远端版本删除文件")
+                        : msg("按传入版本删除文件");
                 return (
                   <button
                     key={k}
@@ -1020,13 +1043,13 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                           aria-hidden="true"
                         />
                         <strong className="text-ui font-semibold text-ink-strong">
-                          {exists ? `保留${name}版本` : `按${name}版本删除文件`}
+                          {cardLabel}
                         </strong>
                       </span>
                       {selectedCard && (
                         <span className="merge-result-badge ok">
                           <IconCheck size={11} />
-                          已选择
+                          {msg("已选择")}
                         </span>
                       )}
                     </div>
@@ -1034,7 +1057,9 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
                       <pre>{file[k]}</pre>
                     ) : (
                       <p className="m-0 text-ui-xs text-muted">
-                        {exists ? "二进制或大文件内容，无法直接预览。" : `此操作将在合并结果中移除 ${path}。`}
+                        {exists
+                          ? msg("二进制或大文件内容，无法直接预览。")
+                          : msg("此操作将在合并结果中移除 {path}。", { path })}
                       </p>
                     )}
                   </button>
@@ -1057,7 +1082,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
           <button
             type="button"
             className="merge-icon-btn sm text-danger hover:bg-danger-soft"
-            aria-label="关闭错误提示"
+            aria-label={msg("关闭错误提示")}
             onClick={() => setError("")}
           >
             <IconX size={13} />
@@ -1072,29 +1097,29 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
             {remaining.length ? (
               <span className="merge-footer-status warn">
                 <span className="merge-dot warn" aria-hidden="true" />
-                <span>剩余 {remaining.length} 处冲突待解决</span>
+                <span>{msg("剩余 {count} 处冲突待解决", { count: remaining.length })}</span>
               </span>
             ) : (
               <span className="merge-footer-status ok">
                 <IconCheck size={14} />
-                <span>所有冲突已处理，可以暂存</span>
+                <span>{msg("所有冲突已处理，可以暂存")}</span>
               </span>
             )}
             <span className="merge-footer-hints" aria-hidden="true">
               <span className="merge-footer-hint-item">
                 <KbdChip>⌥↑↓</KbdChip>
-                <span>切换冲突</span>
+                <span>{msg("切换冲突")}</span>
               </span>
               <span className="merge-footer-hint-item">
                 <KbdChip>⌘Z</KbdChip>
-                <span>撤销</span>
+                <span>{msg("撤销")}</span>
               </span>
             </span>
           </>
         )}
         <span className="flex-1" />
         <button type="button" className="merge-ghost" disabled={busy} onClick={close}>
-          稍后处理
+          {msg("稍后处理")}
         </button>
         <button
           type="button"
@@ -1102,7 +1127,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
           disabled={busy || stale || (special ? !side : !!remaining.length)}
           title={
             !special && remaining.length > 0
-              ? `请先处理剩余的 ${remaining.length} 处冲突`
+              ? msg("请先处理剩余的 {count} 处冲突", { count: remaining.length })
               : undefined
           }
           onClick={() =>
@@ -1118,7 +1143,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
           ) : (
             <IconCheck size={13} />
           )}
-          {busy ? "正在暂存…" : next ? "应用并下一个" : "应用并返回改动"}
+          {busy ? msg("正在暂存…") : next ? msg("应用并下一个") : msg("应用并返回改动")}
         </button>
       </footer>
     </div>

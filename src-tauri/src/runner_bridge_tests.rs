@@ -110,4 +110,7 @@ echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"12345678
     assert_eq!(updates[2]["summary"], "Checked.");
     assert_eq!(history.load(Harness::Claude, &parent).unwrap(), updates);
     assert!(history.load(Harness::Codex, &parent).unwrap().is_empty());
+    // The bridge registers the child for the session list even when agy
+    // reports the conversation ID in a different case.
+    assert!(history.is_hidden("12345678-AAAA-BBBB-CCCC-123456789ABC"));
 }

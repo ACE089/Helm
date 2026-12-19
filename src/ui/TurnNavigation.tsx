@@ -2,6 +2,7 @@ import { memo, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { readingTurn, type NavigationTurn } from "../chat/turn-navigation";
+import { msg, useUiLanguage } from "../locale";
 
 const widths = [26, 20, 14, 10];
 
@@ -27,6 +28,7 @@ export function TurnNavigation({
   scrollRef: RefObject<HTMLDivElement | null>;
   onJump: (target: HTMLElement) => void;
 }) {
+  useUiLanguage();
   const railRef = useRef<HTMLDivElement>(null);
   const [active, setActive] = useState(turns.length - 1);
   const [preview, setPreview] = useState<{ index: number; y: number } | null>(null);
@@ -89,7 +91,7 @@ export function TurnNavigation({
   const turn = preview && turns[preview.index];
   return (
     <nav
-      aria-label="会话问题导航"
+      aria-label={msg("会话问题导航")}
       className="pointer-events-none absolute inset-y-2 left-[clamp(4px,calc(50%-390px),16px)] right-2 z-10 flex items-center"
       onMouseLeave={() => setPreview(null)}
       onBlur={(event) => {
@@ -120,7 +122,7 @@ export function TurnNavigation({
                 marker?.focus();
               }}
               aria-current={active === index ? "location" : undefined}
-              aria-label={`第 ${index + 1} 轮 · ${question.slice(0, 100)}`}
+              aria-label={msg("第 {turn} 轮 · {question}", { turn: index + 1, question: question.slice(0, 100) })}
               className="flex h-[10px] w-full items-center pl-[6px] focus-visible:outline-none"
               onMouseEnter={(event) => show(index, event.currentTarget)}
               onFocus={(event) => {

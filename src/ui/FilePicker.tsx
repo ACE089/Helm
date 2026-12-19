@@ -5,6 +5,7 @@ import type { WorkspaceFileEntry } from "../bridge/types";
 import { useImeGuard } from "./ime";
 import { IconSearch } from "./Icons";
 import { FileTypeBadge } from "./FileTypeBadge";
+import { msg } from "../locale";
 
 export type PickerProps = {
   cwd: string;
@@ -98,13 +99,13 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
   const emptyText = choices
     ? null
     : !trimmed
-      ? "输入文件名或路径"
+      ? msg("输入文件名或路径")
       : error
-        ? `搜索失败：${error}`
+        ? msg("搜索失败：{error}", { error })
         : loading
-          ? "搜索中…"
+          ? msg("搜索中…")
           : items.length === 0
-            ? "没有匹配的文件"
+            ? msg("没有匹配的文件")
             : null;
 
   return (
@@ -115,13 +116,13 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={choices ? "选择文件" : "快速打开文件"}
+        aria-label={choices ? msg("选择文件") : msg("快速打开文件")}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={onKeyDown}
         className="popover-panel flex max-h-[min(420px,70vh)] w-[min(560px,92vw)] flex-col overflow-hidden"
       >
         {choices ? (
-          <div className="shrink-0 px-3.5 pb-1.5 pt-3 text-[12px] text-muted">找到多个匹配的文件，请选择</div>
+          <div className="shrink-0 px-3.5 pb-1.5 pt-3 text-[12px] text-muted">{msg("找到多个匹配的文件，请选择")}</div>
         ) : (
           <div className="flex shrink-0 items-center gap-2 border-b border-line/70 px-3.5 py-2.5">
             <IconSearch size={14} className="shrink-0 text-muted" />
@@ -137,8 +138,8 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
                 imeGuard.onCompositionEnd();
                 setComposing(false);
               }}
-              placeholder="按文件名或路径搜索"
-              aria-label="搜索文件"
+              placeholder={msg("按文件名或路径搜索")}
+              aria-label={msg("搜索文件")}
               spellCheck={false}
               autoComplete="off"
               className="min-w-0 flex-1 bg-transparent text-[13px] text-ink outline-none placeholder:text-muted"

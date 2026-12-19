@@ -1,5 +1,6 @@
 import { bridge } from "../bridge";
 import { useApp, type TabState } from "../app-store";
+import { msg } from "../locale";
 import { IconAlertCircle } from "./Icons";
 
 export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
@@ -14,8 +15,8 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
         <div className="flex items-start gap-2.5">
           <IconAlertCircle size={17} className="mt-0.5 text-warn" />
           <div className="flex flex-col gap-0.5">
-            <div className="text-[14px] font-medium text-ink">自配置模型认证失败</div>
-            <div className="text-[13px] text-muted">请检查该配置的 API Key 与 Base URL。</div>
+            <div className="text-[14px] font-medium text-ink">{msg("自配置模型认证失败")}</div>
+            <div className="text-[13px] text-muted">{msg("请检查该配置的 API Key 与 Base URL。")}</div>
           </div>
         </div>
         <div className="flex shrink-0 gap-2">
@@ -24,7 +25,7 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
             onClick={() => openProvider()}
             className="whitespace-nowrap rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
           >
-            打开模型来源
+            {msg("打开模型来源")}
           </button>
         </div>
       </div>
@@ -36,8 +37,8 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
       <div className="flex items-start gap-2.5">
         <IconAlertCircle size={17} className="mt-0.5 text-warn" />
         <div className="flex flex-col gap-0.5">
-          <div className="text-[14px] font-medium text-ink">尚未登录 Claude 账号</div>
-          <div className="text-[13px] text-muted">登录完成后，点击「重新检查」，再重新发送刚才的消息。</div>
+          <div className="text-[14px] font-medium text-ink">{msg("尚未登录 Claude 账号")}</div>
+          <div className="text-[13px] text-muted">{msg("登录完成后，点击「重新检查」，再重新发送刚才的消息。")}</div>
         </div>
       </div>
       <div className="flex shrink-0 gap-2">
@@ -49,7 +50,7 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
           }}
           className="whitespace-nowrap rounded-[9px] border border-line bg-surface-2 px-3 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
         >
-          重新检查
+          {msg("重新检查")}
         </button>
         <button
           type="button"
@@ -58,7 +59,7 @@ export function AuthCard({ tab, custom }: { tab: TabState; custom?: boolean }) {
           })}
           className="whitespace-nowrap rounded-[9px] bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
         >
-          {guardEnabled ? "在终端中登录（经 Guard）" : "在终端中登录"}
+          {guardEnabled ? msg("在终端中登录（经 Guard）") : msg("在终端中登录")}
         </button>
       </div>
     </div>

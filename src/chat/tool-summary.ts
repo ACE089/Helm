@@ -1,4 +1,5 @@
 import { displayPath } from "../format";
+import { msg } from "../locale";
 import type { Block } from "./types";
 
 type ToolBlock = Extract<Block, { kind: "tool" }>;
@@ -24,7 +25,8 @@ export function toolSummary(tool: ToolBlock, cwd: string): string {
   if (tool.name === "Task" || tool.name === "Agent") {
     const description = str("description") || str("subagent_type") || firstStringField(input);
     if (tool.childCount > 0) {
-      return description ? `${description} · ${tool.childCount} 步` : `${tool.childCount} 步`;
+      const steps = msg("{count} 步", { count: tool.childCount });
+      return description ? `${description} · ${steps}` : steps;
     }
     return description;
   }

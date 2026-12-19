@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { UiMode } from "../bridge";
+import { msg } from "../locale";
 
 export interface PermissionModeIconProps {
   mode: UiMode;
@@ -15,11 +16,52 @@ export interface PermissionModeMeta {
 }
 
 export const PERMISSION_MODE_META: readonly PermissionModeMeta[] = [
-  { value: "default", label: "询问", description: "执行修改或命令前询问确认" },
-  { value: "auto", label: "自动", description: "由官方安全分类器自动评估并放行常规操作" },
-  { value: "acceptEdits", label: "自动编辑", description: "自动允许文件编辑，命令仍需确认" },
-  { value: "plan", label: "计划", description: "仅只读分析与规划，不直接修改文件" },
-  { value: "bypass", label: "全放行", description: "自动允许所有工具调用，请谨慎使用", warn: true },
+  {
+    value: "default",
+    get label() {
+      return msg("询问");
+    },
+    get description() {
+      return msg("执行修改或命令前询问确认");
+    },
+  },
+  {
+    value: "auto",
+    get label() {
+      return msg("自动");
+    },
+    get description() {
+      return msg("由官方安全分类器自动评估并放行常规操作");
+    },
+  },
+  {
+    value: "acceptEdits",
+    get label() {
+      return msg("自动编辑");
+    },
+    get description() {
+      return msg("自动允许文件编辑，命令仍需确认");
+    },
+  },
+  {
+    value: "plan",
+    get label() {
+      return msg("计划");
+    },
+    get description() {
+      return msg("仅只读分析与规划，不直接修改文件");
+    },
+  },
+  {
+    value: "bypass",
+    get label() {
+      return msg("全放行");
+    },
+    get description() {
+      return msg("自动允许所有工具调用，请谨慎使用");
+    },
+    warn: true,
+  },
 ];
 
 export function permissionModeTone(mode: UiMode): string {

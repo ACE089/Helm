@@ -7,6 +7,7 @@ import {
   formatGitError,
 } from "../git/branch-actions";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import {
   AnchoredMenu,
   GitModal,
@@ -39,6 +40,7 @@ export interface GitPushDialogProps {
 }
 
 export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone }: GitPushDialogProps) {
+  const uiLanguage = useUiLanguage();
   const { showToast } = useApp.getState();
   const [info, setInfo] = useState<GitBranchInfo | null>(null);
   const [infoError, setInfoError] = useState<string | null>(null);
@@ -144,17 +146,27 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
     const list: string[] = [];
     if (matchedPreview && matchedPreview.behind > 0) {
       list.push(
-        `本地记录显示目标分支有 ${matchedPreview.behind} 个提交尚未合入，推送可能被拒绝。`,
+        msg("本地记录显示目标分支有 {count} 个提交尚未合入，推送可能被拒绝。", {
+          count: matchedPreview.behind,
+        }),
       );
     }
-    if (differentName) {
-      list.push(`将推送为不同名称的远程分支：${branch} → ${remote}/${target}。`);
+    if (differentName && remote && target) {
+      list.push(
+        msg("将推送为不同名称的远程分支：{branch} → {remote}/{target}。", {
+          branch,
+          remote,
+          target,
+        }),
+      );
     }
-    if (targetsDefault) {
-      list.push(`目标是远程默认分支 ${remote}/${target}，请确认推送。`);
+    if (targetsDefault && remote && target) {
+      list.push(
+        msg("目标是远程默认分支 {remote}/{target}，请确认推送。", { remote, target }),
+      );
     }
     return list;
-  }, [matchedPreview, differentName, targetsDefault, branch, remote, target]);
+  }, [matchedPreview, differentName, targetsDefault, branch, remote, target, uiLanguage]);
 
   const targetOptions = useMemo<RefOption[]>(() => {
     if (!info || !remote) return [];
@@ -164,10 +176,10 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       .map((ref) => ({
         key: ref.slice(prefix.length),
         label: ref.slice(prefix.length),
-        group: `${remote} 已有分支`,
+        group: msg("{remote} 已有分支", { remote }),
         tick: ref.slice(prefix.length) === target,
       }));
-  }, [info, remote, target]);
+  }, [info, remote, target, uiLanguage]);
 
   const canPush =
     !busy &&
@@ -192,7 +204,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
           repo.detached ? undefined : repo.branch,
         );
         if (!res.ok) {
-          setError(res.message || "提交失败");
+          setError(res.message || msg("提交失败"));
           setBusy(false);
           return;
         }
@@ -200,7 +212,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
         if (!res.commitHash) {
           // The commit landed but no hash came back: never retry the commit or
           // fall back to a stale preview HEAD — report local success only.
-          showToast("本地提交成功，远程推送未执行，请稍后重新推送", "error");
+          showToast(msg("本地提交成功，远程推送未执行，请稍后重新推送"), "error");
           onDone();
           onClose();
           return;
@@ -213,7 +225,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       }
     }
     if (!expectedHead) {
-      setError("无法确定要推送的提交，请刷新后重试");
+      setError(msg("无法确定要推送的提交，请刷新后重试"));
       setBusy(false);
       return;
     }
@@ -225,21 +237,24 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
         expectedHead,
       );
       if (res.ok) {
-        showToast(`已推送到 ${remote}/${target.trim()}`, "info");
+        showToast(msg("已推送到 {remote}/{target}", { remote, target: target.trim() }), "info");
         onDone();
         onClose();
       } else if (commit) {
-        showToast(`本地提交成功，远程推送失败：${res.output || "未知错误"}`, "error");
+        showToast(
+          msg("本地提交成功，远程推送失败：{error}", { error: res.output || msg("未知错误") }),
+          "error",
+        );
         onDone();
         onClose();
       } else {
-        setError(res.output || "推送失败");
+        setError(res.output || msg("推送失败"));
         setBusy(false);
       }
     } catch (err) {
       const message = formatGitError(err);
       if (commit) {
-        showToast(`本地提交成功，远程推送失败：${message}`, "error");
+        showToast(msg("本地提交成功，远程推送失败：{error}", { error: message }), "error");
         onDone();
         onClose();
       } else {
@@ -252,18 +267,18 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
   const handleConfirm = canPush && !risky ? () => void confirm() : undefined;
 
   const ctaLabel = commit
-    ? "提交并推送"
+    ? msg("提交并推送")
     : matchedPreview && !matchedPreview.exists
-      ? "发布分支"
+      ? msg("发布分支")
       : risky
-        ? "确认推送"
-        : "推送";
+        ? msg("确认推送")
+        : msg("推送");
 
   const pendingCount = (matchedPreview?.count ?? 0) + (commit ? 1 : 0);
 
   return (
     <GitModal
-      title={commit ? "提交并推送" : "推送到远程"}
+      title={commit ? msg("提交并推送") : msg("推送到远程")}
       icon={<IconGitGraph size={17} className="text-muted" />}
       width={440}
       busy={busy}
@@ -272,7 +287,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       footer={
         <>
           <button type="button" className="git-btn git-btn-ghost" disabled={busy} onClick={onClose}>
-            取消
+            {msg("取消")}
           </button>
           <button
             type="button"
@@ -280,7 +295,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
             disabled={!canPush}
             onClick={() => void confirm()}
           >
-            {busy ? "处理中…" : ctaLabel}
+            {busy ? msg("处理中…") : ctaLabel}
           </button>
         </>
       }
@@ -290,7 +305,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       ) : !info ? (
         <div className="flex items-center gap-2 py-2 text-ui-xs text-muted">
           <span className="spinner !h-3 !w-3" />
-          <span>正在读取远程信息…</span>
+          <span>{msg("正在读取远程信息…")}</span>
         </div>
       ) : (
         <>
@@ -304,7 +319,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
           </div>
           {info.remotes.length === 0 ? (
             <div className="git-note git-note-info">
-              <span>该仓库还没有配置远程仓库，请先在终端中 git remote add。</span>
+              <span>{msg("该仓库还没有配置远程仓库，请先在终端中 git remote add。")}</span>
             </div>
           ) : (
             <div className="git-push-dst">
@@ -316,24 +331,24 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
                 <button
                   type="button"
                   disabled={busy}
-                  title={remote ?? "选择远程"}
-                  aria-label="选择远程"
+                  title={remote ?? msg("选择远程")}
+                  aria-label={msg("选择远程")}
                   onClick={(event) => setRemotePicker(event.currentTarget.getBoundingClientRect())}
                   className="git-field-trigger"
                 >
-                  <span className="git-field-value font-mono">{remote ?? "选择远程"}</span>
+                  <span className="git-field-value font-mono">{remote ?? msg("选择远程")}</span>
                   <IconChevronDown size={11} className="shrink-0 text-subtle" />
                 </button>
               )}
               <button
                 type="button"
                 disabled={busy || !remote}
-                title={target ? `${remote}/${target}` : "选择分支"}
-                aria-label="选择远程分支"
+                title={target ? `${remote}/${target}` : msg("选择分支")}
+                aria-label={msg("选择远程分支")}
                 onClick={(event) => setTargetPicker(event.currentTarget.getBoundingClientRect())}
                 className="git-field-trigger"
               >
-                <span className="git-field-value font-mono">{target || "选择分支"}</span>
+                <span className="git-field-value font-mono">{target || msg("选择分支")}</span>
                 <IconChevronDown size={11} className="shrink-0 text-subtle" />
               </button>
             </div>
@@ -349,14 +364,14 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
                 size={11}
                 className="transition-transform group-open:rotate-0 -rotate-90"
               />
-              待推送 {pendingCount} 个提交
+              {msg("待推送 {count} 个提交", { count: pendingCount })}
             </span>
-            <span>基于本地远程跟踪记录</span>
+            <span>{msg("基于本地远程跟踪记录")}</span>
           </summary>
           <div className="mt-1.5 max-h-32 overflow-y-auto rounded-md bg-surface px-2 py-1 shadow-[inset_0_0_0_1px_var(--line)]">
             {commit && (
               <div className="flex items-center gap-2 py-0.5 font-mono text-ui-xs text-blue">
-                <span className="shrink-0 text-blue">待提交</span>
+                <span className="shrink-0 text-blue">{msg("待提交")}</span>
                 <span className="truncate">{commit.message}</span>
               </div>
             )}
@@ -368,7 +383,9 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
             ))}
             {matchedPreview.count > matchedPreview.commits.length && (
               <div className="py-0.5 text-ui-xs text-subtle">
-                … 还有 {matchedPreview.count - matchedPreview.commits.length} 个提交未显示
+                {msg("… 还有 {count} 个提交未显示", {
+                  count: matchedPreview.count - matchedPreview.commits.length,
+                })}
               </div>
             )}
           </div>
@@ -378,13 +395,13 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       {!matchedPreview && !error && remote && target && (
         <div className="flex items-center gap-2 text-ui-xs text-muted">
           <span className="spinner !h-3 !w-3" />
-          <span>正在统计待推送提交…</span>
+          <span>{msg("正在统计待推送提交…")}</span>
         </div>
       )}
 
       {matchedPreview && matchedPreview.head === null && !commit && (
         <div className="git-note git-note-info">
-          <span>本地分支还没有提交可推送。</span>
+          <span>{msg("本地分支还没有提交可推送。")}</span>
         </div>
       )}
 
@@ -401,7 +418,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
         </div>
       )}
 
-      {info && showTrack && (
+      {info && showTrack && remote && target && (
         <label className="flex items-center gap-2 text-ui-sm text-ink">
           <input
             type="checkbox"
@@ -410,7 +427,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
             onChange={(event) => setTrack(event.target.checked)}
           />
           <span className="min-w-0 truncate">
-            推送后将上游设为 {remote}/{target}
+            {msg("推送后将上游设为 {remote}/{target}", { remote, target })}
           </span>
         </label>
       )}
@@ -422,7 +439,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
           anchor={remotePicker}
           width={240}
           onClose={() => setRemotePicker(null)}
-          ariaLabel="选择远程"
+          ariaLabel={msg("选择远程")}
         >
           <RefOptionList
             options={info.remotes.map((name) => ({
@@ -452,7 +469,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
           anchor={targetPicker}
           width={300}
           onClose={() => setTargetPicker(null)}
-          ariaLabel="选择远程分支"
+          ariaLabel={msg("选择远程分支")}
         >
           <TargetPickerList
             options={targetOptions}
@@ -491,14 +508,14 @@ function TargetPickerList({
         value={query}
         onChange={setQuery}
         onKeyDown={keys.onKeyDown}
-        placeholder="输入远程分支名…"
+        placeholder={msg("输入远程分支名…")}
       />
       <RefOptionList
         options={filtered}
         activeIndex={keys.activeIndex}
         onHover={keys.setActiveIndex}
         onPick={(option) => onPick(option.key)}
-        emptyHint={trimmed ? "远程没有该分支，回车以新名称推送" : "没有匹配的分支"}
+        emptyHint={trimmed ? msg("远程没有该分支，回车以新名称推送") : msg("没有匹配的分支")}
       />
       {trimmed && !exact && (
         <div className="git-menu-foot">
@@ -511,7 +528,7 @@ function TargetPickerList({
             <span className="git-menu-tick">
               <IconPlus size={11} className="text-muted" />
             </span>
-            <span className="git-menu-label">以新名称 "{trimmed}" 推送</span>
+            <span className="git-menu-label">{msg("以新名称 \"{name}\" 推送", { name: trimmed })}</span>
           </button>
         </div>
       )}

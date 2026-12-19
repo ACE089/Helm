@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import { SettingSelect } from "../ui/SettingSelect";
 import { protectedPaths, workspaces } from "./catalog";
 import { resetRouterMemoryContext, setMemoryEnabled } from "./controller";
@@ -9,6 +10,7 @@ import { memoryFile, readMemory, writeMemory } from "./memory";
 const message = (error: unknown) => String((error as { message?: string })?.message || error);
 
 export function MemorySettings() {
+  const lang = useUiLanguage();
   const path = useRouter((s) => s.prefs.path);
   const enabled = useRouter((s) => s.prefs.memoryEnabled);
   const busy = useRouter((s) => !!s.busy);
@@ -63,20 +65,22 @@ export function MemorySettings() {
     const known = workspaces().map((w) => ({ file: memoryFile("project", w.cwd), name: w.name, cwd: w.cwd }));
     const duplicated = (name: string) => known.filter((k) => k.name === name).length > 1;
     const rows = [
-      { value: "USER.md", label: "用户偏好" },
-      { value: "MEMORY.md", label: "全局记忆" },
+      { value: "USER.md", label: msg("用户偏好") },
+      { value: "MEMORY.md", label: msg("全局记忆") },
       ...known.map((k) => ({
         value: k.file,
-        label: "项目 · " + k.name + (duplicated(k.name) ? "（" + k.cwd.split("/").slice(-2).join("/") + "）" : ""),
+        label: duplicated(k.name)
+          ? msg("项目 · {name}（{path}）", { name: k.name, path: k.cwd.split("/").slice(-2).join("/") })
+          : msg("项目 · {name}", { name: k.name }),
       })),
     ];
     for (const extra of files) {
       if (!rows.some((r) => r.value === extra)) {
-        rows.push({ value: extra, label: "项目 · " + extra.replace(/^projects\//, "").replace(/\.md$/, "") });
+        rows.push({ value: extra, label: msg("项目 · {name}", { name: extra.replace(/^projects\//, "").replace(/\.md$/, "") }) });
       }
     }
     return rows;
-  }, [files, projects]);
+  }, [files, projects, lang]);
 
   const choose = (next: string) => {
     if (next === file) return;
@@ -109,9 +113,9 @@ export function MemorySettings() {
     <>
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-4">
         <div className="min-w-[min(100%,12rem)] flex-1">
-          <div className="setting-label text-ink">Router 记忆</div>
+          <div className="setting-label text-ink">{msg("Router 记忆")}</div>
           <div className="setting-note mt-0.5">
-            保存在本机 Router 工作区。启用后，相关记忆会随消息发送给所选 Agent；关闭不会删除文件。
+            {msg("保存在本机 Router 工作区。启用后，相关记忆会随消息发送给所选 Agent；关闭不会删除文件。")}
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-2">
@@ -125,15 +129,15 @@ export function MemorySettings() {
             }}
             className="rounded-lg px-2.5 py-1.5 text-[13px] text-blue hover:bg-hover disabled:opacity-50"
           >
-            {open ? "收起" : "编辑"}
+            {open ? msg("收起") : msg("编辑")}
           </button>
           <button
             type="button"
             role="switch"
-            aria-label="Router 记忆"
+            aria-label={msg("Router 记忆")}
             aria-checked={enabled}
             disabled={busy}
-            title={busy ? "Router 正在回复，稍后再切换" : undefined}
+            title={busy ? msg("Router 正在回复，稍后再切换") : undefined}
             onClick={() => setMemoryEnabled(!enabled)}
             className={`flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 ${enabled ? "bg-accent" : "bg-subtle"}`}
           >
@@ -146,27 +150,27 @@ export function MemorySettings() {
       {open && (
         <div className="flex flex-col gap-4 py-5">
           <div className="flex items-center gap-2">
-            <SettingSelect value={file} options={options} filterLabel="记忆范围" align="start" disabled={saving} onChange={choose} />
-            {loading && <span className="text-[12px] text-muted">载入中…</span>}
-            {saved && !dirty && <span className="text-[12px] text-muted">已保存</span>}
+            <SettingSelect value={file} options={options} filterLabel={msg("记忆范围")} align="start" disabled={saving} onChange={choose} />
+            {loading && <span className="text-[12px] text-muted">{msg("载入中…")}</span>}
+            {saved && !dirty && <span className="text-[12px] text-muted">{msg("已保存")}</span>}
           </div>
           {switching && (
             <div role="alert" className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
-              <span>有未保存的修改，切换将丢弃。</span>
+              <span>{msg("有未保存的修改，切换将丢弃。")}</span>
               <button type="button" className="text-blue hover:underline" onClick={() => void load(switching)}>
-                放弃并切换
+                {msg("放弃并切换")}
               </button>
               <button type="button" className="hover:underline" onClick={() => setSwitching(undefined)}>
-                继续编辑
+                {msg("继续编辑")}
               </button>
             </div>
           )}
           <textarea
-            aria-label="记忆内容"
+            aria-label={msg("记忆内容")}
             value={text}
             disabled={loading || saving}
             spellCheck={false}
-            placeholder="用 Markdown 列表记录，例如：- 回复使用中文。留空保存会清除这份记忆。"
+            placeholder={msg("用 Markdown 列表记录，例如：- 回复使用中文。留空保存会清除这份记忆。")}
             onChange={(e) => {
               setText(e.target.value);
               setSaved(false);
@@ -178,7 +182,7 @@ export function MemorySettings() {
               {error}
             </p>
           )}
-          {busy && <p className="text-[12px] text-muted">Router 正在回复，完成后才能保存。</p>}
+          {busy && <p className="text-[12px] text-muted">{msg("Router 正在回复，完成后才能保存。")}</p>}
           <div className="flex items-center justify-end gap-1.5">
             <button
               type="button"
@@ -186,7 +190,7 @@ export function MemorySettings() {
               onClick={() => void load(file)}
               className="rounded-lg px-2.5 py-1.5 text-[13px] text-muted hover:bg-hover hover:text-ink disabled:opacity-50"
             >
-              还原
+              {msg("还原")}
             </button>
             <button
               type="button"
@@ -194,7 +198,7 @@ export function MemorySettings() {
               onClick={() => void save()}
               className="rounded-lg bg-accent px-3 py-1.5 text-[13px] font-medium text-accent-ink hover:opacity-85 disabled:opacity-40"
             >
-              {saving ? "保存中…" : "保存"}
+              {saving ? msg("保存中…") : msg("保存")}
             </button>
           </div>
         </div>

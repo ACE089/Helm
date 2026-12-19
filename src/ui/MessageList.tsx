@@ -2,8 +2,8 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "rea
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
-import { INTERRUPTED_TURN_LABEL } from "../chat/reducer";
 import { hasCapability } from "../harness";
+import { msg, useUiLanguage } from "../locale";
 import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, type ProcessPart, type ProcessStep } from "../chat/turn-groups";
 import { type SubagentRecord } from "../chat/subagents";
 import { navigationTurns } from "../chat/turn-navigation";
@@ -80,9 +80,11 @@ function formatAssistantTimestamp(ts?: number): string | null {
   return `${month}-${day} ${clock}`;
 }
 
-export function CopyButton({ text, title = "复制" }: { text: string; title?: string }) {
+export function CopyButton({ text, title }: { text: string; title?: string }) {
+  useUiLanguage();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const resolvedTitle = title ?? msg("复制");
 
   useEffect(() => {
     return () => {
@@ -101,12 +103,12 @@ export function CopyButton({ text, title = "复制" }: { text: string; title?: s
     <button
       type="button"
       onClick={handleCopy}
-      title={copied ? "已复制" : title}
-      aria-label={title}
+      title={copied ? msg("已复制") : resolvedTitle}
+      aria-label={resolvedTitle}
       className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
     >
       {copied ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
-      {copied && <span className="text-ok">已复制</span>}
+      {copied && <span className="text-ok">{msg("已复制")}</span>}
     </button>
   );
 }
@@ -123,22 +125,22 @@ interface TurnActivity {
 }
 
 function toolActivityLabel(name: string, pluginTool?: boolean): string {
-  if (name === "Read") return "正在读取文件";
+  if (name === "Read") return msg("正在读取文件");
   if (name === "Edit" || name === "Write" || name === "MultiEdit" || name === "NotebookEdit") {
-    return "正在编辑文件";
+    return msg("正在编辑文件");
   }
-  if (name === "Grep" || name === "Glob") return "正在搜索代码";
-  if (name === "Bash") return "正在执行命令";
-  if (!pluginTool && (name === "Agent" || name === "Task" || name === "invoke_subagent" || name === "task")) return "正在运行子智能体";
-  if (name === "WebFetch" || name === "WebSearch") return "正在检索网络";
-  return `正在调用工具 · ${name}`;
+  if (name === "Grep" || name === "Glob") return msg("正在搜索代码");
+  if (name === "Bash") return msg("正在执行命令");
+  if (!pluginTool && (name === "Agent" || name === "Task" || name === "invoke_subagent" || name === "task")) return msg("正在运行子智能体");
+  if (name === "WebFetch" || name === "WebSearch") return msg("正在检索网络");
+  return msg("正在调用工具 · {name}", { name });
 }
 
 function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | null {
   const { status, init, pending, sessionId } = tab.chat;
   if (status !== "starting" && status !== "running") {
     if (tab.injectedPrompts.length > 0) {
-      return { label: "正在思考", tone: "active" };
+      return { label: msg("正在思考"), tone: "active" };
     }
     return null;
   }
@@ -147,10 +149,10 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
     (it): it is Extract<Item, { kind: "assistant" }> => it.kind === "assistant",
   );
 
-  if (pending[0]?.question) return { label: "等待你的回答", tone: "waiting" };
+  if (pending[0]?.question) return { label: msg("等待你的回答"), tone: "waiting" };
   if (status === "starting" || (!init && !tab.chat.acp?.agentName && assistantItems.length === 0)) {
     return {
-      label: sessionId ? "正在恢复会话" : "正在创建聊天",
+      label: sessionId ? msg("正在恢复会话") : msg("正在创建聊天"),
       tone: "active",
     };
   }
@@ -158,12 +160,12 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
   if (pending.length > 0) {
     const req = pending[0];
     if (req.toolName === "AskUserQuestion") {
-      return { label: "等待你的回答", tone: "waiting" };
+      return { label: msg("等待你的回答"), tone: "waiting" };
     }
     if (req.toolName === "ExitPlanMode") {
-      return { label: "等待批准计划", tone: "waiting" };
+      return { label: msg("等待批准计划"), tone: "waiting" };
     }
-    return { label: `等待确认 · ${req.toolName}`, tone: "waiting" };
+    return { label: msg("等待确认 · {toolName}", { toolName: req.toolName }), tone: "waiting" };
   }
 
   const allBlocks: Block[] = [];
@@ -184,7 +186,7 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
           ? sub.status === "running"
           : block.action === "started" || block.action === "interacted";
       if (active) {
-        return { label: "正在运行子智能体", tone: "active" };
+        return { label: msg("正在运行子智能体"), tone: "active" };
       }
     }
     if (block.kind === "tool" && (block.status === "streaming" || block.status === "running")) {
@@ -195,22 +197,22 @@ function resolveTurnActivity(tab: TabState, turnItems: Item[]): TurnActivity | n
   for (let i = allBlocks.length - 1; i >= 0; i -= 1) {
     const block = allBlocks[i];
     if (block.kind === "thinking" && !block.done) {
-      return { label: "正在思考", tone: "active" };
+      return { label: msg("正在思考"), tone: "active" };
     }
   }
 
   const latest = allBlocks[allBlocks.length - 1];
   if (latest && latest.kind === "text" && latest.text.length > 0) {
-    return { label: "正在回复", tone: "active" };
+    return { label: msg("正在回复"), tone: "active" };
   }
 
   if (Object.values(tab.chat.subagents ?? {}).some((s) => s.status === "running")) {
-    return { label: "正在运行子智能体", tone: "active" };
+    return { label: msg("正在运行子智能体"), tone: "active" };
   }
 
   const hasAnyTool = allBlocks.some((block) => block.kind === "tool");
   return {
-    label: hasAnyTool ? "正在工作" : "正在思考",
+    label: hasAnyTool ? msg("正在工作") : msg("正在思考"),
     tone: "active",
   };
 }
@@ -283,6 +285,7 @@ function TurnActivityInline({
 }
 
 export function MessageList({ tab, visible = true }: { tab: TabState; visible?: boolean }) {
+  const lang = useUiLanguage();
   const items = tab.chat.items;
   const isEmpty = items.length === 0 && !tab.startingPrompt && tab.chat.status !== "starting";
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -369,7 +372,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     [items, tabRunning],
   );
 
-  const turns = useMemo(() => navigationTurns(displayEntries), [displayEntries]);
+  const turns = useMemo(() => navigationTurns(displayEntries), [displayEntries, lang]);
 
   const sessionKey = resolveSessionKey(tab);
   const entriesWithMeta = useMemo(() => {
@@ -671,7 +674,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             className="popover-panel absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
           >
             <IconArrowDown size={13} />
-            <span>最新消息</span>
+            <span>{msg("最新消息")}</span>
           </button>
         )}
       </div>
@@ -691,6 +694,7 @@ export function UserImageLightbox({
   onChangeIndex: (next: number) => void;
   onClose: () => void;
 }) {
+  useUiLanguage();
   const current = images[index];
 
   useEffect(() => {
@@ -718,7 +722,7 @@ export function UserImageLightbox({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="图片预览"
+      aria-label={msg("图片预览")}
       onClick={onClose}
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-[2px]"
     >
@@ -734,8 +738,8 @@ export function UserImageLightbox({
             event.stopPropagation();
             onClose();
           }}
-          title="关闭预览"
-          aria-label="关闭预览"
+          title={msg("关闭预览")}
+          aria-label={msg("关闭预览")}
           className="flex h-8 w-8 items-center justify-center rounded-lg text-white/80 transition-colors hover:bg-white/15 hover:text-white"
         >
           <IconX size={18} />
@@ -750,8 +754,8 @@ export function UserImageLightbox({
               event.stopPropagation();
               onChangeIndex((index - 1 + images.length) % images.length);
             }}
-            title="上一张"
-            aria-label="上一张"
+            title={msg("上一张")}
+            aria-label={msg("上一张")}
             className="fixed left-4 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white"
           >
             <IconChevronRight size={20} className="rotate-180" />
@@ -762,8 +766,8 @@ export function UserImageLightbox({
               event.stopPropagation();
               onChangeIndex((index + 1) % images.length);
             }}
-            title="下一张"
-            aria-label="下一张"
+            title={msg("下一张")}
+            aria-label={msg("下一张")}
             className="fixed right-4 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white"
           >
             <IconChevronRight size={20} />
@@ -783,6 +787,7 @@ export function UserImageLightbox({
 }
 
 function RevertDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
+  useUiLanguage();
   const ref = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const dialog = ref.current!;
@@ -793,21 +798,21 @@ function RevertDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfirm
   return (
     <dialog
       ref={ref}
-      aria-label="撤回这轮及后续对话？"
+      aria-label={msg("撤回这轮及后续对话？")}
       onCancel={onCancel}
       onKeyDown={(event) => event.stopPropagation()}
       onClick={(event) => { if (event.target === event.currentTarget) onCancel(); }}
       className="popover-panel m-auto w-[min(320px,90vw)] p-0 text-ui text-ink backdrop:bg-black/15"
     >
       <div className="p-4">
-        <h2 className="font-medium">撤回这轮及后续对话？</h2>
-        <p className="mt-1 text-ui-sm text-muted">文件改动会保留。</p>
+        <h2 className="font-medium">{msg("撤回这轮及后续对话？")}</h2>
+        <p className="mt-1 text-ui-sm text-muted">{msg("文件改动会保留。")}</p>
         <div className="mt-4 flex justify-end gap-2 text-ui-sm">
           <button type="button" onClick={onCancel} className="rounded-lg px-3 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink">
-            取消
+            {msg("取消")}
           </button>
           <button type="button" onClick={onConfirm} className="rounded-lg bg-danger px-3 py-1.5 font-medium text-white transition-colors hover:bg-danger/90">
-            撤回
+            {msg("撤回")}
           </button>
         </div>
       </div>
@@ -832,6 +837,7 @@ const UserItemView = memo(function UserItemView({
   allowRecall: boolean;
   recallingItemId: string | null;
 }) {
+  useUiLanguage();
   const { recallMessage } = useApp.getState();
   const [confirming, setConfirming] = useState(false);
   const canRecall = allowRecall && !tabRunning && recallingItemId === null;
@@ -862,7 +868,7 @@ const UserItemView = memo(function UserItemView({
               key={image.id}
               src={`data:${image.mediaType};base64,${image.data}`}
               alt=""
-              title="双击查看大图"
+              title={msg("双击查看大图")}
               onDoubleClick={() => setPreviewImageIndex(idx)}
               className="max-h-40 max-w-[240px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
             />
@@ -923,7 +929,7 @@ const UserItemView = memo(function UserItemView({
         }`}
       >
         {timeLabel && <span className="px-1 text-code-sm text-subtle">{timeLabel}</span>}
-        {copyText && <CopyButton text={copyText} title="复制" />}
+        {copyText && <CopyButton text={copyText} title={msg("复制")} />}
         {allowRecall && <button
           type="button"
           disabled={tabRunning || isAnyRecalling}
@@ -932,8 +938,8 @@ const UserItemView = memo(function UserItemView({
             if (item.codexRevertId) setConfirming(true);
             else void recallMessage(tabId, item.id);
           }}
-          title={tabRunning ? "运行中不可撤回，请先停止" : "撤回消息"}
-          aria-label="撤回消息"
+          title={tabRunning ? msg("运行中不可撤回，请先停止") : msg("撤回消息")}
+          aria-label={msg("撤回消息")}
           className={`inline-flex items-center justify-center rounded-md px-1.5 py-1 text-ui-xs transition-colors ${
             isThisRecalling
               ? "bg-hover text-ink disabled:opacity-85"
@@ -958,13 +964,14 @@ const NoticeItemView = memo(function NoticeItemView({
   item: Extract<Item, { kind: "notice" }>;
   tabId: string;
 }) {
+  useUiLanguage();
   if (item.task) return <TaskNotice item={item} tabId={tabId} />;
   if (item.divider) {
     return (
       <div className="my-1 flex items-center gap-3">
         <div className="h-px flex-1 bg-line" />
         <span className="shrink-0 rounded-full border border-line bg-surface px-3 py-0.5 text-ui-xs font-medium text-muted">
-          {item.text || "上下文已压缩"}
+          {item.text || msg("上下文已压缩")}
         </span>
         <div className="h-px flex-1 bg-line" />
       </div>
@@ -987,7 +994,7 @@ const NoticeItemView = memo(function NoticeItemView({
               className="shrink-0 transition-transform group-open/err:rotate-90"
             />
             <IconTerminal size={12.5} className="shrink-0" />
-            <span>查看终端错误输出</span>
+            <span>{msg("查看终端错误输出")}</span>
           </summary>
           <pre className="max-h-56 overflow-auto border-t border-line/70 bg-code-block p-2.5 font-mono text-code leading-[1.55] text-muted select-text whitespace-pre-wrap break-all">
             {item.detail}
@@ -1013,32 +1020,32 @@ function formatSingleThinkingLabel(
   group: AssistantTurnGroup,
 ): string {
   if (block.durationMs !== undefined) {
-    return `已思考 · ${formatSeconds(block.durationMs)}`;
+    return msg("已思考 · {duration}", { duration: formatSeconds(block.durationMs) });
   }
   if (group.turnEnd && !group.turnEnd.isError && !group.turnEnd.interrupted && group.turnEnd.durationMs > 0) {
-    return `已思考 · ${formatSeconds(group.turnEnd.durationMs)}`;
+    return msg("已思考 · {duration}", { duration: formatSeconds(group.turnEnd.durationMs) });
   }
-  return "已思考";
+  return msg("已思考");
 }
 
 function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
   if (group.turnEnd && !group.turnEnd.isError && !group.turnEnd.interrupted) {
     return group.toolCount > 0
-      ? `用时 ${formatSeconds(group.turnEnd.durationMs)} · ${group.toolCount} 次调用`
-      : `用时 ${formatSeconds(group.turnEnd.durationMs)}`;
+      ? msg("用时 {duration} · {count} 次调用", { duration: formatSeconds(group.turnEnd.durationMs), count: group.toolCount })
+      : msg("用时 {duration}", { duration: formatSeconds(group.turnEnd.durationMs) });
   }
   if (group.thinkingDurationMs > 0) {
     return group.toolCount > 0
-      ? `已思考 ${formatSeconds(group.thinkingDurationMs)} · ${group.toolCount} 次调用`
-      : `已思考 · ${formatSeconds(group.thinkingDurationMs)}`;
+      ? msg("已思考 {duration} · {count} 次调用", { duration: formatSeconds(group.thinkingDurationMs), count: group.toolCount })
+      : msg("已思考 · {duration}", { duration: formatSeconds(group.thinkingDurationMs) });
   }
   if (group.toolCount > 0) {
-    return `已执行 ${group.toolCount} 个步骤`;
+    return msg("已执行 {count} 个步骤", { count: group.toolCount });
   }
   if (group.subagentIds.length > 0) {
-    return `已调用 ${group.subagentIds.length} 个子智能体`;
+    return msg("已调用 {count} 个子智能体", { count: group.subagentIds.length });
   }
-  return "思考过程";
+  return msg("思考过程");
 }
 
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
@@ -1082,6 +1089,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   turnStartedAt: number;
   subagents?: Record<string, SubagentRecord>;
 }) {
+  useUiLanguage();
   const { forkFromMessage, forkAcpSession } = useApp.getState();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const sessionTurns = useReviewStore((s) => s.turnsBySession[sessionKey]) ?? EMPTY_REVIEW_TURNS;
@@ -1146,7 +1154,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       ? group.turnEnd.inputTokens + group.turnEnd.cacheTokens + group.turnEnd.outputTokens
       : null;
   const errorText =
-    !isInterrupted && group.turnEnd?.isError ? group.turnEnd.text || "本轮出错" : null;
+    !isInterrupted && group.turnEnd?.isError ? group.turnEnd.text || msg("本轮出错") : null;
   const substantive = hasSubstantiveOutput(group);
   const isAcpTailFork = acpFork && allowFork && acpForkTargetId === null;
   const showFooter =
@@ -1190,7 +1198,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               {turnActivity ? (
                 <TurnActivityInline activity={turnActivity} startedAt={turnStartedAt} />
               ) : (
-                <span className="status-shimmer font-medium text-muted">正在思考</span>
+                <span className="status-shimmer font-medium text-muted">{msg("正在思考")}</span>
               )}
               {canToggleLive &&
                 (processOpen ? (
@@ -1275,13 +1283,13 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
                 : ""
           }`}
         >
-          {INTERRUPTED_TURN_LABEL}
+          {msg("用户已取消执行")}
         </div>
       )}
 
       {isEmptySilentTurn && (
         <div className="select-text text-ui leading-[1.6] text-subtle">
-          未收到模型输出
+          {msg("未收到模型输出")}
         </div>
       )}
 
@@ -1303,7 +1311,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               : "opacity-0 group-hover:opacity-100 focus-within:opacity-100"
           }`}
         >
-          {copyText && <CopyButton text={copyText} title="复制回复" />}
+          {copyText && <CopyButton text={copyText} title={msg("复制回复")} />}
           {allowFork && (acpFork || group.lastAssistant) && (
             <button
               type="button"
@@ -1314,7 +1322,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               }
               disabled={(acpFork && forkDisabled) || isAnyForking}
               aria-busy={isThisForking}
-              title={acpFork && acpForkTargetId === null ? "从会话末尾分叉" : "从此处分叉"}
+              title={acpFork && acpForkTargetId === null ? msg("从会话末尾分叉") : msg("从此处分叉")}
               className={`inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-ui-xs transition-colors ${
                 isThisForking
                   ? "bg-hover text-ink disabled:opacity-85"
@@ -1326,7 +1334,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               ) : (
                 <IconFork size={13} />
               )}
-              <span>分叉</span>
+              <span>{msg("分叉")}</span>
             </button>
           )}
           {timeLabel && <span className="px-1 text-code-sm text-subtle">{timeLabel}</span>}
@@ -1344,8 +1352,8 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
 
 function processSummary(tools: number, thoughts: number): string {
   const parts: string[] = [];
-  if (tools > 0) parts.push(`${tools} 次工具调用`);
-  if (thoughts > 0) parts.push(`${thoughts} 段思考`);
+  if (tools > 0) parts.push(msg("{count} 次工具调用", { count: tools }));
+  if (thoughts > 0) parts.push(msg("{count} 段思考", { count: thoughts }));
   return parts.join(" · ");
 }
 
@@ -1358,6 +1366,7 @@ const ProcessDetails = memo(function ProcessDetails({
   tabId: string;
   defaultOpen: boolean;
 }) {
+  useUiLanguage();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const open = manualOpen ?? defaultOpen;
   return (
@@ -1374,7 +1383,7 @@ const ProcessDetails = memo(function ProcessDetails({
       {open && (
         <div
           role="region"
-          aria-label="阶段执行详情"
+          aria-label={msg("阶段执行详情")}
           tabIndex={0}
           className="ml-1.5 mt-1.5 flex max-h-[min(320px,40vh)] w-[calc(100%-0.375rem)] min-w-0 flex-col gap-1 overflow-y-auto border-l border-line pl-3 pr-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-strong [&>*]:shrink-0"
         >

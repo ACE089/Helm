@@ -1,4 +1,5 @@
 import type { ImagePayload, UiMode } from "../bridge/types";
+import { msg } from "../locale";
 import type { UserImage } from "./types";
 
 export type AttachmentKind = "image" | "video" | "code" | "doc" | "file";
@@ -25,8 +26,8 @@ export type DraftSegment =
     };
 
 export function attachmentDisplayLabel(item: AttachmentItem): string {
-  if (item.kind === "image") return `图片 ${item.index}`;
-  if (item.kind === "video") return `视频 ${item.index}`;
+  if (item.kind === "image") return msg("图片 {index}", { index: item.index });
+  if (item.kind === "video") return msg("视频 {index}", { index: item.index });
   return item.name;
 }
 
@@ -297,7 +298,7 @@ export function imagesToAttachments(images: UserImage[]): AttachmentItem[] {
     id: image.id,
     kind: "image",
     index: idx + 1,
-    name: `图片 ${idx + 1}`,
+    name: msg("图片 {index}", { index: idx + 1 }),
     mediaType: image.mediaType,
     data: image.data,
   }));

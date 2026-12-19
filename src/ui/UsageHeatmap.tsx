@@ -1,7 +1,15 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { msg, useUiLanguage } from "../locale";
 import { calendarStats, type UsageDay } from "../usage";
 import { formatUsd } from "../usage-pricing";
 import { barLabel, formatShortCount, type UsageFocus } from "./UsageChart";
+
+function renderRich(text: string, slots: Record<string, ReactNode>): ReactNode[] {
+  return text.split(/(\u0001[a-z]+\u0001)/g).map((part, i) => {
+    const match = part.match(/^\u0001([a-z]+)\u0001$/);
+    return match ? <Fragment key={i}>{slots[match[1]]}</Fragment> : part;
+  });
+}
 
 const Tile = memo(function Tile({ i, level, out, lit, rove, label }: { i: number; level: number; out: boolean; lit: boolean; rove: boolean; label: string }) {
   return (
@@ -34,27 +42,42 @@ export function UsageHeatmap({
   external: UsageFocus | null;
   onFocus: (focus: UsageFocus | null) => void;
 }) {
+  const lang = useUiLanguage();
   const grid = useRef<HTMLDivElement>(null);
   const [hover, setHover] = useState<number | null>(null);
   const [rove, setRove] = useState(days.length - 1);
   const stats = useMemo(() => calendarStats(days), [days]);
   const levelOf = useMemo(() => levels(days), [days]);
   const labels = useMemo(
-    () => days.map((d) => `${barLabel(d, true)}，${d.tokens > 0 ? `${d.tokens.toLocaleString("zh-CN")} Token` : "无记录"}`),
-    [days],
+    () =>
+      days.map((d) =>
+        d.tokens > 0
+          ? msg("{label}，{count} Token", { label: barLabel(d, true), count: d.tokens.toLocaleString(lang) })
+          : msg("{label}，无记录", { label: barLabel(d, true) }),
+      ),
+    [days, lang],
   );
   const months = useMemo(() => {
+    const monthFmt = new Intl.DateTimeFormat(lang, { month: "short" });
     const out: { col: number; label: string }[] = [];
     let last = -1;
     for (let col = 0; col * 7 < days.length; col++) {
       const month = new Date(days[col * 7].from).getMonth();
       if (month !== last) {
-        if (last !== -1 || new Date(days[col * 7].from).getDate() <= 7) out.push({ col, label: `${month + 1}月` });
+        if (last !== -1 || new Date(days[col * 7].from).getDate() <= 7) out.push({ col, label: monthFmt.format(days[col * 7].from) });
         last = month;
       }
     }
     return out;
-  }, [days]);
+  }, [days, lang]);
+  const weekdays = useMemo(() => {
+    const fmt = new Intl.DateTimeFormat(lang, { weekday: "narrow" });
+    return [
+      { row: 1, label: fmt.format(new Date(2026, 0, 5)) },
+      { row: 3, label: fmt.format(new Date(2026, 0, 7)) },
+      { row: 5, label: fmt.format(new Date(2026, 0, 9)) },
+    ];
+  }, [lang]);
   const scroll = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = scroll.current;
@@ -111,15 +134,17 @@ export function UsageHeatmap({
             ))}
           </div>
           <div className="u-heat-weekdays" aria-hidden="true">
-            <span style={{ gridRow: 1 }}>一</span>
-            <span style={{ gridRow: 3 }}>三</span>
-            <span style={{ gridRow: 5 }}>五</span>
+            {weekdays.map((day) => (
+              <span key={day.row} style={{ gridRow: day.row }}>
+                {day.label}
+              </span>
+            ))}
           </div>
           <div
             ref={grid}
             className="u-heat-grid"
             role="group"
-            aria-label="活动热力图，可用方向键浏览每一天"
+            aria-label={msg("活动热力图，可用方向键浏览每一天")}
             onPointerOver={(e: PointerEvent) => {
               const i = indexOf(e.target);
               if (i !== null && i !== hover) set(i);
@@ -148,26 +173,35 @@ export function UsageHeatmap({
               <b>{barLabel(shown, true)}</b>
               {shown.tokens > 0 ? (
                 <>
-                  {` · ${shown.tokens.toLocaleString("zh-CN")} Token`}
-                  {shown.requests > 0 ? ` · ${formatShortCount(shown.requests)} 次` : ""}
+                  {` · ${msg("{count} Token", { count: shown.tokens.toLocaleString(lang) })}`}
+                  {shown.requests > 0 ? ` · ${msg("{count} 次", { count: formatShortCount(shown.requests) })}` : ""}
                   {shown.costUsd > 0 ? ` · ${formatUsd(shown.costUsd)}` : ""}
                 </>
               ) : (
-                " · 无记录"
+                ` · ${msg("无记录")}`
               )}
             </>
           ) : (
-            <>
-              活跃 <b>{stats.active}</b> 天 · 最长连续 <b>{stats.longest}</b> 天 · 当前连续 <b>{stats.current}</b> 天
-            </>
+            renderRich(
+              msg("活跃 {active} 天 · 最长连续 {longest} 天 · 当前连续 {current} 天", {
+                active: "\u0001active\u0001",
+                longest: "\u0001longest\u0001",
+                current: "\u0001current\u0001",
+              }),
+              {
+                active: <b>{stats.active}</b>,
+                longest: <b>{stats.longest}</b>,
+                current: <b>{stats.current}</b>,
+              },
+            )
           )}
         </span>
         <span className="u-heat-legend" aria-hidden="true">
-          少
+          {msg("少")}
           {[0, 1, 2, 3, 4].map((l) => (
             <i key={l} className="u-tile u-tile-key" data-level={l} />
           ))}
-          多
+          {msg("多")}
         </span>
       </div>
     </div>

@@ -1,3 +1,4 @@
+import { msg, useUiLanguage } from "./locale";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { applyTypography } from "./typography";
 import { TaskCenter } from "./ui/TaskCenter";
@@ -23,11 +24,13 @@ import { installRouter } from "./router/controller";
 import { RouterSetup } from "./router/Setup";
 import { WorktreeDialogHost } from "./ui/WorktreeDialog";
 import { Sidebar } from "./ui/Sidebar";
+import { SidebarRail, expandAndFocusSessionSearch } from "./ui/SidebarRail";
 import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
 import { matchShortcut } from "./ui/shortcuts";
 import { isImeComposing } from "./ui/ime";
 
 export default function App() {
+  useUiLanguage();
   const settings = useApp(state => state.settings);
   useLayoutEffect(() => applyTypography(settings), [settings]);
 
@@ -137,8 +140,7 @@ export default function App() {
         case "settings": state.setSettingsOpen(true); break;
         case "quick-open": setQuickOpen(true); break;
         case "search":
-          if (state.workspace.sidebarCollapsed) state.toggleSidebarCollapsed();
-          requestAnimationFrame(() => document.querySelector<HTMLInputElement>("[data-session-search]")?.focus());
+          expandAndFocusSessionSearch();
           break;
       }
     };
@@ -223,15 +225,13 @@ export default function App() {
   return (
     <div className="flex h-full bg-desk text-ink">
       <div inert={settingsOpen} className={settingsOpen ? "invisible absolute inset-0 flex" : "flex min-w-0 flex-1"}>
-        {!sidebarCollapsed && <Sidebar />}
-        <main className={`relative flex min-w-0 flex-1 flex-col ${sidebarCollapsed ? "p-2" : "p-2 pl-0"}`}>
+        {sidebarCollapsed ? <SidebarRail /> : <Sidebar />}
+        <main className="relative flex min-w-0 flex-1 flex-col p-2 pl-0">
           <div
             inert={tasksOpen}
             className={
               tasksOpen
-                ? sidebarCollapsed
-                  ? "invisible absolute inset-2 flex flex-col"
-                  : "invisible absolute inset-y-2 left-0 right-2 flex flex-col"
+                ? "invisible absolute inset-y-2 left-0 right-2 flex flex-col"
                 : "flex min-h-0 flex-1 flex-col"
             }
           >
@@ -263,7 +263,7 @@ export default function App() {
           role="status"
           aria-live="polite"
           onClick={() => dismissToast()}
-          title="点击关闭"
+          title={msg("点击关闭")}
           className="popover-panel toast-enter fixed left-1/2 top-14 z-50 flex max-w-[min(480px,90vw)] -translate-x-1/2 items-center gap-2 rounded-2xl px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
         >
           {toast.level === "error" ? (

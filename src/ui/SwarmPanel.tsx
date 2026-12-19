@@ -6,7 +6,7 @@ import { bridge } from "../bridge";
 import { useApp, type TabState } from "../app-store";
 import { relativeTime } from "../format";
 import { nativeSessionId } from "../harness";
-import { t } from "../locale";
+import { msg } from "../locale";
 import {
   IconAlertTriangle,
   IconChevronRight,
@@ -38,11 +38,11 @@ function appendCoordinatorDraft(tab: TabState, request: string) {
 
 function statusLabel(status: SubagentRecord["status"]): string {
   switch (status) {
-    case "running": return t("swarmWorking");
-    case "waiting": return t("swarmWaiting");
-    case "completed": return t("completed");
-    case "failed": return t("swarmFailed");
-    case "interrupted": return t("cancelled");
+    case "running": return msg("工作中");
+    case "waiting": return msg("等待消息");
+    case "completed": return msg("已完成");
+    case "failed": return msg("执行失败");
+    case "interrupted": return msg("已取消");
   }
 }
 
@@ -103,36 +103,36 @@ function CoordinatorDraftActions({
     <details className="group border-b border-line px-3 py-1.5">
       <summary className="flex cursor-pointer list-none items-center gap-2 rounded-md py-1 text-ui-sm text-muted outline-none transition-colors hover:text-ink focus-visible:ring-2 focus-visible:ring-blue/40">
         <IconChevronRight size={13} className="transition-transform group-open:rotate-90" />
-        <span className="font-medium text-ink">{member ? t("swarmManage") : t("swarmAdd")}</span>
-        <span className="min-w-0 flex-1 truncate text-ui-xs text-subtle">{t("swarmDraftNotice")}</span>
+        <span className="font-medium text-ink">{member ? msg("成员管理") : msg("添加成员")}</span>
+        <span className="min-w-0 flex-1 truncate text-ui-xs text-subtle">{msg("写入主会话草稿，确认发送后由协调者执行。")}</span>
       </summary>
       <div className="flex min-w-0 flex-col gap-2.5 pb-2 pt-1">
-        <p className="text-ui-xs leading-5 text-subtle">{t("swarmDraftNotice")}</p>
+        <p className="text-ui-xs leading-5 text-subtle">{msg("写入主会话草稿，确认发送后由协调者执行。")}</p>
         {member ? (
           <>
             <div className="flex flex-wrap gap-1">
               <button
                 type="button"
                 className={actionClassName}
-                onClick={() => appendCoordinatorDraft(tab, t("swarmContactRequest", undefined, { name: member.name }))}
+                onClick={() => appendCoordinatorDraft(tab, msg("请联系成员「{name}」，确认当前进展和阻塞，并将回复同步到消息板。", { name: member.name }))}
               >
-                {t("swarmContact")}
+                {msg("联系")}
               </button>
               <button
                 type="button"
                 className={actionClassName}
-                onClick={() => appendCoordinatorDraft(tab, t("swarmStopRequest", undefined, { name: member.name }))}
+                onClick={() => appendCoordinatorDraft(tab, msg("请协调者停止成员「{name}」，并说明原因。", { name: member.name }))}
               >
-                {t("swarmStop")}
+                {msg("停止成员")}
               </button>
             </div>
             <label className="flex min-w-0 flex-col gap-1 text-ui-xs text-muted">
-              {t("swarmTaskInput")}
+              {msg("任务说明")}
               <textarea
                 className={fieldClassName}
                 rows={2}
                 value={task}
-                placeholder={t("swarmTaskPlaceholder")}
+                placeholder={msg("写下要交给协调者的内容")}
                 onChange={(event) => setTask(event.target.value)}
               />
             </label>
@@ -141,31 +141,31 @@ function CoordinatorDraftActions({
               disabled={!task.trim()}
               className={`${actionClassName} self-start disabled:cursor-not-allowed disabled:opacity-40`}
               onClick={() => {
-                appendCoordinatorDraft(tab, t("swarmAssignRequest", undefined, { name: member.name, task: task.trim() }));
+                appendCoordinatorDraft(tab, msg("请为成员「{name}」分派任务：{task}", { name: member.name, task: task.trim() }));
                 setTask("");
               }}
             >
-              {t("swarmAssign")}
+              {msg("分派任务")}
             </button>
           </>
         ) : (
           <>
             <label className="flex min-w-0 flex-col gap-1 text-ui-xs text-muted">
-              {t("swarmName")}
+              {msg("成员名称")}
               <input
                 className={fieldClassName}
                 value={name}
-                placeholder={t("swarmNamePlaceholder")}
+                placeholder={msg("例如 tester")}
                 onChange={(event) => setName(event.target.value)}
               />
             </label>
             <label className="flex min-w-0 flex-col gap-1 text-ui-xs text-muted">
-              {t("swarmTaskInput")}
+              {msg("任务说明")}
               <textarea
                 className={fieldClassName}
                 rows={2}
                 value={newTask}
-                placeholder={t("swarmTaskPlaceholder")}
+                placeholder={msg("写下要交给协调者的内容")}
                 onChange={(event) => setNewTask(event.target.value)}
               />
             </label>
@@ -174,12 +174,12 @@ function CoordinatorDraftActions({
               disabled={!name.trim() || !newTask.trim()}
               className={`${actionClassName} self-start disabled:cursor-not-allowed disabled:opacity-40`}
               onClick={() => {
-                appendCoordinatorDraft(tab, t("swarmAddRequest", undefined, { name: name.trim(), task: newTask.trim() }));
+                appendCoordinatorDraft(tab, msg("请协调者添加一名新成员，名称建议为「{name}」，任务：{task}", { name: name.trim(), task: newTask.trim() }));
                 setName("");
                 setNewTask("");
               }}
             >
-              {t("swarmAdd")}
+              {msg("添加成员")}
             </button>
           </>
         )}
@@ -222,7 +222,7 @@ function MemberRow({
           </span>
         </span>
         <span className="flex min-w-0 items-center gap-2 text-ui-xs">
-          <span className="min-w-0 flex-1 truncate text-muted">{task || t("swarmNoTask")}</span>
+          <span className="min-w-0 flex-1 truncate text-muted">{task || msg("未分配任务")}</span>
           {member.model && <span className="max-w-[34%] shrink-0 truncate text-subtle">{member.model}</span>}
           {activity !== undefined && <span className="shrink-0 text-subtle">{relativeTime(activity, now)}</span>}
         </span>
@@ -242,18 +242,19 @@ function MemberList({
   now: number;
   onSelect: (id: string) => void;
 }) {
-  const groups: { title: string; items: SubagentRecord[] }[] = [
-    { title: t("swarmWorking"), items: members.filter((member) => member.status === "running") },
-    { title: t("swarmWaiting"), items: members.filter((member) => member.status === "waiting") },
+  const groups: { id: string; title: string; items: SubagentRecord[] }[] = [
+    { id: "running", title: msg("工作中"), items: members.filter((member) => member.status === "running") },
+    { id: "waiting", title: msg("等待消息"), items: members.filter((member) => member.status === "waiting") },
     {
-      title: t("swarmEnded"),
+      id: "ended",
+      title: msg("已结束"),
       items: members.filter((member) => member.status !== "running" && member.status !== "waiting"),
     },
   ];
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 py-2">
       {groups.map((group) => group.items.length > 0 && (
-        <section key={group.title} className="mb-4 last:mb-0">
+        <section key={group.id} className="mb-4 last:mb-0">
           <h3 className="px-2.5 pb-1 text-ui-xs font-medium text-subtle">
             {group.title} <span className="tabular-nums">{group.items.length}</span>
           </h3>
@@ -271,7 +272,7 @@ function MemberList({
         </section>
       ))}
       {members.length === 0 && (
-        <div className="px-3 py-8 text-center text-ui-sm text-subtle">{t("swarmNoMembers")}</div>
+        <div className="px-3 py-8 text-center text-ui-sm text-subtle">{msg("还没有成员")}</div>
       )}
     </div>
   );
@@ -287,14 +288,14 @@ function BoardMessages({
   tab: TabState;
 }) {
   if (board.messages.length === 0) {
-    return <div className="px-3 py-8 text-center text-ui-sm text-subtle">{t("swarmNoMessages")}</div>;
+    return <div className="px-3 py-8 text-center text-ui-sm text-subtle">{msg("消息板还没有消息")}</div>;
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-3 py-3">
       {board.messages.map((message) => {
         const member = membersByName.get(message.agent);
         const isBrief = message.kind === "brief";
-        const author = member?.name ?? (message.agent === "coordinator" ? t("swarmCoordinator") : message.agent);
+        const author = member?.name ?? (message.agent === "coordinator" ? msg("协调者") : message.agent);
         return (
           <article
             key={`${message.seq}-${message.agent}`}
@@ -308,7 +309,7 @@ function BoardMessages({
               <span className={`shrink-0 rounded-full px-1.5 py-0.5 text-ui-xs ${
                 isBrief ? "bg-blue/8 text-blue" : "bg-surface-3 text-muted"
               }`}>
-                {isBrief ? t("swarmBrief") : t("swarmReply")}
+                {isBrief ? msg("协调说明") : msg("回复")}
               </span>
               <time className="shrink-0 text-ui-xs text-subtle">{message.time}</time>
             </div>
@@ -319,10 +320,10 @@ function BoardMessages({
               <div className="mt-1.5 flex justify-end">
                 <button
                   type="button"
-                  onClick={() => appendCoordinatorDraft(tab, t("swarmReplyRequest", undefined, { name: member.name }))}
+                  onClick={() => appendCoordinatorDraft(tab, msg("请通过协调者回复 @{name}：", { name: member.name }))}
                   className="rounded-md px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/40"
                 >
-                  {t("swarmDraftReply")}
+                  {msg("草拟回复")}
                 </button>
               </div>
             )}
@@ -364,7 +365,7 @@ function TaskRow({
         </span>
       </span>
       <span className={`shrink-0 pl-2 text-ui-xs ${member ? statusColor(member.status) : "text-subtle"}`}>
-        {member ? statusLabel(member.status) : t("pending")}
+        {member ? statusLabel(member.status) : msg("待处理")}
       </span>
     </>
   );
@@ -446,7 +447,7 @@ function TaskLanes({
       ))}
       {ungrouped.length > 0 && (
         <TaskLane
-          title={t("swarmTasks")}
+          title={msg("任务")}
           taskNames={ungrouped}
           board={board}
           membersByName={membersByName}
@@ -454,7 +455,7 @@ function TaskLanes({
         />
       )}
       {board.threads.length === 0 && ungrouped.length === 0 && (
-        <div className="py-8 text-center text-ui-sm text-subtle">{t("swarmNoTasks")}</div>
+        <div className="py-8 text-center text-ui-sm text-subtle">{msg("暂无任务")}</div>
       )}
       <CoordinatorDraftActions key="add-member" tab={tab} />
     </div>
@@ -568,9 +569,9 @@ export function SwarmPanel({
   const ended = members.length - running - waiting;
   const visibleMembers = members.slice(0, 4);
   const tabs: { id: PanelTab; label: string; count: number }[] = [
-    { id: "members", label: t("swarmMembers"), count: members.length },
-    { id: "board", label: t("swarmBoard"), count: board.messages.length },
-    { id: "tasks", label: t("swarmTasks"), count: Object.keys(board.tasks).length },
+    { id: "members", label: msg("成员"), count: members.length },
+    { id: "board", label: msg("消息板"), count: board.messages.length },
+    { id: "tasks", label: msg("任务"), count: Object.keys(board.tasks).length },
   ];
   const selectMember = (id: string) => onSelectSubagent(id);
 
@@ -580,13 +581,13 @@ export function SwarmPanel({
         <div className="flex min-w-0 items-start justify-between gap-3">
           <div className="min-w-0">
             <h2 className="line-clamp-2 break-words text-ui font-semibold leading-5 text-ink">
-              {board.goal.title || t("swarmGoal")}
+              {board.goal.title || msg("Swarm 目标")}
             </h2>
             {board.goal.line && (
               <p className="mt-1 line-clamp-2 break-words text-ui-xs leading-5 text-muted">{board.goal.line}</p>
             )}
           </div>
-          <div className="flex shrink-0 items-center pt-0.5" title={t("swarmMemberCount", undefined, { count: members.length })}>
+          <div className="flex shrink-0 items-center pt-0.5" title={msg("{count} 位成员", { count: members.length })}>
             {visibleMembers.map((member, index) => (
               <SubagentAvatar
                 key={member.id}
@@ -599,15 +600,15 @@ export function SwarmPanel({
           </div>
         </div>
         <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-xs text-subtle">
-          <span>{t("swarmMemberCount", undefined, { count: members.length })}</span>
+          <span>{msg("{count} 位成员", { count: members.length })}</span>
           <span aria-hidden="true">·</span>
-          <span className="text-blue">{running} {t("swarmWorking")}</span>
+          <span className="text-blue">{running} {msg("工作中")}</span>
           <span aria-hidden="true">·</span>
-          <span className="text-warn">{waiting} {t("swarmWaiting")}</span>
-          {ended > 0 && <><span aria-hidden="true">·</span><span className="text-ok">{ended} {t("swarmEnded")}</span></>}
+          <span className="text-warn">{waiting} {msg("等待消息")}</span>
+          {ended > 0 && <><span aria-hidden="true">·</span><span className="text-ok">{ended} {msg("已结束")}</span></>}
         </div>
       </header>
-      <div role="tablist" aria-label={t("swarmNavigation")} className="flex shrink-0 items-center gap-1 border-b border-line px-3">
+      <div role="tablist" aria-label={msg("Swarm 导航")} className="flex shrink-0 items-center gap-1 border-b border-line px-3">
         {tabs.map((item) => (
           <button
             key={item.id}

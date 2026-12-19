@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { msg } from "../locale";
 import { isImeComposing } from "./ime";
 import { IconCheck, IconSearch, IconX } from "./Icons";
 
@@ -113,8 +114,8 @@ export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer,
             type="button"
             onClick={onClose}
             disabled={busy}
-            aria-label="关闭"
-            title="关闭"
+            aria-label={msg("关闭")}
+            title={msg("关闭")}
             className="git-modal-close"
           >
             <IconX size={14} />
@@ -263,7 +264,7 @@ export function RefOptionList({ options, activeIndex, onPick, onHover, emptyHint
     <div ref={listRef} className="git-menu-list" role="listbox">
       {options.length === 0 && (
         <div className="px-2.5 py-4 text-center text-ui-xs text-muted">
-          {emptyHint ?? "没有匹配项"}
+          {emptyHint ?? msg("没有匹配项")}
         </div>
       )}
       {groups.map(({ group, option, index }) => (
@@ -366,7 +367,7 @@ export function MenuSearch({
       <input
         autoFocus
         value={value}
-        placeholder={placeholder ?? "搜索分支…"}
+        placeholder={placeholder ?? msg("搜索分支…")}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={onKeyDown}
       />

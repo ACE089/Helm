@@ -942,13 +942,22 @@ pub async fn codex_history(state: State<'_, AppState>, ids: Option<Vec<String>>,
     Ok(result)
 }
 
+// Skill-delegated Antigravity children are Helm-managed work, not resume
+// targets, so they stay out of the session list.
+fn session_visible(harness: &str, session_id: &str, history: &crate::external_subagent::History) -> bool {
+    harness != "antigravity" || !history.is_hidden(session_id)
+}
+
 #[tauri::command]
 pub async fn acp_list_sessions(state: State<'_, AppState>, harness: String) -> Result<Vec<AcpSessionInfo>, CommandError> {
     let launch = acp_launch(&state, &harness).await?;
     let cwd = dirs::home_dir().filter(|p| p.is_dir()).unwrap_or_else(|| PathBuf::from("/tmp"));
     if harness == "codex" { return Err(CommandError::new("bad_request", "请使用 Codex 历史列表")); }
     let mut sessions = acp::list_sessions(&launch, &cwd).await?;
-    sessions.retain(|session| !state.router.workspaces.is_router(Path::new(&session.cwd), &harness, Some(&session.session_id)));
+    sessions.retain(|session| {
+        session_visible(&harness, &session.session_id, &state.external_subagent_history)
+            && !state.router.workspaces.is_router(Path::new(&session.cwd), &harness, Some(&session.session_id))
+    });
     Ok(sessions)
 }
 
@@ -2280,3 +2289,26 @@ pub async fn git_changed_count(
 #[cfg(test)]
 #[path = "claude_mode_tests.rs"]
 mod claude_mode_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn antigravity_sessions_hide_delegated_children_only() {
+        struct TestRoot(std::path::PathBuf);
+        impl Drop for TestRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root = TestRoot(std::env::temp_dir().join(crate::history::new_uuid_v4()));
+        let history = crate::external_subagent::History::new(root.0.clone());
+        history.hide("delegated-child");
+        assert!(session_visible("antigravity", "user-session", &history));
+        assert!(!session_visible("antigravity", "delegated-child", &history));
+        assert!(!session_visible("antigravity", "DELEGATED-CHILD", &history));
+        assert!(session_visible("claude", "delegated-child", &history));
+        assert!(session_visible("codex", "delegated-child", &history));
+    }
+}

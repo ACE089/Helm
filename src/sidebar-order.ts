@@ -2,6 +2,7 @@ import type { TabState } from "./app-store";
 import type { SessionSummary } from "./bridge/types";
 import type { HarnessId } from "./harness";
 import type { SidebarSort, WorkspaceMeta } from "./settings";
+import { msg } from "./locale";
 import { nestWorktreeSpaces, validateSpaceName } from "./worktree/worktree-form";
 
 export type EntryStatus = "pending" | "running" | "error" | "unread" | "live" | "idle";
@@ -73,7 +74,7 @@ export function buildEntries(
       tab?.title ??
       summary.title ??
       (tab ? firstUserText(tab) : null) ??
-      "新会话";
+      msg("新会话");
     const status = resolveStatus(tab);
     const time =
       summary.modifiedAtMs === 0
@@ -106,7 +107,7 @@ export function buildEntries(
       workspace.sessionAliases[key] ??
       tab.title ??
       firstUserText(tab) ??
-      "新会话";
+      msg("新会话");
     result.push({
       harness: tab.harness,
       key,

@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { useApp } from "../app-store";
+import { msg } from "../locale";
 import type { ChangedFileSummary } from "./ChangesDrawer";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { IconChevronRight, IconFileDiff } from "./Icons";
@@ -65,7 +66,7 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
             className={`shrink-0 text-subtle transition-transform duration-150 ${expanded ? "rotate-90" : ""}`}
           />
           <span className="text-ui font-medium text-ink-strong">
-            {files.length} 个文件已变更
+            {msg("{count} 个文件已变更", { count: files.length })}
           </span>
           {(totals.added > 0 || totals.removed > 0) && (
             <span className="inline-flex shrink-0 items-center gap-1 font-mono text-code-sm tabular-nums">
@@ -75,7 +76,7 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
           )}
           {turnIndex != null && (
             <span className="shrink-0 text-ui-xs text-subtle">
-              第 {turnIndex + 1} 轮
+              {msg("第 {turn} 轮", { turn: turnIndex + 1 })}
             </span>
           )}
         </button>
@@ -83,11 +84,11 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
         <button
           type="button"
           onClick={() => openTurnReview()}
-          title="在右侧 Review 中查看本轮编辑"
+          title={msg("在右侧 Review 中查看本轮编辑")}
           className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-line-default bg-surface-2 px-2.5 text-ui-sm font-medium text-ink-strong transition-colors hover:bg-hover active:scale-[0.97]"
         >
           <IconFileDiff size={13} className="text-muted" />
-          <span>Review</span>
+          <span>{msg("Review")}</span>
         </button>
       </div>
 
@@ -102,7 +103,7 @@ export function ChatChangesCard({ files, tabId, editGroupId, turnKey, turnIndex 
                 type="button"
                 data-test-file={isTestFile ? "true" : undefined}
                 onClick={() => openTurnReview(path)}
-                title={`在 Review 中查看 ${path}`}
+                title={msg("在 Review 中查看 {path}", { path })}
                 className={`flex h-[30px] w-full items-center gap-2 rounded-md px-2 text-left transition-colors ${isTestFile ? "review-row-test" : "hover:bg-hover"}`}
               >
                 <FileTypeBadge fileName={path || file.fileName} />

@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { bridge } from "../bridge";
 import type { GitBranchInfo, GitMergePreview, RepoSummary } from "../bridge/types";
 import { defaultPullSource, formatGitError } from "../git/branch-actions";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import {
   AnchoredMenu, GitModal, MenuSearch, RefOptionList, displayRef, useOptionKeys, useRefFilter,
 } from "./GitControls";
@@ -75,30 +76,30 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
 
   return (
     <GitModal
-      title={pull ? "从远程分支拉取" : "合并到当前分支"}
+      title={pull ? msg("从远程分支拉取") : msg("合并到当前分支")}
       icon={<IconGitGraph size={17} className="text-muted" />}
       width={440}
       busy={busy}
       onClose={onClose}
       footer={<>
-        <button type="button" className="git-btn git-btn-ghost" disabled={busy} onClick={onClose}>取消</button>
+        <button type="button" className="git-btn git-btn-ghost" disabled={busy} onClick={onClose}>{msg("取消")}</button>
         <button type="button" className="git-btn git-btn-primary" disabled={!ready} onClick={() => void confirm()}>
-          {busy ? "合并中…" : pull ? "拉取并合并" : "合并"}
+          {busy ? msg("合并中…") : pull ? msg("拉取并合并") : msg("合并")}
         </button>
       </>}
     >
-      {!info ? !error && <span className="text-ui-xs text-muted">正在读取分支…</span>
+      {!info ? !error && <span className="text-ui-xs text-muted">{msg("正在读取分支…")}</span>
         : !locals.length && !remotes.length ? (
           <div className="git-note git-note-info">
-            {pull ? "没有可拉取的远程分支。" : "没有可合并的其他分支。"}
+            {pull ? msg("没有可拉取的远程分支。") : msg("没有可合并的其他分支。")}
           </div>
         ) : (
           <>
-            <button type="button" className="git-field-trigger" aria-label="选择来源分支" disabled={busy}
+            <button type="button" className="git-field-trigger" aria-label={msg("选择来源分支")} disabled={busy}
               onClick={(event) => setPicker(event.currentTarget.getBoundingClientRect())}>
-              {source && <span className="shrink-0 text-ui-xs text-muted">{remote ? "远程" : "本地"}</span>}
+              {source && <span className="shrink-0 text-ui-xs text-muted">{remote ? msg("远程") : msg("本地")}</span>}
               <span className="git-field-value font-mono" title={displayRef(source)}>
-                {source ? displayRef(source) : pull ? "选择远程分支" : "选择本地或远程分支"}
+                {source ? displayRef(source) : pull ? msg("选择远程分支") : msg("选择本地或远程分支")}
               </span>
               <IconChevronDown size={11} className="shrink-0 text-subtle" />
             </button>
@@ -108,23 +109,23 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
               <span className="max-w-[45%] truncate text-ui-xs text-muted">{repo.name}</span>
               <span className="truncate font-mono text-ui-sm text-ink-strong">{branch}</span>
             </div>
-            {pull && <p className="text-ui-xs text-muted">仅更新当前分支，不设置上游。发布时仍默认使用当前分支名。</p>}
+            {pull && <p className="text-ui-xs text-muted">{msg("仅更新当前分支，不设置上游。发布时仍默认使用当前分支名。")}</p>}
           </>
         )}
       {error && <div role="alert" className="git-note git-note-error">
         <span className="flex-1">{error}</span>
-        {source && <button type="button" className="shrink-0 hover:underline" onClick={() => setRetry(retry + 1)}>重新预览</button>}
+        {source && <button type="button" className="shrink-0 hover:underline" onClick={() => setRetry(retry + 1)}>{msg("重新预览")}</button>}
       </div>}
       {source && !preview && !error && (
-        <span role="status" className="text-ui-xs text-muted">{remote ? "正在获取远程更新并预览…" : "正在预览合并…"}</span>
+        <span role="status" className="text-ui-xs text-muted">{remote ? msg("正在获取远程更新并预览…") : msg("正在预览合并…")}</span>
       )}
       {preview && (preview.count === 0 ? (
-        <div className="git-note git-note-info">已包含来源分支的全部提交。</div>
+        <div className="git-note git-note-info">{msg("已包含来源分支的全部提交。")}</div>
       ) : (
         <>
           <details>
             <summary className="cursor-pointer text-ui-xs text-muted">
-              {preview.fastForward ? "可快进" : "将创建合并提交"} · 待合入 {preview.count} 个提交 · 来源改动 {preview.files} 个文件
+              {preview.fastForward ? msg("可快进") : msg("将创建合并提交")} · {msg("待合入 {count} 个提交", { count: preview.count })} · {msg("来源改动 {files} 个文件", { files: preview.files })}
             </summary>
             <div className="mt-1.5 max-h-32 overflow-y-auto text-ui-xs">
               {preview.commits.map(({ hash, subject }) => (
@@ -133,22 +134,22 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
                   <span className="truncate" title={subject}>{subject}</span>
                 </div>
               ))}
-              {preview.count > preview.commits.length && <span>仅显示前 {preview.commits.length} 个提交</span>}
+              {preview.count > preview.commits.length && <span>{msg("仅显示前 {count} 个提交", { count: preview.commits.length })}</span>}
             </div>
           </details>
-          {preview.conflicts === null ? <div className="git-note git-note-warn">无法预判冲突，合并后可在改动面板中处理。</div>
+          {preview.conflicts === null ? <div className="git-note git-note-warn">{msg("无法预判冲突，合并后可在改动面板中处理。")}</div>
             : preview.conflicts.length > 0 && (
               <div className="git-note git-note-warn flex-col">
-                预计 {preview.conflicts.length} 个文件有冲突，可在改动面板中解决或中止合并。
+                {msg("预计 {count} 个文件有冲突，可在改动面板中解决或中止合并。", { count: preview.conflicts.length })}
                 <div className="max-h-24 w-full overflow-y-auto font-mono">
                   {preview.conflicts.map((file) => <div key={file}>{file}</div>)}
                 </div>
               </div>
             )}
           {repo.totalChanged > 0 && (
-            <div className="git-note git-note-warn">Git 会临时收起已跟踪的本地修改，恢复时仍可能产生冲突。预览仅比较已提交的内容。</div>
+            <div className="git-note git-note-warn">{msg("Git 会临时收起已跟踪的本地修改，恢复时仍可能产生冲突。预览仅比较已提交的内容。")}</div>
           )}
-          {aiBusy && <div className="git-note git-note-warn">当前工作区有 AI 会话正在运行，合并可能影响进行中的任务。</div>}
+          {aiBusy && <div className="git-note git-note-warn">{msg("当前工作区有 AI 会话正在运行，合并可能影响进行中的任务。")}</div>}
         </>
       ))}
       {picker && (
@@ -171,15 +172,23 @@ function SourcePicker({ anchor, refs, source, onClose, onPick }: {
   onClose: () => void;
   onPick: (ref: string) => void;
 }) {
+  const uiLanguage = useUiLanguage();
   const [query, setQuery] = useState("");
-  const options = useRefFilter(refs.map((key) => ({
-    key, label: displayRef(key), tick: key === source,
-    group: key.startsWith("refs/heads/") ? "本地分支" : "远程分支",
-  })), query);
+  const mappedOptions = useMemo(
+    () =>
+      refs.map((key) => ({
+        key,
+        label: displayRef(key),
+        tick: key === source,
+        group: key.startsWith("refs/heads/") ? msg("本地分支") : msg("远程分支"),
+      })),
+    [refs, source, uiLanguage],
+  );
+  const options = useRefFilter(mappedOptions, query);
   const pick = ({ key }: { key: string }) => onPick(key);
   const keys = useOptionKeys(options, pick);
   return (
-    <AnchoredMenu anchor={anchor} width={anchor.width} ariaLabel="来源分支" onClose={onClose}>
+    <AnchoredMenu anchor={anchor} width={anchor.width} ariaLabel={msg("来源分支")} onClose={onClose}>
       <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} />
       <RefOptionList options={options} activeIndex={keys.activeIndex} onHover={keys.setActiveIndex} onPick={pick} />
     </AnchoredMenu>

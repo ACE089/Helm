@@ -5,25 +5,32 @@ import type { PermissionDecision, QuestionField, QuestionResponse, QuestionValue
 import type { ChatState, PermissionRequest } from "../chat/types";
 import { questionValue, validQuestionValue } from "../chat/questions";
 import { harnessLabel } from "../harness";
+import { msg } from "../locale";
 import { diffCounts, lineDiff } from "../chat/tool-summary";
 import { HarnessIcon, IconCheck, IconChevronDown, IconShieldQuestion, IconX } from "./Icons";
 import { Markdown } from "./Markdown";
 import { SimpleDiffPre } from "./SimpleDiffPre";
 import { isImeComposing } from "./ime";
 
-const DESTINATION_LABELS: Record<string, string> = {
-  session: "本会话",
-  localSettings: "本项目(本地)",
-  projectSettings: "本项目",
-  userSettings: "全局",
-};
+function destinationLabel(key: string): string {
+  switch (key) {
+    case "session": return msg("本会话");
+    case "localSettings": return msg("本项目(本地)");
+    case "projectSettings": return msg("本项目");
+    case "userSettings": return msg("全局");
+    default: return key;
+  }
+}
 
-const MODE_LABELS: Record<string, string> = {
-  default: "询问",
-  auto: "自动",
-  acceptEdits: "自动编辑",
-  plan: "计划",
-};
+function modeLabel(key: string): string {
+  switch (key) {
+    case "default": return msg("询问");
+    case "auto": return msg("自动");
+    case "acceptEdits": return msg("自动编辑");
+    case "plan": return msg("计划");
+    default: return key;
+  }
+}
 
 function formatDecisionReason(reason: unknown): string | null {
   if (reason == null) return null;
@@ -52,20 +59,39 @@ function formatDecisionReason(reason: unknown): string | null {
   return String(reason);
 }
 
+function formatRuleSuggestion(
+  isDeny: boolean,
+  rule: string,
+  extraCount: number,
+  dest: string,
+): string {
+  if (isDeny) {
+    if (extraCount > 1 && dest) return msg("拒绝 {rule} 等 {count} 项 · {dest}", { rule, count: extraCount, dest });
+    if (extraCount > 1) return msg("拒绝 {rule} 等 {count} 项", { rule, count: extraCount });
+    if (dest) return msg("拒绝 {rule} · {dest}", { rule, dest });
+    return msg("拒绝 {rule}", { rule });
+  }
+  if (extraCount > 1 && dest) return msg("始终允许 {rule} 等 {count} 项 · {dest}", { rule, count: extraCount, dest });
+  if (extraCount > 1) return msg("始终允许 {rule} 等 {count} 项", { rule, count: extraCount });
+  if (dest) return msg("始终允许 {rule} · {dest}", { rule, dest });
+  return msg("始终允许 {rule}", { rule });
+}
+
 function formatSuggestionLabel(suggestion: unknown, fallbackToolName: string): string {
-  if (typeof suggestion === "string") return suggestion.trim() || `允许 ${fallbackToolName}`;
-  if (!suggestion || typeof suggestion !== "object") return `允许 ${fallbackToolName}`;
+  if (typeof suggestion === "string") return suggestion.trim() || msg("允许 {tool}", { tool: fallbackToolName });
+  if (!suggestion || typeof suggestion !== "object") return msg("允许 {tool}", { tool: fallbackToolName });
 
   const obj = suggestion as Record<string, unknown>;
   if (typeof obj.label === "string" && obj.label.trim()) return obj.label.trim();
 
   const rawDest = typeof obj.destination === "string" ? obj.destination : "";
-  const dest = DESTINATION_LABELS[rawDest] ?? (rawDest || "");
-  const destSuffix = dest ? ` · ${dest}` : "";
+  const dest = rawDest ? destinationLabel(rawDest) : "";
 
   if (obj.type === "setMode" && typeof obj.mode === "string") {
-    const modeName = MODE_LABELS[obj.mode] ?? obj.mode;
-    return `切换至${modeName}模式${destSuffix}`;
+    const modeName = modeLabel(obj.mode);
+    return dest
+      ? msg("切换至{mode}模式 · {dest}", { mode: modeName, dest })
+      : msg("切换至{mode}模式", { mode: modeName });
   }
 
   if (obj.type === "addDirectories" && Array.isArray(obj.directories) && obj.directories.length > 0) {
@@ -73,19 +99,22 @@ function formatSuggestionLabel(suggestion: unknown, fallbackToolName: string): s
       .filter((d): d is string => typeof d === "string" && d.trim().length > 0)
       .slice(0, 2)
       .join(", ");
-    if (dirs) return `允许访问目录 ${dirs}${destSuffix}`;
+    if (dirs) {
+      return dest
+        ? msg("允许访问目录 {dirs} · {dest}", { dirs, dest })
+        : msg("允许访问目录 {dirs}", { dirs });
+    }
   }
 
-  const behaviorPrefix = obj.behavior === "deny" ? "拒绝" : "始终允许";
+  const isDeny = obj.behavior === "deny";
   if (Array.isArray(obj.rules) && obj.rules.length > 0) {
     const first = obj.rules[0];
     if (first && typeof first === "object") {
       const rule = first as Record<string, unknown>;
       const tool = typeof rule.toolName === "string" && rule.toolName ? rule.toolName : fallbackToolName;
       const content = typeof rule.ruleContent === "string" ? rule.ruleContent.trim() : "";
-      const extra = obj.rules.length > 1 ? ` 等 ${obj.rules.length} 项` : "";
       const ruleText = content ? `${tool}(${content})` : tool;
-      return `${behaviorPrefix} ${ruleText}${extra}${destSuffix}`;
+      return formatRuleSuggestion(isDeny, ruleText, obj.rules.length, dest);
     }
   }
 
@@ -94,10 +123,7 @@ function formatSuggestionLabel(suggestion: unknown, fallbackToolName: string): s
     (typeof obj.ruleContent === "string" && obj.ruleContent.trim()) ||
     (typeof obj.rule === "string" && obj.rule.trim()) ||
     "";
-  if (ruleText) {
-    return `${behaviorPrefix} ${tool}(${ruleText})${destSuffix}`;
-  }
-  return `${behaviorPrefix} ${tool}${destSuffix}`;
+  return formatRuleSuggestion(isDeny, ruleText ? `${tool}(${ruleText})` : tool, 1, dest);
 }
 
 const TaskTarget = createContext<string | undefined>(undefined);
@@ -145,11 +171,16 @@ function AcpDock({ request }: { request: PermissionRequest }) {
     () => { if (allow) void respond(request.requestId, allow.optionId); },
     () => { if (reject) void respond(request.requestId, reject.optionId); },
   );
-  const labels: Record<string, string> = { allow_once: "允许", allow_always: "始终允许", reject_once: "拒绝", reject_always: "始终拒绝" };
+  const labels: Record<string, string> = {
+    allow_once: msg("允许"),
+    allow_always: msg("始终允许"),
+    reject_once: msg("拒绝"),
+    reject_always: msg("始终拒绝"),
+  };
   const ordered = [...options].sort((a, b) => Number(!a.kind.startsWith("reject")) - Number(!b.kind.startsWith("reject")));
   const input = request.input;
   return (
-    <Frame title={`需要确认 · ${request.toolName}`}>
+    <Frame title={msg("需要确认 · {tool}", { tool: request.toolName })}>
       {request.requestId.startsWith("codex-") && request.toolName === "Bash" && request.description &&
         <div className="text-ui text-muted">{request.description}</div>}
       {request.toolName === "Bash" ? (
@@ -157,7 +188,7 @@ function AcpDock({ request }: { request: PermissionRequest }) {
       ) : request.toolName === "Edit" || request.toolName === "Write" ? (
         <DiffPreview oldText={String(input.old_string ?? "")} newText={String(input.new_string ?? input.content ?? "")} file={String(input.file_path ?? "")} />
       ) : request.description ? <div className="text-ui text-muted">{request.description}</div> : null}
-      {!ordered.length && target && <button className="self-end text-blue" onClick={()=>useApp.getState().selectTab(target)}>在原会话处理</button>}
+      {!ordered.length && target && <button className="self-end text-blue" onClick={()=>useApp.getState().selectTab(target)}>{msg("在原会话处理")}</button>}
       <div className="flex justify-end gap-2">
         {ordered.map((option) => {
           const primary = option === allow;
@@ -165,7 +196,7 @@ function AcpDock({ request }: { request: PermissionRequest }) {
             className={primary
               ? "inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
               : "inline-flex items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"}>
-            <span>{target && option.kind === "allow_always" ? "本会话始终允许" : labels[option.kind] ?? option.name}</span>
+            <span>{target && option.kind === "allow_always" ? msg("本会话始终允许") : labels[option.kind] ?? option.name}</span>
             {!target && option === allow && <span className="text-code-sm opacity-70">Enter</span>}
             {!target && option === reject && <span className="text-code-sm text-muted">Esc</span>}
           </button>;
@@ -211,14 +242,14 @@ function Frame({
         <span>{title}</span>
         {agentId && (
           <span className="rounded-full border border-blue/25 bg-blue-soft px-2 py-0.5 text-code-sm font-normal text-blue">
-            子 Agent · {agentId}
+            {msg("子 Agent · {id}", { id: agentId })}
           </span>
         )}
         {aside && <span className="ml-auto">{aside}</span>}
       </div>
       {formattedReason && (
         <div className="rounded-[9px] border border-line bg-surface px-3 py-1.5 text-ui-sm leading-[1.5] text-muted">
-          <span className="font-medium text-ink/85">原因：</span>
+          <span className="font-medium text-ink/85">{msg("原因：")}</span>
           <span>{formattedReason}</span>
         </div>
       )}
@@ -259,7 +290,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
 
   return (
     <Frame
-      title={`需要确认 · ${request.toolName}`}
+      title={msg("需要确认 · {tool}", { tool: request.toolName })}
       agentId={request.agentId}
       decisionReason={request.decisionReason}
     >
@@ -267,7 +298,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
       {preview}
       {suggestions.length > 0 && (
         <div className="flex flex-wrap items-center gap-1.5">
-          <span className="mr-0.5 text-ui-xs text-subtle">快速授权：</span>
+          <span className="mr-0.5 text-ui-xs text-subtle">{msg("快速授权：")}</span>
           {suggestions.map((suggestion, index) => {
             const label = formatSuggestionLabel(suggestion, request.toolName);
             return (
@@ -293,7 +324,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
       <input
         value={reason}
         onChange={(event) => setReason(event.target.value)}
-        placeholder="拒绝原因（可选）"
+        placeholder={msg("拒绝原因（可选）")}
         className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong"
       />
       <div className="flex items-center justify-between gap-3">
@@ -304,7 +335,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
             onChange={(event) => setRemember(event.target.checked)}
             className="rounded border-line-strong"
           />
-          <span>本会话内始终允许 {request.toolName}</span>
+          <span>{msg("本会话内始终允许 {tool}", { tool: request.toolName })}</span>
         </label>
         <div className="flex gap-2">
           <button
@@ -313,7 +344,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
             className="inline-flex items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
           >
             <IconX size={13} />
-            <span>拒绝</span>
+            <span>{msg("拒绝")}</span>
             {!target && <span className="text-code-sm text-muted">Esc</span>}
           </button>
           <button
@@ -322,7 +353,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
             className="inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
           >
             <IconCheck size={13} />
-            <span>允许</span>
+            <span>{msg("允许")}</span>
             {!target && <span className="text-code-sm opacity-70">Enter</span>}
           </button>
         </div>
@@ -438,9 +469,9 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
 
   const title = optional ? <button type="button" data-action aria-expanded={!collapsed} onClick={() => setCollapsed(value => !value)}
     className="flex items-center gap-1 text-ink">
-    <span>{harnessLabel(harness)} 有个问题，可稍后回答</span>
+    <span>{msg("{harness} 有个问题，可稍后回答", { harness: harnessLabel(harness) })}</span>
     <IconChevronDown size={13} className={`text-muted transition-transform ${collapsed ? "-rotate-90" : ""}`} /></button>
-    : `${harnessLabel(harness)} 想确认一下`;
+    : msg("{harness} 想确认一下", { harness: harnessLabel(harness) });
 
   const renderField = (field: QuestionField) => {
     const picked = own(selected, field.id) ?? [];
@@ -449,7 +480,7 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
     return <div key={field.id} className="flex flex-col gap-2.5">
       <div>
         <div className="text-prose !leading-[1.5] text-ink whitespace-pre-wrap [overflow-wrap:anywhere]">{field.question}
-          {(multiple || !field.required) && <span className="ml-1.5 text-ui-sm text-subtle">{[multiple && "可多选", !field.required && "可选"].filter(Boolean).join(" · ")}</span>}</div>
+          {(multiple || !field.required) && <span className="ml-1.5 text-ui-sm text-subtle">{[multiple && msg("可多选"), !field.required && msg("可选")].filter(Boolean).join(" · ")}</span>}</div>
         {field.description && <div className="mt-1 text-ui-sm text-muted whitespace-pre-wrap [overflow-wrap:anywhere]">{field.description}</div>}
       </div>
       {field.options.length > 0 && <div role={multiple ? "group" : "radiogroup"} aria-label={field.question} className="flex flex-col gap-1">
@@ -458,8 +489,8 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
           onClick={() => pick(field, index)} />)}
         {field.isOther && <label className={optionRowClass(picked.includes(-1))}>
           <OptionMark active={picked.includes(-1)} multiple={multiple} />
-          <input type={field.isSecret ? "password" : "text"} data-option autoComplete="off" aria-label={`${field.question}：其他回答`}
-            value={own(other, field.id) ?? ""} placeholder="其他，直接输入…"
+          <input type={field.isSecret ? "password" : "text"} data-option autoComplete="off" aria-label={msg("{question}：其他回答", { question: field.question })}
+            value={own(other, field.id) ?? ""} placeholder={msg("其他，直接输入…")}
             onChange={event => {
               const value = event.currentTarget.value;
               setOther(record => ({ ...record, [field.id]: value }));
@@ -473,7 +504,7 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
         </label>}
       </div>}
       {field.type === "boolean" && <div role="radiogroup" aria-label={field.question} className="flex flex-col gap-1">{[true, false].map(value =>
-        <OptionRow key={String(value)} active={own(values, field.id) === value} multiple={false} label={value ? "是" : "否"}
+        <OptionRow key={String(value)} active={own(values, field.id) === value} multiple={false} label={value ? msg("是") : msg("否")}
           onClick={() => setValues(record => {
             if (!field.required && own(record, field.id) === value) {
               const next = { ...record };
@@ -488,7 +519,7 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
           const value = event.currentTarget.value;
           setValues(record => ({ ...record, [field.id]: value }));
         }}
-        placeholder={field.isSecret ? "输入密钥（不会显示）" : "输入你的回答"}
+        placeholder={field.isSecret ? msg("输入密钥（不会显示）") : msg("输入你的回答")}
         className="rounded-[10px] border border-line-default bg-canvas px-3 py-2 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong" />}
     </div>;
   };
@@ -504,12 +535,12 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
       </div>
       <div className="flex items-center justify-end gap-1.5" data-action>
         <button type="button" disabled={submitting} onClick={() => send({ action: question.source === "acp" ? "decline" : "cancel" })}
-          className={quiet}>{question.source === "acp" ? "拒绝" : "跳过"}</button>
-        {question.source === "acp" && <button type="button" disabled={submitting} onClick={() => send({ action: "cancel" })} className={quiet}>取消</button>}
-        {page > 0 && <button type="button" onClick={() => setPage(value => value - 1)} className={quiet}>上一题</button>}
+          className={quiet}>{question.source === "acp" ? msg("拒绝") : msg("跳过")}</button>
+        {question.source === "acp" && <button type="button" disabled={submitting} onClick={() => send({ action: "cancel" })} className={quiet}>{msg("取消")}</button>}
+        {page > 0 && <button type="button" onClick={() => setPage(value => value - 1)} className={quiet}>{msg("上一题")}</button>}
         <button type="button" disabled={!ready || submitting} onClick={advance}
           className="rounded-[9px] bg-accent px-3.5 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-40">
-          {!last ? "下一题" : idle && question.asyncMessage ? "发送并继续" : "提交"}</button>
+          {!last ? msg("下一题") : idle && question.asyncMessage ? msg("发送并继续") : msg("提交")}</button>
       </div>
     </div>}
   </Frame>;
@@ -556,7 +587,7 @@ function PlanDock({ request }: { request: PermissionRequest }) {
 
   return (
     <Frame
-      title="计划待批准"
+      title={msg("计划待批准")}
       agentId={request.agentId}
       decisionReason={request.decisionReason}
     >
@@ -566,7 +597,7 @@ function PlanDock({ request }: { request: PermissionRequest }) {
       <input
         value={note}
         onChange={(event) => setNote(event.target.value)}
-        placeholder="补充说明（可选）"
+        placeholder={msg("补充说明（可选）")}
         className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong"
       />
       <div className="flex justify-end gap-2">
@@ -575,14 +606,14 @@ function PlanDock({ request }: { request: PermissionRequest }) {
           onClick={keepPlanning}
           className="rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"
         >
-          继续完善
+          {msg("继续完善")}
         </button>
         <button
           type="button"
           onClick={approve}
           className="rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
         >
-          批准并开始
+          {msg("批准并开始")}
         </button>
       </div>
     </Frame>

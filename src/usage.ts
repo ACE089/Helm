@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { SessionEvent } from "./bridge/types";
 import type { ChatState } from "./chat/types";
 import { harnessLabel, isHarnessId, isPluginId, type HarnessId } from "./harness";
+import { msg } from "./locale";
 import { resolveTopLevelProjectCwd } from "./sidebar-order";
 import { estimateUsageCost } from "./usage-pricing";
 
@@ -552,7 +553,7 @@ export function summarizeUsage(
     addAcc(
       byModel,
       modelKey,
-      row.model || "未识别模型",
+      row.model || msg("未识别模型"),
       row.tokens,
       req,
       est.costUsd,
@@ -562,7 +563,7 @@ export function summarizeUsage(
     addAcc(
       byProject,
       projKey,
-      row.project || "未归类项目",
+      row.project || msg("未归类项目"),
       row.tokens,
       req,
       est.costUsd,
@@ -571,10 +572,10 @@ export function summarizeUsage(
 
     const partsSum = inp + out + cr + cw;
     if (partsSum > 0) {
-      if (cr > 0) addAcc(byType, "cacheRead", "缓存读取", cr, req, estimateUsageCost({ model: row.model, tokens: cr, cacheRead: cr }).costUsd, est.unpricedTokens ? cr : 0);
-      if (inp > 0) addAcc(byType, "input", "普通输入", inp, req, estimateUsageCost({ model: row.model, tokens: inp, input: inp }).costUsd, est.unpricedTokens ? inp : 0);
-      if (out > 0) addAcc(byType, "output", "输出", out, req, estimateUsageCost({ model: row.model, tokens: out, output: out }).costUsd, est.unpricedTokens ? out : 0);
-      if (cw > 0) addAcc(byType, "cacheWrite", "缓存写入", cw, req, estimateUsageCost({ model: row.model, tokens: cw, cacheWrite: cw }).costUsd, est.unpricedTokens ? cw : 0);
+      if (cr > 0) addAcc(byType, "cacheRead", msg("缓存读取"), cr, req, estimateUsageCost({ model: row.model, tokens: cr, cacheRead: cr }).costUsd, est.unpricedTokens ? cr : 0);
+      if (inp > 0) addAcc(byType, "input", msg("普通输入"), inp, req, estimateUsageCost({ model: row.model, tokens: inp, input: inp }).costUsd, est.unpricedTokens ? inp : 0);
+      if (out > 0) addAcc(byType, "output", msg("输出"), out, req, estimateUsageCost({ model: row.model, tokens: out, output: out }).costUsd, est.unpricedTokens ? out : 0);
+      if (cw > 0) addAcc(byType, "cacheWrite", msg("缓存写入"), cw, req, estimateUsageCost({ model: row.model, tokens: cw, cacheWrite: cw }).costUsd, est.unpricedTokens ? cw : 0);
     }
   }
 

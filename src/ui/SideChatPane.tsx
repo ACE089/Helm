@@ -2,9 +2,10 @@ import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatThread, type TabState } from "../app-store";
 import { harnessLabel, hasCapability } from "../harness";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
-import { INTERRUPTED_TURN_LABEL, isInterruptedUserText } from "../chat/reducer";
+import { isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
 import { formatSeconds } from "../format";
+import { msg } from "../locale";
 import { isImeComposing, useImeGuard } from "./ime";
 import {
   IconAlertCircle,
@@ -17,7 +18,6 @@ import {
   IconRefresh,
   IconSend,
   IconSideChat,
-  IconSidebar,
   IconStop,
   IconX,
 } from "./Icons";
@@ -54,6 +54,13 @@ function currentTurnHasAssistantOutput(items: Item[]): boolean {
   return false;
 }
 
+function displaySideChatTitle(title: string): string {
+  if (title === "侧边聊天") return msg("侧边聊天");
+  const numbered = /^侧边聊天 (\d+)$/.exec(title);
+  if (numbered) return msg("侧边聊天 {count}", { count: Number(numbered[1]) });
+  return title;
+}
+
 function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThread; busy: boolean }) {
   const catalog = useApp(s => s.harnessCatalog);
   const lastInit = useApp(s => s.lastInit);
@@ -88,14 +95,14 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
     ? (models.find((m) => m.value === thread.model)?.name ?? thread.model)
     : undefined;
   const modelLabel =
-    selectedModelName ?? mainModelName ?? (models.length > 0 ? "跟随主会话" : harnessLabel(tab.harness));
+    selectedModelName ?? mainModelName ?? (models.length > 0 ? msg("跟随主会话") : harnessLabel(tab.harness));
 
   const modelOptions =
     models.length > 0
       ? [
           {
             value: "",
-            label: "跟随主会话",
+            label: msg("跟随主会话"),
             ...(mainModelName ? { description: mainModelName } : {}),
           },
           ...models.map((m) => ({
@@ -115,11 +122,11 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
       ? [
           {
             value: "",
-            label: "自动",
-            headerLabel: autoEffortLabel ? `自动 · ${autoEffortLabel}` : "自动",
+            label: msg("自动"),
+            headerLabel: autoEffortLabel ? msg("自动 · {effort}", { effort: autoEffortLabel }) : msg("自动"),
             description: autoEffortLabel
-              ? `跟随主会话（当前：${autoEffortLabel}）`
-              : "使用模型默认思考强度",
+              ? msg("跟随主会话（当前：{effort}）", { effort: autoEffortLabel })
+              : msg("使用模型默认思考强度"),
           },
           ...efforts.map((e) => ({
             value: e.value,
@@ -131,10 +138,10 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
         ]
       : [];
 
-  const baseTitle = !thread.model && mainModelName ? `跟随主会话 · ${mainModelName}` : modelLabel;
+  const baseTitle = !thread.model && mainModelName ? msg("跟随主会话 · {model}", { model: mainModelName }) : modelLabel;
   const withEffortTitle = effortLabel ? `${baseTitle} · ${effortLabel}` : baseTitle;
   const triggerTitle = locked
-    ? `${withEffortTitle}（Claude 思考强度在启动时确定，清空后可重新选择）`
+    ? msg("{title}（Claude 思考强度在启动时确定，清空后可重新选择）", { title: withEffortTitle })
     : withEffortTitle;
 
   return (
@@ -173,7 +180,7 @@ export function SideChatView({
 }) {
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const canLaunch = useApp(state => canLaunchTab(state, tab) && hasCapability(tab.harness, "chat.side"));
-  const unavailableReason = useApp(state => tabUnavailableReason(state, tab)) || "不支持侧边会话";
+  const unavailableReason = useApp(state => tabUnavailableReason(state, tab)) || msg("不支持侧边会话");
   const {
     clearSideChat,
     setSideChatDraft,
@@ -257,9 +264,9 @@ export function SideChatView({
           {items.length === 0 && !running ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center">
               <IconSideChat size={18} className="text-subtle" />
-              <p className="text-[13px] text-muted">在不打断主对话的情况下随时提问</p>
+              <p className="text-[13px] text-muted">{msg("在不打断主对话的情况下随时提问")}</p>
               <p className="text-[11.5px] text-subtle">
-                {autoFullscreen ? "窗口过窄，工作台已切换为全屏视图" : fullscreen ? "双击空白处或点击右上角退出全屏视图" : "双击顶栏或空白处可切换全屏视图"}
+                {autoFullscreen ? msg("窗口过窄，工作台已切换为全屏视图") : fullscreen ? msg("双击空白处或点击右上角退出全屏视图") : msg("双击顶栏或空白处可切换全屏视图")}
               </p>
             </div>
           ) : (
@@ -285,7 +292,7 @@ export function SideChatView({
                     ✦
                   </span>
                   <span className="status-shimmer font-medium">
-                    {status === "starting" ? "正在启动" : "正在思考"}
+                    {status === "starting" ? msg("正在启动") : msg("正在思考")}
                   </span>
                 </div>
               )}
@@ -375,7 +382,7 @@ export function SideChatView({
                 }
               }
             }}
-            placeholder="随时提问…"
+            placeholder={msg("随时提问…")}
             className="block max-h-[240px] min-h-[24px] w-full resize-none bg-transparent p-0 text-prose leading-[1.6] text-ink outline-none placeholder:text-subtle"
           />
           <div className="mt-3.5 flex items-center justify-between gap-x-2">
@@ -385,8 +392,8 @@ export function SideChatView({
                 <button
                   type="button"
                   onClick={() => clearSideChat(tab.id, activeThreadId)}
-                  title="清空当前侧边聊天并同步最新主会话上下文"
-                  aria-label="清空当前侧边聊天并同步最新主会话上下文"
+                  title={msg("清空当前侧边聊天并同步最新主会话上下文")}
+                  aria-label={msg("清空当前侧边聊天并同步最新主会话上下文")}
                   className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
                 >
                   <IconRefresh size={14} />
@@ -398,8 +405,8 @@ export function SideChatView({
                 <button
                   type="button"
                   onClick={() => void stopSideChat(tab.id, activeThreadId)}
-                  title="停止"
-                  aria-label="停止侧边聊天"
+                  title={msg("停止")}
+                  aria-label={msg("停止侧边聊天")}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
                 >
                   <IconStop size={14} />
@@ -409,8 +416,8 @@ export function SideChatView({
                   type="button"
                   disabled={!draft.trim() || !canLaunch}
                   onClick={handleSend}
-                  title="发送 (Enter)"
-                  aria-label="发送"
+                  title={msg("发送 (Enter)")}
+                  aria-label={msg("发送")}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[background-color,color,opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
                 >
                   <IconSend size={15} />
@@ -432,7 +439,6 @@ export function SideChatPane({
   fullscreen?: boolean;
 }) {
   const sideChat = useApp((state) => state.sideChats[tab.id]);
-  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
   const sessionAliases = useApp((state) => state.workspace.sessionAliases);
   const {
     closeSideChat,
@@ -441,7 +447,6 @@ export function SideChatPane({
     createSideChatThread,
     selectSideChatThread,
     closeSideChatThread,
-    toggleSidebarCollapsed,
   } = useApp.getState();
 
   const threads = sideChat?.threads ?? [];
@@ -452,10 +457,13 @@ export function SideChatPane({
 
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = tab.chat.sessionId ?? tab.id;
-  const mainTitle =
-    sessionAliases[sessionKey] ??
+  const alias = sessionAliases[sessionKey];
+  const rawMainTitle =
+    alias ??
     tab.title ??
-    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "新会话");
+    (firstPrompt?.kind === "user" && firstPrompt.text ? firstPrompt.text.slice(0, 40) : "");
+  const mainTitle =
+    alias !== undefined ? alias : !rawMainTitle || rawMainTitle === "新会话" ? msg("新会话") : rawMainTitle;
 
   const handleHeaderDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
@@ -468,32 +476,19 @@ export function SideChatPane({
     : "flex h-full min-h-0 w-[min(440px,45%)] min-w-[320px] shrink-0 flex-col border-l border-line bg-canvas";
 
   return (
-    <aside aria-label="侧边聊天" className={containerClass}>
+    <aside aria-label={msg("侧边聊天")} className={containerClass}>
       {/* Top Bar */}
       <div
         onDoubleClick={handleHeaderDoubleClick}
-        className={`flex h-12 shrink-0 items-center gap-1.5 border-b border-line/70 px-3 ${
-          fullscreen && sidebarCollapsed ? "pl-[76px]" : ""
-        }`}
+        className="flex h-12 shrink-0 items-center gap-1.5 border-b border-line/70 px-3"
       >
-        {fullscreen && sidebarCollapsed && (
-          <button
-            type="button"
-            onClick={() => toggleSidebarCollapsed()}
-            title="展开侧边栏"
-            aria-label="展开侧边栏"
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            <IconSidebar size={16} />
-          </button>
-        )}
 
         {fullscreen && (
           <>
             <button
               type="button"
               onClick={() => setSideChatFullscreen(false, tab.id)}
-              title={`返回分屏视图 · ${mainTitle}`}
+              title={msg("返回分屏视图 · {title}", { title: mainTitle })}
               className="flex min-w-0 shrink-0 items-center gap-1.5 rounded-[8px] px-2 py-1 text-[13px] text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconSideChat size={14} className="shrink-0" />
@@ -506,13 +501,14 @@ export function SideChatPane({
         {/* Multi-thread Tab Strip */}
         <div
           role="tablist"
-          aria-label="侧边聊天标签"
+          aria-label={msg("侧边聊天标签")}
           className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
         >
           {threads.map((thread) => {
             const isActive = thread.id === activeThreadId;
             const threadRunning =
               thread.chat.status === "running" || thread.chat.status === "starting";
+            const threadTitle = displaySideChatTitle(thread.title);
             return (
               <div
                 key={thread.id}
@@ -527,7 +523,7 @@ export function SideChatPane({
                     selectSideChatThread(thread.id, tab.id);
                   }
                 }}
-                title={thread.title}
+                title={threadTitle}
                 className={`group flex shrink-0 cursor-pointer items-center gap-1.5 rounded-[9px] px-2.5 py-1 text-[12.5px] transition-colors ${
                   isActive
                     ? "bg-active font-medium text-ink"
@@ -535,9 +531,9 @@ export function SideChatPane({
                 }`}
               >
                 <IconSideChat size={13} className="shrink-0 opacity-80" />
-                <span className="max-w-[140px] truncate">{thread.title}</span>
+                <span className="max-w-[140px] truncate">{threadTitle}</span>
                 {threadRunning && (
-                  <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                  <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
                 )}
                 <button
                   type="button"
@@ -545,8 +541,8 @@ export function SideChatPane({
                     event.stopPropagation();
                     closeSideChatThread(thread.id, tab.id);
                   }}
-                  title="关闭标签"
-                  aria-label={`关闭 ${thread.title}`}
+                  title={msg("关闭标签")}
+                  aria-label={msg("关闭 {title}", { title: threadTitle })}
                   className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink ${
                     isActive ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
                   }`}
@@ -559,8 +555,8 @@ export function SideChatPane({
           <button
             type="button"
             onClick={() => createSideChatThread(tab.id)}
-            title="新建侧边聊天"
-            aria-label="新建侧边聊天"
+            title={msg("新建侧边聊天")}
+            aria-label={msg("新建侧边聊天")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[8px] text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconPlus size={14} />
@@ -572,8 +568,8 @@ export function SideChatPane({
           <button
             type="button"
             onClick={() => setSideChatFullscreen(false, tab.id)}
-            title="退出全屏视图（也可双击顶栏切换）"
-            aria-label="退出全屏"
+            title={msg("退出全屏视图（也可双击顶栏切换）")}
+            aria-label={msg("退出全屏")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconMinimize size={14} />
@@ -583,8 +579,8 @@ export function SideChatPane({
             <button
               type="button"
               onClick={() => toggleSideChatFullscreen(tab.id)}
-              title="全屏视图（也可双击切换）"
-              aria-label="全屏视图"
+              title={msg("全屏视图（也可双击切换）")}
+              aria-label={msg("全屏视图")}
               className="flex h-7 w-7 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconMaximize size={14} />
@@ -592,8 +588,8 @@ export function SideChatPane({
             <button
               type="button"
               onClick={() => closeSideChat(tab.id)}
-              title="收起侧边聊天"
-              aria-label="收起侧边聊天"
+              title={msg("收起侧边聊天")}
+              aria-label={msg("收起侧边聊天")}
               className="flex h-7 w-7 items-center justify-center rounded-full bg-active text-ink transition-colors hover:bg-hover"
             >
               <IconPanelRight size={14} />
@@ -628,7 +624,7 @@ function SideChatItem({
             data-sidechat-interactive
             className="select-text text-[13px] leading-[1.55] text-muted"
           >
-            {INTERRUPTED_TURN_LABEL}
+            {msg("用户已取消执行")}
           </div>
         );
       }
@@ -662,14 +658,14 @@ function SideChatItem({
             data-sidechat-interactive
             className="select-text text-[13px] leading-[1.55] text-muted"
           >
-            {INTERRUPTED_TURN_LABEL}
+            {msg("用户已取消执行")}
           </div>
         );
       }
       if (item.isError) {
         return (
           <div data-sidechat-interactive className="font-mono text-[11px] text-subtle">
-            <span className="text-danger">{item.text || "本轮出错"}</span>
+            <span className="text-danger">{item.text || msg("本轮出错")}</span>
           </div>
         );
       }
@@ -717,7 +713,7 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
           className="-ml-2 inline-flex items-center gap-1.5 rounded-[8px] px-2 py-1 text-left text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink"
         >
           <span className={!block.done ? "status-shimmer font-medium" : undefined}>
-            {block.done ? "已思考" : "思考中"}
+            {block.done ? msg("已思考") : msg("思考中")}
           </span>
           {showBody ? (
             <IconChevronDown size={13} className="opacity-70" />

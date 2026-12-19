@@ -1,19 +1,16 @@
-import { TaskEntry } from "./TaskEntry";
 import { useMemo } from "react";
 import { bridge } from "../bridge";
 import { canLaunchClaude, useApp } from "../app-store";
 import { HARNESSES, isPluginId, harnessLabel, isAcp, type HarnessId } from "../harness";
-import { t } from "../locale";
+import { msg } from "../locale";
 import { AuthCard } from "./AuthCard";
 import { Composer } from "./Composer";
 import { GuardPill, useLeaseRemaining } from "./GuardPill";
-import { IconRefresh, IconSidebar } from "./Icons";
+import { IconRefresh } from "./Icons";
 import { WorkspacePicker, collectKnownProjects } from "./WorkspacePicker";
-import { shortcutLabel } from "./shortcuts";
 import { WelcomeGreeting } from "./WelcomeGreeting";
 
 export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean }) {
-  const shortcuts = useApp((state) => state.settings.shortcuts);
   const needsLogin = useApp((state) => canLaunchClaude(state) && state.authLoggedIn === false && !state.provider?.activeProfileId);
   const guard = useApp((state) => state.guard);
   const guardEnabled = useApp((state) => state.guardEnabled === true);
@@ -27,15 +24,14 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
   const recentProjects = useApp((state) => state.recentProjects);
   const managedProjects = useApp((state) => state.workspace.managedProjects);
   const sessions = useApp((state) => state.sessions);
-  const sidebarCollapsed = useApp((state) => state.workspace.sidebarCollapsed);
-  const { setWelcomeCwd, addProject, toggleSidebarCollapsed, refreshEnvironments, setSettingsOpen } = useApp.getState();
+  const { setWelcomeCwd, addProject, refreshEnvironments, setSettingsOpen } = useApp.getState();
   const availability = (id: HarnessId): "yes" | "no" | "unknown" =>
     id === "claude" ? claudeAvailability : harnessStatuses[id] === undefined ? "unknown" : harnessStatuses[id]?.installed ? "yes" : "no";
   const allUnavailable = HARNESSES.every((item) => availability(item.id) === "no");
   const currentUnavailable =
     (isPluginId(welcomeTab.harness) && harnessStatuses[welcomeTab.harness]?.installed === false) ||
     availability(welcomeTab.harness) === "no";
-  const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy", pi: "pi 和 pi-acp", opencode: "opencode" };
+  const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy", pi: msg("pi 和 pi-acp"), opencode: "opencode" };
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(welcomeTab.harness));
 
   const knownProjects = useMemo(
@@ -61,22 +57,8 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
     <div className="welcome-home helm-sheet flex h-full flex-col overflow-hidden">
       <div
         data-tauri-drag-region
-        className={`flex h-12 shrink-0 items-center justify-between px-4 ${sidebarCollapsed ? "pl-[72px]" : ""}`}
+        className="flex h-12 shrink-0 items-center justify-end px-4"
       >
-        <div className="flex items-center gap-1">
-          {sidebarCollapsed && (
-            <button
-              type="button"
-              onClick={() => toggleSidebarCollapsed()}
-              title={`展开侧边栏 (${shortcutLabel("sidebar", shortcuts)})`}
-              aria-label="展开侧边栏"
-              className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-            >
-              <IconSidebar size={16} />
-            </button>
-          )}
-          {sidebarCollapsed && <TaskEntry compact />}
-        </div>
         <div className="flex shrink-0 items-center">
           {isAcp(welcomeTab.harness) ? (
             <span className="rounded-full px-2 py-0.5 text-ui-xs text-muted">
@@ -104,13 +86,13 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
             <div className="mb-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-muted">
               {HARNESSES.filter((item) => availability(item.id) === "no" && (allUnavailable || item.id === welcomeTab.harness)).map((item) => (
                 <span key={item.id}>
-                  {t("installHint", undefined, { label: item.label, command: INSTALL_COMMAND[item.id] })}
+                  {msg("{label} 未安装：请安装 {command} 命令后重新检测，", { label: item.label, command: INSTALL_COMMAND[item.id] })}
                   <button
                     type="button"
                     onClick={() => setSettingsOpen(true, isPluginId(item.id) ? "harness-plugins" : item.id)}
                     className="text-ink underline-offset-2 hover:underline"
                   >
-                    {t("viewSettings", undefined, { label: item.label })}
+                    {msg("查看 {label} 设置", { label: item.label })}
                   </button>
                 </span>
               ))}
@@ -121,7 +103,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
                 className="inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-60"
               >
                 <IconRefresh size={11} className={detecting ? "animate-spin" : ""} />
-                {detecting ? t("rescanning") : t("rescan")}
+                {detecting ? msg("检测中…") : msg("重新检测")}
               </button>
             </div>
           )}

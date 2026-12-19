@@ -4,6 +4,7 @@ import { diffCounts, type DiffLine } from "../chat/tool-summary";
 import { editLines, toolFileEdits } from "../chat/tool-edits";
 import type { Item, ToolStatus } from "../chat/types";
 import { displayPath } from "../format";
+import { msg } from "../locale";
 import { IconChevronRight, IconFileDiff, IconX } from "./Icons";
 import { LineCounts } from "./ReviewVisuals";
 import { SimpleDiffPre } from "./SimpleDiffPre";
@@ -109,7 +110,7 @@ function OperationDiff({ op, index, total }: { op: FileEditOperation; index: num
             {isPending && (
               <span className="inline-flex items-center gap-1 text-blue">
                 <span className="spinner !h-2 !w-2 !border-blue !border-t-transparent" />
-                <span>执行中</span>
+                <span>{msg("执行中")}</span>
               </span>
             )}
           </div>
@@ -119,7 +120,7 @@ function OperationDiff({ op, index, total }: { op: FileEditOperation; index: num
 
       {visible.length === 0 ? (
         <div className="text-ui-sm text-subtle">
-          {isPending ? "正在生成改动内容…" : "（无行级差异）"}
+          {isPending ? msg("正在生成改动内容…") : msg("（无行级差异）")}
         </div>
       ) : (
         <SimpleDiffPre
@@ -136,7 +137,7 @@ function OperationDiff({ op, index, total }: { op: FileEditOperation; index: num
           onClick={() => setShowAll(true)}
           className="mt-1.5 text-ui-xs text-muted transition-colors hover:text-ink"
         >
-          显示全部（{op.lines.length} 行）
+          {msg("显示全部（{count} 行）", { count: op.lines.length })}
         </button>
       )}
     </div>
@@ -184,12 +185,12 @@ export function ChangesDrawer({ tab, onClose }: { tab: TabState; onClose: () => 
 
   return (
     <aside
-      aria-label="文件改动"
+      aria-label={msg("文件改动")}
       className="flex h-full w-[380px] shrink-0 flex-col border-l border-line bg-canvas"
     >
       <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-line px-4">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="text-ui font-semibold text-ink-strong">文件改动</span>
+          <span className="text-ui font-semibold text-ink-strong">{msg("文件改动")}</span>
           {files.length > 0 && (
             <LineCounts additions={totals.added} deletions={totals.removed} className="shrink-0" />
           )}
@@ -201,14 +202,14 @@ export function ChangesDrawer({ tab, onClose }: { tab: TabState; onClose: () => 
               onClick={toggleAll}
               className="rounded-md px-2 py-1 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
             >
-              {allExpanded ? "全部折叠" : "全部展开"}
+              {allExpanded ? msg("全部折叠") : msg("全部展开")}
             </button>
           )}
           <button
             type="button"
             onClick={onClose}
-            title="关闭"
-            aria-label="关闭文件改动面板"
+            title={msg("关闭")}
+            aria-label={msg("关闭文件改动面板")}
             className="flex h-7 w-7 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconX size={15} />
@@ -220,9 +221,9 @@ export function ChangesDrawer({ tab, onClose }: { tab: TabState; onClose: () => 
         {files.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
             <IconFileDiff size={20} className="text-subtle" />
-            <p className="text-ui text-muted">本会话暂无文件改动</p>
+            <p className="text-ui text-muted">{msg("本会话暂无文件改动")}</p>
             <p className="text-ui-sm text-subtle">
-              Edit、Write、MultiEdit 修改过的文件会汇总显示在这里
+              {msg("Edit、Write、MultiEdit 修改过的文件会汇总显示在这里")}
             </p>
           </div>
         ) : (
@@ -258,7 +259,7 @@ export function ChangesDrawer({ tab, onClose }: { tab: TabState; onClose: () => 
                   {file.pending && (
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-blue-soft px-1.5 text-ui-xs font-medium text-blue">
                       <span className="spinner !h-2 !w-2 !border-blue !border-t-transparent" />
-                      <span>修改中</span>
+                      <span>{msg("修改中")}</span>
                     </span>
                   )}
                   <LineCounts additions={file.added} deletions={file.removed} className="shrink-0" />

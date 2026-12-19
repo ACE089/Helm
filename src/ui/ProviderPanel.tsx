@@ -8,6 +8,7 @@ import type {
   ProviderRoute,
 } from "../bridge/types";
 import { useApp } from "../app-store";
+import { msg } from "../locale";
 import {
   extractKnownTiers,
   parseCapabilities,
@@ -59,14 +60,16 @@ interface FormFields {
   route: ProviderRoute;
 }
 
-const EFFORT_OPTIONS: { value: string; label: string }[] = [
-  { value: "", label: "跟随会话 / CLI 默认" },
-  { value: "low", label: "低（low）" },
-  { value: "medium", label: "中（medium）" },
-  { value: "high", label: "高（high）" },
-  { value: "xhigh", label: "超高（xhigh）" },
-  { value: "max", label: "最大（max）" },
-];
+function effortOptions(): { value: string; label: string }[] {
+  return [
+    { value: "", label: msg("跟随会话 / CLI 默认") },
+    { value: "low", label: msg("低（low）") },
+    { value: "medium", label: msg("中（medium）") },
+    { value: "high", label: msg("高（high）") },
+    { value: "xhigh", label: msg("超高（xhigh）") },
+    { value: "max", label: msg("最大（max）") },
+  ];
+}
 
 const EFFORT_TIER_OPTIONS: { key: keyof EffortTiers; label: string }[] = [
   { key: "basic", label: "low / medium / high" },
@@ -79,16 +82,16 @@ function uncoveredEffortWarning(effortLevel: string, tiers: EffortTiers): string
   if (!level) return null;
   if (!tiers.basic) {
     return level === "max"
-      ? "当前默认强度为 max，建议至少勾选 max 档位（会同时启用基础档位）"
+      ? msg("当前默认强度为 max，建议至少勾选 max 档位（会同时启用基础档位）")
       : level === "xhigh"
-        ? "当前默认强度为 xhigh，建议至少勾选 xhigh 档位（会同时启用基础档位）"
-        : `当前默认强度为 ${level}，建议勾选 low / medium / high 档位`;
+        ? msg("当前默认强度为 xhigh，建议至少勾选 xhigh 档位（会同时启用基础档位）")
+        : msg("当前默认强度为 {level}，建议勾选 low / medium / high 档位", { level });
   }
   if (level === "max" && !tiers.max) {
-    return "当前默认强度为 max，建议同时勾选 max 档位";
+    return msg("当前默认强度为 max，建议同时勾选 max 档位");
   }
   if (level === "xhigh" && !tiers.xhigh) {
-    return "当前默认强度为 xhigh，建议同时勾选 xhigh 档位";
+    return msg("当前默认强度为 xhigh，建议同时勾选 xhigh 档位");
   }
   return null;
 }
@@ -136,11 +139,11 @@ function parseTimeoutMs(raw: string): { ok: true; value: number | null } | { ok:
   const trimmed = raw.trim();
   if (!trimmed) return { ok: true, value: null };
   if (!/^\d+$/.test(trimmed)) {
-    return { ok: false, error: "请求超时请填写正整数（毫秒）" };
+    return { ok: false, error: msg("请求超时请填写正整数（毫秒）") };
   }
   const value = Number.parseInt(trimmed, 10);
   if (!Number.isSafeInteger(value)) {
-    return { ok: false, error: "请求超时请填写正整数（毫秒）" };
+    return { ok: false, error: msg("请求超时请填写正整数（毫秒）") };
   }
   return { ok: true, value };
 }
@@ -208,7 +211,7 @@ function ProfileForm({
   const compactValue = parseAutoCompactWindow(fields.autoCompactWindow);
   const compactError = !compactValue.ok ? compactValue.error :
     contextValue.ok && contextValue.value !== null && compactValue.value !== null && compactValue.value > contextValue.value
-      ? "自动压缩长度不能大于上下文长度" : null;
+      ? msg("自动压缩长度不能大于上下文长度") : null;
 
   useEffect(() => {
     setFields(fieldsOf(profile));
@@ -318,12 +321,12 @@ function ProfileForm({
 
   return (
     <div className="flex flex-col gap-3">
-      {active && <span className="self-start rounded border border-line px-1.5 py-0.5 font-mono text-[11px] text-warn">使用中</span>}
+      {active && <span className="self-start rounded border border-line px-1.5 py-0.5 font-mono text-[11px] text-warn">{msg("使用中")}</span>}
       <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-        <Field label="名称">
+        <Field label={msg("名称")}>
           <input className={inputClass} value={fields.name} onChange={(e) => set({ name: e.target.value })} placeholder="DeepSeek" />
         </Field>
-        <Field label="主模型">
+        <Field label={msg("主模型")}>
           <input className={inputClass} value={fields.model} onChange={(e) => set({ model: e.target.value })} placeholder="deepseek-chat" />
         </Field>
       </div>
@@ -336,34 +339,34 @@ function ProfileForm({
           className={inputClass}
           value={fields.apiKey}
           onChange={(e) => set({ apiKey: e.target.value })}
-          placeholder={profile ? `留空则保留已保存的 Key（••••${profile.keyTail}）` : "sk-..."}
+          placeholder={profile ? msg("留空则保留已保存的 Key（••••{tail}）", { tail: profile.keyTail }) : "sk-..."}
         />
       </Field>
       <div className="grid grid-cols-3 gap-x-4 gap-y-3">
-        <Field label="Opus 档位模型">
-          <input className={inputClass} value={fields.opusModel} onChange={(e) => set({ opusModel: e.target.value })} placeholder="留空则使用主模型" />
+        <Field label={msg("Opus 档位模型")}>
+          <input className={inputClass} value={fields.opusModel} onChange={(e) => set({ opusModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
         </Field>
-        <Field label="Sonnet 档位模型">
-          <input className={inputClass} value={fields.sonnetModel} onChange={(e) => set({ sonnetModel: e.target.value })} placeholder="留空则使用主模型" />
+        <Field label={msg("Sonnet 档位模型")}>
+          <input className={inputClass} value={fields.sonnetModel} onChange={(e) => set({ sonnetModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
         </Field>
-        <Field label="Haiku 档位模型">
-          <input className={inputClass} value={fields.haikuModel} onChange={(e) => set({ haikuModel: e.target.value })} placeholder="留空则使用主模型" />
+        <Field label={msg("Haiku 档位模型")}>
+          <input className={inputClass} value={fields.haikuModel} onChange={(e) => set({ haikuModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
         </Field>
       </div>
-      <Field label="子代理模型（可选）">
-        <input className={inputClass} value={fields.subagentModel} onChange={(e) => set({ subagentModel: e.target.value })} placeholder="留空则跟随默认" />
+      <Field label={msg("子代理模型（可选）")}>
+        <input className={inputClass} value={fields.subagentModel} onChange={(e) => set({ subagentModel: e.target.value })} placeholder={msg("留空则跟随默认")} />
       </Field>
       <div className="flex flex-col gap-3 rounded-[10px] border border-line bg-surface/40 p-3.5">
-        <span className="text-[12.5px] font-medium text-ink">思考与请求（可选）</span>
+        <span className="text-[12.5px] font-medium text-ink">{msg("思考与请求（可选）")}</span>
         <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-          <Field label="默认思考强度">
+          <Field label={msg("默认思考强度")}>
             <div className="relative">
               <select
                 className="h-[34px] w-full appearance-none rounded-md border border-line bg-canvas pl-2.5 pr-8 text-[12.5px] text-ink outline-none"
                 value={fields.effortLevel}
                 onChange={(e) => set({ effortLevel: e.target.value })}
               >
-                {EFFORT_OPTIONS.map((opt) => (
+                {effortOptions().map((opt) => (
                   <option key={opt.value || "default"} value={opt.value}>
                     {opt.label}
                   </option>
@@ -375,36 +378,36 @@ function ProfileForm({
               />
             </div>
           </Field>
-          <Field label="请求超时（ms）">
+          <Field label={msg("请求超时（ms）")}>
             <input
               inputMode="numeric"
               className={inputClass}
               value={fields.apiTimeoutMs}
               onChange={(e) => set({ apiTimeoutMs: e.target.value })}
-              placeholder="留空用默认，如 3000000"
+              placeholder={msg("留空用默认，如 3000000")}
             />
           </Field>
-          <div className="col-span-2"><Field label="上下文长度（tokens）">
+          <div className="col-span-2"><Field label={msg("上下文长度（tokens）")}>
             <input
               inputMode="numeric"
               className={inputClass}
               value={fields.contextWindow}
               onChange={(e) => set({ contextWindow: e.target.value })}
-              placeholder="留空用默认，如 200k 或 1m"
+              placeholder={msg("留空用默认，如 200k 或 1m")}
             />
-            <span className="text-[11.5px] leading-relaxed text-muted">告诉 Claude Code 该模型的真实上下文窗口，同时作为上下文占用显示的上限。</span>
+            <span className="text-[11.5px] leading-relaxed text-muted">{msg("告诉 Claude Code 该模型的真实上下文窗口，同时作为上下文占用显示的上限。")}</span>
           </Field></div>
-          <div className="col-span-2"><Field label="自动压缩长度（tokens）">
+          <div className="col-span-2"><Field label={msg("自动压缩长度（tokens）")}>
             <input inputMode="numeric" className={inputClass} value={fields.autoCompactWindow}
               onChange={(e) => set({ autoCompactWindow: e.target.value })}
-              placeholder="留空则由 Claude Code 按上下文长度决定" />
-            <span className="text-[11.5px] leading-relaxed text-muted">对话达到这个长度时自动压缩，最小 100000，不能大于上下文长度。</span>
+              placeholder={msg("留空则由 Claude Code 按上下文长度决定")} />
+            <span className="text-[11.5px] leading-relaxed text-muted">{msg("对话达到这个长度时自动压缩，最小 100000，不能大于上下文长度。")}</span>
             {compactError && <span className="text-[11.5px] text-danger">{compactError}</span>}
           </Field></div>
         </div>
         <div className="flex flex-col gap-1.5">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-[12.5px] text-muted">支持的思考档位</span>
+            <span className="text-[12.5px] text-muted">{msg("支持的思考档位")}</span>
             <div className="flex items-center gap-3">
               {customCapsMode && fields.modelCapabilities.trim() !== "" && (
                 <button
@@ -412,7 +415,7 @@ function ProfileForm({
                   onClick={() => set({ modelCapabilities: "" })}
                   className="text-[11.5px] text-muted transition-colors hover:text-ink"
                 >
-                  清空
+                  {msg("清空")}
                 </button>
               )}
               {!customCapsMode ? (
@@ -421,7 +424,7 @@ function ProfileForm({
                   onClick={() => setCustomCapsMode(true)}
                   className="text-[11.5px] text-muted transition-colors hover:text-ink"
                 >
-                  高级规则
+                  {msg("高级规则")}
                 </button>
               ) : (
                 <button
@@ -433,7 +436,7 @@ function ProfileForm({
                   }}
                   className="text-[11.5px] text-blue transition-opacity hover:opacity-80"
                 >
-                  切回档位勾选
+                  {msg("切回档位勾选")}
                 </button>
               )}
             </div>
@@ -466,11 +469,11 @@ function ProfileForm({
               </div>
               {fields.modelCapabilities.trim() ? (
                 <span className="text-[11.5px] text-muted">
-                  将写入 <code className="font-mono text-ink/90">CLAUDE_CODE_MODEL_CAPABILITIES=&quot;{fields.modelCapabilities}&quot;</code>
+                  {msg("将写入")} <code className="font-mono text-ink/90">CLAUDE_CODE_MODEL_CAPABILITIES=&quot;{fields.modelCapabilities}&quot;</code>
                 </span>
               ) : (
                 <span className="text-[11.5px] text-muted">
-                  未勾选时不写入；第三方模型需勾选支持的档位，否则 CLI 可能隐藏或忽略思考强度。
+                  {msg("未勾选时不写入；第三方模型需勾选支持的档位，否则 CLI 可能隐藏或忽略思考强度。")}
                 </span>
               )}
               {(() => {
@@ -483,24 +486,24 @@ function ProfileForm({
               className={inputClass}
               value={fields.modelCapabilities}
               onChange={(e) => set({ modelCapabilities: e.target.value })}
-              placeholder="如 effort,max_effort 或 glm-5.3=effort,max_effort"
+              placeholder={msg("如 effort,max_effort 或 glm-5.3=effort,max_effort")}
             />
           )}
         </div>
         <p className="text-[11.5px] leading-relaxed text-muted">
-          默认思考强度留空时，可在输入框按会话自由切换；设置后写入 CLAUDE_CODE_EFFORT_LEVEL 并全局覆盖会话选择。
+          {msg("默认思考强度留空时，可在输入框按会话自由切换；设置后写入 CLAUDE_CODE_EFFORT_LEVEL 并全局覆盖会话选择。")}
         </p>
       </div>
       {guardEnabled && <div className="flex flex-col gap-1">
-        <span className="text-[12.5px] text-muted">路由</span>
+        <span className="text-[12.5px] text-muted">{msg("路由")}</span>
         {loopback ? (
-          <span className="text-[12.5px] text-muted">本机地址，不经过 ClaudeGuard</span>
+          <span className="text-[12.5px] text-muted">{msg("本机地址，不经过 ClaudeGuard")}</span>
         ) : (
           <div className="flex overflow-hidden rounded-md border border-line">
             {(
               [
-                ["residential", "家宽出口", "与 Claude 流量走同一出口，消耗家宽流量"],
-                ["direct", "直连", "由 ClaudeGuard 网关直连，不经家宽；闸门仍需开放"],
+                ["residential", msg("家宽出口"), msg("与 Claude 流量走同一出口，消耗家宽流量")],
+                ["direct", msg("直连"), msg("由 ClaudeGuard 网关直连，不经家宽；闸门仍需开放")],
               ] as [ProviderRoute, string, string][]
             ).map(([route, label, hint]) => (
               <button
@@ -517,16 +520,16 @@ function ProfileForm({
         )}
         {!loopback && (
           <span className="text-[11.5px] text-muted">
-            {fields.route === "residential" ? "与 Claude 流量走同一出口，消耗家宽流量" : "由 ClaudeGuard 网关直连，不经家宽；闸门仍需开放"}
+            {fields.route === "residential" ? msg("与 Claude 流量走同一出口，消耗家宽流量") : msg("由 ClaudeGuard 网关直连，不经家宽；闸门仍需开放")}
           </span>
         )}
       </div>}
       {active && provider && (
         <div className="flex flex-col gap-2">
-          <span className="text-[12.5px] text-muted">已写入的配置</span>
+          <span className="text-[12.5px] text-muted">{msg("已写入的配置")}</span>
           <DiffView changes={provider.changes} direction="apply" />
           {provider.drift.length > 0 && (
-            <span className="text-[12.5px] text-warn">settings.json 与该配置不一致：{provider.drift.join("、")}</span>
+            <span className="text-[12.5px] text-warn">{msg("settings.json 与该配置不一致：{fields}", { fields: provider.drift.join(msg("、")) })}</span>
           )}
         </div>
       )}
@@ -537,17 +540,17 @@ function ProfileForm({
           onClick={() => void saveAndSelect()}
           className="rounded-md border border-line px-3 py-1.5 text-[13px]"
         >
-          保存
+          {msg("保存")}
         </button>
         {profile && (
           <button
             type="button"
             disabled={busy || active}
-            title={active ? "使用中的配置不能删除" : undefined}
+            title={active ? msg("使用中的配置不能删除") : undefined}
             onClick={() => void remove()}
             className={`rounded-md border px-3 py-1.5 text-[13px] text-danger ${confirmDelete ? "border-danger" : "border-line"}`}
           >
-            {confirmDelete ? "确认删除" : "删除"}
+            {confirmDelete ? msg("确认删除") : msg("删除")}
           </button>
         )}
         <button
@@ -556,7 +559,7 @@ function ProfileForm({
           onClick={() => void openPreview()}
           className="ml-auto rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink"
         >
-          {active ? "重新应用" : "预览并应用"}
+          {active ? msg("重新应用") : msg("预览并应用")}
         </button>
       </div>
       {preview && (
@@ -565,10 +568,10 @@ function ProfileForm({
           className="flex flex-col gap-2.5 rounded-[10px] border border-blue/40 bg-surface/40 p-3.5"
         >
           <span className="text-[12.5px] font-medium text-ink">
-            预览写入变更（确认后点击下方「应用配置」生效）
+            {msg("预览写入变更（确认后点击下方「应用配置」生效）")}
           </span>
           {preview.changes.length === 0 ? (
-            <span className="text-[12.5px] text-muted">settings.json 已是该配置，无需改动</span>
+            <span className="text-[12.5px] text-muted">{msg("settings.json 已是该配置，无需改动")}</span>
           ) : (
             <DiffView changes={preview.changes} direction="apply" />
           )}
@@ -576,14 +579,14 @@ function ProfileForm({
             <span key={w} className="text-[12.5px] text-warn">{w}</span>
           ))}
           <p className="text-[12.5px] text-muted">
-            写入当前 Claude 配置目录下的 settings.json（使用同一配置目录的终端里的 claude 也会使用该配置）。将结束 {liveCount} 个运行中的进程，会话保留。
+            {msg("写入当前 Claude 配置目录下的 settings.json（使用同一配置目录的终端里的 claude 也会使用该配置）。将结束 {count} 个运行中的进程，会话保留。", { count: liveCount })}
           </p>
           <div className="flex justify-end gap-2">
             <button type="button" disabled={busy} onClick={() => setPreview(null)} className="rounded-md border border-line px-3 py-1.5 text-[13px]">
-              取消
+              {msg("取消")}
             </button>
             <button type="button" disabled={busy} onClick={() => void apply()} className="rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink">
-              应用配置
+              {msg("应用配置")}
             </button>
           </div>
         </div>
@@ -667,18 +670,18 @@ export function ProviderPanel() {
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="模型来源管理"
+        aria-label={msg("模型来源管理")}
         onMouseDown={(event) => event.stopPropagation()}
         className="flex h-[min(600px,84vh)] w-[min(800px,92vw)] overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl"
       >
         <div className="flex w-[220px] shrink-0 flex-col gap-0.5 border-r border-line/70 bg-surface p-3">
-          <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium text-subtle">模型来源</div>
+          <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium text-subtle">{msg("模型来源")}</div>
           <button
             type="button"
             onClick={() => choose("official")}
             className={`rounded-[8px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${sel === "official" ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}
           >
-            官方登录（claude.ai）
+            {msg("官方登录（claude.ai）")}
           </button>
           {provider?.profiles.map((p) => (
             <button
@@ -690,7 +693,7 @@ export function ProviderPanel() {
               <span className="flex items-center gap-1.5 text-[13px]">
                 <span className={`truncate ${sel === p.id ? "font-medium" : ""}`}>{p.name}</span>
                 {p.id === provider.activeProfileId && (
-                  <span className="shrink-0 rounded bg-warn/15 px-1.5 py-px font-mono text-[10.5px] text-warn">使用中</span>
+                  <span className="shrink-0 rounded bg-warn/15 px-1.5 py-px font-mono text-[10.5px] text-warn">{msg("使用中")}</span>
                 )}
               </span>
               <span className="max-w-full truncate font-mono text-[11px] text-muted">{p.host}</span>
@@ -702,19 +705,19 @@ export function ProviderPanel() {
             className={`mt-1 flex items-center gap-1.5 rounded-[8px] px-2.5 py-1.5 text-left text-[13px] transition-colors ${sel === "new" ? "bg-active font-medium text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}
           >
             <IconPlus size={14} />
-            <span>添加配置</span>
+            <span>{msg("添加配置")}</span>
           </button>
         </div>
         <div className="min-w-0 flex-1 overflow-y-auto bg-canvas p-6">
           <div className="mb-4 flex items-center justify-between">
             <div className="text-[16px] font-semibold text-ink">
-              {sel === "official" ? "官方登录" : sel === "new" ? "新增模型来源" : (selProfile?.name ?? "模型配置")}
+              {sel === "official" ? msg("官方登录") : sel === "new" ? msg("新增模型来源") : (selProfile?.name ?? msg("模型配置"))}
             </div>
             <button
               type="button"
               onClick={closeProvider}
-              title="关闭 (Esc)"
-              aria-label="关闭模型来源管理"
+              title={msg("关闭 (Esc)")}
+              aria-label={msg("关闭模型来源管理")}
               className="flex h-7 w-7 items-center justify-center rounded-[8px] text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconX size={16} />
@@ -726,8 +729,8 @@ export function ProviderPanel() {
           ))}
           {sel === "official" && applied && (
             <div className="flex flex-col gap-3">
-              <div className="text-[15px] font-medium">恢复官方登录</div>
-              <p className="text-[13px] text-muted">只撤销这次配置写入的内容；期间你改过的其它设置会保留。</p>
+              <div className="text-[15px] font-medium">{msg("恢复官方登录")}</div>
+              <p className="text-[13px] text-muted">{msg("只撤销这次配置写入的内容；期间你改过的其它设置会保留。")}</p>
               {restorePreview && <DiffView changes={restorePreview.changes} direction="restore" />}
               {restorePreview?.warnings.map((w) => (
                 <span key={w} className="text-[12.5px] text-warn">{w}</span>
@@ -739,13 +742,13 @@ export function ProviderPanel() {
                   onClick={() => void restore()}
                   className="rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink"
                 >
-                  恢复官方登录
+                  {msg("恢复官方登录")}
                 </button>
               </div>
             </div>
           )}
           {sel === "official" && !applied && (
-            <p className="text-[13px] text-muted">当前使用 claude.ai 登录，当前 Claude 配置目录下的 settings.json 中没有自配置模型的内容。</p>
+            <p className="text-[13px] text-muted">{msg("当前使用 claude.ai 登录，当前 Claude 配置目录下的 settings.json 中没有自配置模型的内容。")}</p>
           )}
           {(sel === "new" || selProfile) && (
             <ProfileForm

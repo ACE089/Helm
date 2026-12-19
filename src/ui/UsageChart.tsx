@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { msg, uiLanguage, useUiLanguage } from "../locale";
 import type { UsageBar, UsageUnit } from "../usage";
 import { formatUsd } from "../usage-pricing";
 
@@ -7,26 +8,49 @@ const TIP_HALF = 84;
 
 export type UsageFocus = { from: number; to: number };
 
+const isEastAsian = (lang: string) => lang.startsWith("zh") || lang.startsWith("ja") || lang.startsWith("ko");
+
 export function formatTokens(n: number): string {
-  const unit = (v: number, suffix: string) =>
-    `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${suffix}`;
-  if (n >= 1e8) return unit(n / 1e8, "亿");
-  if (n >= 1e4) return unit(n / 1e4, "万");
-  return Math.round(n).toLocaleString("zh-CN");
+  const lang = uiLanguage();
+  const unit = (v: number, suffix: string, sep: string) =>
+    `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)}${sep}${suffix}`;
+  if (isEastAsian(lang)) {
+    if (n >= 1e8) return unit(n / 1e8, msg("亿"), " ");
+    if (n >= 1e4) return unit(n / 1e4, msg("万"), " ");
+  } else {
+    if (n >= 1e9) return unit(n / 1e9, "B", "");
+    if (n >= 1e6) return unit(n / 1e6, "M", "");
+    if (n >= 1e3) return unit(n / 1e3, "K", "");
+  }
+  return Math.round(n).toLocaleString(lang);
 }
 
 export function formatShortCount(n: number): string {
+  const lang = uiLanguage();
   const trim = (v: number) => (v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(1).replace(/\.0$/, ""));
-  if (n >= 1e8) return `${trim(n / 1e8)}亿`;
-  if (n >= 1e4) return `${trim(n / 1e4)}万`;
-  return Math.round(n).toLocaleString("zh-CN");
+  if (isEastAsian(lang)) {
+    if (n >= 1e8) return `${trim(n / 1e8)}${msg("亿")}`;
+    if (n >= 1e4) return `${trim(n / 1e4)}${msg("万")}`;
+  } else {
+    if (n >= 1e9) return `${trim(n / 1e9)}B`;
+    if (n >= 1e6) return `${trim(n / 1e6)}M`;
+    if (n >= 1e3) return `${trim(n / 1e3)}K`;
+  }
+  return Math.round(n).toLocaleString(lang);
 }
 
 function formatAxis(n: number): string {
+  const lang = uiLanguage();
   const trim = (v: number) => String(Number(v.toFixed(2)));
-  if (n >= 1e8) return `${trim(n / 1e8)}亿`;
-  if (n >= 1e4) return `${trim(n / 1e4)}万`;
-  return String(Math.round(n));
+  if (isEastAsian(lang)) {
+    if (n >= 1e8) return `${trim(n / 1e8)}${msg("亿")}`;
+    if (n >= 1e4) return `${trim(n / 1e4)}${msg("万")}`;
+  } else {
+    if (n >= 1e9) return `${trim(n / 1e9)}B`;
+    if (n >= 1e6) return `${trim(n / 1e6)}M`;
+    if (n >= 1e3) return `${trim(n / 1e3)}K`;
+  }
+  return Math.round(n).toLocaleString(lang);
 }
 
 function niceTicks(max: number): number[] {
@@ -38,25 +62,40 @@ function niceTicks(max: number): number[] {
   return ticks;
 }
 
-const md = (t: number, showYear = false) => {
-  const d = new Date(t);
-  return showYear ? `${String(d.getFullYear()).slice(-2)}/${d.getMonth() + 1}/${d.getDate()}` : `${d.getMonth() + 1}/${d.getDate()}`;
-};
-const mdZh = (t: number, showYear = false) => {
-  const d = new Date(t);
-  return showYear ? `${d.getFullYear()}年${d.getMonth() + 1}月${d.getDate()}日` : `${d.getMonth() + 1}月${d.getDate()}日`;
-};
-
 export function barLabel(bar: UsageFocus, long: boolean): string {
+  const lang = uiLanguage();
   const nowYear = new Date().getFullYear();
   const fromYear = new Date(bar.from).getFullYear();
   const toYear = new Date(bar.to).getFullYear();
   const showYear = fromYear !== nowYear || toYear !== nowYear;
   if (bar.from === bar.to) {
-    const weekday = "日一二三四五六"[new Date(bar.from).getDay()];
-    return long ? `${mdZh(bar.from, showYear)} 周${weekday}` : md(bar.from, showYear);
+    if (long) {
+      return new Intl.DateTimeFormat(lang, {
+        ...(showYear ? { year: "numeric" } : {}),
+        month: "short",
+        day: "numeric",
+        weekday: "short",
+      }).format(bar.from);
+    }
+    return new Intl.DateTimeFormat(lang, {
+      ...(showYear ? { year: "2-digit" } : {}),
+      month: "numeric",
+      day: "numeric",
+    }).format(bar.from);
   }
-  return long ? `${mdZh(bar.from, showYear)} – ${mdZh(bar.to, showYear)}` : md(bar.from, showYear);
+  if (long) {
+    const fmt = new Intl.DateTimeFormat(lang, {
+      ...(showYear ? { year: "numeric" } : {}),
+      month: "short",
+      day: "numeric",
+    });
+    return `${fmt.format(bar.from)} – ${fmt.format(bar.to)}`;
+  }
+  return new Intl.DateTimeFormat(lang, {
+    ...(showYear ? { year: "2-digit" } : {}),
+    month: "numeric",
+    day: "numeric",
+  }).format(bar.from);
 }
 
 function curve(points: [number, number][]): string {
@@ -107,6 +146,7 @@ export function UsageChart({
   external: UsageFocus | null;
   onFocus: (focus: UsageFocus | null) => void;
 }) {
+  const lang = useUiLanguage();
   const host = useRef<HTMLDivElement>(null);
   const [size, setSize] = useState({ width: 640, height: 220 });
   const [active, setActive] = useState<number | null>(null);
@@ -187,7 +227,7 @@ export function UsageChart({
   const tipY = lens === null ? 0 : Math.max(0, Math.min(height - 72, geometry.y(Math.max(bars[lens].tokens, mean[lens])) - 64));
   const tipMeta: string[] = [];
   if (current) {
-    if (current.requests > 0) tipMeta.push(`${formatShortCount(current.requests)} 次`);
+    if (current.requests > 0) tipMeta.push(msg("{count} 次", { count: formatShortCount(current.requests) }));
     if (current.costUsd > 0) tipMeta.push(formatUsd(current.costUsd));
   }
 
@@ -197,7 +237,7 @@ export function UsageChart({
       className="u-chart"
       tabIndex={0}
       role="group"
-      aria-label="用量趋势图，可用左右方向键查看每个时段"
+      aria-label={msg("用量趋势图，可用左右方向键查看每个时段")}
       onPointerMove={at}
       onPointerDown={at}
       onPointerLeave={() => setActive(null)}
@@ -259,14 +299,14 @@ export function UsageChart({
       {current && lens !== null && (
         <div className="u-tip" style={{ left: tipX, top: tipY }}>
           <span className="u-tip-date">{barLabel(current, true)}</span>
-          <span className="u-tip-value">{current.tokens.toLocaleString("zh-CN")} Token</span>
+          <span className="u-tip-value">{msg("{count} Token", { count: current.tokens.toLocaleString(lang) })}</span>
           {tipMeta.length > 0 && <span className="u-tip-sub">{tipMeta.join(" · ")}</span>}
         </div>
       )}
       <span className="sr-only" aria-live="polite">
-        {current ? `${barLabel(current, true)}，${current.tokens.toLocaleString("zh-CN")} Token` : ""}
+        {current ? msg("{label}，{count} Token", { label: barLabel(current, true), count: current.tokens.toLocaleString(lang) }) : ""}
       </span>
-      {unit === "week" && <span className="sr-only">按周聚合，周一为一周起点</span>}
+      {unit === "week" && <span className="sr-only">{msg("按周聚合，周一为一周起点")}</span>}
     </div>
   );
 }

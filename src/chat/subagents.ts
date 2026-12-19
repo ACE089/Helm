@@ -1,5 +1,6 @@
 import type { HarnessId } from "../harness";
 import type { SubagentSummary } from "../bridge/types";
+import { msg } from "../locale";
 import type { Item } from "./types";
 
 export type SubagentStatus = "running" | "waiting" | "completed" | "interrupted" | "failed";
@@ -121,7 +122,7 @@ function isGenericSubagentName(
 ): boolean {
   const clean = name.trim();
   if (!clean) return true;
-  if (clean === "子智能体" || clean === "子代理" || isSubagentToolName(clean)) {
+  if (clean === "子智能体" || clean === "子代理" || clean === msg("子智能体") || isSubagentToolName(clean)) {
     return true;
   }
   if (toolUseId && clean === toolUseId) return true;
@@ -143,7 +144,7 @@ function pickPreferredName(
   const nextClean = incomingName?.trim();
   const prevClean = existingName?.trim();
   if (!prevClean) {
-    return nextClean || pathLeaf(incomingPath) || "子智能体";
+    return nextClean || pathLeaf(incomingPath) || msg("子智能体");
   }
   if (!nextClean) return prevClean;
 
@@ -151,7 +152,7 @@ function pickPreferredName(
   const nextGeneric = isGenericSubagentName(nextClean, existingPath, incomingPath, toolUseId);
   if (!prevGeneric && nextGeneric) return prevClean;
   if (prevGeneric && !nextGeneric) return nextClean;
-  return nextClean === "子智能体" ? prevClean : nextClean;
+  return nextClean === "子智能体" || nextClean === msg("子智能体") ? prevClean : nextClean;
 }
 
 function mergeTimelineEvents(
@@ -430,14 +431,17 @@ export function findSubagentBySessionId(
   return Object.values(map).find((item) => !item.source && item.sessionId === sessionId);
 }
 
-const EFFORT_LABELS: Record<string, string> = {
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-  ultra: "极高",
-};
+function effortLabel(effort: string): string | undefined {
+  switch (effort) {
+    case "low": return msg("低");
+    case "medium": return msg("中");
+    case "high": return msg("高");
+    case "xhigh": return msg("超高");
+    case "max": return msg("最大");
+    case "ultra": return msg("极高");
+    default: return undefined;
+  }
+}
 
 export function formatSubagentModelName(model?: string): string {
   const clean = model?.trim();
@@ -462,7 +466,7 @@ export function formatSubagentModelName(model?: string): string {
 export function formatSubagentEffort(effort?: string): string {
   const clean = effort?.trim();
   if (!clean) return "";
-  return EFFORT_LABELS[clean.toLowerCase()] ?? clean;
+  return effortLabel(clean.toLowerCase()) ?? clean;
 }
 
 export function formatSubagentModelEffort(model?: string, effort?: string): string {
@@ -556,14 +560,14 @@ export function formatSubagentDuration(ms?: number): string {
 export function subagentStatusLabel(status: SubagentStatus): string {
   switch (status) {
     case "running":
-      return "工作中";
+      return msg("工作中");
     case "waiting":
-      return "等待消息";
+      return msg("等待消息");
     case "completed":
-      return "已完成";
+      return msg("已完成");
     case "interrupted":
-      return "已中断";
+      return msg("已中断");
     case "failed":
-      return "执行失败";
+      return msg("执行失败");
   }
 }

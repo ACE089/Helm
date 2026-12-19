@@ -16,7 +16,7 @@ import { groupChatItems, type AssistantTurnGroup } from "../chat/turn-groups";
 import type { Block } from "../chat/types";
 import { relativeTime } from "../format";
 import { nativeSessionId } from "../harness";
-import { t } from "../locale";
+import { msg, useUiLanguage } from "../locale";
 import {
   HarnessIcon,
   IconAlertCircle,
@@ -38,7 +38,7 @@ function errorMessage(err: unknown): string {
     return err.message;
   }
   if (err instanceof Error) return err.message;
-  return typeof err === "string" ? err : "无法加载子智能体会话";
+  return typeof err === "string" ? err : msg("无法加载子智能体会话");
 }
 
 function sortSubagents(records: readonly SubagentRecord[]): SubagentRecord[] {
@@ -100,18 +100,18 @@ function SubagentTurnView({
       )}
 
       {group.isLive && !group.plan && group.processSteps.length === 0 && group.finalTextBlocks.length === 0 && (
-        <div className="status-shimmer text-ui-sm text-muted">正在思考…</div>
+        <div className="status-shimmer text-ui-sm text-muted">{msg("正在思考…")}</div>
       )}
 
       {group.turnEnd?.isError && !group.isInterrupted && (
         <div className="font-mono text-ui-xs text-danger">
-          {group.turnEnd.text || "执行出错"}
+          {group.turnEnd.text || msg("执行出错")}
         </div>
       )}
 
       {copyText && !group.isLive && (
         <div className="flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-          <CopyButton text={copyText} title="复制回复" />
+          <CopyButton text={copyText} title={msg("复制回复")} />
         </div>
       )}
     </div>
@@ -131,6 +131,7 @@ function SubagentDetailView({
   swarmTask?: string;
   swarmActions?: ReactNode;
 }) {
+  const lang = useUiLanguage();
   const record = tab.chat.subagents?.[selectedSubagentId];
   const [loaded, setLoaded] = useState<LoadedSubagentSession | null>(null);
   const [loading, setLoading] = useState(false);
@@ -238,7 +239,7 @@ function SubagentDetailView({
     return replayAcpUpdates(tab.harness, safeUpdates, {
       settleRunning: !isActive,
     });
-  }, [loaded, tab.cwd, tab.harness, isActive]);
+  }, [loaded, tab.cwd, tab.harness, isActive, lang]);
 
   const { items: effectiveItems, subagents: effectiveSubagents } = useMemo(() => {
     const liveItems = record?.liveItems;
@@ -248,9 +249,9 @@ function SubagentDetailView({
   }, [tab.harness, isRunning, replayed, record?.liveItems]);
 
   const displayName =
-    (record?.name && record.name !== "子智能体" ? record.name : loaded?.name) ||
+    (record?.name && record.name !== "子智能体" && record.name !== msg("子智能体") ? record.name : loaded?.name) ||
     record?.name ||
-    "子智能体";
+    msg("子智能体");
   const effectiveModel = loaded?.model || record?.model;
   const effectiveEffort = loaded?.effort || record?.effort;
   const modelEffortText = formatSubagentModelEffort(effectiveModel, effectiveEffort);
@@ -289,8 +290,8 @@ function SubagentDetailView({
         <button
           type="button"
           onClick={() => onSelectSubagent(null)}
-          title="返回子智能体列表"
-          aria-label="返回子智能体列表"
+          title={msg("返回子智能体列表")}
+          aria-label={msg("返回子智能体列表")}
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
         >
           <IconArrowLeft size={15} />
@@ -308,7 +309,7 @@ function SubagentDetailView({
         </span>
 
         {runner ? null : isRunning ? (
-          <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+          <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
         ) : effectiveStatus !== "completed" ? (
           <span
             className={`shrink-0 text-ui-xs ${
@@ -332,8 +333,8 @@ function SubagentDetailView({
             type="button"
             onClick={() => void fetchDetail(false)}
             disabled={loading}
-            title="刷新子智能体会话"
-            aria-label="刷新子智能体会话"
+            title={msg("刷新子智能体会话")}
+            aria-label={msg("刷新子智能体会话")}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
           >
             <IconRefresh size={14} className={loading ? "animate-spin" : ""} />
@@ -343,7 +344,7 @@ function SubagentDetailView({
 
       {swarmTask && (
         <div className="shrink-0 border-b border-line px-3 py-2">
-          <div className="mb-0.5 text-ui-xs font-medium text-subtle">{t("swarmTasks")}</div>
+          <div className="mb-0.5 text-ui-xs font-medium text-subtle">{msg("任务")}</div>
           <div className="max-h-16 overflow-y-auto break-words text-ui-sm leading-5 text-ink">{swarmTask}</div>
         </div>
       )}
@@ -352,7 +353,7 @@ function SubagentDetailView({
       <MarkdownNavigationProvider value={{ tabId: tab.id, cwd: tab.cwd, sessionId: tab.chat.sessionId }}>
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
           {!record?.source && durationText && (
-            <div className="mb-3 text-ui-sm text-muted">用时 {durationText}</div>
+            <div className="mb-3 text-ui-sm text-muted">{msg("用时 {duration}", { duration: durationText })}</div>
           )}
 
           {record?.source ? <ExternalSubagentDetail record={record} parent={tab.harness} duration={durationText} /> : entries.length > 0 ? (
@@ -397,7 +398,7 @@ function SubagentDetailView({
           ) : loading ? (
             <div className="flex items-center gap-2 py-8 text-ui-sm text-muted">
               <span className="spinner !h-3.5 !w-3.5 !border-blue !border-t-transparent" aria-hidden="true" />
-              <span>正在加载子智能体会话…</span>
+              <span>{msg("正在加载子智能体会话…")}</span>
             </div>
           ) : (
             <div className="flex min-w-0 flex-col gap-3">
@@ -411,7 +412,7 @@ function SubagentDetailView({
                       onClick={() => void fetchDetail(false)}
                       className="rounded-md px-2 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
                     >
-                      重试
+                      {msg("重试")}
                     </button>
                   )}
                 </div>
@@ -438,14 +439,14 @@ function SubagentDetailView({
                       )}
                       <span>
                         {ev.kind === "started"
-                          ? `${displayName} 开始工作`
+                          ? msg("{name} 开始工作", { name: displayName })
                           : ev.kind === "interacted"
-                            ? `已向 ${displayName} 发送消息`
+                            ? msg("已向 {name} 发送消息", { name: displayName })
                             : ev.kind === "completed"
-                              ? `${displayName} 已完成`
+                              ? msg("{name} 已完成", { name: displayName })
                               : ev.kind === "interrupted"
-                                ? `${displayName} 已中断`
-                                : `${displayName} 执行失败`}
+                                ? msg("{name} 已中断", { name: displayName })
+                                : msg("{name} 执行失败", { name: displayName })}
                       </span>
                     </div>
                   ))}
@@ -461,8 +462,8 @@ function SubagentDetailView({
               {!error && (
                 <div className="py-2 text-ui-xs text-subtle">
                   {record?.inspectable === false
-                    ? "当前运行环境暂未提供该子智能体的独立会话回放"
-                    : "暂无更多对话记录"}
+                    ? msg("当前运行环境暂未提供该子智能体的独立会话回放")
+                    : msg("暂无更多对话记录")}
                 </div>
               )}
             </div>
@@ -528,14 +529,14 @@ export function SubagentsPane({
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
         <div className="flex items-center justify-between px-1 pb-2">
           <span className="text-ui-xs font-medium text-muted">
-            活跃 · {active.length}
+            {msg("活跃 · {count}", { count: active.length })}
           </span>
           <button
             type="button"
             onClick={() => void handleRefresh()}
             disabled={refreshing}
-            title="刷新子智能体列表"
-            aria-label="刷新子智能体列表"
+            title={msg("刷新子智能体列表")}
+            aria-label={msg("刷新子智能体列表")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-50"
           >
             <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />
@@ -543,7 +544,7 @@ export function SubagentsPane({
         </div>
 
         {active.length === 0 ? (
-          <div className="px-1 py-2 text-ui text-muted">没有已开启的子代理</div>
+          <div className="px-1 py-2 text-ui text-muted">{msg("没有已开启的子代理")}</div>
         ) : (
           <div className="flex flex-col gap-0.5">
             {active.map((sub) => {
@@ -573,9 +574,9 @@ export function SubagentsPane({
                     </span>
                   )}
                   {sub.status === "running" ? (
-                    <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
+                    <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
                   ) : (
-                    <span className="shrink-0 text-ui-xs text-warn">{t("swarmWaiting")}</span>
+                    <span className="shrink-0 text-ui-xs text-warn">{msg("等待消息")}</span>
                   )}
                   {ts !== undefined && (
                     <span className="shrink-0 text-ui-xs text-subtle">
@@ -591,7 +592,7 @@ export function SubagentsPane({
         {finished.length > 0 && (
           <div className="mt-5">
             <div className="px-1 pb-2 text-ui-xs font-medium text-muted">
-              已结束 · {finished.length}
+              {msg("已结束 · {count}", { count: finished.length })}
             </div>
             <div className="flex flex-col gap-0.5">
               {finished.map((sub) => {
@@ -611,9 +612,9 @@ export function SubagentsPane({
                       {sub.name}
                     </span>
                     {sub.status === "failed" ? (
-                      <span className="shrink-0 text-ui-xs text-danger">失败</span>
+                      <span className="shrink-0 text-ui-xs text-danger">{msg("失败")}</span>
                     ) : sub.status === "interrupted" ? (
-                      <span className="shrink-0 text-ui-xs text-warn">已中断</span>
+                      <span className="shrink-0 text-ui-xs text-warn">{msg("已中断")}</span>
                     ) : subtitle ? (
                       <span className="max-w-[110px] truncate text-ui-xs text-subtle">
                         {subtitle}

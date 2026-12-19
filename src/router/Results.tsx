@@ -1,6 +1,7 @@
 import { memo, useState } from "react";
 import { useApp } from "../app-store";
 import { harnessLabel, type HarnessId } from "../harness";
+import { msg, useUiLanguage } from "../locale";
 import { useReviewStore } from "../review/store";
 import {
   IconAlertCircle,
@@ -16,9 +17,23 @@ import {
 } from "../ui/Icons";
 import { openReference, sameTarget } from "./catalog";
 import { sendRouter } from "./controller";
-import { configure, jobLabels, useRouter, type Exchange, type Job, type Reference } from "./ledger";
+import { configure, useRouter, type Exchange, type Job, type Reference } from "./ledger";
 import { RouterMarkdown } from "./RouterMarkdown";
 import { decideProposal } from "./tools";
+
+function jobStatusLabel(status: Job["status"]): string {
+  switch (status) {
+    case "waiting": return msg("等待启动");
+    case "queued": return msg("排队中");
+    case "running": return msg("运行中");
+    case "pending": return msg("待处理");
+    case "done": return msg("已返回");
+    case "error": return msg("异常");
+    case "stopped": return msg("已中断");
+    case "cancelled": return msg("已取消");
+    case "removed": return msg("会话已移除");
+  }
+}
 
 export const action =
   "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45";
@@ -37,10 +52,11 @@ const projectName = (cwd: string) => cwd.split("/").filter(Boolean).at(-1) || cw
 const where = (ref: Reference) => harnessLabel(ref.harness) + " · " + ref.cwd;
 
 function TargetButton({ target, className = "" }: { target: Reference; className?: string }) {
+  useUiLanguage();
   const bound = useRouter((s) => s.prefs.bound);
   const busy = useRouter((s) => !!s.busy);
   const active = !!bound && sameTarget(target, bound);
-  const label = active ? "取消发送目标" : "设为发送目标";
+  const label = active ? msg("取消发送目标") : msg("设为发送目标");
   return (
     <button
       type="button"
@@ -61,6 +77,7 @@ export function useReferenceTitle(target?: Reference) {
 }
 
 function SessionLink({ target }: { target: Reference }) {
+  useUiLanguage();
   const title = useReferenceTitle(target);
   return (
     <button
@@ -70,12 +87,13 @@ function SessionLink({ target }: { target: Reference }) {
       onClick={() => void openReference(target)}
     >
       <AgentIcon id={target.harness} size={13} />
-      <span className="truncate">{title || "查看会话"}</span>
+      <span className="truncate">{title || msg("查看会话")}</span>
     </button>
   );
 }
 
 function SessionRow({ target }: { target: Reference }) {
+  useUiLanguage();
   const title = useReferenceTitle(target);
   return (
     <span className="group/row flex items-center gap-0.5 rounded-lg transition-colors hover:bg-hover">
@@ -86,7 +104,7 @@ function SessionRow({ target }: { target: Reference }) {
         onClick={() => void openReference(target)}
       >
         <AgentIcon id={target.harness} size={14} />
-        <span className="min-w-0 flex-1 truncate font-medium text-ink">{title || "查看会话"}</span>
+        <span className="min-w-0 flex-1 truncate font-medium text-ink">{title || msg("查看会话")}</span>
         <span className="max-w-[38%] shrink-0 truncate text-ui-xs text-muted">{projectName(target.cwd)}</span>
       </button>
       <TargetButton target={target} className="mr-1 opacity-75 transition-opacity group-hover/row:opacity-100 focus-visible:opacity-100" />
@@ -95,6 +113,7 @@ function SessionRow({ target }: { target: Reference }) {
 }
 
 function Answer({ row }: { row: Exchange }) {
+  useUiLanguage();
   const [open, setOpen] = useState(false);
   const links = new Map([...row.refs, ...row.jobs.filter((j) => j.status !== "removed")].map(r => [r.id, r]));
   const listed = new Set(row.answer.split("\n").map(line => line.trim()));
@@ -107,7 +126,7 @@ function Answer({ row }: { row: Exchange }) {
       {row.answer && (
         <RouterMarkdown text={row.answer} session={(id, standalone) => {
           const target = links.get(id);
-          if (!target) return <span className="text-muted">引用已失效</span>;
+          if (!target) return <span className="text-muted">{msg("引用已失效")}</span>;
           return standalone ? (
             <span className="my-1.5 block rounded-xl bg-surface/80 p-1">
               <SessionRow target={target} />
@@ -122,14 +141,14 @@ function Answer({ row }: { row: Exchange }) {
           {related.length > 0 && (
             <button type="button" className={action + " -ml-2"} aria-expanded={open} onClick={() => setOpen(!open)}>
               {open ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
-              <span>相关会话</span>
+              <span>{msg("相关会话")}</span>
               <span className="min-w-[18px] rounded-md bg-active px-1 text-center text-ui-xs tabular-nums text-muted">{related.length}</span>
             </button>
           )}
           {!!row.incompleteHistory && (
-            <span className="inline-flex items-center gap-1 py-1 text-muted" title="结果只覆盖能读取到的内容">
+            <span className="inline-flex items-center gap-1 py-1 text-muted" title={msg("结果只覆盖能读取到的内容")}>
               <IconAlertCircle size={12} />
-              {row.incompleteHistory} 个会话未能读取完整历史
+              {msg("{count} 个会话未能读取完整历史", { count: row.incompleteHistory })}
             </span>
           )}
         </div>
@@ -158,6 +177,7 @@ const dots: Record<Job["status"], string> = {
 };
 
 function JobRow({ job, detail }: { job: Job; detail: boolean }) {
+  useUiLanguage();
   const turn = useReviewStore((s) =>
     s.turnsBySession[job.nativeId ?? job.tabId ?? ""]?.find((t) => t.turnIndex === job.turnIndex && t.status === "done"),
   );
@@ -174,7 +194,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
       <div className="flex items-center gap-2">
         <span className={"size-1.5 shrink-0 rounded-full bg-current " + dots[job.status]} />
         {removed ? (
-          <span className="min-w-0 truncate text-muted">{job.title}</span>
+          <span className="min-w-0 truncate text-muted">{job.title === "原会话已移除" ? msg("原会话已移除") : job.title}</span>
         ) : (
           <button
             type="button"
@@ -190,7 +210,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
             {projectName(job.cwd)} · {agent}
           </span>
         )}
-        <span className={"ml-auto shrink-0 text-ui-xs font-medium " + tone}>{jobLabels[job.status]}</span>
+        <span className={"ml-auto shrink-0 text-ui-xs font-medium " + tone}>{jobStatusLabel(job.status)}</span>
         {detail && !removed && (
           <TargetButton
             target={{
@@ -208,7 +228,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
         {detail && !removed && (
           <p className="mt-1 select-text break-all text-ui-xs text-muted">
             {job.cwd} · {agent}
-            {job.turnIndex != null && " · 第 " + (job.turnIndex + 1) + " 轮"}
+            {job.turnIndex != null && ` · ${msg("第 {turn} 轮", { turn: job.turnIndex + 1 })}`}
           </p>
         )}
         {detail && job.message && (
@@ -221,7 +241,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
         )}
         {!removed && turn && turn.files.length > 0 && (
           <button type="button" className={action + " -ml-2 mt-1.5"} onClick={() => void openReference(job, turn.key)}>
-            Review · {turn.files.length} 个文件
+            {msg("Review · {count} 个文件", { count: turn.files.length })}
             <IconChevronRight size={12} />
           </button>
         )}
@@ -231,6 +251,7 @@ function JobRow({ job, detail }: { job: Job; detail: boolean }) {
 }
 
 function Batch({ row, detail = false }: { row: Exchange; detail?: boolean }) {
+  useUiLanguage();
   const total = row.jobs.length;
   const done = row.jobs.filter((j) => j.status === "done").length;
   const progress = total > 0 ? Math.round((done / total) * 100) : 0;
@@ -240,11 +261,11 @@ function Batch({ row, detail = false }: { row: Exchange; detail?: boolean }) {
         <header className="flex items-center gap-2 border-b border-line bg-surface/75 py-2 pl-3.5 pr-2 text-ui-xs text-muted">
           <IconRouter size={14} className="text-ink/80" />
           <span className="font-medium text-ink">
-            {total > 1 ? `已派发 ${total} 项` : "已派发"}
+            {total > 1 ? msg("已派发 {count} 项", { count: total }) : msg("已派发")}
           </span>
           {total > 1 && (
             <>
-              <span className="tabular-nums text-muted">已返回 {done}</span>
+              <span className="tabular-nums text-muted">{msg("已返回 {count}", { count: done })}</span>
               <span aria-hidden="true" className="hidden h-1 w-10 overflow-hidden rounded-full bg-active sm:inline-block">
                 <span className="block h-full rounded-full bg-ok transition-[width] duration-300" style={{ width: `${progress}%` }} />
               </span>
@@ -252,7 +273,7 @@ function Batch({ row, detail = false }: { row: Exchange; detail?: boolean }) {
           )}
           <span className="flex-1" />
           <button type="button" className={action} onClick={() => useRouter.setState({ report: row.id })}>
-            查看汇报
+            {msg("查看汇报")}
             <IconChevronRight size={12} />
           </button>
         </header>
@@ -267,18 +288,19 @@ function Batch({ row, detail = false }: { row: Exchange; detail?: boolean }) {
 }
 
 export function ReportHeader({ row }: { row: Exchange }) {
+  const lang = useUiLanguage();
   const busy = useRouter((s) => !!s.busy);
   const available = row.jobs.some((j) => j.endedAt && j.status !== "removed");
   return (
     <>
       <button type="button" className={action} onClick={() => useRouter.setState({ report: undefined })}>
         <IconArrowLeft size={14} />
-        返回
+        {msg("返回")}
       </button>
       <span aria-hidden="true" className="mx-1 h-3.5 w-px bg-line-default" />
-      <h3 className="text-ui font-semibold text-ink">任务汇报</h3>
+      <h3 className="text-ui font-semibold text-ink">{msg("任务汇报")}</h3>
       <time className="text-ui-xs tabular-nums text-muted">
-        {new Date(row.at).toLocaleString(undefined, {
+        {new Date(row.at).toLocaleString(lang, {
           month: "2-digit",
           day: "2-digit",
           hour: "2-digit",
@@ -289,11 +311,11 @@ export function ReportHeader({ row }: { row: Exchange }) {
         type="button"
         className={action + " ml-auto"}
         disabled={!available || busy}
-        title="把这次派发的结果交给 Router 模型总结"
+        title={msg("把这次派发的结果交给 Router 模型总结")}
         onClick={() => void sendRouter("请帮我总结这次派发「" + row.prompt.slice(0, 64) + "」", row)}
       >
         <IconSparkles size={13} />
-        帮我总结
+        {msg("帮我总结")}
       </button>
     </>
   );
@@ -309,13 +331,14 @@ export function Report({ row }: { row: Exchange }) {
 }
 
 function Proposal({ row }: { row: Exchange }) {
+  useUiLanguage();
   const busy = useRouter((s) => !!s.busy);
   const { target, message, create } = row.proposal!;
   const title = useReferenceTitle(target);
   return (
     <div className="router-proposal-card rounded-xl p-3.5 text-ui">
       <div className="flex items-center gap-1.5 text-ui-xs text-muted" title={target.title + " · " + where(target)}>
-        <span className="shrink-0 font-medium">{create ? "新建会话" : "发送到"}</span>
+        <span className="shrink-0 font-medium">{create ? msg("新建会话") : msg("发送到")}</span>
         <AgentIcon id={target.harness} size={13} />
         <span className="min-w-0 truncate font-medium text-ink">{create ? harnessLabel(target.harness) : title}</span>
         <span className="shrink-0">· {projectName(target.cwd)}</span>
@@ -323,10 +346,10 @@ function Proposal({ row }: { row: Exchange }) {
       <p className={prose + " mt-2.5 rounded-r-lg border-l-2 border-blue/50 bg-canvas/80 py-2 pl-3 pr-2.5 text-ui leading-relaxed text-ink"}>{message}</p>
       <div className="mt-3 flex items-center justify-end gap-1.5">
         <button type="button" disabled={busy} className={action + " px-3 py-1.5"} onClick={() => decideProposal(row.id, false)}>
-          取消
+          {msg("取消")}
         </button>
         <button type="button" disabled={busy} className={primary} onClick={() => decideProposal(row.id, true)}>
-          {create ? "新建并发送" : "确认发送"}
+          {create ? msg("新建并发送") : msg("确认发送")}
         </button>
       </div>
     </div>
@@ -334,6 +357,7 @@ function Proposal({ row }: { row: Exchange }) {
 }
 
 export const ConversationRow = memo(function ConversationRow({ row }: { row: Exchange }) {
+  const lang = useUiLanguage();
   return (
     <div className="space-y-3">
       <p className={bubble}>{row.prompt}</p>
@@ -341,8 +365,8 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
         <div data-answer className="flex items-center gap-2 pt-2 text-ui-sm text-muted">
           <AgentIcon id={row.harness} size={16} />
           <span className="font-semibold text-ink">{harnessLabel(row.harness)}</span>
-          <time className="text-ui-xs tabular-nums text-subtle" title={new Date(row.at).toLocaleString()}>
-            {new Date(row.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+          <time className="text-ui-xs tabular-nums text-subtle" title={new Date(row.at).toLocaleString(lang)}>
+            {new Date(row.at).toLocaleTimeString(lang, { hour: "2-digit", minute: "2-digit" })}
           </time>
         </div>
       )}
@@ -350,13 +374,13 @@ export const ConversationRow = memo(function ConversationRow({ row }: { row: Exc
       {row.error && (
         <p className="flex items-start gap-1.5 break-all rounded-lg bg-danger-soft/70 px-3 py-2 text-ui-xs text-danger">
           <IconAlertCircle size={13} className="mt-[2px] shrink-0" />
-          <span>{row.error}</span>
+          <span>{row.error === "上次对话已中断" ? msg("上次对话已中断") : row.error}</span>
         </p>
       )}
       {row.summaryOf && (
         <div>
           <button type="button" className={action + " -ml-2"} onClick={() => useRouter.setState({ report: row.summaryOf })}>
-            查看原始汇报
+            {msg("查看原始汇报")}
             <IconChevronRight size={12} />
           </button>
         </div>

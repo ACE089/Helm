@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { useNow } from "./use-now";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type { PluginId } from "../harness";
+import { msg, useUiLanguage } from "../locale";
 import {
   filterUsageRows,
   overlayPluginUsage,
@@ -36,7 +37,6 @@ import {
   IconCheck,
   IconChevronDown,
   IconRefresh,
-  IconSidebar,
   IconSliders,
   IconX,
 } from "./Icons";
@@ -46,19 +46,31 @@ import { UsageHeatmap } from "./UsageHeatmap";
 import "./usage.css";
 
 const SOURCE_KEY = "helm.usage.source";
-const OPT_IN_NOTE = "只读 Claude Code、Codex、Google Antigravity、Pi 本机会话中的历史用量；同一智能体优先采用本机记录。";
-const RANGES: { value: UsageRange; label: string; title: string }[] = [
-  { value: 7, label: "7 天", title: "近 7 天" },
-  { value: 30, label: "30 天", title: "近 30 天" },
-  { value: 90, label: "90 天", title: "近 90 天" },
-  { value: "all", label: "历史", title: "全部历史" },
-];
-const DIMENSIONS: { value: UsageDimension; label: string }[] = [
-  { value: "model", label: "模型" },
-  { value: "project", label: "项目" },
-  { value: "agent", label: "智能体" },
-  { value: "type", label: "类型" },
-];
+
+function renderRich(text: string, slots: Record<string, ReactNode>): ReactNode[] {
+  return text.split(/(\u0001[a-z]+\u0001)/g).map((part, i) => {
+    const match = part.match(/^\u0001([a-z]+)\u0001$/);
+    return match ? <Fragment key={i}>{slots[match[1]]}</Fragment> : part;
+  });
+}
+
+function usageRanges(): { value: UsageRange; label: string; title: string }[] {
+  return [
+    { value: 7, label: msg("7 天"), title: msg("近 7 天") },
+    { value: 30, label: msg("30 天"), title: msg("近 30 天") },
+    { value: 90, label: msg("90 天"), title: msg("近 90 天") },
+    { value: "all", label: msg("历史"), title: msg("全部历史") },
+  ];
+}
+
+function usageDimensions(): { value: UsageDimension; label: string }[] {
+  return [
+    { value: "model", label: msg("模型") },
+    { value: "project", label: msg("项目") },
+    { value: "agent", label: msg("智能体") },
+    { value: "type", label: msg("类型") },
+  ];
+}
 const preview =
   import.meta.env.DEV &&
   typeof window !== "undefined" &&
@@ -110,7 +122,7 @@ function KpiSpark({ values }: { values: number[] }) {
 }
 
 export function UsageDashboard() {
-  const collapsed = useApp((s) => s.workspace.sidebarCollapsed);
+  const lang = useUiLanguage();
   const stored = useUsage((s) => s.rows);
   const storageError = useUsage((s) => s.storageError);
   const [range, setRange] = useState<UsageRange>(90);
@@ -354,11 +366,11 @@ export function UsageDashboard() {
   const filteredRows = useMemo(() => filterUsageRows(allRows, filter), [allRows, filter]);
   const fullSummary = useMemo(
     () => summarizeUsage(allRows, now, range, unit),
-    [allRows, now, range, unit, pricingVersion],
+    [allRows, now, range, unit, pricingVersion, lang],
   );
   const summary = useMemo(
     () => (filter ? summarizeUsage(filteredRows, now, range, unit) : fullSummary),
-    [filter, filteredRows, fullSummary, now, range, unit, pricingVersion],
+    [filter, filteredRows, fullSummary, now, range, unit, pricingVersion, lang],
   );
   const calendar = useMemo(() => usageCalendar(filteredRows, now), [filteredRows, now, pricingVersion]);
   const fullCalendarTotal = useMemo(
@@ -371,12 +383,15 @@ export function UsageDashboard() {
   const chartFocus = useCallback((f: UsageFocus | null) => setFocus(f && { ...f, origin: "chart" }), []);
   const calendarFocus = useCallback((f: UsageFocus | null) => setFocus(f && { ...f, origin: "calendar" }), []);
 
+  const ranges = useMemo(() => usageRanges(), [lang]);
+  const dimensions = useMemo(() => usageDimensions(), [lang]);
+
   const activeFilterLabel = useMemo(() => {
     if (!filter) return null;
     const hit = fullSummary.breakdown[filter.dim].find((i) => i.key === filter.value);
-    const dimTitle = DIMENSIONS.find((d) => d.value === filter.dim)?.label ?? "";
-    return `${dimTitle}：${hit?.label ?? filter.value}`;
-  }, [filter, fullSummary]);
+    const dimTitle = dimensions.find((d) => d.value === filter.dim)?.label ?? "";
+    return msg("{dimension}：{label}", { dimension: dimTitle, label: hit?.label ?? filter.value });
+  }, [filter, fullSummary, dimensions]);
 
   const peak = summary.hours.reduce((best, v, i) => (v > summary.hours[best] ? i : best), 0);
   const peakShare = summary.total ? summary.hours[peak] / summary.total : 0;
@@ -385,20 +400,20 @@ export function UsageDashboard() {
   const loading = source === "history" && load.status === "loading";
   const pluginNames = eligible.length > 0;
   const hasData = allRows.some((r) => r.tokens > 0) || fullCalendarTotal > 0 || fullSummary.total > 0;
-  const rangeMeta = RANGES.find((r) => r.value === range) ?? RANGES[2];
+  const rangeMeta = ranges.find((r) => r.value === range) ?? ranges[2];
 
   const status = loading
-    ? "正在读取本机记录…"
+    ? msg("正在读取本机记录…")
     : pluginLoading
-      ? "正在读取插件历史…"
+      ? msg("正在读取插件历史…")
       : source === "history" && load.status === "error"
-        ? "本机记录读取失败"
+        ? msg("本机记录读取失败")
         : history?.partial
-          ? "部分本机记录未能读取"
+          ? msg("部分本机记录未能读取")
           : pluginFailed
-            ? "插件历史读取失败"
+            ? msg("插件历史读取失败")
             : source === "local" && storageError
-              ? "无法保存用量"
+              ? msg("无法保存用量")
               : "";
 
   const activeDaysDivisor = Math.max(1, summary.activeDays);
@@ -410,35 +425,31 @@ export function UsageDashboard() {
   const compTotal = summary.cacheRead + summary.input + summary.cacheWrite + summary.output;
   const compParts = compTotal > 0
     ? [
-        { label: "缓存读取", value: summary.cacheRead, color: "var(--u-cache-0)" },
-        { label: "普通输入", value: summary.input, color: "var(--u-cache-1)" },
-        { label: "缓存写入", value: summary.cacheWrite, color: "var(--u-cache-2)" },
-        { label: "输出", value: summary.output, color: "var(--u-cache-3)" },
+        { label: msg("缓存读取"), value: summary.cacheRead, color: "var(--u-cache-0)" },
+        { label: msg("普通输入"), value: summary.input, color: "var(--u-cache-1)" },
+        { label: msg("缓存写入"), value: summary.cacheWrite, color: "var(--u-cache-2)" },
+        { label: msg("输出"), value: summary.output, color: "var(--u-cache-3)" },
       ].filter((p) => p.value > 0)
     : [];
+  const pricingAsOf = getRuntimePricingAsOf();
 
   return (
     <div className="@container relative flex min-h-0 flex-1">
       <section className="usage flex min-w-0 flex-1 flex-col" style={themeVars as CSSProperties}>
-        <header data-tauri-drag-region className={`u-bar-top ${collapsed ? "pl-[76px]" : ""}`}>
-          {collapsed && (
-            <button className="u-ghost" onClick={() => useApp.getState().toggleSidebarCollapsed()} aria-label="展开侧边栏">
-              <IconSidebar size={16} />
-            </button>
-          )}
+        <header data-tauri-drag-region className="u-bar-top">
           <button className="u-ghost" onClick={() => useApp.getState().leaveTasks()}>
             <IconArrowLeft size={15} />
-            返回
+            {msg("返回")}
           </button>
           <i className="u-divider" aria-hidden="true" />
-          <h1 className="u-title">用量</h1>
-          {preview && !empty && <span className="u-badge">示例</span>}
+          <h1 className="u-title">{msg("用量")}</h1>
+          {preview && !empty && <span className="u-badge">{msg("示例")}</span>}
           {activeFilterLabel && (
             <button
               type="button"
               className="u-filter-chip"
               onClick={() => setFilter(null)}
-              title="点击清除筛选"
+              title={msg("点击清除筛选")}
             >
               <span>{activeFilterLabel}</span>
               <IconX size={12} />
@@ -450,15 +461,15 @@ export function UsageDashboard() {
               {status}
               {load.status === "error" && source === "history" && (
                 <button className="u-link" onClick={fetchHistory}>
-                  重试
+                  {msg("重试")}
                 </button>
               )}
             </span>
           )}
 
           {hasData && (
-            <div role="group" aria-label="时间范围" className="u-range-seg">
-              {RANGES.map((r) => (
+            <div role="group" aria-label={msg("时间范围")} className="u-range-seg">
+              {ranges.map((r) => (
                 <button
                   key={r.value}
                   type="button"
@@ -482,24 +493,24 @@ export function UsageDashboard() {
                 setPaletteOpen((o) => !o);
                 setMenu(false);
               }}
-              title="切换或自定义看板配色"
+              title={msg("切换或自定义看板配色")}
             >
               <i className="u-palette-dot" />
               <IconSliders size={13} />
-              <span className="u-hide-xs">配色</span>
+              <span className="u-hide-xs">{msg("配色")}</span>
             </button>
             {paletteOpen && (
               <div
                 role="dialog"
-                aria-label="用量看板配色设置"
+                aria-label={msg("用量看板配色设置")}
                 className="popover-panel u-palette-pop"
                 onKeyDown={(e) => e.key === "Escape" && setPaletteOpen(false)}
               >
                 <div className="u-pal-head">
-                  <span>主题预设</span>
+                  <span>{msg("主题预设")}</span>
                   {resolvedPalette.hasOverrides && (
                     <button type="button" className="u-link text-[11.5px]" onClick={resetCustomColors}>
-                      重置自定义
+                      {msg("重置自定义")}
                     </button>
                   )}
                 </div>
@@ -527,7 +538,7 @@ export function UsageDashboard() {
                   })}
                 </div>
                 <div className="u-pal-head u-pal-custom-head">
-                  <span>自定义颜色（{colorMode === "dark" ? "深色" : "浅色"}）</span>
+                  <span>{colorMode === "dark" ? msg("自定义颜色（深色）") : msg("自定义颜色（浅色）")}</span>
                 </div>
                 <div className="u-custom-grid">
                   {USAGE_COLOR_FIELDS.map(({ key, label }) => {
@@ -538,7 +549,7 @@ export function UsageDashboard() {
                           <input
                             type="color"
                             value={value}
-                            aria-label={`${label}颜色`}
+                            aria-label={msg("{label}颜色", { label })}
                             onChange={(e) => setCustomColor(key, e.target.value)}
                           />
                         </span>
@@ -560,8 +571,8 @@ export function UsageDashboard() {
                 fetchPricing(true);
               }}
               disabled={loading}
-              aria-label="刷新本机记录"
-              title="刷新本机记录与价格表"
+              aria-label={msg("刷新本机记录")}
+              title={msg("刷新本机记录与价格表")}
             >
               <IconRefresh size={14} className={loading ? "u-spin" : ""} />
             </button>
@@ -578,7 +589,7 @@ export function UsageDashboard() {
                 setConfirm(false);
               }}
             >
-              {source === "history" ? (pluginReady.size ? "本机 + 插件" : "本机 + Helm") : pluginReady.size ? "Helm + 插件" : "仅 Helm"}
+              {source === "history" ? (pluginReady.size ? msg("本机 + 插件") : msg("本机 + Helm")) : pluginReady.size ? msg("Helm + 插件") : msg("仅 Helm")}
               <IconChevronDown size={13} />
             </button>
             {menu && (
@@ -595,40 +606,40 @@ export function UsageDashboard() {
                     className="u-menu-item"
                     onClick={() => choose(value)}
                   >
-                    <span className="flex-1 text-left">{value === "local" ? "仅 Helm" : "本机 + Helm"}</span>
+                    <span className="flex-1 text-left">{value === "local" ? msg("仅 Helm") : msg("本机 + Helm")}</span>
                     {source === value && <IconCheck size={14} />}
                   </button>
                 ))}
                 {confirm && (
                   <div className="u-optin">
-                    <p>{OPT_IN_NOTE}</p>
+                    <p>{msg("只读 Claude Code、Codex、Google Antigravity、Pi 本机会话中的历史用量；同一智能体优先采用本机记录。")}</p>
                     <div className="flex justify-end gap-2">
                       <button className="u-ghost" onClick={() => setConfirm(false)}>
-                        取消
+                        {msg("取消")}
                       </button>
                       <button className="u-solid" onClick={() => persist("history")}>
-                        启用
+                        {msg("启用")}
                       </button>
                     </div>
                   </div>
                 )}
                 {pluginNames && (
                   <div className="u-plugins">
-                    <span className="u-menu-title">插件历史</span>
+                    <span className="u-menu-title">{msg("插件历史")}</span>
                     {eligible.map((p) => {
                       const state = pluginLoads[p.id];
                       return (
                         <div key={p.id} className="u-plugin">
                           <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                          {state?.status === "loading" && <span className="u-muted-num">读取中…</span>}
+                          {state?.status === "loading" && <span className="u-muted-num">{msg("读取中…")}</span>}
                           {state?.status === "ready" && (
                             <button className="u-link" onClick={() => removePlugin(p.id)}>
-                              移除
+                              {msg("移除")}
                             </button>
                           )}
                           {(!state || state.status === "error") && (
                             <button className="u-link" onClick={() => setPluginConfirm(p.id)}>
-                              {state ? "重试" : "读取"}
+                              {state ? msg("重试") : msg("读取")}
                             </button>
                           )}
                         </div>
@@ -637,11 +648,13 @@ export function UsageDashboard() {
                     {pluginConfirm && eligible.some((p) => p.id === pluginConfirm) && (
                       <div className="u-optin">
                         <p>
-                          将启动「{eligible.find((p) => p.id === pluginConfirm)?.name}」查询近 90 天的用量汇总。插件以本机用户权限运行。
+                          {msg("将启动「{name}」查询近 90 天的用量汇总。插件以本机用户权限运行。", {
+                            name: eligible.find((p) => p.id === pluginConfirm)?.name ?? "",
+                          })}
                         </p>
                         <div className="flex justify-end gap-2">
                           <button className="u-ghost" onClick={() => setPluginConfirm(null)}>
-                            取消
+                            {msg("取消")}
                           </button>
                           <button
                             className="u-solid"
@@ -650,7 +663,7 @@ export function UsageDashboard() {
                               if (target) readPlugin(target.id, target.version);
                             }}
                           >
-                            仅本次读取
+                            {msg("仅本次读取")}
                           </button>
                         </div>
                       </div>
@@ -658,8 +671,9 @@ export function UsageDashboard() {
                   </div>
                 )}
                 <p className="u-menu-note">
-                  仅读取本机聚合计数与模型/项目短名；费用按公开单价估算
-                  {getRuntimePricingAsOf() ? `（价格更新至 ${getRuntimePricingAsOf()}）` : ""}。
+                  {pricingAsOf
+                    ? msg("仅读取本机聚合计数与模型/项目短名；费用按公开单价估算（价格更新至 {date}）。", { date: pricingAsOf })
+                    : msg("仅读取本机聚合计数与模型/项目短名；费用按公开单价估算。")}
                 </p>
               </div>
             )}
@@ -670,8 +684,8 @@ export function UsageDashboard() {
           {!hasData && !loading && !pluginLoading ? (
             <div className="u-page">
               <div className="u-empty">
-                <strong>还没有用量记录</strong>
-                <span>在 Helm 里对话后，用量会出现在这里。</span>
+                <strong>{msg("还没有用量记录")}</strong>
+                <span>{msg("在 Helm 里对话后，用量会出现在这里。")}</span>
                 {source === "local" && (
                   <button
                     className="u-solid"
@@ -680,7 +694,7 @@ export function UsageDashboard() {
                       setConfirm(true);
                     }}
                   >
-                    读取本机会话记录
+                    {msg("读取本机会话记录")}
                   </button>
                 )}
               </div>
@@ -688,10 +702,10 @@ export function UsageDashboard() {
           ) : (
             <div className="u-board">
               {/* Top 4 KPI Cards */}
-              <div className="u-kpis" aria-label="核心用量概览" aria-busy={loading}>
+              <div className="u-kpis" aria-label={msg("核心用量概览")} aria-busy={loading}>
                 <article className="u-card u-kpi">
                   <div className="u-kpi-head">
-                    <span>Token</span>
+                    <span>{msg("Token")}</span>
                     <span>{rangeMeta.title}</span>
                   </div>
                   <div className="u-kpi-main">
@@ -699,13 +713,19 @@ export function UsageDashboard() {
                     <KpiSpark values={summary.sparkTokens} />
                   </div>
                   <div className="u-kpi-foot">
-                    日均 <b>{formatShortCount(avgDailyTokens)}</b> · 活跃 {summary.activeDays} 天
+                    {renderRich(
+                      msg("日均 {avg} · 活跃 {days} 天", {
+                        avg: "\u0001avg\u0001",
+                        days: summary.activeDays,
+                      }),
+                      { avg: <b>{formatShortCount(avgDailyTokens)}</b> },
+                    )}
                   </div>
                 </article>
 
                 <article className="u-card u-kpi">
                   <div className="u-kpi-head">
-                    <span>请求数</span>
+                    <span>{msg("请求数")}</span>
                     <span>{rangeMeta.title}</span>
                   </div>
                   <div className="u-kpi-main">
@@ -715,34 +735,38 @@ export function UsageDashboard() {
                     <KpiSpark values={summary.sparkRequests} />
                   </div>
                   <div className="u-kpi-foot">
-                    {summary.requests > 0 ? (
-                      <>
-                        日均 <b>{formatShortCount(avgDailyReqs)}</b> 次 · {formatShortCount(avgTokensPerReq)}/次
-                      </>
-                    ) : (
-                      "旧记录未含请求次数"
-                    )}
+                    {summary.requests > 0
+                      ? renderRich(
+                          msg("日均 {avg} 次 · {perReq}/次", {
+                            avg: "\u0001avg\u0001",
+                            perReq: formatShortCount(avgTokensPerReq),
+                          }),
+                          { avg: <b>{formatShortCount(avgDailyReqs)}</b> },
+                        )
+                      : msg("旧记录未含请求次数")}
                   </div>
                 </article>
 
                 <article className="u-card u-kpi">
                   <div className="u-kpi-head">
-                    <span>估算费用</span>
-                    <span>API 价</span>
+                    <span>{msg("估算费用")}</span>
+                    <span>{msg("API 价")}</span>
                   </div>
                   <div className="u-kpi-main">
                     <strong className="u-kpi-val">
-                      {summary.costUsd > 0 ? formatUsd(summary.costUsd) : summary.unpricedTokens > 0 ? "无价格" : "$0"}
+                      {summary.costUsd > 0 ? formatUsd(summary.costUsd) : summary.unpricedTokens > 0 ? msg("无价格") : "$0"}
                     </strong>
                     <KpiSpark values={summary.sparkCost} />
                   </div>
                   <div className="u-kpi-foot">
-                    {avgCostPerReq > 0 ? <>单次 <b>{formatUsd(avgCostPerReq)}</b></> : "按公开单价估算"}
+                    {avgCostPerReq > 0
+                      ? renderRich(msg("单次 {cost}", { cost: "\u0001cost\u0001" }), { cost: <b>{formatUsd(avgCostPerReq)}</b> })
+                      : msg("按公开单价估算")}
                     {summary.unpricedTokens > 0 && (
                       <>
                         {" · "}
-                        <span className="u-dashed" title="包含未知或自定义模型，未计入估算费用">
-                          {formatShortCount(summary.unpricedTokens)} 无价
+                        <span className="u-dashed" title={msg("包含未知或自定义模型，未计入估算费用")}>
+                          {msg("{count} 无价", { count: formatShortCount(summary.unpricedTokens) })}
                         </span>
                       </>
                     )}
@@ -751,8 +775,8 @@ export function UsageDashboard() {
 
                 <article className="u-card u-kpi">
                   <div className="u-kpi-head">
-                    <span>来自缓存</span>
-                    <span>Token 构成</span>
+                    <span>{msg("来自缓存")}</span>
+                    <span>{msg("Token 构成")}</span>
                   </div>
                   <div className="u-kpi-main">
                     <strong className="u-kpi-val">
@@ -763,7 +787,7 @@ export function UsageDashboard() {
                       title={
                         compParts.length
                           ? compParts.map((p) => `${p.label} ${formatShortCount(p.value)}`).join(" · ")
-                          : "暂无构成明细"
+                          : msg("暂无构成明细")
                       }
                     >
                       {compParts.length > 0 ? (
@@ -784,42 +808,50 @@ export function UsageDashboard() {
                   <div className="u-kpi-foot">
                     {summary.savedUsd > 0 ? (
                       <>
-                        <b className="u-ok-text">省 {formatUsd(summary.savedUsd)}</b>
-                        {" · "}读 {formatShortCount(summary.cacheRead)} / 写 {formatShortCount(summary.cacheWrite)}
+                        <b className="u-ok-text">{msg("省 {saved}", { saved: formatUsd(summary.savedUsd) })}</b>
+                        {" · "}
+                        {msg("读 {read} / 写 {write}", {
+                          read: formatShortCount(summary.cacheRead),
+                          write: formatShortCount(summary.cacheWrite),
+                        })}
                       </>
                     ) : summary.hasBreakdown ? (
-                      <>
-                        读 <b>{formatShortCount(summary.cacheRead)}</b> · 写 {formatShortCount(summary.cacheWrite)}
-                      </>
+                      renderRich(
+                        msg("读 {read} · 写 {write}", {
+                          read: "\u0001read\u0001",
+                          write: formatShortCount(summary.cacheWrite),
+                        }),
+                        { read: <b>{formatShortCount(summary.cacheRead)}</b> },
+                      )
                     ) : (
-                      "旧记录未含缓存明细"
+                      msg("旧记录未含缓存明细")
                     )}
                   </div>
                 </article>
               </div>
 
               {/* Trend Chart */}
-              <section className="u-card u-trend" aria-label="用量趋势" aria-busy={loading}>
+              <section className="u-card u-trend" aria-label={msg("用量趋势")} aria-busy={loading}>
                 <div className="u-card-head">
                   <div className="u-trend-title">
-                    <h2>用量趋势</h2>
+                    <h2>{msg("用量趋势")}</h2>
                     <span className="u-legend">
                       <i className="u-key-bar" />
-                      用量
+                      {msg("用量")}
                       <i className="u-key-line" />
-                      {unit === "day" ? "7 日均线" : "3 周均线"}
+                      {unit === "day" ? msg("7 日均线") : msg("3 周均线")}
                     </span>
                   </div>
                   <div
                     role="group"
-                    aria-label="聚合粒度"
+                    aria-label={msg("聚合粒度")}
                     className="u-switch"
                     style={{ ["--idx" as string]: unit === "day" ? 0 : 1 }}
                   >
                     <i aria-hidden="true" />
                     {(["day", "week"] as const).map((u) => (
                       <button key={u} aria-pressed={unit === u} onClick={() => setUnit(u)}>
-                        {u === "day" ? "每日" : "每周"}
+                        {u === "day" ? msg("每日") : msg("每周")}
                       </button>
                     ))}
                   </div>
@@ -835,11 +867,11 @@ export function UsageDashboard() {
               </section>
 
               {/* Multi-dimension Distribution Card */}
-              <section className="u-card u-dist" aria-label="用量分布">
+              <section className="u-card u-dist" aria-label={msg("用量分布")}>
                 <div className="u-card-head">
-                  <h2>分布</h2>
-                  <div role="tablist" aria-label="分布维度" className="u-dim-seg">
-                    {DIMENSIONS.map((d) => (
+                  <h2>{msg("分布")}</h2>
+                  <div role="tablist" aria-label={msg("分布维度")} className="u-dim-seg">
+                    {dimensions.map((d) => (
                       <button
                         key={d.value}
                         type="button"
@@ -861,10 +893,10 @@ export function UsageDashboard() {
               </section>
 
               {/* 1-year Heatmap */}
-              <section className="u-card u-heatmap" aria-label="活动热力图">
+              <section className="u-card u-heatmap" aria-label={msg("活动热力图")}>
                 <div className="u-card-head">
-                  <h2>活动热力图</h2>
-                  <span className="u-count">近一年</span>
+                  <h2>{msg("活动热力图")}</h2>
+                  <span className="u-count">{msg("近一年")}</span>
                 </div>
                 <UsageHeatmap
                   days={calendar}
@@ -875,24 +907,28 @@ export function UsageDashboard() {
               </section>
 
               {/* Active Hours */}
-              <aside className="u-card u-insight" aria-label="活跃时段">
+              <aside className="u-card u-insight" aria-label={msg("活跃时段")}>
                 <div className="u-card-head">
-                  <h2>活跃时段</h2>
-                  <span className="u-count">高峰 {Math.round(peakShare * 100)}%</span>
+                  <h2>{msg("活跃时段")}</h2>
+                  <span className="u-count">{msg("高峰 {percent}%", { percent: Math.round(peakShare * 100) })}</span>
                 </div>
                 {summary.total > 0 ? (
                   <>
                     <p className="u-peak">{hourLabel(shown)}</p>
                     <p className="u-peak-sub">
-                      {hourHover === null ? "最活跃" : "该时段"} · {formatTokens(summary.hours[shown])} Token
-                      {hourHover !== null && ` · ${Math.round((summary.hours[shown] / summary.total) * 100)}%`}
+                      {hourHover === null
+                        ? msg("最活跃 · {tokens} Token", { tokens: formatTokens(summary.hours[shown]) })
+                        : msg("该时段 · {tokens} Token · {percent}%", {
+                            tokens: formatTokens(summary.hours[shown]),
+                            percent: Math.round((summary.hours[shown] / summary.total) * 100),
+                          })}
                     </p>
                     <div className="u-hours" onPointerLeave={() => setHourHover(null)}>
                       {summary.hours.map((v, h) => (
                         <button
                           key={h}
                           className={`u-hour ${h === peak ? "is-peak" : ""}`}
-                          aria-label={`${hourLabel(h)}，${v.toLocaleString("zh-CN")} Token`}
+                          aria-label={msg("{range}，{count} Token", { range: hourLabel(h), count: v.toLocaleString(lang) })}
                           onPointerEnter={() => setHourHover(h)}
                           onFocus={() => setHourHover(h)}
                           onBlur={() => setHourHover(null)}
@@ -913,7 +949,7 @@ export function UsageDashboard() {
                     </div>
                   </>
                 ) : (
-                  <p className="u-none">所选范围内没有记录</p>
+                  <p className="u-none">{msg("所选范围内没有记录")}</p>
                 )}
               </aside>
             </div>

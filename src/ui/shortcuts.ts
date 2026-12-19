@@ -1,11 +1,13 @@
+import { msg } from "../locale";
+
 export const SHORTCUTS = [
-  { id: "new-chat", keys: "⌘N", description: "新建会话", key: "n", code: "KeyN", alt: false },
-  { id: "sidebar", keys: "⌘B", description: "折叠或展开侧边栏", key: "b", code: "KeyB", alt: false },
-  { id: "workbench", keys: "⌘⌥B", description: "打开或关闭右侧工作台", key: "b", code: "KeyB", alt: true },
-  { id: "settings", keys: "⌘,", description: "打开设置", key: ",", code: "Comma", alt: false },
-  { id: "search", keys: "⌘K", description: "聚焦会话搜索", key: "k", code: "KeyK", alt: false },
-  { id: "quick-open", keys: "⌘O", description: "快速打开文件", key: "o", code: "KeyO", alt: false },
-  { id: "file-find", keys: "⌘F", description: "在文件中查找", key: "f", code: "KeyF", alt: false },
+  { id: "new-chat", keys: "⌘N", get description() { return msg("新建会话"); }, key: "n", code: "KeyN", alt: false },
+  { id: "sidebar", keys: "⌘B", get description() { return msg("折叠或展开侧边栏"); }, key: "b", code: "KeyB", alt: false },
+  { id: "workbench", keys: "⌘⌥B", get description() { return msg("打开或关闭右侧工作台"); }, key: "b", code: "KeyB", alt: true },
+  { id: "settings", keys: "⌘,", get description() { return msg("打开设置"); }, key: ",", code: "Comma", alt: false },
+  { id: "search", keys: "⌘K", get description() { return msg("聚焦会话搜索"); }, key: "k", code: "KeyK", alt: false },
+  { id: "quick-open", keys: "⌘O", get description() { return msg("快速打开文件"); }, key: "o", code: "KeyO", alt: false },
+  { id: "file-find", keys: "⌘F", get description() { return msg("在文件中查找"); }, key: "f", code: "KeyF", alt: false },
 ] as const;
 
 export type ShortcutId = typeof SHORTCUTS[number]["id"];
@@ -65,11 +67,11 @@ export function bindingFromEvent(event: KeyEventLike, mac: boolean): Binding | n
 export type BindingCheck = { ok: true } | { ok: false; reason: string };
 
 function reservedReason(binding: Binding): string | undefined {
-  if (!isSupportedCode(binding.code)) return "不支持该按键，请使用字母、数字、标点或方向键";
+  if (!isSupportedCode(binding.code)) return msg("不支持该按键，请使用字母、数字、标点或方向键");
   if (!binding.alt && !binding.shift && RESERVED_PRIMARY_ONLY.has(binding.code)) {
-    return "该组合键为系统保留，请加上 Option 或 Shift";
+    return msg("该组合键为系统保留，请加上 Option 或 Shift");
   }
-  if (binding.shift && !binding.alt && binding.code === "KeyZ") return "该组合键为系统保留，请换一个";
+  if (binding.shift && !binding.alt && binding.code === "KeyZ") return msg("该组合键为系统保留，请换一个");
   return undefined;
 }
 
@@ -78,7 +80,7 @@ export function checkBinding(id: ShortcutId, binding: Binding, overrides: Shortc
   if (reason) return { ok: false, reason };
   const key = chordKey(binding);
   const other = SHORTCUTS.find((entry) => entry.id !== id && chordKey(effectiveBinding(entry.id, overrides)) === key);
-  if (other) return { ok: false, reason: `已被「${other.description}」使用` };
+  if (other) return { ok: false, reason: msg("已被「{action}」使用", { action: other.description }) };
   return { ok: true };
 }
 

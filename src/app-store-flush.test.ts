@@ -44,6 +44,27 @@ afterAll(() => {
   vi.unstubAllGlobals();
 });
 
+it("keeps an injected prompt pending across Claude stream recovery until its own echo arrives", async () => {
+  useApp.getState().newChat("/project");
+  const tabId = useApp.getState().activeTabId!;
+  const tab = () => useApp.getState().tabs[tabId];
+  useApp.setState(({ tabs }) => ({
+    tabs: { ...tabs, [tabId]: { ...tabs[tabId], injectedPrompts: ["follow up"] } },
+  }));
+  const echo = (content: string, isSynthetic: boolean) => handleEvent!({
+    tabId, event: { kind: "cli", value: {
+      type: "user", isReplay: true, isSynthetic, message: { role: "user", content },
+    } },
+  });
+  echo("Your response above was cut off mid-stream. Resume directly from where it stops — no apology, no recap. If none of it survived, answer the request from the start.", true);
+  await settleFlush();
+  expect(tab().injectedPrompts).toEqual(["follow up"]);
+  echo("follow up", false);
+  await settleFlush();
+  expect(tab().injectedPrompts).toEqual([]);
+  expect(tab().chat.items).toMatchObject([{ kind: "user", text: "follow up" }]);
+});
+
 describe("flushEvents tabs identity", () => {
   it("keeps state.tabs referentially identical when a batch touches no tab", async () => {
     useApp.getState().newChat("/Users/demo/flush-a");

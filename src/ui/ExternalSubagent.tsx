@@ -4,6 +4,7 @@ import {
   subagentStatusLabel, type SubagentRecord,
 } from "../chat/subagents";
 import { harnessLabel, type HarnessId } from "../harness";
+import { msg } from "../locale";
 import { sanitizeTruncatedMarkdown, summaryHeadline } from "../tasks";
 import { HarnessIcon, IconAlertCircle, IconCheck, IconChevronDown, IconChevronRight } from "./Icons";
 import { Markdown } from "./Markdown";
@@ -11,14 +12,21 @@ import { useNow } from "./use-now";
 
 type Step = NonNullable<SubagentRecord["steps"]>[number];
 
-const tools = new Map([
-  ["read_file", "读取文件"], ["edit_file", "编辑文件"], ["write_file", "写入文件"],
-  ["run_command", "执行命令"], ["list_dir", "浏览目录"], ["grep_search", "搜索内容"],
-  ["find_by_name", "查找文件"],
-]);
+function toolLabel(tool: string): string {
+  switch (tool) {
+    case "read_file": return msg("读取文件");
+    case "edit_file": return msg("编辑文件");
+    case "write_file": return msg("写入文件");
+    case "run_command": return msg("执行命令");
+    case "list_dir": return msg("浏览目录");
+    case "grep_search": return msg("搜索内容");
+    case "find_by_name": return msg("查找文件");
+    default: return tool;
+  }
+}
 
 function stepLabel(step: Step) {
-  return step.tool ? tools.get(step.tool) ?? step.tool : "工具调用";
+  return step.tool ? toolLabel(step.tool) : msg("工具调用");
 }
 
 function Status({ record, duration }: { record: SubagentRecord; duration?: string }) {
@@ -54,7 +62,7 @@ export function ExternalSubagentRow({ record, inspect }: { record: SubagentRecor
   const last = record.steps?.at(-1);
   const preview = summaryHeadline(record.summary || last?.text || "", "") || (last && stepLabel(last));
   return (
-    <button type="button" onClick={inspect} aria-label={`查看 ${record.name} 会话`}
+    <button type="button" onClick={inspect} aria-label={msg("查看 {name} 会话", { name: record.name })}
       title={[record.name, model].filter(Boolean).join(" · ")}
       className="group/external @container -mx-1.5 min-w-0 rounded-lg px-1.5 py-1.5 text-left transition-colors hover:bg-hover">
       {title}
@@ -79,7 +87,7 @@ function TaskMessage({ text, parent }: { text: string; parent?: HarnessId }) {
     <div className="mb-5 flex flex-col items-end gap-1.5">
       <div className="flex items-center gap-1.5 text-ui-sm text-muted">
         {parent && <HarnessIcon id={parent} size={14} />}
-        {parent ? harnessLabel(parent) : "主智能体"} 委派
+        {msg("{agent} 委派", { agent: parent ? harnessLabel(parent) : msg("主智能体") })}
       </div>
       <div className="max-w-[92%] rounded-2xl rounded-tr-md bg-user-bubble px-3.5 py-2.5 text-ui text-user-bubble-ink">
         <div ref={body} className={`select-text whitespace-pre-wrap leading-[1.65] [overflow-wrap:anywhere] ${open ? "" : "line-clamp-3"}`}>
@@ -88,7 +96,7 @@ function TaskMessage({ text, parent }: { text: string; parent?: HarnessId }) {
         {long && (
           <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
             className="mt-1 flex items-center gap-1 rounded text-ui-xs text-muted hover:text-ink">
-            {open ? "收起" : "展开全文"}
+            {open ? msg("收起") : msg("展开全文")}
             <IconChevronDown size={12} className={`transition-transform ${open ? "rotate-180" : ""}`} />
           </button>
         )}
@@ -125,7 +133,7 @@ function Activity({ record }: { record: SubagentRecord }) {
   for (const { tool } of steps) {
     if (tool) counts.set(tool, (counts.get(tool) ?? 0) + 1);
   }
-  const totals = [["read_file", "读取"], ["edit_file", "编辑"], ["run_command", "命令"]]
+  const totals = [["read_file", msg("读取")], ["edit_file", msg("编辑")], ["run_command", msg("命令")]]
     .filter(([key]) => counts.has(key)).map(([key, name]) => `${name} ${counts.get(key)}`).join(" · ");
 
   return (
@@ -133,15 +141,15 @@ function Activity({ record }: { record: SubagentRecord }) {
       <button type="button" aria-expanded={open} onClick={() => setExpanded(!open)}
         className="-mx-1.5 flex w-[calc(100%+0.75rem)] items-center gap-2 rounded-md px-1.5 py-1 text-left transition-colors hover:bg-hover hover:text-ink">
         <IconChevronRight size={13} className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
-        <span className="shrink-0">{preview ? "最近动态" : "执行过程"} · 共 {steps.length} 步</span>
-        {failed > 0 ? <span className="ml-auto truncate text-danger">{failed} 步失败</span> :
+        <span className="shrink-0">{preview ? msg("最近动态 · 共 {count} 步", { count: steps.length }) : msg("执行过程 · 共 {count} 步", { count: steps.length })}</span>
+        {failed > 0 ? <span className="ml-auto truncate text-danger">{msg("{count} 步失败", { count: failed })}</span> :
           <span className="ml-auto truncate text-ui-xs">{totals}</span>}
       </button>
       {visible.length > 0 && (
         <ol className="ml-1.5 mt-1 space-y-1.5 border-l border-line py-1 pl-3">
           {visible.map((step, i) => (
             <li key={step.index ?? `step-${i}`} className="flex min-w-0 items-start gap-2">
-              {step.status === "failed" ? <><span className="sr-only">失败</span><IconAlertCircle size={14} className="mt-0.5 shrink-0 text-danger" /></> :
+              {step.status === "failed" ? <><span className="sr-only">{msg("失败")}</span><IconAlertCircle size={14} className="mt-0.5 shrink-0 text-danger" /></> :
                 step.status === "completed" ? <IconCheck size={14} className="mt-0.5 shrink-0" /> :
                 <span className={`mx-1 mt-1.5 size-1.5 shrink-0 rounded-full ${running ? "pulse-dot bg-blue" : "bg-muted"}`} />}
               {step.text ? <Markdown text={sanitizeTruncatedMarkdown(step.text)} hideImages /> :

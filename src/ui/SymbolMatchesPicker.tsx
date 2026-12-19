@@ -4,6 +4,7 @@ import { FileTypeBadge } from "./FileTypeBadge";
 import { IconX } from "./Icons";
 import { isTestFilePath } from "./ReviewVisuals";
 import { useImeGuard } from "./ime";
+import { msg } from "../locale";
 
 export interface SymbolMatchesPickerProps {
   symbol: string;
@@ -66,7 +67,9 @@ export function SymbolMatchesPicker({
   };
 
   const countLabel =
-    mode === "usages" ? `${matches.length} 个用法` : `${matches.length} 个定义`;
+    mode === "usages"
+      ? msg("{count} 个用法", { count: matches.length })
+      : msg("{count} 个定义", { count: matches.length });
 
   return (
     <div
@@ -76,14 +79,14 @@ export function SymbolMatchesPicker({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={mode === "usages" ? `方法 ${symbol} 的用法` : `选择 ${symbol} 的定义`}
+        aria-label={mode === "usages" ? msg("方法 {symbol} 的用法", { symbol }) : msg("选择 {symbol} 的定义", { symbol })}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={onKeyDown}
         className="popover-panel flex max-h-[min(460px,72vh)] w-[min(720px,94vw)] flex-col overflow-hidden"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2">
           <div className="flex min-w-0 items-center gap-1.5 text-ui-sm">
-            <span className="shrink-0 text-muted">方法</span>
+            <span className="shrink-0 text-muted">{msg("方法")}</span>
             <span className="truncate font-mono font-medium text-ink-strong">{symbol}</span>
             {ownerType && (
               <span className="min-w-0 truncate font-mono text-ui-xs text-subtle">
@@ -95,8 +98,8 @@ export function SymbolMatchesPicker({
           <button
             type="button"
             onClick={onClose}
-            title="关闭 (Esc)"
-            aria-label="关闭"
+            title={msg("关闭 (Esc)")}
+            aria-label={msg("关闭")}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconX size={13} />

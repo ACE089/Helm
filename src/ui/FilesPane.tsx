@@ -40,6 +40,7 @@ import {
   resolveHighlightLanguage,
 } from "./syntax-highlight";
 import { useCodeNavigation } from "./use-code-navigation";
+import { msg, useUiLanguage } from "../locale";
 
 export interface HighlightRange {
   start: number;
@@ -673,7 +674,7 @@ export function FileTreePanel({
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整文件树宽度"
+          aria-label={msg("调整文件树宽度")}
           onMouseDown={onStartResize}
           onDoubleClick={onResetTreeWidth}
           className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
@@ -690,13 +691,13 @@ export function FileTreePanel({
             onClick={onToggleSort}
             title={
               sortOrder === "asc"
-                ? "按名称升序（A-Z），点击切换降序"
-                : "按名称降序（Z-A），点击切换升序"
+                ? msg("按名称升序（A-Z），点击切换降序")
+                : msg("按名称降序（Z-A），点击切换升序")
             }
-            aria-label="切换文件排序"
+            aria-label={msg("切换文件排序")}
             className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ui-sm font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
           >
-            <span>名称</span>
+            <span>{msg("名称")}</span>
             <IconChevronDown
               size={12}
               className={`transition-transform ${sortOrder === "desc" ? "rotate-180" : ""}`}
@@ -708,8 +709,8 @@ export function FileTreePanel({
               <button
                 type="button"
                 onClick={onLocateSelected}
-                title="在目录树中定位当前文件"
-                aria-label="定位当前文件"
+                title={msg("在目录树中定位当前文件")}
+                aria-label={msg("定位当前文件")}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <IconLocate size={13.5} />
@@ -719,8 +720,8 @@ export function FileTreePanel({
               type="button"
               onClick={onToggleHidden}
               aria-pressed={showHidden}
-              title={showHidden ? "隐藏点文件" : "显示隐藏文件"}
-              aria-label={showHidden ? "隐藏点文件" : "显示隐藏文件"}
+              title={showHidden ? msg("隐藏点文件") : msg("显示隐藏文件")}
+              aria-label={showHidden ? msg("隐藏点文件") : msg("显示隐藏文件")}
               className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
                 showHidden ? "bg-active text-ink" : "text-muted"
               }`}
@@ -731,8 +732,8 @@ export function FileTreePanel({
               type="button"
               onClick={onCollapseAll}
               disabled={isSearching || expandedCount === 0}
-              title="全部折叠"
-              aria-label="全部折叠"
+              title={msg("全部折叠")}
+              aria-label={msg("全部折叠")}
               className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconCollapseAll size={13.5} />
@@ -741,8 +742,8 @@ export function FileTreePanel({
               type="button"
               onClick={onRefresh}
               disabled={!cwd || refreshing}
-              title="刷新目录与当前文件"
-              aria-label="刷新"
+              title={msg("刷新目录与当前文件")}
+              aria-label={msg("刷新")}
               className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />
@@ -772,16 +773,16 @@ export function FileTreePanel({
                 onSelectEntry(sortedSearchResults[0]);
               }
             }}
-            placeholder="搜索文件"
-            aria-label="搜索文件"
+            placeholder={msg("搜索文件")}
+            aria-label={msg("搜索文件")}
             className="h-7 w-full rounded-md border border-line-default bg-surface-2 pl-7 pr-6 text-ui-sm text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
           />
           {searchQuery && (
             <button
               type="button"
               onClick={onSearchClear}
-              title="清空搜索"
-              aria-label="清空搜索"
+              title={msg("清空搜索")}
+              aria-label={msg("清空搜索")}
               className="absolute right-1.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-subtle transition-colors hover:bg-hover hover:text-ink"
             >
               <IconX size={11} />
@@ -795,26 +796,26 @@ export function FileTreePanel({
         {!cwd ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
             <IconFolder size={20} className="text-subtle" />
-            <span className="text-[12.5px] text-muted">请先选择工作区文件夹</span>
+            <span className="text-[12.5px] text-muted">{msg("请先选择工作区文件夹")}</span>
           </div>
         ) : isSearching ? (
           searchLoading ? (
             <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
               <span className="spinner !h-3.5 !w-3.5" />
-              <span>正在搜索文件…</span>
+              <span>{msg("正在搜索文件…")}</span>
             </div>
           ) : searchError ? (
             <div className="m-1 flex items-start gap-2 rounded-lg border border-danger/30 bg-danger/10 p-2.5 text-[12px] text-danger">
               <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">搜索失败：{searchError}</span>
+              <span className="min-w-0 break-words">{msg("搜索失败：{error}", { error: searchError })}</span>
             </div>
           ) : sortedSearchResults.length === 0 ? (
             <div className="flex h-36 flex-col items-center justify-center gap-1.5 px-4 text-center text-[12px] text-muted">
               <IconSearch size={18} className="text-subtle" />
-              <span>未找到匹配的文件</span>
+              <span>{msg("未找到匹配的文件")}</span>
             </div>
           ) : (
-            <div role="listbox" aria-label="文件搜索结果" className="flex flex-col gap-0.5">
+            <div role="listbox" aria-label={msg("文件搜索结果")} className="flex flex-col gap-0.5">
               {sortedSearchResults.map((entry) => {
                 const selected = !entry.isDir && selectedPath === entry.path;
                 const formatted = formatDisplayPath(entry.path);
@@ -825,7 +826,7 @@ export function FileTreePanel({
                     type="button"
                     role="option"
                     aria-selected={selected}
-                    title={entry.isDir ? entry.path : `${entry.path}（双击在新标签打开）`}
+                    title={entry.isDir ? entry.path : msg("{path}（双击在新标签打开）", { path: entry.path })}
                     onClick={(event) => {
                       if (entry.isDir || !onOpenEntryInTab) {
                         onSelectEntry(entry);
@@ -875,28 +876,28 @@ export function FileTreePanel({
           <div className="m-1 flex flex-col gap-2 rounded-lg border border-danger/30 bg-danger/10 p-2.5 text-[12px] text-danger">
             <div className="flex items-start gap-2">
               <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-              <span className="min-w-0 break-words">读取目录失败：{treeError}</span>
+              <span className="min-w-0 break-words">{msg("读取目录失败：{error}", { error: treeError })}</span>
             </div>
             <button
               type="button"
               onClick={onRefresh}
               className="self-start rounded-md px-2 py-1 text-[11px] font-medium text-danger transition-colors hover:bg-danger/15"
             >
-              重试
+              {msg("重试")}
             </button>
           </div>
         ) : rootLoading && nodes.length === 0 ? (
           <div className="flex h-32 items-center justify-center gap-2 text-[12px] text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
-            <span>正在加载工作区文件…</span>
+            <span>{msg("正在加载工作区文件…")}</span>
           </div>
         ) : nodes.length === 0 ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center text-[12px] text-muted">
             <IconFolder size={20} className="text-subtle" />
-            <span>当前目录为空</span>
+            <span>{msg("当前目录为空")}</span>
           </div>
         ) : (
-          <div role="tree" aria-label="工作区文件树" className="flex flex-col gap-0.5">
+          <div role="tree" aria-label={msg("工作区文件树")} className="flex flex-col gap-0.5">
             {nodes.map((node) => {
               if (node.kind === "empty") {
                 return (
@@ -905,7 +906,7 @@ export function FileTreePanel({
                     style={{ paddingLeft: `${8 + node.depth * 14 + 20}px` }}
                     className="py-1 text-[11.5px] italic text-subtle"
                   >
-                    空文件夹
+                    {msg("空文件夹")}
                   </div>
                 );
               }
@@ -922,7 +923,7 @@ export function FileTreePanel({
                   aria-level={depth + 1}
                   aria-expanded={entry.isDir ? isExpanded : undefined}
                   aria-selected={selected}
-                  title={entry.isDir ? entry.path : `${entry.path}（双击在新标签打开）`}
+                  title={entry.isDir ? entry.path : msg("{path}（双击在新标签打开）", { path: entry.path })}
                   onClick={(event) => {
                     if (entry.isDir || !onOpenEntryInTab) {
                       onSelectEntry(entry);
@@ -971,7 +972,7 @@ export function FileTreePanel({
         <div
           ref={contextMenuRef}
           role="menu"
-          aria-label="文件操作菜单"
+          aria-label={msg("文件操作菜单")}
           style={{ top: contextMenu.top, left: contextMenu.left }}
           className="popover-panel fixed z-50 flex w-[176px] flex-col gap-0.5 p-1"
           onContextMenu={(event) => event.preventDefault()}
@@ -988,7 +989,7 @@ export function FileTreePanel({
               className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
             >
               <IconFolderOpen size={13.5} className="text-muted" />
-              <span>在 Finder 中打开</span>
+              <span>{msg("在 Finder 中打开")}</span>
             </button>
           )}
           {!contextMenu.entry.isDir && onOpenEntryInTab && (
@@ -1003,7 +1004,7 @@ export function FileTreePanel({
               className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
             >
               <IconPlus size={13.5} className="text-muted" />
-              <span>在新标签打开</span>
+              <span>{msg("在新标签打开")}</span>
             </button>
           )}
           {onCopyEntryPath && (
@@ -1019,7 +1020,7 @@ export function FileTreePanel({
                 className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
               >
                 <IconCopy size={13.5} className="text-muted" />
-                <span>复制相对路径</span>
+                <span>{msg("复制相对路径")}</span>
               </button>
               <button
                 type="button"
@@ -1032,7 +1033,7 @@ export function FileTreePanel({
                 className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
               >
                 <IconCopy size={13.5} className="text-muted" />
-                <span>复制绝对路径</span>
+                <span>{msg("复制绝对路径")}</span>
               </button>
             </>
           )}
@@ -1087,6 +1088,7 @@ export function FileViewerPanel({
   onJumpToLine,
   onRetry,
 }: FileViewerPanelProps) {
+  const uiLang = useUiLanguage();
   const codeContainerRef = useRef<HTMLDivElement>(null);
   const codeSelectionRef = useRef<HTMLDivElement | HTMLPreElement | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
@@ -1307,7 +1309,7 @@ export function FileViewerPanel({
                 <button
                   type="button"
                   onClick={() => onSelectLine?.(lineNumber)}
-                  title={`第 ${lineNumber} 行`}
+                  title={msg("第 {line} 行", { line: lineNumber })}
                   className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-code-sm transition-colors hover:text-ink ${
                     isHighlighted
                       ? "bg-blue-soft/40 font-medium text-blue"
@@ -1336,7 +1338,7 @@ export function FileViewerPanel({
             );
           })
         : null,
-    [codeLines, gutterWidthClass, highlightLines, highlightedLines, onSelectLine, wrapLines],
+    [codeLines, gutterWidthClass, highlightLines, highlightedLines, onSelectLine, uiLang, wrapLines],
   );
 
   const gutterColumn = useMemo(
@@ -1356,7 +1358,7 @@ export function FileViewerPanel({
                 type="button"
                 data-line-number={lineNumber}
                 onClick={() => onSelectLine?.(lineNumber)}
-                title={`第 ${lineNumber} 行`}
+                title={msg("第 {line} 行", { line: lineNumber })}
                 className={`code-viewer-gutter-row block w-full select-none px-2 text-right text-code-sm transition-colors hover:text-ink ${
                   isHighlighted
                     ? "bg-blue-soft/40 font-medium text-blue"
@@ -1368,7 +1370,7 @@ export function FileViewerPanel({
             );
           })
         : null,
-    [codeLines, highlightLines, onSelectLine, wrapLines],
+    [codeLines, highlightLines, onSelectLine, uiLang, wrapLines],
   );
 
   const continuousCodeSpans = useMemo(
@@ -1412,7 +1414,7 @@ export function FileViewerPanel({
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2 bg-canvas px-6 text-center">
         <IconFile size={24} className="text-subtle" />
-        <p className="text-[12.5px] text-muted">选择左侧文件查看内容</p>
+        <p className="text-[12.5px] text-muted">{msg("选择左侧文件查看内容")}</p>
       </div>
     );
   }
@@ -1426,8 +1428,8 @@ export function FileViewerPanel({
             <button
               type="button"
               onClick={onToggleTree}
-              title={treeVisible ? "收起文件树" : "展开文件树"}
-              aria-label={treeVisible ? "收起文件树" : "展开文件树"}
+              title={treeVisible ? msg("收起文件树") : msg("展开文件树")}
+              aria-label={treeVisible ? msg("收起文件树") : msg("展开文件树")}
               aria-expanded={treeVisible}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
@@ -1468,7 +1470,7 @@ export function FileViewerPanel({
           {isMarkdown && fileContent?.content !== null && !fileContent?.isBinary && (
             <div
               role="group"
-              aria-label="Markdown 显示模式"
+              aria-label={msg("Markdown 显示模式")}
               className="seg-track inline-flex h-6 items-center p-0.5"
             >
               <button
@@ -1479,7 +1481,7 @@ export function FileViewerPanel({
                   !markdownPreview ? "seg-thumb text-ink" : "text-muted hover:text-ink"
                 }`}
               >
-                源码
+                {msg("源码")}
               </button>
               <button
                 type="button"
@@ -1489,7 +1491,7 @@ export function FileViewerPanel({
                   markdownPreview ? "seg-thumb text-ink" : "text-muted hover:text-ink"
                 }`}
               >
-                预览
+                {msg("预览")}
               </button>
             </div>
           )}
@@ -1502,8 +1504,8 @@ export function FileViewerPanel({
                 type="button"
                 onClick={onToggleWrap}
                 aria-pressed={wrapLines}
-                title="自动换行"
-                aria-label="自动换行"
+                title={msg("自动换行")}
+                aria-label={msg("自动换行")}
                 className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
                   wrapLines ? "bg-active text-ink" : "text-muted"
                 }`}
@@ -1515,8 +1517,8 @@ export function FileViewerPanel({
           <button
             type="button"
             onClick={onCopyPath}
-            title={copiedPath ? "已复制路径" : "复制相对路径"}
-            aria-label="复制路径"
+            title={copiedPath ? msg("已复制路径") : msg("复制相对路径")}
+            aria-label={msg("复制路径")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             {copiedPath ? (
@@ -1530,8 +1532,8 @@ export function FileViewerPanel({
             <button
               type="button"
               onClick={onOpenFullscreen}
-              title="全屏查看"
-              aria-label="全屏查看"
+              title={msg("全屏查看")}
+              aria-label={msg("全屏查看")}
               className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconMaximize size={13} />
@@ -1566,21 +1568,21 @@ export function FileViewerPanel({
               event.preventDefault();
               stepFind(event.shiftKey ? -1 : 1);
             }}
-            placeholder="在文件中查找"
-            aria-label="在文件中查找"
+            placeholder={msg("在文件中查找")}
+            aria-label={msg("在文件中查找")}
             spellCheck={false}
             autoComplete="off"
             className="h-6 w-44 min-w-0 bg-transparent px-1 text-ui-sm text-ink outline-none placeholder:text-muted"
           />
           <span className="min-w-[44px] text-center text-code-sm text-muted">
-            {findQuery === "" ? "" : matches.count === 0 ? "无结果" : `${activeFindIndex + 1}/${matches.count}`}
+            {findQuery === "" ? "" : matches.count === 0 ? msg("无结果") : `${activeFindIndex + 1}/${matches.count}`}
           </span>
           <button
             type="button"
             onClick={() => stepFind(-1)}
             disabled={matches.count === 0}
-            title="上一个 (Shift+Enter)"
-            aria-label="上一个匹配"
+            title={msg("上一个 (Shift+Enter)")}
+            aria-label={msg("上一个匹配")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
           >
             <IconChevronDown size={13} className="rotate-180" />
@@ -1589,8 +1591,8 @@ export function FileViewerPanel({
             type="button"
             onClick={() => stepFind(1)}
             disabled={matches.count === 0}
-            title="下一个 (Enter)"
-            aria-label="下一个匹配"
+            title={msg("下一个 (Enter)")}
+            aria-label={msg("下一个匹配")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
           >
             <IconChevronDown size={13} />
@@ -1598,8 +1600,8 @@ export function FileViewerPanel({
           <button
             type="button"
             onClick={closeFind}
-            title="关闭 (Esc)"
-            aria-label="关闭查找"
+            title={msg("关闭 (Esc)")}
+            aria-label={msg("关闭查找")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconX size={12} />
@@ -1631,14 +1633,14 @@ export function FileViewerPanel({
         {loading && !fileContent ? (
           <div className="flex flex-1 items-center justify-center gap-2 text-[12.5px] text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
-            <span>正在读取文件…</span>
+            <span>{msg("正在读取文件…")}</span>
           </div>
         ) : error ? (
           <div className="p-3">
             <div className="flex items-start justify-between gap-2 rounded-lg border border-danger/30 bg-danger/10 p-3 text-[12.5px] text-danger">
               <div className="flex min-w-0 items-start gap-2">
                 <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
-                <span className="min-w-0 break-words">读取文件失败：{error}</span>
+                <span className="min-w-0 break-words">{msg("读取文件失败：{error}", { error })}</span>
               </div>
               {onRetry && (
                 <button
@@ -1646,7 +1648,7 @@ export function FileViewerPanel({
                   onClick={onRetry}
                   className="shrink-0 rounded-md px-2 py-0.5 text-[11.5px] font-medium text-danger transition-colors hover:bg-danger/15"
                 >
-                  重试
+                  {msg("重试")}
                 </button>
               )}
             </div>
@@ -1654,7 +1656,7 @@ export function FileViewerPanel({
         ) : !fileContent ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
             <IconFile size={24} className="text-subtle" />
-            <p className="text-[12.5px] text-muted">选择左侧文件查看内容</p>
+            <p className="text-[12.5px] text-muted">{msg("选择左侧文件查看内容")}</p>
           </div>
         ) : hasRasterImage ? (
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
@@ -1673,36 +1675,37 @@ export function FileViewerPanel({
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-muted">
             <IconImage size={24} className="text-subtle" />
             <span>
-              图片文件过大（{formatFileSize(fileContent.size)}），超出预览上限。
+              {msg("图片文件过大（{size}），超出预览上限。", { size: formatFileSize(fileContent.size) })}
             </span>
           </div>
         ) : fileContent.isBinary || fileContent.content === null ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-muted">
             <IconFile size={24} className="text-subtle" />
             <span>
-              二进制文件，不支持文本预览
-              {fileContent.size > 0 ? `（${formatFileSize(fileContent.size)}）` : ""}
+              {fileContent.size > 0
+                ? msg("二进制文件，不支持文本预览（{size}）", { size: formatFileSize(fileContent.size) })
+                : msg("二进制文件，不支持文本预览")}
             </span>
           </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">
             {fileContent.truncated && (
               <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn">
-                文件较大（{formatFileSize(fileContent.size)}），仅展示前段内容。
+                {msg("文件较大（{size}），仅展示前段内容。", { size: formatFileSize(fileContent.size) })}
               </div>
             )}
 
             {isMarkdown && markdownPreview ? (
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
                 {fileContent.content.length === 0 ? (
-                  <p className="text-[12.5px] italic text-subtle">（空文件）</p>
+                  <p className="text-[12.5px] italic text-subtle">{msg("（空文件）")}</p>
                 ) : (
                   <Markdown text={fileContent.content} />
                 )}
               </div>
             ) : codeLines.length === 0 ? (
               <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
-                （空文件）
+                {msg("（空文件）")}
               </div>
             ) : (
               <div
@@ -1890,11 +1893,11 @@ export function FilesPane({
         return entries;
       } catch (err) {
         if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return null;
-        const msg = formatError(err);
+        const message = formatError(err);
         if (relDir === "") {
-          setTreeError(msg);
+          setTreeError(message);
         } else {
-          showToast(`读取目录失败：${msg}`, "error");
+          showToast(msg("读取目录失败：{error}", { error: message }), "error");
         }
         return null;
       } finally {
@@ -2511,9 +2514,9 @@ export function FilesPane({
       setCopiedPath(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedPath(false), 1400);
-      showToast(`已复制 ${pathToCopy}`, "info");
+      showToast(msg("已复制 {path}", { path: pathToCopy }), "info");
     } else {
-      showToast("复制路径失败", "error");
+      showToast(msg("复制路径失败"), "error");
     }
   }, [fileContent?.path, selectedPath, showToast]);
 
@@ -2578,7 +2581,7 @@ export function FilesPane({
       try {
         await bridge.revealInFinder(targetCwd, entry.path);
       } catch (err) {
-        showToast(`无法在 Finder 中打开：${formatError(err)}`, "error");
+        showToast(msg("无法在 Finder 中打开：{error}", { error: formatError(err) }), "error");
       }
     },
     [showToast],
@@ -2593,9 +2596,9 @@ export function FilesPane({
           : entry.path;
       const ok = await writeClipboardText(pathToCopy);
       if (ok) {
-        showToast(`已复制 ${pathToCopy}`, "info");
+        showToast(msg("已复制 {path}", { path: pathToCopy }), "info");
       } else {
-        showToast("复制路径失败", "error");
+        showToast(msg("复制路径失败"), "error");
       }
     },
     [showToast],

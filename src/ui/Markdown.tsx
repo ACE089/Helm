@@ -22,6 +22,7 @@ import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
+import { msg, useUiLanguage } from "../locale";
 import { resolveSessionKey, useReviewStore } from "../review/store";
 import {
   extractSessionFilePaths,
@@ -217,6 +218,7 @@ function markdownUrlTransform(url: string): string {
 }
 
 export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
+  useUiLanguage();
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const text = extractText(props.children);
@@ -240,7 +242,7 @@ export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
           }}
           className="absolute right-2 top-2 rounded-md px-2 py-0.5 text-ui-xs text-muted opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink"
         >
-          {copied ? "已复制" : "复制"}
+          {copied ? msg("已复制") : msg("复制")}
         </button>
         <pre className="overflow-x-auto p-3 font-mono text-code leading-[1.6]" {...props} />
       </div>
@@ -274,6 +276,7 @@ type TableBlockProps = ComponentPropsWithoutRef<"table"> & {
 };
 
 export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
+  useUiLanguage();
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -386,7 +389,7 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
     const markdown = hastTableToMarkdown(node) || tableElementToMarkdown(tableRef.current);
     const { showToast } = useApp.getState();
     if (!markdown) {
-      showToast("表格内容为空，无法复制", "error");
+      showToast(msg("表格内容为空，无法复制"), "error");
       return;
     }
 
@@ -395,9 +398,9 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
       setCopied(true);
       if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
       copiedTimerRef.current = setTimeout(() => setCopied(false), 1400);
-      showToast("已复制为 Markdown", "info");
+      showToast(msg("已复制为 Markdown"), "info");
     } else {
-      showToast("复制失败", "error");
+      showToast(msg("复制失败"), "error");
     }
   };
 
@@ -443,10 +446,10 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
         <button
           ref={triggerRef}
           type="button"
-          aria-label="表格操作"
+          aria-label={msg("表格操作")}
           aria-haspopup="menu"
           aria-expanded={open}
-          title={copied ? "已复制" : "表格操作"}
+          title={copied ? msg("已复制") : msg("表格操作")}
           onClick={handleToggleMenu}
           className={`flex h-[26px] w-[26px] items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong ${
             open
@@ -462,7 +465,7 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
         {open && (
           <div
             role="menu"
-            aria-label="表格操作"
+            aria-label={msg("表格操作")}
             className={`popover-panel absolute top-full mt-1.5 z-30 min-w-[172px] p-1 ${
               menuAlign === "right" ? "right-0" : "left-0"
             }`}
@@ -474,7 +477,7 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
               className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-ui font-medium text-ink transition-colors hover:bg-hover"
             >
               <IconCopy size={14} className="text-muted" />
-              <span>复制为 Markdown</span>
+              <span>{msg("复制为 Markdown")}</span>
             </button>
             <button
               type="button"
@@ -487,7 +490,7 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
               ) : (
                 <IconMoveHorizontal size={14} className="text-muted" />
               )}
-              <span>{expanded ? "恢复宽度" : "展开宽度"}</span>
+              <span>{expanded ? msg("恢复宽度") : msg("展开宽度")}</span>
             </button>
           </div>
         )}
@@ -510,9 +513,9 @@ export function openLink(href: string) {
     const { notify } = useApp.getState();
     if (error.code === "guard_required") {
       void writeClipboardText(href);
-      notify("已复制链接，请在 ClaudeGuard 的隔离浏览器中打开", "info");
+      notify(msg("已复制链接，请在 ClaudeGuard 的隔离浏览器中打开"), "info");
     } else {
-      notify(`无法打开链接：${error.message ?? ""}`, "error");
+      notify(msg("无法打开链接：{message}", { message: error.message ?? "" }), "error");
     }
   });
 }
@@ -544,6 +547,7 @@ function FileCandidatePopover({
   onSelect: (candidate: FileCandidate) => void;
   onClose: () => void;
 }) {
+  useUiLanguage();
   const [activeIndex, setActiveIndex] = useState(0);
   const popoverRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number }>(() => {
@@ -624,7 +628,7 @@ function FileCandidatePopover({
     <div
       ref={popoverRef}
       role="listbox"
-      aria-label={`选择要打开的 ${picker.fileName}`}
+      aria-label={msg("选择要打开的 {name}", { name: picker.fileName })}
       data-file-candidate-picker="true"
       style={{
         position: "fixed",
@@ -644,7 +648,7 @@ function FileCandidatePopover({
           </span>
         </div>
         <span className="shrink-0 text-ui-xs text-subtle">
-          {picker.candidates.length} 个同名文件
+          {msg("{count} 个同名文件", { count: picker.candidates.length })}
         </span>
       </div>
 
@@ -672,11 +676,11 @@ function FileCandidatePopover({
                   className="truncate font-mono text-ui-sm font-medium text-ink"
                   title={cand.relPath}
                 >
-                  {cand.dirPath || "根目录"}
+                  {cand.dirPath || msg("根目录")}
                 </span>
                 {cand.inSession && (
                   <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px text-ui-xs font-medium text-blue">
-                    当前会话
+                    {msg("当前会话")}
                   </span>
                 )}
               </div>
@@ -866,6 +870,7 @@ function renderFileLinkChildren(badgeFileName: string, children: ReactNode): Rea
 }
 
 function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
+  useUiLanguage();
   const { openFileRef, pickerNode } = useFileReferenceOpener();
   const fileRef = href
     ? parseFileReference(href, { allowBareFilename: true, fromLinkHref: true })
@@ -879,7 +884,7 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
       <>
         <a
           href={href}
-          title={`在右侧查看 ${fileRef.rawPath}${lineLabel}`}
+          title={msg("在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })}
           className="chat-file-link"
           onClick={(event) => {
             event.preventDefault();
@@ -909,6 +914,7 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
 }
 
 function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRef<"code">) {
+  useUiLanguage();
   const insidePre = useContext(InsidePreContext);
   const insideLink = useContext(InsideLinkContext);
   const { openFileRef, pickerNode } = useFileReferenceOpener();
@@ -932,7 +938,7 @@ function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRe
         <code
           role="button"
           tabIndex={0}
-          title={`点击在右侧查看 ${fileRef.rawPath}${lineLabel}`}
+          title={msg("点击在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })}
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();

@@ -1,5 +1,6 @@
 import type { AcpConfigChoice, AcpConfigOption, HarnessModelCapability } from "../bridge/types";
 import type { HarnessId } from "../harness";
+import { msg } from "../locale";
 
 export type AcpConfigChoiceOption = AcpConfigOption["options"][number];
 
@@ -9,15 +10,18 @@ const THOUGHT_LEVEL_INDEX = new Map<string, number>(
   THOUGHT_LEVEL_ORDER.map((level, index) => [level, index]),
 );
 
-const DEFAULT_THOUGHT_NAMES: Record<string, string> = {
-  none: "None",
-  low: "Low",
-  medium: "Medium",
-  high: "High",
-  xhigh: "XHigh",
-  max: "Max",
-  ultra: "Ultra",
-};
+function defaultThoughtName(level: string): string | undefined {
+  switch (level.toLowerCase()) {
+    case "none": return msg("无");
+    case "low": return msg("低");
+    case "medium": return msg("中");
+    case "high": return msg("高");
+    case "xhigh": return msg("超高");
+    case "max": return msg("最大");
+    case "ultra": return msg("极高");
+    default: return undefined;
+  }
+}
 
 function normalizeKey(value: string | undefined | null): string {
   return (value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
@@ -96,7 +100,7 @@ export function resolveAcpThoughtChoices(params: {
     if (existing) return existing;
     return {
       value: level,
-      name: DEFAULT_THOUGHT_NAMES[level.toLowerCase()] ?? level,
+      name: defaultThoughtName(level) ?? level,
     };
   });
 }
@@ -243,7 +247,7 @@ export function buildAntigravityOptions(params: {
       capabilities[0].id;
     modelOption = {
       id: existingModel?.id ?? "model",
-      name: existingModel?.name ?? "Model",
+      name: existingModel?.name ?? msg("模型"),
       category: existingModel?.category ?? "model",
       type: existingModel?.type ?? "select",
       currentValue: currentModel,
@@ -275,7 +279,7 @@ export function buildAntigravityOptions(params: {
       (allLevels.includes("high") ? "high" : allLevels[0]);
     thoughtOption = {
       id: existingThought?.id ?? "thought_level",
-      name: existingThought?.name ?? "Thinking Level",
+      name: existingThought?.name ?? msg("思考程度"),
       category: existingThought?.category ?? "thought_level",
       type: existingThought?.type ?? "select",
       currentValue: currentThought,
@@ -283,7 +287,7 @@ export function buildAntigravityOptions(params: {
         (level) =>
           labelByValue.get(level.toLowerCase()) ?? {
             value: level,
-            name: DEFAULT_THOUGHT_NAMES[level.toLowerCase()] ?? level,
+            name: defaultThoughtName(level) ?? level,
           },
       ),
     };

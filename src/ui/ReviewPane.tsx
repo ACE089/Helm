@@ -37,8 +37,10 @@ import { GitPushDialog } from "./GitPushDialog";
 import { RecoveredMergeDrafts } from "./MergeEditor";
 import { MergePanel } from "./MergePanel";
 import { formatDisplayPath } from "../git/path-format";
+import { msg, useUiLanguage } from "../locale";
 import {
   attributeFileToTurns,
+  displayCheckpointLabel,
   getFileReadStatus,
   listSessionCheckpoints,
   normalizeReviewPath,
@@ -330,7 +332,7 @@ function SessionOperationDiff({
             {isPending && (
               <span className="inline-flex items-center gap-1 text-blue">
                 <span className="spinner !h-2 !w-2 !border-blue !border-t-transparent" />
-                <span>执行中</span>
+                <span>{msg("执行中")}</span>
               </span>
             )}
           </div>
@@ -340,7 +342,7 @@ function SessionOperationDiff({
 
       {visible.length === 0 ? (
         <div className="text-ui-sm text-subtle">
-          {isPending ? "正在生成改动内容…" : "工具未提供行级补丁"}
+          {isPending ? msg("正在生成改动内容…") : msg("工具未提供行级补丁")}
         </div>
       ) : (
         <SimpleDiffPre
@@ -357,7 +359,7 @@ function SessionOperationDiff({
           onClick={() => setShowAll(true)}
           className="mt-1.5 text-ui-xs text-muted transition-colors hover:text-ink"
         >
-          显示全部（{op.lines.length} 行）
+          {msg("显示全部（{count} 行）", { count: op.lines.length })}
         </button>
       )}
     </div>
@@ -426,7 +428,7 @@ export function SessionChangesView({
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
         <IconFileDiff size={22} className="text-subtle" />
-        <p className="text-ui text-muted">暂无已记录的文件编辑</p>
+        <p className="text-ui text-muted">{msg("暂无已记录的文件编辑")}</p>
       </div>
     );
   }
@@ -435,7 +437,7 @@ export function SessionChangesView({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
         <span className="inline-flex items-center gap-2 text-ui-sm text-muted">
-          <span className="tabular-nums">{files.length} 个文件</span>
+          <span className="tabular-nums">{msg("{count} 个文件", { count: files.length })}</span>
           <LineCounts additions={totals.added} deletions={totals.removed} />
         </span>
         {files.length > 1 && (
@@ -444,7 +446,7 @@ export function SessionChangesView({
             onClick={toggleAll}
             className="rounded-md px-2 py-0.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
           >
-            {allExpanded ? "全部折叠" : "全部展开"}
+            {allExpanded ? msg("全部折叠") : msg("全部展开")}
           </button>
         )}
       </div>
@@ -498,7 +500,7 @@ export function SessionChangesView({
                   {file.pending && (
                     <span className="inline-flex shrink-0 items-center gap-1 rounded-[4px] bg-blue-soft px-1.5 text-ui-xs font-medium text-blue">
                       <span className="spinner !h-2 !w-2 !border-blue !border-t-transparent" />
-                      <span>修改中</span>
+                      <span>{msg("修改中")}</span>
                     </span>
                   )}
                   <LineCounts additions={file.added} deletions={file.removed} className="shrink-0" />
@@ -509,8 +511,8 @@ export function SessionChangesView({
                     event.stopPropagation();
                     onJumpToFile(file.filePath);
                   }}
-                  title="跳转到源文件"
-                  aria-label={`跳转到 ${formatted.fileName}`}
+                  title={msg("跳转到源文件")}
+                  aria-label={msg("跳转到 {name}", { name: formatted.fileName })}
                   className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/scard:opacity-100 focus-visible:opacity-100"
                 >
                   <IconJumpToSource size={13} />
@@ -544,14 +546,14 @@ function checkpointKindLabel(kind: UnifiedCheckpoint["kind"]): {
 } {
   switch (kind) {
     case "manual":
-      return { text: "手动", className: "bg-blue-soft text-blue" };
+      return { text: msg("手动"), className: "bg-blue-soft text-blue" };
     case "pre_restore":
-      return { text: "恢复前备份", className: "bg-warn-soft text-warn" };
+      return { text: msg("恢复前备份"), className: "bg-warn-soft text-warn" };
     case "session_start":
-      return { text: "会话开始", className: "bg-surface text-muted" };
+      return { text: msg("会话开始"), className: "bg-surface text-muted" };
     case "turn_start":
     default:
-      return { text: "轮次自动", className: "bg-surface text-muted" };
+      return { text: msg("轮次自动"), className: "bg-surface text-muted" };
   }
 }
 
@@ -646,12 +648,12 @@ function CheckpointsPopover({
         .createManualCheckpoint(cwd, sessionKey, labelDraft.trim() || undefined);
       if (cp) {
         setLabelDraft("");
-        showToast(`已创建检查点「${cp.label}」`, "info");
+        showToast(msg("已创建检查点「{label}」", { label: displayCheckpointLabel(cp.label) }), "info");
       } else {
-        showToast("当前目录无法创建检查点（未检测到 Git 仓库）", "warn");
+        showToast(msg("当前目录无法创建检查点（未检测到 Git 仓库）"), "warn");
       }
     } catch (err) {
-      showToast(`创建检查点失败：${formatError(err)}`, "error");
+      showToast(msg("创建检查点失败：{error}", { error: formatError(err) }), "error");
     } finally {
       setCreating(false);
     }
@@ -689,17 +691,19 @@ function CheckpointsPopover({
       if (result.ok) {
         const count = result.restoredCount + result.removedCount;
         showToast(
-          `已恢复 ${count} 个文件${result.preRestoreCheckpoint ? "，已自动保存恢复前备份" : ""}`,
+          result.preRestoreCheckpoint
+            ? msg("已恢复 {count} 个文件，已自动保存恢复前备份", { count })
+            : msg("已恢复 {count} 个文件", { count }),
           "info",
         );
         setPreviewTarget(null);
         setPreview(null);
         onRestored();
       } else {
-        showToast(result.errorMessage || "恢复检查点失败", "error");
+        showToast(result.errorMessage || msg("恢复检查点失败"), "error");
       }
     } catch (err) {
-      showToast(`恢复失败：${formatError(err)}`, "error");
+      showToast(msg("恢复失败：{error}", { error: formatError(err) }), "error");
     } finally {
       setRestoring(false);
     }
@@ -712,7 +716,7 @@ function CheckpointsPopover({
     <div
       ref={panelRef}
       role="dialog"
-      aria-label="会话检查点"
+      aria-label={msg("会话检查点")}
       className="popover-panel absolute right-3 top-10 z-30 flex max-h-[72vh] w-[360px] max-w-[calc(100%-24px)] flex-col overflow-hidden"
     >
       {previewTarget ? (
@@ -726,17 +730,17 @@ function CheckpointsPopover({
                   setPreview(null);
                   setPreviewError(null);
                 }}
-                aria-label="返回检查点列表"
+                aria-label={msg("返回检查点列表")}
                 className={iconButton}
               >
                 <IconArrowLeft size={13} />
               </button>
               <div className="min-w-0">
-                <div className="truncate text-ui font-medium text-ink-strong">恢复预览</div>
-                <div className="truncate text-ui-xs text-muted">{previewTarget.label}</div>
+                <div className="truncate text-ui font-medium text-ink-strong">{msg("恢复预览")}</div>
+                <div className="truncate text-ui-xs text-muted">{displayCheckpointLabel(previewTarget.label)}</div>
               </div>
             </div>
-            <button type="button" onClick={onClose} aria-label="关闭检查点面板" className={iconButton}>
+            <button type="button" onClick={onClose} aria-label={msg("关闭检查点面板")} className={iconButton}>
               <IconX size={13} />
             </button>
           </div>
@@ -745,29 +749,29 @@ function CheckpointsPopover({
             {previewLoading ? (
               <div className="flex items-center justify-center gap-2 py-8 text-ui-sm text-muted">
                 <span className="spinner !h-3.5 !w-3.5" />
-                <span>正在计算恢复差异…</span>
+                <span>{msg("正在计算恢复差异…")}</span>
               </div>
             ) : previewError ? (
               <div className="rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
-                生成预览失败：{previewError}
+                {msg("生成预览失败：{error}", { error: previewError })}
               </div>
             ) : !preview || preview.allFiles.length === 0 ? (
               <div className="py-8 text-center text-ui-sm text-muted">
-                当前工作区与该检查点一致，无需恢复。
+                {msg("当前工作区与该检查点一致，无需恢复。")}
               </div>
             ) : (
               <div className="flex flex-col gap-3">
                 {/* Section 1: Later AI turns */}
                 <div>
                   <div className="mb-1 flex items-center justify-between text-ui-sm font-medium text-ink-strong">
-                    <span>后续 AI 修改的文件</span>
+                    <span>{msg("后续 AI 修改的文件")}</span>
                     <span className="text-ui-xs tabular-nums text-muted">
                       {preview.aiTurnFiles.length}
                     </span>
                   </div>
                   {preview.aiTurnFiles.length === 0 ? (
                     <div className="rounded-md bg-surface px-2.5 py-1.5 text-ui-xs text-subtle">
-                      无后续 AI 轮次修改
+                      {msg("无后续 AI 轮次修改")}
                     </div>
                   ) : (
                     <div className="flex flex-col rounded-[8px] bg-surface p-1">
@@ -779,7 +783,9 @@ function CheckpointsPopover({
                           trailing={
                             file.laterTurns.length > 0 ? (
                               <span className="shrink-0 text-ui-xs text-subtle">
-                                第 {file.laterTurns[file.laterTurns.length - 1].turnIndex + 1} 轮
+                                {msg("第 {turn} 轮", {
+                                  turn: file.laterTurns[file.laterTurns.length - 1].turnIndex + 1,
+                                })}
                               </span>
                             ) : null
                           }
@@ -794,7 +800,7 @@ function CheckpointsPopover({
                   <div className="mb-1 flex items-center justify-between text-ui-sm font-medium text-warn">
                     <span className="inline-flex items-center gap-1">
                       <IconAlertTriangle size={12} />
-                      <span>轮次外修改（可能为手动编辑）</span>
+                      <span>{msg("轮次外修改（可能为手动编辑）")}</span>
                     </span>
                     <span className="text-ui-xs tabular-nums">
                       {preview.outsideTurnFiles.length}
@@ -802,7 +808,7 @@ function CheckpointsPopover({
                   </div>
                   {preview.outsideTurnFiles.length === 0 ? (
                     <div className="rounded-md bg-surface px-2.5 py-1.5 text-ui-xs text-subtle">
-                      未检测到轮次外手动修改
+                      {msg("未检测到轮次外手动修改")}
                     </div>
                   ) : (
                     <div className="flex flex-col rounded-[8px] bg-warn-soft p-1">
@@ -822,9 +828,9 @@ function CheckpointsPopover({
                     <ReviewCheckbox
                       checked={onlyAiFiles}
                       onChange={() => setOnlyAiFiles((v) => !v)}
-                      label="仅恢复后续 AI 修改"
+                      label={msg("仅恢复后续 AI 修改")}
                     />
-                    <span>仅恢复后续 AI 修改（保留轮次外编辑）</span>
+                    <span>{msg("仅恢复后续 AI 修改（保留轮次外编辑）")}</span>
                   </label>
                 )}
               </div>
@@ -832,7 +838,7 @@ function CheckpointsPopover({
           </div>
 
           <div className="flex shrink-0 items-center justify-between gap-2 border-t border-line px-3 py-2">
-            <span className="truncate text-ui-xs text-subtle">恢复前将自动保存备份检查点</span>
+            <span className="truncate text-ui-xs text-subtle">{msg("恢复前将自动保存备份检查点")}</span>
             <div className="flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
@@ -843,7 +849,7 @@ function CheckpointsPopover({
                 }}
                 className="inline-flex h-7 items-center rounded-md px-2.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
               >
-                取消
+                {msg("取消")}
               </button>
               <button
                 type="button"
@@ -856,7 +862,7 @@ function CheckpointsPopover({
                 onClick={() => void handleConfirmRestore()}
                 className="inline-flex h-7 items-center gap-1 rounded-md bg-danger-soft px-2.5 text-ui-sm font-medium text-danger transition-opacity hover:opacity-85 disabled:opacity-50"
               >
-                {restoring ? "恢复中…" : "确认恢复"}
+                {restoring ? msg("恢复中…") : msg("确认恢复")}
               </button>
             </div>
           </div>
@@ -866,7 +872,7 @@ function CheckpointsPopover({
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3 py-2">
             <div className="flex items-center gap-1.5 text-ui font-medium text-ink-strong">
               <IconHistory size={13.5} className="text-muted" />
-              <span>会话检查点</span>
+              <span>{msg("会话检查点")}</span>
             </div>
             <div className="flex items-center gap-1">
               <button
@@ -876,9 +882,9 @@ function CheckpointsPopover({
                 className="inline-flex h-6 items-center gap-1 rounded-md px-2 text-ui-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
               >
                 <IconPlus size={12} />
-                <span>{creating ? "保存中…" : "新建检查点"}</span>
+                <span>{creating ? msg("保存中…") : msg("新建检查点")}</span>
               </button>
-              <button type="button" onClick={onClose} aria-label="关闭检查点面板" className={iconButton}>
+              <button type="button" onClick={onClose} aria-label={msg("关闭检查点面板")} className={iconButton}>
                 <IconX size={13} />
               </button>
             </div>
@@ -896,7 +902,7 @@ function CheckpointsPopover({
                   void handleCreate();
                 }
               }}
-              placeholder="可选名称，回车立即保存检查点…"
+              placeholder={msg("可选名称，回车立即保存检查点…")}
               className="h-7 w-full rounded-[8px] bg-surface px-2.5 text-ui-sm text-ink shadow-[inset_0_0_0_1px_var(--line-default)] placeholder:text-subtle focus:shadow-[inset_0_0_0_1px_var(--line-strong)] focus:outline-none"
             />
           </div>
@@ -904,7 +910,7 @@ function CheckpointsPopover({
           <div className="min-h-0 flex-1 overflow-y-auto p-1.5">
             {checkpoints.length === 0 ? (
               <div className="px-3 py-6 text-center text-ui-sm text-muted">
-                暂无检查点。每轮对话开始会自动记录，也可随时手动创建。
+                {msg("暂无检查点。每轮对话开始会自动记录，也可随时手动创建。")}
               </div>
             ) : (
               <div className="flex flex-col gap-px">
@@ -923,8 +929,8 @@ function CheckpointsPopover({
                           >
                             {badge.text}
                           </span>
-                          <span title={cp.label} className="min-w-0 truncate text-ui text-ink">
-                            {cp.label}
+                          <span title={displayCheckpointLabel(cp.label)} className="min-w-0 truncate text-ui text-ink">
+                            {displayCheckpointLabel(cp.label)}
                           </span>
                         </div>
                         <div className="mt-0.5 text-ui-xs tabular-nums text-subtle">
@@ -939,8 +945,8 @@ function CheckpointsPopover({
                             onClick={() =>
                               useReviewStore.getState().deleteCheckpoint(sessionKey, cp.id)
                             }
-                            title="删除检查点"
-                            aria-label={`删除 ${cp.label}`}
+                            title={msg("删除检查点")}
+                            aria-label={msg("删除 {label}", { label: displayCheckpointLabel(cp.label) })}
                             className="flex h-6 w-6 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-active hover:text-danger group-hover/cp:opacity-100 focus-visible:opacity-100"
                           >
                             <IconTrash size={11.5} />
@@ -951,7 +957,7 @@ function CheckpointsPopover({
                           onClick={() => void handleOpenPreview(cp)}
                           className="inline-flex h-6 items-center rounded-md px-2 text-ui-sm font-medium text-muted transition-colors hover:bg-active hover:text-ink-strong"
                         >
-                          恢复
+                          {msg("恢复")}
                         </button>
                       </div>
                     </div>
@@ -1027,9 +1033,9 @@ function FileChangeRow({
       setCopiedPath(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedPath(false), 1400);
-      useApp.getState().showToast(`已复制 ${targetPath}`, "info");
+      useApp.getState().showToast(msg("已复制 {path}", { path: targetPath }), "info");
     } catch {
-      useApp.getState().showToast("复制路径失败", "error");
+      useApp.getState().showToast(msg("复制路径失败"), "error");
     }
   };
 
@@ -1072,7 +1078,7 @@ function FileChangeRow({
           <ReviewCheckbox
             checked={checked}
             onChange={onToggleCheck}
-            label={`选择提交 ${file.path}`}
+            label={msg("选择提交 {path}", { path: file.path })}
           />
         )}
 
@@ -1121,10 +1127,10 @@ function FileChangeRow({
             )}
           </span>
           {hasStaged && (
-            <span className="shrink-0 rounded-[4px] bg-ok-soft px-1 text-ui-xs text-ok">已暂存</span>
+            <span className="shrink-0 rounded-[4px] bg-ok-soft px-1 text-ui-xs text-ok">{msg("已暂存")}</span>
           )}
           {isUpdated && (
-            <span className="shrink-0 rounded-[4px] bg-warn-soft px-1 text-ui-xs text-warn">已更新</span>
+            <span className="shrink-0 rounded-[4px] bg-warn-soft px-1 text-ui-xs text-warn">{msg("已更新")}</span>
           )}
         </button>
 
@@ -1138,14 +1144,17 @@ function FileChangeRow({
             onDoubleClick={(e) => e.stopPropagation()}
             title={
               latestTurn.promptPreview
-                ? `第 ${latestTurn.turnIndex + 1} 轮：${latestTurn.promptPreview}（点击跳回对话）`
-                : `跳回第 ${latestTurn.turnIndex + 1} 轮`
+                ? msg("第 {turn} 轮：{preview}（点击跳回对话）", {
+                    turn: latestTurn.turnIndex + 1,
+                    preview: latestTurn.promptPreview,
+                  })
+                : msg("跳回第 {turn} 轮", { turn: latestTurn.turnIndex + 1 })
             }
             className={`h-5 shrink-0 items-center rounded px-1 text-ui-xs text-subtle transition-colors hover:bg-active hover:text-ink group-hover/frow:hidden group-focus-within/frow:hidden ${
               expanded ? "hidden" : "inline-flex"
             }`}
           >
-            第 {latestTurn.turnIndex + 1} 轮快照
+            {msg("第 {turn} 轮快照", { turn: latestTurn.turnIndex + 1 })}
           </button>
         )}
 
@@ -1163,8 +1172,8 @@ function FileChangeRow({
                 e.stopPropagation();
                 onJumpToFile();
               }}
-              title="跳转到源文件"
-              aria-label={`跳转到 ${formatted.fileName}`}
+              title={msg("跳转到源文件")}
+              aria-label={msg("跳转到 {name}", { name: formatted.fileName })}
               className={quickAction}
             >
               <IconJumpToSource size={12} />
@@ -1176,8 +1185,8 @@ function FileChangeRow({
               e.stopPropagation();
               void handleCopyPath();
             }}
-            title={copiedPath ? "已复制路径" : "复制文件路径"}
-            aria-label={`复制 ${formatted.fileName} 路径`}
+            title={copiedPath ? msg("已复制路径") : msg("复制文件路径")}
+            aria-label={msg("复制 {name} 路径", { name: formatted.fileName })}
             className={quickAction}
           >
             {copiedPath ? <IconCheck size={12} className="text-ok" /> : <IconCopy size={11.5} />}
@@ -1189,8 +1198,8 @@ function FileChangeRow({
                 e.stopPropagation();
                 onOpenDiff();
               }}
-              title="独立查看完整 Diff"
-              aria-label={`独立查看 ${formatted.fileName} Diff`}
+              title={msg("独立查看完整 Diff")}
+              aria-label={msg("独立查看 {name} Diff", { name: formatted.fileName })}
               className={quickAction}
             >
               <IconMaximize size={11.5} />
@@ -1214,6 +1223,7 @@ function FileChangeRow({
 }
 
 export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }: ReviewPaneProps) {
+  const language = useUiLanguage();
   const unavailableReason = useApp(claudeUnavailableReason);
   const reviewListWidth = useApp((s) => s.workspace.reviewListWidth);
   const reviewViewMode = useApp((s) => s.settings.reviewViewMode);
@@ -1240,7 +1250,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const readEntriesMap = useReviewStore((s) => s.readProgressBySession[sessionKey]);
   const allCheckpoints = useMemo(
     () => listSessionCheckpoints(explicitCheckpoints, sessionTurns),
-    [explicitCheckpoints, sessionTurns],
+    [explicitCheckpoints, sessionTurns, language],
   );
 
   // Unified scope state (顺位 7 + 顺位 11 + 顺位 1):
@@ -1933,9 +1943,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   }, [isHistoricalTurn, sessionTurns, rawRepoGroups]);
 
   const filterEmptyMessage = activeTurn
-    ? `第 ${activeTurn.turnIndex + 1} 轮快照无文件改动`
+    ? msg("第 {turn} 轮快照无文件改动", { turn: activeTurn.turnIndex + 1 })
     : isSessionLedgerView
-      ? "本会话暂无匹配的文件改动"
+      ? msg("本会话暂无匹配的文件改动")
       : undefined;
 
   const selectedTarget = useMemo<{
@@ -2178,9 +2188,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     try {
       const res = await bridge.gitSync(tab.cwd, repo.relPath, "pull");
       if (res.ok) {
-        showToast(res.output || "拉取成功", "info");
+        showToast(res.output || msg("拉取成功"), "info");
       } else {
-        showToast(res.output || "拉取失败", "error");
+        showToast(res.output || msg("拉取失败"), "error");
       }
     } catch (err) {
       showToast(formatError(err), "error");
@@ -2274,10 +2284,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const showUpstreamAlias = Boolean(
       repo.upstream && upstreamBranch && upstreamBranch !== repo.branch,
     );
-    const branchTitle =
-      `分支 ${branchLabel}` +
-      (repo.upstream ? ` · 上游 ${repo.upstream}` : "") +
-      (repo.ahead > 0 || repo.behind > 0 ? ` · ↑${repo.ahead} ↓${repo.behind}` : "");
+    const branchTitleParts = [msg("分支 {branch}", { branch: branchLabel })];
+    if (repo.upstream) branchTitleParts.push(msg("上游 {upstream}", { upstream: repo.upstream }));
+    if (repo.ahead > 0 || repo.behind > 0) branchTitleParts.push(`↑${repo.ahead} ↓${repo.behind}`);
+    const branchTitle = branchTitleParts.join(" · ");
 
     const chips = !isTreeDiffView && merging(repo) ? (
       <span
@@ -2285,14 +2295,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           conflicts(repo).length > 0 ? "bg-warn-soft text-warn" : "bg-ok-soft text-ok"
         }`}
       >
-        {conflicts(repo).length > 0 ? "合并中" : "待提交"}
+        {conflicts(repo).length > 0 ? msg("合并中") : msg("待提交")}
       </span>
     ) : allFiles.length > 0 ? (
       <span className="shrink-0 rounded-full bg-blue-soft px-1.5 py-px font-mono text-ui-xs font-medium leading-[1.3] tabular-nums text-blue">
         {allFiles.length}
       </span>
     ) : (
-      <span className="shrink-0 font-mono text-ui-xs text-subtle">clean</span>
+      <span className="shrink-0 font-mono text-ui-xs text-subtle">{msg("干净")}</span>
     );
 
     const branchDisabled = merging(repo) || isRepoBusy;
@@ -2308,7 +2318,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 toggleRepoCollapse(repo.relPath);
               }}
               aria-expanded={!isCollapsed}
-              aria-label={`${isCollapsed ? "展开" : "折叠"} ${repo.name}`}
+              aria-label={isCollapsed ? msg("展开 {name}", { name: repo.name }) : msg("折叠 {name}", { name: repo.name })}
               title={repo.name}
               className="-mx-1 flex w-[calc(100%+8px)] items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-hover"
             >
@@ -2336,10 +2346,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               }
               title={
                 merging(repo)
-                  ? `${branchTitle} · 合并进行中，暂不能切换分支`
+                  ? msg("{branchTitle} · 合并进行中，暂不能切换分支", { branchTitle })
                   : branchTitle
               }
-              aria-label={`${repo.name} 分支 ${branchLabel}，点击管理分支`}
+              aria-label={msg("{name} 分支 {branch}，点击管理分支", {
+                name: repo.name,
+                branch: branchLabel,
+              })}
               className={`mt-0.5 flex max-w-full items-center gap-1 rounded-md px-1 py-0.5 text-left font-mono text-ui-xs text-muted transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-50 ${
                 collapsible ? "ml-[22px]" : ""
               }`}
@@ -2376,9 +2389,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 aria-busy={isPullingRepo}
                 onClick={() => repo.upstream ? void runSync(repo) : setGitDialog({ kind: "pull", repo })}
                 title={repo.upstream
-                  ? `拉取 ${repo.upstream}（优先快进，分叉时合并并自动暂存本地修改）`
-                  : "选择远程分支拉取到当前分支，不设置上游"}
-                aria-label={`拉取 ${repo.name}`}
+                  ? msg("拉取 {upstream}（优先快进，分叉时合并并自动暂存本地修改）", {
+                      upstream: repo.upstream,
+                    })
+                  : msg("选择远程分支拉取到当前分支，不设置上游")}
+                aria-label={msg("拉取 {name}", { name: repo.name })}
                 className={syncButtonClass}
               >
                 {isPullingRepo ? (
@@ -2386,7 +2401,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 ) : (
                   <IconCloudDownload size={12.5} />
                 )}
-                <span className="@max-[340px]:hidden">拉取</span>
+                <span className="@max-[340px]:hidden">{msg("拉取")}</span>
                 {repo.behind > 0 && (
                   <span className="font-mono text-ui-xs tabular-nums text-warn">↓{repo.behind}</span>
                 )}
@@ -2396,12 +2411,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               type="button"
               disabled={isRepoBusy || repo.detached}
               onClick={() => setGitDialog({ kind: "push", repo })}
-              title={repo.detached ? "HEAD 处于分离状态，无法推送" : "推送到远程分支"}
-              aria-label={`${repo.upstream ? "推送" : "发布"} ${repo.name}`}
+              title={repo.detached ? msg("HEAD 处于分离状态，无法推送") : msg("推送到远程分支")}
+              aria-label={repo.upstream ? msg("推送 {name}", { name: repo.name }) : msg("发布 {name}", { name: repo.name })}
               className={syncButtonClass}
             >
               <IconCloudUpload size={12.5} />
-              <span className="@max-[340px]:hidden">{repo.upstream ? "推送" : "发布"}</span>
+              <span className="@max-[340px]:hidden">{repo.upstream ? msg("推送") : msg("发布")}</span>
               {repo.ahead > 0 && (
                 <span className="font-mono text-ui-xs tabular-nums text-ok">↑{repo.ahead}</span>
               )}
@@ -2453,13 +2468,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                     setCommitTargetRepo(repo.relPath);
                     toggleRepoFilesChecked(repo.relPath, trackedVisible);
                   }}
-                  label={`全选 ${repo.name} 变更文件`}
+                  label={msg("全选 {name} 变更文件", { name: repo.name })}
                 />
               )}
               <span className="text-ui-xs font-medium tabular-nums text-muted">
                 {readOnly
-                  ? `变更文件 (${trackedAll.length})`
-                  : `变更文件（已选 ${checkedTrackedCount}/${trackedAll.length}）`}
+                  ? msg("变更文件 ({count})", { count: trackedAll.length })
+                  : msg("变更文件（已选 {checked}/{total}）", {
+                      checked: checkedTrackedCount,
+                      total: trackedAll.length,
+                    })}
               </span>
             </div>
             {renderFileRows(repo, trackedVisible)}
@@ -2477,7 +2495,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                     setCommitTargetRepo(repo.relPath);
                     toggleRepoFilesChecked(repo.relPath, untrackedVisible);
                   }}
-                  label={`全选 ${repo.name} 未进行版本管理的文件`}
+                  label={msg("全选 {name} 未进行版本管理的文件", { name: repo.name })}
                 />
               )}
               <button
@@ -2493,10 +2511,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   }`}
                 />
                 <span className="truncate text-ui font-medium text-ink-strong">
-                  未进行版本管理的文件
+                  {msg("未进行版本管理的文件")}
                 </span>
                 <span className="shrink-0 text-ui-sm tabular-nums text-muted">
-                  {untrackedVisible.length} 个文件
+                  {msg("{count} 个文件", { count: untrackedVisible.length })}
                 </span>
               </button>
             </div>
@@ -2582,23 +2600,25 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       !isGeneratingRepo && (isRepoBusy || checkedCount === 0 || !canLaunch);
     const generateTitle = genTask
       ? genRetrying
-        ? `模型服务响应慢，CLI 正在自动重试（已重试 ${genTask.retries} 次）· 点击取消`
-        : "正在生成提交信息 · 点击取消"
+        ? msg("模型服务响应慢，CLI 正在自动重试（已重试 {retries} 次）· 点击取消", {
+            retries: genTask.retries,
+          })
+        : msg("正在生成提交信息 · 点击取消")
       : isRepoBusy
-        ? "正在提交或同步，请稍候"
+        ? msg("正在提交或同步，请稍候")
         : checkedCount === 0
-          ? "请先勾选至少一个变更文件"
+          ? msg("请先勾选至少一个变更文件")
           : !canLaunch
             ? unavailableReason
-            : "AI 生成提交信息（使用临时后台会话根据已选变更生成）";
+            : msg("AI 生成提交信息（使用临时后台会话根据已选变更生成）");
     const textareaRows = Math.min(5, Math.max(2, commitMsg.split("\n").length));
     const placeholder = isGeneratingRepo
       ? genRetrying
-        ? `正在生成提交信息…（重试 ${genTask.retries}）`
-        : "正在生成提交信息…"
+        ? msg("正在生成提交信息…（重试 {retries}）", { retries: genTask.retries })
+        : msg("正在生成提交信息…")
       : snapshot && snapshot.repos.length > 1
-        ? `提交到 ${repo.name}…`
-        : "输入提交信息…";
+        ? msg("提交到 {name}…", { name: repo.name })
+        : msg("输入提交信息…");
 
     return (
       <div className="shrink-0 border-t border-line bg-canvas px-3 py-2.5">
@@ -2607,7 +2627,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         {dirtyRepoGroups.length > 1 && (
           <div
             role="tablist"
-            aria-label="提交目标仓库"
+            aria-label={msg("提交目标仓库")}
             className="-mx-0.5 mb-2 flex items-center gap-1 overflow-x-auto px-0.5 [scrollbar-width:none]"
           >
             {dirtyRepoGroups.map((group) => {
@@ -2623,7 +2643,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   role="tab"
                   aria-selected={active}
                   onClick={() => setCommitTargetRepo(group.repo.relPath)}
-                  title={`提交到 ${group.repo.name}（${group.repo.branch}）`}
+                  title={msg("提交到 {name}（{branch}）", {
+                    name: group.repo.name,
+                    branch: group.repo.branch,
+                  })}
                   className={`inline-flex h-6 max-w-[180px] shrink-0 items-center gap-1.5 rounded-md px-2 text-ui-sm transition-colors ${
                     active
                       ? "bg-active font-medium text-ink-strong"
@@ -2663,7 +2686,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 void runCommit(repo, checkedPaths);
               }
             }}
-            aria-label={`${repo.name} 提交信息`}
+            aria-label={msg("{name} 提交信息", { name: repo.name })}
             placeholder={placeholder}
             className={`block w-full resize-none bg-transparent px-2.5 py-2 text-ui text-ink placeholder:text-subtle focus:outline-none ${
               tab.harness === "claude" ? "pr-9" : ""
@@ -2676,14 +2699,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               onClick={() => {
                 if (isGeneratingRepo) {
                   cancelCommitGeneration(tab.id, repo.relPath);
-                  showToast("已取消生成提交信息", "info");
+                  showToast(msg("已取消生成提交信息"), "info");
                 } else {
                   handleGenerateCommitMessage(repo, checkedFiles);
                 }
               }}
               title={generateTitle}
               aria-label={
-                isGeneratingRepo ? `取消生成 ${repo.name} 提交信息` : `AI 生成 ${repo.name} 提交信息`
+                isGeneratingRepo
+                  ? msg("取消生成 {name} 提交信息", { name: repo.name })
+                  : msg("AI 生成 {name} 提交信息", { name: repo.name })
               }
               className={`group/gen absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-md transition-colors disabled:opacity-40 ${
                 isGeneratingRepo
@@ -2706,7 +2731,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className="inline-flex min-w-0 items-center gap-1.5 text-ui-sm text-muted">
             <span className="truncate tabular-nums">
-              已选 {checkedCount}/{allFiles.length}
+              {msg("已选 {checked}/{total}", { checked: checkedCount, total: allFiles.length })}
             </span>
             <KbdChip className="hidden @[300px]:inline-flex">⌘↩</KbdChip>
           </span>
@@ -2714,7 +2739,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <button
               type="button"
               disabled={commitDisabled || repo.detached}
-              title={repo.detached ? "HEAD 处于分离状态，无法推送" : undefined}
+              title={repo.detached ? msg("HEAD 处于分离状态，无法推送") : undefined}
               onClick={() =>
                 setGitDialog({
                   kind: "push",
@@ -2724,7 +2749,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               }
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-default bg-surface-2 px-2.5 text-ui-sm font-medium text-ink-strong transition-colors hover:bg-hover disabled:opacity-50"
             >
-              <span>提交并推送</span>
+              <span>{msg("提交并推送")}</span>
             </button>
             <button
               type="button"
@@ -2736,7 +2761,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               {isCommittingRepo && (
                 <span className="spinner !h-2.5 !w-2.5 !border-accent-ink !border-t-transparent" aria-hidden="true" />
               )}
-              <span className="tabular-nums">提交 ({checkedCount})</span>
+              <span className="tabular-nums">{msg("提交 ({count})", { count: checkedCount })}</span>
             </button>
           </div>
         </div>
@@ -2755,7 +2780,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         <div
           role="separator"
           aria-orientation="vertical"
-          aria-label="调整文件列表宽度"
+          aria-label={msg("调整文件列表宽度")}
           onMouseDown={(event) => startColumnDrag(event, {
             startWidth: listWidth,
             direction: 1,
@@ -2795,15 +2820,15 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   closeSearch();
                 }
               }}
-              placeholder="过滤文件 / 路径 / 仓库…"
-              aria-label="过滤变更文件"
+              placeholder={msg("过滤文件 / 路径 / 仓库…")}
+              aria-label={msg("过滤变更文件")}
               className="h-7 w-full rounded-[8px] bg-surface pl-7 pr-6 text-ui-sm text-ink shadow-[inset_0_0_0_1px_var(--line-default)] placeholder:text-subtle focus:shadow-[inset_0_0_0_1px_var(--line-strong)] focus:outline-none"
             />
             {searchQuery && (
               <button
                 type="button"
                 onClick={() => setSearchQuery("")}
-                aria-label="清空搜索"
+                aria-label={msg("清空搜索")}
                 className="absolute right-1.5 top-1/2 flex h-4 w-4 -translate-y-1/2 items-center justify-center rounded text-subtle hover:text-ink"
               >
                 <IconX size={11} />
@@ -2816,14 +2841,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               type="button"
               onClick={() => setOnlyChangedRepos((v) => !v)}
               aria-pressed={onlyChangedRepos}
-              title="仅显示有变更的仓库"
+              title={msg("仅显示有变更的仓库")}
               className={`h-7 shrink-0 rounded-md px-2 text-ui-xs font-medium transition-colors ${
                 onlyChangedRepos
                   ? "bg-active text-ink-strong"
                   : "text-muted hover:bg-hover hover:text-ink"
               }`}
             >
-              仅变更
+              {msg("仅变更")}
             </button>
           )}
         </div>
@@ -2837,17 +2862,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         {!tab.cwd ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
             <IconGitBranch size={20} className="text-subtle" />
-            <span className="text-ui text-muted">请先选择工作区文件夹</span>
+            <span className="text-ui text-muted">{msg("请先选择工作区文件夹")}</span>
           </div>
         ) : snapshotError && !isTreeDiffView ? (
           <div className="m-1 flex items-start gap-2 rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
             <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">扫描仓库失败：{snapshotError}</span>
+            <span className="min-w-0 break-words">{msg("扫描仓库失败：{error}", { error: snapshotError })}</span>
           </div>
         ) : !snapshot && !isTreeDiffView ? (
           <div className="flex h-32 items-center justify-center gap-2 text-ui-sm text-muted">
             <span className="spinner !h-3.5 !w-3.5" />
-            <span>正在扫描工作区仓库…</span>
+            <span>{msg("正在扫描工作区仓库…")}</span>
           </div>
         ) : repoEntries.length === 0 ? (
           <div className="flex h-44 flex-col items-center justify-center gap-2 px-4 text-center text-ui-sm text-muted">
@@ -2855,8 +2880,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <span>
               {filterEmptyMessage ??
                 (snapshot && snapshot.repos.length === 0
-                  ? "当前目录及子目录中未检测到 Git 仓库。"
-                  : "没有匹配的仓库或文件变更。")}
+                  ? msg("当前目录及子目录中未检测到 Git 仓库。")
+                  : msg("没有匹配的仓库或文件变更。"))}
             </span>
 
           </div>
@@ -2905,8 +2930,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                     <div className="flex flex-col items-center justify-center gap-1.5 border-t border-line/60 px-4 py-12 text-center text-ui-sm text-muted">
                       <span>
                         {allFiles.length === 0
-                          ? "工作区干净，暂无未提交改动"
-                          : "没有匹配的变更文件"}
+                          ? msg("工作区干净，暂无未提交改动")
+                          : msg("没有匹配的变更文件")}
                       </span>
                     </div>
                   )}
@@ -2959,22 +2984,25 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   aria-expanded={sessionTurns.length > 1 ? turnMenuOpen : undefined}
                   title={
                     activeTurn.promptPreview
-                      ? `第 ${activeTurn.turnIndex + 1} 轮：${activeTurn.promptPreview}`
-                      : `第 ${activeTurn.turnIndex + 1} 轮快照`
+                      ? msg("第 {turn} 轮：{preview}", {
+                          turn: activeTurn.turnIndex + 1,
+                          preview: activeTurn.promptPreview,
+                        })
+                      : msg("第 {turn} 轮快照", { turn: activeTurn.turnIndex + 1 })
                   }
                   className={`inline-flex items-center gap-1 ${
                     sessionTurns.length > 1 ? "cursor-pointer hover:opacity-85" : "cursor-default"
                   }`}
                 >
                   <IconHistory size={12} className="shrink-0" />
-                  <span className="whitespace-nowrap">第 {activeTurn.turnIndex + 1} 轮快照</span>
+                  <span className="whitespace-nowrap">{msg("第 {turn} 轮快照", { turn: activeTurn.turnIndex + 1 })}</span>
                   {sessionTurns.length > 1 && <IconChevronDown size={11} className="opacity-75" />}
                 </button>
                 <button
                   type="button"
                   onClick={handleExitHistoricalTurn}
-                  title="退出单轮视图，返回实时改动"
-                  aria-label="退出单轮视图"
+                  title={msg("退出单轮视图，返回实时改动")}
+                  aria-label={msg("退出单轮视图")}
                   className="ml-0.5 flex h-5 w-5 items-center justify-center rounded-[6px] transition-colors hover:bg-blue-soft"
                 >
                   <IconX size={11} />
@@ -2984,12 +3012,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               {turnMenuOpen && sessionTurns.length > 1 && (
                 <div
                   role="menu"
-                  aria-label="选择历史轮次"
+                  aria-label={msg("选择历史轮次")}
                   className="popover-panel absolute left-0 top-8 z-30 flex max-h-[300px] w-[280px] flex-col overflow-hidden"
                 >
                   <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-2.5 py-1.5">
                     <span className="min-w-0 truncate text-ui-xs text-muted">
-                      {activeTurn.promptPreview || `第 ${activeTurn.turnIndex + 1} 轮快照`}
+                      {activeTurn.promptPreview || msg("第 {turn} 轮快照", { turn: activeTurn.turnIndex + 1 })}
                     </span>
                     <div className="flex shrink-0 items-center gap-0.5">
                       <button
@@ -3003,8 +3031,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                             setInlineExpanded({});
                           }
                         }}
-                        title="上一轮"
-                        aria-label="上一轮"
+                        title={msg("上一轮")}
+                        aria-label={msg("上一轮")}
                         className="flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
                       >
                         ‹
@@ -3020,8 +3048,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                             setInlineExpanded({});
                           }
                         }}
-                        title="下一轮"
-                        aria-label="下一轮"
+                        title={msg("下一轮")}
+                        aria-label={msg("下一轮")}
                         className="flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40"
                       >
                         ›
@@ -3046,9 +3074,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                             isCurrent ? "bg-active font-medium text-ink-strong" : "text-ink hover:bg-hover"
                           }`}
                         >
-                          <span className="shrink-0 whitespace-nowrap">第 {turn.turnIndex + 1} 轮</span>
+                          <span className="shrink-0 whitespace-nowrap">{msg("第 {turn} 轮", { turn: turn.turnIndex + 1 })}</span>
                           <span className="min-w-0 flex-1 truncate text-muted">
-                            {turn.promptPreview || `${turn.files.length} 个文件`}
+                            {turn.promptPreview || msg("{count} 个文件", { count: turn.files.length })}
                           </span>
                           <span className="shrink-0 text-ui-xs tabular-nums text-subtle">
                             {turn.files.length}
@@ -3064,14 +3092,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
           {showSessionEdits && editGroupId && (
             <span className="shrink-0 rounded-[8px] bg-blue-soft px-2 py-1 text-ui-sm font-medium text-blue">
-              本轮编辑
+              {msg("本轮编辑")}
             </span>
           )}
 
           {/* Scope segmented control: [本会话 N | 全部 M] */}
           <div
             role="tablist"
-            aria-label="审查范围切换"
+            aria-label={msg("审查范围切换")}
             className="seg-track inline-flex h-7 shrink-0 items-center p-0.5"
           >
             <button
@@ -3079,10 +3107,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               role="tab"
               aria-selected={isSessionTabSelected}
               onClick={() => handleSelectLiveScope("session")}
-              title="查看本会话修改过的文件（含命令与子智能体改动）"
+              title={msg("查看本会话修改过的文件（含命令与子智能体改动）")}
               className={segTabClass(isSessionTabSelected)}
             >
-              <span className="whitespace-nowrap">本会话</span>
+              <span className="whitespace-nowrap">{msg("本会话")}</span>
               {sessionScopeCount > 0 && (
                 <span
                   className="text-ui-xs tabular-nums text-muted"
@@ -3096,10 +3124,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               role="tab"
               aria-selected={!isHistoricalTurn && liveScope === "all"}
               onClick={() => handleSelectLiveScope("all")}
-              title="查看当前工作区全部未提交 Git 改动"
+              title={msg("查看当前工作区全部未提交 Git 改动")}
               className={segTabClass(!isHistoricalTurn && liveScope === "all")}
             >
-              <span className="whitespace-nowrap">全部</span>
+              <span className="whitespace-nowrap">{msg("全部")}</span>
               {allScopeCount > 0 && (
                 <span
                   className="text-ui-xs tabular-nums text-muted"
@@ -3116,12 +3144,15 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               className="hidden shrink-0 items-center gap-1 whitespace-nowrap text-ui-xs tabular-nums text-subtle @[360px]:inline-flex"
               title={
                 readSummary.updatedCount > 0
-                  ? `${readSummary.updatedCount} 个已读文件有新改动`
-                  : "文件已读进度"
+                  ? msg("{count} 个已读文件有新改动", { count: readSummary.updatedCount })
+                  : msg("文件已读进度")
               }
             >
               <span>
-                已读 {readSummary.readCount}/{readSummary.totalCount}
+                {msg("已读 {read}/{total}", {
+                  read: readSummary.readCount,
+                  total: readSummary.totalCount,
+                })}
               </span>
               {readSummary.updatedCount > 0 && (
                 <span className="h-1.5 w-1.5 rounded-full bg-warn" aria-hidden="true" />
@@ -3136,8 +3167,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               type="button"
               disabled={Boolean(busyRepo)}
               onClick={() => setGitDialog({ kind: "create" })}
-              title="新建分支"
-              aria-label="新建分支"
+              title={msg("新建分支")}
+              aria-label={msg("新建分支")}
               className={iconButtonClass(false)}
             >
               <IconGitBranchPlus size={15} />
@@ -3151,8 +3182,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 else setSearchOpen(true);
               }}
               aria-pressed={searchOpen || Boolean(searchQuery) || onlyChangedRepos}
-              title="过滤文件"
-              aria-label="过滤文件"
+              title={msg("过滤文件")}
+              aria-label={msg("过滤文件")}
               className={iconButtonClass(searchOpen || Boolean(searchQuery) || onlyChangedRepos)}
             >
               <IconSearch size={13} />
@@ -3160,13 +3191,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           )}
 
           {!showSessionEdits && (
-            <div className="inline-flex items-center gap-0.5" role="group" aria-label="视图模式">
+            <div className="inline-flex items-center gap-0.5" role="group" aria-label={msg("视图模式")}>
               <button
                 type="button"
                 aria-pressed={reviewViewMode === "repo"}
                 onClick={() => updateSettings({ reviewViewMode: "repo" })}
-                title="仓库视图"
-                aria-label="仓库视图"
+                title={msg("仓库视图")}
+                aria-label={msg("仓库视图")}
                 className={iconButtonClass(reviewViewMode === "repo")}
               >
                 <IconFolderTree size={13.5} />
@@ -3175,8 +3206,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 type="button"
                 aria-pressed={reviewViewMode === "files"}
                 onClick={() => updateSettings({ reviewViewMode: "files" })}
-                title="简洁文件视图"
-                aria-label="简洁文件视图"
+                title={msg("简洁文件视图")}
+                aria-label={msg("简洁文件视图")}
                 className={iconButtonClass(reviewViewMode === "files")}
               >
                 <IconList size={13.5} />
@@ -3188,8 +3219,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             type="button"
             onClick={() => setCheckpointsOpen((v) => !v)}
             aria-expanded={checkpointsOpen}
-            title="会话检查点与恢复"
-            aria-label="会话检查点"
+            title={msg("会话检查点与恢复")}
+            aria-label={msg("会话检查点")}
             className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 transition-colors hover:bg-hover hover:text-ink ${
               checkpointsOpen ? "bg-active text-ink" : "text-muted"
             }`}
@@ -3204,8 +3235,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             type="button"
             disabled={refreshing || !tab.cwd}
             onClick={refreshGit}
-            title="刷新状态"
-            aria-label="刷新状态"
+            title={msg("刷新状态")}
+            aria-label={msg("刷新状态")}
             className={iconButtonClass()}
           >
             <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />

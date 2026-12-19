@@ -1,0 +1,89 @@
+import { useApp } from "../app-store";
+import { msg } from "../locale";
+import { IconPlus, IconSearch, IconSettings, IconSidebar } from "./Icons";
+import { shortcutLabel } from "./shortcuts";
+import { startPrimaryNewChat } from "./sidebar-new-chat";
+import { TaskEntry, UsageEntry } from "./TaskEntry";
+
+const railButton =
+  "flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] text-muted transition-colors hover:bg-hover hover:text-ink";
+
+export function expandAndFocusSessionSearch(): void {
+  const state = useApp.getState();
+  if (state.workspace.sidebarCollapsed) state.toggleSidebarCollapsed();
+  requestAnimationFrame(() => {
+    const input = document.querySelector<HTMLInputElement>("[data-session-search]");
+    if (input) {
+      input.focus();
+      return;
+    }
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLInputElement>("[data-session-search]")?.focus();
+    });
+  });
+}
+
+export function SidebarRail() {
+  const shortcuts = useApp((state) => state.settings.shortcuts);
+  const { toggleSidebarCollapsed, setSettingsOpen } = useApp.getState();
+
+  return (
+    <aside className="workspace-sidebar-rail relative flex h-full w-[72px] shrink-0 flex-col items-center bg-transparent">
+      {/* macOS traffic-light clearance & top drag area */}
+      <div data-tauri-drag-region className="h-12 w-full shrink-0" />
+
+      <div className="flex flex-col items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => toggleSidebarCollapsed()}
+          title={msg("展开侧边栏 ({shortcut})", { shortcut: shortcutLabel("sidebar", shortcuts) })}
+          aria-label={msg("展开侧边栏")}
+          className={railButton}
+        >
+          <IconSidebar size={18} />
+        </button>
+
+        <div className="my-1 h-px w-6 shrink-0 bg-line" aria-hidden="true" />
+
+        <button
+          type="button"
+          onClick={() => void startPrimaryNewChat()}
+          title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
+          aria-label={msg("新建会话")}
+          className={railButton}
+        >
+          <IconPlus size={18} />
+        </button>
+
+        <button
+          type="button"
+          onClick={expandAndFocusSessionSearch}
+          title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
+          aria-label={msg("搜索")}
+          className={railButton}
+        >
+          <IconSearch size={18} />
+        </button>
+
+        <TaskEntry rail />
+        <UsageEntry rail />
+      </div>
+
+      {/* Middle window drag spacer */}
+      <div data-tauri-drag-region className="min-h-4 w-full flex-1" />
+
+      {/* Bottom settings trigger */}
+      <div className="flex shrink-0 flex-col items-center pb-3 pt-1">
+        <button
+          type="button"
+          onClick={() => setSettingsOpen(true)}
+          title={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
+          aria-label={msg("设置")}
+          className={railButton}
+        >
+          <IconSettings size={18} />
+        </button>
+      </div>
+    </aside>
+  );
+}

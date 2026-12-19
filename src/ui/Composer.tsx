@@ -16,7 +16,7 @@ import {
   type SkillItem,
   type UiMode,
 } from "../bridge";
-import { t } from "../locale";
+import { msg, useUiLanguage } from "../locale";
 import { rejectsImages, acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import {
   ACP_TURBO_MODE,
@@ -96,11 +96,6 @@ import {
   permissionModeTone,
 } from "./PermissionModeIcon";
 import { PILL_TRIGGER_CLASS, PillMenu, type PillOption } from "./PillMenu";
-
-const MODE_OPTIONS: PillOption[] = PERMISSION_MODE_META.map((item) => ({
-  ...item,
-  icon: <PermissionModeIcon mode={item.value} size={16} />,
-}));
 
 const ACP_PERMISSION_MODES: Record<string, UiMode> = {
   default: "default",
@@ -519,7 +514,7 @@ function QueuedPromptsDock({
 
   if (queuedPrompts.length === 0 && injectedPrompts.length === 0) return null;
 
-  const helperText = running ? "当前回复完成后自动发送" : "点击 → 立即发送";
+  const helperText = running ? msg("当前回复完成后自动发送") : msg("点击 → 立即发送");
 
   return (
     <div className="overflow-hidden rounded-[16px] border border-line bg-surface-2">
@@ -531,14 +526,16 @@ function QueuedPromptsDock({
         >
           {injectedPrompts.map((prompt, idx) => {
             const imgs = injectedImages?.[idx] ?? [];
-            const summary = imgs.length > 0 ? (prompt ? `[${imgs.length} 张图片] ${prompt}` : `[${imgs.length} 张图片]`) : prompt;
+            const summary = imgs.length > 0
+              ? (prompt ? msg("[{count} 张图片] {prompt}", { count: imgs.length, prompt }) : msg("[{count} 张图片]", { count: imgs.length }))
+              : prompt;
             return (
               <div
                 key={`injected-${idx}-${prompt.slice(0, 24)}`}
                 className="flex items-center gap-2 px-3.5 py-2 text-ui-sm"
               >
                 <span className="spinner !h-3 !w-3 shrink-0" aria-hidden="true" />
-                <span className="shrink-0 font-medium text-muted">已发送，等待当前步骤生效：</span>
+                <span className="shrink-0 font-medium text-muted">{msg("已发送，等待当前步骤生效：")}</span>
                 <span className="min-w-0 flex-1 truncate text-ink" title={summary}>
                   {summary}
                 </span>
@@ -554,15 +551,15 @@ function QueuedPromptsDock({
             type="button"
             onClick={() => setCollapsed((prev) => !prev)}
             aria-expanded={!collapsed}
-            aria-label={collapsed ? "展开排队消息" : "收起排队消息"}
-            title={collapsed ? "展开排队消息" : "收起排队消息"}
+            aria-label={collapsed ? msg("展开排队消息") : msg("收起排队消息")}
+            title={collapsed ? msg("展开排队消息") : msg("收起排队消息")}
             className={`group flex w-full items-center justify-between gap-2 px-3.5 text-left transition-colors ${
               collapsed ? "py-2.5" : "pb-1.5 pt-2.5"
             }`}
           >
             <div className="flex min-w-0 items-center gap-2">
               <span className="shrink-0 text-ui font-medium leading-none text-ink">
-                排队消息
+                {msg("排队消息")}
               </span>
               <span className="inline-flex h-[18px] min-w-[18px] shrink-0 items-center justify-center rounded-full bg-active/80 px-1.5 text-code-sm font-medium leading-none text-ink/75">
                 {queuedPrompts.length}
@@ -616,8 +613,8 @@ function QueuedPromptsDock({
                             <button
                               type="button"
                               onClick={commitEdit}
-                              title="保存 (Enter)"
-                              aria-label="保存"
+                              title={msg("保存 (Enter)")}
+                              aria-label={msg("保存")}
                               className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                             >
                               <IconCheck size={14} />
@@ -625,8 +622,8 @@ function QueuedPromptsDock({
                             <button
                               type="button"
                               onClick={cancelEdit}
-                              title="取消 (Esc)"
-                              aria-label="取消"
+                              title={msg("取消 (Esc)")}
+                              aria-label={msg("取消")}
                               className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                             >
                               <IconX size={14} />
@@ -637,17 +634,17 @@ function QueuedPromptsDock({
                         <>
                           <div
                             className="line-clamp-3 min-w-0 flex-1 py-[2px] whitespace-pre-wrap break-words text-[13.5px] leading-[22px] text-ink select-text"
-                            title={prompt || (imgs.length > 0 ? `[${imgs.length} 张图片]` : "")}
+                            title={prompt || (imgs.length > 0 ? msg("[{count} 张图片]", { count: imgs.length }) : "")}
                           >
-                            {prompt || (imgs.length > 0 ? `[${imgs.length} 张图片]` : "")}
+                            {prompt || (imgs.length > 0 ? msg("[{count} 张图片]", { count: imgs.length }) : "")}
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
                               disabled={!canLaunch}
                               onClick={() => onSteerNow(index)}
-                              title={running ? "立即发送到当前会话（将在工具边界或本轮结束后生效）" : "立即发送"}
-                              aria-label={running ? "立即注入当前会话" : "立即发送"}
+                              title={running ? msg("立即发送到当前会话（将在工具边界或本轮结束后生效）") : msg("立即发送")}
+                              aria-label={running ? msg("立即注入当前会话") : msg("立即发送")}
                               className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                             >
                               <IconArrowRight size={14.5} />
@@ -655,8 +652,8 @@ function QueuedPromptsDock({
                             <button
                               type="button"
                               onClick={() => startEdit(index, prompt, imgs)}
-                              title="编辑"
-                              aria-label="编辑"
+                              title={msg("编辑")}
+                              aria-label={msg("编辑")}
                               className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                             >
                               <IconPencil size={14} />
@@ -664,8 +661,8 @@ function QueuedPromptsDock({
                             <button
                               type="button"
                               onClick={() => handleRemove(index)}
-                              title="删除"
-                              aria-label="删除"
+                              title={msg("删除")}
+                              aria-label={msg("删除")}
                               className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
                             >
                               <IconTrash size={14} />
@@ -680,16 +677,16 @@ function QueuedPromptsDock({
                           <div key={image.id} className="relative">
                             <img
                               src={`data:${image.mediaType};base64,${image.data}`}
-                              alt={`图片 ${imgIdx + 1}`}
-                              title="双击查看大图"
+                              alt={msg("图片 {index}", { index: imgIdx + 1 })}
+                              title={msg("双击查看大图")}
                               onDoubleClick={() => setPreview({ images: imgs, index: imgIdx })}
                               className="h-10 w-10 cursor-zoom-in rounded-md border border-line bg-canvas object-cover transition-opacity hover:opacity-90"
                             />
                             {isEditing && (
                               <button
                                 type="button"
-                                aria-label="移除图片"
-                                title="移除图片"
+                                aria-label={msg("移除图片")}
+                                title={msg("移除图片")}
                                 onClick={() =>
                                   setEditing((prev) =>
                                     prev ? { ...prev, images: prev.images.filter((item) => item.id !== image.id) } : prev,
@@ -746,7 +743,7 @@ function AcpOptionPill({
     isModeOption &&
     includeTurbo &&
     !option.options.some((item) => item.value === ACP_TURBO_MODE)
-      ? [...option.options, { value: ACP_TURBO_MODE, name: "全放行" }]
+      ? [...option.options, { value: ACP_TURBO_MODE, name: msg("全放行") }]
       : option.options;
   const options: PillOption[] = rawItems.map((item) => {
     const itemMode =
@@ -802,6 +799,7 @@ export function Composer({
   draggingOver?: boolean;
   visible?: boolean;
 }) {
+  const lang = useUiLanguage();
   const guardEnabled = useApp((state) => state.guardEnabled);
   const claudeReady = useApp(canLaunchClaude);
   const claudeLockReason = useApp(claudeUnavailableReason);
@@ -925,6 +923,7 @@ export function Composer({
       acpCatalogEntry?.configOptions,
       acpCatalogEntry?.modelCapabilities,
       acpDefaults,
+      lang,
     ],
   );
   const acpOptions = effectiveAcp.options;
@@ -951,7 +950,18 @@ export function Composer({
     cliMode: tab.chat.cliMode,
     live: tab.live,
   });
-  const modeLabel = MODE_OPTIONS.find((option) => option.value === modeValue)?.label ?? "询问";
+  const modeOptions = useMemo<PillOption[]>(
+    () =>
+      PERMISSION_MODE_META.map((item) => ({
+        value: item.value,
+        label: item.label,
+        description: item.description,
+        warn: item.warn,
+        icon: <PermissionModeIcon mode={item.value} size={16} />,
+      })),
+    [lang],
+  );
+  const modeLabel = modeOptions.find((option) => option.value === modeValue)?.label ?? msg("询问");
 
   const promptHistory = useMemo(
     () => collectPromptHistory(tab.chat.items),
@@ -1115,12 +1125,12 @@ export function Composer({
       }));
 
     return [...matchedAttachments, ...matchedFiles];
-  }, [trigger, tab.attachments, tab.cwd, projectFiles, allowFiles]);
+  }, [trigger, tab.attachments, tab.cwd, projectFiles, allowFiles, lang]);
 
   const slashSuggestions = useMemo(() => {
     if (trigger?.kind !== "slash") return [];
     return slashSuggestionsFor(tab.harness, commands, extensions?.skills ?? [], trigger.query, !!tab.chat.sessionId);
-  }, [trigger, extensions, commands, tab.harness, tab.chat.sessionId]);
+  }, [trigger, extensions, commands, tab.harness, tab.chat.sessionId, lang]);
 
   const activeSuggestionCount =
     trigger?.kind === "at"
@@ -1452,7 +1462,7 @@ export function Composer({
             id: makeLocalId("file"),
             kind,
             index: 1,
-            name: file.name || "附件",
+            name: file.name || msg("附件"),
             size: file.size,
             mediaType: file.type || undefined,
           });
@@ -1493,7 +1503,7 @@ export function Composer({
 
   const handleSubmit = useCallback(() => {
     if (submitMode === "images_unsupported") {
-      showToast("此运行环境不支持图片", "warn");
+      showToast(msg("此运行环境不支持图片"), "warn");
       return;
     }
     if (submitMode === "disabled") return;
@@ -1765,6 +1775,7 @@ export function Composer({
       acpThoughtOption,
       acpCatalogEntry?.modelCapabilities,
       acpCatalogEntry?.thoughtLevelsByModel,
+      lang,
     ],
   );
   const rawAcpThoughtValue = acpThoughtOption
@@ -1784,8 +1795,8 @@ export function Composer({
   const placeholderText = !canLaunch
     ? lockReason
     : running
-      ? "输入后续消息，按 Enter 加入排队…"
-      : "输入消息，@ 引用文件或附件，/ 使用命令，Shift+Enter 换行";
+      ? msg("输入后续消息，按 Enter 加入排队…")
+      : msg("输入消息，@ 引用文件或附件，/ 使用命令，Shift+Enter 换行");
 
   return (
     <div
@@ -1811,7 +1822,7 @@ export function Composer({
                 : void useApp.getState().refreshEnvironments()}
               className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover disabled:opacity-60"
             >
-              {isPluginId(tab.harness) ? "管理插件" : detectingHarnesses ? t("rescanning") : t("rescan")}
+              {isPluginId(tab.harness) ? msg("管理插件") : detectingHarnesses ? msg("检测中…") : msg("重新检测")}
             </button>
           ) : claudeAction === "open-guard" ? (
             <button
@@ -1819,7 +1830,7 @@ export function Composer({
               onClick={() => void bridge.openGuardApp().catch((error: { message?: string }) => showToast(error.message ?? String(error), "warn"))}
               className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
             >
-              打开 ClaudeGuard
+              {msg("打开 ClaudeGuard")}
             </button>
           ) : claudeAction === "claude-settings" ? (
             <button
@@ -1827,7 +1838,7 @@ export function Composer({
               onClick={() => useApp.getState().setSettingsOpen(true, "claude")}
               className="shrink-0 rounded-lg border border-warn/40 bg-surface-elevated px-2.5 py-1 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
             >
-              打开 Claude 设置
+              {msg("打开 Claude 设置")}
             </button>
           ) : null}
         </div>
@@ -1852,16 +1863,16 @@ export function Composer({
         <button
           type="button"
           onClick={handleAcceptSuggestion}
-          title={canLaunch ? "点击直接发送，或在空输入框按 Tab 填入编辑" : "点击填入输入框"}
+          title={canLaunch ? msg("点击直接发送，或在空输入框按 Tab 填入编辑") : msg("点击填入输入框")}
           className="group flex w-full items-center gap-2 rounded-[10px] border border-line bg-surface/75 px-3 py-1.5 text-left text-ui-sm transition-colors hover:border-line-strong hover:bg-hover"
         >
           <IconSparkles size={13} className="shrink-0 text-blue" />
-          <span className="shrink-0 font-medium text-muted">建议：</span>
+          <span className="shrink-0 font-medium text-muted">{msg("建议：")}</span>
           <span className="min-w-0 flex-1 truncate text-ink/90 group-hover:text-ink">
             {tab.chat.promptSuggestion}
           </span>
           <span className="shrink-0 rounded border border-line bg-canvas px-1.5 py-px text-code-sm text-subtle">
-            Tab 填入
+            {msg("Tab 填入")}
           </span>
         </button>
       )}
@@ -1871,14 +1882,14 @@ export function Composer({
         <div
           ref={suggestionListRef}
           role="listbox"
-          aria-label={trigger.kind === "at" ? "选择文件或附件" : "选择命令或技能"}
+          aria-label={trigger.kind === "at" ? msg("选择文件或附件") : msg("选择命令或技能")}
           className="popover-panel absolute bottom-full left-0 z-30 mb-2 max-h-[280px] w-full max-w-[460px] overflow-y-auto p-1.5"
         >
           {trigger.kind === "at" ? (
             <>
               {atSuggestions.some((s) => s.kind === "attachment") && (
                 <div className="px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
-                  当前附件
+                  {msg("当前附件")}
                 </div>
               )}
               {atSuggestions.map((item, index) => {
@@ -1950,7 +1961,7 @@ export function Composer({
                   <div key={item.key}>
                     {isFirstProjectFile && (
                       <div className="mt-1 px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
-                        项目文件
+                        {msg("项目文件")}
                       </div>
                     )}
                     <button
@@ -1983,7 +1994,7 @@ export function Composer({
           ) : (
             <>
               <div className="px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
-                命令与技能
+                {msg("命令与技能")}
               </div>
               {slashSuggestions.map((item, index) => {
                 const active = index === selectedIndex;
@@ -2035,7 +2046,7 @@ export function Composer({
         {isDragging && (
           <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
             <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">
-              松开以上传文件或图片
+              {msg("松开以上传文件或图片")}
             </div>
           </div>
         )}
@@ -2061,7 +2072,9 @@ export function Composer({
                       }
                       title={
                         canPreviewImage
-                          ? `${displayLabel}${att.name && att.name !== displayLabel ? ` · ${att.name}` : ""}（双击预览）`
+                          ? att.name && att.name !== displayLabel && att.name !== "图片"
+                            ? msg("{label} · {name}（双击预览）", { label: displayLabel, name: att.name })
+                            : msg("{label}（双击预览）", { label: displayLabel })
                           : att.name
                       }
                       className={`relative h-16 w-16 select-none overflow-hidden rounded-[12px] border border-line bg-surface ${
@@ -2133,8 +2146,8 @@ export function Composer({
                   >
                     <button
                       type="button"
-                      aria-label={`提及${displayLabel}`}
-                      title="在光标处 @ 提及（可多次添加）"
+                      aria-label={msg("提及{label}", { label: displayLabel })}
+                      title={msg("在光标处 @ 提及（可多次添加）")}
                       onMouseDown={(e) => e.preventDefault()}
                       onDoubleClick={(e) => e.stopPropagation()}
                       onClick={() => insertMentionAtCaret(att)}
@@ -2144,8 +2157,8 @@ export function Composer({
                     </button>
                     <button
                       type="button"
-                      aria-label="移除附件"
-                      title="移除"
+                      aria-label={msg("移除附件")}
+                      title={msg("移除")}
                       onMouseDown={(e) => e.preventDefault()}
                       onDoubleClick={(e) => e.stopPropagation()}
                       onClick={() => removeAttachment(att.id)}
@@ -2182,8 +2195,8 @@ export function Composer({
               </span>
               <button
                 type="button"
-                aria-label="复制路径"
-                title="复制"
+                aria-label={msg("复制路径")}
+                title={msg("复制")}
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => void copyHoveredChip()}
                 className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
@@ -2198,7 +2211,7 @@ export function Composer({
             contentEditable
             role="textbox"
             aria-multiline="true"
-            aria-label="消息输入框"
+            aria-label={msg("消息输入框")}
             spellCheck={false}
             onInput={() => {
               resetHistory();
@@ -2270,8 +2283,8 @@ export function Composer({
             <div ref={plusRootRef} hidden={acpTab && !allowUploads && !allowSide} className="relative shrink-0">
               <button
                 type="button"
-                title="添加"
-                aria-label="添加"
+                title={msg("添加")}
+                aria-label={msg("添加")}
                 onClick={() => {
                   const next = !plusOpen;
                   setPlusOpen(next);
@@ -2303,8 +2316,8 @@ export function Composer({
                       >
                         <IconPaperclip size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">文件</div>
-                          <div className="text-ui-xs text-muted">{allowFiles ? rejectsImages(tab) ? "上传文件" : "上传文件或图片" : "上传图片"}</div>
+                          <div className="text-ui font-medium text-ink">{msg("文件")}</div>
+                          <div className="text-ui-xs text-muted">{allowFiles ? rejectsImages(tab) ? msg("上传文件") : msg("上传文件或图片") : msg("上传图片")}</div>
                         </div>
                       </button>}
 
@@ -2320,8 +2333,8 @@ export function Composer({
                       >
                         <IconSparkles size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">Skills</div>
-                          <div className="text-ui-xs text-muted">选择技能</div>
+                          <div className="text-ui font-medium text-ink">{msg("技能")}</div>
+                          <div className="text-ui-xs text-muted">{msg("选择技能")}</div>
                         </div>
                         <span className="rounded-full bg-surface px-1.5 py-0.5 text-code-sm text-muted">
                           {extensions?.skills.length ?? 0}
@@ -2339,8 +2352,8 @@ export function Composer({
                       >
                         <IconPuzzle size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">插件</div>
-                          <div className="text-ui-xs text-muted">已安装插件与命令</div>
+                          <div className="text-ui font-medium text-ink">{msg("插件")}</div>
+                          <div className="text-ui-xs text-muted">{msg("已安装插件与命令")}</div>
                         </div>
                         <span className="rounded-full bg-surface px-1.5 py-0.5 text-code-sm text-muted">
                           {plugins.length}
@@ -2364,8 +2377,8 @@ export function Composer({
                           className={`shrink-0 ${modeValue === "plan" ? "text-blue" : "text-muted"}`}
                         />
                         <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">计划</div>
-                          <div className="text-ui-xs text-muted">启用计划模式</div>
+                          <div className="text-ui font-medium text-ink">{msg("计划")}</div>
+                          <div className="text-ui-xs text-muted">{msg("启用计划模式")}</div>
                         </div>
                         {modeValue === "plan" && (
                           <IconCheckCircle size={15} className="shrink-0 text-blue" />
@@ -2383,8 +2396,8 @@ export function Composer({
                       >
                         <IconSideChat size={16} className="shrink-0 text-muted" />
                         <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">侧边聊天</div>
-                          <div className="text-ui-xs text-muted">/btw 不污染主上下文</div>
+                          <div className="text-ui font-medium text-ink">{msg("侧边聊天")}</div>
+                          <div className="text-ui-xs text-muted">{msg("/btw 不污染主上下文")}</div>
                         </div>
                       </button>}
                     </div>
@@ -2397,11 +2410,11 @@ export function Composer({
                           type="button"
                           onClick={() => setPlusView("root")}
                           className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-ink"
-                          aria-label="返回"
+                          aria-label={msg("返回")}
                         >
                           <IconChevronRight size={14} className="rotate-180" />
                         </button>
-                        <span className="text-ui font-medium text-ink">Skills</span>
+                        <span className="text-ui font-medium text-ink">{msg("技能")}</span>
                       </div>
                       <div className="flex items-center gap-2 rounded-lg border border-line-default bg-canvas/80 px-2.5 py-1.5">
                         <IconSearch size={13} className="shrink-0 text-muted" />
@@ -2409,7 +2422,7 @@ export function Composer({
                           type="text"
                           value={skillQuery}
                           onChange={(e) => setSkillQuery(e.target.value)}
-                          placeholder="搜索技能..."
+                          placeholder={msg("搜索技能...")}
                           autoFocus
                           className="w-full bg-transparent text-ui-sm text-ink outline-none placeholder:text-subtle"
                         />
@@ -2417,7 +2430,7 @@ export function Composer({
                       <div className="max-h-[250px] overflow-y-auto">
                         {filteredSkills.length === 0 ? (
                           <div className="px-2.5 py-4 text-center text-ui-sm text-muted">
-                            暂无匹配的技能
+                            {msg("暂无匹配的技能")}
                           </div>
                         ) : (
                           filteredSkills.map((skill) => (
@@ -2457,16 +2470,16 @@ export function Composer({
                           type="button"
                           onClick={() => setPlusView("root")}
                           className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-ink"
-                          aria-label="返回"
+                          aria-label={msg("返回")}
                         >
                           <IconChevronRight size={14} className="rotate-180" />
                         </button>
-                        <span className="text-ui font-medium text-ink">插件与命令</span>
+                        <span className="text-ui font-medium text-ink">{msg("插件与命令")}</span>
                       </div>
                       <div className="max-h-[280px] space-y-1.5 overflow-y-auto pr-0.5">
                         {plugins.length === 0 ? (
                           <div className="px-2.5 py-4 text-center text-ui-sm text-muted">
-                            暂未安装插件
+                            {msg("暂未安装插件")}
                           </div>
                         ) : (
                           plugins.map((plugin) => (
@@ -2536,11 +2549,11 @@ export function Composer({
                 label={harnessLabel(tab.harness)}
                 value={tab.harness}
                 options={HARNESSES.map((h) => ({ value: h.id, label: h.label, icon: <HarnessIcon id={h.id} size={14} />,
-                  ...(harnessStatuses[h.id]?.installed === false ? { disabled: true, description: "未安装" } : {}) }))}
+                  ...(harnessStatuses[h.id]?.installed === false ? { disabled: true, description: msg("未安装") } : {}) }))}
                 onChange={(value) => setHarness(value as HarnessId)}
               />
             ) : (
-              <span title={`会话已绑定 ${harnessLabel(tab.harness)}，新建会话可切换`} className={`${PILL_TRIGGER_CLASS} text-muted`}>
+              <span title={msg("会话已绑定 {harness}，新建会话可切换", { harness: harnessLabel(tab.harness) })} className={`${PILL_TRIGGER_CLASS} text-muted`}>
                 <HarnessIcon id={tab.harness} size={14} />
                 {harnessLabel(tab.harness)}
               </span>
@@ -2559,7 +2572,7 @@ export function Composer({
                   includeTurbo={tab.harness === "antigravity" && !liveBusy}
                   disabled={lockTrigger}
                   busy={switchingMode}
-                  title={inLiveTurbo && liveBusy ? "运行中暂不可切换出全放行模式" : undefined}
+                  title={inLiveTurbo && liveBusy ? msg("运行中暂不可切换出全放行模式") : undefined}
                   onChange={async (value) => {
                     if (tab.harness === "codex" && value === "full" && !await confirmCodexFullAccess(false)) return;
                     if ((useApp.getState().activeTabId ?? useApp.getState().welcomeTab.id) !== tab.id) return;
@@ -2567,12 +2580,12 @@ export function Composer({
                   }}
                 />
               );
-            })() : selectOptions.length === 0 && !tab.live && hasCapability(tab.harness, "model.switch") ? <span className="text-ui-sm text-subtle">首次发送后可选择模型与模式</span> : tab.harness === "antigravity" ? <span className="text-ui-sm text-subtle">首次发送后可选择模式</span> : null) : (
+            })() : selectOptions.length === 0 && !tab.live && hasCapability(tab.harness, "model.switch") ? <span className="text-ui-sm text-subtle">{msg("首次发送后可选择模型与模式")}</span> : tab.harness === "antigravity" ? <span className="text-ui-sm text-subtle">{msg("首次发送后可选择模式")}</span> : null) : (
             <PillMenu
               icon={<PermissionModeIcon mode={modeValue} size={14} />}
               label={modeLabel}
               value={modeValue}
-              options={MODE_OPTIONS}
+              options={modeOptions}
               warn={modeValue === "bypass"}
               triggerClassName={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[120px] whitespace-nowrap transition-colors hover:bg-hover ${permissionModeTone(modeValue)}`}
               onChange={(value) => void setMode(value as UiMode)}
@@ -2612,7 +2625,7 @@ export function Composer({
                         : (tab.acpConfig[option.id] ?? option.currentValue)
                     }
                     disabled={tab.harness === "codex" && option.id === "collaboration" && (running || blocked)}
-                    title={tab.harness === "codex" && option.id === "collaboration" ? "协作模式" : undefined}
+                    title={tab.harness === "codex" && option.id === "collaboration" ? msg("协作模式") : undefined}
                     onChange={(value) => void setAcpConfig(option.id, value)}
                   />
                 ))}
@@ -2680,7 +2693,7 @@ export function Composer({
               </>
             ) : (
               <UnifiedModelEffortPill
-                modelLabel={model?.displayName ?? "Default"}
+                modelLabel={model?.displayName ?? msg("默认")}
                 modelValue={model?.value}
                 modelOptions={models.map((item) => ({
                   value: item.value,
@@ -2697,7 +2710,7 @@ export function Composer({
                 effortOptions={
                   effortLevels.length > 0
                     ? [
-                        { value: "", label: "默认" },
+                        { value: "", label: msg("默认") },
                         ...effortLevels.map((level) => ({
                           value: level,
                           label: EFFORT_LABELS[level] ?? level,
@@ -2725,13 +2738,13 @@ export function Composer({
                 type="button"
                 disabled={submitMode === "disabled" || submitMode === "images_unsupported"}
                 onClick={handleSubmit}
-                aria-label={running && !isBtwDraft ? "加入排队" : "发送"}
+                aria-label={running && !isBtwDraft ? msg("加入排队") : msg("发送")}
                 title={
                   submitMode === "images_unsupported"
-                    ? "此运行环境不支持图片"
+                    ? msg("此运行环境不支持图片")
                     : running && !isBtwDraft
-                      ? "加入排队 (Enter)"
-                      : "发送 (Enter)"
+                      ? msg("加入排队 (Enter)")
+                      : msg("发送 (Enter)")
                 }
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[background-color,color,opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
               >
@@ -2741,8 +2754,8 @@ export function Composer({
                 <button
                   type="button"
                   onClick={() => void stop()}
-                  aria-label="停止"
-                  title="停止"
+                  aria-label={msg("停止")}
+                  title={msg("停止")}
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-active/80 text-ink transition-[background-color,transform] hover:bg-active active:scale-[0.94]"
                 >
                   <IconStop size={14} />
@@ -2758,7 +2771,7 @@ export function Composer({
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="图片预览"
+            aria-label={msg("图片预览")}
             onClick={() => setPreviewImageId(null)}
             className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/82 p-5 backdrop-blur-[3px]"
           >
@@ -2792,8 +2805,8 @@ export function Composer({
               <button
                 type="button"
                 onClick={() => setPreviewImageId(null)}
-                aria-label="关闭预览"
-                title="关闭 (Esc)"
+                aria-label={msg("关闭预览")}
+                title={msg("关闭 (Esc)")}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white"
               >
                 <IconX size={18} />
@@ -2811,8 +2824,8 @@ export function Composer({
                       (previewIndex - 1 + previewableImages.length) % previewableImages.length;
                     setPreviewImageId(previewableImages[prevIdx].id);
                   }}
-                  aria-label="上一张"
-                  title="上一张 (←)"
+                  aria-label={msg("上一张")}
+                  title={msg("上一张 (←)")}
                   className="absolute left-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
                 >
                   <IconChevronRight size={22} className="rotate-180" />
@@ -2835,8 +2848,8 @@ export function Composer({
                     const nextIdx = (previewIndex + 1) % previewableImages.length;
                     setPreviewImageId(previewableImages[nextIdx].id);
                   }}
-                  aria-label="下一张"
-                  title="下一张 (→)"
+                  aria-label={msg("下一张")}
+                  title={msg("下一张 (→)")}
                   className="absolute right-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
                 >
                   <IconChevronRight size={22} />
@@ -2857,7 +2870,7 @@ export function Composer({
                       key={img.id}
                       type="button"
                       onClick={() => setPreviewImageId(img.id)}
-                      aria-label={`查看${attachmentDisplayLabel(img)}`}
+                      aria-label={msg("查看{label}", { label: attachmentDisplayLabel(img) })}
                       aria-current={active ? "true" : undefined}
                       className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-[7px] transition-all ${
                         active

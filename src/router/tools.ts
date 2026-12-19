@@ -1,6 +1,7 @@
 import { canLaunchClaude, dispatchWorker, prepareWorker, useApp } from "../app-store";
 import type { RouterCall } from "../bridge";
 import { HARNESSES, hasCapability, type HarnessId } from "../harness";
+import { msg } from "../locale";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
 import { memoryTools, runMemoryTool } from "./memory";
 import { configure, updateRequest, useRouter, type Exchange, type Reference } from "./ledger";
@@ -42,7 +43,7 @@ export function decideProposal(id:string, accept:boolean) {
   if(!accept) return updateRequest(id,e=>({...e,proposal:undefined}));
   try {
     if(row.proposal.create && !workspaces().some(w=>w.cwd===row.proposal?.target.cwd))
-      throw new Error("工作区已失效，请重新选择");
+      throw new Error(msg("工作区已失效，请重新选择"));
     deliver(id,row.proposal);
   } catch (error) { useRouter.setState({issue:describeError(error)}); }
 }
@@ -61,10 +62,17 @@ export function currentBinding() {
 }
 
 export const activity:Record<string,string> = {
-  list_workspaces:"正在查找工作区", search_sessions:"正在检索会话", get_task:"正在读取进度",
-  create_worker:"正在创建会话", send_message:"正在转交消息", open_session:"正在定位会话",
-  search_memory:"正在读取记忆", save_memory:"正在保存记忆", update_memory:"正在更新记忆", forget_memory:"正在删除记忆",
-  search_router_history:"正在检索历史对话",
+  get list_workspaces() { return msg("正在查找工作区"); },
+  get search_sessions() { return msg("正在检索会话"); },
+  get get_task() { return msg("正在读取进度"); },
+  get create_worker() { return msg("正在创建会话"); },
+  get send_message() { return msg("正在转交消息"); },
+  get open_session() { return msg("正在定位会话"); },
+  get search_memory() { return msg("正在读取记忆"); },
+  get save_memory() { return msg("正在保存记忆"); },
+  get update_memory() { return msg("正在更新记忆"); },
+  get forget_memory() { return msg("正在删除记忆"); },
+  get search_router_history() { return msg("正在检索历史对话"); },
 };
 
 export async function runTool(id:string, call:RouterCall) {

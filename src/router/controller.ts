@@ -3,6 +3,7 @@ import { bridge, type RouterCall, type SessionEventPayload } from "../bridge";
 import { createChatState, reduceChat } from "../chat/reducer";
 import type { ChatState } from "../chat/types";
 import { isAcp, type HarnessId } from "../harness";
+import { msg } from "../locale";
 import { protectedPaths, safeText } from "./catalog";
 import { acpRouterInitialConfig, resolveRouterEffort } from "./effort";
 import { addRequest, configure, jobLabels, loadLedger, updateRequest, useRouter, type Exchange } from "./ledger";
@@ -113,7 +114,7 @@ export function setRouterEffort(harness:HarnessId, effort:string) {
 
 export async function setupWorkspace(parent:string,name?:string) {
   const {prefs,busy}=useRouter.getState();
-  if(busy) throw new Error("请先结束当前 Router 对话轮次");
+  if(busy) throw new Error(msg("请先结束当前 Router 对话轮次"));
   await close();
   const path=await bridge.routerWorkspaceSetup({parent,name,existing:name===undefined,protectedPaths:protectedPaths()});
   configure({path,roots:[...new Set([...prefs.roots,path])],...(prefs.path===path?{}:{...freshSession,bound:undefined,handoff:undefined,topic:undefined})});
@@ -136,7 +137,7 @@ function finish(error?:string,exhausted=false,answer="") {
       try {
         suggestions = parseTitles(answer, live.titleTargets);
       } catch {
-        error = "没有收到可用的标题建议，请重试";
+        error = msg("没有收到可用的标题建议，请重试");
       }
     }
     void close();
@@ -155,10 +156,10 @@ function finish(error?:string,exhausted=false,answer="") {
 export function stopRouter() {
   if(!useRouter.getState().busy) return;
   if (useRouter.getState().titlePreview) {
-    finish("已停止生成标题");
+    finish(msg("已停止生成标题"));
     return;
   }
-  finish("本次对话已停止，已派发的任务将继续执行");
+  finish(msg("本次对话已停止，已派发的任务将继续执行"));
 }
 
 function responseText(chat:ChatState) {
@@ -195,14 +196,14 @@ function receive({tabId,event}:SessionEventPayload) {
   const cliResult=event.kind==="cli" && event.value.type==="result" && !event.value.is_error && typeof event.value.result==="string" ? event.value.result : "";
   const text=cliResult.trim() || responseText(chat);
   if(text && !live.titleTargets) updateRequest(busy,e=>e.answer===text?e:{...e,answer:text},false);
-  if(event.kind==="exit") return finish("Router 进程已退出，请检查所选 Agent 及工作区");
+  if(event.kind==="exit") return finish(msg("Router 进程已退出，请检查所选 Agent 及工作区"));
   if(event.kind==="acp_error") return finish(event.message);
   if(event.kind==="control_error") return finish(event.error);
   if(event.kind==="acp_turn_end" || (event.kind==="cli" && event.value.type==="result" && chat.status==="idle")) {
     const last=chat.items.at(-1);
-    if(last?.kind==="turn_end" && last.isError) return finish(last.text||"本轮未能完成");
+    if(last?.kind==="turn_end" && last.isError) return finish(last.text||msg("本轮未能完成"));
     if(event.kind==="acp_turn_end" && ["cancelled","refusal","max_tokens","max_turn_requests"].includes(event.stopReason))
-      return finish("本次对话未正常结束",event.stopReason==="max_tokens");
+      return finish(msg("本次对话未正常结束"),event.stopReason==="max_tokens");
     finish(undefined, false, text);
   }
 }
@@ -219,7 +220,7 @@ async function respond(call:RouterCall) {
   try {
     await bridge.routerReply(call.tabId,call.requestId,result,failed);
   } catch(error) {
-    if(busy && busy===useRouter.getState().busy) finish("调度回执失败，请先检查任务状态。"+describeError(error));
+    if(busy && busy===useRouter.getState().busy) finish(msg("调度回执失败，请先检查任务状态。{error}", { error: describeError(error) }));
   } finally {
     inProgress.delete(call.requestId);
     if(busy===useRouter.getState().busy) useRouter.setState({activity:undefined});
@@ -232,7 +233,7 @@ export async function installRouter() {
     await loadLedger(useApp.getState().tabs);
     useApp.subscribe((state,prev)=>{
       if (live?.harness==="claude" && state.provider?.activeProfileId!==prev.provider?.activeProfileId) {
-        if(useRouter.getState().busy) finish("模型来源已切换，请重新发送");
+        if(useRouter.getState().busy) finish(msg("模型来源已切换，请重新发送"));
         else void close();
       }
     });
@@ -279,7 +280,7 @@ export async function previewTitles() {
   const id = crypto.randomUUID();
   const stale = () => useRouter.getState().busy !== id;
   useRouter.setState({ busy: id, titlePreview: { suggestions: [] }, issue: undefined,
-    report: undefined, expanded: true, activity: "正在读取最近的会话" });
+    report: undefined, expanded: true, activity: msg("正在读取最近的会话") });
   try {
     await close();
     if (stale()) return;
@@ -287,8 +288,8 @@ export async function previewTitles() {
     if (stale()) return;
     const { candidates, prompt } = await prepareTitles();
     if (stale()) return;
-    if (!candidates.length) return finish("暂无可整理的近期会话");
-    useRouter.setState({ activity: "正在为 " + candidates.length + " 个会话拟标题" });
+    if (!candidates.length) return finish(msg("暂无可整理的近期会话"));
+    useRouter.setState({ activity: msg("正在为 {count} 个会话拟标题", { count: candidates.length }) });
     const proc = await connect(cwd, undefined, stale, candidates);
     if (!proc || stale()) return;
     if (isAcp(proc.harness)) await bridge.acpPrompt(proc.tabId, prompt, [], "summary");
@@ -314,7 +315,7 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
   const entry:Exchange={id,at:now,prompt:prompt.trim(),harness,answer:"",refs:[],jobs:[],summaryOf:summary?.id};
   addRequest(entry);
   const stale=()=>useRouter.getState().busy!==id||gen!==generation;
-  useRouter.setState({titlePreview:undefined,activity:"正在连接 "+(harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity"),
+  useRouter.setState({titlePreview:undefined,activity:msg("正在连接 {agent}", { agent: harness==="claude"?"Claude":harness==="codex"?"Codex":"Antigravity" }),
     ...(summary?{}:{draft:""})});
   try {
     const cwd=await bridge.routerWorkspaceValidate(prefs.path,protectedPaths());

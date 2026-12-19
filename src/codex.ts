@@ -1,38 +1,47 @@
 import { confirm } from "@tauri-apps/plugin-dialog";
 import type { AcpConfigOption, CodexThread, HarnessModelCapability, SessionSummary } from "./bridge/types";
+import { msg } from "./locale";
 
 export async function confirmCodexFullAccess(asDefault: boolean): Promise<boolean> {
   const message = asDefault
-    ? "将完全访问权限设为默认值？后续 Codex 会话可不受限制地访问互联网和电脑上的任何文件。"
-    : "允许 Codex 不受限制地访问互联网和电脑上的任何文件？此设置仅对本次会话生效。";
+    ? msg("将完全访问权限设为默认值？后续 Codex 会话可不受限制地访问互联网和电脑上的任何文件。")
+    : msg("允许 Codex 不受限制地访问互联网和电脑上的任何文件？此设置仅对本次会话生效。");
   if (!("__TAURI_INTERNALS__" in window)) return window.confirm(message);
-  return confirm(message, { title: "完全访问权限", kind: "warning", okLabel: "允许", cancelLabel: "取消" });
+  return confirm(message, { title: msg("完全访问权限"), kind: "warning", okLabel: msg("允许"), cancelLabel: msg("取消") });
 }
 
 export const codexMode: AcpConfigOption = {
-  id: "mode", name: "权限", currentValue: "review",
-  options: [
-    { value: "ask", name: "请求批准", description: "编辑外部文件和使用互联网时询问" },
-    { value: "review", name: "帮我批准", description: "由 Codex 自动审查，仅在需要时询问" },
-    { value: "full", name: "完全访问权限", description: "可不受限制地访问互联网和你电脑上的任何文件" },
-    { value: "custom", name: "自定义 (config.toml)", description: "使用 config.toml 中定义的权限" },
-  ],
+  id: "mode",
+  get name() { return msg("权限"); },
+  currentValue: "review",
+  get options() {
+    return [
+      { value: "ask", name: msg("请求批准"), description: msg("编辑外部文件和使用互联网时询问") },
+      { value: "review", name: msg("帮我批准"), description: msg("由 Codex 自动审查，仅在需要时询问") },
+      { value: "full", name: msg("完全访问权限"), description: msg("可不受限制地访问互联网和你电脑上的任何文件") },
+      { value: "custom", name: msg("自定义 (config.toml)"), description: msg("使用 config.toml 中定义的权限") },
+    ];
+  },
 };
 
 export const codexCollaboration: AcpConfigOption = {
-  id: "collaboration", name: "协作模式", currentValue: "default",
-  options: [
-    { value: "default", name: "默认", description: "直接处理任务" },
-    { value: "plan", name: "规划", description: "先澄清需求并制订计划" },
-  ],
+  id: "collaboration",
+  get name() { return msg("协作模式"); },
+  currentValue: "default",
+  get options() {
+    return [
+      { value: "default", name: msg("默认"), description: msg("直接处理任务") },
+      { value: "plan", name: msg("规划"), description: msg("先澄清需求并制订计划") },
+    ];
+  },
 };
 
 export function codexOptions(models: HarnessModelCapability[]): AcpConfigOption[] {
   if (!models.length) return [codexMode, codexCollaboration];
   return [
     codexMode,
-    { id: "model", name: "模型", currentValue: models[0].id, options: models.map(m => ({ value: m.id, name: m.name })) },
-    { id: "thought_level", name: "推理强度", currentValue: models[0].defaultEffort ?? "", options: models[0].thoughtLevels.map(value => ({ value, name: value })) },
+    { id: "model", name: msg("模型"), currentValue: models[0].id, options: models.map(m => ({ value: m.id, name: m.name })) },
+    { id: "thought_level", name: msg("推理强度"), currentValue: models[0].defaultEffort ?? "", options: models[0].thoughtLevels.map(value => ({ value, name: value })) },
     codexCollaboration,
   ];
 }
@@ -57,7 +66,7 @@ export function codexSummary(thread: CodexThread): SessionSummary {
   return {
     harness: "codex", id: thread.id, path: "", cwd: thread.cwd,
     projectName: thread.cwd.split("/").filter(Boolean).at(-1) ?? thread.cwd,
-    customTitle: thread.customTitle, title: thread.title || "新会话", modifiedAtMs: thread.modifiedAtMs,
+    customTitle: thread.customTitle, title: thread.title || msg("新会话"), modifiedAtMs: thread.modifiedAtMs,
   };
 }
 
