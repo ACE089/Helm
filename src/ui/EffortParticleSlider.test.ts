@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { EFFORT_LABELS } from "../harness";
 import {
   EffortBoltIcon,
   EffortParticleSlider,
@@ -138,6 +139,7 @@ describe("EffortParticleSlider SSR & reduced-motion rendering", () => {
   const originalWindow = globalThis.window;
 
   afterEach(() => {
+    vi.unstubAllGlobals();
     if (originalWindow === undefined) {
       Reflect.deleteProperty(globalThis, "window");
     } else {
@@ -186,8 +188,9 @@ describe("EffortParticleSlider SSR & reduced-motion rendering", () => {
     expect(defaultHtml).toContain('data-effort-energy="0.14"');
     expect(defaultHtml).toContain('aria-label="重置为默认"');
     expect(defaultHtml).toContain("disabled");
-    expect(defaultHtml).not.toContain("border-line");
-    expect(defaultHtml).not.toContain("bg-surface-2");
+    expect(defaultHtml).not.toMatch(/<button[^>]*class="[^"]*\b(?:border-line|bg-surface-2)\b/);
+    expect(defaultHtml).toContain('aria-label="滑档选择" aria-pressed="true"');
+    expect(defaultHtml).toContain('aria-label="列表选择" aria-pressed="false"');
     for (const label of ["默认", "低", "中", "高", "最大"]) {
       expect(defaultHtml).toContain(`>${label}</button>`);
     }
@@ -234,6 +237,45 @@ describe("EffortParticleSlider SSR & reduced-motion rendering", () => {
     expect(acpHtml).not.toContain('aria-label="重置为默认"');
     expect(acpHtml).not.toContain('aria-label="开启快速模式"');
     expect(acpHtml).not.toContain("M13 2 4.5 13.5");
+  });
+
+  it.each([
+    ["high"],
+    ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
+    ["", "low", "medium", "high", "xhigh", "max", "ultra", "custom-long-level"],
+  ].map((values) => ({ values })))("aligns labels with dots and the thumb for $values", ({ values }) => {
+    const html = renderToStaticMarkup(createElement(EffortParticleSlider, {
+      options: values.map((value) => ({ value, label: EFFORT_LABELS[value] ?? (value || "自动") })),
+      value: "high",
+      onChange: () => undefined,
+    }));
+    const positions = (tag: string) =>
+      Array.from(html.matchAll(new RegExp(`<${tag} [^>]*style="left:([^;"]+)`, "g")), (match) => match[1]);
+    const labels = positions("button");
+    expect(labels).toHaveLength(values.length);
+    expect(new Set(labels).size).toBe(values.length);
+    expect(labels.slice().sort()).toEqual(positions("span").sort());
+    expect(positions("span").at(-1)).toBe(labels[values.indexOf("high")]);
+    if (values.length === 1) expect(labels[0]).toContain("* 0.5");
+    if (values.includes("persistent")) expect(html).toContain(">持续</button>");
+  });
+
+  it("restores list mode with the selected option and without a slider canvas", () => {
+    vi.stubGlobal("localStorage", { getItem: () => "list" });
+    const html = renderToStaticMarkup(createElement(EffortParticleSlider, {
+      options: [{ value: "", label: "自动", headerLabel: "自动 · 高" }, ...ACP_OPTIONS],
+      value: "xhigh",
+      subtitle: "Test Model",
+      onSubtitleClick: () => undefined,
+      onChange: () => undefined,
+    }));
+    expect(html).toContain('aria-label="列表选择" aria-pressed="true"');
+    expect(html).toContain('role="listbox" aria-label="思考强度"');
+    expect(html.match(/role="option"/g)).toHaveLength(5);
+    expect(html).toContain('aria-selected="true" title="超高"');
+    expect(html).toContain("自动 · 高");
+    expect(html).toContain('aria-label="切换模型（当前 Test Model）"');
+    expect(html).not.toContain("<canvas");
   });
 
   it("renders safely under prefers-reduced-motion: reduce", () => {

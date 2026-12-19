@@ -2,6 +2,7 @@ import { create } from "zustand";
 import type { SessionEvent } from "./bridge/types";
 import type { ChatState } from "./chat/types";
 import { harnessLabel, isHarnessId, isPluginId, type HarnessId } from "./harness";
+import { resolveTopLevelProjectCwd } from "./sidebar-order";
 import { estimateUsageCost } from "./usage-pricing";
 
 export type UsageBucket = {
@@ -309,6 +310,7 @@ export function collectUsage(
   event: SessionEvent,
   now: number,
   cwd?: string | null,
+  worktreeSpaces: readonly { path: string; parentCwd: string }[] = [],
 ) {
   if (before.acp?.replay || (before.status !== "running" && before.status !== "starting")) return;
   const agent = after.harness;
@@ -318,7 +320,7 @@ export function collectUsage(
   } else if (after.sessionUsage.turns <= before.sessionUsage.turns) {
     return;
   }
-  const project = projectBasename(cwd);
+  const project = projectBasename(cwd ? resolveTopLevelProjectCwd(cwd, worktreeSpaces) : cwd);
   const items = reportedBuckets(agent, after, event, quarter(now), project);
   for (const item of items) batch.push(item);
 }

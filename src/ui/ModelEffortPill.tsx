@@ -1,29 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { EffortParticleSlider, type EffortParticleOption } from "./EffortParticleSlider";
-import { IconCheck, IconChevronDown, IconChevronRight } from "./Icons";
+import { EFFORT_LABELS } from "../harness";
+import { IconChevronDown, IconChevronRight } from "./Icons";
+import { ModelEffortList, type ModelEffortOption } from "./ModelEffortList";
 import { isImeComposing } from "./ime";
 import { PILL_TRIGGER_CLASS } from "./PillMenu";
 
-export const EFFORT_LABELS: Record<string, string> = {
-  none: "关",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-  ultra: "极高",
-};
+export { EFFORT_LABELS };
 
 export function formatEffortLabel(value: string, fallback?: string): string {
   const key = value.trim().toLowerCase();
   return EFFORT_LABELS[key] ?? fallback ?? value;
-}
-
-export interface UnifiedModelOption {
-  value: string;
-  label: string;
-  description?: string;
 }
 
 export function UnifiedModelEffortPill({
@@ -48,7 +36,7 @@ export function UnifiedModelEffortPill({
   modelLabel: string;
   modelSubtitle?: string;
   modelValue?: string;
-  modelOptions: UnifiedModelOption[];
+  modelOptions: ModelEffortOption[];
   onModelChange?: (value: string) => void;
   effortLabel?: string;
   effortValue?: string;
@@ -67,14 +55,17 @@ export function UnifiedModelEffortPill({
   const rootRef = useRef<HTMLDivElement>(null);
   const hasEffort = effortOptions.length > 0 && Boolean(onEffortChange);
   const hasModels = modelOptions.length > 0 && Boolean(onModelChange);
-  const [view, setView] = useState<"slider" | "models">(hasEffort ? "slider" : "models");
+  const [choosingModel, setChoosingModel] = useState(false);
+  const showModels = !hasEffort || (hasModels && choosingModel);
+  const dismiss = () => {
+    onOpenChange(false);
+    rootRef.current?.querySelector("button")?.focus({ preventScroll: true });
+  };
 
-  // Reset popover view whenever it opens or when effort availability changes.
   useEffect(() => {
-    if (open) {
-      setView(hasEffort ? "slider" : "models");
-    }
-  }, [open, hasEffort]);
+    if (!open || !hasEffort) setChoosingModel(false);
+    if (open && disabled) onOpenChange(false);
+  }, [open, disabled, hasEffort, onOpenChange]);
 
   useEffect(() => {
     if (!open) return;
@@ -85,10 +76,10 @@ export function UnifiedModelEffortPill({
       if (isImeComposing(event)) return;
       if (event.key === "Escape") {
         event.stopPropagation();
-        if (view === "models" && hasEffort) {
-          setView("slider");
+        if (showModels && hasEffort) {
+          setChoosingModel(false);
         } else {
-          onOpenChange(false);
+          dismiss();
         }
       }
     };
@@ -98,7 +89,7 @@ export function UnifiedModelEffortPill({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey, true);
     };
-  }, [open, view, hasEffort, onOpenChange]);
+  }, [open, showModels, hasEffort, onOpenChange]);
 
   const resolvedTitle = triggerTitle ?? (effortLabel ? `${modelLabel} ${effortLabel}` : modelLabel);
 
@@ -124,17 +115,17 @@ export function UnifiedModelEffortPill({
         onClick={() => onOpenChange(!open)}
         className={`${
           sideChat
-            ? "inline-flex h-6 items-center gap-1.5 rounded-lg px-2 text-[12.5px] aria-expanded:bg-hover"
+            ? "inline-flex h-6 items-center gap-1.5 rounded-lg px-2 text-[12.5px]"
             : PILL_TRIGGER_CLASS
         } min-w-0 ${
           sideChat ? "max-w-[min(100%,196px)]" : "max-w-[min(100%,220px)]"
-        } shrink whitespace-nowrap text-muted transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50`}
+        } shrink whitespace-nowrap text-muted aria-expanded:bg-hover transition-colors hover:bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50`}
       >
         <span className="truncate text-ui font-normal text-ink">{modelLabel}</span>
         {effortLabel && (
           <span
-            className={`shrink-0 rounded-[5px] px-1.5 py-px text-ui-sm font-medium text-muted ${
-              sideChat ? "leading-[14px]" : "bg-hover leading-[15px]"
+            className={`max-w-[45%] shrink-0 truncate rounded-[5px] px-1.5 py-0.5 text-ui-sm font-medium ${
+              open ? "bg-blue-soft text-blue" : "bg-hover text-muted"
             }`}
           >
             {effortLabel}
@@ -142,134 +133,58 @@ export function UnifiedModelEffortPill({
         )}
         <IconChevronDown
           size={13}
-          className={`shrink-0 opacity-65 ${sideChat ? "transition-transform" : ""} ${
-            sideChat && open ? "rotate-180" : ""
-          }`}
+          className={`opacity-65 transition-transform motion-reduce:transition-none ${open ? "rotate-180" : ""}`}
         />
       </button>
 
       {open && (
         <div
           role="dialog"
-          aria-label={view === "models" ? "选择模型" : "模型与思考强度"}
-          className={`popover-panel absolute bottom-full ${
-            align === "left" ? "left-0" : "right-0"
-          } z-30 mb-2 ${
-            sideChat
-              ? "w-[248px] max-w-[calc(100vw-48px)] p-1.5"
-              : `w-[280px] max-w-[calc(100vw-24px)] ${
-                  view === "slider" && hasEffort && onEffortChange ? "px-2.5 py-1.5" : "p-2.5"
-                }`
-          }`}
+          aria-label={showModels ? "选择模型" : "模型与思考强度"}
+          className={`popover-panel absolute bottom-full z-30 mb-2 rounded-[14px] p-2 ${align === "left" ? "left-0" : "right-0"} ${sideChat ? "w-[248px]" : "w-[304px]"} max-w-[calc(100vw-24px)]`}
         >
-          {view === "slider" && hasEffort && onEffortChange ? (
+          {!showModels && onEffortChange ? (
             <EffortParticleSlider
-              label="思考强度"
               subtitle={modelSubtitle ?? modelLabel}
-              onSubtitleClick={hasModels ? () => setView("models") : undefined}
+              onSubtitleClick={hasModels ? () => setChoosingModel(true) : undefined}
               options={effortOptions}
               value={effortValue ?? ""}
               onReset={onEffortReset}
               resetDisabled={effortResetDisabled}
               onChange={onEffortChange}
+              onDismiss={dismiss}
+              compact={sideChat}
             />
           ) : (
-            <div className="flex flex-col gap-1">
+            <>
               {(!sideChat || hasEffort) && (
-                <div className="flex items-center gap-1.5 px-1 pb-0.5">
+                <div className="mb-1 flex h-7 items-center gap-1.5 px-1 text-ui-sm font-medium text-muted">
                   {hasEffort && (
                     <button
                       type="button"
-                      onClick={() => setView("slider")}
+                      onClick={() => setChoosingModel(false)}
                       title="返回思考强度"
                       aria-label="返回思考强度"
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                      className="flex size-6 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink"
                     >
                       <IconChevronRight size={14} className="rotate-180" />
                     </button>
                   )}
-                  <span className="px-1 text-ui-sm font-medium text-muted">选择模型</span>
+                  选择模型
                 </div>
               )}
-              <div
-                className={`flex flex-col gap-0.5 overflow-y-auto ${
-                  sideChat ? "max-h-[min(168px,32vh)]" : "max-h-[260px]"
-                }`}
-              >
-                {modelOptions.map((item) => {
-                  const active = item.value === modelValue;
-                  return (
-                    <button
-                      key={item.value}
-                      type="button"
-                      aria-pressed={sideChat ? active : undefined}
-                      title={
-                        sideChat
-                          ? item.description
-                            ? `${item.label} · ${item.description}`
-                            : item.label
-                          : undefined
-                      }
-                      onClick={() => {
-                        onModelChange?.(item.value);
-                        if (hasEffort) {
-                          setView("slider");
-                        } else {
-                          onOpenChange(false);
-                        }
-                      }}
-                      className={
-                        sideChat
-                          ? `flex min-h-7 w-full shrink-0 items-center justify-between gap-1.5 rounded-lg px-2 py-1 text-left transition-colors ${
-                              active ? "bg-blue-soft text-ink" : "hover:bg-hover"
-                            }`
-                          : `flex w-full items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-hover ${
-                              active ? "bg-hover/70" : ""
-                            }`
-                      }
-                    >
-                      {sideChat ? (
-                        <>
-                          <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-                            <span
-                              className={`truncate text-ui ${item.value === "" ? "shrink-0" : ""} ${
-                                active ? "font-medium" : "font-normal"
-                              }`}
-                            >
-                              {item.label}
-                            </span>
-                            {item.value === "" && item.description && (
-                              <span className="min-w-0 flex-1 truncate text-ui-sm text-muted">
-                                {item.description}
-                              </span>
-                            )}
-                          </span>
-                          {active && <IconCheck size={14} className="shrink-0 text-blue" />}
-                        </>
-                      ) : (
-                        <>
-                          <div className="min-w-0 flex-1">
-                            <div
-                              className={`truncate text-ui ${
-                                active ? "font-medium text-ink" : "font-normal text-ink/90"
-                              }`}
-                            >
-                              {item.label}
-                            </div>
-                            {item.description && (
-                              <div className="truncate text-ui-xs text-muted">
-                                {item.description}
-                              </div>
-                            )}
-                          </div>
-                          {active && <IconCheck size={14} className="shrink-0 text-ink" />}
-                        </>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+              <ModelEffortList
+                label="选择模型"
+                options={modelOptions}
+                value={modelValue}
+                compact={sideChat}
+                onSelect={(value) => {
+                  onModelChange?.(value);
+                  if (hasEffort) setChoosingModel(false);
+                  else dismiss();
+                }}
+              />
+            </>
           )}
         </div>
       )}

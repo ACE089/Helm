@@ -103,6 +103,9 @@ echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"12345678
         assert_eq!(event["update"]["runId"], "review-1");
         updates.push(event["update"].clone());
     }
+    assert_eq!(updates[0]["taskMessage"], "review-demo");
+    assert!(updates[1..].iter().all(|e| e.get("taskMessage").is_none()));
+    assert!(!result.to_string().contains("review-demo"));
     assert_eq!(updates[1]["toolName"], "read_file");
     assert_eq!(updates[2]["summary"], "Checked.");
     assert_eq!(history.load(Harness::Claude, &parent).unwrap(), updates);

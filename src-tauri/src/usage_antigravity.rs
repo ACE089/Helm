@@ -24,7 +24,6 @@ const AGY_APP_DATA_DIRS: [&str; 4] = [
 const MAX_WORKSPACE_INHERIT_DEPTH: usize = 16;
 const MAX_TRANSCRIPT_BYTES: u64 = 24 * 1024 * 1024;
 const TRANSCRIPT_LINE_CAP: usize = 4 * 1024 * 1024;
-const PROJECT_CAP: usize = 64;
 const MODEL_CAP: usize = 128;
 const JS_SAFE: u64 = 9_007_199_254_740_991;
 
@@ -512,11 +511,7 @@ fn project_from_uri_or_path(raw: &str) -> Option<String> {
     } else {
         trimmed.to_string()
     };
-    let tail = stripped
-        .trim()
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())?;
-    sanitize_label(tail, PROJECT_CAP)
+    crate::usage::project_from_cwd(&stripped)
 }
 
 fn sanitize_label(raw: &str, cap: usize) -> Option<String> {
@@ -1436,7 +1431,7 @@ mod tests {
         sum_conn
             .execute_batch(
                 "CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT, parent_conversation_id TEXT);
-                 INSERT INTO conversation_summaries VALUES ('11111111-1111-1111-1111-111111111111', '[\"file:///Users/dev/My%20App\"]', NULL);
+                 INSERT INTO conversation_summaries VALUES ('11111111-1111-1111-1111-111111111111', '[\"file:///work/My%20App/.worktree/removed%20space/modules/library\"]', NULL);
                  INSERT INTO conversation_summaries VALUES ('22222222-2222-2222-2222-222222222222', '', '11111111-1111-1111-1111-111111111111');
                  INSERT INTO conversation_summaries VALUES ('33333333-3333-3333-3333-333333333333', '[\"file:///Users/dev/FallbackProj\"]', NULL);",
             )

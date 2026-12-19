@@ -174,7 +174,14 @@ function deriveFromSteps(
     }
   }
 
-  const events = record?.events?.length ? record.events : derivedEvents;
+  const recordEvents = record?.events ?? [];
+  const hasLifecycleSteps = steps.some((step) => step.block.kind === "subagent");
+  const events = hasLifecycleSteps
+    ? derivedEvents.map((event) => recordEvents.find(({ id }) => id === event.id) ?? event)
+    : recordEvents.length ? recordEvents : derivedEvents;
+  const latestEvent = recordEvents.at(-1);
+  // Only the group containing the latest event can show an inferred end to the timeline.
+  const canAppendTail = !hasLifecycleSteps || !latestEvent || events.some(({ id }) => id === latestEvent.id);
   const resolvedStatus = status ?? "running";
   const resolvedName = name?.trim() || "子智能体";
   const terminalKind: SubagentLifecycleKind | undefined =
@@ -183,8 +190,9 @@ function deriveFromSteps(
       : undefined;
   const finalEvents =
     terminalKind &&
+    canAppendTail &&
     events.length > 0 &&
-    !events.some(
+    !(recordEvents.length ? recordEvents : events).some(
       (ev) => ev.kind === "completed" || ev.kind === "interrupted" || ev.kind === "failed",
     )
       ? [

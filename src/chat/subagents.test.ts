@@ -18,6 +18,7 @@ import { groupChatItems, processParts, type ProcessStep } from "./turn-groups";
 import type { Block } from "./types";
 import { SubagentActivityCard } from "../ui/SubagentActivityCard";
 import { SubagentsPane } from "../ui/SubagentsPane";
+import { ProcessTimeline } from "../ui/MessageList";
 import type { TabState } from "../app-store";
 
 describe("subagents helpers", () => {
@@ -566,6 +567,44 @@ describe("turn-groups and UI SSR rendering", () => {
 
     const parts = processParts(entry.processSteps as ProcessStep[]);
     expect(parts.map((p) => p.kind)).toEqual(["details", "subagent_group", "details"]);
+  });
+
+  it("keeps peer messages in tool rows and lifecycle events in their own activity cards", () => {
+    const childUpdate = { sessionUpdate: "subagent_update", subagentId: "helper", name: "Helper" };
+    const peerMessage = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "message-1",
+      name: "send_message",
+      kind: "other",
+      status: "completed",
+      title: "向 reviewer 发送消息",
+      rawInput: { agentPath: "/root/reviewer" },
+    };
+    const { items, subagents } = replayAcpUpdates("codex", [
+      { ...childUpdate, eventId: "started", action: "started" },
+      peerMessage,
+      { ...childUpdate, eventId: "interacted", action: "interacted", detail: "check the result" },
+      { ...childUpdate, action: "status", status: "completed" },
+      { ...peerMessage, toolCallId: "message-2" },
+    ]);
+    expect(Object.keys(subagents ?? {})).toEqual(["helper"]);
+    const [entry] = groupChatItems(items, true);
+    if (entry?.kind !== "assistant_turn") throw new Error("Expected an assistant turn");
+    expect(processParts(entry.processSteps).map(({ kind }) => kind)).toEqual([
+      "subagent_group", "details", "subagent_group", "details",
+    ]);
+
+    const html = renderToStaticMarkup(createElement(ProcessTimeline, {
+      steps: entry.processSteps,
+      live: true,
+      tabId: "tab-1",
+      subagents,
+    }));
+    expect(html).toContain("向 reviewer 发送消息");
+    expect(html.match(/Helper 开始工作/g)).toHaveLength(1);
+    expect(html.match(/已向 Helper 发送消息/g)).toHaveLength(1);
+    expect(html.match(/Helper 已完成/g)).toHaveLength(1);
+    expect(html.indexOf("Helper 已完成")).toBeGreaterThan(html.indexOf("check the result"));
   });
 
   it("renders SubagentActivityCard and SubagentsPane cleanly in SSR", () => {

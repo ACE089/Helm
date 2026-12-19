@@ -506,6 +506,7 @@ pub(crate) async fn load_subagent_session(
                         false,
                         Some(thread_id),
                         parent_id.as_deref(),
+                        path.as_deref(),
                         &mut updates,
                     );
                 }
@@ -1252,6 +1253,7 @@ fn item_to_updates(
     streamed: bool,
     self_thread_id: Option<&str>,
     parent_thread_id: Option<&str>,
+    self_path: Option<&str>,
     out: &mut Vec<Value>,
 ) {
     let kind = string(&item["type"]);
@@ -1291,21 +1293,34 @@ fn item_to_updates(
                 return;
             }
             let agent_path = string(&item["agentPath"]);
-            if parent_thread_id.is_some()
-                && (parent_thread_id == Some(agent_thread_id) || agent_path == "/root")
-            {
+            let activity_kind = string(&item["kind"]);
+            let to_parent = parent_thread_id == Some(agent_thread_id)
+                || (parent_thread_id.is_some() && agent_path == "/root");
+            // Messages can address any agent. A descendant path starts with our path and a separator.
+            let to_peer = activity_kind == "interacted"
+                && !agent_path.is_empty()
+                && self_path.is_some_and(|own| {
+                    !agent_path
+                        .strip_prefix(own.trim_end_matches('/'))
+                        .is_some_and(|rest| rest.starts_with('/'))
+                });
+            if to_parent || to_peer {
+                let title = if to_parent {
+                    "向主智能体发送消息".to_owned()
+                } else {
+                    format!("向 {} 发送消息", path_leaf(agent_path).unwrap_or(agent_path))
+                };
                 out.push(json!({
                     "sessionUpdate": "tool_call_update",
                     "toolCallId": item["id"],
                     "name": "send_message",
                     "kind": "other",
                     "status": "completed",
-                    "title": "向主智能体发送消息",
+                    "title": title,
                     "rawInput": {"agentPath": agent_path},
                 }));
                 return;
             }
-            let activity_kind = string(&item["kind"]);
             let (action, status) = match activity_kind {
                 "started" => ("started", "running"),
                 "interacted" => ("interacted", "running"),
@@ -1456,6 +1471,7 @@ fn emit_item(shared: &Shared, item: &Value, done: bool, streamed: bool) {
         done,
         streamed,
         self_thread_id.as_deref(),
+        None,
         None,
         &mut updates,
     );
@@ -2205,10 +2221,10 @@ fn maps_codex_subagent_activity_and_collab_calls() {
         "completedAtMs": 1700000000010u64,
     });
     let mut updates = Vec::new();
-    item_to_updates(&activity, false, false, Some("root-1"), None, &mut updates);
+    item_to_updates(&activity, false, false, Some("root-1"), None, None, &mut updates);
     assert!(updates.is_empty());
 
-    item_to_updates(&activity, true, false, Some("root-1"), None, &mut updates);
+    item_to_updates(&activity, true, false, Some("root-1"), None, None, &mut updates);
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0]["sessionUpdate"], "subagent_update");
     assert_eq!(updates[0]["subagentId"], "child-1");
@@ -2225,7 +2241,10 @@ fn maps_codex_subagent_activity_and_collab_calls() {
         "agentPath": "/root",
     });
     let mut child_updates = Vec::new();
-    item_to_updates(&back_to_root, true, false, Some("child-1"), Some("root-1"), &mut child_updates);
+    item_to_updates(
+        &back_to_root, true, false, Some("child-1"), Some("root-1"),
+        Some("/root/registry"), &mut child_updates,
+    );
     assert_eq!(child_updates.len(), 1);
     assert_eq!(child_updates[0]["sessionUpdate"], "tool_call_update");
     assert_eq!(child_updates[0]["name"], "send_message");
@@ -2244,13 +2263,55 @@ fn maps_codex_subagent_activity_and_collab_calls() {
         "agentsStates": { "child-2": { "status": "completed", "message": "Done" } },
     });
     let mut collab_updates = Vec::new();
-    item_to_updates(&collab, true, false, Some("root-1"), None, &mut collab_updates);
+    item_to_updates(&collab, true, false, Some("root-1"), None, None, &mut collab_updates);
     assert_eq!(collab_updates.len(), 1);
     assert_eq!(collab_updates[0]["sessionUpdate"], "subagent_update");
     assert_eq!(collab_updates[0]["subagentId"], "child-2");
     assert_eq!(collab_updates[0]["action"], "started");
     assert_eq!(collab_updates[0]["status"], "completed");
     assert_eq!(collab_updates[0]["detail"], "Done");
+}
+
+#[cfg(test)]
+#[test]
+fn replays_codex_peer_messages_as_tools_and_descendant_messages_as_activity() {
+    let mut message = json!({
+        "type": "subAgentActivity",
+        "kind": "interacted",
+        "id": "message-1",
+        "agentThreadId": "target-1",
+        "agentPath": "/root/worker-two",
+    });
+    let mut updates = Vec::new();
+    item_to_updates(
+        &message,
+        true,
+        false,
+        Some("worker-1"),
+        Some("root-1"),
+        Some("/root/worker"),
+        &mut updates,
+    );
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["sessionUpdate"], "tool_call_update");
+    assert_eq!(updates[0]["toolCallId"], "message-1");
+    assert_eq!(updates[0]["name"], "send_message");
+    assert_eq!(updates[0]["title"], "向 worker-two 发送消息");
+
+    updates.clear();
+    message["agentPath"] = json!("/root/worker/helper");
+    item_to_updates(
+        &message,
+        true,
+        false,
+        Some("worker-1"),
+        Some("root-1"),
+        Some("/root/worker"),
+        &mut updates,
+    );
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["sessionUpdate"], "subagent_update");
+    assert_eq!(updates[0]["action"], "interacted");
 }
 
 #[cfg(test)]

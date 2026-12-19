@@ -1,25 +1,23 @@
 import {
   useCallback,
   useEffect,
-  useMemo,
   useRef,
   useState,
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
 import { isImeComposing } from "./ime";
+import { IconChevronRight, IconList, IconSliders } from "./Icons";
+import { ModelEffortList, type ModelEffortOption } from "./ModelEffortList";
 
-export interface EffortParticleOption {
-  value: string;
-  label: string;
-  headerLabel?: string;
-  description?: string;
-}
+export type EffortParticleOption = ModelEffortOption;
 
 export interface EffortParticleSliderProps {
   options: EffortParticleOption[];
   value: string;
   onChange: (value: string) => void;
+  onDismiss?: () => void;
+  compact?: boolean;
   onReset?: () => void;
   resetDisabled?: boolean;
   label?: string;
@@ -32,8 +30,8 @@ export interface EffortParticleSliderProps {
   className?: string;
 }
 
-export const EFFORT_TRACK_HEIGHT = 24;
-export const EFFORT_THUMB_SIZE = 20;
+export const EFFORT_TRACK_HEIGHT = 20;
+export const EFFORT_THUMB_SIZE = 16;
 export const EFFORT_TRACK_INSET = EFFORT_TRACK_HEIGHT / 2;
 
 export function clampStopIndex(index: number, count: number): number {
@@ -219,7 +217,7 @@ function drawParticleFrame(
   ctx.fillStyle = halo;
   ctx.fillRect(0, 0, fillWidth, height);
 
-  const activeCount = Math.max(6, Math.round(6 + energy * 34));
+  const activeCount = Math.round(5 + energy * 18);
   const span = Math.max(10, fillWidth - 14);
   const driftPxPerSec = 5 + energy * 24;
   const coordinates: Array<{ x: number; y: number; alpha: number }> = [];
@@ -236,7 +234,7 @@ function drawParticleFrame(
     const leftFade = Math.min(1, u / 0.1);
     const rightFade = Math.min(1, (1 - u) / 0.14);
     const twinkle = 0.56 + 0.44 * Math.sin(elapsedSec * p.twinkleSpeed + p.phase);
-    const alpha = p.baseAlpha * twinkle * leftFade * rightFade * (0.45 + energy * 0.55);
+    const alpha = p.baseAlpha * twinkle * leftFade * rightFade * (0.35 + energy * 0.35);
 
     if (alpha <= 0.03) continue;
     const rgb = particleRgb(p.tint);
@@ -336,10 +334,32 @@ function EffortResetIcon({
   );
 }
 
+const MODE_KEY = "helm.effortPicker.mode";
+const modes = [
+  { value: "slider", title: "滑档选择", Icon: IconSliders },
+  { value: "list", title: "列表选择", Icon: IconList },
+] as const;
+type Mode = (typeof modes)[number]["value"];
+
+function savedMode(): Mode {
+  try {
+    return localStorage.getItem(MODE_KEY) === "list" ? "list" : "slider";
+  } catch {
+    return "slider";
+  }
+}
+
+// Keep the label, dot and thumb on the same axis, including the two rounded caps.
+function stopPosition(ratio: number) {
+  return `calc(${EFFORT_TRACK_INSET}px + (100% - ${EFFORT_TRACK_HEIGHT}px) * ${ratio})`;
+}
+
 export function EffortParticleSlider({
   options,
   value,
   onChange,
+  onDismiss,
+  compact,
   onReset,
   resetDisabled = false,
   label = "思考强度",
@@ -351,6 +371,13 @@ export function EffortParticleSlider({
   disabled = false,
   className,
 }: EffortParticleSliderProps) {
+  const [mode, setMode] = useState(savedMode);
+  const changeMode = (next: Mode) => {
+    setMode(next);
+    try {
+      localStorage.setItem(MODE_KEY, next);
+    } catch { /* Keep the current selection when storage is unavailable. */ }
+  };
   const trackRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const draggingRef = useRef(false);
@@ -364,16 +391,14 @@ export function EffortParticleSlider({
   const [dragIndex, setDragIndex] = useState<number | null>(null);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => prefersReducedMotion());
 
-  const controlledIndex = useMemo(
-    () => resolveEffortIndex(options, value),
-    [options, value],
-  );
+  const controlledIndex = resolveEffortIndex(options, value);
   const displayIndex = dragIndex !== null
     ? clampStopIndex(dragIndex, options.length)
     : Math.max(0, controlledIndex);
   const activeOption = options[displayIndex];
   const optionCount = options.length;
-  const activeRatio = optionCount <= 1 ? 1 : displayIndex / (optionCount - 1);
+  const stopRatio = (index: number) => optionCount <= 1 ? 0.5 : index / (optionCount - 1);
+  const activeRatio = stopRatio(displayIndex);
   const energy = computeEffortEnergy(displayIndex, optionCount, activeOption?.value);
 
   const animStateRef = useRef({
@@ -417,6 +442,7 @@ export function EffortParticleSlider({
     const track = trackRef.current;
     const canvas = canvasRef.current;
     if (!track || !canvas || optionCount === 0) return;
+    if (!disabled) track.focus({ preventScroll: true });
 
     const syncSize = () => {
       const rect = track.getBoundingClientRect();
@@ -492,7 +518,7 @@ export function EffortParticleSlider({
       if (rafId) window.cancelAnimationFrame(rafId);
       observer?.disconnect();
     };
-  }, [optionCount, reducedMotion, drawStaticCanvasFrame]);
+  }, [mode, disabled, optionCount, reducedMotion, drawStaticCanvasFrame]);
 
   useEffect(() => {
     if (!reducedMotion || optionCount === 0) return;
@@ -581,6 +607,12 @@ export function EffortParticleSlider({
   const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (disabled || optionCount === 0) return;
     if (isImeComposing(event)) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.stopPropagation();
+      onDismiss?.();
+      return;
+    }
     const next = stepEffortStopIndex(displayIndex, event.key, optionCount);
     if (next === null) return;
     event.preventDefault();
@@ -601,20 +633,31 @@ export function EffortParticleSlider({
     ? "text-[#8b5cf6]"
     : "text-muted";
 
-  const thumbGlowAlpha = (0.16 + energy * 0.36).toFixed(2);
+  const thumbGlowAlpha = (0.10 + energy * 0.18).toFixed(2);
   const thumbShadow = dragIndex !== null
     ? "0 2px 8px rgb(15 23 42 / 0.32), 0 0 14px rgb(139 92 246 / 0.56)"
     : `0 1px 4px rgb(15 23 42 / 0.26), 0 0 10px rgb(99 102 241 / ${thumbGlowAlpha})`;
 
+  const currentLabel = activeOption?.headerLabel ?? activeOption?.label ?? value;
+  const labelWidth = optionCount <= 1
+    ? "100%"
+    : `calc((100% - ${EFFORT_TRACK_HEIGHT}px) / ${optionCount - 1})`;
+
   return (
     <div
-      className={`flex flex-col gap-1 ${className ?? ""}`}
+      className={`flex flex-col gap-2 ${className ?? ""}`}
       data-effort-energy={energy.toFixed(2)}
       data-reduced-motion={reducedMotion ? "true" : "false"}
     >
-      {/* Header Row: Optional Fast Toggle | Active Label (+ Clickable Model Selector) | Reset */}
-      <div className="grid grid-cols-[26px_minmax(0,1fr)_26px] items-center gap-1 px-0.5">
-        {showFastToggle ? (
+      <div className="flex items-center gap-1 px-1 pt-0.5">
+        <span className="shrink-0 text-ui font-medium text-ink">{label}</span>
+        <span
+          title={currentLabel}
+          className="mr-auto min-w-0 truncate rounded-md bg-blue-soft px-1.5 py-0.5 text-ui-sm font-medium text-blue"
+        >
+          {currentLabel}
+        </span>
+        {showFastToggle && (
           <button
             type="button"
             onClick={onToggleFast}
@@ -626,56 +669,8 @@ export function EffortParticleSlider({
           >
             <EffortBoltIcon size={15.5} />
           </button>
-        ) : (
-          <span aria-hidden="true" className="h-[26px] w-[26px]" />
         )}
-
-        {onSubtitleClick ? (
-          <button
-            type="button"
-            disabled={disabled}
-            onClick={onSubtitleClick}
-            title="点击切换模型"
-            aria-label={subtitle ? `切换模型（当前 ${subtitle}）` : "切换模型"}
-            className="mx-auto flex max-w-full min-w-0 flex-col items-center rounded-[10px] px-2 py-0.5 text-center transition-colors hover:bg-hover active:bg-active/70"
-          >
-            <span className="max-w-full truncate text-[14px] font-medium leading-tight text-ink">
-              {activeOption?.headerLabel ?? activeOption?.label ?? value}
-            </span>
-            {subtitle && (
-              <span className="inline-flex max-w-full items-center gap-0.5 text-ui leading-tight text-muted">
-                <span className="truncate">{subtitle}</span>
-                <svg
-                  width={11}
-                  height={11}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth={2}
-                  strokeLinecap="round"
-                  strokeLinejoin="round"
-                  aria-hidden="true"
-                  className="shrink-0 opacity-70"
-                >
-                  <path d="m9 18 6-6-6-6" />
-                </svg>
-              </span>
-            )}
-          </button>
-        ) : (
-          <div className="flex min-w-0 flex-col items-center py-0.5 text-center">
-            <span className="max-w-full truncate text-[14px] font-medium leading-tight text-ink">
-              {activeOption?.headerLabel ?? activeOption?.label ?? value}
-            </span>
-            {subtitle && (
-              <span className="max-w-full truncate text-ui leading-tight text-muted">
-                {subtitle}
-              </span>
-            )}
-          </div>
-        )}
-
-        {onReset ? (
+        {onReset && !(compact && resetDisabled) && (
           <button
             type="button"
             onClick={onReset}
@@ -686,122 +681,171 @@ export function EffortParticleSlider({
           >
             <EffortResetIcon size={14} />
           </button>
-        ) : (
-          <span aria-hidden="true" className="h-[26px] w-[26px]" />
         )}
-      </div>
-
-      {/* Particle Capsule Track */}
-      <div
-        ref={trackRef}
-        role="slider"
-        tabIndex={disabled ? -1 : 0}
-        aria-label={label}
-        aria-valuemin={0}
-        aria-valuemax={Math.max(0, optionCount - 1)}
-        aria-valuenow={displayIndex}
-        aria-valuetext={activeOption?.label ?? ""}
-        aria-disabled={disabled || undefined}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
-        onPointerCancel={handlePointerCancel}
-        onKeyDown={handleKeyDown}
-        className={`group/track relative w-full select-none rounded-full outline-none touch-none ${
-          disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer"
-        } focus-visible:ring-2 focus-visible:ring-[#6366f1]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface-elevated)]`}
-        style={{
-          height: EFFORT_TRACK_HEIGHT,
-          background: "color-mix(in srgb, var(--ink) 7%, var(--surface))",
-          boxShadow: "inset 0 1px 2px rgb(0 0 0 / 0.11), inset 0 0 0 1px var(--line-strong)",
-        }}
-      >
-        {/* Clipped Luminous Fill + Particle Canvas */}
-        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
-          <div
-            className={`absolute inset-y-0 left-0 rounded-full ${
-              dragIndex === null
-                ? "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
-                : ""
-            }`}
-            style={{
-              width: `calc(${EFFORT_TRACK_HEIGHT}px + (100% - ${EFFORT_TRACK_HEIGHT}px) * ${activeRatio})`,
-              backgroundImage: trackFillGradient,
-              boxShadow:
-                "inset 0 1px 0 rgb(255 255 255 / 0.30), inset 0 -1px 0 rgb(0 0 0 / 0.16)",
-            }}
-          />
-          <canvas
-            ref={canvasRef}
-            aria-hidden="true"
-            className="absolute inset-0 h-full w-full"
-          />
-        </div>
-
-        {/* Discrete Stop Tick Markers */}
-        <div className="pointer-events-none absolute inset-0">
-          {options.map((option, idx) => {
-            if (idx === displayIndex) return null;
-            const stopRatio = optionCount <= 1 ? 0.5 : idx / (optionCount - 1);
-            const filled = idx < displayIndex;
-            return (
-              <span
-                key={option.value || "__default__"}
-                aria-hidden="true"
-                className={`absolute top-1/2 h-[3.5px] w-[3.5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors ${
-                  filled ? "bg-white/45" : "bg-[var(--subtle)]/65"
-                }`}
-                style={{
-                  left: `calc(${EFFORT_TRACK_INSET}px + (100% - ${EFFORT_TRACK_HEIGHT}px) * ${stopRatio})`,
-                }}
-              />
-            );
-          })}
-        </div>
-
-        {/* Glowing White Thumb */}
-        <span
-          aria-hidden="true"
-          className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-1 ring-black/10 ${
-            dragIndex !== null
-              ? "scale-[1.06]"
-              : "transition-[left,transform,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover/track:scale-[1.03]"
-          }`}
-          style={{
-            left: `calc(${EFFORT_TRACK_INSET}px + (100% - ${EFFORT_TRACK_HEIGHT}px) * ${activeRatio})`,
-            height: EFFORT_THUMB_SIZE,
-            width: EFFORT_THUMB_SIZE,
-            boxShadow: thumbShadow,
-          }}
-        />
-      </div>
-
-      {/* Clickable Stop Quick Labels */}
-      <div
-        className={`flex items-center gap-0.5 px-0.5 ${
-          optionCount <= 1 ? "justify-center" : "justify-between"
-        }`}
-      >
-        {options.map((option, idx) => {
-          const active = idx === displayIndex;
-          return (
+        <div role="group" aria-label="档位选择方式" className="seg-track shrink-0">
+          {modes.map(({ value: view, title, Icon }) => (
             <button
-              key={option.value || "__default__"}
+              key={view}
               type="button"
               disabled={disabled}
-              title={option.description ?? option.label}
-              onClick={() => commitIndex(idx)}
-              className={`min-w-[28px] rounded-md px-1 py-0.5 text-center text-ui-sm leading-tight transition-colors ${
-                active
-                  ? "font-medium text-ink"
-                  : "text-muted hover:bg-hover hover:text-ink"
-              }`}
+              title={title}
+              aria-label={title}
+              aria-pressed={mode === view}
+              onClick={() => changeMode(view)}
+              className={`flex h-[22px] w-7 items-center justify-center rounded-md transition-colors ${mode === view ? "seg-thumb" : "text-muted hover:text-ink"}`}
             >
-              {option.label}
+              <Icon size={14} />
             </button>
-          );
-        })}
+          ))}
+        </div>
       </div>
+
+      {mode === "list" ? (
+        <ModelEffortList
+          label={label}
+          options={options}
+          value={value}
+          compact={compact}
+          disabled={disabled}
+          onSelect={(next) => {
+            if (disabled) return;
+            if (next !== value) onChange(next);
+            onDismiss?.();
+          }}
+        />
+      ) : (
+        <div className={compact ? "mx-1.5 pt-1" : "mx-2.5 pt-1"}>
+          {/* Particle Capsule Track */}
+          <div
+            ref={trackRef}
+            role="slider"
+            tabIndex={disabled ? -1 : 0}
+            aria-label={label}
+            aria-valuemin={0}
+            aria-valuemax={Math.max(0, optionCount - 1)}
+            aria-valuenow={displayIndex}
+            aria-valuetext={currentLabel}
+            aria-disabled={disabled || undefined}
+            onPointerDown={handlePointerDown}
+            onPointerMove={handlePointerMove}
+            onPointerUp={handlePointerUp}
+            onPointerCancel={handlePointerCancel}
+            onKeyDown={handleKeyDown}
+            className={`group/track relative w-full select-none rounded-full outline-none touch-none ${
+              disabled ? "cursor-not-allowed opacity-55" : "cursor-pointer"
+            } focus-visible:ring-2 focus-visible:ring-[#6366f1]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--surface-elevated)]`}
+            style={{
+              height: EFFORT_TRACK_HEIGHT,
+              background: "color-mix(in srgb, var(--ink) 6%, var(--surface))",
+              boxShadow: "inset 0 1px 2px rgb(0 0 0 / 0.08), inset 0 0 0 1px var(--line)",
+            }}
+          >
+            {/* Clipped Luminous Fill + Particle Canvas */}
+            <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
+              <div
+                className={`absolute inset-y-0 left-0 rounded-full ${
+                  dragIndex === null
+                    ? "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none"
+                    : ""
+                }`}
+                style={{
+                  width: `calc(${EFFORT_TRACK_HEIGHT}px + (100% - ${EFFORT_TRACK_HEIGHT}px) * ${activeRatio})`,
+                  backgroundImage: trackFillGradient,
+                  boxShadow:
+                    "inset 0 1px 0 rgb(255 255 255 / 0.30), inset 0 -1px 0 rgb(0 0 0 / 0.16)",
+                }}
+              />
+              <canvas
+                ref={canvasRef}
+                aria-hidden="true"
+                className="absolute inset-0 h-full w-full"
+              />
+            </div>
+
+            {/* Discrete Stop Tick Markers */}
+            <div className="pointer-events-none absolute inset-0">
+              {options.map((option, idx) => {
+                if (idx === displayIndex) return null;
+                const filled = idx < displayIndex;
+                return (
+                  <span
+                    key={option.value}
+                    aria-hidden="true"
+                    className={`absolute top-1/2 h-[3.5px] w-[3.5px] -translate-x-1/2 -translate-y-1/2 rounded-full transition-colors ${
+                      filled ? "bg-white/45" : "bg-[var(--subtle)]/65"
+                    }`}
+                    style={{ left: stopPosition(stopRatio(idx)) }}
+                  />
+                );
+              })}
+            </div>
+
+            {/* Glowing White Thumb */}
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none absolute top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full bg-white ring-1 ring-black/10 ${
+                dragIndex !== null
+                  ? "scale-[1.06]"
+                  : "transition-[left,transform,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none group-hover/track:scale-[1.03]"
+              }`}
+              style={{
+                left: stopPosition(activeRatio),
+                height: EFFORT_THUMB_SIZE,
+                width: EFFORT_THUMB_SIZE,
+                boxShadow: thumbShadow,
+              }}
+            />
+          </div>
+
+          <div className="relative mt-1 h-6">
+            {options.map((option, idx) => (
+              <button
+                key={option.value}
+                type="button"
+                tabIndex={-1}
+                disabled={disabled}
+                title={option.description ? `${option.label} · ${option.description}` : option.label}
+                aria-pressed={idx === displayIndex}
+                onClick={() => {
+                  commitIndex(idx);
+                  trackRef.current?.focus({ preventScroll: true });
+                }}
+                style={{
+                  left: stopPosition(stopRatio(idx)),
+                  width: labelWidth,
+                  maxWidth: optionCount > 1 && (idx === 0 || idx === optionCount - 1) ? (compact ? 32 : 40) : undefined,
+                }}
+                className={`absolute top-0 h-6 -translate-x-1/2 truncate rounded-md text-center text-ui-sm transition-colors hover:bg-hover ${
+                  compact && optionCount >= 7 ? "[font-size:min(12px,var(--ui-size))]" : ""
+                } ${idx === displayIndex ? "font-semibold text-blue" : "text-muted hover:text-ink"}`}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {subtitle && (
+        <div className="border-t border-line pt-1.5">
+          {onSubtitleClick ? (
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={onSubtitleClick}
+              title={`切换模型 · ${subtitle}`}
+              aria-label={`切换模型（当前 ${subtitle}）`}
+              className="flex h-7 w-full items-center gap-1 rounded-lg px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <span className="mr-auto shrink-0">模型</span>
+              <span className="truncate text-ink">{subtitle}</span>
+              <IconChevronRight size={13} />
+            </button>
+          ) : (
+            <div className="truncate px-1.5 py-1 text-ui-sm text-muted">{subtitle}</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }

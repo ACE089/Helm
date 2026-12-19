@@ -75,7 +75,9 @@ it("isolates simultaneous runner tasks, coalesces steps, and ignores the shell's
   expect(one.steps).toEqual([{ index: 0, tool: "read_file", status: "completed" }]);
   expect(chat.subagents!["external:agy:two"].status).toBe("running");
   const html = renderToStaticMarkup(createElement(ExternalSubagentDetail, { record: one }));
-  expect(html).toContain("read_file");
+  expect(html).toContain('aria-expanded="false"');
+  expect(html).toContain("读取 1");
+  expect(html).not.toContain("<ol");
   expect(html).toContain("Verified");
   expect(report(chat, {})).toBe(chat);
   expect(Object.keys(chat.subagents!)).toHaveLength(2);
@@ -107,4 +109,54 @@ it("rejects events from a previous tab owner and keeps follow-ups separate in th
   });
   expect(revised.subagents!["external:agy:one"].summary).toBe("First review");
   expect(revised.subagents!["external:agy:follow-up"].summary).toBeUndefined();
+});
+
+it("replays the delegated message only for its run, and renders the reply once as Markdown", () => {
+  const prompt = "Review the changes.\nKeep the scope small.";
+  const summary = "### **Review** [sample_file.ts](file:///path/to/workspace/sample_file.ts#L4)\n\n- Passed\n\n![diagram](https://example.com/image.png)";
+  const events: ExternalSubagentUpdate[] = [
+    { ...start, taskMessage: prompt },
+    { ...start, status: "running", text: summary, stepIndex: 1 },
+    { ...start, status: "completed", summary },
+    { ...start, runId: "next", status: "completed", summary: "Follow-up" },
+  ];
+  const records = restoreExternal(createChatState(), events).subagents!;
+  const record = records["external:agy:one"];
+  expect(record.prompt).toBe(prompt);
+  expect(records["external:agy:next"].prompt).toBeUndefined();
+  const html = renderToStaticMarkup(createElement(ExternalSubagentDetail, { record, parent: "codex" }));
+  expect(html).toContain("Codex 委派");
+  expect(html).toContain(prompt);
+  expect(html).toContain("<h3><strong>Review</strong>");
+  expect(html).toContain("chat-file-link");
+  expect(html).toContain("<li>Passed</li>");
+  expect(html).not.toContain("执行过程");
+  expect(html).not.toContain("<img");
+  const preview = renderToStaticMarkup(createElement(ExternalSubagentRow, { record, inspect: () => {} }));
+  expect(preview).toContain("Review sample_file.ts");
+  expect(preview).not.toContain("file://");
+  expect(preview).not.toContain(prompt);
+});
+
+it("groups adjacent successful calls but preserves failures, progress and interrupted runs", () => {
+  const record = {
+    ...report(createChatState(), {}).subagents!["external:agy:one"],
+    status: "interrupted" as const,
+    steps: [
+      { tool: "read_file", status: "completed" },
+      { tool: "read_file", status: "completed" },
+      { tool: "read_file", status: "failed" },
+      { text: "**Checking**", status: "completed" },
+      { tool: "read_file", status: "completed" },
+      { tool: "custom_tool", status: "running" },
+    ],
+  };
+  const html = renderToStaticMarkup(createElement(ExternalSubagentDetail, { record }));
+  expect(html).toContain("共 6 步");
+  expect(html).toContain("1 步失败");
+  expect(html).toContain("×2");
+  expect(html.match(/title="read_file"/g)).toHaveLength(3);
+  expect(html).toContain("<strong>Checking</strong>");
+  expect(html).toContain("custom_tool");
+  expect(html).not.toContain("pulse-dot");
 });

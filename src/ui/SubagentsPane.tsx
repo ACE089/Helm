@@ -13,7 +13,7 @@ import {
   type SubagentRecord,
 } from "../chat/subagents";
 import { groupChatItems, type AssistantTurnGroup } from "../chat/turn-groups";
-import type { Block, Item } from "../chat/types";
+import type { Block } from "../chat/types";
 import { relativeTime } from "../format";
 import { nativeSessionId } from "../harness";
 import { t } from "../locale";
@@ -215,11 +215,11 @@ function SubagentDetailView({
     return () => clearInterval(timer);
   }, [isActive, canFetchRemote, tab.harness, fetchDetail]);
 
-  const loadedItems: Item[] = useMemo(() => {
-    if (!loaded) return [];
+  const replayed = useMemo(() => {
+    if (!loaded) return undefined;
     if (loaded.protocol === "claude") {
-      if (!loaded.claudeLines || loaded.claudeLines.length === 0) return [];
-      const replayed = reduceChat(
+      if (!loaded.claudeLines?.length) return undefined;
+      return reduceChat(
         createChatState({ harness: "claude", cwd: tab.cwd, status: "idle" }),
         {
           kind: "local_history",
@@ -230,24 +230,22 @@ function SubagentDetailView({
         },
         Date.now(),
       );
-      return replayed.items;
     }
-    if (!loaded.updates || loaded.updates.length === 0) return [];
+    if (!loaded.updates?.length) return undefined;
     const safeUpdates = loaded.updates.filter(
       (u): u is Record<string, unknown> => Boolean(u && typeof u === "object" && !Array.isArray(u)),
     );
     return replayAcpUpdates(tab.harness, safeUpdates, {
       settleRunning: !isActive,
-    }).items;
+    });
   }, [loaded, tab.cwd, tab.harness, isActive]);
 
-  const effectiveItems: Item[] = useMemo(() => {
-    if (tab.harness === "claude" && isRunning && record?.liveItems?.length) {
-      return record.liveItems;
-    }
-    if (loadedItems.length > 0) return loadedItems;
-    return record?.liveItems ?? [];
-  }, [tab.harness, isRunning, loadedItems, record?.liveItems]);
+  const { items: effectiveItems, subagents: effectiveSubagents } = useMemo(() => {
+    const liveItems = record?.liveItems;
+    const preferLive = tab.harness === "claude" && isRunning && liveItems?.length;
+    if (replayed?.items.length && !preferLive) return replayed;
+    return { items: liveItems ?? [], subagents: undefined };
+  }, [tab.harness, isRunning, replayed, record?.liveItems]);
 
   const displayName =
     (record?.name && record.name !== "子智能体" ? record.name : loaded?.name) ||
@@ -256,6 +254,7 @@ function SubagentDetailView({
   const effectiveModel = loaded?.model || record?.model;
   const effectiveEffort = loaded?.effort || record?.effort;
   const modelEffortText = formatSubagentModelEffort(effectiveModel, effectiveEffort);
+  const runner = record?.source === "runner";
   const avatarSeed = selectedSubagentId || displayName;
 
   const durationMs = useMemo(
@@ -297,7 +296,7 @@ function SubagentDetailView({
           <IconArrowLeft size={15} />
         </button>
 
-        {record?.source ? <HarnessIcon id={record.harness ?? "antigravity"} size={20} className="shrink-0" /> :
+        {runner ? null : record?.source ? <HarnessIcon id={record.harness ?? "antigravity"} size={20} className="shrink-0" /> :
           <SubagentAvatar seed={avatarSeed} size={20} active={isRunning} className="shrink-0" />}
         <span
           className="min-w-0 truncate text-ui font-medium text-ink-strong"
@@ -308,7 +307,7 @@ function SubagentDetailView({
           {displayName}
         </span>
 
-        {isRunning ? (
+        {runner ? null : isRunning ? (
           <span className="pulse-dot shrink-0 bg-blue" aria-label="运行中" />
         ) : effectiveStatus !== "completed" ? (
           <span
@@ -322,7 +321,7 @@ function SubagentDetailView({
 
         <div className="flex-1" />
 
-        {modelEffortText && (
+        {!runner && modelEffortText && (
           <span className="max-w-[180px] truncate text-ui-xs text-muted">
             {modelEffortText}
           </span>
@@ -352,11 +351,11 @@ function SubagentDetailView({
 
       <MarkdownNavigationProvider value={{ tabId: tab.id, cwd: tab.cwd, sessionId: tab.chat.sessionId }}>
         <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4">
-          {durationText && (
+          {!record?.source && durationText && (
             <div className="mb-3 text-ui-sm text-muted">用时 {durationText}</div>
           )}
 
-          {record?.source ? <ExternalSubagentDetail record={record} /> : entries.length > 0 ? (
+          {record?.source ? <ExternalSubagentDetail record={record} parent={tab.harness} duration={durationText} /> : entries.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-4">
               {entries.map((entry, idx) => {
                 if (entry.kind === "user") {
@@ -389,7 +388,7 @@ function SubagentDetailView({
                     key={entry.id}
                     group={entry}
                     tabId={tab.id}
-                    subagents={tab.chat.subagents}
+                    subagents={effectiveSubagents}
                     onSelectSubagent={onSelectSubagent}
                   />
                 );
@@ -505,6 +504,7 @@ export function SubagentsPane({
   if (selectedSubagentId) {
     return (
       <SubagentDetailView
+        key={selectedSubagentId}
         tab={tab}
         selectedSubagentId={selectedSubagentId}
         onSelectSubagent={onSelectSubagent}

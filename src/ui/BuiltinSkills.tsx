@@ -94,14 +94,14 @@ export function BuiltinSkills() {
       <h3 className="setting-label flex items-center gap-2 text-ink">
         <HarnessIcon id="antigravity" size={18} />Antigravity Subagent
       </h3>
-      <p className="setting-note">授权后，Claude 或 Codex 可把当前任务的一部分交给 Antigravity，支持并行执行和继续追问。点击聊天中的子智能体卡片可查看进度与结果。</p>
+      <p className="setting-note">授权后，Claude 或 Codex 可把当前任务的一部分交给 Antigravity，支持并行执行和继续追问。点击聊天中的子智能体卡片可查看委派消息、执行过程和回复。</p>
       <p className="setting-note">建议使用 Node.js 20.3 以上版本，并先登录 agy。委派内容会发送给 Antigravity 并使用其额度。在 Helm 的 Claude 主会话中开启全放行后，子代理也会自动批准工具调用。</p>
       <details className="text-ui-sm text-ink">
         <summary className="cursor-pointer text-muted hover:text-ink">使用说明与源码</summary>
         <div className="mt-3 space-y-2">
           <p>安装到对应的用户级技能目录后，在新会话中说明希望委派的工作。可以说「请让 Antigravity 独立审查这次改动，只分析，列出需要验证的风险」。</p>
           <p>常规编码默认使用 High，简单分析使用 Medium，复杂调试和架构设计优先使用模型支持的最高档。也可以明确指定模型和推理强度。</p>
-          <p>主代理须独立复核每次委派的结果。发现问题时，可在原会话里要求子代理修正，再次验证。Helm 在本机保存工具名称、公开进度和结果摘要，主代理只接收精简结果。安装不会添加 Hook，卸载后保留会话历史。</p>
+          <p>主代理须独立复核每次委派的结果。发现问题时，可在原会话里要求子代理修正，再次验证。Helm 在本机保存脱敏后的委派消息、工具名称、公开进度和结果摘要。过长的消息会截断，请勿在任务中包含密钥等敏感信息。主代理只接收精简结果。安装不会添加 Hook，卸载后保留会话历史。</p>
           {(Object.keys(sources) as (keyof typeof sources)[]).map(file => <SkillSource key={file} file={file} />)}
         </div>
       </details>

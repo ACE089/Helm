@@ -161,6 +161,7 @@ struct Scan {
 #[derive(Default)]
 struct FileCtx {
     project: Option<String>,
+    fallback_project: Option<String>,
     model: Option<String>,
     codex_tur: Vec<(Option<String>, Entry)>,
     codex_tc: Vec<Entry>,
@@ -487,9 +488,9 @@ fn sanitize_model(raw: &str) -> Option<String> {
     sanitize_label(trimmed, MODEL_CAP)
 }
 
-fn project_from_cwd(cwd: &str) -> Option<String> {
-    let tail = cwd
-        .trim()
+pub(crate) fn project_from_cwd(cwd: &str) -> Option<String> {
+    let resolved = crate::worktree::parent_workspace_cwd(cwd.trim());
+    let tail = resolved
         .rsplit(['/', '\\'])
         .find(|part| !part.is_empty())?;
     sanitize_label(tail, PROJECT_CAP)
@@ -712,7 +713,7 @@ fn read_file(
         return;
     };
     let mut ctx = FileCtx {
-        project: fallback_project,
+        fallback_project,
         ..FileCtx::default()
     };
     let is_zst = source == Source::Codex
@@ -869,14 +870,8 @@ fn normalize_codex_usage(u: CodexUsage) -> Option<(u64, u64, u64, u64, u64)> {
 fn accept(line: &[u8], source: Source, oldest: i64, now_ms: i64, ctx: &mut FileCtx, state: &mut Scan) {
     match source {
         Source::Claude => {
-            if !contains(line, b"\"usage\"") {
-                if ctx.project.is_none() && contains(line, b"\"cwd\"") {
-                    if let Ok(parsed) = serde_json::from_slice::<Line>(line) {
-                        if let Some(p) = parsed.cwd.as_deref().and_then(project_from_cwd) {
-                            ctx.project = Some(p);
-                        }
-                    }
-                }
+            let has_usage = contains(line, b"\"usage\"");
+            if !has_usage && (ctx.project.is_some() || !contains(line, b"\"cwd\"")) {
                 return;
             }
             let Ok(parsed) = serde_json::from_slice::<Line>(line) else {
@@ -884,6 +879,9 @@ fn accept(line: &[u8], source: Source, oldest: i64, now_ms: i64, ctx: &mut FileC
             };
             if let Some(p) = parsed.cwd.as_deref().and_then(project_from_cwd) {
                 ctx.project = Some(p);
+            }
+            if !has_usage {
+                return;
             }
             let Some(at) = parsed.timestamp.as_deref().and_then(millis) else {
                 return;
@@ -918,7 +916,7 @@ fn accept(line: &[u8], source: Source, oldest: i64, now_ms: i64, ctx: &mut FileC
                 cache_write,
                 requests: 1,
                 model,
-                project: ctx.project.clone(),
+                project: ctx.project.as_ref().or(ctx.fallback_project.as_ref()).cloned(),
                 cost_usd: None,
                 done: message.stop_reason.is_some(),
             };
@@ -931,7 +929,8 @@ fn accept(line: &[u8], source: Source, oldest: i64, now_ms: i64, ctx: &mut FileC
             }
         }
         Source::Pi => {
-            if !contains(line, b"\"totalTokens\"") && !contains(line, b"\"usage\"") {
+            let has_usage = contains(line, b"\"usage\"") || contains(line, b"\"totalTokens\"");
+            if !has_usage && (ctx.project.is_some() || !contains(line, b"\"cwd\"")) {
                 return;
             }
             let Ok(parsed) = serde_json::from_slice::<Line>(line) else {
@@ -939,6 +938,9 @@ fn accept(line: &[u8], source: Source, oldest: i64, now_ms: i64, ctx: &mut FileC
             };
             if let Some(p) = parsed.cwd.as_deref().and_then(project_from_cwd) {
                 ctx.project = Some(p);
+            }
+            if !has_usage {
+                return;
             }
             let Some(at) = parsed.timestamp.as_deref().and_then(millis) else {
                 return;
@@ -979,7 +981,7 @@ fn accept(line: &[u8], source: Source, oldest: i64, now_ms: i64, ctx: &mut FileC
                 cache_write,
                 requests: 1,
                 model,
-                project: ctx.project.clone(),
+                project: ctx.project.as_ref().or(ctx.fallback_project.as_ref()).cloned(),
                 cost_usd,
                 done: true,
             });
@@ -1143,10 +1145,11 @@ mod tests {
     #[test]
     fn claude_counts_one_final_message_across_files_with_cache_and_meta() {
         let t = Temp::new();
-        let partial = r#"{"type":"assistant","cwd":"/Users/dev/work/Helm","timestamp":"2026-05-10T10:05:00Z","message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":5}}}"#;
-        let done = r#"{"type":"assistant","cwd":"/Users/dev/work/Helm","timestamp":"2026-05-10T10:05:01Z","message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":3,"cache_read_input_tokens":5}}}"#;
+        let partial = r#"{"type":"assistant","cwd":"/work/sample-app","timestamp":"2026-05-10T10:05:00Z","message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":null,"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":5}}}"#;
+        let metadata = r#"{"type":"user","cwd":"/work/sample-app/.worktree/removed"}"#;
+        let done = r#"{"type":"assistant","timestamp":"2026-05-10T10:05:01Z","message":{"id":"m1","model":"claude-sonnet-4-6","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20,"cache_creation_input_tokens":3,"cache_read_input_tokens":5}}}"#;
         t.write("projects/a/s1.jsonl", &format!("{partial}\nnot json\n"));
-        t.write("projects/a/s1/subagents/agent-x.jsonl", &format!("{done}\n"));
+        t.write("projects/a/s1/subagents/agent-x.jsonl", &format!("{metadata}\n{done}\n"));
         t.write("projects/a/s1.jsonl.orphaned", &format!("{done}\n"));
         let h = scan(&t.0.join("projects"), None, now_ms());
         let at = millis("2026-05-10T10:00:00Z").unwrap();
@@ -1158,7 +1161,7 @@ mod tests {
         assert_eq!(b.cache_read, 5);
         assert_eq!(b.requests, 1);
         assert_eq!(b.model.as_deref(), Some("claude-sonnet-4-6"));
-        assert_eq!(b.project.as_deref(), Some("Helm"));
+        assert_eq!(b.project.as_deref(), Some("sample-app"));
         assert!(!h.partial);
     }
 
@@ -1225,17 +1228,19 @@ mod tests {
     #[test]
     fn pi_uses_total_once_and_extracts_breakdown_and_cost() {
         let t = Temp::new();
+        let header = r#"{"type":"session","cwd":"/work/sample-app/.worktree/removed/modules/library"}"#;
         let msg = r#"{"type":"message","id":"a1","timestamp":"2026-05-10T09:01:00Z","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"hi"}],"usage":{"input":5,"output":5,"cacheRead":50,"totalTokens":60,"cost":{"total":0.012}}}}"#;
         let user = r#"{"type":"message","id":"u1","timestamp":"2026-05-10T09:01:00Z","message":{"role":"user","usage":{"totalTokens":999}}}"#;
         let usage = r#"{"type":"usage","id":"b1","timestamp":"2026-05-10T09:20:00Z","usage":{"totalTokens":7}}"#;
         let noid = r#"{"type":"usage","timestamp":"2026-05-10T09:20:00Z","usage":{"totalTokens":100}}"#;
         let other = r#"{"type":"custom","id":"c","timestamp":"2026-05-10T09:20:00Z","usage":{"totalTokens":100}}"#;
-        t.write("sessions/p/a.jsonl", &[msg, user, usage, noid, other, msg].join("\n"));
+        t.write("sessions/p/a.jsonl", &[header, msg, user, usage, noid, other, msg].join("\n"));
         t.write("sessions/p/nested/b.jsonl", msg);
         let h = scan(&t.0.join("none"), Some(&t.0.join("sessions")), now_ms());
         let a = millis("2026-05-10T09:00:00Z").unwrap();
         let b = millis("2026-05-10T09:15:00Z").unwrap();
         assert_eq!(rows(&h, "pi"), vec![(a, 60), (b, 7)]);
+        assert!(h.rows.iter().all(|r| r.project.as_deref() == Some("sample-app")));
         assert_eq!(h.rows[0].input, 5);
         assert_eq!(h.rows[0].output, 5);
         assert_eq!(h.rows[0].cache_read, 50);
@@ -1247,7 +1252,7 @@ mod tests {
     fn codex_prefers_token_usage_record_without_double_counting_and_falls_back_to_token_count() {
         let t = Temp::new();
         let modern = [
-            r#"{"type":"session_meta","timestamp":"2026-05-10T09:00:00Z","payload":{"cwd":"/Users/dev/sample-app"}}"#,
+            r#"{"type":"session_meta","timestamp":"2026-05-10T09:00:00Z","payload":{"cwd":"/work/sample-app/.worktree/removed"}}"#,
             r#"{"type":"token_usage_record","timestamp":"2026-05-10T09:02:00Z","payload":{"response_id":"r1","model":"gpt-5.4","usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":50,"total_tokens":1050}}}"#,
             r#"{"type":"event_msg","timestamp":"2026-05-10T09:02:01Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50,"total_tokens":1050},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50,"total_tokens":1050}}}}"#,
             r#"{"type":"token_usage_record","timestamp":"2026-05-10T09:03:00Z","payload":{"response_id":"r1","model":"gpt-5.4","usage":{"input_tokens":1000,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":50,"total_tokens":1050}}}"#,

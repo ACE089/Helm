@@ -91,6 +91,33 @@ it("collects once per accepted result and never during replay", () => {
   expect(batch[1]).toEqual({ at: 900_000, agent: "pi", tokens: 3, requests: 1 });
 });
 
+it("attributes live worktree usage to the parent project", () => {
+  const now = local(2026, 4, 10);
+  const running = createChatState({ status: "running" });
+  const idle: ChatState = { ...running, status: "idle", sessionUsage: { ...running.sessionUsage, turns: 1 } };
+  const event = cli({ input_tokens: 4, output_tokens: 6 });
+  const batch: UsageBucket[] = [];
+  const spaces = [{ path: "/work/custom-space", parentCwd: "/work/sample-app" }];
+
+  for (const cwd of [
+    "/work/sample-app",
+    "/work/sample-app/.worktree/topic",
+    "/work/sample-app/.worktree/removed/modules/library",
+    "/work/custom-space/modules/library",
+    "/work/unrelated/topic",
+  ]) {
+    collectUsage(batch, running, idle, event, now, cwd, spaces);
+  }
+
+  const summary = summarizeUsage(batch, now, 7, "day");
+  expect(summary.total).toBe(50);
+  expect(summary.breakdown.project.map(({ key, tokens }) => [key, tokens])).toEqual([
+    ["sample-app", 40],
+    ["topic", 10],
+  ]);
+  expect(filterUsageRows(batch, { dim: "project", value: "sample-app" })).toHaveLength(4);
+});
+
 it("counts plugin turn totals only from the packaged field", () => {
   const end = (usage: unknown): SessionEvent => ({ kind: "acp_turn_end", stopReason: "end_turn", usage });
   expect(reportedTokens("plugin.demo", end({ helmTurnTokens: 42, inputTokens: 9, outputTokens: 9 }))).toBe(42);

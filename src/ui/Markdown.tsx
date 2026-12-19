@@ -969,14 +969,19 @@ const MARKDOWN_COMPONENTS: Components = {
   a: MarkdownLink,
 };
 
-export const Markdown = memo(function Markdown({ text }: { text: string }) {
+const TEXT_ONLY_COMPONENTS: Components = {
+  ...MARKDOWN_COMPONENTS,
+  img: ({ alt }) => alt || null,
+};
+
+export const Markdown = memo(function Markdown({ text, hideImages }: { text: string; hideImages?: boolean }) {
   return (
     <div className="prose-chat min-w-0 select-text text-ink">
       <ReactMarkdown
         remarkPlugins={[remarkGfm, remarkFilePaths]}
         rehypePlugins={[rehypeHighlight]}
         urlTransform={markdownUrlTransform}
-        components={MARKDOWN_COMPONENTS}
+        components={hideImages ? TEXT_ONLY_COMPONENTS : MARKDOWN_COMPONENTS}
       >
         {text}
       </ReactMarkdown>

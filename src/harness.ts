@@ -91,6 +91,17 @@ export function nativeSessionId(id: HarnessId, key: string) {
   return isPluginId(id) && key.startsWith(id + ":") ? key.slice(id.length + 1) : key;
 }
 
+export const EFFORT_LABELS: Record<string, string> = {
+  none: "关",
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "超高",
+  max: "最大",
+  ultra: "极高",
+  persistent: "持续",
+};
+
 export function acpOptionValueLabel(option: AcpConfigOption, value: string): string {
   const labels: Record<string, Record<string, string>> = {
     mode: {
@@ -102,7 +113,7 @@ export function acpOptionValueLabel(option: AcpConfigOption, value: string): str
       bypass: "全放行",
       "bypass-permissions": "全放行",
     },
-    thought_level: { low: "低", medium: "中", high: "高", xhigh: "超高", max: "最大", ultra: "极高" },
+    thought_level: EFFORT_LABELS,
   };
   return labels[option.category ?? option.id]?.[value] ??
     option.options.find((item) => item.value === value)?.name ?? value;

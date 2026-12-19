@@ -412,11 +412,26 @@ export function IconSideChat(props: IconProps) {
 
 export function IconRouter(props: IconProps) {
   return (
-    <Svg {...props}>
-      <circle cx="12" cy="12" r="9.25" />
-      <path d="m16.6 7.4-2.9 6.3-6.3 2.9 2.9-6.3z" strokeWidth="1.4" />
-      <path d="m16.6 7.4-2.9 6.3-3.4-3.4z" fill="currentColor" stroke="none" />
-    </Svg>
+    <BrandSvg {...props}>
+      <path
+        fill="currentColor"
+        d="M5.6 3.7h7.7a1.3 1.3 0 0 1 1.3 1.3v4.2a1.3 1.3 0 0 1-1.3 1.3H4.2a2 2 0 0 1-2-2V7.1a3.4 3.4 0 0 1 3.4-3.4Z"
+      />
+      <path
+        fill="currentColor"
+        opacity={0.38}
+        d="M18.1 3.7h.3a3.4 3.4 0 0 1 3.4 3.4v1.4a2 2 0 0 1-2 2h-1.7a1.3 1.3 0 0 1-1.3-1.3V5a1.3 1.3 0 0 1 1.3-1.3Z"
+      />
+      <path
+        fill="currentColor"
+        opacity={0.38}
+        d="M4.2 13.5h1.7a1.3 1.3 0 0 1 1.3 1.3V19a1.3 1.3 0 0 1-1.3 1.3h-.3a3.4 3.4 0 0 1-3.4-3.4v-1.4a2 2 0 0 1 2-2Z"
+      />
+      <path
+        fill="currentColor"
+        d="M10.7 13.5h9.1a2 2 0 0 1 2 2v1.4a3.4 3.4 0 0 1-3.4 3.4h-7.7a1.3 1.3 0 0 1-1.3-1.3v-4.2a1.3 1.3 0 0 1 1.3-1.3Z"
+      />
+    </BrandSvg>
   );
 }
 

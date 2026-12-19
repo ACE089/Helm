@@ -305,7 +305,7 @@ const inheritedSecrets = Object.entries(process.env)
   .filter(([key, value]) => /(?:token|secret|password|proxy|api.?key|authorization|capability)/i.test(key) && value.length >= 8)
   .map(([, value]) => value).sort((a, b) => b.length - a.length);
 
-function publicText(value, prompt) {
+function publicText(value, prompt, maxBytes = maxPublicText) {
   if (typeof value !== 'string') return undefined;
   let text = value.slice(0, 32768);
   if (prompt?.length >= 8) text = text.replaceAll(prompt, '[task prompt]');
@@ -318,7 +318,7 @@ function publicText(value, prompt) {
     .replace(/(?:https?|socks5h?):\/\/[^\s/@]+:[^\s/@]+@[^\s]+/gi, '[redacted]')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]|[\u202a-\u202e\u2066-\u2069]/g, '')
     .trim();
-  return text ? limitUtf8(text, maxPublicText) : undefined;
+  return text ? limitUtf8(text, maxBytes) : undefined;
 }
 
 async function runAgent(invocation, prompt, selection, bridge, signal, state) {
@@ -348,7 +348,16 @@ async function runAgent(invocation, prompt, selection, bridge, signal, state) {
     }
     if (!state.conversationId) {
       state.conversationId = id;
-      bridge?.send({ type: 'started', conversationId: id });
+      // Only send the task once, to a host that explicitly supports it. Keep
+      // space for JSON escaping inside the bridge's 8 KiB frame limit.
+      const started = { type: 'started', conversationId: id };
+      if (bridge?.ready.supportsTaskMessage === true) {
+        started.taskMessage = publicText(prompt, undefined, 6144);
+        if (Buffer.byteLength(JSON.stringify(started)) >= 8192) {
+          started.taskMessage = limitUtf8(started.taskMessage, 3900);
+        }
+      }
+      bridge?.send(started);
     }
     return true;
   };

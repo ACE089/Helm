@@ -364,6 +364,7 @@ struct Hello {
 enum Frame {
     Started {
         conversation_id: String,
+        task_message: Option<String>,
     },
     Progress {
         activity: Activity,
@@ -526,7 +527,7 @@ async fn connection(
     };
     let ready = format!(
         "{}\n",
-        json!({"type":"ready","bypass":!models && granted.bypass,"path":state.path,"home":state.home})
+        json!({"type":"ready","supportsTaskMessage":!models,"bypass":!models && granted.bypass,"path":state.path,"home":state.home})
     );
     if !matches!(
         tokio::time::timeout(HELLO_TIMEOUT, stream.get_mut().write_all(ready.as_bytes())).await,
@@ -554,6 +555,7 @@ async fn connection(
         match frame {
             Some(Frame::Started {
                 conversation_id: id,
+                task_message,
             }) if conversation_id.is_none()
                 && valid_id(&id)
                 && hello
@@ -562,6 +564,9 @@ async fn connection(
                     .map_or(true, |resume| resume == &id) =>
             {
                 update["status"] = json!("started");
+                if let Some(message) = task_message.filter(|text| valid_text(text, 6144, true)) {
+                    update["taskMessage"] = json!(message);
+                }
                 conversation_id = Some(id);
             }
             Some(Frame::Progress {

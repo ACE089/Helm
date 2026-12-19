@@ -175,6 +175,7 @@ export interface ExternalSubagentUpdate {
   conversationId?: string;
   model?: string;
   effort?: string;
+  taskMessage?: string;
   activity?: "working" | "tool";
   stepIndex?: number;
   stepStatus?: string;

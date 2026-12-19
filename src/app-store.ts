@@ -956,6 +956,7 @@ function flushEvents() {
     let catalogChanged = false;
     let harnessUsage = state.harnessUsage;
     let harnessUsageChanged = false;
+    const { worktreeSpaces } = state.workspace;
 
     const recordInit = (response: InitResponse) => {
       lastInit = response;
@@ -1010,7 +1011,7 @@ function flushEvents() {
         if (isTurnEnd(event)) usageToRefresh.add(thread.chat.harness);
         const nextThreads = panel.threads.slice();
         let chat = reduceChat(thread.chat, event, now);
-        collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd);
+        collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd, worktreeSpaces);
         if (event.kind === "acp_ready" && thread.acpWaitingPrompt) chat = { ...chat, status: "running" };
         let deniedToolIds = thread.deniedToolIds ?? [];
         if (event.kind === "acp_permission") {
@@ -1052,7 +1053,7 @@ function flushEvents() {
       if (event.kind === "init") recordInit(event.response);
       let chat = reduceChat(tab.chat, event.kind === "acp_ready" && isPluginId(tab.harness)
         ? { ...event, sessionId: sessionKeyFor(tab.harness, event.sessionId) } : event, now);
-      collectUsage(usageBatch, tab.chat, chat, event, now, tab.cwd);
+      collectUsage(usageBatch, tab.chat, chat, event, now, tab.cwd, worktreeSpaces);
       if (tab.harness === "codex" && event.kind === "acp_ready") {
         try { linkCodex([event.sessionId]); } catch {
           queueMicrotask(() => useApp.getState().showToast("无法保存 Codex 会话关联", "error"));

@@ -1251,6 +1251,90 @@
   .task-center {
     container: tasks / inline-size;
   }
+  .task-card {
+    background: var(--canvas);
+    box-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.025);
+    transition: box-shadow 150ms ease, background-color 150ms ease;
+  }
+  .task-card:hover {
+    box-shadow: 0 0 0 1px var(--line-strong), 0 2px 8px rgb(0 0 0 / 0.04);
+  }
+  [data-theme="dark"] .task-card:hover {
+    box-shadow: 0 0 0 1px var(--line-strong), 0 4px 12px rgb(0 0 0 / 0.24);
+  }
+  .task-card:focus-visible {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 55%, transparent), 0 0 0 3px color-mix(in srgb, var(--blue) 12%, transparent);
+  }
+  .task-card[data-bound="true"] {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--blue) 45%, transparent), 0 0 0 3px color-mix(in srgb, var(--blue) 10%, transparent);
+  }
+  .task-card[data-status="pending"]::before,
+  .task-card[data-status="error"]::before,
+  .task-card[data-status="running"]::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 11px;
+    bottom: 11px;
+    width: 2.5px;
+    border-radius: 0 2px 2px 0;
+    pointer-events: none;
+  }
+  .task-card[data-compact="true"]::before {
+    top: 8px;
+    bottom: 8px;
+  }
+  .task-card[data-status="pending"]::before {
+    background: var(--warn);
+  }
+  .task-card[data-status="error"]::before {
+    background: var(--danger);
+  }
+  .task-card[data-status="running"]::before {
+    background: var(--blue);
+  }
+  .router-emblem {
+    background: var(--canvas);
+    box-shadow: var(--raised-shadow);
+  }
+  .router-empty {
+    display: flex;
+    height: 100%;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 10px;
+    font-size: 17px;
+    text-align: center;
+  }
+  @container router-empty (max-height: 180px) {
+    .router-empty {
+      flex-direction: row;
+      font-size: var(--ui-size);
+    }
+    .router-empty .router-emblem {
+      width: 32px;
+      height: 32px;
+      box-shadow: none;
+    }
+    .router-empty p:last-child {
+      display: none;
+    }
+  }
+  .router-batch-card {
+    background: var(--canvas);
+    box-shadow: 0 0 0 1px var(--line-default), 0 1px 3px rgb(0 0 0 / 0.03);
+  }
+  [data-theme="dark"] .router-batch-card {
+    box-shadow: 0 0 0 1px var(--line-default), 0 2px 10px rgb(0 0 0 / 0.25);
+  }
+  .router-proposal-card {
+    background: color-mix(in srgb, var(--surface) 75%, var(--canvas));
+    box-shadow: 0 0 0 1px var(--line-default);
+  }
+  .router-busy-icon {
+    animation: pulse-dot 1.6s ease-in-out infinite;
+  }
   .router-panel {
     flex: none;
     margin-inline: auto;
@@ -1258,8 +1342,9 @@
     padding: 8px 20px 16px;
   }
   .router-panel[data-expanded="true"] {
-    height: min(65%, 720px);
+    height: clamp(280px, calc(100% - 310px), min(60%, 720px));
     padding: 0;
+    background: var(--canvas);
     border-top: 1px solid var(--line-default);
   }
   .router-panel[data-expanded="true"] .router-composer {
@@ -1267,19 +1352,65 @@
   }
   .router-transcript {
     scrollbar-gutter: stable;
-  }
-  .router-transcript .router-prose {
     font-size: max(var(--ui-size), calc(var(--prose-size) - 1px));
-    line-height: 1.75;
+    line-height: 1.7;
+  }
+  .router-result-preview .router-prose {
+    color: inherit;
+    line-height: 1.55;
+  }
+  .router-result-preview .router-prose :is(h1, h2, h3, strong) {
+    color: inherit;
+    font-size: inherit;
+    font-weight: 500;
+  }
+  .router-result-preview .router-prose :is(p, ol, ul, li, h1, h2, h3) {
+    margin-block: 0;
   }
   .router-prose :is(p, li) > button {
     vertical-align: -0.24em;
   }
 }
 
+@media (prefers-reduced-motion: reduce) {
+  .router-busy-icon {
+    animation: none;
+  }
+}
+
 /* Layout state must override the flex and padding utilities on the same elements. */
 @layer utilities {
-  @container tasks (min-width: 1060px) {
+  @container tasks (max-width: 530px) {
+    .router-model-bar {
+      position: relative;
+    }
+    .router-model-bar > div:has(> [role="dialog"]) {
+      position: static;
+    }
+    .router-model-bar [role="dialog"] {
+      left: auto;
+      right: 0;
+      max-width: 100%;
+    }
+  }
+  @container tasks (max-width: 460px) {
+    .task-filters {
+      flex-wrap: nowrap;
+      gap: 6px;
+      padding-top: 10px;
+    }
+    .task-filters > label {
+      min-width: 0;
+    }
+    .task-filters > div {
+      max-width: 32%;
+    }
+    .task-filters > div > button {
+      gap: 4px;
+      padding-inline: 7px;
+    }
+  }
+  @container tasks (min-width: 1000px) {
     .task-layout:has(.router-panel[data-expanded="true"]) {
       flex-direction: row;
     }

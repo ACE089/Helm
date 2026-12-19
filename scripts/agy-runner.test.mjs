@@ -91,7 +91,7 @@ async function setup(t) {
   };
 }
 
-async function bridgeFor(t, fixture, { bypass = false, onProgress } = {}) {
+async function bridgeFor(t, fixture, { bypass = false, supportsTaskMessage, onProgress } = {}) {
   const path = join(fixture.cwd, 's');
   const events = [];
   const sockets = new Set();
@@ -108,7 +108,7 @@ async function bridgeFor(t, fixture, { bypass = false, onProgress } = {}) {
           return;
         }
         const ready = `${JSON.stringify({
-          type: 'ready', bypass, home: fixture.cwd, path: fixture.path,
+          type: 'ready', bypass, supportsTaskMessage, home: fixture.cwd, path: fixture.path,
           env: { LANG: 'mock-helm-locale', HTTP_PROXY: 'forbidden-value' },
         })}\n`;
         if (event.operation === 'models') socket.end(ready);
@@ -167,6 +167,22 @@ test('reports public steps and the result through the authenticated Helm bridge'
     { type: 'finished', status: 'completed', conversationId: conversation, summary: response.result.summary },
   ]);
   assert.doesNotMatch(JSON.stringify(bridge.events), /private-|secret-credential|Do the sample work/);
+});
+
+test('shares only a bounded redacted task message on start when the host opts in', async (t) => {
+  const fixture = await setup(t);
+  const bridge = await bridgeFor(t, fixture, { supportsTaskMessage: true });
+  const input = 'Check the report.\nAPI_KEY=sample-value mock-parent-provider-key\n' + '"'.repeat(7000);
+  const response = await fixture.run(['resume', '--conversation-id', conversation, '--prompt-stdin'], {
+    input, env: bridge.env,
+  });
+  assert.equal(response.code, 0);
+  assert.equal(JSON.parse((await fixture.record()).input).message.content, input);
+  const [hello, started, ...rest] = bridge.events;
+  assert.match(started.taskMessage, /^Check the report\.\nAPI_KEY=\[redacted\] \[redacted\]\n"+…$/);
+  assert.ok(Buffer.byteLength(JSON.stringify(started)) < 8192);
+  assert.doesNotMatch(JSON.stringify(bridge.events), /sample-value|mock-parent-provider-key|private-/);
+  assert.doesNotMatch(JSON.stringify([hello, rest, response.result]), /Check the report/);
 });
 
 test('previews available models, chooses the highest advertised effort, and preserves explicit resume IDs', { timeout: 8000 }, async (t) => {

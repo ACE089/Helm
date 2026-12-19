@@ -71,6 +71,7 @@ export function receiveExternal(state: ChatState, event: ExternalSubagentUpdate,
     sessionId: event.conversationId ?? prev?.sessionId,
     createdAtMs: prev?.source === "runner" ? prev.createdAtMs : timestampMs,
     updatedAtMs: timestampMs, status, inspectable: true, events: prev?.events ?? [],
+    prompt: event.taskMessage ?? prev?.prompt,
     summary: event.summary ?? prev?.summary,
   };
   if (event.toolName || event.text || event.activity === "tool") {

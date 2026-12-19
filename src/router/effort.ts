@@ -1,25 +1,17 @@
 import type { AppState } from "../app-store";
 import type { AcpConfigChoice, AcpConfigOption } from "../bridge/types";
 import { clampThoughtLevel, resolveAcpThoughtChoices, sortThoughtLevels } from "../chat/acp-thought";
-import type { HarnessId } from "../harness";
+import { EFFORT_LABELS, type HarnessId } from "../harness";
 import { resolveCatalogModels } from "../provider/model-catalog";
 
 export type RouterEffortState = Pick<AppState, "harnessCatalog" | "lastInit" | "initModelCache" | "provider">;
 export type RouterEffortOption = { value: string; label: string; description?: string };
 
-const EFFORT_LABELS: Record<string, string> = {
-  none: "无",
-  low: "低",
-  medium: "中",
-  high: "高",
-  xhigh: "超高",
-  max: "最大",
-  ultra: "极高",
-};
 const THOUGHT_CONFIG_IDS = new Set(["thought_level", "reasoning_effort", "effort"]);
 
 function label(level: string, fallback?: string) {
-  return EFFORT_LABELS[level.trim().toLowerCase()] ?? fallback ?? level;
+  const key = level.trim().toLowerCase();
+  return key === "none" ? "无" : EFFORT_LABELS[key] ?? fallback ?? level;
 }
 
 function category(option: AcpConfigOption) {

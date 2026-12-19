@@ -167,6 +167,21 @@ export function failure(tab: TabState, error: string, now: number): TaskInfo {
   };
 }
 
+export function summaryHeadline(raw: string, fallback = "本轮已完成"): string {
+  const firstLine = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0 && !line.startsWith("```"));
+  if (!firstLine) return fallback;
+  const cleaned = firstLine
+    .replace(/^#{1,6}\s+/, "")
+    .replace(/^[-*+]\s+/, "")
+    .replace(/\[([^\]\n]+)\]\([^)\n]*\)?/g, "$1")
+    .replace(/[*`]|(?<!\w)_|_(?!\w)/g, "")
+    .trim();
+  return cleaned || fallback;
+}
+
 /** Repair markdown truncated mid-link or mid-code-fence so Task Center renders cleanly. */
 export function sanitizeTruncatedMarkdown(raw: string): string {
   let text = raw.trimEnd();

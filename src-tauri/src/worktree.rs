@@ -207,6 +207,24 @@ pub fn validate_space_name(name: &str) -> Result<&str, GitError> {
     Ok(trimmed)
 }
 
+/// Strips Helm-owned `/.worktree/<name>(/...)?` segments from a POSIX absolute path
+/// so callers attribute worktree checkouts (including multi-repo subpaths and deleted
+/// spaces) to their parent workspace. Matches `resolveProjectLocation` in `sidebar-order.ts`.
+pub(crate) fn parent_workspace_cwd(cwd: &str) -> &str {
+    let mut current = cwd;
+    while current.starts_with('/') {
+        let Some((parent, rest)) = current.rsplit_once("/.worktree/") else {
+            break;
+        };
+        let space_name = rest.split('/').next().unwrap_or(rest);
+        if validate_space_name(space_name).is_err() {
+            break;
+        }
+        current = if parent.is_empty() { "/" } else { parent };
+    }
+    current
+}
+
 pub(crate) async fn repo_info(git_bin: &Path, repo: DiscoveredRepo) -> WorktreeRepoInfo {
     let branch_res = run_git(
         git_bin,

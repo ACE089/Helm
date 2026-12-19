@@ -7,7 +7,7 @@ import { formatDisplayPath } from "../git/path-format";
 import { relativeTime } from "../format";
 import { BUILTINS, harnessLabel, hasCapability } from "../harness";
 import type { TurnFile } from "../review/types";
-import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
+import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, summaryHeadline, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
 import { projectNameOf as projectName, resolveProjectLocation } from "../sidebar-order";
 import { resolveSessionKey, useReviewStore } from "../review/store";
 import { catalog } from "../router/catalog";
@@ -26,6 +26,7 @@ import { SettingSelect } from "./SettingSelect";
 import { ReviewPane } from "./ReviewPane";
 import {
   HarnessIcon,
+  IconFolder,
   IconImage,
   IconJumpToSource,
   IconLayers,
@@ -48,11 +49,11 @@ function AgentIcon({ id }: { id: TabState["harness"] }) {
 }
 
 const action =
-  "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 text-ui-sm font-medium text-muted hover:bg-hover hover:text-ink disabled:opacity-50";
+  "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg px-2 py-1 text-ui-xs font-medium text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-45";
 const primary =
-  "shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui-sm font-medium text-accent-ink hover:opacity-85 disabled:opacity-40";
+  "inline-flex shrink-0 items-center justify-center gap-1 rounded-lg bg-accent px-3 py-1.5 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-85 disabled:opacity-40";
 const field =
-  "min-w-0 rounded-lg border border-line-default bg-canvas px-2.5 py-1.5 text-ui outline-none focus:border-line-strong";
+  "min-w-0 rounded-lg border border-line-default bg-canvas px-2.5 py-1.5 text-ui outline-none transition-colors focus:border-line-strong";
 const colors = {
   pending: "text-warn",
   running: "text-blue",
@@ -68,21 +69,6 @@ const keys: Group[] = ["pending", "error", "running", "unread", "queued"];
 const defaults = { query: "", agent: "", project: "", filter: "all" as Filter, collapsed: [] as Filter[] };
 let memory = { ...defaults, scroll: 0 };
 let reviewSeq = 0;
-
-function summaryHeadline(raw: string): string {
-  const firstLine = raw
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && !line.startsWith("```"));
-  if (!firstLine) return "本轮已完成";
-  const cleaned = firstLine
-    .replace(/^#{1,6}\s+/, "")
-    .replace(/^[-*+]\s+/, "")
-    .replace(/\[([^\]\n]+)\]\([^)\n]*\)?/g, "$1")
-    .replace(/[*_`]/g, "")
-    .trim();
-  return cleaned || "本轮已完成";
-}
 
 function turnReplyText(tab: TabState | undefined, turnIndex: number, summary: string): string | null {
   if (!tab) return null;
@@ -251,12 +237,14 @@ export function TaskCenter() {
     const Chevron = view.collapsed.includes(key) ? IconChevronRight : IconChevronDown;
     return (
       <button
-        className="flex w-full items-center gap-1.5 py-2 text-ui-sm font-medium text-muted hover:text-ink"
+        className="group/sec flex w-full items-center gap-1.5 px-1 pb-2 pt-3.5 text-ui-xs font-medium text-muted transition-colors hover:text-ink"
         aria-expanded={!view.collapsed.includes(key)}
         onClick={() => toggle(key)}
       >
-        <Chevron size={13} className="text-muted" />
-        {labels[key]} <span className={colors[key]}>{count}</span>
+        <span className={`size-1.5 shrink-0 rounded-full bg-current ${colors[key]} ${key === "running" ? "pulse-dot" : ""}`} />
+        <span className="font-semibold text-ink">{labels[key]}</span>
+        <span className="min-w-[18px] rounded-md bg-active/80 px-1 text-center text-ui-xs tabular-nums text-muted">{count}</span>
+        <Chevron size={12} className="ml-0.5 text-subtle transition-colors group-hover/sec:text-muted" />
       </button>
     );
   };
@@ -267,10 +255,10 @@ export function TaskCenter() {
     <div className="@container relative flex min-h-0 flex-1">
       <section className="task-center min-w-0 flex-1">
         <div className="task-layout flex h-full min-h-0 flex-col">
-        <div className="task-pane flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="task-pane flex min-h-0 min-w-0 flex-1 flex-col bg-desk">
         <header
           data-tauri-drag-region
-          className={`flex h-12 shrink-0 items-center gap-2 border-b border-line px-4 ${workspace.sidebarCollapsed ? "pl-[76px]" : ""}`}
+          className={`flex h-12 shrink-0 items-center gap-2 border-b border-line bg-canvas px-4 ${workspace.sidebarCollapsed ? "pl-[76px]" : ""}`}
         >
           {workspace.sidebarCollapsed && (
             <button className={action} onClick={toggleSidebarCollapsed} aria-label="展开侧边栏">
@@ -283,15 +271,15 @@ export function TaskCenter() {
           <h1 className="text-[15px] font-semibold tracking-tight text-ink" data-tauri-drag-region>全局任务</h1>
         </header>
         <div className="mx-auto flex min-h-0 w-full max-w-[1040px] flex-1 flex-col px-5">
-          <div className="flex shrink-0 flex-wrap gap-2 pb-3 pt-4">
-            <label className={field + " flex h-8 min-w-[130px] flex-1 items-center gap-2 focus-within:border-line-strong"}>
-              <IconSearch size={14} className="text-muted" />
+          <div className="task-filters flex shrink-0 flex-wrap items-center gap-2 pb-2.5 pt-3.5">
+            <label className={field + " flex h-8 min-w-[130px] flex-1 items-center gap-2 shadow-[0_1px_2px_rgb(0_0_0/0.025)] focus-within:border-line-strong"}>
+              <IconSearch size={14} className="shrink-0 text-subtle" />
               <input
                 type="search"
                 value={view.query}
                 placeholder="搜索会话或项目"
                 aria-label="搜索任务"
-                className="min-w-0 flex-1 bg-transparent outline-none"
+                className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-subtle"
                 onChange={(e) => patch({ query: e.target.value })}
               />
             </label>
@@ -299,7 +287,7 @@ export function TaskCenter() {
               filterLabel="筛选项目"
               value={selectedProject}
               options={[
-                { value: "", label: "全部项目" },
+                { value: "", label: "全部项目", icon: <IconFolder size={14} className="text-muted" /> },
                 ...projects.map((p) => ({
                   value: p,
                   label: names.get(projectName(p)) === 1 ? projectName(p) : p,
@@ -317,25 +305,36 @@ export function TaskCenter() {
               onChange={(agent) => patch({ agent })}
             />
           </div>
-          <div role="group" aria-label="任务筛选" className="mb-2 flex shrink-0 items-center gap-1 overflow-x-auto border-b border-line">
-            {counts.filter(([key, , n]) => n || key === "all" || key === "completed" || view.filter === key).map(([key, label, n]) => (
-              <button
-                key={key}
-                aria-pressed={view.filter === key}
-                onClick={() => patch({ filter: key, collapsed: view.collapsed.filter(k => k !== key) })}
-                className={`relative flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-2.5 text-ui transition-colors hover:text-ink focus-visible:outline-offset-[-2px] ${key === "completed" ? "ml-auto" : ""} ${view.filter === key ? "font-medium text-ink after:absolute after:inset-x-2 after:bottom-0 after:h-0.5 after:rounded-full after:bg-ink" : "text-muted"}`}
-              >
-                {label}
-                <span className={`text-xs tabular-nums ${key === "all" || !n || key === "completed" ? "text-muted" : colors[key]}`}>{n}</span>
-              </button>
-            ))}
+          <div role="group" aria-label="任务筛选" className="mb-1 flex shrink-0 items-center gap-0.5 overflow-x-auto border-b border-line">
+            {counts.filter(([key, , n]) => n || key === "all" || key === "completed" || view.filter === key).map(([key, label, n]) => {
+              const active = view.filter === key;
+              return (
+                <button
+                  key={key}
+                  aria-pressed={active}
+                  onClick={() => patch({ filter: key, collapsed: view.collapsed.filter(k => k !== key) })}
+                  className={`relative flex shrink-0 items-center gap-1.5 whitespace-nowrap px-2.5 py-2 text-ui-sm transition-colors hover:text-ink focus-visible:outline-offset-[-2px] ${key === "completed" ? "ml-auto" : ""} ${active ? "font-semibold text-ink after:absolute after:inset-x-2.5 after:bottom-0 after:h-[2px] after:rounded-full after:bg-ink" : "font-medium text-muted"}`}
+                >
+                  {label}
+                  <span
+                    className={`min-w-[18px] rounded-md px-1 text-center text-ui-xs tabular-nums ${
+                      key === "all" || !n || key === "completed"
+                        ? active ? "bg-active text-ink" : "bg-active/65 text-muted"
+                        : `bg-current/10 ${colors[key]}`
+                    }`}
+                  >
+                    {n}
+                  </span>
+                </button>
+              );
+            })}
           </div>
           <div
             ref={scroll}
             onScroll={(e) => {
               memory.scroll = e.currentTarget.scrollTop;
             }}
-            className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-6"
+            className="-mx-1 min-h-0 flex-1 overflow-y-auto overscroll-contain px-1 pt-1 pb-6"
           >
             {view.filter === "completed" &&
               results.map((row) => {
@@ -357,7 +356,7 @@ export function TaskCenter() {
               ({ key, tabs: rows }) =>
                 rows.length > 0 &&
                 (view.filter === "all" || view.filter === key) && (
-                  <section key={key} className="mb-3">
+                  <section key={key} className="mb-1">
                     {view.filter === "all" && sectionTitle(key, rows.length)}
                     {!view.collapsed.includes(key) &&
                       rows.map((tab) => (
@@ -382,48 +381,57 @@ export function TaskCenter() {
                   commands.map(({ shell, tab }) => (
                     <div
                       key={tab.id + ":" + shell.id}
-                      className="flex items-center gap-3 border-b border-line px-2 py-3 text-ui"
+                      className="task-card mb-2 flex flex-wrap items-center gap-2.5 rounded-xl px-3.5 py-3 text-ui"
                     >
-                      <IconTerminal size={15} />
-                      <div className="min-w-0 flex-1">
-                        <code className="break-all">
+                      <IconTerminal size={15} className="shrink-0 text-muted" />
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <code className="block break-all rounded-md bg-surface/80 px-2 py-1 text-code-sm text-ink">
                           {findShellCommand(tab.chat.items, shell.toolUseId) ||
                             shell.command ||
                             shell.description ||
                             shell.id}
                         </code>
-                        <p className="truncate text-ui-sm text-muted">
+                        <p className="truncate text-ui-xs text-muted">
                           {location(tab)} · {title(tab)} · <AgentIcon id={tab.harness} /> {harnessLabel(tab.harness)}
                         </p>
                       </div>
-                      <span className="tabular-nums">{duration(now - shell.startedAt)}</span>
-                      {(findToolResult(tab.chat.items, shell.toolUseId) || (supportsCommands && tab.harness === "claude")) && (
-                        <button className={action} onClick={() => setDialog({ id: tab.id, shell })}>
-                          日志
+                      <span className="shrink-0 text-ui-xs tabular-nums text-muted">{duration(now - shell.startedAt)}</span>
+                      <div className="-mr-1 flex items-center gap-0.5">
+                        {(findToolResult(tab.chat.items, shell.toolUseId) || (supportsCommands && tab.harness === "claude")) && (
+                          <button className={action} onClick={() => setDialog({ id: tab.id, shell })}>
+                            日志
+                          </button>
+                        )}
+                        {supportsCommands && <StopTaskButton chat={tab.chat} task={shell} tabId={tab.id} label />}
+                        <button className={action} onClick={() => selectTab(tab.id)}>
+                          查看会话
                         </button>
-                      )}
-                      {supportsCommands && <StopTaskButton chat={tab.chat} task={shell} tabId={tab.id} label />}
-                      <button className={action} onClick={() => selectTab(tab.id)}>
-                        查看会话
-                      </button>
+                      </div>
                     </div>
                   ))}
               </>
             )}
             {empty && (
-              <div className="surface-label flex h-full min-h-48 flex-col items-center justify-center gap-3 text-ink/75">
-                {view.filter === "all" && !view.query && !selectedProject && !view.agent ? (
-                  <IconCheckCircle size={34} className="text-muted" />
-                ) : view.filter === "completed" && !completed.length ? (
-                  <IconCheckCircle size={34} className="text-muted" />
-                ) : (
-                  <IconSearch size={34} className="text-muted" />
+              <div className="flex h-full min-h-52 flex-col items-center justify-center gap-2.5 text-center">
+                <div className="router-emblem mb-1 flex size-12 items-center justify-center rounded-2xl text-muted">
+                  {view.filter === "all" && !view.query && !selectedProject && !view.agent ? (
+                    <IconCheckCircle size={24} />
+                  ) : view.filter === "completed" && !completed.length ? (
+                    <IconCheckCircle size={24} />
+                  ) : (
+                    <IconSearch size={22} />
+                  )}
+                </div>
+                <p className="text-ui font-medium text-ink">
+                  {view.filter === "all" && !view.query && !selectedProject && !view.agent
+                    ? "当前没有需要处理的任务"
+                    : view.filter === "completed" && !completed.length
+                      ? "暂无已完成的任务"
+                      : "没有匹配的任务"}
+                </p>
+                {view.filter === "all" && !view.query && !selectedProject && !view.agent && (
+                  <p className="text-ui-sm text-muted">你可以在下方 Router 中查找历史会话或派发新任务</p>
                 )}
-                {view.filter === "all" && !view.query && !selectedProject && !view.agent
-                  ? "当前没有需要处理的任务"
-                  : view.filter === "completed" && !completed.length
-                    ? "暂无已完成的任务"
-                    : "没有匹配的任务"}
               </div>
             )}
           </div>
@@ -440,7 +448,10 @@ export function TaskCenter() {
             data-tauri-drag-region
             className={`flex h-12 shrink-0 items-center gap-1 border-b border-line pr-3 text-ui ${workspace.sidebarCollapsed ? (full ? "pl-[76px]" : "pl-5 @max-[780px]:pl-[76px]") : "pl-5"}`}
           >
-            <span className="flex-1 truncate">Review · {title(reviewing)}</span>
+            <span className="flex-1 truncate font-medium text-ink">
+              <span className="font-normal text-muted">Review · </span>
+              {title(reviewing)}
+            </span>
             <button className={action} onClick={() => setFull(!full)} aria-label={full ? "退出全屏" : "全屏"}>
               {full ? <IconMinimize size={14} /> : <IconMaximize size={14} />}
             </button>
@@ -471,13 +482,14 @@ export function TaskCenter() {
 
 function AskRouter({ tab }: { tab: TabState }) {
   const enabled = useRouter(s => !!s.prefs.path && !s.busy && !s.titlePreview);
+  const bound = useRouter(s => s.expanded && s.prefs.bound?.tabId === tab.id);
   if (!enabled || !hasCapability(tab.harness, "router")) return null;
   return (
     <button
       type="button"
       aria-label="在 Router 中询问此会话"
       title="在 Router 中询问此会话"
-      className="rounded-md p-1.5 text-muted opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-hover hover:text-ink focus-visible:opacity-100"
+      className={`inline-flex size-7 items-center justify-center rounded-lg transition-colors hover:bg-hover focus-visible:opacity-100 ${bound ? "text-blue opacity-100" : "text-muted opacity-70 hover:text-ink group-hover/task:opacity-100"}`}
       onClick={() => {
         const target = catalog().find(c => c.ref.tabId === tab.id);
         if (!target) return;
@@ -486,7 +498,7 @@ function AskRouter({ tab }: { tab: TabState }) {
         requestAnimationFrame(() => document.getElementById("router-message")?.focus());
       }}
     >
-      <IconRouter size={15} />
+      <IconRouter size={16} />
     </button>
   );
 }
@@ -511,6 +523,7 @@ function TaskRow({
   const density = useApp((s) => s.settings.taskDensity);
   const turns = useReviewStore((s) => s.turnsBySession[resolveSessionKey(tab)]);
   const [expanded, setExpanded] = useState<boolean>();
+  const bound = useRouter((s) => s.expanded && s.prefs.bound?.tabId === tab.id);
   const [queue, setQueue] = useState(!!tab.task?.draft || !!(tab.task?.draftImages?.length));
   const compact = density === "compact";
   const detailed = density === "detailed";
@@ -562,10 +575,13 @@ function TaskRow({
     <article
       id={"task-" + tab.id}
       tabIndex={-1}
-      className={`group/task rounded-xl px-2.5 text-ui transition-colors hover:bg-hover/70 focus:bg-blue-soft focus:outline-none ${compact ? "py-2" : detailed ? "py-4" : "py-3"}`}
+      data-status={group}
+      data-bound={bound ? "true" : undefined}
+      data-compact={compact ? "true" : undefined}
+      className={`task-card group/task relative mb-2 rounded-xl px-4 text-ui focus:outline-none ${compact ? "py-2" : detailed ? "py-4" : "pt-3 pb-2.5"}`}
     >
       <div className="flex items-center gap-2">
-        <span className={`size-1.5 shrink-0 rounded-full bg-current ${colors[group]} ${group === "running" ? "pulse-dot" : ""}`} />
+        <HarnessIcon id={tab.harness} size={16} />
         <button
           onClick={() => selectTab(tab.id)}
           title={title}
@@ -573,36 +589,39 @@ function TaskRow({
         >
           {title}
         </button>
-        <span className="ml-auto flex shrink-0 items-center gap-1 text-xs tabular-nums text-muted" title={group === "running" ? "上次活动 · " + relativeTime(lastActivityAt, now) : undefined}>
+        <span
+          className={`ml-auto flex shrink-0 items-center gap-1 text-ui-xs tabular-nums ${busy ? `font-medium ${colors[group]}` : "text-muted"}`}
+          title={group === "running" ? "上次活动 · " + relativeTime(lastActivityAt, now) : undefined}
+        >
           {busy && <IconClock size={12} />}{time}
         </span>
       </div>
-      <div className="ml-3.5">
+      <div className="ml-6">
         <div className={`flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 ${compact ? "mt-0.5" : "mt-1.5"}`}>
-          <span className="flex min-w-0 max-w-[46%] items-center gap-1.5 text-xs text-muted" title={location + " · " + harnessLabel(tab.harness)}>
-            <AgentIcon id={tab.harness} />
-            <span className="truncate">{location}</span>
-          </span>
-          <span className="text-subtle" aria-hidden="true">·</span>
           <button
             title={group === "unread" ? summaryHeadline(text) : text}
-            className={`flex min-w-[100px] flex-1 items-start gap-1 break-words text-left text-ui-sm hover:text-ink ${group === "error" ? "text-danger" : "text-muted"}`}
+            className={`flex items-start gap-1 text-left text-ui-sm transition-colors hover:text-ink ${compact ? "min-w-[100px] flex-1" : "min-w-0 basis-full"} ${group === "error" ? "text-danger" : "text-muted"}`}
             onClick={() => setExpanded(!show)}
             aria-expanded={show}
           >
-            {show ? (
-              <IconChevronDown size={12} className="mt-1 shrink-0" />
-            ) : (
-              <IconChevronRight size={12} className="mt-1 shrink-0" />
-            )}
-            <span className={show && group !== "unread" ? "whitespace-pre-wrap" : "line-clamp-1"}>
+            <IconChevronRight size={12} className={`mt-[3px] transition-transform motion-reduce:transition-none ${show ? "rotate-90" : ""}`} />
+            <span className={show && group !== "unread" ? "min-w-0 whitespace-pre-wrap [overflow-wrap:anywhere]" : "truncate"}>
               {group === "unread" ? (show ? "本轮摘要" : summaryHeadline(text)) : text}
             </span>
           </button>
-          <div className="ml-auto flex flex-wrap items-center justify-end gap-0.5">
+          {group === "error" && task?.progress && (
+            <p className={`min-w-0 basis-full ${compact ? "order-last" : ""} text-ui-xs text-muted ${show ? "break-all" : "truncate"}`} title={task.progress}>
+              中断前 · {task.progress}
+            </p>
+          )}
+          <span className={`flex min-w-0 items-center gap-1.5 text-ui-xs text-muted ${compact ? "order-first max-w-[30%]" : "flex-1"}`} title={location + " · " + harnessLabel(tab.harness)}>
+            <IconFolder size={12} className="shrink-0 text-subtle" />
+            <span className="truncate">{location}</span>
+          </span>
+          <div className="-mr-1.5 ml-auto flex flex-wrap items-center justify-end gap-0.5">
           <AskRouter tab={tab} />
           {group === "pending" && (
-            <button className={primary} onClick={onProcess}>
+            <button className={primary + " ml-0.5"} onClick={onProcess}>
               处理{chat.pending.length > 1 ? " (" + chat.pending.length + ")" : ""}
             </button>
           )}
@@ -637,22 +656,19 @@ function TaskRow({
           )}
           </div>
         </div>
-        <div className="flex flex-wrap items-center gap-x-3 text-xs text-muted empty:hidden">
+        <div className="mt-1 flex flex-wrap items-center gap-x-3 text-ui-xs text-muted empty:hidden">
           {group === "pending" && <span>已运行 {duration(now - taskTime(tab, "running"))}</span>}
           {group === "running" && inactive >= 600000 && (
             <span className="text-warn">已有 {Math.floor(inactive / 60000)} 分钟无新活动</span>
           )}
           {tab.queuedPrompts.length > 0 && (
-            <button onClick={() => setQueue(true)}>排队 {tab.queuedPrompts.length} 条</button>
+            <button className="hover:text-ink hover:underline" onClick={() => setQueue(true)}>排队 {tab.queuedPrompts.length} 条</button>
           )}
           {group === "unread" && results && results.length > 1 && <span>{results.length} 轮未读</span>}
           {group === "unread" && <ChangeStats files={files} />}
         </div>
-        {group === "error" && task?.progress && (
-          <p className="mt-1 line-clamp-2 break-all text-xs text-muted">中断前 · {task.progress}</p>
-        )}
         {show && (
-          <div className="mt-2 w-full space-y-2 break-words border-l-2 border-line pl-3 text-ui-sm text-muted empty:hidden">
+          <div className="mt-2.5 w-full space-y-2 break-words border-l-2 border-line pl-3 text-ui-sm text-muted empty:hidden">
             {group === "unread" && (
               <div className="[&_.prose-chat]:max-w-none [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.6]">
                 <MarkdownNavigationProvider
@@ -876,7 +892,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
       onDragOver={onDragOver}
       onDragLeave={onDragLeave}
       onDrop={onDrop}
-      className={`helm-card mt-2 w-full space-y-2 bg-surface p-2.5 transition-colors ${
+      className={`mt-2.5 w-full space-y-2 rounded-xl border border-line bg-surface/75 p-2.5 transition-colors ${
         dragOver ? "ring-1 ring-blue bg-blue-soft/30" : ""
       }`}
     >
@@ -994,7 +1010,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               title={supportsImages ? "添加图片" : "此运行环境不支持图片"}
               aria-label="添加图片"
               onClick={() => void handlePickImages()}
-              className={action + " h-[34px] w-[34px] border border-line-default bg-canvas !p-0 hover:border-line-strong"}
+              className={action + " h-[34px] w-[34px] !p-0"}
             >
               <IconImage size={15} />
             </button>
@@ -1067,7 +1083,7 @@ function TaskDialog({
       ref={ref}
       onCancel={close}
       aria-label={title}
-      className="helm-card m-auto max-h-[85vh] w-[min(640px,90vw)] overflow-auto rounded-2xl bg-surface-elevated p-5 text-ui text-ink shadow-xl backdrop:bg-black/25"
+      className="popover-panel m-auto max-h-[85vh] w-[min(640px,90vw)] overflow-auto rounded-2xl bg-surface-elevated p-5 text-ui text-ink backdrop:bg-black/25 backdrop:backdrop-blur-[2px]"
     >
       <header className="mb-3 flex items-center gap-3">
         <span className="flex-1 break-all font-medium">
@@ -1226,20 +1242,20 @@ function CompletedRow({
   );
   return (
     <article
-      className={`border-b border-line px-2 text-ui ${compact ? "py-2" : density === "detailed" ? "py-5" : "py-3"}`}
+      className={`task-card mb-2 rounded-xl px-4 text-ui ${compact ? "py-2" : density === "detailed" ? "py-4" : "py-3"}`}
     >
       <div className="flex items-center gap-2">
         <IconCheckCircle size={14} className="shrink-0 text-ok" />
         <button
           onClick={open}
-          className="min-w-0 truncate text-left font-medium hover:underline"
+          className="min-w-0 truncate text-left font-medium text-ink hover:underline"
           title={title}
         >
           {title}
         </button>
-        {unread && <span className="shrink-0 text-xs text-blue">未读</span>}
-        {compact && <span className="truncate text-xs text-muted">{meta}</span>}
-        <time className="ml-auto shrink-0 text-xs tabular-nums text-muted" title={date.toLocaleString()}>
+        {unread && <span className="shrink-0 rounded-md bg-blue-soft px-1.5 py-0.5 text-ui-xs font-medium text-blue">未读</span>}
+        {compact && <span className="truncate text-ui-xs text-muted">{meta}</span>}
+        <time className="ml-auto shrink-0 text-ui-xs tabular-nums text-muted" title={date.toLocaleString()}>
           {date.toLocaleString(undefined, {
             year: "numeric",
             month: "2-digit",
@@ -1251,34 +1267,32 @@ function CompletedRow({
       </div>
       <div className="ml-[22px]">
         {!compact && (
-          <div className="mt-1 truncate text-xs text-muted" title={row.cwd}>
+          <div className="mt-1 truncate text-ui-xs text-muted" title={row.cwd}>
             {meta}
           </div>
         )}
-        <div className="mt-1 flex items-start gap-1">
+        <div className="mt-1 flex items-center gap-1">
           <button
-            className="flex min-w-0 flex-1 items-start gap-1 py-1 text-left"
+            className="flex min-w-0 flex-1 items-start gap-1 py-1 text-left transition-colors hover:text-ink"
             onClick={() => setExpanded(!show)}
             aria-expanded={show}
             title={headline}
           >
-            {show ? (
-              <IconChevronDown size={12} className="mt-1 shrink-0" />
-            ) : (
-              <IconChevronRight size={12} className="mt-1 shrink-0" />
-            )}
-            <span className="line-clamp-1 break-all text-ink/90">
+            <IconChevronRight size={12} className={`mt-[3px] shrink-0 text-subtle transition-transform motion-reduce:transition-none ${show ? "rotate-90" : ""}`} />
+            <span className="line-clamp-1 break-all text-ui-sm text-ink/85">
               {show ? "完成摘要" : headline}
             </span>
           </button>
-          <button className={action} onClick={open}>
-            查看会话
-          </button>
-          <button className={action} onClick={() => onReview(turn?.key)}>
-            Review
-          </button>
+          <div className="-mr-1.5 flex shrink-0 items-center gap-0.5">
+            <button className={action} onClick={open}>
+              查看会话
+            </button>
+            <button className={action} onClick={() => onReview(turn?.key)}>
+              Review
+            </button>
+          </div>
         </div>
-        <div className="text-xs text-muted empty:hidden">
+        <div className="text-ui-xs text-muted empty:hidden">
           <ChangeStats files={turn?.files} />
         </div>
         {show && (
