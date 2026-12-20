@@ -411,4 +411,32 @@ describe("ACP reducer", () => {
     expect(otherHarness.subagents).toBeUndefined();
   });
 
+  it("keeps same-turn active thinking unbroken when an earlier tool completes in place", () => {
+    let state = reduce(createChatState({ harness: "antigravity" }), { kind: "local_user", text: "check", images: [] });
+    state = reduce(state, update({
+      sessionUpdate: "tool_call",
+      toolCallId: "sub-call",
+      name: "invoke_subagent",
+      status: "in_progress",
+      rawInput: { Role: "Researcher", TypeName: "research", Prompt: "inspect" },
+    }), 1100);
+    state = reduce(state, chunk("agent_thought_chunk", "先看"), 1200);
+    state = reduce(state, update({
+      sessionUpdate: "tool_call_update",
+      toolCallId: "sub-call",
+      status: "completed",
+      rawOutput: { output: "done" },
+    }), 1300);
+    state = reduce(state, chunk("agent_thought_chunk", "结果"), 1400);
+
+    const assistant = state.items.at(-1);
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind === "assistant") {
+      expect(assistant.blocks).toMatchObject([
+        { kind: "tool", id: "sub-call", status: "done" },
+        { kind: "thinking", text: "先看结果", done: false },
+      ]);
+    }
+  });
+
 });

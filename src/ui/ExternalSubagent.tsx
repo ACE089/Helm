@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   computeSubagentDurationMs, formatSubagentDuration, formatSubagentModelEffort,
   subagentStatusLabel, type SubagentRecord,
@@ -29,8 +29,11 @@ function stepLabel(step: Step) {
   return step.tool ? toolLabel(step.tool) : msg("工具调用");
 }
 
-function Status({ record, duration }: { record: SubagentRecord; duration?: string }) {
+function Status({ record }: { record: SubagentRecord }) {
   const { status } = record;
+  const running = status === "running";
+  const now = useNow(running ? 1000 : null);
+  const duration = formatSubagentDuration(computeSubagentDurationMs({ isRunning: running, nowMs: now, record }));
   const color = status === "failed" ? "text-danger" : status === "interrupted" ? "text-warn" : "text-muted";
   return (
     <span className={`inline-flex shrink-0 items-center gap-1.5 text-ui-xs ${color}`}>
@@ -44,16 +47,13 @@ function Status({ record, duration }: { record: SubagentRecord; duration?: strin
 }
 
 export function ExternalSubagentRow({ record, inspect }: { record: SubagentRecord; inspect: () => void }) {
-  const running = record.status === "running";
-  const now = useNow(running ? 1000 : null);
-  const duration = formatSubagentDuration(computeSubagentDurationMs({ isRunning: running, nowMs: now, record }));
   const model = formatSubagentModelEffort(record.model, record.effort);
   const title = (
     <span className="flex min-w-0 items-center gap-2 text-ui-sm">
       <HarnessIcon id={record.harness ?? "antigravity"} size={17} className="shrink-0" />
       <span className="min-w-0 truncate font-medium text-ink">{record.name}</span>
       {model && <span className="hidden max-w-[35%] truncate text-ui-xs text-muted @[420px]:block">{model}</span>}
-      <span className="ml-auto flex"><Status record={record} duration={duration} /></span>
+      <span className="ml-auto flex"><Status record={record} /></span>
       {record.source === "runner" && <IconChevronRight size={13} className="shrink-0 text-subtle group-hover/external:text-ink" />}
     </span>
   );
@@ -78,7 +78,9 @@ function TaskMessage({ text, parent }: { text: string; parent?: HarnessId }) {
   useLayoutEffect(() => {
     const node = body.current;
     if (!node || open) return;
-    const observer = new ResizeObserver(() => setLong(node.scrollHeight > node.clientHeight + 1));
+    const measure = () => setLong(node.scrollHeight > node.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
   }, [open, text]);
@@ -164,10 +166,45 @@ function Activity({ record }: { record: SubagentRecord }) {
   );
 }
 
-export function ExternalSubagentDetail({ record, parent, duration }: {
-  record: SubagentRecord; parent?: HarnessId; duration?: string;
+export function ExternalSubagentDetail({ record, records, parent }: {
+  record: SubagentRecord; records?: Record<string, SubagentRecord>; parent?: HarnessId;
 }) {
-  if (record.source === "direct") return <Status record={record} duration={duration} />;
+  const turns = useMemo(() => {
+    if (!records || record.source !== "runner" || !record.sessionId) return [record];
+    return Object.values(records)
+      .filter(turn => turn.source === "runner" && turn.sessionId === record.sessionId && turn.harness === record.harness)
+      .sort((a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0));
+  }, [record, records]);
+  const selected = useRef<HTMLElement>(null);
+  const index = turns.findIndex(turn => turn.id === record.id);
+  useLayoutEffect(() => {
+    // Earlier turns may arrive with history replay. Later progress must not move the reader.
+    if (index < 0) return;
+    const frame = requestAnimationFrame(() => selected.current?.scrollIntoView({ block: "start" }));
+    return () => cancelAnimationFrame(frame);
+  }, [record.id, index]);
+
+  if (record.source === "direct") return <Status record={record} />;
+  return (
+    <div className="space-y-6">
+      {turns.map((turn, i) => (
+        <section key={turn.id} ref={i === index ? selected : undefined} className="scroll-mt-4"
+          aria-current={i === index && turns.length > 1 ? "step" : undefined}>
+          {turns.length > 1 && (
+            <div className={`mb-3 flex items-center gap-3 text-ui-xs ${i === index ? "text-ink" : "text-muted"}`}>
+              <span className="h-px flex-1 bg-line" />
+              {msg("第 {turn} 轮", { turn: i + 1 })}
+              <span className="h-px flex-1 bg-line" />
+            </div>
+          )}
+          <ExternalTurn record={turn} parent={parent} />
+        </section>
+      ))}
+    </div>
+  );
+}
+
+function ExternalTurn({ record, parent }: { record: SubagentRecord; parent?: HarnessId }) {
   const model = formatSubagentModelEffort(record.model, record.effort) || "Antigravity";
   return (
     <div className="min-w-0 [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.7] [&_.prose-chat>:first-child]:mt-0">
@@ -175,7 +212,7 @@ export function ExternalSubagentDetail({ record, parent, duration }: {
       <div className="flex items-center gap-2">
         <HarnessIcon id={record.harness ?? "antigravity"} size={17} className="shrink-0" />
         <span title={model} className="min-w-0 flex-1 truncate text-ui-sm font-medium text-ink">{model}</span>
-        <Status record={record} duration={duration} />
+        <Status record={record} />
       </div>
       <Activity record={record} />
       {record.summary && (

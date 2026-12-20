@@ -1,4 +1,6 @@
-import type { EntryStatus } from "../sidebar-order";
+import type { TabState } from "../app-store";
+import type { Entry, EntryStatus } from "../sidebar-order";
+import { groupOf } from "../tasks";
 
 export type PriorityStatus = "pending" | "error" | "running";
 
@@ -7,6 +9,11 @@ const PRIORITY_ORDER: readonly PriorityStatus[] = ["pending", "error", "running"
 export interface GroupStatusSummary {
   status: PriorityStatus;
   count: number;
+}
+
+export interface ProjectArchivePlan {
+  idleKeys: string[];
+  busyCount: number;
 }
 
 /**
@@ -43,4 +50,38 @@ export function collectProjectGroupEntries<E>(
     ...group.entries,
     ...group.spaces.flatMap((space) => space.group.entries),
   ];
+}
+
+export function isBusyTab(tab: TabState): boolean {
+  const group = groupOf(tab);
+  return group === "running" || group === "pending";
+}
+
+/**
+ * Split a project group's displayed entries into archivable idle keys and a count
+ * of busy entries based on active task state (`groupOf(tab)` running/pending).
+ */
+export function planProjectArchive(
+  entries: readonly Pick<Entry, "key" | "tabId">[],
+  tabs: Record<string, TabState>,
+): ProjectArchivePlan {
+  const busyKeys = new Set<string>();
+  const busyTabIds = new Set<string>();
+  for (const tab of Object.values(tabs)) {
+    if (!isBusyTab(tab)) continue;
+    const tabKey = tab.chat.sessionId ?? tab.id;
+    if (tabKey) busyKeys.add(tabKey);
+    busyTabIds.add(tab.id);
+  }
+  const seen = new Set<string>();
+  const idleKeys: string[] = [];
+  let busyCount = 0;
+  for (const entry of entries) {
+    if (!entry.key || seen.has(entry.key)) continue;
+    seen.add(entry.key);
+    const busy = busyKeys.has(entry.key) || (entry.tabId ? busyTabIds.has(entry.tabId) : false);
+    if (busy) busyCount += 1;
+    else idleKeys.push(entry.key);
+  }
+  return { idleKeys, busyCount };
 }

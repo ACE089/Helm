@@ -30,6 +30,7 @@ import type {
   WorktreeCreateResult,
 } from "./bridge/types";
 import { stageFile } from "./ui/file-preload";
+import { isBusyTab } from "./ui/sidebar-entries";
 import {
   appendQueuedPrompt,
   attachmentsToUserImages,
@@ -484,6 +485,7 @@ export interface AppState {
 
   togglePin: (key: string) => void;
   toggleArchive: (key: string) => void;
+  archiveSessions: (keys: string[]) => void;
   deleteArchivedSession: (key: string) => Promise<boolean>;
   deleteAllArchivedSessions: () => Promise<number>;
   addProject: (cwd: string) => void;
@@ -6534,6 +6536,41 @@ export const useApp = create<AppState>((set, get) => {
     togglePin: (key) => updateWorkspace((w) => ({ ...w, pinnedIds: toggleInList(w.pinnedIds, key) })),
 
     toggleArchive: (key) => updateWorkspace((w) => ({ ...w, archivedIds: toggleInList(w.archivedIds, key) })),
+
+    archiveSessions: (keys) => {
+      if (keys.length === 0) return;
+      const state = get();
+      const existing = new Set(state.workspace.archivedIds);
+      const pinned = new Set(state.workspace.pinnedIds);
+      const liveKeys = new Set<string>();
+      for (const summary of state.sessions) {
+        if (summary.id) liveKeys.add(summary.id);
+      }
+      const busyKeys = new Set<string>();
+      for (const tab of Object.values(state.tabs)) {
+        const tabKey = tab.chat.sessionId ?? tab.id;
+        if (tabKey) liveKeys.add(tabKey);
+        if (tabKey && isBusyTab(tab)) busyKeys.add(tabKey);
+      }
+      const seen = new Set<string>();
+      const additions: string[] = [];
+      for (const key of keys) {
+        if (
+          !key ||
+          seen.has(key) ||
+          existing.has(key) ||
+          pinned.has(key) ||
+          !liveKeys.has(key) ||
+          busyKeys.has(key)
+        ) {
+          continue;
+        }
+        seen.add(key);
+        additions.push(key);
+      }
+      if (additions.length === 0) return;
+      updateWorkspace((w) => ({ ...w, archivedIds: [...w.archivedIds, ...additions] }));
+    },
 
     deleteArchivedSession: (key) => deleteArchivedOne(key, false),
 

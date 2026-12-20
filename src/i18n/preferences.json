@@ -294,5 +294,9 @@
   "点击修改快捷键": ["Click to change shortcut","クリックしてショートカットを変更","클릭하여 단축키 변경"],
   "{description}：{value}，点击修改快捷键": ["{description}: {value}, click to change shortcut","{description}: {value}、クリックしてショートカットを変更","{description}: {value}, 클릭하여 단축키 변경"],
   "请按组合键": ["Press a key combination","キーの組み合わせを押してください","키 조합을 누르세요"],
-  "终端已退出": ["Terminal exited","ターミナルが終了しました","터미널이 종료되었습니다"]
+  "终端已退出": ["Terminal exited","ターミナルが終了しました","터미널이 종료되었습니다"],
+  "过程展开位置": ["Process expand position","プロセスの展開位置","과정 펼침 위치"],
+  "再次展开时，优先恢复上次查看的位置。": ["Reopening restores your last viewed position first.","再度開くときは、前回見ていた位置を優先して復元します。","다시 펼칠 때는 마지막으로 보던 위치를 우선 복원합니다."],
+  "开头": ["Start","先頭","처음"],
+  "结尾": ["End","末尾","끝"]
 }

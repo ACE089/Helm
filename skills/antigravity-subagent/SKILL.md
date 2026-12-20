@@ -7,6 +7,14 @@ description: Delegate bounded coding, investigation, testing, or review work to 
 
 Only delegate with the user's authorization for this task. Installing this skill, asking about Antigravity, or enabling broad tool permissions alone does not authorize delegation. Once authorized, choose the individual subtasks and parallelism within that scope. Keep unrelated work local.
 
+## Codex sandbox
+
+Both `run` and `resume` need writable Antigravity session storage outside the workspace, even for read-only tasks. A successful `models` query does not check this.
+
+- In Codex `workspace-write` or `read-only` with no write access to that storage, request host approval **on the first run or resume**. Use `sandbox_permissions: "require_escalated"` on the runner command alone, with a justification explaining the delegated task and session storage requirement. Do not ask for a permanent rule. Keep unrelated commands sandboxed. If access is already available, run normally.
+- If approval is denied or unavailable, stop the delegation and report the blocker. Never bypass the host's policy. If the runner stops before launch due to storage permissions, no child started. Request approval once if permitted and not already requested. Do not repeat the blocked command in the same sandbox.
+- A quiet runner or an unchanged diff does not mean the child is stuck. Collect its final result before dispatching the same work again. Do not treat a quota error as evidence of a sandbox failure.
+
 ## Prepare a handoff
 
 Run from the intended working directory. Resolve the bundled runner relative to this SKILL.md. Use Node.js 20.3+ and an authenticated agy CLI with stream-json input and output. If authentication is missing, report the blocker to the caller.

@@ -138,6 +138,38 @@ it("replays the delegated message only for its run, and renders the reply once a
   expect(preview).not.toContain(prompt);
 });
 
+it("opens the selected delegation in chronological conversation history without merging same-name retries", () => {
+  const events: ExternalSubagentUpdate[] = [
+    { ...start, runId: "retry", conversationId: "separate", status: "interrupted", summary: "Separate retry" },
+    { ...start, runId: "second", timestampMs: 5000, taskMessage: "Check again" },
+    { ...start, runId: "second", timestampMs: 7000, status: "completed", summary: "Second result" },
+    { ...start, taskMessage: "Initial request" },
+    { ...start, timestampMs: 4200, status: "completed", summary: "First result" },
+  ];
+  const chat = report(restoreExternal(createChatState(), events), {
+    runId: "third", timestampMs: 8000, taskMessage: "Final check", status: "running", toolName: "read_file",
+  });
+  const records = chat.subagents!;
+  const render = (id: string) => renderToStaticMarkup(createElement(ExternalSubagentDetail, {
+    record: records[`external:agy:${id}`], records, parent: "codex",
+  }));
+  const html = render("second");
+  expect(html.match(/Codex 委派/g)).toHaveLength(3);
+  expect(html).toMatch(/Initial request.*3s.*First result.*aria-current="step".*第 2 轮.*Check again.*2s.*Second result.*Final check.*读取文件/s);
+  expect(html).not.toContain("Separate retry");
+  expect(render("retry")).toContain("Separate retry");
+  expect(render("retry")).not.toMatch(/第 1 轮|First result/);
+});
+
+it("keeps runs without a conversation ID separate even if their titles match", () => {
+  const records = restoreExternal(createChatState(), ["one", "two"].map(runId => ({
+    ...start, runId, conversationId: undefined, status: "failed", summary: `Failure ${runId}`,
+  }))).subagents!;
+  const html = renderToStaticMarkup(createElement(ExternalSubagentDetail, { record: records["external:agy:one"], records }));
+  expect(html).toContain("Failure one");
+  expect(html).not.toContain("Failure two");
+});
+
 it("groups adjacent successful calls but preserves failures, progress and interrupted runs", () => {
   const record = {
     ...report(createChatState(), {}).subagents!["external:agy:one"],
@@ -159,4 +191,37 @@ it("groups adjacent successful calls but preserves failures, progress and interr
   expect(html).toContain("<strong>Checking</strong>");
   expect(html).toContain("custom_tool");
   expect(html).not.toContain("pulse-dot");
+});
+
+it("does not split active streaming text when an unwrapped external subagent starts mid-stream", () => {
+  // Codex / ACP stream: subagent block inserts before active text so trailing chunks stay joined.
+  let codex = reduceChat(createChatState({ harness: "codex", status: "running" }), {
+    kind: "acp_update",
+    update: { sessionUpdate: "agent_message_chunk", itemId: "m1", content: { type: "text", text: "保留历史不" } },
+  }, 1000);
+  codex = report(codex, { runId: "mid-codex" });
+  codex = reduceChat(codex, {
+    kind: "acp_update",
+    update: { sessionUpdate: "agent_message_chunk", itemId: "m1", content: { type: "text", text: "动。" } },
+  }, 1300);
+  const codexTurn = groupChatItems(codex.items, true)[0];
+  expect(codexTurn.kind).toBe("assistant_turn");
+  if (codexTurn.kind === "assistant_turn") {
+    expect(codexTurn.finalTextBlocks.map((s) => s.block.text)).toEqual(["保留历史不动。"]);
+    expect(processParts(codexTurn.processSteps).map((p) => p.kind)).toEqual(["subagent_group"]);
+  }
+
+  // Claude stream: preserves indexed content_block_delta while placing the external card before it.
+  let claude = createChatState({ harness: "claude", status: "running" });
+  claude = reduceChat(claude, { kind: "cli", value: { type: "stream_event", event: { type: "message_start", message: { id: "msg-1" } } } }, 1000);
+  claude = reduceChat(claude, { kind: "cli", value: { type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } } }, 1010);
+  claude = reduceChat(claude, { kind: "cli", value: { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "前半" } } } }, 1020);
+  claude = report(claude, { runId: "mid-claude" });
+  claude = reduceChat(claude, { kind: "cli", value: { type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "后半" } } } }, 1030);
+  const claudeTurn = groupChatItems(claude.items, true)[0];
+  expect(claudeTurn.kind).toBe("assistant_turn");
+  if (claudeTurn.kind === "assistant_turn") {
+    expect(claudeTurn.finalTextBlocks.map((s) => s.block.text)).toEqual(["前半后半"]);
+    expect(processParts(claudeTurn.processSteps).map((p) => p.kind)).toEqual(["subagent_group"]);
+  }
 });

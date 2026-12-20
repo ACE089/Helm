@@ -1,4 +1,4 @@
-import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
@@ -43,8 +43,33 @@ import {
 } from "../review/session-changes";
 import { useNow } from "./use-now";
 import { WelcomeGreeting } from "./WelcomeGreeting";
+import {
+  computeScrollAnchorAdjustment,
+  findScrollAnchorIndex,
+  getProcessScrollState,
+  PROCESS_BOTTOM_THRESHOLD_PX,
+  resolveProcessInitialScroll,
+  saveProcessScrollState,
+  type ScrollAnchor,
+} from "./process-details-state";
 
 const BOTTOM_THRESHOLD_PX = 80;
+const PROCESS_SCROLL_DEBOUNCE_MS = 100;
+const INACTIVE_TRANSLATION_SCHEDULE = { active: false, priority: 0 };
+
+let visibilityBatchPriority = 0;
+let visibilityBatchActive = false;
+
+function nextVisibilityPriority(): number {
+  if (!visibilityBatchActive) {
+    visibilityBatchActive = true;
+    visibilityBatchPriority = Math.max(Date.now(), visibilityBatchPriority + 1);
+    setTimeout(() => {
+      visibilityBatchActive = false;
+    }, 0);
+  }
+  return visibilityBatchPriority;
+}
 const EMPTY_REVIEW_TURNS: TurnRecord[] = [];
 const tabScrollMemory = new Map<string, { scrollTop: number; atBottom: boolean }>();
 
@@ -1239,6 +1264,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
           <ProcessTimeline
             steps={group.processSteps}
             tabId={tabId}
+            sessionKey={sessionKey}
             live={group.isLive}
             subagents={subagents}
           />
@@ -1357,18 +1383,241 @@ function processSummary(tools: number, thoughts: number): string {
   return parts.join(" · ");
 }
 
+const EmbeddedThinkingStep = memo(function EmbeddedThinkingStep({
+  stepKey,
+  block,
+  caret,
+  ready,
+}: {
+  stepKey: string;
+  block: Extract<Block, { kind: "thinking" }>;
+  caret: boolean;
+  ready: boolean;
+}) {
+  const tabVisible = useContext(TranslationVisible);
+  const translationEnabled = useApp(
+    (state) => state.settings.translation.enabled && !state.tasksOpen && !state.settingsOpen && !state.switchingGuard,
+  );
+  const observe = ready && tabVisible && translationEnabled;
+  const hostRef = useRef<HTMLDivElement>(null);
+  const [schedule, setSchedule] = useState(INACTIVE_TRANSLATION_SCHEDULE);
+
+  useEffect(() => {
+    const el = hostRef.current;
+    if (!observe || !el || typeof IntersectionObserver === "undefined") {
+      setSchedule((prev) => (prev.active ? INACTIVE_TRANSLATION_SCHEDULE : prev));
+      return;
+    }
+
+    let isInitial = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries[entries.length - 1];
+      if (!entry) return;
+      const initial = isInitial;
+      isInitial = false;
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!entry.isIntersecting) {
+        setSchedule((prev) => (prev.active ? { active: false, priority: prev.priority } : prev));
+        return;
+      }
+      const priority = nextVisibilityPriority();
+      if (initial) {
+        setSchedule((prev) =>
+          prev.active && prev.priority === priority ? prev : { active: true, priority },
+        );
+      } else {
+        timer = setTimeout(() => {
+          timer = null;
+          setSchedule((prev) =>
+            prev.active && prev.priority === priority ? prev : { active: true, priority },
+          );
+        }, PROCESS_SCROLL_DEBOUNCE_MS);
+      }
+    });
+
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [observe]);
+
+  return (
+    <div ref={hostRef} data-process-step-key={stepKey} className="flex min-w-0 flex-col gap-0.5">
+      <ThinkingContent block={block} caret={caret} variant="embedded" schedule={schedule} />
+    </div>
+  );
+});
+
 const ProcessDetails = memo(function ProcessDetails({
   part,
   tabId,
+  sessionKey,
+  processKey,
   defaultOpen,
 }: {
   part: Extract<ProcessPart, { kind: "details" }>;
   tabId: string;
+  sessionKey: string;
+  processKey: string;
   defaultOpen: boolean;
 }) {
   useUiLanguage();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const open = manualOpen ?? defaultOpen;
+  const [positioned, setPositioned] = useState(false);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const positionedRef = useRef(false);
+  const anchorRef = useRef<ScrollAnchor | undefined>(undefined);
+  const followTailRef = useRef(false);
+  const programmaticRef = useRef<{ top: number; until: number } | null>(null);
+
+  const findAnchor = (root: HTMLElement): ScrollAnchor | undefined => {
+    const content = contentRef.current;
+    if (!content || content.children.length === 0) return undefined;
+    const rootTop = root.getBoundingClientRect().top;
+    const index = findScrollAnchorIndex(
+      content.children.length,
+      rootTop,
+      (i) => content.children[i].getBoundingClientRect().bottom,
+    );
+    if (index < 0) return undefined;
+    const el = content.children[index] as HTMLElement;
+    const key = el.dataset.processStepKey;
+    if (!key) return undefined;
+    return { key, offset: el.getBoundingClientRect().top - rootTop };
+  };
+
+  const persistScroll = (root: HTMLElement) => {
+    if (root.clientHeight <= 0) return;
+    const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+    const atBottom = maxScroll - root.scrollTop < PROCESS_BOTTOM_THRESHOLD_PX;
+    const anchor = findAnchor(root);
+    anchorRef.current = anchor;
+    saveProcessScrollState(sessionKeyRef.current, processKey, {
+      scrollTop: root.scrollTop,
+      atBottom,
+      followTail: followTailRef.current,
+      anchorKey: anchor?.key,
+      anchorOffset: anchor?.offset,
+    });
+  };
+
+  const queryStepElement = (key: string): HTMLElement | null => {
+    const content = contentRef.current;
+    if (!content) return null;
+    return content.querySelector<HTMLElement>(`[data-process-step-key="${escapeAttrValue(key)}"]`);
+  };
+
+  const initializePosition = (root: HTMLElement) => {
+    if (positionedRef.current || root.clientHeight <= 0) return;
+    const saved = getProcessScrollState(sessionKeyRef.current, processKey);
+    const initial = resolveProcessInitialScroll({
+      saved,
+      openPosition: useApp.getState().settings.processOpenPosition,
+      scrollHeight: root.scrollHeight,
+      clientHeight: root.clientHeight,
+    });
+    followTailRef.current = initial.followTail;
+    programmaticRef.current = { top: initial.scrollTop, until: Date.now() + 200 };
+    root.scrollTop = initial.scrollTop;
+
+    if (saved && !saved.followTail && saved.anchorKey && typeof saved.anchorOffset === "number") {
+      const anchorEl = queryStepElement(saved.anchorKey);
+      if (anchorEl) {
+        const currentAnchorTop = anchorEl.getBoundingClientRect().top - root.getBoundingClientRect().top;
+        const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+        const adjusted = computeScrollAnchorAdjustment(
+          currentAnchorTop,
+          saved.anchorOffset,
+          root.scrollTop,
+          maxScroll,
+        );
+        if (adjusted !== null) {
+          programmaticRef.current = { top: adjusted, until: Date.now() + 200 };
+          root.scrollTop = adjusted;
+        }
+      }
+    }
+
+    anchorRef.current = findAnchor(root);
+    positionedRef.current = true;
+    setPositioned(true);
+  };
+
+  useLayoutEffect(() => {
+    if (!open) {
+      positionedRef.current = false;
+      setPositioned(false);
+      return;
+    }
+    const root = scrollRef.current;
+    if (!root) return;
+    initializePosition(root);
+
+    return () => {
+      if (positionedRef.current && root.clientHeight > 0) {
+        persistScroll(root);
+      }
+      positionedRef.current = false;
+    };
+  }, [open, processKey]);
+
+  useEffect(() => {
+    if (!open || typeof ResizeObserver === "undefined") return;
+    const root = scrollRef.current;
+    const content = contentRef.current;
+    if (!root || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (root.clientHeight <= 0) return;
+      if (!positionedRef.current) {
+        initializePosition(root);
+        return;
+      }
+      const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
+      if (followTailRef.current) {
+        programmaticRef.current = { top: maxScroll, until: Date.now() + 150 };
+        root.scrollTop = maxScroll;
+        persistScroll(root);
+        return;
+      }
+      const anchor = anchorRef.current;
+      if (anchor) {
+        const anchorEl = queryStepElement(anchor.key);
+        if (anchorEl) {
+          const currentAnchorTop = anchorEl.getBoundingClientRect().top - root.getBoundingClientRect().top;
+          const nextTop = computeScrollAnchorAdjustment(
+            currentAnchorTop,
+            anchor.offset,
+            root.scrollTop,
+            maxScroll,
+          );
+          if (nextTop !== null) {
+            programmaticRef.current = { top: nextTop, until: Date.now() + 150 };
+            root.scrollTop = nextTop;
+            saveProcessScrollState(sessionKeyRef.current, processKey, {
+              scrollTop: nextTop,
+              atBottom: maxScroll - nextTop < PROCESS_BOTTOM_THRESHOLD_PX,
+              followTail: false,
+              anchorKey: anchor.key,
+              anchorOffset: anchor.offset,
+            });
+          }
+        }
+      }
+    });
+    observer.observe(root);
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [open, processKey]);
+
   return (
     <div className="flex min-w-0 flex-col items-start">
       <button
@@ -1382,18 +1631,62 @@ const ProcessDetails = memo(function ProcessDetails({
       </button>
       {open && (
         <div
+          ref={scrollRef}
           role="region"
           aria-label={msg("阶段执行详情")}
           tabIndex={0}
-          className="ml-1.5 mt-1.5 flex max-h-[min(320px,40vh)] w-[calc(100%-0.375rem)] min-w-0 flex-col gap-1 overflow-y-auto border-l border-line pl-3 pr-2 focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-strong [&>*]:shrink-0"
+          onWheel={(event) => {
+            programmaticRef.current = null;
+            if (event.deltaY < 0) followTailRef.current = false;
+          }}
+          onPointerDown={() => {
+            programmaticRef.current = null;
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "ArrowUp" || event.key === "PageUp" || event.key === "Home") {
+              followTailRef.current = false;
+            }
+            programmaticRef.current = null;
+          }}
+          onScroll={(event) => {
+            const el = event.currentTarget;
+            if (!positionedRef.current || el.clientHeight <= 0) return;
+            const prog = programmaticRef.current;
+            if (prog && Date.now() < prog.until && Math.abs(el.scrollTop - prog.top) < 2) {
+              return;
+            }
+            programmaticRef.current = null;
+            const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+            followTailRef.current = maxScroll > 1 && maxScroll - el.scrollTop < PROCESS_BOTTOM_THRESHOLD_PX;
+            persistScroll(el);
+          }}
+          className="ml-1.5 mt-1.5 max-h-[min(320px,40vh)] w-[calc(100%-0.375rem)] min-w-0 overflow-y-auto border-l border-line pl-3 pr-2 [overflow-anchor:none] focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-strong"
         >
-          {part.steps.map((step, idx) =>
-            step.block.kind === "tool" ? (
-              <ToolRow key={`${step.itemId}-tool-${step.block.id}`} tool={step.block} tabId={tabId} />
-            ) : step.block.kind === "thinking" ? (
-              <ThinkingContent key={`${step.itemId}-think-${idx}`} block={step.block} caret={step.isStreamLive} variant="embedded" />
-            ) : null,
-          )}
+          <div ref={contentRef} className="flex w-full min-w-0 flex-col gap-1 [&>*]:shrink-0">
+            {part.steps.map((step, idx) => {
+              if (step.block.kind === "tool") {
+                const stepKey = `${step.itemId}-tool-${step.block.id}`;
+                return (
+                  <div key={stepKey} data-process-step-key={stepKey} className="min-w-0">
+                    <ToolRow tool={step.block} tabId={tabId} />
+                  </div>
+                );
+              }
+              if (step.block.kind === "thinking") {
+                const stepKey = `${step.itemId}-think-${idx}`;
+                return (
+                  <EmbeddedThinkingStep
+                    key={stepKey}
+                    stepKey={stepKey}
+                    block={step.block}
+                    caret={step.isStreamLive}
+                    ready={positioned}
+                  />
+                );
+              }
+              return null;
+            })}
+          </div>
         </div>
       )}
     </div>
@@ -1403,17 +1696,20 @@ const ProcessDetails = memo(function ProcessDetails({
 export function ProcessTimeline({
   steps,
   tabId,
+  sessionKey,
   live,
   subagents,
   onInspectSubagent,
 }: {
   steps: readonly ProcessStep[];
   tabId: string;
+  sessionKey?: string;
   live: boolean;
   subagents?: Record<string, SubagentRecord>;
   onInspectSubagent?: (subagentId: string) => void;
 }) {
   const parts = useMemo(() => processParts(steps), [steps]);
+  const resolvedSessionKey = sessionKey ?? tabId;
   return (
     <div className="mb-3 mt-1.5 flex min-w-0 flex-col gap-2.5">
       {parts.map((part, idx) => {
@@ -1442,11 +1738,14 @@ export function ProcessTimeline({
             />
           );
         }
+        const processKey = `${part.steps[0].itemId}:${part.start}`;
         return (
           <ProcessDetails
-            key={`${part.steps[0].itemId}-${part.start}`}
+            key={processKey}
             part={part}
             tabId={tabId}
+            sessionKey={resolvedSessionKey}
+            processKey={processKey}
             defaultOpen={live && idx === parts.length - 1}
           />
         );

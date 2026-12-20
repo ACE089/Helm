@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { accessSync, constants } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
@@ -78,6 +79,22 @@ async function readPrompt(invocation, signal) {
   if (!prompt?.trim() || prompt.includes('\0')) throw new RunnerError('Provide a nonempty task prompt.');
   if (Buffer.byteLength(prompt) > maxPrompt) throw new RunnerError('The task prompt is too long.');
   return prompt;
+}
+
+function checkSessionStorage(home) {
+  if (!process.env.CODEX_SANDBOX) return;
+  // A first run may need to create the directory. Probe the nearest
+  // existing parent without writing anything to the user's home.
+  const parts = ['.gemini', 'antigravity-cli', 'conversations'];
+  for (let depth = parts.length; depth >= 0; depth--) {
+    try {
+      accessSync(join(home, ...parts.slice(0, depth)), constants.W_OK | constants.X_OK);
+      return;
+    } catch (error) {
+      if (error.code !== 'ENOENT') break;
+    }
+  }
+  throw new RunnerError('Cannot access writable Antigravity session storage. Stopped before launch. Request host approval once if permitted.');
 }
 
 function cleanEnvironment(ready) {
@@ -431,11 +448,14 @@ async function main() {
       outcome = { status: 'completed', models: ids.map((id) => ({ id, ...splitModel(id) })) };
     } else {
       const prompt = await readPrompt(invocation, controller.signal);
+      const home = homedir();
+      checkSessionStorage(home);
       const selection = await resolveModel(invocation, controller);
       bridge = await openBridge({
         operation: 'run', runId: invocation.runId, name: limitUtf8(publicText(invocation.name, prompt) ?? 'Antigravity', 120),
         model: selection.model, effort: selection.effort, resumeId: invocation.resumeId,
       }, controller);
+      if (bridge && bridge.ready.home !== home) checkSessionStorage(bridge.ready.home);
       outcome = await runAgent(invocation, prompt, selection, bridge, controller.signal, state);
     }
   } catch (error) {

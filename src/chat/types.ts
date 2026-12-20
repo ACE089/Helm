@@ -17,7 +17,7 @@ export interface SubagentEntry {
 
 export type Block =
   | ({ kind: "plan" } & TurnPlan)
-  | { kind: "text"; text: string }
+  | { kind: "text"; text: string; itemId?: string; done?: boolean }
   | { kind: "other" }
   | { kind: "thinking"; text: string; done: boolean; startedAt: number; durationMs?: number }
   | {

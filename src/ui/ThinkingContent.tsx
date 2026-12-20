@@ -30,12 +30,13 @@ function compactErrorLabel(message: string): string {
 }
 
 export const ThinkingContent = memo(function ThinkingContent({
-  block, caret, variant = "main", allowTranslation = true,
+  block, caret, variant = "main", allowTranslation = true, schedule,
 }: {
   block: Extract<Block, { kind: "thinking" }>;
   caret: boolean;
   variant?: "main" | "embedded" | "side";
   allowTranslation?: boolean;
+  schedule?: { active: boolean; priority: number };
 }) {
   const lang = useUiLanguage();
   const visible = useContext(TranslationVisible);
@@ -53,24 +54,45 @@ export const ThinkingContent = memo(function ThinkingContent({
   const [retryState, setRetryState] = useState({ count: 0, prompt: false });
   const [viewState, setViewState] = useState<{ key: string; view: TranslationView }>();
   const [showTranslating, setShowTranslating] = useState(false);
+  const [activatedKey, setActivatedKey] = useState("");
   const stream = useRef<TranslationStream | null>(null);
   const body = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
+  const scheduleActive = schedule === undefined || schedule.active;
+  const schedulePriority = schedule?.priority ?? 0;
+  const scheduleRef = useRef(schedule);
+  scheduleRef.current = schedule;
+  const streamEnabled = !!targetKey && (schedule === undefined || scheduleActive || activatedKey === targetKey);
+
+  useEffect(() => {
+    if (schedule === undefined) return;
+    if (!targetKey) {
+      if (activatedKey) setActivatedKey("");
+      return;
+    }
+    if (scheduleActive && activatedKey !== targetKey) {
+      setActivatedKey(targetKey);
+    }
+  }, [schedule === undefined, scheduleActive, targetKey, activatedKey]);
 
   useEffect(() => {
     setViewState(undefined);
     const target = targetRef.current;
-    if (!targetKey || !target) return;
+    if (!streamEnabled || !targetKey || !target) return;
     const key = targetKey;
+    const initialSchedule = scheduleRef.current;
     const current = new TranslationStream(target, next => setViewState({ key, view: next }), {
       allowDownloadPrompt: retryState.prompt,
+      ...(initialSchedule
+        ? { priority: initialSchedule.priority, suspended: !initialSchedule.active }
+        : {}),
     });
     stream.current = current;
     return () => {
       current.cancel();
       stream.current = null;
     };
-  }, [targetKey, retryState]);
+  }, [streamEnabled, targetKey, retryState]);
 
   useEffect(() => {
     const current = stream.current;
@@ -78,7 +100,15 @@ export const ThinkingContent = memo(function ThinkingContent({
     if (current) queueMicrotask(() => {
       if (stream.current === current) current.update(block.text, block.done);
     });
-  }, [targetKey, retryState, block.text, block.done]);
+  }, [streamEnabled, targetKey, retryState, block.text, block.done]);
+
+  useEffect(() => {
+    if (schedule === undefined || !stream.current) return;
+    stream.current.setSchedule({
+      priority: schedulePriority,
+      suspended: !scheduleActive,
+    });
+  }, [schedule === undefined, scheduleActive, schedulePriority]);
 
   const activeView = viewState?.key === targetKey ? viewState.view : undefined;
   // Synchronously read completed block cache on mount/tab switch to eliminate first-frame flash.

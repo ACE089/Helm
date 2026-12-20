@@ -227,4 +227,272 @@ describe("incremental translation", () => {
       error: "翻译请求超时",
     });
   });
+
+  it("prioritizes higher-priority visible blocks over older queued requests when slots open", async () => {
+    const pending = new Map<string, (value: string) => void>();
+    const started: string[] = [];
+    translate.mockImplementation(({ text }) => {
+      started.push(text);
+      return new Promise<string>(resolve => {
+        pending.set(text, resolve);
+      });
+    });
+
+    const custom: TranslationTarget = { ...bing, provider: "custom" };
+    const show = vi.fn();
+    const sFirst = new TranslationStream(custom, show, { priority: 1 });
+    const sOldQueued = new TranslationStream(custom, show, { priority: 1 });
+    const sVisible = new TranslationStream(custom, show, { priority: 2 });
+
+    sFirst.update("First block.", true);
+    sOldQueued.update("Old queued block.", true);
+    sVisible.update("Now visible block.", true);
+
+    expect(started).toEqual(["First block."]);
+
+    pending.get("First block.")!("第一块");
+    await vi.waitFor(() => {
+      expect(started).toEqual(["First block.", "Now visible block."]);
+    });
+
+    pending.get("Now visible block.")!("当前可见块");
+    await vi.waitFor(() => {
+      expect(started).toEqual(["First block.", "Now visible block.", "Old queued block."]);
+    });
+
+    pending.get("Old queued block.")!("旧排队块");
+    await Promise.resolve();
+  });
+
+  it("suspends unstarted queued blocks on scroll-away without aborting in-flight work or losing completed segments", async () => {
+    const pending = new Map<string, (value: string) => void>();
+    const started: string[] = [];
+    translate.mockImplementation(({ text }) => {
+      started.push(text);
+      return new Promise<string>(resolve => {
+        pending.set(text, resolve);
+      });
+    });
+
+    const custom: TranslationTarget = { ...bing, provider: "custom" };
+    const showA = vi.fn();
+    const showB = vi.fn();
+    const showC = vi.fn();
+
+    const sA = new TranslationStream(custom, showA, { priority: 1 });
+    const sB = new TranslationStream(custom, showB, { priority: 1 });
+    sA.update("Block A paragraph one.\nBlock A paragraph two.", true);
+    sB.update("Block B offscreen.", true);
+    expect(started).toEqual(["Block A paragraph one."]);
+
+    // User scrolls away: suspend A (in-flight p1 + queued p2) and B (queued).
+    sA.setSchedule({ suspended: true });
+    sB.setSchedule({ suspended: true });
+    expect(bridge.cancelTranslation).not.toHaveBeenCalled();
+
+    // New visible block C arrives with higher priority.
+    const sC = new TranslationStream(custom, showC, { priority: 2 });
+    sC.update("Block C visible.", true);
+
+    pending.get("Block A paragraph one.")!("甲段一。");
+    await vi.waitFor(() => {
+      expect(started).toEqual(["Block A paragraph one.", "Block C visible."]);
+    });
+    // Completed p1 of A is preserved even while A is suspended.
+    expect(showA.mock.lastCall?.[0].text).toBe("甲段一。\nBlock A paragraph two.");
+    expect(showA.mock.lastCall?.[0].translated).toBe(true);
+    expect(showA.mock.lastCall?.[0].translating).toBe(false);
+
+    // Finish C -> suspended A.p2 and B remain paused and do not waste requests.
+    pending.get("Block C visible.")!("丙块。");
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(started).toEqual(["Block A paragraph one.", "Block C visible."]);
+
+    // Scroll back to A -> only p2 resumes, p1 is never re-sent.
+    sA.setSchedule({ priority: 3, suspended: false });
+    await vi.waitFor(() => {
+      expect(started).toEqual(["Block A paragraph one.", "Block C visible.", "Block A paragraph two."]);
+    });
+    pending.get("Block A paragraph two.")!("甲段二。");
+    await vi.waitFor(() => {
+      expect(showA.mock.lastCall?.[0].text).toBe("甲段一。\n甲段二。");
+    });
+  });
+
+  it("upgrades a suspended deduped flight when a visible waiter joins the same text", async () => {
+    const pending = new Map<string, (value: string) => void>();
+    const started: string[] = [];
+    translate.mockImplementation(({ text }) => {
+      started.push(text);
+      return new Promise<string>(resolve => {
+        pending.set(text, resolve);
+      });
+    });
+
+    const custom: TranslationTarget = { ...bing, provider: "custom" };
+    const showBlocker = vi.fn();
+    const showHidden = vi.fn();
+    const showVisible = vi.fn();
+
+    const sBlocker = new TranslationStream(custom, showBlocker, { priority: 1 });
+    const sHidden = new TranslationStream(custom, showHidden, { priority: 1 });
+    sBlocker.update("Blocker.", true);
+    sHidden.update("Shared text.", true);
+    sHidden.setSchedule({ suspended: true });
+
+    const sVisible = new TranslationStream(custom, showVisible, { priority: 2 });
+    sVisible.update("Shared text.", true);
+
+    pending.get("Blocker.")!("阻塞");
+    await vi.waitFor(() => {
+      expect(started).toEqual(["Blocker.", "Shared text."]);
+    });
+    pending.get("Shared text.")!("共享译文");
+    await vi.waitFor(() => {
+      expect(showVisible.mock.lastCall?.[0].text).toBe("共享译文");
+      expect(showHidden.mock.lastCall?.[0].text).toBe("共享译文");
+    });
+    expect(translate).toHaveBeenCalledTimes(2);
+  });
+
+  it("does not enqueue streaming idle timers while suspended and catches up on resume", async () => {
+    vi.useFakeTimers();
+    translate.mockImplementation(async ({ text }) => "译:" + text);
+    const show = vi.fn();
+    const stream = new TranslationStream(bing, show, { priority: 1, suspended: true });
+
+    stream.update("Draft thought", false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(translate).not.toHaveBeenCalled();
+
+    stream.update("Draft thought complete.", true);
+    expect(translate).not.toHaveBeenCalled();
+
+    stream.setSchedule({ priority: 2, suspended: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(translate).toHaveBeenCalledTimes(1);
+    expect(show.mock.lastCall?.[0].text).toBe("译:Draft thought complete.");
+  });
+
+  it("defers Apple download auto-resume for suspended streams until visible again", async () => {
+    vi.useFakeTimers();
+    let ready = false;
+    translate.mockImplementation(async ({ text, probeOnly }) => {
+      if (!ready) throw { code: "translation_downloading", message: "Apple 翻译语言包正在后台下载" };
+      if (probeOnly) return "";
+      return "苹果译:" + text;
+    });
+
+    const showA = vi.fn();
+    const sA = new TranslationStream(apple, showA, { priority: 1 });
+    sA.update("Deferred block.", true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(showA.mock.lastCall?.[0].downloading).toBe(true);
+
+    sA.setSchedule({ suspended: true });
+    const callsWhileSuspended = translate.mock.calls.length;
+    ready = true;
+    await vi.advanceTimersByTimeAsync(3000);
+    await vi.advanceTimersByTimeAsync(0);
+    // Only the probe request fires; the actual translation waits until the block is visible again.
+    expect(translate.mock.calls.slice(callsWhileSuspended).every(([r]) => r.probeOnly)).toBe(true);
+    const countBeforeResume = translate.mock.calls.length;
+    sA.setSchedule({ priority: 2, suspended: false });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(translate.mock.calls.length).toBe(countBeforeResume + 1);
+    expect(translate.mock.lastCall?.[0].probeOnly).toBeUndefined();
+    expect(showA.mock.lastCall?.[0].text).toBe("苹果译:Deferred block.");
+    sA.cancel();
+  });
+
+  it("preserves whole-block cache hit across suspend, resume, and reopen without polluting cache or re-requesting", async () => {
+    translate.mockImplementation(async ({ text }) => "译:" + text);
+    const text = "Cached thought block.";
+    const showA = vi.fn();
+    const a = new TranslationStream(bing, showA);
+    a.update(text, true);
+    await vi.waitFor(() => {
+      expect(peekCachedTranslation(bing, text)).toBe("译:" + text);
+    });
+    expect(translate).toHaveBeenCalledTimes(1);
+
+    const showB = vi.fn();
+    const b = new TranslationStream(bing, showB);
+    b.update(text, true);
+    expect(showB.mock.lastCall?.[0].text).toBe("译:" + text);
+    expect(translate).toHaveBeenCalledTimes(1);
+
+    // Suspending after cache hit must not overwrite cache or published text with original.
+    b.setSchedule({ suspended: true });
+    expect(peekCachedTranslation(bing, text)).toBe("译:" + text);
+    expect(showB.mock.lastCall?.[0].text).toBe("译:" + text);
+    expect(showB.mock.lastCall?.[0].translated).toBe(true);
+
+    // Resuming and reopening reuse cached translation without sending another request.
+    b.setSchedule({ priority: 2, suspended: false });
+    expect(showB.mock.lastCall?.[0].text).toBe("译:" + text);
+    expect(translate).toHaveBeenCalledTimes(1);
+
+    const showC = vi.fn();
+    const c = new TranslationStream(bing, showC);
+    c.update(text, true);
+    expect(showC.mock.lastCall?.[0].text).toBe("译:" + text);
+    expect(translate).toHaveBeenCalledTimes(1);
+  });
+
+  it("never caches an untranslated tail as a complete translation when done arrives while suspended", async () => {
+    const pending = new Map<string, (value: string) => void>();
+    translate.mockImplementation(({ text }) => new Promise<string>(resolve => {
+      pending.set(text, resolve);
+    }));
+
+    const show = vi.fn();
+    const stream = new TranslationStream(bing, show, { priority: 1 });
+    stream.update("First sentence. ", false);
+    expect(translate).toHaveBeenCalledTimes(1);
+
+    // Pause and receive completed text with a new untranslated tail.
+    stream.setSchedule({ suspended: true });
+    const fullText = "First sentence. Second sentence.";
+    stream.update(fullText, true);
+
+    // Old in-flight request completes while tail is still unconsumed.
+    pending.get("First sentence.")!("第一句。");
+    await vi.waitFor(() => {
+      expect(show.mock.lastCall?.[0].text).toBe("第一句。 Second sentence.");
+    });
+    // Full block must NOT be cached yet because the tail is untranslated.
+    expect(peekCachedTranslation(bing, fullText)).toBeUndefined();
+
+    // Resuming translates only the remaining tail, then caches the full translation.
+    stream.setSchedule({ priority: 2, suspended: false });
+    expect(translate).toHaveBeenCalledTimes(2);
+    expect(translate.mock.lastCall?.[0].text).toBe("Second sentence.");
+    pending.get("Second sentence.")!("第二句。");
+    await vi.waitFor(() => {
+      expect(peekCachedTranslation(bing, fullText)).toBe("第一句。第二句。");
+    });
+    expect(show.mock.lastCall?.[0].text).toBe("第一句。第二句。");
+  });
+
+  it("reuses block cache populated while a stream was suspended without sending a duplicate request", async () => {
+    translate.mockImplementation(async ({ text }) => "译:" + text);
+    const text = "Shared while suspended.";
+    const showSuspended = vi.fn();
+    const suspended = new TranslationStream(bing, showSuspended, { priority: 1, suspended: true });
+    suspended.update(text, true);
+    expect(translate).not.toHaveBeenCalled();
+
+    const other = new TranslationStream(bing, vi.fn(), { priority: 2 });
+    other.update(text, true);
+    await vi.waitFor(() => {
+      expect(peekCachedTranslation(bing, text)).toBe("译:" + text);
+    });
+    expect(translate).toHaveBeenCalledTimes(1);
+
+    suspended.setSchedule({ priority: 3, suspended: false });
+    expect(showSuspended.mock.lastCall?.[0].text).toBe("译:" + text);
+    expect(translate).toHaveBeenCalledTimes(1);
+  });
 });

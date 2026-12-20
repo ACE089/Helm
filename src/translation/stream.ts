@@ -31,9 +31,19 @@ export function peekCachedTranslation(target: TranslationTarget, source: string)
   return readCache(targetCacheKey(target) + "block:" + source);
 }
 
-interface QueuedTask {
-  provider: TranslationService;
-  start: () => void;
+interface ScheduleState {
+  priority: number;
+  suspended: boolean;
+}
+
+const DEFAULT_SCHEDULE: ScheduleState = { priority: 0, suspended: false };
+
+interface FlightWaiter {
+  resolve: (value: string) => void;
+  reject: (reason: unknown) => void;
+  cleanup: () => void;
+  schedule: ScheduleState;
+  order: number;
 }
 
 interface SharedFlight {
@@ -42,13 +52,16 @@ interface SharedFlight {
   task: QueuedTask;
   started: boolean;
   settled: boolean;
-  waiters: Set<{
-    resolve: (value: string) => void;
-    reject: (reason: unknown) => void;
-    cleanup: () => void;
-  }>;
+  waiters: Set<FlightWaiter>;
 }
 
+interface QueuedTask {
+  provider: TranslationService;
+  schedule: () => { eligible: boolean; priority: number; order: number };
+  start: () => void;
+}
+
+let nextOrder = 0;
 const queue = new Set<QueuedTask>();
 const inFlight = new Map<string, SharedFlight>();
 const runningByProvider: Record<TranslationService, number> = {
@@ -71,10 +84,26 @@ function concurrencyLimit(provider: TranslationService): number {
 }
 
 function drainQueue(provider?: TranslationService) {
-  for (const item of [...queue]) {
-    if (provider && item.provider !== provider) continue;
-    if (runningByProvider[item.provider] >= concurrencyLimit(item.provider)) continue;
-    item.start();
+  while (true) {
+    let best: QueuedTask | undefined;
+    let bestPriority = -Infinity;
+    let bestOrder = Infinity;
+    for (const item of queue) {
+      if (provider && item.provider !== provider) continue;
+      if (runningByProvider[item.provider] >= concurrencyLimit(item.provider)) continue;
+      const sched = item.schedule();
+      if (!sched.eligible) continue;
+      if (
+        sched.priority > bestPriority ||
+        (sched.priority === bestPriority && sched.order < bestOrder)
+      ) {
+        best = item;
+        bestPriority = sched.priority;
+        bestOrder = sched.order;
+      }
+    }
+    if (!best) break;
+    best.start();
   }
 }
 
@@ -193,18 +222,35 @@ function extractError(error: unknown): { code?: string; message: string } {
   return { message: msg("翻译失败，请重试") };
 }
 
+function flightSchedule(flight: SharedFlight): { eligible: boolean; priority: number; order: number } {
+  let eligible = false;
+  let priority = -Infinity;
+  let order = Infinity;
+  for (const waiter of flight.waiters) {
+    if (waiter.schedule.suspended) continue;
+    eligible = true;
+    const waiterPriority = waiter.schedule.priority;
+    if (waiterPriority > priority || (waiterPriority === priority && waiter.order < order)) {
+      priority = waiterPriority;
+      order = waiter.order;
+    }
+  }
+  return { eligible, priority, order };
+}
+
 function request(
   target: TranslationTarget,
   text: string,
   signal: AbortSignal,
-  opts?: { allowDownloadPrompt?: boolean },
+  opts?: { allowDownloadPrompt?: boolean; schedule?: ScheduleState },
 ): Promise<string> {
   if (signal.aborted) return Promise.reject(signal.reason);
 
   const allowDownloadPrompt = opts?.allowDownloadPrompt === true;
   const dedupeKey = allowDownloadPrompt ? null : `${targetCacheKey(target)}\0${text}`;
+  const schedule = opts?.schedule ?? DEFAULT_SCHEDULE;
 
-  return new Promise((resolve, reject) => {
+  return new Promise<string>((resolve, reject) => {
     let flight = dedupeKey ? inFlight.get(dedupeKey) : undefined;
     if (!flight) {
       const requestId = crypto.randomUUID();
@@ -216,8 +262,10 @@ function request(
         waiters: new Set(),
         task: {
           provider: target.provider,
+          schedule: () => flightSchedule(created),
           start: () => {
             if (created.settled || created.started) return;
+            if (!flightSchedule(created).eligible) return;
             if (runningByProvider[target.provider] >= concurrencyLimit(target.provider)) return;
             queue.delete(created.task);
             created.started = true;
@@ -272,14 +320,18 @@ function request(
       }
       reject(signal.reason);
     };
-    const waiter = {
+    const waiter: FlightWaiter = {
       resolve,
       reject,
       cleanup: () => signal.removeEventListener("abort", onAbort),
+      schedule,
+      order: nextOrder++,
     };
     activeFlight.waiters.add(waiter);
     signal.addEventListener("abort", onAbort, { once: true });
-    activeFlight.task.start();
+    if (!schedule.suspended && !activeFlight.started) {
+      drainQueue(target.provider);
+    }
   });
 }
 
@@ -308,15 +360,68 @@ export class TranslationStream {
   private downloading = false;
   private errorMessage?: string;
   private allowDownloadPrompt: boolean;
+  private schedule: ScheduleState;
   private readonly prefix: string;
 
   constructor(
     private target: TranslationTarget,
     private publish: (view: TranslationView) => void,
-    options?: { allowDownloadPrompt?: boolean },
+    options?: { allowDownloadPrompt?: boolean; priority?: number; suspended?: boolean },
   ) {
     this.prefix = targetCacheKey(target);
     this.allowDownloadPrompt = options?.allowDownloadPrompt === true;
+    this.schedule = {
+      priority: options?.priority ?? 0,
+      suspended: options?.suspended === true,
+    };
+  }
+
+  private applyBlockCache(source: string): boolean {
+    const saved = readCache(this.prefix + "block:" + source);
+    if (saved === undefined) return false;
+    this.consumed = source.length;
+    this.parts = [saved];
+    this.translatedIndices.clear();
+    if (saved !== source) this.translatedIndices.add(0);
+    this.publish({
+      source,
+      text: saved,
+      translating: false,
+      translated: saved !== source,
+    });
+    return true;
+  }
+
+  setSchedule(opts: { priority?: number; suspended?: boolean }) {
+    const prevSuspended = this.schedule.suspended;
+    const prevPriority = this.schedule.priority;
+    if (opts.priority !== undefined) this.schedule.priority = opts.priority;
+    if (opts.suspended !== undefined) this.schedule.suspended = opts.suspended;
+    if (this.controller.signal.aborted) return;
+    if (!this.schedule.suspended && (prevSuspended || this.schedule.priority > prevPriority)) {
+      drainQueue(this.target.provider);
+    }
+    if (this.schedule.suspended && !prevSuspended) {
+      clearTimeout(this.idle);
+      clearTimeout(this.deadline);
+      this.idle = undefined;
+      this.deadline = undefined;
+      this.emit();
+    } else if (!this.schedule.suspended && prevSuspended) {
+      if (this.downloading) return;
+      if (this.done && !this.consumed && this.source && this.applyBlockCache(this.source)) {
+        return;
+      }
+      if (!this.allowDownloadPrompt && isAppleDownloading(this.target)) {
+        if (this.source) this.enterAppleDownloading(this.source);
+        return;
+      }
+      if (this.source.length > this.consumed || (this.done && this.consumed === 0 && this.source.length > 0)) {
+        this.flush(this.done);
+      } else {
+        this.emit();
+      }
+    }
   }
 
   cancel() {
@@ -336,18 +441,10 @@ export class TranslationStream {
     this.source = source;
     this.done = done;
     if (this.controller.signal.aborted) return;
-    if (done && !this.consumed) {
-      const saved = readCache(this.prefix + "block:" + source);
-      if (saved !== undefined) {
-        this.publish({
-          source,
-          text: saved,
-          translating: false,
-          translated: saved !== source,
-        });
-        return;
-      }
+    if (done && !this.consumed && this.applyBlockCache(source)) {
+      return;
     }
+    if (this.schedule.suspended) return;
     if (!this.allowDownloadPrompt && isAppleDownloading(this.target)) {
       this.enterAppleDownloading(source);
       return;
@@ -385,7 +482,7 @@ export class TranslationStream {
       this.reset();
       this.source = currentSource;
       this.done = currentDone;
-      this.flush(currentDone);
+      if (!this.schedule.suspended) this.flush(currentDone);
     });
     this.emit();
   }
@@ -440,7 +537,7 @@ export class TranslationStream {
     signal: AbortSignal,
     allowDownloadPrompt: boolean,
   ) {
-    request(this.target, task.masked, signal, { allowDownloadPrompt })
+    request(this.target, task.masked, signal, { allowDownloadPrompt, schedule: this.schedule })
       .then(async result => {
         if (signal.aborted) return;
         let translated: string;
@@ -451,7 +548,7 @@ export class TranslationStream {
           // gracefully fall back to translating the plain text once instead of failing the whole block.
           if (task.hasPlaceholders && !task.hasCode) {
             try {
-              translated = (await request(this.target, input, signal)).trim() || input;
+              translated = (await request(this.target, input, signal, { schedule: this.schedule })).trim() || input;
             } catch {
               translated = input;
             }
@@ -511,9 +608,9 @@ export class TranslationStream {
     const tail = this.source.slice(this.consumed);
     const text = tail ? joinSegments([joined, tail], this.target.targetLanguage) : joined;
     const translated = this.translatedIndices.size > 0 && text !== this.source;
-    const translating = !this.downloading && (this.pending > 0 || this.idle !== undefined);
+    const translating = !this.downloading && !this.schedule.suspended && (this.pending > 0 || this.idle !== undefined);
     const hasError = this.failedIndices.size > 0 && !!this.errorMessage;
-    if (this.done && !this.pending && !hasError && !this.downloading) {
+    if (this.done && this.source && !tail && !this.pending && !hasError && !this.downloading) {
       remember(this.prefix + "block:" + this.source, text);
     }
     this.publish({
@@ -532,6 +629,7 @@ export function resetTranslationStateForTests() {
   cache.clear();
   queue.clear();
   inFlight.clear();
+  nextOrder = 0;
   runningByProvider.apple = 0;
   runningByProvider.bing = 0;
   runningByProvider.google = 0;

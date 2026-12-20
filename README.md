@@ -10,106 +10,129 @@
   <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi%20%7C%20OpenCode-333?style=flat" alt="Supported Agents">
 </p>
 
-<p align="center">macOS 桌面端多智能体会话管理工作台，支持 Claude Code、Codex、Antigravity、Pi 和 OpenCode。</p>
+<p align="center">在 Mac 上管理多个编程智能体，把同一项需求涉及的仓库放在一起审阅，再分开提交。</p>
 
 <p align="center">
-  <img src="docs/screenshots/01-workspace-welcome.png" alt="Helm 主界面" width="100%">
+  <a href="#快速开始">快速开始</a> · <a href="docs/harness-support.md">运行环境对照</a> · <a href="#如何选择开发工作台">工作台对比</a> · <a href="#数据隐私与安全">隐私与安全</a>
 </p>
 
-## 项目介绍
+![Helm 工作台，左侧按项目排列会话，中间是 Codex 的修改说明，右侧列出订单与支付两个仓库的变更](docs/screenshots/01-workspace.png)
 
-Helm 是面向 macOS 的 AI 开发工作台（基于 Tauri 与 Rust 构建），调用本机的命令行工具和适配器，在一个窗口中管理多项目、多仓库和多智能体会话。
+Helm 是用 Tauri、Rust 和 React 构建的 macOS 开发工作台。它调用本机的 Claude Code、Codex、Antigravity、Pi 或 OpenCode，沿用各自的登录和配置。装好其中一种就能开始。
 
-Helm 不做重型的智能体协作编排框架（不向业务仓库写入侵入式的调度 Skills 或回调脚本），而是专注于**多智能体会话管理**，重点解决多 Git 仓库并行开发中的隔离、审阅与全局调度问题。
+假设你让智能体排查一笔订单。它改了订单服务，也改了支付网关。提交前，你需要知道**这次改了哪些文件、哪些已经看过、哪个仓库还不能提交**。在 Helm 里，打开两个仓库的上级目录，就能对着同一段对话检查两边的改动。
 
-### 多仓库关联 Worktree 空间
+> 本页截图均来自浏览器预览。项目、对话、代码改动、任务状态、额度和费用都是模拟数据。
 
-面向包含多个相互依赖 Git 仓库的工作区（如后端微服务、共享库与前端仓库共存于同一父目录），Helm 提供了组合式 Worktree 空间：
+## 快速开始
 
-- **按需组合多仓库**：自动发现工作区下的全部 Git 仓库，可自由勾选参与本次任务的子仓库，在隔离目录下保持原有相对路径结构并统一创建任务分支，便于跨仓联调。
-- **自主选择基线分支**：支持为整个空间自主选择统一基线分支，也支持针对单个仓库单独覆写基线分支；创建前可选自动 `fetch` 远程，失败时自动使用本地缓存继续。
-- **规则与技能软链接共享**：可勾选将工作区根目录的 `AGENTS.md`、`CLAUDE.md`、`GEMINI.md`、`.agents`、`.claude` 以软链接挂载进空间，避免重复拷贝。
-- **安全清理**：移除空间前逐仓检查未提交改动与未推送提交。
+- 想先看界面，可以在源码目录用 Node.js 22.13+ 和 pnpm 10 运行以下命令。浏览器预览使用模拟数据，无需登录智能体。
 
-<p align="center">
-  <img src="docs/screenshots/05-worktree-space.png" alt="新建多仓库 Worktree 空间" width="100%">
-</p>
+  ```sh
+  pnpm install --frozen-lockfile
+  pnpm dev
+  ```
 
-### 多仓库 Review 与提交
+  打开 [本机预览](http://127.0.0.1:1420)，选择一个示例会话，点击顶部 Git 图标查看改动。
 
-当单个会话同时修改多个 Git 仓库时，可在同一个 Review 面板内完成审阅与提交：
+- 要用自己的项目，请在 macOS 上[从源码构建](#从源码构建)并打开 Helm，选择一个 Git 仓库或包含多个仓库的文件夹。欢迎页会检测可用的命令行工具。按提示完成登录后，选择运行环境并发送第一条消息。
 
-- **多仓库同屏展示**：同一视图平铺展示全部子仓库的变更文件、未跟踪文件与 `clean` 状态，支持逐仓拉取与推送。
-- **双视角审阅与快照回滚**：支持在「本会话」与「全部」改动间切换，按轮次记录工作树快照，支持检查点回滚、文件级已读进度追踪、词级差异高亮与测试文件识别。
-- **分仓勾选提交与 AI 提交说明**：底部提交区可在多个有改动的仓库间切换，支持按文件勾选提交或提交并推送，并支持基于已选改动自动生成提交说明。
+## 跨仓库开发与审阅
 
-<p align="center">
-  <img src="docs/screenshots/02-review-multi-repo.png" alt="多仓库改动 Review 与分仓提交" width="100%">
-</p>
+### 在同一个 Git 面板里审阅，按仓库提交
 
-### 全局任务中心与独立工作区 Router
+从会话打开 Git，先看「本会话」，再切到「全部」检查工作树里还有哪些改动。展开文件看行内差异，或放大面板并排查看文件列表和代码。已读进度会保留，回来时可以接着看。
 
-- **全局任务中心**：按 `待处理`、`运行中`、`异常`、`待查看`、`待发送`、`后台命令`、`已完成` 分类汇总全部项目与 Agent 的会话，支持按项目和 Agent 筛选；已完成任务保留结构化完成摘要与跨仓库改动文件清单，可直接跳转源码或打开本轮 Review。
-- **独立工作区 Router（不影响 Worker）**：任务中心底部内嵌 Router 主会话，运行在用户自选的独立文件夹内，禁止与业务项目、Git 仓库、Worktree 或全局配置目录重叠。调度配置仅保存在该独立工作区，普通 Worker 会话不注入任何调度提示词、角色约束或回调脚本。Router 可跨项目检索历史会话、查看任务进度并向明确目标派单，原始结果卡片由 Helm 自动更新，仅在用户主动要求时才调用模型生成总结。
-- **Router 记忆模式**：支持开启记忆模式，参照 Hermes 的记忆结构，在 Router 独立工作区内分层保存用户偏好、全局记忆与按项目隔离的项目记忆；可在设置中随时查看、编辑或关闭（关闭不删除文件），并自动拦截密钥、令牌和密码写入。
+下图中，订单校验和退款逻辑分属两个仓库。你可以先勾选订单仓库的文件提交，把支付网关的改动留在工作树里，等确认重试逻辑后再处理。推送前可以核对目标分支和待推送的提交。
 
-<p align="center">
-  <img src="docs/screenshots/03-task-center-router.png" alt="全局任务中心与 Router 面板" width="100%">
-</p>
+![Git 审阅视图，左侧显示两个仓库和已读进度，右侧高亮退款请求的代码差异](docs/screenshots/02-review-multi-repo.png)
 
-<p align="center">
-  <img src="docs/screenshots/04-task-summary-diff.png" alt="任务完成摘要与改动文件清单" width="100%">
-</p>
+- 有可用快照时，可以按轮次回看改动，或从检查点恢复文件。撤回聊天消息不会还原工作树。
+- 可以批量创建分支、预览合并，在冲突编辑器中逐块核对结果。使用 Claude Code 时，还可根据勾选的改动生成提交说明。
 
-### 其他功能
+### 想追问一个细节，又想保留主对话的思路
 
-- 支持运行中插队追问、消息排队、按轮次会话分叉以及不影响主对话的侧边快问（`/btw`）。
-- 内置文件浏览与交互式终端分屏工作台，支持自定义快捷键与输入框氛围天气动效。
-- 输入框上沿的像素桌宠随天气换装，切换运行环境时换班，可在「设置 → 外观」关闭；插件可以[自带桌宠](docs/harness-plugins.md#输入框桌宠mascotapi-170)。
+在主输入框用 `/btw` 或打开「侧边聊天」，单独问一句「如果退款已成功，响应却超时了，重试会怎样？」侧边线程首次发送时可取得主会话当时的上下文，后续问答留在侧边。可以在同一运行环境内为它单独选模型。
 
-## 运行环境插件
+**两边共享工作目录。** 侧边聊天也可能执行已经获准的工具。要隔离文件改动，请使用 Worktree。
+
+![主会话保留下单和退款的修改说明，侧边聊天单独分析超时重试风险](docs/screenshots/04-side-chat.png)
+
+### 并行开发时，给一组仓库开一个 Worktree 空间
+
+假设前端、接口和共享库需要一起联调，其他仓库不用动。新建空间时只勾选这三个仓库，统一指定基线，也可以让共享库单独从另一条分支开始。Helm 保留仓库间的相对路径，在各仓创建同名任务分支。单仓库项目也可以直接创建空间。
+
+创建前可以先获取远端分支，也可选择以软链接共享工作区规则和技能。移除空间前，Helm 会逐仓检查未提交的改动和未推送的提交。
+
+![新建 Worktree 空间，从五个仓库中选择三个，共享库单独使用 origin/main](docs/screenshots/05-worktree-space.png)
+
+## 多个智能体同时工作
+
+### 哪些任务在等我？
+
+「全局任务」按状态汇总所有已接入运行环境的会话。先处理需要确认的请求，再看运行中的任务、后台命令和待查看的结果。可以按项目或智能体筛选，从完成摘要打开改动清单，直接回到对应会话或审阅视图。
+
+- 运行中后台命令的停止与实时日志查看目前依赖 Claude Code CLI 2.1.337 及以上版本；已有返回结果的命令可直接查看日志，其他环境或更早版本仅作基础展示。
+- 已完成任务摘要保存在应用本地网页存储中。
+
+### 可选 Router：白盒调度、本地记忆、不侵入 Worker
+
+你可以按需启用 **Router** 来跨项目找会话、查进度、整理标题或派发任务。它的设计尽量透明、可控，也不会污染你的业务仓库：
+
+- **白盒化操作**：当前绑定的发送目标、工具执行步骤（查找工作区、检索会话、读取进度、转交消息等）和任务状态都会直接显示在界面里。遇到查询意图或目标不明确时，Router 不会静默派发，而是给出待发提案卡片（展示目标会话、工作区和消息正文），等你确认后才发送；拟定的新标题也会先预览、勾选后再应用。
+- **本地记忆，越用越顺手**：开启记忆后，Router 会把你明确表达的偏好、别名和项目事实沉淀为独立的明文 Markdown（`USER.md`、`MEMORY.md` 和 `projects/*.md`），后续在相关话题中按需带入上下文，也会按需检索过往 Router 历史，越用越贴合你的习惯和项目背景。可以在设置中随时开关、查看和直接编辑；关闭记忆不会删除已有文件，写入前还会拦截常见凭据格式。
+- **Skills 与 MCP 不侵入 Worker**：调度所需的 Skill（`.agents/skills/helm-router/SKILL.md`）、专属代理定义与策略文件全部放在你指定的独立 Router 目录中，并禁止与业务项目路径重叠。调度 MCP 通过 Helm 的本机临时 Unix socket（校验当前用户与进程祖先链）运行，只对活跃的 Router 会话开放。普通会话和被派发的 Worker 目录不需要安装任何调度脚本或 MCP 配置。
+
+> 当前边界：Router 主会话支持 **Claude Code、Codex 和 Antigravity（≥ 1.5.22）**，派发 Worker 同样支持这三种运行环境（暂不支持 Pi、OpenCode 和外部插件）；检索未加载的原生历史正文目前覆盖 Claude Code 和已关联历史的 Codex。Router 采用人机确认式调度而非全自动编排，派发后不会主动唤醒汇报，需要点「帮我总结」或再问一句进展。近期标题整理每次最多处理 8 个会话，仅保存为 Helm 本地别名，不改写 CLI 原生标题。
+
+![全局任务按运行中和待查看分组，右侧 Router 汇总两个项目的进度](docs/screenshots/03-task-center-router.png)
+
+### 哪个项目消耗了最多 Token？
+
+侧栏显示当前运行环境能提供的账户额度。「用量」可以按项目、模型或智能体拆分历史消耗，查看趋势、缓存占比和活跃时段。费用按可用的模型价格估算，缺少价格的用量会单独标记，实际账单以服务商为准。
+
+![用量看板按项目拆分近 90 天的模拟 Token 消耗和估算费用](docs/screenshots/06-usage.png)
+
+## 会话与运行环境
+
+- 运行中可以排队发送消息，部分环境支持中途追问。可展开执行过程、查看子智能体进度，在右侧浏览文件或打开分屏终端。
+- 可以从已有会话分叉，或在空闲时点击输入框旁的上下文圆环，按 CLI 支持情况压缩上下文。分叉会话共享原工作目录。
+- 可自定义快捷键，在外观设置里调整输入框天气和像素桌宠。插件也可以[自带桌宠](docs/harness-plugins.md#输入框桌宠mascotapi-170)。
+
+### 运行环境插件
 
 在「设置 → 运行环境插件」选择仓库外的本地文件夹，或导入 HTTPS Git 仓库。检查来源和启动命令，确认信任后启用。插件会以本机账户权限运行。更新 Helm 时，只要插件接口兼容且握手通过，已启用的插件会继续工作。异常会显示在侧栏和设置页。
 
 [开发和发布 CLI 插件](docs/harness-plugins.md) · [纯配置示例](examples/harness-plugins/acp-opencode/) · [独立适配器示例](examples/harness-plugins/adapter-echo/)
 
-## 运行环境功能对照
+### 内置命令行工具
 
-[查看五个运行环境的完整功能表](docs/harness-support.md)，包括接入、消息、分叉、侧边会话、模型与额度、工具权限、任务中心和 Git。
+| 运行环境 | 需要的本机命令 |
+| --- | --- |
+| Claude Code | `claude`，可选接入 ClaudeGuard |
+| Codex | `codex` |
+| Antigravity | `agy` |
+| Pi | `pi` 和 `pi-acp` |
+| OpenCode | `opencode`，通过 `opencode acp` 连接 |
 
-- 在空闲会话中点击输入框旁的上下文圆环，选择「压缩上下文」。可用性取决于 CLI 支持情况，操作保留当前草稿和附件。
-- 侧边会话默认跟随主模型，可在输入框下方独立选择同一环境中的模型与思考强度。Claude 侧边会话的思考强度在首次发送时确定。
-- Codex 可在已完成的回复下方分叉。支持撤回时，在提问旁点「撤回」会移除该轮及后续历史，并把原提问放回输入框。工作树文件保持不变。
-- Pi 需要本机同时安装 `pi` 和 `pi-acp`，OpenCode 使用 `opencode acp`。首次连接后，模型选项会出现在设置中。工具权限由对应 CLI 管理，Pi 原生工具可能直接执行，请在可信目录中使用。
+首次连接 Pi 或 OpenCode 后，可在设置中选择模型。Pi 原生工具可能直接执行，请只在可信项目中使用。登录、历史导入、分叉、撤回、权限和额度因环境而异，详见[完整功能表与安装说明](docs/harness-support.md)。
 
-## 开源项目对比
+## 如何选择开发工作台
 
-下表基于各项目当前源码（截至 2026-12）对比主要功能支持情况：
+下面按常见工作场景列出各项目侧重的方向。链接指向项目自己的说明，各工具的能力会有重叠（例如多个工具现在都支持多仓库 Worktree）。
 
-| 功能支持情况 | Helm | T3 Code | Paseo | Orca |
-| --- | --- | --- | --- | --- |
-| 支持的主流 Agent | Claude Code、Codex、Antigravity、Pi、OpenCode | Claude Code、Codex、Antigravity、OpenCode 等（支持 ACP） | Claude Code、Codex、Antigravity、Copilot、OpenCode、Pi 等 | 任意终端 CLI Agent（30+ 预设） |
-| 多 Git 仓库关联 Worktree | 支持 | 支持 | 不支持（单仓库） | 不支持（单仓库） |
-| Worktree 自主选择基线分支 | 支持（支持单仓覆写） | 支持（统一基线） | 支持（单仓库） | 支持（单仓库） |
-| 多仓库同屏聚合 Review | 支持 | 不支持（逐仓切换） | 不支持（单仓库） | 不支持（单仓库） |
-| 分仓库勾选文件提交与推送 | 支持 | 支持（逐仓操作） | 不支持 | 不支持（单仓库） |
-| AI 生成提交信息 | 支持 | 支持 | 支持 | 支持 |
-| 按轮次改动快照与回滚 | 支持 | 支持 | 支持（依 Agent 而定） | 不支持（仅会话回退） |
-| 本地 Review 文件级已读进度 | 支持 | 不支持（仅 PR 页面） | 不支持 | 不支持（仅 PR 页面） |
-| Diff 行级批注回传 Agent | 不支持 | 支持 | 不支持 | 支持 |
-| 是否支持 Router 会话管理 | 支持 | 不支持 | 不支持 | 不支持 |
-| Router 记忆模式 | 支持 | 不支持 | 不支持 | 不支持 |
-| 全局任务中心（状态与完成摘要） | 支持 | 部分支持 | 部分支持 | 支持 |
-| 内置终端与文件浏览 | 支持 | 支持 | 支持 | 支持 |
-| PR / Issue 托管平台集成 | 不支持 | 支持 | 支持 | 支持 |
-| 远程能力（移动端操作） | 不支持 | 支持 | 支持 | 支持 |
-| 跨平台桌面支持 | 仅 macOS | 支持 | 支持 | 支持 |
+| 你经常遇到的情况 | 可以从这里了解 |
+| --- | --- |
+| 主要在本机 Mac 工作，会同时切换多个 CLI（或需要给 Claude 搭配本地代理保护），希望在一个窗口里看清本会话改动、已读进度、快照回滚与冲突，并用可查看可记忆的 Router 调度任务 | **Helm** 直接复用 5 款本机 CLI 与声明式 ACP 插件，可选接入 ClaudeGuard，提供「本会话 / 全部」双视图审阅、已读进度、按轮检查点和不侵入业务仓的本地 Router。 |
+| 想从电脑、浏览器或手机继续操作编程智能体，同时管理多仓库项目与 Worktree | [T3 Code](https://github.com/pingdotgg/t3code) 提供多端入口，支持多仓项目与按仓库分组的 Git 操作。 |
+| 代码放在开发机或服务器上，想从多个设备管理会话，或用脚本接入工作流 | [Paseo](https://github.com/getpaseo/paseo/blob/main/public-docs/index.md) 在代码所在机器运行服务，提供桌面、移动、网页和命令行客户端。 |
+| 同时推进多个单仓或多仓任务，想把终端、编辑器和浏览器标签按任务归组 | [Orca](https://github.com/stablyai/orca/blob/main/docs/site/content/docs/model/worktrees.mdx) 用 Git Worktree（含多仓任务目录）隔离任务，并保留各自的工作界面。 |
 
-**当前不足说明**：Helm 目前仅支持 macOS 本地桌面使用，不支持远程主机或移动端操作，不支持在 Diff 中写行级批注直接回传 Agent，也未内置 GitHub / GitLab / Linear 等 PR 与 Issue 平台集成。
+Helm 当前面向本地 macOS 桌面。远程主机、手机接管、托管平台的 PR 和 Issue 管理，以及把 Diff 行级批注发回智能体，均未内置。
 
 ## 从源码构建
 
-前置条件：
+构建桌面应用需要以下环境。
 
 - macOS 13 或更新版本，已安装 Xcode 命令行工具（`xcode-select --install`）。
 - Node.js 22.13 或更新版本（外部依赖，不随应用分发）和 pnpm 10。
@@ -117,74 +140,63 @@ Helm 不做重型的智能体协作编排框架（不向业务仓库写入侵入
 
 ```sh
 pnpm install --frozen-lockfile
-pnpm dev          # 浏览器预览，使用模拟数据，地址 http://127.0.0.1:1420
 pnpm typecheck
 pnpm test
 pnpm build        # 类型检查并构建前端
 pnpm tauri build  # 打包 Helm.app，产物在 src-tauri/target/release/bundle/macos/
-cd src-tauri && cargo test --offline --locked
+cd src-tauri && cargo test --locked
 ```
 
-`pnpm tauri build` 通过 `scripts/tauri.sh` 重映射本机路径；发布前请按 [RELEASE.md](RELEASE.md) 检查产物。
+`pnpm tauri build` 通过 `scripts/tauri.sh` 重映射本机路径。发布前请按 [RELEASE.md](RELEASE.md) 检查产物。
 
-## 首次使用
+首次检测会按工具能力读取版本、登录状态、模型目录和历史会话，不会发送提示词或自动登录。安装新的 CLI 后，可以在设置中重新检测。
 
-1. 打开 Helm，选择工作区：单个 Git 仓库，或包含多个仓库的文件夹。
-2. 欢迎页会检测本机已安装的 `claude`、`codex`、`agy`、`pi` 与 `pi-acp`、`opencode`。只安装了一种时自动选用，多种可用时可以在欢迎页改选。未安装的运行环境会提示命令名，安装后点“重新检测”。
-3. 检测会按各工具支持情况读取版本、登录状态、模型目录和历史会话，不会发送提示词，也不会替你登录。需要登录时按界面提示在终端里完成。
+## Claude 连接方式
 
-## 支持 Claude 保护模式
-
-### 本机模式与保护模式
-
-- **本机模式**（全新安装的默认）：直接使用本机 `claude` 和你的终端环境、模型来源设置。
-- **保护模式**：在设置 → Claude 中开启“接入 ClaudeGuard”后，Claude 流量必须经过本机的 ClaudeGuard 网关（另一个独立应用，见其仓库）。网关未运行、闸门关闭、未选出口、找不到 CLI、代理环境不完整或已暂停时，会话不会启动，也**不会静默回退到本机模式**。
+- 全新安装默认使用**本机模式**，调用本机 `claude`，沿用你的终端环境和模型来源设置。
+- 需要**保护模式**时，先单独安装并配置 ClaudeGuard，再在「设置 → Claude」中开启「接入 ClaudeGuard」。Helm 启动的 Claude 会话将使用本机网关，具体出口由网关规则决定。网关未运行、闸门关闭、未选出口、找不到 CLI、代理环境不完整或已暂停时，会话不会启动，也**不会静默回退到本机模式**。
 - Codex、Antigravity、Pi 和 OpenCode 始终使用你自己的终端环境，与 ClaudeGuard 无关，Helm 也不会为它们读取 Guard 状态。
-
-### 可选的应用与命令行工具
-
-Helm 不要求安装全部组件：只装其中一种命令行工具即可使用。ClaudeGuard 只在保护模式下需要；Helm 与 ClaudeGuard 彼此独立发布、独立升级。
 
 ### 环境变量
 
 | 变量 | 作用 |
 | --- | --- |
-| `CLAUDE_CONFIG_DIR` | Claude 配置目录，必须是绝对路径，相对路径会在启动时被拒绝；默认 `~/.claude`。非默认目录的模型来源数据保存在该目录的 `.helm-provider` 中。 |
-| `CLAUDE_GUARD_UI_PORT` | ClaudeGuard 界面端口，1–65535 的十进制数，默认 17900；无效时不会回退默认端口，也不会发出请求。 |
+| `CLAUDE_CONFIG_DIR` | Claude 配置目录，必须是绝对路径，相对路径会在启动时被拒绝。默认 `~/.claude`。非默认目录的模型来源数据保存在该目录的 `.helm-provider` 中。 |
+| `CLAUDE_GUARD_UI_PORT` | ClaudeGuard 界面端口，1–65535 的十进制数，默认 17900。无效时不会回退默认端口，也不会发出请求。 |
 | `CLAUDE_GUARD_APPS_DIR` | 检测 ClaudeGuard 应用时优先搜索的目录，其后是 `~/Applications` 和 `/Applications`。 |
 | `JAVA_HOME` | 查看 JDK 源码时优先使用，其次是系统的 `java_home`。 |
 
-从 Finder 或 Dock 启动的应用不会继承终端里设置的环境变量；需要时请用终端运行打包后的可执行文件，或在系统层面设置。
+从 Finder 或 Dock 启动的应用不会继承终端里设置的环境变量。需要时请用终端运行打包后的可执行文件，或在系统层面设置。
 
 ## 数据、隐私与安全
 
-- **应用数据**：`~/Library/Application Support/local.claudehelm.desktop/`（保护模式开关、Router 工作区登记、模型来源配置等）；界面偏好保存在应用的网页存储中。
-- **Router 独立目录与记忆数据**：保存在你主动选择的 Router 专属目录中（含局部配置与记忆文件，记忆目录权限 0700、文件权限 0600）；该目录与所有业务项目物理隔离，且写入前会拦截密钥、令牌和密码。
-- **Claude 配置与历史**：会话历史与设置读取自 Claude 配置目录（默认 `~/.claude`）；写入 `settings.json` 的只有“模型来源”功能，且仅改动它管理的字段。
-- **无遥测与敏感凭据保护**：Helm 自身不上传数据、不含遥测。运行环境的命令行工具会按各自规则联系模型服务；保护模式下 Claude 流量只经本机 ClaudeGuard。模型来源的密钥保存在应用数据目录的私有文件中（权限 0600），启用后还会写入当前 Claude 配置目录的 `settings.json`；Helm 不会把它放进日志和界面响应，但请把这两处都视为敏感文件。
-- **漏洞报告与发布检查**：安全漏洞报告方式见 [SECURITY.md](SECURITY.md)，发布前检查清单见 [RELEASE.md](RELEASE.md)。
+- **应用数据**默认位于 `~/Library/Application Support/local.claudehelm.desktop/`。界面偏好、任务摘要等还会保存在应用的网页存储中。各 CLI 也有自己的配置与历史。
+- **Claude 配置目录**默认为 `~/.claude`。模型来源功能只修改 `settings.json` 中受它管理的字段。自定义密钥会保存在模型来源配置中，启用后也会写入当前 Claude 配置。两处都应视为敏感文件。
+- **Router 的专属目录**与项目目录分开，存放调度记录和可选记忆。关闭记忆不会删除已有文件。写入时会检查常见凭据格式，请勿把密钥或密码写进记忆。
+- 各 CLI 按自身配置联系模型服务。用量看板可从 LiteLLM 和 models.dev 更新公开价格。启用**在线思考过程翻译**后，自动或手动展开的思考内容会发送给选定的翻译服务，可能包含代码和对话细节。系统支持时可选 Apple 本机翻译。
+- 公开反馈前请移除项目路径、对话内容和凭据。漏洞报告见 [SECURITY.md](SECURITY.md)，发布检查见 [RELEASE.md](RELEASE.md)。
 
 ## 迁移、重置与卸载
 
-- **升级**：覆盖安装即可，已有偏好会保留；已存在的 Helm 偏好或模型来源数据会让保护模式保持开启，全新安装才默认本机模式。
-- **重置**：先在 Helm 里把模型来源恢复为官方登录（这样 Claude 的 `settings.json` 会还原），再退出 Helm 并备份应用数据目录，确认无误后再按需要移走它，不要直接删除。各个 CLI 自己的数据不会被触及。
-- **卸载**：删除 `Helm.app`。应用数据目录与 Router 独立目录不会自动删除，需要时手动清理。
+- 升级时会保留已有偏好。从尚无模式开关的版本升级时，如果检测到旧偏好或模型来源数据，Helm 会沿用保护模式。
+- 重置前，先在 Helm 里把模型来源恢复为官方登录（这样 Claude 的 `settings.json` 会还原），再退出 Helm 并备份应用数据目录，确认无误后再按需要移走它，不要直接删除。各个 CLI 自己的数据不会被触及。
+- 卸载时删除 `Helm.app`。应用数据目录与 Router 独立目录不会自动删除，需要时手动清理。
 
 ## 常见问题
 
-- **提示“未检测到 Claude Code CLI”**：确认终端里 `which claude` 有输出；从 Finder 启动时 PATH 来自你的登录 shell。
-- **保护模式提示“已安装但无法连接”**：先打开 ClaudeGuard；端口被改过时需让两端使用同一个 `CLAUDE_GUARD_UI_PORT`。
-- **提示 `CLAUDE_CONFIG_DIR` 必须是绝对路径**：修正该变量后重新打开。
+- 如果未检测到 Claude Code CLI，请确认终端里 `command -v claude` 有输出。从 Finder 启动时 PATH 来自你的登录 shell。
+- 如果保护模式提示「已安装但无法连接」，请先打开 ClaudeGuard。端口被改过时需让两端使用同一个 `CLAUDE_GUARD_UI_PORT`。
+- 如果 `CLAUDE_CONFIG_DIR` 是相对路径，请改为绝对路径后重新打开。
 
 ## 已知限制
 
-仅支持 macOS；Node.js 不随应用提供；保护模式下的登录终端需要较新的 ClaudeGuard，旧版本在自定义配置目录下会提示更新。
+仅支持 macOS。Node.js 不随应用提供。保护模式下的登录终端需要较新的 ClaudeGuard，旧版本在自定义配置目录下会提示更新。
 
 ## 语言与平台 / Language and platforms
 
-界面以中文为主。当 macOS 网页视图的语言是英文（`en`、`en-*`）时，首次使用相关的内容会显示英文：欢迎问候、运行环境选择与检测状态、“找不到命令行工具”和 Claude 保护模式不可用的提示、相对时间与数字格式；其余界面仍是中文，这不是完整翻译。其他语言一律显示中文，不会自动修改任何偏好设置。
+在「设置 → 通用 → 界面语言」中选择简体中文、英语、日语或韩语。默认跟随系统，未匹配时使用简体中文。切换界面语言不会翻译对话、代码或原始日志。
 
-When the macOS web view language is English, the first-use surfaces show English: the welcome greeting, the runtime chooser and its detection status, "CLI not found" and Claude protected-mode messages, relative times and number formats. The rest of the interface remains Chinese; this is not a full translation. Other languages show Chinese, and no preference is changed automatically.
+Helm supports Simplified Chinese, English, Japanese and Korean. Choose a language in Settings → General, or follow the system language.
 
 | 平台 | 状态 |
 | --- | --- |
@@ -192,11 +204,11 @@ When the macOS web view language is English, the first-use surfaces show English
 | macOS 13+，Intel（x86_64） | 仅在持续集成中交叉编译检查（`cargo check --target x86_64-apple-darwin`），未在真机上运行或打包验证 |
 | Windows、Linux | 不支持 |
 
-支持范围外的主要差异：启动和进程管理依赖 macOS 的 `open`、Terminal.app 和登录 shell（`-ilc`）；路径使用 `~/Library/Application Support`、`/Applications` 和 `~/Applications`；自动写入的 shell 配置只覆盖 zsh；打包产物是 `.app`，签名与公证按 macOS 规则处理。
+启动和进程管理依赖 macOS 的 `open`、Terminal.app 和登录 shell（`-ilc`）。路径使用 `~/Library/Application Support`、`/Applications` 和 `~/Applications`。打包产物是 `.app`，签名与公证按 macOS 规则处理。
 
 ## 第三方字体
 
-`public/fonts/` 随源码附带以下字体，均采用 SIL Open Font License 1.1，许可证文本与字体放在同一目录：
+`public/fonts/` 随源码附带以下字体，均采用 SIL Open Font License 1.1，许可证文本与字体放在同一目录。
 
 | 字体 | 许可证文件 |
 | --- | --- |

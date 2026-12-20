@@ -68,6 +68,7 @@ import { HarnessUpdateCard } from "./HarnessUpdateCard";
 import { SidebarQuota } from "./SidebarQuota";
 import {
   collectProjectGroupEntries,
+  planProjectArchive,
   summarizeGroupStatus,
   type GroupStatusSummary,
 } from "./sidebar-entries";
@@ -83,6 +84,87 @@ interface RowMenuAnchor {
 type DeleteConfirm =
   | { kind: "single"; key: string; title: string; localOnly: boolean }
   | { kind: "bulk"; count: number };
+
+type ArchiveConfirm =
+  | { kind: "mixed"; projectName: string; busyCount: number; idleKeys: string[] }
+  | { kind: "all-busy"; projectName: string; busyCount: number };
+
+function ArchiveConfirmDialog({
+  confirm,
+  onClose,
+  onConfirm,
+}: {
+  confirm: ArchiveConfirm;
+  onClose: () => void;
+  onConfirm: (keys: string[]) => void;
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
+    const dialog = dialogRef.current!;
+    dialog.showModal();
+    cancelRef.current?.focus();
+    return () => dialog.close();
+  }, []);
+
+  const isMixed = confirm.kind === "mixed";
+  const title = isMixed ? msg("部分会话仍在运行") : msg("暂时无法归档");
+  const body = isMixed
+    ? msg("{name} 下有 {busy} 个会话正在工作或等待确认。是否先归档其余 {count} 个会话？", {
+        name: confirm.projectName,
+        busy: confirm.busyCount,
+        count: confirm.idleKeys.length,
+      })
+    : msg("{name} 下的 {busy} 个会话都在工作或等待确认，暂时无法归档。", {
+        name: confirm.projectName,
+        busy: confirm.busyCount,
+      });
+
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-labelledby="archive-confirm-title"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
+      onKeyDown={(event) => event.stopPropagation()}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+      className="popover-panel m-auto w-[min(400px,92vw)] rounded-[14px] p-0 text-ink backdrop:bg-black/35 backdrop:backdrop-blur-[2px]"
+    >
+      <div className="flex flex-col gap-3 p-5">
+        <h3 id="archive-confirm-title" className="text-[15px] font-semibold text-ink">
+          {title}
+        </h3>
+        <p className="break-words [overflow-wrap:anywhere] text-[13px] leading-[1.6] text-muted">
+          {body}
+        </p>
+        <div className="mt-1 flex items-center justify-end gap-2">
+          <button
+            ref={cancelRef}
+            type="button"
+            onClick={onClose}
+            className="rounded-[9px] border border-line bg-surface-2 px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover"
+          >
+            {isMixed ? msg("取消") : msg("关闭")}
+          </button>
+          {isMixed && (
+            <button
+              type="button"
+              onClick={() => onConfirm(confirm.idleKeys)}
+              className="rounded-[9px] bg-accent px-3.5 py-1.5 text-[13px] font-medium text-accent-ink transition-opacity hover:opacity-90"
+            >
+              {msg("归档其余 {count} 个会话", { count: confirm.idleKeys.length })}
+            </button>
+          )}
+        </div>
+      </div>
+    </dialog>
+  );
+}
 
 type ActiveDragState =
   | {
@@ -504,6 +586,7 @@ export function Sidebar() {
     forkFromMessage,
     togglePin,
     toggleArchive,
+    archiveSessions,
     deleteArchivedSession,
     deleteAllArchivedSessions,
     addProject,
@@ -532,6 +615,7 @@ export function Sidebar() {
   const [renamingTitle, setRenamingTitle] = useState("");
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
   const [deleteConfirm, setDeleteConfirm] = useState<DeleteConfirm | null>(null);
+  const [archiveConfirm, setArchiveConfirm] = useState<ArchiveConfirm | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [windowWidth, setWindowWidth] = useState(() => window.innerWidth);
@@ -867,6 +951,20 @@ export function Sidebar() {
   }, [deleteConfirm, deleting]);
 
   if (workspace.sidebarCollapsed) return null;
+
+  const handleArchiveProject = (projectName: string, projectEntries: Entry[]) => {
+    const { idleKeys, busyCount } = planProjectArchive(projectEntries, useApp.getState().tabs);
+    if (idleKeys.length === 0 && busyCount === 0) return;
+    if (busyCount === 0) {
+      archiveSessions(idleKeys);
+      return;
+    }
+    if (idleKeys.length === 0) {
+      setArchiveConfirm({ kind: "all-busy", projectName, busyCount });
+      return;
+    }
+    setArchiveConfirm({ kind: "mixed", projectName, busyCount, idleKeys });
+  };
 
   const handleConfirmDelete = async () => {
     if (!deleteConfirm || deleting) return;
@@ -1774,6 +1872,7 @@ export function Sidebar() {
                 const collapsed = collapsedSet.has(group.cwd);
                 const projectEntries = collectProjectGroupEntries(group);
                 const projectStatusSummary = collapsed ? summarizeGroupStatus(projectEntries) : null;
+                const projectDisplayName = displayProjectName(group.projectName);
                 return (
                   <div
                     key={group.cwd}
@@ -1791,7 +1890,7 @@ export function Sidebar() {
                     >
                       <ProjectGroupHeader
                         cwd={group.cwd}
-                        projectName={displayProjectName(group.projectName)}
+                        projectName={projectDisplayName}
                         collapsed={collapsed}
                         canReorder={canReorderActive}
                         count={projectEntries.length}
@@ -1802,7 +1901,7 @@ export function Sidebar() {
                             {
                               scope: "active",
                               cwd: group.cwd,
-                              label: displayProjectName(group.projectName),
+                              label: projectDisplayName,
                               cwds: activeCwds,
                             },
                             event,
@@ -1811,6 +1910,26 @@ export function Sidebar() {
                         }
                         extraActions={
                           <>
+                            {projectEntries.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  handleArchiveProject(projectDisplayName, projectEntries);
+                                }}
+                                title={msg("归档 {name} 下的 {count} 个会话", {
+                                  name: projectDisplayName,
+                                  count: projectEntries.length,
+                                })}
+                                aria-label={msg("归档 {name} 下的 {count} 个会话", {
+                                  name: projectDisplayName,
+                                  count: projectEntries.length,
+                                })}
+                                className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
+                              >
+                                <IconArchive size={11.5} />
+                              </button>
+                            )}
                             {!spacePaths.has(group.cwd) && (
                               <button
                                 type="button"
@@ -1818,8 +1937,8 @@ export function Sidebar() {
                                   event.stopPropagation();
                                   openWorktreeDialog(group.cwd);
                                 }}
-                                title={msg("在 {name} 新建 Worktree 空间", { name: displayProjectName(group.projectName) })}
-                                aria-label={msg("在 {name} 新建 Worktree 空间", { name: displayProjectName(group.projectName) })}
+                                title={msg("在 {name} 新建 Worktree 空间", { name: projectDisplayName })}
+                                aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectDisplayName })}
                                 className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ok"
                               >
                                 <IconGitBranch size={11.5} />
@@ -1831,8 +1950,8 @@ export function Sidebar() {
                                 event.stopPropagation();
                                 newChat(group.cwd);
                               }}
-                              title={msg("在 {name} 新建会话", { name: displayProjectName(group.projectName) })}
-                              aria-label={msg("在 {name} 新建会话", { name: displayProjectName(group.projectName) })}
+                              title={msg("在 {name} 新建会话", { name: projectDisplayName })}
+                              aria-label={msg("在 {name} 新建会话", { name: projectDisplayName })}
                               className="flex h-5 w-5 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
                             >
                               <IconPlus size={12} />
@@ -2196,6 +2315,18 @@ export function Sidebar() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* Project archive confirmation modal */}
+      {archiveConfirm && (
+        <ArchiveConfirmDialog
+          confirm={archiveConfirm}
+          onClose={() => setArchiveConfirm(null)}
+          onConfirm={(keys) => {
+            setArchiveConfirm(null);
+            archiveSessions(keys);
+          }}
+        />
       )}
 
       {/* Bottom footer */}

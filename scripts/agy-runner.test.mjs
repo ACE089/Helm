@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
@@ -141,6 +141,37 @@ test('runs standalone with Helium high and an isolated process environment', { t
   for (const key of Object.keys(fixture.env).filter((key) => !['PATH', 'HOME', 'LANG'].includes(key))) {
     assert.equal(record.env[key], undefined, key);
   }
+});
+
+test('blocks sandboxed delegation before registering a run or starting agy when session storage is read-only', async (t) => {
+  if (process.getuid?.() === 0) return t.skip('Root can write to read-only directories');
+  const fixture = await setup(t);
+  const bridge = await bridgeFor(t, fixture);
+  const env = { ...bridge.env, CODEX_SANDBOX: 'seatbelt' };
+  const sessions = join(fixture.cwd, '.gemini', 'antigravity-cli', 'conversations');
+  await mkdir(sessions, { recursive: true });
+  await chmod(sessions, 0o500);
+  const models = await fixture.run(['models'], { env });
+  assert.equal(models.code, 0);
+  for (const args of [['run'], ['resume', '--conversation-id', conversation]]) {
+    const response = await fixture.run([...args, '--prompt', 'Sample task'], { env });
+    assert.equal(response.code, 1);
+    assert.match(response.result.error, /session storage.*before launch/i);
+    assert.equal(response.result.conversationId, undefined);
+    assert.ok(!response.stdout.includes(fixture.cwd));
+  }
+  assert.deepEqual(bridge.events.map(event => event.operation), ['models']);
+  await assert.rejects(fixture.record(), { code: 'ENOENT' });
+  await chmod(sessions, 0o700);
+  assert.equal((await fixture.run(['run', '--prompt', 'Sample task'], { env })).code, 0);
+});
+
+test('allows sandboxed first use when the session directory can be created', async (t) => {
+  const fixture = await setup(t);
+  const env = { CODEX_SANDBOX: 'seatbelt' };
+  const response = await fixture.run(['run', '--prompt', 'Sample task'], { env });
+  assert.equal(response.code, 0);
+  assert.equal((await fixture.record()).env.CODEX_SANDBOX, undefined);
 });
 
 test('reports public steps and the result through the authenticated Helm bridge', { timeout: 8000 }, async (t) => {

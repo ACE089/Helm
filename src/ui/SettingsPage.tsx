@@ -21,7 +21,7 @@ import {
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
-import { COMPOSER_WEATHER, type CommitLanguage, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
+import { COMPOSER_WEATHER, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
 import { UI_FONTS, CODE_FONTS, FONT_SIZES, DEFAULT_TYPOGRAPHY, type Typography } from "../typography";
 import { ComposerWeather } from "./ComposerWeather";
 import { ComposerMascot } from "./ComposerMascot";
@@ -441,7 +441,7 @@ export function SettingsPage() {
       id: "general",
       label: msg("通用"),
       subtitle: msg("配置运行环境、改动审查视图与快捷键"),
-      keywords: "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff general harness keyboard shortcut",
+      keywords: "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 process collapse start end general harness keyboard shortcut",
       icon: (active) => <IconSettings size={15} className={active ? "text-ink" : "text-muted"} />,
     },
     {
@@ -804,6 +804,32 @@ export function SettingsPage() {
                             onClick={() => updateSettings({ reviewViewMode: option.value })}
                             className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${
                               settings.reviewViewMode === option.value
+                                ? "seg-thumb text-ink"
+                                : "text-muted hover:text-ink"
+                            }`}
+                          >
+                            {option.label}
+                          </button>
+                        ))}
+                      </div>
+                    }
+                  />
+                  <SettingRow
+                    title={msg("过程展开位置")}
+                    description={msg("再次展开时，优先恢复上次查看的位置。")}
+                    control={
+                      <div className="seg-track flex flex-wrap p-0.5">
+                        {([
+                          { value: "start", label: msg("开头") },
+                          { value: "end", label: msg("结尾") },
+                        ] as { value: ProcessOpenPosition; label: string }[]).map((option) => (
+                          <button
+                            key={option.value}
+                            type="button"
+                            aria-pressed={settings.processOpenPosition === option.value}
+                            onClick={() => updateSettings({ processOpenPosition: option.value })}
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${
+                              settings.processOpenPosition === option.value
                                 ? "seg-thumb text-ink"
                                 : "text-muted hover:text-ink"
                             }`}

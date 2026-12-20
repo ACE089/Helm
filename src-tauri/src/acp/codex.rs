@@ -1265,21 +1265,48 @@ fn item_to_updates(
             return;
         }
         "agentMessage" | "plan" => {
-            if done && !streamed {
-                let text = string(&item["text"]);
-                if !text.is_empty() {
-                    out.push(json!({"sessionUpdate":"agent_message_chunk","itemId":item["id"],"content":{"type":"text","text":text}}));
+            if done {
+                let item_id = string(&item["id"]);
+                if !streamed {
+                    let text = string(&item["text"]);
+                    if !text.is_empty() {
+                        out.push(json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "itemId": item["id"],
+                            "done": true,
+                            "content": {"type": "text", "text": text}
+                        }));
+                    }
+                } else {
+                    out.push(json!({
+                        "sessionUpdate": "agent_message_done",
+                        "itemId": (!item_id.is_empty()).then_some(item_id),
+                    }));
                 }
             }
             return;
         }
         "reasoning" => {
-            if done && !streamed {
-                for s in items(&item["summary"]) {
-                    let text = string(s);
-                    if !text.is_empty() {
-                        out.push(json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":text}}));
+            if done {
+                if !streamed {
+                    let summaries: Vec<&str> = items(&item["summary"])
+                        .iter()
+                        .map(string)
+                        .filter(|text| !text.is_empty())
+                        .collect();
+                    let last_idx = summaries.len().saturating_sub(1);
+                    for (idx, text) in summaries.into_iter().enumerate() {
+                        let mut ev = json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": {"type": "text", "text": text}
+                        });
+                        if idx == last_idx {
+                            ev["done"] = json!(true);
+                        }
+                        out.push(ev);
                     }
+                } else {
+                    out.push(json!({"sessionUpdate": "agent_thought_done"}));
                 }
             }
             return;
@@ -2355,4 +2382,44 @@ fn tracks_subagent_turn_timing_across_in_progress_and_multi_turn() {
         "completedAt": 1_700_000_315
     }));
     assert_eq!(done.finish(&thread, "completed"), (Some(35_000), None));
+}
+
+#[cfg(test)]
+#[test]
+fn emits_done_markers_for_completed_agent_messages_and_reasoning() {
+    let msg = json!({ "type": "agentMessage", "id": "msg-1", "text": "Hello" });
+    let mut updates = Vec::new();
+    item_to_updates(&msg, false, true, Some("root-1"), None, None, &mut updates);
+    assert!(updates.is_empty());
+
+    // Streamed message completion emits agent_message_done without duplicating text.
+    item_to_updates(&msg, true, true, Some("root-1"), None, None, &mut updates);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["sessionUpdate"], "agent_message_done");
+    assert_eq!(updates[0]["itemId"], "msg-1");
+
+    // Non-streamed/replayed message emits a single text chunk marked done.
+    updates.clear();
+    item_to_updates(&msg, true, false, Some("root-1"), None, None, &mut updates);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+    assert_eq!(updates[0]["itemId"], "msg-1");
+    assert_eq!(updates[0]["done"], true);
+    assert_eq!(updates[0]["content"]["text"], "Hello");
+
+    // Streamed reasoning completion emits agent_thought_done.
+    let reasoning = json!({ "type": "reasoning", "id": "r-1", "summary": ["Part 1", "Part 2"] });
+    updates.clear();
+    item_to_updates(&reasoning, true, true, Some("root-1"), None, None, &mut updates);
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0]["sessionUpdate"], "agent_thought_done");
+
+    // Non-streamed reasoning emits all summary chunks and marks the last one done.
+    updates.clear();
+    item_to_updates(&reasoning, true, false, Some("root-1"), None, None, &mut updates);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0]["sessionUpdate"], "agent_thought_chunk");
+    assert!(updates[0].get("done").is_none());
+    assert_eq!(updates[1]["sessionUpdate"], "agent_thought_chunk");
+    assert_eq!(updates[1]["done"], true);
 }

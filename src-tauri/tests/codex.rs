@@ -176,10 +176,11 @@ async fn chat_approval_image_usage_and_cancel() {
             _ => panic!(),
         }
     }
-    assert_eq!(seen.len(), 5);
-    assert_eq!(seen[4]["sessionUpdate"], "codex_turn");
+    assert_eq!(seen.len(), 6);
     assert_eq!(seen[0]["content"]["text"], "你好");
-    assert_eq!(seen[2]["rawOutput"], "/tmp");
+    assert_eq!(seen[1]["sessionUpdate"], "agent_message_done");
+    assert_eq!(seen[3]["rawOutput"], "/tmp");
+    assert_eq!(seen[5]["sessionUpdate"], "codex_turn");
     manager.prompt("main", "stop", &[]).await.unwrap();
     manager.cancel("main").await.unwrap();
     assert!(matches!(event(&mut rx).await, SessionEvent::AcpUpdate { update } if update["turnId"] == "stop"));

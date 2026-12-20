@@ -74,15 +74,58 @@ function parseSubagentAction(raw: unknown): SubagentEventKind {
 }
 
 function closeThinking(items: Item[], now: number, replay = false): Item[] {
-  return items.map((item) => item.kind !== "assistant" ? item : {
-    ...item,
-    blocks: item.blocks.map((block) => block.kind === "thinking" && !block.done
-      ? { ...block, done: true, ...(replay ? {} : { durationMs: Math.max(0, now - block.startedAt) }) } : block),
+  let changed = false;
+  const next = items.map((item) => {
+    if (item.kind !== "assistant") return item;
+    let itemChanged = false;
+    const blocks = item.blocks.map((block) => {
+      if (block.kind === "thinking" && !block.done) {
+        itemChanged = true;
+        return { ...block, done: true, ...(replay ? {} : { durationMs: Math.max(0, now - block.startedAt) }) };
+      }
+      return block;
+    });
+    if (!itemChanged) return item;
+    changed = true;
+    return { ...item, blocks };
   });
+  return changed ? next : items;
+}
+
+function closeStreamingText(items: Item[], itemId?: string): Item[] {
+  let changed = false;
+  let next: Item[] | null = null;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (itemId && (realUser(item) || item.kind === "turn_end")) break;
+    if (item.kind !== "assistant") continue;
+    let itemChanged = false;
+    const blocks = item.blocks.map((block) => {
+      if (block.kind === "text" && !block.done && (!itemId || block.itemId === itemId)) {
+        itemChanged = true;
+        return { ...block, done: true };
+      }
+      return block;
+    });
+    if (itemChanged) {
+      if (!next) next = items.slice();
+      next[i] = { ...item, blocks };
+      changed = true;
+      if (itemId) break;
+    }
+  }
+  return changed && next ? next : items;
+}
+
+function isActiveStreamingBlock(block: Block | undefined, replay: boolean): boolean {
+  if (replay || !block) return false;
+  if (block.kind === "thinking") return !block.done;
+  if (block.kind === "text") return !block.done;
+  return false;
 }
 
 function settle(items: Item[], status: ToolStatus, now: number, replay = false, shellTasks: ShellTask[] = []): Item[] {
-  return closeThinking(items, now, replay).map((item) => item.kind !== "assistant" ? item : {
+  return closeStreamingText(closeThinking(items, now, replay)).map((item) => item.kind !== "assistant" ? item : {
     ...item,
     blocks: item.blocks.map((block) => block.kind === "tool" && (block.status === "running" || block.status === "streaming") &&
       !shellTasks.some((task) => task.backgrounded && task.id === block.id)
@@ -105,10 +148,17 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
     }
     return { items: next, seq };
   }
+  if (kind === "agent_message_done") {
+    const itemId = typeof update.itemId === "string" && update.itemId ? update.itemId : undefined;
+    return { items: closeStreamingText(items, itemId), seq };
+  }
+  if (kind === "agent_thought_done") {
+    return { items: closeThinking(items, now, replay), seq };
+  }
   const content = object(update.content);
   if (kind === "user_message_chunk") {
     if (!replay || content.type !== "text" || typeof content.text !== "string") return { items, seq };
-    items = closeThinking(items, now, replay);
+    items = closeStreamingText(closeThinking(items, now, replay));
     const last = items.at(-1);
     const inlineReply = update.inlineReply ?? update.codexInlineReply;
     const separateMessage = typeof inlineReply === "boolean";
@@ -122,11 +172,10 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
   const steps = kind === "plan" ? planSteps(update.entries) : undefined;
   if (!steps && !["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
   if ((kind === "agent_message_chunk" || kind === "agent_thought_chunk") && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
-  let next = steps || kind === "agent_thought_chunk" || crossTurnTool ? items.slice() : closeThinking(items, now, replay);
   const toolId = typeof update.toolCallId === "string" ? update.toolCallId : "";
   if ((kind === "tool_call" || kind === "tool_call_update") && toolId) {
-    for (let i = next.length - 1; i >= 0; i--) {
-      const item = next[i];
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
       if (!crossTurnTool && (realUser(item) || item.kind === "turn_end")) break;
       if (item.kind !== "assistant") continue;
       const index = item.blocks.findIndex((block) => block.kind === "tool" && block.id === toolId);
@@ -135,10 +184,15 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
         const mapped = mapAcpToolCall(update, previous);
         const blocks = item.blocks.slice();
         blocks[index] = { ...previous, ...mapped, inputJson: JSON.stringify(mapped.input) };
+        const next = items.slice();
         next[i] = { ...item, blocks };
         return { items: next, seq };
       }
     }
+  }
+  let next = steps || kind === "agent_thought_chunk" || crossTurnTool ? items.slice() : closeThinking(items, now, replay).slice();
+  if (kind === "tool_call" || kind === "tool_call_update" || kind === "agent_thought_chunk") {
+    next = closeStreamingText(next).slice();
   }
   let index = -1;
   for (let i = next.length - 1; i >= 0; i--) {
@@ -173,17 +227,46 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
       acpMessageId = update.messageId;
     }
     const blockKind = kind === "agent_message_chunk" ? "text" : "thinking";
+    const chunkDone = update.done === true;
     const last = blocks.at(-1);
     // Codex can send two messages back to back; without a break they read as one sentence.
-    const itemId = blockKind === "text" && typeof update.itemId === "string" ? update.itemId : undefined;
+    const itemId = blockKind === "text" && typeof update.itemId === "string" && update.itemId ? update.itemId : undefined;
     const newMessage = itemId !== undefined && acpItemId !== undefined && itemId !== acpItemId;
     if (itemId) acpItemId = itemId;
-    if (last?.kind === blockKind && !newMessage && (last.kind !== "thinking" || !last.done)) {
-      blocks[blocks.length - 1] = { ...last, text: last.text + content.text };
+    if (blockKind === "text" && itemId && (last?.kind !== "text" || (last.itemId && last.itemId !== itemId))) {
+      for (let i = blocks.length - 1; i >= 0; i--) {
+        const candidate = blocks[i];
+        if (candidate.kind === "text" && candidate.itemId === itemId) {
+          blocks[i] = { ...candidate, text: candidate.text + content.text, ...(chunkDone ? { done: true } : {}) };
+          next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
+          return { items: next, seq };
+        }
+      }
+    }
+    if (
+      last?.kind === blockKind &&
+      !newMessage &&
+      (last.kind !== "thinking" || !last.done) &&
+      (last.kind !== "text" || !last.done || (itemId !== undefined && last.itemId === itemId))
+    ) {
+      if (last.kind === "thinking") {
+        blocks[blocks.length - 1] = {
+          ...last,
+          text: last.text + content.text,
+          ...(chunkDone ? { done: true, ...(replay ? {} : { durationMs: Math.max(0, now - last.startedAt) }) } : {}),
+        };
+      } else {
+        blocks[blocks.length - 1] = {
+          ...last,
+          text: last.text + content.text,
+          ...(itemId && !last.itemId ? { itemId } : {}),
+          ...(chunkDone ? { done: true } : {}),
+        };
+      }
     } else if (blockKind === "text") {
-      blocks.push({ kind: "text", text: content.text as string });
+      blocks.push({ kind: "text", text: content.text as string, ...(itemId ? { itemId } : {}), ...(chunkDone ? { done: true } : {}) });
     } else {
-      blocks.push({ kind: "thinking", text: content.text as string, done: false, startedAt: now });
+      blocks.push({ kind: "thinking", text: content.text as string, done: chunkDone, startedAt: now });
     }
   }
   next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
@@ -236,9 +319,8 @@ function appendOrUpdateSubagentBlock(
   now: number,
   replay: boolean,
 ): { items: Item[]; seq: number } {
-  let next = closeThinking(items, now, replay);
-  for (let i = next.length - 1; i >= 0; i--) {
-    const item = next[i];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
     if (realUser(item) || item.kind === "turn_end") break;
     if (item.kind !== "assistant") continue;
     const blockIdx = item.blocks.findIndex(
@@ -258,36 +340,48 @@ function appendOrUpdateSubagentBlock(
         detail: block.detail ?? prev.detail,
         timestampMs: block.timestampMs ?? prev.timestampMs,
       };
+      const next = items.slice();
       next[i] = { ...item, blocks };
       return { items: next, seq };
     }
   }
 
   let index = -1;
-  for (let i = next.length - 1; i >= 0; i--) {
-    if (next[i].kind === "user" || next[i].kind === "turn_end") break;
-    if (next[i].kind === "assistant") {
+  for (let i = items.length - 1; i >= 0; i--) {
+    if (items[i].kind === "user" || items[i].kind === "turn_end") break;
+    if (items[i].kind === "assistant") {
       index = i;
       break;
     }
   }
   if (index < 0) {
+    const next = closeThinking(items, now, replay);
     const id = `i${++seq}`;
-    next = [
-      ...next,
-      {
-        kind: "assistant",
-        id,
-        messageId: id,
-        blocks: [block],
-        streamed: true,
-        ...(!replay ? { timestamp: now } : {}),
-      },
-    ];
-    return { items: next, seq };
+    return {
+      items: [
+        ...next,
+        {
+          kind: "assistant",
+          id,
+          messageId: id,
+          blocks: [block],
+          streamed: true,
+          ...(!replay ? { timestamp: now } : {}),
+        },
+      ],
+      seq,
+    };
   }
+  const existingAssistant = items[index] as Assistant;
+  // Preserve an active trailing text/thinking stream so a concurrent subagent
+  // lifecycle event (e.g. a background subagent completing mid-sentence) never
+  // splits a sentence or thinking block in half.
+  const streamingTail = isActiveStreamingBlock(existingAssistant.blocks.at(-1), replay);
+  const next = (streamingTail ? items : closeThinking(items, now, replay)).slice();
   const assistant = next[index] as Assistant;
-  next[index] = { ...assistant, blocks: [...assistant.blocks, block] };
+  const blocks = assistant.blocks.slice();
+  blocks.splice(blocks.length - (streamingTail ? 1 : 0), 0, block);
+  next[index] = { ...assistant, blocks };
   return { items: next, seq };
 }
 
@@ -671,7 +765,9 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
           return state.harness === "codex" ? applyContent(state, update, now) : state;
         case "plan":
         case "agent_message_chunk":
+        case "agent_message_done":
         case "agent_thought_chunk":
+        case "agent_thought_done":
         case "user_message_chunk":
           return applyContent(state, update, now);
         case "tool_call":
@@ -781,7 +877,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const interrupted = event.stopReason === "cancelled";
       const subagents = interrupted ? settleRunningSubagents(state.subagents, "interrupted", now) : state.subagents;
       let next = append({ ...state,
-        items: interrupted ? settle(state.items, "interrupted", now, false, state.shellTasks) : closeThinking(state.items, now),
+        items: interrupted ? settle(state.items, "interrupted", now, false, state.shellTasks) : closeStreamingText(closeThinking(state.items, now)),
         shellTasks: state.shellTasks.filter((task) => task.backgrounded),
         ...(subagents !== state.subagents ? { subagents } : {}),
         pending: [], status: "idle", interruptRequested: false,

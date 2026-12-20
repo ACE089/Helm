@@ -469,6 +469,178 @@ describe("ACP and Codex subagent reducers", () => {
     const parts = processParts(entry.processSteps as ProcessStep[]);
     expect(parts.map((p) => p.kind)).toEqual(["details"]);
   });
+
+  it("keeps streaming text intact when a concurrent subagent_update arrives mid-sentence", () => {
+    let state = createChatState({ harness: "codex" });
+    state = reduceChat(state, { kind: "local_user", text: "clean up", images: [] }, 100);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "msg-1", content: { type: "text", text: "保留历史不" } },
+    }, 150);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "subagent_update",
+        eventId: "ev-done",
+        subagentId: "sub-1",
+        action: "completed",
+        status: "completed",
+        name: "Worker",
+        timestampMs: 200,
+      },
+    }, 200);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "msg-1", content: { type: "text", text: "动。" } },
+    }, 220);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_done", itemId: "msg-1" },
+    }, 240);
+
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind === "assistant") {
+      expect(assistant.blocks).toMatchObject([
+        { kind: "subagent", subagentId: "sub-1", action: "completed", name: "Worker" },
+        { kind: "text", text: "保留历史不动。", itemId: "msg-1", done: true },
+      ]);
+    }
+    const turns = groupChatItems(state.items, true).filter((e) => e.kind === "assistant_turn");
+    expect(turns).toHaveLength(1);
+    expect(turns[0].finalTextBlocks.map((s) => s.block.text)).toEqual(["保留历史不动。"]);
+    expect(processParts(turns[0].processSteps).map((p) => p.kind)).toEqual(["subagent_group"]);
+  });
+
+  it("preserves chronological order when a message finishes before a subagent event", () => {
+    let state = createChatState({ harness: "codex" });
+    state = reduceChat(state, { kind: "local_user", text: "audit", images: [] }, 100);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "msg-1", content: { type: "text", text: "先派助手排查。" } },
+    }, 120);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_done", itemId: "msg-1" },
+    }, 130);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "subagent_update",
+        eventId: "ev-start",
+        subagentId: "sub-1",
+        action: "started",
+        status: "running",
+        name: "Worker",
+        timestampMs: 140,
+      },
+    }, 140);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "msg-2", content: { type: "text", text: "排查完成。" } },
+    }, 200);
+
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind === "assistant") {
+      expect(assistant.blocks).toMatchObject([
+        { kind: "text", text: "先派助手排查。", itemId: "msg-1", done: true },
+        { kind: "subagent", subagentId: "sub-1", action: "started", name: "Worker" },
+        { kind: "text", text: "排查完成。", itemId: "msg-2" },
+      ]);
+    }
+  });
+
+  it("keeps replay order and does not split active thinking on concurrent subagent_update", () => {
+    let live = createChatState({ harness: "plugin.demo" as ChatStateHarness });
+    live = reduceChat(live, { kind: "local_user", text: "check", images: [] }, 100);
+    live = reduceChat(live, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先分析" } },
+    }, 110);
+    live = reduceChat(live, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "subagent_update",
+        eventId: "ev-1",
+        subagentId: "worker-1",
+        action: "completed",
+        status: "completed",
+        name: "Worker",
+      },
+    }, 120);
+    live = reduceChat(live, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "再修改" } },
+    }, 130);
+    const liveAssistant = live.items.find((i) => i.kind === "assistant");
+    expect(liveAssistant?.kind).toBe("assistant");
+    if (liveAssistant?.kind === "assistant") {
+      expect(liveAssistant.blocks).toMatchObject([
+        { kind: "subagent", subagentId: "worker-1", action: "completed" },
+        { kind: "thinking", text: "先分析再修改", done: false },
+      ]);
+    }
+
+    // Replayed history preserves the exact emitted order (text before subagent).
+    let replayed = reduceChat(createChatState({ harness: "codex" }), { kind: "local_acp_replay" }, 100);
+    replayed = reduceChat(replayed, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "m1", content: { type: "text", text: "intro" } },
+    }, 110);
+    replayed = reduceChat(replayed, {
+      kind: "acp_update",
+      update: { sessionUpdate: "subagent_update", eventId: "e1", subagentId: "sub-1", action: "started", name: "Worker" },
+    }, 120);
+    replayed = reduceChat(replayed, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "m2", content: { type: "text", text: "done" } },
+    }, 130);
+    replayed = reduceChat(replayed, {
+      kind: "acp_ready",
+      sessionId: "s1",
+      loaded: true,
+      agentName: null,
+      agentVersion: null,
+      configOptions: [],
+      supportsImages: true,
+    }, 140);
+    const repAssistant = replayed.items.find((i) => i.kind === "assistant");
+    expect(repAssistant?.kind).toBe("assistant");
+    if (repAssistant?.kind === "assistant") {
+      expect(repAssistant.blocks).toMatchObject([
+        { kind: "text", text: "intro", done: true },
+        { kind: "subagent", subagentId: "sub-1", action: "started" },
+        { kind: "text", text: "done", done: true },
+      ]);
+    }
+  });
+
+  it("merges late chunks with the same itemId back into their original text block", () => {
+    let state = createChatState({ harness: "codex" });
+    state = reduceChat(state, { kind: "local_user", text: "run", images: [] }, 100);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "msg-1", content: { type: "text", text: "前半" } },
+    }, 110);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "tool_call", toolCallId: "t1", name: "Bash", status: "in_progress", rawInput: { command: "ls" } },
+    }, 120);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: { sessionUpdate: "agent_message_chunk", itemId: "msg-1", content: { type: "text", text: "后半" } },
+    }, 130);
+
+    const assistant = state.items.find((i) => i.kind === "assistant");
+    expect(assistant?.kind).toBe("assistant");
+    if (assistant?.kind === "assistant") {
+      expect(assistant.blocks).toMatchObject([
+        { kind: "text", text: "前半后半", itemId: "msg-1" },
+        { kind: "tool", id: "t1" },
+      ]);
+    }
+  });
 });
 
 type ChatStateHarness = Parameters<typeof createChatState>[0] extends { harness?: infer H } | undefined ? NonNullable<H> : never;

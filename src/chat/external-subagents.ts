@@ -86,10 +86,44 @@ export function receiveExternal(state: ChatState, event: ExternalSubagentUpdate,
   // Normal runs already have a shell block. Unwrapped calls can still report
   // directly, but never insert a historical launch into the current turn.
   if (prev || replay) return { ...state, subagents };
+  const block: Block = { kind: "subagent", id, subagentId: id, name: record.name, action: "started", timestampMs };
+  let assistantIdx = -1;
+  for (let i = state.items.length - 1; i >= 0; i--) {
+    const entry = state.items[i];
+    if (entry.kind === "user" || entry.kind === "turn_end") break;
+    if (entry.kind === "assistant") { assistantIdx = i; break; }
+  }
+  if (assistantIdx >= 0) {
+    const assistant = state.items[assistantIdx];
+    const tail = assistant.kind === "assistant" ? assistant.blocks.at(-1) : undefined;
+    const activeTail = tail !== undefined && (
+      (tail.kind === "text" && !tail.done) ||
+      (tail.kind === "thinking" && !tail.done)
+    );
+    if (assistant.kind === "assistant" && activeTail) {
+      if (state.harness !== "claude") {
+        const blocks = assistant.blocks.slice();
+        blocks.splice(blocks.length - 1, 0, block);
+        const items = state.items.slice();
+        items[assistantIdx] = { ...assistant, blocks };
+        return { ...state, subagents, items };
+      }
+      if (assistant.streamed && state.status === "running") {
+        const seq = state.seq + 1;
+        const item: Item = {
+          kind: "assistant", id: `i${seq}`, messageId: id, streamed: false, timestamp: timestampMs,
+          blocks: [block],
+        };
+        const items = state.items.slice();
+        items.splice(assistantIdx, 0, item);
+        return { ...state, seq, subagents, items };
+      }
+    }
+  }
   const seq = state.seq + 1;
   const item: Item = {
     kind: "assistant", id: `i${seq}`, messageId: id, streamed: false, timestamp: timestampMs,
-    blocks: [{ kind: "subagent", id, subagentId: id, name: record.name, action: "started", timestampMs }],
+    blocks: [block],
   };
   return { ...state, seq, subagents, items: [...state.items, item] };
 }

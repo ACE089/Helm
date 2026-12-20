@@ -206,7 +206,7 @@ function SubagentDetailView({
     record?.status ?? (loaded?.status ? normalizeSubagentStatus(loaded.status, "completed") : "completed");
   const isRunning = effectiveStatus === "running";
   const isActive = isRunning || effectiveStatus === "waiting";
-  const now = useNow(isRunning ? 1000 : null);
+  const now = useNow(isRunning && !record?.source ? 1000 : null);
 
   useEffect(() => {
     if (!isActive || !canFetchRemote || tab.harness === "claude") return;
@@ -356,7 +356,7 @@ function SubagentDetailView({
             <div className="mb-3 text-ui-sm text-muted">{msg("用时 {duration}", { duration: durationText })}</div>
           )}
 
-          {record?.source ? <ExternalSubagentDetail record={record} parent={tab.harness} duration={durationText} /> : entries.length > 0 ? (
+          {record?.source ? <ExternalSubagentDetail record={record} records={tab.chat.subagents} parent={tab.harness} /> : entries.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-4">
               {entries.map((entry, idx) => {
                 if (entry.kind === "user") {

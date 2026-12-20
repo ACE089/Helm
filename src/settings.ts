@@ -16,6 +16,7 @@ export const COMPOSER_WEATHER = [
 ] as const;
 export type ComposerWeatherMode = (typeof COMPOSER_WEATHER)[number]["value"];
 export type ReviewViewMode = "repo" | "files";
+export type ProcessOpenPosition = "start" | "end";
 
 export type CommitLanguage = "auto" | "zh" | "en" | "custom";
 
@@ -40,6 +41,7 @@ export interface Settings extends Typography {
   translation: TranslationSettings;
   promptSuggestions: boolean;
   reviewViewMode: ReviewViewMode;
+  processOpenPosition: ProcessOpenPosition;
   shortcuts: ShortcutOverrides;
 }
 
@@ -305,6 +307,7 @@ export const DEFAULT_SETTINGS: Settings = {
   translation: defaultTranslation,
   promptSuggestions: true,
   reviewViewMode: "repo",
+  processOpenPosition: "start",
   shortcuts: {},
 };
 
@@ -328,6 +331,7 @@ export function loadSettings(): Settings {
       commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",
       defaultHarness: isHarnessId(parsed.defaultHarness) ? parsed.defaultHarness : "recent",
       reviewViewMode: parsed.reviewViewMode === "files" ? "files" : "repo",
+      processOpenPosition: parsed.processOpenPosition === "end" ? "end" : "start",
       shortcuts: readShortcuts(parsed.shortcuts),
     };
   } catch {
