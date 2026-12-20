@@ -1007,7 +1007,7 @@ impl ProviderStore {
         let data_dir = if root == home.join(".claude") {
             dirs::data_dir()
                 .unwrap_or_else(|| home.join("Library").join("Application Support"))
-                .join("local.claudehelm.desktop")
+                .join("local.helm.desktop")
                 .join("provider")
         } else {
             root.join(".helm-provider")
@@ -1932,7 +1932,7 @@ mod tests {
         let home = Path::new("/Users/tester");
         let default = ProviderStore::for_root(&home.join(".claude"), home);
         assert_eq!(default.settings_path, home.join(".claude/settings.json"));
-        assert!(default.data_dir.ends_with("local.claudehelm.desktop/provider"));
+        assert!(default.data_dir.ends_with("local.helm.desktop/provider"));
 
         let custom_root = Path::new("/Volumes/work/claude config");
         let custom = ProviderStore::for_root(custom_root, home);

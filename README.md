@@ -170,7 +170,7 @@ cd src-tauri && cargo test --locked
 
 ## 数据、隐私与安全
 
-- **应用数据**默认位于 `~/Library/Application Support/local.claudehelm.desktop/`。界面偏好、任务摘要等还会保存在应用的网页存储中。各 CLI 也有自己的配置与历史。
+- **应用数据**默认位于 `~/Library/Application Support/local.helm.desktop/`；界面偏好、审阅进度和任务摘要等保存在应用的网页存储（`~/Library/WebKit/local.helm.desktop/`）中。各 CLI 也有自己的配置与历史。
 - **Claude 配置目录**默认为 `~/.claude`。模型来源功能只修改 `settings.json` 中受它管理的字段。自定义密钥会保存在模型来源配置中，启用后也会写入当前 Claude 配置。两处都应视为敏感文件。
 - **Router 的专属目录**与项目目录分开，存放调度记录和可选记忆。关闭记忆不会删除已有文件。写入时会检查常见凭据格式，请勿把密钥或密码写进记忆。
 - 各 CLI 按自身配置联系模型服务。用量看板可从 LiteLLM 和 models.dev 更新公开价格。启用**在线思考过程翻译**后，自动或手动展开的思考内容会发送给选定的翻译服务，可能包含代码和对话细节。系统支持时可选 Apple 本机翻译。
@@ -179,8 +179,8 @@ cd src-tauri && cargo test --locked
 ## 迁移、重置与卸载
 
 - 升级时会保留已有偏好。从尚无模式开关的版本升级时，如果检测到旧偏好或模型来源数据，Helm 会沿用保护模式。
-- 重置前，先在 Helm 里把模型来源恢复为官方登录（这样 Claude 的 `settings.json` 会还原），再退出 Helm 并备份应用数据目录，确认无误后再按需要移走它，不要直接删除。各个 CLI 自己的数据不会被触及。
-- 卸载时删除 `Helm.app`。应用数据目录与 Router 独立目录不会自动删除，需要时手动清理。
+- 重置前，先在 Helm 里把模型来源恢复为官方登录（这样 Claude 的 `settings.json` 会还原），再退出 Helm 并备份应用数据目录，确认无误后再按需要移走它和对应网页存储目录，不要直接删除。各个 CLI 自己的数据不会被触及。
+- 卸载时删除 `Helm.app`。应用数据目录、网页存储目录与 Router 独立目录不会自动删除，需要时手动清理。
 
 ## 常见问题
 
