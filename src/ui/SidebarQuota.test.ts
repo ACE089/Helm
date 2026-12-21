@@ -18,6 +18,7 @@ import { useApp } from "../app-store";
 import type { ProviderState } from "../bridge/types";
 import type { HarnessQuota, RateLimitWindow } from "../chat/types";
 import { setLanguagePreference } from "../locale";
+import { refreshHarnessQuota } from "./QuotaPanel";
 import { SidebarQuota } from "./SidebarQuota";
 import { resolveCurrentModelHint, selectSidebarQuota } from "./sidebar-quota";
 
@@ -71,6 +72,8 @@ const thirdPartyProvider: ProviderState = {
 };
 
 afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
   setLanguagePreference("zh-CN");
 });
 
@@ -327,15 +330,79 @@ describe("SidebarQuota rendering", () => {
       expect(zh).toContain("width:0%");
       expect(zh).toContain("Claude · 5 小时额度");
       expect(zh).toContain("bg-danger");
+      expect(zh).toContain("flex h-4 w-4 shrink-0 items-center justify-center");
+      expect(zh).toContain("flex h-7 w-7 shrink-0 items-center justify-center");
+      expect(zh).toContain('class="pl-8 pr-2"');
+      expect(zh.indexOf("剩余 0%")).toBeLessThan(zh.indexOf('aria-label="刷新额度"'));
+      expect(zh).toContain('type="button"');
+      expect(zh).toContain('aria-label="刷新额度"');
+      expect(zh).toContain('title="刷新额度"');
+      expect(zh).not.toContain('disabled=""');
+      expect(zh).not.toContain("animate-spin");
+      expect(zh).not.toContain("aria-busy");
       expect(zh).not.toContain("border ");
+      expect(zh).not.toContain("bg-surface");
+      expect(zh).not.toContain("<time");
 
       setLanguagePreference("en");
       const en = renderToStaticMarkup(createElement(SidebarQuota));
       expect(en).toContain('aria-valuetext="0% remaining"');
       expect(en).toContain("0% remaining");
+      expect(en).toContain('aria-label="Refresh quota"');
+      expect(en).toContain('title="Refresh quota"');
 
       useApp.setState({ harnessUsage: {} });
       expect(renderToStaticMarkup(createElement(SidebarQuota))).toBe("");
+    } finally {
+      useApp.setState({
+        activeTabId: initial.activeTabId,
+        welcomeTab: initial.welcomeTab,
+        harnessUsage: initial.harnessUsage,
+        provider: initial.provider,
+      });
+    }
+  });
+
+  it("disables and spins the refresh button while loading and shows compact reset info", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const resetAt = NOW + (2 * 60 + 15) * 60_000;
+    const expectedLocal = new Intl.DateTimeFormat("zh-CN", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).format(resetAt);
+
+    const initial = useApp.getState();
+    const baseTab = initial.welcomeTab;
+    try {
+      useApp.setState({
+        activeTabId: null,
+        provider: null,
+        welcomeTab: { ...baseTab, harness: "codex", model: null, chat: { ...baseTab.chat, harness: "codex" } },
+        harnessUsage: {
+          codex: makeQuota(
+            [win({ key: "codex-5h", label: "5 小时额度", group: "Codex", usedPercent: 30, resetsAtMs: resetAt })],
+            { loading: true },
+          ),
+        },
+      });
+
+      const html = renderToStaticMarkup(createElement(SidebarQuota));
+      expect(html).toContain('aria-busy="true"');
+      expect(html).toContain('disabled=""');
+      expect(html).toContain("animate-spin");
+      expect(html).toContain("motion-reduce:animate-none");
+      expect(html).toContain("约 2h 15m 后重置");
+      expect(html).toContain(expectedLocal);
+      expect(html).toContain(`dateTime="${new Date(resetAt).toISOString()}"`);
+      expect(html).not.toContain("border ");
+
+      const refreshSpy = vi.spyOn(useApp.getState(), "refreshHarnessUsage").mockResolvedValue();
+      void refreshHarnessQuota("codex");
+      expect(refreshSpy).toHaveBeenCalledWith("codex", "force");
     } finally {
       useApp.setState({
         activeTabId: initial.activeTabId,

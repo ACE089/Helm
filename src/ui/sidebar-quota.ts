@@ -5,7 +5,7 @@ import { harnessLabel, hasCapability, isAcp, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { activeProviderProfile } from "../provider/model-catalog";
 import type { HarnessCatalogEntry } from "../settings";
-import { remainingQuotaPercent } from "./QuotaRows";
+import { formatQuotaReset, remainingQuotaPercent, type QuotaResetInfo } from "./QuotaRows";
 
 export interface SelectedSidebarQuota {
   harness: HarnessId;
@@ -14,6 +14,7 @@ export interface SelectedSidebarQuota {
   ariaLabel: string;
   remaining: number;
   remainingText: string;
+  reset: QuotaResetInfo | null;
   title: string;
   loading: boolean;
 }
@@ -222,6 +223,7 @@ export function selectSidebarQuota(params: {
       : `${harnessName} · ${chosen.label}`;
   const ariaLabel = target.multiGroup ? `${harnessName} · ${chosen.group} · ${chosen.label}` : label;
   const remainingText = msg("剩余 {percent}%", { percent: remaining });
+  const reset = formatQuotaReset(chosen.resetsAtMs, now);
 
   return {
     harness,
@@ -230,7 +232,8 @@ export function selectSidebarQuota(params: {
     ariaLabel,
     remaining,
     remainingText,
-    title: `${ariaLabel} · ${remainingText}`,
+    reset,
+    title: reset ? `${ariaLabel} · ${remainingText} · ${reset.text}` : `${ariaLabel} · ${remainingText}`,
     loading: quota.loading === true,
   };
 }

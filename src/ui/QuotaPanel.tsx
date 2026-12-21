@@ -6,10 +6,14 @@ import { IconRefresh } from "./Icons";
 import { QuotaRows } from "./QuotaRows";
 import { useNow } from "./use-now";
 
+export function refreshHarnessQuota(harness: HarnessId) {
+  return useApp.getState().refreshHarnessUsage(harness, "force");
+}
+
 /** The same quota states for every runtime, so old numbers never pass for current ones. */
 export function QuotaPanel({ harness, title = true }: { harness: HarnessId; title?: boolean }) {
   const quota = useApp((state) => state.harnessUsage[harness]);
-  const refresh = () => void useApp.getState().refreshHarnessUsage(harness, "force");
+  const refresh = () => void refreshHarnessQuota(harness);
   const now = useNow(30_000);
   const windows = quota?.windows ?? [];
   const loading = quota?.loading === true;

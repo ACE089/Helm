@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
@@ -12,6 +12,8 @@ pub(crate) const MAX_DIFF_BYTES: usize = 250 * 1024;
 const MAX_SNIPPET_CHARS: usize = 4_000;
 const BINARY_CHECK_BYTES: usize = 8_192;
 pub(crate) const MAX_WORKTREE_HASH_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CONTEXT_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CONTEXT_LINES_PER_REQUEST: u32 = 500;
 const HASH_OBJECT_BATCH_SIZE: usize = 200;
 pub(crate) const GIT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -140,6 +142,35 @@ pub struct GitFileDiff {
     pub is_binary: bool,
     pub is_truncated: bool,
     pub raw_snippet: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_blob_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum GitDiffContextSource {
+    Workspace {
+        staged: bool,
+        #[serde(default, rename = "oldPath")]
+        old_path: Option<String>,
+    },
+    Tree {
+        #[serde(rename = "baseTree")]
+        base_tree: String,
+        #[serde(default, rename = "oldPath")]
+        old_path: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffContextLines {
+    pub lines: Vec<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub total_lines: u32,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1268,6 +1299,242 @@ pub(crate) fn take_snippet(text: &str) -> String {
     text.chars().take(MAX_SNIPPET_CHARS).collect()
 }
 
+pub(crate) fn is_valid_full_oid(raw: &str) -> bool {
+    (raw.len() == 40 || raw.len() == 64) && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn validate_tree_oid_ref(raw: &str) -> Result<&str, GitError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7
+        || trimmed.len() > 64
+        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(GitError::bad_request(format!("无效的树对象 ID: {raw}")));
+    }
+    Ok(trimmed)
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct DiffOldBlobMeta {
+    pub(crate) old_blob_oid: Option<String>,
+    pub(crate) old_path: Option<String>,
+}
+
+/// Parses the full pre-image blob OID and old path from the header of a single-file
+/// `git diff --full-index` output. Stops at the first hunk header so patch body lines
+/// can never spoof metadata.
+pub(crate) fn parse_diff_old_blob_meta(raw_diff: &str) -> DiffOldBlobMeta {
+    let mut meta = DiffOldBlobMeta::default();
+    let normalized = raw_diff.replace("\r\n", "\n");
+
+    for line in normalized.split('\n') {
+        if line.starts_with("@@ -") {
+            break;
+        }
+        if meta.old_blob_oid.is_none() {
+            if let Some(rest) = line.strip_prefix("index ") {
+                let range_part = rest.split_whitespace().next().unwrap_or("");
+                if let Some((old_oid, _new_oid)) = range_part.split_once("..") {
+                    if is_valid_full_oid(old_oid) && !old_oid.bytes().all(|b| b == b'0') {
+                        meta.old_blob_oid = Some(old_oid.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+        if let Some(rest) = line.strip_prefix("rename from ") {
+            let trimmed = rest.trim();
+            if !trimmed.starts_with('"') && validate_clean_rel_path(trimmed, false).is_ok() {
+                meta.old_path = Some(to_posix_path(trimmed));
+            }
+        } else if meta.old_path.is_none() {
+            if let Some(rest) = line.strip_prefix("--- a/") {
+                let trimmed = rest.trim_end_matches('\t');
+                if !trimmed.is_empty() && validate_clean_rel_path(trimmed, false).is_ok() {
+                    meta.old_path = Some(to_posix_path(trimmed));
+                }
+            }
+        }
+    }
+
+    meta
+}
+
+/// Slices 1-based `[start_line, end_line]` from raw blob bytes by LF/CRLF without allocating
+/// non-requested lines and without treating standalone CR as a line break (matching Git diff).
+/// Rejects out-of-range or incomplete slices rather than returning a short read.
+fn slice_lf_lines(
+    bytes: &[u8],
+    start_line: u32,
+    end_line: u32,
+) -> Result<(Vec<String>, u32), GitError> {
+    if start_line == 0 || end_line < start_line {
+        return Err(GitError::bad_request("无效的行号范围"));
+    }
+    if bytes.is_empty() {
+        return Err(GitError::bad_request("请求行号超出原文件范围"));
+    }
+    let body = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let expected_len = (end_line - start_line + 1) as usize;
+    let mut selected = Vec::with_capacity(expected_len);
+    let mut total_lines: u32 = 0;
+
+    for raw_line in body.split(|&b| b == b'\n') {
+        total_lines = total_lines
+            .checked_add(1)
+            .ok_or_else(|| GitError::bad_request("原文件行数超出上限"))?;
+        if total_lines >= start_line && total_lines <= end_line {
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+            selected.push(String::from_utf8_lossy(trimmed).into_owned());
+        }
+    }
+
+    if end_line > total_lines || selected.len() != expected_len {
+        return Err(GitError::bad_request("请求行号超出原文件范围"));
+    }
+
+    Ok((selected, total_lines))
+}
+
+/// Reads a bounded range of lines from the pre-image (old side) of a diff using a restricted
+/// source descriptor (`workspace` index/HEAD or immutable `tree` object + validated repo path).
+/// Rejects arbitrary object IDs, out-of-repo paths, binary files, oversized blobs, and stale OIDs.
+pub async fn read_diff_context_lines(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    file_path: &str,
+    source: GitDiffContextSource,
+    start_line: u32,
+    end_line: u32,
+    expected_old_blob_oid: Option<&str>,
+) -> Result<GitDiffContextLines, GitError> {
+    if start_line == 0 || end_line < start_line {
+        return Err(GitError::bad_request("无效的行号范围"));
+    }
+    if end_line - start_line + 1 > MAX_CONTEXT_LINES_PER_REQUEST {
+        return Err(GitError::bad_request("单次展开行数超过上限"));
+    }
+
+    let expected_oid = match expected_old_blob_oid.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(oid) => {
+            if !is_valid_full_oid(oid) {
+                return Err(GitError::bad_request("无效的旧版本对象校验值"));
+            }
+            Some(oid.to_ascii_lowercase())
+        }
+        None => None,
+    };
+
+    let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
+    let clean_file_path = to_posix_path(&validate_clean_rel_path(file_path, false)?.to_string_lossy());
+
+    let object_spec = match source {
+        GitDiffContextSource::Workspace { staged, old_path } => {
+            if staged {
+                let target_path = match old_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(raw) => to_posix_path(&validate_clean_rel_path(raw, false)?.to_string_lossy()),
+                    None => clean_file_path,
+                };
+                format!("HEAD:{target_path}")
+            } else {
+                format!(":0:{clean_file_path}")
+            }
+        }
+        GitDiffContextSource::Tree { base_tree, old_path } => {
+            let base_oid = validate_tree_oid_ref(&base_tree)?.to_string();
+            let base_type = run_git(
+                git_bin,
+                &repo_abs_path,
+                &["cat-file", "-t", &base_oid],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+            if base_type.exit_code != 0 || base_type.stdout_lossy().trim() != "tree" {
+                return Err(GitError::bad_request("快照树对象不可用"));
+            }
+            let target_path = match old_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(raw) => to_posix_path(&validate_clean_rel_path(raw, false)?.to_string_lossy()),
+                None => clean_file_path,
+            };
+            format!("{base_oid}:{target_path}")
+        }
+    };
+
+    let resolved_res = run_git(
+        git_bin,
+        &repo_abs_path,
+        &["rev-parse", "--verify", "--quiet", &object_spec],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if resolved_res.exit_code != 0 {
+        return Err(GitError::bad_request("未找到对应版本的原文件内容"));
+    }
+    let resolved_oid = resolved_res.stdout_lossy().trim().to_ascii_lowercase();
+    if !is_valid_full_oid(&resolved_oid) {
+        return Err(GitError::bad_request("无法解析旧版本对象"));
+    }
+
+    if let Some(expected) = expected_oid {
+        if expected != resolved_oid {
+            return Err(GitError::bad_request("旧版本内容已变化，请刷新 Diff"));
+        }
+    }
+
+    let type_res = run_git(
+        git_bin,
+        &repo_abs_path,
+        &["cat-file", "-t", &resolved_oid],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if type_res.exit_code != 0 || type_res.stdout_lossy().trim() != "blob" {
+        return Err(GitError::bad_request("目标对象不是普通文件"));
+    }
+
+    let size_res = run_git(
+        git_bin,
+        &repo_abs_path,
+        &["cat-file", "-s", &resolved_oid],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if size_res.exit_code != 0 {
+        return Err(GitError::io("无法读取原文件大小"));
+    }
+    let blob_size = size_res
+        .stdout_lossy()
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| GitError::io("无效的原文件大小"))?;
+    if blob_size > MAX_CONTEXT_BLOB_BYTES {
+        return Err(GitError::bad_request("原文件过大，暂不支持展开未改动代码"));
+    }
+
+    let blob_res = run_git(
+        git_bin,
+        &repo_abs_path,
+        &["cat-file", "blob", &resolved_oid],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if blob_res.exit_code != 0 {
+        return Err(GitError::io(non_empty_error(&blob_res, "读取原文件内容失败")));
+    }
+    if contains_nul_prefix(&blob_res.stdout) {
+        return Err(GitError::bad_request("二进制文件不支持展开上下文"));
+    }
+
+    let (lines, total_lines) = slice_lf_lines(&blob_res.stdout, start_line, end_line)?;
+
+    Ok(GitDiffContextLines {
+        lines,
+        start_line,
+        end_line,
+        total_lines,
+    })
+}
+
 pub async fn read_file_diff(
     git_bin: &Path,
     cwd: &Path,
@@ -1319,6 +1586,8 @@ pub async fn read_file_diff_with_context(
                 is_binary: false,
                 is_truncated: false,
                 raw_snippet: String::new(),
+                old_blob_oid: None,
+                old_path: None,
             });
         };
 
@@ -1335,6 +1604,8 @@ pub async fn read_file_diff_with_context(
                 is_binary: true,
                 is_truncated: false,
                 raw_snippet: String::new(),
+                old_blob_oid: None,
+                old_path: None,
             });
         }
 
@@ -1375,14 +1646,36 @@ pub async fn read_file_diff_with_context(
             is_binary: false,
             is_truncated,
             raw_snippet: take_snippet(&text),
+            old_blob_oid: None,
+            old_path: None,
         });
     }
 
     let unified = if commit_context { "--unified=12" } else { "--unified=3" };
-    let args: Vec<&str> = if staged {
-        vec!["diff", "--cached", "--no-color", unified, "--", file_path]
-    } else {
-        vec!["diff", "--no-color", unified, "--", file_path]
+    let args: Vec<&str> = match (staged, commit_context) {
+        (true, true) => vec!["diff", "--cached", "--no-color", unified, "--", file_path],
+        (false, true) => vec!["diff", "--no-color", unified, "--", file_path],
+        (true, false) => vec![
+            "diff",
+            "--cached",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            unified,
+            "--",
+            file_path,
+        ],
+        (false, false) => vec![
+            "diff",
+            "--full-index",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            unified,
+            "--",
+            file_path,
+        ],
     };
 
     let diff_res = run_git(git_bin, &repo_abs_path, &args, GIT_OP_TIMEOUT).await;
@@ -1393,6 +1686,11 @@ pub async fn read_file_diff_with_context(
     let bounded_raw = String::from_utf8_lossy(bounded_bytes).into_owned();
     let parsed = parse_unified_diff(&bounded_raw);
     let is_binary = has_nul || parsed.is_binary;
+    let meta = if is_binary || commit_context {
+        DiffOldBlobMeta::default()
+    } else {
+        parse_diff_old_blob_meta(&bounded_raw)
+    };
 
     Ok(GitFileDiff {
         repo_rel_path: repo_rel_path.to_string(),
@@ -1410,6 +1708,8 @@ pub async fn read_file_diff_with_context(
         } else {
             take_snippet(&bounded_raw)
         },
+        old_blob_oid: meta.old_blob_oid,
+        old_path: meta.old_path,
     })
 }
 
@@ -2729,5 +3029,243 @@ index 111..222 100644
         assert!(succeeded.ok, "commit should succeed: {}", succeeded.message);
         assert!(succeeded.commit_hash.is_some());
         assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "checked");
+    }
+
+    #[test]
+    fn parses_diff_old_blob_meta_safely_and_ignores_body() {
+        let valid_oid = "1111111111111111111111111111111111111111";
+        let new_oid = "2222222222222222222222222222222222222222";
+        let renamed_diff = format!(
+            "diff --git a/old/name.rs b/new/name.rs\n\
+             similarity index 80%\n\
+             rename from old/name.rs\n\
+             rename to new/name.rs\n\
+             index {valid_oid}..{new_oid} 100644\n\
+             --- a/old/name.rs\n\
+             +++ b/new/name.rs\n\
+             @@ -1,2 +1,2 @@\n\
+             -index 3333333333333333333333333333333333333333..4444444444444444444444444444444444444444\n"
+        );
+        let meta = parse_diff_old_blob_meta(&renamed_diff);
+        assert_eq!(meta.old_blob_oid.as_deref(), Some(valid_oid));
+        assert_eq!(meta.old_path.as_deref(), Some("old/name.rs"));
+
+        let added_diff = format!(
+            "diff --git a/added.rs b/added.rs\n\
+             new file mode 100644\n\
+             index 0000000000000000000000000000000000000000..{new_oid}\n\
+             --- /dev/null\n\
+             +++ b/added.rs\n\
+             @@ -0,0 +1,1 @@\n\
+             +fn main() {{}}\n"
+        );
+        let added_meta = parse_diff_old_blob_meta(&added_diff);
+        assert_eq!(added_meta.old_blob_oid, None);
+        assert_eq!(added_meta.old_path, None);
+
+        let spoofed_body = format!(
+            "diff --git a/a.rs b/a.rs\n\
+             @@ -1,1 +1,1 @@\n\
+             index {valid_oid}..{new_oid} 100644\n\
+             --- a/evil/../path.rs\n"
+        );
+        let spoof_meta = parse_diff_old_blob_meta(&spoofed_body);
+        assert_eq!(spoof_meta.old_blob_oid, None);
+        assert_eq!(spoof_meta.old_path, None);
+    }
+
+    #[tokio::test]
+    async fn reads_versioned_context_lines_and_enforces_security_bounds() {
+        let ws = TempDir::new("ctx-ws");
+        let repo = ws.path.join("service-a");
+        fs::create_dir_all(&repo).unwrap();
+        init_repo(&repo);
+
+        let v1_lines: Vec<String> = (1..=10).map(|i| format!("v1 line {i}")).collect();
+        fs::write(repo.join("sample.txt"), format!("{}\n", v1_lines.join("\n"))).unwrap();
+        git_sync_cmd(&repo, &["add", "sample.txt"]);
+        git_sync_cmd(&repo, &["commit", "-m", "initial"]);
+        let base_tree = git_sync_cmd(&repo, &["rev-parse", "HEAD^{tree}"])
+            .trim()
+            .to_string();
+
+        // Stage a v2 version (changes line 10 only), then edit working tree to v3 (changes line 1 & line 10).
+        let mut v2_lines = v1_lines.clone();
+        v2_lines[9] = "v2 line 10".to_string();
+        fs::write(repo.join("sample.txt"), format!("{}\n", v2_lines.join("\n"))).unwrap();
+        git_sync_cmd(&repo, &["add", "sample.txt"]);
+
+        let mut v3_lines = v2_lines.clone();
+        v3_lines[0] = "v3 line 1".to_string();
+        v3_lines[9] = "v3 line 10".to_string();
+        fs::write(repo.join("sample.txt"), format!("{}\n", v3_lines.join("\n"))).unwrap();
+
+        let git_bin = resolve_git_bin(None);
+
+        // Unstaged diff uses index (v2) as pre-image.
+        let unstaged_diff = read_file_diff(&git_bin, &ws.path, "service-a", "sample.txt", false, false)
+            .await
+            .unwrap();
+        assert!(unstaged_diff.old_blob_oid.is_some());
+        let unstaged_ctx = read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Workspace { staged: false, old_path: None },
+            1,
+            3,
+            unstaged_diff.old_blob_oid.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unstaged_ctx.lines, vec!["v1 line 1", "v1 line 2", "v1 line 3"]);
+        assert_eq!(unstaged_ctx.total_lines, 10);
+
+        // Staged diff uses HEAD (v1) as pre-image even though index is v2 and worktree is v3.
+        let staged_diff = read_file_diff(&git_bin, &ws.path, "service-a", "sample.txt", true, false)
+            .await
+            .unwrap();
+        let staged_ctx = read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Workspace { staged: true, old_path: None },
+            8,
+            10,
+            staged_diff.old_blob_oid.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(staged_ctx.lines, vec!["v1 line 8", "v1 line 9", "v1 line 10"]);
+
+        // Commit-context diff intentionally omits --full-index metadata so commit generation stays minimal.
+        let commit_ctx_diff = read_file_diff_with_context(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            false,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(commit_ctx_diff.old_blob_oid, None);
+
+        // Tree mode reads strictly from the immutable snapshot tree (v1).
+        let tree_ctx = read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Tree {
+                base_tree: base_tree.clone(),
+                old_path: None,
+            },
+            1,
+            2,
+            staged_diff.old_blob_oid.as_deref(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tree_ctx.lines, vec!["v1 line 1", "v1 line 2"]);
+
+        // Stale expected_old_blob_oid is rejected when the index moved on.
+        let stale_err = read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Workspace { staged: false, old_path: None },
+            1,
+            2,
+            staged_diff.old_blob_oid.as_deref(),
+        )
+        .await
+        .unwrap_err();
+        assert!(stale_err.message.contains("变化"));
+
+        // Passing a blob OID where a tree OID is expected is rejected.
+        let blob_as_tree_err = read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Tree {
+                base_tree: staged_diff.old_blob_oid.clone().unwrap(),
+                old_path: None,
+            },
+            1,
+            2,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(blob_as_tree_err.message.contains("树"));
+
+        // Path traversal and oversized requests are rejected.
+        assert!(read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "../secret.txt",
+            GitDiffContextSource::Workspace { staged: false, old_path: None },
+            1,
+            1,
+            None,
+        )
+        .await
+        .is_err());
+
+        assert!(read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Workspace { staged: false, old_path: None },
+            1,
+            600,
+            None,
+        )
+        .await
+        .is_err());
+
+        // Incomplete trailing range beyond total_lines is rejected rather than returning a short read.
+        assert!(read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Workspace { staged: false, old_path: None },
+            8,
+            12,
+            unstaged_diff.old_blob_oid.as_deref(),
+        )
+        .await
+        .is_err());
+    }
+
+    #[test]
+    fn slice_lf_lines_handles_lf_crlf_standalone_cr_and_rejects_short_reads() {
+        let bytes = b"alpha\r\nbeta\rinside\ngamma\n\n";
+        let (lines, total) = slice_lf_lines(bytes, 1, 4).unwrap();
+        assert_eq!(total, 4);
+        assert_eq!(lines, vec!["alpha", "beta\rinside", "gamma", ""]);
+
+        let (mid, mid_total) = slice_lf_lines(bytes, 2, 3).unwrap();
+        assert_eq!(mid_total, 4);
+        assert_eq!(mid, vec!["beta\rinside", "gamma"]);
+
+        // Single-line files with and without trailing LF/CRLF.
+        assert_eq!(slice_lf_lines(b"\n", 1, 1).unwrap(), (vec!["".to_string()], 1));
+        assert_eq!(slice_lf_lines(b"\r\n", 1, 1).unwrap(), (vec!["".to_string()], 1));
+        assert_eq!(slice_lf_lines(b"only", 1, 1).unwrap(), (vec!["only".to_string()], 1));
+
+        // Empty input and out-of-bounds end_line are rejected instead of returning partial slices.
+        assert!(slice_lf_lines(b"", 1, 1).is_err());
+        assert!(slice_lf_lines(bytes, 3, 5).is_err());
+        assert!(slice_lf_lines(bytes, 0, 1).is_err());
     }
 }

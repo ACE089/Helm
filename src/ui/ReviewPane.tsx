@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -13,6 +14,7 @@ import { canLaunchClaude, claudeUnavailableReason, useApp, type TabState } from 
 import { bridge } from "../bridge";
 import { groupChatItems } from "../chat/turn-groups";
 import type {
+  GitDiffContextSource,
   GitFileDiff,
   GitFileStatus,
   RepoFileChange,
@@ -110,6 +112,13 @@ import {
 } from "./Icons";
 import { SimpleDiffPre } from "./SimpleDiffPre";
 import { highlightContainerClass, highlightSimpleDiffLines } from "./syntax-highlight";
+import {
+  computeMinimalRevealDelta,
+  reorderInlineExpanded,
+  reviewFileKey,
+  syncWidthChange,
+  type ReviewTarget as SelectedTarget,
+} from "./review-pane-sync";
 
 export interface ReviewPaneProps {
   tab: TabState;
@@ -131,12 +140,6 @@ const EMPTY_CHECKPOINTS: Checkpoint[] = [];
 /** Per-tab memory of the user's last manually chosen Review scope (顺位 7). */
 const tabLastScopeMemory = new Map<string, LiveReviewScope>();
 
-interface SelectedTarget {
-  repoRelPath: string;
-  filePath: string;
-  staged: boolean;
-}
-
 interface UnifiedRepoFile {
   path: string;
   file: RepoFileChange;
@@ -145,6 +148,7 @@ interface UnifiedRepoFile {
   deletions: number | null;
   loadDiff?: () => Promise<GitFileDiff | null>;
   loadDiffKey?: string;
+  fallbackContextSource?: GitDiffContextSource | null;
 }
 
 function treeStatusToGitStatus(status: TreeDiffStatus): GitFileStatus {
@@ -973,6 +977,7 @@ function CheckpointsPopover({
 }
 
 function FileChangeRow({
+  itemKey,
   item,
   isWide,
   focused,
@@ -989,6 +994,7 @@ function FileChangeRow({
   onJumpToTurn,
   children,
 }: {
+  itemKey: string;
   item: UnifiedRepoFile;
   isWide: boolean;
   focused: boolean;
@@ -1052,7 +1058,7 @@ function FileChangeRow({
     "flex h-5 w-5 items-center justify-center rounded text-muted transition-colors hover:bg-active hover:text-ink";
 
   return (
-    <div className={expanded ? "helm-card my-1.5 overflow-hidden" : ""}>
+    <div data-review-item-key={itemKey} className={expanded ? "helm-card my-1.5 overflow-hidden" : ""}>
       <div
         data-review-row-container=""
         data-test-file={isTestFile ? "true" : undefined}
@@ -1282,8 +1288,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const [gitDialog, setGitDialog] = useState<GitDialog | null>(null);
   const [branchMenu, setBranchMenu] = useState<{ repo: RepoSummary; anchor: DOMRect } | null>(null);
   const [onlyChangedRepos, setOnlyChangedRepos] = useState(false);
-  /** Narrow mode: files whose inline diff card is expanded (`repoRelPath::path`). */
-  const [inlineExpanded, setInlineExpanded] = useState<Record<string, boolean>>({});
+  /** Narrow mode: ordered inline-expanded diff cards (`repoRelPath::path`, most recent last). */
+  const [inlineExpandedOrder, setInlineExpandedOrder] = useState<string[]>([]);
+  const inlineExpandedSet = useMemo(() => new Set(inlineExpandedOrder), [inlineExpandedOrder]);
   /** Repo targeted by the docked CommitBox; follows the repo the user last clicked or checked. */
   const [commitTargetRepo, setCommitTargetRepo] = useState<string | null>(null);
   const [collapsedRepos, setCollapsedRepos] = useState<Record<string, boolean>>({});
@@ -1294,6 +1301,18 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const [focused, setFocused] = useState<SelectedTarget | null>(null);
   const [selected, setSelected] = useState<SelectedTarget | null>(null);
+  const [widthReveal, setWidthReveal] = useState<{ key: string; seq: number } | null>(null);
+  const suppressAutoPromoteRef = useRef(false);
+  const prevIsWideRef = useRef<boolean | null>(null);
+  const listScrollRef = useRef<HTMLDivElement>(null);
+  const listContentRef = useRef<HTMLDivElement>(null);
+
+  const resetOpenDiffState = useCallback(() => {
+    setSelected(null);
+    setInlineExpandedOrder([]);
+    setWidthReveal(null);
+    suppressAutoPromoteRef.current = false;
+  }, []);
 
   const [busyAction, setBusyAction] = useState<{
     repo: string;
@@ -1396,18 +1415,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setSessionReveal(null);
       setTurnMenuOpen(false);
       setLiveScope(next);
-      setSelected(null);
-      setInlineExpanded({});
+      resetOpenDiffState();
     },
-    [tab.id],
+    [tab.id, resetOpenDiffState],
   );
 
   const handleExitHistoricalTurn = useCallback(() => {
     setActiveTurnKey(null);
     setTurnMenuOpen(false);
-    setSelected(null);
-    setInlineExpanded({});
-  }, []);
+    resetOpenDiffState();
+  }, [resetOpenDiffState]);
 
   // Put the caret at the end of a commit message once it arrives. Only a generation that finishes
   // while this pane is mounted does so: reopening the pane must never pull focus from the chat.
@@ -1545,7 +1562,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       // tab, and is cancelled only when the tab itself is pointed at another workspace.
       if (previousTabId === tab.id) cancelCommitGenerations(tab.id);
       setFocused(null);
-      setSelected(null);
+      resetOpenDiffState();
       setActiveTurnKey(null);
       setEditGroupId(null);
       setSessionReveal(null);
@@ -1553,7 +1570,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setCheckpointsOpen(false);
       setUncheckedByRepo({});
       setCollapsedUntrackedRepos({});
-      setInlineExpanded({});
       setCommitTargetRepo(null);
       setGitDialog(null);
       setBranchMenu(null);
@@ -1620,11 +1636,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               repoRelPath: targetFile.repoRelPath,
               filePath: targetFile.path,
               staged: false,
+              standalone: true,
             };
+            suppressAutoPromoteRef.current = false;
             setFocused(target);
             setSelected(target);
           }
         } else {
+          suppressAutoPromoteRef.current = false;
           setSelected(null);
           setFocused(null);
         }
@@ -1643,6 +1662,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         setLiveScope("all");
         // Back from a historical/diff view: drop selection and filters so the
         // full repo list shows.
+        suppressAutoPromoteRef.current = false;
         setSelected(null);
         setFocused(null);
         setSearchQuery("");
@@ -1697,11 +1717,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               prev[entry.repo.relPath] ? { ...prev, [entry.repo.relPath]: false } : prev,
             );
           }
-          const target = {
+          const target: SelectedTarget = {
             repoRelPath: entry.repo.relPath,
             filePath: entry.file.path,
             staged: entry.file.staged,
+            standalone: true,
           };
+          suppressAutoPromoteRef.current = false;
           setFocused(target);
           setSelected(target);
         }
@@ -1801,6 +1823,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           deletions: tf.deletions,
           worktreeHash: liveHashByKey.get(`${tf.repoRelPath}::${tf.path}`) ?? null,
         };
+        const startRepoNorm = normalizeReviewPath(tf.repoRelPath) || ".";
+        const startTree =
+          activeTurn.start.find((r) => (normalizeReviewPath(r.relPath) || ".") === startRepoNorm)
+            ?.tree ?? null;
         group.allFiles.push({
           path: tf.path,
           file: fileChange,
@@ -1809,6 +1835,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           deletions: tf.deletions,
           loadDiff: () => useReviewStore.getState().loadTurnFileDiff(activeTurn, tf),
           loadDiffKey: `turn::${activeTurn.key}::${tf.repoRelPath}::${tf.path}`,
+          fallbackContextSource: startTree
+            ? { kind: "tree", baseTree: startTree, oldPath: tf.oldPath }
+            : null,
         });
       }
       return [...byRepo.values()];
@@ -1833,6 +1862,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           deletions: entry.deletions,
           worktreeHash: liveHashByKey.get(`${entry.repoRelPath}::${entry.path}`) ?? null,
         };
+        const startRepoNorm = normalizeReviewPath(entry.repoRelPath) || ".";
+        const firstStartTree =
+          entry.firstTurn.start.find(
+            (r) => (normalizeReviewPath(r.relPath) || ".") === startRepoNorm,
+          )?.tree ?? null;
         group.allFiles.push({
           path: entry.path,
           file: fileChange,
@@ -1841,6 +1875,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           deletions: entry.deletions,
           loadDiff: () => loadAggregatedSessionFileDiff(entry),
           loadDiffKey: `session::${sessionKey}::${entry.firstTurn.key}..${entry.lastTurn.key}::${entry.key}`,
+          fallbackContextSource: firstStartTree
+            ? { kind: "tree", baseTree: firstStartTree, oldPath: entry.oldPath }
+            : null,
         });
       }
       return [...byRepo.values()];
@@ -1908,6 +1945,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           deletions: item.deletions ?? 0,
           loadDiff: item.loadDiff,
           loadDiffKey: item.loadDiffKey,
+          fallbackContextSource: item.fallbackContextSource,
         });
       }
     }
@@ -1953,6 +1991,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     file: RepoFileChange;
     loadDiff?: () => Promise<GitFileDiff | null>;
     loadDiffKey?: string;
+    fallbackContextSource?: GitDiffContextSource | null;
   } | null>(() => {
     if (!selected) return null;
 
@@ -1966,6 +2005,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             file: hit.file,
             loadDiff: hit.loadDiff,
             loadDiffKey: hit.loadDiffKey,
+            fallbackContextSource: hit.fallbackContextSource,
           };
         }
       }
@@ -1984,6 +2024,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     return fallback ? { repo, file: fallback } : null;
   }, [isTreeDiffView, rawRepoGroups, snapshot, selected]);
 
+  const handleCloseDiff = useCallback(() => {
+    if (isWide) {
+      if (selected) {
+        const closedKey = reviewFileKey(selected.repoRelPath, selected.filePath);
+        setInlineExpandedOrder((prev) => reorderInlineExpanded(prev, closedKey, false));
+      }
+      suppressAutoPromoteRef.current = true;
+    }
+    setSelected(null);
+  }, [isWide, selected]);
+
   // Allow Escape to close the diff viewer when focus is not inside a text input.
   useEffect(() => {
     if (!selectedTarget) return;
@@ -1994,11 +2045,120 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         return;
       }
       event.preventDefault();
-      setSelected(null);
+      handleCloseDiff();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedTarget]);
+  }, [selectedTarget, handleCloseDiff]);
+
+  const inGitTreeView = !showSessionEdits && reviewViewMode === "repo";
+  useLayoutEffect(() => {
+    if (panelWidth <= 0) return;
+    const prevIsWide = prevIsWideRef.current;
+    if (prevIsWide === null) {
+      prevIsWideRef.current = isWide;
+      return;
+    }
+    if (!inGitTreeView || prevIsWide === isWide) return;
+    prevIsWideRef.current = isWide;
+
+    const next = syncWidthChange({
+      isWide,
+      selected,
+      selectedExists: selectedTarget !== null,
+      inlineExpandedOrder,
+      suppressAutoPromote: suppressAutoPromoteRef.current,
+      repoEntries,
+      collapsedRepos,
+      collapsedUntrackedRepos,
+    });
+    if (!next) return;
+
+    if (next.inlineExpandedOrder !== undefined) setInlineExpandedOrder(next.inlineExpandedOrder);
+    if (next.selected !== undefined) setSelected(next.selected);
+    if (next.focused !== undefined) setFocused(next.focused);
+    if (next.revealKey) {
+      suppressAutoPromoteRef.current = false;
+      setWidthReveal((prev) => ({ key: next.revealKey!, seq: (prev?.seq ?? 0) + 1 }));
+    }
+  }, [
+    panelWidth,
+    isWide,
+    inGitTreeView,
+    repoEntries,
+    collapsedRepos,
+    collapsedUntrackedRepos,
+    inlineExpandedOrder,
+    selected,
+    selectedTarget,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!widthReveal || !inGitTreeView) return;
+    const listEl = listScrollRef.current;
+    if (!listEl) return;
+
+    const findItemEl = () =>
+      Array.from(listEl.querySelectorAll<HTMLElement>("[data-review-item-key]")).find(
+        (el) => el.dataset.reviewItemKey === widthReveal.key,
+      ) ?? null;
+
+    let active = true;
+    const adjust = () => {
+      if (!active) return;
+      const itemEl = findItemEl();
+      if (!itemEl) return;
+      const rowEl = itemEl.querySelector<HTMLElement>("[data-review-row-container]") ?? itemEl;
+      const containerRect = listEl.getBoundingClientRect();
+      const rowRect = rowEl.getBoundingClientRect();
+      const itemRect = itemEl.getBoundingClientRect();
+      const delta = computeMinimalRevealDelta({
+        containerTop: containerRect.top,
+        containerHeight: containerRect.height,
+        rowTop: rowRect.top,
+        itemBottom: itemRect.bottom,
+      });
+      if (Math.abs(delta) >= 1) {
+        listEl.scrollTop += delta;
+      }
+    };
+
+    adjust();
+
+    // Keep tracking briefly while earlier or target inline previews grow after async diff load.
+    let timer: number | null = null;
+    const teardown = (clearReveal: boolean) => {
+      active = false;
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
+      }
+      observer?.disconnect();
+      listEl.removeEventListener("wheel", onUserInteract);
+      listEl.removeEventListener("pointerdown", onUserInteract);
+      listEl.removeEventListener("touchstart", onUserInteract);
+      listEl.removeEventListener("keydown", onUserInteract);
+      if (clearReveal) setWidthReveal(null);
+    };
+    const onUserInteract = () => teardown(true);
+
+    const observer =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(adjust) : null;
+    if (observer) {
+      observer.observe(listEl);
+      if (listContentRef.current) observer.observe(listContentRef.current);
+      const itemEl = findItemEl();
+      if (itemEl) observer.observe(itemEl);
+    }
+
+    listEl.addEventListener("wheel", onUserInteract, { passive: true });
+    listEl.addEventListener("pointerdown", onUserInteract, { passive: true });
+    listEl.addEventListener("touchstart", onUserInteract, { passive: true });
+    listEl.addEventListener("keydown", onUserInteract);
+    timer = window.setTimeout(() => teardown(true), 1200);
+
+    return () => teardown(false);
+  }, [widthReveal, inGitTreeView]);
 
   const isFileChecked = useCallback(
     (repoRelPath: string, filePath: string) =>
@@ -2044,11 +2204,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   };
 
   const handleOpenDiff = (repo: RepoSummary, file: RepoFileChange) => {
+    const standalone = !isWide || selected?.standalone === true;
     const next: SelectedTarget = {
       repoRelPath: repo.relPath,
       filePath: file.path,
       staged: file.staged,
+      ...(standalone ? { standalone: true } : {}),
     };
+    suppressAutoPromoteRef.current = false;
     setFocused(next);
     setSelected(next);
     markFileReadIfNeeded(file);
@@ -2068,10 +2231,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         read: true,
       });
     }
-  };
-
-  const handleCloseDiff = () => {
-    setSelected(null);
   };
 
   const handleJumpToWorkspaceFile = (workspaceRelPath: string, line?: number, knownRelative = true) => {
@@ -2202,11 +2361,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   // A branch switch/create mutates refs the list displays; drop stale selection.
   const afterBranchChanged = useCallback(() => {
-    setSelected(null);
+    resetOpenDiffState();
     setFocused(null);
-    setInlineExpanded({});
     void refreshGit();
-  }, [refreshGit]);
+  }, [refreshGit, resetOpenDiffState]);
 
   const showSplitDiff = isWide && selectedTarget !== null;
   const isMultiRepo = repoEntries.length > 1;
@@ -2227,15 +2385,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       handleOpenDiff(repo, item.file);
       return;
     }
-    const key = `${repo.relPath}::${item.path}`;
+    const key = reviewFileKey(repo.relPath, item.path);
     setFocused({ repoRelPath: repo.relPath, filePath: item.path, staged: item.file.staged });
-    const opening = !inlineExpanded[key];
-    setInlineExpanded((prev) => {
-      const next = { ...prev };
-      if (opening) next[key] = true;
-      else delete next[key];
-      return next;
-    });
+    const opening = !inlineExpandedSet.has(key);
+    if (opening) suppressAutoPromoteRef.current = false;
+    setInlineExpandedOrder((prev) => reorderInlineExpanded(prev, key, opening));
     if (opening) markFileReadIfNeeded(item.file);
   };
 
@@ -2533,12 +2687,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         const readStatus = getFileReadStatus(readEntriesMap?.[normPath], {
           worktreeHash: item.file.worktreeHash,
         });
-        const fileKey = `${repo.relPath}::${item.path}`;
+        const fileKey = reviewFileKey(repo.relPath, item.path);
         const latestTurn = provenanceByFileKey.get(fileKey);
-        const expanded = !isWide && inlineExpanded[fileKey] === true;
+        const expanded = !isWide && inlineExpandedSet.has(fileKey);
         return (
           <FileChangeRow
             key={JSON.stringify([tab.id, activeTurn?.key ?? liveScope, repo.relPath, item.path])}
+            itemKey={fileKey}
             item={item}
             isWide={isWide}
             focused={focused?.repoRelPath === repo.relPath && focused?.filePath === item.path}
@@ -2572,6 +2727,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 loadDiff={item.loadDiff}
                 loadDiffKey={item.loadDiffKey}
                 readOnlySnapshot={isTreeDiffView || merging(repo)}
+                fallbackContextSource={item.fallbackContextSource}
                 onOpenFullDiff={() => handleOpenDiff(repo, item.file)}
                 onJumpToFile={(line) => handleJumpToWorkspaceFile(wsPath, line)}
                 onJumpToTurn={handleJumpToTurn}
@@ -2856,6 +3012,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
       {/* File list */}
       <div
+        ref={listScrollRef}
         className={`min-h-0 flex-1 overflow-y-auto ${isMultiRepo ? "px-2.5 py-2.5" : "px-1.5 py-1.5"}`}
         onKeyDown={handleListKeyDown}
       >
@@ -2886,7 +3043,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
           </div>
         ) : (
-          <div className={isMultiRepo ? "flex flex-col gap-2" : "flex flex-col"}>
+          <div ref={listContentRef} className={isMultiRepo ? "flex flex-col gap-2" : "flex flex-col"}>
             {repoEntries.map(({ repo, allFiles, visibleFiles }) => {
               const isCollapsed = isMultiRepo && collapsedRepos[repo.relPath] === true;
               return (
@@ -3027,8 +3184,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                           const prev = sessionTurns[activeTurnIdx - 1];
                           if (prev) {
                             setActiveTurnKey(prev.key);
-                            setSelected(null);
-                            setInlineExpanded({});
+                            resetOpenDiffState();
                           }
                         }}
                         title={msg("上一轮")}
@@ -3044,8 +3200,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                           const next = sessionTurns[activeTurnIdx + 1];
                           if (next) {
                             setActiveTurnKey(next.key);
-                            setSelected(null);
-                            setInlineExpanded({});
+                            resetOpenDiffState();
                           }
                         }}
                         title={msg("下一轮")}
@@ -3067,8 +3222,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                           onClick={() => {
                             setActiveTurnKey(turn.key);
                             setTurnMenuOpen(false);
-                            setSelected(null);
-                            setInlineExpanded({});
+                            resetOpenDiffState();
                           }}
                           className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-left text-ui-sm transition-colors ${
                             isCurrent ? "bg-active font-medium text-ink-strong" : "text-ink hover:bg-hover"
@@ -3293,32 +3447,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           readOnlySnapshot={isTreeDiffView}
           onJumpToTurn={handleJumpToTurn}
         />
-      ) : isWide ? (
-        <div className="flex min-h-0 min-w-0 flex-1">
-          {renderGitTree()}
-          {selectedTarget && (
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-              <GitDiffViewer
-                cwd={tab.cwd}
-                repo={selectedTarget.repo}
-                file={selectedTarget.file}
-                isWide
-                onClose={handleCloseDiff}
-                onJumpToFile={(line) =>
-                  handleJumpToWorkspaceFile(selectedTarget.file.workspaceRelPath, line)
-                }
-                onAfterMutate={refreshGit}
-                tabId={tab.id}
-                sessionKey={sessionKey}
-                loadDiff={selectedTarget.loadDiff}
-                loadDiffKey={selectedTarget.loadDiffKey}
-                readOnlySnapshot={isTreeDiffView || merging(selectedTarget.repo)}
-                onJumpToTurn={handleJumpToTurn}
-              />
-            </div>
-          )}
-        </div>
-      ) : selectedTarget ? (
+      ) : !isWide && selectedTarget ? (
         <GitDiffViewer
           cwd={tab.cwd}
           repo={selectedTarget.repo}
@@ -3337,10 +3466,35 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           loadDiff={selectedTarget.loadDiff}
           loadDiffKey={selectedTarget.loadDiffKey}
           readOnlySnapshot={isTreeDiffView || merging(selectedTarget.repo)}
+          fallbackContextSource={selectedTarget.fallbackContextSource}
           onJumpToTurn={handleJumpToTurn}
         />
       ) : (
-        renderGitTree()
+        <div className="flex min-h-0 min-w-0 flex-1">
+          {renderGitTree()}
+          {isWide && selectedTarget && (
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              <GitDiffViewer
+                cwd={tab.cwd}
+                repo={selectedTarget.repo}
+                file={selectedTarget.file}
+                isWide
+                onClose={handleCloseDiff}
+                onJumpToFile={(line) =>
+                  handleJumpToWorkspaceFile(selectedTarget.file.workspaceRelPath, line)
+                }
+                onAfterMutate={refreshGit}
+                tabId={tab.id}
+                sessionKey={sessionKey}
+                loadDiff={selectedTarget.loadDiff}
+                loadDiffKey={selectedTarget.loadDiffKey}
+                readOnlySnapshot={isTreeDiffView || merging(selectedTarget.repo)}
+                fallbackContextSource={selectedTarget.fallbackContextSource}
+                onJumpToTurn={handleJumpToTurn}
+              />
+            </div>
+          )}
+        </div>
       )}
 
       {/* Git branch / push dialogs live at the pane root so they also work from

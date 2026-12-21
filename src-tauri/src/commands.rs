@@ -16,7 +16,8 @@ use crate::harness::{self, AcpLaunch};
 use crate::extensions::{self, ExtensionsSnapshot};
 use crate::external_links::{is_web_url, needs_guarded_browser};
 use crate::git_ops::{
-    self, GitActionResult, GitCommitResult, GitError, GitFileDiff, GitSyncResult,
+    self, GitActionResult, GitCommitResult, GitDiffContextLines, GitDiffContextSource, GitError,
+    GitFileDiff, GitSyncResult,
     WorkspaceGitSnapshot,
 };
 use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
@@ -1951,6 +1952,32 @@ pub async fn git_file_diff(
         staged,
         untracked,
         commit_context.unwrap_or(false),
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_diff_context_lines(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    file_path: String,
+    source: GitDiffContextSource,
+    start_line: u32,
+    end_line: u32,
+    expected_old_blob_oid: Option<String>,
+) -> Result<GitDiffContextLines, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    git_ops::read_diff_context_lines(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        &file_path,
+        source,
+        start_line,
+        end_line,
+        expected_old_blob_oid.as_deref(),
     )
     .await
     .map_err(CommandError::from)

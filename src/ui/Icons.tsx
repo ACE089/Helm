@@ -373,6 +373,14 @@ export function IconChevronDown(props: IconProps) {
   );
 }
 
+export function IconChevronUp(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="m18 15-6-6-6 6" />
+    </Svg>
+  );
+}
+
 export function IconChevronsUpDown(props: IconProps) {
   return (
     <Svg {...props}>

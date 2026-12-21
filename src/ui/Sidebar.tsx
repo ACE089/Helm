@@ -55,6 +55,7 @@ import {
   IconSidebar,
   IconSliders,
   IconTrash,
+  IconUndo,
   IconX,
 } from "./Icons";
 import { useNow } from "./use-now";
@@ -279,22 +280,28 @@ function CustomProviderCompactRow() {
     ? provider.profiles.find((p) => p.id === provider.activeProfileId)
     : null;
   if (!active) return null;
+  const label = msg("模型来源 · {name}", { name: active.name });
   return (
-    <div className="group/prov flex items-center justify-between gap-1 rounded-[8px] px-2 py-1.5 transition-colors hover:bg-hover">
+    <div className="group/prov flex items-center gap-1">
       <button
         type="button"
         onClick={() => openProvider()}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left sidebar-caption text-muted transition-colors group-hover/prov:text-ink"
+        title={label}
+        className="sidebar-caption flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[7px] pl-2 pr-1.5 text-left text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
       >
-        <IconHarnessClaude size={13} className="shrink-0" />
-        <span className="truncate">{msg("模型来源 · {name}", { name: active.name })}</span>
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+          <IconHarnessClaude size={13} />
+        </span>
+        <span className="min-w-0 truncate">{label}</span>
       </button>
       <button
         type="button"
         onClick={() => openProvider("restore")}
-        className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-ui-xs text-muted opacity-0 transition-all hover:bg-active hover:text-ink group-hover/prov:opacity-100"
+        title={msg("恢复官方登录")}
+        aria-label={msg("恢复官方登录")}
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted opacity-0 transition-all hover:bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 group-hover/prov:opacity-100"
       >
-        {msg("恢复")}
+        <IconUndo size={13} />
       </button>
     </div>
   );
@@ -2334,16 +2341,18 @@ export function Sidebar() {
         <HarnessUpdateCard />
         <CustomProviderCompactRow />
         <SidebarQuota />
-        <div className="flex items-center justify-between gap-1">
+        <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => setSettingsOpen(true)}
             title={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
             aria-label={msg("设置")}
-            className="sidebar-label flex shrink-0 items-center gap-2 rounded-[8px] px-2 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="sidebar-caption flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[7px] pl-2 pr-2 text-left text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
           >
-            <IconSettings size={14} />
-            <span>{msg("设置")}</span>
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+              <IconSettings size={14} />
+            </span>
+            <span className="min-w-0 truncate">{msg("设置")}</span>
           </button>
           <button
             type="button"
@@ -2352,8 +2361,8 @@ export function Sidebar() {
             aria-label={problems.length ? (problems.some(p => p.status === "incompatible") ? msg("插件需更新") : msg("插件异常")) : msg("运行环境插件")}
             className={
               problems.length
-                ? "sidebar-caption flex min-w-0 items-center gap-1 rounded-[8px] px-2 py-1.5 text-warn transition-colors hover:bg-hover"
-                : "flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
+                ? "sidebar-caption flex h-7 max-w-[55%] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-warn transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
+                : "flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
             }
           >
             <HarnessIcon id="plugin.settings" size={14} className="shrink-0" />

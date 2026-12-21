@@ -121,6 +121,9 @@ export function areTreeCapturesEqual(
 }
 
 function compactDiffForStorage(diff: GitFileDiff): GitFileDiff {
+  const meta: Pick<GitFileDiff, "oldBlobOid" | "oldPath"> = {};
+  if (diff.oldBlobOid !== undefined) meta.oldBlobOid = diff.oldBlobOid;
+  if (diff.oldPath !== undefined) meta.oldPath = diff.oldPath;
   if (diff.rawSnippet.length <= MAX_RAW_SNIPPET_CHARS) {
     return {
       repoRelPath: diff.repoRelPath,
@@ -134,6 +137,7 @@ function compactDiffForStorage(diff: GitFileDiff): GitFileDiff {
       isBinary: diff.isBinary,
       isTruncated: diff.isTruncated,
       rawSnippet: diff.rawSnippet,
+      ...meta,
     };
   }
   return {
@@ -148,6 +152,7 @@ function compactDiffForStorage(diff: GitFileDiff): GitFileDiff {
     isBinary: diff.isBinary,
     isTruncated: diff.isTruncated,
     rawSnippet: "",
+    ...meta,
   };
 }
 

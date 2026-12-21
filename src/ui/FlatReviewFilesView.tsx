@@ -2,14 +2,17 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
+  GitDiffContextSource,
   GitDiffHunk,
   GitFileDiff,
   RepoFileChange,
   RepoSummary,
+  TreeFileDiff,
   WorkspaceGitSnapshot,
 } from "../bridge/types";
+import { computeDiffContextGap, type DiffContextGap } from "../git/diff-context";
 import { formatDisplayPath } from "../git/path-format";
-import { applyWordHighlightsToHtml, computeHunkWordDiffs } from "../git/word-diff";
+import { computeHunkWordDiffs } from "../git/word-diff";
 import { msg, useUiLanguage } from "../locale";
 import {
   attributeFileToTurns,
@@ -35,6 +38,8 @@ import {
   IconSearch,
   IconX,
 } from "./Icons";
+import { DiffContextBlock, useDiffContextExpansion, type GapExpansionState } from "./DiffContextBlock";
+import { UnifiedDiffRows } from "./DiffRows";
 import { FileTypeBadge } from "./FileTypeBadge";
 import {
   gitStatusFileNameClass,
@@ -59,6 +64,8 @@ export interface FlatReviewEntry {
   loadDiff?: () => Promise<GitFileDiff | null>;
   /** Cache key for `loadDiff`. */
   loadDiffKey?: string;
+  /** Optional fallback source for expanding unchanged lines in cached historical diffs. */
+  fallbackContextSource?: GitDiffContextSource | null;
 }
 
 function normalizePathForMatch(value: string): string {
@@ -171,19 +178,29 @@ export function flattenSnapshotFiles(snapshot: WorkspaceGitSnapshot | null): Fla
 const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   hunk,
   prevHunk,
+  hunkIdx,
   filePath,
   onJumpToLine,
   attributions,
   onJumpToTurn,
   hunkRead,
+  canExpand,
+  gapState,
+  onExpand,
+  onCollapse,
 }: {
   hunk: GitDiffHunk;
   prevHunk: GitDiffHunk | null;
+  hunkIdx: number;
   filePath: string;
   onJumpToLine?: (line: number) => void;
   attributions: TurnAttribution[];
   onJumpToTurn?: (attrib: TurnAttribution) => void;
   hunkRead: boolean;
+  canExpand: boolean;
+  gapState: GapExpansionState;
+  onExpand: (gap: DiffContextGap) => void;
+  onCollapse: (gapKey: string) => void;
 }) {
   useUiLanguage();
   const hlClassName = useMemo(
@@ -196,127 +213,38 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
   );
   const wordDiffs = useMemo(() => computeHunkWordDiffs(hunk.lines), [hunk.lines]);
 
-  const hiddenLines = useMemo(() => {
-    if (!prevHunk) return hunk.newStart > 1 ? hunk.newStart - 1 : 0;
-    const prevEnd = prevHunk.newStart + Math.max(0, prevHunk.newCount - 1);
-    return Math.max(0, hunk.newStart - prevEnd - 1);
-  }, [hunk.newStart, prevHunk]);
-
   const sectionLabel = hunk.sectionHeading.trim();
-  const showSeparator =
-    hiddenLines > 0 || Boolean(prevHunk) || Boolean(sectionLabel) || attributions.length > 0;
 
   return (
-    <div className={hunkRead ? "opacity-60 transition-opacity hover:opacity-95" : ""}>
-      {showSeparator && (
-        <div
-          className={`diff-separator flex min-h-[26px] items-center justify-between gap-2 px-3 py-1 text-ui-xs text-muted select-none ${
-            !prevHunk ? "border-t-0" : ""
-          }`}
-        >
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span className="shrink-0 tabular-nums text-muted">
-              {hiddenLines > 0
-                ? msg("已折叠 {count} 行未改动代码", { count: hiddenLines })
-                : msg("第 {line} 行起", { line: hunk.newStart })}
-            </span>
-            {sectionLabel && (
-              <span className="min-w-0 truncate font-mono text-code-sm text-subtle">
-                {sectionLabel}
-              </span>
-            )}
-          </div>
-          {attributions.length > 0 && (
-            <span className="inline-flex shrink-0 items-center gap-1">
-              {attributions.slice(0, 2).map((attrib) => (
-                <button
-                  key={attrib.turnKey}
-                  type="button"
-                  onClick={() => onJumpToTurn?.(attrib)}
-                  title={
-                    attrib.promptPreview
-                      ? msg("第 {turn} 轮：{preview}（点击跳回对话）", {
-                          turn: attrib.turnIndex + 1,
-                          preview: attrib.promptPreview,
-                        })
-                      : msg("跳回第 {turn} 轮", { turn: attrib.turnIndex + 1 })
-                  }
-                  className="inline-flex h-5 items-center rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-blue-soft hover:text-blue"
-                >
-                  {msg("第 {turn} 轮快照", { turn: attrib.turnIndex + 1 })}
-                </button>
-              ))}
-            </span>
-          )}
-        </div>
-      )}
+    <div>
+      <DiffContextBlock
+        hunk={hunk}
+        prevHunk={prevHunk}
+        hunkIdx={hunkIdx}
+        filePath={filePath}
+        sectionLabel={sectionLabel}
+        attributions={attributions}
+        onJumpToTurn={onJumpToTurn}
+        mode="unified"
+        gutterMode="single"
+        wrap={false}
+        onJumpToLine={onJumpToLine}
+        canExpand={canExpand}
+        gapState={gapState}
+        onExpand={onExpand}
+        onCollapse={onCollapse}
+      />
 
-      <div className={`${hlClassName} overflow-x-auto bg-code-block font-mono text-code leading-[1.6]`}>
-        <div className="w-max min-w-full">
-          {hunk.lines.map((line, index) => {
-            const rawHtml = highlighted?.[index] ?? null;
-            const isAdd = line.type === "add";
-            const isDel = line.type === "del";
-            const rowTint = isAdd ? "diff-row-add" : isDel ? "diff-row-del" : "";
-            const barClass = isAdd ? "diff-bar-add" : isDel ? "diff-bar-del" : "";
-            const sign = isAdd ? "+" : isDel ? "−" : " ";
-            const signColor = isAdd ? "text-ok" : isDel ? "text-danger" : "text-subtle";
-            const lineNum = line.newLine ?? line.oldLine ?? null;
-            const ranges = wordDiffs[index];
-            const html =
-              ranges && ranges.length > 0
-                ? applyWordHighlightsToHtml(
-                    rawHtml,
-                    line.text,
-                    ranges,
-                    isAdd ? "diff-word-add" : "diff-word-del",
-                  )
-                : rawHtml;
-
-            return (
-              <div key={index} className={`flex min-h-[1.6em] min-w-full items-stretch ${rowTint}`}>
-                <div className="sticky left-0 z-[1] shrink-0 bg-code-block">
-                  <div className={`flex h-full items-stretch ${rowTint}`}>
-                    <span
-                      aria-hidden="true"
-                      className={`w-[2.5px] shrink-0 self-stretch ${barClass}`}
-                    />
-                    <button
-                      type="button"
-                      disabled={!onJumpToLine || lineNum === null}
-                      onClick={() => {
-                        if (onJumpToLine && lineNum !== null) onJumpToLine(lineNum);
-                      }}
-                      title={
-                        onJumpToLine && lineNum !== null
-                          ? msg("跳转到第 {line} 行", { line: lineNum })
-                          : undefined
-                      }
-                      className={`w-10 shrink-0 select-none px-1.5 text-right font-mono text-code-sm tabular-nums text-subtle disabled:opacity-100 ${
-                        onJumpToLine && lineNum !== null ? "hover:text-blue" : ""
-                      }`}
-                    >
-                      {lineNum ?? ""}
-                    </button>
-                    <span className={`w-4 shrink-0 select-none text-center ${signColor}`}>
-                      {sign}
-                    </span>
-                  </div>
-                </div>
-                {html !== null ? (
-                  <span
-                    className="flex-1 select-text whitespace-pre pr-4 pl-1 text-ink"
-                    dangerouslySetInnerHTML={{ __html: html.length > 0 ? html : "\u200B" }}
-                  />
-                ) : (
-                  <span className="flex-1 select-text whitespace-pre pr-4 pl-1 text-ink">
-                    {line.text.length > 0 ? line.text : "\u200B"}
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </div>
+      <div className={hunkRead ? "opacity-60 transition-opacity hover:opacity-95" : ""}>
+        <UnifiedDiffRows
+          lines={hunk.lines}
+          highlighted={highlighted}
+          wordDiffs={wordDiffs}
+          wrap={false}
+          gutterMode="single"
+          hlClassName={hlClassName}
+          onJumpToLine={onJumpToLine}
+        />
       </div>
     </div>
   );
@@ -329,7 +257,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   scrollRootRef,
   onJumpToLine,
   sessionKey,
-  readOnlySnapshot,
+  readOnlySnapshot = false,
   onJumpToTurn,
 }: {
   cwd: string;
@@ -365,6 +293,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     let cancelled = false;
     setLoading(true);
     setError(null);
+    setDiff(null);
 
     const loader = loadDiffRef.current;
     const promise: Promise<GitFileDiff | null> = loader
@@ -414,6 +343,18 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     () => (diff ? computeDiffFingerprint(diff) : null),
     [diff],
   );
+  const contextSessionKey = `${cwd}::${entry.key}::${entry.file.staged}::${entry.file.worktreeHash ?? ""}::${entry.loadDiffKey ?? ""}::${refreshVersion}::${(diff as TreeFileDiff | null)?.baseTree ?? ""}::${diff?.oldBlobOid ?? ""}`;
+  const diffContext = useDiffContextExpansion({
+    cwd,
+    repoRelPath: entry.repo.relPath,
+    filePath: entry.file.path,
+    diffData: diff,
+    sessionKey: contextSessionKey,
+    readOnlySnapshot,
+    isUntracked: entry.file.status === "untracked",
+    fileOldPath: entry.file.oldPath,
+    fallbackSource: entry.fallbackContextSource,
+  });
   const fileReadStatus = useMemo(
     () =>
       getFileReadStatus(readEntry, {
@@ -517,6 +458,8 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     <div className="border-t border-line bg-code-block">
       {diff.hunks.map((hunk, idx) => {
         const fp = hunkFingerprints[idx] ?? `flat-hunk-${idx}`;
+        const prevHunk = idx > 0 ? diff.hunks[idx - 1] : null;
+        const gap = computeDiffContextGap(hunk, prevHunk, idx);
         const hunkRead =
           fileReadStatus !== "read" &&
           isHunkRead(readEntry, fp, {
@@ -532,12 +475,17 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
           <FlatDiffHunkBlock
             key={`${hunk.oldStart}:${hunk.newStart}:${idx}`}
             hunk={hunk}
-            prevHunk={idx > 0 ? diff.hunks[idx - 1] : null}
+            prevHunk={prevHunk}
+            hunkIdx={idx}
             filePath={entry.file.path}
             onJumpToLine={onJumpToLine}
             attributions={attributions}
             onJumpToTurn={onJumpToTurn}
             hunkRead={hunkRead}
+            canExpand={diffContext.canExpand}
+            gapState={diffContext.getGapState(gap?.key ?? "")}
+            onExpand={diffContext.expandGap}
+            onCollapse={diffContext.collapseGap}
           />
         );
       })}

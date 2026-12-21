@@ -19,6 +19,8 @@ import type {
   GitBranchInfo,
   GitCommitResult,
   GitCreatePlan,
+  GitDiffContextLines,
+  GitDiffContextSource,
   GitDiffHunk,
   GitFileDiff,
   GitFileStatus,
@@ -3435,6 +3437,55 @@ export function createMockBridge(scenario: string): Bridge {
         isBinary: false,
         isTruncated: false,
         rawSnippet: entry.rawSnippet,
+        oldPath: entry.oldPath,
+      };
+    },
+    gitDiffContextLines: async (
+      _cwd: string,
+      repoRelPath: string,
+      filePath: string,
+      source: GitDiffContextSource,
+      startLine: number,
+      endLine: number,
+    ): Promise<GitDiffContextLines> => {
+      const targetPath = source.oldPath || filePath;
+      if (source.kind === "tree") {
+        const content = mockTrees.get(source.baseTree)?.get(targetPath);
+        if (content === undefined) {
+          throw new Error("未找到对应版本的原文件内容");
+        }
+        const allLines = content.replace(/\r\n?/g, "\n").split("\n");
+        const safeStart = Math.max(1, startLine);
+        const safeEnd = Math.min(allLines.length, endLine);
+        return {
+          lines: safeStart <= safeEnd ? allLines.slice(safeStart - 1, safeEnd) : [],
+          startLine: safeStart,
+          endLine: safeEnd,
+          totalLines: allLines.length,
+        };
+      }
+      const key = joinMockPath(repoRelPath, targetPath);
+      const cached = mockWorktreeFiles.get(key);
+      if (cached !== undefined) {
+        const allLines = cached.replace(/\r\n?/g, "\n").split("\n");
+        const safeStart = Math.max(1, startLine);
+        const safeEnd = Math.min(allLines.length, endLine);
+        return {
+          lines: safeStart <= safeEnd ? allLines.slice(safeStart - 1, safeEnd) : [],
+          startLine: safeStart,
+          endLine: safeEnd,
+          totalLines: allLines.length,
+        };
+      }
+      const lines: string[] = [];
+      for (let line = startLine; line <= endLine; line += 1) {
+        lines.push(`  // ${targetPath} line ${line}`);
+      }
+      return {
+        lines,
+        startLine,
+        endLine,
+        totalLines: Math.max(endLine, 120),
       };
     },
     gitFileAction: async (
@@ -3849,9 +3900,9 @@ ${">>>>>>> incoming"}
     },
     reviewTreeFileDiff: async (_cwd, repoRelPath, baseTree, targetTree, filePath, oldPath) => {
       const target = targetTree ?? captureMockTree(repoRelPath).tree ?? "empty";
-      const before = mockTrees.get(baseTree)?.get(filePath) ?? null;
+      const before = mockTrees.get(baseTree)?.get(oldPath ?? filePath) ?? null;
       const after = mockTrees.get(target)?.get(filePath) ?? null;
-      return buildMockTreeFileDiff(repoRelPath, target, filePath, oldPath ?? null, before, after);
+      return buildMockTreeFileDiff(repoRelPath, baseTree, target, filePath, oldPath ?? null, before, after);
     },
     reviewRestoreTree: async (
       _cwd,
@@ -3930,9 +3981,10 @@ function removeMockRepoEntry(_workspaceRelPath: string): void {
 
 function buildMockTreeFileDiff(
   repoRelPath: string,
+  baseTree: string,
   targetTree: string,
   filePath: string,
-  _oldPath: string | null,
+  oldPath: string | null,
   before: string | null,
   after: string | null,
 ): TreeFileDiff {
@@ -3960,8 +4012,10 @@ function buildMockTreeFileDiff(
     isBinary: false,
     isTruncated: false,
     rawSnippet: "",
+    baseTree,
     targetTree,
     status: before === null ? "added" : after === null ? "deleted" : "modified",
+    oldPath,
   };
 }
 

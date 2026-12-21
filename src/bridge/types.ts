@@ -619,6 +619,21 @@ export interface GitFileDiff {
   isBinary: boolean;
   isTruncated: boolean;
   rawSnippet: string;
+  /** Full pre-image blob OID parsed from `git diff --full-index`, used to reject stale context reads. */
+  oldBlobOid?: string | null;
+  /** Pre-image repo-relative path (differs from `filePath` for renames). */
+  oldPath?: string | null;
+}
+
+export type GitDiffContextSource =
+  | { kind: "workspace"; staged: boolean; oldPath?: string | null }
+  | { kind: "tree"; baseTree: string; oldPath?: string | null };
+
+export interface GitDiffContextLines {
+  lines: string[];
+  startLine: number;
+  endLine: number;
+  totalLines: number;
 }
 
 export interface GitActionResult {
@@ -732,6 +747,7 @@ export interface TreeDiffFiles {
 }
 
 export interface TreeFileDiff extends GitFileDiff {
+  baseTree?: string;
   targetTree: string;
   status: TreeDiffStatus;
 }
@@ -965,6 +981,15 @@ export interface Bridge {
   gitWorkspaceSnapshot(cwd: string, maxDepth?: number): Promise<WorkspaceGitSnapshot>;
   gitCommitContext(cwd: string, repoRelPath: string): Promise<GitCommitContext>;
   gitFileDiff(cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext?: boolean): Promise<GitFileDiff>;
+  gitDiffContextLines(
+    cwd: string,
+    repoRelPath: string,
+    filePath: string,
+    source: GitDiffContextSource,
+    startLine: number,
+    endLine: number,
+    expectedOldBlobOid?: string | null,
+  ): Promise<GitDiffContextLines>;
   gitFileAction(
     cwd: string,
     repoRelPath: string,

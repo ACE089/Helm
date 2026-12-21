@@ -15,6 +15,8 @@ import type {
   GitCommitResult,
   GitCreatePlan,
   GitCommitContext,
+  GitDiffContextLines,
+  GitDiffContextSource,
   GitFileDiff,
   GitMergePlan,
   GitMergePreview,
@@ -283,6 +285,24 @@ export function createTauriBridge(): Bridge {
     gitCommitContext: (cwd, repoRelPath) => invoke<GitCommitContext>("git_commit_context", { cwd, repoRelPath }),
     gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext = false) =>
       invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked, commitContext }),
+    gitDiffContextLines: (
+      cwd: string,
+      repoRelPath: string,
+      filePath: string,
+      source: GitDiffContextSource,
+      startLine: number,
+      endLine: number,
+      expectedOldBlobOid?: string | null,
+    ) =>
+      invoke<GitDiffContextLines>("git_diff_context_lines", {
+        cwd,
+        repoRelPath,
+        filePath,
+        source,
+        startLine,
+        endLine,
+        expectedOldBlobOid: expectedOldBlobOid ?? null,
+      }),
     gitFileAction: (
       cwd: string,
       repoRelPath: string,

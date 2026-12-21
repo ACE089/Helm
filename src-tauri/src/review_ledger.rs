@@ -10,8 +10,9 @@ use tokio::task::JoinSet;
 
 use crate::git_ops::{
     contains_nul_prefix, discover_repositories, join_workspace_rel_path, non_empty_error,
-    parse_unified_diff, resolve_file_inside_repo, resolve_repo_path, take_snippet, to_posix_path,
-    validate_clean_rel_path, GitDiffHunk, GitError, GitOutput, GIT_OP_TIMEOUT, MAX_DIFF_BYTES,
+    parse_diff_old_blob_meta, parse_unified_diff, resolve_file_inside_repo, resolve_repo_path,
+    take_snippet, to_posix_path, validate_clean_rel_path, validate_tree_oid_ref,
+    DiffOldBlobMeta, GitDiffHunk, GitError, GitOutput, GIT_OP_TIMEOUT, MAX_DIFF_BYTES,
 };
 
 const CAPTURE_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -74,8 +75,13 @@ pub struct TreeFileDiff {
     pub is_binary: bool,
     pub is_truncated: bool,
     pub raw_snippet: String,
+    pub base_tree: String,
     pub target_tree: String,
     pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_blob_oid: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub old_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -166,14 +172,7 @@ async fn run_git_env(
 }
 
 fn validate_tree_oid(raw: &str) -> Result<&str, GitError> {
-    let trimmed = raw.trim();
-    if trimmed.len() < 7
-        || trimmed.len() > 64
-        || !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return Err(GitError::bad_request(format!("无效的树对象 ID: {raw}")));
-    }
-    Ok(trimmed)
+    validate_tree_oid_ref(raw)
 }
 
 fn clean_posix_rel_path(raw: &str) -> Result<String, GitError> {
@@ -792,8 +791,11 @@ pub async fn diff_tree_file(
             is_binary: false,
             is_truncated: false,
             raw_snippet: String::new(),
+            base_tree: base_oid,
             target_tree: target_oid,
             status: "modified".to_string(),
+            old_blob_oid: None,
+            old_path: clean_old_path,
         });
     }
 
@@ -882,6 +884,7 @@ pub async fn diff_tree_file(
         "diff-tree",
         "-p",
         "-M",
+        "--full-index",
         "--no-ext-diff",
         "--no-textconv",
         "--no-color",
@@ -907,6 +910,11 @@ pub async fn diff_tree_file(
     let bounded_raw = String::from_utf8_lossy(bounded_bytes).into_owned();
     let parsed = parse_unified_diff(&bounded_raw);
     let is_binary = has_nul || parsed.is_binary;
+    let meta = if is_binary {
+        DiffOldBlobMeta::default()
+    } else {
+        parse_diff_old_blob_meta(&bounded_raw)
+    };
 
     Ok(TreeFileDiff {
         repo_rel_path: repo_rel_path.to_string(),
@@ -924,8 +932,11 @@ pub async fn diff_tree_file(
         } else {
             take_snippet(&bounded_raw)
         },
+        base_tree: base_oid,
         target_tree: target_oid,
         status: status.to_string(),
+        old_blob_oid: meta.old_blob_oid,
+        old_path: meta.old_path.or(clean_old_path),
     })
 }
 
@@ -1487,8 +1498,11 @@ mod tests {
             is_binary: false,
             is_truncated: false,
             raw_snippet: String::new(),
+            base_tree: "aaaaaaa".into(),
             target_tree: "bbbbbbb".into(),
             status: "modified".into(),
+            old_blob_oid: None,
+            old_path: None,
         };
         let fd_json = serde_json::to_value(&file_diff).unwrap();
         assert_eq!(fd_json["repoRelPath"], ".");
