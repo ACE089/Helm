@@ -122,11 +122,21 @@ describe("pickDefaultBase", () => {
     expect(pickDefaultBase(repos)).toBe("refs/remotes/origin/dev");
   });
 
-  it("falls back to first remote then first local then null", () => {
-    const repos = [repo({ remoteBranches: ["refs/remotes/origin/x"], localBranches: ["refs/heads/y"] })];
-    expect(pickDefaultBase(repos)).toBe("refs/remotes/origin/x");
-    const localOnly = [repo({ remoteBranches: [], localBranches: ["refs/heads/y"] })];
-    expect(pickDefaultBase(localOnly)).toBe("refs/heads/y");
+  it("prefers common remote over arbitrary first when no remembered/defaultBase, then falls back", () => {
+    expect(
+      pickDefaultBase([
+        repo({
+          remoteBranches: ["refs/remotes/origin/aaa", "refs/remotes/origin/dev", "refs/remotes/origin/main"],
+          localBranches: ["refs/heads/y"],
+        }),
+      ]),
+    ).toBe("refs/remotes/origin/main");
+    expect(
+      pickDefaultBase([repo({ remoteBranches: ["refs/remotes/origin/x"], localBranches: ["refs/heads/y"] })]),
+    ).toBe("refs/remotes/origin/x");
+    expect(pickDefaultBase([repo({ remoteBranches: [], localBranches: ["refs/heads/y"] })])).toBe(
+      "refs/heads/y",
+    );
     expect(pickDefaultBase([])).toBeNull();
   });
 });

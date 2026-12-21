@@ -244,6 +244,8 @@ pub struct PermissionRequest {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all_fields = "camelCase")]
 pub enum SessionEvent {
+    #[serde(rename = "acp_preview")]
+    AcpPreview { session_id: String, messages: Vec<crate::antigravity_subagents::PreviewMessage> },
     #[serde(rename = "external_subagent")]
     ExternalSubagent { update: Value },
     #[serde(rename = "acp_ready")]

@@ -44,7 +44,6 @@ import {
   IconFork,
   IconGitBranch,
   HarnessIcon,
-  IconHarnessClaude,
   IconLayers,
   IconList,
   IconMoreHorizontal,
@@ -55,7 +54,6 @@ import {
   IconSidebar,
   IconSliders,
   IconTrash,
-  IconUndo,
   IconX,
 } from "./Icons";
 import { useNow } from "./use-now";
@@ -66,6 +64,7 @@ import { startListReorderDrag } from "./list-drag";
 import { isImeComposing } from "./ime";
 import { maxSidebarWidth } from "./sidebar-width";
 import { HarnessUpdateCard } from "./HarnessUpdateCard";
+import { AppUpdateCard } from "./AppUpdateCard";
 import { SidebarQuota } from "./SidebarQuota";
 import {
   collectProjectGroupEntries,
@@ -270,40 +269,6 @@ function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
       <span className="spinner !h-[9px] !w-[9px] !border-blue !border-t-transparent" aria-hidden="true" />
       <span>{summary.count}</span>
     </span>
-  );
-}
-
-function CustomProviderCompactRow() {
-  const provider = useApp((state) => state.provider);
-  const { openProvider } = useApp.getState();
-  const active = provider?.activeProfileId
-    ? provider.profiles.find((p) => p.id === provider.activeProfileId)
-    : null;
-  if (!active) return null;
-  const label = msg("模型来源 · {name}", { name: active.name });
-  return (
-    <div className="group/prov flex items-center gap-1">
-      <button
-        type="button"
-        onClick={() => openProvider()}
-        title={label}
-        className="sidebar-caption flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[7px] pl-2 pr-1.5 text-left text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
-      >
-        <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-          <IconHarnessClaude size={13} />
-        </span>
-        <span className="min-w-0 truncate">{label}</span>
-      </button>
-      <button
-        type="button"
-        onClick={() => openProvider("restore")}
-        title={msg("恢复官方登录")}
-        aria-label={msg("恢复官方登录")}
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted opacity-0 transition-all hover:bg-hover hover:text-ink focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 group-hover/prov:opacity-100"
-      >
-        <IconUndo size={13} />
-      </button>
-    </div>
   );
 }
 
@@ -630,6 +595,7 @@ export function Sidebar() {
 
   useEffect(() => {
     const onResize = () => setWindowWidth(window.innerWidth);
+    onResize();
     window.addEventListener("resize", onResize);
     return () => window.removeEventListener("resize", onResize);
   }, []);
@@ -956,8 +922,6 @@ export function Sidebar() {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [deleteConfirm, deleting]);
-
-  if (workspace.sidebarCollapsed) return null;
 
   const handleArchiveProject = (projectName: string, projectEntries: Entry[]) => {
     const { idleKeys, busyCount } = planProjectArchive(projectEntries, useApp.getState().tabs);
@@ -2338,8 +2302,8 @@ export function Sidebar() {
 
       {/* Bottom footer */}
       <div className="flex flex-col gap-0.5 border-t border-line px-2 py-2">
+        <AppUpdateCard />
         <HarnessUpdateCard />
-        <CustomProviderCompactRow />
         <SidebarQuota />
         <div className="flex items-center gap-1">
           <button

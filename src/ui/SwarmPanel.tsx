@@ -495,10 +495,10 @@ export function SwarmPanel({
     tab.chat.status === "starting" ||
     members.some((member) => member.status === "running" || member.status === "waiting");
 
-  useEffect(() => {
+  if (boardSnapshot.sessionId !== sessionId) {
     setBoardSnapshot({ sessionId, board: null });
     setActiveTab("members");
-  }, [sessionId]);
+  }
 
   useEffect(() => {
     let cancelled = false;

@@ -127,6 +127,8 @@
   "点击直接发送，或在空输入框按 Tab 填入编辑": ["Click to send now, or press Tab in an empty input to edit","クリックですぐに送信、または空の入力欄で Tab を押して編集","클릭하여 바로 보내거나 빈 입력란에서 Tab을 눌러 편집"],
   "由官方安全分类器自动评估并放行常规操作": ["Automatically evaluates and allows routine actions using the official safety classifier","公式の安全分類器で通常の操作を自動評価・許可します","공식 안전 분류기로 일반 작업을 자동 평가하고 허용"],
   "移除图片": ["Remove image","画像を削除","이미지 제거"],
+  "移除引用": ["Remove quote","引用を削除","인용 제거"],
+  "复制引用内容": ["Copy quoted text","引用テキストをコピー","인용 텍스트 복사"],
   "移除附件": ["Remove attachment","添付ファイルを削除","첨부 파일 제거"],
   "立即发送": ["Send now","今すぐ送信","즉시 보내기"],
   "立即发送到当前会话（将在工具边界或本轮结束后生效）": ["Send to the current session now (takes effect at the next tool boundary or after this turn)","現在のセッションに今すぐ送信（ツール境界またはこのターン終了後に反映）","현재 세션에 즉시 보내기(도구 경계 또는 이번 턴 종료 후 반영)"],

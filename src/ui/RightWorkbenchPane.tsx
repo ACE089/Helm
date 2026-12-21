@@ -1,5 +1,5 @@
 import { hasCapability } from "../harness";
-import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
@@ -161,6 +161,7 @@ export function RightWorkbenchPane({
   const activeTab =
     tabs.find((item) => item.id === rightPanel?.activeId) ?? tabs[0] ?? null;
   const fullscreenMainActive = Boolean(fullscreen && rightPanel?.fullscreenMainActive);
+  const showingMainChat = Boolean(fullscreenMainActive && mainChatSlot);
   const firstPrompt = tab.chat.items.find((item) => item.kind === "user");
   const sessionKey = tab.chat.sessionId ?? tab.id;
   const alias = sessionAliases[sessionKey];
@@ -438,35 +439,13 @@ export function RightWorkbenchPane({
       </div>
 
       {/* Body */}
-      {fullscreen && fullscreenMainActive && mainChatSlot ? (
+      {showingMainChat ? (
         mainChatSlot
-      ) : activeTab?.kind === "review" ? (
-        <ReviewPane
-          tab={tab}
-          fullscreen={fullscreen}
-          onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
-        />
-      ) : activeTab?.kind === "subagents" ? (
-        tab.harness === "antigravity" ? (
-          <SwarmPanel
-            tab={tab}
-            selectedSubagentId={activeTab.subagentId ?? null}
-            onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
-          />
-        ) : (
-          <SubagentsPane
-            tab={tab}
-            selectedSubagentId={activeTab.subagentId ?? null}
-            onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
-          />
-        )
-      ) : activeTab?.kind === "tasks" ? (
-        <BackgroundTasksPane tab={tab} taskId={activeTab.shellTask?.id} threadId={activeTab.shellTask?.threadId} />
       ) : activeTab?.kind === "terminal" ? (
         <Suspense fallback={null}>
           <TerminalPane mainId={tab.id} tabId={activeTab.id} cwd={tab.cwd} />
         </Suspense>
-      ) : activeTab?.kind === "files" ? null : activeTab?.kind === "launcher" ? (
+      ) : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
           allowSideChat={hasCapability(tab.harness, "chat.side")}
@@ -479,32 +458,91 @@ export function RightWorkbenchPane({
             if (!autoFullscreen) toggleRightPanelFullscreen(tab.id);
           }}
         />
-      ) : (
+      ) : !activeTab ? (
         <SideChatView
           tab={tab}
-          threadId={activeTab?.threadId}
+          threadId={undefined}
           fullscreen={fullscreen}
           autoFullscreen={autoFullscreen}
         />
-      )}
-      {tabs.filter((rt) => rt.kind === "files").map((rt) => {
-        const visible = !fullscreenMainActive && activeTab?.id === rt.id;
-        return (
-          <div
-            key={rt.id}
-            hidden={!visible}
-            className={visible ? "flex min-h-0 flex-1 flex-col" : "hidden"}
-          >
-            <FilesPane
-              tab={tab}
-              workbenchTabId={rt.id}
-              fileRevealRequest={rt.fileRevealRequest}
-              active={visible}
-              fullscreen={fullscreen}
-              onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
-            />
-          </div>
-        );
+      ) : null}
+      {tabs.map((rt) => {
+        const visible = !showingMainChat && activeTab?.id === rt.id;
+        const instanceKey = `${tab.id}:${rt.id}`;
+        const mode = visible ? "visible" : "hidden";
+
+        switch (rt.kind) {
+          case "review":
+            return (
+              <Activity key={instanceKey} mode={mode}>
+                <ReviewPane
+                  tab={tab}
+                  fullscreen={fullscreen}
+                  onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+                />
+              </Activity>
+            );
+          case "subagents":
+            return (
+              <Activity key={instanceKey} mode={mode}>
+                {tab.harness === "antigravity" ? (
+                  <SwarmPanel
+                    tab={tab}
+                    selectedSubagentId={rt.subagentId ?? null}
+                    onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
+                  />
+                ) : (
+                  <SubagentsPane
+                    tab={tab}
+                    selectedSubagentId={rt.subagentId ?? null}
+                    onSelectSubagent={(id) => selectSubagentInWorkbench(tab.id, id)}
+                  />
+                )}
+              </Activity>
+            );
+          case "tasks":
+            return (
+              <Activity key={instanceKey} mode={mode}>
+                <BackgroundTasksPane
+                  tab={tab}
+                  taskId={rt.shellTask?.id}
+                  threadId={rt.shellTask?.threadId}
+                />
+              </Activity>
+            );
+          case "side_chat":
+            return (
+              <Activity key={instanceKey} mode={mode}>
+                <SideChatView
+                  tab={tab}
+                  threadId={rt.threadId}
+                  fullscreen={fullscreen}
+                  autoFullscreen={autoFullscreen}
+                />
+              </Activity>
+            );
+          case "files":
+            return (
+              <div
+                key={instanceKey}
+                hidden={!visible}
+                className={visible ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+              >
+                <FilesPane
+                  tab={tab}
+                  workbenchTabId={rt.id}
+                  fileRevealRequest={rt.fileRevealRequest}
+                  active={visible}
+                  fullscreen={fullscreen}
+                  onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+                />
+              </div>
+            );
+          case "terminal":
+          case "launcher":
+          default:
+            return null;
+        }
       })}
       </div>
     </aside>

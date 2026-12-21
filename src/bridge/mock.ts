@@ -17,6 +17,10 @@ import type {
   FileMeta,
   GitActionResult,
   GitBranchInfo,
+  GitCommitDetail,
+  GitCommitFileStat,
+  GitCommitLogPage,
+  GitCommitRef,
   GitCommitResult,
   GitCreatePlan,
   GitDiffContextLines,
@@ -28,8 +32,10 @@ import type {
   GitMergePreview,
   GitPushPreview,
   GitPushTarget,
+  GitResetMode,
   GitSyncResult,
   GuardStatus,
+  HarnessAuthChangedPayload,
   HarnessChangelog,
   HarnessUpdateCheck,
   HarnessUpdateResult,
@@ -925,6 +931,20 @@ interface MockGitEntry {
   rawSnippet: string;
 }
 
+interface MockGitCommit {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  body: string;
+  authorName: string;
+  authoredAtMs: number;
+  parents: string[];
+  refs: GitCommitRef[];
+  pushed: boolean;
+  files: GitCommitFileStat[];
+  restorableEntries?: MockGitEntry[];
+}
+
 interface MockGitRepo {
   mergeHead?: string;
   relPath: string;
@@ -935,15 +955,77 @@ interface MockGitRepo {
   ahead: number;
   behind: number;
   entries: MockGitEntry[];
+  commits: MockGitCommit[];
   remotes: string[];
   localBranches: string[];
   remoteBranches: string[];
   occupied: string[];
 }
 
+function makeMockHash(seed: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    h ^= seed.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const part = (n: number) => ((Math.imul(h ^ n, 2654435761) >>> 0).toString(16)).padStart(8, "0");
+  return `${part(1)}${part(2)}${part(3)}${part(4)}${part(5)}`.slice(0, 40);
+}
+
+function mockEntryToFileStat(entry: MockGitEntry): GitCommitFileStat {
+  const status: GitCommitFileStat["status"] =
+    entry.status === "untracked" || entry.status === "added"
+      ? "added"
+      : entry.status === "deleted"
+        ? "deleted"
+        : entry.status === "renamed"
+          ? "renamed"
+          : entry.status === "copied"
+            ? "copied"
+            : "modified";
+  return {
+    path: entry.path,
+    oldPath: entry.oldPath,
+    status,
+    additions: entry.additions,
+    deletions: entry.deletions,
+  };
+}
+
+function mockFileStatToEntry(stat: GitCommitFileStat, staged: boolean): MockGitEntry {
+  const status: GitFileStatus =
+    stat.status === "added" ? "added" : stat.status;
+  return {
+    path: stat.path,
+    oldPath: stat.oldPath,
+    status,
+    staged,
+    additions: stat.additions ?? 0,
+    deletions: stat.deletions ?? 0,
+    hunks: [],
+    rawSnippet: "",
+  };
+}
+
 function createInitialMockRepos(): MockGitRepo[] {
   const previousReservation = "  const reservation = await inventoryClient.reserve(req.items, { customerId: req.customerId, warehouseId: req.warehouseId, shippingAddress: req.shippingAddress, billingAddress: req.billingAddress, currency: req.currency, priority: req.priority, source: req.source });";
   const nextReservation = "  const reservation = await inventoryClient.reserve(req.items, { customerId: req.customerId, warehouseId: req.warehouseId, shippingAddress: req.shippingAddress, billingAddress: req.billingAddress, currency: req.currency, priority: req.priority, source: req.source, idempotencyKey: idemKey });";
+  const now = Date.now();
+  const min = 60_000;
+  const hour = 60 * min;
+  const day = 24 * hour;
+
+  const ocHash1 = "a7f3c91b2d4e5f6a7b8c9d0e1f2a3b4c5d6e7f81";
+  const ocHash2 = "b6e2d80a1c3f4e5d6c7b8a9f0e1d2c3b4a5f6e72";
+  const ocHash3 = "c5d1e79f0b2a3c4d5e6f7a8b9c0d1e2f3a4b5c63";
+  const ocHash4 = "d4c0f68e9a1b2c3d4e5f60718293a4b5c6d7e894";
+  const ocHash4b = "e3b9a57d8c0f1e2d3c4b5a69788796a5b4c3d285";
+  const ocHash5 = "f2a8b46c7d9e0f1a2b3c4d5e6f708192a3b4c576";
+
+  const pgHash1 = "19f8e7d6c5b4a39281706f5e4d3c2b1a09f8e7d1";
+  const pgHash2 = "28e7d6c5b4a39281706f5e4d3c2b1a09f8e7d6c2";
+  const pgHash3 = "37d6c5b4a39281706f5e4d3c2b1a09f8e7d6c5b3";
+
   return [
     {
       relPath: "order-core",
@@ -953,6 +1035,84 @@ function createInitialMockRepos(): MockGitRepo[] {
       upstream: "origin/feat/order-validation",
       ahead: 1,
       behind: 0,
+      commits: [
+        {
+          hash: ocHash1,
+          shortHash: ocHash1.slice(0, 7),
+          subject: "feat(order): add idempotency guard for inventory reserve",
+          body: "Ensure duplicate checkout requests share the same reservation key and emit structured audit logs.",
+          authorName: "Alex",
+          authoredAtMs: now - 12 * min,
+          parents: [ocHash2],
+          refs: [{ name: "feat/order-validation", kind: "local" }],
+          pushed: false,
+          files: [
+            { path: "order-service/src/order/idempotency.ts", oldPath: null, status: "added", additions: 64, deletions: 0 },
+            { path: "order-service/src/order/placement.ts", oldPath: null, status: "modified", additions: 18, deletions: 6 },
+            { path: "order-service/tests/idempotency.test.ts", oldPath: null, status: "added", additions: 42, deletions: 0 },
+          ],
+        },
+        {
+          hash: ocHash2,
+          shortHash: ocHash2.slice(0, 7),
+          subject: "refactor(order): split currency rules from validator",
+          body: "Keep validation helpers focused and reuse the ISO currency table across checkout endpoints.",
+          authorName: "Alex",
+          authoredAtMs: now - 2 * hour,
+          parents: [ocHash3],
+          refs: [],
+          pushed: false,
+          files: [
+            { path: "order-service/src/order/currency-rules.ts", oldPath: "order-service/src/order/currencies.ts", status: "renamed", additions: 14, deletions: 8 },
+            { path: "order-service/src/order/types.ts", oldPath: null, status: "modified", additions: 9, deletions: 3 },
+          ],
+        },
+        {
+          hash: ocHash3,
+          shortHash: ocHash3.slice(0, 7),
+          subject: "fix(order): handle empty warehouse priority list",
+          body: "",
+          authorName: "Sam",
+          authoredAtMs: now - 1 * day,
+          parents: [ocHash4, ocHash4b],
+          refs: [{ name: "origin/feat/order-validation", kind: "remote" }],
+          pushed: true,
+          files: [
+            { path: "order-service/src/order/routing.ts", oldPath: null, status: "modified", additions: 27, deletions: 11 },
+            { path: "order-service/src/order/legacy-fallback.ts", oldPath: null, status: "deleted", additions: 0, deletions: 38 },
+          ],
+        },
+        {
+          hash: ocHash4,
+          shortHash: ocHash4.slice(0, 7),
+          subject: "feat(ledger): emit retry metadata on transient failures",
+          body: "Propagate attempt count and backoff delay so dashboards can spot flaky downstream calls.",
+          authorName: "Jordan",
+          authoredAtMs: now - 3 * day,
+          parents: [ocHash5],
+          refs: [{ name: "v1.4.0", kind: "tag" }],
+          pushed: true,
+          files: [
+            { path: "order-service/src/ledger/client.ts", oldPath: null, status: "modified", additions: 31, deletions: 5 },
+          ],
+        },
+        {
+          hash: ocHash5,
+          shortHash: ocHash5.slice(0, 7),
+          subject: "chore: initialize order-core workspace",
+          body: "Initial service layout, build configuration, and baseline test runner setup.",
+          authorName: "Taylor",
+          authoredAtMs: now - 12 * day,
+          parents: [],
+          refs: [{ name: "origin/main", kind: "remote" }],
+          pushed: true,
+          files: [
+            { path: "package.json", oldPath: null, status: "added", additions: 48, deletions: 0 },
+            { path: "tsconfig.json", oldPath: null, status: "added", additions: 22, deletions: 0 },
+            { path: "order-service/src/index.ts", oldPath: null, status: "added", additions: 16, deletions: 0 },
+          ],
+        },
+      ],
       entries: [
         {
           path: "order-service/src/order/validator.ts",
@@ -1098,6 +1258,56 @@ function createInitialMockRepos(): MockGitRepo[] {
       upstream: "origin/main",
       ahead: 0,
       behind: 1,
+      commits: [
+        {
+          hash: pgHash1,
+          shortHash: pgHash1.slice(0, 7),
+          subject: "fix(refund): surface upstream error code in response",
+          body: "Preserve structured error codes so callers can distinguish retryable timeouts from invalid charges.",
+          authorName: "Sam",
+          authoredAtMs: now - 5 * hour,
+          parents: [pgHash2],
+          refs: [
+            { name: "main", kind: "local" },
+            { name: "origin/main", kind: "remote" },
+          ],
+          pushed: true,
+          files: [
+            { path: "gateway-adapter/internal/refund/errors.go", oldPath: null, status: "modified", additions: 19, deletions: 4 },
+            { path: "gateway-adapter/internal/refund/client_test.go", oldPath: null, status: "modified", additions: 28, deletions: 3 },
+          ],
+        },
+        {
+          hash: pgHash2,
+          shortHash: pgHash2.slice(0, 7),
+          subject: "feat(config): support per-provider circuit breaker limits",
+          body: "",
+          authorName: "Jordan",
+          authoredAtMs: now - 4 * day,
+          parents: [pgHash3],
+          refs: [{ name: "v0.9.2", kind: "tag" }],
+          pushed: true,
+          files: [
+            { path: "gateway-adapter/config/application-prod.yml", oldPath: null, status: "modified", additions: 12, deletions: 2 },
+            { path: "gateway-adapter/internal/breaker/policy.go", oldPath: null, status: "added", additions: 54, deletions: 0 },
+          ],
+        },
+        {
+          hash: pgHash3,
+          shortHash: pgHash3.slice(0, 7),
+          subject: "chore: bootstrap payment-gateway adapter",
+          body: "",
+          authorName: "Alex",
+          authoredAtMs: now - 16 * day,
+          parents: [],
+          refs: [],
+          pushed: true,
+          files: [
+            { path: "gateway-adapter/go.mod", oldPath: null, status: "added", additions: 15, deletions: 0 },
+            { path: "gateway-adapter/cmd/server/main.go", oldPath: null, status: "added", additions: 39, deletions: 0 },
+          ],
+        },
+      ],
       entries: [
         {
           path: "gateway-adapter/internal/refund/client.go",
@@ -1242,6 +1452,7 @@ export function createMockBridge(scenario: string): Bridge {
     return next;
   };
   let mockControlSeq = 0;
+  let appUpdated = false;
   let sessions: SessionSummary[] = sampleSessions.map((item) => ({ ...item }));
   let acpSessions = [
     { sessionId: "agy-demo-1", cwd: "/Users/demo/app", title: "项目探索", updatedAt: new Date(Date.now() - 120_000).toISOString() as string | null },
@@ -1297,6 +1508,7 @@ export function createMockBridge(scenario: string): Bridge {
         const unstaged = repo.entries.filter((e) => !e.staged).map(toChange);
         const additions = repo.entries.reduce((sum, e) => sum + e.additions, 0);
         const deletions = repo.entries.reduce((sum, e) => sum + e.deletions, 0);
+        const unpushedCommits = repo.commits.filter((c) => !c.pushed).length;
         return {
           relPath: repo.relPath,
           mergeHead: repo.mergeHead,
@@ -1307,6 +1519,8 @@ export function createMockBridge(scenario: string): Bridge {
           upstream: repo.upstream,
           ahead: repo.ahead,
           behind: repo.behind,
+          unpushedCommits,
+          hasHead: repo.commits.length > 0,
           staged,
           unstaged,
           totalChanged: staged.length + unstaged.length,
@@ -2488,6 +2702,12 @@ export function createMockBridge(scenario: string): Bridge {
       acpRuns.set(args.tabId, state);
       state.ready = (async () => {
         if (args.resumeSessionId && !args.resumeWithoutReplay) {
+          if (args.harness === "antigravity" && sessionId === "agy-demo-1") {
+            emit(args.tabId, { kind: "acp_preview", sessionId, messages: [
+              { role: "user", text: "请概述这个项目" },
+              { role: "assistant", text: "这是一个示例项目，可以继续提问。" },
+            ] });
+          }
           for (const update of acpHistories.get(sessionId) ?? []) acpUpdate(args.tabId, structuredClone(update));
         }
         await delay(300);
@@ -2884,7 +3104,7 @@ export function createMockBridge(scenario: string): Bridge {
       : [],
     usageHistory: async () => ({ rows: scenario === "usage-empty" ? [] : demoUsage(Date.now(), ["claude", "codex", "antigravity", "pi"], 7), partial: false }),
     usagePricingCatalog: async () => ({ asOf: "2026-12-16", checkedAtMs: Date.now(), fromCache: true, refreshed: false, models: {} }),
-    harnessUsage: async harness => harness === "claude" ? (await delay(600), guardEnabled ? { groups: [{ name: "Claude 订阅额度", description: null, buckets: [
+    harnessUsage: async (harness, _force) => harness === "claude" ? (await delay(600), guardEnabled ? { groups: [{ name: "Claude 订阅额度", description: null, buckets: [
       { id: "five_hour", name: "5 小时额度", window: "5h", remainingFraction: 0.67, resetTime: new Date(Date.now() + 4 * 3_600_000).toISOString() },
       { id: "seven_day", name: "每周额度", window: "weekly", remainingFraction: 0.25, resetTime: new Date(Date.now() + 4 * 86_400_000).toISOString() },
     ] }] } : Promise.reject({ code: "usage_unavailable", message: "未接入 ClaudeGuard，不查询 Claude 额度" })) : harness === "codex" ? { groups: [{ name: "Codex", description: null, buckets: [
@@ -2899,6 +3119,15 @@ export function createMockBridge(scenario: string): Bridge {
         { id: "3p-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: "1970-01-01T00:00:00Z" },
       ] },
     ] }),
+    checkAppUpdate: async () => scenario === "app-update" ? { version: "0.2.0", installed: appUpdated } : null,
+    installAppUpdate: async (_, progress) => {
+      for (const percent of [12, 38, 65, 95]) {
+        await delay(250);
+        progress(percent);
+      }
+      appUpdated = true;
+    },
+    restartAfterUpdate: async () => {},
     harnessCheckUpdates: async (harnesses): Promise<HarnessUpdateCheck[]> => {
       await delay(80);
       const currentScenario = activeScenario();
@@ -3005,6 +3234,8 @@ export function createMockBridge(scenario: string): Bridge {
         message: null,
       };
     },
+    checkHarnessAuth: async () => false,
+    onHarnessAuthChanged: async (_handler: (payload: HarnessAuthChangedPayload) => void) => () => {},
     onHarnessUpdateProgress: async () => () => {},
     harnessChangelog: async (harness, targetVersion): Promise<HarnessChangelog> => {
       await delay(180);
@@ -3559,19 +3790,44 @@ export function createMockBridge(scenario: string): Bridge {
         throw { code: "bad_request", message: "分支已变化，请刷新后重试" };
       }
 
+      const prependCommit = (subject: string, committedEntries: MockGitEntry[]) => {
+        const prevHead = repo.commits[0]?.hash ?? null;
+        const hash = makeMockHash(`${repo.relPath}:${Date.now()}:${Math.random()}:${subject}`);
+        const lines = subject.split("\n");
+        const title = lines[0]?.trim() || subject;
+        const body = lines.slice(1).join("\n").trim();
+        for (const c of repo.commits) {
+          c.refs = c.refs.filter((r) => !(r.kind === "local" && r.name === repo.branch));
+        }
+        repo.commits.unshift({
+          hash,
+          shortHash: hash.slice(0, 7),
+          subject: title,
+          body,
+          authorName: "Alex",
+          authoredAtMs: Date.now(),
+          parents: prevHead ? [prevHead] : [],
+          refs: [{ name: repo.branch, kind: "local" }],
+          pushed: false,
+          files: committedEntries.map(mockEntryToFileStat),
+          restorableEntries: committedEntries.map((e) => structuredClone(e)),
+        });
+        return hash;
+      };
+
       if (files !== undefined) {
         const selected = new Set(files.map((f) => f.trim()).filter(Boolean));
         if (selected.size === 0) {
           return { ok: false, commitHash: null, message: "请先勾选至少一个要提交的文件" };
         }
-        const beforeCount = repo.entries.length;
-        repo.entries = repo.entries.filter((e) => !selected.has(e.path));
-        if (repo.entries.length === beforeCount) {
+        const committedEntries = repo.entries.filter((e) => selected.has(e.path));
+        if (committedEntries.length === 0) {
           return { ok: false, commitHash: null, message: "没有匹配的可提交文件" };
         }
+        repo.entries = repo.entries.filter((e) => !selected.has(e.path));
         repo.ahead += 1;
-        const hash = Math.random().toString(16).slice(2, 9).padEnd(7, "0");
-        return { ok: true, commitHash: hash, message: `[${repo.branch} ${hash}] ${trimmed}` };
+        const hash = prependCommit(trimmed, committedEntries);
+        return { ok: true, commitHash: hash, message: `[${repo.branch} ${hash.slice(0, 7)}] ${trimmed}` };
       }
 
       let stagedCount = repo.entries.filter((e) => e.staged).length;
@@ -3585,10 +3841,11 @@ export function createMockBridge(scenario: string): Bridge {
       if (stagedCount === 0) {
         return { ok: false, commitHash: null, message: "没有可提交的已暂存改动" };
       }
+      const committedEntries = repo.entries.filter((e) => e.staged);
       repo.entries = repo.entries.filter((e) => !e.staged);
       repo.ahead += 1;
-      const hash = Math.random().toString(16).slice(2, 9).padEnd(7, "0");
-      return { ok: true, commitHash: hash, message: `[${repo.branch} ${hash}] ${trimmed}` };
+      const hash = prependCommit(trimmed, committedEntries);
+      return { ok: true, commitHash: hash, message: `[${repo.branch} ${hash.slice(0, 7)}] ${trimmed}` };
     },
     gitIndexStamps: async () => [],
     gitMerge: async (cwd, rel, request) => {
@@ -3657,7 +3914,8 @@ ${">>>>>>> incoming"}
           output: pulled > 0 ? "拉取成功 · 3 个文件变更，+42 −7" : "已是最新",
         };
       }
-      const pushed = repo.ahead;
+      const pushed = repo.commits.filter((c) => !c.pushed).length || repo.ahead;
+      for (const c of repo.commits) c.pushed = true;
       repo.ahead = 0;
       if (!repo.upstream) repo.upstream = `origin/${repo.branch}`;
       return {
@@ -3811,13 +4069,181 @@ ${">>>>>>> incoming"}
       const ref = `${target.remote}/${target.target}`;
       if (!repo.remoteBranches.includes(ref)) repo.remoteBranches.push(ref);
       if (target.track) repo.upstream = ref;
-      const pushed = repo.ahead;
+      const pushed = repo.commits.filter((c) => !c.pushed).length || repo.ahead;
+      for (const c of repo.commits) c.pushed = true;
       repo.ahead = 0;
       repo.behind = 0;
       return {
         ok: true,
         output: pushed > 0 ? `To ${ref}\n   ${target.branch} -> ${target.target}` : "Everything up-to-date",
       };
+    },
+    gitCommitLog: async (
+      cwd: string,
+      repoRelPath: string,
+      limit = 50,
+      skip = 0,
+    ): Promise<GitCommitLogPage> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) throw { code: "bad_request", message: "无法读取提交历史" };
+      const safeSkip = Math.max(0, skip);
+      const safeLimit = Math.max(1, limit);
+      const slice = repo.commits.slice(safeSkip, safeSkip + safeLimit);
+      const head = repo.commits[0]?.hash ?? null;
+      return {
+        head,
+        branch: repo.branch,
+        detached: repo.detached,
+        upstream: repo.upstream,
+        unpushedCommits: repo.commits.filter((c) => !c.pushed).length,
+        commits: slice.map((c, idx) => ({
+          hash: c.hash,
+          shortHash: c.shortHash,
+          subject: c.subject,
+          body: c.body,
+          authorName: c.authorName,
+          authoredAtMs: c.authoredAtMs,
+          parents: [...c.parents],
+          refs: c.refs.map((r) => ({ ...r })),
+          pushed: c.pushed,
+          isHead: safeSkip === 0 && idx === 0,
+        })),
+        hasMore: safeSkip + slice.length < repo.commits.length,
+        hasUncommittedChanges: repo.entries.length > 0,
+        operationInProgress: Boolean(repo.mergeHead),
+      };
+    },
+    gitCommitDetail: async (
+      cwd: string,
+      repoRelPath: string,
+      hash: string,
+    ): Promise<GitCommitDetail> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      const commit = repo?.commits.find((c) => c.hash === hash || c.shortHash === hash);
+      if (!commit) throw { code: "not_found", message: "无法读取提交详情" };
+      return {
+        hash: commit.hash,
+        shortHash: commit.shortHash,
+        subject: commit.subject,
+        body: commit.body,
+        authorName: commit.authorName,
+        authoredAtMs: commit.authoredAtMs,
+        parents: [...commit.parents],
+        files: commit.files.map((f) => ({ ...f })),
+        totalAdditions: commit.files.reduce((sum, f) => sum + (f.additions ?? 0), 0),
+        totalDeletions: commit.files.reduce((sum, f) => sum + (f.deletions ?? 0), 0),
+        truncated: false,
+      };
+    },
+    gitResetCommit: async (
+      cwd: string,
+      repoRelPath: string,
+      targetHash: string,
+      mode: GitResetMode,
+      expectedHead: string,
+      expectedBranch?: string | null,
+    ): Promise<GitActionResult> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) return { ok: false, message: "回退失败：未找到仓库" };
+      const currentHead = repo.commits[0]?.hash ?? null;
+      const branchMismatch =
+        expectedBranch === null
+          ? !repo.detached
+          : Boolean(expectedBranch && (repo.detached || repo.branch !== expectedBranch));
+      if (currentHead !== expectedHead || branchMismatch) {
+        return { ok: false, message: "分支或提交状态已变化，请刷新后重试" };
+      }
+      const targetIndex = repo.commits.findIndex((c) => c.hash === targetHash);
+      if (targetIndex < 0) return { ok: false, message: "目标提交不在当前分支历史中" };
+      if (targetIndex === 0) return { ok: false, message: "当前已位于该提交，无需回退" };
+
+      const removed = repo.commits.splice(0, targetIndex);
+      const target = repo.commits[0];
+      if (target) {
+        for (const c of repo.commits) {
+          c.refs = c.refs.filter((r) => !(r.kind === "local" && r.name === repo.branch));
+        }
+        target.refs.unshift({ name: repo.branch, kind: "local" });
+      }
+      if (mode === "hard") {
+        repo.entries = [];
+      } else {
+        const staged = mode === "soft";
+        const seen = new Set(repo.entries.map((e) => e.path));
+        for (const commit of removed) {
+          const restored = commit.restorableEntries
+            ? commit.restorableEntries.map((e) => ({ ...structuredClone(e), staged }))
+            : commit.files.map((stat) => mockFileStatToEntry(stat, staged));
+          for (const entry of restored) {
+            if (!seen.has(entry.path)) {
+              seen.add(entry.path);
+              repo.entries.push(entry);
+            }
+          }
+        }
+      }
+      repo.ahead = Math.max(0, repo.ahead - removed.length);
+      const shortHash = target?.shortHash ?? targetHash.slice(0, 7);
+      const message =
+        mode === "soft"
+          ? `已回退 ${removed.length} 个提交至 ${shortHash}（保留在暂存区）`
+          : mode === "hard"
+            ? `已回退 ${removed.length} 个提交至 ${shortHash}（已丢弃改动）`
+            : `已回退 ${removed.length} 个提交至 ${shortHash}（保留改动到工作区）`;
+      return { ok: true, message };
+    },
+    gitRevertCommit: async (
+      cwd: string,
+      repoRelPath: string,
+      targetHash: string,
+      expectedHead: string,
+      expectedBranch?: string | null,
+    ): Promise<GitCommitResult> => {
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+      const repo = repos.find((r) => r.relPath === repoRelPath);
+      if (!repo) return { ok: false, commitHash: null, message: "反向提交失败：未找到仓库" };
+      const currentHead = repo.commits[0]?.hash ?? null;
+      const branchMismatch =
+        expectedBranch === null
+          ? !repo.detached
+          : Boolean(expectedBranch && (repo.detached || repo.branch !== expectedBranch));
+      if (currentHead !== expectedHead || branchMismatch) {
+        return { ok: false, commitHash: null, message: "分支或提交状态已变化，请刷新后重试" };
+      }
+      const target = repo.commits.find((c) => c.hash === targetHash);
+      if (!target) return { ok: false, commitHash: null, message: "目标提交不在当前分支历史中" };
+      if (target.parents.length === 0) return { ok: false, commitHash: null, message: "首次提交不支持反向提交" };
+      if (target.parents.length > 1) {
+        return { ok: false, commitHash: null, message: "合并提交暂不支持反向提交，请使用回退或在终端处理" };
+      }
+      const hash = makeMockHash(`revert:${target.hash}:${Date.now()}`);
+      const shortHash = hash.slice(0, 7);
+      for (const c of repo.commits) {
+        c.refs = c.refs.filter((r) => !(r.kind === "local" && r.name === repo.branch));
+      }
+      const revertedFiles: GitCommitFileStat[] = target.files.map((f) => ({
+        ...f,
+        status: f.status === "added" ? "deleted" : f.status === "deleted" ? "added" : f.status,
+        additions: f.deletions,
+        deletions: f.additions,
+      }));
+      repo.commits.unshift({
+        hash,
+        shortHash,
+        subject: `Revert "${target.subject}"`,
+        body: `This reverts commit ${target.hash}.`,
+        authorName: "Alex",
+        authoredAtMs: Date.now(),
+        parents: currentHead ? [currentHead] : [],
+        refs: [{ name: repo.branch, kind: "local" }],
+        pushed: false,
+        files: revertedFiles,
+      });
+      repo.ahead += 1;
+      return { ok: true, commitHash: hash, message: `已生成反向提交 (${shortHash})` };
     },
     gitChangedCount: async (cwd: string): Promise<number> => {
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");

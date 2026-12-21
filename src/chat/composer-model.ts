@@ -23,6 +23,11 @@ export type DraftSegment =
       label: string;
       path?: string;
       kind: AttachmentKind;
+    }
+  | {
+      type: "quote";
+      id: string;
+      text: string;
     };
 
 export function attachmentDisplayLabel(item: AttachmentItem): string {
@@ -95,14 +100,224 @@ export function matchesAttachmentQuery(attachment: AttachmentItem, rawQuery: str
   return false;
 }
 
+export function normalizeQuotedText(raw: string): string {
+  const lines = raw.replace(/\r\n?/g, "\n").split("\n");
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim() === "") start += 1;
+  while (end > start && lines[end - 1].trim() === "") end -= 1;
+  if (start >= end) return "";
+  if (end - start === 1) {
+    return lines[start].trim();
+  }
+  const sliced = lines.slice(start, end);
+  sliced[sliced.length - 1] = sliced[sliced.length - 1].trimEnd();
+  return sliced.join("\n");
+}
+
+export function inlineQuotePreview(text: string): string {
+  return text.replace(/\s+/g, " ").trim();
+}
+
+export function formatQuoteMarkdown(text: string): string {
+  const normalized = normalizeQuotedText(text);
+  if (!normalized) return "";
+  return normalized
+    .split("\n")
+    .map((line) => (line.length > 0 ? `> ${line}` : ">"))
+    .join("\n");
+}
+
+function joinSerializedSegments(
+  segments: readonly DraftSegment[],
+  formatMention: (segment: Extract<DraftSegment, { type: "mention" }>) => string,
+): string {
+  let out = "";
+  let prevWasQuote = false;
+
+  for (const segment of segments) {
+    if (segment.type === "quote") {
+      const quoted = formatQuoteMarkdown(segment.text);
+      if (!quoted) continue;
+      const trimmedOut = out.replace(/[ \t\n]+$/, "");
+      out = trimmedOut ? `${trimmedOut}\n\n${quoted}` : quoted;
+      prevWasQuote = true;
+      continue;
+    }
+
+    const chunk = segment.type === "text" ? segment.text : formatMention(segment);
+    if (!chunk) continue;
+
+    if (prevWasQuote) {
+      if (segment.type === "text" && chunk.trim() === "") {
+        continue;
+      }
+      const cleaned = segment.type === "text" ? chunk.replace(/^[ \t\n]+/, "") : chunk;
+      if (!cleaned) continue;
+      out = `${out}\n\n${cleaned}`;
+      prevWasQuote = false;
+    } else {
+      out += chunk;
+    }
+  }
+
+  return out;
+}
+
 export function textToSegments(text: string): DraftSegment[] {
   return text ? [{ type: "text", text }] : [];
 }
 
+/**
+ * Parse top-level Markdown blockquote blocks (`> ...`) back into `quote` + `text`
+ * segments for rendering reloaded history messages and optimistic prompts.
+ */
+export function parseMarkdownQuotesToSegments(text: string): DraftSegment[] {
+  if (!text) return [];
+  const normalized = text.replace(/\r\n?/g, "\n");
+  const lines = normalized.split("\n");
+  const out: DraftSegment[] = [];
+  let textLines: string[] = [];
+  let quoteLines: string[] = [];
+  let quoteCount = 0;
+  let activeFence: string | null = null;
+
+  const flushText = (trimEndBlank: boolean) => {
+    if (textLines.length === 0) return;
+    let start = 0;
+    let end = textLines.length;
+    if (out.length > 0 && out[out.length - 1]?.type === "quote") {
+      while (start < end && textLines[start].trim() === "") start += 1;
+    }
+    if (trimEndBlank) {
+      while (end > start && textLines[end - 1].trim() === "") end -= 1;
+    }
+    if (start < end) {
+      const joined = textLines.slice(start, end).join("\n");
+      if (joined) out.push({ type: "text", text: joined });
+    }
+    textLines = [];
+  };
+
+  const flushQuote = () => {
+    if (quoteLines.length === 0) return;
+    const body = normalizeQuotedText(quoteLines.join("\n"));
+    quoteLines = [];
+    if (!body) return;
+    quoteCount += 1;
+    out.push({ type: "quote", id: `parsed-quote-${quoteCount}`, text: body });
+  };
+
+  for (const line of lines) {
+    if (quoteLines.length === 0) {
+      const fenceMatch = line.match(/^\s*(`{3,}|~{3,})/);
+      if (fenceMatch) {
+        const marker = fenceMatch[1];
+        if (!activeFence) {
+          activeFence = marker[0];
+        } else if (marker[0] === activeFence && line.trim().replace(new RegExp(`^\\${activeFence}+`), "") === "") {
+          activeFence = null;
+        }
+        textLines.push(line);
+        continue;
+      }
+    }
+
+    if (!activeFence) {
+      const quoteMatch = line.match(/^>(?: (.*)|$)/);
+      if (quoteMatch) {
+        if (quoteLines.length === 0) {
+          flushText(true);
+        }
+        quoteLines.push(quoteMatch[1] ?? "");
+        continue;
+      }
+    }
+
+    if (quoteLines.length > 0) {
+      flushQuote();
+    }
+    textLines.push(line);
+  }
+
+  flushQuote();
+  flushText(false);
+
+  if (quoteCount === 0) {
+    return textToSegments(text);
+  }
+  return out;
+}
+
 export function segmentsToPlainText(segments: DraftSegment[]): string {
-  return segments
-    .map((segment) => (segment.type === "text" ? segment.text : `@${segment.label}`))
-    .join("");
+  return joinSerializedSegments(segments, (segment) => `@${segment.label}`);
+}
+
+export function appendQuoteSegment(
+  segments: DraftSegment[],
+  rawText: string,
+  id: string,
+): DraftSegment[] {
+  const text = normalizeQuotedText(rawText);
+  if (!text) return segments;
+  const next: DraftSegment[] = segments.map((seg) => ({ ...seg }));
+  next.push({ type: "quote", id, text });
+  next.push({ type: "text", text: " " });
+  return next;
+}
+
+export function removeQuoteSegment(
+  segments: DraftSegment[],
+  quoteId: string,
+): DraftSegment[] {
+  let removedAny = false;
+  const out: DraftSegment[] = [];
+
+  const pushText = (text: string) => {
+    if (!text) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += text;
+    } else {
+      out.push({ type: "text", text });
+    }
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "quote" && seg.id === quoteId) {
+      removedAny = true;
+      continue;
+    }
+    const prevSeg = i > 0 ? segments[i - 1] : null;
+    if (
+      seg.type === "text" &&
+      prevSeg?.type === "quote" &&
+      prevSeg.id === quoteId &&
+      seg.text.startsWith(" ")
+    ) {
+      const prevOut = out[out.length - 1];
+      const nextSeg = segments[i + 1];
+      const atLeftBoundary =
+        out.length === 0 || (prevOut?.type === "text" && /\s$/.test(prevOut.text));
+      const atRightBoundary = seg.text === " " && !nextSeg;
+      pushText(atLeftBoundary || atRightBoundary ? seg.text.slice(1) : seg.text);
+      continue;
+    }
+    if (seg.type === "text") {
+      pushText(seg.text);
+    } else {
+      out.push(seg);
+    }
+  }
+
+  if (!removedAny) return segments;
+
+  const hasStructured = out.some((seg) => seg.type === "mention" || seg.type === "quote");
+  if (!hasStructured && segmentsToPlainText(out).trim() === "") {
+    return [];
+  }
+  return out;
 }
 
 /**
@@ -155,16 +370,16 @@ export function removeMentionSegments(
 
   if (!removedAny) return segments;
 
-  const hasMention = out.some((seg) => seg.type === "mention");
-  if (!hasMention && segmentsToPlainText(out).trim() === "") {
+  const hasStructured = out.some((seg) => seg.type === "mention" || seg.type === "quote");
+  if (!hasStructured && segmentsToPlainText(out).trim() === "") {
     return [];
   }
   return out;
 }
 
 /**
- * When all mentions have been deleted directly in the editor and the previous
- * draft held only mentions and whitespace (such as the auto-inserted trailing
+ * When all mentions/quotes have been deleted directly in the editor and the previous
+ * draft held only structured chips and whitespace (such as the auto-inserted trailing
  * space), collapse leftover whitespace to an empty draft so the placeholder reappears.
  */
 export function normalizeAfterEditorInput(
@@ -172,15 +387,19 @@ export function normalizeAfterEditorInput(
   nextSegments: DraftSegment[],
 ): DraftSegment[] {
   if (nextSegments.length === 0) return nextSegments;
-  const prevHadMention = prevSegments.some((seg) => seg.type === "mention");
+  const prevHadStructured = prevSegments.some(
+    (seg) => seg.type === "mention" || seg.type === "quote",
+  );
   const prevHadNonWhitespaceText = prevSegments.some(
     (seg) => seg.type === "text" && seg.text.trim() !== "",
   );
-  const nextHasMention = nextSegments.some((seg) => seg.type === "mention");
+  const nextHasStructured = nextSegments.some(
+    (seg) => seg.type === "mention" || seg.type === "quote",
+  );
   if (
-    prevHadMention &&
+    prevHadStructured &&
     !prevHadNonWhitespaceText &&
-    !nextHasMention &&
+    !nextHasStructured &&
     segmentsToPlainText(nextSegments).trim() === ""
   ) {
     return [];
@@ -237,21 +456,17 @@ export function serializeDraftForSend(
   }
 
   const mentionedIds = new Set<string>();
-  const promptParts: string[] = [];
-  const displayParts: string[] = [];
+  const bodyText = joinSerializedSegments(segments, (segment) => {
+    mentionedIds.add(segment.attachmentId);
+    const attachment = byId.get(segment.attachmentId);
+    return formatMentionForPrompt(segment, attachment, cwd);
+  }).trim();
 
-  for (const segment of segments) {
-    if (segment.type === "text") {
-      promptParts.push(segment.text);
-      displayParts.push(segment.text);
-    } else {
-      mentionedIds.add(segment.attachmentId);
-      const attachment = byId.get(segment.attachmentId);
-      promptParts.push(formatMentionForPrompt(segment, attachment, cwd));
-      const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
-      displayParts.push(`@${label}`);
-    }
-  }
+  const displayText = joinSerializedSegments(segments, (segment) => {
+    const attachment = byId.get(segment.attachmentId);
+    const label = attachment ? attachmentDisplayLabel(attachment) : segment.label;
+    return `@${label}`;
+  }).trim();
 
   const unreferencedNonImages: string[] = [];
   const images: ImagePayload[] = [];
@@ -275,10 +490,8 @@ export function serializeDraftForSend(
     }
   }
 
-  const bodyText = promptParts.join("").trim();
   const headerText = unreferencedNonImages.join(" ").trim();
   const text = headerText ? (bodyText ? `${headerText}\n\n${bodyText}` : headerText) : bodyText;
-  const displayText = displayParts.join("").trim();
 
   return { text, images, displayText };
 }

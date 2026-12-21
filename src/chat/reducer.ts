@@ -132,6 +132,7 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
   switch (event.kind) {
     case "external_subagent":
       return receiveExternal(state, event.update);
+    case "acp_preview":
     case "acp_ready":
     case "acp_update":
     case "acp_config":
@@ -193,7 +194,7 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
         status: "exited" as const,
         shellTasks: [],
         pending: [],
-        ...(state.acp ? { acp: { ...state.acp, optionalQuestions: [] } } : {}),
+        ...(state.acp ? { acp: { ...state.acp, replay: undefined, optionalQuestions: [] } } : {}),
         ...(state.subagents ? { subagents: settleRunningSubagents(state.subagents, "interrupted", now) } : {}),
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
@@ -234,7 +235,7 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
       if (event.status === "exited") return {
         ...state, status: event.status, shellTasks: [],
         ...(state.subagents ? { subagents: settleRunningSubagents(state.subagents, "interrupted", now) } : {}),
-        ...(state.acp ? { acp: { ...state.acp, optionalQuestions: [] } } : {}),
+        ...(state.acp ? { acp: { ...state.acp, replay: undefined, optionalQuestions: [] } } : {}),
       };
       return { ...state, status: event.status };
     case "local_denied": {

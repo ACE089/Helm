@@ -83,6 +83,8 @@ describe("ReviewVisuals helpers", () => {
       detached: false,
       ahead: 0,
       behind: 0,
+      unpushedCommits: 0,
+      hasHead: true,
       staged: [
         {
           path: "src/main/java/com/demo/SessionSearchFilter.java",

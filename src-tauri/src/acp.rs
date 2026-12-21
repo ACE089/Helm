@@ -112,6 +112,8 @@ impl Drop for UsageProbeGuard<'_> {
 }
 
 pub(crate) struct Shared {
+    harness_id: String,
+    auth_generation: u64,
     external: bool,
     plugin_plan: AtomicBool,
     plugin_usage: AtomicBool,
@@ -261,6 +263,16 @@ impl AcpManager {
         Self { tabs: Mutex::new(HashMap::new()), stopping: Mutex::new(HashMap::new()), sink }
     }
 
+    pub(crate) fn preview_antigravity(&self, root: PathBuf, tab_id: String, session_id: String) {
+        let sink = self.sink.clone();
+        tokio::task::spawn_blocking(move || {
+            let messages = crate::antigravity_subagents::history_preview(&root, &session_id);
+            if !messages.is_empty() {
+                sink(&tab_id, SessionEvent::AcpPreview { session_id, messages });
+            }
+        });
+    }
+
     pub async fn start(&self, args: AcpStartArgs, launch: &AcpLaunch) -> Result<(), SessionError> {
         self.start_with_router(args, launch, None).await
     }
@@ -268,12 +280,13 @@ impl AcpManager {
     pub(crate) async fn start_with_router(
         &self, args: AcpStartArgs, launch: &AcpLaunch, router: Option<Arc<RouterSession>>,
     ) -> Result<(), SessionError> {
-        self.start_with_subagent(args, launch, router, None).await
+        self.start_with_subagent(args, launch, router, None, None).await
     }
 
     pub(crate) async fn start_with_subagent(
         &self, mut args: AcpStartArgs, launch: &AcpLaunch, router: Option<Arc<RouterSession>>,
         history: Option<crate::external_subagent::History>,
+        auth: Option<(String, u64)>,
     ) -> Result<(), SessionError> {
         let external = external_plugin(launch);
         if external && (router.is_some() || args.dangerously_skip_permissions || router::reserved_tab(&args.tab_id)) {
@@ -310,8 +323,13 @@ impl AcpManager {
         let stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
         let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
         let stderr = child.stderr.take().ok_or_else(|| SessionError::Io("stderr unavailable".into()))?;
+        let (harness_id, auth_generation) = auth.unwrap_or_else(|| {
+            (if codex { "codex".to_string() } else { String::new() }, 0)
+        });
         let (ready, _) = watch::channel(ReadyState::Starting);
         let shared = Arc::new(Shared {
+            harness_id,
+            auth_generation,
             external,
             plugin_plan: AtomicBool::new(external && plugin_declares(launch, "chat.plan")),
             plugin_usage: AtomicBool::new(external && plugin_declares(launch, "chat.usage")),
@@ -356,6 +374,48 @@ impl AcpManager {
         self.live(tab_id)
             .ok()
             .filter(|shared| shared.session_id().is_ok())
+    }
+
+    pub(crate) fn tab_harness(&self, tab_id: &str) -> Option<String> {
+        let tabs = self.tabs.lock().unwrap();
+        let shared = tabs.get(tab_id)?;
+        if !shared.alive.load(Ordering::SeqCst) {
+            return None;
+        }
+        if !shared.harness_id.is_empty() {
+            return Some(shared.harness_id.clone());
+        }
+        if shared.codex.is_some() {
+            Some("codex".to_string())
+        } else if shared.is_antigravity.load(Ordering::SeqCst) {
+            Some("antigravity".to_string())
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn is_auth_stale(&self, tab_id: &str, current_generation: u64) -> bool {
+        self.tabs
+            .lock()
+            .unwrap()
+            .get(tab_id)
+            .is_some_and(|shared| {
+                shared.alive.load(Ordering::SeqCst)
+                    && !shared.stopped.load(Ordering::SeqCst)
+                    && shared.auth_generation < current_generation
+            })
+    }
+
+    pub(crate) fn has_live_antigravity(&self) -> bool {
+        self.tabs.lock().unwrap().values().any(|shared| {
+            !shared.external
+                && shared.codex.is_none()
+                && shared.router.is_none()
+                && shared.is_antigravity.load(Ordering::SeqCst)
+                && shared.alive.load(Ordering::SeqCst)
+                && !shared.stopped.load(Ordering::SeqCst)
+                && *shared.ready.borrow() == ReadyState::Ready
+        })
     }
 
     pub async fn prompt(&self, tab_id: &str, text: &str, images: &[ImageInput]) -> Result<(), SessionError> {
@@ -540,23 +600,40 @@ impl AcpManager {
         }
     }
 
-    /// Queries account quota through an already-idle Antigravity ACP session when
-    /// the CLI advertises `/usage`, avoiding a cold CLI spawn. Returns `None` to
-    /// signal fallback to the CLI JSON path.
     /// Reuses a running Codex process; `None` means the caller has to start one.
     pub async fn query_codex_usage(&self) -> Option<crate::harness::HarnessUsage> {
+        self.query_codex_usage_for_gen(None).await.map(|(usage, _)| usage)
+    }
+
+    /// Reuses a running Codex process matching `expected_gen` (if given), returning both the
+    /// parsed usage and an optional hashed account identifier from the server response.
+    pub(crate) async fn query_codex_usage_for_gen(
+        &self,
+        expected_gen: Option<u64>,
+    ) -> Option<(crate::harness::HarnessUsage, Option<String>)> {
         let shared = self.tabs.lock().unwrap().values().find(|shared| {
             shared.codex.is_some()
                 && shared.alive.load(Ordering::SeqCst)
                 && !shared.stopped.load(Ordering::SeqCst)
                 && *shared.ready.borrow() == ReadyState::Ready
+                && expected_gen.map_or(true, |gen| shared.auth_generation == gen)
         }).cloned()?;
         let request = shared.request("account/rateLimits/read", json!({}));
         let result = tokio::time::timeout(Duration::from_secs(8), request).await.ok()?.ok()?;
-        codex::parse_usage(&result).ok()
+        codex::parse_usage_with_account(&result).ok()
     }
 
+    /// Queries account quota through an already-idle Antigravity ACP session when
+    /// the CLI advertises `/usage`, avoiding a cold CLI spawn. Returns `None` to
+    /// signal fallback to the CLI JSON path.
     pub async fn query_antigravity_usage(&self) -> Option<Result<crate::harness::HarnessUsage, String>> {
+        self.query_antigravity_usage_for_gen(None).await
+    }
+
+    pub(crate) async fn query_antigravity_usage_for_gen(
+        &self,
+        expected_gen: Option<u64>,
+    ) -> Option<Result<crate::harness::HarnessUsage, String>> {
         let mut candidates: Vec<Arc<Shared>> = {
             let tabs = self.tabs.lock().unwrap();
             tabs.values().filter(|shared| {
@@ -569,6 +646,7 @@ impl AcpManager {
                     && !shared.stopped.load(Ordering::SeqCst)
                     && !shared.in_flight.load(Ordering::SeqCst)
                     && *shared.ready.borrow() == ReadyState::Ready
+                    && expected_gen.map_or(true, |gen| shared.auth_generation == gen)
             }).cloned().collect()
         };
         candidates.sort_by_key(|shared| shared.tab_id.starts_with("btw:"));
@@ -2312,5 +2390,59 @@ mod tests {
             }
         });
         assert!(!sanitize_plugin_inner_update(&mut nested_subagent, true, false));
+    }
+
+    #[tokio::test]
+    async fn stale_auth_generation_skips_live_usage_reuse_and_marks_tab_stale() {
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../scripts/mock-acp-agent.mjs");
+        let node = crate::harness::find_in_path("node", &std::env::var("PATH").unwrap_or_default())
+            .unwrap_or_else(|| PathBuf::from("node"));
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.insert("MOCK_ACP_ADVERTISE_USAGE".into(), "1".into());
+        let launch = AcpLaunch {
+            bin: node,
+            args: vec![script.to_string_lossy().into_owned()],
+            env,
+        };
+        let (send, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let manager = AcpManager::new(Arc::new(move |_, event| {
+            let _ = send.send(event);
+        }));
+        let cwd = std::env::temp_dir();
+        manager
+            .start_with_subagent(
+                AcpStartArgs {
+                    tab_id: "tab".into(),
+                    cwd,
+                    resume_session_id: None,
+                    resume_without_replay: false,
+                    dangerously_skip_permissions: false,
+                    initial_config: vec![],
+                },
+                &launch,
+                None,
+                None,
+                Some(("antigravity".into(), 2)),
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(SessionEvent::AcpUpdate { update }) = events.recv().await {
+                    if update["sessionUpdate"] == "available_commands_update" {
+                        break;
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(manager.tab_harness("tab").as_deref(), Some("antigravity"));
+        assert!(!manager.is_auth_stale("tab", 2));
+        assert!(manager.is_auth_stale("tab", 3));
+        assert!(manager.query_antigravity_usage_for_gen(Some(2)).await.is_some());
+        assert!(manager.query_antigravity_usage_for_gen(Some(3)).await.is_none());
+        assert!(manager.stop_and_wait("tab", Duration::from_secs(3)).await);
     }
 }

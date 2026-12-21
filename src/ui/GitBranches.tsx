@@ -5,9 +5,15 @@ import { useApp } from "../app-store";
 import { msg, useUiLanguage } from "../locale";
 import {
   createSelectedBranches,
+  defaultNewBranchBase,
   formatGitError,
+  isValidRemoteBranch,
+  orderedBaseRefs,
+  remoteShortName,
+  resolveUnifiedNewBranchBase,
   type BranchRowState,
 } from "../git/branch-actions";
+import { useImeGuard } from "./ime";
 import {
   AnchoredMenu,
   GitModal,
@@ -104,6 +110,7 @@ export function GitBranchMenu({
       });
     }
     for (const ref of info.remoteBranches) {
+      if (!isValidRemoteBranch(ref)) continue;
       out.push({ key: ref, label: displayRef(ref), group: msg("远程分支") });
     }
     return out;
@@ -264,6 +271,7 @@ interface RepoRow {
 }
 
 const HEAD = "HEAD";
+const AUTO = "__auto__";
 const INHERIT = "__inherit__";
 
 export interface GitCreateBranchDialogProps {
@@ -301,12 +309,14 @@ export function GitCreateBranchDialog({
       baseRef: null,
     })),
   );
-  const [unifiedBase, setUnifiedBase] = useState<string>(HEAD);
+  const [unifiedBase, setUnifiedBase] = useState<string | null>(null);
   const [infos, setInfos] = useState<Record<string, GitBranchInfo>>({});
   const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
   const [picker, setPicker] = useState<{ relPath: string | null; anchor: DOMRect } | null>(null);
   const reportSeq = useRef(0);
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const branchNameIme = useImeGuard();
 
   // Bounded parallel info loads (chunks of 4); runs once for the frozen repo list.
   useEffect(() => {
@@ -347,20 +357,71 @@ export function GitCreateBranchDialog({
 
   const clearStaleErrors = () =>
     setRows((prev) =>
-      prev.map((row) =>
-        row.state === "error" ? { ...row, state: undefined, message: undefined } : row,
-      ),
+      prev.some((row) => row.state === "error")
+        ? prev.map((row) =>
+            row.state === "error" ? { ...row, state: undefined, message: undefined } : row,
+          )
+        : prev,
     );
 
-  const effectiveBase = (row: RepoRow) => row.baseRef ?? unifiedBase;
+  const defaultBases = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const [relPath, info] of Object.entries(infos)) {
+      map[relPath] = defaultNewBranchBase(info);
+    }
+    return map;
+  }, [infos]);
 
+  const effectiveBase = useCallback(
+    (row: RepoRow): string => {
+      if (row.baseRef !== null) return row.baseRef;
+      if (unifiedBase !== null) return unifiedBase;
+      return defaultBases[row.relPath] ?? HEAD;
+    },
+    [defaultBases, unifiedBase],
+  );
+
+  const activeRows = useMemo(
+    () => rows.filter((r) => r.checked && r.state !== "done"),
+    [rows],
+  );
+
+  const firstRelPath = rows[0]?.relPath;
+  const singleDefaultBase = !multi && firstRelPath ? defaultBases[firstRelPath] : undefined;
+  const singleLoadError =
+    !multi && firstRelPath ? loadErrors[firstRelPath] ?? (infos[firstRelPath]?.error || null) : null;
+  const effectiveUnifiedBase = useMemo<string | null>(() => {
+    if (unifiedBase !== null) return unifiedBase;
+    if (!multi) {
+      if (singleDefaultBase) return singleDefaultBase;
+      if (singleLoadError) return HEAD;
+      return null;
+    }
+    const targetRows = activeRows.length > 0 ? activeRows : rows;
+    return resolveUnifiedNewBranchBase(
+      infos,
+      targetRows.map((r) => r.relPath),
+    );
+  }, [unifiedBase, multi, singleDefaultBase, singleLoadError, infos, activeRows, rows]);
+
+  const allInfos = useMemo(() => Object.values(infos), [infos]);
+  const priorityInfos = useMemo(
+    () =>
+      activeRows
+        .map((r) => infos[r.relPath])
+        .filter((info): info is GitBranchInfo => Boolean(info)),
+    [activeRows, infos],
+  );
+
+  const firstCurrentBranch = rows[0]?.currentBranch;
   const allRefs = useMemo(
-    () => [
-      ...new Set(
-        Object.values(infos).flatMap((i) => [...i.localBranches, ...i.remoteBranches]),
+    () =>
+      orderedBaseRefs(
+        allInfos,
+        !multi ? firstCurrentBranch : undefined,
+        priorityInfos.length > 0 ? priorityInfos : undefined,
       ),
-    ],
-    [infos],
+    [allInfos, multi, firstCurrentBranch, priorityInfos],
   );
 
   const visibleRows = useMemo(() => {
@@ -466,48 +527,72 @@ export function GitCreateBranchDialog({
 
   // --- Pickers --------------------------------------------------------------
 
-  const baseLabel = (ref: string, ownBranch?: string) => {
+  const unifiedBaseLabel = (ref: string | null) => {
+    if (ref === null) {
+      if (!multi) return msg("正在读取分支…");
+      const allPending =
+        activeRows.length > 0 &&
+        activeRows.every((r) => !infos[r.relPath] && !loadErrors[r.relPath]);
+      return allPending ? msg("正在读取分支…") : msg("各仓库默认基线");
+    }
     if (ref === HEAD) {
       return multi
         ? msg("各仓库当前分支")
-        : ownBranch
-          ? msg("当前分支 · {branch}", { branch: ownBranch })
+        : rows[0]?.currentBranch
+          ? msg("当前分支 · {branch}", { branch: rows[0].currentBranch })
           : msg("当前分支");
     }
     return displayRef(ref);
   };
 
+  const rowBaseLabel = (ref: string, ownBranch: string) =>
+    ref === HEAD ? msg("当前分支 · {branch}", { branch: ownBranch }) : displayRef(ref);
+
   const unifiedOptions = useMemo<RefOption[]>(() => {
-    const out: RefOption[] = [
-      {
-        key: HEAD,
-        label: multi
-          ? msg("各仓库当前分支")
-          : msg("当前分支 · {branch}", { branch: rows[0]?.currentBranch ?? "…" }),
+    const out: RefOption[] = [];
+    if (multi) {
+      out.push({
+        key: AUTO,
+        label: msg("各仓库默认基线"),
         group: msg("默认"),
-        tick: unifiedBase === HEAD,
-      },
-    ];
+        tick: unifiedBase === null,
+      });
+    }
+    out.push({
+      key: HEAD,
+      label: multi
+        ? msg("各仓库当前分支")
+        : msg("当前分支 · {branch}", { branch: firstCurrentBranch ?? "…" }),
+      group: msg("默认"),
+      tick: multi ? unifiedBase === HEAD : effectiveUnifiedBase === HEAD,
+    });
     for (const ref of allRefs) {
       out.push({
         key: ref,
         label: displayRef(ref),
-        group: ref.startsWith("refs/heads/")
-          ? msg("本地分支")
-          : msg("远程分支"),
-        tick: unifiedBase === ref,
+        group: ref.startsWith("refs/remotes/") ? msg("远程分支") : msg("本地分支"),
+        tick: multi ? unifiedBase === ref : effectiveUnifiedBase === ref,
       });
     }
     return out;
-  }, [allRefs, multi, rows, unifiedBase, uiLanguage]);
+  }, [allRefs, multi, firstCurrentBranch, unifiedBase, effectiveUnifiedBase, uiLanguage]);
 
   const rowOptions = useCallback(
     (row: RepoRow): RefOption[] => {
       const info = infos[row.relPath];
+      const defaultBase = defaultBases[row.relPath];
+      const inheritedLabel =
+        unifiedBase !== null
+          ? rowBaseLabel(unifiedBase, row.currentBranch)
+          : defaultBase
+            ? rowBaseLabel(defaultBase, row.currentBranch)
+            : loadErrors[row.relPath]
+              ? rowBaseLabel(HEAD, row.currentBranch)
+              : msg("正在读取分支…");
       const out: RefOption[] = [
         {
           key: INHERIT,
-          label: msg("跟随统一基线（{base}）", { base: baseLabel(unifiedBase, row.currentBranch) }),
+          label: msg("跟随统一基线（{base}）", { base: inheritedLabel }),
           group: msg("默认"),
           tick: row.baseRef === null,
         },
@@ -518,15 +603,19 @@ export function GitCreateBranchDialog({
           tick: row.baseRef === HEAD,
         },
       ];
-      for (const ref of info?.localBranches ?? []) {
-        out.push({ key: ref, label: displayRef(ref), group: msg("本地分支"), tick: row.baseRef === ref });
-      }
-      for (const ref of info?.remoteBranches ?? []) {
-        out.push({ key: ref, label: displayRef(ref), group: msg("远程分支"), tick: row.baseRef === ref });
+      if (info) {
+        for (const ref of orderedBaseRefs([info], row.currentBranch)) {
+          out.push({
+            key: ref,
+            label: displayRef(ref),
+            group: ref.startsWith("refs/remotes/") ? msg("远程分支") : msg("本地分支"),
+            tick: row.baseRef === ref,
+          });
+        }
       }
       return out;
     },
-    [infos, unifiedBase, uiLanguage],
+    [infos, defaultBases, loadErrors, unifiedBase, uiLanguage],
   );
 
   const pickerRowData =
@@ -608,6 +697,7 @@ export function GitCreateBranchDialog({
           {msg("分支名")}
         </label>
         <input
+          ref={nameInputRef}
           id="git-new-branch-name"
           data-autofocus
           className="git-field git-field-mono"
@@ -618,8 +708,11 @@ export function GitCreateBranchDialog({
             setBranchName(event.target.value);
             clearStaleErrors();
           }}
+          onCompositionStart={branchNameIme.onCompositionStart}
+          onCompositionEnd={branchNameIme.onCompositionEnd}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.nativeEvent.isComposing && !anyInvalid && !running) {
+            if (branchNameIme.isImeEvent(event)) return;
+            if (event.key === "Enter" && !event.repeat && !anyInvalid && !running) {
               event.preventDefault();
               void runCreate();
             }
@@ -635,7 +728,7 @@ export function GitCreateBranchDialog({
           id="git-unified-base"
           type="button"
           disabled={locked}
-          title={baseLabel(unifiedBase, rows[0]?.currentBranch)}
+          title={unifiedBaseLabel(effectiveUnifiedBase)}
           onClick={(event) =>
             setPicker({ relPath: null, anchor: event.currentTarget.getBoundingClientRect() })
           }
@@ -643,7 +736,7 @@ export function GitCreateBranchDialog({
         >
           <IconGitBranch size={12} className="shrink-0 text-muted" />
           <span className="git-field-value font-mono">
-            {baseLabel(unifiedBase, rows[0]?.currentBranch)}
+            {unifiedBaseLabel(effectiveUnifiedBase)}
           </span>
           <IconChevronDown size={11} className="shrink-0 text-subtle" />
         </button>
@@ -708,8 +801,9 @@ export function GitCreateBranchDialog({
               const error = row.checked && !finished ? rowError(row) : null;
               const loading = rowLoading(row);
               const baseEditable = !running && !finished;
+              const rowAutoPending = loading && row.baseRef === null && unifiedBase === null;
               const base = effectiveBase(row);
-              const baseIsRemote = base.startsWith("refs/remotes/");
+              const baseIsRemote = !rowAutoPending && base.startsWith("refs/remotes/");
               return (
                 <div
                   key={row.relPath}
@@ -766,7 +860,11 @@ export function GitCreateBranchDialog({
                           anchor: event.currentTarget.getBoundingClientRect(),
                         })
                       }
-                      title={msg("基线：{base}", { base: baseLabel(base, row.currentBranch) })}
+                      title={
+                        rowAutoPending
+                          ? msg("正在读取分支…")
+                          : msg("基线：{base}", { base: rowBaseLabel(base, row.currentBranch) })
+                      }
                       aria-label={msg("{name} 基线分支", { name: row.name })}
                       className="git-repo-base"
                     >
@@ -776,7 +874,11 @@ export function GitCreateBranchDialog({
                         <IconGitBranch size={11} className="shrink-0 text-muted" />
                       )}
                       <span className="git-field-value">
-                        {base === HEAD ? row.currentBranch : displayRef(base)}
+                        {rowAutoPending
+                          ? "…"
+                          : base === HEAD
+                            ? row.currentBranch
+                            : displayRef(base)}
                       </span>
                       <IconChevronDown size={10} className="shrink-0 text-subtle" />
                     </button>
@@ -850,15 +952,27 @@ export function GitCreateBranchDialog({
                   ),
                 );
               } else {
-                setUnifiedBase(option.key);
+                setUnifiedBase(option.key === AUTO ? null : option.key);
                 clearStaleErrors();
               }
               setPicker(null);
+              requestAnimationFrame(() => {
+                const input = nameInputRef.current;
+                if (input && !input.disabled) input.focus();
+              });
             }}
           />
         </AnchoredMenu>
       )}
     </GitModal>
+  );
+}
+
+export function isExactBaseOption(option: RefOption, lowerQuery: string): boolean {
+  if (option.label.toLowerCase() === lowerQuery) return true;
+  return (
+    option.key.startsWith("refs/remotes/") &&
+    remoteShortName(option.key).toLowerCase() === lowerQuery
   );
 }
 
@@ -870,7 +984,7 @@ function BasePickerList({
   onPick: (option: RefOption) => void;
 }) {
   const [query, setQuery] = useState("");
-  const filtered = useRefFilter(options, query);
+  const filtered = useRefFilter(options, query, isExactBaseOption);
   const keys = useOptionKeys(filtered, onPick);
   return (
     <>

@@ -20,6 +20,7 @@ type Process = {
   harness: HarnessId;
   chat: ChatState;
   titleTargets?: Awaited<ReturnType<typeof prepareTitles>>["candidates"];
+  authStale?: boolean;
 };
 let live:Process|undefined;
 let idleTimer:ReturnType<typeof setTimeout>|undefined;
@@ -149,7 +150,7 @@ function finish(error?:string,exhausted=false,answer="") {
   configure({lastActivity:Date.now(),turns});
   useRouter.setState({busy:undefined,activity:undefined,chat:undefined});
   if(exhausted||(!error&&needsRotation(chat,turns))) rotateNative();
-  else if(error) void close();
+  else if(error || live?.authStale) void close();
   else idleTimer=setTimeout(()=>void close(),IDLE_RELEASE);
 }
 
@@ -229,7 +230,15 @@ async function respond(call:RouterCall) {
 
 export async function installRouter() {
   try {
-    await Promise.all([bridge.onRouterCall(call=>void respond(call)),bridge.onSessionEvent(receive)]);
+    await Promise.all([
+      bridge.onRouterCall(call=>void respond(call)),
+      bridge.onSessionEvent(receive),
+      bridge.onHarnessAuthChanged?.(({ harness }) => {
+        if (live?.harness !== harness) return;
+        if (useRouter.getState().busy) live.authStale = true;
+        else void close();
+      }),
+    ]);
     await loadLedger(useApp.getState().tabs);
     useApp.subscribe((state,prev)=>{
       if (live?.harness==="claude" && state.provider?.activeProfileId!==prev.provider?.activeProfileId) {
@@ -343,8 +352,22 @@ export async function sendRouter(prompt:string,summary?:Exchange) {
     useRouter.setState({chat:proc.chat,activity:undefined});
     if(prefs.handoff && !summary) configure({handoff:undefined});
     injecting=!summary && prefs.memoryEnabled ? {harness,projects:sentProjects} : undefined;
-    if(isAcp(harness)) await bridge.acpPrompt(proc.tabId,message,[],mode);
-    else await bridge.sendUserMessage(proc.tabId,message,[],mode);
+    const dispatchPrompt = async (target: Process) => {
+      if(isAcp(harness)) await bridge.acpPrompt(target.tabId,message,[],mode);
+      else await bridge.sendUserMessage(target.tabId,message,[],mode);
+    };
+    try {
+      await dispatchPrompt(proc);
+    } catch (error) {
+      if ((error as { code?: string })?.code !== "auth_stale") throw error;
+      await close();
+      if (stale()) return;
+      const fresh = await connect(cwd, thread, stale);
+      if (!fresh || stale()) return;
+      fresh.chat = proc.chat;
+      useRouter.setState({ chat: fresh.chat, activity: undefined });
+      await dispatchPrompt(fresh);
+    }
   } catch(error) {
     if(useRouter.getState().busy===id) finish(describeError(error));
   }

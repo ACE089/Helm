@@ -3584,6 +3584,7 @@ mod tests {
             ),
             provider_lock: tokio::sync::Mutex::new(()),
             updating_harnesses: Mutex::new(HashSet::new()),
+            auth_tracker: std::sync::Arc::new(crate::auth_watch::AuthTracker::default()),
         };
 
         let check = check_claude(&state).await;
@@ -3669,6 +3670,7 @@ mod tests {
             ),
             provider_lock: tokio::sync::Mutex::new(()),
             updating_harnesses: Mutex::new(HashSet::new()),
+            auth_tracker: std::sync::Arc::new(crate::auth_watch::AuthTracker::default()),
         };
 
         let target_id = |target: &TargetHarness| match target {

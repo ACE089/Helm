@@ -1,7 +1,15 @@
 import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
-import { attachmentDisplayLabel, segmentsToPlainText, type AttachmentItem } from "../chat/composer-model";
+import {
+  attachmentDisplayLabel,
+  inlineQuotePreview,
+  normalizeQuotedText,
+  parseMarkdownQuotesToSegments,
+  segmentsToPlainText,
+  type AttachmentItem,
+  type DraftSegment,
+} from "../chat/composer-model";
 import { hasCapability } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, type ProcessPart, type ProcessStep } from "../chat/turn-groups";
@@ -18,6 +26,7 @@ import {
   IconFile,
   IconFork,
   IconImage,
+  IconQuote,
   IconTerminal,
   IconUndo,
   IconVideo,
@@ -309,11 +318,69 @@ function TurnActivityInline({
   );
 }
 
+function closestChatItemElement(node: Node | null): HTMLElement | null {
+  if (!node) return null;
+  const el = node.nodeType === Node.ELEMENT_NODE ? (node as HTMLElement) : node.parentElement;
+  return el?.closest<HTMLElement>("[data-chat-item-id]") ?? null;
+}
+
+function UserBubbleContent({
+  segments,
+  text,
+}: {
+  segments?: DraftSegment[];
+  text: string;
+}) {
+  const resolved = segments && segments.length > 0 ? segments : parseMarkdownQuotesToSegments(text);
+  return (
+    <>
+      {resolved.map((seg, idx) => {
+        if (seg.type === "quote") {
+          const next = resolved[idx + 1];
+          const needsTrailingSpace =
+            Boolean(next) &&
+            ((next.type === "text" && !/^[\s\u00A0]/.test(next.text)) ||
+              next.type === "quote" ||
+              next.type === "mention");
+          return (
+            <span key={seg.id || idx}>
+              <span className="quote-chip align-baseline" title={seg.text}>
+                <IconQuote size={11} className="opacity-85" />
+                <span className="quote-chip-text">{inlineQuotePreview(seg.text)}</span>
+              </span>
+              {needsTrailingSpace ? " " : null}
+            </span>
+          );
+        }
+        if (seg.type === "mention") {
+          return (
+            <span key={idx} className="mention-chip" title={seg.path ?? seg.label}>
+              @{seg.label}
+            </span>
+          );
+        }
+        if (!seg.text) return null;
+        return <span key={idx}>{seg.text}</span>;
+      })}
+    </>
+  );
+}
+
 export function MessageList({ tab, visible = true }: { tab: TabState; visible?: boolean }) {
   const lang = useUiLanguage();
   const items = tab.chat.items;
+  const preview = tab.chat.status === "starting" && !items.length ? tab.chat.acp?.replay?.preview : undefined;
   const isEmpty = items.length === 0 && !tab.startingPrompt && tab.chat.status !== "starting";
   const scrollRef = useRef<HTMLDivElement>(null);
+  const quoteMenuRef = useRef<HTMLDivElement>(null);
+  const selectingInMessagesRef = useRef(false);
+  const selectionRafRef = useRef<number | null>(null);
+  const [quoteMenu, setQuoteMenu] = useState<{
+    mode: "selection" | "context";
+    left: number;
+    top: number;
+    text: string;
+  } | null>(null);
   const [atBottom, setAtBottom] = useState<boolean>(
     () => tabScrollMemory.get(tab.id)?.atBottom ?? true,
   );
@@ -506,7 +573,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     if (Date.now() < programmaticScrollUntilRef.current) return;
     if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
     el.scrollTop = el.scrollHeight;
-  }, [items, tab.id, tab.startingPrompt, turnActivity?.label, atBottom, visible]);
+  }, [items, preview, tab.id, tab.startingPrompt, turnActivity?.label, atBottom, visible]);
 
   useLayoutEffect(() => {
     if (!visible || useApp.getState().chatScrollRequest?.tabId === tab.id) return;
@@ -576,6 +643,201 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   const forkingTarget = useApp((state) => state.forkingTabs[tab.id] ?? null);
   const recallingItemId = useApp((state) => state.recallingTabs[tab.id] ?? null);
 
+  const readActiveChatSelection = (): { text: string; range: Range } | null => {
+    const root = scrollRef.current;
+    const sel = window.getSelection();
+    if (!root || !sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+
+    const anchorEl =
+      sel.anchorNode?.nodeType === Node.ELEMENT_NODE
+        ? (sel.anchorNode as HTMLElement)
+        : sel.anchorNode?.parentElement;
+    if (anchorEl?.closest("input, textarea, [contenteditable='true']")) return null;
+
+    const inRoot =
+      (sel.anchorNode && root.contains(sel.anchorNode)) ||
+      (sel.focusNode && root.contains(sel.focusNode));
+    if (!inRoot) return null;
+
+    const hasChatItem = Boolean(
+      closestChatItemElement(sel.anchorNode) || closestChatItemElement(sel.focusNode),
+    );
+    if (!hasChatItem) return null;
+
+    const text = normalizeQuotedText(sel.toString());
+    if (!text) return null;
+
+    return { text, range: sel.getRangeAt(0) };
+  };
+
+  const openSelectionToolbar = (pointerHint?: { x: number; y: number }) => {
+    const root = scrollRef.current;
+    const selected = readActiveChatSelection();
+    if (!root || !selected) {
+      setQuoteMenu((prev) => (prev?.mode === "selection" ? null : prev));
+      return;
+    }
+
+    const { text, range } = selected;
+    const rects = Array.from(range.getClientRects()).filter(
+      (r) => r.width > 0 || r.height > 0,
+    );
+    let minTop = Infinity;
+    let maxBottom = -Infinity;
+    let minLeft = Infinity;
+    let maxRight = -Infinity;
+    if (rects.length > 0) {
+      for (const r of rects) {
+        if (r.top < minTop) minTop = r.top;
+        if (r.bottom > maxBottom) maxBottom = r.bottom;
+        if (r.left < minLeft) minLeft = r.left;
+        if (r.right > maxRight) maxRight = r.right;
+      }
+    } else {
+      const box = range.getBoundingClientRect();
+      minTop = box.top;
+      maxBottom = box.bottom;
+      minLeft = box.left;
+      maxRight = box.right;
+    }
+
+    const toolbarWidth = 176;
+    const toolbarHeight = 36;
+    const gap = 8;
+    const rootRect = root.getBoundingClientRect();
+
+    const anchorCenterX = Number.isFinite(minLeft) && Number.isFinite(maxRight)
+      ? (minLeft + maxRight) / 2
+      : (pointerHint?.x ?? rootRect.left + rootRect.width / 2);
+    const left = Math.max(
+      8,
+      Math.min(anchorCenterX - toolbarWidth / 2, window.innerWidth - toolbarWidth - 8),
+    );
+
+    const aboveTop = minTop - toolbarHeight - gap;
+    const belowTop = maxBottom + gap;
+    let top: number;
+    if (Number.isFinite(aboveTop) && aboveTop >= Math.max(8, rootRect.top + 4)) {
+      top = aboveTop;
+    } else if (
+      Number.isFinite(belowTop) &&
+      belowTop + toolbarHeight <= Math.min(window.innerHeight - 8, rootRect.bottom)
+    ) {
+      top = belowTop;
+    } else if (pointerHint) {
+      top = Math.max(
+        8,
+        Math.min(pointerHint.y - toolbarHeight - 10, window.innerHeight - toolbarHeight - 8),
+      );
+    } else {
+      top = Math.max(8, Math.min(rootRect.top + 8, window.innerHeight - toolbarHeight - 8));
+    }
+
+    setQuoteMenu({ mode: "selection", left, top, text });
+  };
+
+  useEffect(() => {
+    setQuoteMenu(null);
+    selectingInMessagesRef.current = false;
+    if (selectionRafRef.current !== null) {
+      cancelAnimationFrame(selectionRafRef.current);
+      selectionRafRef.current = null;
+    }
+  }, [tab.id, visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const scheduleShow = (pointerHint?: { x: number; y: number }) => {
+      if (selectionRafRef.current !== null) {
+        cancelAnimationFrame(selectionRafRef.current);
+      }
+      selectionRafRef.current = requestAnimationFrame(() => {
+        selectionRafRef.current = null;
+        openSelectionToolbar(pointerHint);
+      });
+    };
+
+    const onWindowMouseUp = (event: MouseEvent) => {
+      if (!selectingInMessagesRef.current) return;
+      selectingInMessagesRef.current = false;
+      if (event.button !== 0) return;
+      scheduleShow({ x: event.clientX, y: event.clientY });
+    };
+
+    const onDocumentKeyUp = (event: KeyboardEvent) => {
+      if (!event.shiftKey) return;
+      if (
+        event.key === "ArrowLeft" ||
+        event.key === "ArrowRight" ||
+        event.key === "ArrowUp" ||
+        event.key === "ArrowDown" ||
+        event.key === "Home" ||
+        event.key === "End"
+      ) {
+        scheduleShow();
+      }
+    };
+
+    const onSelectionChange = () => {
+      if (selectingInMessagesRef.current) return;
+      const sel = window.getSelection();
+      if (!sel || sel.isCollapsed || !sel.toString().trim()) {
+        setQuoteMenu((prev) => (prev?.mode === "selection" ? null : prev));
+      }
+    };
+
+    window.addEventListener("mouseup", onWindowMouseUp);
+    document.addEventListener("keyup", onDocumentKeyUp);
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      window.removeEventListener("mouseup", onWindowMouseUp);
+      document.removeEventListener("keyup", onDocumentKeyUp);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (selectionRafRef.current !== null) {
+        cancelAnimationFrame(selectionRafRef.current);
+        selectionRafRef.current = null;
+      }
+    };
+  }, [visible, tab.id]);
+
+  useEffect(() => {
+    if (!quoteMenu) return;
+    const close = () => setQuoteMenu(null);
+    const onMouseDown = (event: MouseEvent) => {
+      if (quoteMenuRef.current?.contains(event.target as Node)) return;
+      setQuoteMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setQuoteMenu(null);
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", close);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", close);
+    };
+  }, [quoteMenu]);
+
+  const handleMessageContextMenu = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("input, textarea, [contenteditable='true']")) return;
+    const selected = readActiveChatSelection();
+    if (!selected) return;
+
+    event.preventDefault();
+    const menuWidth = 148;
+    const menuHeight = 80;
+    const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8));
+    const top = Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8));
+    setQuoteMenu({ mode: "context", left, top, text: selected.text });
+  };
+
   const jumpToLatest = () => {
     const el = scrollRef.current;
     if (el) {
@@ -592,6 +854,14 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
       <div className="relative min-h-0 flex-1">
         <div
           ref={scrollRef}
+          onContextMenu={handleMessageContextMenu}
+          onMouseDown={(event) => {
+            if (event.button !== 0) return;
+            const target = event.target as HTMLElement | null;
+            if (target?.closest("button, input, textarea, [contenteditable='true']")) return;
+            selectingInMessagesRef.current = true;
+            setQuoteMenu(null);
+          }}
           onWheel={() => {
             programmaticScrollUntilRef.current = 0;
           }}
@@ -599,6 +869,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             programmaticScrollUntilRef.current = 0;
           }}
           onScroll={(event) => {
+            if (quoteMenu) setQuoteMenu(null);
             const el = event.currentTarget;
             if (!visible || el.clientHeight <= 0) return;
             if (Date.now() < programmaticScrollUntilRef.current) return;
@@ -614,6 +885,11 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             </div>
           ) : (
             <div className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
+              {preview?.map(({ role, text }, index) => role === "user" ? (
+                <div key={index} className="max-w-[82%] select-text self-end whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
+                  <UserBubbleContent text={text} />
+                </div>
+              ) : <Markdown key={index} text={text} hideImages />)}
               {entriesWithMeta.map(({ entry, turnIndex, turnUser, isTurnReadOnly, turnIsLive, isLastGroupOfTurn }) => {
                 if (entry.kind === "user") {
                   const isHighlighted = Boolean(
@@ -672,7 +948,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
               {tab.startingPrompt && (
                 <div className="flex min-w-0 flex-col items-end gap-1.5">
                   <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
-                    {tab.startingPrompt}
+                    <UserBubbleContent text={tab.startingPrompt} />
                   </div>
                 </div>
               )}
@@ -702,6 +978,56 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             <span>{msg("最新消息")}</span>
           </button>
         )}
+
+        {quoteMenu &&
+          createPortal(
+            <div
+              ref={quoteMenuRef}
+              role="menu"
+              aria-label={msg("消息操作菜单")}
+              style={{ top: quoteMenu.top, left: quoteMenu.left }}
+              className={
+                quoteMenu.mode === "selection"
+                  ? "popover-panel fixed z-50 flex items-center gap-0.5 p-1"
+                  : "popover-panel fixed z-50 flex w-[148px] flex-col gap-0.5 p-1"
+              }
+              onContextMenu={(event) => event.preventDefault()}
+            >
+              <button
+                type="button"
+                role="menuitem"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const quoted = quoteMenu.text;
+                  setQuoteMenu(null);
+                  window.getSelection()?.removeAllRanges();
+                  useApp.getState().insertQuoteIntoDraft(quoted, tab.id);
+                }}
+                className="flex items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              >
+                <IconQuote size={13} className="text-muted" />
+                <span>{msg("引用回复")}</span>
+              </button>
+              {quoteMenu.mode === "selection" && (
+                <span aria-hidden="true" className="h-3.5 w-px bg-line" />
+              )}
+              <button
+                type="button"
+                role="menuitem"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  const copied = quoteMenu.text;
+                  setQuoteMenu(null);
+                  void navigator.clipboard.writeText(copied).catch(() => {});
+                }}
+                className="flex items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              >
+                <IconCopy size={13} className="text-muted" />
+                <span>{msg("复制")}</span>
+              </button>
+            </div>,
+            document.body,
+          )}
       </div>
       </MarkdownNavigationProvider>
     </TranslationVisible>
@@ -913,17 +1239,7 @@ const UserItemView = memo(function UserItemView({
 
       {(hasSegments || item.text) && (
         <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
-          {hasSegments
-            ? item.segments!.map((seg, idx) =>
-                seg.type === "text" ? (
-                  <span key={idx}>{seg.text}</span>
-                ) : (
-                  <span key={idx} className="mention-chip" title={seg.path ?? seg.label}>
-                    @{seg.label}
-                  </span>
-                ),
-              )
-            : item.text}
+          <UserBubbleContent segments={item.segments} text={item.text} />
         </div>
       )}
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { bridge } from "../bridge";
 import type { GitDiffContextSource, GitDiffHunk, GitFileDiff } from "../bridge/types";
 import {
@@ -39,11 +39,8 @@ function formatContextError(err: unknown): string {
   return String(err);
 }
 
-/**
- * Manages per-gap independent expand/collapse state for a single diff view.
- * Disposes and recreates its controller whenever `sessionKey` changes so pending
- * fetches from a previous file/version or a collapsed gap can never leak in.
- */
+// A hidden viewer disconnects its subscription but keeps its own expansion
+// controller. A different source gets a new controller, isolating pending reads.
 export function useDiffContextExpansion({
   cwd,
   repoRelPath,
@@ -65,24 +62,13 @@ export function useDiffContextExpansion({
   fileOldPath?: string | null;
   fallbackSource?: GitDiffContextSource | null;
 }) {
-  const [gaps, setGaps] = useState<Record<string, GapExpansionState>>({});
-
-  const resolved = useMemo(
-    () =>
-      resolveDiffContextSource(diffData, {
-        readOnlySnapshot,
-        isUntracked,
-        fileOldPath,
-        fallbackSource,
-      }),
-    [diffData, readOnlySnapshot, isUntracked, fileOldPath, fallbackSource],
-  );
-
-  const controllerRef = useRef<ReturnType<typeof createDiffContextController> | null>(null);
-
-  useEffect(() => {
-    setGaps({});
-    const controller = createDiffContextController({
+  const resolved = resolveDiffContextSource(diffData, {
+    readOnlySnapshot, isUntracked, fileOldPath, fallbackSource,
+  });
+  const sourceKey = JSON.stringify(resolved);
+  const controller = useMemo(() => {
+    let notify: (() => void) | undefined;
+    const state = createDiffContextController({
       fetchLines:
         resolved && cwd
           ? (range) =>
@@ -96,26 +82,19 @@ export function useDiffContextExpansion({
                 resolved.expectedOldBlobOid,
               )
           : null,
-      onChange: (next) => setGaps(next),
+      onChange: () => notify?.(),
       formatError: formatContextError,
       invalidRangeMessage: msg("未改动代码行数与当前 Diff 不一致，请刷新 Diff"),
     });
-    controllerRef.current = controller;
-    return () => {
-      controller.dispose();
-      if (controllerRef.current === controller) {
-        controllerRef.current = null;
-      }
+    return {
+      ...state,
+      subscribe(listener: () => void) {
+        notify = listener;
+        return () => { notify = undefined; };
+      },
     };
-  }, [sessionKey, cwd, repoRelPath, filePath, resolved]);
-
-  const expandGap = useCallback((gap: DiffContextGap) => {
-    void controllerRef.current?.expandGap(gap);
-  }, []);
-
-  const collapseGap = useCallback((gapKey: string) => {
-    controllerRef.current?.collapseGap(gapKey);
-  }, []);
+  }, [sessionKey, cwd, repoRelPath, filePath, sourceKey]);
+  const gaps = useSyncExternalStore(controller.subscribe, controller.getGaps, controller.getGaps);
 
   const getGapState = useCallback(
     (gapKey: string): GapExpansionState => gaps[gapKey] ?? EMPTY_GAP_STATE,
@@ -125,8 +104,8 @@ export function useDiffContextExpansion({
   return {
     canExpand: Boolean(resolved),
     getGapState,
-    expandGap,
-    collapseGap,
+    expandGap: controller.expandGap,
+    collapseGap: controller.collapseGap,
   };
 }
 

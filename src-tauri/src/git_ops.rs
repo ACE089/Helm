@@ -87,6 +87,8 @@ pub struct RepoSummary {
     pub upstream: Option<String>,
     pub ahead: u32,
     pub behind: u32,
+    pub unpushed_commits: u32,
+    pub has_head: bool,
     pub staged: Vec<RepoFileChange>,
     pub unstaged: Vec<RepoFileChange>,
     pub total_changed: usize,
@@ -705,9 +707,10 @@ fn parse_numstat(output: &[u8]) -> HashMap<String, NumstatEntry> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedPorcelainStatus {
-    branch: String,
-    detached: bool,
-    upstream: Option<String>,
+    pub(crate) branch: String,
+    pub(crate) detached: bool,
+    pub(crate) upstream: Option<String>,
+    pub(crate) has_head: bool,
     ahead: u32,
     behind: u32,
     pub(crate) staged: Vec<RepoFileChange>,
@@ -732,6 +735,7 @@ pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> P
     let mut branch = "HEAD".to_string();
     let mut detached = false;
     let mut upstream: Option<String> = None;
+    let mut has_head = true;
     let mut ahead: u32 = 0;
     let mut behind: u32 = 0;
     let mut staged = Vec::new();
@@ -747,6 +751,16 @@ pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> P
             continue;
         }
         let record = String::from_utf8_lossy(record_bytes);
+
+        if let Some(val) = record.strip_prefix("# branch.oid ") {
+            let trimmed = val.trim();
+            if trimmed == "(initial)" {
+                has_head = false;
+            } else if !trimmed.is_empty() {
+                has_head = true;
+            }
+            continue;
+        }
 
         if let Some(val) = record.strip_prefix("# branch.head ") {
             let trimmed = val.trim();
@@ -895,6 +909,7 @@ pub(crate) fn parse_porcelain_v2_status(output: &[u8], repo_rel_path: &str) -> P
         branch,
         detached,
         upstream,
+        has_head,
         ahead,
         behind,
         staged,
@@ -977,7 +992,7 @@ async fn compute_worktree_hashes(
 async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary {
     let index_stamp = crate::git_merge::stamp(&repo.abs_path);
     let merge_head = crate::git_merge::head(&repo.abs_path);
-    let (status_res, unstaged_stat_res, staged_stat_res) = tokio::join!(
+    let (status_res, unstaged_stat_res, staged_stat_res, unpushed_res) = tokio::join!(
         run_git(
             git_bin,
             &repo.abs_path,
@@ -996,6 +1011,12 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
             &["diff", "--cached", "--numstat", "-z"],
             GIT_OP_TIMEOUT,
         ),
+        run_git(
+            git_bin,
+            &repo.abs_path,
+            &["--no-optional-locks", "rev-list", "--count", "HEAD", "--not", "--remotes"],
+            GIT_OP_TIMEOUT,
+        ),
     );
 
     let abs_path_str = repo.abs_path.to_string_lossy().into_owned();
@@ -1012,6 +1033,8 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
             upstream: None,
             ahead: 0,
             behind: 0,
+            unpushed_commits: 0,
+            has_head: false,
             staged: Vec::new(),
             unstaged: Vec::new(),
             total_changed: 0,
@@ -1026,6 +1049,11 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
     }
 
     let parsed = parse_porcelain_v2_status(&status_res.stdout, &repo.rel_path);
+    let unpushed_commits = if parsed.has_head && unpushed_res.exit_code == 0 {
+        unpushed_res.stdout_lossy().trim().parse::<u32>().unwrap_or(0)
+    } else {
+        0
+    };
     let unstaged_stats = parse_numstat(&unstaged_stat_res.stdout);
     let staged_stats = parse_numstat(&staged_stat_res.stdout);
 
@@ -1102,6 +1130,8 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
         upstream: parsed.upstream,
         ahead: parsed.ahead,
         behind: parsed.behind,
+        unpushed_commits,
+        has_head: parsed.has_head,
         total_changed: unique_paths.len(),
         staged,
         unstaged,
@@ -2330,6 +2360,7 @@ pub(crate) mod tests {
             ? untracked/file.txt\0";
 
         let parsed = parse_porcelain_v2_status(raw, "services/order");
+        assert!(parsed.has_head);
         assert_eq!(parsed.branch, "feature/multi");
         assert!(!parsed.detached);
         assert_eq!(parsed.upstream.as_deref(), Some("origin/feature/multi"));
@@ -2359,9 +2390,121 @@ pub(crate) mod tests {
     fn parse_porcelain_v2_detached_head() {
         let raw = b"# branch.oid deadbeef\0# branch.head (detached)\0";
         let parsed = parse_porcelain_v2_status(raw, ".");
+        assert!(parsed.has_head);
         assert!(parsed.detached);
         assert_eq!(parsed.branch, "HEAD (detached)");
         assert_eq!(parsed.upstream, None);
+    }
+
+    #[test]
+    fn parse_porcelain_v2_initial_unborn_head() {
+        let raw = b"# branch.oid (initial)\0# branch.head main\0";
+        let parsed = parse_porcelain_v2_status(raw, ".");
+        assert!(!parsed.has_head);
+        assert!(!parsed.detached);
+        assert_eq!(parsed.branch, "main");
+        assert_eq!(parsed.upstream, None);
+    }
+
+    #[tokio::test]
+    async fn snapshot_reports_unpushed_commits_and_has_head_across_shapes() {
+        let git_bin = resolve_git_bin(None);
+
+        // Single repo: unborn -> local commits without remote -> pushed to non-tracking remote branch -> new commit
+        let single_ws = TempDir::new("unpushed-single");
+        let bare = TempDir::new("unpushed-bare");
+        git_sync_cmd(&bare.path, &["init", "--bare", "-b", "main", "remote.git"]);
+        init_repo(&single_ws.path);
+
+        let unborn_snap = read_workspace_git_snapshot(&git_bin, &single_ws.path, None)
+            .await
+            .unwrap();
+        assert_eq!(unborn_snap.repos.len(), 1);
+        assert!(!unborn_snap.repos[0].has_head);
+        assert_eq!(unborn_snap.repos[0].unpushed_commits, 0);
+
+        fs::write(single_ws.path.join("one.txt"), "1\n").unwrap();
+        git_sync_cmd(&single_ws.path, &["add", "one.txt"]);
+        git_sync_cmd(&single_ws.path, &["commit", "-m", "first"]);
+        fs::write(single_ws.path.join("two.txt"), "2\n").unwrap();
+        git_sync_cmd(&single_ws.path, &["add", "two.txt"]);
+        git_sync_cmd(&single_ws.path, &["commit", "-m", "second"]);
+
+        let no_remote_snap = read_workspace_git_snapshot(&git_bin, &single_ws.path, None)
+            .await
+            .unwrap();
+        assert!(no_remote_snap.repos[0].has_head);
+        assert_eq!(no_remote_snap.repos[0].unpushed_commits, 2);
+
+        // Push to a non-tracking remote branch (no upstream configured).
+        git_sync_cmd(
+            &single_ws.path,
+            &["remote", "add", "origin", bare.path.join("remote.git").to_str().unwrap()],
+        );
+        git_sync_cmd(&single_ws.path, &["push", "origin", "main:refs/heads/backup"]);
+
+        let pushed_snap = read_workspace_git_snapshot(&git_bin, &single_ws.path, None)
+            .await
+            .unwrap();
+        assert!(pushed_snap.repos[0].has_head);
+        assert_eq!(pushed_snap.repos[0].upstream, None);
+        assert_eq!(pushed_snap.repos[0].unpushed_commits, 0);
+
+        fs::write(single_ws.path.join("three.txt"), "3\n").unwrap();
+        git_sync_cmd(&single_ws.path, &["add", "three.txt"]);
+        git_sync_cmd(&single_ws.path, &["commit", "-m", "third"]);
+
+        let after_commit_snap = read_workspace_git_snapshot(&git_bin, &single_ws.path, None)
+            .await
+            .unwrap();
+        assert!(after_commit_snap.repos[0].has_head);
+        assert_eq!(after_commit_snap.repos[0].unpushed_commits, 1);
+
+        // Multi-repo workspace: empty repo, local-only repo, and synced repo.
+        let multi_ws = TempDir::new("unpushed-multi");
+        let multi_bare = TempDir::new("unpushed-multi-bare");
+        git_sync_cmd(&multi_bare.path, &["init", "--bare", "-b", "main", "remote.git"]);
+
+        let empty_repo = multi_ws.path.join("empty-repo");
+        init_repo(&empty_repo);
+
+        let local_repo = multi_ws.path.join("local-repo");
+        init_repo(&local_repo);
+        fs::write(local_repo.join("a.txt"), "a\n").unwrap();
+        git_sync_cmd(&local_repo, &["add", "a.txt"]);
+        git_sync_cmd(&local_repo, &["commit", "-m", "local 1"]);
+        fs::write(local_repo.join("b.txt"), "b\n").unwrap();
+        git_sync_cmd(&local_repo, &["add", "b.txt"]);
+        git_sync_cmd(&local_repo, &["commit", "-m", "local 2"]);
+
+        let synced_repo = multi_ws.path.join("synced-repo");
+        init_repo(&synced_repo);
+        git_sync_cmd(
+            &synced_repo,
+            &["remote", "add", "origin", multi_bare.path.join("remote.git").to_str().unwrap()],
+        );
+        fs::write(synced_repo.join("s.txt"), "s\n").unwrap();
+        git_sync_cmd(&synced_repo, &["add", "s.txt"]);
+        git_sync_cmd(&synced_repo, &["commit", "-m", "synced 1"]);
+        git_sync_cmd(&synced_repo, &["push", "origin", "main:refs/heads/published"]);
+
+        let multi_snap = read_workspace_git_snapshot(&git_bin, &multi_ws.path, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(multi_snap.repos.len(), 3);
+        let by_rel = |rel: &str| {
+            multi_snap
+                .repos
+                .iter()
+                .find(|r| r.rel_path == rel)
+                .unwrap()
+        };
+        assert!(!by_rel("empty-repo").has_head);
+        assert_eq!(by_rel("empty-repo").unpushed_commits, 0);
+        assert!(by_rel("local-repo").has_head);
+        assert_eq!(by_rel("local-repo").unpushed_commits, 2);
+        assert!(by_rel("synced-repo").has_head);
+        assert_eq!(by_rel("synced-repo").unpushed_commits, 0);
     }
 
     #[test]

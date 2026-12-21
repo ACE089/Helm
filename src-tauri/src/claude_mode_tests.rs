@@ -47,6 +47,7 @@ impl Sandbox {
             provider: ProviderStore::new(self.0.join("settings.json"), state_dir.join("provider")),
             provider_lock: tokio::sync::Mutex::new(()),
             updating_harnesses: Mutex::new(HashSet::new()),
+            auth_tracker: Arc::new(crate::auth_watch::AuthTracker::default()),
         }
     }
 

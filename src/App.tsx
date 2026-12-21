@@ -1,9 +1,10 @@
 import { msg, useUiLanguage } from "./locale";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Activity, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { applyTypography } from "./typography";
 import { TaskCenter } from "./ui/TaskCenter";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { bridge } from "./bridge";
+import { useAppUpdate } from "./app-update";
 import { canLaunchClaude, useApp, type TabState } from "./app-store";
 import { isAcp } from "./harness";
 import { AuthCard } from "./ui/AuthCard";
@@ -65,12 +66,12 @@ export default function App() {
 
   useEffect(() => {
     if (!booted) return;
-    const initialTimer = setTimeout(() => {
+    const checkUpdates = () => {
       void useApp.getState().checkHarnessUpdates();
-    }, 2500);
-    const interval = setInterval(() => {
-      void useApp.getState().checkHarnessUpdates();
-    }, 4 * 60 * 60 * 1000);
+      void useAppUpdate.getState().check();
+    };
+    const initialTimer = setTimeout(checkUpdates, 2500);
+    const interval = setInterval(checkUpdates, 4 * 60 * 60 * 1000);
     return () => {
       clearTimeout(initialTimer);
       clearInterval(interval);
@@ -83,7 +84,12 @@ export default function App() {
     const syncProvider = () => {
       if (inFlight || document.visibilityState === "hidden") return;
       inFlight = true;
-      void useApp.getState().refreshProvider().finally(() => {
+      const state = useApp.getState();
+      const activeHarness = (state.activeTabId ? state.tabs[state.activeTabId] : state.welcomeTab).harness;
+      void Promise.allSettled([
+        state.refreshProvider(),
+        bridge.checkHarnessAuth?.(activeHarness, false),
+      ]).finally(() => {
         inFlight = false;
       });
     };
@@ -225,7 +231,8 @@ export default function App() {
   return (
     <div className="flex h-full bg-desk text-ink">
       <div inert={settingsOpen} className={settingsOpen ? "invisible absolute inset-0 flex" : "flex min-w-0 flex-1"}>
-        {sidebarCollapsed ? <SidebarRail /> : <Sidebar />}
+        {sidebarCollapsed && <SidebarRail />}
+        <RetainedView visible={!sidebarCollapsed}><Sidebar /></RetainedView>
         <main className="relative flex min-w-0 flex-1 flex-col p-2 pl-0">
           <div
             inert={tasksOpen}
@@ -235,17 +242,18 @@ export default function App() {
                 : "flex min-h-0 flex-1 flex-col"
             }
           >
-            {activeTab ? (
-              <ChatPane tab={activeTab} draggingFiles={draggingFiles} />
-            ) : (
-              <EmptyState draggingFiles={draggingFiles} />
-            )}
+            <WorkspacePane tab={activeTab ?? null} draggingFiles={draggingFiles} />
           </div>
-          {tasksOpen && (
+          <RetainedView visible={tasksOpen && globalPage !== "usage"}>
             <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
-              {globalPage === 'usage' ? <UsageDashboard /> : <TaskCenter />}
+              <TaskCenter />
             </div>
-          )}
+          </RetainedView>
+          <RetainedView visible={tasksOpen && globalPage === "usage"}>
+            <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
+              <UsageDashboard />
+            </div>
+          </RetainedView>
         </main>
       </div>
       {settingsOpen && <SettingsPage />}
@@ -280,18 +288,25 @@ export default function App() {
   );
 }
 
-function ChatPane({
+// Skip pages that have never been opened. Activity keeps their DOM and local
+// state after the first visit, disconnecting listeners and timers while hidden.
+function RetainedView({ visible, children }: { visible: boolean; children: ReactNode }) {
+  const [visited, setVisited] = useState(visible);
+  if (!visited && !visible) return null;
+  if (!visited) setVisited(true);
+  return <Activity mode={visible ? "visible" : "hidden"}>{children}</Activity>;
+}
+
+function WorkspacePane({
   tab,
   draggingFiles,
 }: {
-  tab: TabState;
+  tab: TabState | null;
   draggingFiles: boolean;
 }) {
-  const authLoggedIn = useApp((state) => state.authLoggedIn);
-  const canLaunch = useApp(canLaunchClaude);
-  const providerApplied = useApp((state) => state.provider?.activeProfileId != null);
-  const rightPanel = useApp((state) => state.rightPanels[tab.id]);
-  const storedWidth = useApp((state) => state.workspace.rightPanelWidth);
+  const panels = useApp((state) => state.rightPanels);
+  const covered = useApp((state) => state.tasksOpen || state.settingsOpen);
+  const rightPanel = tab ? panels[tab.id] : undefined;
   const rightPanelOpen = rightPanel?.open === true;
   const paneRef = useRef<HTMLDivElement>(null);
   const [paneWidth, setPaneWidth] = useState<number | null>(null);
@@ -304,12 +319,56 @@ function ChatPane({
     observer.observe(pane);
     return () => observer.disconnect();
   }, []);
-  const autoFullscreen = rightPanelOpen && paneWidth !== null && paneWidth - SPLIT_MAIN_MIN < RIGHT_PANEL_MIN;
+  const autoFullscreen = paneWidth !== null && paneWidth - SPLIT_MAIN_MIN < RIGHT_PANEL_MIN;
   const rightPanelFullscreen = rightPanelOpen && (rightPanel?.fullscreen === true || autoFullscreen);
   const fullscreenMainActive = rightPanelFullscreen && rightPanel?.fullscreenMainActive === true;
   const hideMainChat = rightPanelFullscreen && !fullscreenMainActive;
-  const maxWidth = computeSplitMaxWidth(paneWidth, storedWidth);
-  const effectiveWidth = Math.max(RIGHT_PANEL_MIN, Math.min(storedWidth, maxWidth));
+
+  return (
+    <div
+      ref={paneRef}
+      className={`relative isolate flex h-full min-h-0 min-w-0 ${
+        rightPanelOpen && !rightPanelFullscreen ? "gap-2" : ""
+      }`}
+    >
+      {tab ? (
+        <ChatPaneMain
+          tab={tab}
+          draggingFiles={draggingFiles}
+          rightPanelFullscreen={rightPanelFullscreen}
+          fullscreenMainActive={fullscreenMainActive}
+          hideMainChat={hideMainChat}
+        />
+      ) : (
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <EmptyState draggingFiles={draggingFiles} />
+        </div>
+      )}
+      {Object.entries(panels).map(([id, panel]) => panel.tabs.length > 0 && (
+        <RetainedView key={id} visible={!covered && tab?.id === id && panel.open}>
+          <SessionWorkbench tabId={id} paneWidth={paneWidth} autoFullscreen={autoFullscreen} />
+        </RetainedView>
+      ))}
+    </div>
+  );
+}
+
+function ChatPaneMain({
+  tab,
+  draggingFiles,
+  rightPanelFullscreen,
+  fullscreenMainActive,
+  hideMainChat,
+}: {
+  tab: TabState;
+  draggingFiles: boolean;
+  rightPanelFullscreen: boolean;
+  fullscreenMainActive: boolean;
+  hideMainChat: boolean;
+}) {
+  const authLoggedIn = useApp((state) => state.authLoggedIn);
+  const canLaunch = useApp(canLaunchClaude);
+  const providerApplied = useApp((state) => state.provider?.activeProfileId != null);
 
   const showAuth =
     !isAcp(tab.harness) &&
@@ -331,38 +390,47 @@ function ChatPane({
   );
 
   return (
+    /* Keep main chat mounted at a stable tree slot across split/fullscreen transitions
+       so MessageList retains its exact scrollTop and DOM state. */
     <div
-      ref={paneRef}
-      className={`relative isolate flex h-full min-h-0 min-w-0 ${
-        rightPanelOpen && !rightPanelFullscreen ? "gap-2" : ""
-      }`}
+      aria-hidden={hideMainChat || undefined}
+      className={
+        rightPanelFullscreen
+          ? fullscreenMainActive
+            ? "absolute inset-x-0 bottom-0 top-12 z-10 flex min-w-0 flex-col overflow-hidden rounded-b-[12px] bg-canvas"
+            : "pointer-events-none invisible absolute inset-x-0 bottom-0 top-12 -z-10 flex min-w-0 flex-col overflow-hidden"
+          : "helm-sheet flex min-w-0 flex-1 flex-col overflow-hidden"
+      }
     >
-      {/* Keep main chat mounted at a stable tree slot across split/fullscreen transitions
-          so MessageList retains its exact scrollTop and DOM state. */}
-      <div
-        aria-hidden={hideMainChat || undefined}
-        className={
-          rightPanelFullscreen
-            ? fullscreenMainActive
-              ? "absolute inset-x-0 bottom-0 top-12 z-10 flex min-w-0 flex-col overflow-hidden rounded-b-[12px] bg-canvas"
-              : "pointer-events-none invisible absolute inset-x-0 bottom-0 top-12 -z-10 flex min-w-0 flex-col overflow-hidden"
-            : "helm-sheet flex min-w-0 flex-1 flex-col overflow-hidden"
-        }
-      >
-        {!rightPanelFullscreen && <Header tab={tab} />}
-        {mainChatBody}
-      </div>
-      {rightPanelOpen && (
-        <RightWorkbenchPane
-          tab={tab}
-          fullscreen={rightPanelFullscreen}
-          autoFullscreen={rightPanelFullscreen && autoFullscreen && !rightPanel?.fullscreen}
-          mainChatSlot={rightPanelFullscreen ? <div className="min-h-0 flex-1" aria-hidden="true" /> : undefined}
-          width={rightPanelFullscreen ? undefined : effectiveWidth}
-          maxWidth={maxWidth}
-          paneWidth={paneWidth ?? undefined}
-        />
-      )}
+      {!rightPanelFullscreen && <Header tab={tab} />}
+      {mainChatBody}
     </div>
   );
 }
+
+// Keep only workbenches with open tabs, never a copy of every chat transcript.
+const SessionWorkbench = memo(function SessionWorkbench({
+  tabId, paneWidth, autoFullscreen,
+}: {
+  tabId: string;
+  paneWidth: number | null;
+  autoFullscreen: boolean;
+}) {
+  const tab = useApp((state) => state.tabs[tabId]);
+  const fullscreen = useApp((state) => state.rightPanels[tabId]?.fullscreen);
+  const storedWidth = useApp((state) => state.workspace.rightPanelWidth);
+  if (!tab) return null;
+  const expanded = fullscreen || autoFullscreen;
+  const maxWidth = computeSplitMaxWidth(paneWidth, storedWidth);
+  return (
+    <RightWorkbenchPane
+      tab={tab}
+      fullscreen={expanded}
+      autoFullscreen={autoFullscreen && !fullscreen}
+      mainChatSlot={expanded ? <div className="min-h-0 flex-1" aria-hidden="true" /> : undefined}
+      width={expanded ? undefined : Math.max(RIGHT_PANEL_MIN, Math.min(storedWidth, maxWidth))}
+      maxWidth={maxWidth}
+      paneWidth={paneWidth ?? undefined}
+    />
+  );
+});

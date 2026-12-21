@@ -43,13 +43,37 @@ import { isUntouchedNewChat } from "../provider/model-catalog";
 import { resolveCatalogModels } from "../provider/model-catalog";
 import { SCOPE_LABELS, slashSuggestionsFor, type SlashSuggestion } from "../chat/slash-commands";
 import { useSlashCommands } from "./use-slash-commands";
-import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
+import { collectPromptHistory, stepComposerHistory, type ComposerDraftSnapshot } from "../chat/input-history";
+import {
+  clearEditorContentsNative,
+  findAdjacentQuoteForDeletion,
+  insertMentionAtRange,
+  insertPlainTextAtRange,
+  isCaretOnVisualEdgeLine,
+  isHistoryInputType,
+  isUndoRedoShortcut,
+  normalizePastedText,
+  parseDomToSegments,
+  stripOrphanMentions,
+} from "./composer-editor";
+import {
+  findMentionSegmentIndexForElement,
+  insertMentionAtSegmentCursor,
+  moveMentionToSegmentCursor,
+  moveQuoteToSegmentCursor,
+  resolveInlineDropTarget,
+  startComposerPointerDrag,
+  type DropIndicator,
+  type ResolvedDropTarget,
+} from "./composer-drag";
 import {
   attachmentDisplayLabel,
+  inlineQuotePreview,
   matchComposerTrigger,
   matchesAttachmentQuery,
   normalizeAfterEditorInput,
   reconcileEditingQueueIndex,
+  removeQuoteSegment,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
   type AttachmentItem,
@@ -81,6 +105,7 @@ import {
   IconPencil,
   IconPlus,
   IconPuzzle,
+  IconQuote,
   IconSearch,
   IconSend,
   IconSideChat,
@@ -120,11 +145,18 @@ type AtSuggestion =
   | { kind: "attachment"; key: string; attachment: AttachmentItem }
   | { kind: "projectFile"; key: string; relPath: string };
 
-interface HoveredChip {
-  text: string;
-  kind: AttachmentKind;
-  left: number;
-  top: number;
+type HoveredChip =
+  | { variant: "mention"; text: string; kind: AttachmentKind; left: number; top: number }
+  | { variant: "quote"; quoteId: string; text: string; left: number; top: number };
+
+interface ComposerDragState {
+  kind: "tray-attachment" | "editor-mention" | "editor-quote";
+  label: string;
+  attachmentKind?: AttachmentKind;
+  thumbSrc?: string;
+  pointerX: number;
+  pointerY: number;
+  indicator: DropIndicator | null;
 }
 
 function makeLocalId(prefix = "att"): string {
@@ -184,7 +216,9 @@ function segmentsKey(segments: DraftSegment[]): string {
     segments.map((segment) =>
       segment.type === "text"
         ? ["t", segment.text]
-        : ["m", segment.attachmentId, segment.label, segment.path ?? "", segment.kind],
+        : segment.type === "quote"
+          ? ["q", segment.id, segment.text]
+          : ["m", segment.attachmentId, segment.label, segment.path ?? "", segment.kind],
     ),
   );
 }
@@ -199,12 +233,16 @@ function mentionIconSvg(kind: AttachmentKind): string {
   return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
 }
 
+function quoteIconSvg(): string {
+  return '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M10 7H6a3 3 0 0 0-3 3v3a2 2 0 0 0 2 2h3v1a2 2 0 0 1-2 2H5a1 1 0 1 0 0 2h1a4 4 0 0 0 4-4V7Zm11 0h-4a3 3 0 0 0-3 3v3a2 2 0 0 0 2 2h3v1a2 2 0 0 1-2 2h-1a1 1 0 1 0 0 2h1a4 4 0 0 0 4-4V7Z"/></svg>';
+}
+
 function createMentionChipElement(
   mention: Extract<DraftSegment, { type: "mention" }>,
 ): HTMLSpanElement {
   const chip = document.createElement("span");
   chip.contentEditable = "false";
-  chip.className = "mention-chip cursor-pointer align-baseline";
+  chip.className = "mention-chip align-baseline";
   chip.dataset.mentionId = mention.attachmentId;
   chip.dataset.attachmentId = mention.attachmentId;
   chip.dataset.label = mention.label;
@@ -224,6 +262,28 @@ function createMentionChipElement(
   return chip;
 }
 
+function createQuoteChipElement(
+  quote: Extract<DraftSegment, { type: "quote" }>,
+): HTMLSpanElement {
+  const chip = document.createElement("span");
+  chip.contentEditable = "false";
+  chip.className = "quote-chip align-baseline";
+  chip.dataset.quoteId = quote.id;
+  chip.dataset.quoteText = quote.text;
+
+  const iconWrap = document.createElement("span");
+  iconWrap.className = "inline-flex shrink-0 items-center opacity-85";
+  iconWrap.innerHTML = quoteIconSvg();
+  chip.appendChild(iconWrap);
+
+  const textSpan = document.createElement("span");
+  textSpan.className = "quote-chip-text";
+  textSpan.textContent = inlineQuotePreview(quote.text);
+  chip.appendChild(textSpan);
+
+  return chip;
+}
+
 function renderSegmentsToDom(editor: HTMLElement, segments: DraftSegment[]): void {
   editor.innerHTML = "";
   if (segments.length === 0) return;
@@ -237,86 +297,12 @@ function renderSegmentsToDom(editor: HTMLElement, segments: DraftSegment[]): voi
       if (i === segments.length - 1 && seg.text.endsWith("\n")) {
         editor.appendChild(document.createElement("br"));
       }
+    } else if (seg.type === "quote") {
+      editor.appendChild(createQuoteChipElement(seg));
     } else {
       editor.appendChild(createMentionChipElement(seg));
     }
   }
-}
-
-function parseDomToSegments(root: HTMLElement): DraftSegment[] {
-  const raw: DraftSegment[] = [];
-
-  const pushText = (text: string) => {
-    if (!text) return;
-    const prev = raw[raw.length - 1];
-    if (prev && prev.type === "text") {
-      prev.text += text;
-    } else {
-      raw.push({ type: "text", text });
-    }
-  };
-
-  const endsWithNewline = (): boolean => {
-    const last = raw[raw.length - 1];
-    return Boolean(last && last.type === "text" && last.text.endsWith("\n"));
-  };
-
-  const walk = (container: Node, isRoot: boolean) => {
-    const children = Array.from(container.childNodes);
-    for (let i = 0; i < children.length; i += 1) {
-      const node = children[i];
-      if (node.nodeType === Node.TEXT_NODE) {
-        pushText((node.textContent ?? "").replace(/\u200B/g, ""));
-        continue;
-      }
-      if (node.nodeType !== Node.ELEMENT_NODE) continue;
-      const el = node as HTMLElement;
-
-      if (el.classList.contains("mention-chip") || el.dataset.attachmentId) {
-        raw.push({
-          type: "mention",
-          attachmentId: el.dataset.attachmentId || el.dataset.mentionId || "",
-          label: el.dataset.label || el.textContent || "",
-          ...(el.dataset.path ? { path: el.dataset.path } : {}),
-          kind: (el.dataset.kind as AttachmentKind) || "file",
-        });
-        continue;
-      }
-
-      if (el.nodeName === "BR") {
-        if (isRoot) {
-          if (children.length === 1) continue;
-          const prev = children[i - 1];
-          const prevIsChip =
-            prev &&
-            prev.nodeType === Node.ELEMENT_NODE &&
-            ((prev as HTMLElement).classList.contains("mention-chip") ||
-              Boolean((prev as HTMLElement).dataset.attachmentId));
-          const isTrailingSentinel =
-            i === children.length - 1 &&
-            ((prev && prev.nodeName === "BR") || prevIsChip || endsWithNewline());
-          if (isTrailingSentinel) continue;
-        } else if (children.length === 1) {
-          continue;
-        }
-        pushText("\n");
-        continue;
-      }
-
-      if (el.nodeName === "DIV" || el.nodeName === "P") {
-        if (i > 0 || raw.length > 0) {
-          pushText("\n");
-        }
-        walk(el, false);
-        continue;
-      }
-
-      walk(el, false);
-    }
-  };
-
-  walk(root, true);
-  return raw.filter((seg) => seg.type === "mention" || seg.text.length > 0);
 }
 
 function hasContentBeforeNode(root: HTMLElement, target: Node): boolean {
@@ -333,7 +319,13 @@ function hasContentBeforeNode(root: HTMLElement, target: Node): boolean {
       }
       if (child.nodeType === Node.ELEMENT_NODE) {
         const el = child as HTMLElement;
-        if (el.classList.contains("mention-chip") || el.nodeName === "BR") return true;
+        if (
+          el.classList.contains("mention-chip") ||
+          el.classList.contains("quote-chip") ||
+          el.nodeName === "BR"
+        ) {
+          return true;
+        }
         if (el.contains(target)) {
           return walk(el);
         }
@@ -381,42 +373,6 @@ function KindIcon({ kind, size = 14 }: { kind: AttachmentKind; size?: number }) 
   if (kind === "image") return <IconImage size={size} />;
   if (kind === "video") return <IconVideo size={size} />;
   return <IconFile size={size} />;
-}
-
-function isCaretOnEdgeLine(editor: HTMLElement, edge: "first" | "last"): boolean {
-  if (!editor.textContent && !editor.querySelector(".mention-chip")) return true;
-  const sel = window.getSelection();
-  if (!sel || sel.rangeCount === 0 || !sel.anchorNode || !editor.contains(sel.anchorNode)) {
-    return true;
-  }
-  const current = sel.getRangeAt(0);
-  if (edge === "first") {
-    const preRange = document.createRange();
-    preRange.setStart(editor, 0);
-    preRange.setEnd(current.startContainer, current.startOffset);
-    if (preRange.toString().includes("\n")) return false;
-    const frag = preRange.cloneContents();
-    return frag.querySelector("br, div, p") === null;
-  }
-
-  const postRange = document.createRange();
-  postRange.setStart(current.endContainer, current.endOffset);
-  postRange.setEnd(editor, editor.childNodes.length);
-  if (postRange.toString().includes("\n")) return false;
-  const frag = postRange.cloneContents();
-  if (frag.querySelector("div, p")) return false;
-  const brs = frag.querySelectorAll("br");
-  if (brs.length > 1) return false;
-  if (brs.length === 1) {
-    let sibling = brs[0].nextSibling;
-    while (sibling) {
-      if (sibling.nodeType !== Node.TEXT_NODE || (sibling.textContent ?? "").length > 0) {
-        return false;
-      }
-      sibling = sibling.nextSibling;
-    }
-  }
-  return true;
 }
 
 function QueuedPromptsDock({
@@ -821,6 +777,7 @@ export function Composer({
     removeQueuedPrompt,
     sendQueuedNow,
     setDraftSegments,
+    applyComposerHistory,
     addAttachments,
     addFilePaths,
     hydrateAttachment,
@@ -848,12 +805,22 @@ export function Composer({
   const dismissedTriggerRef = useRef(false);
   const lastSyncedKeyRef = useRef<string>("");
   const lastSegmentsRef = useRef<DraftSegment[]>(tab.segments);
+  const syncedEditorRef = useRef<HTMLDivElement | null>(null);
+  const hasEditedInEpochRef = useRef(false);
+  const editorFocusedRef = useRef(false);
+  const focusAfterMountRef = useRef(false);
+  const lastFocusSeqRef = useRef<{ tabId: string; seq: number }>({
+    tabId: tab.id,
+    seq: tab.composerFocusSeq ?? 0,
+  });
   const dragDepthRef = useRef(0);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const historyIndexRef = useRef(-1);
-  const savedDraftRef = useRef("");
+  const composerDragCleanupRef = useRef<(() => void) | null>(null);
+  const composerDragActiveRef = useRef(false);
+  const pendingCaretAfterSegmentRef = useRef<number | null>(null);
 
+  const [editorEpoch, setEditorEpoch] = useState(0);
   const [showPlaceholder, setShowPlaceholder] = useState(tab.segments.length === 0);
   const [localDragOver, setLocalDragOver] = useState(false);
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null);
@@ -869,6 +836,7 @@ export function Composer({
   const [hoveredChip, setHoveredChip] = useState<HoveredChip | null>(null);
   const [copiedChip, setCopiedChip] = useState(false);
   const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+  const [composerDrag, setComposerDrag] = useState<ComposerDragState | null>(null);
 
   const previewableImages = useMemo(
     () =>
@@ -968,15 +936,9 @@ export function Composer({
     [tab.chat.items],
   );
 
-  const resetHistory = useCallback(() => {
-    historyIndexRef.current = -1;
-    savedDraftRef.current = "";
-  }, []);
-
   useEffect(() => {
-    resetHistory();
     setPreviewImageId(null);
-  }, [tab.id, resetHistory]);
+  }, [tab.id]);
 
   useEffect(() => {
     if (previewImageId && previewIndex === -1) {
@@ -1017,27 +979,123 @@ export function Composer({
     sel.removeAllRanges();
     sel.addRange(range);
     savedRangeRef.current = range.cloneRange();
+    editor.scrollTop = editor.scrollHeight;
   }, []);
 
-  // Sync external segment updates (tab switch, send clear, recall, removeAttachment) to DOM
+  const placeCaretAfterSegmentIndex = useCallback(
+    (editor: HTMLElement, segments: readonly DraftSegment[], segIndex: number) => {
+      const seg = segments[segIndex];
+      let domIndex = 0;
+      for (let i = 0; i < segIndex && i < segments.length; i += 1) {
+        const cur = segments[i];
+        if (cur.type !== "text" || cur.text.length > 0) {
+          domIndex += 1;
+        }
+      }
+      const child = editor.childNodes[domIndex];
+      const sel = window.getSelection();
+      if (!seg || !child || !sel) {
+        placeCaretAtEnd(editor);
+        return;
+      }
+      const range = document.createRange();
+      const nextSeg = segments[segIndex + 1];
+      const nextNode = editor.childNodes[domIndex + 1];
+      if (
+        (seg.type === "mention" || seg.type === "quote") &&
+        nextSeg?.type === "text" &&
+        nextSeg.text.startsWith(" ") &&
+        nextNode &&
+        nextNode.nodeType === Node.TEXT_NODE
+      ) {
+        range.setStart(nextNode, 1);
+        range.collapse(true);
+      } else {
+        range.setStartAfter(child);
+        range.collapse(true);
+      }
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedRangeRef.current = range.cloneRange();
+    },
+    [placeCaretAtEnd],
+  );
+
+  // Guard against stale native undo/redo across tab switches, sends, history steps, or recalls.
+  useEffect(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    const handleBeforeInput = (event: InputEvent) => {
+      if (isHistoryInputType(event.inputType) && !hasEditedInEpochRef.current) {
+        event.preventDefault();
+      }
+    };
+    editor.addEventListener("beforeinput", handleBeforeInput);
+    return () => {
+      editor.removeEventListener("beforeinput", handleBeforeInput);
+    };
+  }, [tab.id, editorEpoch]);
+
+  // Mount fresh editor hosts on external segment replacements (tab switch, send, history, recall, removeAttachment)
+  // so native browser undo/redo never leaks across boundaries.
   useLayoutEffect(() => {
     const editor = editorRef.current;
-    if (!editor || isComposingRef.current) return;
-    lastSegmentsRef.current = tab.segments;
-    const key = `${tab.id}\0${segmentsKey(tab.segments)}`;
-    if (key === lastSyncedKeyRef.current) return;
-    const wasFocused = document.activeElement === editor;
-    renderSegmentsToDom(editor, tab.segments);
-    setShowPlaceholder(!editor.hasChildNodes());
-    lastSyncedKeyRef.current = key;
-    if (wasFocused) {
-      placeCaretAtEnd(editor);
-    } else {
-      savedRangeRef.current = null;
+    if (!editor) return;
+    const isFreshMount = editor !== syncedEditorRef.current;
+    if (!isFreshMount && isComposingRef.current) return;
+
+    const focusSeq = tab.composerFocusSeq ?? 0;
+    let focusRequested = false;
+    if (lastFocusSeqRef.current.tabId !== tab.id) {
+      lastFocusSeqRef.current = { tabId: tab.id, seq: focusSeq };
+    } else if (lastFocusSeqRef.current.seq !== focusSeq) {
+      lastFocusSeqRef.current.seq = focusSeq;
+      focusRequested = true;
+      focusAfterMountRef.current = true;
     }
-    setTrigger(null);
-    setHoveredChip(null);
-  }, [tab.id, tab.segments, isComposingRef, placeCaretAtEnd]);
+
+    const key = `${tab.id}\0${segmentsKey(tab.segments)}`;
+    if (isFreshMount) {
+      isComposingRef.current = false;
+      syncedEditorRef.current = editor;
+      hasEditedInEpochRef.current = false;
+      renderSegmentsToDom(editor, tab.segments);
+      lastSegmentsRef.current = tab.segments;
+      lastSyncedKeyRef.current = key;
+      setShowPlaceholder(tab.segments.length === 0);
+      const shouldFocus = visible && (focusAfterMountRef.current || editorFocusedRef.current);
+      const pendingCaretIdx = pendingCaretAfterSegmentRef.current;
+      pendingCaretAfterSegmentRef.current = null;
+      focusAfterMountRef.current = false;
+      if (shouldFocus) {
+        editor.focus();
+        if (pendingCaretIdx !== null && pendingCaretIdx >= 0 && pendingCaretIdx < tab.segments.length) {
+          placeCaretAfterSegmentIndex(editor, tab.segments, pendingCaretIdx);
+        } else {
+          placeCaretAtEnd(editor);
+        }
+      } else {
+        savedRangeRef.current = null;
+      }
+      setTrigger(null);
+      setHoveredChip(null);
+      return;
+    }
+
+    if (tab.segments !== lastSegmentsRef.current || key !== lastSyncedKeyRef.current) {
+      focusAfterMountRef.current = focusAfterMountRef.current || document.activeElement === editor;
+      lastSegmentsRef.current = tab.segments;
+      lastSyncedKeyRef.current = "";
+      setEditorEpoch((n) => n + 1);
+      return;
+    }
+
+    if (focusRequested && visible) {
+      focusAfterMountRef.current = false;
+      editor.focus();
+      placeCaretAtEnd(editor);
+    }
+  }, [tab.id, tab.segments, tab.composerFocusSeq, editorEpoch, visible, isComposingRef, placeCaretAtEnd, placeCaretAfterSegmentIndex]);
 
   // Close plus popover on outside click / Escape
   useEffect(() => {
@@ -1066,8 +1124,18 @@ export function Composer({
     return () => {
       if (hoverCloseTimerRef.current) clearTimeout(hoverCloseTimerRef.current);
       if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current);
+      composerDragCleanupRef.current?.();
+      composerDragCleanupRef.current = null;
+      composerDragActiveRef.current = false;
     };
   }, []);
+
+  useEffect(() => {
+    composerDragCleanupRef.current?.();
+    composerDragCleanupRef.current = null;
+    composerDragActiveRef.current = false;
+    setComposerDrag(null);
+  }, [tab.id]);
 
   const triggerKind = trigger?.kind ?? null;
   const triggerQuery = trigger?.kind === "at" ? trigger.query : "";
@@ -1168,25 +1236,38 @@ export function Composer({
     }
   }, []);
 
-  const syncDomToStore = useCallback(() => {
+  const syncDomToStore = useCallback((): boolean => {
     const editor = editorRef.current;
-    if (!editor || isComposingRef.current) return;
+    if (!editor || isComposingRef.current) return false;
+    const state = useApp.getState();
+    const liveTab =
+      state.tabs[tab.id] ?? (state.welcomeTab.id === tab.id ? state.welcomeTab : null);
+    const validAttachmentIds = new Set((liveTab?.attachments ?? []).map((att) => att.id));
+
     const rawParsed = parseDomToSegments(editor);
-    const parsed = normalizeAfterEditorInput(lastSegmentsRef.current, rawParsed);
-    const isEffectivelyEmpty =
-      parsed.length === 0 &&
-      (rawParsed.length > 0 ||
-        (!editor.querySelector(".mention-chip") &&
-          (editor.textContent ?? "").replace(/\u200B/g, "") === ""));
-    if (isEffectivelyEmpty) {
-      const hadChildren = editor.childNodes.length > 0;
-      if (hadChildren) {
-        editor.innerHTML = "";
-      }
+    const orphanCheck = stripOrphanMentions(
+      rawParsed,
+      validAttachmentIds,
+      lastSegmentsRef.current,
+    );
+    const parsed = normalizeAfterEditorInput(lastSegmentsRef.current, orphanCheck.segments);
+    const isEffectivelyEmpty = parsed.length === 0;
+
+    if (orphanCheck.stripped) {
+      focusAfterMountRef.current = document.activeElement === editor;
+      lastSegmentsRef.current = parsed;
+      lastSyncedKeyRef.current = "";
+      setShowPlaceholder(isEffectivelyEmpty);
+      setDraftSegments(parsed);
+      setEditorEpoch((n) => n + 1);
+      return true;
+    }
+
+    if (isEffectivelyEmpty && rawParsed.length > 0) {
+      clearEditorContentsNative(editor);
       if (document.activeElement === editor) {
         const sel = window.getSelection();
         if (
-          hadChildren ||
           !sel ||
           sel.rangeCount === 0 ||
           !sel.anchorNode ||
@@ -1196,11 +1277,17 @@ export function Composer({
         }
       }
     }
+
     const nextKey = `${tab.id}\0${segmentsKey(parsed)}`;
+    const changed = nextKey !== lastSyncedKeyRef.current;
+    setShowPlaceholder(isEffectivelyEmpty);
+    if (!changed) {
+      return false;
+    }
     lastSegmentsRef.current = parsed;
     lastSyncedKeyRef.current = nextKey;
-    setShowPlaceholder(isEffectivelyEmpty);
     setDraftSegments(parsed);
+    return true;
   }, [tab.id, isComposingRef, setDraftSegments, placeCaretAtEnd]);
 
   const refreshTrigger = useCallback(() => {
@@ -1259,10 +1346,7 @@ export function Composer({
     (attachment: AttachmentItem) => {
       const editor = editorRef.current;
       if (!editor) return;
-      editor.focus();
       const range = getInsertionRange(editor);
-      range.deleteContents();
-
       const chip = createMentionChipElement({
         type: "mention",
         attachmentId: attachment.id,
@@ -1270,36 +1354,35 @@ export function Composer({
         path: attachment.path,
         kind: attachment.kind,
       });
-      const space = document.createTextNode(" ");
-
-      const frag = document.createDocumentFragment();
-      frag.appendChild(chip);
-      frag.appendChild(space);
-      range.insertNode(frag);
-
-      resetHistory();
-      placeCaretAfterNode(space);
+      const result = insertMentionAtRange(editor, range, chip);
+      hasEditedInEpochRef.current = true;
+      if (!result.usedNative && result.fallbackSpace) {
+        placeCaretAfterNode(result.fallbackSpace);
+      } else {
+        saveCaretPosition();
+      }
       syncDomToStore();
       setTrigger(null);
     },
-    [getInsertionRange, placeCaretAfterNode, resetHistory, syncDomToStore],
+    [getInsertionRange, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
   );
 
   const insertTextAtCaret = useCallback(
     (text: string) => {
       const editor = editorRef.current;
-      if (!editor) return;
-      editor.focus();
+      if (!editor || !text) return;
       const range = getInsertionRange(editor);
-      range.deleteContents();
-      const textNode = document.createTextNode(text);
-      range.insertNode(textNode);
-      resetHistory();
-      placeCaretAfterNode(textNode);
+      const result = insertPlainTextAtRange(editor, range, text);
+      hasEditedInEpochRef.current = true;
+      if (!result.usedNative && result.fallbackNode) {
+        placeCaretAfterNode(result.fallbackNode);
+      } else {
+        saveCaretPosition();
+      }
       syncDomToStore();
       setTrigger(null);
     },
-    [getInsertionRange, placeCaretAfterNode, resetHistory, syncDomToStore],
+    [getInsertionRange, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
   );
 
   const replaceTriggerWithMention = useCallback(
@@ -1309,16 +1392,11 @@ export function Composer({
         insertMentionAtCaret(attachment);
         return;
       }
-      editor.focus();
       isComposingRef.current = false;
       const range = document.createRange();
       const maxLen = active.textNode.length;
       range.setStart(active.textNode, Math.min(active.startOffset, maxLen));
       range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
-      range.deleteContents();
-      if (active.textNode.parentNode && active.textNode.data === "") {
-        active.textNode.remove();
-      }
 
       const chip = createMentionChipElement({
         type: "mention",
@@ -1327,18 +1405,17 @@ export function Composer({
         path: attachment.path,
         kind: attachment.kind,
       });
-      const space = document.createTextNode(" ");
-      const frag = document.createDocumentFragment();
-      frag.appendChild(chip);
-      frag.appendChild(space);
-      range.insertNode(frag);
-
-      resetHistory();
-      placeCaretAfterNode(space);
+      const result = insertMentionAtRange(editor, range, chip);
+      hasEditedInEpochRef.current = true;
+      if (!result.usedNative && result.fallbackSpace) {
+        placeCaretAfterNode(result.fallbackSpace);
+      } else {
+        saveCaretPosition();
+      }
       syncDomToStore();
       setTrigger(null);
     },
-    [insertMentionAtCaret, isComposingRef, placeCaretAfterNode, resetHistory, syncDomToStore],
+    [insertMentionAtCaret, isComposingRef, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
   );
 
   const replaceTriggerWithCommand = useCallback(
@@ -1349,24 +1426,22 @@ export function Composer({
         insertTextAtCaret(inserted);
         return;
       }
-      editor.focus();
       isComposingRef.current = false;
       const range = document.createRange();
       const maxLen = active.textNode.length;
       range.setStart(active.textNode, Math.min(active.startOffset, maxLen));
       range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
-      range.deleteContents();
-      if (active.textNode.parentNode && active.textNode.data === "") {
-        active.textNode.remove();
+      const result = insertPlainTextAtRange(editor, range, inserted);
+      hasEditedInEpochRef.current = true;
+      if (!result.usedNative && result.fallbackNode) {
+        placeCaretAfterNode(result.fallbackNode);
+      } else {
+        saveCaretPosition();
       }
-      const textNode = document.createTextNode(inserted);
-      range.insertNode(textNode);
-      resetHistory();
-      placeCaretAfterNode(textNode);
       syncDomToStore();
       setTrigger(null);
     },
-    [insertTextAtCaret, isComposingRef, placeCaretAfterNode, resetHistory, syncDomToStore],
+    [insertTextAtCaret, isComposingRef, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
   );
 
   const chooseAtSuggestion = useCallback(
@@ -1507,24 +1582,63 @@ export function Composer({
       return;
     }
     if (submitMode === "disabled") return;
-    resetHistory();
     void send();
-  }, [submitMode, resetHistory, send, showToast]);
+  }, [submitMode, send, showToast]);
 
   const handleAcceptSuggestion = useCallback(() => {
     const suggestion = tab.chat.promptSuggestion?.trim();
     if (!suggestion || running || blocked) return;
-    resetHistory();
+    if (!canLaunch) {
+      focusAfterMountRef.current = true;
+    }
     setDraftSegments([{ type: "text", text: suggestion }]);
     if (canLaunch) {
       void send();
-    } else {
-      editorRef.current?.focus();
     }
-  }, [tab.chat.promptSuggestion, running, blocked, canLaunch, resetHistory, setDraftSegments, send]);
+  }, [tab.chat.promptSuggestion, running, blocked, canLaunch, setDraftSegments, send]);
+
+  const removeQuoteFromDraft = useCallback(
+    (quoteId: string) => {
+      const editor = editorRef.current;
+      const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
+      const next = removeQuoteSegment(current, quoteId);
+      if (next === current) return;
+      focusAfterMountRef.current = true;
+      hasEditedInEpochRef.current = true;
+      setHoveredChip(null);
+      setDraftSegments(next);
+    },
+    [setDraftSegments],
+  );
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (ime.isImeEvent(event)) return;
+
+    if (!hasEditedInEpochRef.current && isUndoRedoShortcut(event)) {
+      event.preventDefault();
+      return;
+    }
+
+    if (
+      (event.key === "Backspace" || event.key === "Delete") &&
+      !event.metaKey &&
+      !event.ctrlKey &&
+      !event.altKey &&
+      !event.shiftKey
+    ) {
+      const editor = editorRef.current;
+      if (editor) {
+        const targetQuoteId = findAdjacentQuoteForDeletion(
+          editor,
+          event.key === "Backspace" ? "backward" : "forward",
+        );
+        if (targetQuoteId) {
+          event.preventDefault();
+          removeQuoteFromDraft(targetQuoteId);
+          return;
+        }
+      }
+    }
 
     if (activeSuggestionCount > 0 && trigger) {
       if (event.key === "ArrowDown") {
@@ -1579,49 +1693,34 @@ export function Composer({
       !event.altKey
     ) {
       const editor = editorRef.current;
-      if (event.key === "ArrowUp") {
-        const canEnter =
-          historyIndexRef.current === -1 && !tab.draft.trim() && tab.attachments.length === 0;
-        const canStep =
-          historyIndexRef.current >= 0 && (!editor || isCaretOnEdgeLine(editor, "first"));
-        if (canEnter || canStep) {
-          const next = stepPromptHistory(
-            promptHistory,
-            historyIndexRef.current,
-            tab.draft,
-            savedDraftRef.current,
-            "up",
-          );
-          if (next) {
-            event.preventDefault();
-            historyIndexRef.current = next.index;
-            savedDraftRef.current = next.savedDraft;
-            setDraftSegments(next.text ? [{ type: "text", text: next.text }] : []);
-            requestAnimationFrame(() => {
-              if (editorRef.current) placeCaretAtEnd(editorRef.current);
-            });
-            return;
-          }
-        }
-      } else if (
-        historyIndexRef.current >= 0 &&
-        (!editor || isCaretOnEdgeLine(editor, "last"))
-      ) {
-        const next = stepPromptHistory(
+      const state = useApp.getState();
+      const liveTab =
+        state.tabs[tab.id] ?? (state.welcomeTab.id === tab.id ? state.welcomeTab : tab);
+      const currentSnapshot: ComposerDraftSnapshot = {
+        draft: liveTab.draft,
+        segments: liveTab.segments,
+        attachments: liveTab.attachments,
+        images: liveTab.images,
+      };
+      const liveHistory = liveTab.composerHistory ?? null;
+      const direction = event.key === "ArrowUp" ? "up" : "down";
+      const onEdgeLine =
+        !editor || isCaretOnVisualEdgeLine(editor, direction === "up" ? "first" : "last");
+
+      if (onEdgeLine && (direction === "up" || liveHistory !== null)) {
+        const next = stepComposerHistory(
           promptHistory,
-          historyIndexRef.current,
-          tab.draft,
-          savedDraftRef.current,
-          "down",
+          liveHistory,
+          currentSnapshot,
+          direction,
         );
         if (next) {
           event.preventDefault();
-          historyIndexRef.current = next.index;
-          savedDraftRef.current = next.savedDraft;
-          setDraftSegments(next.text ? [{ type: "text", text: next.text }] : []);
-          requestAnimationFrame(() => {
-            if (editorRef.current) placeCaretAtEnd(editorRef.current);
-          });
+          focusAfterMountRef.current = true;
+          lastSyncedKeyRef.current = "";
+          applyComposerHistory(tab.id, next.draft, next.history);
+          setEditorEpoch((n) => n + 1);
+          setTrigger(null);
           return;
         }
       }
@@ -1637,13 +1736,12 @@ export function Composer({
     const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length > 0) {
       event.preventDefault();
-      resetHistory();
       void attachBrowserFiles(imageFiles);
       return;
     }
 
     event.preventDefault();
-    const plain = event.clipboardData.getData("text/plain");
+    const plain = normalizePastedText(event.clipboardData.getData("text/plain"));
     if (plain) {
       insertTextAtCaret(plain);
     }
@@ -1678,24 +1776,281 @@ export function Composer({
     }
   };
 
-  const handleEditorMouseOver = (event: React.MouseEvent<HTMLDivElement>) => {
-    const chip = (event.target as HTMLElement | null)?.closest(
-      ".mention-chip",
-    ) as HTMLElement | null;
-    if (!chip || !editorWrapRef.current) return;
-    if (hoverCloseTimerRef.current) {
-      clearTimeout(hoverCloseTimerRef.current);
-      hoverCloseTimerRef.current = null;
+  const attachmentThumbSrc = (att: AttachmentItem | undefined): string | undefined =>
+    att?.kind === "image" && att.data && att.mediaType
+      ? `data:${att.mediaType};base64,${att.data}`
+      : undefined;
+
+  const startTrayAttachmentDrag = (
+    event: React.MouseEvent<HTMLElement>,
+    att: AttachmentItem,
+  ) => {
+    if (event.button !== 0) return;
+    if ((event.target as HTMLElement | null)?.closest("button")) return;
+    const editor = editorRef.current;
+    const editorWrap = editorWrapRef.current;
+    if (!editor || !editorWrap) return;
+
+    composerDragCleanupRef.current?.();
+    let latestDrop: ResolvedDropTarget | null = null;
+    const label = attachmentDisplayLabel(att);
+    const thumbSrc = attachmentThumbSrc(att);
+
+    composerDragCleanupRef.current = startComposerPointerDrag(event, {
+      scrollContainer: editor,
+      onDragStart: (pt) => {
+        composerDragActiveRef.current = true;
+        setHoveredChip(null);
+        setTrigger(null);
+        latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+        setComposerDrag({
+          kind: "tray-attachment",
+          label,
+          attachmentKind: att.kind,
+          thumbSrc,
+          pointerX: pt.x,
+          pointerY: pt.y,
+          indicator: latestDrop?.indicator ?? null,
+        });
+      },
+      onPointerMove: (pt) => {
+        latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+        setComposerDrag((prev) =>
+          prev
+            ? {
+                ...prev,
+                pointerX: pt.x,
+                pointerY: pt.y,
+                indicator: latestDrop?.indicator ?? null,
+              }
+            : null,
+        );
+      },
+      onCommit: (pt) => {
+        composerDragCleanupRef.current = null;
+        composerDragActiveRef.current = false;
+        const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
+        setComposerDrag(null);
+        if (!drop) return;
+        const currentSegments = parseDomToSegments(editor);
+        const result = insertMentionAtSegmentCursor(currentSegments, drop.cursor, {
+          type: "mention",
+          attachmentId: att.id,
+          label,
+          ...(att.path ? { path: att.path } : {}),
+          kind: att.kind,
+        });
+        pendingCaretAfterSegmentRef.current = result.insertedSegmentIndex;
+        focusAfterMountRef.current = true;
+        hasEditedInEpochRef.current = true;
+        setDraftSegments(result.segments);
+      },
+      onCancel: () => {
+        composerDragCleanupRef.current = null;
+        composerDragActiveRef.current = false;
+        setComposerDrag(null);
+      },
+    });
+  };
+
+  const handleEditorMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (!target || event.button !== 0) return;
+    const editor = editorRef.current;
+    const editorWrap = editorWrapRef.current;
+    if (!editor || !editorWrap) return;
+
+    const mentionChip = target.closest(".mention-chip") as HTMLElement | null;
+    if (mentionChip && editor.contains(mentionChip)) {
+      event.preventDefault();
+      const sourceSegmentIndex = findMentionSegmentIndexForElement(editor, mentionChip);
+      if (sourceSegmentIndex < 0) return;
+      const attId = mentionChip.dataset.attachmentId || mentionChip.dataset.mentionId || "";
+      const matchedAtt = tab.attachments.find((item) => item.id === attId);
+      const label = mentionChip.dataset.label || mentionChip.textContent || "";
+      const attachmentKind = (mentionChip.dataset.kind as AttachmentKind) || matchedAtt?.kind || "file";
+      const thumbSrc = attachmentThumbSrc(matchedAtt);
+
+      composerDragCleanupRef.current?.();
+      let latestDrop: ResolvedDropTarget | null = null;
+
+      composerDragCleanupRef.current = startComposerPointerDrag(event, {
+        scrollContainer: editor,
+        onDragStart: (pt) => {
+          composerDragActiveRef.current = true;
+          setHoveredChip(null);
+          setTrigger(null);
+          mentionChip.dataset.dragging = "true";
+          latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+          setComposerDrag({
+            kind: "editor-mention",
+            label,
+            attachmentKind,
+            thumbSrc,
+            pointerX: pt.x,
+            pointerY: pt.y,
+            indicator: latestDrop?.indicator ?? null,
+          });
+        },
+        onPointerMove: (pt) => {
+          latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+          setComposerDrag((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pointerX: pt.x,
+                  pointerY: pt.y,
+                  indicator: latestDrop?.indicator ?? null,
+                }
+              : null,
+          );
+        },
+        onCommit: (pt) => {
+          composerDragCleanupRef.current = null;
+          composerDragActiveRef.current = false;
+          delete mentionChip.dataset.dragging;
+          const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
+          setComposerDrag(null);
+          if (!drop) return;
+          const currentSegments = parseDomToSegments(editor);
+          const moved = moveMentionToSegmentCursor(currentSegments, sourceSegmentIndex, drop.cursor);
+          if (!moved) {
+            editor.focus();
+            placeCaretAfterNode(mentionChip);
+            return;
+          }
+          pendingCaretAfterSegmentRef.current = moved.insertedSegmentIndex;
+          focusAfterMountRef.current = true;
+          hasEditedInEpochRef.current = true;
+          setDraftSegments(moved.segments);
+        },
+        onCancel: () => {
+          composerDragCleanupRef.current = null;
+          composerDragActiveRef.current = false;
+          delete mentionChip.dataset.dragging;
+          setComposerDrag(null);
+        },
+        onClickWithoutDrag: () => {
+          editor.focus();
+          placeCaretAfterNode(mentionChip);
+        },
+      });
+      return;
     }
-    const chipRect = chip.getBoundingClientRect();
-    const wrapRect = editorWrapRef.current.getBoundingClientRect();
-    const centerLeft = chipRect.left - wrapRect.left + chipRect.width / 2;
-    const clampedLeft = Math.max(80, Math.min(wrapRect.width - 80, centerLeft));
-    const top = chipRect.top - wrapRect.top - 6;
-    const text = chip.dataset.path || chip.dataset.label || chip.textContent || "";
-    const kind = (chip.dataset.kind as AttachmentKind) || "file";
-    setHoveredChip({ text, kind, left: clampedLeft, top });
-    setCopiedChip(false);
+
+    const quoteChip = target.closest(".quote-chip") as HTMLElement | null;
+    if (quoteChip && editor.contains(quoteChip)) {
+      event.preventDefault();
+      const quoteId = quoteChip.dataset.quoteId || "";
+      const quoteText = quoteChip.dataset.quoteText || "";
+      if (!quoteId) return;
+
+      composerDragCleanupRef.current?.();
+      let latestDrop: ResolvedDropTarget | null = null;
+
+      composerDragCleanupRef.current = startComposerPointerDrag(event, {
+        scrollContainer: editor,
+        onDragStart: (pt) => {
+          composerDragActiveRef.current = true;
+          setHoveredChip(null);
+          setTrigger(null);
+          quoteChip.dataset.dragging = "true";
+          latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+          setComposerDrag({
+            kind: "editor-quote",
+            label: inlineQuotePreview(quoteText),
+            pointerX: pt.x,
+            pointerY: pt.y,
+            indicator: latestDrop?.indicator ?? null,
+          });
+        },
+        onPointerMove: (pt) => {
+          latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
+          setComposerDrag((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  pointerX: pt.x,
+                  pointerY: pt.y,
+                  indicator: latestDrop?.indicator ?? null,
+                }
+              : null,
+          );
+        },
+        onCommit: (pt) => {
+          composerDragCleanupRef.current = null;
+          composerDragActiveRef.current = false;
+          delete quoteChip.dataset.dragging;
+          const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
+          setComposerDrag(null);
+          if (!drop) return;
+          const currentSegments = parseDomToSegments(editor);
+          const moved = moveQuoteToSegmentCursor(currentSegments, quoteId, drop.cursor);
+          if (!moved) {
+            editor.focus();
+            placeCaretAfterNode(quoteChip);
+            return;
+          }
+          pendingCaretAfterSegmentRef.current = moved.insertedSegmentIndex;
+          focusAfterMountRef.current = true;
+          hasEditedInEpochRef.current = true;
+          setDraftSegments(moved.segments);
+        },
+        onCancel: () => {
+          composerDragCleanupRef.current = null;
+          composerDragActiveRef.current = false;
+          delete quoteChip.dataset.dragging;
+          setComposerDrag(null);
+        },
+        onClickWithoutDrag: () => {
+          editor.focus();
+          placeCaretAfterNode(quoteChip);
+        },
+      });
+    }
+  };
+
+  const handleEditorMouseOver = (event: React.MouseEvent<HTMLDivElement>) => {
+    if (composerDragActiveRef.current || !editorWrapRef.current) return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+
+    const chip = target.closest(".mention-chip") as HTMLElement | null;
+    if (chip) {
+      if (hoverCloseTimerRef.current) {
+        clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+      const chipRect = chip.getBoundingClientRect();
+      const wrapRect = editorWrapRef.current.getBoundingClientRect();
+      const centerLeft = chipRect.left - wrapRect.left + chipRect.width / 2;
+      const clampedLeft = Math.max(80, Math.min(wrapRect.width - 80, centerLeft));
+      const top = chipRect.top - wrapRect.top - 6;
+      const text = chip.dataset.path || chip.dataset.label || chip.textContent || "";
+      const kind = (chip.dataset.kind as AttachmentKind) || "file";
+      setHoveredChip({ variant: "mention", text, kind, left: clampedLeft, top });
+      setCopiedChip(false);
+      return;
+    }
+
+    const quote = target.closest(".quote-chip") as HTMLElement | null;
+    if (quote) {
+      if (hoverCloseTimerRef.current) {
+        clearTimeout(hoverCloseTimerRef.current);
+        hoverCloseTimerRef.current = null;
+      }
+      const quoteRect = quote.getBoundingClientRect();
+      const wrapRect = editorWrapRef.current.getBoundingClientRect();
+      const centerLeft = quoteRect.left - wrapRect.left + quoteRect.width / 2;
+      const clampedLeft = Math.max(120, Math.min(wrapRect.width - 120, centerLeft));
+      const top = quoteRect.top - wrapRect.top - 6;
+      const quoteId = quote.dataset.quoteId || "";
+      const text = quote.dataset.quoteText || "";
+      if (text) {
+        setHoveredChip({ variant: "quote", quoteId, text, left: clampedLeft, top });
+        setCopiedChip(false);
+      }
+    }
   };
 
   const scheduleHoverClose = () => {
@@ -1707,10 +2062,10 @@ export function Composer({
   };
 
   const handleEditorMouseOut = (event: React.MouseEvent<HTMLDivElement>) => {
-    const fromChip = (event.target as HTMLElement | null)?.closest(".mention-chip");
-    if (!fromChip) return;
+    const fromEl = (event.target as HTMLElement | null)?.closest(".mention-chip, .quote-chip");
+    if (!fromEl) return;
     const toEl = event.relatedTarget as HTMLElement | null;
-    if (toEl && fromChip.contains(toEl)) return;
+    if (toEl && fromEl.contains(toEl)) return;
     scheduleHoverClose();
   };
 
@@ -2059,7 +2414,11 @@ export function Composer({
               const sizeText = formatFileSize(att.size);
               const canPreviewImage = att.kind === "image" && Boolean(att.data && att.mediaType);
               return (
-                <div key={att.id} className="group relative">
+                <div
+                  key={att.id}
+                  onMouseDown={(event) => startTrayAttachmentDrag(event, att)}
+                  className="group relative"
+                >
                   {att.kind === "image" ? (
                     <div
                       onDoubleClick={
@@ -2078,7 +2437,7 @@ export function Composer({
                           : att.name
                       }
                       className={`relative h-16 w-16 select-none overflow-hidden rounded-[12px] border border-line bg-surface ${
-                        canPreviewImage ? "cursor-zoom-in" : ""
+                        canPreviewImage ? "cursor-grab active:cursor-grabbing" : "cursor-grab active:cursor-grabbing"
                       }`}
                     >
                       {att.data && att.mediaType ? (
@@ -2101,7 +2460,7 @@ export function Composer({
                   ) : att.kind === "video" ? (
                     <div
                       title={att.name}
-                      className="relative flex h-16 w-16 items-center justify-center overflow-hidden rounded-[12px] border border-line bg-zinc-900 text-white"
+                      className="relative flex h-16 w-16 cursor-grab select-none items-center justify-center overflow-hidden rounded-[12px] border border-line bg-zinc-900 text-white active:cursor-grabbing"
                     >
                       <svg
                         width="20"
@@ -2120,7 +2479,7 @@ export function Composer({
                   ) : (
                     <div
                       title={att.path ?? att.name}
-                      className="flex h-10 max-w-[230px] items-center gap-2 rounded-[10px] border border-line bg-surface px-2.5"
+                      className="flex h-10 max-w-[230px] cursor-grab select-none items-center gap-2 rounded-[10px] border border-line bg-surface px-2.5 active:cursor-grabbing"
                     >
                       <IconFile size={15} className="shrink-0 text-muted" />
                       <div className="min-w-0 flex-1">
@@ -2173,9 +2532,9 @@ export function Composer({
           </div>
         )}
 
-        {/* Rich ContentEditable Editor + Chip Hover Tooltip */}
+        {/* Rich ContentEditable Editor + Chip Hover Tooltip + Drag Drop Indicator */}
         <div ref={editorWrapRef} className="relative grid min-w-0">
-          {hoveredChip && (
+          {hoveredChip && !composerDrag && (
             <div
               onMouseEnter={() => {
                 if (hoverCloseTimerRef.current) {
@@ -2185,28 +2544,74 @@ export function Composer({
               }}
               onMouseLeave={scheduleHoverClose}
               style={{ left: `${hoveredChip.left}px`, top: `${hoveredChip.top}px` }}
-              className="popover-panel absolute z-30 flex max-w-[340px] -translate-x-1/2 -translate-y-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-[12px]"
+              className={`popover-panel absolute z-30 flex -translate-x-1/2 -translate-y-full gap-2 rounded-[10px] px-2.5 py-1.5 text-[12px] ${
+                hoveredChip.variant === "quote"
+                  ? "w-max max-w-[min(420px,calc(100%-16px))] items-start"
+                  : "max-w-[340px] items-center"
+              }`}
             >
-              <span className="shrink-0 text-muted">
-                <KindIcon kind={hoveredChip.kind} size={13} />
-              </span>
-              <span className="min-w-0 flex-1 truncate font-mono text-ink" title={hoveredChip.text}>
-                {hoveredChip.text}
-              </span>
-              <button
-                type="button"
-                aria-label={msg("复制路径")}
-                title={msg("复制")}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => void copyHoveredChip()}
-                className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-              >
-                {copiedChip ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
-              </button>
+              {hoveredChip.variant === "mention" ? (
+                <>
+                  <span className="shrink-0 text-muted">
+                    <KindIcon kind={hoveredChip.kind} size={13} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-ink" title={hoveredChip.text}>
+                    {hoveredChip.text}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="mt-0.5 shrink-0 text-muted">
+                    <IconQuote size={12.5} />
+                  </span>
+                  <span className="max-h-[180px] min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words leading-[1.5] text-ink">
+                    {hoveredChip.text}
+                  </span>
+                </>
+              )}
+              <div className="flex shrink-0 items-center gap-0.5">
+                <button
+                  type="button"
+                  aria-label={hoveredChip.variant === "quote" ? msg("复制引用内容") : msg("复制路径")}
+                  title={msg("复制")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => void copyHoveredChip()}
+                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  {copiedChip ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
+                </button>
+                {hoveredChip.variant === "quote" && hoveredChip.quoteId && (
+                  <button
+                    type="button"
+                    aria-label={msg("移除引用")}
+                    title={msg("移除引用")}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => removeQuoteFromDraft(hoveredChip.quoteId)}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
+                  >
+                    <IconX size={13} />
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {composerDrag?.indicator && (
+            <div
+              aria-hidden="true"
+              style={{
+                left: `${composerDrag.indicator.left}px`,
+                top: `${composerDrag.indicator.top}px`,
+                height: `${composerDrag.indicator.height}px`,
+              }}
+              className="pointer-events-none absolute z-30 w-[2px] -translate-x-1/2 rounded-full bg-blue shadow-[0_0_6px_var(--blue)]"
+            >
+              <span className="absolute -left-[2.5px] -top-[2.5px] h-[7px] w-[7px] rounded-full bg-blue" />
             </div>
           )}
 
           <div
+            key={`${tab.id}:${editorEpoch}`}
             ref={editorRef}
             contentEditable
             role="textbox"
@@ -2214,8 +2619,10 @@ export function Composer({
             aria-label={msg("消息输入框")}
             spellCheck={false}
             onInput={() => {
-              resetHistory();
-              syncDomToStore();
+              if (isComposingRef.current) return;
+              if (syncDomToStore()) {
+                hasEditedInEpochRef.current = true;
+              }
               refreshTrigger();
             }}
             onCompositionStart={() => {
@@ -2224,8 +2631,9 @@ export function Composer({
             }}
             onCompositionEnd={() => {
               ime.onCompositionEnd();
-              resetHistory();
-              syncDomToStore();
+              if (syncDomToStore()) {
+                hasEditedInEpochRef.current = true;
+              }
               refreshTrigger();
             }}
             onKeyDown={onKeyDown}
@@ -2246,8 +2654,15 @@ export function Composer({
               }
               refreshTrigger();
             }}
+            onMouseDown={handleEditorMouseDown}
             onMouseUp={refreshTrigger}
-            onFocus={saveCaretPosition}
+            onFocus={() => {
+              editorFocusedRef.current = true;
+              saveCaretPosition();
+            }}
+            onBlur={() => {
+              editorFocusedRef.current = false;
+            }}
             onPaste={onPaste}
             onMouseOver={handleEditorMouseOver}
             onMouseOut={handleEditorMouseOut}
@@ -2765,6 +3180,40 @@ export function Composer({
           </div>
         </div>
       </div>
+
+      {composerDrag &&
+        createPortal(
+          <div
+            aria-hidden="true"
+            style={{
+              left: `${Math.min(window.innerWidth - 16, composerDrag.pointerX + 12)}px`,
+              top: `${Math.min(window.innerHeight - 16, composerDrag.pointerY + 12)}px`,
+            }}
+            className="popover-panel pointer-events-none fixed z-50"
+          >
+            {composerDrag.kind === "editor-quote" ? (
+              <div className="flex max-w-[260px] items-center gap-1.5 rounded-[9px] px-2 py-1 text-ui-xs text-blue">
+                <IconQuote size={12} className="shrink-0 opacity-85" />
+                <span className="truncate">{composerDrag.label}</span>
+              </div>
+            ) : (
+              <div className="flex max-w-[240px] items-center gap-1.5 rounded-[9px] px-2 py-1 font-mono text-ui-xs text-blue">
+                {composerDrag.thumbSrc ? (
+                  <img
+                    src={composerDrag.thumbSrc}
+                    alt=""
+                    draggable={false}
+                    className="h-5 w-5 shrink-0 rounded-[4px] border border-line object-cover"
+                  />
+                ) : (
+                  <KindIcon kind={composerDrag.attachmentKind ?? "file"} size={13} />
+                )}
+                <span className="truncate">@{composerDrag.label}</span>
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
 
       {previewImage &&
         createPortal(

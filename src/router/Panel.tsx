@@ -163,9 +163,13 @@ function Transcript({ selected }: { selected?: Exchange }) {
       prevScrollTop.current = el.scrollTop;
     }
   }, [win]);
+  const lastView = useRef<{ report?: string; tail?: string; topicSince?: number } | null>(null);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    const previous = lastView.current;
+    if (previous && previous.report === report && previous.tail === tail && previous.topicSince === topicSince) return;
+    lastView.current = { report, tail, topicSince };
     el.scrollTop = selected ? 0 : el.scrollHeight;
     prevScrollTop.current = el.scrollTop;
     follow.current = true;

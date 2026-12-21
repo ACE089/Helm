@@ -31,9 +31,11 @@ import {
   useCommitGenTasks,
   useCommitFocusRequest,
 } from "../git/commit-gen";
+import { commitFileKey, retainCommitFiles, toggleCommitFiles } from "../git/commit-selection";
 import { conflicts, merging } from "../git/merge";
 import { publishGitChangedCount } from "../git/changed-count";
 import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
+import { GitCommitHistoryDialog } from "./GitCommitHistoryDialog";
 import { GitMergeDialog } from "./GitMergeDialog";
 import { GitPushDialog } from "./GitPushDialog";
 import { RecoveredMergeDrafts } from "./MergeEditor";
@@ -99,6 +101,7 @@ import {
   IconFolderTree,
   IconGitBranch,
   IconGitBranchPlus,
+  IconGitCommit,
   IconHistory,
   IconJumpToSource,
   IconList,
@@ -132,6 +135,7 @@ type LiveReviewScope = "session" | "all";
 type GitDialog =
   | { kind: "create"; repo?: RepoSummary; name?: string }
   | { kind: "merge" | "pull"; repo: RepoSummary }
+  | { kind: "history"; repo: RepoSummary }
   | { kind: "push"; repo: RepoSummary; commit?: { paths: string[]; message: string } };
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -187,6 +191,8 @@ function makeFallbackRepo(cwd: string, repoRelPath: string): RepoSummary {
     upstream: null,
     ahead: 0,
     behind: 0,
+    unpushedCommits: 0,
+    hasHead: false,
     staged: [],
     unstaged: [],
     totalChanged: 0,
@@ -381,9 +387,10 @@ export function SessionChangesView({
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const lastReveal = useRef(0);
 
   useEffect(() => {
-    if (!reveal?.path) return;
+    if (!reveal?.path || reveal.seq === lastReveal.current) return;
     const path = matchReviewFilePath(reveal.path, files.map((file) => ({
       key: file.filePath,
       paths: [file.filePath, file.relPath],
@@ -391,6 +398,7 @@ export function SessionChangesView({
     if (!path) return;
     setExpanded((prev) => ({ ...prev, [path]: true }));
     const frame = requestAnimationFrame(() => {
+      lastReveal.current = reveal.seq;
       cardRefs.current[path]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     });
     return () => cancelAnimationFrame(frame);
@@ -1295,9 +1303,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const [commitTargetRepo, setCommitTargetRepo] = useState<string | null>(null);
   const [collapsedRepos, setCollapsedRepos] = useState<Record<string, boolean>>({});
   const [collapsedUntrackedRepos, setCollapsedUntrackedRepos] = useState<Record<string, boolean>>({});
-  const [uncheckedByRepo, setUncheckedByRepo] = useState<
-    Record<string, Record<string, boolean>>
-  >({});
+  const [commitSelection, setCommitSelection] = useState<ReadonlySet<string>>(() => new Set());
 
   const [focused, setFocused] = useState<SelectedTarget | null>(null);
   const [selected, setSelected] = useState<SelectedTarget | null>(null);
@@ -1410,6 +1416,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     (next: LiveReviewScope) => {
       userChoseScopeRef.current = true;
       tabLastScopeMemory.set(tab.id, next);
+      if (next === liveScope && !activeTurnKey && !editGroupId) return;
       setActiveTurnKey(null);
       setEditGroupId(null);
       setSessionReveal(null);
@@ -1417,7 +1424,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setLiveScope(next);
       resetOpenDiffState();
     },
-    [tab.id, resetOpenDiffState],
+    [tab.id, liveScope, activeTurnKey, editGroupId, resetOpenDiffState],
   );
 
   const handleExitHistoricalTurn = useCallback(() => {
@@ -1506,6 +1513,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       const data = await bridge.gitWorkspaceSnapshot(targetCwd);
       if (activeCwdRef.current === targetCwd) {
         setSnapshot(data);
+        setCommitSelection((prev) => retainCommitFiles(prev, data.repos));
         setSnapshotError(null);
         publishGitChangedCount(targetCwd, data);
       }
@@ -1568,7 +1576,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setSessionReveal(null);
       setTurnMenuOpen(false);
       setCheckpointsOpen(false);
-      setUncheckedByRepo({});
+      setCommitSelection(new Set());
       setCollapsedUntrackedRepos({});
       setCommitTargetRepo(null);
       setGitDialog(null);
@@ -1660,6 +1668,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       if (reviewRevealRequest.source === "launcher" || reviewRevealRequest.scopeHint === "all") {
         userChoseScopeRef.current = true;
         setLiveScope("all");
+        if (liveGitScope && (reviewRevealRequest.source === "header" || reviewRevealRequest.source === "launcher")) return;
         // Back from a historical/diff view: drop selection and filters so the
         // full repo list shows.
         suppressAutoPromoteRef.current = false;
@@ -1734,7 +1743,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     if (snapshot !== null && !refreshing) {
       lastHandledRevealSeqRef.current = reviewRevealRequest.seq;
     }
-  }, [reviewRevealRequest, snapshot, refreshing, reviewViewMode, sessionKey, tab.id]);
+  }, [reviewRevealRequest, snapshot, refreshing, reviewViewMode, sessionKey, tab.id, liveGitScope]);
 
   // Refresh when chat status transitions out of running/starting or a turn ends.
   const prevStatusRef = useRef(tab.chat.status);
@@ -2039,7 +2048,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   useEffect(() => {
     if (!selectedTarget) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event) || event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      if (isImeComposing(event) || event.defaultPrevented || event.key !== "Escape" || document.querySelector("dialog[open]")) return;
+      if (rootRef.current?.closest("[inert]") || turnMenuOpen || checkpointsOpen || branchMenu || gitDialog) return;
       const active = document.activeElement as HTMLElement | null;
       if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)) {
         return;
@@ -2049,7 +2059,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedTarget, handleCloseDiff]);
+  }, [selectedTarget, handleCloseDiff, turnMenuOpen, checkpointsOpen, branchMenu, gitDialog]);
 
   const inGitTreeView = !showSessionEdits && reviewViewMode === "repo";
   useLayoutEffect(() => {
@@ -2160,40 +2170,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     return () => teardown(false);
   }, [widthReveal, inGitTreeView]);
 
-  const isFileChecked = useCallback(
-    (repoRelPath: string, filePath: string) =>
-      !(uncheckedByRepo[repoRelPath]?.[filePath] === true),
-    [uncheckedByRepo],
-  );
+  const isFileChecked = (repo: RepoSummary, path: string) =>
+    commitSelection.has(commitFileKey(repo, path));
 
-  const toggleFileChecked = useCallback((repoRelPath: string, filePath: string) => {
-    setUncheckedByRepo((prev) => {
-      const repoMap = { ...(prev[repoRelPath] ?? {}) };
-      if (repoMap[filePath]) {
-        delete repoMap[filePath];
-      } else {
-        repoMap[filePath] = true;
-      }
-      return { ...prev, [repoRelPath]: repoMap };
-    });
-  }, []);
-
-  const toggleRepoFilesChecked = useCallback(
-    (repoRelPath: string, files: UnifiedRepoFile[]) => {
-      if (files.length === 0) return;
-      setUncheckedByRepo((prev) => {
-        const repoMap = { ...(prev[repoRelPath] ?? {}) };
-        const allChecked = files.every((item) => !repoMap[item.path]);
-        if (allChecked) {
-          for (const item of files) repoMap[item.path] = true;
-        } else {
-          for (const item of files) delete repoMap[item.path];
-        }
-        return { ...prev, [repoRelPath]: repoMap };
-      });
-    },
-    [],
-  );
+  const toggleChecked = (repo: RepoSummary, files: UnifiedRepoFile[]) => {
+    setCommitTargetRepo(repo.relPath);
+    setCommitSelection((prev) => toggleCommitFiles(prev, repo, files));
+  };
 
   const toggleRepoCollapse = (repoRelPath: string) => {
     setCollapsedRepos((prev) => ({ ...prev, [repoRelPath]: !prev[repoRelPath] }));
@@ -2321,7 +2304,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
       showToast(res.message, "info");
       setCommitDraft(tab.id, repo.relPath, "");
-      clearCheckedPaths(repo.relPath, checkedPaths);
+      clearCheckedPaths(repo, checkedPaths);
 
       await refreshGit();
     } catch (err) {
@@ -2331,13 +2314,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     }
   };
 
-  const clearCheckedPaths = (repoRelPath: string, paths: string[]) => {
-    setUncheckedByRepo((prev) => {
-      const repoMap = prev[repoRelPath];
-      if (!repoMap) return prev;
-      const nextRepoMap = { ...repoMap };
-      for (const p of paths) delete nextRepoMap[p];
-      return { ...prev, [repoRelPath]: nextRepoMap };
+  const clearCheckedPaths = (repo: RepoSummary, paths: string[]) => {
+    setCommitSelection((prev) => {
+      const next = new Set(prev);
+      for (const path of paths) next.delete(commitFileKey(repo, path));
+      return next;
     });
   };
 
@@ -2430,7 +2411,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   ) => {
     const isRepoBusy = busyRepo === repo.relPath;
     const isPullingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "pull";
-    const branchLabel = repo.detached ? `detached@${repo.branch}` : repo.branch;
+    const branchLabel = repo.detached
+      ? repo.branch.includes("detached")
+        ? repo.branch
+        : `detached@${repo.branch}`
+      : repo.branch;
 
     const upstreamBranch = repo.upstream?.includes("/")
       ? repo.upstream.slice(repo.upstream.indexOf("/") + 1)
@@ -2440,7 +2425,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     );
     const branchTitleParts = [msg("分支 {branch}", { branch: branchLabel })];
     if (repo.upstream) branchTitleParts.push(msg("上游 {upstream}", { upstream: repo.upstream }));
-    if (repo.ahead > 0 || repo.behind > 0) branchTitleParts.push(`↑${repo.ahead} ↓${repo.behind}`);
+    if (repo.unpushedCommits > 0) {
+      branchTitleParts.push(msg("{count} 个未推送提交", { count: repo.unpushedCommits }));
+    }
+    if (repo.behind > 0) branchTitleParts.push(`↓${repo.behind}`);
     const branchTitle = branchTitleParts.join(" · ");
 
     const chips = !isTreeDiffView && merging(repo) ? (
@@ -2536,6 +2524,35 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
         {liveGitScope && !merging(repo) && (
           <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              disabled={isRepoBusy || !repo.hasHead}
+              onClick={() => setGitDialog({ kind: "history", repo })}
+              title={
+                !repo.hasHead
+                  ? msg("当前分支尚未产生提交")
+                  : repo.unpushedCommits > 0
+                    ? msg("本地有 {count} 次未推送提交（不限目标远端）· 点击查看历史与回退", {
+                        count: repo.unpushedCommits,
+                      })
+                    : msg("查看提交历史与回退")
+              }
+              aria-label={msg("{name} 提交历史与回退", { name: repo.name })}
+              className={syncButtonClass}
+            >
+              <IconGitCommit
+                size={13}
+                className={repo.unpushedCommits > 0 ? "text-ok" : undefined}
+              />
+              <span className="@max-[380px]:hidden">
+                {repo.unpushedCommits > 0 ? msg("已提交") : msg("历史")}
+              </span>
+              {repo.unpushedCommits > 0 && (
+                <span className="rounded-full bg-ok-soft px-1.5 py-px font-mono text-[10.5px] font-medium leading-[1.3] tabular-nums text-ok">
+                  {repo.unpushedCommits}
+                </span>
+              )}
+            </button>
             {!repo.detached && (
               <button
                 type="button"
@@ -2571,9 +2588,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             >
               <IconCloudUpload size={12.5} />
               <span className="@max-[340px]:hidden">{repo.upstream ? msg("推送") : msg("发布")}</span>
-              {repo.ahead > 0 && (
-                <span className="font-mono text-ui-xs tabular-nums text-ok">↑{repo.ahead}</span>
-              )}
             </button>
           </div>
         )}
@@ -2592,21 +2606,21 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const trackedAll = allFiles.filter((item) => item.file.status !== "untracked");
 
     const checkedTrackedCount = trackedAll.filter((item) =>
-      isFileChecked(repo.relPath, item.path),
+      isFileChecked(repo, item.path),
     ).length;
     const allTrackedChecked =
       trackedVisible.length > 0 &&
-      trackedVisible.every((item) => isFileChecked(repo.relPath, item.path));
+      trackedVisible.every((item) => isFileChecked(repo, item.path));
     const someTrackedChecked = trackedVisible.some((item) =>
-      isFileChecked(repo.relPath, item.path),
+      isFileChecked(repo, item.path),
     );
 
     const isUntrackedCollapsed = collapsedUntrackedRepos[repo.relPath] === true;
     const allUntrackedChecked =
       untrackedVisible.length > 0 &&
-      untrackedVisible.every((item) => isFileChecked(repo.relPath, item.path));
+      untrackedVisible.every((item) => isFileChecked(repo, item.path));
     const someUntrackedChecked = untrackedVisible.some((item) =>
-      isFileChecked(repo.relPath, item.path),
+      isFileChecked(repo, item.path),
     );
 
     return (
@@ -2618,10 +2632,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 <ReviewCheckbox
                   checked={allTrackedChecked}
                   indeterminate={someTrackedChecked && !allTrackedChecked}
-                  onChange={() => {
-                    setCommitTargetRepo(repo.relPath);
-                    toggleRepoFilesChecked(repo.relPath, trackedVisible);
-                  }}
+                  onChange={() => toggleChecked(repo, trackedVisible)}
                   label={msg("全选 {name} 变更文件", { name: repo.name })}
                 />
               )}
@@ -2645,10 +2656,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 <ReviewCheckbox
                   checked={allUntrackedChecked}
                   indeterminate={someUntrackedChecked && !allUntrackedChecked}
-                  onChange={() => {
-                    setCommitTargetRepo(repo.relPath);
-                    toggleRepoFilesChecked(repo.relPath, untrackedVisible);
-                  }}
+                  onChange={() => toggleChecked(repo, untrackedVisible)}
                   label={msg("全选 {name} 未进行版本管理的文件", { name: repo.name })}
                 />
               )}
@@ -2702,7 +2710,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               selectedTarget?.file.path === item.path
             }
             expanded={expanded}
-            checked={isFileChecked(repo.relPath, item.path)}
+            checked={isFileChecked(repo, item.path)}
             readStatus={readStatus}
             latestTurn={latestTurn}
             readOnly={isTreeDiffView || merging(repo)}
@@ -2712,10 +2720,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               handleOpenDiff(repo, item.file);
             }}
             onJumpToFile={() => handleJumpToWorkspaceFile(wsPath)}
-            onToggleCheck={() => {
-              setCommitTargetRepo(repo.relPath);
-              toggleFileChecked(repo.relPath, item.path);
-            }}
+            onToggleCheck={() => toggleChecked(repo, [item])}
             onJumpToTurn={handleJumpToTurn}
           >
             {expanded && (
@@ -2748,7 +2753,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const genTask = commitGenTasks[repo.relPath];
     const isGeneratingRepo = genTask !== undefined;
     const genRetrying = (genTask?.retries ?? 0) > 0;
-    const checkedFiles = allFiles.filter((item) => isFileChecked(repo.relPath, item.path));
+    const checkedFiles = allFiles.filter((item) => isFileChecked(repo, item.path));
     const checkedPaths = checkedFiles.map((item) => item.path);
     const checkedCount = checkedFiles.length;
     const commitDisabled = isRepoBusy || checkedCount === 0 || !commitMsg.trim();
@@ -2789,7 +2794,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             {dirtyRepoGroups.map((group) => {
               const active = group.repo.relPath === repo.relPath;
               const groupChecked = group.allFiles.filter((item) =>
-                isFileChecked(group.repo.relPath, item.path),
+                isFileChecked(group.repo, item.path),
               ).length;
               const groupGenerating = commitGenTasks[group.repo.relPath] !== undefined;
               return (
@@ -2925,12 +2930,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     );
   };
 
-  const renderGitTree = () => (
+  const renderGitTree = (hidden = false) => (
     <div
+      hidden={hidden}
       style={showSplitDiff ? { width: listWidth } : undefined}
-      className={`@container relative flex min-h-0 flex-col bg-canvas ${
-        showSplitDiff ? "shrink-0 border-r border-line" : "min-w-0 flex-1"
-      }`}
+      className={
+        hidden
+          ? "hidden"
+          : `@container relative flex min-h-0 flex-col bg-canvas ${
+              showSplitDiff ? "shrink-0 border-r border-line" : "min-w-0 flex-1"
+            }`
+      }
     >
       {showSplitDiff && (
         <div
@@ -3054,7 +3064,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 >
                   {renderRepoHeader(repo, allFiles, isMultiRepo, isCollapsed)}
 
-                  {!isTreeDiffView && merging(repo) && (
+                  {!hidden && !isTreeDiffView && merging(repo) && (
                     <MergePanel key={repo.absPath + repo.mergeHead} cwd={tab.cwd}
                       repo={repo} refresh={refreshGit} />
                   )}
@@ -3447,42 +3457,23 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           readOnlySnapshot={isTreeDiffView}
           onJumpToTurn={handleJumpToTurn}
         />
-      ) : !isWide && selectedTarget ? (
-        <GitDiffViewer
-          cwd={tab.cwd}
-          repo={selectedTarget.repo}
-          file={selectedTarget.file}
-          isWide={false}
-          showBackButton
-          onBack={handleCloseDiff}
-          onClose={handleCloseDiff}
-          onJumpToFile={(line) =>
-            handleJumpToWorkspaceFile(selectedTarget.file.workspaceRelPath, line)
-          }
-          onOpenFullscreen={!fullscreen ? onRequestFullscreen : undefined}
-          onAfterMutate={refreshGit}
-          tabId={tab.id}
-          sessionKey={sessionKey}
-          loadDiff={selectedTarget.loadDiff}
-          loadDiffKey={selectedTarget.loadDiffKey}
-          readOnlySnapshot={isTreeDiffView || merging(selectedTarget.repo)}
-          fallbackContextSource={selectedTarget.fallbackContextSource}
-          onJumpToTurn={handleJumpToTurn}
-        />
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1">
-          {renderGitTree()}
-          {isWide && selectedTarget && (
+          {renderGitTree(!isWide && Boolean(selectedTarget))}
+          {selectedTarget && (
             <div className="flex min-h-0 min-w-0 flex-1 flex-col">
               <GitDiffViewer
                 cwd={tab.cwd}
                 repo={selectedTarget.repo}
                 file={selectedTarget.file}
-                isWide
+                isWide={isWide}
+                showBackButton={!isWide}
+                onBack={!isWide ? handleCloseDiff : undefined}
                 onClose={handleCloseDiff}
                 onJumpToFile={(line) =>
                   handleJumpToWorkspaceFile(selectedTarget.file.workspaceRelPath, line)
                 }
+                onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
                 onAfterMutate={refreshGit}
                 tabId={tab.id}
                 sessionKey={sessionKey}
@@ -3544,6 +3535,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         />
       )}
 
+      {liveGitScope && gitDialog?.kind === "history" && tab.cwd && (
+        <GitCommitHistoryDialog
+          cwd={tab.cwd}
+          repo={gitDialog.repo}
+          aiBusy={aiBusy}
+          onClose={() => setGitDialog(null)}
+          onChanged={afterBranchChanged}
+        />
+      )}
+
       {liveGitScope && gitDialog?.kind === "push" && tab.cwd && (
         <GitPushDialog
           cwd={tab.cwd}
@@ -3555,7 +3556,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               ? () => {
                   const { paths } = gitDialog.commit!;
                   setCommitDraft(tab.id, gitDialog.repo.relPath, "");
-                  clearCheckedPaths(gitDialog.repo.relPath, paths);
+                  clearCheckedPaths(gitDialog.repo, paths);
                 }
               : undefined
           }

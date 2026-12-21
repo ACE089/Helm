@@ -1,9 +1,11 @@
 pub mod acp;
 pub mod antigravity_subagents;
+pub mod auth_watch;
 pub mod cli_env;
 pub mod extensions;
 mod commit_context;
 pub mod git_branches;
+pub mod git_commits;
 pub mod git_ops;
 mod git_merge;
 pub mod guard;
@@ -17,6 +19,7 @@ pub mod router;
 pub mod worktree;
 
 mod atomic_file;
+mod app_update;
 mod commands;
 mod external_links;
 mod external_subagent;
@@ -53,6 +56,7 @@ use protocol::SessionEvent;
 use session::{EventSink, SessionManager};
 
 const GUARD_POLL_INTERVAL: Duration = Duration::from_secs(3);
+const AUTH_WATCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(crate) fn resolve_claude_root(
     value: Option<&std::ffi::OsStr>,
@@ -107,6 +111,16 @@ fn spawn_login_env_prewarm(app: AppHandle) {
     });
 }
 
+fn spawn_auth_watcher(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        loop {
+            tokio::time::sleep(AUTH_WATCH_POLL_INTERVAL).await;
+            commands::poll_all_disk_auth(&state, &app);
+        }
+    });
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -118,6 +132,7 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            app_update::setup(app)?;
             let home = dirs::home_dir().unwrap_or_default();
             resolve_claude_root(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(), &home)?;
             let handle = app.handle().clone();
@@ -126,6 +141,13 @@ pub fn run() {
             });
             let claude_mode_path = app.path().app_data_dir()?.join("claude-mode.json");
             let claude_mode = commands::read_claude_mode(&claude_mode_path);
+            let base_env = std::env::vars().collect::<HashMap<String, String>>();
+            let projects = projects_root();
+            let claude_dir = projects
+                .parent()
+                .map(std::path::Path::to_path_buf)
+                .unwrap_or_else(claude_root);
+            let auth_tracker = Arc::new(auth_watch::AuthTracker::new(&base_env, &claude_dir));
             let state = AppState {
                 claude_mode_path,
                 claude_mode: RwLock::new(claude_mode),
@@ -143,21 +165,26 @@ pub fn run() {
                 status: Mutex::new(None),
                 login_path: OnceCell::new(),
                 login_env: OnceCell::new(),
-                base_env: std::env::vars().collect::<HashMap<String, String>>(),
-                projects_root: projects_root(),
+                base_env,
+                projects_root: projects,
                 external_subagent_history: external_subagent::History::new(app.path().app_data_dir()?.join("external-subagents")),
                 provider: provider::ProviderStore::production(),
                 provider_lock: tokio::sync::Mutex::new(()),
                 updating_harnesses: Mutex::new(HashSet::new()),
+                auth_tracker,
             };
             app.manage(state);
             task_notifications::install(app.handle().clone());
             spawn_guard_poller(app.handle().clone());
             spawn_login_env_prewarm(app.handle().clone());
+            spawn_auth_watcher(app.handle().clone());
             Ok(())
         });
     #[cfg(debug_assertions)]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        app_update::check_app_update,
+        app_update::install_app_update,
+        app_update::restart_after_update,
         task_notifications::task_notification,
         task_notifications::task_badge,
         task_notifications::take_task_target,
@@ -215,6 +242,7 @@ pub fn run() {
         commands::codex_revert,
         commands::harness_models,
         commands::harness_usage,
+        commands::check_harness_auth,
         commands::acp_delete_sessions,
         commands::list_subagents,
         commands::load_subagent_session,
@@ -275,11 +303,18 @@ pub fn run() {
         commands::git_push_preview,
         commands::git_push_target,
         commands::git_changed_count,
+        commands::git_commit_log,
+        commands::git_commit_detail,
+        commands::git_reset_commit,
+        commands::git_revert_commit,
         selftest::selftest_plan,
         selftest::selftest_report,
     ]);
     #[cfg(not(debug_assertions))]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        app_update::check_app_update,
+        app_update::install_app_update,
+        app_update::restart_after_update,
         task_notifications::task_notification,
         task_notifications::task_badge,
         task_notifications::take_task_target,
@@ -337,6 +372,7 @@ pub fn run() {
         commands::codex_revert,
         commands::harness_models,
         commands::harness_usage,
+        commands::check_harness_auth,
         commands::acp_delete_sessions,
         commands::list_subagents,
         commands::load_subagent_session,
@@ -397,6 +433,10 @@ pub fn run() {
         commands::git_push_preview,
         commands::git_push_target,
         commands::git_changed_count,
+        commands::git_commit_log,
+        commands::git_commit_detail,
+        commands::git_reset_commit,
+        commands::git_revert_commit,
     ]);
     let app = builder
         .build(tauri::generate_context!())

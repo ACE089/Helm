@@ -113,7 +113,6 @@
   "查看当前会话中活跃与已结束的子智能体及完整对话": ["View active and completed subagents and their full conversations in this session","このセッションで実行中・終了済みのサブエージェントと全会話を確認します","현재 세션의 활성 및 종료된 서브에이전트와 전체 대화를 확인합니다"],
   "查看文件": ["Files","ファイル","파일"],
   "检查 ClaudeGuard…": ["Checking ClaudeGuard…","ClaudeGuard を確認中…","ClaudeGuard 확인 중…"],
-  "模型来源 · {name}": ["Model provider · {name}","モデルプロバイダー · {name}","모델 소스 · {name}"],
   "正在启动": ["Starting","起動中","시작 중"],
   "正在读取历史…": ["Loading history…","履歴を読み込み中…","기록 불러오는 중…"],
   "永久删除": ["Delete permanently","完全に削除","영구 삭제"],

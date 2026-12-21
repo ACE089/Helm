@@ -2,13 +2,18 @@ import type { AcpConfigOption, ProviderState } from "../bridge/types";
 import { findAcpConfigOption, resolveEffectiveAcpOptions } from "../chat/acp-thought";
 import type { HarnessQuota, RateLimitWindow } from "../chat/types";
 import { harnessLabel, hasCapability, isAcp, type HarnessId } from "../harness";
-import { msg } from "../locale";
+import { msg, uiLanguages } from "../locale";
 import { activeProviderProfile } from "../provider/model-catalog";
 import type { HarnessCatalogEntry } from "../settings";
 import { formatQuotaReset, remainingQuotaPercent, type QuotaResetInfo } from "./QuotaRows";
 
 export interface SelectedSidebarQuota {
-  harness: HarnessId;
+  name: string;
+  loading: boolean;
+  rows: SidebarQuotaRow[];
+}
+
+interface SidebarQuotaRow {
   key: string;
   label: string;
   ariaLabel: string;
@@ -16,7 +21,6 @@ export interface SelectedSidebarQuota {
   remainingText: string;
   reset: QuotaResetInfo | null;
   title: string;
-  loading: boolean;
 }
 
 const CLAUDE_QUALIFIERS = ["opus", "sonnet", "haiku"] as const;
@@ -169,6 +173,17 @@ function matchesModelQualifiers(window: RateLimitWindow, modelTokens: ReadonlySe
   return qualifiers.some((qualifier) => modelTokens.has(qualifier));
 }
 
+// Claude events use stable keys. Older cached ACP data only has translated labels.
+function period(window: RateLimitWindow) {
+  if (window.window === "5h" || window.window === "mins:300") return "5h";
+  if (window.window === "weekly" || window.window === "mins:10080") return "weekly";
+  if (window.key === "five_hour" || /(?:^|[-:])5h$/.test(window.key)) return "5h";
+  if (/^seven_day(?:_|$)|(?:^|[-:])weekly$/.test(window.key)) return "weekly";
+  if (uiLanguages.some((tag) => window.label === msg("5 小时额度", undefined, tag))) return "5h";
+  if (uiLanguages.some((tag) => window.label === msg("每周额度", undefined, tag))) return "weekly";
+  return "other";
+}
+
 export function selectSidebarQuota(params: {
   harness: HarnessId;
   quota?: HarnessQuota;
@@ -204,36 +219,33 @@ export function selectSidebarQuota(params: {
   );
   if (applicable.length === 0) return null;
 
-  let chosen = applicable[0];
-  let remaining = remainingQuotaPercent(chosen.usedPercent);
-  for (let i = 1; i < applicable.length; i += 1) {
-    const candidate = applicable[i];
-    const candidateRemaining = remainingQuotaPercent(candidate.usedPercent);
-    if (candidateRemaining < remaining) {
-      chosen = candidate;
-      remaining = candidateRemaining;
-    }
+  const byPeriod = new Map<string, RateLimitWindow>();
+  for (const window of applicable) {
+    const key = period(window);
+    const previous = byPeriod.get(key);
+    if (!previous || window.usedPercent > previous.usedPercent) byPeriod.set(key, window);
   }
 
   const harnessName = harnessLabel(harness);
-  const label = target.multiGroup
-    ? `${chosen.group} · ${chosen.label}`
-    : chosen.label.toLowerCase().includes(harnessName.toLowerCase())
-      ? chosen.label
-      : `${harnessName} · ${chosen.label}`;
-  const ariaLabel = target.multiGroup ? `${harnessName} · ${chosen.group} · ${chosen.label}` : label;
-  const remainingText = msg("剩余 {percent}%", { percent: remaining });
-  const reset = formatQuotaReset(chosen.resetsAtMs, now);
-
-  return {
-    harness,
-    key: chosen.key,
-    label,
-    ariaLabel,
-    remaining,
-    remainingText,
-    reset,
-    title: reset ? `${ariaLabel} · ${remainingText} · ${reset.text}` : `${ariaLabel} · ${remainingText}`,
-    loading: quota.loading === true,
-  };
+  const name = target.multiGroup ? target.group : harnessName;
+  const rows: SidebarQuotaRow[] = [];
+  // Stable ordering, even when the most constrained window changes on refresh.
+  for (const key of ["5h", "weekly", "other"]) {
+    const window = byPeriod.get(key);
+    if (!window || (key === "other" && rows.length)) continue;
+    const remaining = remainingQuotaPercent(window.usedPercent);
+    const remainingText = msg("剩余 {percent}%", { percent: remaining });
+    const reset = formatQuotaReset(window.resetsAtMs, now);
+    const label = key === "5h" ? msg("5 小时")
+      : key === "weekly" && !window.key.startsWith("seven_day_") ? msg("每周")
+      : window.label;
+    const ariaLabel = target.multiGroup
+      ? `${harnessName} · ${name} · ${window.label}`
+      : `${harnessName} · ${window.label}`;
+    rows.push({
+      key: window.key, label, ariaLabel, remaining, remainingText, reset,
+      title: [ariaLabel, remainingText, reset?.text].filter(Boolean).join(" · "),
+    });
+  }
+  return { name, rows, loading: quota.loading === true };
 }

@@ -716,10 +716,94 @@ pub async fn models(launch: &AcpLaunch) -> Result<Vec<HarnessModelCapability>, S
 }
 
 pub async fn usage(launch: &AcpLaunch) -> Result<HarnessUsage, SessionError> {
-    parse_usage(&query(launch, None, "account/rateLimits/read", json!({})).await?)
+    usage_with_account(launch).await.map(|(usage, _)| usage)
 }
 
+pub async fn usage_with_account(
+    launch: &AcpLaunch,
+) -> Result<(HarnessUsage, Option<String>), SessionError> {
+    parse_usage_with_account(&query(launch, None, "account/rateLimits/read", json!({})).await?)
+}
+
+pub async fn account_hash(launch: &AcpLaunch) -> Option<String> {
+    let result = query(launch, None, "account/read", json!({})).await.ok()?;
+    let account = &result["account"];
+    let mut parts = Vec::new();
+    if let Some(kind) = account["type"].as_str() {
+        parts.push(format!("type={kind}"));
+    }
+    if let Some(email) = account["email"].as_str() {
+        parts.push(format!("email={email}"));
+    }
+    if let Some(plan) = account["planType"].as_str() {
+        parts.push(format!("plan={plan}"));
+    }
+    if let Some(ws) = account["workspaceName"].as_str() {
+        parts.push(format!("ws={ws}"));
+    }
+    if let Some(uid) = result["userId"].as_str() {
+        parts.push(format!("uid={uid}"));
+    }
+    if parts.is_empty() {
+        return Some(crate::auth_watch::hash_identity("codex:account_read", "signed_out"));
+    }
+    Some(crate::auth_watch::hash_identity(
+        "codex:account_read",
+        &parts.join("|"),
+    ))
+}
+
+fn format_codex_window(minutes: u64, key: &str) -> (String, Option<String>) {
+    match minutes {
+        0 => match key {
+            "primary" => ("主要额度".to_owned(), Some("primary".into())),
+            "secondary" => ("次要额度".to_owned(), Some("secondary".into())),
+            _ => (key.to_owned(), None),
+        },
+        300 => ("5 小时额度".to_owned(), Some("5h".into())),
+        10080 => ("每周额度".to_owned(), Some("weekly".into())),
+        1440 => ("每日额度".to_owned(), Some("mins:1440".into())),
+        n if n > 1440 && n % 10080 == 0 => {
+            (format!("{} 周额度", n / 10080), Some(format!("mins:{n}")))
+        }
+        n if n > 1440 && n % 1440 == 0 => {
+            (format!("{} 天额度", n / 1440), Some(format!("mins:{n}")))
+        }
+        n if n > 1440 => {
+            let days = n / 1440;
+            let rem_hours = (n % 1440) / 60;
+            let rem_mins = n % 60;
+            let label = if rem_hours > 0 {
+                format!("{days} 天 {rem_hours} 小时额度")
+            } else if rem_mins > 0 {
+                format!("{days} 天 {rem_mins} 分钟额度")
+            } else {
+                format!("{days} 天额度")
+            };
+            (label, Some(format!("mins:{n}")))
+        }
+        n if n >= 60 => {
+            let hours = n / 60;
+            let rem_mins = n % 60;
+            let label = if rem_mins == 0 {
+                format!("{hours} 小时额度")
+            } else {
+                format!("{hours} 小时 {rem_mins} 分钟额度")
+            };
+            (label, Some(format!("mins:{n}")))
+        }
+        n => (format!("{n} 分钟额度"), Some(format!("mins:{n}"))),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn parse_usage(result: &Value) -> Result<HarnessUsage, SessionError> {
+    parse_usage_with_account(result).map(|(usage, _)| usage)
+}
+
+pub(super) fn parse_usage_with_account(
+    result: &Value,
+) -> Result<(HarnessUsage, Option<String>), SessionError> {
     let mut limits: Vec<_> = result["rateLimitsByLimitId"]
         .as_object()
         .into_iter()
@@ -738,24 +822,30 @@ pub(super) fn parse_usage(result: &Value) -> Result<HarnessUsage, SessionError> 
                 continue;
             };
             let minutes = w["windowDurationMins"].as_u64().unwrap_or_default();
+            let (name, window) = format_codex_window(minutes, key);
             buckets.push(UsageBucket {
                 id: format!("{id}-{key}"),
-                name: match minutes {
-                    0 => key.to_owned(),
-                    n => format!("{n} 分钟额度"),
-                },
-                window: match minutes {
-                    300 => Some("5h".into()),
-                    10080 => Some("weekly".into()),
-                    _ => None,
-                },
+                name,
+                window,
                 remaining_fraction: (1. - used / 100.).clamp(0., 1.),
-                reset_time: w["resetsAt"].as_i64().map(|s| s.to_string()),
+                reset_time: w["resetsAt"]
+                    .as_i64()
+                    .filter(|&s| s > 0)
+                    .map(|s| s.to_string()),
             });
         }
         if !buckets.is_empty() {
+            let group_name = limit["limitName"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(if id.eq_ignore_ascii_case("codex") {
+                    "Codex"
+                } else {
+                    id
+                });
             groups.push(UsageGroup {
-                name: limit["limitName"].as_str().unwrap_or(id).into(),
+                name: group_name.into(),
                 description: None,
                 buckets,
             });
@@ -764,7 +854,12 @@ pub(super) fn parse_usage(result: &Value) -> Result<HarnessUsage, SessionError> 
     if groups.is_empty() {
         return Err(io("当前 Codex 账号未提供额度数据"));
     }
-    Ok(HarnessUsage { groups })
+    let account_hash = result["accountId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|id| crate::auth_watch::hash_identity("codex:rate_limits", id));
+    Ok((HarnessUsage { groups }, account_hash))
 }
 
 fn permissions(mode: &str) -> Result<Value, RpcError> {
@@ -2431,4 +2526,67 @@ fn emits_done_markers_for_completed_agent_messages_and_reasoning() {
     assert!(updates[0].get("done").is_none());
     assert_eq!(updates[1]["sessionUpdate"], "agent_thought_chunk");
     assert_eq!(updates[1]["done"], true);
+}
+
+#[cfg(test)]
+#[test]
+fn formats_codex_quota_windows_cleanly_including_non_standard_durations_and_expired_plus() {
+    let payload = json!({
+        "accountId": "acct-example-1",
+        "rateLimitsByLimitId": {
+            "codex": {
+                "limitId": "codex",
+                "limitName": null,
+                "planType": "free",
+                "primary": { "usedPercent": 100, "windowDurationMins": 2400, "resetsAt": 1800000000 },
+                "secondary": { "usedPercent": 25, "windowDurationMins": 10080, "resetsAt": 0 }
+            }
+        }
+    });
+    let (usage, account_hash) = parse_usage_with_account(&payload).unwrap();
+    assert!(account_hash.is_some());
+    assert_ne!(account_hash.as_deref(), Some("acct-example-1"));
+    assert_eq!(usage.groups.len(), 1);
+    assert_eq!(usage.groups[0].name, "Codex");
+    let buckets = &usage.groups[0].buckets;
+    assert_eq!(buckets.len(), 2);
+    assert_eq!(buckets[0].name, "1 天 16 小时额度");
+    assert_eq!(buckets[0].window.as_deref(), Some("mins:2400"));
+    assert_eq!(buckets[0].remaining_fraction, 0.0);
+    assert_eq!(buckets[0].reset_time.as_deref(), Some("1800000000"));
+    assert_eq!(buckets[1].name, "每周额度");
+    assert_eq!(buckets[1].window.as_deref(), Some("weekly"));
+    assert_eq!(buckets[1].reset_time, None);
+
+    // Check common window durations and null/zero fallback.
+    let cases = [
+        (300u64, "primary", "5 小时额度", Some("5h")),
+        (10080, "secondary", "每周额度", Some("weekly")),
+        (1440, "primary", "每日额度", Some("mins:1440")),
+        (2880, "primary", "2 天额度", Some("mins:2880")),
+        (4320, "primary", "3 天额度", Some("mins:4320")),
+        (20160, "secondary", "2 周额度", Some("mins:20160")),
+        (43200, "secondary", "30 天额度", Some("mins:43200")),
+        (60, "primary", "1 小时额度", Some("mins:60")),
+        (90, "primary", "1 小时 30 分钟额度", Some("mins:90")),
+        (30, "primary", "30 分钟额度", Some("mins:30")),
+        (0, "primary", "主要额度", Some("primary")),
+        (0, "secondary", "次要额度", Some("secondary")),
+    ];
+    for (mins, key, expected_name, expected_win) in cases {
+        let (name, win) = format_codex_window(mins, key);
+        assert_eq!(name, expected_name, "mins={mins} key={key}");
+        assert_eq!(win.as_deref(), expected_win, "mins={mins} key={key}");
+    }
+
+    // Legacy parse_usage wrapper still succeeds and filters negative resetsAt.
+    let parsed = parse_usage(&json!({
+        "rateLimits": {
+            "limitId": "codex",
+            "primary": { "usedPercent": 50, "windowDurationMins": null, "resetsAt": -5 }
+        }
+    }))
+    .unwrap();
+    assert_eq!(parsed.groups[0].buckets[0].name, "主要额度");
+    assert_eq!(parsed.groups[0].buckets[0].reset_time, None);
 }

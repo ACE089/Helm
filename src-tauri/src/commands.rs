@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -65,6 +65,7 @@ pub struct AppState {
     pub provider: ProviderStore,
     pub provider_lock: tokio::sync::Mutex<()>,
     pub(crate) updating_harnesses: Mutex<HashSet<String>>,
+    pub(crate) auth_tracker: Arc<crate::auth_watch::AuthTracker>,
 }
 
 #[derive(Debug, Serialize)]
@@ -187,6 +188,125 @@ async fn child_env(state: &AppState, payload_env: &crate::cli_env::GuardCliEnv) 
 
 fn default_claude_root() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".claude")
+}
+
+fn claude_root_from_state(state: &AppState) -> PathBuf {
+    state
+        .projects_root
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::claude_root)
+}
+
+fn emit_auth_changed(app: &AppHandle, harness: &str, generation: u64) {
+    let _ = app.emit(
+        "harness-auth-changed",
+        serde_json::json!({ "harness": harness, "generation": generation }),
+    );
+}
+
+pub(crate) fn poll_disk_auth_for(state: &AppState, app: &AppHandle, harness: &str) -> bool {
+    let claude_root = claude_root_from_state(state);
+    if let Some(generation) = state
+        .auth_tracker
+        .poll_disk_for(harness, &state.base_env, &claude_root)
+    {
+        emit_auth_changed(app, harness, generation);
+        return true;
+    }
+    false
+}
+
+pub(crate) fn poll_all_disk_auth(state: &AppState, app: &AppHandle) {
+    let claude_root = claude_root_from_state(state);
+    for (harness, generation) in state
+        .auth_tracker
+        .poll_all_disk(&state.base_env, &claude_root)
+    {
+        emit_auth_changed(app, harness, generation);
+    }
+}
+
+async fn verify_antigravity_account_hash(launch: &AcpLaunch) -> Option<String> {
+    let cwd = dirs::home_dir()
+        .filter(|path| path.is_dir())
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let output = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio::process::Command::new(&launch.bin)
+            .args(["login", "--status"])
+            .current_dir(cwd)
+            .env_clear()
+            .envs(&launch.env)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let trimmed = stdout.trim();
+    if output.status.success() && !trimmed.is_empty() {
+        return Some(crate::auth_watch::hash_identity("agy:login_status", trimmed));
+    }
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    if !output.status.success()
+        && !combined.contains("unknown flag")
+        && !combined.contains("flag provided but not defined")
+        && (combined.contains("not signed in")
+            || combined.contains("not logged in")
+            || combined.contains("unauthenticated")
+            || combined.contains("no credentials"))
+    {
+        return Some(crate::auth_watch::hash_identity(
+            "agy:login_status",
+            "signed_out",
+        ));
+    }
+    None
+}
+
+async fn verify_claude_account_hash(state: &AppState) -> Option<String> {
+    let mode = claude_mode(state).await.ok()?;
+    let guarded = *mode == Some(true);
+    if guarded && ensure_launchable(state).is_err() {
+        return None;
+    }
+    let launch = prepare_claude(state, guarded, None).await.ok()?;
+    let args = vec!["auth".to_string(), "status".to_string()];
+    let mut command = launch.command(&args, &cli_working_dir("")).ok()?;
+    let output = tokio::time::timeout(
+        Duration::from_secs(8),
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let parsed: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let mut parts = Vec::new();
+    if let Some(logged_in) = parsed["loggedIn"].as_bool() {
+        parts.push(format!("in={logged_in}"));
+    }
+    for key in ["authMethod", "apiProvider", "email", "orgId", "accountUuid"] {
+        if let Some(val) = parsed[key].as_str() {
+            parts.push(format!("{key}={val}"));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(crate::auth_watch::hash_identity(
+        "claude:auth_status",
+        &parts.join("|"),
+    ))
 }
 
 // An absent preference waits for the webview's one-time upgrade check. An
@@ -630,6 +750,7 @@ pub async fn list_slash_commands(state: State<'_, AppState>, harness: String, cw
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn start_session(
+    app: AppHandle,
     state: State<'_, AppState>,
     tab_id: String,
     cwd: String,
@@ -665,6 +786,8 @@ pub async fn start_session(
         }
     );
     let launch = launch?;
+    poll_disk_auth_for(&state, &app, "claude");
+    let auth_gen = state.auth_tracker.generation("claude");
     let user_path = if launch.guarded {
         state.login_path.get().and_then(|path| path.clone()).or_else(|| state.base_env.get("PATH").cloned())
     } else {
@@ -695,6 +818,7 @@ pub async fn start_session(
             &launch.bin,
             routing,
             enable_runner.then(|| (state.external_subagent_history.clone(), user_path)),
+            auth_gen,
         )
         .await
         .map_err(CommandError::from)
@@ -709,6 +833,7 @@ pub struct ImagePayload {
 
 #[tauri::command]
 pub async fn send_user_message(
+    app: AppHandle,
     state: State<'_, AppState>,
     tab_id: String,
     text: String,
@@ -718,6 +843,16 @@ pub async fn send_user_message(
     let mode = claude_mode(&state).await?;
     if *mode == Some(true) {
         ensure_launchable(&state)?;
+    }
+    poll_disk_auth_for(&state, &app, "claude");
+    if state
+        .sessions
+        .is_auth_stale(&tab_id, state.auth_tracker.generation("claude"))
+    {
+        return Err(CommandError::new(
+            "auth_stale",
+            "检测到账号已切换，正在重新连接会话",
+        ));
     }
     let images: Vec<ImageInput> = images
         .into_iter()
@@ -882,7 +1017,7 @@ pub async fn harness_status(state: State<'_, AppState>, harness: String) -> Resu
 }
 
 #[tauri::command]
-pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, resume_without_replay: Option<bool>, dangerously_skip_permissions: Option<bool>, initial_config: Vec<AcpConfigChoice>, router: Option<bool>) -> Result<(), CommandError> {
+pub async fn acp_start(app: AppHandle, state: State<'_, AppState>, tab_id: String, harness: String, cwd: String, resume_session_id: Option<String>, resume_without_replay: Option<bool>, dangerously_skip_permissions: Option<bool>, initial_config: Vec<AcpConfigChoice>, router: Option<bool>) -> Result<(), CommandError> {
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
@@ -901,6 +1036,15 @@ pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: Stri
         }
         reserve_router(&state, &tab_id, spec.id, cwd_path, resume_session_id.as_deref(), router.unwrap_or(false)).await?
     };
+    if harness == "antigravity" && routing.is_none() && !tab_id.starts_with("btw:")
+        && !resume_without_replay.unwrap_or(false)
+    {
+        if let (Some(id), Some(root)) = (resume_session_id.as_ref(), antigravity_brain_root()) {
+            if session_visible(&harness, id, &state.external_subagent_history) {
+                state.acp.preview_antigravity(root, tab_id.clone(), id.clone());
+            }
+        }
+    }
     let want_runner = harness == "codex" && routing.is_none() && !tab_id.starts_with("btw:");
     let (launch, enable_runner) = tokio::join!(
         acp_launch(&state, &harness),
@@ -910,7 +1054,9 @@ pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: Stri
         }
     );
     let launch = launch?;
-    state.acp.start_with_subagent(
+    poll_disk_auth_for(&state, &app, &harness);
+    let auth_gen = state.auth_tracker.generation(&harness);
+    let started = state.acp.start_with_subagent(
         AcpStartArgs {
             tab_id, cwd: cwd.into(), resume_session_id,
             resume_without_replay: resume_without_replay.unwrap_or(false),
@@ -920,11 +1066,49 @@ pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: Stri
         &launch,
         routing,
         enable_runner.then(|| state.external_subagent_history.clone()),
-    ).await.map_err(CommandError::from)
+        Some((harness.clone(), auth_gen)),
+    ).await.map_err(CommandError::from);
+    if started.is_ok()
+        && harness == "antigravity"
+        && state
+            .auth_tracker
+            .verified_account_hash("antigravity", "agy_login_status")
+            .is_none()
+    {
+        let tracker = state.auth_tracker.clone();
+        let launch_clone = AcpLaunch {
+            bin: launch.bin.clone(),
+            args: launch.args.clone(),
+            env: launch.env.clone(),
+        };
+        tokio::spawn(async move {
+            if let Some(hash) = verify_antigravity_account_hash(&launch_clone).await {
+                tracker.seed_verified_account_if_gen(
+                    "antigravity",
+                    "agy_login_status",
+                    auth_gen,
+                    hash,
+                );
+            }
+        });
+    }
+    started
 }
 
 #[tauri::command]
-pub async fn acp_prompt(state: State<'_, AppState>, tab_id: String, text: String, images: Vec<ImagePayload>, router_mode: Option<TurnMode>) -> Result<(), CommandError> {
+pub async fn acp_prompt(app: AppHandle, state: State<'_, AppState>, tab_id: String, text: String, images: Vec<ImagePayload>, router_mode: Option<TurnMode>) -> Result<(), CommandError> {
+    if let Some(harness) = state.acp.tab_harness(&tab_id) {
+        poll_disk_auth_for(&state, &app, &harness);
+        if state
+            .acp
+            .is_auth_stale(&tab_id, state.auth_tracker.generation(&harness))
+        {
+            return Err(CommandError::new(
+                "auth_stale",
+                "检测到账号已切换，正在重新连接会话",
+            ));
+        }
+    }
     let images: Vec<_> = images.into_iter().map(|image| ImageInput { media_type: image.media_type, data: image.data }).collect();
     state.acp.prompt_with_router(&tab_id, &text, &images, router_mode).await.map_err(CommandError::from)
 }
@@ -1074,8 +1258,71 @@ async fn claude_quota(state: &AppState) -> Result<harness::HarnessUsage, Command
 }
 
 #[tauri::command]
-pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Result<harness::HarnessUsage, CommandError> {
+pub async fn check_harness_auth(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    harness: String,
+    verify: Option<bool>,
+) -> Result<bool, CommandError> {
+    let mut changed = poll_disk_auth_for(&state, &app, &harness);
+    if !changed && verify.unwrap_or(false) {
+        match harness.as_str() {
+            "antigravity" => {
+                if let Ok(launch) = acp_launch(&state, "antigravity").await {
+                    if let Some(hash) = verify_antigravity_account_hash(&launch).await {
+                        if let Some(new_gen) = state.auth_tracker.observe_verified_account(
+                            "antigravity",
+                            "agy_login_status",
+                            hash,
+                        ) {
+                            emit_auth_changed(&app, "antigravity", new_gen);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            "codex" => {
+                if let Ok(launch) = acp_launch(&state, "codex").await {
+                    if let Some(hash) = acp::codex::account_hash(&launch).await {
+                        if let Some(new_gen) = state.auth_tracker.observe_verified_account(
+                            "codex",
+                            "codex_account_read",
+                            hash,
+                        ) {
+                            emit_auth_changed(&app, "codex", new_gen);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            "claude" => {
+                if let Some(hash) = verify_claude_account_hash(&state).await {
+                    if let Some(new_gen) = state.auth_tracker.observe_verified_account(
+                        "claude",
+                        "claude_auth_status",
+                        hash,
+                    ) {
+                        emit_auth_changed(&app, "claude", new_gen);
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub async fn harness_usage(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    harness: String,
+    force: Option<bool>,
+) -> Result<harness::HarnessUsage, CommandError> {
     let unavailable = |message: String| CommandError::new("usage_unavailable", message);
+    let force = force.unwrap_or(false);
+    poll_disk_auth_for(&state, &app, &harness);
     if harness == "claude" { return claude_quota(&state).await; }
     if crate::plugins::is_plugin(&harness) {
         let launch = acp_launch(&state, &harness).await?;
@@ -1084,15 +1331,73 @@ pub async fn harness_usage(state: State<'_, AppState>, harness: String) -> Resul
     }
     let spec = harness::acp_harness(&harness).ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
     if harness == "codex" {
-        if let Some(usage) = state.acp.query_codex_usage().await { return Ok(usage); }
+        let current_gen = state.auth_tracker.generation("codex");
+        if !force {
+            if let Some((usage, account_hash)) = state.acp.query_codex_usage_for_gen(Some(current_gen)).await {
+                if let Some(hash) = account_hash {
+                    if let Some(new_gen) = state.auth_tracker.observe_verified_account(
+                        "codex",
+                        "codex_rate_limits",
+                        hash,
+                    ) {
+                        emit_auth_changed(&app, "codex", new_gen);
+                    } else {
+                        return Ok(usage);
+                    }
+                } else {
+                    return Ok(usage);
+                }
+            }
+        }
+        let launch = acp_launch(&state, &harness).await?;
+        let (usage, account_hash) = acp::codex::usage_with_account(&launch)
+            .await
+            .map_err(CommandError::from)?;
+        if let Some(hash) = account_hash {
+            if let Some(new_gen) = state.auth_tracker.observe_verified_account(
+                "codex",
+                "codex_rate_limits",
+                hash,
+            ) {
+                emit_auth_changed(&app, "codex", new_gen);
+            }
+        }
+        return Ok(usage);
     }
+    let mut cached_launch: Option<AcpLaunch> = None;
     if harness == "antigravity" {
-        if let Some(result) = state.acp.query_antigravity_usage().await {
-            return result.map_err(|message| CommandError::new("usage_unavailable", message));
+        let mut current_gen = state.auth_tracker.generation("antigravity");
+        let mut allow_live_reuse = true;
+        if force && state.acp.has_live_antigravity() {
+            let launch = acp_launch(&state, &harness).await?;
+            match verify_antigravity_account_hash(&launch).await {
+                Some(hash) => {
+                    if let Some(new_gen) = state.auth_tracker.observe_verified_account(
+                        "antigravity",
+                        "agy_login_status",
+                        hash,
+                    ) {
+                        emit_auth_changed(&app, "antigravity", new_gen);
+                        current_gen = new_gen;
+                    }
+                }
+                None => {
+                    // Could not verify live session identity; manual refresh queries fresh CLI.
+                    allow_live_reuse = false;
+                }
+            }
+            cached_launch = Some(launch);
+        }
+        if allow_live_reuse {
+            if let Some(result) = state.acp.query_antigravity_usage_for_gen(Some(current_gen)).await {
+                return result.map_err(|message| CommandError::new("usage_unavailable", message));
+            }
         }
     }
-    let launch = acp_launch(&state, &harness).await?;
-    if harness == "codex" { return acp::codex::usage(&launch).await.map_err(CommandError::from); }
+    let launch = match cached_launch {
+        Some(launch) => launch,
+        None => acp_launch(&state, &harness).await?,
+    };
     if spec.usage_args.is_empty() { return Err(CommandError::new("usage_unavailable", "此环境未提供账户额度")); }
     let (success, stdout, stderr) = run_harness_command(&launch, &spec.usage_args).await;
     if !success {
@@ -2315,6 +2620,79 @@ pub async fn git_changed_count(
     crate::git_branches::changed_count(&git_bin, Path::new(&cwd))
         .await
         .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_commit_log(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    limit: Option<u32>,
+    skip: Option<u32>,
+) -> Result<crate::git_commits::GitCommitLogPage, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_commits::log_page(&git_bin, Path::new(&cwd), &repo_rel_path, limit, skip)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_commit_detail(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    hash: String,
+) -> Result<crate::git_commits::GitCommitDetail, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_commits::commit_detail(&git_bin, Path::new(&cwd), &repo_rel_path, &hash)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_reset_commit(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    target_hash: String,
+    mode: crate::git_commits::GitResetMode,
+    expected_head: String,
+    expected_branch: Option<String>,
+) -> Result<GitActionResult, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_commits::reset_commit(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        &target_hash,
+        mode,
+        &expected_head,
+        expected_branch.as_deref(),
+    )
+    .await
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_revert_commit(
+    state: State<'_, AppState>,
+    cwd: String,
+    repo_rel_path: String,
+    target_hash: String,
+    expected_head: String,
+    expected_branch: Option<String>,
+) -> Result<GitCommitResult, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_commits::revert_commit(
+        &git_bin,
+        Path::new(&cwd),
+        &repo_rel_path,
+        &target_hash,
+        &expected_head,
+        expected_branch.as_deref(),
+    )
+    .await
+    .map_err(CommandError::from)
 }
 
 #[cfg(test)]

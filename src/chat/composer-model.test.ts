@@ -1,15 +1,21 @@
 import { describe, expect, it } from "vitest";
 import {
   appendQueuedPrompt,
+  appendQuoteSegment,
   attachmentDisplayLabel,
   editQueuedPrompt,
+  formatQuoteMarkdown,
+  inlineQuotePreview,
   matchComposerTrigger,
   matchesAttachmentQuery,
   normalizeAfterEditorInput,
   normalizeAttachments,
+  normalizeQuotedText,
+  parseMarkdownQuotesToSegments,
   reconcileEditingQueueIndex,
   removeMentionSegments,
   removeQueuedPromptAt,
+  removeQuoteSegment,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
   segmentsToPlainText,
@@ -397,5 +403,107 @@ describe("composer-model", () => {
     expect(normalizeAfterEditorInput([], [{ type: "text", text: " " }])).toEqual([
       { type: "text", text: " " },
     ]);
+  });
+
+  it("serializes single, multi-line, and interleaved multiple quote segments as Markdown blockquotes", () => {
+    expect(normalizeQuotedText("  \n  hello world  \n  ")).toBe("hello world");
+    expect(formatQuoteMarkdown("line 1\n\nline 2")).toBe("> line 1\n>\n> line 2");
+
+    const segments: DraftSegment[] = [
+      { type: "quote", id: "q1", text: "选项一：保持原字段名还是重命名？" },
+      { type: "text", text: "保持原字段名。" },
+      { type: "quote", id: "q2", text: "选项二：维持单数还是改复数？" },
+      { type: "text", text: "维持单数。" },
+    ];
+    const result = serializeDraftForSend(segments, [], "/path/to/workspace");
+    expect(result.text).toBe(
+      "> 选项一：保持原字段名还是重命名？\n\n保持原字段名。\n\n> 选项二：维持单数还是改复数？\n\n维持单数。",
+    );
+    expect(result.displayText).toBe(result.text);
+
+    // Consecutive quotes stay distinct blockquotes
+    const consecutive = serializeDraftForSend(
+      [
+        { type: "quote", id: "q1", text: "第一点" },
+        { type: "text", text: "\n" },
+        { type: "quote", id: "q2", text: "第二点" },
+        { type: "text", text: "这两条都同意" },
+      ],
+      [],
+      "/path/to/workspace",
+    );
+    expect(consecutive.text).toBe("> 第一点\n\n> 第二点\n\n这两条都同意");
+
+    // Mixed quote + image mention
+    const mixed = serializeDraftForSend(
+      [
+        { type: "quote", id: "q1", text: "看这里的样式" },
+        { type: "mention", attachmentId: "img1", label: "图片 1", kind: "image" },
+        { type: "text", text: " 改成这样" },
+      ],
+      [{ id: "img1", kind: "image", index: 1, name: "shot.png", mediaType: "image/png", data: "AAA" }],
+      "/path/to/workspace",
+    );
+    expect(mixed.text).toBe("> 看这里的样式\n\n[图片 1] 改成这样");
+    expect(mixed.displayText).toBe("> 看这里的样式\n\n@图片 1 改成这样");
+  });
+
+  it("appends, removes, and round-trip parses Markdown quote blocks cleanly", () => {
+    expect(inlineQuotePreview("  第一行\n\n  第二行  ")).toBe("第一行 第二行");
+
+    const s1 = appendQuoteSegment([], "  第一句  ", "q1");
+    expect(s1).toEqual([
+      { type: "quote", id: "q1", text: "第一句" },
+      { type: "text", text: " " },
+    ]);
+
+    const s2 = appendQuoteSegment(
+      [{ type: "text", text: "关于" }],
+      "第二句",
+      "q2",
+    );
+    expect(s2).toEqual([
+      { type: "text", text: "关于" },
+      { type: "quote", id: "q2", text: "第二句" },
+      { type: "text", text: " " },
+    ]);
+
+    expect(removeQuoteSegment(s1, "q1")).toEqual([]);
+    expect(
+      removeQuoteSegment(
+        [
+          { type: "text", text: "请看 " },
+          { type: "quote", id: "q1", text: "中间引用" },
+          { type: "text", text: " 改成这样" },
+        ],
+        "q1",
+      ),
+    ).toEqual([{ type: "text", text: "请看 改成这样" }]);
+
+    // Leading space right after an inline quote is trimmed cleanly when serialized to Markdown
+    expect(
+      serializeDraftForSend(
+        [
+          { type: "text", text: "关于" },
+          { type: "quote", id: "q1", text: "原句" },
+          { type: "text", text: " 我同意" },
+        ],
+        [],
+        "/path/to/workspace",
+      ).text,
+    ).toBe("关于\n\n> 原句\n\n我同意");
+
+    // Round-trip history parsing ignores fenced code blocks containing `>`
+    const parsed = parseMarkdownQuotesToSegments(
+      "> 第一行\n>\n> 第二行\n\n回复一\n\n> 第三行\n\n```\n> code quote\n```",
+    );
+    expect(parsed).toEqual([
+      { type: "quote", id: "parsed-quote-1", text: "第一行\n\n第二行" },
+      { type: "text", text: "回复一" },
+      { type: "quote", id: "parsed-quote-2", text: "第三行" },
+      { type: "text", text: "```\n> code quote\n```" },
+    ]);
+
+    expect(parseMarkdownQuotesToSegments("普通文本")).toEqual([{ type: "text", text: "普通文本" }]);
   });
 });

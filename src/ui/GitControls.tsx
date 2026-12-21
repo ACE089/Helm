@@ -10,7 +10,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { msg } from "../locale";
-import { isImeComposing } from "./ime";
+import { isImeComposing, useImeGuard } from "./ime";
 import { IconCheck, IconSearch, IconX } from "./Icons";
 
 export function displayRef(full: string): string {
@@ -25,6 +25,9 @@ export interface GitModalProps {
   title: string;
   icon?: ReactNode;
   width: number;
+  className?: string;
+  bodyClassName?: string;
+  headerExtra?: ReactNode;
   busy?: boolean;
   onClose: () => void;
   /** Safe-Enter default action; only fires when focus is on the panel itself. */
@@ -33,7 +36,19 @@ export interface GitModalProps {
   children: ReactNode;
 }
 
-export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer, children }: GitModalProps) {
+export function GitModal({
+  title,
+  icon,
+  width,
+  className,
+  bodyClassName,
+  headerExtra,
+  busy,
+  onClose,
+  onConfirm,
+  footer,
+  children,
+}: GitModalProps) {
   const panelRef = useRef<HTMLDivElement>(null);
   const restoreRef = useRef<HTMLElement | null>(null);
 
@@ -54,6 +69,14 @@ export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer,
       if (isImeComposing(event)) return;
       // A floating .git-menu owns Escape while it is open.
       if (document.querySelector(".git-menu")) return;
+      // Allow an opt-in search input to consume the first Escape to clear its query.
+      if (
+        event.target instanceof HTMLInputElement &&
+        event.target.dataset.escapeClears === "true" &&
+        event.target.value !== ""
+      ) {
+        return;
+      }
       event.stopPropagation();
       if (!busy) onClose();
     };
@@ -90,7 +113,7 @@ export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer,
         role="dialog"
         aria-modal="true"
         aria-label={title}
-        className="git-modal"
+        className={className ? `git-modal ${className}` : "git-modal"}
         style={{ width: `min(${width}px, calc(100vw - 32px))` }}
         tabIndex={-1}
         onKeyDown={(event) => {
@@ -99,7 +122,7 @@ export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer,
             event.target === event.currentTarget &&
             event.key === "Enter" &&
             !event.repeat &&
-            !isImeComposing(event.nativeEvent) &&
+            !isImeComposing(event) &&
             !document.querySelector(".git-menu")
           ) {
             event.preventDefault();
@@ -110,6 +133,7 @@ export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer,
         <div className="git-modal-head">
           {icon}
           <span className="git-modal-title min-w-0 flex-1 truncate">{title}</span>
+          {headerExtra}
           <button
             type="button"
             onClick={onClose}
@@ -121,7 +145,7 @@ export function GitModal({ title, icon, width, busy, onClose, onConfirm, footer,
             <IconX size={14} />
           </button>
         </div>
-        <div className="git-modal-body">{children}</div>
+        <div className={bodyClassName ? `git-modal-body ${bodyClassName}` : "git-modal-body"}>{children}</div>
         {footer && <div className="git-modal-foot">{footer}</div>}
       </div>
     </div>,
@@ -171,6 +195,16 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
       window.removeEventListener("resize", compute);
     };
   }, [compute]);
+
+  // `autoFocus` on inputs inside the menu fires while `visibility: hidden` (before `pos` is ready)
+  // and is ignored by browsers; focus the search input once the menu becomes visible.
+  const menuVisible = pos !== null;
+  useEffect(() => {
+    if (!menuVisible) return;
+    const el = ref.current;
+    if (!el || el.contains(document.activeElement)) return;
+    el.querySelector<HTMLInputElement>(".git-menu-search input")?.focus();
+  }, [menuVisible]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -304,19 +338,27 @@ function fuzzyMatch(query: string, label: string): boolean {
   return qi === q.length;
 }
 
-export function useRefFilter<T extends RefOption>(options: T[], query: string): T[] {
-  return useMemo(() => {
-    const q = query.trim();
-    if (!q) return options.slice(0, MAX_FILTERED);
-    const matched = options.filter((o) => fuzzyMatch(q, o.label));
-    // Exact matches float to the top so Enter picks them first.
-    matched.sort(
-      (a, b) =>
-        Number(b.label.toLowerCase() === q.toLowerCase()) -
-        Number(a.label.toLowerCase() === q.toLowerCase()),
-    );
-    return matched.slice(0, MAX_FILTERED);
-  }, [options, query]);
+export function filterRefOptions<T extends RefOption>(
+  options: T[],
+  query: string,
+  isExact?: (option: T, lowerQuery: string) => boolean,
+): T[] {
+  const q = query.trim();
+  if (!q) return options.slice(0, MAX_FILTERED);
+  const lq = q.toLowerCase();
+  const matched = options.filter((o) => fuzzyMatch(q, o.label));
+  const exact = isExact ?? ((o: T, lower: string) => o.label.toLowerCase() === lower);
+  // Exact matches float to the top so Enter picks them first.
+  matched.sort((a, b) => Number(exact(b, lq)) - Number(exact(a, lq)));
+  return matched.slice(0, MAX_FILTERED);
+}
+
+export function useRefFilter<T extends RefOption>(
+  options: T[],
+  query: string,
+  isExact?: (option: T, lowerQuery: string) => boolean,
+): T[] {
+  return useMemo(() => filterRefOptions(options, query, isExact), [options, query, isExact]);
 }
 
 export function useOptionKeys(
@@ -325,17 +367,19 @@ export function useOptionKeys(
   extra?: { onNewName?: (name: string) => void; allowNew?: boolean },
 ) {
   const [activeIndex, setActiveIndex] = useState(0);
-  useEffect(() => setActiveIndex(0), [options.length]);
+  const firstKey = options[0]?.key ?? "";
+  useEffect(() => setActiveIndex(0), [options.length, firstKey]);
   const onKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLInputElement>) => {
-      if (isImeComposing(event.nativeEvent)) return;
+      if (isImeComposing(event)) return;
       if (event.key === "ArrowDown") {
         event.preventDefault();
+        if (options.length === 0) return;
         setActiveIndex((i) => Math.min(options.length - 1, i + 1));
       } else if (event.key === "ArrowUp") {
         event.preventDefault();
         setActiveIndex((i) => Math.max(extra?.allowNew ? -1 : 0, i - 1));
-      } else if (event.key === "Enter") {
+      } else if (event.key === "Enter" && !event.repeat) {
         event.preventDefault();
         const option = options[Math.min(Math.max(activeIndex, 0), options.length - 1)];
         if (extra?.allowNew && (activeIndex === -1 || !option)) {
@@ -361,6 +405,7 @@ export function MenuSearch({
   onKeyDown?: (event: ReactKeyboardEvent<HTMLInputElement>) => void;
   placeholder?: string;
 }) {
+  const ime = useImeGuard();
   return (
     <div className="git-menu-search">
       <IconSearch size={12} className="shrink-0 text-subtle" />
@@ -369,7 +414,12 @@ export function MenuSearch({
         value={value}
         placeholder={placeholder ?? msg("搜索分支…")}
         onChange={(event) => onChange(event.target.value)}
-        onKeyDown={onKeyDown}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onKeyDown={(event) => {
+          if (ime.isImeEvent(event)) return;
+          onKeyDown?.(event);
+        }}
       />
     </div>
   );

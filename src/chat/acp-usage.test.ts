@@ -1,9 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   extractLatestUsageTurnReply,
+  formatQuotaDurationMinutes,
   harnessUsageToWindows,
+  normalizeQuotaWindowLabel,
   parseAcpUsageMarkdown,
 } from "./acp-usage";
+import { loadHarnessUsage } from "../settings";
 import type { Item } from "./types";
 
 describe("parseAcpUsageMarkdown", () => {
@@ -92,5 +95,84 @@ describe("parseAcpUsageMarkdown", () => {
       { kind: "turn_end", id: "t1", durationMs: 5, costUsd: 0, inputTokens: 0, cacheTokens: 0, outputTokens: 0, isError: false },
     ];
     expect(extractLatestUsageTurnReply(normalItems)).toBeNull();
+  });
+});
+
+describe("Codex quota duration formatting and normalization", () => {
+  it("formats non-standard minute windows cleanly across locales without raw 4-digit minutes", () => {
+    expect(formatQuotaDurationMinutes(300, "zh-CN")).toBe("5 小时额度");
+    expect(formatQuotaDurationMinutes(1440, "zh-CN")).toBe("每日额度");
+    expect(formatQuotaDurationMinutes(2400, "zh-CN")).toBe("1 天 16 小时额度");
+    expect(formatQuotaDurationMinutes(2880, "zh-CN")).toBe("2 天额度");
+    expect(formatQuotaDurationMinutes(10080, "zh-CN")).toBe("每周额度");
+    expect(formatQuotaDurationMinutes(20160, "zh-CN")).toBe("2 周额度");
+    expect(formatQuotaDurationMinutes(43200, "zh-CN")).toBe("30 天额度");
+    expect(formatQuotaDurationMinutes(90, "zh-CN")).toBe("1 小时 30 分钟额度");
+    expect(formatQuotaDurationMinutes(30, "zh-CN")).toBe("30 分钟额度");
+
+    expect(formatQuotaDurationMinutes(2400, "en")).toBe("1d 16h quota");
+    expect(formatQuotaDurationMinutes(2880, "en")).toBe("2-day quota");
+    expect(formatQuotaDurationMinutes(1440, "en")).toBe("Daily quota");
+    expect(formatQuotaDurationMinutes(2400, "ja")).toBe("1日16時間の利用枠");
+    expect(formatQuotaDurationMinutes(2400, "ko")).toBe("1일 16시간 한도");
+  });
+
+  it("normalizes legacy cached minute labels and invalid Codex reset timestamps", () => {
+    expect(normalizeQuotaWindowLabel("2400 分钟额度", "zh-CN")).toBe("1 天 16 小时额度");
+    expect(normalizeQuotaWindowLabel("2880 分钟额度", "zh-CN")).toBe("2 天额度");
+    expect(normalizeQuotaWindowLabel("2400-minute quota", "en")).toBe("1d 16h quota");
+    expect(normalizeQuotaWindowLabel("primary", "zh-CN")).toBe("主要额度");
+    expect(normalizeQuotaWindowLabel("secondary", "en")).toBe("Secondary quota");
+
+    const now = 1_797_836_000_000;
+    const windows = harnessUsageToWindows(
+      "codex",
+      {
+        groups: [
+          {
+            name: "Codex",
+            description: null,
+            buckets: [
+              { id: "codex-primary", name: "2400 分钟额度", window: "mins:2400", remainingFraction: 0, resetTime: "1797900000" },
+              { id: "codex-secondary", name: "primary", window: "primary", remainingFraction: 0.5, resetTime: "0" },
+              { id: "codex-ms", name: "2 天额度", window: "mins:2880", remainingFraction: 0.75, resetTime: "1797950000000" },
+            ],
+          },
+        ],
+      },
+      now,
+    );
+    expect(windows[0].label).toBe("1 天 16 小时额度");
+    expect(windows[0].resetsAtMs).toBe(1_797_900_000_000);
+    expect(windows[1].label).toBe("主要额度");
+    expect(windows[1].resetsAtMs).toBeUndefined();
+    expect(windows[2].label).toBe("2 天额度");
+    expect(windows[2].resetsAtMs).toBe(1_797_950_000_000);
+
+    // Cached localStorage payloads from older builds also normalize automatically on load.
+    const prevStorage = globalThis.localStorage;
+    const store = new Map<string, string>([
+      [
+        "claude-helm.harness-usage",
+        JSON.stringify({
+          codex: {
+            fetchedAtMs: now,
+            windows: [
+              { key: "codex-primary", group: "Codex", label: "2400 分钟额度", usedPercent: 100, updatedAtMs: now },
+            ],
+          },
+        }),
+      ],
+    ]);
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: { getItem: (k: string) => store.get(k) ?? null },
+    });
+    try {
+      const loaded = loadHarnessUsage();
+      expect(loaded.codex?.windows[0].label).toBe("1 天 16 小时额度");
+    } finally {
+      Object.defineProperty(globalThis, "localStorage", { configurable: true, value: prevStorage });
+    }
   });
 });

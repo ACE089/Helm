@@ -154,6 +154,7 @@ export function UsageDashboard() {
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
+    setColorMode(readColorMode());
     const obs = new MutationObserver(() => setColorMode(readColorMode()));
     obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     return () => obs.disconnect();

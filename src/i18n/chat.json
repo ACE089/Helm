@@ -1,6 +1,16 @@
 {
   "(无输出)": ["(No output)","(出力なし)","(출력 없음)"],
   "5 小时额度": ["5-hour quota","5時間の利用枠","5시간 한도"],
+  "主要额度": ["Primary quota","メイン利用枠","기본 한도"],
+  "次要额度": ["Secondary quota","サブ利用枠","보조 한도"],
+  "每日额度": ["Daily quota","日次利用枠","일간 한도"],
+  "{weeks} 周额度": ["{weeks}-week quota","{weeks}週間の利用枠","{weeks}주 한도"],
+  "{days} 天额度": ["{days}-day quota","{days}日間の利用枠","{days}일 한도"],
+  "{days} 天 {hours} 小时额度": ["{days}d {hours}h quota","{days}日{hours}時間の利用枠","{days}일 {hours}시간 한도"],
+  "{days} 天 {minutes} 分钟额度": ["{days}d {minutes}m quota","{days}日{minutes}分の利用枠","{days}일 {minutes}분 한도"],
+  "{hours} 小时额度": ["{hours}-hour quota","{hours}時間の利用枠","{hours}시간 한도"],
+  "{hours} 小时 {minutes} 分钟额度": ["{hours}h {minutes}m quota","{hours}時間{minutes}分の利用枠","{hours}시간 {minutes}분 한도"],
+  "{minutes} 分钟额度": ["{minutes}-minute quota","{minutes}分間の利用枠","{minutes}분 한도"],
   "Claude 订阅额度": ["Claude subscription quota","Claude サブスクリプションの利用枠","Claude 구독 한도"],
   "Opus 每周额度": ["Opus weekly quota","Opus 週間利用枠","Opus 주간 한도"],
   "Review": ["Review","レビュー","리뷰"],
@@ -187,5 +197,7 @@
   "部分未译 · {error}": ["Partially untranslated · {error}","一部未翻訳・{error}","일부 미번역 · {error}"],
   "重新检查": ["Check again","再確認","다시 확인"],
   "阶段执行详情": ["Step details","ステップ詳細","단계 실행 상세"],
+  "引用回复": ["Quote reply","引用して返信","인용 답장"],
+  "消息操作菜单": ["Message actions","メッセージ操作メニュー","메시지 작업 메뉴"],
   "（无可见思考内容）": ["(No visible thinking)","（表示可能な思考内容なし）","(표시할 사고 내용 없음)"]
 }

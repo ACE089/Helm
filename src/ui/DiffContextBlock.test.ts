@@ -214,6 +214,8 @@ describe("DiffContextBlock and GitDiffViewer polish", () => {
       detached: false,
       ahead: 0,
       behind: 0,
+      unpushedCommits: 0,
+      hasHead: true,
       staged: [],
       unstaged: [
         {

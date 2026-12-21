@@ -232,6 +232,17 @@ describe("useApp scope reveal, fullscreen main selection, and side-chat init gat
     useApp.getState().setRightPanelFullscreen(true, tabId);
     expect(useApp.getState().rightPanels[tabId].fullscreen).toBe(true);
 
+    // Returning from Global Tasks or Usage to the same session keeps fullscreen Git active.
+    useApp.getState().showUsage();
+    useApp.getState().selectTab(tabId);
+    expect(useApp.getState().tasksOpen).toBe(false);
+    expect(useApp.getState().rightPanels[tabId].fullscreenMainActive).toBe(false);
+
+    // Clicking the already-visible session again while in fullscreen Git reveals main chat.
+    useApp.getState().selectTab(tabId);
+    expect(useApp.getState().rightPanels[tabId].fullscreenMainActive).toBe(true);
+
+    useApp.getState().setRightPanelFullscreen(true, tabId);
     useApp.getState().selectFullscreenMain(tabId);
     expect(useApp.getState().rightPanels[tabId].fullscreen).toBe(true);
     expect(useApp.getState().rightPanels[tabId].fullscreenMainActive).toBe(true);

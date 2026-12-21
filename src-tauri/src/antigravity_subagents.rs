@@ -74,7 +74,7 @@ fn read_tail_lines(path: &Path, limit: u64) -> Vec<Value> {
         return Vec::new();
     }
     let mut bytes = Vec::new();
-    if file.read_to_end(&mut bytes).is_err() {
+    if file.take(limit).read_to_end(&mut bytes).is_err() {
         return Vec::new();
     }
     if start > 0 {
@@ -180,8 +180,8 @@ fn canonical_child(root: &Path, child: &str) -> Option<(PathBuf, PathBuf)> {
     .then_some((root, child_dir))
 }
 
-fn child_transcript(root: &Path, child: &str) -> Option<PathBuf> {
-    let (_, child_dir) = canonical_child(root, child)?;
+fn session_transcript(root: &Path, session: &str) -> Option<PathBuf> {
+    let (_, child_dir) = canonical_child(root, session)?;
     let transcript = safe_path(&child_dir, ".system_generated/logs/transcript.jsonl");
     let full = safe_path(&child_dir, ".system_generated/logs/transcript_full.jsonl");
     transcript
@@ -238,7 +238,7 @@ fn summary_for(
         .or_else(|| descriptor_name(metadata))
         .or_else(|| descriptor_role.map(str::to_owned))
         .unwrap_or_else(|| "子智能体".to_owned());
-    let log = child_transcript(root, id);
+    let log = session_transcript(root, id);
     let mut status = member_status(member, Some(metadata));
     if status == "running" && latest_planner_wait(log.as_deref()) {
         status = "waiting";
@@ -501,6 +501,52 @@ fn record_text(record: &Value) -> Option<&str> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(tag = "role", content = "text", rename_all = "lowercase")]
+pub enum PreviewMessage {
+    User(String),
+    Assistant(String),
+}
+
+// Only the visible text is useful while ACP restores the authoritative thread.
+// Never forward the surrounding workspace metadata, thoughts or tool payloads.
+pub(crate) fn history_preview(root: &Path, session: &str) -> Vec<PreviewMessage> {
+    let Some(path) = session_transcript(root, session) else {
+        return Vec::new();
+    };
+    let records = read_tail_lines(&path, 512 * 1024);
+    let mut messages = Vec::new();
+    for record in records.iter().rev() {
+        let Some(text) = record_text(record).map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let message = match record["type"].as_str() {
+            Some("USER_INPUT") => {
+                let Some(request) = text.strip_prefix("<USER_REQUEST>")
+                    .and_then(|s| s.split_once("</USER_REQUEST>"))
+                    .map(|(request, _)| request.trim())
+                    .filter(|s| !s.is_empty() && !s.contains("<ADDITIONAL_METADATA>"))
+                else {
+                    continue;
+                };
+                PreviewMessage::User(capped_string(request, MAX_TEXT_BYTES))
+            }
+            Some("PLANNER_RESPONSE") if !text.starts_with('<')
+                && !text.contains("<ADDITIONAL_METADATA>")
+                && !record["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()) => {
+                PreviewMessage::Assistant(capped_string(text, MAX_TEXT_BYTES))
+            }
+            _ => continue,
+        };
+        messages.push(message);
+        if messages.len() == 6 {
+            break;
+        }
+    }
+    messages.reverse();
+    messages
+}
+
 fn push_update(updates: &mut VecDeque<Value>, update: Value) {
     if updates.len() == MAX_UPDATES {
         updates.pop_front();
@@ -610,7 +656,7 @@ pub fn load(root: &Path, parent: &str, child: &str) -> Option<LoadedSubagentSess
     }
     let membership = read_membership(root, parent)?;
     let summary = membership.summary(root, child)?;
-    let log = child_transcript(root, child)?;
+    let log = session_transcript(root, child)?;
     Some(LoadedSubagentSession {
         protocol: "acp".to_owned(),
         subagent_id: child.to_owned(),
@@ -675,6 +721,42 @@ mod tests {
     impl Drop for Fixture {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn history_preview_excludes_metadata_tool_payloads_and_incomplete_lines() {
+        let fixture = Fixture::new();
+        fixture.write_log(PARENT, concat!(
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>Question</USER_REQUEST><ADDITIONAL_METADATA>hidden"}"#, "\n",
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>incomplete"}"#, "\n",
+            r#"{"type":"GENERIC","content":"tool result"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"tool","tool_calls":[{}]}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":{"text":"Answer"}}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"not committed"}"#,
+        ));
+        assert_eq!(history_preview(&fixture.root, PARENT), vec![
+            PreviewMessage::User("Question".into()), PreviewMessage::Assistant("Answer".into())
+        ]);
+        assert!(history_preview(&fixture.root, "../other").is_empty());
+        assert!(history_preview(&fixture.root, OTHER).is_empty());
+    }
+
+    #[test]
+    fn history_preview_is_bounded_and_rejects_cross_session_symlinks() {
+        let fixture = Fixture::new();
+        let lines: String = (0..20).map(|n| {
+            format!("{}\n", json!({"type":"PLANNER_RESPONSE","content":n.to_string()}))
+        }).collect();
+        fixture.write_log(PARENT, &lines);
+        let preview = history_preview(&fixture.root, PARENT);
+        assert_eq!(preview.len(), 6);
+        assert_eq!(preview[0], PreviewMessage::Assistant("14".into()));
+        assert_eq!(preview[5], PreviewMessage::Assistant("19".into()));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&fixture.parent_dir, fixture.root.join(OTHER)).unwrap();
+            assert!(history_preview(&fixture.root, OTHER).is_empty());
         }
     }
 

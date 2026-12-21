@@ -106,7 +106,7 @@ describe("selectSidebarQuota", () => {
     ).toBeNull();
   });
 
-  it("shows 0% remaining when exhausted and picks the lowest remaining window", () => {
+  it("shows both periods even when the five-hour quota is exhausted", () => {
     const selected = selectSidebarQuota({
       harness: "claude",
       quota: makeQuota([
@@ -117,13 +117,13 @@ describe("selectSidebarQuota", () => {
     });
 
     expect(selected).not.toBeNull();
-    expect(selected?.key).toBe("five_hour");
-    expect(selected?.remaining).toBe(0);
-    expect(selected?.label).toBe("Claude · 5 小时额度");
-    expect(selected?.remainingText).toBe("剩余 0%");
+    expect(selected?.rows).toMatchObject([
+      { key: "five_hour", label: "5 小时", remaining: 0, remainingText: "剩余 0%" },
+      { key: "seven_day", label: "每周", remaining: 60, remainingText: "剩余 60%" },
+    ]);
   });
 
-  it("preserves original window order when remaining percentages tie", () => {
+  it("keeps the same order when remaining percentages tie", () => {
     const selected = selectSidebarQuota({
       harness: "claude",
       quota: makeQuota([
@@ -133,8 +133,7 @@ describe("selectSidebarQuota", () => {
       now: NOW,
     });
 
-    expect(selected?.key).toBe("seven_day");
-    expect(selected?.remaining).toBe(50);
+    expect(selected?.rows.map((row) => row.key)).toEqual(["five_hour", "seven_day"]);
   });
 
   it("hides when active model group only has expired windows even if another model group is still valid", () => {
@@ -165,8 +164,8 @@ describe("selectSidebarQuota", () => {
 
     // Matching single group still renders properly.
     const matched = selectSidebarQuota({ harness: "antigravity", modelHint: "Gemini Helium", quota: geminiOnly, now: NOW });
-    expect(matched?.key).toBe("gemini-weekly");
-    expect(matched?.remaining).toBe(70);
+    expect(matched?.rows[0].key).toBe("gemini-weekly");
+    expect(matched?.rows[0].remaining).toBe(70);
   });
 
   it("filters Claude model-specific windows so other models' limits are never shown", () => {
@@ -178,16 +177,16 @@ describe("selectSidebarQuota", () => {
     ]);
 
     const unknownModel = selectSidebarQuota({ harness: "claude", quota: claudeQuota, modelHint: undefined, now: NOW });
-    expect(unknownModel?.key).toBe("seven_day");
-    expect(unknownModel?.remaining).toBe(40);
+    expect(unknownModel?.rows[1].key).toBe("seven_day");
+    expect(unknownModel?.rows[1].remaining).toBe(40);
 
     const sonnetModel = selectSidebarQuota({ harness: "claude", quota: claudeQuota, modelHint: "claude-sonnet-4-6", now: NOW });
-    expect(sonnetModel?.key).toBe("seven_day_sonnet");
-    expect(sonnetModel?.remaining).toBe(15);
+    expect(sonnetModel?.rows[1].key).toBe("seven_day_sonnet");
+    expect(sonnetModel?.rows[1].remaining).toBe(15);
 
     const opusModel = selectSidebarQuota({ harness: "claude", quota: claudeQuota, modelHint: "opus", now: NOW });
-    expect(opusModel?.key).toBe("seven_day_opus");
-    expect(opusModel?.remaining).toBe(5);
+    expect(opusModel?.rows[1].key).toBe("seven_day_opus");
+    expect(opusModel?.rows[1].remaining).toBe(5);
 
     const opusOnly = makeQuota([
       win({ key: "seven_day_opus", label: "Opus 每周额度", group: "Claude 订阅额度", usedPercent: 20 }),
@@ -209,21 +208,34 @@ describe("selectSidebarQuota", () => {
     expect(selectSidebarQuota({ harness: "antigravity", quota: agyQuota, modelHint: "Some and Other", now: NOW })).toBeNull();
 
     const gemini = selectSidebarQuota({ harness: "antigravity", quota: agyQuota, modelHint: "gemini-4-neon Gemini 4 Neon", now: NOW });
-    expect(gemini?.key).toBe("gemini-weekly");
-    expect(gemini?.remaining).toBe(28);
-    expect(gemini?.label).toBe("Gemini Models · 每周额度");
-    expect(gemini?.ariaLabel).toBe("Antigravity · Gemini Models · 每周额度");
+    expect(gemini?.rows[1].key).toBe("gemini-weekly");
+    expect(gemini?.rows[1].remaining).toBe(28);
+    expect(gemini?.name).toBe("Gemini Models");
+    expect(gemini?.rows.map((row) => row.key)).toEqual(["gemini-5h", "gemini-weekly"]);
+    expect(gemini?.rows[1].ariaLabel).toBe("Antigravity · Gemini Models · 每周额度");
 
     const claude = selectSidebarQuota({ harness: "antigravity", quota: agyQuota, modelHint: "MODEL_PLACEHOLDER_M1 Claude Sonnet 4.6", now: NOW });
-    expect(claude?.key).toBe("3p-weekly");
-    expect(claude?.remaining).toBe(10);
+    expect(claude?.rows[1].key).toBe("3p-weekly");
+    expect(claude?.rows[1].remaining).toBe(10);
 
     const tiedQuota = makeQuota([
       win({ key: "pro-5h", label: "5 小时额度", group: "Antigravity Pro", usedPercent: 20 }),
       win({ key: "flash-5h", label: "5 小时额度", group: "Antigravity Flash", usedPercent: 80 }),
     ]);
     expect(selectSidebarQuota({ harness: "antigravity", quota: tiedQuota, modelHint: "Antigravity", now: NOW })).toBeNull();
-    expect(selectSidebarQuota({ harness: "antigravity", quota: tiedQuota, modelHint: "Antigravity Pro", now: NOW })?.key).toBe("pro-5h");
+    expect(selectSidebarQuota({ harness: "antigravity", quota: tiedQuota, modelHint: "Antigravity Pro", now: NOW })?.rows[0].key).toBe("pro-5h");
+  });
+
+  it("shows only weekly when five-hour data is absent or expired, without relabeling other durations", () => {
+    const weekly = win({ key: "codex-secondary", window: "weekly", label: "Weekly quota", group: "Codex", usedPercent: 52 });
+    const expired = win({ key: "codex-primary", window: "5h", label: "5-hour quota", group: "Codex", usedPercent: 100, resetsAtMs: NOW });
+    const daily = win({ key: "other", window: "mins:1440", label: "每日额度", group: "Codex", usedPercent: 95 });
+    for (const windows of [[weekly], [daily, expired, weekly], [{ ...weekly, window: undefined }]]) {
+      const selected = selectSidebarQuota({ harness: "codex", quota: makeQuota(windows), now: NOW });
+      expect(selected?.rows).toMatchObject([{ key: "codex-secondary", label: "每周", remaining: 48 }]);
+    }
+    expect(selectSidebarQuota({ harness: "codex", quota: makeQuota([daily]), now: NOW })?.rows)
+      .toMatchObject([{ label: "每日额度", remaining: 5 }]);
   });
 
   it("supports Codex single-group windows and pushed Claude windows with fetchedAtMs = 0", () => {
@@ -232,8 +244,8 @@ describe("selectSidebarQuota", () => {
       quota: makeQuota([win({ key: "codex-primary", label: "5 小时额度", group: "Codex", usedPercent: 20 })]),
       now: NOW,
     });
-    expect(codex?.label).toBe("Codex · 5 小时额度");
-    expect(codex?.remaining).toBe(80);
+    expect(codex?.rows[0].ariaLabel).toBe("Codex · 5 小时额度");
+    expect(codex?.rows[0].remaining).toBe(80);
 
     const pushed = selectSidebarQuota({
       harness: "claude",
@@ -243,7 +255,7 @@ describe("selectSidebarQuota", () => {
       },
       now: NOW,
     });
-    expect(pushed?.remaining).toBe(40);
+    expect(pushed?.rows[0].remaining).toBe(40);
   });
 });
 
@@ -332,8 +344,8 @@ describe("SidebarQuota rendering", () => {
       expect(zh).toContain("bg-danger");
       expect(zh).toContain("flex h-4 w-4 shrink-0 items-center justify-center");
       expect(zh).toContain("flex h-7 w-7 shrink-0 items-center justify-center");
-      expect(zh).toContain('class="pl-8 pr-2"');
-      expect(zh.indexOf("剩余 0%")).toBeLessThan(zh.indexOf('aria-label="刷新额度"'));
+      expect(zh).toContain("剩余额度");
+      expect(zh).toContain(">5 小时<");
       expect(zh).toContain('type="button"');
       expect(zh).toContain('aria-label="刷新额度"');
       expect(zh).toContain('title="刷新额度"');
@@ -360,6 +372,29 @@ describe("SidebarQuota rendering", () => {
         harnessUsage: initial.harnessUsage,
         provider: initial.provider,
       });
+    }
+  });
+
+  it("renders two independent meters and only one refresh action, including under a custom Claude profile", () => {
+    const initial = useApp.getState();
+    try {
+      useApp.setState({
+        activeTabId: null,
+        provider: thirdPartyProvider,
+        welcomeTab: { ...initial.welcomeTab, harness: "codex", model: null },
+        harnessUsage: { codex: makeQuota([
+          win({ key: "codex-secondary", window: "weekly", group: "Codex", label: "每周额度", usedPercent: 52 }),
+          win({ key: "codex-primary", window: "5h", group: "Codex", label: "5 小时额度", usedPercent: 10 }),
+        ]) },
+      });
+      const html = renderToStaticMarkup(createElement(SidebarQuota));
+      expect(html.match(/role="progressbar"/g)).toHaveLength(2);
+      expect(html.match(/aria-label="刷新额度"/g)).toHaveLength(1);
+      expect(html.indexOf('aria-valuenow="90"')).toBeLessThan(html.indexOf('aria-valuenow="48"'));
+      expect(html).toContain(">每周<");
+      expect(html).toContain(">5 小时<");
+    } finally {
+      useApp.setState(initial);
     }
   });
 

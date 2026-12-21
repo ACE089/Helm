@@ -1,5 +1,5 @@
 import type { TurnPlan } from "./plan";
-import type { AcpConfigOption, CommandInfo, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
+import type { AcpConfigOption, CommandInfo, HistoryPreviewMessage, ImagePayload, InitResponse, QuestionField, SubagentSummary, UiMode } from "../bridge/types";
 import type { HarnessId } from "../harness";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
 import type { FinishedShellTask, ShellTask } from "./shell-tasks";
@@ -122,6 +122,8 @@ export interface SessionUsage {
 
 export interface RateLimitWindow {
   key: string;
+  /** Stable duration from the runtime, independent of localized display names. */
+  window?: string;
   label: string;
   group: string;
   usedPercent: number;
@@ -171,7 +173,7 @@ export interface AcpChatState {
   agentName?: string;
   agentVersion?: string;
   title?: string;
-  replay?: { baseCount: number; items: Item[]; subagents?: Record<string, SubagentRecord> };
+  replay?: { baseCount: number; items: Item[]; subagents?: Record<string, SubagentRecord>; preview?: HistoryPreviewMessage[] };
   optionalQuestions?: PermissionRequest[];
 }
 

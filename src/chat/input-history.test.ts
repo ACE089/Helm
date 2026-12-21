@@ -1,6 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { collectPromptHistory, stepPromptHistory } from "./input-history";
-import type { Item } from "./types";
+import {
+  collectPromptHistory,
+  hasComposerDraftContent,
+  preserveDisplacedDraftOnRecall,
+  stepComposerHistory,
+  stepPromptHistory,
+  type ComposerDraftSnapshot,
+} from "./input-history";
+import type { AttachmentItem, DraftSegment } from "./composer-model";
+import type { Item, UserImage } from "./types";
 
 describe("collectPromptHistory", () => {
   it("collects non-empty trimmed user prompts oldest-to-newest and skips consecutive duplicates", () => {
@@ -55,5 +63,171 @@ describe("stepPromptHistory", () => {
 
     const d3 = stepPromptHistory(history, d2!.index, d2!.text, d2!.savedDraft, "down");
     expect(d3).toEqual({ index: -1, text: "my draft", savedDraft: "" });
+  });
+});
+
+function makeRichDraft(): ComposerDraftSnapshot {
+  const fileAtt: AttachmentItem = {
+    id: "att-file",
+    kind: "code",
+    index: 1,
+    name: "App.tsx",
+    path: "/path/to/workspace/src/App.tsx",
+  };
+  const imgAtt: AttachmentItem = {
+    id: "att-img",
+    kind: "image",
+    index: 1,
+    name: "shot.png",
+    mediaType: "image/png",
+    data: "BASE64DATA",
+  };
+  const img: UserImage = { id: "att-img", mediaType: "image/png", data: "BASE64DATA" };
+  const segments: DraftSegment[] = [
+    { type: "text", text: "check " },
+    { type: "mention", attachmentId: "att-file", label: "App.tsx", path: fileAtt.path, kind: "code" },
+    { type: "text", text: "  " },
+  ];
+  return {
+    draft: "check @App.tsx  ",
+    segments,
+    attachments: [fileAtt, imgAtt],
+    images: [img],
+  };
+}
+
+describe("stepComposerHistory", () => {
+  const history = ["first sent", "second sent"];
+
+  it("enters history from a rich partial draft, clears active attachments while browsing, and restores exact draft on down", () => {
+    const unsent = makeRichDraft();
+    const s1 = stepComposerHistory(history, null, unsent, "up");
+    expect(s1).not.toBeNull();
+    expect(s1!.draft).toEqual({
+      draft: "second sent",
+      segments: [{ type: "text", text: "second sent" }],
+      attachments: [],
+      images: [],
+    });
+    expect(s1!.history?.index).toBe(1);
+
+    const s2 = stepComposerHistory(history, s1!.history, s1!.draft, "up");
+    expect(s2!.draft.draft).toBe("first sent");
+    expect(s2!.draft.attachments).toEqual([]);
+    expect(s2!.history?.index).toBe(0);
+    expect(stepComposerHistory(history, s2!.history, s2!.draft, "up")).toBeNull();
+
+    const d1 = stepComposerHistory(history, s2!.history, s2!.draft, "down");
+    expect(d1!.draft.draft).toBe("second sent");
+    expect(d1!.draft.attachments).toEqual([]);
+    expect(d1!.history?.index).toBe(1);
+
+    const d2 = stepComposerHistory(history, d1!.history, d1!.draft, "down");
+    expect(d2).toEqual({ draft: unsent, history: null });
+    // Returned snapshot is cloned so mutating it never mutates saved state.
+    expect(d2!.draft.attachments).not.toBe(unsent.attachments);
+  });
+
+  it("preserves and restores an attachment-only draft with empty text", () => {
+    const imgOnly: ComposerDraftSnapshot = {
+      draft: "",
+      segments: [],
+      attachments: [{ id: "img-1", kind: "image", index: 1, name: "a.png", mediaType: "image/png", data: "AAA" }],
+      images: [{ id: "img-1", mediaType: "image/png", data: "AAA" }],
+    };
+    const up = stepComposerHistory(history, null, imgOnly, "up");
+    expect(up!.draft.attachments).toEqual([]);
+    expect(up!.draft.images).toEqual([]);
+    const down = stepComposerHistory(history, up!.history, up!.draft, "down");
+    expect(down).toEqual({ draft: imgOnly, history: null });
+  });
+});
+
+describe("preserveDisplacedDraftOnRecall", () => {
+  const recalled: ComposerDraftSnapshot = {
+    draft: "recalled prompt",
+    segments: [{ type: "text", text: "recalled prompt" }],
+    attachments: [{ id: "rec-1", kind: "doc", index: 1, name: "spec.md", path: "/path/to/workspace/spec.md" }],
+    images: [],
+  };
+
+  it("keeps displaced draft recoverable via Down even when first message is removed (empty remaining history)", () => {
+    const displaced = makeRichDraft();
+    const state = preserveDisplacedDraftOnRecall([], null, displaced, recalled);
+    expect(state).not.toBeNull();
+    expect(state!.index).toBe(0);
+
+    expect(stepComposerHistory([], state, recalled, "up")).toBeNull();
+
+    const restored = stepComposerHistory([], state, recalled, "down");
+    expect(restored).toEqual({ draft: displaced, history: null });
+  });
+
+  it("reaches prior prompts on Up and steps back through recalled prompt to displaced draft on Down", () => {
+    const displaced = makeRichDraft();
+    const remaining = ["prompt 1", "prompt 2"];
+    const state = preserveDisplacedDraftOnRecall(remaining, null, displaced, recalled);
+    expect(state!.index).toBe(2);
+
+    // Immediate Down recovers displaced draft right away.
+    expect(stepComposerHistory(remaining, state, recalled, "down")).toEqual({
+      draft: displaced,
+      history: null,
+    });
+
+    // Up reaches prior prompts without carrying displaced or recalled attachments.
+    const u1 = stepComposerHistory(remaining, state, recalled, "up");
+    expect(u1!.draft).toEqual({
+      draft: "prompt 2",
+      segments: [{ type: "text", text: "prompt 2" }],
+      attachments: [],
+      images: [],
+    });
+    expect(u1!.history!.index).toBe(1);
+
+    const u2 = stepComposerHistory(remaining, u1!.history, u1!.draft, "up");
+    expect(u2!.draft.draft).toBe("prompt 1");
+    expect(u2!.history!.index).toBe(0);
+    expect(stepComposerHistory(remaining, u2!.history, u2!.draft, "up")).toBeNull();
+
+    // Down steps back: prompt 2 -> recalled prompt -> displaced draft.
+    const d1 = stepComposerHistory(remaining, u2!.history, u2!.draft, "down");
+    expect(d1!.draft.draft).toBe("prompt 2");
+
+    const d2 = stepComposerHistory(remaining, d1!.history, d1!.draft, "down");
+    expect(d2!.draft).toEqual(recalled);
+    expect(d2!.history!.index).toBe(2);
+
+    const d3 = stepComposerHistory(remaining, d2!.history, d2!.draft, "down");
+    expect(d3).toEqual({ draft: displaced, history: null });
+  });
+
+  it("ignores empty or whitespace-only drafts and preserves original displaced draft on chained recalls", () => {
+    const emptyDraft: ComposerDraftSnapshot = {
+      draft: "   \n",
+      segments: [{ type: "text", text: "   \n" }],
+      attachments: [],
+      images: [],
+    };
+    expect(hasComposerDraftContent(emptyDraft)).toBe(false);
+    expect(preserveDisplacedDraftOnRecall(["p1"], null, emptyDraft, recalled)).toBeNull();
+
+    const original = makeRichDraft();
+    const afterFirstRecall = preserveDisplacedDraftOnRecall(["p1", "p2"], null, original, recalled);
+    const earlierRecalled: ComposerDraftSnapshot = {
+      draft: "p2",
+      segments: [{ type: "text", text: "p2" }],
+      attachments: [],
+      images: [],
+    };
+    const afterSecondRecall = preserveDisplacedDraftOnRecall(
+      ["p1"],
+      afterFirstRecall,
+      recalled,
+      earlierRecalled,
+    );
+    expect(afterSecondRecall!.savedDraft).toEqual(original);
+    expect(afterSecondRecall!.recalledDraft).toEqual(earlierRecalled);
+    expect(afterSecondRecall!.index).toBe(1);
   });
 });

@@ -133,6 +133,7 @@ impl fmt::Display for SessionError {
 }
 
 struct TabShared {
+    auth_generation: u64,
     router: Option<Arc<RouterSession>>,
     subagent: Option<Bridge>,
     stdin: tokio::sync::Mutex<ChildStdin>,
@@ -195,7 +196,7 @@ impl SessionManager {
         claude_bin: &Path,
         router: Option<Arc<RouterSession>>,
     ) -> Result<(), SessionError> {
-        self.start_with_subagent(args, env, claude_bin, router, None).await
+        self.start_with_subagent(args, env, claude_bin, router, None, 0).await
     }
 
     pub(crate) async fn start_with_subagent(
@@ -205,6 +206,7 @@ impl SessionManager {
         claude_bin: &Path,
         router: Option<Arc<RouterSession>>,
         subagent: Option<(History, Option<String>)>,
+        auth_generation: u64,
     ) -> Result<(), SessionError> {
         if router.is_some() {
             args.mode = UiMode::Default;
@@ -279,6 +281,7 @@ impl SessionManager {
             let pid = child.id();
             if let Some(router) = &router { router.bind_pid(pid); }
             let shared = Arc::new(TabShared {
+                auth_generation,
                 router,
                 subagent: subagent.and_then(Result::ok),
                 stdin: tokio::sync::Mutex::new(stdin),
@@ -425,6 +428,18 @@ impl SessionManager {
 
     pub fn has_running_children(&self) -> bool {
         self.running_children.load(Ordering::SeqCst) != 0
+    }
+
+    pub(crate) fn is_auth_stale(&self, tab_id: &str, current_generation: u64) -> bool {
+        self.tabs
+            .lock()
+            .unwrap()
+            .get(tab_id)
+            .is_some_and(|tab| {
+                tab.shared.alive.load(Ordering::SeqCst)
+                    && !tab.shared.stopped_by_host.load(Ordering::SeqCst)
+                    && tab.shared.auth_generation < current_generation
+            })
     }
 
     pub fn stop(&self, tab_id: &str) {

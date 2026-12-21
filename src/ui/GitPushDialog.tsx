@@ -5,6 +5,7 @@ import {
   defaultPushSelection,
   defaultTrackForTarget,
   formatGitError,
+  orderedPushTargets,
 } from "../git/branch-actions";
 import { useApp } from "../app-store";
 import { msg, useUiLanguage } from "../locale";
@@ -170,16 +171,20 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
 
   const targetOptions = useMemo<RefOption[]>(() => {
     if (!info || !remote) return [];
-    const prefix = `refs/remotes/${remote}/`;
-    return info.remoteBranches
-      .filter((ref) => ref.startsWith(prefix) && ref !== `refs/remotes/${remote}/HEAD`)
-      .map((ref) => ({
-        key: ref.slice(prefix.length),
-        label: ref.slice(prefix.length),
-        group: msg("{remote} 已有分支", { remote }),
-        tick: ref.slice(prefix.length) === target,
-      }));
-  }, [info, remote, target, uiLanguage]);
+    return orderedPushTargets(info, remote, branch, repo.detached).map((item) => ({
+      key: item.name,
+      label: item.name,
+      group: item.exists ? msg("{remote} 已有分支", { remote }) : msg("发布新分支"),
+      trailing: !item.exists
+        ? msg("新分支")
+        : item.isDefault
+          ? msg("默认")
+          : item.isSameName
+            ? msg("同名")
+            : undefined,
+      tick: item.name === target,
+    }));
+  }, [info, remote, branch, repo.detached, target, uiLanguage]);
 
   const canPush =
     !busy &&

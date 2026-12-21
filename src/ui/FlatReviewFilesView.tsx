@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useApp } from "../app-store";
-import { bridge } from "../bridge";
+import { useFileDiff } from "./use-file-diff";
 import type {
   GitDiffContextSource,
   GitDiffHunk,
@@ -253,7 +253,6 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
 const FlatFileDiffBody = memo(function FlatFileDiffBody({
   cwd,
   entry,
-  refreshVersion,
   scrollRootRef,
   onJumpToLine,
   sessionKey,
@@ -262,7 +261,6 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
 }: {
   cwd: string;
   entry: FlatReviewEntry;
-  refreshVersion: number;
   scrollRootRef: RefObject<HTMLDivElement | null>;
   onJumpToLine: (line?: number) => void;
   sessionKey?: string;
@@ -270,12 +268,9 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
   useUiLanguage();
-  const [diff, setDiff] = useState<GitFileDiff | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadDiffRef = useRef(entry.loadDiff);
-  loadDiffRef.current = entry.loadDiff;
+  const { diffData: diff, loading, error } = useFileDiff(
+    cwd, entry.repo, entry.file, entry.loadDiff, entry.loadDiffKey,
+  );
   const endRef = useRef<HTMLDivElement>(null);
   const wasAtEndRef = useRef(false);
 
@@ -289,52 +284,6 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   const readEntry = useReviewStore((s) =>
     sessionKey ? s.readProgressBySession[sessionKey]?.[normWsPath] : undefined,
   );
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    setDiff(null);
-
-    const loader = loadDiffRef.current;
-    const promise: Promise<GitFileDiff | null> = loader
-      ? loader()
-      : bridge.gitFileDiff(
-          cwd,
-          entry.repo.relPath,
-          entry.file.path,
-          entry.file.staged,
-          entry.file.status === "untracked",
-        );
-
-    promise
-      .then((res) => {
-        if (cancelled) return;
-        setDiff(res);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setDiff(null);
-        setError(err instanceof Error ? err.message : String(err));
-        setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    cwd,
-    entry.repo.relPath,
-    entry.file.path,
-    entry.file.staged,
-    entry.file.status,
-    entry.file.worktreeHash,
-    entry.additions,
-    entry.deletions,
-    entry.loadDiffKey,
-    refreshVersion,
-  ]);
-
   const hunkFingerprints = useMemo(
     () => (diff ? computeHunkFingerprints(diff.hunks) : []),
     [diff],
@@ -343,7 +292,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     () => (diff ? computeDiffFingerprint(diff) : null),
     [diff],
   );
-  const contextSessionKey = `${cwd}::${entry.key}::${entry.file.staged}::${entry.file.worktreeHash ?? ""}::${entry.loadDiffKey ?? ""}::${refreshVersion}::${(diff as TreeFileDiff | null)?.baseTree ?? ""}::${diff?.oldBlobOid ?? ""}`;
+  const contextSessionKey = `${cwd}::${entry.key}::${entry.file.staged}::${entry.file.worktreeHash ?? ""}::${entry.loadDiffKey ?? ""}::${(diff as TreeFileDiff | null)?.baseTree ?? ""}::${diff?.oldBlobOid ?? ""}`;
   const diffContext = useDiffContextExpansion({
     cwd,
     repoRelPath: entry.repo.relPath,
@@ -544,7 +493,7 @@ export function FlatReviewFilesView({
   const [highlightedKey, setHighlightedKey] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [refreshVersion, setRefreshVersion] = useState(0);
+  const handledReveal = useRef(0);
 
   const sessionTurns =
     useReviewStore((s) => (sessionKey ? s.turnsBySession[sessionKey] : undefined)) ?? EMPTY_TURNS;
@@ -598,19 +547,14 @@ export function FlatReviewFilesView({
   );
 
   useEffect(() => {
-    if (snapshot || entriesOverride) {
-      setRefreshVersion((v) => v + 1);
-    }
-  }, [snapshot, entriesOverride]);
-
-  useEffect(() => {
     if (searchOpen) {
       requestAnimationFrame(() => searchInputRef.current?.focus());
     }
   }, [searchOpen]);
 
   useEffect(() => {
-    if (!revealKey || revealSeq <= 0) return;
+    if (!revealKey || revealSeq <= handledReveal.current) return;
+    handledReveal.current = revealSeq;
     setExpanded((prev) => ({ ...prev, [revealKey]: true }));
     setHighlightedKey(revealKey);
     requestAnimationFrame(() => {
@@ -620,7 +564,10 @@ export function FlatReviewFilesView({
     const timer = setTimeout(() => {
       setHighlightedKey((curr) => (curr === revealKey ? null : curr));
     }, 1800);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      setHighlightedKey(null);
+    };
   }, [revealKey, revealSeq]);
 
   const filtered = useMemo(() => {
@@ -965,7 +912,6 @@ export function FlatReviewFilesView({
                     <FlatFileDiffBody
                       cwd={cwd}
                       entry={entry}
-                      refreshVersion={refreshVersion}
                       scrollRootRef={scrollRootRef}
                       onJumpToLine={(line) => onJumpToFile(wsPath, line)}
                       sessionKey={sessionKey}

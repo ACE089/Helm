@@ -1,4 +1,5 @@
 import type { WorktreeRepoInfo } from "../bridge/types";
+import { rankRemoteRefs } from "../git/branch-actions";
 import { msg } from "../locale";
 
 export function displayRef(fullRef: string): string {
@@ -87,7 +88,7 @@ export function pickDefaultBase(
   if (best) return best;
   const first = repos[0];
   if (!first) return null;
-  return first.remoteBranches[0] ?? first.localBranches[0] ?? null;
+  return rankRemoteRefs(first.remoteBranches)[0] ?? first.localBranches[0] ?? null;
 }
 
 export interface NestedWorktreeSpace<S, G> {

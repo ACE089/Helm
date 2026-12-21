@@ -813,3 +813,182 @@ describe("ACP immediate follow-ups", () => {
     }
   });
 });
+
+describe("seamless terminal account switching", () => {
+  it("silently recycles idle tabs, discards stale in-flight quota fetches, and resumes without replay on next send", async () => {
+    const startSpy = vi.spyOn(mockBridge, "acpStart");
+    const stopSpy = vi.spyOn(mockBridge, "acpStopWait");
+    let resolveStaleUsage!: (value: { groups: { name: string; description: null; buckets: { id: string; name: string; window: string; remainingFraction: number; resetTime: string | null }[] }[] }) => void;
+    const usageSpy = vi.spyOn(mockBridge, "harnessUsage")
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveStaleUsage = resolve; }))
+      .mockResolvedValueOnce({
+        groups: [
+          {
+            name: "Gemini Models",
+            description: null,
+            buckets: [
+              { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 1, resetTime: null },
+            ],
+          },
+        ],
+      });
+
+    useApp.getState().newChat("/Users/demo/account-switch");
+    useApp.getState().setHarness("antigravity");
+    const tabId = useApp.getState().activeTabId!;
+
+    try {
+      useApp.getState().setDraft("第一次消息");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+      expect(useApp.getState().tabs[tabId].live).toBe(true);
+      const originalItemCount = useApp.getState().tabs[tabId].chat.items.length;
+
+      // Kick off an old-account quota fetch that settles slowly.
+      useApp.setState({ harnessUsage: {} });
+      const staleFetch = useApp.getState().refreshHarnessUsage("antigravity", "open");
+
+      // User switches accounts in terminal -> backend notifies harness-auth-changed.
+      await useApp.getState().handleHarnessAuthChanged("antigravity", 101);
+      expect(stopSpy).toHaveBeenCalledWith(tabId);
+      expect(useApp.getState().tabs[tabId].live).toBe(false);
+      expect(useApp.getState().tabs[tabId].chat.items.length).toBe(originalItemCount);
+
+      // Fresh Account 2 quota resolves with 100% remaining (0% used).
+      await vi.waitFor(() => {
+        expect(useApp.getState().harnessUsage.antigravity?.windows[0]?.usedPercent).toBe(0);
+      });
+      expect(usageSpy).toHaveBeenLastCalledWith("antigravity", true);
+
+      // Late stale Account 1 quota response (0% remaining / 100% used) must be discarded.
+      resolveStaleUsage({
+        groups: [
+          {
+            name: "Gemini Models",
+            description: null,
+            buckets: [
+              { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remainingFraction: 0, resetTime: null },
+            ],
+          },
+        ],
+      });
+      await staleFetch;
+      expect(useApp.getState().harnessUsage.antigravity?.windows[0]?.usedPercent).toBe(0);
+
+      // Sending "继续" seamlessly reconnects with resumeWithoutReplay: true.
+      startSpy.mockClear();
+      useApp.getState().setDraft("继续");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+      expect(startSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          tabId,
+          harness: "antigravity",
+          resumeWithoutReplay: true,
+        }),
+      );
+    } finally {
+      usageSpy.mockRestore();
+      stopSpy.mockRestore();
+      startSpy.mockRestore();
+      await useApp.getState().stopProcess(tabId);
+    }
+  });
+
+  it("defers recycling busy tabs until the running turn ends and transparently retries auth_stale sends", async () => {
+    const startSpy = vi.spyOn(mockBridge, "acpStart");
+    const stopSpy = vi.spyOn(mockBridge, "acpStopWait");
+    const originalPrompt = mockBridge.acpPrompt.bind(mockBridge);
+    const promptSpy = vi.spyOn(mockBridge, "acpPrompt")
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce({ code: "auth_stale", message: "检测到账号已切换，正在重新连接会话" })
+      .mockImplementation(originalPrompt);
+    const usageSpy = vi.spyOn(mockBridge, "harnessUsage").mockResolvedValue({
+      groups: [{ name: "Gemini Models", description: null, buckets: [{ id: "g-5h", name: "5h", window: "5h", remainingFraction: 0.9, resetTime: null }] }],
+    });
+
+    useApp.getState().newChat("/Users/demo/account-switch-busy");
+    useApp.getState().setHarness("antigravity");
+    const tabId = useApp.getState().activeTabId!;
+
+    try {
+      useApp.getState().setDraft("长任务");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("running"));
+
+      // Switch arrives mid-turn -> must not interrupt the running turn, only mark authStale.
+      await useApp.getState().handleHarnessAuthChanged("antigravity", 102);
+      expect(useApp.getState().tabs[tabId].live).toBe(true);
+      expect(useApp.getState().tabs[tabId].authStale).toBe(true);
+
+      // Once the turn finishes, the stale process is recycled silently.
+      dispatchSessionEvent!({ tabId, event: { kind: "acp_turn_end", stopReason: "end_turn", usage: null } });
+      await vi.waitFor(() => {
+        expect(useApp.getState().tabs[tabId].live).toBe(false);
+        expect(useApp.getState().tabs[tabId].authStale).toBe(false);
+      });
+
+      // Next send reconnects and succeeds; simulate an immediate auth_stale race on send.
+      startSpy.mockClear();
+      stopSpy.mockClear();
+      useApp.getState().setDraft("继续");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+      expect(stopSpy).toHaveBeenCalledWith(tabId);
+      expect(startSpy.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(useApp.getState().tabs[tabId].lastError).toBe(false);
+    } finally {
+      usageSpy.mockRestore();
+      promptSpy.mockRestore();
+      stopSpy.mockRestore();
+      startSpy.mockRestore();
+      await useApp.getState().stopProcess(tabId);
+    }
+  });
+
+  it("verifies auth and recycles live session before resending after a quota error", async () => {
+    const startSpy = vi.spyOn(mockBridge, "acpStart");
+    const stopSpy = vi.spyOn(mockBridge, "acpStopWait");
+    const checkSpy = vi.spyOn(mockBridge, "checkHarnessAuth").mockResolvedValueOnce(true);
+
+    useApp.getState().newChat("/Users/demo/account-switch-quota-err");
+    useApp.getState().setHarness("antigravity");
+    const tabId = useApp.getState().activeTabId!;
+
+    try {
+      useApp.getState().setDraft("测试限额");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+
+      // Simulate a turn ending with Individual quota reached error.
+      dispatchSessionEvent!({
+        tabId,
+        event: {
+          kind: "acp_error",
+          during: "prompt",
+          code: -32000,
+          message: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 56m41s.",
+          authRequired: false,
+        },
+      });
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].lastQuotaOrAuthError).toBe(true));
+
+      startSpy.mockClear();
+      stopSpy.mockClear();
+      useApp.getState().setDraft("继续");
+      await useApp.getState().send();
+      await vi.waitFor(() => expect(useApp.getState().tabs[tabId].chat.status).toBe("idle"), { timeout: 3000 });
+
+      expect(checkSpy).toHaveBeenCalledWith("antigravity", true);
+      expect(stopSpy).toHaveBeenCalledWith(tabId);
+      expect(startSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ tabId, harness: "antigravity", resumeWithoutReplay: true }),
+      );
+    } finally {
+      checkSpy.mockRestore();
+      stopSpy.mockRestore();
+      startSpy.mockRestore();
+      await useApp.getState().stopProcess(tabId);
+    }
+  });
+});

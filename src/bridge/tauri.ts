@@ -1,4 +1,4 @@
-import { invoke as invokeNative } from "@tauri-apps/api/core";
+import { Channel, invoke as invokeNative } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -12,6 +12,8 @@ import type {
   FileMeta,
   GitActionResult,
   GitBranchInfo,
+  GitCommitDetail,
+  GitCommitLogPage,
   GitCommitResult,
   GitCreatePlan,
   GitCommitContext,
@@ -22,9 +24,11 @@ import type {
   GitMergePreview,
   GitPushPreview,
   GitPushTarget,
+  GitResetMode,
   GitSyncResult,
   MergeConflict,
   GuardStatus,
+  HarnessAuthChangedPayload,
   HarnessChangelog,
   HarnessUpdateCheck,
   HarnessUpdateProgress,
@@ -140,8 +144,8 @@ export function createTauriBridge(): Bridge {
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),
     harnessModels: (harness) => invoke("harness_models", { harness }),
-    async harnessUsage(harness) {
-      const result = await invoke<HarnessUsage>("harness_usage", { harness });
+    async harnessUsage(harness, force) {
+      const result = await invoke<HarnessUsage>("harness_usage", { harness, force: force ?? false });
       if (harness !== "claude") return result;
       return { groups: result.groups.map(group => ({
         ...group,
@@ -149,9 +153,20 @@ export function createTauriBridge(): Bridge {
         buckets: group.buckets.map(bucket => ({ ...bucket, name: localizeBackendMessage(bucket.name) })),
       })) };
     },
+    checkHarnessAuth: (harness, verify) =>
+      invoke<boolean>("check_harness_auth", { harness, verify: verify ?? false }),
+    onHarnessAuthChanged: (handler) =>
+      listen<HarnessAuthChangedPayload>("harness-auth-changed", ({ payload }) => handler(payload)),
     usageHistory: () => invoke("usage_history"),
     usagePricingCatalog: (force) => invoke("usage_pricing_catalog", { force: force ?? false }),
     pluginUsageHistory: (id) => invoke("plugin_usage_history", { id }),
+    checkAppUpdate: () => invoke("check_app_update"),
+    installAppUpdate: (version, onProgress) => {
+      const progress = new Channel<number>();
+      progress.onmessage = onProgress;
+      return invoke("install_app_update", { version, progress });
+    },
+    restartAfterUpdate: () => invoke("restart_after_update"),
     harnessCheckUpdates: (harnesses) =>
       invoke<HarnessUpdateCheck[]>("harness_check_updates", { harnesses: harnesses ?? null })
         .then(rows => rows.map(localizeWithError)),
@@ -357,6 +372,45 @@ export function createTauriBridge(): Bridge {
     gitPushTarget: (cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string) =>
       invoke<GitSyncResult>("git_push_target", { cwd, repoRelPath, target, expectedHead })
         .then(result => ({ ...result, output: localizeBackendMessage(result.output) })),
+    gitCommitLog: (cwd: string, repoRelPath: string, limit?: number, skip?: number) =>
+      invoke<GitCommitLogPage>("git_commit_log", {
+        cwd,
+        repoRelPath,
+        limit: limit ?? null,
+        skip: skip ?? null,
+      }),
+    gitCommitDetail: (cwd: string, repoRelPath: string, hash: string) =>
+      invoke<GitCommitDetail>("git_commit_detail", { cwd, repoRelPath, hash }),
+    gitResetCommit: (
+      cwd: string,
+      repoRelPath: string,
+      targetHash: string,
+      mode: GitResetMode,
+      expectedHead: string,
+      expectedBranch?: string | null,
+    ) =>
+      invoke<GitActionResult>("git_reset_commit", {
+        cwd,
+        repoRelPath,
+        targetHash,
+        mode,
+        expectedHead,
+        expectedBranch: expectedBranch ?? null,
+      }).then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
+    gitRevertCommit: (
+      cwd: string,
+      repoRelPath: string,
+      targetHash: string,
+      expectedHead: string,
+      expectedBranch?: string | null,
+    ) =>
+      invoke<GitCommitResult>("git_revert_commit", {
+        cwd,
+        repoRelPath,
+        targetHash,
+        expectedHead,
+        expectedBranch: expectedBranch ?? null,
+      }).then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
     gitChangedCount: (cwd: string) => invoke<number>("git_changed_count", { cwd }),
     reviewCaptureTrees: (cwd: string) => invoke<WorkspaceTreeCapture>("review_capture_trees", { cwd })
       .then(snapshot => ({ ...snapshot, repos: snapshot.repos.map(localizeWithError) })),

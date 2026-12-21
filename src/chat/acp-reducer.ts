@@ -1109,6 +1109,10 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
   switch (event.kind) {
     case "local_acp_replay":
       return { ...state, shellTasks: [], acp: { ...acp, optionalQuestions: [], replay: { baseCount: state.items.length, items: [], subagents: {} } } };
+    case "acp_preview":
+      if (state.harness !== "antigravity" || !acp.replay || state.status !== "starting" ||
+          state.sessionId !== event.sessionId || state.items.length > 0) return state;
+      return { ...state, acp: { ...acp, replay: { ...acp.replay, preview: event.messages } } };
     case "acp_ready": {
       const { replay, ...rest } = acp;
       const shouldSettle = event.loaded || !isPluginId(state.harness);

@@ -1,5 +1,6 @@
 import { DEFAULT_TYPOGRAPHY, readTypography, type Typography } from "./typography";
 import type { AcpConfigOption, HarnessModelCapability, ModelInfo, UiMode } from "./bridge/types";
+import { normalizeQuotaWindowLabel } from "./chat/acp-usage";
 import type { HarnessQuota } from "./chat/types";
 import { isHarnessId, type BuiltinHarnessId, type HarnessId } from "./harness";
 import { msg } from "./locale";
@@ -483,8 +484,13 @@ export function loadHarnessUsage(): Partial<Record<HarnessId, HarnessQuota>> {
     for (const [harness, value] of Object.entries(parsed ?? {})) {
       const saved = value as Partial<HarnessQuota> | null;
       if (!isHarnessId(harness) || !Array.isArray(saved?.windows) || typeof saved.fetchedAtMs !== "number") continue;
-      const windows = saved.windows.filter((w) => w && typeof w.key === "string" && typeof w.label === "string" &&
-        typeof w.group === "string" && Number.isFinite(w.usedPercent));
+      const windows = saved.windows
+        .filter((w) => w && typeof w.key === "string" && typeof w.label === "string" &&
+          typeof w.group === "string" && Number.isFinite(w.usedPercent))
+        .map((w) => {
+          const label = normalizeQuotaWindowLabel(w.label);
+          return label === w.label ? w : { ...w, label };
+        });
       if (windows.length) out[harness] = { windows, fetchedAtMs: saved.fetchedAtMs };
     }
     return out;

@@ -579,6 +579,48 @@
     vertical-align: baseline;
     user-select: all;
     white-space: nowrap;
+    transition: opacity 120ms ease;
+  }
+
+  [contenteditable="true"] .mention-chip,
+  [contenteditable="true"] .quote-chip {
+    cursor: grab;
+  }
+
+  [contenteditable="true"] .mention-chip:active,
+  [contenteditable="true"] .quote-chip:active {
+    cursor: grabbing;
+  }
+
+  .quote-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: min(280px, 85%);
+    overflow: hidden;
+    padding: 0 6px;
+    margin: 0 2px;
+    border-radius: 6px;
+    background: var(--blue-soft);
+    color: var(--blue);
+    font-size: 0.92em;
+    line-height: 1.45;
+    vertical-align: baseline;
+    user-select: all;
+    white-space: nowrap;
+    transition: opacity 120ms ease;
+  }
+
+  .quote-chip-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mention-chip[data-dragging="true"],
+  .quote-chip[data-dragging="true"] {
+    opacity: 0.35;
   }
 
   .pulse-dot {

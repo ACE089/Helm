@@ -17,6 +17,63 @@ export interface ParsedAcpUsage {
   usage?: HarnessUsage;
 }
 
+export function formatQuotaDurationMinutes(minutes: number, tag?: string): string | null {
+  if (!Number.isFinite(minutes) || minutes <= 0) return null;
+  const total = Math.round(minutes);
+  if (total === 300) return msg("5 小时额度", undefined, tag);
+  if (total === 10080) return msg("每周额度", undefined, tag);
+  if (total === 1440) return msg("每日额度", undefined, tag);
+  if (total > 1440 && total % 10080 === 0) {
+    return msg("{weeks} 周额度", { weeks: total / 10080 }, tag);
+  }
+  if (total > 1440 && total % 1440 === 0) {
+    return msg("{days} 天额度", { days: total / 1440 }, tag);
+  }
+  if (total > 1440) {
+    const days = Math.floor(total / 1440);
+    const hours = Math.floor((total % 1440) / 60);
+    const remMins = total % 60;
+    if (hours > 0) return msg("{days} 天 {hours} 小时额度", { days, hours }, tag);
+    if (remMins > 0) return msg("{days} 天 {minutes} 分钟额度", { days, minutes: remMins }, tag);
+    return msg("{days} 天额度", { days }, tag);
+  }
+  if (total >= 60) {
+    const hours = Math.floor(total / 60);
+    const remMins = total % 60;
+    if (remMins === 0) return msg("{hours} 小时额度", { hours }, tag);
+    return msg("{hours} 小时 {minutes} 分钟额度", { hours, minutes: remMins }, tag);
+  }
+  return msg("{minutes} 分钟额度", { minutes: total }, tag);
+}
+
+export function normalizeQuotaWindowLabel(label: string, tag?: string): string {
+  const trimmed = label.trim();
+  const minsMatch =
+    trimmed.match(/^(\d+)\s*分钟额度$/) ?? trimmed.match(/^(\d+)-minute quota$/i);
+  if (minsMatch) {
+    const mins = Number.parseInt(minsMatch[1], 10);
+    if (Number.isFinite(mins) && mins >= 60) {
+      return formatQuotaDurationMinutes(mins, tag) ?? trimmed;
+    }
+  }
+  if (trimmed === "primary") return msg("主要额度", undefined, tag);
+  if (trimmed === "secondary") return msg("次要额度", undefined, tag);
+  return label;
+}
+
+export function formatQuotaBucketLabel(bucket: UsageBucket, tag?: string): string {
+  if (bucket.window === "weekly") return msg("每周额度", undefined, tag);
+  if (bucket.window === "5h") return msg("5 小时额度", undefined, tag);
+  if (bucket.window === "primary") return msg("主要额度", undefined, tag);
+  if (bucket.window === "secondary") return msg("次要额度", undefined, tag);
+  if (bucket.window?.startsWith("mins:")) {
+    const mins = Number.parseInt(bucket.window.slice("mins:".length), 10);
+    const formatted = formatQuotaDurationMinutes(mins, tag);
+    if (formatted) return formatted;
+  }
+  return normalizeQuotaWindowLabel(bucket.name, tag);
+}
+
 export function harnessUsageToWindows(
   harness: HarnessId,
   usage: HarnessUsage,
@@ -24,20 +81,23 @@ export function harnessUsageToWindows(
 ): RateLimitWindow[] {
   return usage.groups.flatMap((group) =>
     group.buckets.map((bucket): RateLimitWindow => {
-      const reset = bucket.resetTime
-        ? harness === "codex"
-          ? Number(bucket.resetTime) * 1000
-          : Date.parse(bucket.resetTime)
-        : 0;
+      let reset = 0;
+      if (bucket.resetTime) {
+        if (harness === "codex") {
+          const raw = Number(bucket.resetTime);
+          if (Number.isFinite(raw) && raw > 0) {
+            reset = raw >= 1e11 ? raw : raw * 1000;
+          }
+        } else {
+          const parsed = Date.parse(bucket.resetTime);
+          if (Number.isFinite(parsed) && parsed > 0) reset = parsed;
+        }
+      }
       return {
         key: bucket.id,
+        ...(bucket.window ? { window: bucket.window } : {}),
         group: group.name,
-        label:
-          bucket.window === "weekly"
-            ? msg("每周额度")
-            : bucket.window === "5h"
-              ? msg("5 小时额度")
-              : bucket.name,
+        label: formatQuotaBucketLabel(bucket),
         usedPercent: Math.max(0, Math.min(100, (1 - bucket.remainingFraction) * 100)),
         ...(reset > 0 ? { resetsAtMs: reset } : {}),
         updatedAtMs: now,

@@ -232,6 +232,15 @@ export function IconTrash(props: IconProps) {
   );
 }
 
+export function IconQuote(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M16 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z" />
+      <path d="M5 3a2 2 0 0 0-2 2v6a2 2 0 0 0 2 2 1 1 0 0 1 1 1v1a2 2 0 0 1-2 2 1 1 0 0 0-1 1v2a1 1 0 0 0 1 1 6 6 0 0 0 6-6V5a2 2 0 0 0-2-2z" />
+    </Svg>
+  );
+}
+
 export function IconCopy(props: IconProps) {
   return (
     <Svg {...props}>
@@ -654,6 +663,25 @@ export function IconGitBranchPlus(props: IconProps) {
       <path d="M18 3v6" />
       <path d="M15 6h6" />
       <path d="M18 9C18 15 6 10 6 15.4" />
+    </Svg>
+  );
+}
+
+export function IconGitCommit(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="12" cy="12" r="3.2" />
+      <path d="M2.5 12h6.3" />
+      <path d="M15.2 12h6.3" />
+    </Svg>
+  );
+}
+
+export function IconRotateCcw(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 12a9 9 0 1 0 3-6.7L3 8" />
+      <path d="M3 3v5h5" />
     </Svg>
   );
 }

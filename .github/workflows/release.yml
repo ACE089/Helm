@@ -1,0 +1,99 @@
+name: Draft macOS release
+
+on:
+  push:
+    tags: ["v[0-9]*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  build:
+    runs-on: macos-15
+    env:
+      TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
+      GIT_AUTHOR_NAME: Helm CI
+      GIT_AUTHOR_EMAIL: ci@helm.invalid
+      GIT_COMMITTER_NAME: Helm CI
+      GIT_COMMITTER_EMAIL: ci@helm.invalid
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - name: Validate tag and prepare public updater settings
+        run: |
+          node scripts/release.mjs config > "$RUNNER_TEMP/release.json"
+          bash scripts/check-release.sh
+      - name: Install dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          pnpm install --frozen-lockfile
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Test
+        run: |
+          pnpm test
+          cargo test --locked --offline --manifest-path src-tauri/Cargo.toml
+      - name: Package and verify the universal app
+        run: |
+          pnpm tauri build --ci --target universal-apple-darwin --bundles app,dmg --config "$RUNNER_TEMP/release.json"
+          bundle=src-tauri/target/universal-apple-darwin/release/bundle
+          app="$bundle/macos/Helm.app"
+          binary="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${GITHUB_REF_NAME#v}"
+          lipo -verify_arch arm64 x86_64 "$binary"
+          codesign --verify --deep --strict "$app"
+          bash scripts/check-release.sh "$binary"
+          mkdir -p "$RELEASE_DIR"
+          cp "$bundle"/dmg/*.dmg "$RELEASE_DIR/Helm.dmg"
+          COPYFILE_DISABLE=1 tar -czf "$RELEASE_DIR/Helm.app.tar.gz" -C "$bundle/macos" Helm.app
+      - name: Sign the updater archive
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" && test -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" || exit 1
+          pnpm tauri signer sign --app-version "${GITHUB_REF_NAME#v}" "$RELEASE_DIR/Helm.app.tar.gz"
+      - name: Verify the signed version and generate checksums
+        run: |
+          node scripts/release.mjs manifest "$RELEASE_DIR"
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --test release_signature -- --ignored
+          cd "$RELEASE_DIR"
+          shasum -a 256 Helm.dmg Helm.app.tar.gz Helm.app.tar.gz.sig latest.json > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: ${{ env.RELEASE_DIR }}
+          if-no-files-found: error
+          retention-days: 3
+
+  draft:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos
+      - name: Create a draft for review
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Helm $GITHUB_REF_NAME" --generate-notes \
+            --notes "macOS 13+ · Apple Silicon / Intel。首次安装请下载 Helm.dmg，将 Helm 拖入应用程序。此版本使用临时签名，未经 Apple 公证。请确认来源和 SHA256SUMS，首次打开可能需要按 Apple 指引在系统设置的隐私与安全性中确认。https://support.apple.com/zh-cn/102445" \
+            Helm.dmg Helm.app.tar.gz Helm.app.tar.gz.sig latest.json SHA256SUMS

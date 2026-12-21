@@ -63,71 +63,64 @@ export function SidebarQuota() {
 
   if (!selected) return null;
 
-  const barFillClass =
-    selected.remaining <= 10 ? "bg-danger" : selected.remaining <= 30 ? "bg-warn" : "bg-ink/70";
-  const valueTextClass =
-    selected.remaining <= 10 ? "text-danger" : selected.remaining <= 30 ? "text-warn" : "text-subtle";
-
   return (
-    <div
-      title={selected.title}
+    <section
+      aria-label={`${selected.name} · ${msg("剩余额度")}`}
       aria-busy={selected.loading || undefined}
-      className={`@container pb-1.5 transition-opacity ${selected.loading ? "opacity-60" : ""}`}
+      className={`sidebar-caption mb-1 pb-2 transition-opacity ${selected.loading ? "opacity-60" : ""}`}
     >
-      <div className="flex h-7 min-w-0 items-center gap-1">
-        <div className="flex min-w-0 flex-1 items-center gap-2 pl-2">
-          <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted">
-            <HarnessIcon id={selected.harness} size={13} />
-          </span>
-          <span className="sidebar-caption min-w-0 truncate text-muted">{selected.label}</span>
+      <div className="flex h-7 items-center gap-2 pl-2">
+        <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted">
+          <HarnessIcon id={harness} size={14} />
+        </span>
+        <div className="flex min-w-0 flex-1 items-baseline gap-1.5">
+          <span className="truncate font-medium text-ink" title={selected.name}>{selected.name}</span>
+          <span className="shrink-0 text-muted">{msg("剩余额度")}</span>
         </div>
-        <div className="flex shrink-0 items-center gap-0.5">
-          <span className={`sidebar-time shrink-0 tabular-nums ${valueTextClass}`}>
-            <span className="@min-[280px]:hidden">{selected.remaining}%</span>
-            <span className="hidden @min-[280px]:inline">{selected.remainingText}</span>
-          </span>
-          <button
-            type="button"
-            title={msg("刷新额度")}
-            aria-label={msg("刷新额度")}
-            disabled={selected.loading}
-            onClick={(event) => {
-              event.stopPropagation();
-              void refreshHarnessQuota(selected.harness);
-            }}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 disabled:cursor-default disabled:hover:bg-transparent disabled:hover:text-muted"
-          >
-            <IconRefresh
-              size={13}
-              className={selected.loading ? "animate-spin motion-reduce:animate-none" : undefined}
-            />
-          </button>
-        </div>
-      </div>
-      <div className="pl-8 pr-2">
-        <div
-          role="progressbar"
-          aria-label={selected.ariaLabel}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-valuenow={selected.remaining}
-          aria-valuetext={selected.remainingText}
-          className="h-1 overflow-hidden rounded-full bg-hover"
+        <button
+          type="button"
+          title={msg("刷新额度")}
+          aria-label={msg("刷新额度")}
+          disabled={selected.loading}
+          onClick={() => void refreshHarnessQuota(harness)}
+          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 disabled:cursor-default disabled:hover:bg-transparent"
         >
-          <div
-            className={`h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none ${barFillClass}`}
-            style={{ width: `${selected.remaining}%` }}
-          />
-        </div>
-        {selected.reset && (
-          <div className="sidebar-time mt-1 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5 text-subtle">
-            <span className="min-w-0">{selected.reset.relative}</span>
-            <time dateTime={selected.reset.iso} className="shrink-0 whitespace-nowrap">
-              {selected.reset.localTime}
-            </time>
-          </div>
-        )}
+          <IconRefresh size={13} className={selected.loading ? "animate-spin motion-reduce:animate-none" : undefined} />
+        </button>
       </div>
-    </div>
+      <div className="mt-1 grid grid-cols-[fit-content(48%)_minmax(0,1fr)_auto] gap-x-2 gap-y-2 px-2 tabular-nums">
+        {selected.rows.map((row) => {
+          const critical = row.remaining <= 10;
+          const low = row.remaining <= 30;
+          return (
+            <div key={row.key} title={row.title} className="col-span-full grid grid-cols-subgrid items-baseline gap-y-1">
+              <span className="min-w-0 truncate text-muted">{row.label}</span>
+              {row.reset && (
+                <time dateTime={row.reset.iso} className="sidebar-time min-w-0 truncate text-subtle">
+                  {row.reset.relative}
+                </time>
+              )}
+              <span className={`col-start-3 text-right font-medium ${critical ? "text-danger" : low ? "text-warn" : "text-ink"}`}>
+                {row.remaining}%
+              </span>
+              <div
+                role="progressbar"
+                aria-label={row.ariaLabel}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={row.remaining}
+                aria-valuetext={row.remainingText}
+                className="col-span-full h-1 overflow-hidden rounded-full bg-ink/10"
+              >
+                <div
+                  className={`h-full rounded-full transition-[width] duration-200 motion-reduce:transition-none ${critical ? "bg-danger" : low ? "bg-warn" : "bg-blue/80"}`}
+                  style={{ width: `${row.remaining}%` }}
+                />
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }

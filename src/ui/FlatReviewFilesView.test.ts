@@ -26,6 +26,8 @@ function makeSnapshot(): WorkspaceGitSnapshot {
         detached: false,
         ahead: 0,
         behind: 0,
+        unpushedCommits: 0,
+        hasHead: true,
         staged: [
           {
             path: "src/styles.css",

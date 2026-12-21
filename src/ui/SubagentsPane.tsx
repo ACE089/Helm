@@ -185,22 +185,28 @@ function SubagentDetailView({
       } finally {
         if (seq === seqRef.current) {
           setLoading(false);
+          inFlightRef.current = false;
         }
-        inFlightRef.current = false;
       }
     },
     [canFetchRemote, childSessionId, parentSessionId, record?.status, tab.cwd, tab.harness, tab.id],
   );
 
+  const source = JSON.stringify([tab.id, tab.cwd, tab.harness, parentSessionId, childSessionId, selectedSubagentId, canFetchRemote]);
+  const lastSource = useRef(source);
   useEffect(() => {
-    setLoaded(null);
-    setError(null);
-    inFlightRef.current = false;
-    seqRef.current += 1;
-    if (canFetchRemote) {
-      void fetchDetail(false);
+    if (source !== lastSource.current) {
+      lastSource.current = source;
+      setLoaded(null);
+      setError(null);
+      setLoading(false);
     }
-  }, [selectedSubagentId, childSessionId, canFetchRemote, fetchDetail]);
+    if (canFetchRemote) void fetchDetail(false);
+    return () => {
+      inFlightRef.current = false;
+      seqRef.current += 1;
+    };
+  }, [source, canFetchRemote, fetchDetail]);
 
   const effectiveStatus =
     record?.status ?? (loaded?.status ? normalizeSubagentStatus(loaded.status, "completed") : "completed");

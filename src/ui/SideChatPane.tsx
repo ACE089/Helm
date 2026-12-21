@@ -207,16 +207,21 @@ export function SideChatView({
   const ime = useImeGuard();
   const historyIndexRef = useRef(-1);
   const savedDraftRef = useRef("");
+  const followOutput = useRef(true);
+  const previousThread = useRef(activeThreadId);
   const promptHistory = useMemo(() => collectPromptHistory(items), [items]);
 
   useEffect(() => {
+    if (previousThread.current === activeThreadId) return;
+    previousThread.current = activeThreadId;
+    followOutput.current = true;
     historyIndexRef.current = -1;
     savedDraftRef.current = "";
   }, [tab.id, activeThreadId]);
 
   useEffect(() => {
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (el && followOutput.current) el.scrollTop = el.scrollHeight;
   }, [items, tab.id, activeThreadId]);
 
   useEffect(() => {
@@ -232,6 +237,7 @@ export function SideChatView({
 
   const handleSend = () => {
     if (!draft.trim() || running || !canLaunch) return;
+    followOutput.current = true;
     historyIndexRef.current = -1;
     savedDraftRef.current = "";
     void sendSideChat(undefined, tab.id, activeThreadId);
@@ -253,6 +259,10 @@ export function SideChatView({
       {/* Scrollable Message Stream */}
       <div
         ref={scrollRef}
+        onScroll={(event) => {
+          const el = event.currentTarget;
+          followOutput.current = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+        }}
         onDoubleClick={handleBodyDoubleClick}
         className="min-h-0 flex-1 overflow-y-auto"
       >

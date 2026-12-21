@@ -52,6 +52,7 @@ import {
   highlightDiffHunkLines,
   highlightSplitDiffRows,
 } from "./syntax-highlight";
+import { useFileDiff } from "./use-file-diff";
 import { useCodeNavigation } from "./use-code-navigation";
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -145,11 +146,7 @@ export function InlineGitDiffPreview({
   onJumpToTurn,
 }: InlineGitDiffPreviewProps) {
   const { jumpToChatTurn } = useApp.getState();
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [diffData, setDiffData] = useState<GitFileDiff | null>(null);
-  const loadDiffRef = useRef(loadDiff);
-  loadDiffRef.current = loadDiff;
+  const { loading, error, diffData } = useFileDiff(cwd, repo, file, loadDiff, loadDiffKey);
 
   const isUntracked = file.status === "untracked";
   const normWsPath = useMemo(
@@ -158,46 +155,6 @@ export function InlineGitDiffPreview({
   );
   const sessionTurns =
     useReviewStore((s) => (sessionKey ? s.turnsBySession[sessionKey] : undefined)) ?? EMPTY_TURNS;
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    setDiffData(null);
-
-    const loader = loadDiffRef.current;
-    const promise: Promise<GitFileDiff | null> = loader
-      ? loader()
-      : bridge.gitFileDiff(cwd, repo.relPath, file.path, file.staged, isUntracked);
-
-    promise
-      .then((res) => {
-        if (cancelled) return;
-        setDiffData(res);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setDiffData(null);
-        setError(formatError(err));
-        setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    cwd,
-    repo.relPath,
-    file.path,
-    file.staged,
-    file.status,
-    file.additions,
-    file.deletions,
-    file.worktreeHash,
-    isUntracked,
-    loadDiffKey,
-  ]);
 
   const handleTurnJump = (attrib: TurnAttribution) => {
     if (onJumpToTurn) {
@@ -374,14 +331,11 @@ export function GitDiffViewer({
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mutating, setMutating] = useState(false);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [diffData, setDiffData] = useState<GitFileDiff | null>(null);
+  const { key: diffKey, loading, error, diffData } = useFileDiff(cwd, repo, file, loadDiff, loadDiffKey);
   const [copiedDiff, setCopiedDiff] = useState(false);
   const [activeHunkIdx, setActiveHunkIdx] = useState(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const loadDiffRef = useRef(loadDiff);
-  loadDiffRef.current = loadDiff;
+  const previousDiffKey = useRef(diffKey);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const hunkRefs = useRef<(HTMLDivElement | null)[]>([]);
 
@@ -408,8 +362,11 @@ export function GitDiffViewer({
   // Reset inline confirmations and hunk stepper whenever target changes.
   useEffect(() => {
     setConfirmDiscard(false);
-    setActiveHunkIdx(0);
-  }, [cwd, repo.relPath, file.path, file.staged, loadDiffKey]);
+    if (previousDiffKey.current !== diffKey) {
+      previousDiffKey.current = diffKey;
+      setActiveHunkIdx(0);
+    }
+  }, [diffKey]);
 
   const isUntracked = file.status === "untracked";
   const isDeleted = file.status === "deleted";
@@ -447,47 +404,6 @@ export function GitDiffViewer({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [ensureFullFileLoaded]);
-
-  useEffect(() => {
-    let cancelled = false;
-    setLoading(true);
-    setError(null);
-    setDiffData(null);
-
-    const loader = loadDiffRef.current;
-    const promise: Promise<GitFileDiff | null> = loader
-      ? loader()
-      : bridge.gitFileDiff(cwd, repo.relPath, file.path, file.staged, isUntracked);
-
-    promise
-      .then((res) => {
-        if (cancelled) return;
-        setDiffData(res);
-        setActiveHunkIdx(0);
-        setLoading(false);
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        setDiffData(null);
-        setError(formatError(err));
-        setLoading(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    cwd,
-    repo.relPath,
-    file.path,
-    file.staged,
-    file.status,
-    file.additions,
-    file.deletions,
-    file.worktreeHash,
-    isUntracked,
-    loadDiffKey,
-  ]);
 
   const runDiscard = async () => {
     if (mutating) return;

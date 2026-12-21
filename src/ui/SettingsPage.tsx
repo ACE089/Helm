@@ -1,5 +1,7 @@
 import { msg, useUiLanguage, languagePreference, setLanguagePreference, type LanguagePreference } from "../locale";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import { version as previewVersion } from "../../package.json";
 import { isImeComposing } from "./ime";
 import { bridge, type HarnessUpdateCheck, type HarnessUpdateResult, type UiMode } from "../bridge";
 import { useApp } from "../app-store";
@@ -386,6 +388,10 @@ function ThemePreviewCard({
 }
 
 export function SettingsPage() {
+  const [appVersion, setAppVersion] = useState(previewVersion);
+  useEffect(() => {
+    if ("__TAURI_INTERNALS__" in window) void getVersion().then(setAppVersion).catch(() => {});
+  }, []);
   const language = useUiLanguage();
   const MODE_LABELS: Record<UiMode, string> = {
     default: msg("必要时询问"),
@@ -741,7 +747,7 @@ export function SettingsPage() {
 
           <div className="flex items-center gap-2 px-2.5 pt-2 text-ui-xs text-subtle">
             <IconSettings size={13} />
-            <span>Helm · v0.1.0</span>
+            <span>Helm · v{appVersion}</span>
           </div>
         </div>
 

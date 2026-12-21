@@ -14,8 +14,9 @@ import {
   resolveRepoBases,
   validateSpaceName,
 } from "../worktree/worktree-form";
+import { rankRemoteRefs } from "../git/branch-actions";
 import { IconCheck, IconChevronDown, IconGitBranch, IconSearch, IconX } from "./Icons";
-import { isImeComposing } from "./ime";
+import { isImeComposing, useImeGuard } from "./ime";
 
 function errorText(error: unknown): string {
   if (error && typeof error === "object" && "message" in error) {
@@ -59,6 +60,7 @@ function BranchSelect({
   const rootRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const searchIme = useImeGuard();
 
   const items = useMemo(() => {
     const list: { ref: string; group: string }[] = [];
@@ -159,9 +161,11 @@ function BranchSelect({
               ref={searchRef}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onCompositionStart={searchIme.onCompositionStart}
+              onCompositionEnd={searchIme.onCompositionEnd}
               onKeyDown={(e) => {
-                if (isImeComposing(e)) return;
-                if (e.key === "Enter" && visible.length > 0) {
+                if (searchIme.isImeEvent(e)) return;
+                if (e.key === "Enter" && !e.repeat && visible.length > 0) {
                   e.preventDefault();
                   pick(visible[0].ref);
                 }
@@ -299,6 +303,8 @@ function CreateDialog({ cwd }: { cwd: string }) {
   const [sharedChecked, setSharedChecked] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const nameIme = useImeGuard();
+  const branchIme = useImeGuard();
 
   const load = useCallback(async () => {
     setLoadState("loading");
@@ -345,11 +351,25 @@ function CreateDialog({ cwd }: { cwd: string }) {
   const rowErrorCount = resolutions.filter((r) => r.error).length;
 
   const unifiedRemote = useMemo(
-    () => [...new Set(repos.flatMap((r) => r.remoteBranches))].sort(),
+    () =>
+      rankRemoteRefs(
+        repos.flatMap((r) => r.remoteBranches),
+        repos.map((r) => r.defaultBase).filter((ref): ref is string => Boolean(ref)),
+      ),
     [repos],
   );
   const unifiedLocal = useMemo(
     () => [...new Set(repos.flatMap((r) => r.localBranches))].sort(),
+    [repos],
+  );
+  const rankedRepoRemotes = useMemo(
+    () =>
+      new Map(
+        repos.map((r) => [
+          r.relPath,
+          rankRemoteRefs(r.remoteBranches, r.defaultBase ? [r.defaultBase] : []),
+        ]),
+      ),
     [repos],
   );
 
@@ -436,12 +456,14 @@ function CreateDialog({ cwd }: { cwd: string }) {
     }
   };
 
-  const onInputKeyDown = (event: React.KeyboardEvent<HTMLInputElement>) => {
-    if (event.key === "Enter" && !isImeComposing(event) && canCreate) {
-      event.preventDefault();
-      void doCreate();
-    }
-  };
+  const onInputKeyDown =
+    (ime: ReturnType<typeof useImeGuard>) => (event: React.KeyboardEvent<HTMLInputElement>) => {
+      if (ime.isImeEvent(event)) return;
+      if (event.key === "Enter" && !event.repeat && canCreate) {
+        event.preventDefault();
+        void doCreate();
+      }
+    };
 
   const resolutionOf = (relPath: string) => resolutions.find((r) => r.relPath === relPath);
   const noRepos = loadState === "ready" && repos.length === 0;
@@ -535,7 +557,9 @@ function CreateDialog({ cwd }: { cwd: string }) {
                   value={name}
                   disabled={busy}
                   onChange={(e) => setName(e.target.value)}
-                  onKeyDown={onInputKeyDown}
+                  onCompositionStart={nameIme.onCompositionStart}
+                  onCompositionEnd={nameIme.onCompositionEnd}
+                  onKeyDown={onInputKeyDown(nameIme)}
                 />
                 {nameError ? (
                   <span className="text-[11.5px] text-danger">{nameError}</span>
@@ -555,7 +579,9 @@ function CreateDialog({ cwd }: { cwd: string }) {
                     setBranchTouched(true);
                     setBranch(e.target.value);
                   }}
-                  onKeyDown={onInputKeyDown}
+                  onCompositionStart={branchIme.onCompositionStart}
+                  onCompositionEnd={branchIme.onCompositionEnd}
+                  onKeyDown={onInputKeyDown(branchIme)}
                   placeholder={msg("默认与空间名称相同")}
                 />
                 <span className="text-[11.5px] text-subtle">{msg("每个选中的仓库都会创建这个分支")}</span>
@@ -651,7 +677,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
                       {!single && (
                         <BranchSelect
                           value={overrides[repo.relPath] ?? null}
-                          remoteBranches={repo.remoteBranches}
+                          remoteBranches={rankedRepoRemotes.get(repo.relPath) ?? repo.remoteBranches}
                           localBranches={repo.localBranches}
                           followLabel={msg("跟随统一基线")}
                           onChange={(ref) => setOverride(repo.relPath, ref)}

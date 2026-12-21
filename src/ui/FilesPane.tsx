@@ -653,14 +653,17 @@ export function FileTreePanel({
     };
   }, [contextMenu]);
 
+  const lastTreeScroll = useRef(0);
   useLayoutEffect(() => {
-    if (!treeScrollSeq || !selectedPath || isSearching) return;
+    if (!treeScrollSeq || lastTreeScroll.current === treeScrollSeq || !selectedPath || isSearching) return;
     const container = treeContainerRef.current;
     if (!container) return;
     const target = Array.from(container.querySelectorAll<HTMLElement>("[data-tree-path]")).find(
       (el) => el.dataset.treePath === selectedPath,
     );
-    target?.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
+    if (!target) return;
+    lastTreeScroll.current = treeScrollSeq;
+    target.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
   }, [treeScrollSeq, selectedPath, isSearching, nodes]);
 
   return (
@@ -1121,15 +1124,19 @@ export function FileViewerPanel({
     });
   }, [codeLines, fileContent]);
 
+  const lastHighlight = useRef<HighlightRange | null>(null);
   useLayoutEffect(() => {
     if (!highlightLines || !fileContent || fileContent.path !== selectedPath) return;
+    if (lastHighlight.current === highlightLines) return;
     if (isMarkdown && markdownPreview) return;
     const container = codeContainerRef.current;
     if (!container) return;
     const lineEl = container.querySelector<HTMLElement>(
       `[data-line-number="${highlightLines.start}"]`,
     );
-    lineEl?.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
+    if (!lineEl) return;
+    lastHighlight.current = highlightLines;
+    lineEl.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
   }, [highlightLines, fileContent, selectedPath, isMarkdown, markdownPreview]);
 
   const textPath = fileContent?.path ?? null;
@@ -1176,7 +1183,10 @@ export function FileViewerPanel({
     onJumpSameFileLine: onJumpToLine ?? onSelectLine,
   });
 
+  const findPath = useRef(textPath);
   useEffect(() => {
+    if (findPath.current === textPath) return;
+    findPath.current = textPath;
     setFindOpen(false);
     setFindIndex(0);
   }, [textPath]);
@@ -1229,8 +1239,10 @@ export function FileViewerPanel({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [active, canFind, isMarkdown, markdownPreview]);
 
+  const lastFind = useRef<{ query: string; index: number } | null>(null);
   useEffect(() => {
     if (!active || !findOpen || matches.count === 0 || (isMarkdown && markdownPreview)) {
+      if (!findOpen || !matches.count) lastFind.current = null;
       clearHighlight("helm-find");
       clearHighlight("helm-find-active");
       return;
@@ -1254,6 +1266,12 @@ export function FileViewerPanel({
     const activeRange = rangeFor(activeFindIndex);
     paintHighlight("helm-find", ranges);
     paintHighlight("helm-find-active", activeRange ? [activeRange] : []);
+    const cleanup = () => {
+      clearHighlight("helm-find");
+      clearHighlight("helm-find-active");
+    };
+    if (lastFind.current?.query === deferredFindQuery && lastFind.current.index === activeFindIndex) return cleanup;
+    lastFind.current = { query: deferredFindQuery, index: activeFindIndex };
     const lineEl = lineEls[matches.lines[activeFindIndex]];
     lineEl?.scrollIntoView({ block: "nearest" });
     if (activeRange) {
@@ -1262,11 +1280,8 @@ export function FileViewerPanel({
       if (rect.right > box.right - 8) container.scrollLeft += rect.right - box.right + 48;
       else if (rect.left < box.left + 64) container.scrollLeft -= box.left + 64 - rect.left + 48;
     }
-    return () => {
-      clearHighlight("helm-find");
-      clearHighlight("helm-find-active");
-    };
-  }, [active, activeFindIndex, findOpen, isMarkdown, markdownPreview, matches]);
+    return cleanup;
+  }, [active, activeFindIndex, deferredFindQuery, findOpen, isMarkdown, markdownPreview, matches]);
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
@@ -2039,7 +2054,10 @@ export function FilesPane({
   );
 
   // Reset state and load root when workspace cwd changes.
+  const initializedCwd = useRef<string | null>(null);
   useLayoutEffect(() => {
+    if (initializedCwd.current === tab.cwd) return;
+    initializedCwd.current = tab.cwd;
     const nextGen = ++treeGenRef.current;
     resetDirLoadingTracker(dirLoadTrackerRef.current, nextGen);
     searchSeqRef.current += 1;
@@ -2701,22 +2719,13 @@ export function FilesPane({
   );
 
   return (
-    <div ref={rootRef} className="flex h-full min-h-0 flex-1 flex-col bg-canvas">
-      {isWide ? (
-        <div className="flex min-h-0 flex-1">
-          {treePanel}
-          {viewerPanel}
-        </div>
-      ) : (
-        <>
-          {showCompactTree && (
-            <div className="flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line">
-              {treePanel}
-            </div>
-          )}
-          {viewerPanel}
-        </>
-      )}
+    <div ref={rootRef} className={`flex h-full min-h-0 min-w-0 flex-1 bg-canvas ${isWide ? "" : "flex-col"}`}>
+      <div className={isWide ? "contents" : showCompactTree
+        ? "flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line"
+        : "hidden"}>
+        {treePanel}
+      </div>
+      {viewerPanel}
     </div>
   );
 }

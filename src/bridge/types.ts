@@ -5,6 +5,11 @@ import type { UsageHistory } from "../usage";
 
 export type UiMode = "default" | "auto" | "acceptEdits" | "plan" | "bypass";
 
+export interface AppUpdateInfo {
+  version: string;
+  installed: boolean;
+}
+
 export interface GuardStatus {
   reachable: boolean;
   gateOpen: boolean;
@@ -184,7 +189,13 @@ export interface ExternalSubagentUpdate {
   summary?: string;
 }
 
+export interface HistoryPreviewMessage {
+  role: "user" | "assistant";
+  text: string;
+}
+
 export type SessionEvent =
+  | { kind: "acp_preview"; sessionId: string; messages: HistoryPreviewMessage[] }
   | { kind: "external_subagent"; update: ExternalSubagentUpdate }
   | { kind: "acp_ready"; sessionId: string; loaded: boolean; agentName: string | null; agentVersion: string | null; configOptions: AcpConfigOption[]; supportsImages: boolean }
   | { kind: "acp_update"; update: unknown }
@@ -568,12 +579,68 @@ export interface RepoSummary {
   upstream: string | null;
   ahead: number;
   behind: number;
+  unpushedCommits: number;
+  hasHead: boolean;
   staged: RepoFileChange[];
   unstaged: RepoFileChange[];
   totalChanged: number;
   additions: number;
   deletions: number;
   error: string | null;
+}
+
+export type GitResetMode = "soft" | "mixed" | "hard";
+
+export interface GitCommitRef {
+  name: string;
+  kind: "local" | "remote" | "tag";
+}
+
+export interface GitCommitItem {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  body: string;
+  authorName: string;
+  authoredAtMs: number;
+  parents: string[];
+  refs: GitCommitRef[];
+  pushed: boolean;
+  isHead: boolean;
+}
+
+export interface GitCommitLogPage {
+  head: string | null;
+  branch: string;
+  detached: boolean;
+  upstream: string | null;
+  unpushedCommits: number;
+  commits: GitCommitItem[];
+  hasMore: boolean;
+  hasUncommittedChanges: boolean;
+  operationInProgress: boolean;
+}
+
+export interface GitCommitFileStat {
+  path: string;
+  oldPath: string | null;
+  status: "added" | "modified" | "deleted" | "renamed" | "copied";
+  additions: number | null;
+  deletions: number | null;
+}
+
+export interface GitCommitDetail {
+  hash: string;
+  shortHash: string;
+  subject: string;
+  body: string;
+  authorName: string;
+  authoredAtMs: number;
+  parents: string[];
+  files: GitCommitFileStat[];
+  totalAdditions: number;
+  totalDeletions: number;
+  truncated: boolean;
 }
 
 export interface WorkspaceGitSnapshot {
@@ -874,6 +941,11 @@ export interface RouterHistory {
   matches: { sessionId: string; snippet: string; role: "user" | "assistant"; turnIndex?: number; turnId?: string; timestamp?: string }[];
 }
 
+export interface HarnessAuthChangedPayload {
+  harness: string;
+  generation: number;
+}
+
 export interface Bridge {
   routerWorkspaceDefault(): Promise<string>;
   routerWorkspaceSetup(args: {parent: string; name?: string; existing: boolean; protectedPaths: string[]}): Promise<string>;
@@ -900,10 +972,15 @@ export interface Bridge {
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   listSlashCommands(harness: string, cwd: string): Promise<CommandInfo[]>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
-  harnessUsage(harness: string): Promise<HarnessUsage>;
+  harnessUsage(harness: string, force?: boolean): Promise<HarnessUsage>;
+  checkHarnessAuth?(harness: string, verify?: boolean): Promise<boolean>;
+  onHarnessAuthChanged?(handler: (payload: HarnessAuthChangedPayload) => void): Promise<() => void>;
   usageHistory(): Promise<UsageHistory>;
   usagePricingCatalog?(force?: boolean): Promise<UsagePricingCatalog>;
   pluginUsageHistory(id: PluginId): Promise<{ at: number; tokens: number }[]>;
+  checkAppUpdate(): Promise<AppUpdateInfo | null>;
+  installAppUpdate(version: string, progress: (percent: number) => void): Promise<void>;
+  restartAfterUpdate(): Promise<void>;
   harnessCheckUpdates(harnesses?: HarnessId[]): Promise<HarnessUpdateCheck[]>;
   harnessRunUpdate(harness: HarnessId, options?: HarnessRunUpdateOptions): Promise<HarnessUpdateResult>;
   onHarnessUpdateProgress?(handler: (event: HarnessUpdateProgress) => void): Promise<() => void>;
@@ -1016,6 +1093,23 @@ export interface Bridge {
   gitMergeBranch(cwd: string, repoRelPath: string, plan: GitMergePlan): Promise<GitSyncResult>;
   gitPushPreview(cwd: string, repoRelPath: string, target: GitPushTarget): Promise<GitPushPreview>;
   gitPushTarget(cwd: string, repoRelPath: string, target: GitPushTarget, expectedHead: string): Promise<GitSyncResult>;
+  gitCommitLog(cwd: string, repoRelPath: string, limit?: number, skip?: number): Promise<GitCommitLogPage>;
+  gitCommitDetail(cwd: string, repoRelPath: string, hash: string): Promise<GitCommitDetail>;
+  gitResetCommit(
+    cwd: string,
+    repoRelPath: string,
+    targetHash: string,
+    mode: GitResetMode,
+    expectedHead: string,
+    expectedBranch?: string | null,
+  ): Promise<GitActionResult>;
+  gitRevertCommit(
+    cwd: string,
+    repoRelPath: string,
+    targetHash: string,
+    expectedHead: string,
+    expectedBranch?: string | null,
+  ): Promise<GitCommitResult>;
   gitChangedCount(cwd: string): Promise<number>;
   /**
    * Capture every repo's working tree as tree objects. `targetTree: null` in the calls below means

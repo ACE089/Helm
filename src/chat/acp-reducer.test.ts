@@ -24,6 +24,25 @@ const daemon = (id: string, command: string) => ({
 });
 
 describe("ACP reducer", () => {
+  it("shows only the current Antigravity preview while replay is pending", () => {
+    const initial = createChatState({ harness: "antigravity", sessionId: "s", status: "starting" });
+    const waiting = reduce(initial, { kind: "local_acp_replay" });
+    const preview = { kind: "acp_preview", sessionId: "s", messages: [{ role: "user", text: "preview" }] } satisfies ChatEvent;
+    expect(reduce(waiting, { ...preview, sessionId: "other" })).toBe(waiting);
+    const shown = reduce(waiting, preview);
+    expect(shown.acp?.replay?.preview).toEqual(preview.messages);
+    expect(shown.items).toEqual([]);
+    expect(shown.status).toBe("starting");
+    const replay = reduce(shown, chunk("user_message_chunk", "original"));
+    expect(replay.acp?.replay?.preview).toEqual(preview.messages);
+    const loaded = reduce(replay, ready);
+    expect(loaded.items).toMatchObject([{ kind: "user", text: "original" }]);
+    expect(loaded.acp?.replay).toBeUndefined();
+    expect(reduce(loaded, preview)).toBe(loaded);
+    expect(reduce(shown, { kind: "exit", code: 0 }).acp?.replay).toBeUndefined();
+    expect(reduce(shown, { kind: "acp_error", during: "start", code: null, message: "failed", authRequired: false }).acp?.replay).toBeUndefined();
+  });
+
   it("separates consecutive Codex messages", () => {
     let state = createChatState({ harness: "codex" });
     for (const [itemId, text] of [["a", "先"], ["a", "看看"], ["b", "找到了"]]) {

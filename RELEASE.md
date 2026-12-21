@@ -1,17 +1,52 @@
 # 发布检查
 
-本文件说明公开发布前必须满足的条件和验证方法。尚未满足的条件会让 `scripts/check-release.sh` 失败。
+本文件说明公开发布前必须满足的条件、自动化发布流程和验证方法。尚未满足的自动检查项会让 `scripts/check-release.sh` 失败。
 
 ## 当前待确认项
 
 - 私下报告渠道需要在 `SECURITY.md` 中确认（启用 GitHub 私有漏洞报告，或补充维护者的私下联系方式）。
-- 尚无已签名的应用；签名身份由所有者在本仓库之外管理。
+- macOS 应用当前使用临时签名（ad-hoc），未经 Apple 公证；如需消除首次打开时的 Gatekeeper 提示，需后续由所有者配置 Developer ID Application 证书与公证凭据。
 - npm 与 Cargo 依赖的许可证清单尚未审阅。
 
 ## 发布内容
 
-- **源码发布**：从干净检出生成的源码归档，是首要交付物。
-- **应用二进制**：只有在所有者用自己的开发者身份完成签名与公证后才对外提供。`pnpm tauri build` 的未签名产物仅用于本地测试，不要上传。
+- **源码发布**：GitHub Release 自动附带的源码归档。
+- **macOS 通用应用与更新包**（由 `.github/workflows/release.yml` 在推送 `vX.Y.Z` 标签后自动构建为 Release 草稿）：
+  - `Helm.dmg`：Apple Silicon / Intel 通用安装包，用于首次安装。
+  - `Helm.app.tar.gz` 与 `Helm.app.tar.gz.sig`：应用内更新归档及 Tauri minisign 签名（启用 `requireSignedVersion` 版本绑定校验）。
+  - `latest.json`：Tauri 更新清单，供 Helm 客户端检查与验证更新。
+  - `SHA256SUMS`：上述全部发布文件的 SHA-256 校验清单。
+- 本地开发的 `pnpm tauri build` 不注入更新公钥与私钥，仅用于本地测试，不要直接作为公开版本上传。
+
+## GitHub Release 一次性配置（维护者人工完成）
+
+1. 在本机生成一对专用于 Helm 应用内更新验签的 Tauri 密钥（请妥善离线备份私钥与口令，**切勿提交到仓库**）：
+
+   ```sh
+   pnpm tauri signer generate -w /path/to/helm-updater.key
+   ```
+
+2. 在 GitHub 仓库的 **Settings → Secrets and variables → Actions** 中配置：
+   - **Variables（Repository variables）**：
+     - `TAURI_SIGNING_PUBLIC_KEY`：`.key.pub` 公钥文件的完整内容（公开，打包时会写入应用配置）。
+   - **Secrets（Repository secrets）**：
+     - `TAURI_SIGNING_PRIVATE_KEY`：`.key` 私钥文件的完整内容。
+     - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：生成密钥时设置的口令。
+
+3. 确认仓库的 **Settings → Actions → General → Workflow permissions** 允许工作流使用 `contents: write`（`.github/workflows/release.yml` 仅在创建草稿的 `draft` 作业中申请该权限）。
+
+## 每次发布流程
+
+1. 完成下方“发布前检查”，确保主分支干净且所有测试通过。
+2. 创建并推送稳定语义化版本标签 `vX.Y.Z`（例如 `v0.2.0`；若使用附注标签，请保持仓库匿名身份）：
+
+   ```sh
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+3. 等待 GitHub Actions 工作流 **Draft macOS release** 完成：工作流会执行 `scripts/check-release.sh`、前后端测试、构建 Universal `Helm.app` 与 `Helm.dmg`、校验二进制架构与签名、对 `Helm.app.tar.gz` 签名并验证签名版本、生成 `latest.json` 与 `SHA256SUMS`，最后创建 **Draft Release**。
+4. 在 GitHub Releases 页面人工检查生成的草稿（版本号、更新说明、附件与 `SHA256SUMS`），确认无误后点击 **Publish release** 正式发布。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
 
 ## 发布前检查
 
@@ -49,13 +84,6 @@
    bash scripts/check-release.sh src-tauri/target/release/bundle/macos/Helm.app/Contents/MacOS/Helm
    ```
 
-6. 计算校验值并记录版本、提交和架构。把 `ARTIFACT` 设为要发布的文件的路径（源码归档，或已签名的应用文件），每个发布文件各算一次：
-
-   ```sh
-   ARTIFACT=/path/to/the/file
-   shasum -a 256 "$ARTIFACT"
-   ```
-
-7. 在没有开发环境的干净 Mac 上人工验证：安装、首次打开、选择工作区、只安装一种命令行工具的流程、保护模式的失败提示、卸载与数据保留。
+6. 在没有开发环境的干净 Mac 上人工验证：下载 `Helm.dmg` 首次安装与打开、选择工作区、只安装一种命令行工具的流程、保护模式的失败提示、应用内检测到新版本后安装并重启生效、卸载与数据保留。
 
 以上全部通过后，才可以发布。`bash scripts/check-release.sh` 会汇总它能自动检查的阻塞项并以非零状态退出。
