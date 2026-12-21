@@ -1,6 +1,17 @@
 import { describe, expect, it } from "vitest";
+import { replayAcpUpdates } from "./acp-reducer";
 import { createChatState, reduceChat, type ChatEvent } from "./reducer";
 import type { ChatState, Item } from "./types";
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      deepFreeze((value as Record<string, unknown>)[key]);
+    }
+  }
+  return value;
+}
 
 const reduce = (state: ChatState, event: ChatEvent, now = 1000) => reduceChat(state, event, now);
 const update = (value: Record<string, unknown>): ChatEvent => ({ kind: "acp_update", update: value });
@@ -437,6 +448,312 @@ describe("ACP reducer", () => {
         { kind: "thinking", text: "先看结果", done: false },
       ]);
     }
+  });
+
+  it("matches replayAcpUpdates and incremental local_acp_replay across inline replies, tools, plans, and subagents", () => {
+    const updates: Record<string, unknown>[] = [
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "第一轮" } },
+      { sessionUpdate: "user_message_chunk", content: { type: "text", text: "任务" } },
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "先思考" }, messageId: "m-1" },
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "一下" } },
+      { sessionUpdate: "plan", entries: [{ content: "检查代码", status: "in_progress" }], explanation: "步骤" },
+      { sessionUpdate: "tool_call", toolCallId: "t-1", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "echo one" } },
+      { sessionUpdate: "agent_message_chunk", itemId: "msg-1", content: { type: "text", text: "先确认" } },
+      { sessionUpdate: "user_message_chunk", inlineReply: true, content: { type: "text", text: "补充说明" } },
+      { sessionUpdate: "tool_call_update", toolCallId: "t-1", status: "completed", rawOutput: { exit_code: 0, output: "one" } },
+      { sessionUpdate: "subagent_update", eventId: "ev-1", subagentId: "worker-1", action: "started", name: "Worker", inspectable: false },
+      { sessionUpdate: "subagent_session_update", subagentId: "worker-1", innerUpdate: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "child think" } } },
+      { sessionUpdate: "subagent_session_update", subagentId: "worker-1", innerUpdate: { sessionUpdate: "agent_message_chunk", itemId: "cm-1", content: { type: "text", text: "child " } } },
+      { sessionUpdate: "subagent_session_update", subagentId: "worker-1", innerUpdate: { sessionUpdate: "agent_message_chunk", itemId: "cm-1", content: { type: "text", text: "reply" } } },
+      { sessionUpdate: "subagent_update", eventId: "ev-1", subagentId: "worker-1", action: "started", name: "Worker", detail: "updated detail" },
+      { sessionUpdate: "subagent_update", subagentId: "worker-1", action: "metadata", inspectable: false },
+      { sessionUpdate: "subagent_session_update", subagentId: "worker-1", innerUpdate: { sessionUpdate: "unknown_noop" } },
+      { sessionUpdate: "agent_message_chunk", itemId: "msg-2", content: { type: "text", text: "第一段" } },
+      { sessionUpdate: "agent_message_chunk", itemId: "msg-3", content: { type: "text", text: "第二段" } },
+      { sessionUpdate: "agent_message_done", itemId: "msg-2" },
+      { sessionUpdate: "agent_message_chunk", itemId: "msg-2", content: { type: "text", text: "补字" } },
+      { sessionUpdate: "codex_turn", turnId: "turn-1", canRevert: true },
+      { sessionUpdate: "user_message_chunk", inlineReply: false, content: { type: "text", text: "第二轮" } },
+      { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "思考完成" }, done: true },
+      { sessionUpdate: "tool_call", toolCallId: "t-2", name: "run_command", kind: "execute", status: "in_progress", rawInput: { CommandLine: "sleep 10" } },
+      { sessionUpdate: "agent_message_chunk", itemId: "msg-4", content: { type: "text", text: "进行中" } },
+    ];
+    deepFreeze(updates);
+
+    const batchSettled = replayAcpUpdates("codex", updates, { settleRunning: true, now: 2000 });
+    const batchLive = replayAcpUpdates("codex", updates, { settleRunning: false, now: 2000 });
+
+    let incremental = deepFreeze(reduce(createChatState({ harness: "codex" }), { kind: "local_acp_replay" }, 2000));
+    for (const entry of updates) {
+      incremental = deepFreeze(reduce(incremental, update(entry), 2000));
+    }
+    incremental = deepFreeze(reduce(incremental, {
+      kind: "acp_ready",
+      sessionId: "s-codex",
+      loaded: true,
+      agentName: null,
+      agentVersion: null,
+      configOptions: [],
+      supportsImages: true,
+    }, 2000));
+
+    expect(batchSettled.items).toEqual(incremental.items);
+    expect(batchSettled.subagents).toEqual(incremental.subagents);
+
+    expect(batchSettled.items[0]).toMatchObject({ kind: "user", text: "第一轮任务", codexRevertId: "turn-1" });
+    // Existing step messageId is preserved; assistant after inlineReply receives codex_turn turnId.
+    expect(batchSettled.items[1]).toMatchObject({ kind: "assistant", acpMessageId: "m-1" });
+    expect(batchSettled.items[2]).toMatchObject({ kind: "user", text: "补充说明", inlineReply: true });
+    expect(batchSettled.items[3]).toMatchObject({ kind: "assistant", acpMessageId: "turn-1" });
+    const postInline = batchSettled.items[3];
+    if (postInline.kind !== "assistant") throw new Error("expected assistant");
+    expect(postInline.blocks).toMatchObject([
+      { kind: "subagent", id: "ev-1", detail: "updated detail" },
+      { kind: "text", itemId: "msg-2", text: "第一段补字", done: true },
+      { kind: "text", itemId: "msg-3", text: "第二段", done: true },
+    ]);
+    // A no-op subagent_session_update must not flip inspectable back to true.
+    expect(batchSettled.subagents?.["worker-1"]?.inspectable).toBe(false);
+    expect(batchSettled.subagents?.["worker-1"]?.status).toBe("interrupted");
+    expect(batchSettled.subagents?.["worker-1"]?.liveItems?.[0]).toMatchObject({
+      kind: "assistant",
+      blocks: [
+        { kind: "thinking", text: "child think", done: true },
+        { kind: "text", itemId: "cm-1", text: "child reply" },
+      ],
+    });
+
+    const lastSettled = batchSettled.items.at(-1);
+    const lastLive = batchLive.items.at(-1);
+    expect(lastSettled).toMatchObject({
+      kind: "assistant",
+      blocks: [
+        { kind: "thinking", text: "思考完成", done: true },
+        { kind: "tool", id: "t-2", status: "interrupted" },
+        { kind: "text", itemId: "msg-4", text: "进行中", done: true },
+      ],
+    });
+    expect(lastLive).toMatchObject({
+      kind: "assistant",
+      blocks: [
+        { kind: "thinking", text: "思考完成", done: true },
+        { kind: "tool", id: "t-2", status: "running" },
+        { kind: "text", itemId: "msg-4", text: "进行中" },
+      ],
+    });
+    if (lastLive?.kind === "assistant") {
+      expect(lastLive.blocks[2]).not.toHaveProperty("done");
+    }
+  });
+
+  it("preserves strict immutability and untouched historical item identity across live and replayed events", () => {
+    let state = deepFreeze(createChatState({ harness: "codex" }));
+    state = deepFreeze(reduce(state, { kind: "local_acp_replay" }, 100));
+    state = deepFreeze(reduce(state, chunk("user_message_chunk", "old q"), 110));
+    state = deepFreeze(reduce(state, chunk("agent_thought_chunk", "old think"), 120));
+    state = deepFreeze(reduce(state, update(tool), 130));
+    state = deepFreeze(reduce(state, update({ ...tool, sessionUpdate: "tool_call_update", status: "completed" }), 140));
+    state = deepFreeze(reduce(state, chunk("agent_message_chunk", "old ans"), 150));
+    const replaySnapshot = state.acp?.replay?.items;
+    state = deepFreeze(reduce(state, ready, 200));
+    expect(replaySnapshot?.[1]).toMatchObject({ blocks: [{}, {}, { kind: "text", text: "old ans" }] });
+    if (replaySnapshot?.[1]?.kind === "assistant") {
+      expect(replaySnapshot[1].blocks[2]).not.toHaveProperty("done");
+    }
+    const settledHistoricalAssistant = state.items[1];
+
+    state = deepFreeze(reduce(state, { kind: "local_user", text: "new q", images: [], timestamp: 300 }, 300));
+    state = deepFreeze(reduce(state, chunk("agent_thought_chunk", "new think"), 310));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "plan", entries: [{ content: "step 1", status: "in_progress" }] }), 320));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "agent_message_chunk", itemId: "m1", content: { type: "text", text: "part1" } }), 350));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "subagent_update", eventId: "s1", subagentId: "sub-1", action: "started", name: "Helper" }), 360));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "subagent_session_update", subagentId: "sub-1", innerUpdate: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hi" } } }), 370));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "agent_message_chunk", itemId: "m1", content: { type: "text", text: " part2" } }), 380));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "codex_question", requestId: "q1", blocking: true, questions: [{ id: "f1", question: "继续？", options: [] }] }), 390));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "codex_question_resolved", requestId: "q1", text: "继续", followUp: false }), 400));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "agent_message_done", itemId: "m1" }), 410));
+    state = deepFreeze(reduce(state, update({ sessionUpdate: "codex_turn", turnId: "t-live", canRevert: true }), 420));
+    state = deepFreeze(reduce(state, { kind: "acp_permission", requestId: "perm-1", toolCall: { toolCallId: "live-t", kind: "execute", title: "Run", rawInput: { CommandLine: "echo ok" } }, options: [{ optionId: "a", name: "Allow", kind: "allow_once" }] }, 430));
+    state = deepFreeze(reduce(state, { kind: "acp_turn_end", stopReason: "cancelled", usage: { inputTokens: 1, outputTokens: 2 } }, 500));
+
+    // Historical completed assistant item stays referentially intact through live streaming and settle.
+    expect(state.items[1]).toBe(settledHistoricalAssistant);
+    const liveAssistant = state.items[3];
+    expect(liveAssistant).toMatchObject({
+      kind: "assistant",
+      acpMessageId: "t-live",
+      blocks: [
+        { kind: "plan" },
+        { kind: "thinking", text: "new think", done: true, durationMs: 40 },
+        { kind: "subagent", id: "s1", subagentId: "sub-1" },
+        { kind: "text", itemId: "m1", text: "part1 part2", done: true },
+      ],
+    });
+    expect(state.items[5]).toMatchObject({
+      kind: "assistant",
+      blocks: [{ kind: "tool", id: "live-t", status: "interrupted" }],
+    });
+  });
+
+  it("closes multiple open streaming text blocks, inline replies, and unclosed prior turns accurately", () => {
+    // 1) Multiple open text itemIds in one assistant: closing one keeps the other tracked and closeable.
+    let state = reduce(createChatState({ harness: "codex" }), { kind: "local_user", text: "multi", images: [] }, 100);
+    state = reduce(state, update({ sessionUpdate: "agent_message_chunk", itemId: "m1", content: { type: "text", text: "first" } }), 110);
+    state = reduce(state, update({ sessionUpdate: "agent_message_chunk", itemId: "m2", content: { type: "text", text: "second" } }), 120);
+    state = reduce(state, update({ sessionUpdate: "agent_message_done", itemId: "m1" }), 130);
+    expect(state.items[1]).toMatchObject({
+      blocks: [
+        { kind: "text", itemId: "m1", done: true },
+        { kind: "text", itemId: "m2" },
+      ],
+    });
+    if (state.items[1].kind === "assistant") {
+      expect(state.items[1].blocks[1]).not.toHaveProperty("done");
+    }
+    // Thought chunk triggers unscoped closeStreamingText -> must still close m2.
+    state = reduce(state, chunk("agent_thought_chunk", "next thought"), 140);
+    expect(state.items[1]).toMatchObject({
+      blocks: [
+        { kind: "text", itemId: "m1", done: true },
+        { kind: "text", itemId: "m2", done: true },
+        { kind: "thinking", text: "next thought", done: false },
+      ],
+    });
+
+    // 2) Inline reply keeps previous assistant within the same turn for scoped done & unscoped close.
+    state = reduce(state, update({ sessionUpdate: "codex_question_resolved", requestId: "q-inline", text: "inline", followUp: false }), 150);
+    // Message chunk after inlineReply closes thinking from BEFORE the inlineReply with live durationMs.
+    state = reduce(state, update({ sessionUpdate: "agent_message_chunk", itemId: "m3", content: { type: "text", text: "after" } }), 200);
+    expect(state.items[1]).toMatchObject({
+      blocks: [{}, {}, { kind: "thinking", done: true, durationMs: 60 }],
+    });
+    expect(state.items[3]).toMatchObject({
+      kind: "assistant",
+      blocks: [{ kind: "text", itemId: "m3", text: "after" }],
+    });
+
+    // 3) Unclosed prior turn (externally constructed or local_user without turn_end):
+    // scoped agent_message_done(itemId) stops at realUser, while unscoped closeThinking/closeStreamingText still close prior turns.
+    const external: ChatState = deepFreeze(createChatState({
+      harness: "codex",
+      items: [
+        { kind: "user", id: "u1", text: "turn 1", images: [] },
+        {
+          kind: "assistant",
+          id: "a1",
+          messageId: "a1",
+          streamed: true,
+          blocks: [
+            { kind: "thinking", text: "stale think", done: false, startedAt: 50 },
+            { kind: "text", itemId: "old-id", text: "stale text" },
+          ],
+        },
+        { kind: "user", id: "u2", text: "turn 2", images: [] },
+      ],
+    }));
+
+    const scoped = reduce(external, update({ sessionUpdate: "agent_message_done", itemId: "old-id" }), 300);
+    expect(scoped.items).toBe(external.items);
+    if (scoped.items[1].kind === "assistant") {
+      expect(scoped.items[1].blocks[1]).not.toHaveProperty("done");
+    }
+
+    const closedText = reduce(external, chunk("agent_thought_chunk", "t2 think"), 300);
+    expect(closedText.items[1]).toMatchObject({
+      blocks: [
+        { kind: "thinking", text: "stale think", done: false },
+        { kind: "text", itemId: "old-id", done: true },
+      ],
+    });
+
+    const closedBoth = reduce(closedText, chunk("agent_message_chunk", "t2 reply"), 400);
+    expect(closedBoth.items[1]).toMatchObject({
+      blocks: [
+        { kind: "thinking", text: "stale think", done: true, durationMs: 350 },
+        { kind: "text", itemId: "old-id", done: true },
+      ],
+    });
+    expect(closedBoth.items[3]).toMatchObject({
+      blocks: [
+        { kind: "thinking", text: "t2 think", done: true, durationMs: 100 },
+        { kind: "text", text: "t2 reply" },
+      ],
+    });
+  });
+
+  it("settles long histories identically in batched and incremental replay", () => {
+    const turns = 400;
+    const updates: Record<string, unknown>[] = [];
+    for (let t = 0; t < turns; t++) {
+      updates.push({ sessionUpdate: "user_message_chunk", content: { type: "text", text: `turn ${t}` } });
+      for (let c = 0; c < 6; c++) {
+        updates.push({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "t" } });
+      }
+      updates.push({
+        sessionUpdate: "tool_call",
+        toolCallId: `tool-${t}`,
+        name: "run_command",
+        kind: "execute",
+        status: "in_progress",
+        rawInput: { CommandLine: `echo ${t}` },
+      });
+      if (t < turns - 1) {
+        updates.push({
+          sessionUpdate: "tool_call_update",
+          toolCallId: `tool-${t}`,
+          status: "completed",
+          rawOutput: { exit_code: 0, output: `${t}` },
+        });
+      }
+      for (let c = 0; c < 6; c++) {
+        updates.push({ sessionUpdate: "agent_message_chunk", itemId: `msg-${t}`, content: { type: "text", text: "r" } });
+      }
+      if (t % 50 === 0) {
+        updates.push({
+          sessionUpdate: "subagent_update",
+          eventId: `ev-${t}`,
+          subagentId: `sub-${t}`,
+          action: "completed",
+          status: "completed",
+          name: `Worker ${t}`,
+        });
+      }
+    }
+
+    const batch = replayAcpUpdates("codex", updates, { now: 1000 });
+
+    let inc = reduce(createChatState({ harness: "codex" }), { kind: "local_acp_replay" }, 1000);
+    for (const entry of updates) {
+      inc = reduce(inc, update(entry), 1000);
+    }
+    inc = reduce(inc, {
+      kind: "acp_ready",
+      sessionId: "long-s",
+      loaded: true,
+      agentName: null,
+      agentVersion: null,
+      configOptions: [],
+      supportsImages: true,
+    }, 1000);
+
+    expect(batch.items).toHaveLength(turns * 2);
+    expect(batch.items).toEqual(inc.items);
+    expect(batch.subagents).toEqual(inc.subagents);
+    expect(Object.keys(batch.subagents ?? {})).toHaveLength(turns / 50);
+
+    for (let t = 0; t < turns; t++) {
+      const assistant = batch.items[t * 2 + 1];
+      if (assistant.kind !== "assistant") throw new Error("expected assistant");
+      expect(assistant.blocks[0]).toMatchObject({ kind: "thinking", text: "tttttt", done: true });
+      expect(assistant.blocks[0]).not.toHaveProperty("durationMs");
+      expect(assistant.blocks[1]).toMatchObject({
+        kind: "tool",
+        id: `tool-${t}`,
+        status: t < turns - 1 ? "done" : "interrupted",
+      });
+      expect(assistant.blocks[2]).toMatchObject({ kind: "text", itemId: `msg-${t}`, text: "rrrrrr", done: true });
+    }
+
   });
 
 });

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../bridge/mock";
-import type { Bridge, GitDiffHunk, SessionEventPayload } from "../bridge/types";
+import type { Bridge, GitDiffHunk, SessionEventPayload, WorkspaceTreeCapture } from "../bridge/types";
 
 const mockBridge = createMockBridge("default");
 const listeners = new Set<(payload: SessionEventPayload) => void>();
@@ -37,6 +37,8 @@ beforeAll(async () => {
   });
   vi.stubGlobal("window", { location: { search: "" }, matchMedia: () => ({ matches: false }) });
   vi.stubGlobal("document", { visibilityState: "hidden", documentElement: { dataset: {} } });
+  // The side-chat tests stub startup, so there is no real turn to interrupt.
+  vi.spyOn(mockBridge, "interrupt").mockResolvedValue("mock-interrupt");
   vi.spyOn(mockBridge, "harnessStatus").mockResolvedValue({
     id: "antigravity",
     label: "Antigravity",
@@ -327,4 +329,57 @@ describe("useApp scope reveal, fullscreen main selection, and side-chat init gat
     sendSpy.mockRestore();
     stopSpy.mockRestore();
   });
+
+  it.each(["direct", "queued", "failed start", "failed capture"])(
+    "overlaps the first Git snapshot with startup and only records a successful turn (%s)",
+    async (scenario) => {
+      const prev = useApp.getState();
+      const cwd = "/path/to/workspace";
+      useApp.setState({ guardEnabled: false, switchingGuard: false, localClaudeBin: "/example/claude" });
+      useApp.getState().newChat(cwd);
+      const id = useApp.getState().activeTabId!;
+      useApp.setState(s => ({ tabs: { ...s.tabs, [id]: { ...s.tabs[id], harness: "claude" } } }));
+      const snapshot: WorkspaceTreeCapture = {
+        cwd, capturedAtMs: 1000,
+        repos: (scenario === "queued" ? ["a", "b"] : ["."]).map(relPath => ({
+          relPath, head: "head", tree: "tree", excludedPaths: [], error: null,
+        })),
+      };
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const start = vi.spyOn(mockBridge, "startSession").mockImplementationOnce(async () => {
+        await gate;
+        if (scenario === "failed start") throw new Error("cannot launch");
+      });
+      const capture = vi.spyOn(mockBridge, "reviewCaptureTrees").mockImplementationOnce(async () => {
+        if (scenario === "failed capture") throw new Error("cannot capture");
+        return snapshot;
+      });
+      const send = vi.spyOn(mockBridge, "sendUserMessage").mockResolvedValueOnce(undefined);
+      try {
+        const app = useApp.getState();
+        if (scenario !== "queued") app.setDraft("hello");
+        const pending = scenario === "queued" ? app.steerPrompt("hello", id) : app.send();
+        await vi.waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+        expect(capture).toHaveBeenCalledWith(cwd);
+        expect(send).not.toHaveBeenCalled();
+        expect(useReviewStore.getState().getSessionTurns(id)).toEqual([]);
+        release();
+        await pending;
+        expect(capture).toHaveBeenCalledTimes(1);
+        expect(send).toHaveBeenCalledTimes(scenario === "failed start" ? 0 : 1);
+        const turns = useReviewStore.getState().getSessionTurns(id);
+        if (scenario.startsWith("failed")) {
+          expect(turns).toEqual([]);
+        } else {
+          const user = useApp.getState().tabs[id].chat.items.find(item => item.kind === "user");
+          expect(turns).toMatchObject([{ sessionKey: id, userItemId: user?.id, start: snapshot.repos }]);
+        }
+      } finally {
+        release();
+        for (const spy of [start, capture, send]) spy.mockRestore();
+        useApp.setState(prev);
+      }
+    },
+  );
 });

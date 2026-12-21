@@ -27,6 +27,7 @@ import type {
   UiMode,
   WorktreeCreateArgs,
   WorkspaceFileContent,
+  WorkspaceTreeCapture,
   WorktreeCreateResult,
 } from "./bridge/types";
 import { stageFile } from "./ui/file-preload";
@@ -519,7 +520,6 @@ const sideStopFailed = new Set<string>();
 const sideDeleteInFlight = new Map<string, Promise<void>>();
 const forkInFlight = new Set<string>();
 const recallInFlight = new Set<string>();
-const openSessionInFlight = new Set<string>();
 const modeSwitchInFlight = new Set<string>();
 let extensionsRequest = 0;
 let sideStartSeq = 0;
@@ -597,7 +597,21 @@ function resolveLatestRealUserTurn(items: readonly Item[]): { turnIndex: number;
   return { turnIndex: Math.max(0, count - 1), userItemId: lastId };
 }
 
-async function triggerTurnStartCapture(tabId: string, promptText: string, nextUserItemId?: string): Promise<void> {
+async function prefetchTurnCapture(cwd: string): Promise<WorkspaceTreeCapture | null> {
+  if (!cwd) return null;
+  try {
+    return await bridge.reviewCaptureTrees(cwd);
+  } catch {
+    return null;
+  }
+}
+
+async function triggerTurnStartCapture(
+  tabId: string,
+  promptText: string,
+  nextUserItemId?: string,
+  prefetchedCapture?: Promise<WorkspaceTreeCapture | null>,
+): Promise<void> {
   const tab = useApp.getState().tabs[tabId];
   if (!tab || !tab.cwd) return;
   const sessionKey = resolveSessionKey(tab);
@@ -612,6 +626,7 @@ async function triggerTurnStartCapture(tabId: string, promptText: string, nextUs
       turnIndex,
       userItemId,
       promptText,
+      ...(prefetchedCapture ? { prefetchedCapture } : {}),
     })
     .catch(() => null);
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -3861,54 +3876,41 @@ export const useApp = create<AppState>((set, get) => {
 
     openSession: async (summary) => {
       if (routerPath(summary.cwd)) return get().showToast(msg("请从全局任务进入 Router"), "warn");
-      set({tasksOpen:false});
-      const existing = Object.values(get().tabs).find((tab) => tab.chat.sessionId === summary.id && tab.harness === summary.harness);
+      set({ tasksOpen: false });
+      const { cwd, title, modifiedAtMs: updatedAt, harness = "claude" } = summary;
+      const state = get();
+      const existing = Object.values(state.tabs).find(tab =>
+        tab.chat.sessionId === summary.id && tab.harness === harness &&
+        (!cwd || !tab.cwd || tab.cwd === cwd));
       if (existing) {
         get().selectTab(existing.id);
         return;
       }
-      const openKey = `${summary.harness ?? "claude"}:${summary.id}`;
-      if (openSessionInFlight.has(openKey)) return;
-      openSessionInFlight.add(openKey);
-      freezeManualProjectOrder([summary.cwd]);
-      try {
-        if (isAcp(summary.harness)) {
-          const id = newTabId();
-          const state = get();
-          const tab = makeTab({ id, cwd: summary.cwd, title: summary.title, harness: summary.harness, updatedAt: summary.modifiedAtMs, acpConfig: summary.harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {},
-            chat: createChatState({ cwd: summary.cwd, sessionId: summary.id, harness: summary.harness }) }, state.settings);
-          set((s) => ({ tabs: { ...s.tabs, [id]: tab }, activeTabId: id, recentProjects: rememberProject(s.recentProjects, summary.cwd) }));
-          await startLiveProcess(id);
-          return;
-        }
-        if (get().authLoggedIn === null && canLaunchClaude(get())) void get().checkAuth(summary.cwd);
-        try {
-          const loaded = await bridge.loadSession(summary.path);
-          const id = newTabId();
-          const cwd = loaded.cwd || summary.cwd;
-          freezeManualProjectOrder([cwd]);
-          const state = get();
-          const defaults = defaultNewChatModelAndEffort(state);
-          const tab = makeTab({ id, cwd, title: summary.title, harness: "claude", updatedAt: summary.modifiedAtMs }, state.settings, defaults);
-          const chat = reduceChat(
-            createChatState({ cwd }),
-            { kind: "local_history", sessionId: loaded.sessionId, cwd, truncated: loaded.truncated, lines: loaded.lines },
-            Date.now(),
-          );
-          set((state) => ({
-            tabs: { ...state.tabs, [id]: { ...tab, chat, lastActiveAt: Date.now() } },
-            activeTabId: id,
-            recentProjects: rememberProject(state.recentProjects, cwd),
-          }));
-          void get().refreshExtensions(cwd);
-          void get().syncTabSubagents(id);
-        } catch (error) {
-          const id = get().activeTabId;
-          if (id) notice(id, msg("无法打开会话：{error}", { error: errorText(error) }));
-        }
-      } finally {
-        openSessionInFlight.delete(openKey);
+      freezeManualProjectOrder([cwd]);
+      const id = newTabId();
+      const acp = isAcp(harness);
+      const tab = makeTab({
+        id, cwd, title, harness, updatedAt,
+        ...(acp ? { acpConfig: harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {} }
+          : { task: { restored: true } }),
+        chat: createChatState({ cwd, sessionId: summary.id, harness }),
+      }, state.settings, acp ? undefined : defaultNewChatModelAndEffort(state));
+
+      // Publish the tab before I/O. A second click reuses it, and a late
+      // history response can only update its own tab, never the selection.
+      set(s => ({
+        tabs: { ...s.tabs, [id]: tab },
+        activeTabId: id,
+        recentProjects: cwd ? rememberProject(s.recentProjects, cwd) : s.recentProjects,
+      }));
+      if (acp) {
+        await startLiveProcess(id);
+        return;
       }
+      const loading = restoreHistory(id, summary);
+      if (get().authLoggedIn === null && canLaunchClaude(get())) void get().checkAuth(cwd);
+      if (cwd) void get().refreshExtensions(cwd);
+      await loading;
     },
 
     selectTab: (tabId) => {
@@ -4404,8 +4406,12 @@ export const useApp = create<AppState>((set, get) => {
       if (!tab || !tabId) return;
       if (tab.task?.restored) {
         if (!await restoreHistory(tabId) || get().activeTabId !== tabId) return;
-        tab = get().tabs[tabId];
-        if (!tab) return;
+        state = get();
+        const restored = state.tabs[tabId];
+        // Never send a replacement draft typed while the transcript was loading.
+        if (!restored || restored.draft !== tab.draft || restored.segments !== tab.segments ||
+            restored.attachments !== tab.attachments) return;
+        tab = restored;
       }
       freezeManualProjectOrder([tab.cwd]);
 
@@ -4519,8 +4525,11 @@ export const useApp = create<AppState>((set, get) => {
         })),
       );
 
+      let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
       if (!tab.live) {
-        const started = await startLiveProcess(tabId);
+        const started = await startLiveProcess(tabId, (cwd) => {
+          prefetchedCapture = prefetchTurnCapture(cwd);
+        });
         if (!started || get().tabs[tabId]?.chat.interruptRequested) {
           set((current) =>
             withTab(current, tabId, (t) => ({
@@ -4556,7 +4565,7 @@ export const useApp = create<AppState>((set, get) => {
           ),
         })),
       );
-      await triggerTurnStartCapture(tabId, displayText || text);
+      await triggerTurnStartCapture(tabId, displayText || text, undefined, prefetchedCapture);
       if (cancelBeforeSend(tabId)) return;
       try {
         if (isAcp(tab.harness)) await bridge.acpPrompt(tabId, text, payloadImages);
@@ -6731,7 +6740,7 @@ function canReserve(state:AppState, tabId:string) {
     liveTabs(state).length - reclaimable(state,tabId).length < state.settings.maxLiveProcesses;
 }
 
-async function startLiveProcess(tabId: string): Promise<boolean> {
+async function startLiveProcess(tabId: string, onBeforeStart?: (cwd: string) => void): Promise<boolean> {
   const state = useApp.getState();
   const tab = state.tabs[tabId];
   if (!tab) return false;
@@ -6765,6 +6774,7 @@ async function startLiveProcess(tabId: string): Promise<boolean> {
   try {
     if (idle.length) await Promise.all(idle.map(t=>bridge.stopSession(t.id)));
     if (!useApp.getState().tabs[tabId]?.live) return false;
+    onBeforeStart?.(tab.cwd);
     if (isAcp(tab.harness)) {
       const catalog = useApp.getState().harnessCatalog[tab.harness];
       const catalogOptions = resolveEffectiveAcpOptions({
@@ -6848,9 +6858,6 @@ async function sendQueuedPrompt(
   operation?: string | null,
   images?: UserImage[],
 ): Promise<void> {
-  const state = useApp.getState();
-  const tab = state.tabs[tabId];
-  if (!tab) return;
   const imgs = images ?? [];
   const restorePrompt = () => {
     useApp.setState((current) =>
@@ -6873,6 +6880,13 @@ async function sendQueuedPrompt(
       }),0),
     );
   };
+  if (useApp.getState().tabs[tabId]?.task?.restored && !await restoreHistory(tabId)) {
+    if (restoreOnBusy) restorePrompt();
+    return;
+  }
+  const state = useApp.getState();
+  const tab = state.tabs[tabId];
+  if (!tab) return;
   const trimmedPrompt = prompt.trim();
   if (isAcp(tab.harness) && (
     /^\/(?:btw|rewind|fork)(?:\s|$)/i.test(trimmedPrompt) ||
@@ -6904,9 +6918,12 @@ async function sendQueuedPrompt(
 
   const displayPrompt = prompt || msg("[{count} 张图片]", { count: imgs.length });
   useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,task:{...startTask(t,Date.now()),routerJob:operation ?? undefined}})));
+  let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
   if (!tab.live) {
     useApp.setState((current) => withTab(current, tabId, (t) => ({ ...t, startingPrompt: displayPrompt })));
-    const started = await startLiveProcess(tabId);
+    const started = await startLiveProcess(tabId, (cwd) => {
+      prefetchedCapture = prefetchTurnCapture(cwd);
+    });
     if (!started || useApp.getState().tabs[tabId]?.chat.interruptRequested) {
       useApp.setState((current) =>
         withTab(current, tabId, (t) => ({
@@ -6940,7 +6957,7 @@ async function sendQueuedPrompt(
       ),
     })),
   );
-  await triggerTurnStartCapture(tabId, displayPrompt);
+  await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
   if (cancelBeforeSend(tabId)) {
     restorePrompt();
     return;
@@ -6974,7 +6991,7 @@ function failTask(id:string, error:string) {
 
 // Restoring the task list alone must never start an agent or send a prompt.
 const loadingHistory = new Map<string,Promise<boolean>>();
-function restoreHistory(id:string): Promise<boolean> {
+function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
   const tab = useApp.getState().tabs[id];
   if (!tab?.task?.restored || !tab.chat.sessionId) return Promise.resolve(true);
   const pending = loadingHistory.get(id);
@@ -6992,12 +7009,21 @@ function restoreHistory(id:string): Promise<boolean> {
       const ready=useApp.getState().tabs[id];
       if (!ready?.live || ready.chat.acp?.replay || ready.chat.status!=="idle" || ready.task?.failedAt!==tab.task?.failedAt) return false;
     } else {
-      if (!useApp.getState().booted) await useApp.getState().refreshSessions();
-      const summary = useApp.getState().sessions.find(s=>s.id===tab.chat.sessionId && s.harness===tab.harness);
+      if (!source && !useApp.getState().booted) await useApp.getState().refreshSessions();
+      const summary = source ?? useApp.getState().sessions.find(s=>s.id===tab.chat.sessionId && s.harness===tab.harness);
       if (!summary) throw new Error(msg("找不到原会话记录，无法加载历史"));
       const loaded = await bridge.loadSession(summary.path);
       if (loaded.sessionId!==tab.chat.sessionId) throw new Error(msg("原会话与记录不匹配"));
-      useApp.setState(s=>withTab(s,id,t=>({...t,chat:reduceChat(t.chat,{kind:"local_history",...loaded},Date.now())})));
+      const current = useApp.getState().tabs[id];
+      if (!current || current.live || current.chat.sessionId !== loaded.sessionId) return false;
+      const cwd = loaded.cwd || current.cwd;
+      if (current.cwd && cwd !== current.cwd) throw new Error(msg("原会话与记录不匹配"));
+      const chat = reduceChat(current.chat, { kind: "local_history", ...loaded, cwd }, Date.now());
+      useApp.setState(s => withTab(s, id, t => ({
+        ...t, cwd, projectName: projectNameOf(cwd),
+        chat: { ...chat, cliMode: t.mode === "bypass" ? "default" : t.mode },
+      })));
+      if (!current.cwd && cwd && useApp.getState().activeTabId === id) void useApp.getState().refreshExtensions(cwd);
       void useApp.getState().syncTabSubagents(id);
     }
     useApp.setState(s=>withTab(s,id,t=>({...t,task:{...t.task,restored:false}})));

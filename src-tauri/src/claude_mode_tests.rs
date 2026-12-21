@@ -361,3 +361,123 @@ done
     assert!(launch.contains("--no-session-persistence"));
     server.abort();
 }
+
+#[tokio::test]
+async fn prewarm_login_env_warms_once_shares_path_and_keeps_guard_env_isolated() {
+    let sandbox = Sandbox::new();
+    let bin_dir = sandbox.0.join("mock-bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let cli = bin_dir.join("claude");
+    std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let count_file = sandbox.0.join("shell-calls");
+    let shell = sandbox.0.join("mock-shell.sh");
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n\
+printf 'call\\n' >> '{}'\n\
+sleep 0.05\n\
+printf '__HELM_LOGIN_ENV_START__PATH={}\\0ANTHROPIC_API_KEY=local-only-secret\\0ANTHROPIC_BASE_URL=https://local.example\\0__HELM_LOGIN_ENV_END__'\n",
+            count_file.display(),
+            bin_dir.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let (guard, requests, guard_mode, server) = mock_guard(&sandbox.0, cli.clone()).await;
+    let mut state = sandbox.state(guard);
+    state.login_env = OnceCell::new();
+    state.login_path = OnceCell::new();
+    state.base_env.insert("SHELL".into(), shell.to_string_lossy().into_owned());
+
+    // Concurrent prewarm + on-demand env/path callers must coalesce onto a single shell run.
+    let ((), env_res, path_res) = tokio::join!(
+        prewarm_login_env(&state),
+        cached_login_env(&state),
+        cached_login_path(&state),
+    );
+    assert_eq!(
+        env_res.and_then(|env| env.get("PATH")).map(String::as_str),
+        Some(bin_dir.to_str().unwrap())
+    );
+    assert_eq!(path_res.as_deref(), Some(bin_dir.to_str().unwrap()));
+    assert_eq!(
+        std::fs::read_to_string(&count_file).unwrap().lines().count(),
+        1
+    );
+
+    // Local launch reuses warmed cache and does not re-run the login shell.
+    let local = local_claude_launch(&state).await.unwrap();
+    assert_eq!(local.bin, cli);
+    assert_eq!(
+        std::fs::read_to_string(&count_file).unwrap().lines().count(),
+        1
+    );
+
+    // Guarded child_env receives only PATH from login_env (never local secrets) and
+    // every protected launch still checks Guard fresh (zero Guard/auth caching).
+    let cwd = sandbox.0.to_str().unwrap();
+    guard_mode.store(1, Ordering::SeqCst);
+    let guarded = prepare_claude(&state, true, Some((cwd, None))).await.unwrap();
+    assert!(guarded.env["PATH"].contains(bin_dir.to_str().unwrap()));
+    assert!(!guarded.env.contains_key("ANTHROPIC_API_KEY"));
+    assert!(!guarded.env.contains_key("ANTHROPIC_BASE_URL"));
+    assert_eq!(
+        std::fs::read_to_string(&count_file).unwrap().lines().count(),
+        1
+    );
+    assert_eq!(requests.lock().unwrap().len(), 1);
+
+    // Flipping Guard to gate-closed must block the next launch immediately.
+    guard_mode.store(0, Ordering::SeqCst);
+    let blocked = prepare_claude(&state, true, Some((cwd, None))).await;
+    assert_eq!(blocked.err().unwrap().code, "gate_closed");
+    assert_eq!(requests.lock().unwrap().len(), 2);
+    server.abort();
+}
+
+#[tokio::test]
+async fn prewarm_login_env_failure_does_not_poison_cache() {
+    let sandbox = Sandbox::new();
+    let marker_file = sandbox.0.join("failed-once");
+    let count_file = sandbox.0.join("retry-calls");
+    let shell = sandbox.0.join("flaky-shell.sh");
+    std::fs::write(
+        &shell,
+        format!(
+            "#!/bin/sh\n\
+printf 'call\\n' >> '{}'\n\
+if [ ! -f '{}' ]; then\n\
+  touch '{}'\n\
+  echo 'transient startup noise'\n\
+  exit 1\n\
+fi\n\
+printf '__HELM_LOGIN_ENV_START__PATH=/recovered/bin\\0__HELM_LOGIN_ENV_END__'\n",
+            count_file.display(),
+            marker_file.display(),
+            marker_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut state = sandbox.state(GuardClient::new());
+    state.login_env = OnceCell::new();
+    state.login_path = OnceCell::new();
+    state.base_env.insert("SHELL".into(), shell.to_string_lossy().into_owned());
+
+    prewarm_login_env(&state).await;
+    assert!(state.login_env.get().is_none());
+    assert!(state.login_path.get().is_none());
+
+    let env = cached_login_env(&state).await.unwrap();
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/recovered/bin"));
+    assert_eq!(cached_login_path(&state).await.as_deref(), Some("/recovered/bin"));
+    assert_eq!(
+        std::fs::read_to_string(&count_file).unwrap().lines().count(),
+        2
+    );
+}

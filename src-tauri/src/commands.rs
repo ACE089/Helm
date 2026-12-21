@@ -156,13 +156,30 @@ fn ensure_launchable(state: &AppState) -> Result<(), CommandError> {
     }
 }
 
+async fn cached_login_env(state: &AppState) -> Option<&HashMap<String, String>> {
+    let shell = harness::login_shell(&state.base_env);
+    state.login_env.get_or_init(|| harness::read_login_env(shell)).await.as_ref()
+}
+
+pub(crate) async fn prewarm_login_env(state: &AppState) {
+    let shell = harness::login_shell(&state.base_env);
+    // Leave the cell uninitialized on transient failure so a real launch can retry.
+    let _ = state.login_env.get_or_try_init(|| async {
+        harness::read_login_env(shell).await.map(Some).ok_or(())
+    }).await;
+}
+
+async fn cached_login_path(state: &AppState) -> Option<String> {
+    state.login_path.get_or_init(|| async {
+        if let Some(path) = harness::login_path(cached_login_env(state).await) {
+            return Some(path.to_owned());
+        }
+        read_login_path(harness::login_shell(&state.base_env)).await
+    }).await.clone()
+}
+
 async fn child_env(state: &AppState, payload_env: &crate::cli_env::GuardCliEnv) -> HashMap<String, String> {
-    let shell = state.base_env.get("SHELL").cloned().unwrap_or_else(|| "/bin/zsh".into());
-    let login_path = state
-        .login_path
-        .get_or_init(|| async { read_login_path(&shell).await })
-        .await
-        .clone();
+    let login_path = cached_login_path(state).await;
     let mut env = build_child_env(&state.base_env, login_path.as_deref(), payload_env);
     pin_claude_root(&mut env, &crate::claude_root(), &default_claude_root(), Some(payload_env));
     env
@@ -299,9 +316,8 @@ impl ClaudeLaunch {
 }
 
 pub(crate) async fn local_claude_launch(state: &AppState) -> Result<ClaudeLaunch, CommandError> {
-    let shell = state.base_env.get("SHELL").map(String::as_str).unwrap_or("/bin/zsh");
-    let login = state.login_env.get_or_init(|| harness::read_login_env(shell)).await;
-    let mut env = harness::user_env(&state.base_env, login.as_ref());
+    let login = cached_login_env(state).await;
+    let mut env = harness::user_env(&state.base_env, login);
     pin_claude_root(&mut env, &crate::claude_root(), &default_claude_root(), None);
     let configured = effective_claude_bin("");
     let bin = if configured.is_empty() {
@@ -638,9 +654,17 @@ pub async fn start_session(
     }
     let integration = claude_mode(&state).await?;
     let routing = reserve_router(&state, &tab_id, "claude", Path::new(&cwd), resume_session_id.as_deref(), router.unwrap_or(false)).await?;
-    let launch = prepare_claude(&state, *integration == Some(true), Some((&cwd, resume_session_id.as_deref()))).await?;
-    let enable_runner = routing.is_none() && !disable_tools.unwrap_or(false)
-        && crate::antigravity_skill::managed(crate::external_subagent::Harness::Claude).await;
+    let want_runner = routing.is_none()
+        && !disable_tools.unwrap_or(false)
+        && !tab_id.starts_with("btw:");
+    let (launch, enable_runner) = tokio::join!(
+        prepare_claude(&state, *integration == Some(true), Some((&cwd, resume_session_id.as_deref()))),
+        async {
+            want_runner
+                && crate::antigravity_skill::managed(crate::external_subagent::Harness::Claude).await
+        }
+    );
+    let launch = launch?;
     let user_path = if launch.guarded {
         state.login_path.get().and_then(|path| path.clone()).or_else(|| state.base_env.get("PATH").cloned())
     } else {
@@ -772,9 +796,8 @@ pub(crate) async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, 
     if !plugin && spec.is_none() {
         return Err(CommandError::new("bad_request", "未知的运行环境"));
     }
-    let shell = state.base_env.get("SHELL").cloned().unwrap_or_else(|| "/bin/zsh".into());
-    let login = state.login_env.get_or_init(|| async { harness::read_login_env(&shell).await }).await;
-    let mut env = harness::user_env(&state.base_env, login.as_ref());
+    let login = cached_login_env(state).await;
+    let mut env = harness::user_env(&state.base_env, login);
     if plugin {
         return crate::plugins::launch(state, id, env)
             .map_err(|message| CommandError::new("plugin_unavailable", message));
@@ -878,9 +901,15 @@ pub async fn acp_start(state: State<'_, AppState>, tab_id: String, harness: Stri
         }
         reserve_router(&state, &tab_id, spec.id, cwd_path, resume_session_id.as_deref(), router.unwrap_or(false)).await?
     };
-    let launch = acp_launch(&state, &harness).await?;
-    let enable_runner = harness == "codex" && routing.is_none()
-        && crate::antigravity_skill::managed(crate::external_subagent::Harness::Codex).await;
+    let want_runner = harness == "codex" && routing.is_none() && !tab_id.starts_with("btw:");
+    let (launch, enable_runner) = tokio::join!(
+        acp_launch(&state, &harness),
+        async {
+            want_runner
+                && crate::antigravity_skill::managed(crate::external_subagent::Harness::Codex).await
+        }
+    );
+    let launch = launch?;
     state.acp.start_with_subagent(
         AcpStartArgs {
             tab_id, cwd: cwd.into(), resume_session_id,
@@ -1877,32 +1906,7 @@ pub async fn open_external(state: State<'_, AppState>, url: String) -> Result<()
 }
 
 async fn cached_git_bin(state: &AppState) -> PathBuf {
-    let login_path: Option<String> = if let Some(path) = state
-        .login_path
-        .get()
-        .and_then(|p| p.as_deref())
-    {
-        Some(path.to_string())
-    } else if let Some(path) = state
-        .login_env
-        .get()
-        .and_then(|env| env.as_ref())
-        .and_then(|env| env.get("PATH"))
-    {
-        let _ = state.login_path.set(Some(path.clone()));
-        Some(path.clone())
-    } else {
-        let shell = state
-            .base_env
-            .get("SHELL")
-            .cloned()
-            .unwrap_or_else(|| "/bin/zsh".into());
-        state
-            .login_path
-            .get_or_init(|| async { read_login_path(&shell).await })
-            .await
-            .clone()
-    };
+    let login_path = cached_login_path(state).await;
     if let Some(ref lp) = login_path {
         git_ops::cache_login_path(lp);
     }

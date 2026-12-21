@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 
 const send = value => process.stdout.write(JSON.stringify(value) + "\n");
 let threadId, turnId;
+let pendingModels;
 let ready = false;
 let activeTurn = false;
 let router = false;
@@ -50,10 +51,13 @@ for await (const line of createInterface({input: process.stdin})) {
       case "config/read":
         reply({config:{mcp_servers:{unrelated:{enabled:true}}}});
         break;
-      case "model/list":
-        reply({data:[{model:"demo",displayName:"Demo",isDefault:true,inputModalities:["text","image"],
+      case "model/list": {
+        const models = () => reply({data:[{model:"demo",displayName:"Demo",isDefault:true,inputModalities:["text","image"],
           defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}]}]});
+        if (process.env.MOCK_RESUME_BARRIER) pendingModels = models;
+        else models();
         break;
+      }
       case "skills/list":
         if (hasSkills) {
           assert.equal(p.cwds[0], process.env.MOCK_CODEX_SKILL_CWD);
@@ -116,6 +120,8 @@ for await (const line of createInterface({input: process.stdin})) {
           assert.equal(p.excludeTurns,true);
         }
         reply({thread:{id:threadId,historyMode:"paginated"},model:"demo",reasoningEffort:"medium"});
+        // Hold the model list until the resume request arrives, then reply out of order.
+        if (method === "thread/resume") pendingModels?.();
         break;
       case "thread/turns/list": {
         assert.equal(p.itemsView, "full");

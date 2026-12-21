@@ -226,18 +226,153 @@ fn truncate_chars(text: &str, max: usize) -> String {
     single_line.chars().take(max).collect()
 }
 
-pub fn load_session(projects_root: &Path, path: &Path) -> Result<LoadedSession, String> {
-    let root = fs::canonicalize(projects_root).map_err(|e| e.to_string())?;
-    let target = fs::canonicalize(path).map_err(|e| e.to_string())?;
-    if !target.starts_with(&root) {
-        return Err("会话文件不在 Claude 项目目录内".to_string());
+fn is_loaded_session_record(record: &Value) -> bool {
+    let kind = record.get("type").and_then(Value::as_str);
+    let is_chat = matches!(kind, Some("user") | Some("assistant"));
+    let sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
+    let hidden = is_hidden_transcript_record(record);
+    !sidechain
+        && (is_task_notification(record)
+            || is_compact_boundary(record)
+            || (is_chat && !hidden))
+}
+
+// Walk backwards until one extra visible record proves truncation. Metadata
+// in the unread prefix still takes precedence over everything in the tail.
+struct TailScan {
+    lines: Vec<Value>,
+    truncated: bool,
+    prefix_end: u64,
+    first_session_id: Option<String>,
+    first_cwd: Option<String>,
+}
+
+fn handle_backward_line(
+    scan: &mut TailScan,
+    line: &[u8],
+    line_start: u64,
+    max_lines: usize,
+) -> bool {
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    if line.is_empty() {
+        return false;
     }
-    let file = File::open(&target).map_err(|e| e.to_string())?;
+    let Ok(record) = serde_json::from_slice::<Value>(line) else {
+        return false;
+    };
+    if let Some(id) = record.get("sessionId").and_then(Value::as_str) {
+        if scan.first_session_id.as_deref() != Some(id) {
+            scan.first_session_id = Some(id.to_string());
+        }
+    }
+    if let Some(dir) = record.get("cwd").and_then(Value::as_str) {
+        if scan.first_cwd.as_deref() != Some(dir) {
+            scan.first_cwd = Some(dir.to_string());
+        }
+    }
+    if is_loaded_session_record(&record) {
+        if scan.lines.len() >= max_lines {
+            scan.truncated = true;
+            scan.prefix_end = line_start;
+            return true;
+        }
+        scan.lines.push(record);
+    }
+    false
+}
+
+fn assemble_carried_line(prefix: &[u8], carry_parts: &mut Vec<Vec<u8>>) -> Vec<u8> {
+    if prefix.is_empty() && carry_parts.len() == 1 {
+        return carry_parts.pop().unwrap();
+    }
+    let total_len = prefix.len() + carry_parts.iter().map(Vec::len).sum::<usize>();
+    let mut assembled = Vec::with_capacity(total_len);
+    assembled.extend_from_slice(prefix);
+    for part in carry_parts.drain(..).rev() {
+        assembled.extend_from_slice(&part);
+    }
+    assembled
+}
+
+fn scan_tail_records(
+    file: &mut File,
+    file_len: u64,
+    chunk_size: usize,
+    max_lines: usize,
+) -> Result<TailScan, String> {
+    let chunk_size = chunk_size.max(1);
+    let mut scan = TailScan {
+        lines: Vec::new(),
+        truncated: false,
+        prefix_end: 0,
+        first_session_id: None,
+        first_cwd: None,
+    };
+    let mut pos = file_len;
+    let mut carry_parts: Vec<Vec<u8>> = Vec::new();
+    let mut buf: Vec<u8> = Vec::new();
+
+    while pos > 0 {
+        let to_read = pos.min(chunk_size as u64) as usize;
+        let chunk_start = pos - to_read as u64;
+        file.seek(SeekFrom::Start(chunk_start))
+            .map_err(|e| e.to_string())?;
+        buf.resize(to_read, 0);
+        file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+        pos = chunk_start;
+
+        let mut segment_end = buf.len();
+        let mut saw_newline = false;
+        while let Some(nl_idx) = buf[..segment_end].iter().rposition(|&b| b == b'\n') {
+            let line_start = chunk_start + (nl_idx + 1) as u64;
+            let tail_slice = &buf[nl_idx + 1..segment_end];
+            let stop = if !saw_newline && !carry_parts.is_empty() {
+                let assembled = assemble_carried_line(tail_slice, &mut carry_parts);
+                handle_backward_line(&mut scan, &assembled, line_start, max_lines)
+            } else {
+                handle_backward_line(&mut scan, tail_slice, line_start, max_lines)
+            };
+            saw_newline = true;
+            if stop {
+                scan.lines.reverse();
+                return Ok(scan);
+            }
+            segment_end = nl_idx;
+        }
+
+        if !saw_newline {
+            carry_parts.push(std::mem::take(&mut buf));
+        } else if segment_end > 0 {
+            carry_parts.push(buf[..segment_end].to_vec());
+        }
+    }
+
+    if !carry_parts.is_empty() {
+        let assembled = assemble_carried_line(&[], &mut carry_parts);
+        let _ = handle_backward_line(&mut scan, &assembled, 0, max_lines);
+    }
+
+    scan.lines.reverse();
+    Ok(scan)
+}
+
+fn scan_prefix_meta(
+    file: &mut File,
+    prefix_end: u64,
+) -> Result<(Option<String>, Option<String>), String> {
+    file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(Read::take(file, prefix_end));
+    let mut buf = Vec::new();
     let mut session_id = None;
     let mut cwd = None;
-    let mut lines: Vec<Value> = Vec::new();
-    for line in BufReader::new(file).lines().map_while(Result::ok) {
-        let Ok(record) = serde_json::from_str::<Value>(&line) else {
+
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        let Ok(record) = serde_json::from_slice::<Value>(&buf) else {
             continue;
         };
         if session_id.is_none() {
@@ -246,34 +381,56 @@ pub fn load_session(projects_root: &Path, path: &Path) -> Result<LoadedSession, 
         if cwd.is_none() {
             cwd = record.get("cwd").and_then(Value::as_str).map(String::from);
         }
-        let kind = record.get("type").and_then(Value::as_str);
-        let is_chat = matches!(kind, Some("user") | Some("assistant"));
-        let sidechain = record.get("isSidechain").and_then(Value::as_bool) == Some(true);
-        let hidden = is_hidden_transcript_record(&record);
-        if !sidechain
-            && (is_task_notification(&record)
-                || is_compact_boundary(&record)
-                || (is_chat && !hidden))
-        {
-            lines.push(record);
+        if session_id.is_some() && cwd.is_some() {
+            break;
         }
     }
-    let truncated = lines.len() > MAX_LOADED_LINES;
-    if truncated {
-        lines.drain(..lines.len() - MAX_LOADED_LINES);
-    }
-    let session_id = session_id.unwrap_or_else(|| {
-        target
-            .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    });
+
+    Ok((session_id, cwd))
+}
+
+fn load_session_from_file(
+    file: &mut File,
+    fallback_session_id: &str,
+    chunk_size: usize,
+    max_lines: usize,
+) -> Result<LoadedSession, String> {
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    let scan = scan_tail_records(file, file_len, chunk_size, max_lines)?;
+    let (prefix_session_id, prefix_cwd) = if scan.prefix_end > 0 {
+        scan_prefix_meta(file, scan.prefix_end)?
+    } else {
+        (None, None)
+    };
+    let session_id = prefix_session_id
+        .or(scan.first_session_id)
+        .unwrap_or_else(|| fallback_session_id.to_string());
+    let cwd = prefix_cwd.or(scan.first_cwd).unwrap_or_default();
     Ok(LoadedSession {
         session_id,
-        cwd: cwd.unwrap_or_default(),
-        truncated,
-        lines,
+        cwd,
+        truncated: scan.truncated,
+        lines: scan.lines,
     })
+}
+
+pub fn load_session(projects_root: &Path, path: &Path) -> Result<LoadedSession, String> {
+    let root = fs::canonicalize(projects_root).map_err(|e| e.to_string())?;
+    let target = fs::canonicalize(path).map_err(|e| e.to_string())?;
+    if !target.starts_with(&root) {
+        return Err("会话文件不在 Claude 项目目录内".to_string());
+    }
+    let mut file = File::open(&target).map_err(|e| e.to_string())?;
+    let fallback_session_id = target
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    load_session_from_file(
+        &mut file,
+        &fallback_session_id,
+        TAIL_BYTES as usize,
+        MAX_LOADED_LINES,
+    )
 }
 
 pub(crate) fn search_claude_history(
@@ -1713,5 +1870,54 @@ mod tests {
         assert!(load_claude_subagent(&dir, "../sess-main", "abc1234").is_err());
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tail_limit_counts_only_visible_records_and_preserves_first_metadata() {
+        let dir = temp_projects_dir("tail-limit");
+        let path = dir.join("history.jsonl");
+        let mut data = String::from("{\"session\\u0049d\":\"first\"}\n{\"cwd\":\"/project\"}\n");
+        for i in 0..MAX_LOADED_LINES {
+            data.push_str(&format!("{{\"type\":\"user\",\"uuid\":{i}}}\n"));
+        }
+        data.push_str("{\"type\":\"assistant\",\"isSidechain\":true}\n{\"type\":\"user\",\"isMeta\":true}\n");
+        fs::write(&path, &data).unwrap();
+        let exact = load_session(&dir, &path).unwrap();
+        assert!(!exact.truncated);
+        assert_eq!(exact.lines.len(), MAX_LOADED_LINES);
+        data.push_str(r#"{"type":"system","subtype":"compact_boundary","sessionId":"later","cwd":"/other"}"#);
+        fs::write(&path, data).unwrap();
+        let loaded = load_session(&dir, &path).unwrap();
+        assert!(loaded.truncated);
+        assert_eq!(loaded.session_id, "first");
+        assert_eq!(loaded.cwd, "/project");
+        assert_eq!(loaded.lines.len(), MAX_LOADED_LINES);
+        assert_eq!(loaded.lines[..MAX_LOADED_LINES - 1], exact.lines[1..]);
+        assert_eq!(loaded.lines.last().unwrap()["subtype"], "compact_boundary");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn tail_handles_split_utf8_long_lines_bad_records_and_missing_newline() {
+        let dir = temp_projects_dir("tail-split");
+        let path = dir.join("history.jsonl");
+        let first = json!({"type":"user", "sessionId":"first", "text":"提问"});
+        let last = json!({"type":"assistant", "cwd":"/project", "text":"回答"});
+        let data = format!("{first}\r\nbroken\n\n{last}");
+        fs::write(&path, &data).unwrap();
+        for chunk in 1..=data.len() {
+            let mut file = File::open(&path).unwrap();
+            let loaded = load_session_from_file(&mut file, "fallback", chunk, 1).unwrap();
+            assert!(loaded.truncated);
+            assert_eq!(loaded.session_id, "first");
+            assert_eq!(loaded.cwd, "/project");
+            assert_eq!(loaded.lines, [last.clone()]);
+        }
+        let hidden = json!({"type":"progress", "text":"x".repeat(TAIL_BYTES as usize * 2)});
+        fs::write(&path, format!("{first}\n{hidden}\n{last}")).unwrap();
+        let loaded = load_session(&dir, &path).unwrap();
+        assert!(!loaded.truncated);
+        assert_eq!(loaded.lines, [first, last]);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

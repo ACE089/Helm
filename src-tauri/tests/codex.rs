@@ -243,6 +243,20 @@ async fn steers_the_active_codex_turn_with_text_and_image() {
 }
 
 #[tokio::test]
+async fn resume_and_model_list_can_complete_out_of_order() {
+    let mut cli = mock();
+    cli.env.insert("MOCK_RESUME_BARRIER".into(), "1".into());
+    let (manager, mut rx) = client();
+    let mut resume = args();
+    resume.resume_session_id = Some("saved".into());
+    resume.resume_without_replay = true;
+    resume.initial_config.push(AcpConfigChoice { config_id: "mode".into(), value: "ask".into() });
+    manager.start(resume, &cli).await.unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { session_id, .. } if session_id == "saved"));
+    manager.stop_all();
+}
+
+#[tokio::test]
 async fn history_paging_fork_and_ephemeral_side_chat() {
     let cli = mock();
     let page = codex::history(&cli, None, None, None, true).await.unwrap();

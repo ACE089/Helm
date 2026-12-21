@@ -815,6 +815,14 @@ fn config(
     ]
 }
 
+async fn fetch_models(shared: &Shared) -> Result<Vec<Value>, RpcError> {
+    let models = model_list(&shared.request("model/list", json!({"limit":100})).await?);
+    if models.is_empty() {
+        return Err(RpcError::io("Codex 未返回可用模型，请检查登录状态"));
+    }
+    Ok(models)
+}
+
 pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcError> {
     shared.request("initialize", initialize()).await?;
     shared
@@ -882,23 +890,24 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
             }).collect::<Vec<_>>());
         }
     }
-    // A global config.toml may name a model unavailable to the current account.
-    // Pin new chats to the default the CLI actually advertises to this client.
-    let models = model_list(&shared.request("model/list", json!({"limit":100})).await?);
-    let default = models
-        .first()
-        .ok_or_else(|| RpcError::io("Codex 未返回可用模型，请检查登录状态"))?;
-    if let Some(model) = choice("model") {
-        if !models.iter().any(|m| m["model"] == model) {
-            return Err(RpcError::io(
-                "当前 Codex 账号不支持所选模型，请重新选择模型",
-            ));
+    // With no override a resume uses the thread's own model. Only start
+    // replay once both requests succeed, even if responses arrive out of order.
+    let (models, result) = if method == "thread/resume" && choice("model").is_none() && router.is_none() {
+        tokio::try_join!(fetch_models(shared), shared.request(method, params))?
+    } else {
+        let models = fetch_models(shared).await?;
+        if let Some(model) = choice("model") {
+            if !models.iter().any(|m| m["model"] == model) {
+                return Err(RpcError::io("当前 Codex 账号不支持所选模型，请重新选择模型"));
+            }
+            params["model"] = json!(model);
+        } else if method == "thread/start" {
+            // The user's global default may be unavailable for this account.
+            params["model"] = models[0]["model"].clone();
         }
-        params["model"] = json!(model);
-    } else if method == "thread/start" {
-        params["model"] = default["model"].clone();
-    }
-    let result = shared.request(method, params).await?;
+        (models, shared.request(method, params).await?)
+    };
+    let default = &models[0];
     let session_id = result["thread"]["id"]
         .as_str()
         .ok_or_else(|| RpcError::io("Codex 未返回会话 ID"))?

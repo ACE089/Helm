@@ -100,6 +100,13 @@ fn spawn_guard_poller(app: AppHandle) {
     });
 }
 
+fn spawn_login_env_prewarm(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        commands::prewarm_login_env(&state).await;
+    });
+}
+
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -146,6 +153,7 @@ pub fn run() {
             app.manage(state);
             task_notifications::install(app.handle().clone());
             spawn_guard_poller(app.handle().clone());
+            spawn_login_env_prewarm(app.handle().clone());
             Ok(())
         });
     #[cfg(debug_assertions)]

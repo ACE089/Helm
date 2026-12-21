@@ -1,6 +1,6 @@
 import { create } from "zustand";
 import { bridge } from "../bridge";
-import type { GitDiffHunk, GitFileDiff, TreeFileDiff } from "../bridge/types";
+import type { GitDiffHunk, GitFileDiff, TreeFileDiff, WorkspaceTreeCapture } from "../bridge/types";
 import {
   buildRestorePreview,
   displayCheckpointLabel,
@@ -108,6 +108,7 @@ export interface ReviewStoreState {
     userItemId: string;
     promptText: string;
     now?: number;
+    prefetchedCapture?: Promise<WorkspaceTreeCapture | null>;
   }) => Promise<TurnRecord | null>;
   finishTurnCapture: (params: {
     sessionKey: string;
@@ -298,7 +299,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
   checkpointsBySession: loadInitialCheckpoints(),
   readProgressBySession: loadInitialReadProgress(),
 
-  beginTurnCapture: async ({ sessionKey, cwd, turnIndex, userItemId, promptText, now }) => {
+  beginTurnCapture: async ({ sessionKey, cwd, turnIndex, userItemId, promptText, now, prefetchedCapture }) => {
     if (!cwd || !sessionKey) return null;
     const startedAtMs = now ?? Date.now();
     const initialKey = resolveMigratedKey(sessionKey);
@@ -306,7 +307,10 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     const task = (async (): Promise<TurnRecord | null> => {
       let repos: RepoTreeRef[];
       try {
-        const capture = await bridge.reviewCaptureTrees(cwd);
+        const capture = prefetchedCapture
+          ? await prefetchedCapture
+          : await bridge.reviewCaptureTrees(cwd);
+        if (!capture) return null;
         repos = toRepoTreeRefs(capture);
       } catch {
         return null;

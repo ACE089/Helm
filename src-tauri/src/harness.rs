@@ -75,6 +75,21 @@ pub fn parse_login_env(output: &str) -> Option<HashMap<String, String>> {
     }).collect())
 }
 
+pub fn login_shell(base: &HashMap<String, String>) -> &str {
+    base.get("SHELL")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or("/bin/zsh")
+}
+
+pub fn login_path(login: Option<&HashMap<String, String>>) -> Option<&str> {
+    login
+        .and_then(|env| env.get("PATH"))
+        .map(String::as_str)
+        .filter(|path| !path.is_empty())
+}
+
 pub async fn read_login_env(shell: &str) -> Option<HashMap<String, String>> {
     let script = format!("printf '%s' '{ENV_START}'; env -0; printf '%s' '{ENV_END}'");
     let output = Command::new(shell)
@@ -485,6 +500,61 @@ mod tests {
         assert_eq!(env["A"], "one=two");
         assert_eq!(env["B"], "line1\nline2");
         assert!(parse_login_env("noise").is_none());
+    }
+
+    #[test]
+    fn login_shell_and_login_path_handle_missing_or_blank_values() {
+        let empty = HashMap::new();
+        assert_eq!(login_shell(&empty), "/bin/zsh");
+        assert_eq!(
+            login_shell(&HashMap::from([("SHELL".into(), "   ".into())])),
+            "/bin/zsh"
+        );
+        assert_eq!(
+            login_shell(&HashMap::from([("SHELL".into(), " /bin/bash ".into())])),
+            "/bin/bash"
+        );
+        assert_eq!(login_path(None), None);
+        assert_eq!(login_path(Some(&empty)), None);
+        assert_eq!(
+            login_path(Some(&HashMap::from([("PATH".into(), String::new())]))),
+            None
+        );
+        assert_eq!(
+            login_path(Some(&HashMap::from([("PATH".into(), "/mock/bin".into())]))),
+            Some("/mock/bin")
+        );
+    }
+
+    #[tokio::test]
+    async fn read_login_env_parses_mock_shell_output() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = TempDir(std::env::temp_dir().join(format!(
+            "helm-harness-shell-{}",
+            crate::history::new_uuid_v4()
+        )));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let shell = dir.0.join("mock-shell.sh");
+        std::fs::write(
+            &shell,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" != \"-ilc\" ]; then exit 2; fi\nprintf 'banner\\n%sPATH=/mock/bin\\0MOCK_KEY=mock-val\\0%s\\n' '{ENV_START}' '{ENV_END}'\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let env = read_login_env(shell.to_str().unwrap()).await.unwrap();
+        assert_eq!(login_path(Some(&env)), Some("/mock/bin"));
+        assert_eq!(env.get("MOCK_KEY").map(String::as_str), Some("mock-val"));
     }
 
     #[test]

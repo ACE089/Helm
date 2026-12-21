@@ -73,48 +73,153 @@ function parseSubagentAction(raw: unknown): SubagentEventKind {
     : "status";
 }
 
-function closeThinking(items: Item[], now: number, replay = false): Item[] {
-  let changed = false;
-  const next = items.map((item) => {
-    if (item.kind !== "assistant") return item;
-    let itemChanged = false;
-    const blocks = item.blocks.map((block) => {
-      if (block.kind === "thinking" && !block.done) {
-        itemChanged = true;
-        return { ...block, done: true, ...(replay ? {} : { durationMs: Math.max(0, now - block.startedAt) }) };
-      }
-      return block;
-    });
-    if (!itemChanged) return item;
-    changed = true;
-    return { ...item, blocks };
-  });
-  return changed ? next : items;
+// Track only unfinished blocks. Immutable updates can share the index until
+// a stream opens or closes. Arrays created outside the reducer are indexed lazily.
+const EMPTY_INDICES: readonly number[] = Object.freeze([]);
+
+interface ItemsMeta {
+  readonly length: number;
+  readonly openThinking: readonly number[];
+  readonly openText: readonly number[];
 }
 
-function closeStreamingText(items: Item[], itemId?: string): Item[] {
-  let changed = false;
-  let next: Item[] | null = null;
+const itemsMeta = new WeakMap<readonly Item[], ItemsMeta>();
+
+function addIndex(indices: readonly number[], index: number): readonly number[] {
+  if (indices.includes(index)) return indices;
+  return [...indices, index].sort((a, b) => a - b);
+}
+
+function removeIndex(indices: readonly number[], index: number): readonly number[] {
+  return indices.filter(i => i !== index);
+}
+
+function setItemsMeta(items: readonly Item[], openThinking: readonly number[], openText: readonly number[]): void {
+  itemsMeta.set(items, { length: items.length, openThinking, openText });
+}
+
+function getItemsMeta(items: readonly Item[]): ItemsMeta {
+  const cached = itemsMeta.get(items);
+  if (cached && cached.length === items.length) return cached;
+  const openThinking: number[] = [];
+  const openText: number[] = [];
+  items.forEach((item, i) => {
+    if (item.kind !== "assistant") return;
+    if (hasOpenThinkingBlock(item.blocks)) openThinking.push(i);
+    if (hasOpenTextBlock(item.blocks)) openText.push(i);
+  });
+  const meta = { length: items.length, openThinking, openText };
+  itemsMeta.set(items, meta);
+  return meta;
+}
+
+function hasOpenThinkingBlock(blocks: readonly Block[]): boolean {
+  return blocks.some(block => block.kind === "thinking" && !block.done);
+}
+
+function hasOpenTextBlock(blocks: readonly Block[]): boolean {
+  return blocks.some(block => block.kind === "text" && !block.done);
+}
+
+function findLastRealUser(items: readonly Item[]): UserItem | undefined {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
-    if (itemId && (realUser(item) || item.kind === "turn_end")) break;
-    if (item.kind !== "assistant") continue;
-    let itemChanged = false;
-    const blocks = item.blocks.map((block) => {
-      if (block.kind === "text" && !block.done && (!itemId || block.itemId === itemId)) {
-        itemChanged = true;
-        return { ...block, done: true };
-      }
-      return block;
-    });
-    if (itemChanged) {
-      if (!next) next = items.slice();
-      next[i] = { ...item, blocks };
-      changed = true;
-      if (itemId) break;
+    if (realUser(item)) return item;
+  }
+  return undefined;
+}
+
+function closeThinkingBlocks(blocks: Block[], now: number, replay: boolean, mutable = false): Block[] {
+  let next: Block[] | null = null;
+  for (let i = 0; i < blocks.length; i++) {
+    const block = blocks[i];
+    if (block.kind === "thinking" && !block.done) {
+      if (!next) next = mutable ? blocks : blocks.slice();
+      next[i] = { ...block, done: true, ...(replay ? {} : { durationMs: Math.max(0, now - block.startedAt) }) };
     }
   }
-  return changed && next ? next : items;
+  return next ?? blocks;
+}
+
+function closeThinking(items: Item[], now: number, replay = false, mutable = false): Item[] {
+  const meta = getItemsMeta(items);
+  if (meta.openThinking.length === 0) return items;
+  let next: Item[] | null = null;
+  for (let k = 0; k < meta.openThinking.length; k++) {
+    const i = meta.openThinking[k];
+    const item = items[i];
+    if (item?.kind !== "assistant") continue;
+    const blocks = closeThinkingBlocks(item.blocks, now, replay, mutable);
+    if (mutable || blocks === item.blocks) continue;
+    if (!next) next = items.slice();
+    next[i] = { ...item, blocks };
+  }
+  const result = next ?? items;
+  setItemsMeta(result, EMPTY_INDICES, meta.openText);
+  return result;
+}
+
+function closeStreamingText(items: Item[], itemId?: string, mutable = false): Item[] {
+  const meta = getItemsMeta(items);
+  if (meta.openText.length === 0) return items;
+  if (!itemId) {
+    let next: Item[] | null = null;
+    for (let k = 0; k < meta.openText.length; k++) {
+      const i = meta.openText[k];
+      const item = items[i];
+      if (item?.kind !== "assistant") continue;
+      let nextBlocks: Block[] | null = null;
+      const blocks = item.blocks;
+      for (let j = 0; j < blocks.length; j++) {
+        const block = blocks[j];
+        if (block.kind === "text" && !block.done) {
+          if (!nextBlocks) nextBlocks = mutable ? blocks : blocks.slice();
+          nextBlocks[j] = { ...block, done: true };
+        }
+      }
+      if (!nextBlocks || mutable) continue;
+      if (!next) next = items.slice();
+      next[i] = { ...item, blocks: nextBlocks };
+    }
+    const result = next ?? items;
+    setItemsMeta(result, meta.openThinking, EMPTY_INDICES);
+    return result;
+  }
+
+  let openPtr = meta.openText.length - 1;
+  for (let i = items.length - 1; i >= 0 && openPtr >= 0; i--) {
+    const item = items[i];
+    if (realUser(item) || item.kind === "turn_end") break;
+    while (openPtr >= 0 && meta.openText[openPtr] > i) openPtr--;
+    if (openPtr < 0 || meta.openText[openPtr] !== i) continue;
+    if (item.kind !== "assistant") continue;
+    let nextBlocks: Block[] | null = null;
+    let stillOpen = false;
+    const blocks = item.blocks;
+    for (let j = 0; j < blocks.length; j++) {
+      const block = blocks[j];
+      if (block.kind === "text" && !block.done) {
+        if (block.itemId === itemId) {
+          if (!nextBlocks) nextBlocks = mutable ? blocks : blocks.slice();
+          nextBlocks[j] = { ...block, done: true };
+        } else {
+          stillOpen = true;
+        }
+      }
+    }
+    if (nextBlocks) {
+      const nextOpenText = stillOpen ? meta.openText : removeIndex(meta.openText, i);
+      if (mutable) {
+        setItemsMeta(items, meta.openThinking, nextOpenText);
+        return items;
+      }
+      const next = items.slice();
+      next[i] = { ...item, blocks: nextBlocks };
+      setItemsMeta(next, meta.openThinking, nextOpenText);
+      return next;
+    }
+  }
+  return items;
 }
 
 function isActiveStreamingBlock(block: Block | undefined, replay: boolean): boolean {
@@ -124,91 +229,181 @@ function isActiveStreamingBlock(block: Block | undefined, replay: boolean): bool
   return false;
 }
 
-function settle(items: Item[], status: ToolStatus, now: number, replay = false, shellTasks: ShellTask[] = []): Item[] {
-  return closeStreamingText(closeThinking(items, now, replay)).map((item) => item.kind !== "assistant" ? item : {
-    ...item,
-    blocks: item.blocks.map((block) => block.kind === "tool" && (block.status === "running" || block.status === "streaming") &&
-      !shellTasks.some((task) => task.backgrounded && task.id === block.id)
-      ? { ...block, status } : block),
-  });
+function settle(
+  items: Item[],
+  status: ToolStatus,
+  now: number,
+  replay = false,
+  shellTasks: ShellTask[] = [],
+  mutable = false,
+): Item[] {
+  const closed = closeStreamingText(closeThinking(items, now, replay, mutable), undefined, mutable);
+  let bgIds: Set<string> | undefined;
+  for (let i = 0; i < shellTasks.length; i++) {
+    if (shellTasks[i].backgrounded) (bgIds ??= new Set()).add(shellTasks[i].id);
+  }
+  let next: Item[] | null = null;
+  for (let i = 0; i < closed.length; i++) {
+    const item = closed[i];
+    if (item.kind !== "assistant") continue;
+    let nextBlocks: Block[] | null = null;
+    const blocks = item.blocks;
+    for (let j = 0; j < blocks.length; j++) {
+      const block = blocks[j];
+      if (
+        block.kind === "tool" &&
+        (block.status === "running" || block.status === "streaming") &&
+        !bgIds?.has(block.id)
+      ) {
+        if (!nextBlocks) nextBlocks = mutable ? blocks : blocks.slice();
+        nextBlocks[j] = { ...block, status };
+      }
+    }
+    if (!nextBlocks || mutable) continue;
+    if (!next) next = closed === items ? closed.slice() : closed;
+    next[i] = { ...item, blocks: nextBlocks };
+  }
+  const result = next ?? closed;
+  setItemsMeta(result, EMPTY_INDICES, EMPTY_INDICES);
+  return result;
 }
 
-function contentUpdate(items: Item[], seq: number, update: Record<string, unknown>, now: number, replay: boolean, pluginTool: boolean, crossTurnTool = false): { items: Item[]; seq: number } {
+function contentUpdate(
+  items: Item[],
+  seq: number,
+  update: Record<string, unknown>,
+  now: number,
+  replay: boolean,
+  pluginTool: boolean,
+  crossTurnTool = false,
+  mutable = false,
+): { items: Item[]; seq: number; touchedTool?: Tool } {
   const kind = update.sessionUpdate;
   if (kind === "codex_turn" && typeof update.turnId === "string" && update.turnId) {
-    const next = items.slice();
-    for (let i = next.length - 1; i >= 0; i--) {
-      const item = next[i];
+    let next: Item[] | null = null;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i];
       if (item.kind === "turn_end") break;
       if (realUser(item)) {
-        if (update.canRevert && !item.codexRevertId) next[i] = { ...item, codexRevertId: update.turnId };
+        if (update.canRevert && !item.codexRevertId) {
+          if (mutable) {
+            item.codexRevertId = update.turnId;
+          } else {
+            if (!next) next = items.slice();
+            next[i] = { ...item, codexRevertId: update.turnId };
+          }
+        }
         break;
       }
-      if (item.kind === "assistant" && !item.acpMessageId) next[i] = { ...item, acpMessageId: update.turnId };
+      if (item.kind === "assistant" && !item.acpMessageId) {
+        if (mutable) {
+          item.acpMessageId = update.turnId;
+        } else {
+          if (!next) next = items.slice();
+          next[i] = { ...item, acpMessageId: update.turnId };
+        }
+      }
+    }
+    if (!next) return { items, seq };
+    const prevMeta = itemsMeta.get(items);
+    if (prevMeta && prevMeta.length === items.length) {
+      setItemsMeta(next, prevMeta.openThinking, prevMeta.openText);
     }
     return { items: next, seq };
   }
   if (kind === "agent_message_done") {
     const itemId = typeof update.itemId === "string" && update.itemId ? update.itemId : undefined;
-    return { items: closeStreamingText(items, itemId), seq };
+    return { items: closeStreamingText(items, itemId, mutable), seq };
   }
   if (kind === "agent_thought_done") {
-    return { items: closeThinking(items, now, replay), seq };
+    return { items: closeThinking(items, now, replay, mutable), seq };
   }
   const content = object(update.content);
   if (kind === "user_message_chunk") {
     if (!replay || content.type !== "text" || typeof content.text !== "string") return { items, seq };
-    items = closeStreamingText(closeThinking(items, now, replay));
-    const last = items.at(-1);
+    const closed = closeStreamingText(closeThinking(items, now, replay, mutable), undefined, mutable);
+    const next = mutable || closed !== items ? closed : closed.slice();
+    const last = next.at(-1);
     const inlineReply = update.inlineReply ?? update.codexInlineReply;
     const separateMessage = typeof inlineReply === "boolean";
     const inline = inlineReply === true;
     if (last?.kind === "user" && !separateMessage && !last.inlineReply) {
-      return { items: [...items.slice(0, -1), { ...last, text: last.text + content.text }], seq };
+      if (mutable) last.text += content.text;
+      else next[next.length - 1] = { ...last, text: last.text + content.text };
+    } else {
+      const id = `i${++seq}`;
+      next.push({ kind: "user", id, text: content.text, images: [], ...(inline ? { inlineReply: true } : {}) });
     }
-    const id = `i${++seq}`;
-    return { items: [...items, { kind: "user", id, text: content.text, images: [], ...(inline ? { inlineReply: true } : {}) }], seq };
+    setItemsMeta(next, EMPTY_INDICES, EMPTY_INDICES);
+    return { items: next, seq };
   }
   const steps = kind === "plan" ? planSteps(update.entries) : undefined;
-  if (!steps && !["agent_message_chunk", "agent_thought_chunk", "tool_call", "tool_call_update"].includes(String(kind))) return { items, seq };
-  if ((kind === "agent_message_chunk" || kind === "agent_thought_chunk") && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
+  const isTool = kind === "tool_call" || kind === "tool_call_update";
+  const isChunk = kind === "agent_message_chunk" || kind === "agent_thought_chunk";
+  if (!steps && !isTool && !isChunk) return { items, seq };
+  if (isChunk && (content.type !== "text" || typeof content.text !== "string")) return { items, seq };
   const toolId = typeof update.toolCallId === "string" ? update.toolCallId : "";
-  if ((kind === "tool_call" || kind === "tool_call_update") && toolId) {
+  if (isTool) {
+    if (!toolId) return { items, seq };
     for (let i = items.length - 1; i >= 0; i--) {
       const item = items[i];
       if (!crossTurnTool && (realUser(item) || item.kind === "turn_end")) break;
       if (item.kind !== "assistant") continue;
-      const index = item.blocks.findIndex((block) => block.kind === "tool" && block.id === toolId);
+      const blocks = item.blocks;
+      let index = -1;
+      for (let j = blocks.length - 1; j >= 0; j--) {
+        const block = blocks[j];
+        if (block.kind === "tool" && block.id === toolId) {
+          index = j;
+          break;
+        }
+      }
       if (index >= 0) {
-        const previous = item.blocks[index] as Tool;
+        const previous = blocks[index] as Tool;
         const mapped = mapAcpToolCall(update, previous);
-        const blocks = item.blocks.slice();
-        blocks[index] = { ...previous, ...mapped, inputJson: JSON.stringify(mapped.input) };
+        const updatedTool: Tool = { ...previous, ...mapped, inputJson: JSON.stringify(mapped.input) };
+        if (mutable) {
+          blocks[index] = updatedTool;
+          return { items, seq, touchedTool: updatedTool };
+        }
+        const nextBlocks = blocks.slice();
+        nextBlocks[index] = updatedTool;
         const next = items.slice();
-        next[i] = { ...item, blocks };
-        return { items: next, seq };
+        next[i] = { ...item, blocks: nextBlocks };
+        const prevMeta = itemsMeta.get(items);
+        if (prevMeta && prevMeta.length === items.length) {
+          setItemsMeta(next, prevMeta.openThinking, prevMeta.openText);
+        }
+        return { items: next, seq, touchedTool: updatedTool };
       }
     }
   }
-  let next = steps || kind === "agent_thought_chunk" || crossTurnTool ? items.slice() : closeThinking(items, now, replay).slice();
-  if (kind === "tool_call" || kind === "tool_call_update" || kind === "agent_thought_chunk") {
-    next = closeStreamingText(next).slice();
+  let base = steps || kind === "agent_thought_chunk" || crossTurnTool
+    ? items
+    : closeThinking(items, now, replay, mutable);
+  if (isTool || kind === "agent_thought_chunk") {
+    base = closeStreamingText(base, undefined, mutable);
   }
   let index = -1;
-  for (let i = next.length - 1; i >= 0; i--) {
-    if (next[i].kind === "user" || next[i].kind === "turn_end") break;
-    if (next[i].kind === "assistant") { index = i; break; }
+  for (let i = base.length - 1; i >= 0; i--) {
+    if (base[i].kind === "user" || base[i].kind === "turn_end") break;
+    if (base[i].kind === "assistant") { index = i; break; }
   }
   if (index < 0 && steps?.length === 0) return { items, seq };
+  const baseMeta = getItemsMeta(base);
+  const next = mutable || base !== items ? base : base.slice();
   if (index < 0) {
     const id = `i${++seq}`;
     next.push({ kind: "assistant", id, messageId: id, blocks: [], streamed: true, ...(!replay ? { timestamp: now } : {}) });
     index = next.length - 1;
   }
   const assistant = next[index] as Assistant;
-  const blocks = assistant.blocks.slice();
+  const blocks = mutable ? assistant.blocks : assistant.blocks.slice();
   let acpMessageId = assistant.acpMessageId;
   let acpItemId = assistant.acpItemId;
+  let openThinking = baseMeta.openThinking;
+  let openText = baseMeta.openText;
+  let touchedTool: Tool | undefined;
   if (steps) {
     const plan: Block = { kind: "plan", steps, description: steps.length ? strProp(update.explanation) : undefined };
     const previous = blocks.findIndex(block => block.kind === "plan");
@@ -218,10 +413,10 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
     const last = blocks.at(-1);
     const streaming = last?.kind === "text" || last?.kind === "thinking";
     blocks.splice(blocks.length - (streaming ? 1 : 0), 0, plan);
-  } else if (kind === "tool_call" || kind === "tool_call_update") {
-    if (!toolId) return { items, seq };
+  } else if (isTool) {
     const mapped = mapAcpToolCall(update);
-    blocks.push({ kind: "tool", id: toolId, ...mapped, ...(pluginTool ? { pluginTool } : {}), inputJson: JSON.stringify(mapped.input), childCount: 0 });
+    touchedTool = { kind: "tool", id: toolId, ...mapped, ...(pluginTool ? { pluginTool } : {}), inputJson: JSON.stringify(mapped.input), childCount: 0 };
+    blocks.push(touchedTool);
   } else {
     if (typeof update.messageId === "string" && update.messageId) {
       acpMessageId = update.messageId;
@@ -238,7 +433,18 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
         const candidate = blocks[i];
         if (candidate.kind === "text" && candidate.itemId === itemId) {
           blocks[i] = { ...candidate, text: candidate.text + content.text, ...(chunkDone ? { done: true } : {}) };
-          next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
+          if (chunkDone) {
+            if (!candidate.done && !hasOpenTextBlock(blocks)) openText = removeIndex(openText, index);
+          } else if (!candidate.done) {
+            openText = addIndex(openText, index);
+          }
+          if (mutable) {
+            if (acpMessageId) assistant.acpMessageId = acpMessageId;
+            if (acpItemId) assistant.acpItemId = acpItemId;
+          } else {
+            next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
+          }
+          setItemsMeta(next, openThinking, openText);
           return { items: next, seq };
         }
       }
@@ -255,6 +461,11 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
           text: last.text + content.text,
           ...(chunkDone ? { done: true, ...(replay ? {} : { durationMs: Math.max(0, now - last.startedAt) }) } : {}),
         };
+        if (chunkDone) {
+          if (!hasOpenThinkingBlock(blocks)) openThinking = removeIndex(openThinking, index);
+        } else {
+          openThinking = addIndex(openThinking, index);
+        }
       } else {
         blocks[blocks.length - 1] = {
           ...last,
@@ -262,24 +473,55 @@ function contentUpdate(items: Item[], seq: number, update: Record<string, unknow
           ...(itemId && !last.itemId ? { itemId } : {}),
           ...(chunkDone ? { done: true } : {}),
         };
+        if (chunkDone) {
+          if (!last.done && !hasOpenTextBlock(blocks)) openText = removeIndex(openText, index);
+        } else if (!last.done) {
+          openText = addIndex(openText, index);
+        }
       }
     } else if (blockKind === "text") {
       blocks.push({ kind: "text", text: content.text as string, ...(itemId ? { itemId } : {}), ...(chunkDone ? { done: true } : {}) });
+      if (!chunkDone) openText = addIndex(openText, index);
     } else {
       blocks.push({ kind: "thinking", text: content.text as string, done: chunkDone, startedAt: now });
+      if (!chunkDone) openThinking = addIndex(openThinking, index);
     }
   }
-  next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
-  return { items: next, seq };
+  if (mutable) {
+    if (acpMessageId) assistant.acpMessageId = acpMessageId;
+    if (acpItemId) assistant.acpItemId = acpItemId;
+  } else {
+    next[index] = { ...assistant, blocks, ...(acpMessageId ? { acpMessageId } : {}), ...(acpItemId ? { acpItemId } : {}) };
+  }
+  setItemsMeta(next, openThinking, openText);
+  return { items: next, seq, ...(touchedTool ? { touchedTool } : {}) };
 }
 
-function applyContent(state: ChatState, update: Record<string, unknown>, now: number): ChatState {
+function applyContentWithTool(
+  state: ChatState,
+  update: Record<string, unknown>,
+  now: number,
+  mutable = false,
+): { state: ChatState; touchedTool?: Tool } {
   const replay = state.acp?.replay;
   const crossTurnTool = !replay && update.sessionUpdate === "tool_call_update" &&
     (object(update.rawInput).IsDaemon === true || state.shellTasks.some((task) => task.id === update.toolCallId));
-  const result = contentUpdate(replay?.items ?? state.items, state.seq, update, now, Boolean(replay), isPluginId(state.harness), crossTurnTool);
-  if (replay) return { ...state, seq: result.seq, acp: { ...state.acp!, replay: { ...replay, items: result.items } } };
-  return { ...state, seq: result.seq, items: result.items };
+  const currentItems = replay?.items ?? state.items;
+  const result = contentUpdate(currentItems, state.seq, update, now, Boolean(replay), isPluginId(state.harness), crossTurnTool, mutable);
+  if (result.items === currentItems && result.seq === state.seq) {
+    return { state, touchedTool: result.touchedTool };
+  }
+  if (replay) {
+    return {
+      state: { ...state, seq: result.seq, acp: { ...state.acp!, replay: { ...replay, items: result.items } } },
+      touchedTool: result.touchedTool,
+    };
+  }
+  return { state: { ...state, seq: result.seq, items: result.items }, touchedTool: result.touchedTool };
+}
+
+function applyContent(state: ChatState, update: Record<string, unknown>, now: number, mutable = false): ChatState {
+  return applyContentWithTool(state, update, now, mutable).state;
 }
 
 function updateAcpShellTasks(tasks: ShellTask[], update: Record<string, unknown>, now: number): ShellTask[] {
@@ -307,7 +549,13 @@ function updateAcpShellTasks(tasks: ShellTask[], update: Record<string, unknown>
 
 function append(state: ChatState, build: (id: string) => Item): ChatState {
   const seq = state.seq + 1;
-  return { ...state, seq, items: [...state.items, build(`i${seq}`)] };
+  const item = build(`i${seq}`);
+  const nextItems = [...state.items, item];
+  const prevMeta = itemsMeta.get(state.items);
+  if (prevMeta && prevMeta.length === state.items.length && item.kind !== "assistant") {
+    setItemsMeta(nextItems, prevMeta.openThinking, prevMeta.openText);
+  }
+  return { ...state, seq, items: nextItems };
 }
 
 type SubagentBlock = Extract<Block, { kind: "subagent" }>;
@@ -318,18 +566,23 @@ function appendOrUpdateSubagentBlock(
   block: SubagentBlock,
   now: number,
   replay: boolean,
+  mutable = false,
 ): { items: Item[]; seq: number } {
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (realUser(item) || item.kind === "turn_end") break;
     if (item.kind !== "assistant") continue;
-    const blockIdx = item.blocks.findIndex(
-      (existing) => existing.kind === "subagent" && existing.id === block.id,
-    );
+    let blockIdx = -1;
+    for (let j = item.blocks.length - 1; j >= 0; j--) {
+      const existing = item.blocks[j];
+      if (existing.kind === "subagent" && existing.id === block.id) {
+        blockIdx = j;
+        break;
+      }
+    }
     if (blockIdx >= 0) {
       const prev = item.blocks[blockIdx] as SubagentBlock;
-      const blocks = item.blocks.slice();
-      blocks[blockIdx] = {
+      const updatedBlock: SubagentBlock = {
         ...prev,
         ...block,
         name: (block.name === "子智能体" || block.name === msg("子智能体")) && prev.name ? prev.name : block.name,
@@ -340,8 +593,18 @@ function appendOrUpdateSubagentBlock(
         detail: block.detail ?? prev.detail,
         timestampMs: block.timestampMs ?? prev.timestampMs,
       };
+      if (mutable) {
+        item.blocks[blockIdx] = updatedBlock;
+        return { items, seq };
+      }
+      const blocks = item.blocks.slice();
+      blocks[blockIdx] = updatedBlock;
       const next = items.slice();
       next[i] = { ...item, blocks };
+      const prevMeta = itemsMeta.get(items);
+      if (prevMeta && prevMeta.length === items.length) {
+        setItemsMeta(next, prevMeta.openThinking, prevMeta.openText);
+      }
       return { items: next, seq };
     }
   }
@@ -355,33 +618,34 @@ function appendOrUpdateSubagentBlock(
     }
   }
   if (index < 0) {
-    const next = closeThinking(items, now, replay);
+    const closed = closeThinking(items, now, replay, mutable);
+    const closedMeta = getItemsMeta(closed);
+    const next = mutable || closed !== items ? closed : closed.slice();
     const id = `i${++seq}`;
-    return {
-      items: [
-        ...next,
-        {
-          kind: "assistant",
-          id,
-          messageId: id,
-          blocks: [block],
-          streamed: true,
-          ...(!replay ? { timestamp: now } : {}),
-        },
-      ],
-      seq,
-    };
+    next.push({
+      kind: "assistant",
+      id,
+      messageId: id,
+      blocks: [block],
+      streamed: true,
+      ...(!replay ? { timestamp: now } : {}),
+    });
+    setItemsMeta(next, closedMeta.openThinking, closedMeta.openText);
+    return { items: next, seq };
   }
   const existingAssistant = items[index] as Assistant;
   // Preserve an active trailing text/thinking stream so a concurrent subagent
   // lifecycle event (e.g. a background subagent completing mid-sentence) never
   // splits a sentence or thinking block in half.
   const streamingTail = isActiveStreamingBlock(existingAssistant.blocks.at(-1), replay);
-  const next = (streamingTail ? items : closeThinking(items, now, replay)).slice();
+  const base = streamingTail ? items : closeThinking(items, now, replay, mutable);
+  const baseMeta = getItemsMeta(base);
+  const next = mutable || base !== items ? base : base.slice();
   const assistant = next[index] as Assistant;
-  const blocks = assistant.blocks.slice();
+  const blocks = mutable ? assistant.blocks : assistant.blocks.slice();
   blocks.splice(blocks.length - (streamingTail ? 1 : 0), 0, block);
-  next[index] = { ...assistant, blocks };
+  if (!mutable) next[index] = { ...assistant, blocks };
+  setItemsMeta(next, baseMeta.openThinking, baseMeta.openText);
   return { items: next, seq };
 }
 
@@ -389,8 +653,11 @@ function findToolInItems(items: readonly Item[], toolId: string): Tool | undefin
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i];
     if (item.kind !== "assistant") continue;
-    const found = item.blocks.find((b): b is Tool => b.kind === "tool" && b.id === toolId);
-    if (found) return found;
+    const blocks = item.blocks;
+    for (let j = blocks.length - 1; j >= 0; j--) {
+      const b = blocks[j];
+      if (b.kind === "tool" && b.id === toolId) return b;
+    }
   }
   return undefined;
 }
@@ -399,6 +666,7 @@ function applySubagentUpdate(
   state: ChatState,
   update: Record<string, unknown>,
   now: number,
+  mutable = false,
 ): ChatState {
   const subagentId = strProp(update.subagentId);
   if (!subagentId) return state;
@@ -492,7 +760,7 @@ function applySubagentUpdate(
       ...(detail ? { detail } : {}),
       ...(timestampMs !== undefined ? { timestampMs } : {}),
     };
-    const appended = appendOrUpdateSubagentBlock(nextItems, nextSeq, block, now, isReplay);
+    const appended = appendOrUpdateSubagentBlock(nextItems, nextSeq, block, now, isReplay, mutable);
     nextItems = appended.items;
     nextSeq = appended.seq;
   }
@@ -523,6 +791,7 @@ function applySubagentSessionUpdate(
   state: ChatState,
   update: Record<string, unknown>,
   now: number,
+  mutable = false,
 ): ChatState {
   const subagentId = strProp(update.subagentId);
   const inner = object(update.innerUpdate);
@@ -531,6 +800,7 @@ function applySubagentSessionUpdate(
   const replay = state.acp?.replay;
   const currentMap = replay ? replay.subagents : state.subagents;
   const existing = currentMap?.[subagentId];
+  const canMutateLive = mutable && Boolean(replay) && existing?.liveItems !== undefined && existing.inspectable;
   const nextLive = contentUpdate(
     existing?.liveItems ?? [],
     existing?.liveSeq ?? 0,
@@ -538,6 +808,8 @@ function applySubagentSessionUpdate(
     now,
     Boolean(replay),
     isPluginId(state.harness),
+    false,
+    canMutateLive,
   );
   if (nextLive.items === existing?.liveItems && nextLive.seq === existing?.liveSeq) {
     return state;
@@ -571,6 +843,7 @@ function correlateAcpToolCall(
   state: ChatState,
   update: Record<string, unknown>,
   now: number,
+  touchedTool?: Tool,
 ): ChatState {
   // External plugins must report subagents via the negotiated `subagent_update`
   // protocol rather than inheriting built-in driver tool-name heuristics.
@@ -582,7 +855,7 @@ function correlateAcpToolCall(
 
   const replay = state.acp?.replay;
   const targetItems = replay ? replay.items : state.items;
-  const tool = findToolInItems(targetItems, toolId);
+  const tool = touchedTool && touchedTool.id === toolId ? touchedTool : findToolInItems(targetItems, toolId);
   if (!tool || tool.pluginTool) return state;
 
   const currentMap = replay ? replay.subagents : state.subagents;
@@ -724,6 +997,110 @@ function correlateAcpToolCall(
   return { ...state, subagents: nextSubagents };
 }
 
+function reduceAcpUpdate(
+  state: ChatState,
+  update: Record<string, unknown>,
+  now: number,
+  mutable = false,
+): ChatState {
+  const acp = state.acp ?? emptyAcp();
+  switch (update.sessionUpdate) {
+    case "codex_turn":
+      return state.harness === "codex" ? applyContent(state, update, now, mutable) : state;
+    case "plan":
+    case "agent_message_chunk":
+    case "agent_message_done":
+    case "agent_thought_chunk":
+    case "agent_thought_done":
+    case "user_message_chunk":
+      return applyContent(state, update, now, mutable);
+    case "tool_call":
+    case "tool_call_update": {
+      const applied = applyContentWithTool(state, update, now, mutable);
+      const next = correlateAcpToolCall(applied.state, update, now, applied.touchedTool);
+      if (acp.replay || state.status === "exited") return next;
+      const shellTasks = updateAcpShellTasks(state.shellTasks, update, now);
+      return shellTasks === state.shellTasks ? next : { ...next, shellTasks };
+    }
+    case "subagent_update":
+      return applySubagentUpdate(state, update, now, mutable);
+    case "subagent_session_update":
+      return applySubagentSessionUpdate(state, update, now, mutable);
+    case "codex_question": {
+      const id = update.requestId;
+      if (state.harness !== "codex" || acp.replay || typeof id !== "string" || !Array.isArray(update.questions) || !update.questions.length) return state;
+      const optional = acp.optionalQuestions ?? [];
+      if (state.pending.some((question) => question.requestId === id) || optional.some((question) => question.requestId === id)) return state;
+      const blocking = update.blocking === true;
+      const request: PermissionRequest = {
+        requestId: id,
+        toolUseId: id,
+        toolName: "AskUserQuestion",
+        input: { questions: update.questions },
+        question: { source: "codex", fields: normalizeQuestions(update.questions, "codex"), blocking, asyncMessage: update.asyncMessage === true },
+      };
+      return blocking
+        ? { ...state, pending: [...state.pending, request] }
+        : { ...state, acp: { ...acp, optionalQuestions: [...optional, request] } };
+    }
+    case "codex_question_resolved": {
+      const id = update.requestId;
+      if (state.harness !== "codex" || acp.replay || typeof id !== "string") return state;
+      const pending = state.pending.filter((question) => question.requestId !== id);
+      const optional = (acp.optionalQuestions ?? []).filter((question) => question.requestId !== id);
+      let next: ChatState = { ...state, pending, acp: { ...acp, optionalQuestions: optional } };
+      if (typeof update.text !== "string" || next.items.some((item) => item.id === `codex-answer-${id}`)) return next;
+      const seq = next.seq + 1;
+      const followUp = update.followUp === true;
+      const answer: Item = {
+        kind: "user",
+        id: `codex-answer-${id}`,
+        text: update.text,
+        images: [],
+        timestamp: now,
+        ...(!followUp ? { inlineReply: true } : {}),
+      };
+      const lateEnd = state.status === "idle" && next.items.at(-1)?.kind === "turn_end";
+      const items = lateEnd
+        ? [...next.items.slice(0, -1), answer, next.items[next.items.length - 1]]
+        : [...next.items, answer];
+      const prevMeta = itemsMeta.get(next.items);
+      if (prevMeta && prevMeta.length === next.items.length) {
+        setItemsMeta(items, prevMeta.openThinking, prevMeta.openText);
+      }
+      next = { ...next, seq, items };
+      return next;
+    }
+    case "context_compacted":
+      return append(state, id => ({ kind: "notice", id, level: "info", text: msg("上下文已压缩"), divider: true }));
+    case "usage_update":
+      if (typeof update.used !== "number" || typeof update.size !== "number") return state;
+      return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
+    case "session_info_update":
+      return typeof update.title === "string" ? { ...state, acp: { ...acp, title: update.title } } : state;
+    case "available_commands_update": {
+      const commands = Array.isArray(update.availableCommands) ? update.availableCommands.flatMap(value => {
+        const item = object(value);
+        if (typeof item.name !== "string") return [];
+        const hint = object(item.input).hint;
+        return [{
+          name: item.name,
+          description: typeof item.description === "string" ? item.description : "",
+          ...(typeof hint === "string" ? { argumentHint: hint } : {}),
+          ...(item.kind === "skill" ? { kind: "skill" as const } : {}),
+        }];
+      }) : [];
+      return { ...state, acp: { ...acp, commands } };
+    }
+    case "config_option_update":
+      return Array.isArray(update.configOptions) ? { ...state, acp: { ...acp, configOptions: update.configOptions as AcpConfigOption[] } } : state;
+    case "current_mode_update":
+      return typeof update.currentModeId === "string" ? { ...state, acp: { ...acp, configOptions: acp.configOptions.map((option) => option.category === "mode" ? { ...option, currentValue: update.currentModeId as string } : option) } } : state;
+    default:
+      return state;
+  }
+}
+
 export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): ChatState {
   const acp = state.acp ?? emptyAcp();
   if (state.harness === "codex" && (event.kind === "acp_ready" || event.kind === "acp_config")) {
@@ -741,10 +1118,23 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const mergedSubagents = replayedSubagents
         ? { ...(state.subagents ?? {}), ...replayedSubagents }
         : state.subagents;
+      let nextItems = state.items;
+      if (replay && shouldSettle) {
+        const settled = settle(replay.items, "interrupted", now, true);
+        if (replay.baseCount < state.items.length) {
+          const tail = state.items.slice(replay.baseCount);
+          nextItems = [...settled, ...tail];
+          if (!tail.some((item) => item.kind === "assistant")) {
+            setItemsMeta(nextItems, EMPTY_INDICES, EMPTY_INDICES);
+          }
+        } else {
+          nextItems = settled;
+        }
+      }
       return {
         ...state, sessionId: event.sessionId,
         status: state.status === "starting" ? "idle" : state.status,
-        items: replay && shouldSettle ? [...settle(replay.items, "interrupted", now, true), ...state.items.slice(replay.baseCount)] : state.items,
+        items: nextItems,
         ...(mergedSubagents ? { subagents: mergedSubagents } : {}),
         acp: { ...rest, configOptions: event.configOptions, supportsImages: event.supportsImages,
           ...(event.agentName ? { agentName: event.agentName } : {}),
@@ -758,109 +1148,19 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       return { ...state, pending: [...state.pending, { requestId: event.requestId, toolUseId: event.requestId,
         toolName: "AskUserQuestion", input: {}, question: { source: "acp", fields: event.questions,
           message: event.message, blocking: true, asyncMessage: false } }] };
-    case "acp_update": {
-      const update = object(event.update);
-      switch (update.sessionUpdate) {
-        case "codex_turn":
-          return state.harness === "codex" ? applyContent(state, update, now) : state;
-        case "plan":
-        case "agent_message_chunk":
-        case "agent_message_done":
-        case "agent_thought_chunk":
-        case "agent_thought_done":
-        case "user_message_chunk":
-          return applyContent(state, update, now);
-        case "tool_call":
-        case "tool_call_update": {
-          const applied = applyContent(state, update, now);
-          const next = correlateAcpToolCall(applied, update, now);
-          if (acp.replay || state.status === "exited") return next;
-          const shellTasks = updateAcpShellTasks(state.shellTasks, update, now);
-          return shellTasks === state.shellTasks ? next : { ...next, shellTasks };
-        }
-        case "subagent_update":
-          return applySubagentUpdate(state, update, now);
-        case "subagent_session_update":
-          return applySubagentSessionUpdate(state, update, now);
-        case "codex_question": {
-          const id = update.requestId;
-          if (state.harness !== "codex" || acp.replay || typeof id !== "string" || !Array.isArray(update.questions) || !update.questions.length) return state;
-          const optional = acp.optionalQuestions ?? [];
-          if ([...state.pending, ...optional].some((question) => question.requestId === id)) return state;
-          const blocking = update.blocking === true;
-          const request: PermissionRequest = {
-            requestId: id,
-            toolUseId: id,
-            toolName: "AskUserQuestion",
-            input: { questions: update.questions },
-            question: { source: "codex", fields: normalizeQuestions(update.questions, "codex"), blocking, asyncMessage: update.asyncMessage === true },
-          };
-          return blocking
-            ? { ...state, pending: [...state.pending, request] }
-            : { ...state, acp: { ...acp, optionalQuestions: [...optional, request] } };
-        }
-        case "codex_question_resolved": {
-          const id = update.requestId;
-          if (state.harness !== "codex" || acp.replay || typeof id !== "string") return state;
-          const pending = state.pending.filter((question) => question.requestId !== id);
-          const optional = (acp.optionalQuestions ?? []).filter((question) => question.requestId !== id);
-          let next: ChatState = { ...state, pending, acp: { ...acp, optionalQuestions: optional } };
-          if (typeof update.text !== "string" || next.items.some((item) => item.id === `codex-answer-${id}`)) return next;
-          const seq = next.seq + 1;
-          const followUp = update.followUp === true;
-          const answer: Item = {
-            kind: "user",
-            id: `codex-answer-${id}`,
-            text: update.text,
-            images: [],
-            timestamp: now,
-            ...(!followUp ? { inlineReply: true } : {}),
-          };
-          const lateEnd = state.status === "idle" && next.items.at(-1)?.kind === "turn_end";
-          const items = lateEnd
-            ? [...next.items.slice(0, -1), answer, next.items[next.items.length - 1]]
-            : [...next.items, answer];
-          next = { ...next, seq, items };
-          return next;
-        }
-        case "context_compacted":
-          return append(state, id => ({ kind: "notice", id, level: "info", text: msg("上下文已压缩"), divider: true }));
-        case "usage_update":
-          if (typeof update.used !== "number" || typeof update.size !== "number") return state;
-          return { ...state, contextUsage: { inputTokens: update.used, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0, contextWindow: update.size } };
-        case "session_info_update":
-          return typeof update.title === "string" ? { ...state, acp: { ...acp, title: update.title } } : state;
-        case "available_commands_update": {
-          const commands = Array.isArray(update.availableCommands) ? update.availableCommands.flatMap(value => {
-            const item = object(value);
-            if (typeof item.name !== "string") return [];
-            const hint = object(item.input).hint;
-            return [{
-              name: item.name,
-              description: typeof item.description === "string" ? item.description : "",
-              ...(typeof hint === "string" ? { argumentHint: hint } : {}),
-              ...(item.kind === "skill" ? { kind: "skill" as const } : {}),
-            }];
-          }) : [];
-          return { ...state, acp: { ...acp, commands } };
-        }
-        case "config_option_update":
-          return Array.isArray(update.configOptions) ? { ...state, acp: { ...acp, configOptions: update.configOptions as AcpConfigOption[] } } : state;
-        case "current_mode_update":
-          return typeof update.currentModeId === "string" ? { ...state, acp: { ...acp, configOptions: acp.configOptions.map((option) => option.category === "mode" ? { ...option, currentValue: update.currentModeId as string } : option) } } : state;
-        default:
-          return state;
-      }
-    }
+    case "acp_update":
+      return reduceAcpUpdate(state, object(event.update), now, false);
     case "acp_permission": {
       if (state.pending.some((request) => request.requestId === event.requestId)) return state;
       const call = object(event.toolCall);
       const toolUseId = typeof call.toolCallId === "string" ? call.toolCallId : "";
-      const updated = applyContent(state, { ...call, sessionUpdate: "tool_call_update" }, now);
+      const applied = applyContentWithTool(state, { ...call, sessionUpdate: "tool_call_update" }, now);
+      const updated = applied.state;
       const shellTasks = acp.replay ? state.shellTasks : updateAcpShellTasks(state.shellTasks, { ...call, status: "pending" }, now);
       const items = updated.acp?.replay?.items ?? updated.items;
-      const tool = [...items].reverse().flatMap((item) => item.kind === "assistant" ? item.blocks : [])
-        .find((block): block is Tool => block.kind === "tool" && block.id === toolUseId);
+      const tool = applied.touchedTool && applied.touchedTool.id === toolUseId
+        ? applied.touchedTool
+        : findToolInItems(items, toolUseId);
       const mapped = mapAcpToolCall(call, tool);
       const acpOptions = Array.isArray(event.options) ? event.options.map(object).filter((option) =>
         typeof option.optionId === "string" && typeof option.name === "string" && typeof option.kind === "string"
@@ -873,7 +1173,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const inputTokens = typeof usage.inputTokens === "number" ? usage.inputTokens : 0;
       const cacheTokens = typeof usage.cachedReadTokens === "number" ? usage.cachedReadTokens : 0;
       const outputTokens = typeof usage.outputTokens === "number" ? usage.outputTokens : 0;
-      const lastUser = [...state.items].reverse().find(realUser);
+      const lastUser = findLastRealUser(state.items);
       const interrupted = event.stopReason === "cancelled";
       const subagents = interrupted ? settleRunningSubagents(state.subagents, "interrupted", now) : state.subagents;
       let next = append({ ...state,
@@ -899,7 +1199,7 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
     }
     case "acp_error":
       if (event.during === "prompt") {
-        const lastUser = [...state.items].reverse().find(realUser);
+        const lastUser = findLastRealUser(state.items);
         const subagents = settleRunningSubagents(state.subagents, "failed", now);
         return append({ ...state, items: settle(state.items, "error", now, false, state.shellTasks),
           shellTasks: state.shellTasks.filter((task) => task.backgrounded),
@@ -944,13 +1244,15 @@ export function replayAcpUpdates(
     stderrTail: [],
     seq: 0,
   };
+  // Only this private replay owns its item arrays. Live events and main-tab
+  // history must keep earlier state snapshots immutable.
   for (const update of updates) {
-    state = reduceAcpEvent(state, { kind: "acp_update", update }, now);
+    state = reduceAcpUpdate(state, object(update), now, true);
   }
   const rawItems = state.acp?.replay?.items ?? [];
   const items = opts?.settleRunning === false
-    ? closeThinking(rawItems, now, true)
-    : settle(rawItems, "interrupted", now, true);
+    ? closeThinking(rawItems, now, true, true)
+    : settle(rawItems, "interrupted", now, true, [], true);
   const rawSubagents = state.acp?.replay?.subagents;
   const subagents = rawSubagents && Object.keys(rawSubagents).length > 0
     ? (opts?.settleRunning === false ? rawSubagents : settleRunningSubagents(rawSubagents, "interrupted", now))
