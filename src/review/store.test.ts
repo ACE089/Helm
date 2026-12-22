@@ -59,6 +59,18 @@ afterAll(() => {
 });
 
 describe("useReviewStore end-to-end", () => {
+  it("persists repository order separately for each workspace", () => {
+    const { setRepoOrder } = useReviewStore.getState();
+    setRepoOrder("/path/to/first", ["api", "ui"]);
+    setRepoOrder("/path/to/second", ["ui", "api"]);
+    const expected = {
+      "/path/to/first": ["api", "ui"],
+      "/path/to/second": ["ui", "api"],
+    };
+    expect(useReviewStore.getState().repoOrderByCwd).toEqual(expected);
+    expect(JSON.parse(storage.get("claude-helm.review.repo-order")!)).toEqual(expected);
+  });
+
   it("captures turn start/end, migrates temp tabId -> sessionId mid-flight, and persists real diffs", async () => {
     let releaseCapture!: () => void;
     const gate = new Promise<void>((resolve) => {

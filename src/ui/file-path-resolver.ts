@@ -1,5 +1,20 @@
-import type { Bridge, WorkspaceFileEntry } from "../bridge/types";
+import type { Bridge, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
 import type { Item } from "../chat/types";
+
+export const EXTERNAL_FILE_PREFIX = "external:";
+
+export function isExternalFilePath(path: string): boolean {
+  return path.startsWith("external:/") || path.startsWith("external:~/");
+}
+
+export function stripExternalFilePrefix(path: string): string {
+  return isExternalFilePath(path) ? path.slice(EXTERNAL_FILE_PREFIX.length) : path;
+}
+
+export function toExternalFilePath(absPath: string): string {
+  const normalized = absPath.replaceAll("\\", "/").trim();
+  return isExternalFilePath(normalized) ? normalized : `${EXTERNAL_FILE_PREFIX}${normalized}`;
+}
 
 export interface ParsedFileRef {
   rawPath: string;
@@ -11,6 +26,8 @@ export interface ResolvedFileTarget {
   relPath: string;
   line?: number;
   endLine?: number;
+  preloaded?: WorkspaceFileContent;
+  blockedReason?: string;
 }
 
 export interface FileCandidate {
@@ -23,6 +40,8 @@ export interface FileCandidate {
   suffixScore: number;
   /** True when the input path matched this exact workspace-relative path directly. */
   exactMatch: boolean;
+  /** Optional already-fetched file content to avoid a duplicate read on open. */
+  preloaded?: WorkspaceFileContent;
 }
 
 export interface ResolvedFileCandidates {
@@ -30,6 +49,7 @@ export interface ResolvedFileCandidates {
   line?: number;
   endLine?: number;
   candidates: FileCandidate[];
+  blockedReason?: string;
 }
 
 export interface ResolveCandidatesOptions {
@@ -299,7 +319,7 @@ export type TextPathSegment =
 
 // Matches path-like tokens in plain prose (must contain at least one `/` to avoid false positives on words).
 const PLAIN_TEXT_PATH_RE =
-  /(?:file:\/\/[^\s"'`<>()[\]{}，。；：、！？]+|(?:\/|\.\.?\/|~\/)?[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)+(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L?\d+(?:-L?\d+)?)?)/g;
+  /(?:file:\/\/[^\s"'`<>()[\]{}，。；：、！？]+|(?:(?:~|\.\.?)?\/[\p{L}\p{M}\p{N}_.@-]+(?:\/[\p{L}\p{M}\p{N}_.@-]+)*|[A-Za-z0-9_.@-]+(?:\/[A-Za-z0-9_.@-]+)+)(?::\d+(?::\d+)?(?:-\d+(?::\d+)?)?|#L?\d+(?:-L?\d+)?)?)/gu;
 
 /**
  * Split a plain text string into text and unambiguous file-path segments.
@@ -376,13 +396,17 @@ function splitRelPath(relPath: string): { fileName: string; dirPath: string } {
   };
 }
 
-function buildDirectCandidates(rawPath: string, cwd: string): string[] {
+function splitDirectCandidates(rawPath: string, cwd: string): {
+  exactInWorkspace: string[];
+  fallbackRel: string[];
+} {
   const cleanCwd = normalizeSlashes(cwd).replace(/\/+$/, "");
   const cwdBaseName = cleanCwd.split("/").filter(Boolean).pop() ?? "";
-  const directCandidates: string[] = [];
-  const pushDirect = (candidate: string | null) => {
-    if (candidate && !directCandidates.includes(candidate)) {
-      directCandidates.push(candidate);
+  const exactInWorkspace: string[] = [];
+  const fallbackRel: string[] = [];
+  const pushUnique = (list: string[], candidate: string | null) => {
+    if (candidate && !list.includes(candidate)) {
+      list.push(candidate);
     }
   };
 
@@ -395,25 +419,57 @@ function buildDirectCandidates(rawPath: string, cwd: string): string[] {
     }
     for (const variant of cwdVariants) {
       if (rawPath.startsWith(`${variant}/`)) {
-        pushDirect(cleanRelCandidate(rawPath.slice(variant.length + 1)));
+        pushUnique(exactInWorkspace, cleanRelCandidate(rawPath.slice(variant.length + 1)));
       }
     }
     if (cwdBaseName) {
       const marker = `/${cwdBaseName}/`;
       const idx = rawPath.lastIndexOf(marker);
       if (idx >= 0) {
-        pushDirect(cleanRelCandidate(rawPath.slice(idx + marker.length)));
+        const candidate = cleanRelCandidate(rawPath.slice(idx + marker.length));
+        if (candidate && !exactInWorkspace.includes(candidate)) {
+          pushUnique(fallbackRel, candidate);
+        }
       }
     }
-  } else {
+  } else if (!rawPath.startsWith("~/") && !isExternalFilePath(rawPath)) {
     const cleaned = cleanRelCandidate(rawPath);
-    pushDirect(cleaned);
+    pushUnique(exactInWorkspace, cleaned);
     if (cleaned && cwdBaseName && cleaned.startsWith(`${cwdBaseName}/`)) {
-      pushDirect(cleanRelCandidate(cleaned.slice(cwdBaseName.length + 1)));
+      const stripped = cleanRelCandidate(cleaned.slice(cwdBaseName.length + 1));
+      if (stripped && !exactInWorkspace.includes(stripped)) {
+        pushUnique(fallbackRel, stripped);
+      }
     }
   }
 
-  return directCandidates;
+  return { exactInWorkspace, fallbackRel };
+}
+
+function buildDirectCandidates(rawPath: string, cwd: string): string[] {
+  const { exactInWorkspace, fallbackRel } = splitDirectCandidates(rawPath, cwd);
+  return [...exactInWorkspace, ...fallbackRel];
+}
+
+function isExplicitExternalInput(rawPath: string): boolean {
+  return isExternalFilePath(rawPath) || rawPath.startsWith("/") || rawPath.startsWith("~/");
+}
+
+function extractErrorMessage(err: unknown): string {
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
+    return err.message;
+  }
+  if (err instanceof Error) return err.message;
+  return "";
+}
+
+function externalPreviewError(err: unknown, rawPath: string): string | undefined {
+  const unavailable = err && typeof err === "object" && "code" in err &&
+    err.code === "external_preview_unavailable";
+  if (unavailable || isExternalFilePath(rawPath) || rawPath.startsWith("~/")) {
+    return extractErrorMessage(err).trim() || undefined;
+  }
 }
 
 function normalizePathToWorkspaceRel(rawPath: string, cwd: string): string | null {
@@ -660,12 +716,12 @@ export async function resolveWorkspaceFileCandidates(
   }
 
   const isBareFilename = !rawPath.includes("/");
-  const directCandidates = buildDirectCandidates(rawPath, cwd);
+  const { exactInWorkspace, fallbackRel } = splitDirectCandidates(rawPath, cwd);
   const sessionRank = buildSessionRankMap(opts?.sessionPaths, cwd);
 
-  // For explicit paths (containing `/`), try exact direct workspace file reads first.
+  // 1. Try exact paths inside the workspace first.
   if (!isBareFilename) {
-    for (const candidate of directCandidates) {
+    for (const candidate of exactInWorkspace) {
       try {
         const content = await api.readWorkspaceFile(cwd, candidate);
         const relPath = cleanRelCandidate(content.path || candidate) ?? candidate;
@@ -683,11 +739,72 @@ export async function resolveWorkspaceFileCandidates(
               inSession: sessionRank.has(relPath.toLowerCase()),
               suffixScore: Math.max(1, querySegs.length),
               exactMatch: true,
+              preloaded: content,
             },
           ],
         };
       } catch {
         // Not at this exact relative path — keep trying
+      }
+    }
+
+    // 2. For explicit absolute / `~/` paths outside the workspace (e.g. `/tmp/shot.png`),
+    // try controlled read-only external preview before falling back to fuzzy workspace matches.
+    if (exactInWorkspace.length === 0 && isExplicitExternalInput(rawPath)) {
+      try {
+        const extReq = toExternalFilePath(rawPath);
+        const content = await api.readWorkspaceFile(cwd, extReq);
+        const resolvedPath = content.path || extReq;
+        const { fileName, dirPath } = splitRelPath(stripExternalFilePrefix(resolvedPath));
+        return {
+          rawPath,
+          line,
+          endLine,
+          candidates: [
+            {
+              relPath: resolvedPath,
+              fileName,
+              dirPath: dirPath ? `/${dirPath.replace(/^\/+/, "")}` : "/",
+              inSession: false,
+              suffixScore: 1,
+              exactMatch: true,
+              preloaded: content,
+            },
+          ],
+        };
+      } catch (err) {
+        const blocked = externalPreviewError(err, rawPath);
+        if (blocked) {
+          return { rawPath, line, endLine, candidates: [], blockedReason: blocked };
+        }
+        // Not found externally (e.g. container/virtual absolute path) — fall through to workspace fallback.
+      }
+    }
+
+    for (const candidate of fallbackRel) {
+      try {
+        const content = await api.readWorkspaceFile(cwd, candidate);
+        const relPath = cleanRelCandidate(content.path || candidate) ?? candidate;
+        const { fileName, dirPath } = splitRelPath(relPath);
+        const querySegs = rawPath.split("/").filter((s) => s && s !== "." && s !== "..");
+        return {
+          rawPath,
+          line,
+          endLine,
+          candidates: [
+            {
+              relPath,
+              fileName,
+              dirPath,
+              inSession: sessionRank.has(relPath.toLowerCase()),
+              suffixScore: Math.max(1, querySegs.length),
+              exactMatch: true,
+              preloaded: content,
+            },
+          ],
+        };
+      } catch {
+        // Not at this fallback relative path
       }
     }
   }
@@ -711,7 +828,7 @@ export async function resolveWorkspaceFileCandidates(
 
   // Fallback for bare filenames that exist at workspace root even if search omitted them.
   if (isBareFilename) {
-    for (const candidate of directCandidates) {
+    for (const candidate of [...exactInWorkspace, ...fallbackRel]) {
       try {
         const content = await api.readWorkspaceFile(cwd, candidate);
         const relPath = cleanRelCandidate(content.path || candidate) ?? candidate;
@@ -760,15 +877,43 @@ export async function resolveWorkspaceFileRef(
   const line = overrideLine ?? parsed?.line;
   const endLine = overrideEndLine ?? parsed?.endLine;
 
-  const directCandidates = buildDirectCandidates(rawPath, cwd);
+  const { exactInWorkspace, fallbackRel } = splitDirectCandidates(rawPath, cwd);
 
-  // Try direct workspace file reads first (fast, exact)
-  for (const candidate of directCandidates) {
+  // 1. Try exact workspace-relative reads first (fast, exact).
+  for (const candidate of exactInWorkspace) {
     try {
       const content = await api.readWorkspaceFile(cwd, candidate);
       return { relPath: content.path || candidate, line, endLine };
     } catch {
       // Not at this exact relative path — keep trying
+    }
+  }
+
+  // 2. For explicit absolute / `~/` paths outside the workspace, try controlled external preview.
+  if (exactInWorkspace.length === 0 && isExplicitExternalInput(rawPath)) {
+    try {
+      const extReq = toExternalFilePath(rawPath);
+      const content = await api.readWorkspaceFile(cwd, extReq);
+      return {
+        relPath: content.path || extReq,
+        line,
+        endLine,
+        preloaded: content,
+      };
+    } catch (err) {
+      const blocked = externalPreviewError(err, rawPath);
+      if (blocked) {
+        return { relPath: "", line, endLine, blockedReason: blocked };
+      }
+    }
+  }
+
+  for (const candidate of fallbackRel) {
+    try {
+      const content = await api.readWorkspaceFile(cwd, candidate);
+      return { relPath: content.path || candidate, line, endLine };
+    } catch {
+      // Not at this fallback relative path
     }
   }
 

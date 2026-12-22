@@ -100,6 +100,16 @@ pub struct GitCommitDetail {
     pub total_additions: u64,
     pub total_deletions: u64,
     pub truncated: bool,
+    pub reset_impact: Option<GitResetImpact>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GitResetImpact {
+    pub head: String,
+    pub target: String,
+    pub count: u64,
+    pub pushed_count: u64,
 }
 
 // Git stderr can echo remote URLs (and embedded credentials); drop them before displaying.
@@ -728,6 +738,49 @@ pub async fn log_page(
     })
 }
 
+async fn count_commits(
+    git_bin: &Path,
+    repo: &Path,
+    args: &[&str],
+) -> Result<u64, GitError> {
+    let result = run_git(git_bin, repo, args, QUERY_TIMEOUT).await;
+    if result.exit_code != 0 {
+        return Err(GitError::io("无法统计提交数"));
+    }
+    result
+        .stdout_lossy()
+        .trim()
+        .parse()
+        .map_err(|_| GitError::io("无法统计提交数"))
+}
+
+async fn commit_reset_impact(
+    git_bin: &Path,
+    repo: &Path,
+    selected: &ParsedCommitHeader,
+) -> Option<GitResetImpact> {
+    let head = resolve_commit_oid(git_bin, repo, "HEAD^{commit}").await.ok()?;
+    let target = if selected.hash == head {
+        selected.parents.first()?.clone()
+    } else {
+        selected.hash.clone()
+    };
+    let range = format!("{target}..{head}");
+    let count_args = ["rev-list", "--count", &range];
+    let unpushed_args = ["rev-list", "--count", &range, "--not", "--remotes"];
+    let (count, unpushed_count) = tokio::join!(
+        count_commits(git_bin, repo, &count_args),
+        count_commits(git_bin, repo, &unpushed_args),
+    );
+    let count = count.ok()?;
+    Some(GitResetImpact {
+        head,
+        target,
+        count,
+        pushed_count: count.checked_sub(unpushed_count.ok()?)?,
+    })
+}
+
 pub async fn commit_detail(
     git_bin: &Path,
     cwd: &Path,
@@ -756,7 +809,8 @@ pub async fn commit_detail(
     let meta = parse_commit_record(&meta_res.stdout_lossy())
         .ok_or_else(|| GitError::io("无法读取提交详情"))?;
 
-    let (status_res, numstat_res) = if let Some(first_parent) = meta.parents.first() {
+    let reset_impact = commit_reset_impact(git_bin, &repo, &meta);
+    let (status_res, numstat_res, reset_impact) = if let Some(first_parent) = meta.parents.first() {
         let status_args = [
             "--no-optional-locks",
             "diff-tree",
@@ -784,6 +838,7 @@ pub async fn commit_detail(
         tokio::join!(
             run_git(git_bin, &repo, &status_args, QUERY_TIMEOUT),
             run_git(git_bin, &repo, &numstat_args, QUERY_TIMEOUT),
+            reset_impact,
         )
     } else {
         let status_args = [
@@ -813,6 +868,7 @@ pub async fn commit_detail(
         tokio::join!(
             run_git(git_bin, &repo, &status_args, QUERY_TIMEOUT),
             run_git(git_bin, &repo, &numstat_args, QUERY_TIMEOUT),
+            reset_impact,
         )
     };
     if status_res.exit_code != 0 {
@@ -860,6 +916,7 @@ pub async fn commit_detail(
         total_additions,
         total_deletions,
         truncated,
+        reset_impact,
     })
 }
 
@@ -889,18 +946,11 @@ pub async fn reset_commit(
     let range = format!("{resolved_target}..{head_oid}");
     let count_args = ["rev-list", "--count", &range];
     let short_args = ["rev-parse", "--short", &resolved_target];
-    let (count_res, short_res) = tokio::join!(
-        run_git(git_bin, &repo, &count_args, QUERY_TIMEOUT),
+    let (count, short_res) = tokio::join!(
+        count_commits(git_bin, &repo, &count_args),
         run_git(git_bin, &repo, &short_args, QUERY_TIMEOUT),
     );
-    if count_res.exit_code != 0 {
-        return Err(GitError::io("无法统计提交数"));
-    }
-    let count: u64 = count_res
-        .stdout_lossy()
-        .trim()
-        .parse()
-        .map_err(|_| GitError::io("无法统计提交数"))?;
+    let count = count?;
     let short_hash = if short_res.exit_code == 0 {
         let s = short_res.stdout_lossy().trim().to_string();
         if s.is_empty() {
@@ -1269,7 +1319,8 @@ mod tests {
 
         // Merge commit diff is computed against first parent.
         git(&repo, &["switch", "-c", "feature"]);
-        commit_file(&repo, "feat.txt", "feat1\nfeat2\n", "feature commit");
+        let feature_oid = commit_file(&repo, "feat.txt", "feat1\nfeat2\n", "feature commit");
+        git(&repo, &["update-ref", "refs/remotes/origin/feature", &feature_oid]);
         git(&repo, &["switch", "main"]);
         commit_file(&repo, "main_only.txt", "main\n", "main commit");
         git(&repo, &["merge", "--no-ff", "feature", "-m", "merge feature"]);
@@ -1283,6 +1334,23 @@ mod tests {
         assert_eq!(merge_detail.files[0].path, "feat.txt");
         assert_eq!(merge_detail.total_additions, 2);
         assert_eq!(merge_detail.total_deletions, 0);
+        let impact = merge_detail.reset_impact.unwrap();
+        assert_eq!(impact.head, merge_oid);
+        assert_eq!(impact.target, merge_detail.parents[0]);
+        assert_eq!(impact.count, 2);
+        assert_eq!(impact.pushed_count, 1);
+        let single_repo_detail = commit_detail(&bin, &repo, ".", &merge_oid)
+            .await
+            .unwrap();
+        assert_eq!(single_repo_detail.reset_impact, Some(impact));
+
+        let feature_detail = commit_detail(&bin, &ws.path, "app", &feature_oid)
+            .await
+            .unwrap();
+        let impact = feature_detail.reset_impact.unwrap();
+        assert_eq!(impact.target, feature_oid);
+        assert_eq!(impact.count, 2);
+        assert_eq!(impact.pushed_count, 0);
 
         // Truncation keeps full totals when files > MAX_DETAIL_FILES.
         for i in 0..(MAX_DETAIL_FILES + 5) {

@@ -738,6 +738,62 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(panel.tabs.find((t) => t.id === panel.activeId)?.fileRevealRequest?.path).toBe("src/App.tsx");
   });
 
+  it("opens controlled external files such as /tmp screenshots and surfaces policy blocks", async () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null, toast: null });
+    useApp.getState().newChat("/Users/demo/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    const ok = await useApp.getState().openFileInWorkbench("/tmp/screenshot.png", { tabId });
+    expect(ok).toBe(true);
+
+    const panel = useApp.getState().rightPanels[tabId];
+    expect(panel.open).toBe(true);
+    const activeTab = panel.tabs.find((t) => t.id === panel.activeId);
+    expect(activeTab?.title).toBe("screenshot.png");
+    expect(activeTab?.fileRevealRequest?.path).toBe("external:/tmp/screenshot.png");
+
+    // Viewer renders an external badge and clean absolute breadcrumb without the internal prefix.
+    const viewerHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "external:/tmp/screenshot.png",
+        fileContent: {
+          path: "external:/tmp/screenshot.png",
+          name: "screenshot.png",
+          size: 68,
+          isBinary: false,
+          isImage: true,
+          truncated: false,
+          content: null,
+          mediaType: "image/png",
+          imageData: "iVBORw0KGgo=",
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        highlightLines: null,
+        treeVisible: true,
+        onToggleWrap: () => {},
+        onToggleMarkdownPreview: () => {},
+        onCopyPath: () => {},
+        onRevealInFinder: () => {},
+      }),
+    );
+    expect(viewerHtml).toContain("外部");
+    expect(viewerHtml).toContain("/tmp");
+    expect(viewerHtml).toContain("screenshot.png");
+    expect(viewerHtml).toContain("复制绝对路径");
+    expect(viewerHtml).toContain("在 Finder 中打开");
+    expect(viewerHtml).not.toContain("external:/tmp");
+
+    // Sensitive paths are blocked with a clear policy toast rather than a workspace-not-found error.
+    const blocked = await useApp.getState().openFileInWorkbench("/etc/passwd", { tabId });
+    expect(blocked).toBe(false);
+    expect(useApp.getState().toast?.text).toContain("不允许预览");
+  });
+
 });
 
 describe("DirLoadingTracker", () => {

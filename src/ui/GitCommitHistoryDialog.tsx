@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
@@ -14,8 +14,10 @@ import { formatGitError } from "../git/branch-actions";
 import {
   canRevertCommit,
   filterCommits,
+  filterDistinctRefs,
   requiresConfirmation,
   resolveResetPlan,
+  type CommitFilterScope,
 } from "../git/commit-history";
 import { formatDisplayPath } from "../git/path-format";
 import { msg, useUiLanguage } from "../locale";
@@ -29,7 +31,6 @@ import {
   IconGitBranch,
   IconGitCommit,
   IconRefresh,
-  IconRotateCcw,
   IconSearch,
   IconX,
 } from "./Icons";
@@ -47,29 +48,38 @@ interface CommitBadge {
   tone: "head" | "unpushed" | "local" | "remote" | "tag" | "merge";
 }
 
-function buildCommitBadges(commit: GitCommitItem): CommitBadge[] {
+function buildCommitBadges(
+  commit: GitCommitItem,
+  currentBranch: string,
+  detached: boolean,
+): CommitBadge[] {
   const badges: CommitBadge[] = [];
   if (commit.isHead) {
     badges.push({ key: "head", label: "HEAD", tone: "head" });
   }
   if (!commit.pushed) {
     badges.push({ key: "unpushed", label: msg("未推送"), tone: "unpushed" });
+    return badges;
   }
-  if (commit.parents.length > 1) {
+
+  // For pushed commits, keep rows quiet: omit redundant current-branch pills and show at most
+  // one distinguishing ref (tag > other local branch > remote ref), or a subtle merge tag.
+  const distinctRefs = filterDistinctRefs(commit.refs, currentBranch, detached);
+  const prioritizedRef =
+    distinctRefs.find((r) => r.kind === "tag") ??
+    distinctRefs.find((r) => r.kind === "local") ??
+    distinctRefs[0];
+
+  if (prioritizedRef && badges.length < 2) {
+    badges.push({
+      key: `${prioritizedRef.kind}:${prioritizedRef.name}`,
+      label: prioritizedRef.name,
+      tone: prioritizedRef.kind,
+    });
+  } else if (commit.parents.length > 1 && badges.length === 0) {
     badges.push({ key: "merge", label: msg("合并"), tone: "merge" });
   }
-  for (const ref of commit.refs) {
-    if (badges.length >= 2) break;
-    // Skip redundant local branch pill if it's already represented by HEAD on the same commit.
-    if (commit.isHead && ref.kind === "local" && badges.some((b) => b.key === "head")) {
-      continue;
-    }
-    badges.push({
-      key: `${ref.kind}:${ref.name}`,
-      label: ref.name,
-      tone: ref.kind,
-    });
-  }
+
   return badges.slice(0, 2);
 }
 
@@ -105,6 +115,19 @@ function badgeToneClass(tone: CommitBadge["tone"]): string {
   }
 }
 
+function renderWithHighlightedHash(text: string, hash: string | null) {
+  if (!hash) return text;
+  const idx = text.indexOf(hash);
+  if (idx < 0) return text;
+  return (
+    <>
+      {text.slice(0, idx)}
+      <code className="git-history-inline-hash">{hash}</code>
+      {text.slice(idx + hash.length)}
+    </>
+  );
+}
+
 export interface GitCommitHistoryDialogProps {
   cwd: string;
   repo: RepoSummary;
@@ -130,6 +153,7 @@ export function GitCommitHistoryDialog({
   const [logError, setLogError] = useState<string | null>(null);
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [filterScope, setFilterScope] = useState<CommitFilterScope>("all");
   const [selectedHash, setSelectedHash] = useState<string | null>(null);
 
   const [detailCache, setDetailCache] = useState<Record<string, GitCommitDetail>>({});
@@ -143,25 +167,23 @@ export function GitCommitHistoryDialog({
   const [busy, setBusy] = useState(false);
 
   const [copiedHash, setCopiedHash] = useState(false);
-  const [deckPulse, setDeckPulse] = useState(false);
 
   const loadSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const deckRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     return () => {
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
-      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
     };
   }, []);
 
   const loadInitialLog = useCallback(async (toastOnDone = false) => {
     const seq = ++loadSeqRef.current;
     setLoading(true);
+    setLoadingMore(false);
+    setConfirmed(false);
     setLogError(null);
     setActionError(null);
     try {
@@ -188,6 +210,19 @@ export function GitCommitHistoryDialog({
     void loadInitialLog(false);
   }, [loadInitialLog]);
 
+  const unpushedCount = log ? log.unpushedCommits : repo.unpushedCommits;
+  const loadedUnpushedCount = useMemo(
+    () => commits.reduce((acc, item) => acc + (item.pushed ? 0 : 1), 0),
+    [commits],
+  );
+
+  // If the branch no longer has unpushed commits (e.g. after refresh), fall back to all commits.
+  useEffect(() => {
+    if (filterScope === "unpushed" && unpushedCount === 0) {
+      setFilterScope("all");
+    }
+  }, [filterScope, unpushedCount]);
+
   const loadMore = async () => {
     if (!log?.hasMore || loadingMore || loading) return;
     const seq = loadSeqRef.current;
@@ -195,8 +230,10 @@ export function GitCommitHistoryDialog({
     try {
       const page = await bridge.gitCommitLog(cwd, repo.relPath, PAGE_SIZE, commits.length);
       if (seq !== loadSeqRef.current) return;
-      // If HEAD moved externally between pages, reload cleanly from page 1 so commits and head stay aligned.
-      if (log.head && page.head !== log.head) {
+      if (
+        page.head !== log.head || page.branch !== log.branch || page.detached !== log.detached ||
+        page.upstream !== log.upstream || page.unpushedCommits !== log.unpushedCommits
+      ) {
         void loadInitialLog(false);
         return;
       }
@@ -221,11 +258,11 @@ export function GitCommitHistoryDialog({
   };
 
   const visibleCommits = useMemo(
-    () => filterCommits(commits, searchQuery),
-    [commits, searchQuery],
+    () => filterCommits(commits, searchQuery, filterScope),
+    [commits, searchQuery, filterScope],
   );
 
-  const isFiltering = searchQuery.trim().length > 0;
+  const isFiltering = searchQuery.trim().length > 0 || filterScope !== "all";
 
   // Keep the selection visible while filtering so the user never acts on a hidden commit.
   useEffect(() => {
@@ -235,14 +272,12 @@ export function GitCommitHistoryDialog({
     }
   }, [isFiltering, visibleCommits, selectedHash]);
 
-  const selectedCommit = useMemo(() => {
-    if (isFiltering && visibleCommits.length === 0) return null;
-    return commits.find((c) => c.hash === selectedHash) ?? null;
-  }, [commits, isFiltering, visibleCommits.length, selectedHash]);
+  const selectedCommit = visibleCommits.find((c) => c.hash === selectedHash) ?? null;
 
   const selectedDetail = selectedCommit ? detailCache[selectedCommit.hash] ?? null : null;
 
   useEffect(() => {
+    const seq = ++detailSeqRef.current;
     if (!selectedHash) {
       setDetailLoading(false);
       setDetailError(null);
@@ -253,7 +288,6 @@ export function GitCommitHistoryDialog({
       setDetailError(null);
       return;
     }
-    const seq = ++detailSeqRef.current;
     setDetailLoading(true);
     setDetailError(null);
     void bridge
@@ -282,64 +316,49 @@ export function GitCommitHistoryDialog({
     () => resolveResetPlan(commits, selectedHash),
     [commits, selectedHash],
   );
-  const headResetPlan = useMemo(
-    () => (commits[0] ? resolveResetPlan(commits, commits[0].hash) : null),
-    [commits],
-  );
   const revertCheck = useMemo(
     () => (selectedCommit ? canRevertCommit(selectedCommit) : null),
     [selectedCommit],
   );
+  const impact = selectedDetail?.resetImpact;
+  const resetImpact = impact?.head === log?.head && impact?.target === resetPlan.targetHash
+    ? impact
+    : undefined;
+  const pushedAffectedCount = resetImpact?.pushedCount ?? 0;
 
   const needsConfirm =
     actionTab === "reset" &&
     resetPlan.canReset &&
-    requiresConfirmation(resetMode, resetPlan.pushedAffectedCount);
+    resetImpact !== undefined &&
+    requiresConfirmation(resetMode, pushedAffectedCount);
 
   const operationBlocked = Boolean(log?.operationInProgress);
   const canExecute =
     !busy &&
+    !loading &&
+    !logError &&
     !operationBlocked &&
     Boolean(log?.head) &&
     selectedCommit !== null &&
     (actionTab === "reset"
-      ? resetPlan.canReset && resetPlan.targetHash !== null && (!needsConfirm || confirmed)
+      ? resetPlan.canReset && resetImpact !== undefined && (!needsConfirm || confirmed)
       : revertCheck?.ok === true);
 
-  const formatBranchLabel = (branch: string, detached: boolean) =>
-    detached
-      ? branch.includes("detached")
-        ? branch
-        : `detached@${branch}`
-      : branch;
-  const branchLabel = log
-    ? formatBranchLabel(log.branch, log.detached)
-    : formatBranchLabel(repo.branch, repo.detached);
-  const unpushedCount = log ? log.unpushedCommits : repo.unpushedCommits;
+  const currentBranch = log ? log.branch : repo.branch;
+  const isDetached = log ? log.detached : repo.detached;
+  const branchLabel = isDetached
+    ? currentBranch.includes("detached")
+      ? currentBranch
+      : `detached@${currentBranch}`
+    : currentBranch;
 
-  const triggerDeckPulse = () => {
-    setDeckPulse(false);
-    requestAnimationFrame(() => {
-      setDeckPulse(true);
-      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
-      pulseTimerRef.current = setTimeout(() => setDeckPulse(false), 760);
-    });
-    deckRef.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  };
-
-  const handleQuickUndoLatest = () => {
-    const head = commits[0];
-    if (!head) return;
-    if (searchQuery.trim()) setSearchQuery("");
-    setSelectedHash(head.hash);
-    setActionTab("reset");
-    triggerDeckPulse();
-    requestAnimationFrame(() => {
-      listRef.current?.querySelector<HTMLElement>(`[data-hash="${head.hash}"]`)?.scrollIntoView({
-        block: "nearest",
-      });
-    });
-  };
+  const selectedDistinctRefs = useMemo(
+    () =>
+      selectedCommit
+        ? filterDistinctRefs(selectedCommit.refs, currentBranch, isDetached)
+        : [],
+    [selectedCommit, currentBranch, isDetached],
+  );
 
   const handleCopyHash = async (hash: string) => {
     try {
@@ -431,20 +450,20 @@ export function GitCommitHistoryDialog({
       mode: "mixed",
       title: msg("保留到工作区"),
       flag: "--mixed",
-      desc: msg("修改留在工作区"),
+      desc: msg("改动转为未暂存，便于继续修改"),
       badge: msg("默认"),
     },
     {
       mode: "soft",
       title: msg("保留在暂存区"),
       flag: "--soft",
-      desc: msg("修改保持已暂存"),
+      desc: msg("改动保持已暂存，可直接重新提交"),
     },
     {
       mode: "hard",
       title: msg("彻底丢弃"),
       flag: "--hard",
-      desc: msg("清空代码改动"),
+      desc: msg("移除所选提交及所有本地改动"),
       badge: msg("危险"),
       danger: true,
     },
@@ -460,7 +479,7 @@ export function GitCommitHistoryDialog({
           : msg("回退到此提交");
 
   const confirmText =
-    resetMode === "hard" && resetPlan.pushedAffectedCount > 0
+    resetMode === "hard" && pushedAffectedCount > 0
       ? msg("我已了解将永久丢弃代码改动并改写已推送历史")
       : resetMode === "hard"
         ? msg("我已了解将永久丢弃代码改动")
@@ -477,12 +496,50 @@ export function GitCommitHistoryDialog({
     : "";
 
   const isHardSelected = actionTab === "reset" && resetMode === "hard";
+  const canLoadMoreInScope =
+    Boolean(log?.hasMore) &&
+    (filterScope === "all" || unpushedCount > loadedUnpushedCount);
+
+  const actionSummaryText =
+    actionTab === "reset"
+      ? resetPlan.canReset && resetPlan.targetShortHash
+        ? resetImpact
+          ? msg("回退至 {hash}，当前分支将移除 {count} 个提交", {
+              hash: resetPlan.targetShortHash,
+              count: resetImpact.count,
+            })
+          : detailLoading
+            ? msg("正在读取提交详情…")
+            : msg("无法核对回退范围，请刷新提交历史")
+        : msg("首次提交无法通过回退撤销，请直接修改文件后提交")
+      : revertCheck?.ok
+        ? msg("保留现有历史，新增一条抵消 {hash} 改动的提交", {
+            hash: selectedCommit?.shortHash ?? "",
+          })
+        : revertCheck?.reason === "root"
+          ? msg("首次提交不支持反向提交")
+          : msg("合并提交暂不支持反向提交，请使用回退或在终端处理");
+
+  const actionSummaryHash =
+    actionTab === "reset"
+      ? resetPlan.canReset
+        ? resetPlan.targetShortHash
+        : null
+      : revertCheck?.ok
+        ? selectedCommit?.shortHash ?? null
+        : null;
 
   return (
     <GitModal
       title={`${repo.name} · ${msg("提交历史与回退")}`}
-      icon={<IconGitCommit size={17} className="text-muted" />}
-      width={880}
+      titleExtra={
+        <span className="git-history-branch-tag font-mono" title={branchLabel}>
+          <IconGitBranch size={11} className="shrink-0 text-subtle" />
+          <span className="max-w-[180px] truncate">{branchLabel}</span>
+        </span>
+      }
+      icon={<IconGitCommit size={16} className="shrink-0 text-muted" />}
+      width={900}
       className="git-history-modal"
       bodyClassName="git-history-modal-body"
       headerExtra={
@@ -500,68 +557,75 @@ export function GitCommitHistoryDialog({
       busy={busy}
       onClose={onClose}
     >
-      {/* Top context strip */}
+      {/* Compact filter bar */}
       <div className="git-history-bar">
-        <div className="flex min-w-0 flex-wrap items-center gap-2">
-          <span className="git-history-pill git-history-pill-branch font-mono" title={branchLabel}>
-            <IconGitBranch size={11} className="shrink-0 text-subtle" />
-            <span className="max-w-[200px] truncate">{branchLabel}</span>
-          </span>
-          {unpushedCount > 0 ? (
-            <span className="git-history-pill git-history-pill-ok tabular-nums">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" aria-hidden="true" />
-              <span>{msg("{count} 次未推送提交", { count: unpushedCount })}</span>
-            </span>
-          ) : (
-            <span className="git-history-pill git-history-pill-muted">
-              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle" aria-hidden="true" />
-              <span>{msg("暂无未推送提交")}</span>
-            </span>
+        <div className="git-history-search">
+          <IconSearch size={12.5} className="shrink-0 text-subtle" />
+          <input
+            type="text"
+            data-escape-clears="true"
+            value={searchQuery}
+            onChange={(event) => setSearchQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
+              if (event.key === "Escape" && searchQuery) {
+                event.preventDefault();
+                event.stopPropagation();
+                setSearchQuery("");
+              }
+            }}
+            placeholder={msg("筛选提交信息、哈希或作者…")}
+            aria-label={msg("筛选提交信息、哈希或作者…")}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => setSearchQuery("")}
+              aria-label={msg("清除搜索")}
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-subtle transition-colors hover:text-ink"
+            >
+              <IconX size={11} />
+            </button>
           )}
         </div>
 
-        <div className="flex min-w-0 items-center gap-2">
-          <div className="git-history-search">
-            <IconSearch size={12} className="shrink-0 text-subtle" />
-            <input
-              type="text"
-              data-escape-clears="true"
-              value={searchQuery}
-              onChange={(event) => setSearchQuery(event.target.value)}
-              onKeyDown={(event) => {
-                if (isImeComposing(event)) return;
-                if (event.key === "Escape" && searchQuery) {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  setSearchQuery("");
-                }
-              }}
-              placeholder={msg("筛选提交信息、哈希或作者…")}
-              aria-label={msg("筛选提交信息、哈希或作者…")}
-            />
-            {searchQuery && (
+        <div className="flex shrink-0 items-center gap-2">
+          {unpushedCount > 0 ? (
+            <div
+              role="group"
+              aria-label={msg("提交范围筛选")}
+              className="seg-track git-history-scope-seg"
+            >
               <button
                 type="button"
-                onClick={() => setSearchQuery("")}
-                aria-label={msg("清除搜索")}
-                className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-subtle transition-colors hover:text-ink"
+                aria-pressed={filterScope === "all"}
+                onClick={() => setFilterScope("all")}
+                className={`git-history-scope-btn ${
+                  filterScope === "all" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+                }`}
               >
-                <IconX size={11} />
+                {msg("全部")}
               </button>
-            )}
-          </div>
-
-          {headResetPlan?.canReset && (
-            <button
-              type="button"
-              disabled={busy || operationBlocked}
-              data-active={selectedCommit?.isHead && actionTab === "reset" ? "true" : undefined}
-              onClick={handleQuickUndoLatest}
-              className="git-history-quick-btn"
-            >
-              <IconRotateCcw size={12} />
-              <span>{msg("撤销最近一次")}</span>
-            </button>
+              <button
+                type="button"
+                aria-pressed={filterScope === "unpushed"}
+                onClick={() => setFilterScope("unpushed")}
+                className={`git-history-scope-btn ${
+                  filterScope === "unpushed"
+                    ? "seg-thumb text-ink-strong"
+                    : "text-muted hover:text-ink"
+                }`}
+              >
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" aria-hidden="true" />
+                <span>{msg("未推送")}</span>
+                <span className="git-history-scope-count tabular-nums">{unpushedCount}</span>
+              </button>
+            </div>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 text-[11.5px] text-subtle">
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-subtle/60" aria-hidden="true" />
+              <span>{msg("已与远端同步")}</span>
+            </span>
           )}
         </div>
       </div>
@@ -584,7 +648,7 @@ export function GitCommitHistoryDialog({
               <span>{msg("正在读取提交历史…")}</span>
             </div>
           ) : logError ? (
-            <div className="m-3 flex flex-col gap-2">
+            <div className="m-2 flex flex-col gap-2">
               <div className="git-note git-note-error">
                 <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
                 <span className="min-w-0 flex-1">{logError}</span>
@@ -603,18 +667,29 @@ export function GitCommitHistoryDialog({
               <span>
                 {searchQuery.trim()
                   ? msg("没有匹配的提交记录")
-                  : msg("当前分支还没有提交记录")}
+                  : filterScope === "unpushed"
+                    ? msg("已加载记录中没有未推送提交")
+                    : msg("当前分支还没有提交记录")}
               </span>
+              {canLoadMoreInScope && (
+                <button
+                  type="button"
+                  disabled={loading || loadingMore || busy}
+                  onClick={() => void loadMore()}
+                  className="git-btn git-btn-ghost mt-1 !h-7 !px-2.5 !text-[11.5px]"
+                >
+                  {loadingMore && <span className="spinner !h-3 !w-3" aria-hidden="true" />}
+                  <span>{msg("加载更多提交")}</span>
+                </button>
+              )}
             </div>
           ) : (
-            <>
+            <div className="git-history-list-inner">
               {visibleCommits.map((commit, index) => {
                 const isSelected = commit.hash === selectedHash;
                 const isFirst = index === 0;
                 const isLast = index === visibleCommits.length - 1;
-                const prev = index > 0 ? visibleCommits[index - 1] : null;
-                const showPushedDivider = prev !== null && !prev.pushed && commit.pushed;
-                const badges = buildCommitBadges(commit);
+                const badges = buildCommitBadges(commit, currentBranch, isDetached);
                 const dotClass = commit.isHead
                   ? "git-tl-dot git-tl-dot-head"
                   : !commit.pushed
@@ -622,89 +697,74 @@ export function GitCommitHistoryDialog({
                     : "git-tl-dot git-tl-dot-pushed";
 
                 return (
-                  <div key={commit.hash} className="flex flex-col">
-                    {showPushedDivider && (
-                      <div className="git-history-divider" aria-hidden="true">
-                        <span className="git-history-divider-rail" />
-                        <span className="git-history-divider-line" />
-                        <span className="git-history-divider-label">{msg("以下已推送至远端")}</span>
-                        <span className="git-history-divider-line" />
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={isSelected}
-                      data-selected={isSelected}
-                      data-hash={commit.hash}
-                      onClick={() => setSelectedHash(commit.hash)}
-                      className="git-history-row"
-                    >
-                      <span className="git-tl-rail" aria-hidden="true">
-                        {!isFirst && (
-                          <span
-                            className={`git-tl-line-top ${
-                              !commit.pushed || (prev && !prev.pushed && !showPushedDivider)
-                                ? "git-tl-line-unpushed"
-                                : ""
-                            }`}
-                          />
-                        )}
-                        {(!isLast || (log?.hasMore && !searchQuery.trim())) && (
-                          <span
-                            className={`git-tl-line-bottom ${
-                              !commit.pushed ? "git-tl-line-unpushed" : ""
-                            }`}
-                          />
-                        )}
-                        <span className={dotClass} />
-                      </span>
+                  <button
+                    key={commit.hash}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-selected={isSelected}
+                    data-unpushed={!commit.pushed ? "true" : undefined}
+                    data-hash={commit.hash}
+                    onClick={() => setSelectedHash(commit.hash)}
+                    className="git-history-row"
+                  >
+                    <span className="git-tl-rail" aria-hidden="true">
+                      {!isFirst && <span className="git-tl-line-top" />}
+                      {(!isLast || canLoadMoreInScope) && <span className="git-tl-line-bottom" />}
+                      <span className={dotClass} />
+                    </span>
 
-                      <span className="flex min-w-0 flex-1 flex-col gap-1 py-2.5 pl-1">
-                        <span className="flex items-baseline justify-between gap-2">
-                          <span
-                            className={`min-w-0 flex-1 truncate text-[12.5px] font-medium leading-snug ${
-                              isSelected ? "text-ink-strong" : "text-ink"
-                            }`}
-                          >
-                            {commit.subject}
-                          </span>
-                          <span className="shrink-0 text-[11px] tabular-nums text-subtle">
-                            {relativeTime(commit.authoredAtMs, undefined, uiLanguage)}
-                          </span>
+                    <span className="flex min-w-0 flex-1 flex-col gap-1 py-2.5 pl-1">
+                      <span className="flex items-baseline justify-between gap-2">
+                        <span
+                          className={`min-w-0 flex-1 truncate text-[12.5px] leading-snug ${
+                            isSelected
+                              ? "font-semibold text-ink-strong"
+                              : !commit.pushed
+                                ? "font-medium text-ink-strong"
+                                : "font-medium text-ink"
+                          }`}
+                        >
+                          {commit.subject}
                         </span>
-
-                        <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
-                            {commit.shortHash}
-                          </span>
-                          <span className="min-w-0 truncate text-[11px] text-subtle">
-                            {commit.authorName}
-                          </span>
-                          {badges.length > 0 && (
-                            <span className="ml-auto flex shrink-0 items-center gap-1">
-                              {badges.map((badge) => (
-                                <span
-                                  key={badge.key}
-                                  title={badge.label}
-                                  className={`git-history-badge ${badgeToneClass(badge.tone)}`}
-                                >
-                                  {badge.label}
-                                </span>
-                              ))}
-                            </span>
-                          )}
+                        <span className="shrink-0 text-[10.5px] tabular-nums text-subtle">
+                          {relativeTime(commit.authoredAtMs, undefined, uiLanguage)}
                         </span>
                       </span>
-                    </button>
-                  </div>
+
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                          {commit.shortHash}
+                        </span>
+                        <span className="text-[10px] text-subtle/60" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="min-w-0 truncate text-[11px] text-subtle">
+                          {commit.authorName}
+                        </span>
+                        {badges.length > 0 && (
+                          <span className="ml-auto flex shrink-0 items-center gap-1">
+                            {badges.map((badge) => (
+                              <span
+                                key={badge.key}
+                                title={badge.label}
+                                className={`git-history-badge ${badgeToneClass(badge.tone)}`}
+                              >
+                                {badge.label}
+                              </span>
+                            ))}
+                          </span>
+                        )}
+                      </span>
+                    </span>
+                  </button>
                 );
               })}
 
-              {log?.hasMore && !searchQuery.trim() && (
+              {canLoadMoreInScope && (
                 <button
                   type="button"
-                  disabled={loadingMore}
+                  disabled={loading || loadingMore || busy}
                   onClick={() => void loadMore()}
                   className="git-history-load-more"
                 >
@@ -712,7 +772,7 @@ export function GitCommitHistoryDialog({
                   <span>{msg("加载更多提交")}</span>
                 </button>
               )}
-            </>
+            </div>
           )}
         </div>
 
@@ -728,24 +788,19 @@ export function GitCommitHistoryDialog({
                     : msg("当前分支还没有提交记录")}
               </div>
             ) : (
-              <div className="flex flex-col gap-3.5">
+              <div className="flex flex-col gap-4">
+                {/* Clean commit header with single-line editorial metadata */}
                 <div className="flex flex-col gap-2">
-                  <h3 className="m-0 break-words text-[15px] font-semibold leading-snug text-ink-strong">
+                  <h3 className="m-0 break-words text-[15.5px] font-semibold leading-snug tracking-[-0.01em] text-ink-strong">
                     {selectedCommit.subject}
                   </h3>
 
-                  {selectedCommit.body.trim() && (
-                    <p className="m-0 whitespace-pre-wrap break-words rounded-[9px] bg-surface px-3 py-2 text-[12.5px] leading-relaxed text-ink shadow-[inset_0_0_0_1px_var(--line)]">
-                      {selectedCommit.body.trim()}
-                    </p>
-                  )}
-
-                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                  <div className="git-history-meta-line">
                     <button
                       type="button"
                       onClick={() => void handleCopyHash(selectedCommit.hash)}
                       title={msg("复制完整哈希 {hash}", { hash: selectedCommit.hash })}
-                      className="git-history-meta-chip font-mono tabular-nums"
+                      className="git-history-hash-btn font-mono tabular-nums"
                     >
                       {copiedHash ? (
                         <IconCheck size={11} className="text-ok" />
@@ -757,56 +812,77 @@ export function GitCommitHistoryDialog({
                       </span>
                     </button>
 
-                    <span className="git-history-meta-chip text-ink">
+                    <span className="git-history-meta-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="truncate font-medium text-ink">
                       {selectedCommit.authorName}
                     </span>
 
-                    <span className="git-history-meta-chip tabular-nums">{detailTimestamp}</span>
+                    <span className="git-history-meta-sep" aria-hidden="true">
+                      ·
+                    </span>
+                    <span className="shrink-0 tabular-nums text-muted">{detailTimestamp}</span>
 
+                    <span className="git-history-meta-sep" aria-hidden="true">
+                      ·
+                    </span>
                     <span
-                      className={`git-history-meta-chip ${
-                        selectedCommit.pushed
-                          ? "!text-muted"
-                          : "!bg-ok-soft !text-ok !shadow-none"
+                      className={`inline-flex shrink-0 items-center gap-1.5 font-medium ${
+                        selectedCommit.pushed ? "text-subtle" : "text-ok"
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          selectedCommit.pushed ? "bg-subtle" : "bg-ok"
+                          selectedCommit.pushed
+                            ? "border border-subtle bg-transparent"
+                            : "bg-ok"
                         }`}
                         aria-hidden="true"
                       />
-                      <span>
-                        {selectedCommit.pushed ? msg("已推送至远端") : msg("未推送至远端")}
-                      </span>
+                      <span>{selectedCommit.pushed ? msg("已推送") : msg("未推送")}</span>
                     </span>
 
-                    {selectedCommit.refs.map((ref) => (
-                      <span
-                        key={`detail-${ref.kind}:${ref.name}`}
-                        title={ref.name}
-                        className={`git-history-meta-chip font-mono ${
-                          ref.kind === "tag"
-                            ? "!bg-warn-soft !text-warn !shadow-none"
-                            : ref.kind === "local"
-                              ? "!text-ink"
-                              : "!text-muted"
-                        }`}
-                      >
-                        {ref.name}
-                      </span>
-                    ))}
+                    {selectedDistinctRefs.length > 0 && (
+                      <>
+                        <span className="git-history-meta-sep" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="inline-flex flex-wrap items-center gap-1">
+                          {selectedDistinctRefs.map((ref) => (
+                            <span
+                              key={`detail-${ref.kind}:${ref.name}`}
+                              title={ref.name}
+                              className={`git-history-badge ${badgeToneClass(ref.kind)}`}
+                            >
+                              {ref.name}
+                            </span>
+                          ))}
+                        </span>
+                      </>
+                    )}
                   </div>
+
+                  {selectedCommit.body.trim() && (
+                    <p className="git-history-body-card m-0 whitespace-pre-wrap break-words">
+                      {selectedCommit.body.trim()}
+                    </p>
+                  )}
                 </div>
 
-                {/* Changed files section */}
-                <div className="flex flex-col gap-1.5">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[12px] font-medium text-muted">
-                      {selectedDetail
-                        ? msg("改动文件 ({count})", { count: selectedDetail.files.length })
-                        : msg("改动文件")}
-                    </span>
+                {/* Elevated changed-files card with embedded header */}
+                <div className="git-history-files-card">
+                  <div className="git-history-files-head">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[12px] font-medium text-ink">
+                        {msg("改动文件")}
+                      </span>
+                      {selectedDetail && (
+                        <span className="git-history-files-count tabular-nums">
+                          {selectedDetail.files.length}
+                        </span>
+                      )}
+                    </div>
                     {selectedDetail && (
                       <LineCounts
                         additions={selectedDetail.totalAdditions}
@@ -816,22 +892,24 @@ export function GitCommitHistoryDialog({
                   </div>
 
                   {detailLoading && !selectedDetail ? (
-                    <div className="git-history-files flex flex-col gap-2 p-3">
+                    <div className="flex flex-col gap-2.5 p-3.5">
                       <div className="git-history-skeleton h-4 w-3/4" />
                       <div className="git-history-skeleton h-4 w-2/3" />
                       <div className="git-history-skeleton h-4 w-1/2" />
                     </div>
                   ) : detailError ? (
-                    <div className="git-note git-note-error">
-                      <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
-                      <span>{detailError}</span>
+                    <div className="p-3">
+                      <div className="git-note git-note-error">
+                        <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
+                        <span>{detailError}</span>
+                      </div>
                     </div>
                   ) : !selectedDetail || selectedDetail.files.length === 0 ? (
-                    <div className="git-history-files px-3 py-4 text-center text-ui-xs text-subtle">
+                    <div className="px-3.5 py-6 text-center text-ui-xs text-subtle">
                       {detailLoading ? msg("正在读取提交详情…") : msg("该提交没有文件改动")}
                     </div>
                   ) : (
-                    <div className="git-history-files">
+                    <div className="git-history-files-list">
                       {selectedDetail.files.map((file) => {
                         const fmt = formatDisplayPath(file.path);
                         const oldFmt = file.oldPath ? formatDisplayPath(file.oldPath) : null;
@@ -869,7 +947,7 @@ export function GitCommitHistoryDialog({
                         );
                       })}
                       {selectedDetail.truncated && (
-                        <div className="border-t border-line px-3 py-1.5 text-center text-[11px] text-subtle">
+                        <div className="border-t border-line px-3.5 py-2 text-center text-[11px] text-subtle">
                           {msg("文件过多，仅显示前 {count} 个", {
                             count: selectedDetail.files.length,
                           })}
@@ -882,9 +960,9 @@ export function GitCommitHistoryDialog({
             )}
           </div>
 
-          {/* Docked action deck */}
+          {/* Elevated docked action deck */}
           {selectedCommit && (
-            <div ref={deckRef} data-pulse={deckPulse ? "true" : undefined} className="git-history-deck">
+            <div className="git-history-deck">
               <div className="flex flex-col gap-1.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div
@@ -899,7 +977,9 @@ export function GitCommitHistoryDialog({
                       disabled={busy}
                       onClick={() => setActionTab("reset")}
                       className={`inline-flex h-full items-center rounded-[6px] px-2.5 text-[12px] font-medium transition-colors ${
-                        actionTab === "reset" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+                        actionTab === "reset"
+                          ? "seg-thumb text-ink-strong"
+                          : "text-muted hover:text-ink"
                       }`}
                     >
                       {resetPlan.isHeadSelection ? msg("撤销本次提交") : msg("回退到此提交")}
@@ -911,50 +991,37 @@ export function GitCommitHistoryDialog({
                       disabled={busy}
                       onClick={() => setActionTab("revert")}
                       className={`inline-flex h-full items-center rounded-[6px] px-2.5 text-[12px] font-medium transition-colors ${
-                        actionTab === "revert" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+                        actionTab === "revert"
+                          ? "seg-thumb text-ink-strong"
+                          : "text-muted hover:text-ink"
                       }`}
                     >
                       {msg("反向提交 (Revert)")}
                     </button>
                   </div>
 
-                  {actionTab === "reset" && resetPlan.canReset && (
+                  {actionTab === "reset" && resetImpact && (
                     <span
-                      className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-medium tabular-nums ${
+                      className={`git-history-impact-tag tabular-nums ${
                         resetMode === "hard"
-                          ? "bg-danger-soft text-danger"
-                          : resetPlan.pushedAffectedCount > 0
-                            ? "bg-warn-soft text-warn"
-                            : "bg-hover text-muted"
+                          ? "git-history-impact-danger"
+                          : pushedAffectedCount > 0
+                            ? "git-history-impact-warn"
+                            : "git-history-impact-neutral"
                       }`}
                     >
-                      {msg("影响 {count} 个提交", { count: resetPlan.affectedCommits.length })}
+                      {msg("影响 {count} 个提交", { count: resetImpact.count })}
                     </span>
                   )}
                   {actionTab === "revert" && revertCheck?.ok && (
-                    <span className="shrink-0 rounded-full bg-ok-soft px-2 py-0.5 text-[11px] font-medium text-ok">
+                    <span className="git-history-impact-tag git-history-impact-ok">
                       {msg("安全操作，不会改写历史")}
                     </span>
                   )}
                 </div>
 
-                <p className="m-0 text-[12px] leading-snug text-muted">
-                  {actionTab === "reset"
-                    ? resetPlan.canReset && resetPlan.targetShortHash
-                      ? resetPlan.isHeadSelection
-                        ? msg("撤销最近 1 次提交，回到 {hash}", { hash: resetPlan.targetShortHash })
-                        : msg("回退至 {hash}，撤销其后的 {count} 个提交", {
-                            hash: resetPlan.targetShortHash,
-                            count: resetPlan.affectedCommits.length,
-                          })
-                      : msg("首次提交无法通过回退撤销，请直接修改文件后提交")
-                    : revertCheck?.ok
-                      ? msg("保留现有历史，新增一条抵消 {hash} 改动的提交", {
-                          hash: selectedCommit.shortHash,
-                        })
-                      : revertCheck?.reason === "root"
-                        ? msg("首次提交不支持反向提交")
-                        : msg("合并提交暂不支持反向提交，请使用回退或在终端处理")}
+                <p className="m-0 text-[12px] leading-relaxed text-muted">
+                  <Fragment>{renderWithHighlightedHash(actionSummaryText, actionSummaryHash)}</Fragment>
                 </p>
               </div>
 
@@ -974,9 +1041,15 @@ export function GitCommitHistoryDialog({
                         onClick={() => setResetMode(item.mode)}
                         className="git-mode-card"
                       >
-                        <span className="flex w-full items-center justify-between gap-1">
+                        <span className="flex w-full items-center gap-1.5">
                           <span
-                            className={`truncate text-[12px] font-semibold ${
+                            className="git-mode-radio"
+                            data-active={active ? "true" : undefined}
+                            data-danger={item.danger ? "true" : undefined}
+                            aria-hidden="true"
+                          />
+                          <span
+                            className={`min-w-0 flex-1 truncate text-[12px] font-semibold ${
                               active && item.danger
                                 ? "text-danger"
                                 : active
@@ -988,7 +1061,7 @@ export function GitCommitHistoryDialog({
                           </span>
                           {item.badge && (
                             <span
-                              className={`shrink-0 rounded-[4px] px-1 py-px text-[9.5px] font-semibold ${
+                              className={`shrink-0 rounded-[4px] px-1.5 py-px text-[9.5px] font-semibold ${
                                 item.danger
                                   ? "bg-danger-soft text-danger"
                                   : "bg-hover text-muted"
@@ -998,8 +1071,12 @@ export function GitCommitHistoryDialog({
                             </span>
                           )}
                         </span>
-                        <span className="font-mono text-[10.5px] text-muted">{item.flag}</span>
-                        <span className="text-[11px] leading-tight text-subtle">{item.desc}</span>
+                        <span className="font-mono text-[10.5px] text-muted">
+                          {item.flag}
+                        </span>
+                        <span className="text-[11px] leading-snug text-subtle">
+                          {item.desc}
+                        </span>
                       </button>
                     );
                   })}
@@ -1014,25 +1091,28 @@ export function GitCommitHistoryDialog({
                 </div>
               )}
 
-              {!operationBlocked && actionTab === "reset" && resetPlan.canReset && resetPlan.pushedAffectedCount > 0 && (
-                <div className="git-note git-note-warn">
-                  <IconAlertTriangle size={13} className="mt-px shrink-0" />
-                  <span className="min-w-0 flex-1">
-                    {msg("将改写包含 {count} 个已推送提交的历史，之后需要强制推送", {
-                      count: resetPlan.pushedAffectedCount,
-                    })}
-                    {revertCheck?.ok && (
-                      <button
-                        type="button"
-                        onClick={() => setActionTab("revert")}
-                        className="ml-1.5 border-none bg-transparent p-0 text-[12px] font-semibold text-warn underline underline-offset-2 hover:opacity-80"
-                      >
-                        {msg("改用反向提交")}
-                      </button>
-                    )}
-                  </span>
-                </div>
-              )}
+              {!operationBlocked &&
+                actionTab === "reset" &&
+                resetPlan.canReset &&
+                pushedAffectedCount > 0 && (
+                  <div className="git-note git-note-warn">
+                    <IconAlertTriangle size={13} className="mt-px shrink-0" />
+                    <span className="min-w-0 flex-1">
+                      {msg("将改写包含 {count} 个已推送提交的历史，之后需要强制推送", {
+                        count: pushedAffectedCount,
+                      })}
+                      {revertCheck?.ok && (
+                        <button
+                          type="button"
+                          onClick={() => setActionTab("revert")}
+                          className="ml-1.5 border-none bg-transparent p-0 text-[12px] font-semibold text-warn underline underline-offset-2 hover:opacity-80"
+                        >
+                          {msg("改用反向提交")}
+                        </button>
+                      )}
+                    </span>
+                  </div>
+                )}
 
               {!operationBlocked &&
                 actionTab === "reset" &&
@@ -1048,7 +1128,9 @@ export function GitCommitHistoryDialog({
               {!operationBlocked && aiBusy && (
                 <div className="git-note git-note-warn">
                   <IconAlertTriangle size={13} className="mt-px shrink-0" />
-                  <span>{msg("当前工作区有 AI 会话正在运行，回退或反向提交可能影响进行中的任务")}</span>
+                  <span>
+                    {msg("当前工作区有 AI 会话正在运行，回退或反向提交可能影响进行中的任务")}
+                  </span>
                 </div>
               )}
 
@@ -1076,7 +1158,7 @@ export function GitCommitHistoryDialog({
                     <input
                       type="checkbox"
                       checked={confirmed}
-                      disabled={busy || operationBlocked}
+                      disabled={busy || loading || operationBlocked}
                       onChange={(event) => setConfirmed(event.target.checked)}
                     />
                     <span className="min-w-0">{confirmText}</span>
@@ -1096,7 +1178,9 @@ export function GitCommitHistoryDialog({
                   </button>
                   <button
                     type="button"
-                    className={`git-btn ${isHardSelected ? "git-btn-danger" : "git-btn-primary"}`}
+                    className={`git-btn git-history-submit-btn ${
+                      isHardSelected ? "git-btn-danger" : "git-btn-primary"
+                    }`}
                     disabled={!canExecute}
                     aria-busy={busy}
                     onClick={() => void handleExecute()}

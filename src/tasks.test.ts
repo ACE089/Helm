@@ -2,7 +2,16 @@ import { beforeAll, afterAll, beforeEach, expect, it, vi } from "vitest";
 import { createMockBridge } from "./bridge/mock";
 import type { Bridge, SessionEvent, SessionEventPayload } from "./bridge/types";
 import { useApp, type TabState } from "./app-store";
-import { formatTaskSummary, groupOf, readTasks, sanitizeTruncatedMarkdown, sortTasks, TASK_STORAGE, taskKey } from "./tasks";
+import {
+  formatTaskSummary,
+  groupOf,
+  readTasks,
+  sanitizeTruncatedMarkdown,
+  sortTasks,
+  summaryHeadline,
+  TASK_STORAGE,
+  taskKey,
+} from "./tasks";
 import { taskNotifications } from "./task-notifications";
 import { createChatState } from "./chat/reducer";
 
@@ -306,6 +315,9 @@ it("preserves Markdown links when summarizing and closes Task Center when jumpin
   expect(formatTaskSummary("第一行内容很长很长很长很长很长\n第二行 [a](file:///b)", 22)).toBe("第一行内容很长很长很长很长很长…");
   expect(sanitizeTruncatedMarkdown("文本 [snapshot](file:///Users/demo/H")).toBe("文本 snapshot…");
   expect(sanitizeTruncatedMarkdown("```ts\nconst x = 1;")).toBe("```ts\nconst x = 1;\n```");
+  expect(sanitizeTruncatedMarkdown("分析完成\n\n<details>\n<sum…")).toBe("分析完成…");
+  expect(sanitizeTruncatedMarkdown("分析完成\n\n<det…")).toBe("分析完成…");
+  expect(summaryHeadline("---\n<details>\n<summary>相关代码位置</summary>\n- a")).toBe("相关代码位置");
 
   expect(state().tasksOpen).toBe(true);
   expect(state().activeTabId).toBe("a");

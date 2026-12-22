@@ -33,6 +33,7 @@ import {
   textRangeInElement,
 } from "./file-navigation";
 import { takeFile } from "./file-preload";
+import { isExternalFilePath, stripExternalFilePrefix } from "./file-path-resolver";
 import { matchShortcut } from "./shortcuts";
 import {
   highlightCodeLines,
@@ -1064,6 +1065,7 @@ export interface FileViewerPanelProps {
   onToggleWrap: () => void;
   onToggleMarkdownPreview: (preview: boolean) => void;
   onCopyPath: () => void;
+  onRevealInFinder?: () => void;
   onSelectLine?: (line: number) => void;
   onJumpToLine?: (line: number) => void;
   onRetry?: () => void;
@@ -1087,6 +1089,7 @@ export function FileViewerPanel({
   onToggleWrap,
   onToggleMarkdownPreview,
   onCopyPath,
+  onRevealInFinder,
   onSelectLine,
   onJumpToLine,
   onRetry,
@@ -1101,7 +1104,9 @@ export function FileViewerPanel({
   const [findQuery, setFindQuery] = useState("");
   const [findIndex, setFindIndex] = useState(0);
   const deferredFindQuery = useDeferredValue(findQuery);
-  const displayPath = fileContent?.path ?? selectedPath ?? "";
+  const rawDisplayPath = fileContent?.path ?? selectedPath ?? "";
+  const isExternal = isExternalFilePath(rawDisplayPath);
+  const displayPath = isExternal ? stripExternalFilePrefix(rawDisplayPath) : rawDisplayPath;
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
   const isMarkdown = fileContent ? isMarkdownFile(fileContent) : false;
   const hasRasterImage = Boolean(
@@ -1452,6 +1457,15 @@ export function FileViewerPanel({
             </button>
           )}
 
+          {isExternal && (
+            <span
+              title={msg("工作区外文件（只读预览）")}
+              className="shrink-0 rounded-[5px] bg-hover px-1.5 py-px text-[10.5px] font-medium text-muted"
+            >
+              {msg("外部")}
+            </span>
+          )}
+
           <div
             className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden font-mono text-ui-sm"
             title={displayPath}
@@ -1459,6 +1473,7 @@ export function FileViewerPanel({
             {breadcrumbs.dirs.length > 0 && (
               <>
                 <span className="min-w-0 truncate text-muted">
+                  {displayPath.startsWith("/") ? "/" : ""}
                   {breadcrumbs.dirs.join(" / ")}
                 </span>
                 <span className="shrink-0 text-subtle">/</span>
@@ -1469,6 +1484,7 @@ export function FileViewerPanel({
                 breadcrumbs.dirs.length > 0 ? "max-w-[70%] shrink-0" : "flex-1"
               }`}
             >
+              {breadcrumbs.dirs.length === 0 && displayPath.startsWith("/") ? "/" : ""}
               {breadcrumbs.fileName || displayPath}
             </span>
           </div>
@@ -1532,7 +1548,13 @@ export function FileViewerPanel({
           <button
             type="button"
             onClick={onCopyPath}
-            title={copiedPath ? msg("已复制路径") : msg("复制相对路径")}
+            title={
+              copiedPath
+                ? msg("已复制路径")
+                : isExternal
+                  ? msg("复制绝对路径")
+                  : msg("复制相对路径")
+            }
             aria-label={msg("复制路径")}
             className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
@@ -1542,6 +1564,18 @@ export function FileViewerPanel({
               <IconCopy size={13} />
             )}
           </button>
+
+          {isExternal && onRevealInFinder && (
+            <button
+              type="button"
+              onClick={onRevealInFinder}
+              title={msg("在 Finder 中打开")}
+              aria-label={msg("在 Finder 中打开")}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconFolderOpen size={13.5} />
+            </button>
+          )}
 
           {onOpenFullscreen && (
             <button
@@ -2414,12 +2448,16 @@ export function FilesPane({
       const targetCwd = activeCwdRef.current;
       if (!targetCwd || !relPath) return;
 
-      const normalized = relPath.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+      const rawNorm = relPath.replaceAll("\\", "/");
+      const normalized =
+        rawNorm.startsWith("jdk:/") || isExternalFilePath(rawNorm)
+          ? rawNorm
+          : rawNorm.replace(/^\.\/+/, "").replace(/^\/+/, "");
       if (!normalized) return;
-      const virtual = normalized.startsWith("jdk:/");
+      const virtual = normalized.startsWith("jdk:/") || isExternalFilePath(normalized);
       if (virtual && opts?.openFile === false) return;
 
-      const needsHidden = hasHiddenSegment(normalized);
+      const needsHidden = !virtual && hasHiddenSegment(normalized);
       const effectiveHidden = needsHidden ? true : showHiddenRef.current;
       if (needsHidden && !showHiddenRef.current) {
         showHiddenRef.current = true;
@@ -2525,8 +2563,9 @@ export function FilesPane({
   }, [refreshTree, runSearch, tab.cwd, trimmedSearch]);
 
   const handleCopyPath = useCallback(async () => {
-    const pathToCopy = fileContent?.path ?? selectedPath;
-    if (!pathToCopy) return;
+    const rawPath = fileContent?.path ?? selectedPath;
+    if (!rawPath) return;
+    const pathToCopy = stripExternalFilePrefix(rawPath);
     const ok = await writeClipboardText(pathToCopy);
     if (ok) {
       setCopiedPath(true);
@@ -2535,6 +2574,17 @@ export function FilesPane({
       showToast(msg("已复制 {path}", { path: pathToCopy }), "info");
     } else {
       showToast(msg("复制路径失败"), "error");
+    }
+  }, [fileContent?.path, selectedPath, showToast]);
+
+  const handleRevealCurrentFileInFinder = useCallback(async () => {
+    const targetCwd = activeCwdRef.current;
+    const targetPath = fileContent?.path ?? selectedPath;
+    if (!targetCwd || !targetPath || !bridge.revealInFinder) return;
+    try {
+      await bridge.revealInFinder(targetCwd, targetPath);
+    } catch (err) {
+      showToast(msg("无法在 Finder 中打开：{error}", { error: formatError(err) }), "error");
     }
   }, [fileContent?.path, selectedPath, showToast]);
 
@@ -2712,6 +2762,7 @@ export function FilesPane({
       onToggleWrap={() => setWrapLines((prev) => !prev)}
       onToggleMarkdownPreview={setMarkdownPreview}
       onCopyPath={() => void handleCopyPath()}
+      onRevealInFinder={bridge.revealInFinder ? () => void handleRevealCurrentFileInFinder() : undefined}
       onSelectLine={handleSelectLine}
       onJumpToLine={handleJumpToLine}
       onRetry={selectedPath ? () => void loadFile(selectedPath) : undefined}

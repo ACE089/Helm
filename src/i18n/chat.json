@@ -204,5 +204,6 @@
   "（无可见思考内容）": ["(No visible thinking)","（表示可能な思考内容なし）","(표시할 사고 내용 없음)"],
   "只能打开 http 或 https 链接": ["Only HTTP and HTTPS links can be opened","HTTP または HTTPS のリンクのみ開けます","HTTP 또는 HTTPS 링크만 열 수 있습니다"],
   "Claude 相关链接需在 ClaudeGuard 的隔离浏览器中打开": ["Open Claude-related links in the ClaudeGuard isolated browser","Claude に関するリンクは ClaudeGuard の分離ブラウザーで開いてください","Claude 관련 링크는 ClaudeGuard의 격리 브라우저에서 여세요"],
-  "无法打开链接": ["Could not open the link","リンクを開けません","링크를 열 수 없습니다"]
+  "无法打开链接": ["Could not open the link","リンクを開けません","링크를 열 수 없습니다"],
+  "详情": ["Details","詳細","세부 정보"]
 }

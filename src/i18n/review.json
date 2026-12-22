@@ -97,6 +97,7 @@
   "执行中": ["Running","実行中","실행 중"],
   "扫描仓库失败：{error}": ["Failed to scan repositories: {error}","リポジトリのスキャンに失敗しました: {error}","저장소 스캔 실패: {error}"],
   "折叠 {name}": ["Collapse {name}","{name} を折りたたむ","{name} 접기"],
+  "{name} · 拖动或按 ⌥↑ / ⌥↓ 调整仓库顺序": ["{name} · Drag or press ⌥↑ / ⌥↓ to reorder repositories","{name} · ドラッグまたは ⌥↑ / ⌥↓ でリポジトリを並べ替え","{name} · 드래그하거나 ⌥↑ / ⌥↓ 키로 저장소 순서 변경"],
   "收起 {count} 行未改动代码": ["Collapse {count} unchanged lines","変更のない {count} 行を折りたたむ","변경되지 않은 {count}줄 접기"],
   "折叠全部": ["Collapse all","すべて折りたたむ","모두 접기"],
   "拉取": ["Pull","プル","풀"],

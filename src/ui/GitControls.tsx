@@ -23,6 +23,7 @@ export function displayRef(full: string): string {
 
 export interface GitModalProps {
   title: string;
+  titleExtra?: ReactNode;
   icon?: ReactNode;
   width: number;
   className?: string;
@@ -38,6 +39,7 @@ export interface GitModalProps {
 
 export function GitModal({
   title,
+  titleExtra,
   icon,
   width,
   className,
@@ -132,7 +134,10 @@ export function GitModal({
       >
         <div className="git-modal-head">
           {icon}
-          <span className="git-modal-title min-w-0 flex-1 truncate">{title}</span>
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span className="git-modal-title min-w-0 truncate">{title}</span>
+            {titleExtra}
+          </div>
           {headerExtra}
           <button
             type="button"

@@ -3,6 +3,7 @@ import type { GitCommitItem } from "../bridge/types";
 import {
   canRevertCommit,
   filterCommits,
+  filterDistinctRefs,
   requiresConfirmation,
   resolveResetPlan,
 } from "./commit-history";
@@ -60,8 +61,6 @@ describe("resolveResetPlan", () => {
       isHeadSelection: true,
       targetHash: sampleHistory[1].hash,
       targetShortHash: "2222222",
-      affectedCommits: [sampleHistory[0]],
-      pushedAffectedCount: 0,
     });
   });
 
@@ -80,7 +79,6 @@ describe("resolveResetPlan", () => {
     expect(plan.canReset).toBe(true);
     expect(plan.targetHash).toBe("bbbbbbbccccccccccccccccccccccccccccccccc");
     expect(plan.targetShortHash).toBe("bbbbbbb");
-    expect(plan.pushedAffectedCount).toBe(1);
   });
 
   it("disables reset when HEAD is the root commit", () => {
@@ -92,33 +90,25 @@ describe("resolveResetPlan", () => {
       isHeadSelection: true,
       targetHash: null,
       targetShortHash: null,
-      affectedCommits: [rootOnly[0]],
-      pushedAffectedCount: 1,
     });
   });
 
-  it("targets the selected ancestor and counts pushed commits that will be undone", () => {
+  it("targets the selected ancestor", () => {
     const plan = resolveResetPlan(sampleHistory, sampleHistory[2].hash);
     expect(plan.canReset).toBe(true);
     expect(plan.isHeadSelection).toBe(false);
     expect(plan.targetHash).toBe(sampleHistory[2].hash);
     expect(plan.targetShortHash).toBe("1111111");
-    expect(plan.affectedCommits).toEqual([sampleHistory[0], sampleHistory[1]]);
-    expect(plan.pushedAffectedCount).toBe(1);
   });
 
   it("handles missing or null selection", () => {
     expect(resolveResetPlan(sampleHistory, null)).toMatchObject({
       canReset: false,
       reason: "missing",
-      affectedCommits: [],
-      pushedAffectedCount: 0,
     });
     expect(resolveResetPlan(sampleHistory, "missing-hash")).toMatchObject({
       canReset: false,
       reason: "missing",
-      affectedCommits: [],
-      pushedAffectedCount: 0,
     });
   });
 });
@@ -156,5 +146,45 @@ describe("filterCommits", () => {
     expect(filterCommits(sampleHistory, "V0.1.0")).toEqual([sampleHistory[2]]);
     expect(filterCommits(sampleHistory, "origin/feat/order")).toEqual([sampleHistory[1]]);
     expect(filterCommits(sampleHistory, "nonexistent")).toEqual([]);
+  });
+
+  it("filters by unpushed scope without losing query filtering", () => {
+    const interleaved: GitCommitItem[] = [
+      sampleHistory[0],
+      sampleHistory[1],
+      makeCommit({
+        hash: "4444444444444444444444444444444444444444",
+        shortHash: "4444444",
+        subject: "fix: second unpushed commit below a merged remote commit",
+        authorName: "Alex",
+        pushed: false,
+      }),
+      sampleHistory[2],
+    ];
+    expect(filterCommits(interleaved, "", "unpushed").map((c) => c.shortHash)).toEqual([
+      "3333333",
+      "4444444",
+    ]);
+    expect(filterCommits(interleaved, "second", "unpushed").map((c) => c.shortHash)).toEqual([
+      "4444444",
+    ]);
+    expect(filterCommits(interleaved, "", "all")).toHaveLength(4);
+  });
+});
+
+describe("filterDistinctRefs", () => {
+  it("omits only the active local branch ref while keeping remotes, tags, and other branches", () => {
+    const refs = [
+      { name: "feat/order", kind: "local" as const },
+      { name: "main", kind: "local" as const },
+      { name: "origin/feat/order", kind: "remote" as const },
+      { name: "v0.1.0", kind: "tag" as const },
+    ];
+    expect(filterDistinctRefs(refs, "feat/order", false)).toEqual([
+      { name: "main", kind: "local" },
+      { name: "origin/feat/order", kind: "remote" },
+      { name: "v0.1.0", kind: "tag" },
+    ]);
+    expect(filterDistinctRefs(refs, "feat/order", true)).toEqual(refs);
   });
 });

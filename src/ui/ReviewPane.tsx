@@ -90,6 +90,7 @@ import {
   LineCounts,
 } from "./ReviewVisuals";
 import { startColumnDrag } from "./column-drag";
+import { useRepoReorder } from "./use-repo-reorder";
 import {
   IconAlertCircle,
   IconAlertTriangle,
@@ -2492,7 +2493,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     tab.cwd,
   ]);
 
-  const repoEntries = useMemo(() => {
+  const filteredRepoEntries = useMemo(() => {
     return rawRepoGroups
       .map(({ repo, allFiles }) => {
         if (!normalizedQuery) {
@@ -2515,6 +2516,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         );
       });
   }, [rawRepoGroups, normalizedQuery]);
+  const repoReorder = useRepoReorder(tab.cwd, snapshot?.repos, filteredRepoEntries, listScrollRef);
+  const repoEntries = repoReorder.entries;
 
   const activeFlatEntries = useMemo<FlatReviewEntry[] | null>(() => {
     if (!isTreeDiffView) return null;
@@ -2670,7 +2673,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   // Escape clears row multi-selection before closing an open diff viewer.
   useEffect(() => {
-    if (rowSelection.selectedKeys.size === 0 || contextMenu || confirmDialog) return;
+    if (repoReorder.draggingPath || rowSelection.selectedKeys.size === 0 || contextMenu || confirmDialog) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (turnMenuOpen || checkpointsOpen || branchMenu || gitDialog) return;
       if (
@@ -2687,6 +2690,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [
+    repoReorder.draggingPath,
     rowSelection.selectedKeys.size,
     contextMenu,
     confirmDialog,
@@ -2698,7 +2702,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   // Allow Escape to close the diff viewer when focus is not inside a text input.
   useEffect(() => {
-    if (!selectedTarget) return;
+    if (!selectedTarget || repoReorder.draggingPath) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event) || event.defaultPrevented || event.key !== "Escape" || document.querySelector("dialog[open]")) return;
       if (
@@ -2723,6 +2727,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    repoReorder.draggingPath,
     selectedTarget,
     handleCloseDiff,
     turnMenuOpen,
@@ -3474,9 +3479,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const renderRepoHeader = (
     repo: RepoSummary,
     allFiles: UnifiedRepoFile[],
-    collapsible: boolean,
+    index: number,
     isCollapsed: boolean,
   ) => {
+    const collapsible = isMultiRepo;
     const isRepoBusy = busyRepo === repo.relPath;
     const isPullingRepo = busyAction?.repo === repo.relPath && busyAction.kind === "pull";
     const branchLabel = repo.detached
@@ -3518,19 +3524,24 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const branchDisabled = merging(repo) || isRepoBusy;
 
     return (
-      <div className="flex items-start justify-between gap-1.5 px-2.5 py-2">
+      <div data-repo-header="" className="flex items-start justify-between gap-1.5 px-2.5 py-2">
         <div className="min-w-0 flex-1">
           {collapsible ? (
             <button
               type="button"
-              onClick={() => {
+              data-repo-title={repo.relPath}
+              onMouseDown={(event) => repoReorder.onMouseDown(event, index)}
+              onKeyDown={(event) => repoReorder.onKeyDown(event, index)}
+              aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+              onClick={(event) => {
+                if (repoReorder.suppressClick(event)) return;
                 if (isCollapsed && allFiles.length > 0) setCommitTargetRepo(repo.relPath);
                 toggleRepoCollapse(repo.relPath);
               }}
               aria-expanded={!isCollapsed}
               aria-label={isCollapsed ? msg("展开 {name}", { name: repo.name }) : msg("折叠 {name}", { name: repo.name })}
-              title={repo.name}
-              className="-mx-1 flex w-[calc(100%+8px)] items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-hover"
+              title={msg("{name} · 拖动或按 ⌥↑ / ⌥↓ 调整仓库顺序", { name: repo.name })}
+              className="-mx-1 flex w-[calc(100%+8px)] cursor-grab select-none items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-hover active:cursor-grabbing"
             >
               <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted">
                 <IconChevronRight
@@ -4198,15 +4209,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           </div>
         ) : (
           <div ref={listContentRef} className={isMultiRepo ? "flex flex-col gap-2" : "flex flex-col"}>
-            {repoEntries.map(({ repo, allFiles, visibleFiles }) => {
+            {repoReorder.displayEntries.map(({ repo, allFiles, visibleFiles }, index) => {
               const isCollapsed = isMultiRepo && collapsedRepos[repo.relPath] === true;
               return (
                 <section
                   key={repo.relPath}
                   aria-label={repo.name}
-                  className={isMultiRepo ? "rounded-[10px] border border-line bg-surface/50" : ""}
+                  className={repoReorder.draggingPath === repo.relPath
+                    ? "rounded-[10px] border border-dashed border-blue/60 bg-blue-soft [&>*:first-child]:invisible [&>*:not(:first-child)]:hidden"
+                    : isMultiRepo ? "rounded-[10px] border border-line bg-surface/50" : ""}
                 >
-                  {renderRepoHeader(repo, allFiles, isMultiRepo, isCollapsed)}
+                  {renderRepoHeader(repo, allFiles, index, isCollapsed)}
 
                   {!hidden && !isTreeDiffView && merging(repo) && (
                     <MergePanel key={repo.absPath + repo.mergeHead} cwd={tab.cwd}
@@ -4280,6 +4293,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             })}
           </div>
         )}
+        {repoReorder.overlay}
         {marqueeRect && (
           <div
             data-review-marquee=""

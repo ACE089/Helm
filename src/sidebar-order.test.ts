@@ -520,6 +520,36 @@ describe("startListReorderDrag slider drag helper", () => {
     expect(stopped).toBe(true);
   });
 
+  it("handles a single mousemove followed by a drop after the source shrinks", () => {
+    const listeners = new Map<string, (event: unknown) => void>();
+    vi.stubGlobal("window", {
+      addEventListener: (name: string, fn: (event: unknown) => void) => listeners.set(name, fn),
+      removeEventListener: (name: string) => listeners.delete(name),
+      getSelection: () => null,
+    });
+    vi.stubGlobal("document", { body: { style: {} } });
+    const row = (top: number) => ({
+      getBoundingClientRect: () => ({ top, height: 30, left: 0, width: 200 }),
+    }) as HTMLElement;
+    const onCommit = vi.fn();
+    let nextTop = 200;
+    startListReorderDrag({ clientX: 10, clientY: 10, button: 0 }, {
+      sourceId: "a",
+      sourceIndex: 0,
+      sourceElement: row(0),
+      getItems: () => [{ id: "a", element: row(0) }, { id: "b", element: row(nextTop) }],
+      onDragStart: vi.fn(),
+      onPointerMove: vi.fn(),
+      onTargetIndexChange: vi.fn(),
+      onCommit,
+      onEnd: vi.fn(),
+    });
+    listeners.get("mousemove")!({ clientX: 10, clientY: 80 });
+    nextTop = 40;
+    listeners.get("mouseup")!({});
+    expect(onCommit).toHaveBeenCalledWith(1);
+  });
+
   it("cancels drag cleanly on Escape without committing", () => {
     const listeners = new Map<string, Set<(event: unknown) => void>>();
     vi.stubGlobal("window", {

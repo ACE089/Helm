@@ -1,9 +1,10 @@
-import { memo, type ReactNode } from "react";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import { memo, useMemo, type ReactNode } from "react";
+import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
 import remarkGfm from "remark-gfm";
 import { msg, useUiLanguage } from "../locale";
-import { CodeBlock, openLink, TableBlock } from "../ui/Markdown";
+import { parseMarkdownDetails, type MarkdownSegment } from "../ui/details-markdown";
+import { CodeBlock, MarkdownDetailsBlock, openLink, TableBlock } from "../ui/Markdown";
 
 type Node = { type: string; value?: string; url?: string; children?: Node[] };
 
@@ -27,31 +28,63 @@ function remarkSessions() {
   };
 }
 
+const ROUTER_REMARK_PLUGINS = [remarkGfm, remarkSessions];
+const ROUTER_REHYPE_PLUGINS = [rehypeHighlight];
+const routerUrlTransform = (url: string) =>
+  /^session(?:-row)?:/.test(url) ? url : defaultUrlTransform(url);
+
+function renderRouterSegments(
+  segments: readonly MarkdownSegment[],
+  components: Components,
+): ReactNode {
+  return segments.map((segment, index) => {
+    if (segment.kind === "markdown") {
+      return (
+        <ReactMarkdown
+          key={`md-${index}`}
+          remarkPlugins={ROUTER_REMARK_PLUGINS}
+          rehypePlugins={ROUTER_REHYPE_PLUGINS}
+          urlTransform={routerUrlTransform}
+          components={components}
+        >
+          {segment.text}
+        </ReactMarkdown>
+      );
+    }
+    return (
+      <MarkdownDetailsBlock
+        key={`details-${index}`}
+        summary={segment.summary}
+        defaultOpen={segment.defaultOpen}
+      >
+        {segment.children.length > 0
+          ? renderRouterSegments(segment.children, components)
+          : null}
+      </MarkdownDetailsBlock>
+    );
+  });
+}
+
 export const RouterMarkdown = memo(function RouterMarkdown({ text, session }: {
   text: string;
   session?: (id: string, standalone: boolean) => ReactNode;
 }) {
   useUiLanguage();
+  const segments = useMemo(() => parseMarkdownDetails(text), [text]);
+  const components: Components = {
+    pre: CodeBlock,
+    table: TableBlock,
+    img: ({ alt }) => alt || null,
+    a: ({ href, children }) => {
+      const match = href?.match(/^session(-row)?:(.+)$/);
+      if (match) return session?.(match[2], !!match[1]) ?? (children || msg("会话"));
+      if (!href || !/^https?:\/\//i.test(href)) return children;
+      return <a href={href} onClick={(e) => { e.preventDefault(); openLink(href); }}>{children}</a>;
+    },
+  };
   return (
     <div className="prose-chat router-prose min-w-0 select-text text-ink">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkSessions]}
-        rehypePlugins={[rehypeHighlight]}
-        urlTransform={(url) => /^session(?:-row)?:/.test(url) ? url : defaultUrlTransform(url)}
-        components={{
-          pre: CodeBlock,
-          table: TableBlock,
-          img: ({ alt }) => alt || null,
-          a: ({ href, children }) => {
-            const match = href?.match(/^session(-row)?:(.+)$/);
-            if (match) return session?.(match[2], !!match[1]) ?? (children || msg("会话"));
-            if (!href || !/^https?:\/\//i.test(href)) return children;
-            return <a href={href} onClick={(e) => { e.preventDefault(); openLink(href); }}>{children}</a>;
-          },
-        }}
-      >
-        {text}
-      </ReactMarkdown>
+      {renderRouterSegments(segments, components)}
     </div>
   );
 });

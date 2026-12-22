@@ -1884,7 +1884,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
               key={`${step.itemId}-final-${idx}`}
               className={`min-w-0 ${step.isStreamLive ? "streaming-caret" : ""}`}
             >
-              <Markdown text={step.block.text} />
+              <Markdown text={step.block.text} streaming={step.isStreamLive} />
             </div>
           ))}
         </div>
@@ -2319,7 +2319,7 @@ export function ProcessTimeline({
                 part.step.isStreamLive ? "streaming-caret" : ""
               }`}
             >
-              <Markdown text={part.step.block.text} />
+              <Markdown text={part.step.block.text} streaming={part.step.isStreamLive} />
             </div>
           );
         }

@@ -168,6 +168,8 @@ export function startListReorderDrag(
         pointerY: latestPointerY,
         grabOffsetY,
       });
+      // A fast drag can cross a sibling on its very first mousemove.
+      updateTargetForPointer(latestPointerY);
       maybeStartEdgeScroll();
       return;
     }
@@ -179,6 +181,8 @@ export function startListReorderDrag(
 
   const onUp = () => {
     if (!active) return;
+    // Starting the preview may have collapsed an expanded source row.
+    if (dragging) updateTargetForPointer(latestPointerY);
     const wasDragging = dragging;
     const finalIndex = currentIndex;
     cleanup();

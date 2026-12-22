@@ -282,8 +282,8 @@
   "撤销本次提交": ["Undo this commit","このコミットを取り消す","이 커밋 취소"],
   "回退到此提交": ["Reset to this commit","このコミットに戻す","이 커밋으로 되돌리기"],
   "反向提交 (Revert)": ["Revert commit","リバートコミット","되돌리기 커밋 (Revert)"],
-  "撤销最近 1 次提交，回到 {hash}": ["Undo the latest commit and move back to {hash}","直近の 1 コミットを取り消し、{hash} に戻します","최근 1개 커밋을 취소하고 {hash}(으)로 돌아갑니다"],
-  "回退至 {hash}，撤销其后的 {count} 个提交": ["Reset to {hash}, undoing {count} newer commit(s)","{hash} に戻し、以降の {count} コミットを取り消します","{hash}(으)로 되돌리고 이후 {count}개 커밋을 취소합니다"],
+  "回退至 {hash}，当前分支将移除 {count} 个提交": ["Reset to {hash} and remove {count} commit(s) from this branch","{hash} に戻し、現在のブランチから {count} 件のコミットを取り除きます","{hash}(으)로 되돌리고 현재 브랜치에서 커밋 {count}개를 제거합니다"],
+  "无法核对回退范围，请刷新提交历史": ["Could not verify the reset impact. Refresh the commit history.","リセットの影響範囲を確認できません。コミット履歴を更新してください。","되돌리기 영향 범위를 확인할 수 없습니다. 커밋 기록을 새로고침하세요."],
   "首次提交无法通过回退撤销，请直接修改文件后提交": ["The initial commit cannot be undone with reset. Edit files and create a new commit instead","初回コミットはリセットで取り消せません。ファイルを編集して新規コミットしてください","최초 커밋은 리셋으로 취소할 수 없습니다. 파일을 수정한 뒤 새 커밋을 만드세요"],
   "保留现有历史，新增一条抵消 {hash} 改动的提交": ["Keep history intact and add a new commit that reverses {hash}","履歴を保持し、{hash} の変更を打ち消す新しいコミットを追加します","기록을 유지하고 {hash}의 변경을 상쇄하는 새 커밋을 추가합니다"],
   "首次提交不支持反向提交": ["The initial commit cannot be reverted","初回コミットはリバートできません","최초 커밋은 리버트할 수 없습니다"],
@@ -310,5 +310,12 @@
   "执行中…": ["Running…","実行中…","실행 중…"],
   "已刷新提交历史": ["Refreshed commit history","コミット履歴を更新しました","커밋 기록을 새로 고쳤습니다"],
   "当前工作区有 AI 会话正在运行，再次点击「{branch}」确认切换": ["An AI session is running in this workspace. Click “{branch}” again to switch","このワークスペースでAIセッションが実行中です。「{branch}」をもう一度クリックして切り替えを確定","이 작업 공간에서 AI 세션이 실행 중입니다. 전환을 확정하려면 \"{branch}\"을(를) 다시 클릭하세요"],
-  "拉取失败：{error}": ["Pull failed: {error}","プルに失敗しました: {error}","풀 실패: {error}"]
+  "拉取失败：{error}": ["Pull failed: {error}","プルに失敗しました: {error}","풀 실패: {error}"],
+  "提交范围筛选": ["Filter commit scope","コミット範囲で絞り込み","커밋 범위 필터"],
+  "已与远端同步": ["Up to date with remote","リモートと同期済み","원격과 동기화됨"],
+  "已加载记录中没有未推送提交": ["No unpushed commits in loaded history","読み込み済みの履歴に未プッシュのコミットはありません","불러온 기록에 푸시되지 않은 커밋이 없습니다"],
+  "已推送": ["Pushed","プッシュ済み","푸시됨"],
+  "改动转为未暂存，便于继续修改": ["Move edits to unstaged so you can keep modifying them","変更を未ステージに戻し、そのまま編集を続けます","변경 사항을 스테이징 해제 상태로 두어 계속 수정할 수 있습니다"],
+  "改动保持已暂存，可直接重新提交": ["Keep edits staged, ready to recommit","変更をステージ済みのまま残し、すぐ再コミットできます","변경 사항을 스테이징 상태로 유지해 바로 다시 커밋할 수 있습니다"],
+  "移除所选提交及所有本地改动": ["Remove the selected commits and all local edits","選択したコミットとすべてのローカル変更を削除します","선택한 커밋과 모든 로컬 변경 사항을 제거합니다"]
 }

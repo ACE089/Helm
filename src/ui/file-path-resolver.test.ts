@@ -13,6 +13,16 @@ import {
 } from "./file-path-resolver";
 
 describe("parseFileReference", () => {
+  it("extracts explicit paths with Unicode filenames from chat text", () => {
+    const text = "截图：/tmp/预览/截图.png。日志：~/Downloads/构建.log:12";
+    expect(splitPlainTextFileRefs(text)).toEqual([
+      { kind: "text", text: "截图：" },
+      { kind: "file", text: "/tmp/预览/截图.png", ref: { rawPath: "/tmp/预览/截图.png" } },
+      { kind: "text", text: "。日志：" },
+      { kind: "file", text: "~/Downloads/构建.log:12", ref: { rawPath: "~/Downloads/构建.log", line: 12 } },
+    ]);
+  });
+
   it("parses relative, absolute, file://, and line/range suffixes across LLM formats", () => {
     expect(parseFileReference("src/ui/FilesPane.tsx")).toEqual({
       rawPath: "src/ui/FilesPane.tsx",
@@ -329,5 +339,41 @@ describe("resolveWorkspaceFileCandidates", () => {
   it("returns empty candidates when no matching file exists", async () => {
     const missing = await resolveWorkspaceFileCandidates(mock, cwd, "DoesNotExist.java");
     expect(missing.candidates).toEqual([]);
+  });
+
+  it("resolves safe external files outside the workspace and surfaces policy blocks", async () => {
+    const shot = await resolveWorkspaceFileCandidates(mock, cwd, "/tmp/screenshot.png");
+    expect(shot.candidates).toHaveLength(1);
+    expect(shot.candidates[0]).toMatchObject({
+      relPath: "external:/tmp/screenshot.png",
+      fileName: "screenshot.png",
+      exactMatch: true,
+    });
+    expect(shot.candidates[0].preloaded?.isImage).toBe(true);
+
+    const privateTmp = await resolveWorkspaceFileRef(mock, cwd, "/private/tmp/screenshot.png");
+    expect(privateTmp?.relPath).toBe("external:/tmp/screenshot.png");
+    expect(privateTmp?.preloaded?.isImage).toBe(true);
+
+    const blockedEtc = await resolveWorkspaceFileCandidates(mock, cwd, "/etc/passwd");
+    expect(blockedEtc.candidates).toEqual([]);
+    expect(blockedEtc.blockedReason).toContain("不允许预览");
+
+    const blockedSsh = await resolveWorkspaceFileRef(mock, cwd, "~/.ssh/id_rsa");
+    expect(blockedSsh?.relPath).toBe("");
+    expect(blockedSsh?.blockedReason).toContain("敏感路径");
+  });
+
+  it("reports an unavailable local file without searching for a workspace namesake", async () => {
+    const api = {
+      readWorkspaceFile: mock.readWorkspaceFile,
+      searchWorkspaceFiles: async () => { throw new Error("unexpected workspace search"); },
+    };
+    const missing = await resolveWorkspaceFileRef(api, cwd, "/tmp/App.tsx");
+    expect(missing?.relPath).toBe("");
+    expect(missing?.blockedReason).toContain("/tmp/App.tsx");
+
+    const result = await resolveWorkspaceFileCandidates(api, cwd, "external:/tmp/screenshot.png");
+    expect(result.candidates[0]?.relPath).toBe("external:/tmp/screenshot.png");
   });
 });

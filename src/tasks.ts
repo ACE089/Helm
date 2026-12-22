@@ -3,6 +3,10 @@ import type { ChatState, Item, UserImage } from "./chat/types";
 import { toolSummary } from "./chat/tool-summary";
 import { isHarnessId, type HarnessId } from "./harness";
 import { msg } from "./locale";
+import {
+  sanitizeTruncatedDetailsTags,
+  stripDetailsTagsForHeadline,
+} from "./ui/details-markdown";
 
 export const groups = {
   get pending() {
@@ -193,8 +197,8 @@ export function failure(tab: TabState, error: string, now: number): TaskInfo {
 export function summaryHeadline(raw: string, fallback = msg("本轮已完成")): string {
   const firstLine = raw
     .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.length > 0 && !line.startsWith("```"));
+    .map((line) => stripDetailsTagsForHeadline(line))
+    .find((line) => line.length > 0 && !line.startsWith("```") && !/^-{3,}$/.test(line));
   if (!firstLine) return fallback;
   const cleaned = firstLine
     .replace(/^#{1,6}\s+/, "")
@@ -205,7 +209,7 @@ export function summaryHeadline(raw: string, fallback = msg("本轮已完成")):
   return cleaned || fallback;
 }
 
-/** Repair markdown truncated mid-link or mid-code-fence so Task Center renders cleanly. */
+/** Repair markdown truncated mid-link, mid-code-fence, or mid-details-tag so Task Center renders cleanly. */
 export function sanitizeTruncatedMarkdown(raw: string): string {
   let text = raw.trimEnd();
   // Convert trailing unclosed `[label](partial-url` into plain label + ellipsis.
@@ -213,6 +217,8 @@ export function sanitizeTruncatedMarkdown(raw: string): string {
   const fenceMatches = text.match(/```/g);
   if (fenceMatches && fenceMatches.length % 2 === 1) {
     text += "\n```";
+  } else {
+    text = sanitizeTruncatedDetailsTags(text);
   }
   return text;
 }

@@ -18,6 +18,7 @@ const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 512 * 1024;
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
+const EXTERNAL_FILE_PREFIX: &str = "external:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectFileError {
@@ -36,6 +37,13 @@ impl ProjectFileError {
     pub fn io(message: impl Into<String>) -> Self {
         Self {
             code: "io",
+            message: message.into(),
+        }
+    }
+
+    fn external_preview_unavailable(message: impl Into<String>) -> Self {
+        Self {
+            code: "external_preview_unavailable",
             message: message.into(),
         }
     }
@@ -1266,6 +1274,285 @@ fn metadata_stamp(meta: &fs::Metadata) -> String {
     }
 }
 
+fn home_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+fn is_sensitive_external_filename(name_lower: &str) -> bool {
+    if matches!(
+        name_lower,
+        ".env"
+            | ".npmrc"
+            | ".netrc"
+            | ".pypirc"
+            | ".git-credentials"
+            | ".bash_history"
+            | ".zsh_history"
+            | ".zhistory"
+            | ".fish_history"
+            | "fish_history"
+            | ".python_history"
+            | ".node_repl_history"
+            | ".pgpass"
+            | ".my.cnf"
+            | "id_rsa"
+            | "id_ed25519"
+            | "id_ecdsa"
+            | "id_dsa"
+            | "authorized_keys"
+            | "known_hosts"
+            | "credentials"
+            | "credentials.json"
+            | "session.token"
+            | "profiles.json"
+            | "applied.json"
+            | "host-settings.json"
+            | "auth.json"
+            | "token.json"
+            | "oauth_creds.json"
+            | "secrets.json"
+            | "secrets.yaml"
+            | "secrets.yml"
+            | "secret.json"
+            | "secret.yaml"
+            | "secret.yml"
+            | "cookies"
+            | "login data"
+            | "keychain-2.db"
+    ) {
+        return true;
+    }
+    if name_lower.starts_with(".env.")
+        && !matches!(
+            name_lower,
+            ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
+        )
+    {
+        return true;
+    }
+    if let Some(ext) = Path::new(name_lower)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        if matches!(
+            ext,
+            "pem" | "key" | "p12" | "pfx" | "jks" | "keystore" | "kdbx" | "mobileprovision"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_sensitive_external_path(canon: &Path, home_canon: Option<&Path>) -> bool {
+    if let Some(file_name) = canon.file_name().and_then(|n| n.to_str()) {
+        if is_sensitive_external_filename(&file_name.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+
+    // Reject sensitive credential/agent directories anywhere in the canonical path.
+    for component in canon.components() {
+        if let Component::Normal(seg) = component {
+            let lower = seg.to_string_lossy().to_ascii_lowercase();
+            if matches!(
+                lower.as_str(),
+                ".ssh"
+                    | ".gnupg"
+                    | ".gpg"
+                    | ".aws"
+                    | ".azure"
+                    | ".kube"
+                    | ".claude"
+                    | ".codex"
+                    | ".gemini"
+                    | "keychains"
+            ) {
+                return true;
+            }
+        }
+    }
+
+    // Reject sensitive home-rooted trees (app data, browser profiles, keychains, tool configs).
+    if let Some(home) = home_canon {
+        if let Ok(rel) = canon.strip_prefix(home) {
+            let mut segs = rel.components().filter_map(|c| match c {
+                Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+                _ => None,
+            });
+            let first = segs.next();
+            let second = segs.next();
+            if let Some(first) = first.as_deref() {
+                if matches!(
+                    first,
+                    ".docker" | ".password-store" | ".1password" | ".helm" | ".claude-guard"
+                ) {
+                    return true;
+                }
+                if first == ".config" {
+                    if let Some(second) = second.as_deref() {
+                        if matches!(
+                            second,
+                            "gh" | "gcloud"
+                                | "helm"
+                                | "claude-guard"
+                                | "op"
+                                | "1password"
+                                | "claude"
+                                | "codex"
+                                | "git"
+                                | "hub"
+                                | "sops"
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                if first == ".local" && second.as_deref() == Some("share") {
+                    let app = segs.next();
+                    if matches!(app.as_deref(), Some("atuin" | "keyrings" | "helm" | "claude-guard")) {
+                        return true;
+                    }
+                }
+                if first == "library" {
+                    if let Some(second) = second.as_deref() {
+                        if matches!(
+                            second,
+                            "keychains"
+                                | "cookies"
+                                | "accounts"
+                                | "mail"
+                                | "messages"
+                                | "calendars"
+                                | "contacts"
+                                | "safari"
+                                | "application support"
+                                | "preferences"
+                                | "group containers"
+                                | "containers"
+                                | "passwords"
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn friendly_external_display_path(canon: &Path) -> String {
+    for alias in ["/tmp", "/var/tmp", "/var"] {
+        let alias_path = Path::new(alias);
+        if let Ok(alias_canon) = fs::canonicalize(alias_path) {
+            if alias_canon != alias_path {
+                if let Ok(rest) = canon.strip_prefix(&alias_canon) {
+                    let rebuilt = if rest.as_os_str().is_empty() {
+                        alias_path.to_path_buf()
+                    } else {
+                        alias_path.join(rest)
+                    };
+                    return to_posix_rel(&rebuilt);
+                }
+            }
+        }
+    }
+    to_posix_rel(canon)
+}
+
+fn resolve_external_file(raw_external: &str) -> Result<(PathBuf, String), ProjectFileError> {
+    if raw_external.is_empty() || raw_external.contains('\0') {
+        return Err(ProjectFileError::bad_request(format!(
+            "非法路径: {raw_external}"
+        )));
+    }
+    let normalized = raw_external.replace('\\', "/");
+    let home = home_dir_from_env();
+    let expanded = if let Some(rest) = normalized.strip_prefix("~/") {
+        let Some(home_dir) = home.as_ref() else {
+            return Err(ProjectFileError::bad_request("无法解析用户主目录"));
+        };
+        home_dir.join(rest)
+    } else {
+        PathBuf::from(&normalized)
+    };
+
+    if !expanded.is_absolute() {
+        return Err(ProjectFileError::bad_request(format!(
+            "非法路径: {raw_external}"
+        )));
+    }
+    if expanded
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(ProjectFileError::external_preview_unavailable(format!(
+            "外部路径不允许包含上级目录跳转: {raw_external}"
+        )));
+    }
+
+    let home_canon = home.as_deref().and_then(|h| fs::canonicalize(h).ok());
+    let allowed_roots = [
+        Some(std::env::temp_dir()),
+        Some(PathBuf::from("/tmp")),
+        Some(PathBuf::from("/var/tmp")),
+        home.clone(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|root| fs::canonicalize(&root).ok().map(|canon| (root, canon)))
+    .collect::<Vec<_>>();
+    let is_local_path = allowed_roots.iter().any(|(root, canon)| {
+        expanded.starts_with(root) || expanded.starts_with(canon)
+    });
+
+    if is_local_path && is_sensitive_external_path(&expanded, home.as_deref()) {
+        return Err(ProjectFileError::external_preview_unavailable(format!(
+            "涉及敏感路径，禁止预览: {raw_external}"
+        )));
+    }
+
+    let canon = fs::canonicalize(&expanded).map_err(|err| {
+        let mut error = if err.kind() == std::io::ErrorKind::NotFound {
+            ProjectFileError::bad_request(format!("路径不存在: {raw_external}"))
+        } else {
+            ProjectFileError::io(format!("无法访问路径 {raw_external}: {err}"))
+        };
+        if is_local_path {
+            error.code = "external_preview_unavailable";
+        }
+        error
+    })?;
+
+    if !allowed_roots.iter().any(|(_, root)| canon.starts_with(root)) {
+        return Err(ProjectFileError::external_preview_unavailable(format!(
+            "该外部路径不允许预览: {raw_external}"
+        )));
+    }
+
+    if is_sensitive_external_path(&canon, home_canon.as_deref()) {
+        return Err(ProjectFileError::external_preview_unavailable(format!(
+            "涉及敏感路径，禁止预览: {raw_external}"
+        )));
+    }
+
+    let meta = fs::metadata(&canon).map_err(|err| {
+        ProjectFileError::external_preview_unavailable(format!("读取文件元数据失败: {err}"))
+    })?;
+    if !meta.is_file() {
+        return Err(ProjectFileError::external_preview_unavailable(format!(
+            "目标路径不是有效文件: {raw_external}"
+        )));
+    }
+
+    let display_abs = friendly_external_display_path(&canon);
+    Ok((canon, format!("{EXTERNAL_FILE_PREFIX}{display_abs}")))
+}
+
 pub fn workspace_file_stamps(
     cwd: &Path,
     rel_paths: &[String],
@@ -1275,6 +1562,13 @@ pub fn workspace_file_stamps(
     for raw_rel in rel_paths {
         if raw_rel.starts_with("jdk:/") {
             stamps.push(Some("virtual".to_string()));
+            continue;
+        }
+        if let Some(ext_path) = raw_rel.strip_prefix(EXTERNAL_FILE_PREFIX) {
+            let stamp = resolve_external_file(ext_path)
+                .ok()
+                .and_then(|(canon, _)| fs::metadata(&canon).ok().map(|m| metadata_stamp(&m)));
+            stamps.push(stamp);
             continue;
         }
         let Ok(clean_rel) = validate_clean_rel_path(raw_rel, true) else {
@@ -1300,7 +1594,11 @@ pub fn workspace_file_stamps(
 }
 
 pub fn reveal_workspace_path(cwd: &Path, rel_path: &str) -> Result<(), ProjectFileError> {
-    let (_canon_cwd, _clean_rel, canon_target) = resolve_inside_cwd(cwd, rel_path, true)?;
+    let canon_target = if let Some(ext_path) = rel_path.strip_prefix(EXTERNAL_FILE_PREFIX) {
+        resolve_external_file(ext_path)?.0
+    } else {
+        resolve_inside_cwd(cwd, rel_path, true)?.2
+    };
     #[cfg(target_os = "macos")]
     {
         let status = Command::new("/usr/bin/open")
@@ -1320,27 +1618,20 @@ pub fn reveal_workspace_path(cwd: &Path, rel_path: &str) -> Result<(), ProjectFi
     }
 }
 
-pub fn read_workspace_file(
-    cwd: &Path,
-    rel_path: &str,
+fn read_file_content(
+    canon_file: &Path,
+    display_path: String,
+    name: String,
+    raw_label: &str,
 ) -> Result<WorkspaceFileContent, ProjectFileError> {
-    if let Some(source) = rel_path.strip_prefix("jdk:/") {
-        return read_jdk_source(source);
-    }
-    let (_canon_cwd, clean_rel, canon_file) = resolve_inside_cwd(cwd, rel_path, false)?;
-    let path_meta = fs::metadata(&canon_file)
+    let path_meta = fs::metadata(canon_file)
         .map_err(|err| ProjectFileError::io(format!("读取文件元数据失败: {err}")))?;
     if !path_meta.is_file() {
         return Err(ProjectFileError::bad_request(format!(
-            "目标路径不是有效文件: {rel_path}"
+            "目标路径不是有效文件: {raw_label}"
         )));
     }
 
-    let rel_posix = to_posix_rel(&clean_rel);
-    let name = clean_rel
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| rel_posix.clone());
     let ext = Path::new(&name)
         .extension()
         .and_then(|e| e.to_str())
@@ -1350,10 +1641,10 @@ pub fn read_workspace_file(
         let size = path_meta.len();
         let stamp = Some(metadata_stamp(&path_meta));
         if size <= MAX_IMAGE_BYTES {
-            let bytes = fs::read(&canon_file)
+            let bytes = fs::read(canon_file)
                 .map_err(|err| ProjectFileError::io(format!("读取图片失败: {err}")))?;
             return Ok(WorkspaceFileContent {
-                path: rel_posix,
+                path: display_path,
                 name,
                 size,
                 is_binary: false,
@@ -1367,7 +1658,7 @@ pub fn read_workspace_file(
             });
         }
         return Ok(WorkspaceFileContent {
-            path: rel_posix,
+            path: display_path,
             name,
             size,
             is_binary: true,
@@ -1388,14 +1679,14 @@ pub fn read_workspace_file(
     };
     let language = infer_language(&name, ext.as_deref()).map(String::from);
 
-    let file = File::open(&canon_file)
+    let file = File::open(canon_file)
         .map_err(|err| ProjectFileError::io(format!("打开文件失败: {err}")))?;
     let meta = file
         .metadata()
         .map_err(|err| ProjectFileError::io(format!("读取文件元数据失败: {err}")))?;
     if !meta.is_file() {
         return Err(ProjectFileError::bad_request(format!(
-            "目标路径不是有效文件: {rel_path}"
+            "目标路径不是有效文件: {raw_label}"
         )));
     }
     let size = meta.len();
@@ -1409,7 +1700,7 @@ pub fn read_workspace_file(
     let prefix_len = buf.len().min(BINARY_CHECK_BYTES);
     if buf[..prefix_len].contains(&0) || buf[prefix_len..].contains(&0) {
         return Ok(WorkspaceFileContent {
-            path: rel_posix,
+            path: display_path,
             name,
             size,
             is_binary: true,
@@ -1433,7 +1724,7 @@ pub fn read_workspace_file(
                 (Some(valid.to_string()), true)
             } else {
                 return Ok(WorkspaceFileContent {
-                    path: rel_posix,
+                    path: display_path,
                     name,
                     size,
                     is_binary: true,
@@ -1450,7 +1741,7 @@ pub fn read_workspace_file(
     };
 
     Ok(WorkspaceFileContent {
-        path: rel_posix,
+        path: display_path,
         name,
         size,
         is_binary: false,
@@ -1462,6 +1753,31 @@ pub fn read_workspace_file(
         language,
         stamp,
     })
+}
+
+pub fn read_workspace_file(
+    cwd: &Path,
+    rel_path: &str,
+) -> Result<WorkspaceFileContent, ProjectFileError> {
+    if let Some(source) = rel_path.strip_prefix("jdk:/") {
+        return read_jdk_source(source);
+    }
+    if let Some(ext_path) = rel_path.strip_prefix(EXTERNAL_FILE_PREFIX) {
+        let (canon_file, display_path) = resolve_external_file(ext_path)?;
+        let name = canon_file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| display_path.clone());
+        return read_file_content(&canon_file, display_path, name, rel_path)
+            .map_err(|err| ProjectFileError::external_preview_unavailable(err.message));
+    }
+    let (_canon_cwd, clean_rel, canon_file) = resolve_inside_cwd(cwd, rel_path, false)?;
+    let rel_posix = to_posix_rel(&clean_rel);
+    let name = clean_rel
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| rel_posix.clone());
+    read_file_content(&canon_file, rel_posix, name, rel_path)
 }
 
 #[cfg(test)]
@@ -1928,5 +2244,168 @@ public class SessionSearchFilterTest {
         assert!(reveal_workspace_path(&root, "missing.txt").is_err());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_safe_external_files_and_blocks_sensitive_paths() {
+        let workspace = temp_workspace("ext-ws");
+        let outside = temp_workspace("ext-outside");
+
+        // 1. Safe temp screenshot and markdown log outside workspace are readable via external: prefix.
+        let shot = outside.join("screenshot.png");
+        fs::write(&shot, b"\x89PNG\r\n\x1a\n").unwrap();
+        let shot_req = format!("external:{}", to_posix_rel(&shot));
+        let img = read_workspace_file(&workspace, &shot_req).unwrap();
+        assert!(img.path.starts_with("external:/"));
+        assert!(img.is_image);
+        assert!(!img.is_binary);
+        assert_eq!(img.media_type.as_deref(), Some("image/png"));
+        assert!(img.image_data.is_some());
+        assert!(img.stamp.is_some());
+
+        let note = outside.join("debug.md");
+        fs::write(&note, "# preview\nhello\n").unwrap();
+        let note_req = format!("external:{}", to_posix_rel(&note));
+        let md = read_workspace_file(&workspace, &note_req).unwrap();
+        assert_eq!(md.language.as_deref(), Some("markdown"));
+        assert_eq!(md.content.as_deref(), Some("# preview\nhello\n"));
+
+        // Stamps track external file edits and deletions too.
+        let stamps_before =
+            workspace_file_stamps(&workspace, std::slice::from_ref(&md.path)).unwrap();
+        assert_eq!(stamps_before[0], md.stamp);
+        fs::write(&note, "# preview\nupdated\n").unwrap();
+        let stamps_after =
+            workspace_file_stamps(&workspace, std::slice::from_ref(&md.path)).unwrap();
+        assert_ne!(stamps_after[0], md.stamp);
+        fs::remove_file(&note).unwrap();
+        assert_eq!(
+            read_workspace_file(&workspace, &note_req).unwrap_err().code,
+            "external_preview_unavailable"
+        );
+
+        // 2. Reject traversal, non-files, and system roots outside temp/home.
+        assert!(read_workspace_file(&workspace, "external:").is_err());
+        assert!(read_workspace_file(&workspace, "external:relative/path.txt").is_err());
+        assert!(read_workspace_file(&workspace, "external:/etc/passwd").is_err());
+        assert!(read_workspace_file(&workspace, "external:/tmp/../etc/passwd").is_err());
+        assert!(
+            read_workspace_file(&workspace, &format!("external:{}", to_posix_rel(&outside)))
+                .is_err()
+        );
+
+        // 3. Reject sensitive filenames and sensitive ancestor directories even inside temp/home.
+        for bad_name in [
+            ".env",
+            ".env.local",
+            ".zsh_history",
+            "fish_history",
+            "id_rsa",
+            "profiles.json",
+            "session.token",
+            "applied.json",
+            "cert.pem",
+            "private.key",
+        ] {
+            let p = outside.join(bad_name);
+            fs::write(&p, b"secret").unwrap();
+            let err = read_workspace_file(&workspace, &format!("external:{}", to_posix_rel(&p)))
+                .unwrap_err();
+            assert!(
+                err.message.contains("敏感路径"),
+                "expected sensitive block for {bad_name}, got: {}",
+                err.message
+            );
+        }
+
+        // .env.example remains allowed as non-sensitive template.
+        let env_example = outside.join(".env.example");
+        fs::write(&env_example, b"FOO=bar\n").unwrap();
+        assert!(
+            read_workspace_file(
+                &workspace,
+                &format!("external:{}", to_posix_rel(&env_example))
+            )
+            .is_ok()
+        );
+
+        let fake_ssh = outside.join(".ssh");
+        fs::create_dir_all(&fake_ssh).unwrap();
+        let ssh_config = fake_ssh.join("config");
+        fs::write(&ssh_config, b"Host example").unwrap();
+        assert!(
+            read_workspace_file(
+                &workspace,
+                &format!("external:{}", to_posix_rel(&ssh_config))
+            )
+            .is_err()
+        );
+
+        let fake_claude = outside.join(".claude");
+        fs::create_dir_all(&fake_claude).unwrap();
+        let claude_settings = fake_claude.join("settings.json");
+        fs::write(&claude_settings, b"{}").unwrap();
+        assert!(
+            read_workspace_file(
+                &workspace,
+                &format!("external:{}", to_posix_rel(&claude_settings))
+            )
+            .is_err()
+        );
+
+        // 4. Reject symlinks in temp pointing to sensitive targets or system roots.
+        #[cfg(unix)]
+        {
+            let link_etc = outside.join("link-etc.txt");
+            if Path::new("/etc/hosts").exists() {
+                std::os::unix::fs::symlink("/etc/hosts", &link_etc).unwrap();
+                assert!(
+                    read_workspace_file(
+                        &workspace,
+                        &format!("external:{}", to_posix_rel(&link_etc))
+                    )
+                    .is_err()
+                );
+            }
+            let link_ssh = outside.join("link-ssh.txt");
+            std::os::unix::fs::symlink(&ssh_config, &link_ssh).unwrap();
+            assert!(
+                read_workspace_file(
+                    &workspace,
+                    &format!("external:{}", to_posix_rel(&link_ssh))
+                )
+                .is_err()
+            );
+        }
+
+        // 5. Home-rooted sensitive trees (Library/Application Support, .config/helm, .docker).
+        let fake_home = Path::new("/Users/tester");
+        assert!(is_sensitive_external_path(
+            Path::new("/Users/tester/Library/Application Support/Helm/profiles.json"),
+            Some(fake_home)
+        ));
+        assert!(is_sensitive_external_path(
+            Path::new("/Users/tester/Library/Cookies/Cookies.binarycookies"),
+            Some(fake_home)
+        ));
+        assert!(is_sensitive_external_path(
+            Path::new("/Users/tester/.config/helm/config.json"),
+            Some(fake_home)
+        ));
+        assert!(is_sensitive_external_path(
+            Path::new("/Users/tester/.docker/config.json"),
+            Some(fake_home)
+        ));
+        assert!(is_sensitive_external_path(
+            Path::new("/Users/tester/.gemini/history.jsonl"),
+            Some(fake_home)
+        ));
+        assert!(!is_sensitive_external_path(
+            Path::new("/Users/tester/Desktop/screenshot.png"),
+            Some(fake_home)
+        ));
+
+        let _ = fs::remove_dir_all(&workspace);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

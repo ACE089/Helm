@@ -53,6 +53,7 @@ import type { Checkpoint, RepoTreeRef, TurnFile, TurnRecord } from "./types";
 const TURNS_STORAGE_KEY = "claude-helm.review.turns";
 const CHECKPOINTS_STORAGE_KEY = "claude-helm.review.checkpoints";
 const READ_PROGRESS_STORAGE_KEY = "claude-helm.review.read-progress";
+const REPO_ORDER_STORAGE_KEY = "claude-helm.review.repo-order";
 
 const MAX_CHECKPOINT_SESSIONS = 60;
 const MAX_CHECKPOINTS_PER_SESSION = 40;
@@ -96,6 +97,8 @@ export type {
 };
 
 export interface ReviewStoreState {
+  repoOrderByCwd: Record<string, string[]>;
+  setRepoOrder: (cwd: string, paths: string[]) => void;
   turnsBySession: Record<string, TurnRecord[]>;
   checkpointsBySession: Record<string, Checkpoint[]>;
   readProgressBySession: Record<string, Record<string, FileReadEntry>>;
@@ -295,6 +298,12 @@ function loadInitialReadProgress(): Record<string, Record<string, FileReadEntry>
 
 
 export const useReviewStore = create<ReviewStoreState>((set, get) => ({
+  repoOrderByCwd: safeReadJson<Record<string, string[]>>(REPO_ORDER_STORAGE_KEY, {}),
+  setRepoOrder: (cwd, paths) => {
+    const repoOrderByCwd = { ...get().repoOrderByCwd, [cwd]: paths };
+    safeWriteJson(REPO_ORDER_STORAGE_KEY, repoOrderByCwd);
+    set({ repoOrderByCwd });
+  },
   turnsBySession: loadInitialTurns(),
   checkpointsBySession: loadInitialCheckpoints(),
   readProgressBySession: loadInitialReadProgress(),
@@ -787,6 +796,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         localStorage.removeItem(TURNS_STORAGE_KEY);
         localStorage.removeItem(CHECKPOINTS_STORAGE_KEY);
         localStorage.removeItem(READ_PROGRESS_STORAGE_KEY);
+        localStorage.removeItem(REPO_ORDER_STORAGE_KEY);
       }
     } catch {
       // ignore
@@ -795,6 +805,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
       turnsBySession: {},
       checkpointsBySession: {},
       readProgressBySession: {},
+      repoOrderByCwd: {},
     });
   },
 }));

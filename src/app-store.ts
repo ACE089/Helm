@@ -137,7 +137,11 @@ import {
   reorderManualList,
   resolveTopLevelProjectCwd,
 } from "./sidebar-order";
-import { resolveWorkspaceFileRef } from "./ui/file-path-resolver";
+import {
+  isExternalFilePath,
+  resolveWorkspaceFileRef,
+  stripExternalFilePrefix,
+} from "./ui/file-path-resolver";
 
 export { isAbortError };
 
@@ -6180,9 +6184,15 @@ export const useApp = create<AppState>((set, get) => {
       let relPath: string | null = null;
       let line = opts?.line;
       let endLine = opts?.endLine;
+      let preloaded = opts?.preloaded;
+      let blockedReason: string | undefined;
 
       if (opts?.knownRelative) {
-        relPath = rawPath.replaceAll("\\", "/").replace(/^\.\/+/, "").replace(/^\/+/, "");
+        const normalized = rawPath.replaceAll("\\", "/");
+        relPath =
+          isExternalFilePath(normalized) || normalized.startsWith("jdk:/")
+            ? normalized
+            : normalized.replace(/^\.\/+/, "").replace(/^\/+/, "");
       } else {
         const resolved = await resolveWorkspaceFileRef(
           bridge,
@@ -6192,9 +6202,11 @@ export const useApp = create<AppState>((set, get) => {
           opts?.endLine,
         );
         if (resolved) {
-          relPath = resolved.relPath;
+          relPath = resolved.relPath || null;
           line = resolved.line;
           endLine = resolved.endLine;
+          preloaded = preloaded ?? resolved.preloaded;
+          blockedReason = resolved.blockedReason;
         }
       }
 
@@ -6208,7 +6220,10 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       if (!relPath) {
-        get().showToast(msg("工作区中未找到文件：{rawPath}", { rawPath }), "warn");
+        get().showToast(
+          blockedReason ?? msg("工作区中未找到文件：{rawPath}", { rawPath }),
+          "warn",
+        );
         return false;
       }
 
@@ -6220,7 +6235,9 @@ export const useApp = create<AppState>((set, get) => {
         ...(opts?.fromTree ? { fromTree: true } : {}),
         seq,
       };
-      if (opts?.preloaded) stageFile(request, opts.preloaded);
+      if (preloaded) stageFile(request, preloaded);
+
+      const requestTabTitle = formatDisplayPath(stripExternalFilePrefix(request.path)).fileName;
 
       set((state) => ({
         ...withPanels(state, resolvedId, (sidePanel, rightPanel) => {
@@ -6247,7 +6264,7 @@ export const useApp = create<AppState>((set, get) => {
                   return {
                     ...rt,
                     title: prior
-                      ? formatDisplayPath(prior.path).fileName
+                      ? formatDisplayPath(stripExternalFilePrefix(prior.path)).fileName
                       : WORKBENCH_TAB_DEFAULTS.files.title,
                     fileRevealRequest: prior,
                   };
@@ -6255,7 +6272,7 @@ export const useApp = create<AppState>((set, get) => {
                 return rt.id === targetId
                   ? {
                       ...rt,
-                      title: formatDisplayPath(request.path).fileName,
+                      title: requestTabTitle,
                       fileRevealRequest: request,
                     }
                   : rt;

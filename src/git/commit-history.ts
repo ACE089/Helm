@@ -1,4 +1,6 @@
-import type { GitCommitItem, GitResetMode } from "../bridge/types";
+import type { GitCommitItem, GitCommitRef, GitResetMode } from "../bridge/types";
+
+export type CommitFilterScope = "all" | "unpushed";
 
 export interface ResetPlan {
   canReset: boolean;
@@ -6,84 +8,28 @@ export interface ResetPlan {
   isHeadSelection: boolean;
   targetHash: string | null;
   targetShortHash: string | null;
-  affectedCommits: GitCommitItem[];
-  pushedAffectedCount: number;
 }
 
 export type RevertCheck =
   | { ok: true }
   | { ok: false; reason: "root" | "merge" };
 
-/**
- * Resolve what resetting from the current HEAD means for a selected commit.
- * - Selecting HEAD undoes the latest commit by resetting to its first parent.
- * - Selecting an ancestor resets directly to that commit, undoing every newer commit above it.
- */
+/** Resolve the target; the commit graph determines the impact separately. */
 export function resolveResetPlan(
   commits: readonly GitCommitItem[],
   selectedHash: string | null,
 ): ResetPlan {
-  if (!selectedHash) {
-    return {
-      canReset: false,
-      reason: "missing",
-      isHeadSelection: false,
-      targetHash: null,
-      targetShortHash: null,
-      affectedCommits: [],
-      pushedAffectedCount: 0,
-    };
-  }
-  const index = commits.findIndex((c) => c.hash === selectedHash);
-  if (index < 0) {
-    return {
-      canReset: false,
-      reason: "missing",
-      isHeadSelection: false,
-      targetHash: null,
-      targetShortHash: null,
-      affectedCommits: [],
-      pushedAffectedCount: 0,
-    };
-  }
-
-  const selected = commits[index];
-  if (index === 0) {
-    const pushedAffectedCount = selected.pushed ? 1 : 0;
-    if (selected.parents.length === 0) {
-      return {
-        canReset: false,
-        reason: "root",
-        isHeadSelection: true,
-        targetHash: null,
-        targetShortHash: null,
-        affectedCommits: [selected],
-        pushedAffectedCount,
-      };
-    }
-    const parentHash = selected.parents[0];
-    const parent = commits.find((c) => c.hash === parentHash);
-    return {
-      canReset: true,
-      reason: null,
-      isHeadSelection: true,
-      targetHash: parentHash,
-      targetShortHash: parent?.shortHash ?? parentHash.slice(0, 7),
-      affectedCommits: [selected],
-      pushedAffectedCount,
-    };
-  }
-
-  const affectedCommits = commits.slice(0, index);
-  const pushedAffectedCount = affectedCommits.filter((c) => c.pushed).length;
+  const selected = commits.find((commit) => commit.hash === selectedHash);
+  const isHeadSelection = selected !== undefined && selected === commits[0];
+  const targetHash = (isHeadSelection ? selected?.parents[0] : selected?.hash) ?? null;
   return {
-    canReset: true,
-    reason: null,
-    isHeadSelection: false,
-    targetHash: selected.hash,
-    targetShortHash: selected.shortHash,
-    affectedCommits,
-    pushedAffectedCount,
+    canReset: targetHash !== null,
+    reason: !selected ? "missing" : targetHash === null ? "root" : null,
+    isHeadSelection,
+    targetHash,
+    targetShortHash: targetHash
+      ? commits.find((commit) => commit.hash === targetHash)?.shortHash ?? targetHash.slice(0, 7)
+      : null,
   };
 }
 
@@ -97,10 +43,15 @@ export function canRevertCommit(commit: Pick<GitCommitItem, "parents">): RevertC
   return { ok: true };
 }
 
-export function filterCommits(commits: readonly GitCommitItem[], query: string): GitCommitItem[] {
+export function filterCommits(
+  commits: readonly GitCommitItem[],
+  query: string,
+  scope: CommitFilterScope = "all",
+): GitCommitItem[] {
+  const scoped = scope === "unpushed" ? commits.filter((c) => !c.pushed) : [...commits];
   const q = query.trim().toLowerCase();
-  if (!q) return [...commits];
-  return commits.filter(
+  if (!q) return scoped;
+  return scoped.filter(
     (commit) =>
       commit.subject.toLowerCase().includes(q) ||
       commit.shortHash.toLowerCase().includes(q) ||
@@ -108,4 +59,17 @@ export function filterCommits(commits: readonly GitCommitItem[], query: string):
       commit.authorName.toLowerCase().includes(q) ||
       commit.refs.some((ref) => ref.name.toLowerCase().includes(q)),
   );
+}
+
+/**
+ * Filter commit refs to omit the current checked-out local branch when it is already
+ * displayed in the dialog header, keeping tags, remotes, and other local branches visible.
+ */
+export function filterDistinctRefs(
+  refs: readonly GitCommitRef[],
+  currentBranch: string,
+  detached: boolean,
+): GitCommitRef[] {
+  if (detached || !currentBranch) return [...refs];
+  return refs.filter((ref) => !(ref.kind === "local" && ref.name === currentBranch));
 }

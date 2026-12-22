@@ -871,7 +871,72 @@ function mockSearchWorkspaceFiles(query: string, showHidden: boolean): Workspace
   return matched;
 }
 
+const MOCK_EXTERNAL_FILES: Record<string, MockWorkspaceFileSpec> = {
+  "/tmp/screenshot.png": {
+    path: "external:/tmp/screenshot.png",
+    isImage: true,
+    mediaType: "image/png",
+    imageData: MOCK_PREVIEW_PNG_BASE64,
+    size: 68,
+  },
+  "/tmp/debug-report.md": {
+    path: "external:/tmp/debug-report.md",
+    language: "markdown",
+    content: "# Preview report\n\nGenerated outside the workspace in `/tmp`.\n",
+  },
+};
+
 function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
+  if (relPath.startsWith("external:")) {
+    const extAbs = relPath.slice("external:".length).replaceAll("\\", "/");
+    if (extAbs.split("/").includes("..")) {
+      throw { code: "external_preview_unavailable", message: `外部路径不允许包含上级目录跳转: ${extAbs}` };
+    }
+    if (extAbs.startsWith("/etc/") || extAbs.startsWith("/System/")) {
+      throw { code: "external_preview_unavailable", message: `该外部路径不允许预览: ${extAbs}` };
+    }
+    if (/(?:^|\/)(?:\.ssh|\.aws|\.claude|\.env|id_rsa|profiles\.json|session\.token)(?:$|\/)/i.test(extAbs)) {
+      throw { code: "external_preview_unavailable", message: `涉及敏感路径，禁止预览: ${extAbs}` };
+    }
+    const normalizedExt = extAbs.startsWith("/private/tmp/")
+      ? extAbs.slice("/private".length)
+      : extAbs;
+    const extFile = MOCK_EXTERNAL_FILES[normalizedExt];
+    if (!extFile) {
+      const code = normalizedExt.startsWith("/tmp/") || normalizedExt.startsWith("~/")
+        ? "external_preview_unavailable"
+        : "bad_request";
+      throw { code, message: `路径不存在: ${extAbs}` };
+    }
+    const name = normalizedExt.split("/").pop() ?? normalizedExt;
+    if (extFile.isImage) {
+      return {
+        path: extFile.path,
+        name,
+        size: extFile.size ?? 0,
+        isBinary: !extFile.imageData,
+        isImage: true,
+        truncated: false,
+        content: null,
+        mediaType: extFile.mediaType ?? null,
+        imageData: extFile.imageData ?? null,
+        language: null,
+      };
+    }
+    const content = extFile.content ?? "";
+    return {
+      path: extFile.path,
+      name,
+      size: extFile.size ?? utf8ByteLength(content),
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content,
+      mediaType: extFile.mediaType ?? null,
+      imageData: null,
+      language: extFile.language !== undefined ? extFile.language : inferMockLanguage(normalizedExt),
+    };
+  }
   const cleanPath = normalizeMockRelPath(relPath, false);
   const file = MOCK_WORKSPACE_FILES.find((f) => f.path === cleanPath);
   if (!file) {
@@ -968,6 +1033,18 @@ interface MockGitRepo {
   localBranches: string[];
   remoteBranches: string[];
   occupied: string[];
+}
+
+function mockCommitsRetainedByReset(commits: MockGitCommit[], target: string): Set<string> {
+  const byHash = new Map(commits.map((commit) => [commit.hash, commit]));
+  const retained = new Set<string>();
+  const pending = [target];
+  for (let hash = pending.pop(); hash !== undefined; hash = pending.pop()) {
+    if (retained.has(hash)) continue;
+    retained.add(hash);
+    pending.push(...(byHash.get(hash)?.parents ?? []));
+  }
+  return retained;
 }
 
 function makeMockHash(seed: string): string {
@@ -4168,7 +4245,11 @@ ${">>>>>>> incoming"}
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
       const repo = repos.find((r) => r.relPath === repoRelPath);
       const commit = repo?.commits.find((c) => c.hash === hash || c.shortHash === hash);
-      if (!commit) throw { code: "not_found", message: "无法读取提交详情" };
+      if (!repo || !commit) throw { code: "not_found", message: "无法读取提交详情" };
+      const head = repo.commits[0].hash;
+      const target = commit.hash === head ? commit.parents[0] : commit.hash;
+      const retained = target ? mockCommitsRetainedByReset(repo.commits, target) : null;
+      const affected = retained ? repo.commits.filter((item) => !retained.has(item.hash)) : [];
       return {
         hash: commit.hash,
         shortHash: commit.shortHash,
@@ -4181,6 +4262,12 @@ ${">>>>>>> incoming"}
         totalAdditions: commit.files.reduce((sum, f) => sum + (f.additions ?? 0), 0),
         totalDeletions: commit.files.reduce((sum, f) => sum + (f.deletions ?? 0), 0),
         truncated: false,
+        resetImpact: target ? {
+          head,
+          target,
+          count: affected.length,
+          pushedCount: affected.filter((item) => item.pushed).length,
+        } : null,
       };
     },
     gitResetCommit: async (
@@ -4206,7 +4293,9 @@ ${">>>>>>> incoming"}
       if (targetIndex < 0) return { ok: false, message: "目标提交不在当前分支历史中" };
       if (targetIndex === 0) return { ok: false, message: "当前已位于该提交，无需回退" };
 
-      const removed = repo.commits.splice(0, targetIndex);
+      const retained = mockCommitsRetainedByReset(repo.commits, targetHash);
+      const removed = repo.commits.filter((commit) => !retained.has(commit.hash));
+      repo.commits = repo.commits.filter((commit) => retained.has(commit.hash));
       const target = repo.commits[0];
       if (target) {
         for (const c of repo.commits) {

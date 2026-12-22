@@ -649,6 +649,12 @@ export interface GitCommitDetail {
   totalAdditions: number;
   totalDeletions: number;
   truncated: boolean;
+  resetImpact: {
+    head: string;
+    target: string;
+    count: number;
+    pushedCount: number;
+  } | null;
 }
 
 export interface WorkspaceGitSnapshot {

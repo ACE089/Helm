@@ -707,7 +707,7 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
   if (block.kind === "text") {
     return (
       <div className={`text-prose ${caret ? "streaming-caret" : ""}`}>
-        <Markdown text={block.text} />
+        <Markdown text={block.text} streaming={caret} />
       </div>
     );
   }

@@ -1,6 +1,7 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { RouterMarkdown } from "../router/RouterMarkdown";
 import { CodeBlock, hasNonCollapsedSelection, Markdown } from "./Markdown";
 
 async function readStylesCss(): Promise<string> {
@@ -97,5 +98,71 @@ describe("Markdown & CodeBlock rendering safeguards", () => {
     expect(block).toContain("max-height: 3.6em;");
     expect(block).toContain("-webkit-mask-image: linear-gradient(to bottom, black 0, black 3.1em, transparent 3.6em);");
     expect(block).toContain("mask-image: linear-gradient(to bottom, black 0, black 3.1em, transparent 3.6em);");
+  });
+
+  it("renders Antigravity collapsible details blocks with clickable file links and subtle styles", async () => {
+    const md = [
+      "分析结果。",
+      "",
+      "---",
+      "",
+      "<details> <summary>相关代码位置</summary>",
+      "- 核心逻辑：[engine.rs](file:///path/to/workspace/src/engine.rs#L12-L30)、[Tracker](file:///path/to/workspace/src/engine.rs#L40)",
+      "- 前端展示：[Markdown.tsx](file:///path/to/workspace/src/ui/Markdown.tsx)",
+      "</details>",
+    ].join("\n");
+
+    const html = renderToStaticMarkup(createElement(Markdown, { text: md }));
+    expect(html).toContain('<details class="md-details">');
+    expect(html).not.toContain('<details class="md-details" open=""');
+    expect(html).toContain("相关代码位置");
+    expect(html).not.toContain("&lt;details&gt;");
+    expect(html).not.toContain("&lt;summary&gt;");
+    expect(html).not.toContain("&lt;/details&gt;");
+    expect(html).toContain('class="chat-file-link"');
+    expect(html).toContain("engine.rs");
+    expect(html).toContain("Tracker");
+    expect(html).toContain("Markdown.tsx");
+
+    const openHtml = renderToStaticMarkup(
+      createElement(Markdown, { text: "<details open>\n<summary>展开项</summary>\n\n内容\n</details>" }),
+    );
+    expect(openHtml).toContain('<details class="md-details" open=""');
+
+    const fallbackHtml = renderToStaticMarkup(
+      createElement(Markdown, { text: "<details>\n无标题内容\n</details>" }),
+    );
+    expect(fallbackHtml).toContain("详情");
+    expect(fallbackHtml).toContain("无标题内容");
+
+    // Arbitrary raw HTML stays safely escaped inside and outside details
+    const unsafeHtml = renderToStaticMarkup(
+      createElement(Markdown, {
+        text: '<details onclick="alert(1)"><summary>安全测试</summary>\n\n<script>alert(1)</script>\n</details>',
+      }),
+    );
+    expect(unsafeHtml).not.toContain("onclick=");
+    expect(unsafeHtml).not.toContain("<script>");
+    expect(unsafeHtml).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
+
+    // Code blocks discussing `<details>` stay literal code
+    const codeExampleHtml = renderToStaticMarkup(
+      createElement(Markdown, { text: "```html\n<details><summary>示例</summary></details>\n```" }),
+    );
+    expect(codeExampleHtml).not.toContain('class="md-details"');
+
+    // RouterMarkdown supports collapsible details blocks too
+    const routerHtml = renderToStaticMarkup(
+      createElement(RouterMarkdown, {
+        text: "总结\n\n<details>\n<summary>参考会话</summary>\n\n内容\n</details>",
+      }),
+    );
+    expect(routerHtml).toContain('<details class="md-details">');
+    expect(routerHtml).toContain("参考会话");
+
+    const stylesCss = await readStylesCss();
+    expect(stylesCss).toContain(".prose-chat hr {");
+    expect(stylesCss).toContain(".prose-chat .md-details-summary {");
+    expect(stylesCss).toContain(".prose-chat .md-details-body {");
   });
 });

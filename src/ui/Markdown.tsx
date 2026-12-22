@@ -33,7 +33,8 @@ import {
   type ParsedFileRef,
 } from "./file-path-resolver";
 import { FileTypeBadge } from "./FileTypeBadge";
-import { IconCheck, IconCopy } from "./Icons";
+import { IconCheck, IconChevronRight, IconCopy } from "./Icons";
+import { parseMarkdownDetails, type MarkdownSegment } from "./details-markdown";
 import {
   hastTableToMarkdown,
   tableElementToMarkdown,
@@ -790,7 +791,13 @@ function useFileReferenceOpener() {
           line: resolved.line,
           endLine: resolved.endLine,
           knownRelative: true,
+          preloaded: only.preloaded,
         });
+        return;
+      }
+
+      if (resolved.candidates.length === 0 && resolved.blockedReason) {
+        useApp.getState().showToast(resolved.blockedReason, "warn");
         return;
       }
 
@@ -993,20 +1000,131 @@ const TEXT_ONLY_COMPONENTS: Components = {
   img: ({ alt }) => alt || null,
 };
 
+const SUMMARY_REMARK_PLUGINS = [remarkGfm];
+const SUMMARY_INLINE_ELEMENTS = ["p", "a", "code", "em", "strong", "del", "img", "br"];
+const SUMMARY_COMPONENTS: Components = {
+  p: ({ children }) => <>{children}</>,
+  a: MarkdownLink,
+  img: ({ alt }) => alt || null,
+};
+
 const REMARK_PLUGINS = [remarkGfm, remarkFilePaths];
 const REHYPE_PLUGINS = [rehypeHighlight];
 
-export const Markdown = memo(function Markdown({ text, hideImages }: { text: string; hideImages?: boolean }) {
+export function MarkdownDetailsBlock({
+  summary,
+  defaultOpen = false,
+  children,
+}: {
+  summary: string | null;
+  defaultOpen?: boolean;
+  children?: ReactNode;
+}) {
+  useUiLanguage();
+  const [open, setOpen] = useState(defaultOpen);
+  const label = summary ?? msg("详情");
+  const needsInlineMarkdown = summary !== null && /[*_`~[\]\\<&]/.test(summary);
+  const hasBody = children !== null && children !== undefined && children !== false;
+
+  return (
+    <details
+      className="md-details"
+      open={open}
+      onToggle={(event) => {
+        const next = event.currentTarget.open;
+        if (next !== open) setOpen(next);
+      }}
+    >
+      <summary
+        className="md-details-summary"
+        onClick={(event) => {
+          if (hasNonCollapsedSelection()) {
+            event.preventDefault();
+            return;
+          }
+          const target = event.target as HTMLElement | null;
+          if (target?.closest("a, button, [role='button']")) {
+            event.preventDefault();
+          }
+        }}
+      >
+        <IconChevronRight
+          size={13}
+          className={`md-details-chevron shrink-0 transition-transform duration-150 ${
+            open ? "rotate-90" : ""
+          }`}
+        />
+        <span className="md-details-title min-w-0">
+          {needsInlineMarkdown ? (
+            <ReactMarkdown
+              remarkPlugins={SUMMARY_REMARK_PLUGINS}
+              urlTransform={markdownUrlTransform}
+              components={SUMMARY_COMPONENTS}
+              allowedElements={SUMMARY_INLINE_ELEMENTS}
+              unwrapDisallowed
+            >
+              {label}
+            </ReactMarkdown>
+          ) : (
+            label
+          )}
+        </span>
+      </summary>
+      {hasBody && <div className="md-details-body">{children}</div>}
+    </details>
+  );
+}
+
+function renderMarkdownSegments(
+  segments: readonly MarkdownSegment[],
+  components: Components,
+): ReactNode {
+  return segments.map((segment, index) => {
+    if (segment.kind === "markdown") {
+      return (
+        <ReactMarkdown
+          key={`md-${index}`}
+          remarkPlugins={REMARK_PLUGINS}
+          rehypePlugins={REHYPE_PLUGINS}
+          urlTransform={markdownUrlTransform}
+          components={components}
+        >
+          {segment.text}
+        </ReactMarkdown>
+      );
+    }
+    return (
+      <MarkdownDetailsBlock
+        key={`details-${index}`}
+        summary={segment.summary}
+        defaultOpen={segment.defaultOpen}
+      >
+        {segment.children.length > 0
+          ? renderMarkdownSegments(segment.children, components)
+          : null}
+      </MarkdownDetailsBlock>
+    );
+  });
+}
+
+export const Markdown = memo(function Markdown({
+  text,
+  hideImages,
+  streaming,
+}: {
+  text: string;
+  hideImages?: boolean;
+  streaming?: boolean;
+}) {
+  const components = hideImages ? TEXT_ONLY_COMPONENTS : MARKDOWN_COMPONENTS;
+  const segments = useMemo(
+    () => parseMarkdownDetails(text, { streaming }),
+    [text, streaming],
+  );
+
   return (
     <div className="prose-chat min-w-0 select-text text-ink">
-      <ReactMarkdown
-        remarkPlugins={REMARK_PLUGINS}
-        rehypePlugins={REHYPE_PLUGINS}
-        urlTransform={markdownUrlTransform}
-        components={hideImages ? TEXT_ONLY_COMPONENTS : MARKDOWN_COMPONENTS}
-      >
-        {text}
-      </ReactMarkdown>
+      {renderMarkdownSegments(segments, components)}
     </div>
   );
 });
