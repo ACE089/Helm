@@ -299,7 +299,7 @@ export function MiniContextRing({ model }: { model: ContextMeterModel }) {
   return (
     <RadialTickRing
       ticks={ticks}
-      size={26}
+      size={18}
       viewBoxSize={80}
       rInner={26}
       rOuter={37}

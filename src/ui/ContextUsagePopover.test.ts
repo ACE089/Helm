@@ -405,7 +405,7 @@ describe("ContextUsageTrigger & ContextMeter SSR rendering", () => {
     expect(html).not.toContain("上下文窗口：0%");
   });
 
-  it("renders 26px 48-tick mini ring + pct, 68px 48-tick ring, sans typography, and ACP total + clean tail row without quota or center labels", () => {
+  it("renders 18px 48-tick mini ring + pct, 68px 48-tick ring, sans typography, and ACP total + clean tail row without quota or center labels", () => {
     const refreshSpy = vi.spyOn(useApp.getState(), "refreshHarnessUsage").mockResolvedValue();
     const html = renderToStaticMarkup(
       createElement(ContextUsageTrigger, {
@@ -427,7 +427,7 @@ describe("ContextUsageTrigger & ContextMeter SSR rendering", () => {
     expect(html).toContain('tabindex="-1"');
     expect(html).toContain("overflow-y-auto");
     expect(html).toContain("sm:inline");
-    expect(html).toContain('width="26" height="26" viewBox="0 0 80 80"');
+    expect(html).toContain('width="18" height="18" viewBox="0 0 80 80"');
     expect(html).toContain('width="68" height="68" viewBox="0 0 88 88"');
     expect(html).toContain('stroke-width="3.16"');
     expect(html).toContain('stroke="color-mix(in srgb, var(--ink) 14%, transparent)"');

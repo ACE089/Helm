@@ -437,7 +437,7 @@ export function ContextUsageTrigger({
         title={triggerTitle}
         aria-label={details}
         className={`flex h-7 items-center justify-center rounded-full transition-colors ${
-          showTriggerPct ? "gap-1 pl-0.5 pr-1.5" : "w-7"
+          showTriggerPct ? "gap-1 px-2" : "w-7"
         } ${open ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}
       >
         {hasKnownMeter ? (
