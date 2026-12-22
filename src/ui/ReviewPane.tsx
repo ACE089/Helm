@@ -1837,7 +1837,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const [searchQuery, setSearchQuery] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [gitDialog, setGitDialog] = useState<GitDialog | null>(null);
-  const [branchMenu, setBranchMenu] = useState<{ repo: RepoSummary; anchor: DOMRect } | null>(null);
+  const [branchMenu, setBranchMenu] = useState<{ repo: RepoSummary; anchor: HTMLButtonElement } | null>(null);
   const [onlyChangedRepos, setOnlyChangedRepos] = useState(false);
   /** Narrow mode: ordered inline-expanded diff cards (`repoRelPath::path`, most recent last). */
   const [inlineExpandedOrder, setInlineExpandedOrder] = useState<string[]>([]);
@@ -3563,7 +3563,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               type="button"
               disabled={branchDisabled}
               onClick={(event) =>
-                setBranchMenu({ repo, anchor: event.currentTarget.getBoundingClientRect() })
+                setBranchMenu(branchMenu?.anchor === event.currentTarget ? null : { repo, anchor: event.currentTarget })
               }
               title={
                 merging(repo)

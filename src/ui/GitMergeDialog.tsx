@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { bridge } from "../bridge";
 import type { GitBranchInfo, GitMergePreview, RepoSummary } from "../bridge/types";
-import { defaultPullSource, formatGitError } from "../git/branch-actions";
+import { defaultPullSource, formatGitError, orderedBaseRefs } from "../git/branch-actions";
 import { useApp } from "../app-store";
 import { msg, useUiLanguage } from "../locale";
 import {
@@ -22,7 +22,7 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
   const { relPath, branch } = repo;
   const [info, setInfo] = useState<GitBranchInfo | null>(null);
   const [source, setSource] = useState("");
-  const [picker, setPicker] = useState<DOMRect | null>(null);
+  const [picker, setPicker] = useState<HTMLButtonElement | null>(null);
   const [preview, setPreview] = useState<GitMergePreview | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
@@ -54,8 +54,9 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
     return () => { stopped = true; };
   }, [cwd, relPath, branch, source, retry]);
 
-  const locals = pull ? [] : info?.localBranches.filter((ref) => ref !== `refs/heads/${branch}`) ?? [];
-  const remotes = info?.remoteBranches ?? [];
+  const sources = useMemo(() => info ? orderedBaseRefs([info]).filter((ref) =>
+    ref.startsWith("refs/remotes/") || (!pull && ref !== `refs/heads/${branch}`),
+  ) : [], [info, branch, pull]);
   const remote = source.startsWith("refs/remotes/");
   const ready = preview?.plan.source === source && preview.count > 0 && !busy && !error;
   const confirm = async () => {
@@ -89,14 +90,14 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
       </>}
     >
       {!info ? !error && <span className="text-ui-xs text-muted">{msg("正在读取分支…")}</span>
-        : !locals.length && !remotes.length ? (
+        : !sources.length ? (
           <div className="git-note git-note-info">
             {pull ? msg("没有可拉取的远程分支。") : msg("没有可合并的其他分支。")}
           </div>
         ) : (
           <>
             <button type="button" className="git-field-trigger" aria-label={msg("选择来源分支")} disabled={busy}
-              onClick={(event) => setPicker(event.currentTarget.getBoundingClientRect())}>
+              onClick={(event) => setPicker(picker ? null : event.currentTarget)}>
               {source && <span className="shrink-0 text-ui-xs text-muted">{remote ? msg("远程") : msg("本地")}</span>}
               <span className="git-field-value font-mono" title={displayRef(source)}>
                 {source ? displayRef(source) : pull ? msg("选择远程分支") : msg("选择本地或远程分支")}
@@ -153,7 +154,7 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
         </>
       ))}
       {picker && (
-        <SourcePicker anchor={picker} refs={[...locals, ...remotes]} source={source}
+        <SourcePicker anchor={picker} refs={sources} source={source}
           onClose={() => setPicker(null)} onPick={(ref) => {
             setPicker(null);
             if (source === ref) return;
@@ -166,7 +167,7 @@ export function GitMergeDialog({ cwd, repo, pull, aiBusy, onClose, onChanged }: 
 }
 
 function SourcePicker({ anchor, refs, source, onClose, onPick }: {
-  anchor: DOMRect;
+  anchor: HTMLButtonElement;
   refs: string[];
   source: string;
   onClose: () => void;
@@ -188,7 +189,7 @@ function SourcePicker({ anchor, refs, source, onClose, onPick }: {
   const pick = ({ key }: { key: string }) => onPick(key);
   const keys = useOptionKeys(options, pick);
   return (
-    <AnchoredMenu anchor={anchor} width={anchor.width} ariaLabel={msg("来源分支")} onClose={onClose}>
+    <AnchoredMenu anchor={anchor} width={anchor.offsetWidth} ariaLabel={msg("来源分支")} onClose={onClose}>
       <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} />
       <RefOptionList options={options} activeIndex={keys.activeIndex} onHover={keys.setActiveIndex} onPick={pick} />
     </AnchoredMenu>

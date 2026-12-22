@@ -2,7 +2,6 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Bridge, GitBranchInfo } from "../bridge/types";
 import {
   COMMON_BASE_BRANCH_NAMES,
-  COMMON_PUSH_BRANCH_NAMES,
   createSelectedBranches,
   defaultNewBranchBase,
   defaultPullSource,
@@ -14,8 +13,7 @@ import {
   resolveUnifiedNewBranchBase,
   type BranchRowState,
 } from "./branch-actions";
-import { filterRefOptions } from "../ui/GitControls";
-import { isExactBaseOption } from "../ui/GitBranches";
+import { filterRefOptions, menuPlacement } from "../ui/GitControls";
 
 const gitPrepareBranch = vi.fn<(cwd: string, rel: string, plan: unknown) => Promise<string>>();
 const gitCreateBranch =
@@ -362,12 +360,12 @@ describe("orderedBaseRefs and base picker search", () => {
     expect(new Set(ordered).size).toBe(ordered.length);
     expect(ordered.every((ref) => !ref.endsWith("/HEAD"))).toBe(true);
     expect(ordered.slice(0, 9)).toEqual([
-      "refs/remotes/origin/release",
+      "refs/remotes/origin/pre",
+      "refs/remotes/origin/dev",
       "refs/remotes/origin/main",
       "refs/remotes/origin/master",
-      "refs/remotes/origin/dev",
-      "refs/remotes/origin/pre",
       "refs/remotes/origin/develop",
+      "refs/remotes/origin/release",
       "refs/remotes/origin/me",
       "refs/remotes/origin/zzz",
       "refs/heads/feat/cur",
@@ -391,21 +389,66 @@ describe("orderedBaseRefs and base picker search", () => {
     const ordered = orderedBaseRefs([a, b], undefined, [b]);
     expect(ordered).toEqual([
       "refs/remotes/upstream/main",
-      "refs/remotes/origin/beta",
       "refs/remotes/origin/main",
+      "refs/remotes/origin/beta",
       "refs/remotes/origin/main-backup",
       "refs/heads/main",
     ]);
 
-    const options = ordered.map((key) => ({ key, label: key.replace(/^refs\/(heads|remotes)\//, "") }));
-    expect(filterRefOptions(options, "main", isExactBaseOption).map((o) => o.label)).toEqual([
-      "upstream/main",
-      "origin/main",
-      "main",
-      "origin/main-backup",
+    const options = ordered.map((key) => ({
+      key,
+      group: key.startsWith("refs/remotes/") ? "remote" : "local",
+      label: key.replace(/^refs\/(heads|remotes)\//, ""),
+    }));
+    expect(filterRefOptions(options, "main").map((o) => o.label)).toEqual([
+      "upstream/main", "origin/main", "origin/main-backup", "main",
     ]);
-    // Default filter without isExactBaseOption still puts exact label first.
-    expect(filterRefOptions(options, "main").map((o) => o.label)[0]).toBe("main");
+  });
+
+  it("pins only full branch names in each group, even when the current branch differs", () => {
+    const names = ["feature/pre", "master", "prefix", "main", "pre", "dev", "aaa"];
+    const repo = info({
+      remoteBranches: names.map((name) => `refs/remotes/origin/${name}`),
+      localBranches: names.map((name) => `refs/heads/${name}`),
+    });
+    const ordered = orderedBaseRefs([repo], "prefix");
+    expect(ordered.slice(0, 4)).toEqual(["pre", "dev", "main", "master"].map((name) => `refs/remotes/origin/${name}`));
+    expect(ordered.slice(names.length, names.length + 5)).toEqual(
+      ["pre", "dev", "main", "master", "prefix"].map((name) => `refs/heads/${name}`),
+    );
+    expect(defaultNewBranchBase(repo)).toBe("refs/remotes/origin/main");
+  });
+
+  it("promotes other common names without pinning prefixes or nested names", () => {
+    const names = ["aaa", "feature/test", "release/1", "production", "staging", "test", "develop", "prod", "release", "dev"];
+    const repo = info({
+      remoteBranches: names.map((name) => `refs/remotes/origin/${name}`),
+      localBranches: names.map((name) => `refs/heads/${name}`),
+    });
+    const expected = ["dev", "develop", "test", "staging", "release", "prod", "production", "aaa", "feature/test", "release/1"];
+    expect(orderedBaseRefs([repo])).toEqual(
+      ["refs/remotes/origin/", "refs/heads/"].flatMap((prefix) => expected.map((name) => prefix + name)),
+    );
+    expect(orderedPushTargets(repo, "origin", "aaa").map(({ name }) => name)).toEqual(expected);
+  });
+
+  it("keeps long lists reachable and filters by contiguous text with exact names first", () => {
+    const options = Array.from({ length: 85 }, (_, i) => ({
+      key: `refs/remotes/origin/preview-${i}`, label: `origin/preview-${i}`, group: "remote",
+    }));
+    options.push(
+      { key: "refs/remotes/origin/pair-test", label: "origin/pair-test", group: "remote" },
+      { key: "refs/remotes/origin/pre", label: "origin/pre", group: "remote" },
+      { key: "refs/heads/pre", label: "pre", group: "local" },
+    );
+    expect(filterRefOptions(options, "")).toHaveLength(88);
+    const filtered = filterRefOptions(options, " PRE ");
+    expect(filtered).toHaveLength(87);
+    expect(filtered[0].label).toBe("origin/pre");
+    expect(filtered.at(-1)?.label).toBe("pre");
+    expect(filterRefOptions(options, "refs/heads/pre").map((o) => o.label)).toEqual(["pre"]);
+    expect(filterRefOptions(options, "origin/pre")[0].label).toBe("origin/pre");
+    expect(filterRefOptions(options.filter((o) => o.label !== "origin/pre"), "pre")[0].label).toBe("pre");
   });
 
   it("ranks common remotes via shared rankRemoteRefs helper", () => {
@@ -413,13 +456,21 @@ describe("orderedBaseRefs and base picker search", () => {
       rankRemoteRefs(
         ["refs/remotes/origin/aaa", "refs/remotes/origin/HEAD", "refs/remotes/origin/dev", "refs/remotes/origin/main"],
       ),
-    ).toEqual(["refs/remotes/origin/main", "refs/remotes/origin/dev", "refs/remotes/origin/aaa"]);
+    ).toEqual(["refs/remotes/origin/dev", "refs/remotes/origin/main", "refs/remotes/origin/aaa"]);
+  });
+});
+
+describe("branch menu placement", () => {
+  it("keeps the trigger accessible in short windows and clamps the menu to the viewport", () => {
+    expect(menuPlacement({ left: 440, top: 205, bottom: 239 }, 300, 600, 500))
+      .toEqual({ left: 292, width: 300, top: 243, maxHeight: 249 });
+    expect(menuPlacement({ left: 0, top: 290, bottom: 324 }, 440, 400, 500))
+      .toEqual({ left: 8, width: 384, bottom: 214, maxHeight: 278 });
   });
 });
 
 describe("orderedPushTargets", () => {
-  it("puts same name first (even if absent on remote), then pre/dev/master/main/me/develop and remote default", () => {
-    expect(COMMON_PUSH_BRANCH_NAMES).toEqual(["pre", "dev", "master", "main", "me", "develop"]);
+  it("pins common targets, keeps existing branches together and preserves the publication target", () => {
     const repo = info({
       defaultBase: "refs/remotes/origin/release",
       defaultBranches: ["refs/remotes/origin/release", "refs/remotes/origin/HEAD"],
@@ -439,27 +490,15 @@ describe("orderedPushTargets", () => {
 
     const targets = orderedPushTargets(repo, "origin", "feat/new");
     expect(targets.map((t) => t.name)).toEqual([
-      "feat/new",
-      "pre",
-      "dev",
-      "master",
-      "main",
-      "me",
-      "develop",
-      "release",
-      "aaa",
-      "zzz",
+      "pre", "dev", "main", "master", "develop", "release", "me", "aaa", "zzz", "feat/new",
     ]);
-    expect(targets[0]).toEqual({ name: "feat/new", exists: false, isSameName: true, isDefault: false });
-    expect(targets[7]).toEqual({ name: "release", exists: true, isSameName: false, isDefault: true });
+    expect(targets.at(-1)).toEqual({ name: "feat/new", exists: false, isSameName: true, isDefault: false });
+    expect(targets[5]).toEqual({ name: "release", exists: true, isSameName: false, isDefault: true });
+    expect(defaultPushSelection(repo, "feat/new").target).toBe("feat/new");
 
-    // Existing same-name / default is never duplicated; detached HEAD does not add a synthetic entry.
-    expect(orderedPushTargets(repo, "origin", "main").map((t) => t.name).slice(0, 4)).toEqual([
-      "main",
-      "pre",
-      "dev",
-      "master",
-    ]);
+    const existing = orderedPushTargets(repo, "origin", "main");
+    expect(existing.slice(0, 4).map((t) => t.name)).toEqual(["pre", "dev", "main", "master"]);
+    expect(existing.filter((t) => t.isSameName).map((t) => t.name)).toEqual(["main"]);
     expect(orderedPushTargets(repo, "origin", "HEAD", true).map((t) => t.name)[0]).toBe("pre");
   });
 });

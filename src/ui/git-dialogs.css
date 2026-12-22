@@ -283,6 +283,7 @@
 /* Anchored menus (branch list, pickers) */
 
 .git-menu {
+  overscroll-behavior: contain;
   position: fixed;
   z-index: 95;
   display: flex;
@@ -327,6 +328,7 @@
 }
 
 .git-menu-list {
+  overscroll-behavior: contain;
   display: flex;
   min-height: 0;
   flex: 1;

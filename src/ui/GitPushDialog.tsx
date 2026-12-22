@@ -52,8 +52,8 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [remotePicker, setRemotePicker] = useState<DOMRect | null>(null);
-  const [targetPicker, setTargetPicker] = useState<DOMRect | null>(null);
+  const [remotePicker, setRemotePicker] = useState<HTMLButtonElement | null>(null);
+  const [targetPicker, setTargetPicker] = useState<HTMLButtonElement | null>(null);
 
   const branch = repo.branch;
 
@@ -338,7 +338,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
                   disabled={busy}
                   title={remote ?? msg("选择远程")}
                   aria-label={msg("选择远程")}
-                  onClick={(event) => setRemotePicker(event.currentTarget.getBoundingClientRect())}
+                  onClick={(event) => setRemotePicker(remotePicker ? null : event.currentTarget)}
                   className="git-field-trigger"
                 >
                   <span className="git-field-value font-mono">{remote ?? msg("选择远程")}</span>
@@ -350,7 +350,7 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
                 disabled={busy || !remote}
                 title={target ? `${remote}/${target}` : msg("选择分支")}
                 aria-label={msg("选择远程分支")}
-                onClick={(event) => setTargetPicker(event.currentTarget.getBoundingClientRect())}
+                onClick={(event) => setTargetPicker(targetPicker ? null : event.currentTarget)}
                 className="git-field-trigger"
               >
                 <span className="git-field-value font-mono">{target || msg("选择分支")}</span>

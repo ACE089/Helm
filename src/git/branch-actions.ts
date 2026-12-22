@@ -63,7 +63,10 @@ export async function createSelectedBranches(
 }
 
 export const COMMON_BASE_BRANCH_NAMES = ["main", "master", "dev", "pre", "develop", "me"] as const;
-export const COMMON_PUSH_BRANCH_NAMES = ["pre", "dev", "master", "main", "me", "develop"] as const;
+const PINNED_BRANCHES: readonly string[] = [
+  "pre", "dev", "main", "master",
+  "develop", "test", "qa", "uat", "staging", "release", "prod", "production", "hotfix", "trunk", "me",
+];
 
 const REMOTE_PREFIX = "refs/remotes/";
 const ORIGIN_PREFIX = `${REMOTE_PREFIX}origin/`;
@@ -103,19 +106,36 @@ function compareRank(a: number, b: number): number {
   return a === b ? 0 : a - b;
 }
 
-/** Deduplicates and ranks remote refs: defaults first, common branches (`origin` preferred), then alphabetical. */
-export function rankRemoteRefs(
-  refs: Iterable<string>,
-  defaults: Iterable<string> = [],
-  preferredRemote?: string | null,
-): string[] {
+// Choosing a fallback base is independent of the order shown in a picker.
+export function fallbackRemoteBase(refs: string[], preferredRemote?: string | null): string | undefined {
+  return refs.filter(isValidRemoteBranch).sort(
+    (a, b) => compareRank(commonRemoteRank(a, preferredRemote), commonRemoteRank(b, preferredRemote)) ||
+      a.localeCompare(b),
+  )[0];
+}
+
+function pinnedRank(name: string): number {
+  const index = PINNED_BRANCHES.indexOf(name);
+  return index < 0 ? UNRANKED : index;
+}
+
+export function rankLocalRefs(refs: Iterable<string>, currentBranch?: string): string[] {
+  const current = `refs/heads/${currentBranch ?? ""}`;
+  const rank = (ref: string) => pinnedRank(ref.slice("refs/heads/".length));
+  return [...new Set(refs)].sort(
+    (a, b) => compareRank(rank(a), rank(b)) || Number(b === current) - Number(a === current) || a.localeCompare(b),
+  );
+}
+
+export function rankRemoteRefs(refs: Iterable<string>, defaults: Iterable<string> = []): string[] {
   const valid = new Set([...refs].filter(isValidRemoteBranch));
   const defaultRank = new Map<string, number>();
   for (const ref of defaults) if (valid.has(ref) && !defaultRank.has(ref)) defaultRank.set(ref, defaultRank.size);
   return [...valid].sort(
     (a, b) =>
+      compareRank(pinnedRank(remoteShortName(a)), pinnedRank(remoteShortName(b))) ||
       compareRank(defaultRank.get(a) ?? UNRANKED, defaultRank.get(b) ?? UNRANKED) ||
-      compareRank(commonRemoteRank(a, preferredRemote), commonRemoteRank(b, preferredRemote)) ||
+      Number(b.startsWith(ORIGIN_PREFIX)) - Number(a.startsWith(ORIGIN_PREFIX)) ||
       a.localeCompare(b),
   );
 }
@@ -125,7 +145,7 @@ export function defaultNewBranchBase(info: GitBranchInfo): string {
   const defaults = validRemoteDefaults(info);
   if (defaults.length > 0) return defaults[0];
   const preferred = info.pushRemote && info.remotes.includes(info.pushRemote) ? info.pushRemote : null;
-  const top = rankRemoteRefs(info.remoteBranches, [], preferred)[0];
+  const top = fallbackRemoteBase(info.remoteBranches, preferred);
   return top && commonRemoteRank(top, preferred) < UNRANKED ? top : "HEAD";
 }
 
@@ -145,10 +165,7 @@ export function orderedBaseRefs(
 ): string[] {
   const defaults = [...(priorityInfos ?? infos), ...infos].flatMap(validRemoteDefaults);
   const remotes = rankRemoteRefs(infos.flatMap((i) => i.remoteBranches), defaults);
-  const curRef = currentBranch && currentBranch !== "HEAD" ? `refs/heads/${currentBranch}` : null;
-  const locals = [...new Set(infos.flatMap((i) => i.localBranches))].sort(
-    (a, b) => Number(b === curRef) - Number(a === curRef) || a.localeCompare(b),
-  );
+  const locals = rankLocalRefs(infos.flatMap((i) => i.localBranches), currentBranch);
   return [...remotes, ...locals];
 }
 
@@ -172,18 +189,17 @@ export function orderedPushTargets(
   const defaults = new Set(
     [info.defaultBase, ...info.defaultBranches].map(strip).filter((n) => existing.has(n)),
   );
-  const out: PushTargetOption[] = [];
-  const seen = new Set<string>();
-  const add = (name: string, isSameName = false) => {
-    if (!name || seen.has(name)) return;
-    seen.add(name);
-    out.push({ name, exists: existing.has(name), isSameName, isDefault: defaults.has(name) });
-  };
-  if (branch && branch !== "HEAD" && !detached) add(branch, true);
-  for (const name of COMMON_PUSH_BRANCH_NAMES) if (existing.has(name)) add(name);
-  for (const name of defaults) add(name);
-  for (const name of [...existing].sort((a, b) => a.localeCompare(b))) add(name);
-  return out;
+  const sameName = !detached && branch !== "HEAD" ? branch : "";
+  const names = [...existing].sort((a, b) =>
+    compareRank(pinnedRank(a), pinnedRank(b)) ||
+    Number(b === sameName) - Number(a === sameName) ||
+    Number(defaults.has(b)) - Number(defaults.has(a)) ||
+    a.localeCompare(b),
+  );
+  if (sameName && !existing.has(sameName)) names.push(sameName);
+  return names.map((name) => ({
+    name, exists: existing.has(name), isSameName: name === sameName, isDefault: defaults.has(name),
+  }));
 }
 
 /** Pulling once must never change the branch's publication target. */

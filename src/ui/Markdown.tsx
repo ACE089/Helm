@@ -16,6 +16,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { useAnchorScroll } from "./use-anchor-scroll";
 import { isImeComposing } from "./ime";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import rehypeHighlight from "rehype-highlight";
@@ -536,6 +537,7 @@ const FILE_PICKER_ESTIMATED_WIDTH = 360;
 const FILE_PICKER_ESTIMATED_HEIGHT = 240;
 
 interface CandidatePickerState {
+  anchor: HTMLElement;
   anchorRect: DOMRect;
   fileName: string;
   line?: number;
@@ -561,6 +563,10 @@ function FileCandidatePopover({
   useUiLanguage();
   const [activeIndex, setActiveIndex] = useState(0);
   const popoverRef = useRef<HTMLDivElement>(null);
+  useAnchorScroll(picker.anchor, onClose);
+  useLayoutEffect(() => {
+    popoverRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex]);
   const [coords, setCoords] = useState<{ left: number; top?: number; bottom?: number }>(() => {
     const vw = typeof window !== "undefined" ? window.innerWidth : 1200;
     const vh = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -611,24 +617,19 @@ function FileCandidatePopover({
         setActiveIndex((prev) => (prev - 1 + picker.candidates.length) % picker.candidates.length);
       } else if (event.key === "Enter") {
         event.preventDefault();
+        if (event.repeat) return;
         const chosen = picker.candidates[activeIndex];
         if (chosen) onSelect(chosen);
       }
-    };
-    const onScroll = (event: Event) => {
-      if (popoverRef.current?.contains(event.target as Node)) return;
-      onClose();
     };
     const onResize = () => onClose();
 
     document.addEventListener("mousedown", onMouseDown, true);
     document.addEventListener("keydown", onKeyDown, true);
-    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("resize", onResize);
     return () => {
       document.removeEventListener("mousedown", onMouseDown, true);
       document.removeEventListener("keydown", onKeyDown, true);
-      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("resize", onResize);
     };
   }, [activeIndex, onClose, onSelect, picker.candidates]);
@@ -670,7 +671,7 @@ function FileCandidatePopover({
             type="button"
             role="option"
             aria-selected={idx === activeIndex}
-            onMouseEnter={() => setActiveIndex(idx)}
+            onMouseMove={() => setActiveIndex(idx)}
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
@@ -727,7 +728,7 @@ function useFileReferenceOpener() {
 
   const closePicker = useCallback(() => {
     setPicker(null);
-    triggerElRef.current?.focus();
+    triggerElRef.current?.focus({ preventScroll: true });
   }, []);
 
   const handleSelectCandidate = useCallback(
@@ -808,6 +809,7 @@ function useFileReferenceOpener() {
         const fileName =
           fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
         setPicker({
+          anchor: anchorEl,
           anchorRect: anchorEl.getBoundingClientRect(),
           fileName,
           line: resolved.line,

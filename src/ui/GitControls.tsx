@@ -9,9 +9,12 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { useAnchorScroll } from "./use-anchor-scroll";
+import { remoteShortName } from "../git/branch-actions";
 import { msg } from "../locale";
 import { isImeComposing, useImeGuard } from "./ime";
 import { IconCheck, IconSearch, IconX } from "./Icons";
+import "./git-dialogs.css";
 
 export function displayRef(full: string): string {
   return full.replace(/^refs\/(heads|remotes)\//, "");
@@ -163,43 +166,45 @@ export function GitModal({
 // ---------------------------------------------------------------------------
 
 export interface AnchoredMenuProps {
-  anchor: DOMRect;
+  anchor: HTMLButtonElement;
   width?: number;
   onClose: () => void;
   children: ReactNode;
   ariaLabel?: string;
 }
 
+export function menuPlacement(rect: Pick<DOMRect, "left" | "top" | "bottom">, width: number, vw: number, vh: number) {
+  const margin = 8;
+  const gap = 4;
+  const above = rect.top - gap - margin;
+  const below = vh - rect.bottom - gap - margin;
+  const openUp = below < 380 && above > below;
+  const menuWidth = Math.min(width, vw - 2 * margin);
+  return {
+    width: menuWidth,
+    left: Math.max(margin, Math.min(rect.left, vw - margin - menuWidth)),
+    maxHeight: Math.min(380, openUp ? above : below),
+    ...(openUp ? { bottom: vh - rect.top + gap } : { top: rect.bottom + gap }),
+  };
+}
+
 export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel }: AnchoredMenuProps) {
   const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState<{ left: number; top: number; width: number } | null>(null);
-  const clampedWidth = Math.min(width, Math.max(160, window.innerWidth - 16));
+  const [pos, setPos] = useState<ReturnType<typeof menuPlacement> | null>(null);
+  useAnchorScroll(anchor, onClose);
 
-  const compute = useCallback(() => {
-    const el = ref.current;
-    const height = el?.offsetHeight ?? 320;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    let left = anchor.left;
-    if (left + clampedWidth > vw - 8) left = Math.max(8, vw - clampedWidth - 8);
-    let top = anchor.bottom + 4;
-    if (top + height > vh - 8) top = Math.max(8, anchor.top - height - 4);
-    if (top < 8) top = Math.max(8, vh - height - 8);
-    setPos({ left, top, width: clampedWidth });
-  }, [anchor, clampedWidth]);
-
-  // Reposition on mount, on anchor/size changes, and while async content grows.
+  // Anchor one edge so filtering the results never flips the menu mid-search.
   useLayoutEffect(() => {
+    const compute = () => setPos(menuPlacement(anchor.getBoundingClientRect(), width, window.innerWidth, window.innerHeight));
     compute();
-    const el = ref.current;
-    const observer = el ? new ResizeObserver(compute) : null;
-    if (el && observer) observer.observe(el);
+    const observer = new ResizeObserver(compute);
+    observer.observe(anchor.closest(".git-modal") ?? anchor);
     window.addEventListener("resize", compute);
     return () => {
-      observer?.disconnect();
+      observer.disconnect();
       window.removeEventListener("resize", compute);
     };
-  }, [compute]);
+  }, [anchor, width]);
 
   // `autoFocus` on inputs inside the menu fires while `visibility: hidden` (before `pos` is ready)
   // and is ignored by browsers; focus the search input once the menu becomes visible.
@@ -208,7 +213,8 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
     if (!menuVisible) return;
     const el = ref.current;
     if (!el || el.contains(document.activeElement)) return;
-    el.querySelector<HTMLInputElement>(".git-menu-search input")?.focus();
+    const field = el.querySelector<HTMLElement>(".git-menu-search input, [role=option]:not(:disabled)");
+    field?.focus({ preventScroll: true });
   }, [menuVisible]);
 
   useEffect(() => {
@@ -216,30 +222,22 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
       if (event.key === "Escape") {
         if (isImeComposing(event)) return;
         event.stopPropagation();
+        anchor.focus({ preventScroll: true });
         onClose();
       }
     };
     const onDown = (event: globalThis.MouseEvent) => {
-      if (ref.current && event.target instanceof Node && !ref.current.contains(event.target)) {
+      if (ref.current && event.target instanceof Node && !anchor.contains(event.target) && !ref.current.contains(event.target)) {
         onClose();
       }
     };
-    const onScroll = (event: Event) => {
-      // Scrolling inside the menu list is fine; anything else dismisses it.
-      if (ref.current && event.target instanceof Node && ref.current.contains(event.target)) {
-        return;
-      }
-      onClose();
-    };
     document.addEventListener("keydown", onKey, true);
     document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("scroll", onScroll, true);
     return () => {
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("scroll", onScroll, true);
     };
-  }, [onClose]);
+  }, [anchor, onClose]);
 
   return createPortal(
     <div
@@ -247,13 +245,7 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
       role="menu"
       aria-label={ariaLabel}
       className="git-menu"
-      style={{
-        width: pos?.width ?? clampedWidth,
-        maxHeight: Math.min(380, window.innerHeight - 16),
-        left: pos?.left ?? -9999,
-        top: pos?.top ?? -9999,
-        visibility: pos ? "visible" : "hidden",
-      }}
+      style={pos ?? { width, visibility: "hidden" }}
       onKeyDown={(event) => event.stopPropagation()}
       onMouseDown={(event) => event.stopPropagation()}
     >
@@ -265,7 +257,7 @@ export function AnchoredMenu({ anchor, width = 312, onClose, children, ariaLabel
 
 // ---------------------------------------------------------------------------
 // Searchable grouped option list: recessed search, icon gutter tick,
-// trailing annotation, arrow-key navigation with IME guard, bounded results.
+// trailing annotation, arrow-key navigation with IME guard.
 // ---------------------------------------------------------------------------
 
 export interface RefOption {
@@ -288,10 +280,20 @@ export interface RefListProps {
 export function RefOptionList({ options, activeIndex, onPick, onHover, emptyHint }: RefListProps) {
   const listRef = useRef<HTMLDivElement>(null);
 
-  useEffect(() => {
+  const hovered = useRef<number | null>(null);
+  const firstKey = options[0]?.key;
+  useLayoutEffect(() => {
+    // Moving across a partially visible row should never pull the list under the pointer.
+    const fromPointer = hovered.current === activeIndex;
+    hovered.current = null;
+    if (fromPointer) return;
+    if (activeIndex === 0 && listRef.current) {
+      listRef.current.scrollTop = 0;
+      return;
+    }
     const active = listRef.current?.querySelector<HTMLElement>('[data-active="true"]');
     active?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
+  }, [activeIndex, firstKey, options.length]);
 
   let lastGroup: string | undefined;
   const groups: { group?: string; option: RefOption; index: number }[] = [];
@@ -315,7 +317,11 @@ export function RefOptionList({ options, activeIndex, onPick, onHover, emptyHint
             aria-selected={option.tick === true}
             disabled={option.disabled}
             data-active={index === activeIndex}
-            onMouseEnter={() => onHover?.(index)}
+            onMouseMove={() => {
+              if (!onHover || index === activeIndex) return;
+              hovered.current = index;
+              onHover(index);
+            }}
             onClick={() => onPick(option)}
             title={option.label}
             className="git-menu-item"
@@ -330,40 +336,28 @@ export function RefOptionList({ options, activeIndex, onPick, onHover, emptyHint
   );
 }
 
-const MAX_FILTERED = 60;
-
-function fuzzyMatch(query: string, label: string): boolean {
-  const q = query.toLowerCase();
-  const l = label.toLowerCase();
-  if (l.includes(q)) return true;
-  let qi = 0;
-  for (let i = 0; i < l.length && qi < q.length; i++) {
-    if (l[i] === q[qi]) qi += 1;
+export function filterRefOptions<T extends RefOption>(options: T[], query: string): T[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return options;
+  // Keep groups intact. Exact matches win, with remote first for ties.
+  const fullRef = q.startsWith("refs/");
+  const exact = (option: T) => option.label.toLowerCase() === q ||
+    remoteShortName(option.key).toLowerCase() === q || (fullRef && option.key.toLowerCase() === q);
+  const groups = new Map<string | undefined, T[]>();
+  for (const option of options) {
+    if (!option.label.toLowerCase().includes(q) && !(fullRef && option.key.toLowerCase().startsWith(q))) continue;
+    const group = groups.get(option.group);
+    if (group) group.push(option);
+    else groups.set(option.group, [option]);
   }
-  return qi === q.length;
+  const ranked = [...groups.values()].map((group) =>
+    group.sort((a, b) => Number(exact(b)) - Number(exact(a))),
+  );
+  return ranked.sort((a, b) => Number(exact(b[0])) - Number(exact(a[0]))).flat();
 }
 
-export function filterRefOptions<T extends RefOption>(
-  options: T[],
-  query: string,
-  isExact?: (option: T, lowerQuery: string) => boolean,
-): T[] {
-  const q = query.trim();
-  if (!q) return options.slice(0, MAX_FILTERED);
-  const lq = q.toLowerCase();
-  const matched = options.filter((o) => fuzzyMatch(q, o.label));
-  const exact = isExact ?? ((o: T, lower: string) => o.label.toLowerCase() === lower);
-  // Exact matches float to the top so Enter picks them first.
-  matched.sort((a, b) => Number(exact(b, lq)) - Number(exact(a, lq)));
-  return matched.slice(0, MAX_FILTERED);
-}
-
-export function useRefFilter<T extends RefOption>(
-  options: T[],
-  query: string,
-  isExact?: (option: T, lowerQuery: string) => boolean,
-): T[] {
-  return useMemo(() => filterRefOptions(options, query, isExact), [options, query, isExact]);
+export function useRefFilter<T extends RefOption>(options: T[], query: string): T[] {
+  return useMemo(() => filterRefOptions(options, query), [options, query]);
 }
 
 export function useOptionKeys(

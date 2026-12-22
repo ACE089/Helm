@@ -553,6 +553,11 @@
     opacity: 0.4;
   }
 
+  .popover-panel,
+  .popover-panel :where(.overflow-y-auto, .overflow-auto) {
+    overscroll-behavior: contain;
+  }
+
   .popover-panel {
     background: var(--surface-elevated);
     border: none;

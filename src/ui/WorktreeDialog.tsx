@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { bridge } from "../bridge";
 import type {
   WorktreeCandidates,
@@ -14,8 +14,9 @@ import {
   resolveRepoBases,
   validateSpaceName,
 } from "../worktree/worktree-form";
-import { rankRemoteRefs } from "../git/branch-actions";
-import { IconCheck, IconChevronDown, IconGitBranch, IconSearch, IconX } from "./Icons";
+import { AnchoredMenu, MenuSearch, RefOptionList, useOptionKeys, useRefFilter, type RefOption } from "./GitControls";
+import { rankLocalRefs, rankRemoteRefs } from "../git/branch-actions";
+import { IconChevronDown, IconGitBranch, IconX } from "./Icons";
 import { isImeComposing, useImeGuard } from "./ime";
 
 function errorText(error: unknown): string {
@@ -31,8 +32,6 @@ function projectNameOf(cwd: string): string {
 
 const inputClass =
   "h-[34px] w-full rounded-md border border-line bg-canvas px-2.5 py-1.5 font-mono text-[12.5px] outline-none placeholder:text-muted";
-
-const MAX_BRANCH_MATCHES = 200;
 
 interface BranchSelectProps {
   value: string | null;
@@ -53,96 +52,13 @@ function BranchSelect({
   disabled,
   className,
 }: BranchSelectProps) {
-  const uiLanguage = useUiLanguage();
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const [rect, setRect] = useState<DOMRect | null>(null);
-  const rootRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
-  const searchRef = useRef<HTMLInputElement>(null);
-  const searchIme = useImeGuard();
-
-  const items = useMemo(() => {
-    const list: { ref: string; group: string }[] = [];
-    for (const ref of remoteBranches) list.push({ ref, group: msg("远程") });
-    for (const ref of localBranches) list.push({ ref, group: msg("本地") });
-    return list;
-  }, [remoteBranches, localBranches, uiLanguage]);
-
-  const q = query.trim().toLowerCase();
-  const matches = useMemo(() => {
-    if (!q) return items;
-    return items.filter(
-      (item) =>
-        displayRef(item.ref).toLowerCase().includes(q) || item.ref.toLowerCase().includes(q),
-    );
-  }, [items, q]);
-  const visible = matches.slice(0, MAX_BRANCH_MATCHES);
-  const hiddenCount = matches.length - visible.length;
-
-  const close = useCallback(() => setOpen(false), []);
-
-  useEffect(() => {
-    if (!open) return;
-    searchRef.current?.focus();
-    const onDown = (event: MouseEvent) => {
-      if (rootRef.current && !rootRef.current.contains(event.target as Node)) close();
-    };
-    const onKey = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") {
-        event.stopPropagation();
-        close();
-      }
-    };
-    const onScroll = (event: Event) => {
-      if (event.target instanceof Node && rootRef.current?.contains(event.target)) return;
-      close();
-    };
-    document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey, true);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", close);
-    return () => {
-      document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", close);
-    };
-  }, [open, close]);
-
-  const pick = (ref: string | null) => {
-    onChange(ref);
-    close();
-  };
-
-  const popTop = rect ? rect.bottom + 6 : 0;
-  const popBottom = rect ? window.innerHeight - rect.top + 6 : 0;
-  const openUp = Boolean(rect && rect.bottom + 280 > window.innerHeight && rect.top > 280);
-  const popStyle: React.CSSProperties = rect
-    ? {
-        left: Math.max(8, Math.min(rect.left, window.innerWidth - Math.max(rect.width, 220) - 8)),
-        width: Math.max(rect.width, 220),
-        ...(openUp ? { bottom: popBottom } : { top: popTop }),
-      }
-    : { display: "none" };
-
-  let lastGroup = "";
+  const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
   return (
-    <div ref={rootRef} className={`relative min-w-0 ${className ?? ""}`}>
+    <div className={`relative min-w-0 ${className ?? ""}`}>
       <button
-        ref={buttonRef}
         type="button"
         disabled={disabled}
-        onClick={() => {
-          if (open) {
-            close();
-          } else {
-            setRect(buttonRef.current?.getBoundingClientRect() ?? null);
-            setQuery("");
-            setOpen(true);
-          }
-        }}
+        onClick={(event) => setAnchor(anchor ? null : event.currentTarget)}
         className="flex h-[30px] w-full items-center gap-1.5 rounded-md border border-line bg-canvas px-2.5 text-left font-mono text-[12px] text-ink outline-none transition-colors hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-50"
       >
         <span className="min-w-0 flex-1 truncate">
@@ -150,76 +66,43 @@ function BranchSelect({
         </span>
         <IconChevronDown size={12} className="shrink-0 text-subtle" />
       </button>
-      {open && (
-        <div
-          className="popover-panel fixed z-50 flex max-h-[280px] flex-col overflow-hidden"
-          style={popStyle}
-        >
-          <div className="flex items-center gap-1.5 border-b border-line/60 px-2.5 py-1.5">
-            <IconSearch size={12} className="shrink-0 text-subtle" />
-            <input
-              ref={searchRef}
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              onCompositionStart={searchIme.onCompositionStart}
-              onCompositionEnd={searchIme.onCompositionEnd}
-              onKeyDown={(e) => {
-                if (searchIme.isImeEvent(e)) return;
-                if (e.key === "Enter" && !e.repeat && visible.length > 0) {
-                  e.preventDefault();
-                  pick(visible[0].ref);
-                }
-              }}
-              placeholder={msg("搜索分支")}
-              className="h-6 w-full bg-transparent text-[12px] text-ink outline-none placeholder:text-subtle"
-            />
-          </div>
-          <div className="min-h-0 flex-1 overflow-y-auto py-1">
-            {followLabel && (!q || followLabel.toLowerCase().includes(q)) && (
-              <button
-                type="button"
-                onClick={() => pick(null)}
-                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[12px] text-muted hover:bg-hover"
-              >
-                <span className="w-3.5 shrink-0">{value === null && <IconCheck size={12} className="text-blue" />}</span>
-                <span className="truncate">{followLabel}</span>
-              </button>
-            )}
-            {visible.map((item) => {
-              const showGroup = item.group !== lastGroup;
-              lastGroup = item.group;
-              return (
-                <div key={item.ref}>
-                  {showGroup && (
-                    <div className="px-3 pb-0.5 pt-1.5 text-[10.5px] font-medium text-subtle">
-                      {item.group}
-                    </div>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => pick(item.ref)}
-                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left font-mono text-[12px] text-ink hover:bg-hover"
-                  >
-                    <span className="w-3.5 shrink-0">
-                      {value === item.ref && <IconCheck size={12} className="text-blue" />}
-                    </span>
-                    <span className="truncate">{displayRef(item.ref)}</span>
-                  </button>
-                </div>
-              );
-            })}
-            {visible.length === 0 && (
-              <div className="px-3 py-2 text-[12px] text-subtle">{msg("没有匹配的分支")}</div>
-            )}
-          </div>
-          {hiddenCount > 0 && (
-            <div className="border-t border-line/60 px-3 py-1.5 text-[11px] text-subtle">
-              {msg("继续输入以缩小范围（还有 {count} 个匹配）", { count: hiddenCount })}
-            </div>
-          )}
-        </div>
+      {anchor && (
+        <AnchoredMenu anchor={anchor} width={Math.max(anchor.offsetWidth, 220)}
+          ariaLabel={msg("选择分支")} onClose={() => setAnchor(null)}>
+          <BranchOptions value={value} remoteBranches={remoteBranches} localBranches={localBranches}
+            followLabel={followLabel} onChange={(ref) => {
+              onChange(ref);
+              setAnchor(null);
+            }} />
+        </AnchoredMenu>
       )}
     </div>
+  );
+}
+
+function BranchOptions({ value, remoteBranches, localBranches, followLabel, onChange }: BranchSelectProps) {
+  const uiLanguage = useUiLanguage();
+  const [query, setQuery] = useState("");
+  const items = useMemo(() => {
+    const list: RefOption[] = [];
+    if (followLabel) list.push({ key: "", label: followLabel, tick: value === null });
+    for (const key of remoteBranches) {
+      list.push({ key, label: displayRef(key), group: msg("远程"), tick: value === key });
+    }
+    for (const key of rankLocalRefs(localBranches)) {
+      list.push({ key, label: displayRef(key), group: msg("本地"), tick: value === key });
+    }
+    return list;
+  }, [remoteBranches, localBranches, followLabel, value, uiLanguage]);
+  const options = useRefFilter(items, query);
+  const pick = (option: RefOption) => onChange(option.key || null);
+  const keys = useOptionKeys(options, pick);
+  return (
+    <>
+      <MenuSearch value={query} onChange={setQuery} onKeyDown={keys.onKeyDown} placeholder={msg("搜索分支")} />
+      <RefOptionList options={options} activeIndex={keys.activeIndex} onHover={keys.setActiveIndex}
+        onPick={pick} emptyHint={msg("没有匹配的分支")} />
+    </>
   );
 }
 
@@ -359,7 +242,7 @@ function CreateDialog({ cwd }: { cwd: string }) {
     [repos],
   );
   const unifiedLocal = useMemo(
-    () => [...new Set(repos.flatMap((r) => r.localBranches))].sort(),
+    () => repos.flatMap((r) => r.localBranches),
     [repos],
   );
   const rankedRepoRemotes = useMemo(

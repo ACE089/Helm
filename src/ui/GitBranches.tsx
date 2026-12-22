@@ -7,9 +7,7 @@ import {
   createSelectedBranches,
   defaultNewBranchBase,
   formatGitError,
-  isValidRemoteBranch,
   orderedBaseRefs,
-  remoteShortName,
   resolveUnifiedNewBranchBase,
   type BranchRowState,
 } from "../git/branch-actions";
@@ -45,7 +43,7 @@ import "./git-dialogs.css";
 export interface GitBranchMenuProps {
   cwd: string;
   repo: RepoSummary;
-  anchor: DOMRect;
+  anchor: HTMLButtonElement;
   aiBusy: boolean;
   onClose: () => void;
   onSwitched: () => void;
@@ -89,13 +87,11 @@ export function GitBranchMenu({
   const options = useMemo<RefOption[]>(() => {
     if (!info) return [];
     const out: RefOption[] = [];
-    // Current branch first, then the rest of the locals.
-    const locals = [...info.localBranches].sort(
-      (a, b) =>
-        Number(displayRef(b) === info.currentBranch) -
-        Number(displayRef(a) === info.currentBranch),
-    );
-    for (const ref of locals) {
+    for (const ref of orderedBaseRefs([info], info.currentBranch)) {
+      if (ref.startsWith("refs/remotes/")) {
+        out.push({ key: ref, label: displayRef(ref), group: msg("远程分支") });
+        continue;
+      }
       const name = displayRef(ref);
       out.push({
         key: ref,
@@ -109,10 +105,6 @@ export function GitBranchMenu({
             ? msg("当前")
             : undefined,
       });
-    }
-    for (const ref of info.remoteBranches) {
-      if (!isValidRemoteBranch(ref)) continue;
-      out.push({ key: ref, label: displayRef(ref), group: msg("远程分支") });
     }
     return out;
   }, [info, uiLanguage]);
@@ -338,7 +330,7 @@ export function GitCreateBranchDialog({
   const [infos, setInfos] = useState<Record<string, GitBranchInfo>>({});
   const [loadErrors, setLoadErrors] = useState<Record<string, string>>({});
   const [running, setRunning] = useState(false);
-  const [picker, setPicker] = useState<{ relPath: string | null; anchor: DOMRect } | null>(null);
+  const [picker, setPicker] = useState<{ relPath: string | null; anchor: HTMLButtonElement } | null>(null);
   const reportSeq = useRef(0);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const branchNameIme = useImeGuard();
@@ -755,7 +747,7 @@ export function GitCreateBranchDialog({
           disabled={locked}
           title={unifiedBaseLabel(effectiveUnifiedBase)}
           onClick={(event) =>
-            setPicker({ relPath: null, anchor: event.currentTarget.getBoundingClientRect() })
+            setPicker(picker?.anchor === event.currentTarget ? null : { relPath: null, anchor: event.currentTarget })
           }
           className="git-field-trigger"
         >
@@ -880,9 +872,9 @@ export function GitCreateBranchDialog({
                       type="button"
                       disabled={!baseEditable}
                       onClick={(event) =>
-                        setPicker({
+                        setPicker(picker?.anchor === event.currentTarget ? null : {
                           relPath: row.relPath,
-                          anchor: event.currentTarget.getBoundingClientRect(),
+                          anchor: event.currentTarget,
                         })
                       }
                       title={
@@ -993,14 +985,6 @@ export function GitCreateBranchDialog({
   );
 }
 
-export function isExactBaseOption(option: RefOption, lowerQuery: string): boolean {
-  if (option.label.toLowerCase() === lowerQuery) return true;
-  return (
-    option.key.startsWith("refs/remotes/") &&
-    remoteShortName(option.key).toLowerCase() === lowerQuery
-  );
-}
-
 function BasePickerList({
   options,
   onPick,
@@ -1009,7 +993,7 @@ function BasePickerList({
   onPick: (option: RefOption) => void;
 }) {
   const [query, setQuery] = useState("");
-  const filtered = useRefFilter(options, query, isExactBaseOption);
+  const filtered = useRefFilter(options, query);
   const keys = useOptionKeys(filtered, onPick);
   return (
     <>

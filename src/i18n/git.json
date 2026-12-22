@@ -216,7 +216,6 @@
   "确认中止": ["Abort merge","中止を確定","중단 확인"],
   "确认提交": ["Commit merge","コミットを確定","커밋 확인"],
   "搜索分支": ["Search branches","ブランチを検索","브랜치 검색"],
-  "继续输入以缩小范围（还有 {count} 个匹配）": ["Keep typing to narrow results ({count} more)","入力を続けて絞り込み（他 {count} 件）","계속 입력해 결과 좁히기 ({count}개 더 있음)"],
   "{repo}：{error}": ["{repo}: {error}","{repo}: {error}","{repo}: {error}"],
   "请至少选择一个仓库": ["Select at least one repository","少なくとも 1 つのリポジトリを選択してください","최소 하나의 저장소를 선택하세요"],
   "（缺少基线）": ["(missing base)","（ベースなし）","(기준 없음)"],
