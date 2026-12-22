@@ -1,5 +1,6 @@
 import { hasCapability } from "../harness";
 import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
@@ -34,6 +35,7 @@ import {
   RIGHT_PANEL_MIN,
   SPLIT_MAIN_MIN,
 } from "./right-panel-resize";
+import { clampPopoverPosition } from "./quote-menu-position";
 import { msg, useUiLanguage } from "../locale";
 
 const TerminalPane = lazy(() => import("./TerminalPane"));
@@ -78,6 +80,200 @@ function getLauncherEntries(): LauncherEntry[] {
       keywords: "终端 terminal shell zsh bash 命令行 控制台",
     },
   ];
+}
+
+export interface WorkbenchQuickMenuEntry {
+  kind: LauncherKind;
+  title: string;
+}
+
+export function getWorkbenchQuickMenuEntries(opts: {
+  allowSideChat: boolean;
+  allowSubagents: boolean;
+}): WorkbenchQuickMenuEntry[] {
+  const entries: WorkbenchQuickMenuEntry[] = [];
+  if (opts.allowSideChat) {
+    entries.push({ kind: "side_chat", title: msg("新建子会话") });
+  }
+  entries.push(
+    { kind: "terminal", title: msg("终端") },
+    { kind: "review", title: "Git" },
+    { kind: "files", title: msg("查看文件") },
+  );
+  if (opts.allowSubagents) {
+    entries.push({ kind: "subagents", title: msg("子智能体") });
+  }
+  return entries;
+}
+
+function WorkbenchAddMenu({
+  tabId,
+  allowSideChat,
+  allowSubagents,
+  onChoose,
+}: {
+  tabId: string;
+  allowSideChat: boolean;
+  allowSubagents: boolean;
+  onChoose: (kind: LauncherKind) => void;
+}) {
+  const lang = useUiLanguage();
+  const [open, setOpen] = useState(false);
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const entries = useMemo(
+    () => getWorkbenchQuickMenuEntries({ allowSideChat, allowSubagents }),
+    [allowSideChat, allowSubagents, lang],
+  );
+
+  useEffect(() => {
+    setOpen(false);
+  }, [tabId]);
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current) return;
+    const triggerRect = triggerRef.current.getBoundingClientRect();
+    const menuRect = menuRef.current?.getBoundingClientRect();
+    const width = menuRect?.width ?? 188;
+    const height = menuRect?.height ?? entries.length * 34 + 8;
+    setPos(
+      clampPopoverPosition({
+        x: triggerRect.left,
+        y: triggerRect.bottom + 6,
+        width,
+        height,
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight,
+      }),
+    );
+  }, [open, entries.length]);
+
+  useEffect(() => {
+    if (!open) return;
+    const close = () => setOpen(false);
+    const onMouseDown = (event: globalThis.MouseEvent) => {
+      const target = event.target as Node | null;
+      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        if (entries.length > 0) setActiveIndex((prev) => (prev + 1) % entries.length);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        if (entries.length > 0) setActiveIndex((prev) => (prev - 1 + entries.length) % entries.length);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        const chosen = entries[activeIndex] ?? entries[0];
+        if (chosen) {
+          setOpen(false);
+          onChoose(chosen.kind);
+        }
+      }
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+    };
+  }, [open, entries, activeIndex, onChoose]);
+
+  const menuIcon = (kind: LauncherKind) => {
+    const props = { size: 14.5, className: "shrink-0 text-muted" };
+    switch (kind) {
+      case "review":
+        return <IconGitGraph {...props} />;
+      case "files":
+        return <IconFile {...props} />;
+      case "subagents":
+        return <IconSubagent {...props} />;
+      case "terminal":
+        return <IconTerminal {...props} />;
+      case "side_chat":
+      default:
+        return <IconSideChat {...props} />;
+    }
+  };
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onDoubleClick={(event) => event.stopPropagation()}
+        onClick={() => {
+          setActiveIndex(0);
+          setOpen((prev) => {
+            if (!prev && triggerRef.current) {
+              const rect = triggerRef.current.getBoundingClientRect();
+              setPos({ left: rect.left, top: rect.bottom + 6 });
+            }
+            return !prev;
+          });
+        }}
+        title={msg("新建标签")}
+        aria-label={msg("新建标签")}
+        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md transition-colors hover:bg-hover hover:text-ink ${
+          open ? "bg-hover text-ink" : "text-muted"
+        }`}
+      >
+        <IconPlus size={14} />
+      </button>
+      {open &&
+        pos &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={menuRef}
+            role="menu"
+            aria-label={msg("新建工作台标签选项")}
+            style={{ top: pos.top, left: pos.left }}
+            onContextMenu={(event) => event.preventDefault()}
+            className="popover-panel fixed z-50 flex min-w-[176px] w-max max-w-[calc(100vw-16px)] flex-col gap-0.5 p-1"
+          >
+            {entries.map((entry, idx) => {
+              const active = idx === activeIndex;
+              return (
+                <button
+                  key={entry.kind}
+                  type="button"
+                  role="menuitem"
+                  onMouseEnter={() => setActiveIndex(idx)}
+                  onClick={() => {
+                    setOpen(false);
+                    onChoose(entry.kind);
+                  }}
+                  className={`flex w-full items-center gap-2.5 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors ${
+                    active ? "bg-hover" : "hover:bg-hover"
+                  }`}
+                >
+                  {menuIcon(entry.kind)}
+                  <span className="font-medium">{entry.title}</span>
+                </button>
+              );
+            })}
+          </div>,
+          document.body,
+        )}
+    </>
+  );
 }
 
 function displayRightTabTitle(rt: RightWorkbenchTab): string {
@@ -143,7 +339,6 @@ export function RightWorkbenchPane({
 
   const {
     toggleRightPanel,
-    openRightLauncher,
     chooseLauncherEntry,
     selectRightTab,
     closeRightTab,
@@ -153,6 +348,11 @@ export function RightWorkbenchPane({
     selectSubagentInWorkbench,
     setRightPanelWidth,
   } = useApp.getState();
+
+  const allowSideChat = hasCapability(tab.harness, "chat.side");
+  const allowSubagents =
+    hasCapability(tab.harness, "chat.subagents") ||
+    Object.keys(tab.chat.subagents ?? {}).length > 0;
 
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [approachingFullscreen, setApproachingFullscreen] = useState(false);
@@ -322,6 +522,7 @@ export function RightWorkbenchPane({
               rt.kind === "side_chat" && rt.threadId
                 ? sideChat?.threads.find((t) => t.id === rt.threadId)
                 : undefined;
+            const threadPending = (thread?.chat.pending.length ?? 0) > 0;
             const threadRunning =
               thread?.chat.status === "running" || thread?.chat.status === "starting";
             const subagentsRunning =
@@ -359,9 +560,11 @@ export function RightWorkbenchPane({
               >
                 {tabIcon(rt.kind)}
                 <span className="max-w-[140px] truncate">{rtTitle}</span>
-                {(threadRunning || subagentsRunning) && (
+                {threadPending ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label={msg("待确认")} />
+                ) : (threadRunning || subagentsRunning) ? (
                   <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
-                )}
+                ) : null}
                 <button
                   type="button"
                   onClick={(event) => {
@@ -380,21 +583,12 @@ export function RightWorkbenchPane({
               </div>
             );
           })}
-          <button
-            type="button"
-            onClick={(event) => {
-              const pane = event.currentTarget.closest(".workbench-tabs")?.parentElement;
-              openRightLauncher(tab.id);
-              requestAnimationFrame(() =>
-                pane?.querySelector<HTMLInputElement>(".workbench-launcher input")?.focus(),
-              );
-            }}
-            title={msg("新建标签")}
-            aria-label={msg("新建标签")}
-            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            <IconPlus size={14} />
-          </button>
+          <WorkbenchAddMenu
+            tabId={tab.id}
+            allowSideChat={allowSideChat}
+            allowSubagents={allowSubagents}
+            onChoose={(kind) => chooseLauncherEntry(kind, tab.id)}
+          />
         </div>
 
         {/* Right Controls */}
@@ -448,8 +642,8 @@ export function RightWorkbenchPane({
       ) : activeTab?.kind === "launcher" ? (
         <LauncherView
           tabId={tab.id}
-          allowSideChat={hasCapability(tab.harness, "chat.side")}
-          allowSubagents={hasCapability(tab.harness, "chat.subagents") || Object.keys(tab.chat.subagents ?? {}).length > 0}
+          allowSideChat={allowSideChat}
+          allowSubagents={allowSubagents}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatThread, type TabState } from "../app-store";
 import { harnessLabel, hasCapability } from "../harness";
+import { inlineQuotePreview } from "../chat/composer-model";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
@@ -15,7 +16,7 @@ import {
   IconMinimize,
   IconPanelRight,
   IconPlus,
-  IconRefresh,
+  IconQuote,
   IconSend,
   IconSideChat,
   IconStop,
@@ -24,35 +25,19 @@ import {
 import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
 import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
-import { AgentQuestionDock } from "./PermissionDock";
+import { SideChatPermissionDock } from "./PermissionDock";
 import { ComposerWeather } from "./ComposerWeather";
 import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
-
-function hasVisibleAssistantOutput(item: Extract<Item, { kind: "assistant" }>): boolean {
-  return item.blocks.some(
-    (block) =>
-      (block.kind === "thinking" && (!block.done || block.text.length > 0)) ||
-      (block.kind === "text" && block.text.length > 0),
-  );
-}
-
-function turnHasAssistantBefore(items: Item[], index: number): boolean {
-  for (let i = index - 1; i >= 0; i -= 1) {
-    const prev = items[i];
-    if (prev.kind === "assistant" && hasVisibleAssistantOutput(prev)) return true;
-    if (prev.kind === "user" || prev.kind === "turn_end") return false;
-  }
-  return false;
-}
-
-function currentTurnHasAssistantOutput(items: Item[]): boolean {
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    if (item.kind === "user" || item.kind === "turn_end") return false;
-    if (item.kind === "assistant" && hasVisibleAssistantOutput(item)) return true;
-  }
-  return false;
-}
+import { ToolRow } from "./ToolRow";
+import { TurnPlanCard } from "./TurnPlanCard";
+import { UserBubbleContent } from "./UserBubbleContent";
+import {
+  hasVisibleAssistantOutput,
+  resolveSideChatLiveStatus,
+  turnHasAssistantBefore,
+  turnHasAssistantTextBefore,
+  turnHasDeniedToolBefore,
+} from "./side-chat-state";
 
 function displaySideChatTitle(title: string): string {
   if (title === "侧边聊天") return msg("侧边聊天");
@@ -182,8 +167,8 @@ export function SideChatView({
   const canLaunch = useApp(state => canLaunchTab(state, tab) && hasCapability(tab.harness, "chat.side"));
   const unavailableReason = useApp(state => tabUnavailableReason(state, tab)) || msg("不支持侧边会话");
   const {
-    clearSideChat,
     setSideChatDraft,
+    removeSideChatQuote,
     sendSideChat,
     stopSideChat,
     toggleRightPanelFullscreen,
@@ -199,8 +184,12 @@ export function SideChatView({
   const activeThreadId = activeThread?.id;
   const items = activeThread?.chat.items ?? [];
   const draft = activeThread?.draft ?? "";
+  const quotes = activeThread?.quotes ?? [];
+  const focusSeq = activeThread?.focusSeq ?? 0;
   const status = activeThread?.chat.status ?? "idle";
   const running = status === "running" || status === "starting";
+  const canSend = Boolean((draft.trim() || quotes.length > 0) && !running && canLaunch);
+  const liveStatus = resolveSideChatLiveStatus(activeThread?.chat);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -209,6 +198,7 @@ export function SideChatView({
   const savedDraftRef = useRef("");
   const followOutput = useRef(true);
   const previousThread = useRef(activeThreadId);
+  const handledFocusSeqRef = useRef(0);
   const promptHistory = useMemo(() => collectPromptHistory(items), [items]);
 
   useEffect(() => {
@@ -217,12 +207,27 @@ export function SideChatView({
     followOutput.current = true;
     historyIndexRef.current = -1;
     savedDraftRef.current = "";
+    handledFocusSeqRef.current = 0;
   }, [tab.id, activeThreadId]);
+
+  useEffect(() => {
+    if (!focusSeq || handledFocusSeqRef.current === focusSeq) return;
+    handledFocusSeqRef.current = focusSeq;
+    const raf = requestAnimationFrame(() => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.selectionStart = len;
+      el.selectionEnd = len;
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusSeq, tab.id, activeThreadId]);
 
   useEffect(() => {
     const el = scrollRef.current;
     if (el && followOutput.current) el.scrollTop = el.scrollHeight;
-  }, [items, tab.id, activeThreadId]);
+  }, [items, activeThread?.chat.pending.length, tab.id, activeThreadId]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -236,7 +241,7 @@ export function SideChatView({
   }, [draft, tab.id, activeThreadId]);
 
   const handleSend = () => {
-    if (!draft.trim() || running || !canLaunch) return;
+    if (!canSend) return;
     followOutput.current = true;
     historyIndexRef.current = -1;
     savedDraftRef.current = "";
@@ -291,18 +296,27 @@ export function SideChatView({
                   hasAssistant={
                     item.kind === "turn_end" ? turnHasAssistantBefore(items, index) : undefined
                   }
+                  hasAssistantText={
+                    item.kind === "turn_end" ? turnHasAssistantTextBefore(items, index) : undefined
+                  }
+                  hasDeniedTool={
+                    item.kind === "turn_end" ? turnHasDeniedToolBefore(items, index) : undefined
+                  }
                 />
               ))}
-              {running && !currentTurnHasAssistantOutput(items) && (
+              {liveStatus && (
                 <div
                   aria-live="polite"
                   className="flex items-center gap-1.5 font-mono text-[12px] leading-none tracking-[0.01em]"
                 >
-                  <span aria-hidden="true" className="turn-glyph text-[11px] text-muted">
+                  <span
+                    aria-hidden="true"
+                    className={`turn-glyph text-[11px] ${liveStatus.waiting ? "text-warn" : "text-muted"}`}
+                  >
                     ✦
                   </span>
-                  <span className="status-shimmer font-medium">
-                    {status === "starting" ? msg("正在启动") : msg("正在思考")}
+                  <span className={liveStatus.waiting ? "font-medium text-warn" : "status-shimmer font-medium"}>
+                    {liveStatus.label}
                   </span>
                 </div>
               )}
@@ -319,10 +333,43 @@ export function SideChatView({
             <span>{unavailableReason}</span>
           </div>
         )}
-        {activeThread && <AgentQuestionDock key={`dock:${activeThread.id}`} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
+        {activeThread && (
+          <SideChatPermissionDock
+            key={`dock:${activeThread.id}`}
+            chat={activeThread.chat}
+            tabId={tab.id}
+            threadId={activeThread.id}
+          />
+        )}
         {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
         <div className="composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5">
-          <ComposerWeather quiet={items.length > 0 || !canLaunch || running} />
+          <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || !canLaunch || running} />
+          {quotes.length > 0 && (
+            <div className="mb-2 flex flex-wrap items-center gap-1.5" aria-label={msg("已引用内容")}>
+              {quotes.map((quote) => {
+                const preview = inlineQuotePreview(quote.text);
+                return (
+                  <span
+                    key={quote.id}
+                    title={quote.text}
+                    className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] border border-line/80 bg-surface-2/85 py-1 pl-2 pr-1 text-[12px] leading-snug text-ink"
+                  >
+                    <IconQuote size={11.5} className="shrink-0 text-muted" />
+                    <span className="min-w-0 truncate">{preview}</span>
+                    <button
+                      type="button"
+                      onClick={() => removeSideChatQuote(quote.id, tab.id, activeThreadId)}
+                      title={msg("移除引用")}
+                      aria-label={msg("移除引用")}
+                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink"
+                    >
+                      <IconX size={11} />
+                    </button>
+                  </span>
+                );
+              })}
+            </div>
+          )}
           <textarea
             ref={textareaRef}
             rows={1}
@@ -339,6 +386,11 @@ export function SideChatView({
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
                 handleSend();
+                return;
+              }
+              if (event.key === "Backspace" && !draft && quotes.length > 0) {
+                event.preventDefault();
+                removeSideChatQuote(quotes[quotes.length - 1].id, tab.id, activeThreadId);
                 return;
               }
               if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -392,23 +444,12 @@ export function SideChatView({
                 }
               }
             }}
-            placeholder={msg("随时提问…")}
+            placeholder={quotes.length > 0 ? msg("针对引用内容提问…") : msg("随时提问…")}
             className="block max-h-[240px] min-h-[24px] w-full resize-none bg-transparent p-0 text-prose leading-[1.6] text-ink outline-none placeholder:text-subtle"
           />
           <div className="mt-3.5 flex items-center justify-between gap-x-2">
             <div className="-ml-1.5 flex min-w-0 flex-1 items-center gap-0.5">
               {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running} />}
-              {items.length > 0 && !running && (
-                <button
-                  type="button"
-                  onClick={() => clearSideChat(tab.id, activeThreadId)}
-                  title={msg("清空当前侧边聊天并同步最新主会话上下文")}
-                  aria-label={msg("清空当前侧边聊天并同步最新主会话上下文")}
-                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink"
-                >
-                  <IconRefresh size={14} />
-                </button>
-              )}
             </div>
             <div className="-mr-1.5 flex shrink-0 items-center gap-1.5">
               {running ? (
@@ -424,7 +465,7 @@ export function SideChatView({
               ) : (
                 <button
                   type="button"
-                  disabled={!draft.trim() || !canLaunch}
+                  disabled={!canSend}
                   onClick={handleSend}
                   title={msg("发送 (Enter)")}
                   aria-label={msg("发送")}
@@ -516,6 +557,7 @@ export function SideChatPane({
         >
           {threads.map((thread) => {
             const isActive = thread.id === activeThreadId;
+            const threadPending = thread.chat.pending.length > 0;
             const threadRunning =
               thread.chat.status === "running" || thread.chat.status === "starting";
             const threadTitle = displaySideChatTitle(thread.title);
@@ -542,9 +584,11 @@ export function SideChatPane({
               >
                 <IconSideChat size={13} className="shrink-0 opacity-80" />
                 <span className="max-w-[140px] truncate">{threadTitle}</span>
-                {threadRunning && (
+                {threadPending ? (
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label={msg("待确认")} />
+                ) : threadRunning ? (
                   <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
-                )}
+                ) : null}
                 <button
                   type="button"
                   onClick={(event) => {
@@ -619,12 +663,16 @@ function SideChatItem({
   threadId,
   live,
   hasAssistant = true,
+  hasAssistantText = true,
+  hasDeniedTool = false,
 }: {
   item: Item;
   tabId: string;
   threadId?: string;
   live: boolean;
   hasAssistant?: boolean;
+  hasAssistantText?: boolean;
+  hasDeniedTool?: boolean;
 }) {
   switch (item.kind) {
     case "user":
@@ -644,18 +692,20 @@ function SideChatItem({
             data-sidechat-interactive
             className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink"
           >
-            {item.text}
+            <UserBubbleContent segments={item.segments} text={item.text} />
           </div>
         </div>
       );
     case "assistant":
       if (!hasVisibleAssistantOutput(item)) return null;
       return (
-        <div data-sidechat-interactive className="flex flex-col gap-1.5">
+        <div data-sidechat-interactive className="flex min-w-0 flex-col gap-1.5">
           {item.blocks.map((block, index) => (
             <SideChatBlock
-              key={index}
+              key={block.kind === "tool" ? `tool:${block.id}` : index}
               block={block}
+              tabId={tabId}
+              live={live}
               caret={live && index === item.blocks.length - 1 && item.streamed}
             />
           ))}
@@ -679,8 +729,19 @@ function SideChatItem({
           </div>
         );
       }
-      if (!hasAssistant) {
-        return null;
+      if (!hasAssistantText) {
+        return (
+          <div data-sidechat-interactive className="flex flex-wrap items-center gap-2 text-[12px] text-muted">
+            <span className={hasDeniedTool ? "text-warn" : "text-muted"}>
+              {hasDeniedTool ? msg("工具调用已拒绝，本轮未生成回复") : msg("未收到模型输出")}
+            </span>
+            {hasAssistant && (
+              <span className="font-mono text-[11px] text-subtle">
+                {formatSeconds(item.durationMs)}
+              </span>
+            )}
+          </div>
+        );
       }
       return (
         <div data-sidechat-interactive className="font-mono text-[11px] text-subtle">
@@ -702,9 +763,20 @@ function SideChatItem({
   }
 }
 
-function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
+function SideChatBlock({
+  block,
+  tabId,
+  live,
+  caret,
+}: {
+  block: Block;
+  tabId: string;
+  live: boolean;
+  caret: boolean;
+}) {
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   if (block.kind === "text") {
+    if (!block.text) return null;
     return (
       <div className={`text-prose ${caret ? "streaming-caret" : ""}`}>
         <Markdown text={block.text} streaming={caret} />
@@ -734,6 +806,12 @@ function SideChatBlock({ block, caret }: { block: Block; caret: boolean }) {
         {showBody && <ThinkingContent block={block} caret={caret} variant="side" />}
       </div>
     );
+  }
+  if (block.kind === "tool") {
+    return <ToolRow tool={block} tabId={tabId} />;
+  }
+  if (block.kind === "plan") {
+    return <TurnPlanCard plan={block} live={live} />;
   }
   return null;
 }

@@ -12,6 +12,7 @@
   "从项目列表移除": ["Remove from project list","プロジェクト一覧から削除","프로젝트 목록에서 제거"],
   "使用模型默认思考强度": ["Use the model's default thinking effort","モデルのデフォルト思考レベルを使用","모델의 기본 사고 강도 사용"],
   "侧边聊天 {count}": ["Side chat {count}","サイドチャット {count}","사이드 채팅 {count}"],
+  "侧边聊天待确认": ["Side chat awaiting approval","サイドチャットが確認待ち","사이드 채팅 승인 대기 중"],
   "侧边聊天标签": ["Side chat tabs","サイドチャットタブ","사이드 채팅 탭"],
   "侧边聊天运行中": ["Side chat is running","サイドチャットを実行中","사이드 채팅 실행 중"],
   "停止侧边聊天": ["Stop side chat","サイドチャットを停止","사이드 채팅 중지"],
@@ -52,6 +53,7 @@
   "展开其余 {count} 个会话": ["Show {count} more sessions","他 {count} 件のセッションを表示","나머지 세션 {count}개 더 보기"],
   "工作区": ["Workspaces","ワークスペース","작업 공간"],
   "已复制会话 ID": ["Session ID copied","セッション ID をコピーしました","세션 ID를 복사했습니다"],
+  "已引用内容": ["Quoted content","引用した内容","인용된 내용"],
   "已导入 {count} 个 Codex 会话": ["Imported {count} Codex sessions","{count} 件の Codex セッションをインポートしました","Codex 세션 {count}개를 가져왔습니다"],
   "已归档": ["Archived","アーカイブ","보관됨"],
   "已放行 · {country} · {seconds}s": ["Allowed · {country} · {seconds}s","許可済み · {country} · {seconds}s","허용됨 · {country} · {seconds}s"],
@@ -91,6 +93,7 @@
   "新建会话": ["New session","新しいセッション","새 세션"],
   "新建会话 ({shortcut})": ["New session ({shortcut})","新しいセッション ({shortcut})","새 세션 ({shortcut})"],
   "新建侧边聊天": ["New side chat","新しいサイドチャット","새 사이드 채팅"],
+  "新建子会话": ["New side chat","新しいサイドチャット","새 사이드 채팅"],
   "新建工作台标签选项": ["New workbench tab options","新しいワークベンチタブの候補","새 워크벤치 탭 옵션"],
   "新建标签": ["New tab","新しいタブ","새 탭"],
   "新建项目": ["New project","新しいプロジェクト","새 프로젝트"],
@@ -166,5 +169,6 @@
   "重命名会话：{title}": ["Rename session: {title}","セッション名を変更: {title}","세션 이름 바꾸기: {title}"],
   "闸门关闭": ["Gate closed","ゲート閉鎖","게이트 닫힘"],
   "闸门关闭 · {reason}": ["Gate closed · {reason}","ゲート閉鎖 · {reason}","게이트 닫힘 · {reason}"],
+  "针对引用内容提问…": ["Ask about the quoted content…","引用内容について質問…","인용된 내용에 대해 질문…"],
   "随时提问…": ["Ask anything…","いつでも質問…","무엇이든 질문하세요…"]
 }

@@ -96,6 +96,8 @@ export function Header({ tab }: { tab: TabState }) {
   const activeRightTab =
     rightPanel?.tabs.find((item) => item.id === rightPanel.activeId) ?? rightPanel?.tabs[0];
   const gitActive = rightPanelOpen && activeRightTab?.kind === "review";
+  const sideChatPending =
+    sideChat?.threads.some((thread) => thread.chat.pending.length > 0) ?? false;
   const sideChatRunning =
     sideChat?.threads.some(
       (thread) => thread.chat.status === "running" || thread.chat.status === "starting",
@@ -184,12 +186,17 @@ export function Header({ tab }: { tab: TabState }) {
             className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             <IconPanelRight size={15} />
-            {sideChatRunning && (
+            {sideChatPending ? (
+              <span
+                aria-label={msg("侧边聊天待确认")}
+                className="absolute right-0.5 top-0.5 h-1.5 w-1.5 rounded-full bg-warn"
+              />
+            ) : sideChatRunning ? (
               <span
                 aria-label={msg("侧边聊天运行中")}
                 className="pulse-dot absolute right-0.5 top-0.5 bg-blue"
               />
-            )}
+            ) : null}
           </button>
         )}
       </div>

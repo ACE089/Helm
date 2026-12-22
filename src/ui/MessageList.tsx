@@ -3,12 +3,9 @@ import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import {
   attachmentDisplayLabel,
-  inlineQuotePreview,
   normalizeQuotedText,
-  parseMarkdownQuotesToSegments,
   segmentsToPlainText,
   type AttachmentItem,
-  type DraftSegment,
 } from "../chat/composer-model";
 import { hasCapability } from "../harness";
 import { msg, useUiLanguage } from "../locale";
@@ -27,6 +24,7 @@ import {
   IconFork,
   IconImage,
   IconQuote,
+  IconSideChat,
   IconTerminal,
   IconUndo,
   IconVideo,
@@ -48,6 +46,12 @@ import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { TurnNavigation } from "./TurnNavigation";
+import { UserBubbleContent } from "./UserBubbleContent";
+import {
+  clampPopoverPosition,
+  computeSelectionToolbarPosition,
+  type SelectionMenuAnchor,
+} from "./quote-menu-position";
 import { ChatChangesCard } from "./ChatChangesCard";
 import {
   resolveSessionKey,
@@ -336,48 +340,6 @@ function closestChatItemElement(node: Node | null): HTMLElement | null {
   return el?.closest<HTMLElement>("[data-chat-item-id]") ?? null;
 }
 
-function UserBubbleContent({
-  segments,
-  text,
-}: {
-  segments?: DraftSegment[];
-  text: string;
-}) {
-  const resolved = segments && segments.length > 0 ? segments : parseMarkdownQuotesToSegments(text);
-  return (
-    <>
-      {resolved.map((seg, idx) => {
-        if (seg.type === "quote") {
-          const next = resolved[idx + 1];
-          const needsTrailingSpace =
-            Boolean(next) &&
-            ((next.type === "text" && !/^[\s\u00A0]/.test(next.text)) ||
-              next.type === "quote" ||
-              next.type === "mention");
-          return (
-            <span key={seg.id || idx}>
-              <span className="quote-chip align-baseline" title={seg.text}>
-                <IconQuote size={11} className="opacity-85" />
-                <span className="quote-chip-text">{inlineQuotePreview(seg.text)}</span>
-              </span>
-              {needsTrailingSpace ? " " : null}
-            </span>
-          );
-        }
-        if (seg.type === "mention") {
-          return (
-            <span key={idx} className="mention-chip" title={seg.path ?? seg.label}>
-              @{seg.label}
-            </span>
-          );
-        }
-        if (!seg.text) return null;
-        return <span key={idx}>{seg.text}</span>;
-      })}
-    </>
-  );
-}
-
 export function MessageList({ tab, visible = true }: { tab: TabState; visible?: boolean }) {
   const lang = useUiLanguage();
   const items = tab.chat.items;
@@ -388,11 +350,13 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   const quoteMenuRef = useRef<HTMLDivElement>(null);
   const selectingInMessagesRef = useRef(false);
   const selectionRafRef = useRef<number | null>(null);
+  const allowSideChat = hasCapability(tab.harness, "chat.side");
   const [quoteMenu, setQuoteMenu] = useState<{
     mode: "selection" | "context";
     left: number;
     top: number;
     text: string;
+    anchor?: SelectionMenuAnchor;
   } | null>(null);
   const initialPinned = tabScrollMemory.get(tab.id)?.atBottom ?? true;
   const [atBottom, setAtBottom] = useState<boolean>(initialPinned);
@@ -797,40 +761,56 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
       maxRight = box.right;
     }
 
-    const toolbarWidth = 176;
+    const toolbarWidth = allowSideChat ? 248 : 112;
     const toolbarHeight = 36;
-    const gap = 8;
     const rootRect = root.getBoundingClientRect();
 
     const anchorCenterX = Number.isFinite(minLeft) && Number.isFinite(maxRight)
       ? (minLeft + maxRight) / 2
       : (pointerHint?.x ?? rootRect.left + rootRect.width / 2);
-    const left = Math.max(
-      8,
-      Math.min(anchorCenterX - toolbarWidth / 2, window.innerWidth - toolbarWidth - 8),
-    );
+    const anchor: SelectionMenuAnchor = {
+      centerX: anchorCenterX,
+      minTop,
+      maxBottom,
+      rootTop: rootRect.top,
+      rootBottom: rootRect.bottom,
+      pointerY: pointerHint?.y,
+    };
+    const { left, top } = computeSelectionToolbarPosition({
+      anchor,
+      width: toolbarWidth,
+      height: toolbarHeight,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
 
-    const aboveTop = minTop - toolbarHeight - gap;
-    const belowTop = maxBottom + gap;
-    let top: number;
-    if (Number.isFinite(aboveTop) && aboveTop >= Math.max(8, rootRect.top + 4)) {
-      top = aboveTop;
-    } else if (
-      Number.isFinite(belowTop) &&
-      belowTop + toolbarHeight <= Math.min(window.innerHeight - 8, rootRect.bottom)
-    ) {
-      top = belowTop;
-    } else if (pointerHint) {
-      top = Math.max(
-        8,
-        Math.min(pointerHint.y - toolbarHeight - 10, window.innerHeight - toolbarHeight - 8),
-      );
-    } else {
-      top = Math.max(8, Math.min(rootRect.top + 8, window.innerHeight - toolbarHeight - 8));
-    }
-
-    setQuoteMenu({ mode: "selection", left, top, text });
+    setQuoteMenu({ mode: "selection", left, top, text, anchor });
   };
+
+  useLayoutEffect(() => {
+    const el = quoteMenuRef.current;
+    if (!quoteMenu || !el) return;
+    const rect = el.getBoundingClientRect();
+    const pos =
+      quoteMenu.mode === "selection" && quoteMenu.anchor
+        ? computeSelectionToolbarPosition({
+            anchor: quoteMenu.anchor,
+            width: rect.width,
+            height: rect.height,
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight,
+          })
+        : clampPopoverPosition({
+            x: quoteMenu.left,
+            y: quoteMenu.top,
+            width: rect.width,
+            height: rect.height,
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight,
+          });
+    el.style.left = `${pos.left}px`;
+    el.style.top = `${pos.top}px`;
+  }, [quoteMenu, allowSideChat, lang]);
 
   useEffect(() => {
     setQuoteMenu(null);
@@ -894,7 +874,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
         selectionRafRef.current = null;
       }
     };
-  }, [visible, tab.id]);
+  }, [visible, tab.id, allowSideChat]);
 
   useEffect(() => {
     if (!quoteMenu) return;
@@ -927,10 +907,16 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     if (!selected) return;
 
     event.preventDefault();
-    const menuWidth = 148;
-    const menuHeight = 80;
-    const left = Math.max(8, Math.min(event.clientX, window.innerWidth - menuWidth - 8));
-    const top = Math.max(8, Math.min(event.clientY, window.innerHeight - menuHeight - 8));
+    const menuWidth = allowSideChat ? 196 : 164;
+    const menuHeight = allowSideChat ? 112 : 80;
+    const { left, top } = clampPopoverPosition({
+      x: event.clientX,
+      y: event.clientY,
+      width: menuWidth,
+      height: menuHeight,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+    });
     setQuoteMenu({ mode: "context", left, top, text: selected.text });
   };
 
@@ -1195,8 +1181,8 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
               style={{ top: quoteMenu.top, left: quoteMenu.left }}
               className={
                 quoteMenu.mode === "selection"
-                  ? "popover-panel fixed z-50 flex items-center gap-0.5 p-1"
-                  : "popover-panel fixed z-50 flex w-[148px] flex-col gap-0.5 p-1"
+                  ? "popover-panel fixed z-50 flex w-max max-w-[calc(100vw-16px)] items-center gap-0.5 p-1"
+                  : "popover-panel fixed z-50 flex min-w-[164px] w-max max-w-[calc(100vw-16px)] flex-col gap-0.5 p-1"
               }
               onContextMenu={(event) => event.preventDefault()}
             >
@@ -1210,32 +1196,53 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                   window.getSelection()?.removeAllRanges();
                   useApp.getState().insertQuoteIntoDraft(quoted, tab.id);
                 }}
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
               >
-                <IconQuote size={13} className="text-muted" />
-                <span>{msg("引用回复")}</span>
+                <IconQuote size={13} className="shrink-0 text-muted" />
+                <span className="truncate">{msg("引用回复")}</span>
               </button>
-              {quoteMenu.mode === "selection" && (
-                <span aria-hidden="true" className="h-3.5 w-px bg-line" />
+              {allowSideChat && (
+                <>
+                  {quoteMenu.mode === "selection" && (
+                    <span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-line" />
+                  )}
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onMouseDown={(event) => event.preventDefault()}
+                    onClick={() => {
+                      const quoted = quoteMenu.text;
+                      setQuoteMenu(null);
+                      window.getSelection()?.removeAllRanges();
+                      useApp.getState().askInSideChat(quoted, tab.id);
+                    }}
+                    className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                  >
+                    <IconSideChat size={13} className="shrink-0 text-muted" />
+                    <span className="truncate">{msg("在侧边聊天中提问")}</span>
+                  </button>
+                </>
               )}
-              <button
-                type="button"
-                role="menuitem"
-                onMouseDown={(event) => event.preventDefault()}
-                onClick={() => {
-                  const copied = quoteMenu.text;
-                  setQuoteMenu(null);
-                  void writeClipboardText(copied).then((ok) => {
-                    const { showToast } = useApp.getState();
-                    if (ok) showToast(msg("已复制"), "info");
-                    else showToast(msg("复制失败"), "error");
-                  });
-                }}
-                className="flex items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
-              >
-                <IconCopy size={13} className="text-muted" />
-                <span>{msg("复制")}</span>
-              </button>
+              {quoteMenu.mode === "context" && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => {
+                    const copied = quoteMenu.text;
+                    setQuoteMenu(null);
+                    void writeClipboardText(copied).then((ok) => {
+                      const { showToast } = useApp.getState();
+                      if (ok) showToast(msg("已复制"), "info");
+                      else showToast(msg("复制失败"), "error");
+                    });
+                  }}
+                  className="flex min-w-0 items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                >
+                  <IconCopy size={13} className="shrink-0 text-muted" />
+                  <span className="truncate">{msg("复制")}</span>
+                </button>
+              )}
             </div>,
             document.body,
           )}

@@ -126,19 +126,50 @@ function formatSuggestionLabel(suggestion: unknown, fallbackToolName: string): s
   return formatRuleSuggestion(isDeny, ruleText ? `${tool}(${ruleText})` : tool, 1, dest);
 }
 
-const TaskTarget = createContext<string | undefined>(undefined);
+interface DockTarget {
+  tabId?: string;
+  threadId?: string;
+  task?: boolean;
+}
+
+const DockTargetContext = createContext<DockTarget>({});
+
+function isUserTyping(): boolean {
+  const active = document.activeElement as HTMLElement | null;
+  if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) return active.value !== "";
+  return Boolean(active?.isContentEditable && active.textContent?.trim());
+}
 
 function useDecision() {
-  const target = useContext(TaskTarget);
+  const target = useContext(DockTargetContext);
   const respond = (id: string, decision: PermissionDecision, remember: boolean) =>
-    useApp.getState().respond(id, decision, remember, target);
+    useApp.getState().respond(id, decision, remember, target.tabId, target.threadId);
   return { target, respond };
 }
 
 export function PermissionDock({ tab, task=false }: { tab: TabState; task?:boolean }) {
   return <>
     <AgentQuestionDock chat={tab.chat} tabId={tab.id} task={task} />
-    <TaskTarget.Provider value={task ? tab.id : undefined}><RequestDock tab={tab}/></TaskTarget.Provider>
+    <DockTargetContext.Provider value={{ tabId: task ? tab.id : undefined, task }}>
+      <RequestDock chat={tab.chat} />
+    </DockTargetContext.Provider>
+  </>;
+}
+
+export function SideChatPermissionDock({
+  chat,
+  tabId,
+  threadId,
+}: {
+  chat: ChatState;
+  tabId: string;
+  threadId: string;
+}) {
+  return <>
+    <AgentQuestionDock chat={chat} tabId={tabId} threadId={threadId} />
+    <DockTargetContext.Provider value={{ tabId, threadId, task: false }}>
+      <RequestDock chat={chat} />
+    </DockTargetContext.Provider>
   </>;
 }
 
@@ -151,8 +182,8 @@ export function AgentQuestionDock({ chat, tabId, threadId, task=false }: { chat:
   </>;
 }
 
-function RequestDock({tab}:{tab:TabState}) {
-  const request = tab.chat.pending[0];
+function RequestDock({ chat }: { chat: ChatState }) {
+  const request = chat.pending[0];
   if (!request) return null;
   if (request.acpOptions) return <AcpDock key={request.requestId} request={request} />;
   if (request.question) return null;
@@ -160,17 +191,46 @@ function RequestDock({tab}:{tab:TabState}) {
   return <ToolDock key={request.requestId} request={request} />;
 }
 
+function handleLocalDockKey(
+  event: ReactKeyboardEvent<HTMLDivElement>,
+  allow: () => void,
+  deny: () => void,
+) {
+  if (event.defaultPrevented || isImeComposing(event)) return;
+  const target = event.target as HTMLElement | null;
+  const interactive = Boolean(
+    target?.tagName === "INPUT" ||
+      target?.tagName === "TEXTAREA" ||
+      target?.tagName === "BUTTON" ||
+      target?.isContentEditable ||
+      target?.closest?.('[contenteditable="true"], [contenteditable=""], [role="textbox"]'),
+  );
+  if (interactive) return;
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    deny();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    event.stopPropagation();
+    allow();
+  }
+}
+
 function AcpDock({ request }: { request: PermissionRequest }) {
-  const target = useContext(TaskTarget);
-  const respond = (id:string,choice:string|null)=>useApp.getState().respondAcp(id,choice,target);
-  const options = (request.acpOptions ?? []).filter(o=>!target || o.kind==="allow_once" || o.kind==="reject_once" ||
-    (o.kind==="allow_always" && /session|本会话/i.test(o.name)));
+  const target = useContext(DockTargetContext);
+  const isTask = Boolean(target.task);
+  const isSideChat = Boolean(target.threadId);
+  const [typing] = useState(() => (isSideChat ? isUserTyping() : false));
+  const respond = (id: string, choice: string | null) =>
+    useApp.getState().respondAcp(id, choice, target.tabId, target.threadId);
+  const options = (request.acpOptions ?? []).filter(o => !isTask || o.kind === "allow_once" || o.kind === "reject_once" ||
+    (o.kind === "allow_always" && /session|本会话/i.test(o.name)));
   const allow = options.find((option) => option.kind === "allow_once");
   const reject = options.find((option) => option.kind === "reject_once");
-  useDockKeys(
-    () => { if (allow) void respond(request.requestId, allow.optionId); },
-    () => { if (reject) void respond(request.requestId, reject.optionId); },
-  );
+  const approve = () => { if (allow) void respond(request.requestId, allow.optionId); };
+  const deny = () => { if (reject) void respond(request.requestId, reject.optionId); };
+  useDockKeys(approve, deny, !isSideChat);
   const labels: Record<string, string> = {
     allow_once: msg("允许"),
     allow_always: msg("始终允许"),
@@ -180,7 +240,11 @@ function AcpDock({ request }: { request: PermissionRequest }) {
   const ordered = [...options].sort((a, b) => Number(!a.kind.startsWith("reject")) - Number(!b.kind.startsWith("reject")));
   const input = request.input;
   return (
-    <Frame title={msg("需要确认 · {tool}", { tool: request.toolName })}>
+    <Frame
+      title={msg("需要确认 · {tool}", { tool: request.toolName })}
+      focus={!isSideChat || !typing}
+      onKeyDown={isSideChat ? (event) => handleLocalDockKey(event, approve, deny) : undefined}
+    >
       {request.requestId.startsWith("codex-") && request.toolName === "Bash" && request.description &&
         <div className="text-ui text-muted">{request.description}</div>}
       {request.toolName === "Bash" ? (
@@ -188,17 +252,17 @@ function AcpDock({ request }: { request: PermissionRequest }) {
       ) : request.toolName === "Edit" || request.toolName === "Write" ? (
         <DiffPreview oldText={String(input.old_string ?? "")} newText={String(input.new_string ?? input.content ?? "")} file={String(input.file_path ?? "")} />
       ) : request.description ? <div className="text-ui text-muted">{request.description}</div> : null}
-      {!ordered.length && target && <button className="self-end text-blue" onClick={()=>useApp.getState().selectTab(target)}>{msg("在原会话处理")}</button>}
-      <div className="flex justify-end gap-2">
+      {!ordered.length && isTask && target.tabId && <button className="self-end text-blue" onClick={() => useApp.getState().selectTab(target.tabId!)}>{msg("在原会话处理")}</button>}
+      <div className="flex flex-wrap justify-end gap-2">
         {ordered.map((option) => {
           const primary = option === allow;
           return <button key={option.optionId} type="button" onClick={() => void respond(request.requestId, option.optionId)}
             className={primary
               ? "inline-flex items-center gap-1.5 rounded-[9px] bg-accent px-3 py-1.5 text-ui font-medium text-accent-ink transition-opacity hover:opacity-90"
               : "inline-flex items-center gap-1.5 rounded-[9px] border border-line-default bg-surface-2 px-3 py-1.5 text-ui font-medium text-ink transition-colors hover:bg-hover"}>
-            <span>{target && option.kind === "allow_always" ? msg("本会话始终允许") : labels[option.kind] ?? option.name}</span>
-            {!target && option === allow && <span className="text-code-sm opacity-70">Enter</span>}
-            {!target && option === reject && <span className="text-code-sm text-muted">Esc</span>}
+            <span>{isTask && option.kind === "allow_always" ? msg("本会话始终允许") : labels[option.kind] ?? option.name}</span>
+            {!isTask && !isSideChat && option === allow && <span className="text-code-sm opacity-70">Enter</span>}
+            {!isTask && !isSideChat && option === reject && <span className="text-code-sm text-muted">Esc</span>}
           </button>;
         })}
       </div>
@@ -262,11 +326,14 @@ function ToolDock({ request }: { request: PermissionRequest }) {
   const [reason, setReason] = useState("");
   const [remember, setRemember] = useState(false);
   const { target, respond } = useDecision();
+  const isTask = Boolean(target.task);
+  const isSideChat = Boolean(target.threadId);
+  const [typing] = useState(() => (isSideChat ? isUserTyping() : false));
   const allow = () => void respond(request.requestId, { behavior: "allow" }, remember);
   const deny = () => void respond(request.requestId, { behavior: "deny", message: reason.trim() || undefined }, false);
-  useDockKeys(allow, deny);
+  useDockKeys(allow, deny, !isSideChat);
 
-  const suggestions = !target && Array.isArray(request.permissionSuggestions)
+  const suggestions = !isTask && Array.isArray(request.permissionSuggestions)
     ? request.permissionSuggestions.filter((item) => item != null)
     : [];
 
@@ -293,6 +360,8 @@ function ToolDock({ request }: { request: PermissionRequest }) {
       title={msg("需要确认 · {tool}", { tool: request.toolName })}
       agentId={request.agentId}
       decisionReason={request.decisionReason}
+      focus={!isSideChat || !typing}
+      onKeyDown={isSideChat ? (event) => handleLocalDockKey(event, allow, deny) : undefined}
     >
       {request.description && <div className="text-ui text-muted">{request.description}</div>}
       {preview}
@@ -327,7 +396,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
         placeholder={msg("拒绝原因（可选）")}
         className="rounded-[9px] border border-line-default bg-canvas px-3 py-1.5 text-ui text-ink outline-none placeholder:text-subtle focus:border-line-strong"
       />
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <label className="flex cursor-pointer items-center gap-2 text-ui-sm text-muted">
           <input
             type="checkbox"
@@ -345,7 +414,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
           >
             <IconX size={13} />
             <span>{msg("拒绝")}</span>
-            {!target && <span className="text-code-sm text-muted">Esc</span>}
+            {!isTask && !isSideChat && <span className="text-code-sm text-muted">Esc</span>}
           </button>
           <button
             type="button"
@@ -354,7 +423,7 @@ function ToolDock({ request }: { request: PermissionRequest }) {
           >
             <IconCheck size={13} />
             <span>{msg("允许")}</span>
-            {!target && <span className="text-code-sm opacity-70">Enter</span>}
+            {!isTask && !isSideChat && <span className="text-code-sm opacity-70">Enter</span>}
           </button>
         </div>
       </div>
@@ -574,7 +643,9 @@ function OptionRow({ active, multiple, label, description, hint, onClick }: {
 
 function PlanDock({ request }: { request: PermissionRequest }) {
   const [note, setNote] = useState("");
-  const { respond } = useDecision();
+  const { target, respond } = useDecision();
+  const isSideChat = Boolean(target.threadId);
+  const [typing] = useState(() => (isSideChat ? isUserTyping() : false));
   const plan = String(request.input.plan ?? "");
   const approve = () => void respond(request.requestId, { behavior: "allow", updatedInput: request.input }, false);
   const keepPlanning = () =>
@@ -583,13 +654,15 @@ function PlanDock({ request }: { request: PermissionRequest }) {
       { behavior: "deny", message: note.trim() ? `请继续完善计划：${note.trim()}` : "请继续完善计划。" },
       false,
     );
-  useDockKeys(approve, keepPlanning);
+  useDockKeys(approve, keepPlanning, !isSideChat);
 
   return (
     <Frame
       title={msg("计划待批准")}
       agentId={request.agentId}
       decisionReason={request.decisionReason}
+      focus={!isSideChat || !typing}
+      onKeyDown={isSideChat ? (event) => handleLocalDockKey(event, approve, keepPlanning) : undefined}
     >
       <div className="max-h-72 overflow-auto rounded-[10px] border border-line bg-surface px-3.5 py-2.5">
         <Markdown text={plan} />
@@ -620,8 +693,9 @@ function PlanDock({ request }: { request: PermissionRequest }) {
   );
 }
 
-function useDockKeys(allow: () => void, deny: () => void) {
+function useDockKeys(allow: () => void, deny: () => void, enabled = true) {
   useEffect(() => {
+    if (!enabled) return;
     const onKey = (event: KeyboardEvent) => {
       if (useApp.getState().tasksOpen || event.defaultPrevented || isImeComposing(event)) return;
       const target = event.target as HTMLElement | null;
@@ -643,5 +717,5 @@ function useDockKeys(allow: () => void, deny: () => void) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [allow, deny]);
+  }, [allow, deny, enabled]);
 }

@@ -397,12 +397,42 @@ describe("ACP side chat lifecycle", () => {
     fork.mockRestore();
   });
 
-  it("rejects permission requests and deletes the side fork on close", async () => {
+  it("surfaces tool permission requests in side chat for explicit approval or denial and deletes the side fork on close", async () => {
     const mainId = Object.values(useApp.getState().tabs).find((tab) => tab.harness === "antigravity" && tab.chat.sessionId)!.id;
     const response = vi.spyOn(mockBridge, "acpRespondPermission");
     const remove = vi.spyOn(mockBridge, "acpDeleteSessions");
     const threadId = useApp.getState().createSideChatThread(mainId)!;
+
+    // 1. User approves a tool permission in side chat
     await useApp.getState().sendSideChat("edit", mainId, threadId);
+    let approveRequestId = "";
+    await vi.waitFor(() => {
+      const thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === threadId)!;
+      expect(thread.chat.pending).toHaveLength(1);
+      approveRequestId = thread.chat.pending[0].requestId;
+    }, { timeout: 3000 });
+    expect(response).not.toHaveBeenCalled();
+
+    await useApp.getState().respondAcp(approveRequestId, "allow", mainId, threadId);
+    await vi.waitFor(() => {
+      const thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === threadId)!;
+      expect(thread.chat.status).toBe("idle");
+      expect(thread.chat.pending).toEqual([]);
+      const tools = thread.chat.items.flatMap((item) => item.kind === "assistant" ? item.blocks.filter((block) => block.kind === "tool") : []);
+      expect(tools.some((tool) => tool.status === "done")).toBe(true);
+    }, { timeout: 3000 });
+    expect(response).toHaveBeenCalledWith(expect.stringContaining(threadId), approveRequestId, "allow");
+
+    // 2. User denies a tool permission in side chat
+    await useApp.getState().sendSideChat("edit", mainId, threadId);
+    let denyRequestId = "";
+    await vi.waitFor(() => {
+      const thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === threadId)!;
+      expect(thread.chat.pending).toHaveLength(1);
+      denyRequestId = thread.chat.pending[0].requestId;
+    }, { timeout: 3000 });
+
+    await useApp.getState().respondAcp(denyRequestId, "deny", mainId, threadId);
     await vi.waitFor(() => {
       const thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === threadId)!;
       expect(thread.chat.status).toBe("idle");
@@ -410,7 +440,8 @@ describe("ACP side chat lifecycle", () => {
       const tools = thread.chat.items.flatMap((item) => item.kind === "assistant" ? item.blocks.filter((block) => block.kind === "tool") : []);
       expect(tools.some((tool) => tool.status === "denied")).toBe(true);
     }, { timeout: 3000 });
-    expect(response).toHaveBeenCalledWith(expect.stringContaining(threadId), expect.any(String), "deny");
+    expect(response).toHaveBeenCalledWith(expect.stringContaining(threadId), denyRequestId, "deny");
+
     const id = useApp.getState().sideChats[mainId].threads.find((item) => item.id === threadId)!.acpSessionId!;
     expect(useApp.getState().workspace.acpSideSessionIds).toContain(id);
     useApp.getState().closeSideChatThread(threadId, mainId);
@@ -418,6 +449,60 @@ describe("ACP side chat lifecycle", () => {
     await vi.waitFor(() => expect(useApp.getState().workspace.acpSideSessionIds).not.toContain(id));
     response.mockRestore();
     remove.mockRestore();
+  });
+
+  it("asks in side chat by reusing an empty tab or opening a new one, and sends structured quotes", async () => {
+    const mainId = Object.values(useApp.getState().tabs).find((tab) => tab.harness === "antigravity" && tab.chat.sessionId)!.id;
+    const promptSpy = vi.spyOn(mockBridge, "acpPrompt");
+    promptSpy.mockClear();
+
+    const emptyThreadId = useApp.getState().createSideChatThread(mainId)!;
+    useApp.getState().askInSideChat("  First line\n  Second line  ", mainId);
+    let panel = useApp.getState().sideChats[mainId];
+    expect(panel.activeId).toBe(emptyThreadId);
+    let thread = panel.threads.find((item) => item.id === emptyThreadId)!;
+    expect(thread.quotes).toHaveLength(1);
+    expect(thread.quotes![0].text).toBe("  First line\n  Second line");
+    expect(thread.focusSeq).toBe(1);
+
+    // Asking again while still empty stacks onto the same empty thread
+    useApp.getState().askInSideChat("Second snippet", mainId);
+    thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === emptyThreadId)!;
+    expect(thread.quotes).toHaveLength(2);
+    expect(thread.focusSeq).toBe(2);
+
+    // Removing one quote leaves the other intact
+    useApp.getState().removeSideChatQuote(thread.quotes![1].id, mainId, emptyThreadId);
+    thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === emptyThreadId)!;
+    expect(thread.quotes).toHaveLength(1);
+
+    // Sending serializes quote markdown + question and clears quotes
+    useApp.getState().setSideChatDraft("Explain this difference", mainId, emptyThreadId);
+    await useApp.getState().sendSideChat(undefined, mainId, emptyThreadId);
+    await vi.waitFor(() => {
+      const latest = useApp.getState().sideChats[mainId].threads.find((item) => item.id === emptyThreadId)!;
+      expect(latest.chat.status).toBe("idle");
+    }, { timeout: 3000 });
+
+    const sentCall = promptSpy.mock.calls.find(([id]) => id.includes(emptyThreadId));
+    expect(sentCall?.[1]).toBe(">   First line\n>   Second line\n\nExplain this difference");
+    thread = useApp.getState().sideChats[mainId].threads.find((item) => item.id === emptyThreadId)!;
+    expect(thread.quotes).toEqual([]);
+    expect(thread.title).toBe("Explain this diffe");
+    const userItem = thread.chat.items.find((item) => item.kind === "user");
+    expect(userItem?.kind === "user" && userItem.segments?.[0].type).toBe("quote");
+
+    // Asking again now that the previous thread has messages opens a fresh thread
+    useApp.getState().askInSideChat("Another quote", mainId);
+    panel = useApp.getState().sideChats[mainId];
+    expect(panel.activeId).not.toBe(emptyThreadId);
+    const freshThread = panel.threads.find((item) => item.id === panel.activeId)!;
+    expect(freshThread.quotes).toHaveLength(1);
+    expect(freshThread.quotes![0].text).toBe("Another quote");
+
+    useApp.getState().closeSideChatThread(freshThread.id, mainId);
+    useApp.getState().closeSideChatThread(emptyThreadId, mainId);
+    promptSpy.mockRestore();
   });
 
   it("keeps a side-session ID when deletion fails", async () => {

@@ -92,7 +92,7 @@ import { Activity } from "react";
 import { BackgroundTasksPane } from "./BackgroundTasksPane";
 import { FilesPane } from "./FilesPane";
 import { ReviewPane } from "./ReviewPane";
-import { RightWorkbenchPane } from "./RightWorkbenchPane";
+import { getWorkbenchQuickMenuEntries, RightWorkbenchPane } from "./RightWorkbenchPane";
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
@@ -337,5 +337,15 @@ describe("RightWorkbenchPane Activity preservation", () => {
     const activities = findActivities(elements);
     expect(activities).toHaveLength(1);
     expect(activities[0].mode).toBe("visible");
+  });
+
+  it("orders quick add menu entries and respects harness capabilities", () => {
+    expect(
+      getWorkbenchQuickMenuEntries({ allowSideChat: true, allowSubagents: true }).map((entry) => entry.kind),
+    ).toEqual(["side_chat", "terminal", "review", "files", "subagents"]);
+
+    expect(
+      getWorkbenchQuickMenuEntries({ allowSideChat: false, allowSubagents: false }).map((entry) => entry.kind),
+    ).toEqual(["terminal", "review", "files"]);
   });
 });

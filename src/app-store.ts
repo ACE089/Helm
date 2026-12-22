@@ -39,6 +39,7 @@ import {
   attachmentsToUserImages,
   editQueuedPrompt,
   imagesToAttachments,
+  inlineQuotePreview,
   normalizeAttachments,
   normalizeQuotedText,
   parseMarkdownQuotesToSegments,
@@ -205,11 +206,18 @@ export interface TabState {
   chat: ChatState;
 }
 
+export interface SideChatQuote {
+  id: string;
+  text: string;
+}
+
 export interface SideChatThread {
   id: string;
   title: string;
   live: boolean;
   draft: string;
+  quotes?: SideChatQuote[];
+  focusSeq?: number;
   chat: ChatState;
   model?: string;
   effort?: string;
@@ -380,7 +388,7 @@ export interface AppState {
   setHarness: (harness: HarnessId) => void;
   setAcpConfig: (configId: string, value: string) => Promise<void>;
   setAcpDefault: (harness: HarnessId, configId: string, value: string | null) => void;
-  respondAcp: (requestId: string, optionId: string | null, target?:string) => Promise<void>;
+  respondAcp: (requestId: string, optionId: string | null, target?: string, threadId?: string) => Promise<void>;
   answerCodex: (tabId: string, requestId: string, answers: Record<string, string> | null, threadId?: string) => Promise<void>;
   answerQuestion: (tabId: string, requestId: string, response: QuestionResponse, threadId?: string) => Promise<void>;
   refreshExtensions: (cwd?: string | null) => Promise<void>;
@@ -429,7 +437,7 @@ export interface AppState {
   setMode: (mode: UiMode) => Promise<void>;
   setModel: (model: string | null) => Promise<void>;
   setEffort: (effort: string | null) => Promise<void>;
-  respond: (requestId: string, decision: PermissionDecision, remember: boolean, target?:string) => Promise<void>;
+  respond: (requestId: string, decision: PermissionDecision, remember: boolean, target?: string, threadId?: string) => Promise<void>;
   updateSettings: (patch: Partial<Settings>) => void;
   setSettingsOpen: (open: boolean, section?: SettingsSection) => void;
   notify: (text: string, level?: "info" | "warn" | "error") => void;
@@ -447,6 +455,8 @@ export interface AppState {
   closeSideChatThread: (threadId: string, tabId?: string) => void;
   setSideChoice: (mainId: string, threadId: string, key: "model" | "effort", value: string) => void;
   setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
+  askInSideChat: (text: string, tabId?: string) => void;
+  removeSideChatQuote: (quoteId: string, tabId?: string, threadId?: string) => void;
   sendSideChat: (promptOverride?: string, tabId?: string, threadId?: string) => Promise<void>;
   stopSideChat: (tabId?: string, threadId?: string) => Promise<void>;
   clearSideChat: (tabId?: string, threadId?: string) => void;
@@ -1016,7 +1026,6 @@ function flushEvents() {
   const completed: CompletedTask[] = [];
   const queuedToSend: { tabId: string; prompt: string; images?: UserImage[]; operation?: string | null }[] = [];
   const sideReady: { harness: HarnessId; tabId: string; id: string; orphan: boolean }[] = [];
-  const sidePermissions: { tabId: string; requestId: string; optionId: string | null }[] = [];
   const sideClaudePermissions: { tabId: string; requestId: string }[] = [];
   const staleTabsToRecycle: { tabId: string; harness: HarnessId }[] = [];
   const staleSidesToRecycle: { processId: string; harness: HarnessId }[] = [];
@@ -1096,18 +1105,7 @@ function flushEvents() {
         let chat = reduceChat(thread.chat, event, now);
         collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd, worktreeSpaces);
         if (event.kind === "acp_ready" && thread.acpWaitingPrompt) chat = { ...chat, status: "running" };
-        let deniedToolIds = thread.deniedToolIds ?? [];
-        if (event.kind === "acp_permission") {
-          const options = Array.isArray(event.options) ? event.options : [];
-          const reject = options.find((option) => option && typeof option === "object" && "kind" in option && option.kind === "reject_once") as { optionId?: string } | undefined;
-          const pending = chat.pending.find((request) => request.requestId === event.requestId);
-          chat = reduceChat(chat, { kind: "local_resolve", requestId: event.requestId }, now);
-          if (pending?.toolUseId) {
-            deniedToolIds = [...new Set([...deniedToolIds, pending.toolUseId])];
-            chat = reduceChat(chat, { kind: "local_denied", toolUseId: pending.toolUseId }, now);
-          }
-          sidePermissions.push({ tabId, requestId: event.requestId, optionId: reject?.optionId ?? null });
-        }
+        const deniedToolIds = thread.deniedToolIds ?? [];
         if (event.kind === "permission_request" && event.toolName !== "AskUserQuestion") {
           chat = reduceChat(chat, { kind: "local_resolve", requestId: event.requestId }, now);
           chat = reduceChat(chat, { kind: "local_denied", toolUseId: event.toolUseId }, now);
@@ -1501,7 +1499,6 @@ function flushEvents() {
     if (item.orphan && !sideStopFailed.has(item.tabId)) void stopSideProcessAndWait(item.tabId)
       .then((stopped) => stopped ? deleteSideSession(item.harness, item.id) : undefined).catch(() => undefined);
   }
-  for (const item of sidePermissions) void bridge.acpRespondPermission(item.tabId, item.requestId, item.optionId).catch(() => undefined);
   for (const item of sideClaudePermissions) void bridge.respondPermission(item.tabId, item.requestId,
     { behavior: "deny", message: "侧边会话不允许使用工具。" }, false).catch(() => undefined);
   for (const item of staleTabsToRecycle) {
@@ -3755,24 +3752,53 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
-    respondAcp: async (requestId, optionId, target) => {
+    respondAcp: async (requestId, optionId, target, threadId) => {
       flushEvents();
       const tabId = target ?? get().activeTabId;
       if (!tabId) return;
-      const request = get().tabs[tabId]?.chat.pending.find((item) => item.requestId === requestId);
+      const pending = threadId
+        ? get().sideChats[tabId]?.threads.find((item) => item.id === threadId)?.chat.pending
+        : get().tabs[tabId]?.chat.pending;
+      const request = pending?.find((item) => item.requestId === requestId);
       if (!request || !request.acpOptions || replies.has(request)) return;
       replies.add(request);
+      const processId = threadId ? sideChatProcessId(tabId, threadId) : tabId;
+      const denied = optionId === null || Boolean(request.acpOptions?.find((o) => o.optionId === optionId)?.kind.startsWith("reject"));
       try {
-        await bridge.acpRespondPermission(tabId, requestId, optionId);
-        if (!get().tabs[tabId]?.chat.pending.includes(request)) return;
-        dispatchLocal(tabId, { kind: "local_resolve", requestId });
-        if (request && (optionId === null || request.acpOptions?.find((o) => o.optionId === optionId)?.kind.startsWith("reject"))) {
-          dispatchLocal(tabId, { kind: "local_denied", toolUseId: request.toolUseId });
+        await bridge.acpRespondPermission(processId, requestId, optionId);
+        const currentPending = threadId
+          ? get().sideChats[tabId]?.threads.find((item) => item.id === threadId)?.chat.pending
+          : get().tabs[tabId]?.chat.pending;
+        if (!currentPending?.includes(request)) return;
+        if (threadId) {
+          if (denied && request.toolUseId) {
+            set((state) => withSideChatThread(state, tabId, threadId, (thread) => ({
+              ...thread,
+              deniedToolIds: [...new Set([...(thread.deniedToolIds ?? []), request.toolUseId])],
+            })));
+          }
+          dispatchSideChatLocal(tabId, threadId, { kind: "local_resolve", requestId });
+          if (denied) {
+            dispatchSideChatLocal(tabId, threadId, { kind: "local_denied", toolUseId: request.toolUseId });
+          }
+        } else {
+          dispatchLocal(tabId, { kind: "local_resolve", requestId });
+          if (denied) {
+            dispatchLocal(tabId, { kind: "local_denied", toolUseId: request.toolUseId });
+          }
         }
       } catch (error) {
         replies.delete(request);
-        if (get().tasksOpen) get().showToast(errorText(error),"error");
-        notice(tabId, msg("无法回复权限请求：{error}", { error: errorText(error) }));
+        if (get().tasksOpen) get().showToast(errorText(error), "error");
+        if (threadId) {
+          dispatchSideChatLocal(tabId, threadId, {
+            kind: "local_notice",
+            level: "error",
+            text: msg("无法回复权限请求：{error}", { error: errorText(error) }),
+          });
+        } else {
+          notice(tabId, msg("无法回复权限请求：{error}", { error: errorText(error) }));
+        }
       }
     },
 
@@ -5120,24 +5146,46 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
-    respond: async (requestId, decision, remember, target) => {
+    respond: async (requestId, decision, remember, target, threadId) => {
       flushEvents();
       const tabId = target ?? get().activeTabId;
       if (!tabId) return;
-      const request = get().tabs[tabId]?.chat.pending.find((item) => item.requestId === requestId);
+      const pending = threadId
+        ? get().sideChats[tabId]?.threads.find((item) => item.id === threadId)?.chat.pending
+        : get().tabs[tabId]?.chat.pending;
+      const request = pending?.find((item) => item.requestId === requestId);
       if (!request || request.acpOptions || replies.has(request)) return;
       replies.add(request);
+      const processId = threadId ? sideChatProcessId(tabId, threadId) : tabId;
       try {
-        await bridge.respondPermission(tabId, requestId, decision, remember);
-        if (!get().tabs[tabId]?.chat.pending.includes(request)) return;
-        dispatchLocal(tabId, { kind: "local_resolve", requestId });
-        if (decision.behavior === "deny" && request) {
-          dispatchLocal(tabId, { kind: "local_denied", toolUseId: request.toolUseId });
+        await bridge.respondPermission(processId, requestId, decision, remember);
+        const currentPending = threadId
+          ? get().sideChats[tabId]?.threads.find((item) => item.id === threadId)?.chat.pending
+          : get().tabs[tabId]?.chat.pending;
+        if (!currentPending?.includes(request)) return;
+        if (threadId) {
+          dispatchSideChatLocal(tabId, threadId, { kind: "local_resolve", requestId });
+          if (decision.behavior === "deny") {
+            dispatchSideChatLocal(tabId, threadId, { kind: "local_denied", toolUseId: request.toolUseId });
+          }
+        } else {
+          dispatchLocal(tabId, { kind: "local_resolve", requestId });
+          if (decision.behavior === "deny") {
+            dispatchLocal(tabId, { kind: "local_denied", toolUseId: request.toolUseId });
+          }
         }
       } catch (error) {
         replies.delete(request);
-        if (get().tasksOpen) get().showToast(errorText(error),"error");
-        notice(tabId, msg("无法回复权限请求：{error}", { error: errorText(error) }));
+        if (get().tasksOpen) get().showToast(errorText(error), "error");
+        if (threadId) {
+          dispatchSideChatLocal(tabId, threadId, {
+            kind: "local_notice",
+            level: "error",
+            text: msg("无法回复权限请求：{error}", { error: errorText(error) }),
+          });
+        } else {
+          notice(tabId, msg("无法回复权限请求：{error}", { error: errorText(error) }));
+        }
       }
     },
 
@@ -5399,6 +5447,106 @@ export const useApp = create<AppState>((set, get) => {
       set((state) => withSideChatThread(state, mainId, threadId, (t) => ({ ...t, draft: text })));
     },
 
+    askInSideChat: (rawText, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      const mainTab = mainId ? get().tabs[mainId] : undefined;
+      const text = normalizeQuotedText(rawText);
+      if (!mainId || !mainTab || !text || !hasCapability(mainTab.harness, "chat.side")) return;
+      const quote: SideChatQuote = {
+        id: `side-quote-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        text,
+      };
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel, cwd) => {
+          const isEmptyThread = (thread: SideChatThread | undefined): thread is SideChatThread =>
+            Boolean(thread && thread.chat.items.length === 0 && !thread.live && thread.chat.status === "idle");
+
+          const activeRt = rightPanel.tabs.find((t) => t.id === rightPanel.activeId && t.kind === "side_chat");
+          const activeThread = activeRt?.threadId
+            ? sidePanel.threads.find((t) => t.id === activeRt.threadId)
+            : undefined;
+
+          let reusableRt: RightWorkbenchTab | undefined;
+          let reusableThread: SideChatThread | undefined;
+          if (activeRt && isEmptyThread(activeThread)) {
+            reusableRt = activeRt;
+            reusableThread = activeThread;
+          } else {
+            for (const rt of rightPanel.tabs) {
+              if (rt.kind !== "side_chat" || !rt.threadId) continue;
+              const candidate = sidePanel.threads.find((t) => t.id === rt.threadId);
+              if (isEmptyThread(candidate)) {
+                reusableRt = rt;
+                reusableThread = candidate;
+                break;
+              }
+            }
+          }
+
+          if (reusableRt && reusableThread) {
+            const targetId = reusableThread.id;
+            return {
+              sidePanel: {
+                ...sidePanel,
+                open: true,
+                activeId: targetId,
+                threads: sidePanel.threads.map((t) =>
+                  t.id === targetId
+                    ? {
+                        ...t,
+                        quotes: [...(t.quotes ?? []), quote],
+                        focusSeq: (t.focusSeq ?? 0) + 1,
+                      }
+                    : t,
+                ),
+              },
+              rightPanel: {
+                ...rightPanel,
+                open: true,
+                fullscreenMainActive: false,
+                activeId: reusableRt.id,
+              },
+            };
+          }
+
+          const thread: SideChatThread = {
+            ...makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness),
+            quotes: [quote],
+            focusSeq: 1,
+          };
+          const rt = rightTabForThread(thread);
+          const hasLoneLauncher =
+            rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
+          return {
+            sidePanel: {
+              ...sidePanel,
+              open: true,
+              activeId: thread.id,
+              threads: [...sidePanel.threads, thread],
+            },
+            rightPanel: {
+              ...rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              activeId: rt.id,
+              tabs: hasLoneLauncher ? [rt] : [...rightPanel.tabs, rt],
+            },
+          };
+        }),
+      );
+    },
+
+    removeSideChatQuote: (quoteId, tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withSideChatThread(state, mainId, threadId, (t) => ({
+          ...t,
+          quotes: (t.quotes ?? []).filter((quote) => quote.id !== quoteId),
+        })),
+      );
+    },
+
     setSideChoice: (mainId, threadId, key, value) => set(state =>
       withSideChatThread(state, mainId, threadId, thread => {
         if (thread.chat.status === "running" || thread.chat.status === "starting") return thread;
@@ -5431,7 +5579,21 @@ export const useApp = create<AppState>((set, get) => {
       if (!targetThread || targetThread.chat.harness !== mainTab.harness) return;
 
       const resolvedThreadId = targetThread.id;
-      const prompt = (promptOverride ?? targetThread.draft).trim();
+      const prevQuotes = targetThread.quotes ?? [];
+      const useComposerPayload = promptOverride === undefined;
+      const draftTrimmed = targetThread.draft.trim();
+      const outgoingSegments: DraftSegment[] | undefined =
+        useComposerPayload && prevQuotes.length > 0
+          ? [
+              ...prevQuotes.map((quote) => ({ type: "quote" as const, id: quote.id, text: quote.text })),
+              ...(draftTrimmed ? [{ type: "text" as const, text: draftTrimmed }] : []),
+            ]
+          : undefined;
+      const prompt = useComposerPayload
+        ? outgoingSegments
+          ? serializeDraftForSend(outgoingSegments, [], mainTab.cwd).text
+          : draftTrimmed
+        : promptOverride.trim();
       if (!prompt) return;
       if (!canLaunchTab(get(), mainTab)) return;
       if (isAcp(mainTab.harness) && /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/.test(prompt)) {
@@ -5444,7 +5606,10 @@ export const useApp = create<AppState>((set, get) => {
       const claudeModel = selection.model === "default" ? null : selection.model ?? null;
       const prevDraft = targetThread.draft;
       const prevTitle = targetThread.title;
-      const snippet = prompt.replace(/\s+/g, " ").trim().slice(0, 18);
+      const titleSource = useComposerPayload
+        ? draftTrimmed || (prevQuotes[0] ? inlineQuotePreview(prevQuotes[0].text) : prompt)
+        : prompt;
+      const snippet = titleSource.replace(/\s+/g, " ").trim().slice(0, 18);
       const nextTitle = isDefaultSideChatTitle(targetThread.title) && snippet ? snippet : targetThread.title;
 
       set((current) =>
@@ -5455,6 +5620,7 @@ export const useApp = create<AppState>((set, get) => {
                   ...t,
                   title: nextTitle,
                   draft: promptOverride !== undefined ? t.draft : "",
+                  ...(promptOverride !== undefined ? {} : { quotes: [] }),
                 }
               : t,
           );
@@ -5520,7 +5686,11 @@ export const useApp = create<AppState>((set, get) => {
           }
         } catch (error) {
           if (!sameProcess()) return;
-          set(s => withSideChatThread(s, mainId, resolvedThreadId, t => ({ ...t, draft: t.draft || prevDraft })));
+          set(s => withSideChatThread(s, mainId, resolvedThreadId, t => ({
+            ...t,
+            draft: t.draft || prevDraft,
+            ...(useComposerPayload && (t.quotes?.length ?? 0) === 0 && prevQuotes.length > 0 ? { quotes: prevQuotes } : {}),
+          })));
           dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
           dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_notice", level: "error", text: msg("切换侧边模型失败：") + errorText(error) });
           return;
@@ -5611,6 +5781,7 @@ export const useApp = create<AppState>((set, get) => {
                             startToken: undefined,
                             title: prevTitle,
                             draft: promptOverride !== undefined ? t.draft : prevDraft,
+                            ...(promptOverride !== undefined ? {} : { quotes: prevQuotes }),
                           }
                         : t,
                     ),
@@ -5642,6 +5813,7 @@ export const useApp = create<AppState>((set, get) => {
                         live: false, startToken: undefined,
                         title: prevTitle,
                         draft: promptOverride !== undefined ? t.draft : prevDraft,
+                        ...(promptOverride !== undefined ? {} : { quotes: prevQuotes }),
                       }
                     : t,
                 ),
@@ -5667,7 +5839,17 @@ export const useApp = create<AppState>((set, get) => {
       }
 
       set((current) => withSideChatThread(current, mainId, resolvedThreadId, (thread) => {
-        const chat = reduceChat(thread.chat, { kind: "local_user", text: prompt, images: [], timestamp: Date.now() }, Date.now());
+        const chat = reduceChat(
+          thread.chat,
+          {
+            kind: "local_user",
+            text: prompt,
+            images: [],
+            ...(outgoingSegments ? { segments: outgoingSegments } : {}),
+            timestamp: Date.now(),
+          },
+          Date.now(),
+        );
         const waiting = isAcp(mainTab.harness) && !thread.acpReady;
         return { ...thread, acpWaitingPrompt: waiting, chat: waiting ? { ...chat, status: "starting" } : chat };
       }));
@@ -5748,6 +5930,7 @@ export const useApp = create<AppState>((set, get) => {
                     acpReady: false,
                     acpWaitingPrompt: false,
                     draft: "",
+                    quotes: [],
                     chat: createChatState({ cwd, harness: get().tabs[mainId]?.harness ?? "claude" }),
                   }
                 : t,
