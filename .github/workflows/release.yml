@@ -25,21 +25,29 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - uses: pnpm/action-setup@v4
         with:
           version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
       - name: Validate tag and prepare public updater settings
         run: |
           node scripts/release.mjs config > "$RUNNER_TEMP/release.json"
           bash scripts/check-release.sh
-      - name: Install dependencies
+      - name: Install Rust
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
           rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: "helm-macos"
+          save-if: "false"
+      - name: Install dependencies
+        run: |
           pnpm install --frozen-lockfile
           cargo fetch --locked --manifest-path src-tauri/Cargo.toml
       - name: Test
