@@ -11,7 +11,7 @@
 ## 发布内容
 
 - **源码发布**：GitHub Release 自动附带的源码归档。
-- **macOS 通用应用与更新包**（由 `.github/workflows/release.yml` 在推送 `vX.Y.Z` 标签后自动构建为 Release 草稿）：
+- **macOS 通用应用与更新包**（由 `.github/workflows/release.yml` 在推送 `vX.Y.Z` 标签后自动构建并直接发布为正式 Release）：
   - `Helm.dmg`：Apple Silicon / Intel 通用安装包，用于首次安装。
   - `Helm.app.tar.gz` 与 `Helm.app.tar.gz.sig`：应用内更新归档及 Tauri minisign 签名（启用 `requireSignedVersion` 版本绑定校验）。
   - `latest.json`：Tauri 更新清单，供 Helm 客户端检查与验证更新。
@@ -33,7 +33,7 @@
      - `TAURI_SIGNING_PRIVATE_KEY`：`.key` 私钥文件的完整内容。
      - `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`：生成密钥时设置的口令。
 
-3. 确认仓库的 **Settings → Actions → General → Workflow permissions** 允许工作流使用 `contents: write`（`.github/workflows/release.yml` 仅在创建草稿的 `draft` 作业中申请该权限）。
+3. 确认仓库的 **Settings → Actions → General → Workflow permissions** 允许工作流使用 `contents: write`（`.github/workflows/release.yml` 仅在发布作业 `publish` 中申请该权限）。
 
 ## 每次发布流程
 
@@ -45,8 +45,7 @@
    git push origin v0.2.0
    ```
 
-3. 等待 GitHub Actions 工作流 **Draft macOS release** 完成：工作流会执行 `scripts/check-release.sh`、前后端测试、构建 Universal `Helm.app` 与 `Helm.dmg`、校验二进制架构与签名、对 `Helm.app.tar.gz` 签名并验证签名版本、生成 `latest.json` 与 `SHA256SUMS`，最后创建 **Draft Release**。
-4. 在 GitHub Releases 页面人工检查生成的草稿（版本号、更新说明、附件与 `SHA256SUMS`），确认无误后点击 **Publish release** 正式发布。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
+3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：工作流会执行 `scripts/check-release.sh`、前后端测试、构建 Universal `Helm.app` 与 `Helm.dmg`、校验二进制架构与签名、对 `Helm.app.tar.gz` 签名并验证签名版本、生成 `latest.json` 与 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
 
 ## 发布前检查
 
