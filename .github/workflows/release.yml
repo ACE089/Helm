@@ -53,7 +53,7 @@ jobs:
           app="$bundle/macos/Helm.app"
           binary="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
           test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${GITHUB_REF_NAME#v}"
-          lipo -verify_arch arm64 x86_64 "$binary"
+          lipo "$binary" -verify_arch arm64 x86_64
           codesign --verify --deep --strict "$app"
           bash scripts/check-release.sh "$binary"
           mkdir -p "$RELEASE_DIR"
