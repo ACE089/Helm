@@ -1,6 +1,6 @@
 import { useRef } from "react";
-import type { ContextUsage } from "../chat/types";
-import { formatTokens } from "../format";
+import type { ContextUsage, TokenSpeedStats } from "../chat/types";
+import { formatSeconds, formatTokens } from "../format";
 import { msg, useUiLanguage } from "../locale";
 
 export const CONTEXT_METER_TICK_COUNT = 48;
@@ -311,8 +311,56 @@ export function MiniContextRing({ model }: { model: ContextMeterModel }) {
   );
 }
 
+/** Format tokens-per-second concisely with stable precision. */
+export function formatTps(tps: number): string {
+  if (!Number.isFinite(tps) || tps <= 0) return "0.0";
+  return tps >= 1000 ? Math.round(tps).toString() : tps.toFixed(1);
+}
+
+export function buildTokenSpeedTooltip(speed: TokenSpeedStats): string {
+  const latest = msg("最近生成：{tps} tok/s（{tokens} tokens / {duration}）", {
+    tps: formatTps(speed.lastTps),
+    tokens: formatTokens(speed.lastOutputTokens),
+    duration: formatSeconds(speed.lastDurationMs),
+  });
+  if (speed.samples <= 1 || speed.totalDurationMs <= 0) return latest;
+  const avgTps = (speed.totalOutputTokens * 1000) / speed.totalDurationMs;
+  const average = msg("会话均速：{tps} tok/s（累计 {tokens} tokens / {duration}）", {
+    tps: formatTps(avgTps),
+    tokens: formatTokens(speed.totalOutputTokens),
+    duration: formatSeconds(speed.totalDurationMs),
+  });
+  return `${latest}\n${average}`;
+}
+
+export function TokenSpeedPill({ speed }: { speed: TokenSpeedStats }) {
+  const tip = buildTokenSpeedTooltip(speed);
+  return (
+    <span
+      title={tip}
+      aria-label={tip.replace(/\n/g, " · ")}
+      data-testid="context-token-speed"
+      className="inline-flex w-fit max-w-full cursor-default items-center gap-1 rounded-full bg-surface px-2 py-[2px] text-[11px] leading-[16px] tracking-[-0.01em] tabular-nums [[data-theme='dark']_&]:bg-[#101012]"
+    >
+      <svg
+        width="10"
+        height="10"
+        viewBox="0 0 12 12"
+        aria-hidden="true"
+        className="shrink-0"
+        style={{ color: COLOR_SECONDARY }}
+      >
+        <path d="M6.8 1L2.2 6.8h3.3L4.9 11l4.9-6H6.5L6.8 1z" fill="currentColor" />
+      </svg>
+      <span className="font-semibold text-ink/90">{formatTps(speed.lastTps)}</span>
+      <span className="font-normal text-muted">tok/s</span>
+    </span>
+  );
+}
+
 export function ContextMeter({
   model,
+  tokenSpeed,
   compact,
   canCompact,
   onCompact,
@@ -324,6 +372,7 @@ export function ContextMeter({
   onFocusChange,
 }: {
   model: ContextMeterModel;
+  tokenSpeed?: TokenSpeedStats;
   compact: boolean;
   canCompact: boolean;
   onCompact: () => void;
@@ -486,6 +535,8 @@ export function ContextMeter({
               ? msg("{used} / {limit} tokens", { used: formatTokens(model.usedTokens), limit: formatTokens(model.contextLimit) })
               : `${formatTokens(model.usedTokens)} tokens · ${msg("上限未报告")}`}
           </div>
+
+          {tokenSpeed && <TokenSpeedPill speed={tokenSpeed} />}
 
           {model.autoCompactTokens != null && (
             <div className="flex items-center gap-1.5 text-[11px] leading-snug text-subtle">

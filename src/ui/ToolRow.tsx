@@ -131,7 +131,7 @@ function SubagentLogView({ entries, running }: { entries: SubagentEntry[]; runni
   }, [entries, running]);
 
   return (
-    <div className="flex flex-col gap-1.5 border-t border-line/70 pt-2">
+    <div className="flex min-w-0 flex-col gap-1.5 border-t border-line/70 pt-2">
       <div className="flex items-center justify-between text-ui-xs font-medium text-muted">
         <span>{msg("子 Agent 实时轨迹")}</span>
         <span className="text-code-sm text-subtle">{msg("{count} 条记录", { count: entries.length })}</span>
@@ -289,25 +289,26 @@ function ToolDetail({ tool }: { tool: ToolBlock }) {
 function ToolResult({ text, isError }: { text: string; isError: boolean }) {
   useUiLanguage();
   const [showAll, setShowAll] = useState(false);
-  const lines = text.split("\n");
-  const truncated = !showAll && lines.length > RESULT_PREVIEW_LINES;
+  const lines = useMemo(() => text.split("\n"), [text]);
+  const isLong = lines.length > RESULT_PREVIEW_LINES;
+  const truncated = !showAll && isLong;
   const shown = truncated ? lines.slice(0, RESULT_PREVIEW_LINES).join("\n") : text;
   return (
-    <div className="flex flex-col gap-1 border-t border-line/70 pt-2">
+    <div className="flex min-w-0 flex-col gap-1 border-t border-line/70 pt-2">
       <pre
-        className={`max-h-80 overflow-auto font-mono text-code leading-[1.55] select-text ${
+        className={`max-h-80 min-w-0 overflow-auto font-mono text-code leading-[1.55] select-text ${
           isError ? "text-danger" : "text-muted"
         }`}
       >
         {shown || msg("(无输出)")}
       </pre>
-      {truncated && (
+      {isLong && (
         <button
           type="button"
-          onClick={() => setShowAll(true)}
+          onClick={() => setShowAll((prev) => !prev)}
           className="self-start text-code-sm text-muted transition-colors hover:text-ink"
         >
-          {msg("显示全部（{count} 行）", { count: lines.length })}
+          {showAll ? msg("收起") : msg("显示全部（{count} 行）", { count: lines.length })}
         </button>
       )}
     </div>
@@ -342,7 +343,7 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
   );
 
   return (
-    <div>
+    <div className="min-w-0">
       <div className="group -mx-2 flex w-[calc(100%+16px)] items-center rounded-[8px] transition-colors hover:bg-hover">
         <button
           type="button"

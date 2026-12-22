@@ -25,3 +25,18 @@ it("counts all files and hunks in a subagent patch without counting diff headers
 it("does not report zero counts when an edit has no patch", () => {
   expect(render({ path: "a.ts" })).not.toContain("+0");
 });
+
+it("applies min-w-0 on root wrapper to prevent horizontal overflow in flex containers", () => {
+  const tool = {
+    kind: "tool" as const,
+    id: "bash-1",
+    name: "Bash",
+    input: { command: "echo hello" },
+    inputJson: '{"command":"echo hello"}',
+    status: "done" as const,
+    childCount: 0,
+    result: { text: "ok", isError: false },
+  };
+  const html = renderToStaticMarkup(createElement(ToolRow, { tool, tabId: "worker" }));
+  expect(html.startsWith('<div class="min-w-0">')).toBe(true);
+});

@@ -46,15 +46,23 @@ import { SCOPE_LABELS, slashSuggestionsFor, type SlashSuggestion } from "../chat
 import { useSlashCommands } from "./use-slash-commands";
 import { collectPromptHistory, stepComposerHistory, type ComposerDraftSnapshot } from "../chat/input-history";
 import {
+  COMPOSER_DRAFT_CLIPBOARD_MIME,
   clearEditorContentsNative,
+  clearRangeNative,
+  deleteQuoteChipNative,
+  extractSelectedSegments,
   findAdjacentQuoteForDeletion,
   insertMentionAtRange,
   insertPlainTextAtRange,
+  insertSegmentsAtRange,
   isCaretOnVisualEdgeLine,
   isHistoryInputType,
   isUndoRedoShortcut,
   normalizePastedText,
+  parseClipboardDraftSegments,
   parseDomToSegments,
+  reconcilePastedSegments,
+  shouldHandlePlusMenuKey,
   stripOrphanMentions,
 } from "./composer-editor";
 import {
@@ -76,6 +84,7 @@ import {
   removeQuoteSegment,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
+  segmentsToPlainText,
   type AttachmentItem,
   type AttachmentKind,
   type DraftSegment,
@@ -811,11 +820,18 @@ export function Composer({
   const mascotCover = useRef<MascotCover | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const plusRootRef = useRef<HTMLDivElement>(null);
+  const plusRootActionsRef = useRef<{ onSelect: () => void }[]>([]);
 
   const ime = useImeGuard();
+  const plusSearchIme = useImeGuard();
+  const isPlusSearchImeEvent = plusSearchIme.isImeEvent;
   const isComposingRef = ime.isComposingRef;
   const savedRangeRef = useRef<Range | null>(null);
-  const dismissedTriggerRef = useRef(false);
+  const dismissedTriggerRef = useRef<{
+    kind: "at" | "slash";
+    textNode: Text;
+    startOffset: number;
+  } | null>(null);
   const lastSyncedKeyRef = useRef<string>("");
   const lastSegmentsRef = useRef<DraftSegment[]>(tab.segments);
   const syncedEditorRef = useRef<HTMLDivElement | null>(null);
@@ -989,6 +1005,21 @@ export function Composer({
     editor.scrollTop = editor.scrollHeight;
   }, []);
 
+  const restoreEditorFocusAndCaret = useCallback(() => {
+    const editor = editorRef.current;
+    if (!editor) return;
+    editor.focus();
+    const sel = window.getSelection();
+    if (!sel) return;
+    const saved = savedRangeRef.current;
+    if (saved && editor.contains(saved.startContainer) && editor.contains(saved.endContainer)) {
+      sel.removeAllRanges();
+      sel.addRange(saved.cloneRange());
+      return;
+    }
+    placeCaretAtEnd(editor);
+  }, [placeCaretAtEnd]);
+
   const placeCaretAfterSegmentIndex = useCallback(
     (editor: HTMLElement, segments: readonly DraftSegment[], segIndex: number) => {
       const seg = segments[segIndex];
@@ -1084,6 +1115,7 @@ export function Composer({
       } else {
         savedRangeRef.current = null;
       }
+      dismissedTriggerRef.current = null;
       setTrigger(null);
       setHoveredChip(null);
       return;
@@ -1104,7 +1136,25 @@ export function Composer({
     }
   }, [tab.id, tab.segments, tab.composerFocusSeq, editorEpoch, visible, isComposingRef, placeCaretAtEnd, placeCaretAfterSegmentIndex]);
 
-  // Close plus popover on outside click / Escape
+  // Close plus popover when hidden or switching tabs.
+  useEffect(() => {
+    if (!visible) setPlusOpen(false);
+  }, [visible]);
+
+  // Restore editor focus and caret when the native browser file picker is cancelled.
+  useEffect(() => {
+    const input = fileInputRef.current;
+    if (!input) return;
+    const onCancel = () => {
+      restoreEditorFocusAndCaret();
+    };
+    input.addEventListener("cancel", onCancel);
+    return () => {
+      input.removeEventListener("cancel", onCancel);
+    };
+  }, [restoreEditorFocusAndCaret]);
+
+  // Close plus popover on outside click / focus shift / Escape and support keyboard navigation in root menu
   useEffect(() => {
     if (!plusOpen) return;
     const onDown = (event: MouseEvent) => {
@@ -1113,19 +1163,109 @@ export function Composer({
         setPlusOpen(false);
       }
     };
+    const onFocusIn = (event: FocusEvent) => {
+      const root = plusRootRef.current;
+      const doc = root?.ownerDocument ?? document;
+      const target = event.target as Node | null;
+      if (!root || !target || target === doc.body || target === doc.documentElement) return;
+      if (root.contains(target) || editorRef.current?.contains(target)) return;
+      setPlusOpen(false);
+    };
     const onKey = (event: globalThis.KeyboardEvent) => {
-      if (isImeComposing(event)) return;
+      const root = plusRootRef.current;
+      const doc = root?.ownerDocument ?? document;
+      const target = event.target as Node | null;
+      const active = doc.activeElement;
+      const isBodyOrNull = (node: Node | null) =>
+        !node || node === doc.body || node === doc.documentElement;
+      const targetInsidePlus = Boolean(root && target && root.contains(target));
+      const activeInsidePlus = Boolean(root && active && root.contains(active));
+      const targetIsDocumentBody =
+        isBodyOrNull(target) && (isBodyOrNull(active) || activeInsidePlus);
+      const targetEl =
+        target && target.nodeType === 1
+          ? (target as HTMLElement)
+          : target?.parentElement ?? null;
+      const targetInsideEditor = Boolean(editorRef.current && target && editorRef.current.contains(target));
+      const targetIsExternalEditable = Boolean(
+        targetEl &&
+          !targetInsidePlus &&
+          !targetInsideEditor &&
+          (targetEl.tagName === "INPUT" ||
+            targetEl.tagName === "TEXTAREA" ||
+            targetEl.isContentEditable ||
+            Boolean(
+              targetEl.closest?.('input, textarea, [contenteditable="true"], [contenteditable=""]'),
+            )),
+      );
+      let hasOtherVisibleOverlay = false;
+      if (root && event.key === "Escape") {
+        const overlays = doc.querySelectorAll('[role="menu"], [role="listbox"], [data-sidebar-menu]');
+        for (const el of overlays) {
+          if (root.contains(el) || el.closest("[inert]")) continue;
+          if (el.getClientRects().length > 0) {
+            hasOtherVisibleOverlay = true;
+            break;
+          }
+        }
+      }
+      const isIme =
+        isImeComposing(event) ||
+        isPlusSearchImeEvent({
+          key: event.key,
+          keyCode: event.keyCode,
+          isComposing: event.isComposing,
+          nativeEvent: event,
+        });
+      if (
+        !shouldHandlePlusMenuKey({
+          visible,
+          inInertSubtree: !root || Boolean(root.closest("[inert]")),
+          hasModalDialog: Boolean(
+            doc.querySelector('[role="dialog"][aria-modal="true"], dialog[open]'),
+          ),
+          isIme,
+          view: plusView,
+          key: event.key,
+          targetInsidePlus,
+          targetIsDocumentBody,
+          targetIsExternalEditable,
+          hasOtherVisibleOverlay,
+        })
+      ) {
+        return;
+      }
       if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setPlusOpen(false);
+        restoreEditorFocusAndCaret();
+        return;
+      }
+      const actions = plusRootActionsRef.current;
+      if (actions.length === 0) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        setPlusActiveIndex((i) => (i + 1) % actions.length);
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        setPlusActiveIndex((i) => (i - 1 + actions.length) % actions.length);
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        const idx = Math.min(plusActiveIndex, actions.length - 1);
+        actions[idx]?.onSelect();
       }
     };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("keydown", onKey, true);
     };
-  }, [plusOpen]);
+  }, [plusOpen, plusView, plusActiveIndex, visible, isPlusSearchImeEvent, restoreEditorFocusAndCaret]);
 
   useEffect(() => {
     return () => {
@@ -1142,6 +1282,7 @@ export function Composer({
     composerDragCleanupRef.current = null;
     composerDragActiveRef.current = false;
     setComposerDrag(null);
+    setPlusOpen(false);
   }, [tab.id]);
 
   const triggerKind = trigger?.kind ?? null;
@@ -1339,6 +1480,19 @@ export function Composer({
     if (!editor || isComposingRef.current) return;
     saveCaretPosition();
     const next = detectEditorTrigger(editor);
+    const dismissed = dismissedTriggerRef.current;
+    if (dismissed) {
+      if (
+        next &&
+        next.kind === dismissed.kind &&
+        next.textNode === dismissed.textNode &&
+        next.startOffset === dismissed.startOffset
+      ) {
+        setTrigger((prev) => (prev === null ? prev : null));
+        return;
+      }
+      dismissedTriggerRef.current = null;
+    }
     setTrigger((prev) => {
       if (
         prev &&
@@ -1353,7 +1507,7 @@ export function Composer({
       }
       return next;
     });
-  }, [saveCaretPosition]);
+  }, [isComposingRef, saveCaretPosition]);
 
   const placeCaretAfterNode = useCallback((node: Node) => {
     const editor = editorRef.current;
@@ -1497,19 +1651,15 @@ export function Composer({
         const maxLen = active.textNode.length;
         range.setStart(active.textNode, Math.min(active.startOffset, maxLen));
         range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
-        range.deleteContents();
-        const sel = window.getSelection();
-        if (sel) {
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-        savedRangeRef.current = range.cloneRange();
+        clearRangeNative(editor, range);
+        saveCaretPosition();
         hasEditedInEpochRef.current = true;
         syncDomToStore();
       }
+      dismissedTriggerRef.current = null;
       setTrigger(null);
     },
-    [isComposingRef, syncDomToStore],
+    [isComposingRef, saveCaretPosition, syncDomToStore],
   );
 
   const attachWorkspaceRelPath = useCallback(
@@ -1556,28 +1706,73 @@ export function Composer({
       const files = Array.from(fileList);
       if (files.length === 0) return;
 
+      const noImages = rejectsImages(tab);
+      const supportedFiles: File[] = [];
+      let rejectedImagesCount = 0;
+      let rejectedFilesCount = 0;
+
+      for (const file of files) {
+        const kind = inferAttachmentKind(file.name, file.type);
+        if (kind === "image" && isImageFile(file)) {
+          if (noImages) {
+            rejectedImagesCount += 1;
+            continue;
+          }
+          supportedFiles.push(file);
+        } else {
+          if (!allowFiles) {
+            rejectedFilesCount += 1;
+            continue;
+          }
+          supportedFiles.push(file);
+        }
+      }
+
+      if (rejectedImagesCount > 0) {
+        showToast(msg("此运行环境不支持图片"), "warn");
+      }
+      if (rejectedFilesCount > 0) {
+        showToast(msg("此运行环境不支持文件引用"), "warn");
+      }
+      if (supportedFiles.length === 0) return;
+
       const withPaths: string[] = [];
       const browserOnly: File[] = [];
-      for (const file of files) {
+      for (const file of supportedFiles) {
         const nativePath = (file as File & { path?: string }).path;
         if (nativePath) withPaths.push(nativePath);
         else browserOnly.push(file);
       }
 
       if (withPaths.length > 0) {
-        await addFilePaths(withPaths);
+        try {
+          await addFilePaths(withPaths);
+        } catch (error: unknown) {
+          const message =
+            error && typeof error === "object" && "message" in error
+              ? String((error as { message: unknown }).message)
+              : String(error);
+          showToast(msg("无法添加附件：{message}", { message }), "error");
+        }
       }
 
       if (browserOnly.length > 0) {
         const built: AttachmentItem[] = [];
+        const failedImages: string[] = [];
         for (const file of browserOnly) {
           const kind = inferAttachmentKind(file.name, file.type);
           if (kind === "image" && isImageFile(file)) {
             try {
-              built.push(await readImageAttachment(file));
+              const imgAtt = await readImageAttachment(file);
+              if (!imgAtt.data) {
+                failedImages.push(file.name || msg("图片"));
+                continue;
+              }
+              built.push(imgAtt);
               continue;
             } catch {
-              // fall through to generic attachment
+              failedImages.push(file.name || msg("图片"));
+              continue;
             }
           }
           const previewUrl =
@@ -1595,26 +1790,44 @@ export function Composer({
           });
         }
         if (built.length > 0) addAttachments(built);
+        if (failedImages.length > 0) {
+          showToast(msg("无法读取图片：{name}", { name: failedImages[0] }), "error");
+        }
       }
     },
-    [addAttachments, addFilePaths],
+    [tab, allowFiles, addAttachments, addFilePaths, showToast],
   );
 
   const handlePickFiles = useCallback(async () => {
     setPlusOpen(false);
+    const inTauri = "__TAURI_INTERNALS__" in window;
     try {
       const paths = await bridge.pickFiles();
       if (paths.length > 0) {
         await addFilePaths(paths);
+        restoreEditorFocusAndCaret();
         return;
       }
-    } catch {
+      if (inTauri) {
+        restoreEditorFocusAndCaret();
+        return;
+      }
+    } catch (error: unknown) {
+      if (inTauri) {
+        const message =
+          error && typeof error === "object" && "message" in error
+            ? String((error as { message: unknown }).message)
+            : String(error);
+        showToast(msg("无法添加附件：{message}", { message }), "error");
+        restoreEditorFocusAndCaret();
+        return;
+      }
       // fall through in browser preview
     }
-    if (!("__TAURI_INTERNALS__" in window)) {
+    if (!inTauri) {
       fileInputRef.current?.click();
     }
-  }, [addFilePaths]);
+  }, [addFilePaths, restoreEditorFocusAndCaret, showToast]);
 
   const chooseAtSuggestion = useCallback(
     (item: MentionDeckItem) => {
@@ -1684,13 +1897,15 @@ export function Composer({
         item.kind === "gitChanged" ? item.file.workspaceRelPath : item.relPath;
       attachWorkspaceRelPath(relPath);
       setPlusOpen(false);
-      editorRef.current?.focus();
+      restoreEditorFocusAndCaret();
     },
-    [attachWorkspaceRelPath, handlePickFiles, insertMentionAtCaret, insertSlashCommandFromMenu],
+    [attachWorkspaceRelPath, handlePickFiles, insertMentionAtCaret, insertSlashCommandFromMenu, restoreEditorFocusAndCaret],
   );
 
   const isBtwDraft = /^\/btw(?:\s|$)/.test(tab.draft.trim());
   const imagesUnsupported = rejectsImages(tab) && tab.images.length > 0;
+  const hasAnyContent =
+    tab.draft.trim().length > 0 || tab.attachments.length > 0 || tab.images.length > 0;
   const submitMode = imagesUnsupported ? "images_unsupported" : resolveComposerSubmitMode({
     running,
     blocked,
@@ -1701,14 +1916,25 @@ export function Composer({
     isBtw: isBtwDraft,
   });
 
+  const softDisabled =
+    submitMode === "images_unsupported" ||
+    (submitMode === "disabled" && hasAnyContent && (!canLaunch || blocked));
+
   const handleSubmit = useCallback(() => {
     if (submitMode === "images_unsupported") {
       showToast(msg("此运行环境不支持图片"), "warn");
       return;
     }
-    if (submitMode === "disabled") return;
+    if (submitMode === "disabled") {
+      if (!canLaunch && hasAnyContent) {
+        if (lockReason) showToast(lockReason, "warn");
+      } else if (blocked && hasAnyContent) {
+        showToast(msg("请先处理当前的确认请求"), "info");
+      }
+      return;
+    }
     void send();
-  }, [submitMode, send, showToast]);
+  }, [submitMode, blocked, canLaunch, hasAnyContent, lockReason, send, showToast]);
 
   const handleAcceptSuggestion = useCallback(() => {
     const suggestion = tab.chat.promptSuggestion?.trim();
@@ -1725,6 +1951,13 @@ export function Composer({
   const removeQuoteFromDraft = useCallback(
     (quoteId: string) => {
       const editor = editorRef.current;
+      if (editor && deleteQuoteChipNative(editor, quoteId)) {
+        hasEditedInEpochRef.current = true;
+        setHoveredChip(null);
+        saveCaretPosition();
+        syncDomToStore();
+        return;
+      }
       const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
       const next = removeQuoteSegment(current, quoteId);
       if (next === current) return;
@@ -1733,7 +1966,7 @@ export function Composer({
       setHoveredChip(null);
       setDraftSegments(next);
     },
-    [setDraftSegments],
+    [saveCaretPosition, setDraftSegments, syncDomToStore],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -1789,7 +2022,11 @@ export function Composer({
       }
       if (event.key === "Escape") {
         event.preventDefault();
-        dismissedTriggerRef.current = true;
+        dismissedTriggerRef.current = {
+          kind: trigger.kind,
+          textNode: trigger.textNode,
+          startOffset: trigger.startOffset,
+        };
         setTrigger(null);
         return;
       }
@@ -1857,6 +2094,40 @@ export function Composer({
     }
   };
 
+  const writeSelectedSegmentsToClipboard = (
+    event: ClipboardEvent<HTMLDivElement>,
+    cut: boolean,
+  ) => {
+    const editor = editorRef.current;
+    const sel = window.getSelection();
+    if (!editor || !sel || sel.rangeCount === 0 || sel.isCollapsed) return;
+    const range = sel.getRangeAt(0);
+    if (!editor.contains(range.startContainer) || !editor.contains(range.endContainer)) return;
+
+    const { segments: selectedSegments, hasStructured, expandedRange } =
+      extractSelectedSegments(editor, range);
+    if (!hasStructured) return;
+
+    event.preventDefault();
+    event.clipboardData.setData("text/plain", segmentsToPlainText(selectedSegments));
+    event.clipboardData.setData(COMPOSER_DRAFT_CLIPBOARD_MIME, JSON.stringify(selectedSegments));
+    if (cut) {
+      clearRangeNative(editor, expandedRange ?? range);
+      hasEditedInEpochRef.current = true;
+      saveCaretPosition();
+      syncDomToStore();
+      refreshTrigger();
+    }
+  };
+
+  const onCopy = (event: ClipboardEvent<HTMLDivElement>) => {
+    writeSelectedSegmentsToClipboard(event, false);
+  };
+
+  const onCut = (event: ClipboardEvent<HTMLDivElement>) => {
+    writeSelectedSegmentsToClipboard(event, true);
+  };
+
   const onPaste = (event: ClipboardEvent<HTMLDivElement>) => {
     const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length > 0) {
@@ -1866,6 +2137,38 @@ export function Composer({
     }
 
     event.preventDefault();
+    const rawStructured = event.clipboardData.getData(COMPOSER_DRAFT_CLIPBOARD_MIME);
+    const parsedStructured = parseClipboardDraftSegments(rawStructured);
+    if (parsedStructured && editorRef.current) {
+      const editor = editorRef.current;
+      const existingQuoteIds = new Set(
+        parseDomToSegments(editor)
+          .filter((seg): seg is Extract<DraftSegment, { type: "quote" }> => seg.type === "quote")
+          .map((seg) => seg.id),
+      );
+      const reconciled = reconcilePastedSegments(
+        parsedStructured,
+        tab.attachments,
+        existingQuoteIds,
+        () => makeLocalId("quote"),
+      );
+      if (reconciled.length > 0) {
+        const range = getInsertionRange(editor);
+        const result = insertSegmentsAtRange(editor, range, reconciled, (seg) =>
+          seg.type === "quote" ? createQuoteChipElement(seg) : createMentionChipElement(seg),
+        );
+        hasEditedInEpochRef.current = true;
+        if (!result.usedNative && result.lastInsertedNode) {
+          placeCaretAfterNode(result.lastInsertedNode);
+        } else {
+          saveCaretPosition();
+        }
+        syncDomToStore();
+        setTrigger(null);
+        return;
+      }
+    }
+
     const plain = normalizePastedText(event.clipboardData.getData("text/plain"));
     if (plain) {
       insertTextAtCaret(plain);
@@ -2583,6 +2886,7 @@ export function Composer({
         onSelect: () => {
           void setMode(modeValue === "plan" ? "default" : "plan");
           setPlusOpen(false);
+          restoreEditorFocusAndCaret();
         },
       });
     }
@@ -2614,10 +2918,13 @@ export function Composer({
     modeValue,
     handlePickFiles,
     refreshExtensions,
+    restoreEditorFocusAndCaret,
     setMode,
     openSideChat,
     lang,
   ]);
+
+  plusRootActionsRef.current = plusRootActions;
 
   const placeholderText = !canLaunch
     ? lockReason
@@ -3000,8 +3307,7 @@ export function Composer({
             }}
             onKeyDown={onKeyDown}
             onKeyUp={(event) => {
-              if (dismissedTriggerRef.current && event.key === "Escape") {
-                dismissedTriggerRef.current = false;
+              if (event.key === "Escape") {
                 return;
               }
               if (
@@ -3025,6 +3331,8 @@ export function Composer({
             onBlur={() => {
               editorFocusedRef.current = false;
             }}
+            onCopy={onCopy}
+            onCut={onCut}
             onPaste={onPaste}
             onMouseOver={handleEditorMouseOver}
             onMouseOut={handleEditorMouseOut}
@@ -3045,10 +3353,12 @@ export function Composer({
           ref={fileInputRef}
           type="file"
           multiple
+          accept={!allowFiles ? "image/*" : undefined}
           hidden
           onChange={(event) => {
             if (event.target.files) void attachBrowserFiles(event.target.files);
             event.target.value = "";
+            restoreEditorFocusAndCaret();
           }}
         />
 
@@ -3062,8 +3372,9 @@ export function Composer({
                 type="button"
                 title={msg("添加")}
                 aria-label={msg("添加")}
-                onClick={() => {
+                onClick={(event) => {
                   const next = !plusOpen;
+                  if (next) event.currentTarget.focus();
                   setPlusOpen(next);
                   setPlusView("root");
                   setPlusActiveIndex(0);
@@ -3146,8 +3457,10 @@ export function Composer({
                           type="text"
                           value={contextQuery}
                           onChange={(e) => setContextQuery(e.target.value)}
+                          onCompositionStart={plusSearchIme.onCompositionStart}
+                          onCompositionEnd={plusSearchIme.onCompositionEnd}
                           onKeyDown={(e) => {
-                            if (isImeComposing(e)) return;
+                            if (plusSearchIme.isImeEvent(e)) return;
                             if (e.key === "ArrowDown" && plusContextItems.length > 0) {
                               e.preventDefault();
                               setPlusContextIndex((i) => (i + 1) % plusContextItems.length);
@@ -3210,8 +3523,10 @@ export function Composer({
                           type="text"
                           value={skillQuery}
                           onChange={(e) => setSkillQuery(e.target.value)}
+                          onCompositionStart={plusSearchIme.onCompositionStart}
+                          onCompositionEnd={plusSearchIme.onCompositionEnd}
                           onKeyDown={(e) => {
-                            if (isImeComposing(e)) return;
+                            if (plusSearchIme.isImeEvent(e)) return;
                             if (e.key === "ArrowDown" && filteredSkills.length > 0) {
                               e.preventDefault();
                               setPlusSkillIndex((i) => (i + 1) % filteredSkills.length);
@@ -3545,17 +3860,26 @@ export function Composer({
             <div className="ml-1.5 flex shrink-0 items-center gap-1.5">
               <button
                 type="button"
-                disabled={submitMode === "disabled" || submitMode === "images_unsupported"}
+                disabled={submitMode === "disabled" && !softDisabled}
+                aria-disabled={softDisabled ? true : undefined}
                 onClick={handleSubmit}
                 aria-label={running && !isBtwDraft ? msg("加入排队") : msg("发送")}
                 title={
                   submitMode === "images_unsupported"
                     ? msg("此运行环境不支持图片")
-                    : running && !isBtwDraft
-                      ? msg("加入排队 (Enter)")
-                      : msg("发送 (Enter)")
+                    : !canLaunch
+                      ? lockReason
+                      : blocked
+                        ? msg("请先处理当前的确认请求")
+                        : running && !isBtwDraft
+                          ? msg("加入排队 (Enter)")
+                          : msg("发送 (Enter)")
                 }
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-accent-ink transition-[background-color,color,opacity,transform] hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
+                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-[background-color,color,opacity,transform] ${
+                  softDisabled
+                    ? "bg-hover text-subtle"
+                    : "bg-accent text-accent-ink hover:opacity-90 active:scale-[0.94] disabled:bg-hover disabled:text-subtle disabled:opacity-100 disabled:active:scale-100"
+                }`}
               >
                 <IconSend size={15} />
               </button>

@@ -74,7 +74,7 @@ export function TitlePreview() {
                     <span className="ml-auto shrink-0">{relativeTime(s.time, Date.now())}</span>
                   </span>
                   <span className="block line-clamp-2 break-words text-muted" title={s.title}>{s.title}</span>
-                  <span className="flex items-center gap-1.5 break-words font-medium"><IconArrowRight size={13} className="text-subtle" />{s.next}</span>
+                  <span className="flex items-center gap-1.5 break-words font-medium"><IconArrowRight size={13} className="shrink-0 text-subtle" />{s.next}</span>
                 </span>
               </label>
             ))}

@@ -90,7 +90,7 @@ export function newRouterConversation() {
   stopRouter();
   void close();
   configure({...freshSession,bound:undefined,handoff:undefined,topic:undefined});
-  for(const row of useRouter.getState().entries) if(row.proposal) updateRequest(row.id,e=>({...e,proposal:undefined}));
+  for(const row of useRouter.getState().entries) if(row.proposals?.length) updateRequest(row.id,e=>({...e,proposals:undefined}));
   const latestAt=useRouter.getState().entries.at(-1)?.at??0;
   useRouter.setState({draft:"",report:undefined,titlePreview:undefined,activity:undefined,issue:undefined,topicSince:Math.max(Date.now(),latestAt+1)});
 }
@@ -145,7 +145,7 @@ function finish(error?:string,exhausted=false,answer="") {
     useRouter.setState({ busy: undefined, activity: undefined, titlePreview: { suggestions, message: error } });
     return;
   }
-  updateRequest(busy,e=>({...e,finished:true,error,proposal:error?undefined:e.proposal}));
+  updateRequest(busy,e=>({...e,finished:true,error,proposals:error?undefined:e.proposals}));
   const turns=(prefs.turns??0)+1;
   configure({lastActivity:Date.now(),turns});
   useRouter.setState({busy:undefined,activity:undefined,chat:undefined});

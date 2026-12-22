@@ -63,6 +63,44 @@ import {
 } from "../translation/config";
 import { QuotaPanel } from "./QuotaPanel";
 
+const FOCUS_RING =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60";
+
+function SettingSwitch({
+  checked,
+  disabled,
+  ariaLabel,
+  title,
+  onToggle,
+}: {
+  checked: boolean;
+  disabled?: boolean;
+  ariaLabel: string;
+  title?: string;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-label={ariaLabel}
+      aria-checked={checked}
+      disabled={disabled}
+      title={title}
+      onClick={onToggle}
+      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-45 ${
+        checked ? "border-blue bg-blue" : "border-line-strong bg-hover"
+      }`}
+    >
+      <span
+        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
+          checked ? "translate-x-[18px]" : "translate-x-[2px]"
+        }`}
+      />
+    </button>
+  );
+}
+
 function SettingCard({ children }: { children: ReactNode }) {
   return (
     <div className="helm-card divide-y divide-line/70 px-4">
@@ -84,9 +122,185 @@ function SettingRow({
     <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-4">
       <div className="min-w-[min(100%,12rem)] flex-1">
         <div className="setting-label text-ink">{title}</div>
-        {description && <div className="setting-note mt-0.5">{description}</div>}
+        {description && (
+          <div className="setting-note mt-0.5 break-words [overflow-wrap:anywhere]">{description}</div>
+        )}
       </div>
       <div className="max-w-full shrink-0">{control}</div>
+    </div>
+  );
+}
+
+export function evaluateMaxLiveProcessesDraft(raw: string):
+  | { kind: "empty" }
+  | { kind: "invalid" }
+  | { kind: "valid"; value: number } {
+  const trimmed = raw.trim();
+  if (trimmed === "") return { kind: "empty" };
+  if (!/^\d+$/.test(trimmed)) return { kind: "invalid" };
+  const n = Number.parseInt(trimmed, 10);
+  if (!Number.isSafeInteger(n) || n <= 0) return { kind: "invalid" };
+  return { kind: "valid", value: n };
+}
+
+function formatActionError(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (
+    error &&
+    typeof error === "object" &&
+    "message" in error &&
+    typeof (error as { message?: unknown }).message === "string"
+  ) {
+    return (error as { message: string }).message;
+  }
+  return String(error);
+}
+
+export async function runRefreshGuard(deps: {
+  refreshGuard: () => Promise<void>;
+  refreshCliVersion: () => Promise<void>;
+  getGuard: () => unknown;
+  showToast: (text: string, level?: "info" | "warn" | "error") => void;
+}): Promise<boolean> {
+  try {
+    await deps.refreshGuard();
+    await deps.refreshCliVersion();
+    if (deps.getGuard() == null) {
+      deps.showToast(msg("未检测到运行中的 ClaudeGuard"), "warn");
+      return false;
+    }
+    deps.showToast(msg("已刷新网关与 CLI 状态"), "info");
+    return true;
+  } catch (error) {
+    deps.showToast(formatActionError(error), "warn");
+    return false;
+  }
+}
+
+export async function runDetectLocalClaude(deps: {
+  refreshLocalClaude: () => Promise<void>;
+  getToast: () => { id: number; level: "info" | "warn" | "error" } | null | undefined;
+  showToast: (text: string, level?: "info" | "warn" | "error") => void;
+}): Promise<boolean> {
+  const prevToastId = deps.getToast()?.id ?? null;
+  try {
+    await deps.refreshLocalClaude();
+    const nextToast = deps.getToast();
+    if (nextToast && nextToast.id !== prevToastId && nextToast.level !== "info") {
+      return false;
+    }
+    deps.showToast(msg("已完成本机 Claude CLI 检测"), "info");
+    return true;
+  } catch (error) {
+    deps.showToast(
+      msg("无法检测 Claude Code CLI：{error}", { error: formatActionError(error) }),
+      "warn",
+    );
+    return false;
+  }
+}
+
+export async function runDetectHarness(deps: {
+  agent: HarnessId;
+  refreshHarnessStatus: () => Promise<void>;
+  getStatus: (agent: HarnessId) => unknown;
+  showToast: (text: string, level?: "info" | "warn" | "error") => void;
+}): Promise<boolean> {
+  const prevStatus = deps.getStatus(deps.agent);
+  try {
+    await deps.refreshHarnessStatus();
+    const nextStatus = deps.getStatus(deps.agent);
+    if (!nextStatus || nextStatus === prevStatus) {
+      return false;
+    }
+    deps.showToast(msg("已完成运行环境检测"), "info");
+    return true;
+  } catch (error) {
+    deps.showToast(formatActionError(error), "error");
+    return false;
+  }
+}
+
+function MaxLiveProcessesControl({
+  value,
+  onCommit,
+}: {
+  value: number;
+  onCommit: (next: number) => void;
+}) {
+  const [draft, setDraft] = useState(() => String(value));
+  const [invalid, setInvalid] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    setDraft(String(value));
+    setInvalid(false);
+  }, [value]);
+
+  useEffect(() => {
+    return () => {
+      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    };
+  }, []);
+
+  const showSaved = () => {
+    setSaved(true);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    savedTimerRef.current = setTimeout(() => setSaved(false), 1800);
+  };
+
+  return (
+    <div className="flex flex-col items-end gap-1">
+      <div className="flex items-center gap-2">
+        {saved && !invalid && (
+          <span role="status" className="text-ui-xs text-ok">
+            {msg("已保存")}
+          </span>
+        )}
+        <input
+          type="number"
+          min={1}
+          step={1}
+          aria-label={msg("普通主会话进程上限")}
+          aria-invalid={invalid || undefined}
+          value={draft}
+          className={`w-20 rounded-lg border bg-canvas px-2 py-1.5 text-sm text-ink transition-colors ${FOCUS_RING} ${
+            invalid ? "border-danger" : "border-line"
+          }`}
+          onChange={(e) => {
+            const raw = e.currentTarget.value;
+            setDraft(raw);
+            const parsed = evaluateMaxLiveProcessesDraft(raw);
+            if (parsed.kind === "empty") {
+              setInvalid(false);
+              setSaved(false);
+              return;
+            }
+            if (parsed.kind === "invalid") {
+              setInvalid(true);
+              setSaved(false);
+              return;
+            }
+            setInvalid(false);
+            if (parsed.value !== value) {
+              onCommit(parsed.value);
+              showSaved();
+            }
+          }}
+          onBlur={() => {
+            if (invalid || draft.trim() === "") {
+              setDraft(String(value));
+              setInvalid(false);
+            }
+          }}
+        />
+      </div>
+      {invalid && (
+        <span role="alert" className="text-ui-xs text-danger">
+          {msg("请输入大于 0 的整数")}
+        </span>
+      )}
     </div>
   );
 }
@@ -117,14 +331,17 @@ function TranslationSettingsCard() {
   return (
     <SettingCard>
       <SettingRow title={msg("思考过程翻译")} description={msg("实时翻译展开的思考内容，可随时查看原文。")}
-        control={<button type="button" role="switch" aria-label={msg("思考过程翻译")} aria-checked={enabled}
-          disabled={!caps && !enabled}
-          onClick={() => change(!enabled && local && !caps?.appleAvailable
-            ? { enabled: true, provider: "bing", approvedDestination: undefined }
-            : { enabled: !enabled })}
-          className={`flex h-5 w-9 items-center rounded-full transition-colors ${enabled ? "bg-accent" : "bg-subtle"}`}>
-          <span className={`h-4 w-4 rounded-full bg-canvas shadow transition-transform ${enabled ? "translate-x-[18px]" : "translate-x-[2px]"}`} />
-        </button>} />
+        control={
+          <SettingSwitch
+            ariaLabel={msg("思考过程翻译")}
+            checked={enabled}
+            disabled={!caps && !enabled}
+            title={!caps && !enabled ? msg("正在检测系统翻译能力…") : undefined}
+            onToggle={() => change(!enabled && local && !caps?.appleAvailable
+              ? { enabled: true, provider: "bing", approvedDestination: undefined }
+              : { enabled: !enabled })}
+          />
+        } />
       {enabled && <>
         <SettingRow title={msg("翻译服务")} description={serviceDescription} control={
           <SettingSelect ariaLabel={msg("翻译服务")} value={provider}
@@ -139,9 +356,16 @@ function TranslationSettingsCard() {
         } />
         {custom && <>
           <SettingRow title={msg("模型来源")} description={
-            <button type="button" className="text-accent hover:underline" onClick={() => openProvider()}>{msg("管理模型来源")}</button>
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              {!profiles?.length && <span>{msg("暂无自配置模型来源，请先添加")}</span>}
+              <button type="button" className={`rounded text-accent hover:underline ${FOCUS_RING}`} onClick={() => openProvider()}>{msg("管理模型来源")}</button>
+            </span>
           } control={
-            <SettingSelect ariaLabel={msg("模型来源")} value={profile?.id ?? ""} disabled={!profiles?.length}
+            <SettingSelect
+              ariaLabel={msg("模型来源")}
+              value={profile?.id ?? ""}
+              disabled={!profiles?.length}
+              title={!profiles?.length ? msg("暂无自配置模型来源，请先添加") : undefined}
               options={[
                 ...(!profile ? [{ value: "", label: settings.profileId ? msg("请重新选择来源") : msg("请选择模型来源"), disabled: true }] : []),
                 ...(profiles ?? []).map(p => ({ value: p.id, label: p.name, hint: p.host })),
@@ -164,9 +388,15 @@ function TranslationSettingsCard() {
             {msg("自动展开和手动展开的思考内容会发送至 {value}，可能包含私有代码或对话细节。", { value: custom ? profile?.host ?? "" : services[provider] })}
             {recipient !== settings.approvedDestination && msg("确认前不会发送。")}
           </p>
-          {recipient !== settings.approvedDestination &&
+          {recipient !== settings.approvedDestination ? (
             <button type="button" onClick={() => change({ approvedDestination: recipient })}
-              className="rounded-lg bg-accent px-3 py-1.5 text-ui-sm text-accent-ink">{msg("允许发送")}</button>}
+              className={`rounded-lg bg-accent px-3 py-1.5 text-ui-sm text-accent-ink ${FOCUS_RING}`}>{msg("允许发送")}</button>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-full bg-ok-soft px-2.5 py-0.5 text-ui-xs font-medium text-ok">
+              <IconCheck size={12} />
+              <span>{msg("已允许发送")}</span>
+            </span>
+          )}
         </div>}
       </>}
     </SettingCard>
@@ -260,36 +490,39 @@ function FontSettings({ settings, update }: {
   settings: Typography;
   update: (patch: Partial<Typography>) => void;
 }) {
-  const row = (key: keyof Typography, title: string, description: ReactNode, control: ReactNode) => (
-    <SettingRow title={title} description={description} control={
-      <div className="flex items-center gap-1.5">
-        <button
-          type="button"
-          title={msg("恢复默认{title}", { title })}
-          aria-label={msg("恢复默认{title}", { title })}
-          disabled={settings[key] === DEFAULT_TYPOGRAPHY[key]}
-          onClick={() => update({ [key]: DEFAULT_TYPOGRAPHY[key] })}
-          className="grid size-7 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink"
-        >
-          <IconUndo size={14} />
-        </button>
-        {control}
-      </div>
-    } />
-  );
+  const row = (key: keyof Typography, title: string, description: ReactNode, control: ReactNode) => {
+    const isDefault = settings[key] === DEFAULT_TYPOGRAPHY[key];
+    return (
+      <SettingRow title={title} description={description} control={
+        <div className="flex max-w-full items-center gap-1.5">
+          <button
+            type="button"
+            title={isDefault ? msg("已是默认值") : msg("恢复默认{title}", { title })}
+            aria-label={msg("恢复默认{title}", { title })}
+            disabled={isDefault}
+            onClick={() => update({ [key]: DEFAULT_TYPOGRAPHY[key] })}
+            className={`grid size-7 shrink-0 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted`}
+          >
+            <IconUndo size={14} />
+          </button>
+          {control}
+        </div>
+      } />
+    );
+  };
 
   function size(key: keyof typeof FONT_SIZES, title: string, example: ReactNode) {
     const value = settings[key];
     const { min, max } = FONT_SIZES[key];
-    const button = "grid h-full w-9 place-items-center rounded-lg text-muted hover:bg-hover hover:text-ink";
+    const button = `grid h-full w-9 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted`;
     return row(key, title, example,
-      <div role="group" aria-label={title} className="flex h-8 w-[220px] items-center justify-between rounded-lg border border-line-default bg-canvas">
-        <button type="button" aria-label={msg("减小{title}", { title })} disabled={value <= min}
+      <div role="group" aria-label={title} className="flex h-8 w-[220px] max-w-full items-center justify-between rounded-lg border border-line-default bg-canvas">
+        <button type="button" title={value <= min ? msg("已达最小字号") : msg("减小{title}", { title })} aria-label={msg("减小{title}", { title })} disabled={value <= min}
           className={button} onClick={() => update({ [key]: value - 1 })}>
           <IconMinus size={14} />
         </button>
         <output className="text-ui-sm tabular-nums text-ink">{value} px</output>
-        <button type="button" aria-label={msg("增大{title}", { title })} disabled={value >= max}
+        <button type="button" title={value >= max ? msg("已达最大字号") : msg("增大{title}", { title })} aria-label={msg("增大{title}", { title })} disabled={value >= max}
           className={button} onClick={() => update({ [key]: value + 1 })}>
           <IconPlus size={14} />
         </button>
@@ -334,7 +567,7 @@ function ThemePreviewCard({
       type="button"
       onClick={onSelect}
       aria-pressed={selected}
-      className="group flex flex-col gap-2 text-left"
+      className={`group flex flex-col gap-2 rounded-[10px] text-left ${FOCUS_RING}`}
     >
       {/* Mini UI wireframe preview */}
       <div className={`relative h-20 w-full overflow-hidden rounded-[10px] border p-2.5 transition-colors ${
@@ -564,6 +797,8 @@ export function SettingsPage() {
 
   const [search, setSearch] = useState("");
   const [refreshingGuard, setRefreshingGuard] = useState(false);
+  const [detectingLocalClaude, setDetectingLocalClaude] = useState(false);
+  const [detectingHarness, setDetectingHarness] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
   const mascotCover = useRef<MascotCover | null>(null);
   useEffect(() => {
@@ -671,10 +906,43 @@ export function SettingsPage() {
   const handleRefreshGuard = async () => {
     setRefreshingGuard(true);
     try {
-      await refreshGuard();
-      await refreshCliVersion();
+      await runRefreshGuard({
+        refreshGuard,
+        refreshCliVersion,
+        getGuard: () => useApp.getState().guard,
+        showToast,
+      });
     } finally {
       setRefreshingGuard(false);
+    }
+  };
+
+  const handleDetectLocalClaude = async () => {
+    if (detectingLocalClaude) return;
+    setDetectingLocalClaude(true);
+    try {
+      await runDetectLocalClaude({
+        refreshLocalClaude,
+        getToast: () => useApp.getState().toast,
+        showToast,
+      });
+    } finally {
+      setDetectingLocalClaude(false);
+    }
+  };
+
+  const handleDetectHarness = async () => {
+    if (detectingHarness) return;
+    setDetectingHarness(true);
+    try {
+      await runDetectHarness({
+        agent,
+        refreshHarnessStatus,
+        getStatus: (id) => useApp.getState().harnessStatuses[id],
+        showToast,
+      });
+    } finally {
+      setDetectingHarness(false);
     }
   };
 
@@ -687,7 +955,7 @@ export function SettingsPage() {
             type="button"
             onClick={() => setSettingsOpen(false)}
             title={msg("返回工作区 (Esc)")}
-            className="settings-nav-item mb-2 flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-left text-muted transition-colors hover:bg-hover hover:text-ink"
+            className={`settings-nav-item mb-2 flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-left text-muted transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING}`}
           >
             <IconArrowLeft size={15} className="shrink-0" />
             <span>{msg("返回工作区")}</span>
@@ -696,7 +964,16 @@ export function SettingsPage() {
             <IconSearch size={13.5} className="shrink-0 text-muted" />
             <input
               value={search}
+              aria-label={msg("搜索设置")}
               onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (isImeComposing(event)) return;
+                if (event.key === "Escape" && search) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  setSearch("");
+                }
+              }}
               placeholder={msg("搜索设置")}
               className="settings-nav-item min-w-0 flex-1 bg-transparent pl-2 text-ink outline-none placeholder:text-muted"
             />
@@ -705,14 +982,14 @@ export function SettingsPage() {
                 type="button"
                 onClick={() => setSearch("")}
                 aria-label={msg("清除搜索")}
-                className="ml-1 text-muted hover:text-ink"
+                className={`ml-1 rounded text-muted hover:text-ink ${FOCUS_RING}`}
               >
                 <IconX size={12} />
               </button>
             )}
           </div>
 
-          <nav className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
+          <nav aria-label={msg("设置分类")} className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
             {!visibleSections.length && <p className="setting-note px-3">{msg("没有匹配的设置")}</p>}
             {visibleSections.map((item, index) => {
               const active = item.id === section;
@@ -728,8 +1005,9 @@ export function SettingsPage() {
                   )}
                   <button
                     type="button"
+                    aria-current={active ? "page" : undefined}
                     onClick={() => setSection(item.id)}
-                    className={`settings-nav-item flex h-9 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left transition-colors ${
+                    className={`settings-nav-item flex h-9 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left transition-colors ${FOCUS_RING} ${
                       active
                         ? "bg-active text-ink"
                         : "text-muted hover:bg-hover hover:text-ink"
@@ -785,10 +1063,15 @@ export function SettingsPage() {
                     title={msg("默认运行环境")}
                     description={msg("新建会话时使用的运行环境")}
                     control={
-                      <div className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("默认运行环境")} className="seg-track flex flex-wrap p-0.5">
                         {[{ value: "recent" as const, label: msg("跟随最近") }, ...HARNESSES.map(h => ({ value: h.id, label: h.label }))].map((option) => (
-                          <button key={option.value} type="button" onClick={() => updateSettings({ defaultHarness: option.value })}
-                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${settings.defaultHarness === option.value ? "seg-thumb text-ink" : "text-muted hover:text-ink"}`}>
+                          <button
+                            key={option.value}
+                            type="button"
+                            aria-pressed={settings.defaultHarness === option.value}
+                            onClick={() => updateSettings({ defaultHarness: option.value })}
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${FOCUS_RING} ${settings.defaultHarness === option.value ? "seg-thumb text-ink" : "text-muted hover:text-ink"}`}
+                          >
                             {option.label}
                           </button>
                         ))}
@@ -799,7 +1082,7 @@ export function SettingsPage() {
                     title={msg("Git 改动展示模式")}
                     description={msg("按 Git 仓库分组并支持提交操作，或切换为纯文件手风琴 Diff 列表")}
                     control={
-                      <div className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("Git 改动展示模式")} className="seg-track flex flex-wrap p-0.5">
                         {([
                           { value: "repo", label: msg("Git 仓库") },
                           { value: "files", label: msg("简洁文件") },
@@ -807,8 +1090,9 @@ export function SettingsPage() {
                           <button
                             key={option.value}
                             type="button"
+                            aria-pressed={settings.reviewViewMode === option.value}
                             onClick={() => updateSettings({ reviewViewMode: option.value })}
-                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${FOCUS_RING} ${
                               settings.reviewViewMode === option.value
                                 ? "seg-thumb text-ink"
                                 : "text-muted hover:text-ink"
@@ -824,7 +1108,7 @@ export function SettingsPage() {
                     title={msg("过程展开位置")}
                     description={msg("再次展开时，优先恢复上次查看的位置。")}
                     control={
-                      <div className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("过程展开位置")} className="seg-track flex flex-wrap p-0.5">
                         {([
                           { value: "start", label: msg("开头") },
                           { value: "end", label: msg("结尾") },
@@ -834,7 +1118,7 @@ export function SettingsPage() {
                             type="button"
                             aria-pressed={settings.processOpenPosition === option.value}
                             onClick={() => updateSettings({ processOpenPosition: option.value })}
-                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${FOCUS_RING} ${
                               settings.processOpenPosition === option.value
                                 ? "seg-thumb text-ink"
                                 : "text-muted hover:text-ink"
@@ -896,7 +1180,7 @@ export function SettingsPage() {
                         warn={settings.defaultMode === "bypass"}
                         align="right"
                         placement="bottom"
-                        triggerClassName={`inline-flex h-8 w-[220px] items-center justify-between gap-2 rounded-lg border border-line bg-canvas px-2.5 text-[12.5px] outline-none transition-colors hover:border-line-strong hover:bg-hover [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left ${
+                        triggerClassName={`inline-flex h-8 w-[220px] max-w-full items-center justify-between gap-2 rounded-lg border border-line bg-canvas px-2.5 text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover ${FOCUS_RING} [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left ${
                           settings.defaultMode === "bypass" ? "text-warn" : "text-ink"
                         }`}
                         onChange={(value) => updateSettings({ defaultMode: value as UiMode })}
@@ -914,6 +1198,7 @@ export function SettingsPage() {
                     }
                     control={
                       <SettingSelect
+                        ariaLabel={msg("默认模型")}
                         value={settings.defaultModel ?? ""}
                         onChange={(value) => updateSettings({ defaultModel: value || null })}
                         options={modelOptions}
@@ -925,15 +1210,16 @@ export function SettingsPage() {
                     <div className="setting-note mt-0.5">
                       {msg("控制新会话默认启用多深度的推理链（需所选模型支持）")}
                     </div>
-                    <div className="mt-3 flex flex-wrap gap-1.5">
+                    <div role="group" aria-label={msg("默认思考强度")} className="mt-3 flex flex-wrap gap-1.5">
                       {EFFORT_OPTIONS.map((opt) => {
                         const active = (settings.defaultEffort ?? "") === opt.value;
                         return (
                           <button
                             key={opt.value || "default"}
                             type="button"
+                            aria-pressed={active}
                             onClick={() => updateSettings({ defaultEffort: opt.value || null })}
-                            className={`rounded-[8px] border px-3 py-1.5 text-[12.5px] transition-colors ${
+                            className={`rounded-[8px] border px-3 py-1.5 text-[12.5px] transition-colors ${FOCUS_RING} ${
                               active
                                 ? "border-blue bg-blue-soft font-medium text-blue"
                                 : "border-line bg-canvas text-muted hover:bg-hover hover:text-ink"
@@ -947,34 +1233,22 @@ export function SettingsPage() {
                   </div>
                   <SettingRow
                     title={msg("回合后提示建议")}
-                    description={msg("每轮回复结束后显示预测的下一步指令建议")}
+                    description={msg("每轮回复结束后显示预测的下一步指令建议，仅对新启动的 Claude 会话生效")}
                     control={
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={settings.promptSuggestions}
-                        onClick={() =>
+                      <SettingSwitch
+                        ariaLabel={msg("回合后提示建议")}
+                        checked={settings.promptSuggestions}
+                        onToggle={() =>
                           updateSettings({ promptSuggestions: !settings.promptSuggestions })
                         }
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                          settings.promptSuggestions
-                            ? "border-blue bg-blue"
-                            : "border-line-strong bg-hover"
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                            settings.promptSuggestions ? "translate-x-[18px]" : "translate-x-[2px]"
-                          }`}
-                        />
-                      </button>
+                      />
                     }
                   />
                 </SettingCard>
                 <h3 className="text-ink">{msg("AI 提交信息")}</h3>
                 <SettingCard>
                   <SettingRow title={msg("输出语言")} description={msg("自动模式参考最近提交的标题，无历史时使用 Helm 界面语言")}
-                    control={<SettingSelect value={settings.commitLanguage}
+                    control={<SettingSelect ariaLabel={msg("输出语言")} value={settings.commitLanguage}
                       options={[{ value: "auto", label: msg("自动") }, { value: "zh", label: msg("简体中文") }, { value: "en", label: msg("英文") }, { value: "custom", label: msg("自定义") }]}
                       onChange={(value) => updateSettings({ commitLanguage: value as CommitLanguage })} />} />
                   {settings.commitLanguage === "custom" && <SettingRow title={msg("自定义语言")} description={msg("留空时使用自动模式")}
@@ -990,37 +1264,90 @@ export function SettingsPage() {
               </div>
             )}
 
-            {section === "tasks" && (
+            {section === "tasks" && (() => {
+              const anyNotificationEnabled =
+                settings.taskPending || settings.taskErrors || settings.taskDone;
+              return (
               <div>
                 <SettingCard>
                   <SettingRow title={msg("普通主会话进程上限")} description={msg("手动创建和 Router 派发的会话共用。Router 按需另占 1 个名额。")}
-                    control={<input type="number" min={1} step={1} aria-label={msg("普通主会话进程上限")}
-                      className="w-20 rounded-lg border border-line bg-canvas px-2 py-1.5 text-sm"
-                      defaultValue={settings.maxLiveProcesses} onChange={e=>{
-                        const n=e.currentTarget.valueAsNumber;
-                        if(Number.isSafeInteger(n) && n>0) updateSettings({maxLiveProcesses:n});
-                      }} onBlur={e=>{e.currentTarget.value=String(useApp.getState().settings.maxLiveProcesses);}}/>}/>
+                    control={
+                      <MaxLiveProcessesControl
+                        value={settings.maxLiveProcesses}
+                        onCommit={(maxLiveProcesses) => updateSettings({ maxLiveProcesses })}
+                      />
+                    }
+                  />
                   <SettingRow title={msg("Router 专属工作区")}
                     description={<span className="break-all">{routerPath||msg("首次使用前选择位置，调度工具仅对 Router 开放")}</span>}
-                    control={<button disabled={routerBusy} onClick={()=>useRouter.setState({setup:true})}
-                      className="rounded-lg px-2.5 py-1.5 text-[13px] text-blue hover:bg-hover disabled:opacity-50">{routerPath?msg("重新选择"):msg("设置工作区")}</button>}/>
+                    control={
+                      <button
+                        type="button"
+                        disabled={routerBusy}
+                        title={routerBusy ? msg("Router 正在回复，完成后可修改") : undefined}
+                        onClick={() => useRouter.setState({ setup: true })}
+                        className={`rounded-lg px-2.5 py-1.5 text-[13px] text-blue hover:bg-hover ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-50`}
+                      >
+                        {routerPath ? msg("重新选择") : msg("设置工作区")}
+                      </button>
+                    }
+                  />
                   <MemorySettings />
-                  <SettingRow title={msg("显示密度")} control={<SettingSelect value={settings.taskDensity}
+                  <SettingRow title={msg("显示密度")} control={<SettingSelect ariaLabel={msg("显示密度")} value={settings.taskDensity}
                     options={[{value:"compact",label:msg("紧凑")},{value:"standard",label:msg("标准")},{value:"detailed",label:msg("详细")}]}
                     onChange={value=>updateSettings({taskDensity:value as typeof settings.taskDensity})} />} />
                 </SettingCard>
                 <h3 className="text-ink">{msg("系统通知")}</h3>
                 <SettingCard>
-                  {([["taskPending",msg("需要审批或回答")],["taskErrors",msg("任务执行异常")],["taskDone",msg("任务执行完成")],
-                    ["taskBackground",msg("仅在 Helm 位于后台时通知")],["taskBadge",msg("显示 Dock 待处理角标")]] as const).map(([key,title])=>
-                    <SettingRow key={key} title={title} control={<button type="button" aria-label={title} role="switch"
-                      aria-checked={settings[key]} onClick={()=>updateSettings({[key]:!settings[key]})}
-                      className={`flex h-5 w-9 items-center rounded-full transition-colors ${settings[key]?"bg-accent":"bg-subtle"}`}>
-                      <span className={`h-4 w-4 rounded-full bg-canvas shadow transition-transform ${settings[key]?"translate-x-[18px]":"translate-x-[2px]"}`} />
-                    </button>} />)}
+                  {([
+                    ["taskPending", msg("需要审批或回答")],
+                    ["taskErrors", msg("任务执行异常")],
+                    ["taskDone", msg("任务执行完成")],
+                  ] as const).map(([key, title]) => (
+                    <SettingRow
+                      key={key}
+                      title={title}
+                      control={
+                        <SettingSwitch
+                          ariaLabel={title}
+                          checked={settings[key]}
+                          onToggle={() => updateSettings({ [key]: !settings[key] })}
+                        />
+                      }
+                    />
+                  ))}
+                  <SettingRow
+                    title={msg("仅在 Helm 位于后台时通知")}
+                    description={
+                      !anyNotificationEnabled
+                        ? msg("请先开启至少一项上方通知事件")
+                        : msg("仅影响上方系统通知，不影响 Dock 角标")
+                    }
+                    control={
+                      <SettingSwitch
+                        ariaLabel={msg("仅在 Helm 位于后台时通知")}
+                        checked={settings.taskBackground}
+                        disabled={!anyNotificationEnabled}
+                        title={!anyNotificationEnabled ? msg("请先开启至少一项上方通知事件") : undefined}
+                        onToggle={() => updateSettings({ taskBackground: !settings.taskBackground })}
+                      />
+                    }
+                  />
+                  <SettingRow
+                    title={msg("显示 Dock 待处理角标")}
+                    description={msg("与上方通知开关独立，按待确认请求数显示")}
+                    control={
+                      <SettingSwitch
+                        ariaLabel={msg("显示 Dock 待处理角标")}
+                        checked={settings.taskBadge}
+                        onToggle={() => updateSettings({ taskBadge: !settings.taskBadge })}
+                      />
+                    }
+                  />
                 </SettingCard>
               </div>
-            )}
+              );
+            })()}
 
             {section === "appearance" && (
               <div>
@@ -1072,21 +1399,11 @@ export function SettingsPage() {
                     title={msg("输入框桌宠")}
                     description={msg("站在输入框上沿，随天气换装，切换运行环境时换班")}
                     control={
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={settings.composerMascot}
-                        onClick={() => updateSettings({ composerMascot: !settings.composerMascot })}
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${
-                          settings.composerMascot ? "border-blue bg-blue" : "border-line-strong bg-hover"
-                        }`}
-                      >
-                        <span
-                          className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                            settings.composerMascot ? "translate-x-[18px]" : "translate-x-[2px]"
-                          }`}
-                        />
-                      </button>
+                      <SettingSwitch
+                        ariaLabel={msg("输入框桌宠")}
+                        checked={settings.composerMascot}
+                        onToggle={() => updateSettings({ composerMascot: !settings.composerMascot })}
+                      />
                     }
                   />
                   <div aria-hidden="true" className="overflow-hidden rounded-b-[12px] bg-canvas px-8 pb-5 pt-24">
@@ -1188,23 +1505,29 @@ export function SettingsPage() {
                 <SettingCard>
                   <SettingRow
                     title={msg("接入 ClaudeGuard")}
-                    description={guardEnabled ? msg("Claude 会话须经网关放行") : msg("使用本机 Claude Code CLI 及终端环境")}
+                    description={
+                      switchingGuard
+                        ? msg("正在切换接入方式…")
+                        : guardEnabled === null
+                          ? msg("正在检测接入状态…")
+                          : guardEnabled
+                            ? msg("Claude 会话须经网关放行")
+                            : msg("使用本机 Claude Code CLI 及终端环境")
+                    }
                     control={
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-label={msg("接入 ClaudeGuard")}
-                        aria-checked={guardEnabled === true}
+                      <SettingSwitch
+                        ariaLabel={msg("接入 ClaudeGuard")}
+                        checked={guardEnabled === true}
                         disabled={guardEnabled === null || switchingGuard}
-                        onClick={() => void setGuardEnabled(!guardEnabled)}
-                        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors disabled:opacity-50 ${
-                          guardEnabled ? "border-blue bg-blue" : "border-line-strong bg-hover"
-                        }`}
-                      >
-                        <span className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-                          guardEnabled ? "translate-x-[18px]" : "translate-x-[2px]"
-                        }`} />
-                      </button>
+                        title={
+                          switchingGuard
+                            ? msg("正在切换接入方式…")
+                            : guardEnabled === null
+                              ? msg("正在检测接入状态…")
+                              : undefined
+                        }
+                        onToggle={() => void setGuardEnabled(!guardEnabled)}
+                      />
                     }
                   />
                   {guardEnabled === false && (
@@ -1243,8 +1566,18 @@ export function SettingsPage() {
                             onCheck={checkHarnessUpdates}
                             onUpdate={runHarnessUpdate}
                           />
-                          <button type="button" className="rounded-md px-2 py-1 text-ink hover:bg-hover"
-                            onClick={() => void refreshLocalClaude()}>{msg("重新检测")}</button>
+                          <button
+                            type="button"
+                            disabled={detectingLocalClaude}
+                            aria-busy={detectingLocalClaude}
+                            className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-ink hover:bg-hover ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-50`}
+                            onClick={() => void handleDetectLocalClaude()}
+                          >
+                            {detectingLocalClaude && (
+                              <span className="spinner !h-2.5 !w-2.5" aria-hidden="true" />
+                            )}
+                            <span>{detectingLocalClaude ? msg("检测中…") : msg("重新检测")}</span>
+                          </button>
                         </div>
                       }
                     />
@@ -1380,8 +1713,17 @@ export function SettingsPage() {
                     control={
                       <div className="flex items-center gap-3 text-[12px] text-muted">
                         <span>{status ? status.installed ? msg("已安装") : msg("未安装") : msg("检测中")}</span>
-                        <button type="button" onClick={() => void refreshHarnessStatus()} className="rounded-md px-2 py-1 text-ink hover:bg-hover">
-                          {msg("重新检测")}
+                        <button
+                          type="button"
+                          disabled={detectingHarness}
+                          aria-busy={detectingHarness}
+                          onClick={() => void handleDetectHarness()}
+                          className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-ink hover:bg-hover ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-50`}
+                        >
+                          {detectingHarness && (
+                            <span className="spinner !h-2.5 !w-2.5" aria-hidden="true" />
+                          )}
+                          <span>{detectingHarness ? msg("检测中…") : msg("重新检测")}</span>
                         </button>
                       </div>
                     }
@@ -1421,7 +1763,7 @@ export function SettingsPage() {
                   />
                   <SettingRow
                     title={msg("二进制路径")}
-                    control={<span title={status?.binPath ?? ""} className="block max-w-[280px] truncate font-mono text-[12px] text-muted">{status?.binPath ?? "--"}</span>}
+                    control={<span title={status?.binPath ?? ""} className="block max-w-[min(280px,100%)] truncate font-mono text-[12px] text-muted">{status?.binPath ?? "--"}</span>}
                   />
                   <SettingRow
                     title={msg("登录")}
@@ -1446,14 +1788,25 @@ export function SettingsPage() {
                 {agent === "codex" && (
                   <SettingCard>
                     <SettingRow title={msg("历史会话")} description={msg("从本机 Codex CLI 和桌面端选择对话。归档仅在 Helm 生效。")}
-                      control={<button disabled={!status?.installed} onClick={() => setImportOpen(true)} className="rounded-lg border border-line px-3 py-1.5 text-[12px] hover:bg-hover disabled:opacity-50">{msg("导入历史会话")}</button>} />
+                      control={
+                        <button
+                          type="button"
+                          disabled={!status?.installed}
+                          title={!status?.installed ? msg("请先安装 Codex CLI") : undefined}
+                          onClick={() => setImportOpen(true)}
+                          className={`rounded-lg border border-line px-3 py-1.5 text-[12px] hover:bg-hover ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-50`}
+                        >
+                          {msg("导入历史会话")}
+                        </button>
+                      }
+                    />
                     {importOpen && <CodexImport close={() => setImportOpen(false)} />}
                   </SettingCard>
                 )}
                 <h3 className="text-ink">{msg("新会话默认值")}</h3>
                 <SettingCard>
                   {agent === "codex" && <SettingRow title={msg("权限")} description={codexMode.options.find(o => o.value === (defaults?.mode ?? "review"))?.description}
-                    control={<SettingSelect value={defaults?.mode ?? "review"} options={codexMode.options.map(o => ({value:o.value,label:o.name}))}
+                    control={<SettingSelect ariaLabel={msg("权限")} value={defaults?.mode ?? "review"} options={codexMode.options.map(o => ({value:o.value,label:o.name}))}
                       onChange={async value => {
                         if (value === "full" && !await confirmCodexFullAccess(true)) return;
                         setAcpDefault("codex", "mode", value);
@@ -1490,7 +1843,7 @@ export function SettingsPage() {
                               key={option.id}
                               title={acpOptionLabel(option)}
                               control={
-                                <SettingSelect value={currentDefault} onChange={(value) => setAcpDefault(agent, option.id, value || null)}
+                                <SettingSelect ariaLabel={acpOptionLabel(option)} value={currentDefault} onChange={(value) => setAcpDefault(agent, option.id, value || null)}
                                   options={[
                                     { value: "", label: msg("跟随 {value} 默认", { value: harnessLabel(agent) }) },
                                     ...(currentDefault && !choices.some((value) => value.value === currentDefault)

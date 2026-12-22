@@ -92,7 +92,7 @@ export function TurnNavigation({
   return (
     <nav
       aria-label={msg("会话问题导航")}
-      className="pointer-events-none absolute inset-y-2 left-[clamp(4px,calc(50%-390px),16px)] right-2 z-10 flex items-center"
+      className="pointer-events-none absolute inset-y-2 left-[clamp(2px,calc(50%-396px),14px)] right-2 z-10 flex items-center"
       onMouseLeave={() => setPreview(null)}
       onBlur={(event) => {
         if (!event.currentTarget.contains(event.relatedTarget)) setPreview(null);
@@ -104,7 +104,7 @@ export function TurnNavigation({
       <div
         ref={railRef}
         className={`pointer-events-auto relative max-h-full overflow-y-auto overscroll-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden ${
-          preview ? "w-10" : "w-5"
+          preview ? "w-10" : "w-4"
         }`}
       >
         {turns.map(({ id, question }, index) => {

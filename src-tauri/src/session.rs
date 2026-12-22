@@ -642,6 +642,7 @@ async fn read_stdout(
 ) {
     let mut reader = BufReader::with_capacity(STDOUT_BUFFER_BYTES, stdout);
     let mut buf: Vec<u8> = Vec::new();
+    let mut tps = crate::tps::ClaudeTpsTracker::default();
     loop {
         buf.clear();
         match read_capped_line(&mut reader, &mut buf).await {
@@ -677,7 +678,23 @@ async fn read_stdout(
             continue;
         }
         match serde_json::from_str::<Value>(text) {
-            Ok(message) => handle_message(&message, &shared, &sink, &tab_id).await,
+            Ok(message) => {
+                let speed = if shared.router.is_none() {
+                    tps.observe(&message, Instant::now())
+                } else {
+                    None
+                };
+                handle_message(&message, &shared, &sink, &tab_id).await;
+                if let Some(sample) = speed {
+                    sink(
+                        &tab_id,
+                        SessionEvent::TokenSpeed {
+                            output_tokens: sample.output_tokens,
+                            duration_ms: sample.duration_ms,
+                        },
+                    );
+                }
+            }
             Err(_) => sink(&tab_id, SessionEvent::Cli { value: Value::String(text.to_string()) }),
         }
         if shared.router.as_ref().is_some_and(|router| router.is_closed()) {

@@ -217,6 +217,7 @@ export type SessionEvent =
   | { kind: "permission_cancelled"; requestId: string }
   | { kind: "control_error"; requestId: string | null; error: string }
   | { kind: "stderr"; line: string }
+  | { kind: "token_speed"; outputTokens: number; durationMs: number }
   | { kind: "exit"; code: number | null };
 
 export interface AcpConfigOption {
@@ -1079,7 +1080,7 @@ export interface Bridge {
   gitFileAction(
     cwd: string,
     repoRelPath: string,
-    action: "stage" | "unstage" | "discard" | "stageAll" | "unstageAll",
+    action: "stage" | "unstage" | "discard" | "delete" | "stageAll" | "unstageAll",
     filePath?: string,
     untracked?: boolean,
   ): Promise<GitActionResult>;

@@ -277,6 +277,8 @@ pub enum SessionEvent {
     },
     #[serde(rename = "stderr")]
     Stderr { line: String },
+    #[serde(rename = "token_speed")]
+    TokenSpeed { output_tokens: u64, duration_ms: u64 },
     #[serde(rename = "exit")]
     Exit { code: Option<i32> },
 }

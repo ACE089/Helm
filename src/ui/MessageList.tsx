@@ -1,4 +1,4 @@
-import { memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
 import {
@@ -34,7 +34,14 @@ import {
 } from "./Icons";
 import { isImeComposing } from "./ime";
 import { TaskNotice } from "./BackgroundTasks";
-import { Markdown, MarkdownNavigationProvider } from "./Markdown";
+import { Markdown, MarkdownNavigationProvider, writeClipboardText } from "./Markdown";
+import {
+  computeChatTailSignature,
+  distanceFromBottom,
+  hasScrollableAncestorWithUpwardRoom,
+  PIN_REATTACH_THRESHOLD_PX,
+  resolveScrollFollowOnScroll,
+} from "./message-list-scroll";
 import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
@@ -127,17 +134,21 @@ export function CopyButton({ text, title }: { text: string; title?: string }) {
     };
   }, []);
 
-  const handleCopy = () => {
-    void navigator.clipboard.writeText(text);
-    setCopied(true);
-    if (timerRef.current) clearTimeout(timerRef.current);
-    timerRef.current = setTimeout(() => setCopied(false), 1400);
+  const handleCopy = async () => {
+    const ok = await writeClipboardText(text);
+    if (ok) {
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1400);
+    } else {
+      useApp.getState().showToast(msg("复制失败"), "error");
+    }
   };
 
   return (
     <button
       type="button"
-      onClick={handleCopy}
+      onClick={() => void handleCopy()}
       title={copied ? msg("已复制") : resolvedTitle}
       aria-label={resolvedTitle}
       className="inline-flex items-center gap-1 rounded-md px-1.5 py-1 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-ink"
@@ -373,6 +384,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   const preview = tab.chat.status === "starting" && !items.length ? tab.chat.acp?.replay?.preview : undefined;
   const isEmpty = items.length === 0 && !tab.startingPrompt && tab.chat.status !== "starting";
   const scrollRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
   const quoteMenuRef = useRef<HTMLDivElement>(null);
   const selectingInMessagesRef = useRef(false);
   const selectionRafRef = useRef<number | null>(null);
@@ -382,10 +394,23 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     top: number;
     text: string;
   } | null>(null);
-  const [atBottom, setAtBottom] = useState<boolean>(
-    () => tabScrollMemory.get(tab.id)?.atBottom ?? true,
-  );
+  const initialPinned = tabScrollMemory.get(tab.id)?.atBottom ?? true;
+  const [atBottom, setAtBottom] = useState<boolean>(initialPinned);
+  const [showJumpButton, setShowJumpButton] = useState<boolean>(!initialPinned);
+  const [hasUnread, setHasUnread] = useState<boolean>(false);
+  const pinnedRef = useRef<boolean>(initialPinned);
+  const jumpingToBottomRef = useRef<boolean>(false);
+  const jumpTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastScrollTopRef = useRef<number>(tabScrollMemory.get(tab.id)?.scrollTop ?? 0);
+  const prevTailSigRef = useRef<{ tabId: string; sig: string }>({ tabId: tab.id, sig: "" });
   const programmaticScrollUntilRef = useRef<number>(0);
+  const clearJumpTimeout = useCallback(() => {
+    if (jumpTimeoutRef.current !== null) {
+      clearTimeout(jumpTimeoutRef.current);
+      jumpTimeoutRef.current = null;
+    }
+  }, []);
+  useEffect(() => clearJumpTimeout, [clearJumpTimeout]);
   const [highlightedAnchor, setHighlightedAnchor] = useState<{
     itemId: string | null;
     turnIndex: number | null;
@@ -566,15 +591,71 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
       : (coldStartTs ?? anchorUserTs ?? fallbackTurnStart);
 
   const markdownNavValue = useMemo(() => ({ tabId: tab.id }), [tab.id]);
+  const tailSignature = useMemo(
+    () => computeChatTailSignature(items, preview?.length ?? 0, tab.startingPrompt),
+    [items, preview?.length, tab.startingPrompt],
+  );
 
-  // Auto-follow bottom only when pinned to bottom and no explicit scroll request is pending.
+  // Track unread updates arriving while the user is scrolled up reading earlier content.
+  useEffect(() => {
+    const prev = prevTailSigRef.current;
+    if (prev.tabId !== tab.id) {
+      prevTailSigRef.current = { tabId: tab.id, sig: tailSignature };
+      setHasUnread(false);
+      return;
+    }
+    if (prev.sig && prev.sig !== tailSignature && !pinnedRef.current) {
+      setHasUnread(true);
+    }
+    prevTailSigRef.current = { tabId: tab.id, sig: tailSignature };
+  }, [tab.id, tailSignature]);
+
+  // Auto-follow bottom when pinned and content updates.
   useEffect(() => {
     const el = scrollRef.current;
-    if (!visible || !el || !atBottom || el.clientHeight <= 0) return;
-    if (Date.now() < programmaticScrollUntilRef.current) return;
+    if (!visible || !el || !pinnedRef.current || el.clientHeight <= 0) return;
+    if (!jumpingToBottomRef.current && Date.now() < programmaticScrollUntilRef.current) return;
     if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
     el.scrollTop = el.scrollHeight;
+    lastScrollTopRef.current = el.scrollTop;
+    tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: true });
+    if (jumpingToBottomRef.current) {
+      clearJumpTimeout();
+      jumpingToBottomRef.current = false;
+      programmaticScrollUntilRef.current = 0;
+    }
   }, [items, preview, tab.id, tab.startingPrompt, turnActivity?.label, atBottom, visible]);
+
+  // Keep pinned to bottom when rendered content resizes (streaming markdown, images, tool cards).
+  useEffect(() => {
+    if (!visible || typeof ResizeObserver === "undefined") return;
+    const el = scrollRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return;
+    const observer = new ResizeObserver(() => {
+      if (el.clientHeight <= 0) return;
+      if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
+      if (!pinnedRef.current) {
+        const dist = distanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
+        if (el.scrollHeight <= el.clientHeight + 4) {
+          pinnedRef.current = true;
+          setAtBottom(true);
+          setShowJumpButton(false);
+          setHasUnread(false);
+        } else {
+          setShowJumpButton(dist > PIN_REATTACH_THRESHOLD_PX);
+        }
+        return;
+      }
+      if (!jumpingToBottomRef.current && Date.now() < programmaticScrollUntilRef.current) return;
+      el.scrollTop = el.scrollHeight;
+      lastScrollTopRef.current = el.scrollTop;
+      tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: true });
+    });
+    observer.observe(content);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [tab.id, visible, isEmpty]);
 
   useLayoutEffect(() => {
     if (!visible || useApp.getState().chatScrollRequest?.tabId === tab.id) return;
@@ -582,9 +663,16 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     if (!el || el.clientHeight <= 0) return;
     const saved = tabScrollMemory.get(tab.id);
     const pinned = saved?.atBottom ?? true;
+    pinnedRef.current = pinned;
+    clearJumpTimeout();
+    jumpingToBottomRef.current = false;
     programmaticScrollUntilRef.current = pinned ? 0 : Date.now() + 200;
     el.scrollTop = pinned ? el.scrollHeight : saved?.scrollTop ?? 0;
+    lastScrollTopRef.current = el.scrollTop;
+    const dist = distanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
     setAtBottom(pinned);
+    setShowJumpButton(!pinned && dist > PIN_REATTACH_THRESHOLD_PX);
+    if (pinned) setHasUnread(false);
   }, [tab.id, visible]);
 
   function scrollToEntry(target: HTMLElement, behavior: ScrollBehavior) {
@@ -592,9 +680,16 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     if (!el) return;
     const rawTop = target.getBoundingClientRect().top - el.getBoundingClientRect().top + el.scrollTop - 28;
     const top = Math.max(0, Math.min(rawTop, el.scrollHeight - el.clientHeight));
-    const pinned = el.scrollHeight - top - el.clientHeight < BOTTOM_THRESHOLD_PX;
+    const dist = distanceFromBottom(el.scrollHeight, top, el.clientHeight);
+    const pinned = dist < BOTTOM_THRESHOLD_PX;
+    pinnedRef.current = pinned;
+    clearJumpTimeout();
+    jumpingToBottomRef.current = false;
     programmaticScrollUntilRef.current = Date.now() + (behavior === "smooth" ? 700 : 200);
+    lastScrollTopRef.current = top;
     setAtBottom(pinned);
+    setShowJumpButton(!pinned && dist > PIN_REATTACH_THRESHOLD_PX);
+    if (pinned) setHasUnread(false);
     tabScrollMemory.set(tab.id, { scrollTop: top, atBottom: pinned });
     el.scrollTo({ top, behavior });
   }
@@ -841,12 +936,40 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
 
   const jumpToLatest = () => {
     const el = scrollRef.current;
+    pinnedRef.current = true;
+    setAtBottom(true);
+    setShowJumpButton(false);
+    setHasUnread(false);
+    clearJumpTimeout();
     if (el) {
-      programmaticScrollUntilRef.current = 0;
-      el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      if (tabRunning) {
+        jumpingToBottomRef.current = false;
+        programmaticScrollUntilRef.current = 0;
+        el.scrollTop = el.scrollHeight;
+      } else {
+        const timeoutMs = 650;
+        jumpingToBottomRef.current = true;
+        programmaticScrollUntilRef.current = Date.now() + timeoutMs;
+        jumpTimeoutRef.current = setTimeout(() => {
+          jumpTimeoutRef.current = null;
+          if (!jumpingToBottomRef.current) return;
+          jumpingToBottomRef.current = false;
+          programmaticScrollUntilRef.current = 0;
+          const cur = scrollRef.current;
+          if (!cur || cur.clientHeight <= 0) return;
+          const dist = distanceFromBottom(cur.scrollHeight, cur.scrollTop, cur.clientHeight);
+          if (dist > PIN_REATTACH_THRESHOLD_PX) {
+            pinnedRef.current = false;
+            setAtBottom(false);
+            setShowJumpButton(true);
+            tabScrollMemory.set(tab.id, { scrollTop: cur.scrollTop, atBottom: false });
+          }
+        }, timeoutMs);
+        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+      }
+      lastScrollTopRef.current = el.scrollHeight;
       tabScrollMemory.set(tab.id, { scrollTop: el.scrollHeight, atBottom: true });
     }
-    setAtBottom(true);
   };
 
   return (
@@ -863,20 +986,95 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             selectingInMessagesRef.current = true;
             setQuoteMenu(null);
           }}
-          onWheel={() => {
-            programmaticScrollUntilRef.current = 0;
+          onWheel={(event) => {
+            const el = event.currentTarget;
+            if (event.deltaY < 0) {
+              if (hasScrollableAncestorWithUpwardRoom(event.target, el)) return;
+              clearJumpTimeout();
+              programmaticScrollUntilRef.current = 0;
+              if (el.scrollHeight > el.clientHeight + 4) {
+                jumpingToBottomRef.current = false;
+                pinnedRef.current = false;
+                setAtBottom(false);
+                if (
+                  distanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight) >
+                  PIN_REATTACH_THRESHOLD_PX
+                ) {
+                  setShowJumpButton(true);
+                }
+              }
+            } else {
+              clearJumpTimeout();
+              programmaticScrollUntilRef.current = 0;
+              jumpingToBottomRef.current = false;
+            }
           }}
           onPointerDown={() => {
+            clearJumpTimeout();
             programmaticScrollUntilRef.current = 0;
+            jumpingToBottomRef.current = false;
+          }}
+          onKeyDown={(event) => {
+            if (
+              event.key === "ArrowUp" ||
+              event.key === "PageUp" ||
+              event.key === "Home"
+            ) {
+              const el = event.currentTarget;
+              if (hasScrollableAncestorWithUpwardRoom(event.target, el)) return;
+              if (el.scrollHeight > el.clientHeight + 4) {
+                clearJumpTimeout();
+                programmaticScrollUntilRef.current = 0;
+                jumpingToBottomRef.current = false;
+                pinnedRef.current = false;
+                setAtBottom(false);
+              }
+            }
           }}
           onScroll={(event) => {
             if (quoteMenu) setQuoteMenu(null);
             const el = event.currentTarget;
             if (!visible || el.clientHeight <= 0) return;
-            if (Date.now() < programmaticScrollUntilRef.current) return;
-            const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < BOTTOM_THRESHOLD_PX;
-            tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: nearBottom });
-            setAtBottom(nearBottom);
+            const now = Date.now();
+            if (
+              jumpingToBottomRef.current &&
+              now >= programmaticScrollUntilRef.current
+            ) {
+              clearJumpTimeout();
+              jumpingToBottomRef.current = false;
+              programmaticScrollUntilRef.current = 0;
+              if (
+                distanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight) >
+                PIN_REATTACH_THRESHOLD_PX
+              ) {
+                pinnedRef.current = false;
+              }
+            }
+            if (!jumpingToBottomRef.current && now < programmaticScrollUntilRef.current) {
+              lastScrollTopRef.current = el.scrollTop;
+              return;
+            }
+            const next = resolveScrollFollowOnScroll({
+              currentlyPinned: pinnedRef.current,
+              jumpingToBottom: jumpingToBottomRef.current,
+              scrollTop: el.scrollTop,
+              prevScrollTop: lastScrollTopRef.current,
+              scrollHeight: el.scrollHeight,
+              clientHeight: el.clientHeight,
+            });
+            lastScrollTopRef.current = el.scrollTop;
+            pinnedRef.current = next.pinned;
+            jumpingToBottomRef.current = next.jumpingToBottom;
+            if (!next.jumpingToBottom) {
+              clearJumpTimeout();
+              if (next.pinned) {
+                programmaticScrollUntilRef.current = 0;
+              }
+            }
+            tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: next.pinned });
+            setAtBottom(next.pinned);
+            setShowJumpButton(next.showScrollButton);
+            if (next.pinned) setHasUnread(false);
           }}
           className="h-full overflow-y-auto"
         >
@@ -885,7 +1083,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
               <WelcomeGreeting />
             </div>
           ) : (
-            <div className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
+            <div ref={contentRef} className="mx-auto flex w-full min-w-0 max-w-[780px] flex-col gap-6 px-6 py-6">
               {preview?.map(({ role, text }, index) => role === "user" ? (
                 <div key={index} className="max-w-[82%] select-text self-end whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
                   <UserBubbleContent text={text} />
@@ -926,7 +1124,8 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     key={entry.id}
                     group={entry}
                     turnIndex={turnIndex}
-                    turnUser={turnUser}
+                    turnUserId={turnUser?.id ?? null}
+                    turnUserText={turnUser?.text ?? null}
                     isTurnReadOnly={isTurnReadOnly}
                     turnIsLive={turnIsLive}
                     isLastGroupOfTurn={isLastGroupOfTurn}
@@ -969,14 +1168,21 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
           />
         )}
 
-        {!atBottom && (
+        {showJumpButton && (
           <button
             type="button"
             onClick={jumpToLatest}
-            className="popover-panel absolute bottom-4 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
+            aria-label={hasUnread ? msg("有新消息") : msg("回到底部")}
+            className="popover-panel absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-full px-3.5 py-1.5 text-ui-sm font-medium text-ink transition-colors hover:bg-hover"
           >
+            {hasUnread && (
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full bg-blue ${tabRunning ? "pulse-dot" : ""}`}
+              />
+            )}
             <IconArrowDown size={13} />
-            <span>{msg("最新消息")}</span>
+            <span>{hasUnread ? msg("有新消息") : msg("回到底部")}</span>
           </button>
         )}
 
@@ -1019,7 +1225,11 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                 onClick={() => {
                   const copied = quoteMenu.text;
                   setQuoteMenu(null);
-                  void navigator.clipboard.writeText(copied).catch(() => {});
+                  void writeClipboardText(copied).then((ok) => {
+                    const { showToast } = useApp.getState();
+                    if (ok) showToast(msg("已复制"), "info");
+                    else showToast(msg("复制失败"), "error");
+                  });
                 }}
                 className="flex items-center gap-1.5 whitespace-nowrap rounded-[7px] px-2.5 py-1 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
               >
@@ -1450,7 +1660,8 @@ function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
   turnIndex,
-  turnUser,
+  turnUserId,
+  turnUserText,
   isTurnReadOnly,
   turnIsLive,
   isLastGroupOfTurn,
@@ -1470,7 +1681,8 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
 }: {
   group: AssistantTurnGroup;
   turnIndex: number | null;
-  turnUser: { id: string; text: string } | null;
+  turnUserId: string | null;
+  turnUserText: string | null;
   isTurnReadOnly: boolean;
   turnIsLive: boolean;
   isLastGroupOfTurn: boolean;
@@ -1521,6 +1733,11 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       .map((b) => b.text)
       .join("\n\n");
   }, [group.finalTextBlocks, group.assistants]);
+
+  const turnUser = useMemo(
+    () => (turnUserId !== null && turnUserText !== null ? { id: turnUserId, text: turnUserText } : null),
+    [turnUserId, turnUserText],
+  );
 
   const { files: turnChangedFiles, turnKey: matchedTurnKey } = useMemo(
     () =>
@@ -1833,12 +2050,14 @@ const ProcessDetails = memo(function ProcessDetails({
   sessionKey,
   processKey,
   defaultOpen,
+  live,
 }: {
   part: Extract<ProcessPart, { kind: "details" }>;
   tabId: string;
   sessionKey: string;
   processKey: string;
   defaultOpen: boolean;
+  live: boolean;
 }) {
   useUiLanguage();
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
@@ -1848,6 +2067,8 @@ const ProcessDetails = memo(function ProcessDetails({
   const contentRef = useRef<HTMLDivElement>(null);
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
+  const liveRef = useRef(live);
+  liveRef.current = live;
   const positionedRef = useRef(false);
   const anchorRef = useRef<ScrollAnchor | undefined>(undefined);
   const followTailRef = useRef(false);
@@ -1899,7 +2120,7 @@ const ProcessDetails = memo(function ProcessDetails({
       scrollHeight: root.scrollHeight,
       clientHeight: root.clientHeight,
     });
-    followTailRef.current = initial.followTail;
+    followTailRef.current = liveRef.current && initial.followTail;
     programmaticRef.current = { top: initial.scrollTop, until: Date.now() + 200 };
     root.scrollTop = initial.scrollTop;
 
@@ -1956,7 +2177,7 @@ const ProcessDetails = memo(function ProcessDetails({
         return;
       }
       const maxScroll = Math.max(0, root.scrollHeight - root.clientHeight);
-      if (followTailRef.current) {
+      if (liveRef.current && followTailRef.current) {
         programmaticRef.current = { top: maxScroll, until: Date.now() + 150 };
         root.scrollTop = maxScroll;
         persistScroll(root);
@@ -2031,7 +2252,10 @@ const ProcessDetails = memo(function ProcessDetails({
             }
             programmaticRef.current = null;
             const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
-            followTailRef.current = maxScroll > 1 && maxScroll - el.scrollTop < PROCESS_BOTTOM_THRESHOLD_PX;
+            followTailRef.current =
+              liveRef.current &&
+              maxScroll > 1 &&
+              maxScroll - el.scrollTop < PROCESS_BOTTOM_THRESHOLD_PX;
             persistScroll(el);
           }}
           className="ml-1.5 mt-1.5 max-h-[min(320px,40vh)] w-[calc(100%-0.375rem)] min-w-0 overflow-y-auto border-l border-line pl-3 pr-2 [overflow-anchor:none] focus-visible:outline focus-visible:outline-1 focus-visible:outline-line-strong"
@@ -2121,6 +2345,7 @@ export function ProcessTimeline({
             sessionKey={resolvedSessionKey}
             processKey={processKey}
             defaultOpen={live && idx === parts.length - 1}
+            live={live}
           />
         );
       })}

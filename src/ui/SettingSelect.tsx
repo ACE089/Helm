@@ -8,6 +8,7 @@ export function SettingSelect({
   onChange,
   filterLabel,
   ariaLabel,
+  title,
   up,
   disabled,
   menuWidth,
@@ -17,6 +18,7 @@ export function SettingSelect({
   disabled?: boolean;
   filterLabel?: string;
   ariaLabel?: string;
+  title?: string;
   menuWidth?: string;
   align?: "start" | "end";
   value: string;
@@ -44,38 +46,42 @@ export function SettingSelect({
     return () => document.removeEventListener("mousedown", onDown);
   }, [open]);
 
-  // Prefer opening above the trigger to scrolling the settings pane under the pointer.
+  // Prefer opening above the trigger when near the bottom of a scrollable pane
+  // so dropdowns are not clipped or forced to jump the scroll position.
   useLayoutEffect(() => {
     const menu = list.current;
     const trigger = root.current;
-    if (!open || !menu || !trigger || !options[selected]?.fontFamily) return;
+    if (!open || !menu || !trigger || up) return;
+    menu.style.top = "";
+    menu.style.bottom = "";
     const pane = trigger.closest(".overflow-y-auto")?.getBoundingClientRect();
-    if (!pane) return;
+    const bottomLimit = pane ? Math.min(pane.bottom, window.innerHeight) : window.innerHeight;
+    const topLimit = pane ? Math.max(pane.top, 0) : 0;
     const anchor = trigger.getBoundingClientRect();
     const space = menu.offsetHeight + 6;
-    if (pane.bottom - anchor.bottom < space && anchor.top - pane.top >= space) {
+    if (bottomLimit - anchor.bottom < space && anchor.top - topLimit >= space) {
       menu.style.top = "auto";
       menu.style.bottom = "calc(100% + 6px)";
     } else {
       menu.scrollIntoView({ block: "nearest" });
     }
-  }, [open, options, selected]);
+  }, [open, up, options.length]);
 
   const label = options[selected]?.label ?? value;
-  const width = filterLabel ? "w-full" : "w-[220px]";
+  const width = filterLabel ? "w-full" : "w-[220px] max-w-full";
   const resolvedMenuWidth =
     menuWidth ??
-    (filterLabel ? "w-max min-w-[max(100%,200px)] max-w-[min(360px,calc(100vw-32px))]" : "w-[220px]");
+    (filterLabel ? "w-max min-w-[max(100%,200px)] max-w-[min(360px,calc(100vw-32px))]" : "w-[220px] max-w-[calc(100vw-32px)]");
 
   return (
-    <div ref={root} className={filterLabel ? "relative min-w-0 max-w-[36%]" : "relative"}>
+    <div ref={root} className={filterLabel ? "relative min-w-0 max-w-[36%]" : "relative max-w-full"}>
       <button
         type="button"
         disabled={disabled}
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={ariaLabel ?? (filterLabel ? `${filterLabel}，${label}` : undefined)}
-        title={filterLabel ? label : undefined}
+        title={title ?? label}
         onKeyDown={(event) => {
           if (isImeComposing(event) || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
           event.preventDefault();
@@ -86,7 +92,7 @@ export function SettingSelect({
           setIndex(Math.max(0, selected));
           setOpen((current) => !current);
         }}
-        className={`inline-flex h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover disabled:opacity-60`}
+        className={`inline-flex h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 aria-expanded:border-line-strong aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-55`}
       >
         {options[selected]?.icon}
         <span className="min-w-0 flex-1 truncate text-left" style={{ fontFamily: options[selected]?.fontFamily }}>{label}</span>
@@ -129,7 +135,7 @@ export function SettingSelect({
               role="option"
               tabIndex={-1}
               disabled={option.disabled}
-              title={option.hint ?? (filterLabel ? option.label : undefined)}
+              title={option.hint ?? option.label}
               aria-selected={option.value === value}
               onFocus={() => setIndex(i)}
               onClick={() => {

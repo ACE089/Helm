@@ -2,16 +2,17 @@ import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 
 import { useApp } from "../app-store";
 import { HARNESSES, hasCapability, harnessLabel, type HarnessId } from "../harness";
 import { msg } from "../locale";
-import { IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
+import { IconAlertCircle, IconChevronDown, IconFolderPlus, IconPlus, IconPencil, IconRouter, IconSend, IconStop, IconTarget, IconX } from "../ui/Icons";
 import { UnifiedModelEffortPill } from "../ui/ModelEffortPill";
 import { SettingSelect } from "../ui/SettingSelect";
-import { useImeGuard } from "../ui/ime";
+import { isImeComposing, useImeGuard } from "../ui/ime";
 import { modelsFor, openReference } from "./catalog";
 import { newRouterConversation, previewTitles, respondRouter, sendRouter, setRouterEffort, setRouterModel, stopRouter } from "./controller";
 import { effortOptionsFor, resolveRouterEffort } from "./effort";
 import { configure, loadOlder, pagedEntries, useRouter, type Exchange } from "./ledger";
-import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader, useReferenceTitle } from "./Results";
+import { action, AgentIcon, ConversationRow, primary, Report, ReportHeader, useReferenceAvailable, useReferenceTitle } from "./Results";
 import { TitlePreview } from "./TitlePreview";
+import { summarizeCollapsedRouter } from "./ui-state";
 import { shouldLoadOlderOnScroll, showNewer, showOlder, tailWindow, visibleRange, type Window } from "./window";
 
 function ModelPicker() {
@@ -106,6 +107,73 @@ function Permission() {
   );
 }
 
+const ROUTER_ESCAPE_BLOCKER_SELECTOR =
+  '[role="dialog"][aria-modal="true"], dialog[open], [role="menu"], [role="listbox"], [data-sidebar-menu]';
+
+export function shouldHandleRouterEscape(
+  event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "isComposing" | "keyCode">,
+  section: Element | null,
+  settingsOpen: boolean,
+  doc: ParentNode = document,
+): boolean {
+  if (isImeComposing(event as KeyboardEvent) || event.key !== "Escape" || event.defaultPrevented) {
+    return false;
+  }
+  if (settingsOpen) return false;
+  if (section?.closest("[inert]")) return false;
+  for (const el of doc.querySelectorAll(ROUTER_ESCAPE_BLOCKER_SELECTOR)) {
+    if (!el.closest("[inert]")) return false;
+  }
+  return true;
+}
+
+export interface ReportReturnView {
+  scrollTop: number;
+  win: Window;
+  follow: boolean;
+  readingStart: boolean;
+}
+
+export function resolveLeavingReport(
+  saved: ReportReturnView,
+  currentWin: Window,
+): {
+  follow: boolean;
+  readingStart: boolean;
+  pendingRestoreScroll: number | null;
+  restoreScrollTop: number | null;
+  skipAutoScroll: boolean;
+  nextWin: Window | null;
+} {
+  const winChanged = saved.win.first !== currentWin.first || saved.win.last !== currentWin.last;
+  return {
+    follow: saved.follow,
+    readingStart: saved.readingStart,
+    pendingRestoreScroll: winChanged ? saved.scrollTop : null,
+    restoreScrollTop: winChanged ? null : saved.scrollTop,
+    skipAutoScroll: true,
+    nextWin: winChanged ? saved.win : null,
+  };
+}
+
+export function computeTranscriptAutoScroll(input: {
+  skipAutoScroll: boolean;
+  follow: boolean;
+  hasSelected: boolean;
+  hasPending: boolean;
+}): {
+  nextSkipAutoScroll: boolean;
+  shouldApplyFollowScroll: boolean;
+  shouldScrollToBottomForPending: boolean;
+} {
+  return {
+    nextSkipAutoScroll: false,
+    shouldApplyFollowScroll:
+      !input.skipAutoScroll && input.follow && !input.hasSelected && !input.hasPending,
+    shouldScrollToBottomForPending: !input.hasSelected && input.hasPending,
+  };
+}
+
 function Transcript({ selected }: { selected?: Exchange }) {
   const pending = useRouter(s => s.chat?.pending[0]?.requestId);
   const report = useRouter(s => s.report);
@@ -121,6 +189,9 @@ function Transcript({ selected }: { selected?: Exchange }) {
   const readingStart = useRef(true);
   const prevScrollTop = useRef(0);
   const anchor = useRef<{ id: string; offset: number } | undefined>(undefined);
+  const returnView = useRef<ReportReturnView | null>(null);
+  const pendingRestoreScroll = useRef<number | null>(null);
+  const skipAutoScroll = useRef(false);
   const paging = useRef(false);
   const [winState, setWinState] = useState<{ topic: number | undefined; win: Window }>({
     topic: topicSince,
@@ -154,9 +225,17 @@ function Transcript({ selected }: { selected?: Exchange }) {
   };
   useLayoutEffect(() => {
     const el = ref.current;
+    if (!el) return;
+    if (pendingRestoreScroll.current !== null) {
+      el.scrollTop = pendingRestoreScroll.current;
+      prevScrollTop.current = el.scrollTop;
+      pendingRestoreScroll.current = null;
+      skipAutoScroll.current = true;
+      return;
+    }
     const kept = anchor.current;
     anchor.current = undefined;
-    if (!el || !kept) return;
+    if (!kept) return;
     const node = [...el.querySelectorAll<HTMLElement>("[data-row]")].find((n) => n.dataset.row === kept.id);
     if (node) {
       el.scrollTop = node.offsetTop - kept.offset;
@@ -169,7 +248,39 @@ function Transcript({ selected }: { selected?: Exchange }) {
     if (!el) return;
     const previous = lastView.current;
     if (previous && previous.report === report && previous.tail === tail && previous.topicSince === topicSince) return;
+    const enteringReport = !previous?.report && !!report;
+    const leavingReport = !!previous?.report && !report && previous.tail === tail && previous.topicSince === topicSince;
     lastView.current = { report, tail, topicSince };
+    if (enteringReport) {
+      returnView.current = {
+        scrollTop: prevScrollTop.current,
+        win,
+        follow: follow.current,
+        readingStart: readingStart.current,
+      };
+      el.scrollTop = 0;
+      prevScrollTop.current = 0;
+      return;
+    }
+    if (leavingReport && returnView.current) {
+      const saved = returnView.current;
+      returnView.current = null;
+      const plan = resolveLeavingReport(saved, win);
+      follow.current = plan.follow;
+      readingStart.current = plan.readingStart;
+      skipAutoScroll.current = plan.skipAutoScroll;
+      if (plan.nextWin) {
+        pendingRestoreScroll.current = plan.pendingRestoreScroll;
+        setWin(plan.nextWin);
+      } else if (plan.restoreScrollTop !== null) {
+        el.scrollTop = plan.restoreScrollTop;
+        prevScrollTop.current = el.scrollTop;
+      }
+      return;
+    }
+    returnView.current = null;
+    pendingRestoreScroll.current = null;
+    skipAutoScroll.current = false;
     el.scrollTop = selected ? 0 : el.scrollHeight;
     prevScrollTop.current = el.scrollTop;
     follow.current = true;
@@ -178,14 +289,21 @@ function Transcript({ selected }: { selected?: Exchange }) {
   }, [report, tail, topicSince]);
   useLayoutEffect(() => {
     const el = ref.current;
-    if (el && follow.current && !selected && !pending) {
+    const plan = computeTranscriptAutoScroll({
+      skipAutoScroll: skipAutoScroll.current,
+      follow: follow.current,
+      hasSelected: Boolean(selected),
+      hasPending: Boolean(pending),
+    });
+    skipAutoScroll.current = plan.nextSkipAutoScroll;
+    if (el && plan.shouldApplyFollowScroll) {
       // Keep the conclusion visible even if a long answer arrives in one event.
       const answer = el.querySelector<HTMLElement>("[data-latest] [data-answer]");
       const start = readingStart.current && answer ? answer.offsetTop - 12 : el.scrollHeight;
       el.scrollTop = Math.min(start, el.scrollHeight);
       prevScrollTop.current = el.scrollTop;
     }
-    if (el && !selected && pending) el.scrollTop = el.scrollHeight;
+    if (el && plan.shouldScrollToBottomForPending) el.scrollTop = el.scrollHeight;
     if (el) setScrollable(el.scrollHeight > el.clientHeight + 1);
   }, [entries, activity, selected, win, topicSince, pending]);
   const older = async () => {
@@ -292,10 +410,26 @@ export function RouterPanel() {
   const { expanded, prefs, draft, busy, loaded, issue, entries, report, titlePreview } = useRouter();
   const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
   const input = useRef<HTMLTextAreaElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
   const ready = !!prefs.path;
   const bound = prefs.bound;
   const boundTitle = useReferenceTitle(bound);
+  const boundAvailable = useReferenceAvailable(bound);
   const selected = entries.find((e) => e.id === report);
+  const collapsedSignal = useMemo(
+    () => (expanded ? { tone: null, pulse: false } : summarizeCollapsedRouter({ busy, entries })),
+    [expanded, busy, entries],
+  );
+  useEffect(() => {
+    if (!expanded || !selected) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (!shouldHandleRouterEscape(event, sectionRef.current, useApp.getState().settingsOpen)) return;
+      event.preventDefault();
+      useRouter.setState({ report: undefined });
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [expanded, selected]);
   const toggle = () => {
     useRouter.setState({ expanded: !expanded, report: undefined });
     input.current?.focus();
@@ -345,7 +479,7 @@ export function RouterPanel() {
     </button>
   );
   return (
-    <section aria-label={msg("Router 主会话")} data-expanded={expanded} className="router-panel flex min-h-0 min-w-0 flex-col">
+    <section ref={sectionRef} aria-label={msg("Router 主会话")} data-expanded={expanded} className="router-panel flex min-h-0 min-w-0 flex-col">
       {titlePreview ? <TitlePreview /> : (
         <>
         {expanded && (
@@ -399,20 +533,32 @@ export function RouterPanel() {
           </>
         )}
         {issue && (
-          <p role="alert" className="px-4 py-1 text-ui-xs text-danger">
+          <p role="alert" className="whitespace-pre-line px-4 py-1 text-ui-xs text-danger">
             {issue}
           </p>
         )}
         <div className="router-composer composer-card shrink-0 px-3 py-2.5">
           {bound && (
             <div className="mb-2 flex">
-              <span className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg bg-blue-soft py-1 pl-2 pr-1 text-ui-xs">
-                <IconTarget size={13} active className="text-blue" />
-                <span className="shrink-0 font-medium text-blue">{msg("关联会话")}</span>
+              <span className={`inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg py-1 pl-2 pr-1 text-ui-xs ${
+                boundAvailable ? "bg-blue-soft" : "bg-surface text-muted"
+              }`}>
+                {boundAvailable ? (
+                  <IconTarget size={13} active className="shrink-0 text-blue" />
+                ) : (
+                  <IconAlertCircle size={13} className="shrink-0 text-muted" />
+                )}
+                <span className={`shrink-0 font-medium ${boundAvailable ? "text-blue" : "text-muted"}`}>{msg("关联会话")}</span>
                 <button
                   type="button"
-                  className="min-w-0 truncate text-ink hover:underline"
-                  title={harnessLabel(bound.harness) + " · " + bound.cwd}
+                  className={`min-w-0 truncate hover:underline ${boundAvailable ? "text-ink" : "text-muted line-through decoration-muted/60"}`}
+                  title={
+                    (boundAvailable ? (boundTitle || msg("查看会话")) : msg("暂时找不到原会话，可能已被移除")) +
+                    " · " +
+                    harnessLabel(bound.harness) +
+                    " · " +
+                    bound.cwd
+                  }
                   onClick={() => void openReference(bound)}
                 >
                   {boundTitle}
@@ -437,14 +583,28 @@ export function RouterPanel() {
                 className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2 text-ink transition-colors hover:bg-hover disabled:opacity-50"
                 aria-label={msg("展开 Router")}
                 aria-expanded="false"
-                title={msg("展开 Router 对话")}
+                title={
+                  collapsedSignal.labelKey
+                    ? `${msg("展开 Router 对话")} · ${msg(collapsedSignal.labelKey)}`
+                    : msg("展开 Router 对话")
+                }
                 onClick={toggle}
               >
                 <IconRouter size={17} className="text-ink" />
                 <span className="text-ui font-semibold tracking-tight">Router</span>
                 <IconChevronDown size={12} className="rotate-180 text-muted" />
-                {(busy || entries.at(-1)?.proposal) && (
-                  <span className={"size-1.5 rounded-full bg-blue" + (busy ? " pulse-dot" : "")} />
+                {collapsedSignal.tone && (
+                  <span
+                    className={
+                      "size-1.5 rounded-full " +
+                      (collapsedSignal.tone === "pending"
+                        ? "bg-warn"
+                        : collapsedSignal.tone === "error"
+                          ? "bg-danger"
+                          : "bg-blue") +
+                      (collapsedSignal.pulse ? " pulse-dot" : "")
+                    }
+                  />
                 )}
               </button>
             )}
@@ -465,7 +625,8 @@ export function RouterPanel() {
                 if (isImeEvent(e)) return;
                 if (e.key === "Escape" && expanded) {
                   e.preventDefault();
-                  toggle();
+                  if (selected) useRouter.setState({ report: undefined });
+                  else toggle();
                 }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();

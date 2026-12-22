@@ -431,7 +431,10 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
             disabled={busy}
             onChange={(event) => setTrack(event.target.checked)}
           />
-          <span className="min-w-0 truncate">
+          <span
+            className="min-w-0 truncate"
+            title={msg("推送后将上游设为 {remote}/{target}", { remote, target })}
+          >
             {msg("推送后将上游设为 {remote}/{target}", { remote, target })}
           </span>
         </label>

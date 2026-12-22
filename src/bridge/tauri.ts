@@ -324,7 +324,7 @@ export function createTauriBridge(): Bridge {
     gitFileAction: (
       cwd: string,
       repoRelPath: string,
-      action: "stage" | "unstage" | "discard" | "stageAll" | "unstageAll",
+      action: "stage" | "unstage" | "discard" | "delete" | "stageAll" | "unstageAll",
       filePath?: string,
       untracked?: boolean,
     ) =>

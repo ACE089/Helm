@@ -294,6 +294,7 @@ export interface AppState {
   authLoggedIn: boolean | null;
   authMethod: string | null;
   sessions: SessionSummary[];
+  sessionsLoaded: Partial<Record<HarnessId, boolean>>;
   harnessCatalog: HarnessCatalog;
   acpDefaults: AcpDefaults;
   acpModelThoughts: AcpModelThoughts;
@@ -797,17 +798,24 @@ export function chooseWelcomeHarness(): void {
   }));
 }
 
-async function refreshCodexSessions(ids = codexIds()) {
+async function refreshCodexSessions(ids?: string[]) {
+  const isFull = ids === undefined;
+  const targetIds = ids ?? codexIds();
   const running = (async () => {
     try {
-      for (let start = 0; start < ids.length; start += 100) {
-        const group = ids.slice(start, start + 100);
+      for (let start = 0; start < targetIds.length; start += 100) {
+        const group = targetIds.slice(start, start + 100);
         let cursor: string | undefined;
         do {
           const page = await bridge.codexHistory({ recent: false, ids: group, cursor });
           useApp.setState(state => ({ sessions: mergeCodex(state.sessions, page.data) }));
           cursor = page.nextCursor ?? undefined;
         } while (cursor);
+      }
+      if (isFull) {
+        useApp.setState((state) => (
+          state.sessionsLoaded.codex ? state : { sessionsLoaded: { ...state.sessionsLoaded, codex: true } }
+        ));
       }
     } catch (error) {
       useApp.getState().showToast(msg("无法读取 Codex 历史：{error}", { error: errorText(error) }), "warn");
@@ -833,12 +841,17 @@ async function refreshAcpHistory(harness: HarnessId) {
     return { id: sessionKeyFor(harness, session.sessionId), path: "", cwd, projectName: projectNameOf(cwd),
       title: session.title || "新会话", modifiedAtMs: parsed > 0 ? parsed : 0, harness };
   });
-  useApp.setState(state => ({ sessions: [
-    ...state.sessions.filter(s => s.harness !== harness),
-    ...converted.filter(s => s.id && s.cwd && !routerPath(s.cwd) && (isExternalAcp(harness)
-      ? !state.workspace.hiddenAcpSessions.includes(harness + ":" + s.id)
-      : !knownSideSessionIds.has(s.id) && !state.workspace.acpSideSessionIds.includes(s.id))),
-  ] }));
+  useApp.setState(state => ({
+    sessions: [
+      ...state.sessions.filter(s => s.harness !== harness),
+      ...converted.filter(s => s.id && s.cwd && !routerPath(s.cwd) && (isExternalAcp(harness)
+        ? !state.workspace.hiddenAcpSessions.includes(harness + ":" + s.id)
+        : !knownSideSessionIds.has(s.id) && !state.workspace.acpSideSessionIds.includes(s.id))),
+    ],
+    sessionsLoaded: state.sessionsLoaded[harness]
+      ? state.sessionsLoaded
+      : { ...state.sessionsLoaded, [harness]: true },
+  }));
 }
 
 function refreshAcpHistoryOnce(id: HarnessId) {
@@ -2402,6 +2415,7 @@ export const useApp = create<AppState>((set, get) => {
     authLoggedIn: null,
     authMethod: null,
     sessions: [],
+    sessionsLoaded: {},
     harnessCatalog: loadHarnessCatalog(),
     acpDefaults: loadAcpDefaults(),
     acpModelThoughts: loadAcpModelThoughts(),
@@ -2893,6 +2907,9 @@ export const useApp = create<AppState>((set, get) => {
             : "";
           return {
             sessions: [...sessions, ...state.sessions.filter((item) => isAcp(item.harness))],
+            sessionsLoaded: state.sessionsLoaded.claude
+              ? state.sessionsLoaded
+              : { ...state.sessionsLoaded, claude: true },
             ...(autoCwd
               ? {
                   welcomeTab: {
@@ -2917,7 +2934,14 @@ export const useApp = create<AppState>((set, get) => {
         const status = await bridge.harnessStatus(id);
         if (status.id !== id) return;
         set((state) => ({ harnessStatuses: { ...state.harnessStatuses, [id]: status } }));
-        if (!status.installed) return;
+        if (!status.installed) {
+          set((state) => (
+            state.sessionsLoaded[id]
+              ? state
+              : { sessionsLoaded: { ...state.sessionsLoaded, [id]: true } }
+          ));
+          return;
+        }
         if (id === "codex") void refreshCodexSessions();
         // Do not wait for unrelated CLI version probes on cold startup.
         if (initial && protocol === "acp") {

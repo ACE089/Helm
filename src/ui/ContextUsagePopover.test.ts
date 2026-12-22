@@ -24,7 +24,9 @@ import {
   ContextMeter,
   allocateMeterTicks,
   buildContextMeterModel,
+  buildTokenSpeedTooltip,
   formatPctValue,
+  formatTps,
   shouldApplyKeyboardFocus,
 } from "./ContextMeter";
 import {
@@ -597,5 +599,52 @@ describe("ContextUsageTrigger & ContextMeter SSR rendering", () => {
     expect((html.match(/上限未报告/g) ?? []).length).toBe(2);
     expect(html).not.toContain("200,000");
     expect(html).not.toContain("剩余可用");
+  });
+
+  it("renders a compact borderless token speed pill with detailed session tooltip", () => {
+    expect(formatTps(84.24)).toBe("84.2");
+    expect(formatTps(1248.6)).toBe("1249");
+
+    const speed = {
+      lastTps: 84.2,
+      lastOutputTokens: 421,
+      lastDurationMs: 5000,
+      totalOutputTokens: 1263,
+      totalDurationMs: 16_000,
+      samples: 3,
+    };
+    const tooltip = buildTokenSpeedTooltip(speed);
+    expect(tooltip).toContain("84.2 tok/s");
+    expect(tooltip).toContain("78.9 tok/s");
+
+    const tab = makeTab({
+      chat: createChatState({
+        cwd: "/path/to/workspace",
+        harness: "claude",
+        contextUsage: {
+          inputTokens: 18_000,
+          cacheReadTokens: 40_000,
+          cacheCreationTokens: 0,
+          outputTokens: 2_000,
+          contextWindow: 200_000,
+        },
+        tokenSpeed: speed,
+      }),
+    });
+    const html = renderToStaticMarkup(
+      createElement(ContextUsageTrigger, {
+        tab,
+        open: true,
+        canCompact: false,
+        onToggle: () => {},
+        onClose: () => {},
+        onCompact: () => {},
+      }),
+    );
+
+    expect(html).toContain('data-testid="context-token-speed"');
+    expect(html).toContain(">84.2<");
+    expect(html).toContain(">tok/s<");
+    expect(html).not.toContain("生成速度");
   });
 });

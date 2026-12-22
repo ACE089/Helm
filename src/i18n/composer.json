@@ -189,5 +189,10 @@
   "超出上限": ["Over limit","上限超過","한도 초과"],
   "上限未报告": ["Limit not reported","上限未報告","한도 미보고"],
   "上下文窗口：{used} tokens（上限未报告）": ["Context window: {used} tokens (limit not reported)","コンテキストウィンドウ：{used} tokens（上限未報告）","컨텍스트 창: {used} tokens(한도 미보고)"],
-  "上下文窗口：超出上限 {over} tokens（{used} / {limit}）": ["Context window: {over} tokens over limit ({used} / {limit})","コンテキストウィンドウ：上限を {over} tokens 超過（{used} / {limit}）","컨텍스트 창: 한도 {over} tokens 초과({used} / {limit})"]
+  "上下文窗口：超出上限 {over} tokens（{used} / {limit}）": ["Context window: {over} tokens over limit ({used} / {limit})","コンテキストウィンドウ：上限を {over} tokens 超過（{used} / {limit}）","컨텍스트 창: 한도 {over} tokens 초과({used} / {limit})"],
+  "无法添加附件：{message}": ["Could not attach file: {message}","添付ファイルを追加できませんでした：{message}","첨부 파일을 추가할 수 없습니다: {message}"],
+  "无法读取图片：{name}": ["Could not read image: {name}","画像を読み込めませんでした：{name}","이미지를 읽을 수 없습니다: {name}"],
+  "请先处理当前的确认请求": ["Please respond to the pending confirmation first","保留中の確認リクエストに先に対応してください","대기 중인 확인 요청을 먼저 처리하세요"],
+  "最近生成：{tps} tok/s（{tokens} tokens / {duration}）": ["Latest: {tps} tok/s ({tokens} tokens / {duration})","直近の生成：{tps} tok/s（{tokens} tokens / {duration}）","최근 생성: {tps} tok/s({tokens} tokens / {duration})"],
+  "会话均速：{tps} tok/s（累计 {tokens} tokens / {duration}）": ["Session avg: {tps} tok/s ({tokens} tokens / {duration})","セッション平均：{tps} tok/s（累計 {tokens} tokens / {duration}）","세션 평균: {tps} tok/s(누적 {tokens} tokens / {duration})"]
 }

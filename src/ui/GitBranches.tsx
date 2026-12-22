@@ -69,7 +69,8 @@ export function GitBranchMenu({
   const [error, setError] = useState<string | null>(null);
   const [fetching, setFetching] = useState(false);
   const [query, setQuery] = useState("");
-  const [confirmKey, setConfirmKey] = useState<string | null>(null);
+  const [confirmTarget, setConfirmTarget] = useState<{ key: string; label: string } | null>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
 
   const load = useCallback(async () => {
@@ -130,21 +131,25 @@ export function GitBranchMenu({
         onClose();
         return;
       }
-      if (aiBusy && confirmKey !== option.key) {
-        setConfirmKey(option.key);
+      if (aiBusy && confirmTarget?.key !== option.key) {
+        setSwitchError(null);
+        setConfirmTarget({ key: option.key, label: option.label });
         return;
       }
       setSwitching(true);
+      setSwitchError(null);
       try {
         await bridge.gitSwitchBranch(cwd, repo.relPath, option.key);
         onSwitched();
       } catch (err) {
-        showToast(msg("切换分支失败：{error}", { error: formatGitError(err) }), "error");
+        const message = formatGitError(err);
+        setSwitchError(message);
+        showToast(msg("切换分支失败：{error}", { error: message }), "error");
         setSwitching(false);
-        setConfirmKey(null);
+        setConfirmTarget(null);
       }
     },
-    [switching, aiBusy, confirmKey, cwd, repo.relPath, onSwitched, onClose, showToast, uiLanguage],
+    [switching, aiBusy, confirmTarget, cwd, repo.relPath, onSwitched, onClose, showToast, uiLanguage],
   );
 
   const { activeIndex, setActiveIndex, onKeyDown } = useOptionKeys(filtered, doSwitch, {
@@ -184,7 +189,11 @@ export function GitBranchMenu({
 
       <MenuSearch
         value={query}
-        onChange={setQuery}
+        onChange={(next) => {
+          setQuery(next);
+          setConfirmTarget(null);
+          setSwitchError(null);
+        }}
         onKeyDown={onKeyDown}
         placeholder={msg("搜索或输入新分支名…")}
       />
@@ -215,10 +224,26 @@ export function GitBranchMenu({
         </div>
       )}
 
-      {confirmKey && !switching && (
+      {switchError && !switching && (
+        <div role="alert" className="mx-2 mb-2 flex items-start gap-1.5 rounded-md bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger">
+          <span className="min-w-0 flex-1 break-words">{msg("切换分支失败：{error}", { error: switchError })}</span>
+          <button
+            type="button"
+            onClick={() => setSwitchError(null)}
+            aria-label={msg("关闭")}
+            className="shrink-0 rounded p-0.5 text-danger/80 transition-colors hover:bg-danger/15 hover:text-danger"
+          >
+            <IconX size={11} />
+          </button>
+        </div>
+      )}
+
+      {confirmTarget && !switching && (
         <div className="mx-2 mb-2 flex items-center gap-2 rounded-md bg-warn-soft px-2.5 py-1.5 text-ui-xs text-warn">
-          <span className="min-w-0 flex-1">
-            {msg("当前工作区有 AI 会话正在运行，再次点击确认切换")}
+          <span className="min-w-0 flex-1 break-words">
+            {msg("当前工作区有 AI 会话正在运行，再次点击「{branch}」确认切换", {
+              branch: confirmTarget.label,
+            })}
           </span>
         </div>
       )}

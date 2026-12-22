@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { isImeComposing } from "./ime";
 import { bridge } from "../bridge";
 import type {
@@ -182,6 +182,7 @@ function ProfileForm({
   onError,
   onSaved,
   onApplied,
+  onRegisterEscapeDismiss,
 }: {
   profile: ProviderProfile | null;
   active: boolean;
@@ -189,6 +190,7 @@ function ProfileForm({
   onError: (message: string | null) => void;
   onSaved: (id: string) => void;
   onApplied: (warnings: string[]) => void;
+  onRegisterEscapeDismiss?: (handler: (() => boolean) | null) => void;
 }) {
   const guardEnabled = useApp((s) => s.guardEnabled === true);
   const provider = useApp((s) => s.provider);
@@ -229,6 +231,26 @@ function ProfileForm({
     return () => cancelAnimationFrame(raf);
   }, [preview, previewSeq]);
 
+  useEffect(() => {
+    if (!onRegisterEscapeDismiss) return;
+    if (!preview && !confirmDelete) {
+      onRegisterEscapeDismiss(null);
+      return;
+    }
+    onRegisterEscapeDismiss(() => {
+      if (preview) {
+        setPreview(null);
+        return true;
+      }
+      if (confirmDelete) {
+        setConfirmDelete(false);
+        return true;
+      }
+      return false;
+    });
+    return () => onRegisterEscapeDismiss(null);
+  }, [onRegisterEscapeDismiss, preview, confirmDelete]);
+
   const set = (patch: Partial<FormFields>) => {
     setConfirmDelete(false);
     setPreview(null);
@@ -266,8 +288,16 @@ function ProfileForm({
 
   const saveAndSelect = async () => {
     onError(null);
-    const id = await save();
-    if (id) onSaved(id);
+    setBusy(true);
+    try {
+      const id = await save();
+      if (id) {
+        useApp.getState().showToast(msg("已保存模型来源"), "info");
+        onSaved(id);
+      }
+    } finally {
+      setBusy(false);
+    }
   };
 
   const openPreview = async () => {
@@ -293,6 +323,7 @@ function ProfileForm({
     try {
       const result = await applyProvider(id);
       setPreview(null);
+      useApp.getState().showToast(msg("已应用模型来源配置"), "info");
       onApplied(result.warnings);
     } catch (error) {
       onError(errorMessage(error));
@@ -537,8 +568,15 @@ function ProfileForm({
         <button
           type="button"
           disabled={busy || (!dirty && profile !== null)}
+          title={
+            busy
+              ? msg("正在处理中…")
+              : !dirty && profile !== null
+                ? msg("暂无未保存的修改")
+                : undefined
+          }
           onClick={() => void saveAndSelect()}
-          className="rounded-md border border-line px-3 py-1.5 text-[13px]"
+          className="rounded-md border border-line px-3 py-1.5 text-[13px] transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent"
         >
           {msg("保存")}
         </button>
@@ -546,9 +584,9 @@ function ProfileForm({
           <button
             type="button"
             disabled={busy || active}
-            title={active ? msg("使用中的配置不能删除") : undefined}
+            title={active ? msg("使用中的配置不能删除") : busy ? msg("正在处理中…") : undefined}
             onClick={() => void remove()}
-            className={`rounded-md border px-3 py-1.5 text-[13px] text-danger ${confirmDelete ? "border-danger" : "border-line"}`}
+            className={`rounded-md border px-3 py-1.5 text-[13px] text-danger transition-colors hover:bg-danger-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent ${confirmDelete ? "border-danger bg-danger-soft/60" : "border-line"}`}
           >
             {confirmDelete ? msg("确认删除") : msg("删除")}
           </button>
@@ -557,7 +595,7 @@ function ProfileForm({
           type="button"
           disabled={busy}
           onClick={() => void openPreview()}
-          className="ml-auto rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink"
+          className="ml-auto rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 disabled:cursor-not-allowed disabled:opacity-50"
         >
           {active ? msg("重新应用") : msg("预览并应用")}
         </button>
@@ -582,10 +620,10 @@ function ProfileForm({
             {msg("写入当前 Claude 配置目录下的 settings.json（使用同一配置目录的终端里的 claude 也会使用该配置）。将结束 {count} 个运行中的进程，会话保留。", { count: liveCount })}
           </p>
           <div className="flex justify-end gap-2">
-            <button type="button" disabled={busy} onClick={() => setPreview(null)} className="rounded-md border border-line px-3 py-1.5 text-[13px]">
+            <button type="button" disabled={busy} onClick={() => setPreview(null)} className="rounded-md border border-line px-3 py-1.5 text-[13px] transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 disabled:cursor-not-allowed disabled:opacity-50">
               {msg("取消")}
             </button>
-            <button type="button" disabled={busy} onClick={() => void apply()} className="rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink">
+            <button type="button" disabled={busy} onClick={() => void apply()} className="rounded-md bg-accent px-3 py-1.5 text-[13px] text-accent-ink transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 disabled:cursor-not-allowed disabled:opacity-50">
               {msg("应用配置")}
             </button>
           </div>
@@ -602,6 +640,29 @@ function errorMessage(error: unknown): string {
   return String(error);
 }
 
+export function handleProviderPanelEscape(
+  event: {
+    key: string;
+    defaultPrevented?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number };
+    preventDefault: () => void;
+    stopPropagation: () => void;
+  },
+  dismissSubState: (() => boolean) | null | undefined,
+  closeProvider: () => void,
+): "ignored" | "dismissed-substate" | "closed-panel" {
+  if (isImeComposing(event) || event.defaultPrevented || event.key !== "Escape") {
+    return "ignored";
+  }
+  event.preventDefault();
+  event.stopPropagation();
+  if (dismissSubState?.()) return "dismissed-substate";
+  closeProvider();
+  return "closed-panel";
+}
+
 export function ProviderPanel() {
   const provider = useApp((s) => s.provider);
   const view = useApp((s) => s.providerView);
@@ -612,6 +673,19 @@ export function ProviderPanel() {
   const [notes, setNotes] = useState<string[]>([]);
   const [restorePreview, setRestorePreview] = useState<ProviderPreview | null>(null);
   const [busy, setBusy] = useState(false);
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const dismissSubStateRef = useRef<(() => boolean) | null>(null);
+  const registerEscapeDismiss = useCallback((handler: (() => boolean) | null) => {
+    dismissSubStateRef.current = handler;
+  }, []);
+
+  useEffect(() => {
+    const previous = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+    return () => {
+      previous?.focus?.();
+    };
+  }, []);
 
   const applied = provider?.activeProfileId != null;
   const liveCount = Object.values(tabs).filter((t) => t.live).length;
@@ -636,11 +710,10 @@ export function ProviderPanel() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") closeProvider();
+      handleProviderPanelEscape(event, dismissSubStateRef.current, closeProvider);
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
   }, [closeProvider]);
 
   const choose = (next: Selection) => {
@@ -655,6 +728,7 @@ export function ProviderPanel() {
     try {
       const result = await restoreProvider();
       setNotes(result.warnings);
+      useApp.getState().showToast(msg("已恢复官方登录"), "info");
     } catch (e) {
       setError(errorMessage(e));
     } finally {
@@ -668,11 +742,13 @@ export function ProviderPanel() {
       onMouseDown={closeProvider}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         role="dialog"
         aria-modal="true"
         aria-label={msg("模型来源管理")}
         onMouseDown={(event) => event.stopPropagation()}
-        className="flex h-[min(600px,84vh)] w-[min(800px,92vw)] overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl"
+        className="flex h-[min(600px,84vh)] w-[min(800px,92vw)] overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl outline-none"
       >
         <div className="flex w-[220px] shrink-0 flex-col gap-0.5 border-r border-line/70 bg-surface p-3">
           <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium text-subtle">{msg("模型来源")}</div>
@@ -762,6 +838,7 @@ export function ProviderPanel() {
                 setNotes(warnings);
                 setPicked(null);
               }}
+              onRegisterEscapeDismiss={registerEscapeDismiss}
             />
           )}
         </div>

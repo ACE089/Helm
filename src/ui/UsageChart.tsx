@@ -62,8 +62,23 @@ function niceTicks(max: number): number[] {
   return ticks;
 }
 
-export function barLabel(bar: UsageFocus, long: boolean): string {
+export function barLabel(bar: UsageFocus, long: boolean, unit?: UsageUnit): string {
   const lang = uiLanguage();
+  if (unit === "hour") {
+    const start = new Date(bar.from);
+    const h = start.getHours();
+    const hh = String(h).padStart(2, "0");
+    if (!long) return `${hh}:00`;
+    const nextHh = String((h + 1) % 24).padStart(2, "0");
+    const nowYear = new Date().getFullYear();
+    const showYear = start.getFullYear() !== nowYear;
+    const dayText = new Intl.DateTimeFormat(lang, {
+      ...(showYear ? { year: "numeric" } : {}),
+      month: "short",
+      day: "numeric",
+    }).format(start);
+    return `${dayText} · ${hh}:00 – ${nextHh}:00`;
+  }
   const nowYear = new Date().getFullYear();
   const fromYear = new Date(bar.from).getFullYear();
   const toYear = new Date(bar.to).getFullYear();
@@ -178,10 +193,10 @@ export function UsageChart({
   }, [current, onFocus]);
 
   const externalIndex = useMemo(() => {
-    if (!external) return null;
+    if (!external || unit === "hour") return null;
     const i = bars.findIndex((b) => external.from <= b.to && external.to >= b.from);
     return i < 0 ? null : i;
-  }, [external, bars]);
+  }, [external, bars, unit]);
   const lens = current ? active : externalIndex;
 
   const geometry = useMemo(() => {
@@ -195,11 +210,16 @@ export function UsageChart({
     const y = (v: number) => PAD.top + plotH * (1 - v / top);
     const barW = Math.max(1.5, Math.min(10, slot * 0.58));
     const path = curve(mean.map((v, i) => [x(i), y(v)]));
-    const count = bars.length === 1 ? 1 : Math.min(bars.length, Math.max(3, Math.floor(plotW / 96)));
     const labels = new Set<number>();
-    for (let k = 0; k < count; k++) labels.add(count === 1 ? 0 : Math.round((k * (bars.length - 1)) / (count - 1)));
+    if (unit === "hour" && bars.length === 24) {
+      const hourTicks = plotW >= 420 ? [0, 4, 8, 12, 16, 20, 23] : [0, 6, 12, 18, 23];
+      for (const h of hourTicks) labels.add(h);
+    } else {
+      const count = bars.length === 1 ? 1 : Math.min(bars.length, Math.max(3, Math.floor(plotW / 96)));
+      for (let k = 0; k < count; k++) labels.add(count === 1 ? 0 : Math.round((k * (bars.length - 1)) / (count - 1)));
+    }
     return { ticks, slot, x, y, barW, path, labels: [...labels] };
-  }, [bars, mean, width, height]);
+  }, [bars, mean, width, height, unit]);
 
   const at = (event: PointerEvent<HTMLDivElement>) => {
     const box = event.currentTarget.getBoundingClientRect();
@@ -262,7 +282,7 @@ export function UsageChart({
             className="u-tick"
             textAnchor={bars.length === 1 ? "middle" : i === 0 ? "start" : i === bars.length - 1 ? "end" : "middle"}
           >
-            {barLabel(bars[i], false)}
+            {barLabel(bars[i], false, unit)}
           </text>
         ))}
         <g key={revealKey}>
@@ -298,13 +318,13 @@ export function UsageChart({
       </svg>
       {current && lens !== null && (
         <div className="u-tip" style={{ left: tipX, top: tipY }}>
-          <span className="u-tip-date">{barLabel(current, true)}</span>
+          <span className="u-tip-date">{barLabel(current, true, unit)}</span>
           <span className="u-tip-value">{msg("{count} Token", { count: current.tokens.toLocaleString(lang) })}</span>
           {tipMeta.length > 0 && <span className="u-tip-sub">{tipMeta.join(" · ")}</span>}
         </div>
       )}
       <span className="sr-only" aria-live="polite">
-        {current ? msg("{label}，{count} Token", { label: barLabel(current, true), count: current.tokens.toLocaleString(lang) }) : ""}
+        {current ? msg("{label}，{count} Token", { label: barLabel(current, true, unit), count: current.tokens.toLocaleString(lang) }) : ""}
       </span>
       {unit === "week" && <span className="sr-only">{msg("按周聚合，周一为一周起点")}</span>}
     </div>

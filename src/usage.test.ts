@@ -6,6 +6,8 @@ import {
   collectUsage,
   calendarStats,
   filterUsageRows,
+  isSameLocalDay,
+  localDayStart,
   overlayPluginUsage,
   projectBasename,
   rangeStart,
@@ -323,4 +325,71 @@ it("summarizes full multi-year history when range is all", () => {
   expect(all.activeDays).toBe(2);
   expect(all.rangeDays).toBeGreaterThan(600);
   expect(all.firstAt).toBe(local(2025, 2, 1, 10));
+});
+
+it("summarizes Today and arbitrary selected days with 24-hour bars, hourly sparks, and per-day model breakdown", () => {
+  const now = local(2026, 4, 10, 18);
+  const rows: UsageBucket[] = [
+    {
+      at: local(2026, 4, 10, 9),
+      agent: "claude",
+      model: "claude-sonnet-4-6",
+      tokens: 120_000,
+      input: 20_000,
+      output: 10_000,
+      cacheRead: 90_000,
+      requests: 3,
+    },
+    {
+      at: local(2026, 4, 10, 15),
+      agent: "codex",
+      model: "gpt-5.4",
+      tokens: 80_000,
+      input: 30_000,
+      output: 10_000,
+      cacheRead: 40_000,
+      requests: 2,
+    },
+    {
+      at: local(2026, 4, 8, 11),
+      agent: "antigravity",
+      model: "gemini-4-neon",
+      tokens: 500_000,
+      input: 100_000,
+      output: 50_000,
+      cacheRead: 350_000,
+      requests: 4,
+    },
+  ];
+
+  expect(rangeStart(now, 1)).toBe(localDayStart(now));
+  expect(isSameLocalDay(local(2026, 4, 10, 1), local(2026, 4, 10, 23))).toBe(true);
+  expect(isSameLocalDay(local(2026, 4, 10, 1), local(2026, 4, 9, 23))).toBe(false);
+
+  const today = summarizeUsage(rows, now, 1, "hour");
+  expect(today.total).toBe(200_000);
+  expect(today.requests).toBe(5);
+  expect(today.activeDays).toBe(1);
+  expect(today.activeHours).toBe(2);
+  expect(today.bars).toHaveLength(24);
+  expect(today.bars[9].tokens).toBe(120_000);
+  expect(today.bars[9].requests).toBe(3);
+  expect(today.bars[15].tokens).toBe(80_000);
+  expect(today.sparkTokens).toHaveLength(24);
+  expect(today.sparkTokens[9]).toBe(120_000);
+  expect(today.sparkRequests[15]).toBe(2);
+  expect(today.breakdown.model.map((m) => [m.key, m.tokens])).toEqual([
+    ["claude-sonnet-4-6", 120_000],
+    ["gpt-5.4", 80_000],
+  ]);
+
+  const historicalDay = summarizeUsage(rows, now, 90, "hour", local(2026, 4, 8, 0));
+  expect(historicalDay.total).toBe(500_000);
+  expect(historicalDay.requests).toBe(4);
+  expect(historicalDay.activeHours).toBe(1);
+  expect(historicalDay.bars).toHaveLength(24);
+  expect(historicalDay.bars[11].tokens).toBe(500_000);
+  expect(historicalDay.breakdown.model.map((m) => [m.key, m.tokens])).toEqual([
+    ["gemini-4-neon", 500_000],
+  ]);
 });

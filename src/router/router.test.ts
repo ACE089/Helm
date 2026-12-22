@@ -100,10 +100,10 @@ describe("Router in Task Center",()=>{
 
   it("requires a user choice when the workspace is ambiguous",async()=>{
     await sendRouter("新建任务，检查支付");
-    expect(last().proposal?.create).toBe(true);
+    expect(last().proposals?.[0].create).toBe(true);
     expect(last().jobs).toEqual([]);
     decideProposal(last().id,false);
-    expect(last().proposal).toBeUndefined();
+    expect(last().proposals).toBeUndefined();
     expect(last().jobs).toEqual([]);
   });
 
@@ -143,12 +143,12 @@ describe("Router in Task Center",()=>{
     expect(JSON.stringify(result)).not.toContain("abcdef");
     expect(last().refs[0].turnIndex).toBe(4);
     await tool("send_message",{sessionId:last().refs[0].id,message:"继续"});
-    expect(last().proposal).toBeDefined();
+    expect(last().proposals).toBeDefined();
     expect(last().jobs).toHaveLength(0);
     const target=last().refs[0];
     forgetSession("claude",undefined,session.id);
     expect(last().refs).toEqual([]);
-    expect(last().proposal).toBeUndefined();
+    expect(last().proposals).toBeUndefined();
     stopRouter();
     await expect(tool("send_message",{sessionId:target.id,message:"继续"})).rejects.toThrow();
   });
@@ -199,6 +199,80 @@ describe("Router in Task Center",()=>{
     useApp.getState().removeQueuedPrompt(0,last().jobs[1].tabId!);
     stopRouter();
     await vi.waitFor(()=>expect(last().jobs.map(j=>j.status)).toEqual(["done","cancelled"]),wait);
+  });
+
+  it("stages three Workers in one confirmation and dispatches them together only after approval", async () => {
+    useApp.getState().updateSettings({ maxLiveProcesses: 4 });
+    const request = () => {
+      const id = crypto.randomUUID();
+      addRequest({ id, harness: "codex", prompt: "拆分为三个会话并行开发", at: Date.now(), refs: [], jobs: [], answer: "" });
+      return id;
+    };
+    const workspaceId = workspaces().find(w => w.cwd === path)!.workspaceId;
+    const messages = ["检查导航", "检查输入框", "检查设置"];
+    const stage = (id: string, message: string) => runTool(id, {
+      tool: "create_worker", tabId: "router:test", requestId: crypto.randomUUID(),
+      arguments: { message, title: message, workspaceId, harness: "antigravity" },
+    });
+
+    const cancelled = request();
+    for (const message of messages) await stage(cancelled, message);
+    useRouter.setState({ busy: undefined });
+    decideProposal(cancelled, false);
+    expect(last().proposals).toBeUndefined();
+    expect(last().jobs).toEqual([]);
+
+    const id = request();
+    const calls = workerCalls.mock.calls.length;
+    const results = await Promise.all(messages.map(message => stage(id, message)));
+    expect(results).toEqual([1, 2, 3].map(count => expect.objectContaining({
+      sent: false, status: "awaiting_confirmation", count,
+    })));
+    await expect(stage(id, messages[0])).resolves.toMatchObject({ count: 3 });
+    decideProposal(id, true);
+    expect(last().proposals?.map(proposal => proposal.message)).toEqual(messages);
+    expect(last().jobs).toEqual([]);
+    expect(workerCalls.mock.calls).toHaveLength(calls);
+
+    useRouter.setState({ busy: undefined });
+    decideProposal(id, true);
+    decideProposal(id, true);
+    expect(last().proposals).toBeUndefined();
+    expect(last().jobs.map(job => job.message)).toEqual(messages);
+    expect(new Set(last().jobs.map(job => job.tabId)).size).toBe(3);
+    expect(useRouter.getState().prefs.bound).toBeUndefined();
+    await vi.waitFor(() => expect(last().jobs.map(job => job.status)).toEqual(["done", "done", "done"]), wait);
+    expect(workerCalls.mock.calls.slice(calls).map(([, message]) => message)).toEqual(messages);
+  });
+
+  it("keeps only the failed Worker pending when a batch can be partially dispatched", async () => {
+    const { harnessCatalog } = useApp.getState();
+    const id = crypto.randomUUID();
+    const workspaceId = workspaces().find(w => w.cwd === path)!.workspaceId;
+    addRequest({ id, harness: "codex", prompt: "新建两个会话", at: Date.now(), refs: [], jobs: [], answer: "" });
+    const stage = (message: string, model?: string) => runTool(id, {
+      tool: "create_worker", tabId: "router:test", requestId: crypto.randomUUID(),
+      arguments: { message, title: message, workspaceId, harness: "codex", model },
+    });
+    await stage("指定模型", "gpt-test");
+    await stage("默认模型");
+    useRouter.setState({ busy: undefined });
+
+    try {
+      useApp.setState({ harnessCatalog: { ...harnessCatalog, codex: undefined } });
+      decideProposal(id, true);
+      expect(last().jobs.map(job => job.message)).toEqual(["默认模型"]);
+      expect(last().proposals?.map(proposal => proposal.message)).toEqual(["指定模型"]);
+      expect(useRouter.getState().issue).toContain("指定模型");
+    } finally {
+      useApp.setState({ harnessCatalog });
+    }
+
+    decideProposal(id, true);
+    expect(last().jobs.map(job => job.message)).toEqual(["默认模型", "指定模型"]);
+    expect(last().proposals).toBeUndefined();
+    expect(useRouter.getState().issue).toBeUndefined();
+    await vi.waitFor(() => expect(last().jobs.map(job => job.status)).toEqual(["done", "done"]), wait);
   });
 
   it("resolves active provider aliases before CLI initialization without exposing profile settings",async()=>{
@@ -307,7 +381,7 @@ describe("Router in Task Center",()=>{
       await runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),
         arguments:{workspaceId,harness:"claude",model:"glm-5.4",effort:"low",message:"检查改动"}});
       expect(last().jobs).toEqual([]);
-      expect(last().proposal).toMatchObject({model:"glm-5.4",effort:"low"});
+      expect(last().proposals?.[0]).toMatchObject({model:"glm-5.4",effort:"low"});
       useRouter.setState({busy:undefined});
       decideProposal(id,true);
       const tabId=last().jobs[0].tabId!;
@@ -330,7 +404,7 @@ describe("Router in Task Center",()=>{
     await runTool(id,{tool:"create_worker",tabId:"router:test",requestId:crypto.randomUUID(),
       arguments:{workspaceId,harness:"codex",model:"gpt-test",effort:"low",message:"检查改动"}});
     expect(last().jobs).toEqual([]);
-    expect(last().proposal).toMatchObject({model:"gpt-test",effort:"low"});
+    expect(last().proposals?.[0]).toMatchObject({model:"gpt-test",effort:"low"});
     useRouter.setState({busy:undefined});
     decideProposal(id,true);
     const tabId=last().jobs[0].tabId!;

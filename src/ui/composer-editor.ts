@@ -1,8 +1,12 @@
 import {
+  attachmentDisplayLabel,
   removeMentionSegments,
+  type AttachmentItem,
   type AttachmentKind,
   type DraftSegment,
 } from "../chat/composer-model";
+
+export const COMPOSER_DRAFT_CLIPBOARD_MIME = "application/x-helm-draft";
 
 export interface RectLike {
   top: number;
@@ -317,6 +321,47 @@ function hasSpaceImmediatelyBeforeCaret(sel: Selection | null): boolean {
   return true;
 }
 
+function countMentionChips(editor: HTMLElement, attachmentId: string): number {
+  let count = 0;
+  for (const el of Array.from(editor.querySelectorAll<HTMLElement>(".mention-chip"))) {
+    if ((el.dataset.attachmentId || el.dataset.mentionId || "") === attachmentId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function findEnclosingChip(editor: HTMLElement, node: Node | null): HTMLElement | null {
+  let cur: Node | null = node;
+  while (cur && cur !== editor) {
+    if (isMentionChipNode(cur) || isQuoteChipNode(cur)) {
+      return cur as HTMLElement;
+    }
+    cur = cur.parentNode;
+  }
+  return null;
+}
+
+function ensureCaretOutsideChip(
+  editor: HTMLElement,
+  sel: Selection | null,
+  doc: Document,
+): void {
+  if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return;
+  const cur = sel.getRangeAt(0);
+  const chip = findEnclosingChip(editor, cur.startContainer);
+  if (!chip || !chip.parentNode || typeof doc.createRange !== "function") return;
+  const fixed = doc.createRange();
+  const next = chip.nextSibling;
+  if (next && next.nodeType === TEXT_NODE && (next.textContent ?? "").startsWith(" ")) {
+    fixed.setStart(next, 1);
+  } else {
+    fixed.setStartAfter(chip);
+  }
+  fixed.collapse(true);
+  applySelectionRange(sel, fixed);
+}
+
 export function insertMentionAtRange(
   editor: HTMLElement,
   range: Range,
@@ -330,14 +375,16 @@ export function insertMentionAtRange(
   const attachmentId = chipElement.dataset.attachmentId || chipElement.dataset.mentionId || "";
   if (typeof doc.execCommand === "function") {
     try {
+      const beforeCount = countMentionChips(editor, attachmentId);
       if (doc.execCommand("insertHTML", false, `${chipElement.outerHTML} `)) {
-        const hasChip = Array.from(editor.querySelectorAll<HTMLElement>(".mention-chip")).some(
-          (el) => (el.dataset.attachmentId || el.dataset.mentionId || "") === attachmentId,
-        );
-        if (hasChip) {
-          if (!hasSpaceImmediatelyBeforeCaret(win.getSelection())) {
+        const afterCount = countMentionChips(editor, attachmentId);
+        if (afterCount > beforeCount) {
+          const sel = win.getSelection();
+          ensureCaretOutsideChip(editor, sel, doc);
+          if (!hasSpaceImmediatelyBeforeCaret(sel)) {
             doc.execCommand("insertText", false, " ");
           }
+          ensureCaretOutsideChip(editor, win.getSelection(), doc);
           return { usedNative: true };
         }
       }
@@ -353,6 +400,309 @@ export function insertMentionAtRange(
   frag.appendChild(space);
   range.insertNode(frag);
   return { usedNative: false, fallbackSpace: space };
+}
+
+export function clearRangeNative(
+  editor: HTMLElement,
+  range: Range,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  editor.focus();
+  const sel = win.getSelection();
+  applySelectionRange(sel, range);
+  if (typeof doc.execCommand === "function") {
+    try {
+      breakTypingCoalescing(editor, range, doc, sel);
+      if (doc.execCommand("delete")) {
+        return true;
+      }
+    } catch {
+      // Fall back to direct range deletion below.
+    }
+  }
+  range.deleteContents();
+  range.collapse(true);
+  applySelectionRange(sel, range);
+  return false;
+}
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function isValidAttachmentKind(value: unknown): value is AttachmentKind {
+  return value === "image" || value === "video" || value === "code" || value === "doc" || value === "file";
+}
+
+export function parseClipboardDraftSegments(raw: string): DraftSegment[] | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed) || parsed.length === 0) return null;
+    const out: DraftSegment[] = [];
+    for (const entry of parsed) {
+      if (!entry || typeof entry !== "object") continue;
+      const item = entry as Record<string, unknown>;
+      if (item.type === "text" && typeof item.text === "string") {
+        if (item.text.length > 0) out.push({ type: "text", text: item.text });
+      } else if (
+        item.type === "mention" &&
+        typeof item.attachmentId === "string" &&
+        typeof item.label === "string"
+      ) {
+        out.push({
+          type: "mention",
+          attachmentId: item.attachmentId,
+          label: item.label,
+          ...(typeof item.path === "string" && item.path ? { path: item.path } : {}),
+          kind: isValidAttachmentKind(item.kind) ? item.kind : "file",
+        });
+      } else if (
+        item.type === "quote" &&
+        typeof item.id === "string" &&
+        typeof item.text === "string" &&
+        item.text.length > 0
+      ) {
+        out.push({ type: "quote", id: item.id, text: item.text });
+      }
+    }
+    return out.length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface PlusMenuKeyGuardInput {
+  visible: boolean;
+  inInertSubtree: boolean;
+  hasModalDialog: boolean;
+  isIme: boolean;
+  view: "root" | "context" | "skills" | "plugins";
+  key: string;
+  targetInsidePlus: boolean;
+  targetIsDocumentBody: boolean;
+  targetIsExternalEditable?: boolean;
+  hasOtherVisibleOverlay?: boolean;
+}
+
+export function shouldHandlePlusMenuKey(input: PlusMenuKeyGuardInput): boolean {
+  if (!input.visible || input.inInertSubtree || input.hasModalDialog || input.isIme) {
+    return false;
+  }
+  if (input.key === "Escape") {
+    return !input.targetIsExternalEditable && !input.hasOtherVisibleOverlay;
+  }
+  if (input.view !== "root") return false;
+  if (input.key === "ArrowDown" || input.key === "ArrowUp" || input.key === "Enter") {
+    return input.targetInsidePlus || input.targetIsDocumentBody;
+  }
+  return false;
+}
+
+export function extractSelectedSegments(
+  editor: HTMLElement,
+  range: Range,
+  doc: Document = document,
+): { segments: DraftSegment[]; hasStructured: boolean; expandedRange: Range | null } {
+  if (range.collapsed || !editor.contains(range.startContainer) || !editor.contains(range.endContainer)) {
+    return { segments: [], hasStructured: false, expandedRange: null };
+  }
+  const expanded = typeof range.cloneRange === "function" ? range.cloneRange() : range;
+  const startChip = findEnclosingChip(editor, expanded.startContainer);
+  if (startChip && typeof expanded.setStartBefore === "function") {
+    expanded.setStartBefore(startChip);
+  }
+  const endChip = findEnclosingChip(editor, expanded.endContainer);
+  if (endChip && typeof expanded.setEndAfter === "function") {
+    expanded.setEndAfter(endChip);
+  }
+
+  const host = doc.createElement("div");
+  host.appendChild(expanded.cloneContents());
+  const segments = parseDomToSegments(host);
+  const hasStructured = segments.some((seg) => seg.type === "mention" || seg.type === "quote");
+  return { segments, hasStructured, expandedRange: expanded };
+}
+
+export function reconcilePastedSegments(
+  segments: readonly DraftSegment[],
+  validAttachments: readonly AttachmentItem[],
+  existingQuoteIds: ReadonlySet<string>,
+  makeQuoteId: () => string,
+): DraftSegment[] {
+  const byId = new Map<string, AttachmentItem>();
+  const byPath = new Map<string, AttachmentItem>();
+  for (const att of validAttachments) {
+    byId.set(att.id, att);
+    if (att.path && !byPath.has(att.path)) byPath.set(att.path, att);
+  }
+
+  const usedQuoteIds = new Set(existingQuoteIds);
+  const out: DraftSegment[] = [];
+  const pushText = (text: string) => {
+    const normalized = normalizePastedText(text);
+    if (!normalized) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += normalized;
+    } else {
+      out.push({ type: "text", text: normalized });
+    }
+  };
+
+  for (const seg of segments) {
+    if (seg.type === "text") {
+      pushText(seg.text);
+      continue;
+    }
+    if (seg.type === "quote") {
+      let id = seg.id;
+      if (!id || usedQuoteIds.has(id)) {
+        id = makeQuoteId();
+      }
+      usedQuoteIds.add(id);
+      out.push({ type: "quote", id, text: normalizePastedText(seg.text) });
+      continue;
+    }
+    const matched = byId.get(seg.attachmentId) ?? (seg.path ? byPath.get(seg.path) : undefined);
+    if (matched) {
+      out.push({
+        type: "mention",
+        attachmentId: matched.id,
+        label: attachmentDisplayLabel(matched),
+        ...(matched.path ? { path: matched.path } : {}),
+        kind: matched.kind,
+      });
+    } else {
+      pushText(`@${seg.label}`);
+    }
+  }
+
+  return out;
+}
+
+export function insertSegmentsAtRange(
+  editor: HTMLElement,
+  range: Range,
+  segments: readonly DraftSegment[],
+  createChipElement: (segment: Extract<DraftSegment, { type: "mention" | "quote" }>) => HTMLSpanElement,
+  doc: Document = document,
+  win: Window = window,
+): { usedNative: boolean; lastInsertedNode?: Node } {
+  const hasStructured = segments.some((seg) => seg.type === "mention" || seg.type === "quote");
+  if (!hasStructured) {
+    const plain = segments
+      .map((seg) => (seg.type === "text" ? seg.text : ""))
+      .join("");
+    const res = insertPlainTextAtRange(editor, range, plain, doc, win);
+    return { usedNative: res.usedNative, lastInsertedNode: res.fallbackNode };
+  }
+
+  editor.focus();
+  const sel = win.getSelection();
+  applySelectionRange(sel, range);
+
+  const htmlParts: string[] = [];
+  let structuredCount = 0;
+  for (const seg of segments) {
+    if (seg.type === "text") {
+      htmlParts.push(escapeHtml(seg.text).replace(/\n/g, "<br>"));
+    } else {
+      structuredCount += 1;
+      htmlParts.push(createChipElement(seg).outerHTML);
+    }
+  }
+
+  if (typeof doc.execCommand === "function") {
+    try {
+      const beforeChips = editor.querySelectorAll(".mention-chip, .quote-chip").length;
+      breakTypingCoalescing(editor, range, doc, sel);
+      if (doc.execCommand("insertHTML", false, htmlParts.join(""))) {
+        const afterChips = editor.querySelectorAll(".mention-chip, .quote-chip").length;
+        if (afterChips >= beforeChips + structuredCount) {
+          ensureCaretOutsideChip(editor, sel, doc);
+          if (sel && sel.rangeCount > 0) {
+            const cur = sel.getRangeAt(0);
+            if (editor.contains(cur.startContainer)) {
+              const after = typeof cur.cloneRange === "function" ? cur.cloneRange() : cur;
+              breakTypingCoalescing(editor, after, doc, sel);
+            }
+          }
+          return { usedNative: true };
+        }
+      }
+    } catch {
+      // Fall back to direct Range insertion below.
+    }
+  }
+
+  range.deleteContents();
+  const frag = doc.createDocumentFragment();
+  let lastInsertedNode: Node | undefined;
+  for (const seg of segments) {
+    const node: Node =
+      seg.type === "text" ? doc.createTextNode(seg.text) : createChipElement(seg);
+    frag.appendChild(node);
+    lastInsertedNode = node;
+  }
+  range.insertNode(frag);
+  return { usedNative: false, lastInsertedNode };
+}
+
+export function deleteQuoteChipNative(
+  editor: HTMLElement,
+  quoteId: string,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  if (!quoteId || typeof doc.execCommand !== "function" || typeof doc.createRange !== "function") {
+    return false;
+  }
+  const chips = Array.from(editor.querySelectorAll<HTMLElement>(".quote-chip"));
+  const chip = chips.find((el) => el.dataset.quoteId === quoteId);
+  if (!chip || !chip.parentNode) return false;
+
+  const range = doc.createRange();
+  range.setStartBefore(chip);
+  range.setEndAfter(chip);
+
+  // Tidy an auto-inserted trailing space at boundaries so native delete matches removeQuoteSegment.
+  const next = chip.nextSibling;
+  if (next && next.nodeType === TEXT_NODE) {
+    const nextText = next.textContent ?? "";
+    if (nextText.startsWith(" ")) {
+      const prev = chip.previousSibling;
+      const atLeftBoundary =
+        !prev ||
+        (prev.nodeType === TEXT_NODE &&
+          /^(?:[\u200B]*|[\s\S]*\s)$/.test(prev.textContent ?? ""));
+      const atRightBoundary = nextText === " " && !next.nextSibling;
+      if (atLeftBoundary || atRightBoundary) {
+        range.setEnd(next, 1);
+      }
+    }
+  }
+
+  editor.focus();
+  const sel = win.getSelection();
+  applySelectionRange(sel, range);
+  try {
+    breakTypingCoalescing(editor, range, doc, sel);
+    if (doc.execCommand("delete")) {
+      const stillExists = Array.from(editor.querySelectorAll<HTMLElement>(".quote-chip")).some(
+        (el) => el.dataset.quoteId === quoteId,
+      );
+      return !stillExists;
+    }
+  } catch {
+    // Fall back to store-driven removal when execCommand fails.
+  }
+  return false;
 }
 
 export function clearEditorContentsNative(

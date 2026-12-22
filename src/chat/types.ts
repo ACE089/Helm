@@ -120,6 +120,15 @@ export interface SessionUsage {
   turns: number;
 }
 
+export interface TokenSpeedStats {
+  lastTps: number;
+  lastOutputTokens: number;
+  lastDurationMs: number;
+  totalOutputTokens: number;
+  totalDurationMs: number;
+  samples: number;
+}
+
 export interface RateLimitWindow {
   key: string;
   /** Stable duration from the runtime, independent of localized display names. */
@@ -159,6 +168,7 @@ export interface ChatState {
   truncatedHistory?: boolean;
   contextUsage?: ContextUsage;
   sessionUsage: SessionUsage;
+  tokenSpeed?: TokenSpeedStats;
   stderrTail: string[];
   promptSuggestion?: string | null;
   interruptRequested?: boolean;

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { installFakeIndexedDB } from "./fake-idb";
-import type { Exchange } from "./ledger";
+import type { DispatchProposal, Exchange } from "./ledger";
 
 const row = (n: number, change: Partial<Exchange> = {}): Exchange => ({
   id: "r" + String(n).padStart(3, "0"), at: 1000 + Math.floor(n / 3), harness: "claude", prompt: "问题" + n, answer: "回答" + n,
@@ -11,7 +11,7 @@ const job = (n: number, change = {}) => ({
   message: "m", status: "done" as const, endedAt: 1, ...change,
 });
 
-async function boot(rows: Exchange[], version = 2) {
+async function boot(rows: (Exchange & { proposal?: DispatchProposal })[], version = 2) {
   vi.resetModules();
   const storage = new Map<string, string>();
   vi.stubGlobal("localStorage", {
@@ -105,15 +105,15 @@ describe("Router ledger archive", () => {
 
   it("drops confirmations from another topic when rows are loaded", async () => {
     const proposal = { target: { id: "t", harness: "claude" as const, title: "t", cwd: "/w" }, message: "m", create: false };
-    const rows = [row(0, { at: 1, topic: "old", proposal }), ...Array.from({ length: 12 }, (_, n) => row(n + 1, { at: 100 + n }))];
-    const { ledger, idb } = await boot([...rows, row(20, { at: 200, topic: "current", proposal })]);
+    const rows = [row(0, { at: 1, topic: "old", proposals: [proposal] }), ...Array.from({ length: 12 }, (_, n) => row(n + 1, { at: 100 + n }))];
+    const { ledger, idb } = await boot([...rows, { ...row(20, { at: 200, topic: "current" }), proposal }]);
     localStorage.setItem("helm.router.v1", JSON.stringify({ path: "/r", roots: ["/r"], harness: "claude", topic: "current" }));
     vi.resetModules();
     const fresh = await import("./ledger");
     await fresh.loadLedger({});
-    expect(fresh.useRouter.getState().entries.find(e => e.id === "r020")?.proposal).toBeDefined();
+    expect(fresh.useRouter.getState().entries.find(e => e.id === "r020")?.proposals).toEqual([proposal]);
     while (fresh.useRouter.getState().hasMore) await fresh.loadOlder(5);
-    expect(fresh.useRouter.getState().entries.find(e => e.id === "r000")?.proposal).toBeUndefined();
+    expect(fresh.useRouter.getState().entries.find(e => e.id === "r000")?.proposals).toBeUndefined();
     void ledger; void idb;
   });
 

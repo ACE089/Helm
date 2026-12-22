@@ -1827,7 +1827,7 @@ pub async fn perform_git_file_action(
                 message: non_empty_error(&res, "取消暂存失败"),
             });
         }
-        "stage" | "unstage" | "discard" => {}
+        "stage" | "unstage" | "discard" | "delete" => {}
         other => {
             return Err(GitError::bad_request(format!("不支持的文件操作: {other}")));
         }
@@ -1839,7 +1839,7 @@ pub async fn perform_git_file_action(
             message: "缺少文件路径".to_string(),
         });
     };
-    resolve_file_inside_repo(&repo_abs_path, file_path)?;
+    let target_abs_path = resolve_file_inside_repo(&repo_abs_path, file_path)?;
 
     match action {
         "stage" => {
@@ -1928,6 +1928,49 @@ pub async fn perform_git_file_action(
                         non_empty_error(&res, "还原失败")
                     },
                 })
+            }
+        }
+        "delete" => {
+            let clean_rel = validate_clean_rel_path(file_path, false)?;
+            if clean_rel.components().any(|component| {
+                matches!(
+                    component,
+                    Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+                )
+            }) {
+                return Err(GitError::bad_request(format!(
+                    "不允许删除 .git 路径: {file_path}"
+                )));
+            }
+            let meta = match std::fs::symlink_metadata(&target_abs_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(GitActionResult {
+                        ok: false,
+                        message: format!("文件不存在: {file_path}"),
+                    });
+                }
+                Err(err) => {
+                    return Ok(GitActionResult {
+                        ok: false,
+                        message: format!("无法访问文件 {file_path}: {err}"),
+                    });
+                }
+            };
+            if meta.is_dir() {
+                return Err(GitError::bad_request(format!(
+                    "不支持删除目录: {file_path}"
+                )));
+            }
+            match std::fs::remove_file(&target_abs_path) {
+                Ok(()) => Ok(GitActionResult {
+                    ok: true,
+                    message: format!("已删除 {file_path}"),
+                }),
+                Err(err) => Ok(GitActionResult {
+                    ok: false,
+                    message: format!("删除失败: {err}"),
+                }),
             }
         }
         _ => unreachable!(),
@@ -3414,5 +3457,137 @@ index 111..222 100644
         assert!(slice_lf_lines(b"", 1, 1).is_err());
         assert!(slice_lf_lines(bytes, 3, 5).is_err());
         assert!(slice_lf_lines(bytes, 0, 1).is_err());
+    }
+
+    #[tokio::test]
+    async fn perform_git_file_action_delete_handles_tracked_untracked_and_security_guards() {
+        let ws = TempDir::new("delete-action");
+        let outside = TempDir::new("delete-outside");
+        let repo_a = ws.path.join("repo-a");
+        init_repo(&repo_a);
+
+        fs::create_dir_all(repo_a.join("src/nested")).unwrap();
+        fs::write(repo_a.join("src/tracked.ts"), "export const v = 1;\n").unwrap();
+        git_sync_cmd(&repo_a, &["add", "src/tracked.ts"]);
+        git_sync_cmd(&repo_a, &["commit", "-m", "init tracked"]);
+
+        // Create an untracked file, a directory, and an outside file.
+        fs::write(repo_a.join("src/untracked.ts"), "export const draft = true;\n").unwrap();
+        fs::write(outside.path.join("secret.txt"), "keep-me").unwrap();
+
+        let git_bin = resolve_git_bin(None);
+
+        // 1. Delete untracked file -> permanently removed from disk and disappears from snapshot.
+        let del_untracked = perform_git_file_action(
+            &git_bin,
+            &ws.path,
+            "repo-a",
+            "delete",
+            Some("src/untracked.ts"),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert!(del_untracked.ok, "{}", del_untracked.message);
+        assert!(!repo_a.join("src/untracked.ts").exists());
+
+        // 2. Delete tracked file -> removed from disk and reported as unstaged deleted in git status.
+        let del_tracked = perform_git_file_action(
+            &git_bin,
+            &ws.path,
+            "repo-a",
+            "delete",
+            Some("src/tracked.ts"),
+            Some(false),
+        )
+        .await
+        .unwrap();
+        assert!(del_tracked.ok, "{}", del_tracked.message);
+        assert!(!repo_a.join("src/tracked.ts").exists());
+
+        let snap = read_workspace_git_snapshot(&git_bin, &ws.path, Some(2))
+            .await
+            .unwrap();
+        assert_eq!(snap.repos.len(), 1);
+        assert!(
+            snap.repos[0]
+                .unstaged
+                .iter()
+                .any(|f| f.path == "src/tracked.ts" && f.status == "deleted"),
+            "expected tracked file to appear as deleted: {:?}",
+            snap.repos[0].unstaged
+        );
+
+        // 3. Deleting an already missing file returns a friendly ok=false result.
+        let del_missing = perform_git_file_action(
+            &git_bin,
+            &ws.path,
+            "repo-a",
+            "delete",
+            Some("src/untracked.ts"),
+            Some(true),
+        )
+        .await
+        .unwrap();
+        assert!(!del_missing.ok);
+
+        // 4. Reject directories so subdirs/submodules cannot be deleted.
+        assert!(perform_git_file_action(
+            &git_bin,
+            &ws.path,
+            "repo-a",
+            "delete",
+            Some("src/nested"),
+            None,
+        )
+        .await
+        .is_err());
+        assert!(repo_a.join("src/nested").is_dir());
+
+        // 5. Reject out-of-repo traversal, absolute paths, and .git paths.
+        for forbidden in [
+            "../delete-outside/secret.txt",
+            "/etc/passwd",
+            ".git",
+            ".git/config",
+            ".GIT/HEAD",
+            "src/.git/config",
+        ] {
+            assert!(
+                perform_git_file_action(
+                    &git_bin,
+                    &ws.path,
+                    "repo-a",
+                    "delete",
+                    Some(forbidden),
+                    None,
+                )
+                .await
+                .is_err(),
+                "expected {forbidden} to be rejected"
+            );
+        }
+        assert!(outside.path.join("secret.txt").exists());
+        assert!(repo_a.join(".git/config").exists());
+
+        // 6. Symlink inside repo can be unlinked without touching its external target.
+        #[cfg(unix)]
+        {
+            let link_path = repo_a.join("src/ext-link.txt");
+            std::os::unix::fs::symlink(outside.path.join("secret.txt"), &link_path).unwrap();
+            let del_link = perform_git_file_action(
+                &git_bin,
+                &ws.path,
+                "repo-a",
+                "delete",
+                Some("src/ext-link.txt"),
+                Some(true),
+            )
+            .await
+            .unwrap();
+            assert!(del_link.ok, "{}", del_link.message);
+            assert!(fs::symlink_metadata(&link_path).is_err());
+            assert!(outside.path.join("secret.txt").exists());
+        }
     }
 }

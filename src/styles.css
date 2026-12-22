@@ -837,12 +837,17 @@
     border-bottom: none;
   }
 
+  .prose-chat .md-table-wrap td {
+    min-width: 72px;
+  }
+
   .prose-chat .md-table-wrap thead th {
     background: var(--surface);
     background: color-mix(in srgb, var(--canvas) 94%, var(--ink));
     font-weight: 600;
     color: var(--ink);
     vertical-align: middle;
+    white-space: nowrap;
   }
 
   .prose-chat .md-table-wrap thead tr:first-child th:last-child,
@@ -869,6 +874,12 @@
     background: var(--hover);
     border-radius: 5px;
     padding: 1px 5px;
+  }
+
+  .prose-chat img {
+    max-width: 100%;
+    height: auto;
+    border-radius: 8px;
   }
 
   .prose-chat a {
@@ -1095,13 +1106,29 @@
 
   .workspace-sidebar .sidebar-row[data-active="true"],
   .workspace-sidebar .sidebar-row[data-active="true"]:hover {
-    --sidebar-row-bg: color-mix(in srgb, var(--desk) 93.5%, black);
+    --sidebar-row-bg: color-mix(in srgb, var(--desk) 91.5%, black);
     background-color: var(--sidebar-row-bg);
   }
 
   [data-theme="dark"] .workspace-sidebar .sidebar-row[data-active="true"],
   [data-theme="dark"] .workspace-sidebar .sidebar-row[data-active="true"]:hover {
-    --sidebar-row-bg: color-mix(in srgb, var(--desk) 91.5%, white);
+    --sidebar-row-bg: color-mix(in srgb, var(--desk) 88%, white);
+  }
+
+  .workspace-sidebar .sidebar-row[data-active="true"] .sidebar-label {
+    font-weight: 500;
+  }
+
+  .workspace-sidebar .sidebar-row[data-active="true"]::before {
+    content: "";
+    position: absolute;
+    left: 1px;
+    top: 6px;
+    bottom: 6px;
+    width: 2px;
+    border-radius: 999px;
+    background: var(--blue);
+    pointer-events: none;
   }
 
   .workspace-sidebar .sidebar-row-actions {
@@ -1110,7 +1137,7 @@
     background: linear-gradient(
       to right,
       transparent 0%,
-      var(--sidebar-row-bg) 16px,
+      var(--sidebar-row-bg) 12px,
       var(--sidebar-row-bg) 100%
     );
   }
@@ -1349,6 +1376,54 @@
     animation: caret 1s steps(1) infinite;
   }
 
+  /* Hide outer fallback only when .prose-chat ends with a matched inline caret target. */
+  .streaming-caret:has(
+    :where(
+      .prose-chat > :is(p, h1, h2, h3, h4, h5, h6):last-child,
+      .prose-chat > div.group\/code:last-child > pre:last-child > code:last-child,
+      .prose-chat > pre:last-child > code:last-child,
+      .prose-chat > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child,
+      .prose-chat > blockquote:last-child > div.group\/code:last-child > pre:last-child > code:last-child,
+      .prose-chat > :is(ul, ol):last-child > li:last-child
+    )
+  )::after {
+    display: none;
+  }
+
+  /* Restore outer fallback when a trailing list item ends with an uncovered block or deeper nesting. */
+  .streaming-caret:has(
+    :where(
+      .prose-chat > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre):last-child,
+      .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre):last-child,
+      .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre, div.group\/code, ul, ol):last-child
+    )
+  )::after {
+    display: inline-block;
+  }
+
+  .streaming-caret .prose-chat > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+  .streaming-caret .prose-chat > div.group\/code:last-child > pre:last-child > code:last-child::after,
+  .streaming-caret .prose-chat > pre:last-child > code:last-child::after,
+  .streaming-caret .prose-chat > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+  .streaming-caret .prose-chat > blockquote:last-child > div.group\/code:last-child > pre:last-child > code:last-child::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child:not(:has(> :is(p, ul, ol, blockquote, div.group\/code, div.md-table-wrap, pre, hr)))::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > div.group\/code:last-child > pre:last-child > code:last-child::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> :is(p, ul, ol, blockquote, div.group\/code, div.md-table-wrap, pre, hr)))::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > div.group\/code:last-child > pre:last-child > code:last-child::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child:not(:has(> :is(p, ul, ol, blockquote, div.group\/code, div.md-table-wrap, pre, hr)))::after,
+  .streaming-caret .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child::after {
+    content: "";
+    display: inline-block;
+    width: 7px;
+    height: 1em;
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    background: var(--ink);
+    animation: caret 1s steps(1) infinite;
+  }
+
   .spinner {
     display: inline-block;
     width: 10px;
@@ -1519,6 +1594,32 @@
   }
   .router-prose > :first-child { margin-top: 0; }
   .router-prose > :last-child { margin-bottom: 0; }
+  .router-prose h1 {
+    font-size: calc(var(--prose-size) + 2px);
+    margin: 1.15em 0 0.45em;
+    letter-spacing: -0.01em;
+  }
+  .router-prose h2 {
+    font-size: calc(var(--prose-size) + 0.5px);
+    margin: 1.15em 0 0.4em;
+    padding-top: 0.7em;
+    border-top: 1px solid var(--line);
+  }
+  .router-prose > h2:first-child {
+    padding-top: 0;
+    border-top: 0;
+  }
+  .router-prose h3 {
+    font-size: inherit;
+    font-weight: 600;
+    margin: 0.9em 0 0.3em;
+  }
+  .router-prose h4 {
+    font-size: calc(var(--ui-size) - 0.5px);
+    font-weight: 600;
+    color: var(--muted);
+    margin: 0.8em 0 0.25em;
+  }
   .router-prose :is(ul, ol) :is(ul, ol) { margin-block: 0.2em; }
   .router-prose li + li { margin-top: 0.25em; }
   .router-prose li::marker { color: var(--muted); }
@@ -1633,16 +1734,24 @@
     font-size: max(var(--ui-size), calc(var(--prose-size) - 1px));
     line-height: 1.7;
   }
+  .router-result-preview {
+    max-height: 3.6em;
+    overflow: hidden;
+    -webkit-mask-image: linear-gradient(to bottom, black 0, black 3.1em, transparent 3.6em);
+    mask-image: linear-gradient(to bottom, black 0, black 3.1em, transparent 3.6em);
+  }
   .router-result-preview .router-prose {
     color: inherit;
     line-height: 1.55;
   }
-  .router-result-preview .router-prose :is(h1, h2, h3, strong) {
+  .router-result-preview .router-prose :is(h1, h2, h3, h4, strong) {
     color: inherit;
     font-size: inherit;
     font-weight: 500;
+    padding-top: 0;
+    border-top: 0;
   }
-  .router-result-preview .router-prose :is(p, ol, ul, li, h1, h2, h3) {
+  .router-result-preview .router-prose :is(p, ol, ul, li, h1, h2, h3, h4, pre, blockquote) {
     margin-block: 0;
   }
   .router-prose :is(p, li) > button {
@@ -1706,4 +1815,36 @@
       padding: 24px clamp(20px, 2.5cqw, 48px);
     }
   }
+}
+
+.helm-terminal .xterm {
+  height: 100%;
+}
+
+.helm-terminal .xterm-cursor-blink {
+  animation: none !important;
+}
+
+.helm-terminal .composition-view {
+  background: var(--ink) !important;
+  color: var(--canvas) !important;
+}
+
+.helm-terminal .xterm-hover {
+  position: absolute;
+  z-index: 20;
+  pointer-events: none;
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-radius: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: var(--raised-shadow);
+  padding: 2px 6px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.4;
 }

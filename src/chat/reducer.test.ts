@@ -1947,4 +1947,35 @@ describe("interrupted / cancelled turns", () => {
     expect(interruptedEnd.status).toBe("idle");
     expect(interruptedEnd.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true, isError: false });
   });
+
+  it("accumulates token_speed samples accurately, ignores invalid samples, and resets on rewind", () => {
+    let state = reduceChat(createChatState(), { kind: "local_user", text: "hi", images: [] }, 10);
+    const firstUserId = state.items[0].id;
+    state = reduceChat(state, { kind: "token_speed", outputTokens: 0, durationMs: 1000 }, 20);
+    state = reduceChat(state, { kind: "token_speed", outputTokens: 100, durationMs: 0 }, 21);
+    expect(state.tokenSpeed).toBeUndefined();
+
+    state = reduceChat(state, { kind: "token_speed", outputTokens: 200, durationMs: 2500 }, 30);
+    expect(state.tokenSpeed).toEqual({
+      lastTps: 80,
+      lastOutputTokens: 200,
+      lastDurationMs: 2500,
+      totalOutputTokens: 200,
+      totalDurationMs: 2500,
+      samples: 1,
+    });
+
+    state = reduceChat(state, { kind: "token_speed", outputTokens: 300, durationMs: 2500 }, 40);
+    expect(state.tokenSpeed).toEqual({
+      lastTps: 120,
+      lastOutputTokens: 300,
+      lastDurationMs: 2500,
+      totalOutputTokens: 500,
+      totalDurationMs: 5000,
+      samples: 2,
+    });
+
+    state = reduceChat(state, { kind: "local_rewind", beforeItemId: firstUserId }, 50);
+    expect(state.tokenSpeed).toBeUndefined();
+  });
 });

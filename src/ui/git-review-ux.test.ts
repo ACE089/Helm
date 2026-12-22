@@ -1,0 +1,353 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { describe, expect, it, vi } from "vitest";
+import type { RepoFileChange, RepoSummary, WorkspaceGitSnapshot } from "../bridge/types";
+import { getFileReadStatus, summarizeReadProgress, useReviewStore } from "../review/store";
+import { FlatReviewFilesView } from "./FlatReviewFilesView";
+import {
+  GitDiffViewer,
+  InlineGitDiffPreview,
+  resolveGitDiffDisplayDirMeta,
+  reviewReadProgressKey,
+  shouldConsumeDiscardEscape,
+} from "./GitDiffViewer";
+import { mergeRepoFiles } from "./ReviewPane";
+import { diffTargetKey } from "./use-file-diff";
+
+function makeChange(overrides: Partial<RepoFileChange>): RepoFileChange {
+  return {
+    path: "src/index.ts",
+    oldPath: null,
+    workspaceRelPath: "repo-a/src/index.ts",
+    status: "modified",
+    staged: false,
+    additions: 10,
+    deletions: 2,
+    worktreeHash: "hash-v1",
+    ...overrides,
+  };
+}
+
+function makeRepo(overrides: Partial<RepoSummary> = {}): RepoSummary {
+  const staged = overrides.staged ?? [
+    makeChange({
+      path: "src/index.ts",
+      workspaceRelPath: "repo-a/src/index.ts",
+      staged: true,
+      additions: 4,
+      deletions: 1,
+    }),
+  ];
+  const unstaged = overrides.unstaged ?? [
+    makeChange({
+      path: "src/index.ts",
+      workspaceRelPath: "repo-a/src/index.ts",
+      staged: false,
+      additions: 7,
+      deletions: 3,
+    }),
+    makeChange({
+      path: "src/deleted.ts",
+      workspaceRelPath: "repo-a/src/deleted.ts",
+      status: "deleted",
+      staged: false,
+      additions: 0,
+      deletions: 12,
+    }),
+  ];
+  return {
+    relPath: "repo-a",
+    name: "repo-a",
+    absPath: "/path/to/workspace/repo-a",
+    branch: "main",
+    detached: false,
+    upstream: "origin/main",
+    ahead: 0,
+    behind: 0,
+    unpushedCommits: 0,
+    hasHead: true,
+    staged,
+    unstaged,
+    totalChanged: 2,
+    additions: 11,
+    deletions: 16,
+    error: null,
+    ...overrides,
+  };
+}
+
+describe("Git review UX regressions", () => {
+  it("keeps diffTargetKey stable across live edits to the same file so refreshes do not flash empty", () => {
+    const before = diffTargetKey("/path/to/workspace", "repo-a", "src/index.ts", false);
+    const afterEdit = diffTargetKey("/path/to/workspace", "repo-a", "src/index.ts", false);
+    const stagedSide = diffTargetKey("/path/to/workspace", "repo-a", "src/index.ts", true);
+    const otherRepo = diffTargetKey("/path/to/workspace", "repo-b", "src/index.ts", false);
+
+    expect(before).toBe(afterEdit);
+    expect(before).not.toBe(stagedSide);
+    expect(before).not.toBe(otherRepo);
+  });
+
+  it("preserves both staged and unstaged entries in mergeRepoFiles for partially staged files", () => {
+    const repo = makeRepo();
+    const merged = mergeRepoFiles(repo);
+    const partial = merged.find((item) => item.path === "src/index.ts");
+    const unstagedOnly = merged.find((item) => item.path === "src/deleted.ts");
+
+    expect(partial).toBeDefined();
+    expect(partial?.hasStaged).toBe(true);
+    expect(partial?.stagedFile?.staged).toBe(true);
+    expect(partial?.unstagedFile?.staged).toBe(false);
+    expect(partial?.additions).toBe(11);
+    expect(partial?.deletions).toBe(4);
+
+    expect(unstagedOnly?.stagedFile).toBeNull();
+    expect(unstagedOnly?.unstagedFile?.staged).toBe(false);
+  });
+
+  it("renders a staged/unstaged switcher and multi-repo badge in GitDiffViewer for partially staged files", () => {
+    const repo = makeRepo();
+    const html = renderToStaticMarkup(
+      createElement(GitDiffViewer, {
+        cwd: "/path/to/workspace",
+        repo,
+        file: repo.unstaged[0],
+        stagedFile: repo.staged[0],
+        unstagedFile: repo.unstaged[0],
+        isWide: true,
+        onAfterMutate: () => {},
+        tabId: "tab-1",
+      }),
+    );
+
+    expect(html).toContain("切换暂存状态对比");
+    expect(html).toContain("未暂存");
+    expect(html).toContain("已暂存");
+    expect(html).toContain("repo-a");
+  });
+
+  it("renders a staged/unstaged switcher in InlineGitDiffPreview for partially staged files", () => {
+    const repo = makeRepo();
+    const html = renderToStaticMarkup(
+      createElement(InlineGitDiffPreview, {
+        cwd: "/path/to/workspace",
+        repo,
+        file: repo.unstaged[0],
+        stagedFile: repo.staged[0],
+        unstagedFile: repo.unstaged[0],
+      }),
+    );
+
+    expect(html).toContain("切换暂存状态对比");
+    expect(html).toContain("未暂存");
+    expect(html).toContain("已暂存");
+  });
+
+  it("keeps rendered files visible with a retryable alert banner on transient snapshot refresh error, shows partial staging badge, and hides jump button for deleted files", () => {
+    const repo = makeRepo();
+    const snapshot: WorkspaceGitSnapshot = {
+      cwd: "/path/to/workspace",
+      repos: [repo],
+      totalChangedFiles: 2,
+      totalAdditions: 11,
+      totalDeletions: 16,
+      scannedAtMs: 1_700_000_000_000,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FlatReviewFilesView, {
+        cwd: "/path/to/workspace",
+        snapshot,
+        refreshing: false,
+        snapshotError: "index.lock exists",
+        onRefresh: () => {},
+        onJumpToFile: () => {},
+        revealKey: null,
+        revealSeq: 0,
+        onSwitchToSession: () => {},
+        sessionFileCount: 0,
+      }),
+    );
+
+    // Loaded files remain visible rather than being wiped by the transient refresh error.
+    expect(html).toContain("index.ts");
+    expect(html).toContain("deleted.ts");
+    expect(html).toContain("index.lock exists");
+    expect(html).toContain("重试");
+    expect(html).toContain("部分暂存");
+    // Jump-to-source button is available for modified index.ts, but omitted for deleted.ts.
+    expect(html).toContain('aria-label="跳转到 index.ts"');
+    expect(html).not.toContain('aria-label="跳转到 deleted.ts"');
+  });
+
+  it("guards GitDiffViewer discard Escape against IME, defaultPrevented, inert/hidden roots, editable targets, and foreground overlays", () => {
+    const makeRoot = (opts?: {
+      inert?: boolean;
+      rectCount?: number;
+      overlays?: Array<{ closest?: (selector: string) => unknown }>;
+      activeElement?: unknown;
+    }) => ({
+      closest: (selector: string) => (selector === "[inert]" && opts?.inert ? {} : null),
+      getClientRects: () => ({ length: opts?.rectCount ?? 1 }),
+      ownerDocument: {
+        querySelectorAll: (selector: string) => {
+          expect(selector).toContain('[role="dialog"]');
+          expect(selector).toContain("dialog[open]");
+          expect(selector).toContain('[role="menu"]');
+          expect(selector).toContain('[role="listbox"]');
+          expect(selector).toContain(".git-menu");
+          expect(selector).toContain("[data-sidebar-menu]");
+          expect(selector).toContain(".mention-deck__menu");
+          return opts?.overlays ?? [];
+        },
+        activeElement: opts?.activeElement ?? null,
+      },
+    });
+
+    const activeOverlay = { closest: () => null };
+    const inertOverlay = { closest: (selector: string) => (selector === "[inert]" ? {} : null) };
+
+    expect(shouldConsumeDiscardEscape({ key: "Escape" }, makeRoot())).toBe(true);
+    expect(shouldConsumeDiscardEscape({ key: "Enter" }, makeRoot())).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape", isComposing: true }, makeRoot())).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape", keyCode: 229 }, makeRoot())).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape", defaultPrevented: true }, makeRoot())).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape" }, null)).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape" }, makeRoot({ inert: true }))).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape" }, makeRoot({ rectCount: 0 }))).toBe(false);
+    expect(shouldConsumeDiscardEscape({ key: "Escape" }, makeRoot({ overlays: [activeOverlay] }))).toBe(false);
+    // Overlays inside an [inert] subtree must not block Escape on the active diff viewer.
+    expect(shouldConsumeDiscardEscape({ key: "Escape" }, makeRoot({ overlays: [inertOverlay] }))).toBe(true);
+    expect(
+      shouldConsumeDiscardEscape(
+        { key: "Escape" },
+        makeRoot({ overlays: [inertOverlay, activeOverlay] }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldConsumeDiscardEscape({ key: "Escape", target: { tagName: "INPUT" } }, makeRoot()),
+    ).toBe(false);
+    expect(
+      shouldConsumeDiscardEscape({ key: "Escape" }, makeRoot({ activeElement: { isContentEditable: true } })),
+    ).toBe(false);
+  });
+
+  it("isolates read progress between unstaged and staged sides of partially staged files without false stale_updated", () => {
+    const store = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    });
+    useReviewStore.getState().resetForTest();
+    try {
+      const wsPath = "repo-a/src/index.ts";
+      expect(reviewReadProgressKey(wsPath, false, true)).toBe(wsPath);
+      expect(reviewReadProgressKey(wsPath, false, false)).toBe(wsPath);
+
+      const unstagedKey = reviewReadProgressKey(wsPath, true, false);
+      const stagedKey = reviewReadProgressKey(wsPath, true, true);
+      expect(unstagedKey).toBe(wsPath);
+      expect(stagedKey).toBe(`${wsPath}::staged`);
+
+      useReviewStore.getState().markFileRead({
+        sessionKey: "s-partial",
+        workspaceRelPath: unstagedKey,
+        read: true,
+        worktreeHash: null,
+        diffFingerprint: "fp-unstaged-v1",
+        hunkFingerprints: ["h-u1"],
+      });
+
+      const afterUnstagedRead = useReviewStore.getState().readProgressBySession["s-partial"];
+      expect(
+        getFileReadStatus(afterUnstagedRead?.[stagedKey], {
+          worktreeHash: null,
+          diffFingerprint: "fp-staged-v1",
+          hunkFingerprints: ["h-s1"],
+        }),
+      ).toBe("unread");
+
+      useReviewStore.getState().markFileRead({
+        sessionKey: "s-partial",
+        workspaceRelPath: stagedKey,
+        read: true,
+        worktreeHash: null,
+        diffFingerprint: "fp-staged-v1",
+        hunkFingerprints: ["h-s1"],
+      });
+
+      const afterBothRead = useReviewStore.getState().readProgressBySession["s-partial"];
+      expect(
+        getFileReadStatus(afterBothRead?.[unstagedKey], {
+          worktreeHash: null,
+          diffFingerprint: "fp-unstaged-v1",
+          hunkFingerprints: ["h-u1"],
+        }),
+      ).toBe("read");
+      expect(
+        getFileReadStatus(afterBothRead?.[stagedKey], {
+          worktreeHash: null,
+          diffFingerprint: "fp-staged-v1",
+          hunkFingerprints: ["h-s1"],
+        }),
+      ).toBe("read");
+      // Editing unstaged content invalidates only the unstaged side.
+      expect(
+        getFileReadStatus(afterBothRead?.[unstagedKey], {
+          worktreeHash: null,
+          diffFingerprint: "fp-unstaged-v2",
+          hunkFingerprints: ["h-u2"],
+        }),
+      ).toBe("stale_updated");
+      expect(
+        getFileReadStatus(afterBothRead?.[stagedKey], {
+          worktreeHash: null,
+          diffFingerprint: "fp-staged-v1",
+          hunkFingerprints: ["h-s1"],
+        }),
+      ).toBe("read");
+
+      const summary = summarizeReadProgress(
+        [{ workspaceRelPath: wsPath, worktreeHash: null, diffFingerprint: "fp-unstaged-v1" }],
+        afterBothRead,
+      );
+      expect(summary.readCount).toBe(1);
+      expect(summary.updatedCount).toBe(0);
+    } finally {
+      useReviewStore.getState().resetForTest();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("omits empty flex-1 directory spacer for multi-repo root files in GitDiffViewer", () => {
+    expect(resolveGitDiffDisplayDirMeta({ relPath: "repo-a", name: "repo-a" }, "")).toBe("");
+    expect(resolveGitDiffDisplayDirMeta({ relPath: "repo-a", name: "repo-a" }, "src")).toBe("src");
+    expect(resolveGitDiffDisplayDirMeta({ relPath: ".", name: "helm" }, "")).toBe("helm");
+    expect(resolveGitDiffDisplayDirMeta({ relPath: ".", name: "helm" }, "src")).toBe("helm · src");
+
+    const rootFile = makeChange({
+      path: "README.md",
+      workspaceRelPath: "repo-a/README.md",
+    });
+    const repo = makeRepo({ staged: [], unstaged: [rootFile], totalChanged: 1 });
+    const html = renderToStaticMarkup(
+      createElement(GitDiffViewer, {
+        cwd: "/path/to/workspace",
+        repo,
+        file: rootFile,
+        isWide: true,
+        onAfterMutate: () => {},
+        tabId: "tab-1",
+      }),
+    );
+
+    expect(html).toContain("README.md");
+    expect(html).toContain("repo-a");
+    expect(html).not.toContain('title="repo-a/README.md" class="hidden min-w-0 flex-1');
+  });
+});

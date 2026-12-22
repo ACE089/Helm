@@ -88,9 +88,9 @@ export function GitModal({
       if (target.closest(".git-menu")) return;
       if (panel && !panel.contains(target)) {
         const first = panel.querySelector<HTMLElement>(
-          "input, textarea, button, [tabindex]",
-        );
-        first?.focus();
+          'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        ) ?? panel;
+        first.focus();
       }
     };
     document.addEventListener("keydown", onKey, true);

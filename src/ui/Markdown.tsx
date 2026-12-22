@@ -40,31 +40,8 @@ import {
   type HastNodeLike,
 } from "./table-markdown";
 
-async function writeClipboardText(text: string): Promise<boolean> {
-  try {
-    if (navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch {
-    // Fall through to execCommand fallback if Clipboard API rejects.
-  }
-  try {
-    const textarea = document.createElement("textarea");
-    textarea.value = text;
-    textarea.setAttribute("readonly", "");
-    textarea.style.position = "fixed";
-    textarea.style.opacity = "0";
-    textarea.style.pointerEvents = "none";
-    document.body.appendChild(textarea);
-    textarea.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(textarea);
-    return ok;
-  } catch {
-    return false;
-  }
-}
+import { writeClipboardText } from "./clipboard";
+export { writeClipboardText };
 
 function IconMoreVertical({ size = 14, className }: { size?: number; className?: string }) {
   return (
@@ -217,6 +194,12 @@ function markdownUrlTransform(url: string): string {
   return defaultUrlTransform(url);
 }
 
+export function hasNonCollapsedSelection(): boolean {
+  if (typeof window === "undefined") return false;
+  const sel = window.getSelection?.();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+}
+
 export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
   useUiLanguage();
   const [copied, setCopied] = useState(false);
@@ -229,22 +212,32 @@ export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
     };
   }, []);
 
+  const handleCopy = async () => {
+    const ok = await writeClipboardText(text);
+    if (ok) {
+      setCopied(true);
+      if (timerRef.current) clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1200);
+    } else {
+      useApp.getState().showToast(msg("复制失败"), "error");
+    }
+  };
+
   return (
     <InsidePreContext.Provider value={true}>
-      <div className="group/code relative my-3 rounded-[10px] border border-line bg-code-block">
+      <div className="group/code relative my-3 min-w-0 max-w-full overflow-hidden rounded-[10px] border border-line bg-code-block">
         <button
           type="button"
-          onClick={() => {
-            void writeClipboardText(text);
-            setCopied(true);
-            if (timerRef.current) clearTimeout(timerRef.current);
-            timerRef.current = setTimeout(() => setCopied(false), 1200);
-          }}
-          className="absolute right-2 top-2 rounded-md px-2 py-0.5 text-ui-xs text-muted opacity-0 transition-opacity group-hover/code:opacity-100 focus-visible:opacity-100 hover:bg-hover hover:text-ink"
+          onClick={() => void handleCopy()}
+          className={`absolute right-2 top-2 z-10 rounded-md bg-code-block/90 px-2 py-0.5 text-ui-xs backdrop-blur-[2px] transition-opacity hover:bg-hover hover:text-ink focus-visible:opacity-100 ${
+            copied
+              ? "text-ok opacity-100"
+              : "text-muted opacity-0 group-hover/code:opacity-100"
+          }`}
         >
           {copied ? msg("已复制") : msg("复制")}
         </button>
-        <pre className="overflow-x-auto p-3 font-mono text-code leading-[1.6]" {...props} />
+        <pre className="!my-0 overflow-x-auto p-3 font-mono text-code leading-[1.6]" {...props} />
       </div>
     </InsidePreContext.Provider>
   );
@@ -253,6 +246,7 @@ export function CodeBlock(props: ComponentPropsWithoutRef<"pre">) {
 const EXPANDED_MAX_WIDTH_PX = 1280;
 const EXPANDED_SIDE_GUTTER_PX = 24;
 const TABLE_MENU_WIDTH_PX = 176;
+const TABLE_MENU_ESTIMATED_HEIGHT_PX = 88;
 
 function findScrollContainer(el: HTMLElement | null): HTMLElement | null {
   let curr = el?.parentElement ?? null;
@@ -282,6 +276,7 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
   const [expanded, setExpanded] = useState(false);
   const [expandedLayout, setExpandedLayout] = useState<ExpandedLayout | null>(null);
   const [menuAlign, setMenuAlign] = useState<"right" | "left">("right");
+  const [menuPlacement, setMenuPlacement] = useState<"bottom" | "top">("bottom");
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
@@ -349,6 +344,10 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
       const maxAvailable = Math.min(parentWidth + spaceLeft + spaceRight, EXPANDED_MAX_WIDTH_PX);
       const targetWidth = Math.max(parentWidth, Math.floor(maxAvailable));
       const extra = Math.max(0, targetWidth - parentWidth);
+      if (extra <= 4) {
+        setExpandedLayout(null);
+        return;
+      }
       const shiftLeft = Math.min(spaceLeft, Math.max(extra / 2, extra - spaceRight));
 
       setExpandedLayout({
@@ -375,11 +374,22 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
   }, [expanded]);
 
   const handleToggleMenu = () => {
-    if (!open && wrapRef.current) {
+    if (!open && wrapRef.current && triggerRef.current) {
       const wrapRect = wrapRef.current.getBoundingClientRect();
+      const triggerRect = triggerRef.current.getBoundingClientRect();
       const scrollContainer = findScrollContainer(wrapRef.current);
-      const leftBound = scrollContainer ? scrollContainer.getBoundingClientRect().left + 8 : 8;
+      const containerRect = scrollContainer?.getBoundingClientRect();
+      const leftBound = containerRect ? containerRect.left + 8 : 8;
       setMenuAlign(wrapRect.right - TABLE_MENU_WIDTH_PX < leftBound ? "left" : "right");
+      const bottomBound = containerRect
+        ? Math.min(window.innerHeight - 8, containerRect.bottom)
+        : window.innerHeight - 8;
+      const spaceBelow = bottomBound - triggerRect.bottom;
+      const topBound = containerRect ? Math.max(8, containerRect.top) : 8;
+      const spaceAbove = triggerRect.top - topBound;
+      setMenuPlacement(
+        spaceBelow < TABLE_MENU_ESTIMATED_HEIGHT_PX && spaceAbove > spaceBelow ? "top" : "bottom",
+      );
     }
     setOpen((prev) => !prev);
   };
@@ -451,12 +461,12 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
           aria-expanded={open}
           title={copied ? msg("已复制") : msg("表格操作")}
           onClick={handleToggleMenu}
-          className={`flex h-[26px] w-[26px] items-center justify-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong ${
+          className={`flex h-[26px] w-[26px] items-center justify-center rounded-full backdrop-blur-[2px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong ${
             open
               ? "bg-active text-ink"
               : copied
-                ? "text-ok"
-                : "text-muted hover:bg-hover hover:text-ink"
+                ? "bg-surface/90 text-ok"
+                : "bg-surface/85 text-muted hover:bg-hover hover:text-ink"
           }`}
         >
           {copied ? <IconCheck size={14} className="text-ok" /> : <IconMoreVertical size={14} />}
@@ -466,9 +476,9 @@ export function TableBlock({ node, children, ...tableProps }: TableBlockProps) {
           <div
             role="menu"
             aria-label={msg("表格操作")}
-            className={`popover-panel absolute top-full mt-1.5 z-30 min-w-[172px] p-1 ${
-              menuAlign === "right" ? "right-0" : "left-0"
-            }`}
+            className={`popover-panel absolute z-30 min-w-[172px] p-1 ${
+              menuPlacement === "top" ? "bottom-full mb-1.5" : "top-full mt-1.5"
+            } ${menuAlign === "right" ? "right-0" : "left-0"}`}
           >
             <button
               type="button"
@@ -888,6 +898,7 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
           className="chat-file-link"
           onClick={(event) => {
             event.preventDefault();
+            if (hasNonCollapsedSelection()) return;
             void openFileRef(fileRef, event.currentTarget);
           }}
         >
@@ -905,6 +916,7 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
       href={href}
       onClick={(event) => {
         event.preventDefault();
+        if (hasNonCollapsedSelection()) return;
         if (href) openLink(href);
       }}
     >
@@ -941,6 +953,7 @@ function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRe
           title={msg("点击在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })}
           onClick={(event) => {
             event.preventDefault();
+            if (hasNonCollapsedSelection()) return;
             event.stopPropagation();
             void openFileRef(fileRef, event.currentTarget);
           }}
@@ -980,12 +993,15 @@ const TEXT_ONLY_COMPONENTS: Components = {
   img: ({ alt }) => alt || null,
 };
 
+const REMARK_PLUGINS = [remarkGfm, remarkFilePaths];
+const REHYPE_PLUGINS = [rehypeHighlight];
+
 export const Markdown = memo(function Markdown({ text, hideImages }: { text: string; hideImages?: boolean }) {
   return (
     <div className="prose-chat min-w-0 select-text text-ink">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkFilePaths]}
-        rehypePlugins={[rehypeHighlight]}
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={REHYPE_PLUGINS}
         urlTransform={markdownUrlTransform}
         components={hideImages ? TEXT_ONLY_COMPONENTS : MARKDOWN_COMPONENTS}
       >

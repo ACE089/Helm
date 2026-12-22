@@ -239,4 +239,28 @@ describe("FlatReviewFilesView helpers and ChatChangesCard", () => {
       });
     }
   });
+
+  it("disambiguates multi-repo same-name files by longest suffix match and rejects ambiguous bare paths", () => {
+    const candidates = [
+      { key: "repo-a::src/index.ts", paths: ["repo-a/src/index.ts", "src/index.ts"] },
+      { key: "repo-b::src/index.ts", paths: ["repo-b/src/index.ts", "src/index.ts"] },
+    ];
+
+    expect(matchReviewFilePath("/path/to/workspace/repo-b/src/index.ts", candidates)).toBe(
+      "repo-b::src/index.ts",
+    );
+    expect(matchReviewFilePath("repo-a/src/index.ts", candidates)).toBe("repo-a::src/index.ts");
+    expect(matchReviewFilePath("repo-b/src/index.ts", candidates)).toBe("repo-b::src/index.ts");
+    // Ambiguous bare repo-relative path across two repos must not silently jump to the wrong repo.
+    expect(matchReviewFilePath("src/index.ts", candidates)).toBeNull();
+    expect(matchReviewFilePath("index.ts", candidates)).toBeNull();
+  });
+
+  it("preserves both stagedFile and unstagedFile for partially staged files in flattenSnapshotFiles", () => {
+    const entries = flattenSnapshotFiles(makeSnapshot());
+    expect(entries[0].stagedFile).toMatchObject({ path: "src/styles.css", staged: true, additions: 100 });
+    expect(entries[0].unstagedFile).toMatchObject({ path: "src/styles.css", staged: false, additions: 87 });
+    expect(entries[1].stagedFile).toBeNull();
+    expect(entries[1].unstagedFile).toMatchObject({ path: "src/ui/syntax-highlight.ts", staged: false });
+  });
 });

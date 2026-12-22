@@ -15,10 +15,13 @@ export function expandAndFocusSessionSearch(): void {
     const input = document.querySelector<HTMLInputElement>("[data-session-search]");
     if (input) {
       input.focus();
+      input.select();
       return;
     }
     requestAnimationFrame(() => {
-      document.querySelector<HTMLInputElement>("[data-session-search]")?.focus();
+      const retry = document.querySelector<HTMLInputElement>("[data-session-search]");
+      retry?.focus();
+      retry?.select();
     });
   });
 }

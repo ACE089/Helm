@@ -6,6 +6,8 @@ import type { PluginId } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import {
   filterUsageRows,
+  isSameLocalDay,
+  localDayStart,
   overlayPluginUsage,
   rangeStart,
   selectUsage,
@@ -41,7 +43,7 @@ import {
   IconX,
 } from "./Icons";
 import { UsageAgents } from "./UsageAgents";
-import { formatShortCount, formatTokens, UsageChart, type UsageFocus } from "./UsageChart";
+import { barLabel, formatShortCount, formatTokens, UsageChart, type UsageFocus } from "./UsageChart";
 import { UsageHeatmap } from "./UsageHeatmap";
 import "./usage.css";
 
@@ -56,6 +58,7 @@ function renderRich(text: string, slots: Record<string, ReactNode>): ReactNode[]
 
 function usageRanges(): { value: UsageRange; label: string; title: string }[] {
   return [
+    { value: 1, label: msg("今日"), title: msg("今日") },
     { value: 7, label: msg("7 天"), title: msg("近 7 天") },
     { value: 30, label: msg("30 天"), title: msg("近 30 天") },
     { value: 90, label: msg("90 天"), title: msg("近 90 天") },
@@ -126,6 +129,7 @@ export function UsageDashboard() {
   const stored = useUsage((s) => s.rows);
   const storageError = useUsage((s) => s.storageError);
   const [range, setRange] = useState<UsageRange>(90);
+  const [selectedDay, setSelectedDay] = useState<number | null>(null);
   const [unit, setUnit] = useState<UsageUnit>("day");
   const [dimension, setDimension] = useState<UsageDimension>("model");
   const [filter, setFilter] = useState<UsageFilter>(null);
@@ -359,28 +363,48 @@ export function UsageDashboard() {
   }, [allRows, now]);
 
   const handleRangeChange = (next: UsageRange) => {
+    setSelectedDay(null);
     setRange(next);
     if (next === "all") setUnit(allSpanDays > 90 ? "week" : "day");
     else if (range === "all") setUnit("day");
   };
 
+  const handleSelectDay = useCallback(
+    (dayStartMs: number) => {
+      const picked = localDayStart(dayStartMs);
+      if (isSameLocalDay(picked, now)) {
+        setSelectedDay(null);
+        setRange(1);
+        return;
+      }
+      setSelectedDay((prev) => (prev !== null && isSameLocalDay(prev, picked) ? null : picked));
+    },
+    [now],
+  );
+
+  const todayStart = localDayStart(now);
+  const activeSingleDay = selectedDay !== null ? localDayStart(selectedDay) : range === 1 ? todayStart : null;
+  const isSingleDay = activeSingleDay !== null;
+  const effectiveUnit: UsageUnit = isSingleDay ? "hour" : unit;
+
   const filteredRows = useMemo(() => filterUsageRows(allRows, filter), [allRows, filter]);
   const fullSummary = useMemo(
-    () => summarizeUsage(allRows, now, range, unit),
-    [allRows, now, range, unit, pricingVersion, lang],
+    () => summarizeUsage(allRows, now, range, effectiveUnit, selectedDay),
+    [allRows, now, range, effectiveUnit, selectedDay, pricingVersion, lang],
   );
   const summary = useMemo(
-    () => (filter ? summarizeUsage(filteredRows, now, range, unit) : fullSummary),
-    [filter, filteredRows, fullSummary, now, range, unit, pricingVersion, lang],
+    () => (filter ? summarizeUsage(filteredRows, now, range, effectiveUnit, selectedDay) : fullSummary),
+    [filter, filteredRows, fullSummary, now, range, effectiveUnit, selectedDay, pricingVersion, lang],
   );
   const calendar = useMemo(() => usageCalendar(filteredRows, now), [filteredRows, now, pricingVersion]);
   const fullCalendarTotal = useMemo(
     () => usageCalendar(allRows, now).reduce((sum, d) => sum + d.tokens, 0),
     [allRows, now],
   );
-  const from = rangeStart(now, range);
+  const from = activeSingleDay ?? rangeStart(now, range);
+  const to = activeSingleDay ?? Infinity;
 
-  useEffect(() => setFocus(null), [range, unit, filter]);
+  useEffect(() => setFocus(null), [range, unit, filter, selectedDay]);
   const chartFocus = useCallback((f: UsageFocus | null) => setFocus(f && { ...f, origin: "chart" }), []);
   const calendarFocus = useCallback((f: UsageFocus | null) => setFocus(f && { ...f, origin: "calendar" }), []);
 
@@ -401,7 +425,12 @@ export function UsageDashboard() {
   const loading = source === "history" && load.status === "loading";
   const pluginNames = eligible.length > 0;
   const hasData = allRows.some((r) => r.tokens > 0) || fullCalendarTotal > 0 || fullSummary.total > 0;
-  const rangeMeta = ranges.find((r) => r.value === range) ?? ranges[2];
+  const rangeMeta = ranges.find((r) => r.value === range) ?? ranges[3];
+  const selectedDayLabel = useMemo(
+    () => (selectedDay !== null ? barLabel({ from: selectedDay, to: selectedDay }, true) : null),
+    [selectedDay, lang],
+  );
+  const periodTitle = selectedDay !== null ? barLabel({ from: selectedDay, to: selectedDay }, false) : rangeMeta.title;
 
   const status = loading
     ? msg("正在读取本机记录…")
@@ -418,8 +447,11 @@ export function UsageDashboard() {
               : "";
 
   const activeDaysDivisor = Math.max(1, summary.activeDays);
+  const activeHoursDivisor = Math.max(1, summary.activeHours);
   const avgDailyTokens = summary.total / activeDaysDivisor;
+  const avgHourlyTokens = summary.total / activeHoursDivisor;
   const avgDailyReqs = summary.requests / activeDaysDivisor;
+  const avgHourlyReqs = summary.requests / activeHoursDivisor;
   const avgTokensPerReq = summary.requests > 0 ? summary.total / summary.requests : 0;
   const avgCostPerReq = summary.requests > 0 && summary.costUsd > 0 ? summary.costUsd / summary.requests : 0;
 
@@ -445,6 +477,17 @@ export function UsageDashboard() {
           <i className="u-divider" aria-hidden="true" />
           <h1 className="u-title">{msg("用量")}</h1>
           {preview && !empty && <span className="u-badge">{msg("示例")}</span>}
+          {selectedDayLabel && (
+            <button
+              type="button"
+              className="u-filter-chip"
+              onClick={() => setSelectedDay(null)}
+              title={msg("点击返回时间范围")}
+            >
+              <span>{selectedDayLabel}</span>
+              <IconX size={12} />
+            </button>
+          )}
           {activeFilterLabel && (
             <button
               type="button"
@@ -474,7 +517,7 @@ export function UsageDashboard() {
                 <button
                   key={r.value}
                   type="button"
-                  aria-pressed={range === r.value}
+                  aria-pressed={selectedDay === null && range === r.value}
                   onClick={() => handleRangeChange(r.value)}
                 >
                   {r.label}
@@ -707,27 +750,37 @@ export function UsageDashboard() {
                 <article className="u-card u-kpi">
                   <div className="u-kpi-head">
                     <span>{msg("Token")}</span>
-                    <span>{rangeMeta.title}</span>
+                    <span>{periodTitle}</span>
                   </div>
                   <div className="u-kpi-main">
                     <strong className="u-kpi-val">{formatShortCount(summary.total)}</strong>
                     <KpiSpark values={summary.sparkTokens} />
                   </div>
                   <div className="u-kpi-foot">
-                    {renderRich(
-                      msg("日均 {avg} · 活跃 {days} 天", {
-                        avg: "\u0001avg\u0001",
-                        days: summary.activeDays,
-                      }),
-                      { avg: <b>{formatShortCount(avgDailyTokens)}</b> },
-                    )}
+                    {isSingleDay
+                      ? summary.total > 0
+                        ? renderRich(
+                            msg("时均 {avg} · 活跃 {hours} 小时", {
+                              avg: "\u0001avg\u0001",
+                              hours: summary.activeHours,
+                            }),
+                            { avg: <b>{formatShortCount(avgHourlyTokens)}</b> },
+                          )
+                        : msg("当日暂无记录")
+                      : renderRich(
+                          msg("日均 {avg} · 活跃 {days} 天", {
+                            avg: "\u0001avg\u0001",
+                            days: summary.activeDays,
+                          }),
+                          { avg: <b>{formatShortCount(avgDailyTokens)}</b> },
+                        )}
                   </div>
                 </article>
 
                 <article className="u-card u-kpi">
                   <div className="u-kpi-head">
                     <span>{msg("请求数")}</span>
-                    <span>{rangeMeta.title}</span>
+                    <span>{periodTitle}</span>
                   </div>
                   <div className="u-kpi-main">
                     <strong className="u-kpi-val">
@@ -737,14 +790,24 @@ export function UsageDashboard() {
                   </div>
                   <div className="u-kpi-foot">
                     {summary.requests > 0
-                      ? renderRich(
-                          msg("日均 {avg} 次 · {perReq}/次", {
-                            avg: "\u0001avg\u0001",
-                            perReq: formatShortCount(avgTokensPerReq),
-                          }),
-                          { avg: <b>{formatShortCount(avgDailyReqs)}</b> },
-                        )
-                      : msg("旧记录未含请求次数")}
+                      ? isSingleDay
+                        ? renderRich(
+                            msg("时均 {avg} 次 · {perReq}/次", {
+                              avg: "\u0001avg\u0001",
+                              perReq: formatShortCount(avgTokensPerReq),
+                            }),
+                            { avg: <b>{formatShortCount(avgHourlyReqs)}</b> },
+                          )
+                        : renderRich(
+                            msg("日均 {avg} 次 · {perReq}/次", {
+                              avg: "\u0001avg\u0001",
+                              perReq: formatShortCount(avgTokensPerReq),
+                            }),
+                            { avg: <b>{formatShortCount(avgDailyReqs)}</b> },
+                          )
+                      : isSingleDay && summary.total === 0
+                        ? msg("当日暂无记录")
+                        : msg("旧记录未含请求次数")}
                   </div>
                 </article>
 
@@ -840,28 +903,36 @@ export function UsageDashboard() {
                       <i className="u-key-bar" />
                       {msg("用量")}
                       <i className="u-key-line" />
-                      {unit === "day" ? msg("7 日均线") : msg("3 周均线")}
+                      {effectiveUnit === "hour"
+                        ? msg("3 小时均线")
+                        : effectiveUnit === "day"
+                          ? msg("7 日均线")
+                          : msg("3 周均线")}
                     </span>
                   </div>
-                  <div
-                    role="group"
-                    aria-label={msg("聚合粒度")}
-                    className="u-switch"
-                    style={{ ["--idx" as string]: unit === "day" ? 0 : 1 }}
-                  >
-                    <i aria-hidden="true" />
-                    {(["day", "week"] as const).map((u) => (
-                      <button key={u} aria-pressed={unit === u} onClick={() => setUnit(u)}>
-                        {u === "day" ? msg("每日") : msg("每周")}
-                      </button>
-                    ))}
-                  </div>
+                  {isSingleDay ? (
+                    <span className="u-count">{msg("按小时")}</span>
+                  ) : (
+                    <div
+                      role="group"
+                      aria-label={msg("聚合粒度")}
+                      className="u-switch"
+                      style={{ ["--idx" as string]: unit === "day" ? 0 : 1 }}
+                    >
+                      <i aria-hidden="true" />
+                      {(["day", "week"] as const).map((u) => (
+                        <button key={u} aria-pressed={unit === u} onClick={() => setUnit(u)}>
+                          {u === "day" ? msg("每日") : msg("每周")}
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 </div>
                 <UsageChart
                   bars={summary.bars}
                   mean={summary.mean}
-                  unit={unit}
-                  revealKey={`${range}-${unit}-${history ? "h" : "l"}-${filter?.dim ?? ""}-${filter?.value ?? ""}`}
+                  unit={effectiveUnit}
+                  revealKey={`${range}-${selectedDay ?? ""}-${effectiveUnit}-${history ? "h" : "l"}-${filter?.dim ?? ""}-${filter?.value ?? ""}`}
                   external={focus?.origin === "calendar" ? focus : null}
                   onFocus={chartFocus}
                 />
@@ -902,8 +973,11 @@ export function UsageDashboard() {
                 <UsageHeatmap
                   days={calendar}
                   rangeFrom={from}
+                  rangeTo={to}
+                  selectedDay={activeSingleDay}
                   external={focus?.origin === "chart" ? focus : null}
                   onFocus={calendarFocus}
+                  onSelectDay={handleSelectDay}
                 />
               </section>
 

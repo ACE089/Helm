@@ -2267,6 +2267,7 @@ export function createMockBridge(scenario: string): Bridge {
           },
         };
         state.phase = "idle";
+        emit(tabId, { kind: "token_speed", outputTokens: 1850, durationMs: 21970 });
         emit(tabId, { kind: "cli", value: enrichedResult });
         const nowSec = Math.floor(Date.now() / 1000);
         emit(tabId, {
@@ -3734,9 +3735,9 @@ export function createMockBridge(scenario: string): Bridge {
     gitFileAction: async (
       cwd: string,
       repoRelPath: string,
-      action: "stage" | "unstage" | "discard" | "stageAll" | "unstageAll",
+      action: "stage" | "unstage" | "discard" | "delete" | "stageAll" | "unstageAll",
       filePath?: string,
-      _untracked?: boolean,
+      untracked?: boolean,
     ): Promise<GitActionResult> => {
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
       const repo = repos.find((r) => r.relPath === repoRelPath);
@@ -3782,6 +3783,39 @@ export function createMockBridge(scenario: string): Bridge {
       if (action === "discard") {
         repo.entries.splice(idx, 1);
         return { ok: true, message: `已还原 ${filePath}` };
+      }
+      if (action === "delete") {
+        const matching = repo.entries.filter((e) => e.path === filePath);
+        const isUntrackedOnly =
+          untracked === true ||
+          matching.every((e) => e.status === "untracked" || (e.wasUntracked && !e.staged));
+        if (isUntrackedOnly) {
+          repo.entries = repo.entries.filter((e) => e.path !== filePath);
+          return { ok: true, message: `已删除 ${filePath}` };
+        }
+        const unstagedEntry = matching.find((e) => !e.staged);
+        if (unstagedEntry) {
+          if (unstagedEntry.status === "deleted") {
+            return { ok: false, message: `文件不存在: ${filePath}` };
+          }
+          unstagedEntry.status = "deleted";
+          unstagedEntry.additions = 0;
+          unstagedEntry.deletions = Math.max(1, unstagedEntry.deletions || unstagedEntry.additions || 1);
+          unstagedEntry.hunks = [];
+          unstagedEntry.rawSnippet = "";
+          return { ok: true, message: `已删除 ${filePath}` };
+        }
+        // Only a staged entry exists (e.g. staged added/modified): reflect working-tree deletion.
+        repo.entries.push({
+          ...entry,
+          staged: false,
+          status: "deleted",
+          additions: 0,
+          deletions: Math.max(1, entry.additions || entry.deletions || 1),
+          hunks: [],
+          rawSnippet: "",
+        });
+        return { ok: true, message: `已删除 ${filePath}` };
       }
       return { ok: false, message: `未知操作 ${action}` };
     },

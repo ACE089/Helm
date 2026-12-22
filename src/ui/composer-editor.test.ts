@@ -1,19 +1,27 @@
 import { describe, expect, it, vi } from "vitest";
+import composerSrc from "./Composer.tsx?raw";
 import {
   clearEditorContentsNative,
+  clearRangeNative,
+  deleteQuoteChipNative,
+  extractSelectedSegments,
   findAdjacentQuoteForDeletion,
   insertMentionAtRange,
   insertPlainTextAtRange,
+  insertSegmentsAtRange,
   isCaretOnVisualEdgeLine,
   isHistoryInputType,
   isQuoteChipNode,
   isUndoRedoShortcut,
   normalizePastedText,
+  parseClipboardDraftSegments,
   parseDomToSegments,
+  reconcilePastedSegments,
+  shouldHandlePlusMenuKey,
   stripOrphanMentions,
   type RectLike,
 } from "./composer-editor";
-import type { DraftSegment } from "../chat/composer-model";
+import type { AttachmentItem, DraftSegment } from "../chat/composer-model";
 
 interface FakeNode {
   nodeType: number;
@@ -60,6 +68,12 @@ class FakeText implements FakeNode {
     return idx >= 0 && idx + 1 < this.parentNode.childNodes.length
       ? this.parentNode.childNodes[idx + 1]
       : null;
+  }
+
+  get previousSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? this.parentNode.childNodes[idx - 1] : null;
   }
 
   contains(target: FakeNode | null): boolean {
@@ -124,6 +138,12 @@ class FakeElement implements FakeNode {
       : null;
   }
 
+  get previousSibling(): FakeNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx > 0 ? this.parentNode.childNodes[idx - 1] : null;
+  }
+
   contains(target: FakeNode | null): boolean {
     if (!target) return false;
     if (target === this) return true;
@@ -132,11 +152,15 @@ class FakeElement implements FakeNode {
 
   querySelectorAll(selector: string): FakeElement[] {
     const out: FakeElement[] = [];
-    const wantMention = selector === ".mention-chip";
+    const wantMention = selector.includes(".mention-chip");
+    const wantQuote = selector.includes(".quote-chip");
     const walk = (el: FakeElement) => {
       for (const child of el.childNodes) {
         if (child instanceof FakeElement) {
-          if (wantMention && child.classList.contains("mention-chip")) {
+          if (
+            (wantMention && child.classList.contains("mention-chip")) ||
+            (wantQuote && child.classList.contains("quote-chip"))
+          ) {
             out.push(child);
           }
           walk(child);
@@ -181,6 +205,20 @@ class FakeRange {
   setEnd(node: FakeNode, offset: number): void {
     this.endContainer = node;
     this.endOffset = offset;
+  }
+
+  setStartBefore(node: FakeNode): void {
+    if (node.parentNode) {
+      this.startContainer = node.parentNode;
+      this.startOffset = node.parentNode.childNodes.indexOf(node);
+    }
+  }
+
+  setEndAfter(node: FakeNode): void {
+    if (node.parentNode) {
+      this.endContainer = node.parentNode;
+      this.endOffset = node.parentNode.childNodes.indexOf(node) + 1;
+    }
   }
 
   selectNodeContents(node: FakeElement): void {
@@ -858,5 +896,396 @@ describe("isCaretOnVisualEdgeLine", () => {
         beforeQuote.win as unknown as Window,
       ),
     ).toBe("q1");
+  });
+
+  it("parses and reconciles pasted mixed-tag segments, degrading missing attachments to plain @label and deduplicating quote ids", () => {
+    const raw = JSON.stringify([
+      { type: "text", text: "看看 " },
+      { type: "mention", attachmentId: "a1", label: "App.tsx", path: "/repo/src/App.tsx", kind: "code" },
+      { type: "text", text: " 和 " },
+      { type: "mention", attachmentId: "stale-id", label: "other.ts", path: "/repo/src/other.ts", kind: "code" },
+      { type: "text", text: " 以及 " },
+      { type: "mention", attachmentId: "gone", label: "missing.ts", kind: "code" },
+      { type: "quote", id: "q1", text: "引用行1\r\n引用行2" },
+    ]);
+
+    const parsed = parseClipboardDraftSegments(raw);
+    expect(parsed).toHaveLength(7);
+    expect(parseClipboardDraftSegments("not json")).toBeNull();
+    expect(parseClipboardDraftSegments("[]")).toBeNull();
+
+    const attachments: AttachmentItem[] = [
+      { id: "a1", kind: "code", index: 1, name: "App.tsx", path: "/repo/src/App.tsx" },
+      { id: "a2", kind: "code", index: 2, name: "other.ts", path: "/repo/src/other.ts" },
+    ];
+    let counter = 0;
+    const reconciled = reconcilePastedSegments(
+      parsed!,
+      attachments,
+      new Set(["q1"]),
+      () => `q-new-${++counter}`,
+    );
+
+    expect(reconciled).toEqual([
+      { type: "text", text: "看看 " },
+      { type: "mention", attachmentId: "a1", label: "App.tsx", path: "/repo/src/App.tsx", kind: "code" },
+      { type: "text", text: " 和 " },
+      { type: "mention", attachmentId: "a2", label: "other.ts", path: "/repo/src/other.ts", kind: "code" },
+      { type: "text", text: " 以及 @missing.ts" },
+      { type: "quote", id: "q-new-1", text: "引用行1\n引用行2" },
+    ]);
+  });
+
+  it("inserts mixed-tag segments in a single native insertHTML step with undo coalescing breaks", () => {
+    const editor = new FakeElement("div");
+    const existing = new FakeText("prefix ");
+    editor.append(existing);
+    const range = new FakeRange(existing, 7);
+    const { doc, win } = makeSelectionEnv(range);
+
+    const mentionChip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "a1", label: "App.tsx", kind: "code" },
+    });
+    mentionChip.outerHTML = '<span class="mention-chip" data-attachment-id="a1">App.tsx</span>';
+
+    const quoteChip = new FakeElement("span", {
+      classes: ["quote-chip"],
+      dataset: { quoteId: "q1", quoteText: "line" },
+    });
+    quoteChip.outerHTML = '<span class="quote-chip" data-quote-id="q1" data-quote-text="line">line</span>';
+
+    doc.execCommand = vi.fn((command: string) => {
+      if (command === "insertHTML") {
+        editor.append(mentionChip, new FakeText(" "), quoteChip);
+        const sel = win.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(new FakeRange(editor, editor.childNodes.length));
+        return true;
+      }
+      return false;
+    });
+
+    const segments: DraftSegment[] = [
+      { type: "mention", attachmentId: "a1", label: "App.tsx", kind: "code" },
+      { type: "text", text: " " },
+      { type: "quote", id: "q1", text: "line" },
+    ];
+    const res = insertSegmentsAtRange(
+      editor as unknown as HTMLElement,
+      range as unknown as Range,
+      segments,
+      (seg) => (seg.type === "quote" ? quoteChip : mentionChip) as unknown as HTMLSpanElement,
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+
+    expect(res.usedNative).toBe(true);
+    expect(doc.execCommand).toHaveBeenCalledTimes(1);
+    expect(doc.execCommand).toHaveBeenCalledWith(
+      "insertHTML",
+      false,
+      `${mentionChip.outerHTML} ${quoteChip.outerHTML}`,
+    );
+  });
+
+  it("checks chip count increment when inserting a repeated mention for the same attachment", () => {
+    const editor = new FakeElement("div");
+    const existingChip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "a1", label: "app.ts", kind: "code" },
+    });
+    const textNode = new FakeText(" @app");
+    editor.append(existingChip, textNode);
+
+    const newChip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "a1", label: "app.ts", kind: "code" },
+    });
+    newChip.outerHTML = '<span class="mention-chip" data-attachment-id="a1">app.ts</span>';
+
+    const range = new FakeRange(textNode, 1, textNode, 5);
+    const { doc, win } = makeSelectionEnv(range);
+    // Simulate execCommand returning true without actually inserting the second chip
+    doc.execCommand = vi.fn(() => true);
+
+    const res = insertMentionAtRange(
+      editor as unknown as HTMLElement,
+      range as unknown as Range,
+      newChip as unknown as HTMLSpanElement,
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+
+    // Must fall back to Range insertion rather than falsely succeeding due to existingChip
+    expect(res.usedNative).toBe(false);
+    expect(editor.querySelectorAll(".mention-chip")).toHaveLength(2);
+  });
+
+  it("deletes a quote chip natively via execCommand(delete) while tidying boundary space and keeping caret in place", () => {
+    const editor = new FakeElement("div");
+    const quote = new FakeElement("span", {
+      classes: ["quote-chip"],
+      dataset: { quoteId: "q1", quoteText: "原文" },
+    });
+    const after = new FakeText(" 后续内容");
+    editor.append(quote, after);
+
+    const { doc, win, sel } = makeSelectionEnv(new FakeRange(after, 1));
+    doc.execCommand = vi.fn((cmd: string) => {
+      if (cmd !== "delete") return false;
+      const cur = sel.getRangeAt();
+      expect(cur.startContainer).toBe(editor);
+      expect(cur.startOffset).toBe(0);
+      expect(cur.endContainer).toBe(after);
+      expect(cur.endOffset).toBe(1);
+      // Perform deletion of quote + leading space
+      editor.childNodes.splice(0, 1);
+      after.textContent = after.textContent.slice(1);
+      return true;
+    });
+
+    const deleted = deleteQuoteChipNative(
+      editor as unknown as HTMLElement,
+      "q1",
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+    expect(deleted).toBe(true);
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "后续内容" },
+    ]);
+  });
+
+  it("clears a trigger range via native execCommand(delete) and falls back cleanly", () => {
+    const editor = new FakeElement("div");
+    const text = new FakeText("hello @local");
+    editor.append(text);
+    const range = new FakeRange(text, 6, text, 12);
+    const { doc, win } = makeSelectionEnv(range);
+
+    doc.execCommand = vi.fn((cmd: string) => {
+      if (cmd !== "delete") return false;
+      text.textContent = "hello ";
+      return true;
+    });
+    expect(
+      clearRangeNative(
+        editor as unknown as HTMLElement,
+        range as unknown as Range,
+        doc as unknown as Document,
+        win as unknown as Window,
+      ),
+    ).toBe(true);
+    expect(text.textContent).toBe("hello ");
+
+    // Fallback when execCommand returns false
+    const text2 = new FakeText("hi @foo");
+    editor.innerHTML = "";
+    editor.append(text2);
+    const range2 = new FakeRange(text2, 3, text2, 7);
+    doc.execCommand = vi.fn(() => false);
+    expect(
+      clearRangeNative(
+        editor as unknown as HTMLElement,
+        range2 as unknown as Range,
+        doc as unknown as Document,
+        win as unknown as Window,
+      ),
+    ).toBe(false);
+    expect(text2.textContent).toBe("hi ");
+  });
+
+  it("guards background plus-menu capture keydown handling against hidden, inert, modal, IME, and unrelated focus (H1)", () => {
+    const base = {
+      visible: true,
+      inInertSubtree: false,
+      hasModalDialog: false,
+      isIme: false,
+      view: "root" as const,
+      key: "Enter",
+      targetInsidePlus: true,
+      targetIsDocumentBody: false,
+    };
+
+    expect(shouldHandlePlusMenuKey(base)).toBe(true);
+    expect(shouldHandlePlusMenuKey({ ...base, key: "ArrowDown" })).toBe(true);
+    expect(shouldHandlePlusMenuKey({ ...base, key: "ArrowUp" })).toBe(true);
+    expect(shouldHandlePlusMenuKey({ ...base, key: "Escape" })).toBe(true);
+    expect(shouldHandlePlusMenuKey({ ...base, targetInsidePlus: false, targetIsDocumentBody: true })).toBe(true);
+
+    // Blocked when hidden, inside inert container, behind modal dialog, or during IME
+    expect(shouldHandlePlusMenuKey({ ...base, visible: false })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, visible: false, key: "Escape" })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, inInertSubtree: true })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, inInertSubtree: true, key: "Escape" })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, hasModalDialog: true })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, hasModalDialog: true, key: "Escape" })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, isIme: true })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, isIme: true, key: "Escape" })).toBe(false);
+
+    // Do not hijack Enter/Arrow keys on unrelated controls outside the plus menu
+    expect(
+      shouldHandlePlusMenuKey({ ...base, targetInsidePlus: false, targetIsDocumentBody: false }),
+    ).toBe(false);
+    expect(
+      shouldHandlePlusMenuKey({
+        ...base,
+        key: "ArrowDown",
+        targetInsidePlus: false,
+        targetIsDocumentBody: false,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHandlePlusMenuKey({
+        ...base,
+        key: "ArrowUp",
+        targetInsidePlus: false,
+        targetIsDocumentBody: false,
+      }),
+    ).toBe(false);
+
+    // Subviews handle Escape only at the document capture listener
+    expect(shouldHandlePlusMenuKey({ ...base, view: "context", key: "Enter" })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, view: "skills", key: "ArrowDown" })).toBe(false);
+    expect(shouldHandlePlusMenuKey({ ...base, view: "context", key: "Escape" })).toBe(true);
+
+    // Do not hijack Escape from external editable inputs (e.g. sidebar search after Cmd+K)
+    // or other visible menus/listboxes outside the plus popover
+    expect(
+      shouldHandlePlusMenuKey({
+        ...base,
+        key: "Escape",
+        targetInsidePlus: false,
+        targetIsExternalEditable: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHandlePlusMenuKey({
+        ...base,
+        key: "Escape",
+        targetInsidePlus: false,
+        hasOtherVisibleOverlay: true,
+      }),
+    ).toBe(false);
+    expect(
+      shouldHandlePlusMenuKey({
+        ...base,
+        view: "context",
+        key: "Escape",
+        targetInsidePlus: true,
+        targetIsExternalEditable: false,
+        hasOtherVisibleOverlay: false,
+      }),
+    ).toBe(true);
+  });
+
+  it("returns the chip-expanded range from extractSelectedSegments so onCut deletes the exact copied range (M5)", () => {
+    const editor = new FakeElement("div");
+    const mentionLabel = new FakeText("App.tsx");
+    const mentionChip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "a1", label: "App.tsx", path: "/repo/src/App.tsx", kind: "code" },
+    });
+    mentionChip.append(mentionLabel);
+    const middle = new FakeText(" 和 ");
+    const quoteText = new FakeText("引用内容");
+    const quoteChip = new FakeElement("span", {
+      classes: ["quote-chip"],
+      dataset: { quoteId: "q1", quoteText: "引用内容" },
+    });
+    quoteChip.append(quoteText);
+    editor.append(mentionChip, middle, quoteChip);
+
+    const makeCopyRange = (
+      startContainer: FakeNode,
+      startOffset: number,
+      endContainer: FakeNode,
+      endOffset: number,
+    ) => {
+      const r = new FakeRange(startContainer, startOffset, endContainer, endOffset) as FakeRange & {
+        collapsed: boolean;
+        cloneContents: () => FakeNode;
+        cloneRange: () => ReturnType<typeof makeCopyRange>;
+      };
+      Object.defineProperty(r, "collapsed", {
+        get: () => r.startContainer === r.endContainer && r.startOffset === r.endOffset,
+      });
+      r.cloneRange = () => makeCopyRange(r.startContainer, r.startOffset, r.endContainer, r.endOffset);
+      r.cloneContents = () => {
+        const frag = new FakeElement("div");
+        if (r.startContainer === editor && r.endContainer === editor) {
+          for (let i = r.startOffset; i < r.endOffset; i += 1) {
+            const child = editor.childNodes[i];
+            if (child) frag.childNodes.push(child);
+          }
+        }
+        return frag;
+      };
+      return r;
+    };
+
+    const makeHostDoc = () =>
+      ({
+        createElement: () => {
+          const el = new FakeElement("div") as FakeElement & {
+            appendChild: (node: FakeNode) => FakeNode;
+          };
+          el.appendChild = (node: FakeNode) => {
+            if (node instanceof FakeElement && node.nodeName === "DIV" && node.parentNode === null) {
+              el.append(...node.childNodes);
+            } else {
+              el.append(node);
+            }
+            return node;
+          };
+          return el;
+        },
+      }) as unknown as Document;
+
+    const collapsed = makeCopyRange(middle, 1, middle, 1);
+    expect(
+      extractSelectedSegments(
+        editor as unknown as HTMLElement,
+        collapsed as unknown as Range,
+        makeHostDoc(),
+      ),
+    ).toEqual({ segments: [], hasStructured: false, expandedRange: null });
+
+    const partialAcrossChips = makeCopyRange(mentionLabel, 2, quoteText, 2);
+    const extracted = extractSelectedSegments(
+      editor as unknown as HTMLElement,
+      partialAcrossChips as unknown as Range,
+      makeHostDoc(),
+    );
+
+    expect(extracted.hasStructured).toBe(true);
+    expect(extracted.segments).toEqual([
+      { type: "mention", attachmentId: "a1", label: "App.tsx", path: "/repo/src/App.tsx", kind: "code" },
+      { type: "text", text: " 和 " },
+      { type: "quote", id: "q1", text: "引用内容" },
+    ]);
+    const expanded = extracted.expandedRange as unknown as FakeRange;
+    expect(expanded.startContainer).toBe(editor);
+    expect(expanded.startOffset).toBe(0);
+    expect(expanded.endContainer).toBe(editor);
+    expect(expanded.endOffset).toBe(3);
+  });
+
+  it("wires file picker cancel focus recovery, soft-disabled launch feedback, and expanded onCut range in Composer (H1/M5/L4)", () => {
+    expect(composerSrc).toContain('input.addEventListener("cancel", onCancel);');
+    expect(composerSrc).toContain('input.removeEventListener("cancel", onCancel);');
+    expect(composerSrc).toContain("if (!canLaunch && hasAnyContent) {\n        if (lockReason) showToast(lockReason, \"warn\");");
+    expect(composerSrc).toContain("disabled={submitMode === \"disabled\" && !softDisabled}");
+    expect(composerSrc).toContain("aria-disabled={softDisabled ? true : undefined}");
+    expect(composerSrc).toContain("clearRangeNative(editor, expandedRange ?? range);");
+    expect(composerSrc).toContain("setPlusOpen(false);\n  }, [tab.id]);");
+    expect(composerSrc).toContain("if (!visible) setPlusOpen(false);");
+    expect(composerSrc).toContain("isPlusSearchImeEvent");
+    expect(composerSrc).toContain('document.addEventListener("focusin", onFocusIn, true);');
+    expect(composerSrc).toContain('document.removeEventListener("focusin", onFocusIn, true);');
+    expect(composerSrc).toContain("targetIsExternalEditable,");
+    expect(composerSrc).toContain("hasOtherVisibleOverlay,");
+    expect(composerSrc).toContain('[role="menu"], [role="listbox"], [data-sidebar-menu]');
   });
 });

@@ -47,6 +47,7 @@ struct Turn {
     turn_cache_write: u64,
     turn_output: u64,
     turn_requests: u64,
+    tps: crate::tps::CodexTpsTracker,
 }
 
 fn initialize() -> Value {
@@ -2200,6 +2201,9 @@ impl State {
             "item/agentMessage/delta" | "item/plan/delta" | "item/reasoning/summaryTextDelta" => {
                 let text = string(&p["delta"]);
                 if !text.is_empty() {
+                    if shared.router.is_none() {
+                        turn.tps.on_output_delta(std::time::Instant::now());
+                    }
                     turn.streamed.insert(string(&p["itemId"]).to_owned());
                     if method.contains("reasoning") {
                         chunk(shared, "agent_thought_chunk", text);
@@ -2214,6 +2218,13 @@ impl State {
             }
             "item/started" | "item/completed" => {
                 let item = &p["item"];
+                if shared.router.is_none() {
+                    turn.tps.on_item(
+                        string(&item["type"]),
+                        method == "item/completed",
+                        std::time::Instant::now(),
+                    );
+                }
                 let streamed = turn.streamed.remove(string(&item["id"]));
                 let async_question = if method == "item/completed" && !turn.cancelled {
                     if let (Some(questions), Some(turn_id)) =
@@ -2245,10 +2256,19 @@ impl State {
                 );
                 let total_tokens = u["total"]["totalTokens"].as_u64();
                 if total_tokens.is_none() || turn.last_total_tokens != total_tokens {
+                    let step_output = last["outputTokens"].as_u64().unwrap_or(0);
+                    if shared.router.is_none() {
+                        if let Some(sample) = turn.tps.on_token_usage(step_output, std::time::Instant::now()) {
+                            shared.emit(SessionEvent::TokenSpeed {
+                                output_tokens: sample.output_tokens,
+                                duration_ms: sample.duration_ms,
+                            });
+                        }
+                    }
                     turn.turn_input = turn.turn_input.saturating_add(last["inputTokens"].as_u64().unwrap_or(0));
                     turn.turn_cache_read = turn.turn_cache_read.saturating_add(last["cachedInputTokens"].as_u64().unwrap_or(0));
                     turn.turn_cache_write = turn.turn_cache_write.saturating_add(last["cacheWriteInputTokens"].as_u64().unwrap_or(0));
-                    turn.turn_output = turn.turn_output.saturating_add(last["outputTokens"].as_u64().unwrap_or(0));
+                    turn.turn_output = turn.turn_output.saturating_add(step_output);
                     turn.turn_requests = turn.turn_requests.saturating_add(1);
                     turn.last_total_tokens = total_tokens;
                     turn.usage = Some(json!({
@@ -2261,6 +2281,7 @@ impl State {
                 }
             }
             "turn/completed" => {
+                turn.tps.reset();
                 if let Some(router) = &shared.router { router.end_turn(); }
                 shared.in_flight.store(false, Ordering::SeqCst);
                 shared.permissions.lock().unwrap().clear();

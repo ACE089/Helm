@@ -21,8 +21,8 @@ export type UsageBucket = {
 };
 
 export type UsageHistory = { rows: UsageBucket[]; partial: boolean };
-export type UsageRange = 7 | 30 | 90 | "all";
-export type UsageUnit = "day" | "week";
+export type UsageRange = 1 | 7 | 30 | 90 | "all";
+export type UsageUnit = "hour" | "day" | "week";
 export type UsageDimension = "model" | "project" | "agent" | "type";
 export type UsageTypeKey = "cacheRead" | "input" | "output" | "cacheWrite";
 export type UsageFilter = { dim: UsageDimension; value: string } | null;
@@ -71,6 +71,7 @@ export type UsageSummary = {
   hasBreakdown: boolean;
   firstAt: number | null;
   activeDays: number;
+  activeHours: number;
   rangeDays: number;
   hours: number[];
   agents: UsageAgent[];
@@ -369,6 +370,21 @@ export function filterUsageRows(rows: UsageBucket[], filter: UsageFilter): Usage
 
 const startOfDay = (y: number, m: number, d: number) => new Date(y, m, d).getTime();
 
+export function localDayStart(ms: number): number {
+  const date = new Date(ms);
+  return startOfDay(date.getFullYear(), date.getMonth(), date.getDate());
+}
+
+export function isSameLocalDay(a: number, b: number): boolean {
+  const da = new Date(a);
+  const db = new Date(b);
+  return (
+    da.getFullYear() === db.getFullYear() &&
+    da.getMonth() === db.getMonth() &&
+    da.getDate() === db.getDate()
+  );
+}
+
 export function rangeStart(now: number, range: UsageRange): number {
   if (range === "all") return 0;
   const today = new Date(now);
@@ -440,15 +456,28 @@ export function summarizeUsage(
   now: number,
   range: UsageRange,
   unit: UsageUnit,
+  selectedDay?: number | null,
 ): UsageSummary {
   const today = new Date(now);
   const y = today.getFullYear();
   const m = today.getMonth();
   const d = today.getDate();
   const todayStart = startOfDay(y, m, d);
-  const end = startOfDay(y, m, d + 1);
+  const hasSelectedDay = typeof selectedDay === "number" && Number.isFinite(selectedDay);
+  let anchorY = y;
+  let anchorM = m;
+  let anchorD = d;
+  if (hasSelectedDay) {
+    const picked = new Date(selectedDay);
+    anchorY = picked.getFullYear();
+    anchorM = picked.getMonth();
+    anchorD = picked.getDate();
+  }
+  const end = startOfDay(anchorY, anchorM, anchorD + 1);
   let spanDays: number;
-  if (range === "all") {
+  if (hasSelectedDay) {
+    spanDays = 1;
+  } else if (range === "all") {
     const minAllowed = startOfDay(y - MAX_HISTORY_YEARS, m, d);
     let earliestAt = Infinity;
     for (const row of rows) {
@@ -471,7 +500,7 @@ export function summarizeUsage(
   const index = new Map<string, number>();
   const keyOf = (date: Date) => `${date.getFullYear()}-${date.getMonth()}-${date.getDate()}`;
   for (let i = 0; i < spanDays; i++) {
-    const day = new Date(y, m, d + 1 - spanDays + i);
+    const day = new Date(anchorY, anchorM, anchorD + 1 - spanDays + i);
     index.set(keyOf(day), days.length);
     days.push(day.getTime());
   }
@@ -480,6 +509,8 @@ export function summarizeUsage(
   const dailyRequests = new Array<number>(spanDays).fill(0);
   const dailyCost = new Array<number>(spanDays).fill(0);
   const hours = new Array<number>(24).fill(0);
+  const hourlyRequests = new Array<number>(24).fill(0);
+  const hourlyCost = new Array<number>(24).fill(0);
   const perAgent = new Map<
     HarnessId,
     { tokens: number; requests: number; costUsd: number; unpricedTokens: number; days: number[] }
@@ -513,10 +544,13 @@ export function summarizeUsage(
     const cr = row.cacheRead ?? 0;
     const cw = row.cacheWrite ?? 0;
 
+    const hour = at.getHours();
     dailyTokens[day] += row.tokens;
     dailyRequests[day] += req;
     dailyCost[day] += est.costUsd;
-    hours[at.getHours()] += row.tokens;
+    hours[hour] += row.tokens;
+    hourlyRequests[hour] += req;
+    hourlyCost[hour] += est.costUsd;
     total += row.tokens;
     requests += req;
     costUsd += est.costUsd;
@@ -580,7 +614,13 @@ export function summarizeUsage(
   }
 
   const bars: UsageBar[] = [];
-  if (unit === "day") {
+  if (unit === "hour") {
+    for (let h = 0; h < 24; h++) {
+      const from = new Date(anchorY, anchorM, anchorD, h).getTime();
+      const to = new Date(anchorY, anchorM, anchorD, h + 1).getTime() - 1;
+      bars.push({ from, to, tokens: hours[h], requests: hourlyRequests[h], costUsd: hourlyCost[h] });
+    }
+  } else if (unit === "day") {
     days.forEach((from, i) =>
       bars.push({ from, to: from, tokens: dailyTokens[i], requests: dailyRequests[i], costUsd: dailyCost[i] }),
     );
@@ -632,6 +672,7 @@ export function summarizeUsage(
     hasBreakdown: knownParts > 0,
     firstAt,
     activeDays: dailyTokens.filter((v) => v > 0).length,
+    activeHours: hours.filter((v) => v > 0).length,
     rangeDays: spanDays,
     hours,
     agents,
@@ -641,9 +682,9 @@ export function summarizeUsage(
       agent: finalizeBreakdown(byAgent, total),
       type: finalizeBreakdown(byType, typeTotal),
     },
-    sparkTokens: downsample(dailyTokens, 24),
-    sparkRequests: downsample(dailyRequests, 24),
-    sparkCost: downsample(dailyCost, 24),
+    sparkTokens: unit === "hour" || spanDays === 1 ? hours.slice() : downsample(dailyTokens, 24),
+    sparkRequests: unit === "hour" || spanDays === 1 ? hourlyRequests : downsample(dailyRequests, 24),
+    sparkCost: unit === "hour" || spanDays === 1 ? hourlyCost : downsample(dailyCost, 24),
   };
 }
 

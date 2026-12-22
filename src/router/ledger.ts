@@ -27,6 +27,13 @@ export type Job = Reference & {
   result?: string;
   endedAt?: number;
 };
+export type DispatchProposal = {
+  target: Reference;
+  message: string;
+  create: boolean;
+  model?: string;
+  effort?: string;
+};
 export type Exchange = {
   id: string;
   at: number;
@@ -37,7 +44,7 @@ export type Exchange = {
   finished?: boolean;
   refs: Reference[];
   incompleteHistory?: number;
-  proposal?: {target:Reference; message:string; model?:string; effort?:string; create:boolean};
+  proposals?: DispatchProposal[];
   jobs: Job[];
   summaryOf?: string;
   path?: string;
@@ -173,11 +180,19 @@ function openDatabase() {
   });
 }
 
+type StoredExchange = Exchange & { proposal?: DispatchProposal };
+
+function readExchange(row: StoredExchange): Exchange {
+  if (!row.proposal) return row;
+  const { proposal, ...entry } = row;
+  return { ...entry, proposals: entry.proposals ?? [proposal] };
+}
+
 // A pending confirmation only belongs to the topic it was created in.
-function staleProposal(row: Exchange): Exchange {
+function staleProposals(row: Exchange): Exchange {
   const { topic } = useRouter.getState().prefs;
-  if (!row.proposal || (topic && row.topic === topic)) return row;
-  const next = { ...row, proposal: undefined };
+  if (!row.proposals?.length || (topic && row.topic === topic)) return row;
+  const next = { ...row, proposals: undefined };
   save(next);
   return next;
 }
@@ -202,17 +217,17 @@ export async function loadLedger(tabs: Record<string,TabState>) {
     const rows = new Map<string, Exchange>();
     cursor = undefined;
     const exhausted = await scan(store.index("at_id"), undefined, "prev", c => {
-      rows.set(c.value.id, c.value);
+      rows.set(c.value.id, readExchange(c.value));
       cursor = c.key as [number, string];
       return rows.size < FIRST_PAGE;
     });
     // Unresolved jobs stay observable even when they are older than the first page.
     const pendingStore = database.transaction(STORE).objectStore(STORE);
-    await scan(pendingStore.index("pending"), IDBKeyRange.only(1), "next", c => { rows.set(c.value.id, c.value); });
+    await scan(pendingStore.index("pending"), IDBKeyRange.only(1), "next", c => { rows.set(c.value.id, readExchange(c.value)); });
     const pending = [...rows.values()].filter(unresolved);
     for (const row of pending) { settle(row, tabs); save(row); }
     const more = !exhausted && !!cursor;
-    useRouter.setState({ entries: [...rows.values()].map(staleProposal).sort(order), hasMore: more, pageStart: more ? cursor![1] : undefined });
+    useRouter.setState({ entries: [...rows.values()].map(staleProposals).sort(order), hasMore: more, pageStart: more ? cursor![1] : undefined });
   } catch { storageError(); }
   finally { useRouter.setState({ loaded:true }); }
 }
@@ -228,12 +243,12 @@ export function loadOlder(count = PAGE): Promise<number> {
       const store = database!.transaction(STORE).objectStore(STORE);
       const exhausted = await scan(store.index("at_id"), IDBKeyRange.upperBound(start, true), "prev", c => {
         cursor = c.key as [number, string];
-        if (!known.has(c.value.id)) rows.push(c.value);
+        if (!known.has(c.value.id)) rows.push(readExchange(c.value));
         return rows.length < count;
       });
       useRouter.setState(s => {
         const ids = new Set(s.entries.map(e => e.id));
-        const fresh = rows.filter(r => !ids.has(r.id)).map(staleProposal);
+        const fresh = rows.filter(r => !ids.has(r.id)).map(staleProposals);
         return { entries: [...fresh, ...s.entries].sort(order), hasMore: !exhausted, pageStart: exhausted ? undefined : cursor![1] };
       });
       return rows.length;
@@ -309,10 +324,10 @@ export function updateJob(operation:string | undefined | null, change:Partial<Jo
 type Matcher = (ref: Reference) => boolean;
 function scrub(row: Exchange, matches: Matcher, removed: Set<string>): Exchange | undefined {
   if (row.jobs.some(matches)) removed.add(row.id);
-  const staleProposal = row.proposal && matches(row.proposal.target);
-  if (!removed.has(row.id) && !row.refs.some(matches) && !staleProposal && !(row.summaryOf && removed.has(row.summaryOf))) return;
+  const proposals = row.proposals?.filter(proposal => !matches(proposal.target));
+  if (!removed.has(row.id) && !row.refs.some(matches) && proposals?.length === row.proposals?.length && !(row.summaryOf && removed.has(row.summaryOf))) return;
   return {
-    ...row, answer:"", refs:row.refs.filter(r=>!matches(r)), proposal:staleProposal?undefined:row.proposal,
+    ...row, answer:"", refs:row.refs.filter(r=>!matches(r)), proposals:proposals?.length ? proposals : undefined,
     jobs:row.jobs.map(j=> matches(j) ? {...j, message:"", result:undefined, title:"原会话已移除", status:"removed", endedAt:Date.now()} : j),
   };
 }
@@ -340,7 +355,7 @@ async function forgetArchived(matches: Matcher, removed: Set<string>, loaded: Se
   try {
     const store = database!.transaction(STORE, "readwrite").objectStore(STORE);
     await scan(store.index("at_id"), undefined, "next", c => {
-      const row = c.value as Exchange;
+      const row = readExchange(c.value);
       if (loaded.has(row.id)) return;
       const next = scrub(row, matches, removed);
       if (next) c.update({ ...next, pending: unresolved(next) ? 1 : undefined });
@@ -375,9 +390,9 @@ export function bindNativeSession(tab:TabState) {
   const bind=<T extends Reference>(ref:T):T=>matches(ref)?{...ref,nativeId:tab.chat.sessionId}:ref;
   if(prefs.bound && matches(prefs.bound)) configure({bound:bind(prefs.bound)});
   for(const row of entries) {
-    if(row.refs.some(matches)||row.jobs.some(matches)||matches(row.proposal?.target))
+    if(row.refs.some(matches)||row.jobs.some(matches)||row.proposals?.some(proposal => matches(proposal.target)))
       updateRequest(row.id,e=>({...e,refs:e.refs.map(bind),jobs:e.jobs.map(bind),
-        proposal:e.proposal ? {...e.proposal,target:bind(e.proposal.target)} : undefined}));
+        proposals:e.proposals?.map(proposal => ({...proposal,target:bind(proposal.target)}))}));
   }
 }
 

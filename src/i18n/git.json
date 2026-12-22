@@ -308,5 +308,7 @@
   "彻底回退": ["Hard reset","ハードリセット","강제 리셋"],
   "生成反向提交": ["Create revert commit","リバートコミットを作成","리버트 커밋 생성"],
   "执行中…": ["Running…","実行中…","실행 중…"],
-  "已刷新提交历史": ["Refreshed commit history","コミット履歴を更新しました","커밋 기록을 새로 고쳤습니다"]
+  "已刷新提交历史": ["Refreshed commit history","コミット履歴を更新しました","커밋 기록을 새로 고쳤습니다"],
+  "当前工作区有 AI 会话正在运行，再次点击「{branch}」确认切换": ["An AI session is running in this workspace. Click “{branch}” again to switch","このワークスペースでAIセッションが実行中です。「{branch}」をもう一度クリックして切り替えを確定","이 작업 공간에서 AI 세션이 실행 중입니다. 전환을 확정하려면 \"{branch}\"을(를) 다시 클릭하세요"],
+  "拉取失败：{error}": ["Pull failed: {error}","プルに失敗しました: {error}","풀 실패: {error}"]
 }

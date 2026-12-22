@@ -183,6 +183,27 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
           : [...state.stderrTail, trimmed];
       return { ...state, stderrTail };
     }
+    case "token_speed": {
+      const outputTokens = Number(event.outputTokens);
+      const durationMs = Number(event.durationMs);
+      if (!Number.isFinite(outputTokens) || outputTokens <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) {
+        return state;
+      }
+      const lastTps = (outputTokens * 1000) / durationMs;
+      if (!Number.isFinite(lastTps) || lastTps <= 0) return state;
+      const prev = state.tokenSpeed;
+      return {
+        ...state,
+        tokenSpeed: {
+          lastTps,
+          lastOutputTokens: outputTokens,
+          lastDurationMs: durationMs,
+          totalOutputTokens: (prev?.totalOutputTokens ?? 0) + outputTokens,
+          totalDurationMs: (prev?.totalDurationMs ?? 0) + durationMs,
+          samples: (prev?.samples ?? 0) + 1,
+        },
+      };
+    }
     case "exit": {
       if (state.status === "exited") return state;
       const detail =
@@ -296,6 +317,7 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
         interruptRequested: false,
         syntheticInterruptedTurnEndId: null,
         sessionId: event.sessionId,
+        tokenSpeed: undefined,
         ...(state.harness === "codex" && state.acp ? {
           acp: { ...state.acp, optionalQuestions: [] }, contextUsage: undefined,
         } : {}),

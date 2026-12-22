@@ -9,6 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { isImeComposing } from "./ime";
 import { canLaunchClaude, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
@@ -36,8 +37,10 @@ import { conflicts, merging } from "../git/merge";
 import { publishGitChangedCount } from "../git/changed-count";
 import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
 import { GitCommitHistoryDialog } from "./GitCommitHistoryDialog";
+import { GitModal } from "./GitControls";
 import { GitMergeDialog } from "./GitMergeDialog";
 import { GitPushDialog } from "./GitPushDialog";
+import { writeClipboardText } from "./clipboard";
 import { RecoveredMergeDrafts } from "./MergeEditor";
 import { MergePanel } from "./MergePanel";
 import { formatDisplayPath } from "../git/path-format";
@@ -111,6 +114,7 @@ import {
   IconSearch,
   IconSparkles,
   IconTrash,
+  IconUndo,
   IconX,
 } from "./Icons";
 import { SimpleDiffPre } from "./SimpleDiffPre";
@@ -122,6 +126,34 @@ import {
   syncWidthChange,
   type ReviewTarget as SelectedTarget,
 } from "./review-pane-sync";
+import {
+  buildContextMenuModel,
+  clampMenuPosition,
+  collectMarqueeHitKeys,
+  collectVisibleSelectableItems,
+  computeAutoScrollStep,
+  computeMarqueeSelection,
+  EMPTY_REVIEW_SELECTION,
+  hasExceededDragThreshold,
+  isMultiSelectModifier,
+  nextMenuItemIndex,
+  normalizeMarqueeRect,
+  pruneRowSelection,
+  removeRowSelectionKeys,
+  resolveContextMenuTargets,
+  REVIEW_ESCAPE_OVERLAY_SELECTOR,
+  selectRangeSelection,
+  shouldConsumeReviewEscape,
+  summarizeDeleteConfirmation,
+  summarizeDiscardConfirmation,
+  toggleRowSelection,
+  type NormalizedRect,
+  type ReviewContextMenuModel,
+  type ReviewSelectableItem,
+  type ReviewSelectionState,
+} from "./review-selection";
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 export interface ReviewPaneProps {
   tab: TabState;
@@ -144,10 +176,12 @@ const EMPTY_CHECKPOINTS: Checkpoint[] = [];
 /** Per-tab memory of the user's last manually chosen Review scope (顺位 7). */
 const tabLastScopeMemory = new Map<string, LiveReviewScope>();
 
-interface UnifiedRepoFile {
+export interface UnifiedRepoFile {
   path: string;
   file: RepoFileChange;
   hasStaged: boolean;
+  stagedFile?: RepoFileChange | null;
+  unstagedFile?: RepoFileChange | null;
   additions: number | null;
   deletions: number | null;
   loadDiff?: () => Promise<GitFileDiff | null>;
@@ -219,7 +253,7 @@ function sumNullableCounts(a: number | null, b: number | null): number | null {
   return (a ?? 0) + (b ?? 0);
 }
 
-function mergeRepoFiles(repo: RepoSummary): UnifiedRepoFile[] {
+export function mergeRepoFiles(repo: RepoSummary): UnifiedRepoFile[] {
   const byPath = new Map<string, UnifiedRepoFile>();
 
   for (const stagedFile of repo.staged) {
@@ -227,6 +261,8 @@ function mergeRepoFiles(repo: RepoSummary): UnifiedRepoFile[] {
       path: stagedFile.path,
       file: stagedFile,
       hasStaged: true,
+      stagedFile,
+      unstagedFile: null,
       additions: stagedFile.additions,
       deletions: stagedFile.deletions,
     });
@@ -242,6 +278,8 @@ function mergeRepoFiles(repo: RepoSummary): UnifiedRepoFile[] {
             ? { ...unstagedFile, status: "added" }
             : unstagedFile,
         hasStaged: true,
+        stagedFile: existing.stagedFile ?? existing.file,
+        unstagedFile,
         additions: sumNullableCounts(existing.additions, unstagedFile.additions),
         deletions: sumNullableCounts(existing.deletions, unstagedFile.deletions),
       });
@@ -250,6 +288,8 @@ function mergeRepoFiles(repo: RepoSummary): UnifiedRepoFile[] {
         path: unstagedFile.path,
         file: unstagedFile,
         hasStaged: false,
+        stagedFile: null,
+        unstagedFile,
         additions: unstagedFile.additions,
         deletions: unstagedFile.deletions,
       });
@@ -623,6 +663,7 @@ function CheckpointsPopover({
   const [previewError, setPreviewError] = useState<string | null>(null);
   const [onlyAiFiles, setOnlyAiFiles] = useState(false);
   const [restoring, setRestoring] = useState(false);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const panelRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -634,7 +675,9 @@ function CheckpointsPopover({
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         event.stopPropagation();
-        if (previewTarget) {
+        if (confirmDeleteId) {
+          setConfirmDeleteId(null);
+        } else if (previewTarget) {
           setPreviewTarget(null);
           setPreview(null);
           setPreviewError(null);
@@ -649,7 +692,7 @@ function CheckpointsPopover({
       document.removeEventListener("mousedown", onPointerDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [onClose, previewTarget]);
+  }, [onClose, previewTarget, confirmDeleteId]);
 
   const handleCreate = async () => {
     if (!cwd || creating) return;
@@ -951,26 +994,51 @@ function CheckpointsPopover({
                       </div>
 
                       <div className="flex shrink-0 items-center gap-0.5">
-                        {canDelete && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              useReviewStore.getState().deleteCheckpoint(sessionKey, cp.id)
-                            }
-                            title={msg("删除检查点")}
-                            aria-label={msg("删除 {label}", { label: displayCheckpointLabel(cp.label) })}
-                            className="flex h-6 w-6 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-active hover:text-danger group-hover/cp:opacity-100 focus-visible:opacity-100"
-                          >
-                            <IconTrash size={11.5} />
-                          </button>
+                        {canDelete && confirmDeleteId === cp.id ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                useReviewStore.getState().deleteCheckpoint(sessionKey, cp.id);
+                                setConfirmDeleteId(null);
+                              }}
+                              className="inline-flex h-6 items-center rounded-md bg-danger-soft px-2 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/20"
+                            >
+                              {msg("确认删除")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="inline-flex h-6 items-center rounded-md px-1.5 text-ui-xs text-muted transition-colors hover:bg-active hover:text-ink"
+                            >
+                              {msg("取消")}
+                            </button>
+                          </>
+                        ) : (
+                          <>
+                            {canDelete && (
+                              <button
+                                type="button"
+                                onClick={() => setConfirmDeleteId(cp.id)}
+                                title={msg("删除检查点")}
+                                aria-label={msg("删除 {label}", { label: displayCheckpointLabel(cp.label) })}
+                                className="flex h-6 w-6 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-active hover:text-danger group-hover/cp:opacity-100 focus-visible:opacity-100"
+                              >
+                                <IconTrash size={11.5} />
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmDeleteId(null);
+                                void handleOpenPreview(cp);
+                              }}
+                              className="inline-flex h-6 items-center rounded-md px-2 text-ui-sm font-medium text-muted transition-colors hover:bg-active hover:text-ink-strong"
+                            >
+                              {msg("恢复")}
+                            </button>
+                          </>
                         )}
-                        <button
-                          type="button"
-                          onClick={() => void handleOpenPreview(cp)}
-                          className="inline-flex h-6 items-center rounded-md px-2 text-ui-sm font-medium text-muted transition-colors hover:bg-active hover:text-ink-strong"
-                        >
-                          {msg("恢复")}
-                        </button>
                       </div>
                     </div>
                   );
@@ -984,18 +1052,474 @@ function CheckpointsPopover({
   );
 }
 
+function ReviewContextMenu({
+  anchorX,
+  anchorY,
+  model,
+  rootEl,
+  scrollEl,
+  triggerEl,
+  onClose,
+  onViewDiff,
+  onJumpToSource,
+  onCopyPaths,
+  onToggleCommit,
+  onRequestDiscard,
+  onRequestDelete,
+}: {
+  anchorX: number;
+  anchorY: number;
+  model: ReviewContextMenuModel;
+  rootEl: HTMLElement | null;
+  scrollEl: HTMLElement | null;
+  triggerEl: HTMLElement | null;
+  onClose: (restoreFocus?: boolean) => void;
+  onViewDiff: (item: ReviewSelectableItem) => void;
+  onJumpToSource: (item: ReviewSelectableItem) => void;
+  onCopyPaths: (items: ReviewSelectableItem[]) => void;
+  onToggleCommit: (items: ReviewSelectableItem[], check: boolean) => void;
+  onRequestDiscard: (items: ReviewSelectableItem[]) => void;
+  onRequestDelete: (items: ReviewSelectableItem[]) => void;
+}) {
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [pos, setPos] = useState<{ left: number; top: number; ready: boolean }>({
+    left: anchorX,
+    top: anchorY,
+    ready: false,
+  });
+
+  useLayoutEffect(() => {
+    const el = menuRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const clamped = clampMenuPosition(
+      anchorX,
+      anchorY,
+      rect.width,
+      rect.height,
+      window.innerWidth,
+      window.innerHeight,
+    );
+    setPos({ left: clamped.left, top: clamped.top, ready: true });
+    el.focus({ preventScroll: true });
+  }, [anchorX, anchorY, model.mode, model.targets.length]);
+
+  useEffect(() => {
+    const onPointerDown = (event: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        onClose(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!shouldConsumeReviewEscape(event, rootEl, { allowEditable: true })) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose(true);
+      triggerEl?.focus?.();
+    };
+    const onDismiss = () => onClose(false);
+
+    document.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", onDismiss);
+    window.addEventListener("resize", onDismiss);
+    scrollEl?.addEventListener("scroll", onDismiss, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("blur", onDismiss);
+      window.removeEventListener("resize", onDismiss);
+      scrollEl?.removeEventListener("scroll", onDismiss);
+    };
+  }, [onClose, rootEl, scrollEl, triggerEl]);
+
+  const itemClass =
+    "flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none";
+  const dangerItemClass =
+    "flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-danger transition-colors hover:bg-danger-soft focus-visible:bg-danger-soft focus-visible:outline-none";
+
+  const single = model.mode === "single" ? model.targets[0] : null;
+  const hasMiddleSection = model.commitTargets.length > 0 || model.discardTargets.length > 0;
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      role="menu"
+      tabIndex={-1}
+      aria-label={msg("文件操作菜单")}
+      style={{
+        left: pos.left,
+        top: pos.top,
+        opacity: pos.ready ? 1 : 0,
+      }}
+      onContextMenu={(event) => event.preventDefault()}
+      onKeyDown={(event) => {
+        if (isImeComposing(event)) return;
+        const buttons = [
+          ...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
+        ];
+        if (buttons.length === 0) return;
+        const currentIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+        const nextIndex = nextMenuItemIndex(currentIndex, buttons.length, event.key);
+        if (nextIndex === null) return;
+        event.preventDefault();
+        buttons[nextIndex]?.focus();
+      }}
+      className="popover-panel fixed z-50 flex min-w-[196px] max-w-[260px] flex-col gap-0.5 p-1 outline-none"
+    >
+      {single ? (
+        <>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onClose(false);
+              onViewDiff(single);
+            }}
+            className={itemClass}
+          >
+            <IconFileDiff size={13.5} className="text-muted" />
+            <span>{msg("查看 Diff")}</span>
+          </button>
+
+          {model.canJumpToSource && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose(false);
+                onJumpToSource(single);
+              }}
+              className={itemClass}
+            >
+              <IconJumpToSource size={13.5} className="text-muted" />
+              <span>{msg("跳转到源文件")}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onClose(false);
+              onCopyPaths([single]);
+            }}
+            className={itemClass}
+          >
+            <IconCopy size={13.5} className="text-muted" />
+            <span>{msg("复制路径")}</span>
+          </button>
+
+          {hasMiddleSection && <div role="separator" className="my-0.5 h-px bg-line" />}
+
+          {model.commitTargets.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose(false);
+                onToggleCommit(model.commitTargets, !model.allCommitChecked);
+              }}
+              className={itemClass}
+            >
+              <IconCheck size={13.5} className="text-muted" />
+              <span>{model.allCommitChecked ? msg("取消勾选提交") : msg("勾选提交")}</span>
+            </button>
+          )}
+
+          {model.discardTargets.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose(false);
+                onRequestDiscard(model.discardTargets);
+              }}
+              className={itemClass}
+            >
+              <IconUndo size={13.5} className="text-muted" />
+              <span>{msg("还原改动")}</span>
+            </button>
+          )}
+
+          {model.deleteTargets.length > 0 && (
+            <>
+              <div role="separator" className="my-0.5 h-px bg-line" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onClose(false);
+                  onRequestDelete(model.deleteTargets);
+                }}
+                className={dangerItemClass}
+              >
+                <IconTrash size={13.5} />
+                <span>{msg("删除文件")}</span>
+              </button>
+            </>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="px-2.5 py-1 text-ui-xs font-medium text-subtle">
+            {msg("已选 {count} 个文件", { count: model.targets.length })}
+          </div>
+
+          {model.commitTargets.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose(false);
+                onToggleCommit(model.commitTargets, !model.allCommitChecked);
+              }}
+              className={itemClass}
+            >
+              <IconCheck size={13.5} className="text-muted" />
+              <span>
+                {model.allCommitChecked
+                  ? msg("取消勾选提交 ({count})", { count: model.commitTargets.length })
+                  : msg("勾选提交 ({count})", { count: model.commitTargets.length })}
+              </span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              onClose(false);
+              onCopyPaths(model.targets);
+            }}
+            className={itemClass}
+          >
+            <IconCopy size={13.5} className="text-muted" />
+            <span>{msg("复制全部路径")}</span>
+          </button>
+
+          {model.discardTargets.length > 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                onClose(false);
+                onRequestDiscard(model.discardTargets);
+              }}
+              className={itemClass}
+            >
+              <IconUndo size={13.5} className="text-muted" />
+              <span>{msg("还原改动 ({count})", { count: model.discardTargets.length })}</span>
+            </button>
+          )}
+
+          {model.deleteTargets.length > 0 && (
+            <>
+              <div role="separator" className="my-0.5 h-px bg-line" />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  onClose(false);
+                  onRequestDelete(model.deleteTargets);
+                }}
+                className={dangerItemClass}
+              >
+                <IconTrash size={13.5} />
+                <span>{msg("删除 {count} 个文件", { count: model.deleteTargets.length })}</span>
+              </button>
+            </>
+          )}
+        </>
+      )}
+    </div>,
+    document.body,
+  );
+}
+
+function ReviewFileActionModal({
+  kind,
+  items,
+  isMultiRepoWorkspace,
+  busy,
+  onClose,
+  onConfirm,
+}: {
+  kind: "delete" | "discard";
+  items: ReviewSelectableItem[];
+  isMultiRepoWorkspace: boolean;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: () => void;
+}) {
+  const deleteSummary = useMemo(
+    () => (kind === "delete" ? summarizeDeleteConfirmation(items, isMultiRepoWorkspace) : null),
+    [kind, items, isMultiRepoWorkspace],
+  );
+  const discardSummary = useMemo(
+    () => (kind === "discard" ? summarizeDiscardConfirmation(items, isMultiRepoWorkspace) : null),
+    [kind, items, isMultiRepoWorkspace],
+  );
+
+  const title =
+    kind === "delete"
+      ? items.length === 1
+        ? msg("删除文件")
+        : msg("删除 {count} 个文件", { count: items.length })
+      : items.length === 1
+        ? msg("还原改动")
+        : msg("还原 {count} 个文件的改动", { count: items.length });
+
+  const description = useMemo(() => {
+    if (deleteSummary) {
+      if (deleteSummary.riskKind === "untracked_only") {
+        return deleteSummary.totalCount === 1
+          ? msg("该未跟踪文件将从磁盘永久删除，操作不可撤销。")
+          : msg("这些未跟踪文件将从磁盘永久删除，操作不可撤销。");
+      }
+      if (deleteSummary.riskKind === "tracked_only") {
+        return deleteSummary.totalCount === 1
+          ? msg("该已跟踪文件将从磁盘删除（在 Git 中变为已删除变更，可通过 Git 还原）。")
+          : msg("这些已跟踪文件将从磁盘删除（在 Git 中变为已删除变更，可通过 Git 还原）。");
+      }
+      return msg(
+        "其中 {untrackedCount} 个未跟踪文件永久删除后不可撤销；{trackedCount} 个已跟踪文件删除后可通过 Git 还原。",
+        {
+          untrackedCount: deleteSummary.untrackedCount,
+          trackedCount: deleteSummary.trackedCount,
+        },
+      );
+    }
+    if (discardSummary) {
+      if (discardSummary.partialStagedCount > 0) {
+        return msg("未暂存改动将被还原，已暂存部分将保留。");
+      }
+      return discardSummary.totalCount === 1
+        ? msg("该文件的未暂存改动将被还原，操作不可撤销。")
+        : msg("这些文件的未暂存改动将被还原，操作不可撤销。");
+    }
+    return "";
+  }, [deleteSummary, discardSummary]);
+
+  const groups = deleteSummary?.groups ?? discardSummary?.groups ?? [];
+  const showRepoGroups = deleteSummary?.showRepoGroups ?? discardSummary?.showRepoGroups ?? false;
+
+  const renderItemRow = (item: ReviewSelectableItem) => {
+    const fmt = formatDisplayPath(item.path);
+    const isUntracked = item.status === "untracked";
+    const isPartialStaged = item.hasStaged && item.hasUnstaged;
+    return (
+      <div
+        key={item.key}
+        title={item.workspaceRelPath}
+        className="flex items-center gap-2 rounded-md px-2 py-1"
+      >
+        <FileTypeBadge fileName={item.path} />
+        <span
+          className={`max-w-[55%] shrink-0 truncate text-ui-sm font-medium ${gitStatusFileNameClass(item.status)}`}
+        >
+          {fmt.fileName}
+        </span>
+        <span className="min-w-0 flex-1 truncate text-ui-xs text-subtle" title={fmt.fullDir}>
+          {fmt.compactDir}
+        </span>
+        {kind === "delete" ? (
+          <span
+            className={`shrink-0 rounded-[4px] px-1.5 py-px text-ui-xs font-medium ${
+              isUntracked ? "bg-warn-soft text-warn" : "bg-surface-2 text-muted"
+            }`}
+          >
+            {isUntracked ? msg("未跟踪") : msg("已跟踪")}
+          </span>
+        ) : isPartialStaged ? (
+          <span className="shrink-0 rounded-[4px] bg-blue-soft px-1.5 py-px text-ui-xs font-medium text-blue">
+            {msg("部分暂存")}
+          </span>
+        ) : null}
+      </div>
+    );
+  };
+
+  return (
+    <GitModal
+      title={title}
+      icon={
+        kind === "delete" ? (
+          <IconTrash size={15} className="shrink-0 text-danger" />
+        ) : (
+          <IconUndo size={15} className="shrink-0 text-warn" />
+        )
+      }
+      width={440}
+      busy={busy}
+      onClose={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            data-autofocus=""
+            disabled={busy}
+            onClick={onClose}
+            className="rounded-[9px] border border-line bg-surface-2 px-3.5 py-1.5 text-[13px] font-medium text-ink transition-colors hover:bg-hover disabled:opacity-50"
+          >
+            {msg("取消")}
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onConfirm}
+            className="inline-flex items-center gap-1.5 rounded-[9px] bg-danger px-3.5 py-1.5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60"
+          >
+            {busy && <span className="spinner !h-3 !w-3 !border-white !border-t-transparent" />}
+            <span>
+              {kind === "delete"
+                ? busy
+                  ? msg("删除中…")
+                  : msg("确认删除")
+                : busy
+                  ? msg("还原中…")
+                  : msg("确认还原")}
+            </span>
+          </button>
+        </>
+      }
+    >
+      <p className="text-[13px] leading-[1.6] text-muted">{description}</p>
+      <div className="max-h-56 overflow-y-auto rounded-[10px] border border-line bg-surface p-1.5">
+        {showRepoGroups ? (
+          <div className="flex flex-col gap-2">
+            {groups.map((group) => (
+              <div key={group.repoRelPath}>
+                <div className="mb-0.5 flex items-center justify-between gap-2 px-2 py-0.5 text-ui-xs font-medium text-muted">
+                  <span className="min-w-0 truncate">{group.repoName}</span>
+                  <span className="shrink-0 tabular-nums text-subtle">{group.items.length}</span>
+                </div>
+                <div className="flex flex-col gap-px">{group.items.map(renderItemRow)}</div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div className="flex flex-col gap-px">{items.map(renderItemRow)}</div>
+        )}
+      </div>
+    </GitModal>
+  );
+}
+
 function FileChangeRow({
   itemKey,
   item,
   isWide,
   focused,
+  rowSelected,
   diffOpen,
   expanded,
   checked,
   readStatus,
   latestTurn,
   readOnly,
-  onActivate,
+  onRowClick,
+  onRowContextMenu,
   onOpenDiff,
   onJumpToFile,
   onToggleCheck,
@@ -1006,14 +1530,17 @@ function FileChangeRow({
   item: UnifiedRepoFile;
   isWide: boolean;
   focused: boolean;
+  rowSelected: boolean;
   diffOpen: boolean;
   expanded: boolean;
   checked: boolean;
   readStatus: FileReadStatus;
   latestTurn?: TurnAttribution | null;
   readOnly?: boolean;
-  /** Single click: wide mode opens the side diff, narrow mode toggles the inline preview. */
-  onActivate: () => void;
+  /** Row click handler (plain click opens/toggles diff; Cmd/Shift updates multi-selection). */
+  onRowClick: (event: ReactMouseEvent) => void;
+  /** Custom Helm context menu trigger. */
+  onRowContextMenu: (event: ReactMouseEvent) => void;
   /** Open the full-pane diff (double click / Enter / 独立查看). */
   onOpenDiff: () => void;
   onJumpToFile: () => void;
@@ -1042,23 +1569,25 @@ function FileChangeRow({
 
   const handleCopyPath = async () => {
     const targetPath = file.workspaceRelPath || file.path;
-    try {
-      await navigator.clipboard.writeText(targetPath);
+    const copied = await writeClipboardText(targetPath);
+    if (copied) {
       setCopiedPath(true);
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
       copyTimerRef.current = setTimeout(() => setCopiedPath(false), 1400);
       useApp.getState().showToast(msg("已复制 {path}", { path: targetPath }), "info");
-    } catch {
+    } else {
       useApp.getState().showToast(msg("复制路径失败"), "error");
     }
   };
 
   const handleClick = (event: ReactMouseEvent) => {
-    // The second click of a double click is handled by `onDoubleClick`.
-    if (event.detail > 1) return;
-    onActivate();
+    // The second click of a plain double click is handled by `onDoubleClick`, while rapid
+    // Cmd/Ctrl or Shift clicks must still toggle/extend selection without dropping clicks.
+    if (event.detail > 1 && !isMultiSelectModifier(event, IS_MAC) && !event.shiftKey) return;
+    onRowClick(event);
   };
-  const handleDoubleClick = () => {
+  const handleDoubleClick = (event: ReactMouseEvent) => {
+    if (isMultiSelectModifier(event, IS_MAC) || event.shiftKey) return;
     if (!isWide) onOpenDiff();
   };
 
@@ -1070,22 +1599,28 @@ function FileChangeRow({
       <div
         data-review-row-container=""
         data-test-file={isTestFile ? "true" : undefined}
+        data-row-selected={rowSelected ? "true" : undefined}
         data-active={diffOpen && !expanded ? "true" : undefined}
         data-focused={focused && !diffOpen && !expanded ? "true" : undefined}
         onClick={handleClick}
         onDoubleClick={handleDoubleClick}
+        onContextMenu={onRowContextMenu}
         className={`group/frow flex h-[32px] cursor-pointer items-center gap-2 pl-2 pr-1.5 transition-colors ${
           expanded
-            ? isTestFile
-              ? "rounded-none border-b border-line review-row-test"
-              : "rounded-none border-b border-line bg-surface-2 hover:bg-hover/70"
-            : isTestFile
-              ? "rounded-md review-row-test"
-              : diffOpen
-                ? "rounded-md bg-active text-ink-strong"
-                : focused
-                  ? "rounded-md bg-hover"
-                  : "rounded-md hover:bg-hover"
+            ? rowSelected
+              ? "rounded-none border-b border-line bg-blue-soft/75 ring-1 ring-inset ring-blue/35 text-ink-strong"
+              : isTestFile
+                ? "rounded-none border-b border-line review-row-test"
+                : "rounded-none border-b border-line bg-surface-2 hover:bg-hover/70"
+            : rowSelected
+              ? "rounded-md bg-blue-soft/75 ring-1 ring-inset ring-blue/35 text-ink-strong"
+              : isTestFile
+                ? "rounded-md review-row-test"
+                : diffOpen
+                  ? "rounded-md bg-active text-ink-strong"
+                  : focused
+                    ? "rounded-md bg-hover"
+                    : "rounded-md hover:bg-hover"
         }`}
       >
         {!readOnly && (
@@ -1105,7 +1640,7 @@ function FileChangeRow({
           }}
           onDoubleClick={(event) => {
             event.stopPropagation();
-            handleDoubleClick();
+            handleDoubleClick(event);
           }}
           onKeyDown={(event) => {
             if (event.key === "Enter") {
@@ -1140,9 +1675,16 @@ function FileChangeRow({
               </span>
             )}
           </span>
-          {hasStaged && (
+          {item.stagedFile && item.unstagedFile ? (
+            <span
+              title={msg("同时包含已暂存与未暂存改动，打开对比后可切换查看")}
+              className="shrink-0 rounded-[4px] bg-blue-soft px-1 text-ui-xs text-blue"
+            >
+              {msg("部分暂存")}
+            </span>
+          ) : hasStaged ? (
             <span className="shrink-0 rounded-[4px] bg-ok-soft px-1 text-ui-xs text-ok">{msg("已暂存")}</span>
-          )}
+          ) : null}
           {isUpdated && (
             <span className="shrink-0 rounded-[4px] bg-warn-soft px-1 text-ui-xs text-warn">{msg("已更新")}</span>
           )}
@@ -1312,6 +1854,34 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const prevIsWideRef = useRef<boolean | null>(null);
   const listScrollRef = useRef<HTMLDivElement>(null);
   const listContentRef = useRef<HTMLDivElement>(null);
+  const [rowSelection, setRowSelection] = useState<ReviewSelectionState>(EMPTY_REVIEW_SELECTION);
+  const rowSelectionRef = useRef(rowSelection);
+  rowSelectionRef.current = rowSelection;
+  const [marqueeRect, setMarqueeRect] = useState<NormalizedRect | null>(null);
+  const [isMarqueeDragging, setIsMarqueeDragging] = useState(false);
+  const suppressClickAfterMarqueeRef = useRef(false);
+  const marqueeCleanupRef = useRef<(() => void) | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    targets: ReviewSelectableItem[];
+    triggerEl: HTMLElement | null;
+  } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    kind: "delete" | "discard";
+    items: ReviewSelectableItem[];
+    triggerEl?: HTMLElement | null;
+  } | null>(null);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const handleCloseContextMenu = useCallback(() => setContextMenu(null), []);
+  const handleCloseConfirmDialog = useCallback(() => {
+    if (confirmBusy) return;
+    const restoreEl = confirmDialog?.triggerEl ?? null;
+    setConfirmDialog(null);
+    if (restoreEl?.isConnected) {
+      window.requestAnimationFrame(() => restoreEl.focus());
+    }
+  }, [confirmBusy, confirmDialog]);
 
   const resetOpenDiffState = useCallback(() => {
     setSelected(null);
@@ -1325,6 +1895,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     kind: "pull" | "commit";
   } | null>(null);
   const busyRepo = busyAction?.repo ?? null;
+  const [commitErrors, setCommitErrors] = useState<Record<string, string>>({});
+  const [pullErrors, setPullErrors] = useState<Record<string, string>>({});
 
   const inFlightRef = useRef(false);
   const pendingRefreshRef = useRef(false);
@@ -1569,6 +2141,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       // A generation belongs to the tab, not to this pane. It survives the pane moving to another
       // tab, and is cancelled only when the tab itself is pointed at another workspace.
       if (previousTabId === tab.id) cancelCommitGenerations(tab.id);
+      if (previousCwd !== tab.cwd) {
+        setSnapshot(null);
+        setSnapshotError(null);
+      }
+      setCommitErrors({});
+      setPullErrors({});
       setFocused(null);
       resetOpenDiffState();
       setActiveTurnKey(null);
@@ -1581,6 +2159,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setCommitTargetRepo(null);
       setGitDialog(null);
       setBranchMenu(null);
+      setRowSelection(EMPTY_REVIEW_SELECTION);
+      setContextMenu(null);
+      setConfirmDialog(null);
       const remembered = tabLastScopeMemory.get(tab.id);
       if (remembered) {
         userChoseScopeRef.current = true;
@@ -1998,6 +2579,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const selectedTarget = useMemo<{
     repo: RepoSummary;
     file: RepoFileChange;
+    stagedFile?: RepoFileChange | null;
+    unstagedFile?: RepoFileChange | null;
     loadDiff?: () => Promise<GitFileDiff | null>;
     loadDiffKey?: string;
     fallbackContextSource?: GitDiffContextSource | null;
@@ -2024,13 +2607,18 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     if (!snapshot) return null;
     const repo = snapshot.repos.find((r) => r.relPath === selected.repoRelPath);
     if (!repo) return null;
-    const primary = selected.staged ? repo.staged : repo.unstaged;
-    const exact = primary.find((f) => f.path === selected.filePath);
-    if (exact) return { repo, file: exact };
-    const fallback =
-      repo.unstaged.find((f) => f.path === selected.filePath) ??
-      repo.staged.find((f) => f.path === selected.filePath);
-    return fallback ? { repo, file: fallback } : null;
+    const stagedMatch = repo.staged.find((f) => f.path === selected.filePath) ?? null;
+    const unstagedMatch = repo.unstaged.find((f) => f.path === selected.filePath) ?? null;
+    const preferred = selected.staged
+      ? (stagedMatch ?? unstagedMatch)
+      : (unstagedMatch ?? stagedMatch);
+    if (!preferred) return null;
+    return {
+      repo,
+      file: preferred,
+      stagedFile: stagedMatch,
+      unstagedFile: unstagedMatch,
+    };
   }, [isTreeDiffView, rawRepoGroups, snapshot, selected]);
 
   const handleCloseDiff = useCallback(() => {
@@ -2044,12 +2632,87 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     setSelected(null);
   }, [isWide, selected]);
 
+  const visibleSelectableItems = useMemo(
+    () =>
+      collectVisibleSelectableItems(
+        repoEntries,
+        collapsedRepos,
+        collapsedUntrackedRepos,
+        isTreeDiffView,
+      ),
+    [repoEntries, collapsedRepos, collapsedUntrackedRepos, isTreeDiffView],
+  );
+  const visibleSelectableKeys = useMemo(
+    () => visibleSelectableItems.map((item) => item.key),
+    [visibleSelectableItems],
+  );
+  const visibleSelectableKeySet = useMemo(
+    () => new Set(visibleSelectableKeys),
+    [visibleSelectableKeys],
+  );
+  const visibleSelectableKeySetRef = useRef(visibleSelectableKeySet);
+  visibleSelectableKeySetRef.current = visibleSelectableKeySet;
+
+  useEffect(() => {
+    setRowSelection((prev) => pruneRowSelection(prev, visibleSelectableKeySet));
+  }, [visibleSelectableKeySet]);
+
+  useEffect(() => {
+    setRowSelection(EMPTY_REVIEW_SELECTION);
+    setContextMenu(null);
+  }, [liveScope, activeTurnKey, isTreeDiffView, reviewViewMode]);
+
+  useEffect(() => {
+    return () => {
+      marqueeCleanupRef.current?.();
+    };
+  }, []);
+
+  // Escape clears row multi-selection before closing an open diff viewer.
+  useEffect(() => {
+    if (rowSelection.selectedKeys.size === 0 || contextMenu || confirmDialog) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (turnMenuOpen || checkpointsOpen || branchMenu || gitDialog) return;
+      if (
+        !shouldConsumeReviewEscape(event, rootRef.current, {
+          overlaySelector: REVIEW_ESCAPE_OVERLAY_SELECTOR,
+        })
+      ) {
+        return;
+      }
+      event.preventDefault();
+      event.stopPropagation();
+      setRowSelection(EMPTY_REVIEW_SELECTION);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [
+    rowSelection.selectedKeys.size,
+    contextMenu,
+    confirmDialog,
+    turnMenuOpen,
+    checkpointsOpen,
+    branchMenu,
+    gitDialog,
+  ]);
+
   // Allow Escape to close the diff viewer when focus is not inside a text input.
   useEffect(() => {
     if (!selectedTarget) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event) || event.defaultPrevented || event.key !== "Escape" || document.querySelector("dialog[open]")) return;
-      if (rootRef.current?.closest("[inert]") || turnMenuOpen || checkpointsOpen || branchMenu || gitDialog) return;
+      if (
+        rootRef.current?.closest("[inert]") ||
+        turnMenuOpen ||
+        checkpointsOpen ||
+        branchMenu ||
+        gitDialog ||
+        contextMenu ||
+        confirmDialog ||
+        rowSelection.selectedKeys.size > 0
+      ) {
+        return;
+      }
       const active = document.activeElement as HTMLElement | null;
       if (active && (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)) {
         return;
@@ -2059,7 +2722,17 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedTarget, handleCloseDiff, turnMenuOpen, checkpointsOpen, branchMenu, gitDialog]);
+  }, [
+    selectedTarget,
+    handleCloseDiff,
+    turnMenuOpen,
+    checkpointsOpen,
+    branchMenu,
+    gitDialog,
+    contextMenu,
+    confirmDialog,
+    rowSelection.selectedKeys.size,
+  ]);
 
   const inGitTreeView = !showSessionEdits && reviewViewMode === "repo";
   useLayoutEffect(() => {
@@ -2176,6 +2849,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const toggleChecked = (repo: RepoSummary, files: UnifiedRepoFile[]) => {
     setCommitTargetRepo(repo.relPath);
     setCommitSelection((prev) => toggleCommitFiles(prev, repo, files));
+    setCommitErrors((prev) => {
+      if (!prev[repo.relPath]) return prev;
+      const next = { ...prev };
+      delete next[repo.relPath];
+      return next;
+    });
   };
 
   const toggleRepoCollapse = (repoRelPath: string) => {
@@ -2287,6 +2966,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const message = (commitDrafts[repo.relPath] ?? "").trim();
     if (!tab.cwd || !message || checkedPaths.length === 0 || busyRepo) return;
     cancelCommitGeneration(tab.id, repo.relPath);
+    setCommitErrors((prev) => {
+      if (!prev[repo.relPath]) return prev;
+      const next = { ...prev };
+      delete next[repo.relPath];
+      return next;
+    });
     setBusyAction({ repo: repo.relPath, kind: "commit" });
     try {
       const res = await bridge.gitCommit(
@@ -2298,6 +2983,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         repo.detached ? undefined : repo.branch,
       );
       if (!res.ok) {
+        setCommitErrors((prev) => ({ ...prev, [repo.relPath]: res.message }));
         showToast(res.message, "error");
         return;
       }
@@ -2308,7 +2994,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
       await refreshGit();
     } catch (err) {
-      showToast(formatError(err), "error");
+      const text = formatError(err);
+      setCommitErrors((prev) => ({ ...prev, [repo.relPath]: text }));
+      showToast(text, "error");
     } finally {
       setBusyAction(null);
     }
@@ -2324,16 +3012,26 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const runSync = async (repo: RepoSummary) => {
     if (!tab.cwd || busyRepo) return;
+    setPullErrors((prev) => {
+      if (!prev[repo.relPath]) return prev;
+      const next = { ...prev };
+      delete next[repo.relPath];
+      return next;
+    });
     setBusyAction({ repo: repo.relPath, kind: "pull" });
     try {
       const res = await bridge.gitSync(tab.cwd, repo.relPath, "pull");
       if (res.ok) {
         showToast(res.output || msg("拉取成功"), "info");
       } else {
-        showToast(res.output || msg("拉取失败"), "error");
+        const text = res.output || msg("拉取失败");
+        setPullErrors((prev) => ({ ...prev, [repo.relPath]: text }));
+        showToast(text, "error");
       }
     } catch (err) {
-      showToast(formatError(err), "error");
+      const text = formatError(err);
+      setPullErrors((prev) => ({ ...prev, [repo.relPath]: text }));
+      showToast(text, "error");
     } finally {
       setBusyAction(null);
       await refreshGit();
@@ -2373,6 +3071,376 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     setInlineExpandedOrder((prev) => reorderInlineExpanded(prev, key, opening));
     if (opening) markFileReadIfNeeded(item.file);
   };
+
+  const handleRowClick = (repo: RepoSummary, item: UnifiedRepoFile, event: ReactMouseEvent) => {
+    if (suppressClickAfterMarqueeRef.current) {
+      suppressClickAfterMarqueeRef.current = false;
+      event.preventDefault();
+      return;
+    }
+    const key = reviewFileKey(repo.relPath, item.path);
+    if (event.shiftKey) {
+      event.preventDefault();
+      window.getSelection()?.removeAllRanges();
+      const fallbackAnchor = focused
+        ? reviewFileKey(focused.repoRelPath, focused.filePath)
+        : selected
+          ? reviewFileKey(selected.repoRelPath, selected.filePath)
+          : null;
+      setRowSelection((prev) =>
+        selectRangeSelection(
+          prev,
+          visibleSelectableKeys,
+          key,
+          fallbackAnchor,
+          isMultiSelectModifier(event, IS_MAC),
+        ),
+      );
+      return;
+    }
+    if (isMultiSelectModifier(event, IS_MAC)) {
+      event.preventDefault();
+      setRowSelection((prev) => toggleRowSelection(prev, key));
+      return;
+    }
+    if (rowSelectionRef.current.selectedKeys.size > 0) {
+      setRowSelection(EMPTY_REVIEW_SELECTION);
+    }
+    handleActivateFile(repo, item);
+  };
+
+  const handleRowContextMenu = (repo: RepoSummary, item: UnifiedRepoFile, event: ReactMouseEvent) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const key = reviewFileKey(repo.relPath, item.path);
+    const { targets, nextSelection } = resolveContextMenuTargets(
+      rowSelectionRef.current,
+      visibleSelectableItems,
+      key,
+    );
+    if (targets.length === 0) return;
+    if (nextSelection !== rowSelectionRef.current) {
+      setRowSelection(nextSelection);
+    }
+    const triggerEl =
+      (event.currentTarget as HTMLElement).querySelector<HTMLElement>("[data-review-row]") ??
+      (event.currentTarget as HTMLElement);
+    setContextMenu({
+      x: event.clientX,
+      y: event.clientY,
+      targets,
+      triggerEl,
+    });
+  };
+
+  const handleListBlankClick = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (suppressClickAfterMarqueeRef.current) {
+      suppressClickAfterMarqueeRef.current = false;
+      return;
+    }
+    if (rowSelectionRef.current.selectedKeys.size === 0) return;
+    if (isMultiSelectModifier(event, IS_MAC) || event.shiftKey) return;
+    const target = event.target as HTMLElement | null;
+    if (target?.closest("[data-review-row-container], button, input, textarea, a")) return;
+    setRowSelection(EMPTY_REVIEW_SELECTION);
+  };
+
+  const handleListMouseDown = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (event.button !== 0 || !isMultiSelectModifier(event, IS_MAC)) return;
+    if (isTreeDiffView || !visibleSelectableItems.some((item) => !item.readOnly)) return;
+    const targetEl = event.target as HTMLElement | null;
+    if (targetEl?.closest("button:not([data-review-row]), input, textarea, select, [data-review-action]")) {
+      return;
+    }
+    const scrollEl = listScrollRef.current;
+    if (!scrollEl) return;
+
+    event.preventDefault();
+    marqueeCleanupRef.current?.();
+
+    const initialRect = scrollEl.getBoundingClientRect();
+    const startClient = { x: event.clientX, y: event.clientY };
+    const startContent = {
+      x: event.clientX - initialRect.left - scrollEl.clientLeft + scrollEl.scrollLeft,
+      y: event.clientY - initialRect.top - scrollEl.clientTop + scrollEl.scrollTop,
+    };
+    const baselineKeys = new Set(rowSelectionRef.current.selectedKeys);
+
+    let active = false;
+    let lastClient = { ...startClient };
+    let rafId: number | null = null;
+
+    const updateMarquee = () => {
+      const rect = scrollEl.getBoundingClientRect();
+      const maxW = Math.max(0, scrollEl.clientWidth - 1);
+      const maxH = Math.max(0, scrollEl.scrollHeight - 1);
+      const currentContent = {
+        x: lastClient.x - rect.left - scrollEl.clientLeft + scrollEl.scrollLeft,
+        y: lastClient.y - rect.top - scrollEl.clientTop + scrollEl.scrollTop,
+      };
+      const normalized = normalizeMarqueeRect(startContent, currentContent, {
+        width: maxW,
+        height: maxH,
+      });
+
+      const validKeys = visibleSelectableKeySetRef.current;
+      const rowBoxes: { key: string; rect: { left: number; top: number; right: number; bottom: number } }[] = [];
+      for (const itemEl of scrollEl.querySelectorAll<HTMLElement>("[data-review-item-key]")) {
+        const key = itemEl.dataset.reviewItemKey;
+        if (!key || !validKeys.has(key)) continue;
+        const rowEl = itemEl.querySelector<HTMLElement>("[data-review-row-container]") ?? itemEl;
+        const r = rowEl.getBoundingClientRect();
+        rowBoxes.push({
+          key,
+          rect: {
+            left: r.left - rect.left - scrollEl.clientLeft + scrollEl.scrollLeft,
+            right: r.right - rect.left - scrollEl.clientLeft + scrollEl.scrollLeft,
+            top: r.top - rect.top - scrollEl.clientTop + scrollEl.scrollTop,
+            bottom: r.bottom - rect.top - scrollEl.clientTop + scrollEl.scrollTop,
+          },
+        });
+      }
+
+      const hits = collectMarqueeHitKeys(normalized, rowBoxes);
+      setMarqueeRect(normalized);
+      setRowSelection((prev) => ({
+        selectedKeys: computeMarqueeSelection(baselineKeys, hits),
+        anchorKey: hits.length > 0 ? hits[hits.length - 1] : prev.anchorKey,
+      }));
+    };
+
+    const tickAutoScroll = () => {
+      if (!active) return;
+      const rect = scrollEl.getBoundingClientRect();
+      const step = computeAutoScrollStep(lastClient.y, rect.top, rect.bottom);
+      if (step !== 0) {
+        const prevTop = scrollEl.scrollTop;
+        scrollEl.scrollTop += step;
+        if (scrollEl.scrollTop !== prevTop) {
+          updateMarquee();
+        }
+      }
+      rafId = window.requestAnimationFrame(tickAutoScroll);
+    };
+
+    const onMouseMove = (moveEvent: MouseEvent) => {
+      lastClient = { x: moveEvent.clientX, y: moveEvent.clientY };
+      if (!active) {
+        if (!hasExceededDragThreshold(startClient, lastClient)) return;
+        active = true;
+        setIsMarqueeDragging(true);
+        setContextMenu(null);
+        window.getSelection()?.removeAllRanges();
+        rafId = window.requestAnimationFrame(tickAutoScroll);
+      }
+      updateMarquee();
+    };
+
+    const cleanup = () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onEnd);
+      window.removeEventListener("blur", onEnd);
+      marqueeCleanupRef.current = null;
+    };
+
+    const onEnd = () => {
+      cleanup();
+      if (!active) return;
+      suppressClickAfterMarqueeRef.current = true;
+      const swallowClick = (clickEvent: MouseEvent) => {
+        clickEvent.preventDefault();
+        clickEvent.stopPropagation();
+        suppressClickAfterMarqueeRef.current = false;
+        window.removeEventListener("click", swallowClick, true);
+      };
+      window.addEventListener("click", swallowClick, true);
+      window.setTimeout(() => {
+        suppressClickAfterMarqueeRef.current = false;
+        window.removeEventListener("click", swallowClick, true);
+      }, 0);
+      setMarqueeRect(null);
+      setIsMarqueeDragging(false);
+    };
+
+    marqueeCleanupRef.current = cleanup;
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onEnd);
+    window.addEventListener("blur", onEnd);
+  };
+
+  const handleCopyItemPaths = useCallback(
+    async (items: ReviewSelectableItem[]) => {
+      if (items.length === 0) return;
+      const paths = items.map((item) => item.workspaceRelPath || item.path);
+      const copied = await writeClipboardText(paths.join("\n"));
+      if (copied) {
+        showToast(
+          paths.length === 1
+            ? msg("已复制 {path}", { path: paths[0] })
+            : msg("已复制 {count} 条路径", { count: paths.length }),
+          "info",
+        );
+      } else {
+        showToast(msg("复制路径失败"), "error");
+      }
+    },
+    [showToast],
+  );
+
+  const handleBulkToggleCommit = useCallback(
+    (items: ReviewSelectableItem[], check: boolean) => {
+      if (items.length === 0) return;
+      setCommitTargetRepo(items[0].repoRelPath);
+      setCommitSelection((prev) => {
+        const next = new Set(prev);
+        for (const item of items) {
+          const key = commitFileKey(item.repo, item.path);
+          if (check) next.add(key);
+          else next.delete(key);
+        }
+        return next;
+      });
+      setCommitErrors((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const item of items) {
+          if (next[item.repoRelPath]) {
+            delete next[item.repoRelPath];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
+    },
+    [],
+  );
+
+  const handleConfirmFileAction = useCallback(async () => {
+    if (!confirmDialog || confirmBusy || !tab.cwd) return;
+    const { kind, items } = confirmDialog;
+    if (items.length === 0) {
+      setConfirmDialog(null);
+      return;
+    }
+
+    setConfirmBusy(true);
+    const succeeded: ReviewSelectableItem[] = [];
+    const failed: { item: ReviewSelectableItem; reason: string }[] = [];
+
+    try {
+      for (const item of items) {
+        try {
+          const res = await bridge.gitFileAction(
+            tab.cwd,
+            item.repoRelPath,
+            kind,
+            item.path,
+            kind === "delete" ? item.status === "untracked" : false,
+          );
+          if (res.ok) {
+            succeeded.push(item);
+          } else {
+            failed.push({ item, reason: res.message || item.path });
+          }
+        } catch (err) {
+          failed.push({ item, reason: formatError(err) });
+        }
+      }
+
+      if (succeeded.length > 0) {
+        const succeededKeys = new Set(succeeded.map((item) => item.key));
+        setRowSelection((prev) => removeRowSelectionKeys(prev, succeededKeys));
+
+        if (kind === "delete") {
+          setCommitSelection((prev) => {
+            const next = new Set(prev);
+            for (const item of succeeded) {
+              next.delete(commitFileKey(item.repo, item.path));
+            }
+            return next;
+          });
+          const vanishedUntrackedKeys = new Set(
+            succeeded.filter((item) => item.status === "untracked").map((item) => item.key),
+          );
+          if (vanishedUntrackedKeys.size > 0) {
+            setInlineExpandedOrder((prev) =>
+              prev.filter((key) => !vanishedUntrackedKeys.has(key)),
+            );
+            setSelected((prev) =>
+              prev && vanishedUntrackedKeys.has(reviewFileKey(prev.repoRelPath, prev.filePath))
+                ? null
+                : prev,
+            );
+            setFocused((prev) =>
+              prev && vanishedUntrackedKeys.has(reviewFileKey(prev.repoRelPath, prev.filePath))
+                ? null
+                : prev,
+            );
+          }
+        }
+      }
+
+      await refreshGit();
+      setConfirmDialog(null);
+
+      if (failed.length === 0) {
+        if (succeeded.length === 1) {
+          const name = formatDisplayPath(succeeded[0].path).fileName;
+          showToast(
+            kind === "delete"
+              ? msg("已删除 {name}", { name })
+              : msg("已还原 {name}", { name }),
+            "info",
+          );
+        } else {
+          showToast(
+            kind === "delete"
+              ? msg("已删除 {count} 个文件", { count: succeeded.length })
+              : msg("已还原 {count} 个文件", { count: succeeded.length }),
+            "info",
+          );
+        }
+      } else if (succeeded.length > 0) {
+        showToast(
+          kind === "delete"
+            ? msg("已删除 {ok} 个文件，{fail} 个失败：{reason}", {
+                ok: succeeded.length,
+                fail: failed.length,
+                reason: failed[0].reason,
+              })
+            : msg("已还原 {ok} 个文件，{fail} 个失败：{reason}", {
+                ok: succeeded.length,
+                fail: failed.length,
+                reason: failed[0].reason,
+              }),
+          "warn",
+        );
+      } else {
+        showToast(
+          kind === "delete"
+            ? msg("删除失败：{reason}", { reason: failed[0].reason })
+            : msg("还原失败：{reason}", { reason: failed[0].reason }),
+          "error",
+        );
+      }
+    } finally {
+      setConfirmBusy(false);
+    }
+  }, [confirmDialog, confirmBusy, tab.cwd, refreshGit, showToast]);
+
+  const contextMenuModel = useMemo(
+    () =>
+      contextMenu
+        ? buildContextMenuModel(contextMenu.targets, (item) =>
+            isFileChecked(item.repo, item.path),
+          )
+        : null,
+    [contextMenu, commitSelection],
+  );
 
   const closeSearch = () => {
     setSearchOpen(false);
@@ -2705,6 +3773,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             item={item}
             isWide={isWide}
             focused={focused?.repoRelPath === repo.relPath && focused?.filePath === item.path}
+            rowSelected={rowSelection.selectedKeys.has(fileKey)}
             diffOpen={
               selectedTarget?.repo.relPath === repo.relPath &&
               selectedTarget?.file.path === item.path
@@ -2714,9 +3783,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             readStatus={readStatus}
             latestTurn={latestTurn}
             readOnly={isTreeDiffView || merging(repo)}
-            onActivate={() => handleActivateFile(repo, item)}
+            onRowClick={(event) => handleRowClick(repo, item, event)}
+            onRowContextMenu={(event) => handleRowContextMenu(repo, item, event)}
             onOpenDiff={() => {
               setCommitTargetRepo(repo.relPath);
+              setRowSelection(EMPTY_REVIEW_SELECTION);
               handleOpenDiff(repo, item.file);
             }}
             onJumpToFile={() => handleJumpToWorkspaceFile(wsPath)}
@@ -2728,6 +3799,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 cwd={tab.cwd}
                 repo={repo}
                 file={item.file}
+                stagedFile={item.stagedFile}
+                unstagedFile={item.unstagedFile}
                 sessionKey={sessionKey}
                 loadDiff={item.loadDiff}
                 loadDiffKey={item.loadDiffKey}
@@ -2757,6 +3830,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const checkedPaths = checkedFiles.map((item) => item.path);
     const checkedCount = checkedFiles.length;
     const commitDisabled = isRepoBusy || checkedCount === 0 || !commitMsg.trim();
+    const commitDisabledReason = isRepoBusy
+      ? msg("正在提交或同步，请稍候")
+      : checkedCount === 0
+        ? msg("请先勾选至少一个变更文件")
+        : !commitMsg.trim()
+          ? msg("请先输入提交信息")
+          : undefined;
+    const commitError = commitErrors[repo.relPath] ?? null;
     const generateDisabled =
       !isGeneratingRepo && (isRepoBusy || checkedCount === 0 || !canLaunch);
     const generateTitle = genTask
@@ -2839,7 +3920,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             }}
             rows={textareaRows}
             value={commitMsg}
-            onChange={(e) => setCommitDraft(tab.id, repo.relPath, e.target.value)}
+            onChange={(e) => {
+              setCommitDraft(tab.id, repo.relPath, e.target.value);
+              if (commitError) {
+                setCommitErrors((prev) => {
+                  const next = { ...prev };
+                  delete next[repo.relPath];
+                  return next;
+                });
+              }
+            }}
             onKeyDown={(e) => {
               if (isImeComposing(e)) return;
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -2889,6 +3979,27 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           )}
         </div>
 
+        {commitError && (
+          <div role="alert" className="mt-2 flex items-start gap-1.5 rounded-[8px] bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger">
+            <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
+            <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{commitError}</span>
+            <button
+              type="button"
+              onClick={() =>
+                setCommitErrors((prev) => {
+                  const next = { ...prev };
+                  delete next[repo.relPath];
+                  return next;
+                })
+              }
+              aria-label={msg("关闭")}
+              className="shrink-0 rounded p-0.5 text-danger/80 transition-colors hover:bg-danger/15 hover:text-danger"
+            >
+              <IconX size={11} />
+            </button>
+          </div>
+        )}
+
         <div className="mt-2 flex items-center justify-between gap-2">
           <span className="inline-flex min-w-0 items-center gap-1.5 text-ui-sm text-muted">
             <span className="truncate tabular-nums">
@@ -2900,7 +4011,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <button
               type="button"
               disabled={commitDisabled || repo.detached}
-              title={repo.detached ? msg("HEAD 处于分离状态，无法推送") : undefined}
+              title={
+                repo.detached
+                  ? msg("HEAD 处于分离状态，无法推送")
+                  : commitDisabledReason
+              }
               onClick={() =>
                 setGitDialog({
                   kind: "push",
@@ -2915,6 +4030,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <button
               type="button"
               disabled={commitDisabled}
+              title={commitDisabledReason}
               aria-busy={isCommittingRepo}
               onClick={() => void runCommit(repo, checkedPaths)}
               className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-ui-sm font-medium text-accent-ink transition-colors hover:opacity-90 disabled:bg-surface disabled:text-subtle disabled:shadow-[inset_0_0_0_1px_var(--line)] disabled:opacity-100 disabled:hover:opacity-100"
@@ -3023,18 +4139,46 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       {/* File list */}
       <div
         ref={listScrollRef}
-        className={`min-h-0 flex-1 overflow-y-auto ${isMultiRepo ? "px-2.5 py-2.5" : "px-1.5 py-1.5"}`}
+        className={`relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden ${
+          isMultiRepo ? "px-2.5 py-2.5" : "px-1.5 py-1.5"
+        } ${isMarqueeDragging ? "select-none" : ""}`}
         onKeyDown={handleListKeyDown}
+        onMouseDown={handleListMouseDown}
+        onClick={handleListBlankClick}
       >
+        {snapshot && snapshotError && !isTreeDiffView && (
+          <div role="alert" className="mb-2 flex items-start justify-between gap-2 rounded-[8px] bg-danger-soft px-2.5 py-2 text-ui-xs text-danger">
+            <div className="flex min-w-0 items-start gap-1.5">
+              <IconAlertCircle size={13} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{msg("刷新仓库状态失败：{error}", { error: snapshotError })}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshGit()}
+              className="shrink-0 rounded px-1.5 py-0.5 font-medium transition-colors hover:bg-danger/15"
+            >
+              {msg("重试")}
+            </button>
+          </div>
+        )}
         {!tab.cwd ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
             <IconGitBranch size={20} className="text-subtle" />
             <span className="text-ui text-muted">{msg("请先选择工作区文件夹")}</span>
           </div>
-        ) : snapshotError && !isTreeDiffView ? (
-          <div className="m-1 flex items-start gap-2 rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
-            <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{msg("扫描仓库失败：{error}", { error: snapshotError })}</span>
+        ) : snapshotError && !snapshot && !isTreeDiffView ? (
+          <div role="alert" className="m-1 flex items-start justify-between gap-2 rounded-[8px] bg-danger-soft p-2.5 text-ui-sm text-danger">
+            <div className="flex min-w-0 items-start gap-2">
+              <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{msg("扫描仓库失败：{error}", { error: snapshotError })}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => void refreshGit()}
+              className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
+            >
+              {msg("重试")}
+            </button>
           </div>
         ) : !snapshot && !isTreeDiffView ? (
           <div className="flex h-32 items-center justify-center gap-2 text-ui-sm text-muted">
@@ -3070,6 +4214,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   )}
                   {repo.error && (
                     <div
+                      role="alert"
                       className={
                         isMultiRepo
                           ? "border-t border-danger/25 bg-danger-soft px-2.5 py-1.5 font-mono text-code-sm text-danger"
@@ -3077,6 +4222,34 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                       }
                     >
                       {repo.error}
+                    </div>
+                  )}
+                  {liveGitScope && pullErrors[repo.relPath] && (
+                    <div
+                      role="alert"
+                      className={
+                        isMultiRepo
+                          ? "flex items-start justify-between gap-2 border-t border-danger/25 bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger"
+                          : "mx-2 mb-1 flex items-start justify-between gap-2 rounded-md bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger"
+                      }
+                    >
+                      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                        {msg("拉取失败：{error}", { error: pullErrors[repo.relPath] })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPullErrors((prev) => {
+                            const next = { ...prev };
+                            delete next[repo.relPath];
+                            return next;
+                          })
+                        }
+                        aria-label={msg("关闭")}
+                        className="shrink-0 rounded p-0.5 text-danger/80 transition-colors hover:bg-danger/15 hover:text-danger"
+                      >
+                        <IconX size={11} />
+                      </button>
                     </div>
                   )}
 
@@ -3106,6 +4279,19 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               );
             })}
           </div>
+        )}
+        {marqueeRect && (
+          <div
+            data-review-marquee=""
+            aria-hidden="true"
+            style={{
+              left: marqueeRect.left,
+              top: marqueeRect.top,
+              width: marqueeRect.width,
+              height: marqueeRect.height,
+            }}
+            className="pointer-events-none absolute z-20 rounded-[6px] border border-blue/70 bg-blue/12"
+          />
         )}
       </div>
 
@@ -3438,6 +4624,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         />
       ) : reviewViewMode === "files" ? (
         <FlatReviewFilesView
+          key={tab.cwd || tab.id}
           cwd={tab.cwd}
           snapshot={snapshot}
           refreshing={refreshing}
@@ -3466,6 +4653,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 cwd={tab.cwd}
                 repo={selectedTarget.repo}
                 file={selectedTarget.file}
+                stagedFile={selectedTarget.stagedFile}
+                unstagedFile={selectedTarget.unstagedFile}
                 isWide={isWide}
                 showBackButton={!isWide}
                 onBack={!isWide ? handleCloseDiff : undefined}
@@ -3561,6 +4750,41 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               : undefined
           }
           onDone={() => void refreshGit()}
+        />
+      )}
+      {contextMenu && contextMenuModel && (
+        <ReviewContextMenu
+          anchorX={contextMenu.x}
+          anchorY={contextMenu.y}
+          model={contextMenuModel}
+          rootEl={rootRef.current}
+          scrollEl={listScrollRef.current}
+          triggerEl={contextMenu.triggerEl}
+          onClose={handleCloseContextMenu}
+          onViewDiff={(item) => {
+            setCommitTargetRepo(item.repoRelPath);
+            handleOpenDiff(item.repo, item.file);
+          }}
+          onJumpToSource={(item) => handleJumpToWorkspaceFile(item.workspaceRelPath)}
+          onCopyPaths={(items) => void handleCopyItemPaths(items)}
+          onToggleCommit={handleBulkToggleCommit}
+          onRequestDiscard={(items) =>
+            setConfirmDialog({ kind: "discard", items, triggerEl: contextMenu.triggerEl })
+          }
+          onRequestDelete={(items) =>
+            setConfirmDialog({ kind: "delete", items, triggerEl: contextMenu.triggerEl })
+          }
+        />
+      )}
+
+      {confirmDialog && (
+        <ReviewFileActionModal
+          kind={confirmDialog.kind}
+          items={confirmDialog.items}
+          isMultiRepoWorkspace={(snapshot?.repos.length ?? 0) > 1}
+          busy={confirmBusy}
+          onClose={handleCloseConfirmDialog}
+          onConfirm={() => void handleConfirmFileAction()}
         />
       )}
     </div>

@@ -1,0 +1,453 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ProviderState } from "../bridge/types";
+import { DEFAULT_SETTINGS, type SettingsSection } from "../settings";
+
+const stateRef: {
+  settings: typeof DEFAULT_SETTINGS;
+  settingsSection: SettingsSection;
+  provider: ProviderState | null;
+  providerView: "restore" | undefined;
+  guard: null;
+  guardEnabled: boolean | null;
+  switchingGuard: boolean;
+  localClaudeBin: string | null | undefined;
+  authLoggedIn: boolean | null;
+  cliVersion: string | null;
+  lastInit: null;
+  initModelCache: Record<string, never>;
+  recentModelPrefs: Record<string, never>;
+  plugins: never[];
+  tabs: Record<string, never>;
+  activeTabId: string | null;
+  welcomeTab: { harness: "claude" };
+  tasksOpen: boolean;
+  settingsOpen: boolean;
+  recentProjects: string[];
+  sessions: never[];
+  workspace: { managedProjects: string[]; worktreeSpaces: never[] };
+  harnessUsage: Record<string, undefined>;
+  harnessStatuses: Record<string, { installed: boolean; version?: string; binPath?: string }>;
+  harnessCatalog: Record<
+    string,
+    {
+      configOptions?: Array<{
+        id: string;
+        name: string;
+        category?: string;
+        type: "select";
+        currentValue: string;
+        options: Array<{ value: string; name: string }>;
+      }>;
+      updatedAtMs: number;
+    }
+  >;
+  acpDefaults: Record<string, Record<string, string>>;
+  harnessUpdates: Record<string, never>;
+  harnessUpdateChecking: boolean;
+  harnessUpdating: Record<string, boolean>;
+  harnessUpdateResults: Record<string, never>;
+  updateSettings: ReturnType<typeof vi.fn>;
+  setSettingsOpen: ReturnType<typeof vi.fn>;
+  openProvider: ReturnType<typeof vi.fn>;
+  closeProvider: ReturnType<typeof vi.fn>;
+  saveProfile: ReturnType<typeof vi.fn>;
+  deleteProfile: ReturnType<typeof vi.fn>;
+  applyProvider: ReturnType<typeof vi.fn>;
+  restoreProvider: ReturnType<typeof vi.fn>;
+  refreshGuard: ReturnType<typeof vi.fn>;
+  refreshCliVersion: ReturnType<typeof vi.fn>;
+  refreshLocalClaude: ReturnType<typeof vi.fn>;
+  refreshHarnessStatus: ReturnType<typeof vi.fn>;
+  setGuardEnabled: ReturnType<typeof vi.fn>;
+  setAcpDefault: ReturnType<typeof vi.fn>;
+  checkHarnessUpdates: ReturnType<typeof vi.fn>;
+  runHarnessUpdate: ReturnType<typeof vi.fn>;
+  showToast: ReturnType<typeof vi.fn>;
+} = {
+  settings: { ...DEFAULT_SETTINGS },
+  settingsSection: "general",
+  provider: null,
+  providerView: undefined,
+  guard: null,
+  guardEnabled: false,
+  switchingGuard: false,
+  localClaudeBin: "/usr/local/bin/claude",
+  authLoggedIn: true,
+  cliVersion: "1.0.0",
+  lastInit: null,
+  initModelCache: {},
+  recentModelPrefs: {},
+  plugins: [],
+  tabs: {},
+  activeTabId: null,
+  welcomeTab: { harness: "claude" },
+  tasksOpen: false,
+  settingsOpen: true,
+  recentProjects: [],
+  sessions: [],
+  workspace: { managedProjects: [], worktreeSpaces: [] },
+  harnessUsage: {},
+  harnessStatuses: { codex: { installed: false } },
+  harnessCatalog: {},
+  acpDefaults: {},
+  harnessUpdates: {},
+  harnessUpdateChecking: false,
+  harnessUpdating: {},
+  harnessUpdateResults: {},
+  updateSettings: vi.fn(),
+  setSettingsOpen: vi.fn(),
+  openProvider: vi.fn(),
+  closeProvider: vi.fn(),
+  saveProfile: vi.fn(),
+  deleteProfile: vi.fn(),
+  applyProvider: vi.fn(),
+  restoreProvider: vi.fn(),
+  refreshGuard: vi.fn(),
+  refreshCliVersion: vi.fn(),
+  refreshLocalClaude: vi.fn(),
+  refreshHarnessStatus: vi.fn(),
+  setGuardEnabled: vi.fn(),
+  setAcpDefault: vi.fn(),
+  checkHarnessUpdates: vi.fn(),
+  runHarnessUpdate: vi.fn(),
+  showToast: vi.fn(),
+};
+
+vi.mock("../app-store", () => {
+  const useApp = Object.assign(
+    (selector: (s: typeof stateRef) => unknown) => selector(stateRef),
+    { getState: () => stateRef },
+  );
+  return { useApp };
+});
+
+import { handleProviderPanelEscape, ProviderPanel } from "./ProviderPanel";
+import { SettingSelect } from "./SettingSelect";
+import {
+  evaluateMaxLiveProcessesDraft,
+  runDetectHarness,
+  runDetectLocalClaude,
+  runRefreshGuard,
+  SettingsPage,
+} from "./SettingsPage";
+
+afterEach(() => {
+  stateRef.settings = { ...DEFAULT_SETTINGS };
+  stateRef.settingsSection = "general";
+  stateRef.provider = null;
+  stateRef.providerView = undefined;
+  stateRef.guardEnabled = false;
+  stateRef.switchingGuard = false;
+  stateRef.harnessStatuses = { codex: { installed: false } };
+  stateRef.harnessCatalog = {};
+});
+
+function renderSection(section: SettingsSection, settingsPatch?: Partial<typeof DEFAULT_SETTINGS>) {
+  stateRef.settingsSection = section;
+  stateRef.settings = { ...DEFAULT_SETTINGS, ...settingsPatch };
+  return renderToStaticMarkup(createElement(SettingsPage));
+}
+
+describe("Settings UX & accessibility regressions", () => {
+  it("marks active navigation with aria-current and segmented controls with aria-pressed", () => {
+    const html = renderSection("general");
+
+    expect(html).toContain('aria-label="设置分类"');
+    expect(html).toContain('aria-current="page"');
+    expect(html).toContain('aria-label="搜索设置"');
+    expect(html).toContain('role="group" aria-label="默认运行环境"');
+    expect(html).toContain('role="group" aria-label="Git 改动展示模式"');
+    expect(html).toContain('aria-pressed="true"');
+  });
+
+  it("disables background-only notification toggle with explicit reason when all notification events are off, while keeping Dock badge independent", () => {
+    const html = renderSection("tasks", {
+      taskPending: false,
+      taskErrors: false,
+      taskDone: false,
+      taskBackground: true,
+      taskBadge: true,
+    });
+
+    expect(html).toContain("请先开启至少一项上方通知事件");
+    expect(html).toContain('aria-label="仅在 Helm 位于后台时通知" aria-checked="true" disabled=""');
+    expect(html).toContain("与上方通知开关独立，按待确认请求数显示");
+    expect(html).toContain('aria-label="显示 Dock 待处理角标" aria-checked="true"');
+    expect(html).not.toContain('aria-label="显示 Dock 待处理角标" aria-checked="true" disabled=""');
+  });
+
+  it("labels prompt suggestions and composer mascot switches, states prompt suggestion scope, and explains disabled font defaults", () => {
+    const claudeHtml = renderSection("claude");
+    expect(claudeHtml).toContain('aria-label="回合后提示建议"');
+    expect(claudeHtml).toContain("仅对新启动的 Claude 会话生效");
+    expect(claudeHtml).toContain('role="group" aria-label="默认思考强度"');
+
+    const appearanceHtml = renderSection("appearance");
+    expect(appearanceHtml).toContain('aria-label="输入框桌宠"');
+    expect(appearanceHtml).toContain('title="已是默认值"');
+  });
+
+  it("explains why Codex history import is disabled when Codex CLI is not installed", () => {
+    const codexHtml = renderSection("codex");
+    expect(codexHtml).toContain('title="请先安装 Codex CLI"');
+  });
+
+  it("exposes tooltips on SettingSelect triggers even without filterLabel", () => {
+    const html = renderToStaticMarkup(
+      createElement(SettingSelect, {
+        ariaLabel: "默认模型",
+        value: "long-model",
+        options: [{ value: "long-model", label: "Example Very Long Model Display Name" }],
+        onChange: () => {},
+      }),
+    );
+
+    expect(html).toContain('title="Example Very Long Model Display Name"');
+    expect(html).toContain("max-w-full");
+  });
+
+  it("surfaces disabled reason tooltips in ProviderPanel for clean and active profiles", () => {
+    stateRef.provider = {
+      activeProfileId: "p1",
+      appliedAtMs: 1_700_000_000_000,
+      changes: [],
+      drift: [],
+      profiles: [
+        {
+          id: "p1",
+          name: "Example Provider",
+          baseUrl: "https://api.example.com/anthropic",
+          host: "api.example.com",
+          loopback: false,
+          keyTail: "1234",
+          model: "example-model",
+          opusModel: null,
+          sonnetModel: null,
+          haikuModel: null,
+          subagentModel: null,
+          effortLevel: null,
+          modelCapabilities: null,
+          apiTimeoutMs: null,
+          contextWindow: null,
+          autoCompactWindow: null,
+          route: "direct",
+        },
+      ],
+    };
+
+    const html = renderToStaticMarkup(createElement(ProviderPanel));
+    expect(html).toContain('title="暂无未保存的修改"');
+    expect(html).toContain('title="使用中的配置不能删除"');
+  });
+
+  it("treats empty maxLiveProcesses input as transient instead of invalid while validating non-empty values", () => {
+    expect(evaluateMaxLiveProcessesDraft("")).toEqual({ kind: "empty" });
+    expect(evaluateMaxLiveProcessesDraft("   ")).toEqual({ kind: "empty" });
+    expect(evaluateMaxLiveProcessesDraft("0")).toEqual({ kind: "invalid" });
+    expect(evaluateMaxLiveProcessesDraft("-2")).toEqual({ kind: "invalid" });
+    expect(evaluateMaxLiveProcessesDraft("1.5")).toEqual({ kind: "invalid" });
+    expect(evaluateMaxLiveProcessesDraft("abc")).toEqual({ kind: "invalid" });
+    expect(evaluateMaxLiveProcessesDraft("999999999999999999999")).toEqual({ kind: "invalid" });
+    expect(evaluateMaxLiveProcessesDraft("1")).toEqual({ kind: "valid", value: 1 });
+    expect(evaluateMaxLiveProcessesDraft(" 6 ")).toEqual({ kind: "valid", value: 6 });
+  });
+
+  it("labels Claude, Codex, and ACP SettingSelect triggers with accessible aria-label attributes", () => {
+    const claudeHtml = renderSection("claude");
+    expect(claudeHtml).toContain('aria-label="默认模型"');
+    expect(claudeHtml).toContain('aria-label="输出语言"');
+
+    stateRef.harnessCatalog = {
+      codex: {
+        updatedAtMs: 1_700_000_000_000,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "m1",
+            options: [{ value: "m1", name: "Example Model" }],
+          },
+        ],
+      },
+    };
+    const codexHtml = renderSection("codex");
+    expect(codexHtml).toContain('aria-label="权限"');
+    expect(codexHtml).toContain('aria-label="模型"');
+  });
+
+  it("cancels ProviderPanel sub-state on Escape before closing and respects defaultPrevented and IME", () => {
+    const makeEvent = (overrides: Partial<{
+      key: string;
+      defaultPrevented: boolean;
+      isComposing: boolean;
+      keyCode: number;
+    }> = {}) => ({
+      key: "Escape",
+      defaultPrevented: false,
+      isComposing: false,
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+      ...overrides,
+    });
+
+    const close = vi.fn();
+    const prevented = makeEvent({ defaultPrevented: true });
+    expect(handleProviderPanelEscape(prevented, () => true, close)).toBe("ignored");
+    expect(prevented.preventDefault).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+
+    const ime = makeEvent({ isComposing: true });
+    expect(handleProviderPanelEscape(ime, () => true, close)).toBe("ignored");
+    expect(ime.preventDefault).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+
+    const dismiss = vi.fn(() => true);
+    const subEvent = makeEvent();
+    expect(handleProviderPanelEscape(subEvent, dismiss, close)).toBe("dismissed-substate");
+    expect(subEvent.preventDefault).toHaveBeenCalledTimes(1);
+    expect(subEvent.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(dismiss).toHaveBeenCalledTimes(1);
+    expect(close).not.toHaveBeenCalled();
+
+    const closeEvent = makeEvent();
+    expect(handleProviderPanelEscape(closeEvent, null, close)).toBe("closed-panel");
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not emit success toasts when guard, local Claude, or harness detection fails", async () => {
+    const showToast = vi.fn();
+
+    // Guard: null status after refresh -> warn, not success.
+    expect(
+      await runRefreshGuard({
+        refreshGuard: async () => {},
+        refreshCliVersion: async () => {},
+        getGuard: () => null,
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).toHaveBeenLastCalledWith("未检测到运行中的 ClaudeGuard", "warn");
+
+    // Guard: thrown error -> warn, not success.
+    showToast.mockClear();
+    expect(
+      await runRefreshGuard({
+        refreshGuard: async () => {
+          throw new Error("boom");
+        },
+        refreshCliVersion: async () => {},
+        getGuard: () => ({ reachable: true }),
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).toHaveBeenLastCalledWith("boom", "warn");
+
+    // Guard: reachable status -> info success.
+    showToast.mockClear();
+    expect(
+      await runRefreshGuard({
+        refreshGuard: async () => {},
+        refreshCliVersion: async () => {},
+        getGuard: () => ({ reachable: true }),
+        showToast,
+      }),
+    ).toBe(true);
+    expect(showToast).toHaveBeenLastCalledWith("已刷新网关与 CLI 状态", "info");
+
+    // Local Claude: store caught error and emitted a warn toast -> do not overwrite with success.
+    showToast.mockClear();
+    let toast: { id: number; level: "info" | "warn" | "error" } | null = null;
+    expect(
+      await runDetectLocalClaude({
+        refreshLocalClaude: async () => {
+          toast = { id: 2, level: "warn" };
+        },
+        getToast: () => toast,
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).not.toHaveBeenCalled();
+
+    // Local Claude: rejected promise -> warn, not success.
+    showToast.mockClear();
+    expect(
+      await runDetectLocalClaude({
+        refreshLocalClaude: async () => {
+          throw new Error("spawn failed");
+        },
+        getToast: () => null,
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).toHaveBeenLastCalledWith("无法检测 Claude Code CLI：spawn failed", "warn");
+
+    // Local Claude: clean refresh -> info success.
+    showToast.mockClear();
+    expect(
+      await runDetectLocalClaude({
+        refreshLocalClaude: async () => {},
+        getToast: () => null,
+        showToast,
+      }),
+    ).toBe(true);
+    expect(showToast).toHaveBeenLastCalledWith("已完成本机 Claude CLI 检测", "info");
+
+    // Harness: missing status after Promise.allSettled failure -> do not toast success.
+    showToast.mockClear();
+    expect(
+      await runDetectHarness({
+        agent: "codex",
+        refreshHarnessStatus: async () => {},
+        getStatus: () => undefined,
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).not.toHaveBeenCalled();
+
+    // Harness: cached status kept unchanged after silent Promise.allSettled failure -> do not toast success.
+    showToast.mockClear();
+    const staleStatus = { installed: true, version: "1.0.0" };
+    expect(
+      await runDetectHarness({
+        agent: "codex",
+        refreshHarnessStatus: async () => {},
+        getStatus: () => staleStatus,
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).not.toHaveBeenCalled();
+
+    // Harness: thrown error -> error toast, not success.
+    showToast.mockClear();
+    expect(
+      await runDetectHarness({
+        agent: "codex",
+        refreshHarnessStatus: async () => {
+          throw new Error("probe error");
+        },
+        getStatus: () => staleStatus,
+        showToast,
+      }),
+    ).toBe(false);
+    expect(showToast).toHaveBeenLastCalledWith("probe error", "error");
+
+    // Harness: fresh status object written -> info success.
+    showToast.mockClear();
+    let currentStatus = staleStatus;
+    expect(
+      await runDetectHarness({
+        agent: "codex",
+        refreshHarnessStatus: async () => {
+          currentStatus = { installed: true, version: "1.0.0" };
+        },
+        getStatus: () => currentStatus,
+        showToast,
+      }),
+    ).toBe(true);
+    expect(showToast).toHaveBeenLastCalledWith("已完成运行环境检测", "info");
+  });
+});

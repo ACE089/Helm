@@ -130,6 +130,7 @@ pub(crate) struct Shared {
     agy_steering: AtomicBool,
     pi_steering: AtomicBool,
     suppress_replay: AtomicBool,
+    tps: Mutex<crate::tps::AcpTpsTracker>,
     codex: Option<codex::State>,
     stdin: tokio::sync::Mutex<ChildStdin>,
     alive: AtomicBool,
@@ -346,6 +347,7 @@ impl AcpManager {
             agy_steering: AtomicBool::new(false),
             pi_steering: AtomicBool::new(false),
             suppress_replay: AtomicBool::new(false),
+            tps: Mutex::new(crate::tps::AcpTpsTracker::default()),
             codex: codex.then(|| codex::State::new(args.cwd.clone())),
             stdin: tokio::sync::Mutex::new(stdin), alive: AtomicBool::new(true), exited: Arc::new(AtomicBool::new(false)),
             stopped: AtomicBool::new(false), in_flight: AtomicBool::new(false),
@@ -479,6 +481,7 @@ impl AcpManager {
             if let Some(router) = &shared.router {
                 router.begin_turn(mode.unwrap_or(TurnMode::Dispatch))?;
             }
+            shared.tps.lock().unwrap().reset();
             shared.in_flight.store(true, Ordering::SeqCst);
         }
         let mut prompt = Vec::new();
@@ -534,11 +537,25 @@ impl AcpManager {
                 shared.in_flight.store(false, Ordering::SeqCst);
                 if let Some((_, result)) = requests.completed.take() {
                     match result {
-                        Ok(result) => shared.emit(SessionEvent::AcpTurnEnd {
-                            stop_reason: result.get("stopReason").and_then(Value::as_str).unwrap_or_default().to_string(),
-                            usage: prompt_usage(&result, shared.external, shared.plugin_usage.load(Ordering::SeqCst)),
-                        }),
-                        Err(error) => shared.emit_error("prompt", error),
+                        Ok(result) => {
+                            let usage = prompt_usage(&result, shared.external, shared.plugin_usage.load(Ordering::SeqCst));
+                            if shared.router.is_none() {
+                                if let Some(sample) = shared.tps.lock().unwrap().on_turn_end(usage.as_ref()) {
+                                    shared.emit(SessionEvent::TokenSpeed {
+                                        output_tokens: sample.output_tokens,
+                                        duration_ms: sample.duration_ms,
+                                    });
+                                }
+                            }
+                            shared.emit(SessionEvent::AcpTurnEnd {
+                                stop_reason: result.get("stopReason").and_then(Value::as_str).unwrap_or_default().to_string(),
+                                usage,
+                            });
+                        }
+                        Err(error) => {
+                            shared.tps.lock().unwrap().reset();
+                            shared.emit_error("prompt", error);
+                        }
                     }
                 }
             }
@@ -1334,8 +1351,14 @@ async fn read_messages(stdout: ChildStdout, shared: &Arc<Shared>) {
             }
             if let Some(id) = message.get("id") {
                 if method == "elicitation/create" {
+                    if shared.router.is_none() {
+                        shared.tps.lock().unwrap().on_pause();
+                    }
                     elicitation::receive(shared, id, &message["params"]).await;
                 } else if method == "session/request_permission" {
+                    if shared.router.is_none() {
+                        shared.tps.lock().unwrap().on_pause();
+                    }
                     let params = &message["params"];
                     if shared.external && (!valid_plugin_permission(shared, params) ||
                         shared.permissions.lock().unwrap().len() >= 32)
@@ -1405,7 +1428,18 @@ async fn read_messages(stdout: ChildStdout, shared: &Arc<Shared>) {
                         *shared.config.lock().unwrap() = (options.clone(), false);
                     }
                 }
+                let speed = if shared.router.is_none() && shared.in_flight.load(Ordering::SeqCst) {
+                    shared.tps.lock().unwrap().on_update(&update, std::time::Instant::now())
+                } else {
+                    None
+                };
                 shared.emit(SessionEvent::AcpUpdate { update });
+                if let Some(sample) = speed {
+                    shared.emit(SessionEvent::TokenSpeed {
+                        output_tokens: sample.output_tokens,
+                        duration_ms: sample.duration_ms,
+                    });
+                }
             }
         } else if let Some(id) = message.get("id").and_then(Value::as_u64) {
             let sender = shared.pending.lock().unwrap().remove(&id);

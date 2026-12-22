@@ -49,6 +49,7 @@ import {
   LineCounts,
 } from "./ReviewVisuals";
 import { highlightContainerClass, highlightDiffHunkLines } from "./syntax-highlight";
+import { reviewReadProgressKey } from "./GitDiffViewer";
 
 const EMPTY_TURNS: TurnRecord[] = [];
 
@@ -56,6 +57,8 @@ export interface FlatReviewEntry {
   key: string;
   repo: RepoSummary;
   file: RepoFileChange;
+  stagedFile?: RepoFileChange | null;
+  unstagedFile?: RepoFileChange | null;
   fileName: string;
   dirPath: string;
   additions: number;
@@ -83,20 +86,50 @@ export function matchReviewFilePath(
   const normTarget = normalizePathForMatch(targetPath);
   if (!normTarget) return null;
 
+  // 1. Exact path match. When multiple repos share the same repo-relative path,
+  //    prefer a unique primary (workspace-qualified) match; otherwise treat as ambiguous.
+  const exactMatches: { key: string; priority: number }[] = [];
   for (const candidate of candidates) {
-    for (const p of candidate.paths) {
-      if (normalizePathForMatch(p) === normTarget) return candidate.key;
+    let bestPriority = Infinity;
+    candidate.paths.forEach((p, idx) => {
+      if (normalizePathForMatch(p) === normTarget && idx < bestPriority) {
+        bestPriority = idx;
+      }
+    });
+    if (bestPriority !== Infinity) {
+      exactMatches.push({ key: candidate.key, priority: bestPriority });
     }
   }
+  if (exactMatches.length === 1) return exactMatches[0].key;
+  if (exactMatches.length > 1) {
+    const minPriority = Math.min(...exactMatches.map((m) => m.priority));
+    const best = exactMatches.filter((m) => m.priority === minPriority);
+    if (best.length === 1) return best[0].key;
+    return null;
+  }
 
+  // 2. Suffix match ranked by longest matched path segment so
+  //    `/ws/repo-b/src/index.ts` matches `repo-b/src/index.ts` over `repo-a`'s `src/index.ts`.
+  const suffixMatches: { key: string; specificity: number }[] = [];
   for (const candidate of candidates) {
+    let bestSpecificity = 0;
     for (const p of candidate.paths) {
       const normP = normalizePathForMatch(p);
       if (!normP) continue;
       if (normTarget.endsWith(`/${normP}`) || normP.endsWith(`/${normTarget}`)) {
-        return candidate.key;
+        const specificity = Math.min(normTarget.length, normP.length);
+        if (specificity > bestSpecificity) bestSpecificity = specificity;
       }
     }
+    if (bestSpecificity > 0) {
+      suffixMatches.push({ key: candidate.key, specificity: bestSpecificity });
+    }
+  }
+  if (suffixMatches.length > 0) {
+    const maxSpecificity = Math.max(...suffixMatches.map((m) => m.specificity));
+    const best = suffixMatches.filter((m) => m.specificity === maxSpecificity);
+    if (best.length === 1) return best[0].key;
+    return null;
   }
 
   const targetBase = normTarget.slice(normTarget.lastIndexOf("/") + 1);
@@ -116,12 +149,20 @@ export function matchReviewFilePath(
 function mergeRepoEntries(repo: RepoSummary): FlatReviewEntry[] {
   const byPath = new Map<
     string,
-    { file: RepoFileChange; additions: number; deletions: number }
+    {
+      file: RepoFileChange;
+      stagedFile: RepoFileChange | null;
+      unstagedFile: RepoFileChange | null;
+      additions: number;
+      deletions: number;
+    }
   >();
 
   for (const stagedFile of repo.staged) {
     byPath.set(stagedFile.path, {
       file: stagedFile,
+      stagedFile,
+      unstagedFile: null,
       additions: stagedFile.additions ?? 0,
       deletions: stagedFile.deletions ?? 0,
     });
@@ -135,12 +176,16 @@ function mergeRepoEntries(repo: RepoSummary): FlatReviewEntry[] {
           existing.file.status === "added" && unstagedFile.status === "modified"
             ? { ...unstagedFile, status: "added" }
             : unstagedFile,
+        stagedFile: existing.stagedFile,
+        unstagedFile,
         additions: existing.additions + (unstagedFile.additions ?? 0),
         deletions: existing.deletions + (unstagedFile.deletions ?? 0),
       });
     } else {
       byPath.set(unstagedFile.path, {
         file: unstagedFile,
+        stagedFile: null,
+        unstagedFile,
         additions: unstagedFile.additions ?? 0,
         deletions: unstagedFile.deletions ?? 0,
       });
@@ -148,7 +193,7 @@ function mergeRepoEntries(repo: RepoSummary): FlatReviewEntry[] {
   }
 
   const entries: FlatReviewEntry[] = [];
-  for (const { file, additions, deletions } of byPath.values()) {
+  for (const { file, stagedFile, unstagedFile, additions, deletions } of byPath.values()) {
     const displayFull =
       file.workspaceRelPath ||
       (repo.relPath && repo.relPath !== "." ? `${repo.relPath}/${file.path}` : file.path);
@@ -157,6 +202,8 @@ function mergeRepoEntries(repo: RepoSummary): FlatReviewEntry[] {
       key: `${repo.relPath}::${file.path}`,
       repo,
       file,
+      stagedFile,
+      unstagedFile,
       fileName: formatted.fileName,
       dirPath: formatted.compactDir,
       additions,
@@ -268,21 +315,40 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }) {
   useUiLanguage();
-  const { diffData: diff, loading, error } = useFileDiff(
-    cwd, entry.repo, entry.file, entry.loadDiff, entry.loadDiffKey,
+  const hasBothStages = !readOnlySnapshot && Boolean(entry.stagedFile && entry.unstagedFile);
+  const [stageView, setStageView] = useState<"unstaged" | "staged">(
+    entry.file.staged ? "staged" : "unstaged",
+  );
+  useEffect(() => {
+    setStageView(entry.file.staged ? "staged" : "unstaged");
+  }, [cwd, entry.repo.relPath, entry.file.path, entry.loadDiffKey]);
+  const activeFile = hasBothStages
+    ? stageView === "staged"
+      ? entry.stagedFile!
+      : entry.unstagedFile!
+    : entry.file;
+  const { diffData: diff, loading, error, retry } = useFileDiff(
+    cwd, entry.repo, activeFile, entry.loadDiff, entry.loadDiffKey,
   );
   const endRef = useRef<HTMLDivElement>(null);
   const wasAtEndRef = useRef(false);
 
   const normWsPath = useMemo(
-    () => normalizeReviewPath(entry.file.workspaceRelPath || entry.file.path),
-    [entry.file.workspaceRelPath, entry.file.path],
+    () => normalizeReviewPath(activeFile.workspaceRelPath || activeFile.path),
+    [activeFile.workspaceRelPath, activeFile.path],
   );
+  const readProgressKey = useMemo(
+    () => reviewReadProgressKey(normWsPath, hasBothStages, Boolean(activeFile.staged)),
+    [normWsPath, hasBothStages, activeFile.staged],
+  );
+  useEffect(() => {
+    wasAtEndRef.current = false;
+  }, [readProgressKey]);
 
   const sessionTurns =
     useReviewStore((s) => (sessionKey ? s.turnsBySession[sessionKey] : undefined)) ?? EMPTY_TURNS;
   const readEntry = useReviewStore((s) =>
-    sessionKey ? s.readProgressBySession[sessionKey]?.[normWsPath] : undefined,
+    sessionKey ? s.readProgressBySession[sessionKey]?.[readProgressKey] : undefined,
   );
   const hunkFingerprints = useMemo(
     () => (diff ? computeHunkFingerprints(diff.hunks) : []),
@@ -292,28 +358,60 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     () => (diff ? computeDiffFingerprint(diff) : null),
     [diff],
   );
-  const contextSessionKey = `${cwd}::${entry.key}::${entry.file.staged}::${entry.file.worktreeHash ?? ""}::${entry.loadDiffKey ?? ""}::${(diff as TreeFileDiff | null)?.baseTree ?? ""}::${diff?.oldBlobOid ?? ""}`;
+  const contextSessionKey = `${cwd}::${entry.key}::${activeFile.staged}::${activeFile.worktreeHash ?? ""}::${entry.loadDiffKey ?? ""}::${(diff as TreeFileDiff | null)?.baseTree ?? ""}::${diff?.oldBlobOid ?? ""}`;
   const diffContext = useDiffContextExpansion({
     cwd,
     repoRelPath: entry.repo.relPath,
-    filePath: entry.file.path,
+    filePath: activeFile.path,
     diffData: diff,
     sessionKey: contextSessionKey,
     readOnlySnapshot,
-    isUntracked: entry.file.status === "untracked",
-    fileOldPath: entry.file.oldPath,
+    isUntracked: activeFile.status === "untracked",
+    fileOldPath: activeFile.oldPath,
     fallbackSource: entry.fallbackContextSource,
   });
   const fileReadStatus = useMemo(
     () =>
       getFileReadStatus(readEntry, {
-        worktreeHash: entry.file.worktreeHash,
+        worktreeHash: activeFile.worktreeHash,
         diffFingerprint,
         hunkFingerprints,
       }),
-    [readEntry, entry.file.worktreeHash, diffFingerprint, hunkFingerprints],
+    [readEntry, activeFile.worktreeHash, diffFingerprint, hunkFingerprints],
   );
   const endMarker = <div ref={endRef} aria-hidden="true" className="h-px" />;
+
+  const stageSwitcher = hasBothStages ? (
+    <div className="flex items-center justify-between gap-2 border-b border-line bg-canvas px-3 py-1">
+      <div
+        role="group"
+        aria-label={msg("切换暂存状态对比")}
+        className="seg-track inline-flex h-6 items-center p-0.5"
+      >
+        <button
+          type="button"
+          aria-pressed={stageView === "unstaged"}
+          onClick={() => setStageView("unstaged")}
+          className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
+            stageView === "unstaged" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+          }`}
+        >
+          {msg("未暂存")}
+        </button>
+        <button
+          type="button"
+          aria-pressed={stageView === "staged"}
+          onClick={() => setStageView("staged")}
+          className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
+            stageView === "staged" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+          }`}
+        >
+          {msg("已暂存")}
+        </button>
+      </div>
+      <LineCounts additions={activeFile.additions} deletions={activeFile.deletions} />
+    </div>
+  ) : null;
 
   useEffect(() => {
     const root = scrollRootRef.current;
@@ -337,16 +435,21 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
         if (wasAtEnd || !intersection.isIntersecting) return;
         const store = useReviewStore.getState();
         const signature = {
-          worktreeHash: entry.file.worktreeHash,
+          worktreeHash: activeFile.worktreeHash,
           diffFingerprint,
           hunkFingerprints,
         };
         if (
-          getFileReadStatus(store.readProgressBySession[sessionKey]?.[normWsPath], signature) ===
+          getFileReadStatus(store.readProgressBySession[sessionKey]?.[readProgressKey], signature) ===
           "read"
         )
           return;
-        store.markFileRead({ sessionKey, workspaceRelPath: normWsPath, read: true, ...signature });
+        store.markFileRead({
+          sessionKey,
+          workspaceRelPath: readProgressKey,
+          read: true,
+          ...signature,
+        });
       },
       { root },
     );
@@ -361,50 +464,82 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     readOnlySnapshot,
     loading,
     error,
-    entry.file.worktreeHash,
+    activeFile.worktreeHash,
     diffFingerprint,
     hunkFingerprints,
-    normWsPath,
+    readProgressKey,
   ]);
 
   if (loading) {
     return (
-      <div className="space-y-2 border-t border-line bg-code-block px-3 py-3" aria-busy="true">
-        <div className="h-3 w-3/4 animate-pulse rounded bg-hover" />
-        <div className="h-3 w-5/6 animate-pulse rounded bg-hover" />
-        <div className="h-3 w-2/3 animate-pulse rounded bg-hover" />
+      <div className="border-t border-line bg-code-block" aria-busy="true">
+        {stageSwitcher}
+        <div className="space-y-2 px-3 py-3">
+          <div className="h-3 w-3/4 animate-pulse rounded bg-hover" />
+          <div className="h-3 w-5/6 animate-pulse rounded bg-hover" />
+          <div className="h-3 w-2/3 animate-pulse rounded bg-hover" />
+        </div>
       </div>
     );
   }
 
-  if (error) {
+  if (error && !diff) {
     return (
-      <div className="border-t border-line bg-danger-soft/50 px-4 py-2.5 font-mono text-code-sm text-danger">
-        {error}
+      <div className="border-t border-line bg-code-block">
+        {stageSwitcher}
+        <div role="alert" className="flex items-start justify-between gap-2 bg-danger-soft/50 px-4 py-2.5 font-mono text-code-sm text-danger">
+          <span className="min-w-0 break-words">{error}</span>
+          <button
+            type="button"
+            onClick={retry}
+            className="shrink-0 rounded px-1.5 py-0.5 font-sans text-ui-xs font-medium hover:bg-danger/15"
+          >
+            {msg("重试")}
+          </button>
+        </div>
       </div>
     );
   }
 
   if (!diff || diff.isBinary) {
     return (
-      <div className="border-t border-line bg-code-block px-4 py-3 text-ui-sm text-subtle">
-        {diff?.isBinary ? msg("二进制文件，无法显示行级 Diff") : msg("无行级差异")}
-        {endMarker}
+      <div className="border-t border-line bg-code-block">
+        {stageSwitcher}
+        <div className="px-4 py-3 text-ui-sm text-subtle">
+          {diff?.isBinary ? msg("二进制文件，无法显示行级 Diff") : msg("无行级差异")}
+          {endMarker}
+        </div>
       </div>
     );
   }
 
   if (diff.hunks.length === 0) {
     return (
-      <div className="border-t border-line bg-code-block px-4 py-3 text-ui-sm text-subtle">
-        {msg("（无文本差异内容）")}
-        {endMarker}
+      <div className="border-t border-line bg-code-block">
+        {stageSwitcher}
+        <div className="px-4 py-3 text-ui-sm text-subtle">
+          {msg("（无文本差异内容）")}
+          {endMarker}
+        </div>
       </div>
     );
   }
 
   return (
     <div className="border-t border-line bg-code-block">
+      {stageSwitcher}
+      {error && (
+        <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
+          <span className="min-w-0 truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
+          <button
+            type="button"
+            onClick={retry}
+            className="shrink-0 rounded px-1.5 py-0.5 font-medium hover:bg-danger/15"
+          >
+            {msg("重试")}
+          </button>
+        </div>
+      )}
       {diff.hunks.map((hunk, idx) => {
         const fp = hunkFingerprints[idx] ?? `flat-hunk-${idx}`;
         const prevHunk = idx > 0 ? diff.hunks[idx - 1] : null;
@@ -412,7 +547,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
         const hunkRead =
           fileReadStatus !== "read" &&
           isHunkRead(readEntry, fp, {
-            worktreeHash: entry.file.worktreeHash,
+            worktreeHash: activeFile.worktreeHash,
             diffFingerprint,
           });
         const attributions =
@@ -426,7 +561,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
             hunk={hunk}
             prevHunk={prevHunk}
             hunkIdx={idx}
-            filePath={entry.file.path}
+            filePath={activeFile.path}
             onJumpToLine={onJumpToLine}
             attributions={attributions}
             onJumpToTurn={onJumpToTurn}
@@ -494,6 +629,16 @@ export function FlatReviewFilesView({
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const handledReveal = useRef(0);
+  const prevCwdRef = useRef(cwd);
+
+  useEffect(() => {
+    if (prevCwdRef.current === cwd) return;
+    prevCwdRef.current = cwd;
+    setExpanded({});
+    setQuery("");
+    setSearchOpen(false);
+    setHighlightedKey(null);
+  }, [cwd]);
 
   const sessionTurns =
     useReviewStore((s) => (sessionKey ? s.turnsBySession[sessionKey] : undefined)) ?? EMPTY_TURNS;
@@ -722,6 +867,14 @@ export function FlatReviewFilesView({
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  if (query) setQuery("");
+                  else setSearchOpen(false);
+                }
+              }}
               placeholder={msg("过滤文件名或路径…")}
               className="h-7 w-full rounded-md border border-line-default bg-surface pl-6.5 pr-6 text-ui-sm text-ink placeholder:text-subtle focus:border-line-strong focus:outline-none"
             />
@@ -741,8 +894,29 @@ export function FlatReviewFilesView({
 
       {/* Flat File Accordion Body */}
       <div ref={scrollRootRef} className="min-h-0 flex-1 overflow-y-auto px-2 py-1.5">
-        {snapshotError ? (
-          <div className="p-3 text-ui-sm text-danger">{snapshotError}</div>
+        {snapshotError && entries.length > 0 && (
+          <div role="alert" className="mb-1.5 flex items-center justify-between gap-2 rounded-lg bg-danger-soft px-3 py-2 text-ui-xs text-danger">
+            <span className="min-w-0 break-words">{msg("刷新仓库状态失败：{error}", { error: snapshotError })}</span>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="shrink-0 rounded px-2 py-0.5 font-medium transition-colors hover:bg-danger/15"
+            >
+              {msg("重试")}
+            </button>
+          </div>
+        )}
+        {snapshotError && entries.length === 0 ? (
+          <div role="alert" className="flex items-start justify-between gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
+            <span className="min-w-0 break-words">{snapshotError}</span>
+            <button
+              type="button"
+              onClick={onRefresh}
+              className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
+            >
+              {msg("重试")}
+            </button>
+          </div>
         ) : !snapshot && refreshing ? (
           <div className="flex items-center justify-center gap-2 py-12 text-ui-sm text-muted">
             <span className="spinner" />
@@ -833,6 +1007,18 @@ export function FlatReviewFilesView({
                       >
                         {entry.fileName}
                       </span>
+                      {!readOnlySnapshot && entry.stagedFile && entry.unstagedFile ? (
+                        <span
+                          title={msg("同时包含已暂存与未暂存改动，展开后可分别对比")}
+                          className="shrink-0 rounded-[4px] bg-blue-soft px-1.5 py-px text-ui-xs font-medium text-blue"
+                        >
+                          {msg("部分暂存")}
+                        </span>
+                      ) : !readOnlySnapshot && entry.file.staged ? (
+                        <span className="shrink-0 rounded-[4px] bg-ok-soft px-1.5 py-px text-ui-xs font-medium text-ok">
+                          {msg("已暂存")}
+                        </span>
+                      ) : null}
                       {isUpdated && (
                         <span className="shrink-0 rounded-[4px] bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn">
                           {msg("已更新")}
@@ -876,7 +1062,7 @@ export function FlatReviewFilesView({
                       }}
                       title={copiedKey === entry.key ? msg("已复制路径") : msg("复制文件路径")}
                       aria-label={msg("复制 {name} 路径", { name: entry.fileName })}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100"
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100 group-focus-within/frow:opacity-100 focus-visible:opacity-100"
                     >
                       {copiedKey === entry.key ? (
                         <IconCheck size={12.5} className="text-ok" />
@@ -885,18 +1071,20 @@ export function FlatReviewFilesView({
                       )}
                     </button>
 
-                    <button
-                      type="button"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onJumpToFile(wsPath);
-                      }}
-                      title={msg("跳转到源文件")}
-                      aria-label={msg("跳转到 {name}", { name: entry.fileName })}
-                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100"
-                    >
-                      <IconJumpToSource size={12.5} />
-                    </button>
+                    {entry.file.status !== "deleted" && (
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onJumpToFile(wsPath);
+                        }}
+                        title={msg("跳转到源文件")}
+                        aria-label={msg("跳转到 {name}", { name: entry.fileName })}
+                        className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted opacity-0 transition-all hover:bg-hover hover:text-ink group-hover/frow:opacity-100 group-focus-within/frow:opacity-100 focus-visible:opacity-100"
+                      >
+                        <IconJumpToSource size={12.5} />
+                      </button>
+                    )}
 
                     <button
                       type="button"

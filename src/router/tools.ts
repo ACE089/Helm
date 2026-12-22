@@ -4,7 +4,7 @@ import { HARNESSES, hasCapability, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
 import { memoryTools, runMemoryTool } from "./memory";
-import { configure, updateRequest, useRouter, type Exchange, type Reference } from "./ledger";
+import { configure, updateRequest, useRouter, type DispatchProposal, type Reference } from "./ledger";
 
 export function describeError(error:unknown) {
   return String((error as {message?:string})?.message || error);
@@ -20,32 +20,47 @@ function remember(id:string, refs:Reference[]) {
   updateRequest(id,e=>({...e,refs:[...e.refs.filter(r=>!refs.some(next=>next.id===r.id)),...refs]}));
 }
 
-function deliver(id:string, proposal:NonNullable<Exchange["proposal"]>) {
-  const {target,message,create}=proposal;
-  const row = findRequest(id);
-  const existing = row.jobs.find(j=> j.message===message &&
-    (create ? j.cwd===target.cwd && j.harness===target.harness : sameTarget(j,target)));
-  if (existing) return {sessionId:existing.id,operation:existing.operation,status:existing.status};
-  // A pending proposal can outlive the active model source.
-  const selection=create ? resolveWorkerSelection(useApp.getState(),target.harness,proposal.model,proposal.effort) : undefined;
-  const tab=prepareWorker(target, selection?.model, selection?.effort);
-  const operation=id+"/"+crypto.randomUUID();
-  const ref:Reference={...target,tabId:tab.id,nativeId:tab.chat.sessionId,turnIndex:undefined};
-  updateRequest(id,e=>({...e,proposal:undefined,jobs:[...e.jobs,{...ref,operation,status:"queued",message}]}));
-  const result = dispatchWorker(tab.id,message,operation);
-  configure({bound:row.jobs.length===0 ? ref : undefined});
-  return {...result, sessionId:ref.id, title:ref.title, harness:ref.harness};
+function sameDispatch(proposal: DispatchProposal, target: Reference, message: string) {
+  return proposal.message === message && (proposal.create
+    ? target.cwd === proposal.target.cwd && target.harness === proposal.target.harness
+    : sameTarget(target, proposal.target));
 }
 
-export function decideProposal(id:string, accept:boolean) {
-  const row=findRequest(id);
-  if(!row.proposal || useRouter.getState().busy) return;
-  if(!accept) return updateRequest(id,e=>({...e,proposal:undefined}));
-  try {
-    if(row.proposal.create && !workspaces().some(w=>w.cwd===row.proposal?.target.cwd))
-      throw new Error(msg("工作区已失效，请重新选择"));
-    deliver(id,row.proposal);
-  } catch (error) { useRouter.setState({issue:describeError(error)}); }
+function deliver(id: string, proposal: DispatchProposal) {
+  const { target, message, create } = proposal;
+  const row = findRequest(id);
+  // A pending proposal can outlive the active model source.
+  const selection = create ? resolveWorkerSelection(useApp.getState(), target.harness, proposal.model, proposal.effort) : undefined;
+  const tab = prepareWorker(target, selection?.model, selection?.effort);
+  const operation = id + "/" + crypto.randomUUID();
+  const ref: Reference = { ...target, tabId: tab.id, nativeId: tab.chat.sessionId, turnIndex: undefined };
+  updateRequest(id, e => {
+    const remaining = e.proposals?.filter(p => p.target.id !== target.id);
+    return { ...e, proposals: remaining?.length ? remaining : undefined, jobs: [...e.jobs, { ...ref, operation, status: "queued", message }] };
+  });
+  const result = dispatchWorker(tab.id, message, operation);
+  configure({ bound: row.jobs.length === 0 && (row.proposals?.length ?? 0) <= 1 ? ref : undefined });
+  return { ...result, sessionId: ref.id, title: ref.title, harness: ref.harness };
+}
+
+export function decideProposal(id: string, accept: boolean) {
+  const { proposals } = findRequest(id);
+  if (!proposals?.length || useRouter.getState().busy) return;
+  if (!accept) return updateRequest(id, e => ({ ...e, proposals: undefined }));
+
+  useRouter.setState({ issue: undefined });
+  const spaces = workspaces();
+  const errors: string[] = [];
+  for (const proposal of proposals) {
+    try {
+      if (proposal.create && !spaces.some(w => w.cwd === proposal.target.cwd))
+        throw new Error(msg("工作区已失效，请重新选择"));
+      deliver(id, proposal);
+    } catch (error) {
+      errors.push(proposals.length > 1 ? proposal.target.title + " · " + describeError(error) : describeError(error));
+    }
+  }
+  if (errors.length) useRouter.setState({ issue: errors.join("\n") });
 }
 
 export function currentBinding() {
@@ -128,10 +143,12 @@ export async function runTool(id:string, call:RouterCall) {
   const recommendation = /(?:是否|要不要|值不值得|适不适合|建议|有哪些|哪个会话|能不能推荐|should I|would you recommend)/i.test(row.prompt);
   if (noDispatch || declined || ((query || recommendation) && !direct))
     throw new Error("本轮是查询，请勿派发任务");
-  if(row.proposal) throw new Error("等待用户选择，不可重复派发");
+  const create=tool==="create_worker";
+  const pending=row.proposals ?? [];
+  if (pending.length && (!create || pending.some(proposal => !proposal.create)))
+    throw new Error("等待用户选择，不可重复派发");
   const message=args.message?.trim();
   if(!message || message.startsWith("/")) throw new Error("只能派发普通文本消息");
-  const create=tool==="create_worker";
   let target:Reference;
   let clear=false;
   if (create) {
@@ -152,10 +169,21 @@ export async function runTool(id:string, call:RouterCall) {
     clear=!!(bound && sameTarget(bound,ref) && !conflict) || (explicitlyNames(row.prompt,ref.title) && matches.length===1);
   }
   const proposal={target,message,create,model:args.model,effort:args.effort};
-  if(!clear) {
+  const existing = row.jobs.find(job => sameDispatch(proposal, job, job.message));
+  if (existing) return { sessionId: existing.id, operation: existing.operation, status: existing.status };
+  if (!clear || pending.length) {
     if (create) resolveWorkerSelection(state,target.harness,args.model,args.effort);
-    updateRequest(id,e=>({...e,proposal}));
-    return {sent:false,reason:"目标未明确，已展示待发内容，等待用户在界面确认。请勿继续派发。"};
+    const duplicate = pending.some(p => sameDispatch(proposal, p.target, p.message));
+    const proposals = duplicate ? pending : [...pending, proposal];
+    if (!duplicate) updateRequest(id, e => ({ ...e, proposals }));
+    return {
+      sent: false,
+      status: "awaiting_confirmation",
+      count: proposals.length,
+      reason: create
+        ? "已加入本轮确认卡片。若用户请求了多项新建任务，继续为其余任务逐项调用 create_worker，同一张卡片会一次确认。全部提交后再报告待确认状态。"
+        : "目标未明确，已展示待发内容，等待用户在界面确认。请勿继续派发。",
+    };
   }
   return deliver(id,proposal);
 }

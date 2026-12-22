@@ -5,7 +5,7 @@ import { formatTokens } from "../format";
 import { isAcp } from "../harness";
 import { msg, useUiLanguage } from "../locale";
 import { activeProviderProfile } from "../provider/model-catalog";
-import { CONTEXT_FONT_STYLE, ContextMeter, MiniContextRing, buildContextMeterModel } from "./ContextMeter";
+import { CONTEXT_FONT_STYLE, ContextMeter, MiniContextRing, TokenSpeedPill, buildContextMeterModel } from "./ContextMeter";
 import { isImeComposing } from "./ime";
 
 export interface PopoverRect {
@@ -382,10 +382,16 @@ export function ContextUsageTrigger({
           <p className="mt-1.5 text-[12px] leading-[18px] text-muted">
             {msg("当前运行环境尚未报告上下文用量")}
           </p>
+          {tab.chat.tokenSpeed && (
+            <div className="mt-2">
+              <TokenSpeedPill speed={tab.chat.tokenSpeed} />
+            </div>
+          )}
         </div>
       ) : (
         <ContextMeter
           model={model}
+          tokenSpeed={tab.chat.tokenSpeed}
           compact={compact}
           canCompact={canCompact}
           onCompact={onCompact}

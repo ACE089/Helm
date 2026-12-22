@@ -462,6 +462,26 @@ function TaskLanes({
   );
 }
 
+export function SwarmMemberAvatars({ members }: { members: readonly SubagentRecord[] }) {
+  const visibleMembers = members.slice(0, 4);
+  if (visibleMembers.length === 0) return null;
+  return (
+    <div
+      className="flex shrink-0 items-center gap-0.5 pt-0.5"
+      title={msg("{count} 位成员", { count: members.length })}
+    >
+      {visibleMembers.map((member) => (
+        <SubagentAvatar
+          key={member.id}
+          seed={member.id || member.name}
+          size={22}
+          active={member.status === "running"}
+        />
+      ))}
+    </div>
+  );
+}
+
 export function SwarmPanel({
   tab,
   selectedSubagentId,
@@ -567,7 +587,6 @@ export function SwarmPanel({
   const running = members.filter((member) => member.status === "running").length;
   const waiting = members.filter((member) => member.status === "waiting").length;
   const ended = members.length - running - waiting;
-  const visibleMembers = members.slice(0, 4);
   const tabs: { id: PanelTab; label: string; count: number }[] = [
     { id: "members", label: msg("成员"), count: members.length },
     { id: "board", label: msg("消息板"), count: board.messages.length },
@@ -587,17 +606,7 @@ export function SwarmPanel({
               <p className="mt-1 line-clamp-2 break-words text-ui-xs leading-5 text-muted">{board.goal.line}</p>
             )}
           </div>
-          <div className="flex shrink-0 items-center pt-0.5" title={msg("{count} 位成员", { count: members.length })}>
-            {visibleMembers.map((member, index) => (
-              <SubagentAvatar
-                key={member.id}
-                seed={member.id || member.name}
-                size={22}
-                active={member.status === "running"}
-                className={index === 0 ? "" : "-ml-1.5 ring-2 ring-surface"}
-              />
-            ))}
-          </div>
+          <SwarmMemberAvatars members={members} />
         </div>
         <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-ui-xs text-subtle">
           <span>{msg("{count} 位成员", { count: members.length })}</span>

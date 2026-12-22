@@ -36,6 +36,7 @@ mod terminal;
 mod task_notifications;
 mod terminal_git;
 mod terminal_path;
+mod tps;
 mod translation;
 mod usage;
 mod usage_antigravity;

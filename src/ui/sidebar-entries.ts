@@ -1,5 +1,5 @@
 import type { TabState } from "../app-store";
-import type { Entry, EntryStatus } from "../sidebar-order";
+import { projectNameOf, type Entry, type EntryStatus } from "../sidebar-order";
 import { groupOf } from "../tasks";
 
 export type PriorityStatus = "pending" | "error" | "running";
@@ -14,6 +14,79 @@ export interface GroupStatusSummary {
 export interface ProjectArchivePlan {
   idleKeys: string[];
   busyCount: number;
+}
+
+export interface MenuAnchorRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+/**
+ * For project paths whose basename collides with another path in `cwds`,
+ * return the shortest trailing parent segment(s) needed to tell them apart.
+ * Non-colliding paths are omitted so normal single-name projects stay quiet.
+ */
+export function disambiguateProjectParents(cwds: readonly string[]): Map<string, string> {
+  const unique = [...new Set(cwds.filter(Boolean))];
+  const byName = new Map<string, string[]>();
+  for (const cwd of unique) {
+    const name = projectNameOf(cwd);
+    const list = byName.get(name);
+    if (list) list.push(cwd);
+    else byName.set(name, [cwd]);
+  }
+  const hints = new Map<string, string>();
+  for (const group of byName.values()) {
+    if (group.length < 2) continue;
+    const parentSegments = group.map((cwd) => {
+      const parts = cwd.split("/").filter(Boolean);
+      return parts.slice(0, -1);
+    });
+    const maxDepth = Math.max(1, ...parentSegments.map((parts) => parts.length));
+    let depth = 1;
+    while (depth < maxDepth) {
+      const candidates = parentSegments.map((parts) => parts.slice(-depth).join("/"));
+      if (new Set(candidates).size === group.length) break;
+      depth += 1;
+    }
+    group.forEach((cwd, idx) => {
+      const parts = parentSegments[idx];
+      const hint = parts.length > 0 ? parts.slice(-depth).join("/") : "/";
+      hints.set(cwd, hint);
+    });
+  }
+  return hints;
+}
+
+/**
+ * Position a floating menu relative to an anchor rect while keeping it inside
+ * the viewport. Flips above the anchor when there is not enough room below.
+ */
+export function computeMenuPosition(
+  anchor: MenuAnchorRect,
+  menu: { width: number; height: number },
+  viewport: { width: number; height: number },
+  alignLeft = false,
+  margin = 8,
+  gap = 4,
+): { top: number; left: number } {
+  const maxTop = Math.max(margin, viewport.height - menu.height - margin);
+  const below = anchor.bottom + gap;
+  const above = anchor.top - menu.height - gap;
+  let top: number;
+  if (below + menu.height <= viewport.height - margin) {
+    top = below;
+  } else if (above >= margin) {
+    top = above;
+  } else {
+    top = Math.min(Math.max(margin, below), maxTop);
+  }
+  const rawLeft = alignLeft ? anchor.left : anchor.right - menu.width;
+  const maxLeft = Math.max(margin, viewport.width - menu.width - margin);
+  const left = Math.min(Math.max(margin, rawLeft), maxLeft);
+  return { top, left };
 }
 
 /**

@@ -1,8 +1,9 @@
 import { useLayoutEffect, useRef, useState } from "react";
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type ILinkHandler, type ITerminalOptions } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { attachCompletionMenu, TerminalCompletionMenu, type CompletionMenu } from "./TerminalCompletionMenu";
+import { createTerminalLinkController, type TerminalLinkController } from "./terminal-links";
 import { codeFamily } from "../typography";
 import { useApp } from "../app-store";
 import { bridge, type TerminalSession } from "../bridge";
@@ -27,26 +28,100 @@ function terminalTheme() {
   };
 }
 
+export function terminalOptions(linkHandler: ILinkHandler): ITerminalOptions {
+  return {
+    theme: terminalTheme(),
+    fontFamily: codeFamily("system"),
+    fontSize: useApp.getState().settings.codeFontSize,
+    lineHeight: 1.2,
+    cursorBlink: false,
+    cursorStyle: "block",
+    cursorInactiveStyle: "outline",
+    cursorWidth: 2,
+    macOptionClickForcesSelection: true,
+    minimumContrastRatio: 4.5,
+    scrollback: 5000,
+    linkHandler,
+  };
+}
+
+export function initializeCursor(term: Terminal): void {
+  const core = (term as { _core?: { coreService?: { isCursorInitialized?: boolean } } })._core;
+  if (core?.coreService) core.coreService.isCursorInitialized = true;
+}
+
+export function fitTerminal(term: Terminal, fit: FitAddon): boolean {
+  const dims = fit.proposeDimensions();
+  if (!dims || dims.cols <= 0 || dims.rows <= 0) return false;
+  if (dims.cols === term.cols && dims.rows === term.rows) return false;
+  term.resize(dims.cols, dims.rows);
+  return true;
+}
+
+export function refreshCursorRow(term: Terminal): void {
+  const active = term.buffer.active;
+  const row = active.baseY + active.cursorY - active.viewportY;
+  if (row >= 0 && row < term.rows) term.refresh(row, row);
+}
+
+export function applyTerminalFont(
+  term: Terminal,
+  fit: FitAddon,
+  fontFamily: string,
+  fontSize: number,
+): boolean {
+  if (term.options.fontFamily === fontFamily && term.options.fontSize === fontSize) return false;
+  term.options.fontFamily = fontFamily;
+  term.options.fontSize = fontSize;
+  fitTerminal(term, fit);
+  term.refresh(0, term.rows - 1);
+  return true;
+}
+
+export function detachTerminalScreen(
+  term: Terminal,
+  links: Pick<TerminalLinkController, "onDetach">,
+  activeElement: Element | null = document.activeElement,
+): void {
+  links.onDetach();
+  if (activeElement && activeElement === term.textarea) term.blur();
+}
+
+export function shouldFocusTerminalFromPadding(
+  event: { button: number; target: EventTarget | null },
+  termElement: HTMLElement | undefined,
+): boolean {
+  if (event.button !== 0 || !termElement) return false;
+  const target = event.target as {
+    closest?: (selector: string) => unknown;
+    parentElement?: { closest?: (selector: string) => unknown } | null;
+  } | null;
+  if (!target || typeof target !== "object") return true;
+  if (typeof termElement.contains === "function" && termElement.contains(target as Node)) return false;
+  const closest = typeof target.closest === "function"
+    ? target.closest.bind(target)
+    : typeof target.parentElement?.closest === "function"
+      ? target.parentElement.closest.bind(target.parentElement)
+      : undefined;
+  if (closest?.(".popover-panel")) return false;
+  return true;
+}
+
 // The workbench unmounts on collapse or chat switch. Keep both the screen and
 // the PTY until the owning tab actually disappears from the store.
 const screens = new Map<string, ReturnType<typeof createScreen>>();
 
 function createScreen(host: HTMLElement, { mainId, tabId, cwd }: TerminalProps) {
-  const term = new Terminal({
-    theme: terminalTheme(),
-    fontFamily: codeFamily("system"),
-    fontSize: useApp.getState().settings.codeFontSize,
-    lineHeight: 1.2,
-    cursorBlink: true,
-    minimumContrastRatio: 4.5,
-    scrollback: 5000,
-  });
+  const links = createTerminalLinkController();
+  const term = new Terminal(terminalOptions(links.linkHandler));
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(host);
-  fit.fit();
+  initializeCursor(term);
+  links.attach(term);
+  fitTerminal(term, fit);
   const opening = bridge.openTerminal(cwd, term.cols, term.rows);
-  const screen = { term, fit, opening };
+  const screen = { term, fit, links, opening };
   screens.set(tabId, screen);
 
   let disposed = false;
@@ -68,6 +143,7 @@ function createScreen(host: HTMLElement, { mainId, tabId, cwd }: TerminalProps) 
     screens.delete(tabId);
     disposed = true;
     finish();
+    links.dispose();
     term.dispose();
   });
 
@@ -108,18 +184,21 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const host = hostRef.current!;
-    const { term, fit, opening } = screens.get(tabId) ?? createScreen(host, { mainId, tabId, cwd });
+    const { term, fit, links, opening } = screens.get(tabId) ?? createScreen(host, { mainId, tabId, cwd });
     const element = term.element!;
     if (element.parentElement !== host) host.appendChild(element);
     const refreshTheme = () => { term.options.theme = terminalTheme(); };
+    const onWindowFocusChange = () => refreshCursorRow(term);
     refreshTheme();
-    fit.fit();
+    fitTerminal(term, fit);
     term.refresh(0, term.rows - 1);
     term.focus();
+    window.addEventListener("focus", onWindowFocusChange);
+    window.addEventListener("blur", onWindowFocusChange);
     const theme = new MutationObserver(refreshTheme);
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     const resize = new ResizeObserver(() => {
-      if (host.clientWidth && host.clientHeight) fit.fit();
+      if (host.clientWidth && host.clientHeight) fitTerminal(term, fit);
     });
     resize.observe(host);
     const detachMenu = attachCompletionMenu(term, opening, host, setMenu);
@@ -127,6 +206,9 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
       detachMenu();
       resize.disconnect();
       theme.disconnect();
+      window.removeEventListener("focus", onWindowFocusChange);
+      window.removeEventListener("blur", onWindowFocusChange);
+      detachTerminalScreen(term, links);
       element.remove();
     };
   }, [mainId, tabId, cwd]);
@@ -138,10 +220,7 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
     let cancelled = false;
     const apply = (fontFamily: string) => {
       if (cancelled) return;
-      term.options.fontFamily = fontFamily;
-      term.options.fontSize = codeFontSize;
-      fit.fit();
-      term.refresh(0, term.rows - 1);
+      applyTerminalFont(term, fit, fontFamily, codeFontSize);
     };
     void document.fonts.load(`${codeFontSize}px ${family}`, "M0").then(
       () => apply(family),
@@ -151,7 +230,15 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
   }, [tabId, codeFont, codeFontSize]);
 
   return (
-    <div className="min-h-0 min-w-0 flex-1 overflow-hidden p-3">
+    <div
+      className="helm-terminal min-h-0 min-w-0 flex-1 overflow-hidden p-3"
+      onMouseDown={(event) => {
+        const screen = screens.get(tabId);
+        if (!screen || !shouldFocusTerminalFromPadding(event, screen.term.element)) return;
+        event.preventDefault();
+        screen.term.focus();
+      }}
+    >
       <div className="relative h-full w-full">
         <div ref={hostRef} className="h-full w-full" role="region" aria-label={msg("终端")} />
         {menu && <TerminalCompletionMenu menu={menu} />}

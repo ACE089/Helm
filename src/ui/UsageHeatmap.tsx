@@ -1,6 +1,6 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode } from "react";
 import { msg, useUiLanguage } from "../locale";
-import { calendarStats, type UsageDay } from "../usage";
+import { calendarStats, isSameLocalDay, localDayStart, type UsageDay } from "../usage";
 import { formatUsd } from "../usage-pricing";
 import { barLabel, formatShortCount, type UsageFocus } from "./UsageChart";
 
@@ -11,13 +11,14 @@ function renderRich(text: string, slots: Record<string, ReactNode>): ReactNode[]
   });
 }
 
-const Tile = memo(function Tile({ i, level, out, lit, rove, label }: { i: number; level: number; out: boolean; lit: boolean; rove: boolean; label: string }) {
+const Tile = memo(function Tile({ i, level, out, lit, selected, rove, label }: { i: number; level: number; out: boolean; lit: boolean; selected: boolean; rove: boolean; label: string }) {
   return (
     <button
       type="button"
       data-i={i}
       tabIndex={rove ? 0 : -1}
-      className={`u-tile ${out ? "is-out" : ""} ${lit ? "is-lit" : ""}`}
+      aria-pressed={selected}
+      className={`u-tile ${out ? "is-out" : ""} ${lit ? "is-lit" : ""} ${selected ? "is-selected" : ""}`}
       data-level={level}
       aria-label={label}
     />
@@ -34,13 +35,19 @@ function levels(days: UsageDay[]): number[] {
 export function UsageHeatmap({
   days,
   rangeFrom,
+  rangeTo = Infinity,
+  selectedDay = null,
   external,
   onFocus,
+  onSelectDay,
 }: {
   days: UsageDay[];
   rangeFrom: number;
+  rangeTo?: number;
+  selectedDay?: number | null;
   external: UsageFocus | null;
   onFocus: (focus: UsageFocus | null) => void;
+  onSelectDay?: (dayStartMs: number) => void;
 }) {
   const lang = useUiLanguage();
   const grid = useRef<HTMLDivElement>(null);
@@ -117,10 +124,20 @@ export function UsageHeatmap({
 
   const externalIdx = useMemo(() => {
     if (!external) return null;
-    return days.reduce<number[]>((acc, d, i) => (d.from >= external.from && d.from <= external.to ? [...acc, i] : acc), []);
+    const fromDay = localDayStart(external.from);
+    const toDay = localDayStart(external.to);
+    return days.reduce<number[]>((acc, d, i) => (d.from >= fromDay && d.from <= toDay ? [...acc, i] : acc), []);
   }, [external, days]);
   const litSet = useMemo(() => new Set(externalIdx ?? []), [externalIdx]);
   const shown = hover !== null ? days[hover] : null;
+  const onClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (!onSelectDay) return;
+    const i = indexOf(event.target);
+    if (i !== null && days[i]) {
+      setRove(i);
+      onSelectDay(days[i].from);
+    }
+  };
 
   return (
     <div className="u-heat">
@@ -145,6 +162,7 @@ export function UsageHeatmap({
             className="u-heat-grid"
             role="group"
             aria-label={msg("活动热力图，可用方向键浏览每一天")}
+            onClick={onClick}
             onPointerOver={(e: PointerEvent) => {
               const i = indexOf(e.target);
               if (i !== null && i !== hover) set(i);
@@ -161,7 +179,16 @@ export function UsageHeatmap({
             onKeyDown={onKey}
           >
             {days.map((day, i) => (
-              <Tile key={day.from} i={i} level={levelOf[i]} out={day.from < rangeFrom} lit={litSet.has(i) || hover === i} rove={i === rove} label={labels[i]} />
+              <Tile
+                key={day.from}
+                i={i}
+                level={levelOf[i]}
+                out={day.from < rangeFrom || day.from > rangeTo}
+                lit={litSet.has(i) || hover === i}
+                selected={selectedDay !== null && isSameLocalDay(day.from, selectedDay)}
+                rove={i === rove}
+                label={labels[i]}
+              />
             ))}
           </div>
         </div>

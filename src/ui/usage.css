@@ -865,6 +865,7 @@
   min-width: 0;
   border-radius: 3px;
   background: var(--u-t0);
+  cursor: pointer;
   transition: background-color 0.15s, box-shadow 0.15s, opacity 0.15s;
 }
 .u-tile[data-level="1"] {
@@ -882,7 +883,8 @@
 .u-tile.is-out {
   opacity: 0.52;
 }
-.u-tile.is-lit {
+.u-tile.is-lit,
+.u-tile.is-selected {
   box-shadow: 0 0 0 2px var(--u-card), 0 0 0 3.5px var(--u-bar-hot);
   opacity: 1;
 }

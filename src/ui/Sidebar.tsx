@@ -68,17 +68,23 @@ import { AppUpdateCard } from "./AppUpdateCard";
 import { SidebarQuota } from "./SidebarQuota";
 import {
   collectProjectGroupEntries,
+  computeMenuPosition,
+  disambiguateProjectParents,
   planProjectArchive,
   summarizeGroupStatus,
   type GroupStatusSummary,
+  type MenuAnchorRect,
 } from "./sidebar-entries";
 import { msg, useUiLanguage } from "../locale";
 
 interface RowMenuAnchor {
   entry: Entry;
   siblings: Entry[];
+  anchor: MenuAnchorRect;
+  alignLeft: boolean;
   top: number;
   left: number;
+  returnFocusTo: HTMLElement | null;
 }
 
 type DeleteConfirm =
@@ -275,6 +281,8 @@ function GroupStatusBadge({ summary }: { summary: GroupStatusSummary }) {
 interface SessionRowProps {
   entry: Entry;
   title?: string;
+  projectSubtitle?: string;
+  tooltip?: string;
   active: boolean;
   editing: boolean;
   editingValue: string;
@@ -297,6 +305,8 @@ interface SessionRowProps {
 function SessionRow({
   entry,
   title,
+  projectSubtitle,
+  tooltip,
   active,
   editing,
   editingValue,
@@ -326,12 +336,16 @@ function SessionRow({
     }
   }, [editing]);
 
+  const displayTitle = title ?? entry.title;
+
   return (
     <div ref={outerRef} className="w-full">
       <div
         ref={flipRef}
         role="button"
         tabIndex={0}
+        title={editing ? undefined : (tooltip ?? displayTitle)}
+        data-session-key={entry.key}
         data-active={active ? "true" : undefined}
         data-menu-open={menuOpen ? "true" : undefined}
         onMouseDown={(event) => {
@@ -393,9 +407,16 @@ function SessionRow({
         />
       ) : (
         <>
-          <span className="sidebar-label min-w-0 flex-1 truncate">
-            {title ?? entry.title}
-          </span>
+          {projectSubtitle ? (
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="sidebar-label min-w-0 truncate">{displayTitle}</span>
+              <span className="sidebar-time min-w-0 truncate text-subtle">{projectSubtitle}</span>
+            </span>
+          ) : (
+            <span className="sidebar-label min-w-0 flex-1 truncate">
+              {displayTitle}
+            </span>
+          )}
 
           <div className="sidebar-row-meta flex shrink-0 items-center gap-1 transition-opacity">
             {entry.pinned && <IconPin size={11} className="shrink-0 text-muted/80" />}
@@ -410,7 +431,7 @@ function SessionRow({
             ) : null}
           </div>
 
-          <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-4 pr-1 transition-opacity">
+          <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1 transition-opacity">
             <button
               type="button"
               title={entry.archived ? msg("取消归档") : msg("归档会话")}
@@ -460,6 +481,7 @@ function SessionRow({
 export interface ProjectGroupHeaderProps {
   cwd: string;
   projectName: string;
+  parentHint?: string;
   collapsed: boolean;
   canReorder: boolean;
   count?: number;
@@ -472,6 +494,7 @@ export interface ProjectGroupHeaderProps {
 export function ProjectGroupHeader({
   cwd,
   projectName,
+  parentHint,
   collapsed,
   canReorder,
   count,
@@ -508,6 +531,11 @@ export function ProjectGroupHeader({
         {collapsed ? <IconChevronRight size={13} className="shrink-0 text-muted" /> : <IconChevronDown size={13} className="shrink-0 text-muted" />}
         <IconFolder size={14} className="shrink-0 text-muted" />
         <span className="min-w-0 truncate font-semibold">{projectName}</span>
+        {parentHint && (
+          <span className="max-w-[42%] shrink-0 truncate text-ui-xs font-normal text-subtle">
+            {parentHint}
+          </span>
+        )}
       </div>
       {(statusSummary || count !== undefined) && (
         <div
@@ -522,7 +550,7 @@ export function ProjectGroupHeader({
         </div>
       )}
       {extraActions && (
-        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-4 pr-1 transition-opacity">
+        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-3 pr-1 transition-opacity">
           {extraActions}
         </div>
       )}
@@ -536,6 +564,34 @@ function getSidebarTabs(): { id: SidebarTab; label: string }[] {
     { id: "archived", label: msg("已归档") },
     { id: "projects", label: msg("项目") },
   ];
+}
+
+export function nextMenuItemIndex(currentIndex: number, count: number, key: string): number | null {
+  if (count <= 0) return null;
+  if (key === "ArrowDown") {
+    return currentIndex < 0 ? 0 : (currentIndex + 1) % count;
+  }
+  if (key === "ArrowUp") {
+    return currentIndex < 0 ? count - 1 : (currentIndex - 1 + count) % count;
+  }
+  if (key === "Home") return 0;
+  if (key === "End") return count - 1;
+  return null;
+}
+
+export function shouldHandleSidebarMenuEscape(
+  event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "isComposing" | "keyCode">,
+  container: Element | null,
+  doc: ParentNode = document,
+): boolean {
+  if (isImeComposing(event as KeyboardEvent) || event.key !== "Escape" || event.defaultPrevented) {
+    return false;
+  }
+  if (container?.closest("[inert]")) return false;
+  for (const el of doc.querySelectorAll('[role="dialog"][aria-modal="true"], dialog[open]')) {
+    if (!el.closest("[inert]")) return false;
+  }
+  return true;
 }
 
 export function Sidebar() {
@@ -603,7 +659,13 @@ export function Sidebar() {
   const newMenuRef = useRef<HTMLDivElement>(null);
   const viewMenuRef = useRef<HTMLDivElement>(null);
   const rowMenuRef = useRef<HTMLDivElement>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const deleteCancelRef = useRef<HTMLButtonElement>(null);
   const scrollListRef = useRef<HTMLDivElement>(null);
+  const wasFilteredRef = useRef(false);
+  const preFilterScrollTopRef = useRef(0);
+  const selectedDuringFilterRef = useRef<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
   const sessionRowElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const sessionFlipElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const projectGroupElsRef = useRef<Map<string, HTMLElement>>(new Map());
@@ -616,6 +678,7 @@ export function Sidebar() {
 
   useEffect(() => () => {
     dragCleanupRef.current?.();
+    if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
   }, []);
 
   useLayoutEffect(() => {
@@ -696,9 +759,33 @@ export function Sidebar() {
     return list.filter((cwd) => !spaces.has(cwd)).flatMap((cwd) =>
       [cwd, ...list.filter((path) => spaces.get(path)?.parentCwd === cwd)]);
   }, [activeCwd, workspace.managedProjects, recentProjects, allEntries, workspace.worktreeSpaces]);
+  const projectParentHints = useMemo(
+    () =>
+      disambiguateProjectParents(
+        allProjects.filter((cwd) => !workspace.worktreeSpaces.some((space) => space.path === cwd)),
+      ),
+    [allProjects, workspace.worktreeSpaces],
+  );
   const projectLabel = (cwd: string) => {
     const space = workspace.worktreeSpaces.find((item) => item.path === cwd);
-    return space ? `${projectNameOf(space.parentCwd)} / ${space.name}` : projectNameOf(cwd);
+    if (space) {
+      const parentHint = projectParentHints.get(space.parentCwd);
+      const base = parentHint ? `${parentHint}/${projectNameOf(space.parentCwd)}` : projectNameOf(space.parentCwd);
+      return `${base} / ${space.name}`;
+    }
+    const hint = projectParentHints.get(cwd);
+    return hint ? `${projectNameOf(cwd)} (${hint})` : projectNameOf(cwd);
+  };
+  const hasMultipleProjects = useMemo(
+    () => new Set(allEntries.map((entry) => entry.cwd).filter(Boolean)).size > 1,
+    [allEntries],
+  );
+  const entryProjectSubtitle = (entry: Entry) => {
+    const space = workspace.worktreeSpaces.find((item) => item.path === entry.cwd);
+    if (space) return `${projectNameOf(space.parentCwd)} / ${space.name}`;
+    const hint = projectParentHints.get(entry.cwd);
+    const name = displayProjectName(entry.projectName);
+    return hint ? `${name} · ${hint}` : name;
   };
 
   const filter = query.trim().toLowerCase();
@@ -864,14 +951,16 @@ export function Sidebar() {
       if (!newMenuRef.current?.contains(event.target as Node)) setNewMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") setNewMenuOpen(false);
+      if (!shouldHandleSidebarMenuEscape(event, newMenuRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setNewMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   }, [newMenuOpen]);
 
@@ -881,40 +970,108 @@ export function Sidebar() {
       if (!viewMenuRef.current?.contains(event.target as Node)) setViewMenuOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") setViewMenuOpen(false);
+      if (!shouldHandleSidebarMenuEscape(event, viewMenuRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setViewMenuOpen(false);
     };
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
     };
   }, [viewMenuOpen]);
 
+  const isFiltered = Boolean(filter) || harnessFilter !== "all";
+
+  useLayoutEffect(() => {
+    if (!rowMenu || !rowMenuRef.current) return;
+    const rect = rowMenuRef.current.getBoundingClientRect();
+    const pos = computeMenuPosition(
+      rowMenu.anchor,
+      { width: Math.ceil(rect.width) || 172, height: Math.ceil(rect.height) || 200 },
+      { width: window.innerWidth, height: window.innerHeight },
+      rowMenu.alignLeft,
+    );
+    if (pos.top !== rowMenu.top || pos.left !== rowMenu.left) {
+      setRowMenu((prev) => (prev ? { ...prev, top: pos.top, left: pos.left } : null));
+    }
+  }, [rowMenu?.entry.key, rowMenu?.anchor.top, rowMenu?.anchor.left]);
+
   useEffect(() => {
     if (!rowMenu) return;
+    rowMenuRef.current?.focus({ preventScroll: true });
     const onDown = (event: MouseEvent) => {
       if (!rowMenuRef.current?.contains(event.target as Node)) setRowMenu(null);
     };
     const onKey = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") setRowMenu(null);
+      if (!shouldHandleSidebarMenuEscape(event, rowMenuRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const returnTo = rowMenu.returnFocusTo;
+      setRowMenu(null);
+      if (returnTo && returnTo.isConnected) returnTo.focus({ preventScroll: true });
     };
     const onScroll = () => setRowMenu(null);
     const scrollEl = scrollListRef.current;
     document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onKey, true);
     scrollEl?.addEventListener("scroll", onScroll);
     return () => {
       document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("keydown", onKey, true);
       scrollEl?.removeEventListener("scroll", onScroll);
     };
   }, [rowMenu]);
 
   useEffect(() => {
+    const scrollEl = scrollListRef.current;
+    if (isFiltered && !wasFilteredRef.current) {
+      preFilterScrollTopRef.current = scrollEl?.scrollTop ?? 0;
+      selectedDuringFilterRef.current = null;
+    } else if (!isFiltered && wasFilteredRef.current) {
+      const pickedKey = selectedDuringFilterRef.current;
+      selectedDuringFilterRef.current = null;
+      const savedScrollTop = preFilterScrollTopRef.current;
+      requestAnimationFrame(() => {
+        const container = scrollListRef.current;
+        if (!container) return;
+        const findTarget = () => {
+          if (pickedKey) {
+            for (const node of container.querySelectorAll<HTMLElement>("[data-session-key]")) {
+              if (node.dataset.sessionKey === pickedKey) return node;
+            }
+          }
+          return pickedKey ? container.querySelector<HTMLElement>('[data-active="true"]') : null;
+        };
+        const target = findTarget();
+        if (target) {
+          const cRect = container.getBoundingClientRect();
+          const tRect = target.getBoundingClientRect();
+          const inView = tRect.top >= cRect.top + 8 && tRect.bottom <= cRect.bottom - 8;
+          if (!inView) {
+            target.scrollIntoView({ block: "center" });
+          }
+          target.classList.remove("jump-flash");
+          void target.offsetWidth;
+          target.classList.add("jump-flash");
+          if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
+          flashTimerRef.current = window.setTimeout(() => {
+            target.classList.remove("jump-flash");
+            flashTimerRef.current = null;
+          }, 420);
+        } else {
+          container.scrollTop = savedScrollTop;
+        }
+      });
+    }
+    wasFilteredRef.current = isFiltered;
+  }, [isFiltered]);
+
+  useEffect(() => {
     if (!deleteConfirm) return;
+    deleteCancelRef.current?.focus();
     const onKey = (event: KeyboardEvent) => {
       if (isImeComposing(event)) return;
       if (event.key === "Escape" && !deleting) setDeleteConfirm(null);
@@ -966,7 +1123,22 @@ export function Sidebar() {
     }
   };
 
-  const handleSelectEntry = (entry: Entry) => {
+  const handleSelectEntry = (entry: Entry, scopeKey?: string) => {
+    if (isFiltered) {
+      selectedDuringFilterRef.current = entry.key;
+      const topCwd = resolveTopLevelProjectCwd(entry.cwd, workspace.worktreeSpaces);
+      if (workspace.collapsedProjects.includes(topCwd)) toggleProjectCollapsed(topCwd);
+      if (entry.cwd !== topCwd && workspace.collapsedProjects.includes(entry.cwd)) {
+        toggleProjectCollapsed(entry.cwd);
+      }
+      if (scopeKey && expandedScopes[scopeKey] === false) {
+        setExpandedScopes((prev) => {
+          const next = { ...prev };
+          delete next[scopeKey];
+          return next;
+        });
+      }
+    }
     if (entry.tabId) selectTab(entry.tabId);
     else if (entry.summary) void openSession(entry.summary);
   };
@@ -976,12 +1148,20 @@ export function Sidebar() {
       setRowMenu(null);
       return;
     }
-    const menuWidth = 172;
-    const estimatedHeight = 256;
-    const top = Math.min(rect.bottom + 4, window.innerHeight - estimatedHeight - 12);
-    const rawLeft = alignLeft ? rect.left : rect.right - menuWidth;
-    const left = Math.min(Math.max(8, rawLeft), window.innerWidth - menuWidth - 8);
-    setRowMenu({ entry, siblings, top, left });
+    const anchor: MenuAnchorRect = {
+      top: rect.top,
+      bottom: rect.bottom,
+      left: rect.left,
+      right: rect.right,
+    };
+    const pos = computeMenuPosition(
+      anchor,
+      { width: 172, height: 220 },
+      { width: window.innerWidth, height: window.innerHeight },
+      alignLeft,
+    );
+    const returnFocusTo = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setRowMenu({ entry, siblings, anchor, alignLeft, top: pos.top, left: pos.left, returnFocusTo });
   };
 
   const startSessionDrag = (
@@ -1157,7 +1337,7 @@ export function Sidebar() {
   const renderSessionList = (
     entries: Entry[],
     scopeKey: string,
-    options?: { collapsible?: boolean },
+    options?: { collapsible?: boolean; showProject?: boolean },
   ) => {
     const isDraggingThisScope = dragState?.kind === "session" && dragState.scopeKey === scopeKey;
     const displayEntries = isDraggingThisScope
@@ -1174,6 +1354,7 @@ export function Sidebar() {
         })
       : { visible: displayEntries, hiddenCount: 0, expanded: false, canToggle: false };
     const reorderEnabled = workspace.sidebarSort === "manual" && entries.length >= 2;
+    const showProjectSubtitle = Boolean(options?.showProject && hasMultipleProjects);
     return (
       <>
         {sliced.visible.map((entry) => {
@@ -1192,11 +1373,18 @@ export function Sidebar() {
           }
           const active = entry.tabId !== null && entry.tabId === activeTabId;
           const editing = renamingKey === entry.key;
+          const displayTitle = entryTitle(entry);
+          const subtitle = showProjectSubtitle ? entryProjectSubtitle(entry) : undefined;
+          const tooltip = options?.showProject
+            ? `${displayTitle}\n${entryProjectSubtitle(entry)} · ${entry.cwd}`
+            : displayTitle;
           return (
             <SessionRow
               key={entry.key}
               entry={entry}
-              title={entryTitle(entry)}
+              title={displayTitle}
+              projectSubtitle={subtitle}
+              tooltip={tooltip}
               active={active}
               editing={editing}
               editingValue={editing ? renamingTitle : ""}
@@ -1212,7 +1400,7 @@ export function Sidebar() {
                 if (el) sessionFlipElsRef.current.set(entry.key, el);
                 else sessionFlipElsRef.current.delete(entry.key);
               }}
-              onSelect={() => handleSelectEntry(entry)}
+              onSelect={() => handleSelectEntry(entry, scopeKey)}
               onToggleArchive={() => toggleArchive(entry.key)}
               onRequestDelete={
                 workspace.sidebarTab === "archived" && entry.archived
@@ -1298,7 +1486,7 @@ export function Sidebar() {
             </button>
           </div>
           {newMenuOpen && (
-            <div className="popover-panel absolute left-0 right-0 top-full z-20 mt-1.5 flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1">
+            <div data-sidebar-menu="" className="popover-panel absolute left-0 right-0 top-full z-20 mt-1.5 flex max-h-[260px] flex-col gap-0.5 overflow-y-auto p-1">
               {allProjects
                 .map((cwd) => (
                   <div
@@ -1307,6 +1495,7 @@ export function Sidebar() {
                   >
                     <button
                       type="button"
+                      title={cwd}
                       onClick={() => {
                         setNewMenuOpen(false);
                         newChat(cwd);
@@ -1328,7 +1517,7 @@ export function Sidebar() {
                         }}
                         title={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
                         aria-label={msg("在 {name} 新建 Worktree 空间", { name: projectNameOf(cwd) })}
-                        className="mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:opacity-100"
+                        className="pointer-events-none mr-1.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted opacity-0 transition-all hover:bg-active hover:text-ok group-hover/item:pointer-events-auto group-hover/item:opacity-100 group-focus-within/item:pointer-events-auto group-focus-within/item:opacity-100"
                       >
                         <IconGitBranch size={13} />
                       </button>
@@ -1351,20 +1540,40 @@ export function Sidebar() {
         <TaskEntry />
         <UsageEntry />
         {/* Seamless search row */}
-        <div className="group/search flex h-9 items-center rounded-[8px] px-2.5 text-muted transition-colors hover:bg-hover focus-within:bg-hover">
+        <div className="group/search flex h-9 items-center rounded-[8px] px-2.5 text-muted transition-colors hover:bg-hover focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
           <IconSearch size={15} className="shrink-0 text-muted transition-colors group-hover/search:text-ink group-focus-within/search:text-ink" />
           <input
+            ref={searchInputRef}
             data-session-search
             title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
             value={query}
             onChange={(event) => setQuery(event.target.value)}
+            onKeyDown={(event) => {
+              if (isImeComposing(event)) return;
+              if (event.key === "Escape") {
+                event.preventDefault();
+                if (query) setQuery("");
+                else event.currentTarget.blur();
+              } else if (event.key === "ArrowDown") {
+                const firstRow =
+                  scrollListRef.current?.querySelector<HTMLElement>("[data-session-key]") ??
+                  scrollListRef.current?.querySelector<HTMLElement>('[role="button"][tabindex="0"]');
+                if (firstRow) {
+                  event.preventDefault();
+                  firstRow.focus();
+                }
+              }
+            }}
             placeholder={msg("搜索")}
             className="sidebar-label min-w-0 flex-1 bg-transparent pl-2.5 text-ink outline-none placeholder:text-muted"
           />
           {query ? (
             <button
               type="button"
-              onClick={() => setQuery("")}
+              onClick={() => {
+                setQuery("");
+                searchInputRef.current?.focus();
+              }}
               title={msg("清除搜索")}
               aria-label={msg("清除搜索")}
               className="ml-1 flex h-5 w-5 shrink-0 items-center justify-center rounded-[5px] text-muted transition-colors hover:bg-active hover:text-ink"
@@ -1446,7 +1655,7 @@ export function Sidebar() {
                   {harnessFilter !== "all" && <span className="absolute right-0 top-0 h-1.5 w-1.5 rounded-full bg-blue" />}
                 </button>
                 {viewMenuOpen && (
-                  <div className="popover-panel absolute right-0 top-full z-20 mt-1.5 max-h-[60vh] w-[176px] overflow-y-auto p-1.5">
+                  <div data-sidebar-menu="" className="popover-panel absolute right-0 top-full z-20 mt-1.5 max-h-[60vh] w-[176px] overflow-y-auto p-1.5">
                     <div className="px-2 pb-1 pt-0.5 text-ui-xs font-medium text-subtle">{msg("智能体")}</div>
                     {["all" as const, ...BUILTINS.map(h => h.id), ...plugins.map(p => p.id)].map((id) => (
                       <button key={id} type="button" onClick={() => { setSidebarHarnessFilter(id); setViewMenuOpen(false); }}
@@ -1583,14 +1792,14 @@ export function Sidebar() {
                           event.currentTarget,
                         );
                       }}
-                      className={`group relative flex items-center gap-2 rounded-[8px] px-2.5 py-2 transition-colors hover:bg-hover ${
+                      className={`sidebar-row relative flex items-center gap-2 rounded-[8px] px-2.5 py-2 transition-colors ${
                         canDrag ? "cursor-pointer select-none" : ""
                       }`}
                     >
                       {isSpace ? <IconGitBranch size={14.5} className="shrink-0 text-muted" /> : <IconFolder size={14.5} className="shrink-0 text-muted" />}
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="sidebar-label truncate text-ink">
+                          <span className="sidebar-label truncate text-ink" title={cwd}>
                             {projectLabel(cwd)}
                           </span>
                           <span className="sidebar-caption shrink-0 font-mono text-subtle">
@@ -1601,7 +1810,7 @@ export function Sidebar() {
                           {cwd}
                         </div>
                       </div>
-                      <div className="absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-[8px] bg-hover opacity-0 transition-opacity group-hover:opacity-100">
+                      <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1 transition-opacity">
                         <button
                           type="button"
                           onClick={(event) => {
@@ -1693,7 +1902,7 @@ export function Sidebar() {
         ) : workspace.sidebarTab === "archived" ? (
           flatArchivedEntries.length === 0 ? (
             <div className="px-3 py-8 text-center text-ui-sm text-subtle">
-              {harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : filter ? msg("没有匹配的归档会话") : msg("暂无已归档会话")}
+              {filter ? msg("没有匹配的归档会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("暂无已归档会话")}
             </div>
           ) : (
             <>
@@ -1714,7 +1923,7 @@ export function Sidebar() {
               </div>
               {workspace.sidebarView === "flat" ? (
                 <div className="flex flex-col gap-0.5">
-                  {renderSessionList(flatArchivedEntries, "archived-flat")}
+                  {renderSessionList(flatArchivedEntries, "archived-flat", { showProject: true })}
                 </div>
               ) : (
                 (() => {
@@ -1742,7 +1951,7 @@ export function Sidebar() {
                         </div>
                       );
                     }
-                    const collapsed = collapsedSet.has(group.cwd);
+                    const collapsed = !filter && collapsedSet.has(group.cwd);
                     const statusSummary = collapsed ? summarizeGroupStatus(group.entries) : null;
                     return (
                       <div
@@ -1762,11 +1971,14 @@ export function Sidebar() {
                           <ProjectGroupHeader
                             cwd={group.cwd}
                             projectName={displayProjectName(group.projectName)}
+                            parentHint={projectParentHints.get(group.cwd)}
                             collapsed={collapsed}
                             canReorder={canReorderArchived}
                             count={group.entries.length}
                             statusSummary={statusSummary}
-                            onToggleCollapse={() => toggleProjectCollapsed(group.cwd)}
+                            onToggleCollapse={() => {
+                              if (!filter) toggleProjectCollapsed(group.cwd);
+                            }}
                             onPointerDragStart={(event, headerEl) =>
                               startProjectDrag(
                                 {
@@ -1795,11 +2007,11 @@ export function Sidebar() {
           )
         ) : flatActiveEntries.length === 0 && nestedActiveProjects.length === 0 ? (
           <div className="px-3 py-8 text-center text-ui-sm text-subtle">
-            {harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : filter ? msg("没有匹配的会话") : msg("点击上方「新建会话」开始")}
+            {filter ? msg("没有匹配的会话") : harnessFilter !== "all" ? msg("没有 {name} 的会话", { name: harnessLabel(harnessFilter) }) : msg("点击上方「新建会话」开始")}
           </div>
         ) : workspace.sidebarView === "flat" ? (
           <div className="flex flex-col gap-0.5">
-            {renderSessionList(flatActiveEntries, "active-flat")}
+            {renderSessionList(flatActiveEntries, "active-flat", { showProject: true })}
           </div>
         ) : (
           <>
@@ -1810,7 +2022,7 @@ export function Sidebar() {
                   <span>{msg("置顶会话")}</span>
                 </div>
                 <div className="flex flex-col gap-0.5">
-                  {renderSessionList(pinnedActiveEntries, "active-pinned")}
+                  {renderSessionList(pinnedActiveEntries, "active-pinned", { showProject: true })}
                 </div>
               </div>
             )}
@@ -1840,7 +2052,7 @@ export function Sidebar() {
                     </div>
                   );
                 }
-                const collapsed = collapsedSet.has(group.cwd);
+                const collapsed = !filter && collapsedSet.has(group.cwd);
                 const projectEntries = collectProjectGroupEntries(group);
                 const projectStatusSummary = collapsed ? summarizeGroupStatus(projectEntries) : null;
                 const projectDisplayName = displayProjectName(group.projectName);
@@ -1862,11 +2074,14 @@ export function Sidebar() {
                       <ProjectGroupHeader
                         cwd={group.cwd}
                         projectName={projectDisplayName}
+                        parentHint={projectParentHints.get(group.cwd)}
                         collapsed={collapsed}
                         canReorder={canReorderActive}
                         count={projectEntries.length}
                         statusSummary={projectStatusSummary}
-                        onToggleCollapse={() => toggleProjectCollapsed(group.cwd)}
+                        onToggleCollapse={() => {
+                          if (!filter) toggleProjectCollapsed(group.cwd);
+                        }}
                         onPointerDragStart={(event, headerEl) =>
                           startProjectDrag(
                             {
@@ -1939,7 +2154,7 @@ export function Sidebar() {
                             {group.spaces.length > 0 && (
                               <div className="flex flex-col gap-0.5">
                                 {group.spaces.map(({ space, group: spaceGroup }) => {
-                                  const spaceCollapsed = collapsedSet.has(space.path);
+                                  const spaceCollapsed = !filter && collapsedSet.has(space.path);
                                   const spaceStatusSummary = spaceCollapsed
                                     ? summarizeGroupStatus(spaceGroup.entries)
                                     : null;
@@ -1949,7 +2164,9 @@ export function Sidebar() {
                                         <button
                                           type="button"
                                           aria-expanded={!spaceCollapsed}
-                                          onClick={() => toggleProjectCollapsed(space.path)}
+                                          onClick={() => {
+                                            if (!filter) toggleProjectCollapsed(space.path);
+                                          }}
                                           className="sidebar-caption flex min-w-0 flex-1 items-center gap-1 text-left text-muted outline-none transition-colors hover:text-ink focus-visible:text-ink"
                                           title={msg("分支 {branch} · {path}", { branch: space.branch, path: space.path })}
                                         >
@@ -1967,7 +2184,7 @@ export function Sidebar() {
                                             {spaceGroup.entries.length}
                                           </span>
                                         </div>
-                                        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-4 pr-0.5 transition-opacity">
+                                        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-3 pr-0.5 transition-opacity">
                                           <button
                                             type="button"
                                             onClick={() => newChat(space.path)}
@@ -2021,16 +2238,30 @@ export function Sidebar() {
       {rowMenu && (
         <div
           ref={rowMenuRef}
+          role="menu"
+          tabIndex={-1}
+          aria-label={msg("更多操作")}
           style={{ top: rowMenu.top, left: rowMenu.left }}
-          className="popover-panel fixed z-40 flex w-[172px] flex-col gap-0.5 p-1"
+          onKeyDown={(event) => {
+            if (isImeComposing(event)) return;
+            const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+            if (items.length === 0) return;
+            const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+            const nextIndex = nextMenuItemIndex(currentIndex, items.length, event.key);
+            if (nextIndex === null) return;
+            event.preventDefault();
+            items[nextIndex]?.focus();
+          }}
+          className="popover-panel fixed z-40 flex w-[172px] flex-col gap-0.5 p-1 outline-none"
         >
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               toggleArchive(rowMenu.entry.key);
               setRowMenu(null);
             }}
-            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
           >
             <IconArchive size={13.5} className="text-muted" />
             <span>{rowMenu.entry.archived ? msg("取消归档") : msg("归档会话")}</span>
@@ -2038,11 +2269,12 @@ export function Sidebar() {
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               togglePin(rowMenu.entry.key);
               setRowMenu(null);
             }}
-            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
           >
             <IconPin size={13.5} className="text-muted" />
             <span>{rowMenu.entry.pinned ? msg("取消置顶") : msg("置顶会话")}</span>
@@ -2051,12 +2283,13 @@ export function Sidebar() {
           {(rowMenu.entry.archived || isAcp(rowMenu.entry.harness)) && (
             <button
               type="button"
+              role="menuitem"
               onClick={() => {
                 const target = rowMenu.entry;
                 setRowMenu(null);
                 setDeleteConfirm({ kind: "single", key: target.key, title: entryTitle(target), localOnly: removesLocally(target.harness) });
               }}
-              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-danger transition-colors hover:bg-danger-soft"
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-danger transition-colors hover:bg-danger-soft focus-visible:bg-danger-soft focus-visible:outline-none"
             >
               <IconTrash size={13.5} />
               <span>{removesLocally(rowMenu.entry.harness) ? msg("从 Helm 移除") : msg("永久删除")}</span>
@@ -2065,12 +2298,13 @@ export function Sidebar() {
 
           <button
             type="button"
+            role="menuitem"
             onClick={() => {
               setRenamingKey(rowMenu.entry.key);
               setRenamingTitle(entryTitle(rowMenu.entry));
               setRowMenu(null);
             }}
-            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
           >
             <IconEdit size={13.5} className="text-muted" />
             <span>{msg("重命名")}</span>
@@ -2079,6 +2313,7 @@ export function Sidebar() {
           {rowMenu.entry.sessionId && (
             <button
               type="button"
+              role="menuitem"
               title={rowMenu.entry.sessionId}
               onClick={() => {
                 const sessionId = rowMenu.entry.sessionId;
@@ -2089,7 +2324,7 @@ export function Sidebar() {
                   .then(() => showToast(msg("已复制会话 ID"), "info"))
                   .catch(() => showToast(msg("复制会话 ID 失败"), "error"));
               }}
-              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
             >
               <IconCopy size={13.5} className="text-muted" />
               <span>{msg("复制会话 ID")}</span>
@@ -2099,13 +2334,14 @@ export function Sidebar() {
           {rowMenu.entry.tabId && !isAcp(rowMenu.entry.harness) && (
             <button
               type="button"
+              role="menuitem"
               disabled={Boolean(forkingTabs[rowMenu.entry.tabId])}
               onClick={() => {
                 const tabId = rowMenu.entry.tabId;
                 setRowMenu(null);
                 if (tabId) void forkFromMessage(tabId, null);
               }}
-              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
             >
               {forkingTabs[rowMenu.entry.tabId] ? (
                 <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
@@ -2129,11 +2365,12 @@ export function Sidebar() {
                   {prev && (
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         moveSessionOrder(rowMenu.entry.key, prev.key, siblingKeys);
                         setRowMenu(null);
                       }}
-                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
                     >
                       <span className="pl-5">{msg("上移")}</span>
                     </button>
@@ -2141,11 +2378,12 @@ export function Sidebar() {
                   {next && (
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         moveSessionOrder(rowMenu.entry.key, next.key, siblingKeys);
                         setRowMenu(null);
                       }}
-                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover"
+                      className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
                     >
                       <span className="pl-5">{msg("下移")}</span>
                     </button>
@@ -2159,12 +2397,13 @@ export function Sidebar() {
               <div className="my-0.5 border-t border-line" />
               <button
                 type="button"
+                role="menuitem"
                 onClick={() => {
                   const tabId = rowMenu.entry.tabId;
                   setRowMenu(null);
                   if (tabId) void stopProcess(tabId);
                 }}
-                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-danger transition-colors hover:bg-hover"
+                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-danger transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
               >
                 <IconX size={13.5} />
                 <span>{msg("结束进程")}</span>
@@ -2257,6 +2496,7 @@ export function Sidebar() {
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button
+                ref={deleteCancelRef}
                 type="button"
                 disabled={deleting}
                 onClick={() => setDeleteConfirm(null)}

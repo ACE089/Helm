@@ -54,13 +54,78 @@ import {
 } from "./syntax-highlight";
 import { useFileDiff } from "./use-file-diff";
 import { useCodeNavigation } from "./use-code-navigation";
+import { isImeComposing } from "./ime";
 
 const EMPTY_TURNS: TurnRecord[] = [];
+const FOREGROUND_OVERLAY_SELECTOR =
+  '[role="dialog"], dialog[open], [role="menu"], [role="listbox"], .git-menu, [data-sidebar-menu], .mention-deck__menu';
+
+export function reviewReadProgressKey(
+  normWsPath: string,
+  hasBothStages: boolean,
+  staged: boolean,
+): string {
+  return hasBothStages && staged ? `${normWsPath}::staged` : normWsPath;
+}
+
+export function shouldConsumeDiscardEscape(
+  event: {
+    key: string;
+    defaultPrevented?: boolean;
+    isComposing?: boolean;
+    keyCode?: number;
+    nativeEvent?: { isComposing?: boolean; keyCode?: number };
+    target?: unknown;
+  },
+  root: {
+    closest: (selector: string) => unknown;
+    getClientRects: () => { length: number };
+    ownerDocument?: {
+      querySelectorAll: (selector: string) => ArrayLike<{ closest?: (selector: string) => unknown }>;
+      activeElement?: unknown;
+    } | null;
+  } | null,
+  doc: {
+    querySelectorAll: (selector: string) => ArrayLike<{ closest?: (selector: string) => unknown }>;
+    activeElement?: unknown;
+  } | null = root?.ownerDocument ?? (typeof document !== "undefined" ? document : null),
+): boolean {
+  if (event.key !== "Escape" || isImeComposing(event) || event.defaultPrevented) return false;
+  if (!root || root.closest("[inert]") || root.getClientRects().length === 0) return false;
+  const overlays = doc?.querySelectorAll(FOREGROUND_OVERLAY_SELECTOR);
+  if (overlays) {
+    for (let i = 0; i < overlays.length; i += 1) {
+      if (!overlays[i]?.closest?.("[inert]")) return false;
+    }
+  }
+  const active = (event.target ?? doc?.activeElement) as
+    | { tagName?: string; isContentEditable?: boolean }
+    | null
+    | undefined;
+  if (
+    active &&
+    (active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.isContentEditable)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function resolveGitDiffDisplayDirMeta(
+  repo: { relPath?: string | null; name?: string | null },
+  compactDir: string,
+): string {
+  if (repo.relPath && repo.relPath !== ".") return compactDir;
+  return repo.name && compactDir ? `${repo.name} · ${compactDir}` : compactDir || repo.name || "";
+}
 
 export interface GitDiffViewerProps {
   cwd: string;
   repo: RepoSummary;
   file: RepoFileChange;
+  /** Both staged and unstaged entries when the file is partially staged. */
+  stagedFile?: RepoFileChange | null;
+  unstagedFile?: RepoFileChange | null;
   isWide: boolean;
   showBackButton?: boolean;
   onBack?: () => void;
@@ -87,6 +152,8 @@ export interface InlineGitDiffPreviewProps {
   cwd: string;
   repo: RepoSummary;
   file: RepoFileChange;
+  stagedFile?: RepoFileChange | null;
+  unstagedFile?: RepoFileChange | null;
   sessionKey?: string;
   loadDiff?: () => Promise<GitFileDiff | null>;
   loadDiffKey?: string;
@@ -136,6 +203,8 @@ export function InlineGitDiffPreview({
   cwd,
   repo,
   file,
+  stagedFile = null,
+  unstagedFile = null,
   sessionKey,
   loadDiff,
   loadDiffKey,
@@ -146,12 +215,30 @@ export function InlineGitDiffPreview({
   onJumpToTurn,
 }: InlineGitDiffPreviewProps) {
   const { jumpToChatTurn } = useApp.getState();
-  const { loading, error, diffData } = useFileDiff(cwd, repo, file, loadDiff, loadDiffKey);
+  const hasBothStages = !readOnlySnapshot && Boolean(stagedFile && unstagedFile);
+  const [stageView, setStageView] = useState<"unstaged" | "staged">(
+    file.staged ? "staged" : "unstaged",
+  );
+  useEffect(() => {
+    setStageView(file.staged ? "staged" : "unstaged");
+  }, [cwd, repo.relPath, file.path, loadDiffKey]);
+  const activeFile = hasBothStages
+    ? stageView === "staged"
+      ? stagedFile!
+      : unstagedFile!
+    : file;
+  const { loading, error, diffData, retry } = useFileDiff(
+    cwd,
+    repo,
+    activeFile,
+    loadDiff,
+    loadDiffKey,
+  );
 
-  const isUntracked = file.status === "untracked";
+  const isUntracked = activeFile.status === "untracked";
   const normWsPath = useMemo(
-    () => normalizeReviewPath(file.workspaceRelPath || file.path),
-    [file.workspaceRelPath, file.path],
+    () => normalizeReviewPath(activeFile.workspaceRelPath || activeFile.path),
+    [activeFile.workspaceRelPath, activeFile.path],
   );
   const sessionTurns =
     useReviewStore((s) => (sessionKey ? s.turnsBySession[sessionKey] : undefined)) ?? EMPTY_TURNS;
@@ -172,8 +259,8 @@ export function InlineGitDiffPreview({
   };
 
   const hlClassName = useMemo(
-    () => highlightContainerClass({ filePath: file.path }),
-    [file.path],
+    () => highlightContainerClass({ filePath: activeFile.path }),
+    [activeFile.path],
   );
 
   const hunksRender = useMemo(() => {
@@ -184,61 +271,127 @@ export function InlineGitDiffPreview({
         !readOnlySnapshot && sessionTurns.length > 0
           ? attributeHunkToTurns(normWsPath, hunk, sessionTurns)
           : [],
-      highlighted: highlightDiffHunkLines(hunk.lines, file.path),
+      highlighted: highlightDiffHunkLines(hunk.lines, activeFile.path),
       wordDiffs: computeHunkWordDiffs(hunk.lines),
     }));
-  }, [diffData, file.path, readOnlySnapshot, sessionTurns, normWsPath]);
+  }, [diffData, activeFile.path, readOnlySnapshot, sessionTurns, normWsPath]);
 
-  const contextSessionKey = `${cwd}::${repo.relPath}::${file.path}::${file.staged}::${file.worktreeHash ?? ""}::${loadDiffKey ?? ""}::${(diffData as TreeFileDiff | null)?.baseTree ?? ""}::${diffData?.oldBlobOid ?? ""}`;
+  const contextSessionKey = `${cwd}::${repo.relPath}::${activeFile.path}::${activeFile.staged}::${activeFile.worktreeHash ?? ""}::${loadDiffKey ?? ""}::${(diffData as TreeFileDiff | null)?.baseTree ?? ""}::${diffData?.oldBlobOid ?? ""}`;
   const diffContext = useDiffContextExpansion({
     cwd,
     repoRelPath: repo.relPath,
-    filePath: file.path,
+    filePath: activeFile.path,
     diffData,
     sessionKey: contextSessionKey,
     readOnlySnapshot,
     isUntracked,
-    fileOldPath: file.oldPath,
+    fileOldPath: activeFile.oldPath,
     fallbackSource: fallbackContextSource,
   });
 
+  const stageSwitcher = hasBothStages ? (
+    <div className="flex items-center justify-between gap-2 border-b border-line bg-canvas px-3 py-1">
+      <div
+        role="group"
+        aria-label={msg("切换暂存状态对比")}
+        className="seg-track inline-flex h-6 items-center p-0.5"
+      >
+        <button
+          type="button"
+          aria-pressed={stageView === "unstaged"}
+          onClick={() => setStageView("unstaged")}
+          className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
+            stageView === "unstaged" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+          }`}
+        >
+          {msg("未暂存")}
+        </button>
+        <button
+          type="button"
+          aria-pressed={stageView === "staged"}
+          onClick={() => setStageView("staged")}
+          className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
+            stageView === "staged" ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
+          }`}
+        >
+          {msg("已暂存")}
+        </button>
+      </div>
+      <LineCounts additions={activeFile.additions} deletions={activeFile.deletions} />
+    </div>
+  ) : null;
+
   if (loading) {
     return (
-      <div className="space-y-2 bg-code-block px-3 py-3" aria-busy="true">
-        <div className="h-3 w-3/4 animate-pulse rounded bg-hover" />
-        <div className="h-3 w-5/6 animate-pulse rounded bg-hover" />
-        <div className="h-3 w-2/3 animate-pulse rounded bg-hover" />
+      <div className="bg-code-block">
+        {stageSwitcher}
+        <div className="space-y-2 px-3 py-3" aria-busy="true">
+          <div className="h-3 w-3/4 animate-pulse rounded bg-hover" />
+          <div className="h-3 w-5/6 animate-pulse rounded bg-hover" />
+          <div className="h-3 w-2/3 animate-pulse rounded bg-hover" />
+        </div>
       </div>
     );
   }
 
-  if (error) {
+  if (error && !diffData) {
     return (
-      <div className="flex items-start gap-2 bg-danger-soft/60 px-3 py-2.5 text-ui-sm text-danger">
-        <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
-        <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
+      <div className="bg-code-block">
+        {stageSwitcher}
+        <div role="alert" className="flex items-start justify-between gap-2 bg-danger-soft/60 px-3 py-2.5 text-ui-sm text-danger">
+          <div className="flex min-w-0 items-start gap-2">
+            <IconAlertCircle size={14} className="mt-0.5 shrink-0" />
+            <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
+          </div>
+          <button
+            type="button"
+            onClick={retry}
+            className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
+          >
+            {msg("重试")}
+          </button>
+        </div>
       </div>
     );
   }
 
   if (diffData?.isBinary) {
     return (
-      <div className="bg-code-block px-3 py-4 text-center text-ui-sm text-muted">
-        {msg("二进制文件，不支持文本 Diff 预览")}
+      <div className="bg-code-block">
+        {stageSwitcher}
+        <div className="px-3 py-4 text-center text-ui-sm text-muted">
+          {msg("二进制文件，不支持文本 Diff 预览")}
+        </div>
       </div>
     );
   }
 
   if (!diffData || hunksRender.length === 0) {
     return (
-      <div className="bg-code-block px-3 py-4 text-center text-ui-sm text-muted">
-        {msg("当前状态下暂无文本差异")}
+      <div className="bg-code-block">
+        {stageSwitcher}
+        <div className="px-3 py-4 text-center text-ui-sm text-muted">
+          {msg("当前状态下暂无文本差异")}
+        </div>
       </div>
     );
   }
 
   return (
     <div className="overflow-hidden bg-code-block">
+      {stageSwitcher}
+      {error && (
+        <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
+          <span className="min-w-0 truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
+          <button
+            type="button"
+            onClick={retry}
+            className="shrink-0 rounded px-1.5 py-0.5 font-medium hover:bg-danger/15"
+          >
+            {msg("重试")}
+          </button>
+        </div>
+      )}
       <div className="max-h-[360px] overflow-auto">
         {hunksRender.map(({ hunk, attributions, highlighted, wordDiffs }, idx) => {
           const prevHunk = idx > 0 ? hunksRender[idx - 1].hunk : null;
@@ -249,7 +402,7 @@ export function InlineGitDiffPreview({
                 hunk={hunk}
                 prevHunk={prevHunk}
                 hunkIdx={idx}
-                filePath={file.path}
+                filePath={activeFile.path}
                 sectionLabel={formatSectionHeading(hunk.sectionHeading)}
                 attributions={attributions}
                 onJumpToTurn={handleTurnJump}
@@ -298,6 +451,8 @@ export function GitDiffViewer({
   cwd,
   repo,
   file,
+  stagedFile = null,
+  unstagedFile = null,
   isWide,
   showBackButton,
   onBack,
@@ -316,39 +471,63 @@ export function GitDiffViewer({
   const { showToast, setReviewDiffMode, setReviewDiffWrap, jumpToChatTurn } =
     useApp.getState();
 
+  const hasBothStages = !readOnlySnapshot && Boolean(stagedFile && unstagedFile);
+  const [stageView, setStageView] = useState<"unstaged" | "staged">(
+    file.staged ? "staged" : "unstaged",
+  );
+  useEffect(() => {
+    setStageView(file.staged ? "staged" : "unstaged");
+  }, [cwd, repo.relPath, file.path, loadDiffKey]);
+  const activeFile = hasBothStages
+    ? stageView === "staged"
+      ? stagedFile!
+      : unstagedFile!
+    : file;
+
   const effectiveSessionKey = sessionKey || tabId;
   const normWsPath = useMemo(
-    () => normalizeReviewPath(file.workspaceRelPath || file.path),
-    [file.workspaceRelPath, file.path],
+    () => normalizeReviewPath(activeFile.workspaceRelPath || activeFile.path),
+    [activeFile.workspaceRelPath, activeFile.path],
+  );
+  const readProgressKey = useMemo(
+    () => reviewReadProgressKey(normWsPath, hasBothStages, Boolean(activeFile.staged)),
+    [normWsPath, hasBothStages, activeFile.staged],
   );
 
   const sessionTurns =
     useReviewStore((s) => s.turnsBySession[effectiveSessionKey]) ?? EMPTY_TURNS;
   const readEntry = useReviewStore(
-    (s) => s.readProgressBySession[effectiveSessionKey]?.[normWsPath],
+    (s) => s.readProgressBySession[effectiveSessionKey]?.[readProgressKey],
   );
   const diffMode = useApp((state) => state.workspace.reviewDiffMode);
   const diffWrap = useApp((state) => state.workspace.reviewDiffWrap);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mutating, setMutating] = useState(false);
-  const { key: diffKey, loading, error, diffData } = useFileDiff(cwd, repo, file, loadDiff, loadDiffKey);
+  const { key: diffKey, loading, error, diffData, retry } = useFileDiff(
+    cwd,
+    repo,
+    activeFile,
+    loadDiff,
+    loadDiffKey,
+  );
   const [copiedDiff, setCopiedDiff] = useState(false);
   const [activeHunkIdx, setActiveHunkIdx] = useState(0);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previousDiffKey = useRef(diffKey);
+  const rootRef = useRef<HTMLDivElement>(null);
   const bodyScrollRef = useRef<HTMLDivElement>(null);
   const hunkRefs = useRef<(HTMLDivElement | null)[]>([]);
 
-  const formatted = useMemo(() => formatDisplayPath(file.path), [file.path]);
+  const formatted = useMemo(() => formatDisplayPath(activeFile.path), [activeFile.path]);
   const wsSourcePath = useMemo(
     () =>
-      file.workspaceRelPath ||
-      (repo.relPath && repo.relPath !== "." ? `${repo.relPath}/${file.path}` : file.path),
-    [file.workspaceRelPath, repo.relPath, file.path],
+      activeFile.workspaceRelPath ||
+      (repo.relPath && repo.relPath !== "." ? `${repo.relPath}/${activeFile.path}` : activeFile.path),
+    [activeFile.workspaceRelPath, repo.relPath, activeFile.path],
   );
   const hlClassName = useMemo(
-    () => highlightContainerClass({ filePath: file.path }),
-    [file.path],
+    () => highlightContainerClass({ filePath: activeFile.path }),
+    [activeFile.path],
   );
   const [fullFileLines, setFullFileLines] = useState<string[] | null>(null);
   const fullFileLoadedKeyRef = useRef<string | null>(null);
@@ -368,9 +547,22 @@ export function GitDiffViewer({
     }
   }, [diffKey]);
 
-  const isUntracked = file.status === "untracked";
-  const isDeleted = file.status === "deleted";
-  const fullFileKey = `${cwd}::${wsSourcePath}::${file.worktreeHash ?? ""}::${file.additions ?? ""}::${file.deletions ?? ""}`;
+  // Escape cancels an open discard confirmation before the pane Escape closes the diff viewer.
+  useEffect(() => {
+    if (!confirmDiscard) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!shouldConsumeDiscardEscape(event, rootRef.current)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      setConfirmDiscard(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [confirmDiscard]);
+
+  const isUntracked = activeFile.status === "untracked";
+  const isDeleted = activeFile.status === "deleted";
+  const fullFileKey = `${cwd}::${wsSourcePath}::${activeFile.worktreeHash ?? ""}::${activeFile.additions ?? ""}::${activeFile.deletions ?? ""}`;
 
   useEffect(() => {
     setFullFileLines(null);
@@ -413,7 +605,7 @@ export function GitDiffViewer({
         cwd,
         repo.relPath,
         "discard",
-        file.path,
+        activeFile.path,
         isUntracked,
       );
       setConfirmDiscard(false);
@@ -458,8 +650,8 @@ export function GitDiffViewer({
     }
   };
 
-  const additions = diffData ? diffData.additions : file.additions;
-  const deletions = diffData ? diffData.deletions : file.deletions;
+  const additions = diffData ? diffData.additions : activeFile.additions;
+  const deletions = diffData ? diffData.deletions : activeFile.deletions;
   const showSplit = isWide && diffMode === "split";
 
   const hunkFingerprints = useMemo(
@@ -473,11 +665,11 @@ export function GitDiffViewer({
   const fileReadStatus = useMemo(
     () =>
       getFileReadStatus(readEntry, {
-        worktreeHash: file.worktreeHash,
+        worktreeHash: activeFile.worktreeHash,
         diffFingerprint,
         hunkFingerprints,
       }),
-    [readEntry, file.worktreeHash, diffFingerprint, hunkFingerprints],
+    [readEntry, activeFile.worktreeHash, diffFingerprint, hunkFingerprints],
   );
 
   const fileProvenance = useMemo(
@@ -498,7 +690,7 @@ export function GitDiffViewer({
           : [];
       if (showSplit) {
         const splitRows = buildSplitDiffRows(hunk);
-        const splitHighlight = highlightSplitDiffRows(splitRows, file.path);
+        const splitHighlight = highlightSplitDiffRows(splitRows, activeFile.path);
         const splitWordDiffs = computeSplitWordDiffs(splitRows);
         return {
           hunk,
@@ -511,7 +703,7 @@ export function GitDiffViewer({
           unifiedWordDiffs: null,
         };
       }
-      const unifiedHighlight = highlightDiffHunkLines(hunk.lines, file.path);
+      const unifiedHighlight = highlightDiffHunkLines(hunk.lines, activeFile.path);
       const unifiedWordDiffs = computeHunkWordDiffs(hunk.lines);
       return {
         hunk,
@@ -527,7 +719,7 @@ export function GitDiffViewer({
   }, [
     diffData,
     showSplit,
-    file.path,
+    activeFile.path,
     hunkFingerprints,
     readOnlySnapshot,
     sessionTurns,
@@ -537,16 +729,16 @@ export function GitDiffViewer({
   const hunkCount = hunkRenderData.length;
   const clampedActiveHunk = hunkCount > 0 ? Math.min(activeHunkIdx, hunkCount - 1) : 0;
 
-  const contextSessionKey = `${cwd}::${repo.relPath}::${file.path}::${file.staged}::${file.worktreeHash ?? ""}::${loadDiffKey ?? ""}::${(diffData as TreeFileDiff | null)?.baseTree ?? ""}::${diffData?.oldBlobOid ?? ""}`;
+  const contextSessionKey = `${cwd}::${repo.relPath}::${activeFile.path}::${activeFile.staged}::${activeFile.worktreeHash ?? ""}::${loadDiffKey ?? ""}::${(diffData as TreeFileDiff | null)?.baseTree ?? ""}::${diffData?.oldBlobOid ?? ""}`;
   const diffContext = useDiffContextExpansion({
     cwd,
     repoRelPath: repo.relPath,
-    filePath: file.path,
+    filePath: activeFile.path,
     diffData,
     sessionKey: contextSessionKey,
     readOnlySnapshot,
     isUntracked,
-    fileOldPath: file.oldPath,
+    fileOldPath: activeFile.oldPath,
     fallbackSource: fallbackContextSource,
   });
 
@@ -638,13 +830,10 @@ export function GitDiffViewer({
     setActiveHunkIdx((prev) => (prev === current ? prev : current));
   };
 
-  const dirMeta =
-    repo.name && formatted.compactDir
-      ? `${repo.name} · ${formatted.compactDir}`
-      : formatted.compactDir || repo.name;
+  const displayDirMeta = resolveGitDiffDisplayDirMeta(repo, formatted.compactDir);
 
   return (
-    <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+    <div ref={rootRef} className="flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Compact Responsive Header */}
       <div className="@container shrink-0 border-b border-line bg-canvas px-3 py-1.5">
         <div className="flex min-h-7 min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1">
@@ -661,28 +850,70 @@ export function GitDiffViewer({
               </button>
             )}
 
-            <FileTypeBadge fileName={file.path} />
+            <FileTypeBadge fileName={activeFile.path} />
+
+            {repo.relPath && repo.relPath !== "." && repo.name && (
+              <span
+                title={repo.relPath}
+                className="max-w-[96px] shrink-0 truncate rounded-[4px] bg-surface px-1.5 py-px font-mono text-ui-xs text-muted"
+              >
+                {repo.name}
+              </span>
+            )}
 
             <span
-              title={`${file.workspaceRelPath || file.path} · ${gitStatusLabel(file.status)}`}
-              className={`min-w-0 truncate text-ui font-semibold ${gitStatusFileNameClass(file.status)}`}
+              title={`${activeFile.workspaceRelPath || activeFile.path} · ${gitStatusLabel(activeFile.status)}`}
+              className={`min-w-0 truncate text-ui font-semibold ${gitStatusFileNameClass(activeFile.status)}`}
             >
               {formatted.fileName}
             </span>
 
-            {dirMeta && (
+            {displayDirMeta && (
               <span
-                title={file.workspaceRelPath}
-                className="hidden min-w-0 flex-1 truncate text-ui-xs text-subtle @[620px]:inline"
+                title={activeFile.workspaceRelPath}
+                className="hidden min-w-0 flex-1 truncate text-ui-xs text-subtle @[440px]:inline"
               >
-                {dirMeta}
+                {displayDirMeta}
               </span>
             )}
 
-            {file.staged && (
-              <span className="shrink-0 rounded-[4px] bg-ok-soft px-1.5 py-px text-ui-xs font-medium text-ok">
-                {msg("已暂存")}
-              </span>
+            {hasBothStages ? (
+              <div
+                role="group"
+                aria-label={msg("切换暂存状态对比")}
+                className="seg-track inline-flex h-6 shrink-0 items-center p-0.5"
+              >
+                <button
+                  type="button"
+                  aria-pressed={stageView === "unstaged"}
+                  onClick={() => setStageView("unstaged")}
+                  className={`inline-flex h-full items-center rounded-[5px] px-1.5 text-ui-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 ${
+                    stageView === "unstaged"
+                      ? "seg-thumb text-ink-strong"
+                      : "text-muted hover:text-ink"
+                  }`}
+                >
+                  {msg("未暂存")}
+                </button>
+                <button
+                  type="button"
+                  aria-pressed={stageView === "staged"}
+                  onClick={() => setStageView("staged")}
+                  className={`inline-flex h-full items-center rounded-[5px] px-1.5 text-ui-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 ${
+                    stageView === "staged"
+                      ? "seg-thumb text-ink-strong"
+                      : "text-muted hover:text-ink"
+                  }`}
+                >
+                  {msg("已暂存")}
+                </button>
+              </div>
+            ) : (
+              activeFile.staged && (
+                <span className="shrink-0 rounded-[4px] bg-ok-soft px-1.5 py-px text-ui-xs font-medium text-ok">
+                  {msg("已暂存")}
+                </span>
+              )
             )}
 
             {fileReadStatus === "stale_updated" && (
@@ -839,13 +1070,13 @@ export function GitDiffViewer({
               )}
             </button>
 
-            {!readOnlySnapshot && !file.staged && (
+            {!readOnlySnapshot && !activeFile.staged && (
               <button
                 type="button"
                 disabled={mutating}
                 onClick={() => setConfirmDiscard((prev) => !prev)}
-                title={msg("还原此文件改动")}
-                aria-label={msg("还原此文件改动")}
+                title={isUntracked ? msg("删除未跟踪文件") : msg("还原此文件改动")}
+                aria-label={isUntracked ? msg("删除未跟踪文件") : msg("还原此文件改动")}
                 aria-pressed={confirmDiscard}
                 className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors hover:bg-hover focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 ${
                   confirmDiscard ? "bg-danger-soft text-danger" : "text-muted hover:text-danger"
@@ -881,16 +1112,22 @@ export function GitDiffViewer({
           </div>
         </div>
 
-        {!readOnlySnapshot && !file.staged && confirmDiscard && (
-          <div className="mt-1.5 flex items-center justify-end gap-1.5 border-t border-line pt-1.5">
-            <span className="text-ui-xs text-muted">{msg("确认还原当前文件的未暂存改动？")}</span>
+        {!readOnlySnapshot && !activeFile.staged && confirmDiscard && (
+          <div role="alert" className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 border-t border-line pt-1.5">
+            <span className="text-ui-xs text-muted">
+              {isUntracked
+                ? msg("确认永久删除未跟踪文件？此操作不可撤销。")
+                : hasBothStages
+                  ? msg("确认还原未暂存改动？（已暂存部分将保留）")
+                  : msg("确认还原当前文件的未暂存改动？")}
+            </span>
             <button
               type="button"
               disabled={mutating}
               onClick={() => void runDiscard()}
               className="inline-flex h-6 items-center rounded-md bg-danger-soft px-2 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/20"
             >
-              {msg("确认还原")}
+              {isUntracked ? msg("确认删除") : msg("确认还原")}
             </button>
             <button
               type="button"
@@ -919,10 +1156,19 @@ export function GitDiffViewer({
             <span className="spinner !h-3.5 !w-3.5" />
             <span>{msg("正在加载 Diff…")}</span>
           </div>
-        ) : error ? (
-          <div className="m-3 flex items-start gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
-            <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
-            <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
+        ) : error && !diffData ? (
+          <div role="alert" className="m-3 flex items-start justify-between gap-2 rounded-lg bg-danger-soft p-3 text-ui-sm text-danger">
+            <div className="flex min-w-0 items-start gap-2">
+              <IconAlertCircle size={15} className="mt-0.5 shrink-0" />
+              <span className="min-w-0 break-words">{msg("读取 Diff 失败：{error}", { error })}</span>
+            </div>
+            <button
+              type="button"
+              onClick={retry}
+              className="shrink-0 rounded-md px-2 py-0.5 text-ui-xs font-medium text-danger transition-colors hover:bg-danger/15"
+            >
+              {msg("重试")}
+            </button>
           </div>
         ) : diffData?.isBinary ? (
           <div className="flex flex-col items-center justify-center gap-2 py-12 text-center text-ui-sm text-muted">
@@ -936,6 +1182,18 @@ export function GitDiffViewer({
           </div>
         ) : (
           <div>
+            {error && (
+              <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
+                <span className="min-w-0 truncate">{msg("刷新 Diff 失败：{error}", { error })}</span>
+                <button
+                  type="button"
+                  onClick={retry}
+                  className="shrink-0 rounded px-1.5 py-0.5 font-medium hover:bg-danger/15"
+                >
+                  {msg("重试")}
+                </button>
+              </div>
+            )}
             {diffData.isTruncated && (
               <div className="border-b border-line bg-warn-soft/60 px-3 py-1.5 text-ui-xs text-warn">
                 {msg("Diff 内容超过截断上限，仅展示前段内容。")}
@@ -962,7 +1220,7 @@ export function GitDiffViewer({
                 const hunkRead =
                   fileReadStatus !== "read" &&
                   isHunkRead(readEntry, fp, {
-                    worktreeHash: file.worktreeHash,
+                    worktreeHash: activeFile.worktreeHash,
                     diffFingerprint,
                   });
 
@@ -972,7 +1230,7 @@ export function GitDiffViewer({
                       hunk={hunk}
                       prevHunk={prevHunk}
                       hunkIdx={hunkIdx}
-                      filePath={file.path}
+                      filePath={activeFile.path}
                       sectionLabel={sectionLabel}
                       attributions={attributions}
                       onJumpToTurn={handleJumpToTurn}
