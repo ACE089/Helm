@@ -1,12 +1,12 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useApp, type TabState } from "../app-store";
-import { hasCapability, isAcp } from "../harness";
 import { formatTokens } from "../format";
-import { msg } from "../locale";
+import { isAcp } from "../harness";
+import { msg, useUiLanguage } from "../locale";
 import { activeProviderProfile } from "../provider/model-catalog";
+import { CONTEXT_FONT_STYLE, ContextMeter, MiniContextRing, buildContextMeterModel } from "./ContextMeter";
 import { isImeComposing } from "./ime";
-import { QuotaPanel } from "./QuotaPanel";
 
 export interface PopoverRect {
   left: number;
@@ -32,6 +32,16 @@ const POPOVER_VIEWPORT_MARGIN = 12;
 const POPOVER_CONTAINER_MARGIN = 12;
 const POPOVER_GAP = 8;
 const POPOVER_COMPACT_BREAKPOINT = 290;
+const NARROW_PANE_PCT_BREAKPOINT = 460;
+
+const FOCUSABLE_SELECTOR = [
+  "button:not([disabled])",
+  "a[href]",
+  "input:not([disabled])",
+  "select:not([disabled])",
+  "textarea:not([disabled])",
+  '[tabindex]:not([tabindex="-1"])',
+].join(",");
 
 /**
  * Compute viewport-clamped fixed coordinates for ContextUsagePopover so it never clips
@@ -95,12 +105,24 @@ export function computeContextUsagePopoverLayout(
           maxHeight: Math.max(140, availableBelow),
         };
 
-  return {
-    left,
-    width,
-    ...vertical,
-    compact: width < POPOVER_COMPACT_BREAKPOINT,
-  };
+  return { left, width, ...vertical, compact: width < POPOVER_COMPACT_BREAKPOINT };
+}
+
+/**
+ * Determine the next focus index when cycling Tab / Shift+Tab inside a portaled dialog.
+ * Returns null when focus should follow normal browser behavior.
+ */
+export function resolvePortalTabTargetIndex(params: {
+  count: number;
+  currentIndex: number;
+  shiftKey: boolean;
+}): number | null {
+  const { count, currentIndex, shiftKey } = params;
+  if (count <= 0) return null;
+  if (currentIndex < 0) return shiftKey ? count - 1 : 0;
+  if (shiftKey && currentIndex === 0) return count - 1;
+  if (!shiftKey && currentIndex === count - 1) return 0;
+  return null;
 }
 
 export function ContextUsageTrigger({
@@ -120,13 +142,46 @@ export function ContextUsageTrigger({
 }) {
   const provider = useApp((state) => state.provider);
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const focusedForOpenRef = useRef(false);
+  const dialogId = useId();
   const [layout, setLayout] = useState<ContextUsagePopoverLayout | null>(null);
+  const [narrowPane, setNarrowPane] = useState(false);
+  const [lockedId, setLockedId] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [focusedId, setFocusedId] = useState<string | null>(null);
+
+  const activeProfile = activeProviderProfile(provider);
+  const model = buildContextMeterModel({
+    contextUsage: tab.chat.contextUsage,
+    isAcp: isAcp(tab.harness),
+    profileContextWindow: activeProfile?.contextWindow,
+    profileAutoCompactWindow: activeProfile?.autoCompactWindow,
+  });
+  const hasKnownMeter = model.hasReport && model.contextLimit != null && model.pctValue != null;
 
   useEffect(() => {
-    // Refresh ahead of the click, so the panel usually opens on current numbers.
-    void useApp.getState().refreshHarnessUsage(tab.harness, open ? "open" : "background");
+    setLockedId(null);
+    setHoveredId(null);
+    setFocusedId(null);
   }, [open, tab.id, tab.harness]);
+
+  // Hide the inline percentage in narrow split panes so the model picker is never squeezed.
+  useLayoutEffect(() => {
+    if (!hasKnownMeter) {
+      setNarrowPane(false);
+      return;
+    }
+    const containerEl = rootRef.current?.closest<HTMLElement>(".helm-sheet") ?? null;
+    if (!containerEl) return;
+    const sync = () => setNarrowPane(containerEl.getBoundingClientRect().width < NARROW_PANE_PCT_BREAKPOINT);
+    sync();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(sync);
+    observer.observe(containerEl);
+    return () => observer.disconnect();
+  }, [hasKnownMeter]);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -142,12 +197,11 @@ export function ContextUsageTrigger({
         return;
       }
       const containerEl = anchorEl?.closest<HTMLElement>(".helm-sheet") ?? null;
-      const containerRect = containerEl?.getBoundingClientRect() ?? null;
       setLayout(
         computeContextUsagePopoverLayout(
           rect,
           { width: window.innerWidth, height: window.innerHeight },
-          containerRect,
+          containerEl?.getBoundingClientRect() ?? null,
         ),
       );
     };
@@ -172,6 +226,23 @@ export function ContextUsageTrigger({
     };
   }, [open]);
 
+  const isBrowser = typeof document !== "undefined";
+  const shouldRenderPanel = open && (!isBrowser || layout !== null);
+
+  useEffect(() => {
+    if (!open) {
+      focusedForOpenRef.current = false;
+      return;
+    }
+    if (!shouldRenderPanel || focusedForOpenRef.current) return;
+    const dialog = popoverRef.current;
+    if (!dialog) return;
+    focusedForOpenRef.current = true;
+    if (!dialog.contains(document.activeElement)) {
+      dialog.focus({ preventScroll: true });
+    }
+  }, [open, shouldRenderPanel]);
+
   useEffect(() => {
     if (!open) return;
     const onDown = (event: MouseEvent) => {
@@ -182,7 +253,37 @@ export function ContextUsageTrigger({
     };
     const onKey = (event: KeyboardEvent) => {
       if (isImeComposing(event)) return;
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape") {
+        event.preventDefault();
+        triggerRef.current?.focus({ preventScroll: true });
+        onClose();
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const dialog = popoverRef.current;
+      if (!dialog) return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const inside = activeEl != null && dialog.contains(activeEl);
+      if (!inside && activeEl !== triggerRef.current) return;
+
+      const focusable = Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
+        (el) => el.getClientRects().length > 0,
+      );
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog.focus({ preventScroll: true });
+        return;
+      }
+      const currentIndex = activeEl && inside && activeEl !== dialog ? focusable.indexOf(activeEl) : -1;
+      const nextIndex = resolvePortalTabTargetIndex({
+        count: focusable.length,
+        currentIndex,
+        shiftKey: event.shiftKey,
+      });
+      if (nextIndex !== null) {
+        event.preventDefault();
+        focusable[nextIndex].focus({ preventScroll: true });
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -192,47 +293,52 @@ export function ContextUsageTrigger({
     };
   }, [open, onClose]);
 
-  const hasQuota = hasCapability(tab.harness, "quota");
-  const details = hasQuota ? msg("上下文窗口与额度详情") : msg("上下文窗口详情");
-  const contextUsage = tab.chat.contextUsage;
+  const details = msg("上下文窗口详情");
+  const isZh = useUiLanguage() === "zh-CN";
   const sessionUsage = tab.chat.sessionUsage;
-  const activeProfile = activeProviderProfile(provider);
   const totalSessionTokens =
     sessionUsage.inputTokens + sessionUsage.cacheTokens + sessionUsage.outputTokens;
+  const compact = layout?.compact ?? false;
+  const showTriggerPct = hasKnownMeter && !narrowPane;
+  const pctTone = model.isOverLimit
+    ? "text-danger"
+    : model.contextLimit != null && model.usedTokens / model.contextLimit > 0.9
+      ? "text-danger"
+      : model.contextLimit != null && model.usedTokens / model.contextLimit > 0.75
+        ? "text-warn"
+        : "text-muted";
 
-  const instructionsTokens =
-    (contextUsage?.cacheReadTokens ?? 0) + (contextUsage?.cacheCreationTokens ?? 0);
-  const conversationTokens =
-    (contextUsage?.inputTokens ?? 0) + (contextUsage?.outputTokens ?? 0);
-  const usedTokens = instructionsTokens + conversationTokens;
-  const contextLimit = (isAcp(tab.harness) ? contextUsage?.contextWindow : activeProfile?.contextWindow ?? contextUsage?.contextWindow) ?? 200_000;
-  const freeTokens = Math.max(0, contextLimit - usedTokens);
-  const usedPct = contextLimit > 0 ? Math.min(100, Math.round((usedTokens / contextLimit) * 100)) : 0;
-
-  const instBarPct = contextLimit > 0 ? Math.min(100, (instructionsTokens / contextLimit) * 100) : 0;
-  const convBarPct =
-    contextLimit > 0
-      ? Math.min(100 - instBarPct, (conversationTokens / contextLimit) * 100)
-      : 0;
-
-  const triggerR = 5.5;
-  const triggerCirc = 2 * Math.PI * triggerR;
-  const triggerRatio = contextLimit > 0 ? Math.min(1, usedTokens / contextLimit) : 0;
-  const triggerOffset = triggerCirc * (1 - triggerRatio);
-  const triggerStroke =
-    triggerRatio > 0.9 ? "var(--danger)" : triggerRatio > 0.75 ? "var(--warn)" : "var(--ink)";
-
-  const isBrowser = typeof document !== "undefined";
-  const shouldRenderPanel = open && (!isBrowser || layout !== null);
-  const sectionPadding = layout?.compact ? "p-3" : "p-4";
+  const triggerTitle =
+    model.hasReport && model.usedTokens > 0
+      ? model.contextLimit != null && model.pctValue != null
+        ? model.isOverLimit
+          ? msg("上下文窗口：超出上限 {over} tokens（{used} / {limit}）", {
+              over: formatTokens(model.overTokens),
+              used: formatTokens(model.usedTokens),
+              limit: formatTokens(model.contextLimit),
+            })
+          : msg("上下文窗口：{pct}% ({used} / {limit}) · 点击查看上下文窗口详情", {
+              pct: model.pctValue,
+              used: formatTokens(model.usedTokens),
+              limit: formatTokens(model.contextLimit),
+            })
+        : msg("上下文窗口：{used} tokens（上限未报告）", {
+            used: formatTokens(model.usedTokens),
+          })
+      : details;
 
   const panel = shouldRenderPanel ? (
     <div
+      id={dialogId}
       ref={popoverRef}
       role="dialog"
+      aria-modal="false"
       aria-label={details}
-      style={
-        isBrowser && layout
+      tabIndex={-1}
+      style={{
+        ...CONTEXT_FONT_STYLE,
+        borderRadius: "22px",
+        ...(isBrowser && layout
           ? {
               position: "fixed",
               left: `${layout.left}px`,
@@ -243,199 +349,108 @@ export function ContextUsageTrigger({
                 ? { top: `${layout.top}px` }
                 : { bottom: `${layout.bottom}px` }),
             }
-          : undefined
-      }
+          : {}),
+      }}
       className={
         isBrowser
-          ? "popover-panel overflow-y-auto p-0"
-          : "popover-panel absolute bottom-full right-0 z-30 mb-2 w-[min(320px,calc(100vw-24px))] overflow-y-auto p-0"
+          ? 'popover-panel overflow-y-auto p-0 outline-none [[data-theme="dark"]_&]:bg-[#19191b]'
+          : 'popover-panel absolute bottom-full right-0 z-30 mb-2 w-[min(320px,calc(100vw-24px))] overflow-y-auto p-0 outline-none [[data-theme="dark"]_&]:bg-[#19191b]'
       }
     >
-      {/* Section 1: Context Window */}
-      <div className={sectionPadding}>
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[12.5px] font-medium text-muted">{msg("上下文窗口")}</span>
-          {canCompact && (
-            <button
-              type="button"
-              onClick={onCompact}
-              className="shrink-0 rounded-[6px] px-1.5 py-0.5 text-[11.5px] text-blue transition-colors hover:bg-blue-soft"
+      {!model.hasReport ? (
+        <div className={compact ? "p-3" : "px-3.5 py-3.5"}>
+          <div className="flex items-center justify-between gap-2">
+            <span
+              className={`min-w-0 truncate leading-[22px] text-ink ${
+                isZh
+                  ? "text-[15.5px] font-medium tracking-[0.065em]"
+                  : "text-[15px] font-semibold tracking-[-0.02em]"
+              }`}
             >
-              {msg("压缩上下文")}
-            </button>
-          )}
+              {msg("上下文窗口")}
+            </span>
+            {canCompact && (
+              <button
+                type="button"
+                onClick={onCompact}
+                className="shrink-0 whitespace-nowrap rounded-[7px] px-1.5 py-0.5 text-[11.5px] font-medium text-blue transition-colors hover:bg-blue-soft"
+              >
+                {msg("压缩上下文")}
+              </button>
+            )}
+          </div>
+          <p className="mt-1.5 text-[12px] leading-[18px] text-muted">
+            {msg("当前运行环境尚未报告上下文用量")}
+          </p>
         </div>
+      ) : (
+        <ContextMeter
+          model={model}
+          compact={compact}
+          canCompact={canCompact}
+          onCompact={onCompact}
+          lockedId={lockedId}
+          hoveredId={hoveredId}
+          focusedId={focusedId}
+          onLockToggle={(id) => setLockedId((prev) => (prev === id ? null : id))}
+          onHoverChange={setHoveredId}
+          onFocusChange={setFocusedId}
+        />
+      )}
 
-        {!contextUsage ? (
-          <p className="mt-2 text-ui-sm text-muted">{msg("当前运行环境尚未报告上下文用量")}</p>
-        ) : <>
-        <div className="mt-2 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
-          <span className="shrink-0 text-[14px] font-semibold text-ink">
-            {msg("{pct}% 已用", { pct: usedPct })}
+      {sessionUsage.turns > 0 && (
+        <div
+          className={`flex items-center justify-between gap-2 text-[11.5px] text-subtle ${
+            model.hasReport
+              ? compact ? "px-3 pt-0.5 pb-2.5" : "px-3.5 pt-0.5 pb-2.5"
+              : compact ? "px-3 pb-2.5" : "px-3.5 pb-3"
+          }`}
+        >
+          <span className="min-w-0 truncate">
+            {msg("本会话累计 · {turns} 轮", { turns: sessionUsage.turns })}
           </span>
-          <span className="font-mono text-[12px] tabular-nums text-muted">
-            {msg("{used} / {limit} tokens", {
-              used: formatTokens(usedTokens),
-              limit: formatTokens(contextLimit),
-            })}
+          <span className="shrink-0 font-medium tabular-nums">
+            {sessionUsage.totalCostUsd > 0
+              ? `$${sessionUsage.totalCostUsd.toFixed(4)}`
+              : msg("{tokens} tok", { tokens: formatTokens(totalSessionTokens) })}
           </span>
         </div>
-
-        {/* Multi-segment bar */}
-        <div className="relative mt-2.5 flex h-2 w-full overflow-hidden rounded-full bg-hover">
-          {instBarPct > 0 && (
-            <div
-              className="h-full bg-ink/85 transition-all"
-              style={{ width: `${instBarPct}%` }}
-            />
-          )}
-          {convBarPct > 0 && (
-            <div
-              className="h-full bg-muted transition-all"
-              style={{ width: `${convBarPct}%` }}
-            />
-          )}
-          {!isAcp(tab.harness) && activeProfile?.autoCompactWindow != null && (
-            <div className="absolute inset-y-0 w-px -translate-x-1/2 bg-blue"
-              style={{ left: `${Math.min(100, activeProfile.autoCompactWindow / contextLimit * 100)}%` }} />
-          )}
-        </div>
-        {!isAcp(tab.harness) && activeProfile?.autoCompactWindow != null && (
-          <div className="mt-1 text-[11px] text-subtle">
-            {msg("达到 {tokens} tokens 时自动压缩", { tokens: formatTokens(activeProfile.autoCompactWindow) })}
-          </div>
-        )}
-
-        {/* 3 Breakdown Rows */}
-        {!isAcp(tab.harness) && <div className="mt-3 space-y-1.5 text-[12.5px]">
-          <div className="flex items-center justify-between gap-3">
-            <span className="flex min-w-0 items-center gap-2 text-ink/90">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-ink/85" />
-              <span>{msg("指令与缓存")}</span>
-            </span>
-            <span className="shrink-0 font-mono text-[12px] tabular-nums text-ink/90">
-              {formatTokens(instructionsTokens)}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <span className="flex min-w-0 items-center gap-2 text-ink/90">
-              <span className="h-2 w-2 shrink-0 rounded-full bg-muted" />
-              <span>{msg("对话与输出")}</span>
-            </span>
-            <span className="shrink-0 font-mono text-[12px] tabular-nums text-ink/90">
-              {formatTokens(conversationTokens)}
-            </span>
-          </div>
-          <div className="flex items-center justify-between gap-3">
-            <span className="flex min-w-0 items-center gap-2 text-muted">
-              <span className="h-2 w-2 shrink-0 rounded-full border border-line-strong bg-surface" />
-              <span>{msg("剩余可用")}</span>
-            </span>
-            <span className="shrink-0 font-mono text-[12px] tabular-nums text-muted">
-              {formatTokens(freeTokens)}
-            </span>
-          </div>
-        </div>}
-
-        </>}
-
-        {sessionUsage.turns > 0 && (
-          <div className="mt-3 flex items-center justify-between gap-2 border-t border-line/60 pt-2 text-[11.5px] text-muted">
-            <span className="min-w-0 truncate">
-              {msg("本会话累计 · {turns} 轮", { turns: sessionUsage.turns })}
-            </span>
-            <span className="shrink-0 font-mono tabular-nums">
-              {sessionUsage.totalCostUsd > 0
-                ? `$${sessionUsage.totalCostUsd.toFixed(4)}`
-                : msg("{tokens} tok", { tokens: formatTokens(totalSessionTokens) })}
-            </span>
-          </div>
-        )}
-      </div>
-
-      {/* Section 2: Usage / Quota */}
-      {hasQuota && <div className={`border-t border-line bg-surface/40 ${sectionPadding}`}>
-        {activeProfile && !isAcp(tab.harness) ? (<>
-          <div className="text-[12.5px] font-medium text-muted">{msg("剩余额度")}</div>
-          <div className="mt-2.5 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <span className="min-w-0 truncate text-[13px] font-medium text-ink">
-                {msg("自配置 · {name}", { name: activeProfile.name })}
-              </span>
-              <span className="shrink-0 rounded bg-warn/15 px-1.5 py-0.5 font-mono text-[11px] text-warn">
-                {msg("第三方端点")}
-              </span>
-            </div>
-            <div className="text-[12px] text-muted tabular-nums">
-              {sessionUsage.totalCostUsd > 0
-                ? msg("当前会话已消耗 {tokens} tokens（约 ${cost}）", {
-                    tokens: formatTokens(totalSessionTokens),
-                    cost: sessionUsage.totalCostUsd.toFixed(4),
-                  })
-                : msg("当前会话已消耗 {tokens} tokens", {
-                    tokens: formatTokens(totalSessionTokens),
-                  })}
-            </div>
-            <div className="text-[11.5px] text-subtle">
-              {msg("第三方端点的账户剩余额度请在对应服务商控制台查看")}
-            </div>
-          </div>
-        </>) : <QuotaPanel harness={tab.harness} />}
-      </div>}
+      )}
     </div>
   ) : null;
 
   return (
     <div ref={rootRef} className="relative shrink-0">
       <button
+        ref={triggerRef}
         type="button"
         onClick={onToggle}
         aria-haspopup="dialog"
         aria-expanded={open}
-        title={
-          usedTokens > 0
-            ? hasQuota
-              ? msg("上下文窗口：{pct}% ({used} / {limit}) · 点击查看上下文窗口与额度详情", {
-                  pct: usedPct,
-                  used: formatTokens(usedTokens),
-                  limit: formatTokens(contextLimit),
-                })
-              : msg("上下文窗口：{pct}% ({used} / {limit}) · 点击查看上下文窗口详情", {
-                  pct: usedPct,
-                  used: formatTokens(usedTokens),
-                  limit: formatTokens(contextLimit),
-                })
-            : details
-        }
+        aria-controls={open ? dialogId : undefined}
+        title={triggerTitle}
         aria-label={details}
-        className={`flex h-7 w-7 items-center justify-center rounded-full transition-colors ${
-          open ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"
-        }`}
+        className={`flex h-7 items-center justify-center rounded-full transition-colors ${
+          showTriggerPct ? "gap-1 pl-0.5 pr-1.5" : "w-7"
+        } ${open ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"}`}
       >
-        <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
-          <circle
-            cx="8"
-            cy="8"
-            r={triggerR}
-            fill="none"
-            stroke="var(--line-strong)"
-            strokeWidth="2"
-          />
-          {triggerRatio > 0 && (
-            <circle
-              cx="8"
-              cy="8"
-              r={triggerR}
-              fill="none"
-              stroke={triggerStroke}
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeDasharray={triggerCirc}
-              strokeDashoffset={triggerOffset}
-              transform="rotate(-90 8 8)"
-            />
-          )}
-        </svg>
+        {hasKnownMeter ? (
+          <>
+            <MiniContextRing model={model} />
+            {showTriggerPct && (
+              <span
+                style={CONTEXT_FONT_STYLE}
+                className={`hidden text-[12px] font-medium leading-none tracking-[-0.01em] tabular-nums sm:inline ${open ? "text-ink" : pctTone}`}
+              >
+                {model.pctValue}%
+              </span>
+            )}
+          </>
+        ) : (
+          <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+            <circle cx="8" cy="8" r="5.5" fill="none" stroke="var(--line-strong)" strokeWidth="2" />
+          </svg>
+        )}
       </button>
 
       {panel && (isBrowser ? createPortal(panel, document.body) : panel)}

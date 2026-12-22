@@ -35,6 +35,7 @@ import {
 import { isImeComposing } from "./ime";
 import { TaskNotice } from "./BackgroundTasks";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
+import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
 import { ToolRow } from "./ToolRow";
@@ -1195,12 +1196,42 @@ const UserItemView = memo(function UserItemView({
   useEffect(() => {
     if (!canRecall) setConfirming(false);
   }, [canRecall]);
-  const [previewImageIndex, setPreviewImageIndex] = useState<number | null>(null);
+  const [previewMediaIndex, setPreviewMediaIndex] = useState<number | null>(null);
   const isThisRecalling = recallingItemId === item.id;
   const isAnyRecalling = recallingItemId !== null;
   const imageIds = new Set(item.images.map((img) => img.id));
+  const videoAttachments = useMemo(
+    () => (item.attachments ?? []).filter((att) => att.kind === "video"),
+    [item.attachments],
+  );
   const pillAttachments = (item.attachments ?? []).filter(
-    (att) => !(att.kind === "image" && (imageIds.has(att.id) || (att.mediaType && att.data))),
+    (att) =>
+      att.kind !== "video" &&
+      !(att.kind === "image" && (imageIds.has(att.id) || (att.mediaType && att.data))),
+  );
+  const mediaItems = useMemo<MediaPreviewItem[]>(
+    () => [
+      ...item.images.map((img, idx) => ({
+        id: img.id,
+        kind: "image" as const,
+        label: msg("图片 {index}", { index: idx + 1 }),
+        index: idx + 1,
+        mediaType: img.mediaType,
+        data: img.data,
+      })),
+      ...videoAttachments.map((att) => ({
+        id: att.id,
+        kind: "video" as const,
+        label: attachmentDisplayLabel(att),
+        name: att.name,
+        path: att.path,
+        size: att.size,
+        index: att.index,
+        mediaType: att.mediaType,
+        previewUrl: att.previewUrl,
+      })),
+    ],
+    [item.images, videoAttachments],
   );
   const hasSegments = Boolean(item.segments && item.segments.length > 0);
   const copyText = item.text || (item.segments ? segmentsToPlainText(item.segments) : "");
@@ -1212,7 +1243,7 @@ const UserItemView = memo(function UserItemView({
       data-chat-turn-index={turnIndex !== null ? String(turnIndex) : undefined}
       className={`chat-question group flex min-w-0 flex-col items-end gap-1.5 ${highlighted ? "chat-turn-highlight" : ""}`}
     >
-      {(item.images.length > 0 || pillAttachments.length > 0) && (
+      {(item.images.length > 0 || videoAttachments.length > 0 || pillAttachments.length > 0) && (
         <div className="flex max-w-[82%] flex-wrap justify-end gap-2">
           {item.images.map((image, idx) => (
             <img
@@ -1220,10 +1251,37 @@ const UserItemView = memo(function UserItemView({
               src={`data:${image.mediaType};base64,${image.data}`}
               alt=""
               title={msg("双击查看大图")}
-              onDoubleClick={() => setPreviewImageIndex(idx)}
+              onDoubleClick={() => setPreviewMediaIndex(idx)}
               className="max-h-40 max-w-[240px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
             />
           ))}
+          {videoAttachments.map((att, vIdx) => {
+            const label = attachmentDisplayLabel(att);
+            return (
+              <VideoThumbnail
+                key={att.id}
+                src={att.previewUrl}
+                path={att.path}
+                alt={label}
+                title={
+                  att.name && att.name !== label
+                    ? msg("{label} · {name}（点击预览）", { label, name: att.name })
+                    : msg("{label}（点击预览）", { label })
+                }
+                playIconSize={20}
+                onClick={() => setPreviewMediaIndex(item.images.length + vIdx)}
+                className="h-28 w-44 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
+                badge={
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2.5 pb-1.5 pt-4 text-[11px] text-white">
+                    <span className="truncate font-medium">{att.name || label}</span>
+                    <span className="shrink-0 rounded-full bg-black/65 px-1.5 font-mono text-[10px] leading-[15px]">
+                      {att.index}
+                    </span>
+                  </span>
+                }
+              />
+            );
+          })}
           {pillAttachments.map((att) => (
             <span
               key={att.id}
@@ -1253,12 +1311,12 @@ const UserItemView = memo(function UserItemView({
         />
       )}
 
-      {previewImageIndex !== null && (
-        <UserImageLightbox
-          images={item.images}
-          index={previewImageIndex}
-          onChangeIndex={setPreviewImageIndex}
-          onClose={() => setPreviewImageIndex(null)}
+      {previewMediaIndex !== null && (
+        <MediaLightbox
+          items={mediaItems}
+          index={previewMediaIndex}
+          onChangeIndex={setPreviewMediaIndex}
+          onClose={() => setPreviewMediaIndex(null)}
         />
       )}
 

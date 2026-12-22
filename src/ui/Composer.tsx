@@ -8,6 +8,7 @@ import {
   type ClipboardEvent,
   type DragEvent,
   type KeyboardEvent,
+  type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -70,7 +71,6 @@ import {
   attachmentDisplayLabel,
   inlineQuotePreview,
   matchComposerTrigger,
-  matchesAttachmentQuery,
   normalizeAfterEditorInput,
   reconcileEditingQueueIndex,
   removeQuoteSegment,
@@ -88,6 +88,22 @@ import type { MascotCover } from "../mascot/stage";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { EFFORT_LABELS, UnifiedModelEffortPill } from "./ModelEffortPill";
 import { extractClipboardImageFiles, isImageFile, readImageAttachment } from "./image-files";
+import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
+import {
+  MENTION_DECK_TINTS,
+  MentionDeckBadge,
+  MentionDeckChip,
+  MentionDeckList,
+  MentionDeckOption,
+  MentionDeckSectionHeader,
+} from "./MentionDeck";
+import {
+  buildMentionDeckItems,
+  extractGitChangedFiles,
+  joinWorkspacePath,
+  type GitChangedContextFile,
+  type MentionDeckItem,
+} from "./mention-deck-model";
 import { UserImageLightbox } from "./MessageList";
 import { isImeComposing, useImeGuard } from "./ime";
 import {
@@ -99,6 +115,7 @@ import {
   IconChevronRight,
   IconCopy,
   IconFile,
+  IconFileDiff,
   HarnessIcon,
   IconImage,
   IconPaperclip,
@@ -140,10 +157,6 @@ interface ActiveTrigger {
   startOffset: number;
   endOffset: number;
 }
-
-type AtSuggestion =
-  | { kind: "attachment"; key: string; attachment: AttachmentItem }
-  | { kind: "projectFile"; key: string; relPath: string };
 
 type HoveredChip =
   | { variant: "mention"; text: string; kind: AttachmentKind; left: number; top: number }
@@ -825,31 +838,49 @@ export function Composer({
   const [localDragOver, setLocalDragOver] = useState(false);
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
+  const [gitChangedFiles, setGitChangedFiles] = useState<GitChangedContextFile[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
 
   const [plusOpen, setPlusOpen] = useState(false);
-  const [plusView, setPlusView] = useState<"root" | "skills" | "plugins">("root");
+  const [plusView, setPlusView] = useState<"root" | "context" | "skills" | "plugins">("root");
+  const [plusActiveIndex, setPlusActiveIndex] = useState(0);
+  const [contextQuery, setContextQuery] = useState("");
+  const [plusContextIndex, setPlusContextIndex] = useState(0);
   const [skillQuery, setSkillQuery] = useState("");
+  const [plusSkillIndex, setPlusSkillIndex] = useState(0);
   const [modelOpen, setModelOpen] = useState(false);
   const [usageOpen, setUsageOpen] = useState(false);
 
   const [hoveredChip, setHoveredChip] = useState<HoveredChip | null>(null);
   const [copiedChip, setCopiedChip] = useState(false);
-  const [previewImageId, setPreviewImageId] = useState<string | null>(null);
+  const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
   const [composerDrag, setComposerDrag] = useState<ComposerDragState | null>(null);
 
-  const previewableImages = useMemo(
+  const previewableMedia = useMemo<MediaPreviewItem[]>(
     () =>
-      tab.attachments.filter(
-        (att): att is AttachmentItem & { data: string; mediaType: string } =>
-          att.kind === "image" && Boolean(att.data && att.mediaType),
-      ),
+      tab.attachments
+        .filter(
+          (att) =>
+            (att.kind === "image" && Boolean(att.data && att.mediaType)) ||
+            att.kind === "video",
+        )
+        .map((att) => ({
+          id: att.id,
+          kind: att.kind === "video" ? ("video" as const) : ("image" as const),
+          label: attachmentDisplayLabel(att),
+          name: att.name,
+          path: att.path,
+          size: att.size,
+          index: att.index,
+          mediaType: att.mediaType,
+          data: att.data,
+          previewUrl: att.previewUrl,
+        })),
     [tab.attachments],
   );
-  const previewIndex = previewImageId
-    ? previewableImages.findIndex((att) => att.id === previewImageId)
+  const previewIndex = previewMediaId
+    ? previewableMedia.findIndex((item) => item.id === previewMediaId)
     : -1;
-  const previewImage = previewIndex >= 0 ? previewableImages[previewIndex] : null;
 
   const models = useMemo(
     () =>
@@ -937,38 +968,14 @@ export function Composer({
   );
 
   useEffect(() => {
-    setPreviewImageId(null);
+    setPreviewMediaId(null);
   }, [tab.id]);
 
   useEffect(() => {
-    if (previewImageId && previewIndex === -1) {
-      setPreviewImageId(null);
+    if (previewMediaId && previewIndex === -1) {
+      setPreviewMediaId(null);
     }
-  }, [previewImageId, previewIndex]);
-
-  useEffect(() => {
-    if (!previewImage) return;
-    const onKey = (event: globalThis.KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        setPreviewImageId(null);
-      } else if (event.key === "ArrowLeft" && previewableImages.length > 1) {
-        event.preventDefault();
-        event.stopPropagation();
-        const prevIdx = (previewIndex - 1 + previewableImages.length) % previewableImages.length;
-        setPreviewImageId(previewableImages[prevIdx].id);
-      } else if (event.key === "ArrowRight" && previewableImages.length > 1) {
-        event.preventDefault();
-        event.stopPropagation();
-        const nextIdx = (previewIndex + 1) % previewableImages.length;
-        setPreviewImageId(previewableImages[nextIdx].id);
-      }
-    };
-    document.addEventListener("keydown", onKey, true);
-    return () => document.removeEventListener("keydown", onKey, true);
-  }, [previewImage, previewIndex, previewableImages]);
+  }, [previewMediaId, previewIndex]);
 
   const placeCaretAtEnd = useCallback((editor: HTMLElement) => {
     const sel = window.getSelection();
@@ -1139,17 +1146,19 @@ export function Composer({
 
   const triggerKind = trigger?.kind ?? null;
   const triggerQuery = trigger?.kind === "at" ? trigger.query : "";
+  const contextDeckOpen = triggerKind === "at" || (plusOpen && plusView === "context");
+  const activeContextQuery = triggerKind === "at" ? triggerQuery : contextQuery;
 
-  // Fetch project files for @ autocomplete
+  // Fetch project files for @ autocomplete & + context deck
   useEffect(() => {
-    if (!allowFiles || triggerKind !== "at" || !tab.cwd) {
+    if (!allowFiles || !contextDeckOpen || !tab.cwd) {
       setProjectFiles([]);
       return;
     }
     let cancelled = false;
     const timer = setTimeout(() => {
       bridge
-        .listProjectFiles(tab.cwd, triggerQuery)
+        .listProjectFiles(tab.cwd, activeContextQuery)
         .then((files) => {
           if (!cancelled) setProjectFiles(files.slice(0, 24));
         })
@@ -1161,39 +1170,65 @@ export function Composer({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [triggerKind, triggerQuery, tab.cwd, allowFiles]);
+  }, [contextDeckOpen, activeContextQuery, tab.cwd, allowFiles]);
 
-  const atSuggestions = useMemo<AtSuggestion[]>(() => {
-    if (!trigger || trigger.kind !== "at") return [];
-    const matchedAttachments: AtSuggestion[] = tab.attachments
-      .filter((att) => matchesAttachmentQuery(att, trigger.query))
-      .map((attachment) => ({
-        kind: "attachment",
-        key: `att:${attachment.id}`,
-        attachment,
-      }));
-
-    if (!allowFiles) return matchedAttachments;
-
-    const cleanCwd =
-      tab.cwd.endsWith("/") && tab.cwd.length > 1 ? tab.cwd.slice(0, -1) : tab.cwd;
-    const attachedPaths = new Set(
-      tab.attachments.map((att) => att.path).filter((p): p is string => Boolean(p)),
-    );
-    const matchedFiles: AtSuggestion[] = projectFiles
-      .filter((relPath) => {
-        const fullPath = cleanCwd ? `${cleanCwd}/${relPath}` : relPath;
-        return !attachedPaths.has(fullPath);
+  // Fetch uncommitted Git changed files (single-repo & multi-repo) when context deck opens
+  useEffect(() => {
+    if (!allowFiles || !contextDeckOpen || !tab.cwd) return;
+    let cancelled = false;
+    bridge
+      .gitWorkspaceSnapshot(tab.cwd)
+      .then((snapshot) => {
+        if (!cancelled) setGitChangedFiles(extractGitChangedFiles(snapshot));
       })
-      .slice(0, 12)
-      .map((relPath) => ({
-        kind: "projectFile",
-        key: `file:${relPath}`,
-        relPath,
-      }));
+      .catch(() => {
+        if (!cancelled) setGitChangedFiles([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [contextDeckOpen, tab.cwd, allowFiles]);
 
-    return [...matchedAttachments, ...matchedFiles];
-  }, [trigger, tab.attachments, tab.cwd, projectFiles, allowFiles, lang]);
+  // Clear cached git changed files on workspace switch
+  useEffect(() => {
+    setGitChangedFiles([]);
+  }, [tab.cwd]);
+
+  // Ensure skills are loaded when opening @ or + context deck
+  useEffect(() => {
+    if (!contextDeckOpen || extensions) return;
+    void refreshExtensions(tab.cwd || null);
+  }, [contextDeckOpen, extensions, refreshExtensions, tab.cwd]);
+
+  const atSuggestions = useMemo<MentionDeckItem[]>(() => {
+    if (!trigger || trigger.kind !== "at") return [];
+    return buildMentionDeckItems({
+      query: trigger.query,
+      cwd: tab.cwd,
+      attachments: tab.attachments,
+      gitChangedFiles,
+      projectFiles,
+      skills: extensions?.skills ?? [],
+      allowFiles,
+      allowSkills: (extensions?.skills?.length ?? 0) > 0,
+      allowPickLocalFile: allowUploads,
+    });
+  }, [trigger, tab.cwd, tab.attachments, gitChangedFiles, projectFiles, extensions?.skills, allowFiles, allowUploads, lang]);
+
+  const plusContextItems = useMemo<MentionDeckItem[]>(() => {
+    if (!plusOpen || plusView !== "context") return [];
+    return buildMentionDeckItems({
+      query: contextQuery,
+      cwd: tab.cwd,
+      attachments: tab.attachments,
+      gitChangedFiles,
+      projectFiles,
+      skills: extensions?.skills ?? [],
+      allowFiles,
+      allowSkills: (extensions?.skills?.length ?? 0) > 0,
+      allowPickLocalFile: allowUploads,
+    });
+  }, [plusOpen, plusView, contextQuery, tab.cwd, tab.attachments, gitChangedFiles, projectFiles, extensions?.skills, allowFiles, allowUploads, lang]);
 
   const slashSuggestions = useMemo(() => {
     if (trigger?.kind !== "slash") return [];
@@ -1220,11 +1255,20 @@ export function Composer({
   }, [activeSuggestionCount]);
 
   useEffect(() => {
-    if (!trigger || activeSuggestionCount === 0) return;
-    suggestionListRef.current
-      ?.querySelector<HTMLElement>(`[data-suggestion-index="${selectedIndex}"]`)
-      ?.scrollIntoView({ block: "nearest" });
-  }, [trigger, selectedIndex, activeSuggestionCount]);
+    setPlusContextIndex(0);
+  }, [contextQuery, plusView]);
+
+  useEffect(() => {
+    if (plusContextItems.length === 0) {
+      setPlusContextIndex(0);
+      return;
+    }
+    setPlusContextIndex((prev) => (prev >= plusContextItems.length ? plusContextItems.length - 1 : prev));
+  }, [plusContextItems.length]);
+
+  useEffect(() => {
+    setPlusSkillIndex(0);
+  }, [skillQuery, plusView]);
 
   const saveCaretPosition = useCallback(() => {
     const editor = editorRef.current;
@@ -1444,16 +1488,33 @@ export function Composer({
     [insertTextAtCaret, isComposingRef, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
   );
 
-  const chooseAtSuggestion = useCallback(
-    (item: AtSuggestion) => {
-      if (!trigger || trigger.kind !== "at") return;
-      if (item.kind === "attachment") {
-        replaceTriggerWithMention(trigger, item.attachment);
-        return;
+  const clearActiveTrigger = useCallback(
+    (active: ActiveTrigger) => {
+      const editor = editorRef.current;
+      if (editor && editor.contains(active.textNode)) {
+        isComposingRef.current = false;
+        const range = document.createRange();
+        const maxLen = active.textNode.length;
+        range.setStart(active.textNode, Math.min(active.startOffset, maxLen));
+        range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
+        range.deleteContents();
+        const sel = window.getSelection();
+        if (sel) {
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        savedRangeRef.current = range.cloneRange();
+        hasEditedInEpochRef.current = true;
+        syncDomToStore();
       }
-      const cleanCwd =
-        tab.cwd.endsWith("/") && tab.cwd.length > 1 ? tab.cwd.slice(0, -1) : tab.cwd;
-      const fullPath = cleanCwd ? `${cleanCwd}/${item.relPath}` : item.relPath;
+      setTrigger(null);
+    },
+    [isComposingRef, syncDomToStore],
+  );
+
+  const attachWorkspaceRelPath = useCallback(
+    (relPath: string): AttachmentItem => {
+      const fullPath = joinWorkspacePath(tab.cwd, relPath);
       const currentAttachments = () => {
         const state = useApp.getState();
         return (
@@ -1463,13 +1524,16 @@ export function Composer({
       };
       const existing = currentAttachments().find((att) => att.path === fullPath);
       if (existing) {
-        replaceTriggerWithMention(trigger, existing);
-        if (existing.kind === "image" && !existing.data && existing.path) {
+        if (
+          ((existing.kind === "image" && !existing.data) ||
+            (existing.kind === "video" && !existing.previewUrl)) &&
+          existing.path
+        ) {
           void hydrateAttachment(tab.id, existing.id, existing.path);
         }
-        return;
+        return existing;
       }
-      const name = item.relPath.split("/").filter(Boolean).pop() ?? item.relPath;
+      const name = relPath.split("/").filter(Boolean).pop() ?? relPath;
       const draftAttachment: AttachmentItem = {
         id: makeLocalId("file"),
         kind: inferAttachmentKind(name),
@@ -1481,27 +1545,10 @@ export function Composer({
       const added =
         currentAttachments().find((att) => att.id === draftAttachment.id) ??
         draftAttachment;
-      replaceTriggerWithMention(trigger, added);
       void hydrateAttachment(tab.id, added.id, fullPath);
+      return added;
     },
-    [trigger, tab.cwd, tab.id, addAttachments, hydrateAttachment, replaceTriggerWithMention],
-  );
-
-  const chooseSlashSuggestion = useCallback(
-    (item: SlashSuggestion) => {
-      if (!trigger || trigger.kind !== "slash") return;
-      replaceTriggerWithCommand(trigger, item.name);
-    },
-    [trigger, replaceTriggerWithCommand],
-  );
-
-  const insertSlashCommandFromMenu = useCallback(
-    (rawName: string) => {
-      const clean = `/${rawName.replace(/^\//, "")} `;
-      insertTextAtCaret(clean);
-      setPlusOpen(false);
-    },
-    [insertTextAtCaret],
+    [tab.cwd, tab.id, addAttachments, hydrateAttachment],
   );
 
   const attachBrowserFiles = useCallback(
@@ -1533,6 +1580,10 @@ export function Composer({
               // fall through to generic attachment
             }
           }
+          const previewUrl =
+            kind === "video" && typeof URL.createObjectURL === "function"
+              ? URL.createObjectURL(file)
+              : undefined;
           built.push({
             id: makeLocalId("file"),
             kind,
@@ -1540,6 +1591,7 @@ export function Composer({
             name: file.name || msg("附件"),
             size: file.size,
             mediaType: file.type || undefined,
+            ...(previewUrl ? { previewUrl } : {}),
           });
         }
         if (built.length > 0) addAttachments(built);
@@ -1563,6 +1615,79 @@ export function Composer({
       fileInputRef.current?.click();
     }
   }, [addFilePaths]);
+
+  const chooseAtSuggestion = useCallback(
+    (item: MentionDeckItem) => {
+      if (!trigger || trigger.kind !== "at") return;
+      if (item.kind === "attachment") {
+        replaceTriggerWithMention(trigger, item.attachment);
+        return;
+      }
+      if (item.kind === "skill") {
+        replaceTriggerWithCommand(trigger, item.skill.slug);
+        return;
+      }
+      if (item.kind === "pickLocalFile") {
+        clearActiveTrigger(trigger);
+        void handlePickFiles();
+        return;
+      }
+      const relPath =
+        item.kind === "gitChanged" ? item.file.workspaceRelPath : item.relPath;
+      const attached = attachWorkspaceRelPath(relPath);
+      replaceTriggerWithMention(trigger, attached);
+    },
+    [
+      trigger,
+      attachWorkspaceRelPath,
+      clearActiveTrigger,
+      handlePickFiles,
+      replaceTriggerWithCommand,
+      replaceTriggerWithMention,
+    ],
+  );
+
+  const chooseSlashSuggestion = useCallback(
+    (item: SlashSuggestion) => {
+      if (!trigger || trigger.kind !== "slash") return;
+      replaceTriggerWithCommand(trigger, item.name);
+    },
+    [trigger, replaceTriggerWithCommand],
+  );
+
+  const insertSlashCommandFromMenu = useCallback(
+    (rawName: string) => {
+      const clean = `/${rawName.replace(/^\//, "")} `;
+      insertTextAtCaret(clean);
+      setPlusOpen(false);
+    },
+    [insertTextAtCaret],
+  );
+
+  const chooseContextFromPlus = useCallback(
+    (item: MentionDeckItem) => {
+      if (item.kind === "pickLocalFile") {
+        void handlePickFiles();
+        return;
+      }
+      if (item.kind === "skill") {
+        insertSlashCommandFromMenu(item.skill.slug);
+        return;
+      }
+      if (item.kind === "attachment") {
+        setPlusOpen(false);
+        insertMentionAtCaret(item.attachment);
+        editorRef.current?.focus();
+        return;
+      }
+      const relPath =
+        item.kind === "gitChanged" ? item.file.workspaceRelPath : item.relPath;
+      attachWorkspaceRelPath(relPath);
+      setPlusOpen(false);
+      editorRef.current?.focus();
+    },
+    [attachWorkspaceRelPath, handlePickFiles, insertMentionAtCaret, insertSlashCommandFromMenu],
+  );
 
   const isBtwDraft = /^\/btw(?:\s|$)/.test(tab.draft.trim());
   const imagesUnsupported = rejectsImages(tab) && tab.images.length > 0;
@@ -2147,6 +2272,353 @@ export function Composer({
     (item) => item.value === "" || item.value === "default",
   );
 
+  const renderMentionDeckRows = (
+    items: MentionDeckItem[],
+    activeIdx: number,
+    onHoverIdx: (idx: number) => void,
+    onSelect: (item: MentionDeckItem) => void,
+  ) =>
+    items.map((item, index) => {
+      const prevKind = index > 0 ? items[index - 1]?.kind : null;
+      const showSection = item.kind !== prevKind;
+      const active = index === activeIdx;
+
+      if (item.kind === "attachment") {
+        const att = item.attachment;
+        const displayLabel = attachmentDisplayLabel(att);
+        const hasImageThumb = att.kind === "image" && Boolean(att.data && att.mediaType);
+        const secondary =
+          att.kind === "image" || att.kind === "video"
+            ? att.name && att.name !== displayLabel && att.name !== "图片"
+              ? att.name
+              : formatFileSize(att.size)
+            : att.path
+              ? att.path.startsWith(`${tab.cwd.replace(/\/+$/, "")}/`)
+                ? att.path.slice(tab.cwd.replace(/\/+$/, "").length + 1)
+                : att.path
+              : formatFileSize(att.size);
+        return (
+          <div key={item.key}>
+            {showSection && <MentionDeckSectionHeader>{msg("当前附件")}</MentionDeckSectionHeader>}
+            <MentionDeckOption
+              index={index}
+              active={active}
+              onHover={() => onHoverIdx(index)}
+              onActivate={() => onSelect(item)}
+              titleAttr={att.path ?? att.name}
+              leading={
+                hasImageThumb ? (
+                  <img
+                    src={`data:${att.mediaType};base64,${att.data}`}
+                    alt={displayLabel}
+                    draggable={false}
+                    className="h-[30px] w-[30px] shrink-0 rounded-[9px] border border-line bg-surface object-cover"
+                  />
+                ) : att.kind === "video" ? (
+                  <VideoThumbnail
+                    src={att.previewUrl}
+                    path={att.path}
+                    alt={displayLabel}
+                    playIconSize={11}
+                    className="h-[30px] w-[30px] shrink-0 rounded-[9px] border border-line"
+                  />
+                ) : (
+                  <MentionDeckBadge
+                    tint={
+                      att.kind === "image"
+                        ? MENTION_DECK_TINTS.image
+                        : att.kind === "doc"
+                          ? MENTION_DECK_TINTS.doc
+                          : MENTION_DECK_TINTS.file
+                    }
+                  >
+                    <KindIcon kind={att.kind} size={15} />
+                  </MentionDeckBadge>
+                )
+              }
+              title={<span className="font-mono">{displayLabel}</span>}
+              subtitle={secondary ?? undefined}
+              meta={msg("附件")}
+            />
+          </div>
+        );
+      }
+
+      if (item.kind === "gitChanged") {
+        const { file } = item;
+        const slashIdx = file.workspaceRelPath.lastIndexOf("/");
+        const fileName =
+          slashIdx >= 0 ? file.workspaceRelPath.slice(slashIdx + 1) : file.workspaceRelPath;
+        const dirName = slashIdx >= 0 ? file.workspaceRelPath.slice(0, slashIdx) : "";
+        const subtitle = file.repoName
+          ? dirName
+            ? `${file.repoName} · ${dirName}`
+            : file.repoName
+          : dirName || undefined;
+        const statusTint =
+          file.status === "conflicted"
+            ? MENTION_DECK_TINTS.gitConflict
+            : file.status === "added" || file.status === "untracked"
+              ? MENTION_DECK_TINTS.gitAdded
+              : MENTION_DECK_TINTS.git;
+        const statusShort =
+          file.status === "added"
+            ? "A"
+            : file.status === "untracked"
+              ? "?"
+              : file.status === "renamed"
+                ? "R"
+                : file.status === "conflicted"
+                  ? "!"
+                  : "M";
+        return (
+          <div key={item.key}>
+            {showSection && (
+              <MentionDeckSectionHeader>{msg("Git 改动文件")}</MentionDeckSectionHeader>
+            )}
+            <MentionDeckOption
+              index={index}
+              active={active}
+              onHover={() => onHoverIdx(index)}
+              onActivate={() => onSelect(item)}
+              titleAttr={file.workspaceRelPath}
+              leading={
+                <MentionDeckBadge tint={statusTint}>
+                  <IconFileDiff size={15} />
+                </MentionDeckBadge>
+              }
+              title={<span className="font-mono">{fileName}</span>}
+              subtitle={subtitle ? <span className="font-mono">{subtitle}</span> : undefined}
+              meta={
+                <span className="inline-flex items-center gap-1">
+                  <span className="font-mono text-[10.5px] font-semibold">{statusShort}</span>
+                  <span>{msg("Git 改动")}</span>
+                </span>
+              }
+            />
+          </div>
+        );
+      }
+
+      if (item.kind === "projectFile") {
+        const slashIdx = item.relPath.lastIndexOf("/");
+        const fileName = slashIdx >= 0 ? item.relPath.slice(slashIdx + 1) : item.relPath;
+        const dirName = slashIdx >= 0 ? item.relPath.slice(0, slashIdx) : "";
+        const fileKind = inferAttachmentKind(fileName);
+        const fileTint =
+          fileKind === "video"
+            ? MENTION_DECK_TINTS.video
+            : fileKind === "image"
+              ? MENTION_DECK_TINTS.image
+              : fileKind === "doc"
+                ? MENTION_DECK_TINTS.doc
+                : MENTION_DECK_TINTS.file;
+        return (
+          <div key={item.key}>
+            {showSection && <MentionDeckSectionHeader>{msg("项目文件")}</MentionDeckSectionHeader>}
+            <MentionDeckOption
+              index={index}
+              active={active}
+              onHover={() => onHoverIdx(index)}
+              onActivate={() => onSelect(item)}
+              titleAttr={item.relPath}
+              leading={
+                <MentionDeckBadge tint={fileTint}>
+                  {fileKind === "video" || fileKind === "image" ? (
+                    <KindIcon kind={fileKind} size={15} />
+                  ) : (
+                    <FileTypeBadge fileName={fileName} />
+                  )}
+                </MentionDeckBadge>
+              }
+              title={<span className="font-mono">{fileName}</span>}
+              subtitle={dirName ? <span className="font-mono">{dirName}</span> : undefined}
+              meta={msg("项目文件")}
+            />
+          </div>
+        );
+      }
+
+      if (item.kind === "skill") {
+        const { skill } = item;
+        const subtitle =
+          skill.description || (skill.name && skill.name !== skill.slug ? skill.name : undefined);
+        return (
+          <div key={item.key}>
+            {showSection && <MentionDeckSectionHeader>{msg("技能")}</MentionDeckSectionHeader>}
+            <MentionDeckOption
+              index={index}
+              active={active}
+              onHover={() => onHoverIdx(index)}
+              onActivate={() => onSelect(item)}
+              titleAttr={skill.description || `/${skill.slug}`}
+              leading={
+                <MentionDeckBadge tint={MENTION_DECK_TINTS.skill}>
+                  <IconSparkles size={15} />
+                </MentionDeckBadge>
+              }
+              title={<span className="font-mono">/{skill.slug}</span>}
+              subtitle={subtitle}
+              meta={msg("技能")}
+            />
+          </div>
+        );
+      }
+
+      return (
+        <div key={item.key}>
+          {showSection && <MentionDeckSectionHeader>{msg("快捷操作")}</MentionDeckSectionHeader>}
+          <MentionDeckOption
+            index={index}
+            active={active}
+            onHover={() => onHoverIdx(index)}
+            onActivate={() => onSelect(item)}
+            leading={
+              <MentionDeckBadge tint={MENTION_DECK_TINTS.local}>
+                <IconPaperclip size={15} />
+              </MentionDeckBadge>
+            }
+            title={msg("选择本地文件…")}
+            subtitle={
+              allowFiles
+                ? rejectsImages(tab)
+                  ? msg("上传文件")
+                  : msg("上传文件、图片或视频")
+                : msg("上传图片")
+            }
+            meta={msg("本地")}
+          />
+        </div>
+      );
+    });
+
+  const plusRootActions = useMemo(() => {
+    const actions: {
+      id: string;
+      tint: string;
+      icon: ReactNode;
+      title: string;
+      subtitle: string;
+      meta?: string;
+      trailing: "return" | "chevron" | ReactNode;
+      onSelect: () => void;
+    }[] = [];
+
+    if (allowFiles || allowUploads || (extensions?.skills.length ?? 0) > 0 || tab.attachments.length > 0) {
+      actions.push({
+        id: "context",
+        tint: MENTION_DECK_TINTS.context,
+        icon: <IconAt size={15} />,
+        title: msg("添加上下文"),
+        subtitle: msg("文件、Git 改动、技能与附件"),
+        trailing: "chevron",
+        onSelect: () => {
+          setPlusView("context");
+          setContextQuery("");
+          setPlusContextIndex(0);
+          if (!extensions) void refreshExtensions(tab.cwd || null);
+        },
+      });
+    }
+
+    if (allowUploads) {
+      actions.push({
+        id: "files",
+        tint: MENTION_DECK_TINTS.local,
+        icon: <IconPaperclip size={15} />,
+        title: msg("文件"),
+        subtitle: allowFiles
+          ? rejectsImages(tab)
+            ? msg("上传文件")
+            : msg("上传文件、图片或视频")
+          : msg("上传图片"),
+        trailing: "return",
+        onSelect: () => void handlePickFiles(),
+      });
+    }
+
+    if (!acpTab) {
+      actions.push({
+        id: "skills",
+        tint: MENTION_DECK_TINTS.skill,
+        icon: <IconSparkles size={15} />,
+        title: msg("技能"),
+        subtitle: msg("选择技能"),
+        meta: String(extensions?.skills.length ?? 0),
+        trailing: "chevron",
+        onSelect: () => {
+          setPlusView("skills");
+          setSkillQuery("");
+          setPlusSkillIndex(0);
+          void refreshExtensions(tab.cwd || null);
+        },
+      });
+
+      actions.push({
+        id: "plugins",
+        tint: MENTION_DECK_TINTS.plugin,
+        icon: <IconPuzzle size={15} />,
+        title: msg("插件"),
+        subtitle: msg("已安装插件与命令"),
+        meta: String(plugins.length),
+        trailing: "chevron",
+        onSelect: () => {
+          setPlusView("plugins");
+          void refreshExtensions(tab.cwd || null);
+        },
+      });
+
+      actions.push({
+        id: "plan",
+        tint: MENTION_DECK_TINTS.plan,
+        icon: <PermissionModeIcon mode="plan" size={15} />,
+        title: msg("计划"),
+        subtitle: msg("启用计划模式"),
+        trailing:
+          modeValue === "plan" ? (
+            <IconCheckCircle size={15} className="text-blue" />
+          ) : (
+            "return"
+          ),
+        onSelect: () => {
+          void setMode(modeValue === "plan" ? "default" : "plan");
+          setPlusOpen(false);
+        },
+      });
+    }
+
+    if (allowSide) {
+      actions.push({
+        id: "side",
+        tint: MENTION_DECK_TINTS.side,
+        icon: <IconSideChat size={15} />,
+        title: msg("侧边聊天"),
+        subtitle: msg("/btw 不污染主上下文"),
+        trailing: "return",
+        onSelect: () => {
+          openSideChat(tab.id);
+          setPlusOpen(false);
+        },
+      });
+    }
+
+    return actions;
+  }, [
+    allowFiles,
+    allowUploads,
+    allowSide,
+    acpTab,
+    extensions,
+    plugins.length,
+    tab,
+    modeValue,
+    handlePickFiles,
+    refreshExtensions,
+    setMode,
+    openSideChat,
+    lang,
+  ]);
+
   const placeholderText = !canLaunch
     ? lockReason
     : running
@@ -2232,159 +2704,48 @@ export function Composer({
         </button>
       )}
 
-      {/* @ / Autocomplete Popup */}
+      {/* @ / Mention Deck Autocomplete Popup */}
       {trigger && activeSuggestionCount > 0 && (
         <div
           ref={suggestionListRef}
-          role="listbox"
-          aria-label={trigger.kind === "at" ? msg("选择文件或附件") : msg("选择命令或技能")}
-          className="popover-panel absolute bottom-full left-0 z-30 mb-2 max-h-[280px] w-full max-w-[460px] overflow-y-auto p-1.5"
+          className="mention-deck__menu absolute bottom-full left-0 z-30 mb-2 w-full max-w-[460px]"
         >
-          {trigger.kind === "at" ? (
-            <>
-              {atSuggestions.some((s) => s.kind === "attachment") && (
-                <div className="px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
-                  {msg("当前附件")}
-                </div>
-              )}
-              {atSuggestions.map((item, index) => {
-                const isFirstProjectFile =
-                  item.kind === "projectFile" &&
-                  (index === 0 || atSuggestions[index - 1]?.kind !== "projectFile");
-                const active = index === selectedIndex;
-                if (item.kind === "attachment") {
-                  const att = item.attachment;
-                  const displayLabel = attachmentDisplayLabel(att);
-                  const hasThumb = att.kind === "image" && Boolean(att.data && att.mediaType);
-                  const secondary =
-                    att.kind === "image"
-                      ? att.name && att.name !== displayLabel && att.name !== "图片"
-                        ? att.name
-                        : formatFileSize(att.size)
-                      : att.path
-                        ? att.path.startsWith(`${tab.cwd.replace(/\/+$/, "")}/`)
-                          ? att.path.slice(tab.cwd.replace(/\/+$/, "").length + 1)
-                          : att.path
-                        : formatFileSize(att.size);
-                  return (
-                    <div key={item.key}>
-                      <button
-                        type="button"
-                        role="option"
-                        aria-selected={active}
-                        data-suggestion-index={index}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onMouseMove={() => setSelectedIndex(index)}
-                        onClick={() => chooseAtSuggestion(item)}
-                        className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
-                          active ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60"
-                        }`}
-                      >
-                        {hasThumb ? (
-                          <img
-                            src={`data:${att.mediaType};base64,${att.data}`}
-                            alt={displayLabel}
-                            draggable={false}
-                            className="h-7 w-7 shrink-0 rounded-md border border-line bg-surface object-cover"
-                          />
-                        ) : att.kind === "image" || att.kind === "video" ? (
-                          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-line bg-surface text-muted">
-                            <KindIcon kind={att.kind} size={13} />
-                          </span>
-                        ) : (
-                          <FileTypeBadge fileName={att.name} />
-                        )}
-                        <span className="min-w-0 flex-1 truncate font-mono text-ui-sm">
-                          {displayLabel}
-                        </span>
-                        {secondary && (
-                          <span
-                            className="max-w-[180px] truncate text-ui-xs text-subtle"
-                            title={att.path ?? secondary}
-                          >
-                            {secondary}
-                          </span>
-                        )}
-                      </button>
-                    </div>
-                  );
-                }
-                const slashIdx = item.relPath.lastIndexOf("/");
-                const fileName = slashIdx >= 0 ? item.relPath.slice(slashIdx + 1) : item.relPath;
-                const dirName = slashIdx >= 0 ? item.relPath.slice(0, slashIdx) : "";
-                return (
-                  <div key={item.key}>
-                    {isFirstProjectFile && (
-                      <div className="mt-1 px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
-                        {msg("项目文件")}
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={active}
-                      data-suggestion-index={index}
-                      onMouseDown={(e) => e.preventDefault()}
-                      onMouseMove={() => setSelectedIndex(index)}
-                      onClick={() => chooseAtSuggestion(item)}
-                      className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
-                        active ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60"
-                      }`}
-                    >
-                      <FileTypeBadge fileName={fileName} />
-                      <span className="shrink-0 font-mono text-ui-sm font-medium">{fileName}</span>
-                      {dirName && (
-                        <span
-                          className="min-w-0 flex-1 truncate font-mono text-ui-xs text-subtle"
-                          title={item.relPath}
-                        >
-                          {dirName}
-                        </span>
-                      )}
-                    </button>
-                  </div>
-                );
-              })}
-            </>
-          ) : (
-            <>
-              <div className="px-2.5 pb-1 pt-0.5 text-ui-xs font-medium text-muted">
-                {msg("命令与技能")}
-              </div>
-              {slashSuggestions.map((item, index) => {
-                const active = index === selectedIndex;
-                return (
-                  <button
+          <MentionDeckList
+            activeIndex={selectedIndex}
+            itemCount={activeSuggestionCount}
+            ariaLabel={trigger.kind === "at" ? msg("选择文件或附件") : msg("选择命令或技能")}
+            className="max-h-[300px]"
+          >
+            {trigger.kind === "at" ? (
+              renderMentionDeckRows(
+                atSuggestions,
+                selectedIndex,
+                setSelectedIndex,
+                chooseAtSuggestion,
+              )
+            ) : (
+              <>
+                <MentionDeckSectionHeader>{msg("命令与技能")}</MentionDeckSectionHeader>
+                {slashSuggestions.map((item, index) => (
+                  <MentionDeckOption
                     key={item.key}
-                    type="button"
-                    role="option"
-                    aria-selected={active}
-                    data-suggestion-index={index}
-                    onMouseDown={(e) => e.preventDefault()}
-                    onMouseMove={() => setSelectedIndex(index)}
-                    onClick={() => chooseSlashSuggestion(item)}
-                    className={`flex w-full items-center justify-between gap-2.5 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
-                      active ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover/60"
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-ui-sm font-medium text-ink">
-                          /{item.name}
-                        </span>
-                        <span className="rounded bg-surface px-1.5 py-0.2 text-ui-xs text-muted">
-                          {item.badge}
-                        </span>
-                      </div>
-                      {item.description && (
-                        <div className="truncate text-ui-xs text-muted">{item.description}</div>
-                      )}
-                    </div>
-                  </button>
-                );
-              })}
-            </>
-          )}
+                    index={index}
+                    active={index === selectedIndex}
+                    onHover={() => setSelectedIndex(index)}
+                    onActivate={() => chooseSlashSuggestion(item)}
+                    leading={
+                      <MentionDeckBadge tint={MENTION_DECK_TINTS.skill}>
+                        <IconSparkles size={15} />
+                      </MentionDeckBadge>
+                    }
+                    title={<span className="font-mono">/{item.name}</span>}
+                    subtitle={item.description || undefined}
+                    meta={item.badge}
+                  />
+                ))}
+              </>
+            )}
+          </MentionDeckList>
         </div>
       )}
 
@@ -2425,7 +2786,7 @@ export function Composer({
                         canPreviewImage
                           ? (event) => {
                               event.stopPropagation();
-                              setPreviewImageId(att.id);
+                              setPreviewMediaId(att.id);
                             }
                           : undefined
                       }
@@ -2458,44 +2819,45 @@ export function Composer({
                       </span>
                     </div>
                   ) : att.kind === "video" ? (
-                    <div
-                      title={att.name}
-                      className="relative flex h-16 w-16 cursor-grab select-none items-center justify-center overflow-hidden rounded-[12px] border border-line bg-zinc-900 text-white active:cursor-grabbing"
-                    >
-                      <svg
-                        width="20"
-                        height="20"
-                        viewBox="0 0 24 24"
-                        fill="currentColor"
-                        aria-hidden="true"
-                        className="opacity-90"
-                      >
-                        <path d="M8 5.14v14l11-7-11-7z" />
-                      </svg>
-                      <span className="absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
-                        {att.index}
-                      </span>
-                    </div>
+                    <VideoThumbnail
+                      src={att.previewUrl}
+                      path={att.path}
+                      alt={displayLabel}
+                      playIconSize={18}
+                      onDoubleClick={(event) => {
+                        event.stopPropagation();
+                        setPreviewMediaId(att.id);
+                      }}
+                      title={
+                        att.name && att.name !== displayLabel
+                          ? msg("{label} · {name}（双击预览）", { label: displayLabel, name: att.name })
+                          : msg("{label}（双击预览）", { label: displayLabel })
+                      }
+                      className="h-16 w-16 cursor-grab rounded-[12px] border border-line active:cursor-grabbing"
+                      badge={
+                        <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
+                          {att.index}
+                        </span>
+                      }
+                    />
                   ) : (
-                    <div
+                    <MentionDeckChip
                       title={att.path ?? att.name}
-                      className="flex h-10 max-w-[230px] cursor-grab select-none items-center gap-2 rounded-[10px] border border-line bg-surface px-2.5 active:cursor-grabbing"
-                    >
-                      <IconFile size={15} className="shrink-0 text-muted" />
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-ui-sm font-medium leading-tight text-ink">
-                          {att.name}
-                        </div>
-                        {sizeText && (
-                          <div className="text-code-sm leading-tight text-muted">
-                            {sizeText}
-                          </div>
-                        )}
-                      </div>
-                      <span className="shrink-0 rounded-full border border-line bg-surface-elevated px-1.5 py-0.2 font-mono text-[10px] text-muted">
-                        {att.index}
-                      </span>
-                    </div>
+                      leading={
+                        <MentionDeckBadge
+                          size="sm"
+                          tint={
+                            att.kind === "doc"
+                              ? MENTION_DECK_TINTS.doc
+                              : MENTION_DECK_TINTS.file
+                          }
+                        >
+                          <FileTypeBadge fileName={att.name} />
+                        </MentionDeckBadge>
+                      }
+                      label={att.name}
+                      meta={sizeText ?? undefined}
+                    />
                   )}
 
                   {/* Hover Action Overlay (@ mention + Trash) */}
@@ -2695,7 +3057,7 @@ export function Composer({
           {/* Left Controls */}
           <div className="-ml-1.5 flex min-w-0 items-center gap-0.5">
             {/* Single circular + button */}
-            <div ref={plusRootRef} hidden={acpTab && !allowUploads && !allowSide} className="relative shrink-0">
+            <div ref={plusRootRef} hidden={acpTab && !allowUploads && !allowSide && !allowFiles} className="relative shrink-0">
               <button
                 type="button"
                 title={msg("添加")}
@@ -2704,10 +3066,14 @@ export function Composer({
                   const next = !plusOpen;
                   setPlusOpen(next);
                   setPlusView("root");
+                  setPlusActiveIndex(0);
+                  setContextQuery("");
+                  setPlusContextIndex(0);
                   setSkillQuery("");
+                  setPlusSkillIndex(0);
                   setModelOpen(false);
                   setUsageOpen(false);
-                  if (next && !acpTab && !extensions) {
+                  if (next && !extensions) {
                     void refreshExtensions(tab.cwd || null);
                   }
                 }}
@@ -2721,100 +3087,104 @@ export function Composer({
               </button>
 
               {plusOpen && (
-                <div className="popover-panel absolute bottom-full left-0 z-30 mb-2 w-[290px] p-1.5">
+                <div
+                  className={`mention-deck__menu absolute bottom-full left-0 z-30 mb-2 ${
+                    plusView === "context" ? "w-[360px] max-w-[calc(100vw-32px)]" : "w-[310px] max-w-[calc(100vw-32px)]"
+                  }`}
+                >
                   {plusView === "root" && (
-                    <div className="flex flex-col gap-0.5">
-                      {allowUploads && <button
-                        type="button"
-                        onClick={() => void handlePickFiles()}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                      >
-                        <IconPaperclip size={16} className="shrink-0 text-muted" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">{msg("文件")}</div>
-                          <div className="text-ui-xs text-muted">{allowFiles ? rejectsImages(tab) ? msg("上传文件") : msg("上传文件或图片") : msg("上传图片")}</div>
+                    <MentionDeckList
+                      activeIndex={Math.min(plusActiveIndex, Math.max(0, plusRootActions.length - 1))}
+                      itemCount={plusRootActions.length}
+                      role="menu"
+                      ariaLabel={msg("添加")}
+                    >
+                      {plusRootActions.map((action, index) => (
+                        <div key={action.id}>
+                          {action.id === "plan" && (
+                            <div className="mx-2 my-1 border-t border-line/80" />
+                          )}
+                          <MentionDeckOption
+                            index={index}
+                            active={index === plusActiveIndex}
+                            onHover={() => setPlusActiveIndex(index)}
+                            onActivate={action.onSelect}
+                            leading={
+                              <MentionDeckBadge tint={action.tint}>
+                                {action.icon}
+                              </MentionDeckBadge>
+                            }
+                            title={action.title}
+                            subtitle={action.subtitle}
+                            meta={action.meta}
+                            trailing={action.trailing}
+                          />
                         </div>
-                      </button>}
+                      ))}
+                    </MentionDeckList>
+                  )}
 
-                      {!acpTab && <>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlusView("skills");
-                          setSkillQuery("");
-                          void refreshExtensions(tab.cwd || null);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                      >
-                        <IconSparkles size={16} className="shrink-0 text-muted" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">{msg("技能")}</div>
-                          <div className="text-ui-xs text-muted">{msg("选择技能")}</div>
-                        </div>
-                        <span className="rounded-full bg-surface px-1.5 py-0.5 text-code-sm text-muted">
-                          {extensions?.skills.length ?? 0}
-                        </span>
-                        <IconChevronRight size={14} className="shrink-0 text-muted" />
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setPlusView("plugins");
-                          void refreshExtensions(tab.cwd || null);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                      >
-                        <IconPuzzle size={16} className="shrink-0 text-muted" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">{msg("插件")}</div>
-                          <div className="text-ui-xs text-muted">{msg("已安装插件与命令")}</div>
-                        </div>
-                        <span className="rounded-full bg-surface px-1.5 py-0.5 text-code-sm text-muted">
-                          {plugins.length}
-                        </span>
-                        <IconChevronRight size={14} className="shrink-0 text-muted" />
-                      </button>
-
-                      <div className="my-1 border-t border-line" />
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void setMode(modeValue === "plan" ? "default" : "plan");
-                          setPlusOpen(false);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                      >
-                        <PermissionModeIcon
-                          mode="plan"
-                          size={16}
-                          className={`shrink-0 ${modeValue === "plan" ? "text-blue" : "text-muted"}`}
+                  {plusView === "context" && (
+                    <div className="flex flex-col gap-1.5">
+                      <div className="flex items-center gap-2 px-1 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPlusView("root");
+                            setPlusActiveIndex(0);
+                          }}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                          aria-label={msg("返回")}
+                        >
+                          <IconChevronRight size={14} className="rotate-180" />
+                        </button>
+                        <span className="text-ui font-medium text-ink">{msg("添加上下文")}</span>
+                      </div>
+                      <div className="flex items-center gap-2 rounded-[10px] border border-line bg-canvas/80 px-2.5 py-1.5">
+                        <IconAt size={14} className="shrink-0 text-muted" />
+                        <input
+                          type="text"
+                          value={contextQuery}
+                          onChange={(e) => setContextQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
+                            if (e.key === "ArrowDown" && plusContextItems.length > 0) {
+                              e.preventDefault();
+                              setPlusContextIndex((i) => (i + 1) % plusContextItems.length);
+                            } else if (e.key === "ArrowUp" && plusContextItems.length > 0) {
+                              e.preventDefault();
+                              setPlusContextIndex(
+                                (i) => (i - 1 + plusContextItems.length) % plusContextItems.length,
+                              );
+                            } else if (e.key === "Enter" && plusContextItems[plusContextIndex]) {
+                              e.preventDefault();
+                              chooseContextFromPlus(plusContextItems[plusContextIndex]);
+                            }
+                          }}
+                          placeholder={msg("搜索文件、Git 改动、技能…")}
+                          autoFocus
+                          className="w-full bg-transparent text-ui-sm text-ink outline-none placeholder:text-subtle"
                         />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">{msg("计划")}</div>
-                          <div className="text-ui-xs text-muted">{msg("启用计划模式")}</div>
+                      </div>
+                      {plusContextItems.length === 0 ? (
+                        <div className="px-2.5 py-5 text-center text-ui-sm text-muted">
+                          {msg("暂无匹配的上下文")}
                         </div>
-                        {modeValue === "plan" && (
-                          <IconCheckCircle size={15} className="shrink-0 text-blue" />
-                        )}
-                      </button>
-                      </>}
-
-                      {allowSide && <button
-                        type="button"
-                        onClick={() => {
-                          openSideChat(tab.id);
-                          setPlusOpen(false);
-                        }}
-                        className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                      >
-                        <IconSideChat size={16} className="shrink-0 text-muted" />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-ui font-medium text-ink">{msg("侧边聊天")}</div>
-                          <div className="text-ui-xs text-muted">{msg("/btw 不污染主上下文")}</div>
-                        </div>
-                      </button>}
+                      ) : (
+                        <MentionDeckList
+                          activeIndex={plusContextIndex}
+                          itemCount={plusContextItems.length}
+                          ariaLabel={msg("添加上下文")}
+                          className="max-h-[280px]"
+                        >
+                          {renderMentionDeckRows(
+                            plusContextItems,
+                            plusContextIndex,
+                            setPlusContextIndex,
+                            chooseContextFromPlus,
+                          )}
+                        </MentionDeckList>
+                      )}
                     </div>
                   )}
 
@@ -2823,58 +3193,76 @@ export function Composer({
                       <div className="flex items-center gap-2 px-1 pt-0.5">
                         <button
                           type="button"
-                          onClick={() => setPlusView("root")}
-                          className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-ink"
+                          onClick={() => {
+                            setPlusView("root");
+                            setPlusActiveIndex(0);
+                          }}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                           aria-label={msg("返回")}
                         >
                           <IconChevronRight size={14} className="rotate-180" />
                         </button>
                         <span className="text-ui font-medium text-ink">{msg("技能")}</span>
                       </div>
-                      <div className="flex items-center gap-2 rounded-lg border border-line-default bg-canvas/80 px-2.5 py-1.5">
+                      <div className="flex items-center gap-2 rounded-[10px] border border-line bg-canvas/80 px-2.5 py-1.5">
                         <IconSearch size={13} className="shrink-0 text-muted" />
                         <input
                           type="text"
                           value={skillQuery}
                           onChange={(e) => setSkillQuery(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (isImeComposing(e)) return;
+                            if (e.key === "ArrowDown" && filteredSkills.length > 0) {
+                              e.preventDefault();
+                              setPlusSkillIndex((i) => (i + 1) % filteredSkills.length);
+                            } else if (e.key === "ArrowUp" && filteredSkills.length > 0) {
+                              e.preventDefault();
+                              setPlusSkillIndex(
+                                (i) => (i - 1 + filteredSkills.length) % filteredSkills.length,
+                              );
+                            } else if (e.key === "Enter" && filteredSkills[plusSkillIndex]) {
+                              e.preventDefault();
+                              insertSlashCommandFromMenu(filteredSkills[plusSkillIndex].slug);
+                            }
+                          }}
                           placeholder={msg("搜索技能...")}
                           autoFocus
                           className="w-full bg-transparent text-ui-sm text-ink outline-none placeholder:text-subtle"
                         />
                       </div>
-                      <div className="max-h-[250px] overflow-y-auto">
-                        {filteredSkills.length === 0 ? (
-                          <div className="px-2.5 py-4 text-center text-ui-sm text-muted">
-                            {msg("暂无匹配的技能")}
-                          </div>
-                        ) : (
-                          filteredSkills.map((skill) => (
-                            <button
+                      {filteredSkills.length === 0 ? (
+                        <div className="px-2.5 py-5 text-center text-ui-sm text-muted">
+                          {msg("暂无匹配的技能")}
+                        </div>
+                      ) : (
+                        <MentionDeckList
+                          activeIndex={Math.min(plusSkillIndex, Math.max(0, filteredSkills.length - 1))}
+                          itemCount={filteredSkills.length}
+                          ariaLabel={msg("技能")}
+                          className="max-h-[260px]"
+                        >
+                          {filteredSkills.map((skill, idx) => (
+                            <MentionDeckOption
                               key={`${skill.scope}:${skill.slug}`}
-                              type="button"
-                              onClick={() => insertSlashCommandFromMenu(skill.slug)}
-                              className="flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-hover"
-                            >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="truncate font-mono text-ui-sm font-medium text-ink">
-                                  /{skill.slug}
-                                </span>
-                                <span className="shrink-0 rounded bg-surface px-1.5 py-0.2 text-ui-xs text-muted">
-                                  {SCOPE_LABELS[skill.scope] ?? skill.scope}
-                                </span>
-                              </div>
-                              {skill.name && skill.name !== skill.slug && (
-                                <div className="truncate text-ui-xs text-ink/80">{skill.name}</div>
-                              )}
-                              {skill.description && (
-                                <div className="line-clamp-2 text-ui-xs leading-snug text-muted">
-                                  {skill.description}
-                                </div>
-                              )}
-                            </button>
-                          ))
-                        )}
-                      </div>
+                              index={idx}
+                              active={idx === plusSkillIndex}
+                              onHover={() => setPlusSkillIndex(idx)}
+                              onActivate={() => insertSlashCommandFromMenu(skill.slug)}
+                              leading={
+                                <MentionDeckBadge tint={MENTION_DECK_TINTS.skill}>
+                                  <IconSparkles size={15} />
+                                </MentionDeckBadge>
+                              }
+                              title={<span className="font-mono">/{skill.slug}</span>}
+                              subtitle={
+                                skill.description ||
+                                (skill.name && skill.name !== skill.slug ? skill.name : undefined)
+                              }
+                              meta={SCOPE_LABELS[skill.scope] ?? skill.scope}
+                            />
+                          ))}
+                        </MentionDeckList>
+                      )}
                     </div>
                   )}
 
@@ -2883,40 +3271,46 @@ export function Composer({
                       <div className="flex items-center gap-2 px-1 pt-0.5">
                         <button
                           type="button"
-                          onClick={() => setPlusView("root")}
-                          className="flex h-6 w-6 items-center justify-center rounded-md text-muted hover:bg-hover hover:text-ink"
+                          onClick={() => {
+                            setPlusView("root");
+                            setPlusActiveIndex(0);
+                          }}
+                          className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                           aria-label={msg("返回")}
                         >
                           <IconChevronRight size={14} className="rotate-180" />
                         </button>
                         <span className="text-ui font-medium text-ink">{msg("插件与命令")}</span>
                       </div>
-                      <div className="max-h-[280px] space-y-1.5 overflow-y-auto pr-0.5">
+                      <div className="max-h-[280px] space-y-1.5 overflow-y-auto px-0.5 py-0.5">
                         {plugins.length === 0 ? (
-                          <div className="px-2.5 py-4 text-center text-ui-sm text-muted">
+                          <div className="px-2.5 py-5 text-center text-ui-sm text-muted">
                             {msg("暂未安装插件")}
                           </div>
                         ) : (
                           plugins.map((plugin) => (
                             <div
                               key={plugin.id}
-                              className="rounded-lg border border-line bg-surface/60 p-2.5"
+                              className="rounded-[12px] bg-surface/65 p-2.5 ring-1 ring-line/80 transition-colors hover:bg-hover/40"
                             >
-                              <div className="flex items-center justify-between gap-2">
-                                <span className="truncate text-ui-sm font-medium text-ink">
+                              <div className="flex items-center gap-2.5">
+                                <MentionDeckBadge size="sm" tint={MENTION_DECK_TINTS.plugin}>
+                                  <IconPuzzle size={13} />
+                                </MentionDeckBadge>
+                                <span className="min-w-0 flex-1 truncate text-ui-sm font-medium text-ink">
                                   {plugin.name}
                                 </span>
                                 <div className="flex shrink-0 items-center gap-1">
-                                  <span className="rounded bg-surface-elevated px-1.5 py-0.2 text-code-sm text-muted">
+                                  <span className="rounded-md bg-surface-elevated px-1.5 py-0.5 text-code-sm text-muted">
                                     v{plugin.version}
                                   </span>
-                                  <span className="rounded bg-surface-elevated px-1.5 py-0.2 text-ui-xs text-muted">
+                                  <span className="rounded-md bg-surface-elevated px-1.5 py-0.5 text-ui-xs text-muted">
                                     {SCOPE_LABELS[plugin.scope] ?? plugin.scope}
                                   </span>
                                 </div>
                               </div>
                               {plugin.description && (
-                                <div className="mt-1 line-clamp-2 text-ui-xs leading-snug text-muted">
+                                <div className="mt-1.5 line-clamp-2 text-ui-xs leading-snug text-muted">
                                   {plugin.description}
                                 </div>
                               )}
@@ -2928,7 +3322,7 @@ export function Composer({
                                       type="button"
                                       title={cmd.description}
                                       onClick={() => insertSlashCommandFromMenu(cmd.invocation)}
-                                      className="rounded-md border border-line bg-surface-elevated px-1.5 py-0.5 text-code-sm text-ink transition-colors hover:bg-hover"
+                                      className="rounded-md bg-surface-elevated px-2 py-0.5 font-mono text-code-sm text-ink ring-1 ring-line transition-colors hover:bg-hover"
                                     >
                                       {cmd.invocation.startsWith("/")
                                         ? cmd.invocation
@@ -2941,7 +3335,7 @@ export function Composer({
                                       type="button"
                                       title={skill.description}
                                       onClick={() => insertSlashCommandFromMenu(skill.slug)}
-                                      className="rounded-md border border-line bg-surface-elevated px-1.5 py-0.5 text-code-sm text-blue transition-colors hover:bg-blue-soft"
+                                      className="rounded-md bg-blue-soft px-2 py-0.5 font-mono text-code-sm text-blue transition-opacity hover:opacity-85"
                                     >
                                       /{skill.slug}
                                     </button>
@@ -3215,137 +3609,17 @@ export function Composer({
           document.body,
         )}
 
-      {previewImage &&
-        createPortal(
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={msg("图片预览")}
-            onClick={() => setPreviewImageId(null)}
-            className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/82 p-5 backdrop-blur-[3px]"
-          >
-            {/* Top info & close bar */}
-            <div
-              onClick={(event) => event.stopPropagation()}
-              className="flex w-full max-w-[1100px] items-center justify-between gap-4"
-            >
-              <div className="flex min-w-0 items-center gap-2.5 text-[13px] text-white/90">
-                <span className="shrink-0 rounded-full bg-white/14 px-2 py-0.5 font-mono text-[11.5px] font-medium text-white">
-                  {attachmentDisplayLabel(previewImage)}
-                </span>
-                {previewImage.name &&
-                  previewImage.name !== attachmentDisplayLabel(previewImage) &&
-                  previewImage.name !== "图片" && (
-                    <span className="truncate text-white/75" title={previewImage.name}>
-                      {previewImage.name}
-                    </span>
-                  )}
-                {formatFileSize(previewImage.size) && (
-                  <span className="shrink-0 font-mono text-[11.5px] text-white/55">
-                    {formatFileSize(previewImage.size)}
-                  </span>
-                )}
-                {previewableImages.length > 1 && (
-                  <span className="shrink-0 font-mono text-[11.5px] text-white/60">
-                    {previewIndex + 1} / {previewableImages.length}
-                  </span>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => setPreviewImageId(null)}
-                aria-label={msg("关闭预览")}
-                title={msg("关闭 (Esc)")}
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-              >
-                <IconX size={18} />
-              </button>
-            </div>
-
-            {/* Center image + prev/next controls */}
-            <div className="relative flex min-h-0 w-full flex-1 items-center justify-center px-12 py-4">
-              {previewableImages.length > 1 && (
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    const prevIdx =
-                      (previewIndex - 1 + previewableImages.length) % previewableImages.length;
-                    setPreviewImageId(previewableImages[prevIdx].id);
-                  }}
-                  aria-label={msg("上一张")}
-                  title={msg("上一张 (←)")}
-                  className="absolute left-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-                >
-                  <IconChevronRight size={22} className="rotate-180" />
-                </button>
-              )}
-
-              <img
-                src={`data:${previewImage.mediaType};base64,${previewImage.data}`}
-                alt={attachmentDisplayLabel(previewImage)}
-                draggable={false}
-                onClick={(event) => event.stopPropagation()}
-                className="max-h-[calc(100vh-156px)] max-w-[calc(100vw-136px)] select-none rounded-[10px] object-contain shadow-2xl ring-1 ring-white/12"
-              />
-
-              {previewableImages.length > 1 && (
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    const nextIdx = (previewIndex + 1) % previewableImages.length;
-                    setPreviewImageId(previewableImages[nextIdx].id);
-                  }}
-                  aria-label={msg("下一张")}
-                  title={msg("下一张 (→)")}
-                  className="absolute right-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
-                >
-                  <IconChevronRight size={22} />
-                </button>
-              )}
-            </div>
-
-            {/* Bottom thumbnail filmstrip (only when >1 image) */}
-            {previewableImages.length > 1 ? (
-              <div
-                onClick={(event) => event.stopPropagation()}
-                className="flex max-w-full items-center gap-1.5 overflow-x-auto rounded-[12px] bg-black/45 px-2 py-1.5 ring-1 ring-white/10"
-              >
-                {previewableImages.map((img) => {
-                  const active = img.id === previewImage.id;
-                  return (
-                    <button
-                      key={img.id}
-                      type="button"
-                      onClick={() => setPreviewImageId(img.id)}
-                      aria-label={msg("查看{label}", { label: attachmentDisplayLabel(img) })}
-                      aria-current={active ? "true" : undefined}
-                      className={`relative h-10 w-10 shrink-0 overflow-hidden rounded-[7px] transition-all ${
-                        active
-                          ? "ring-2 ring-white opacity-100"
-                          : "opacity-55 hover:opacity-90"
-                      }`}
-                    >
-                      <img
-                        src={`data:${img.mediaType};base64,${img.data}`}
-                        alt={attachmentDisplayLabel(img)}
-                        draggable={false}
-                        className="h-full w-full object-cover"
-                      />
-                      <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded-full bg-black/75 px-1 font-mono text-[9px] leading-[13px] text-white">
-                        {img.index}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : (
-              <div className="h-4" />
-            )}
-          </div>,
-          document.body,
-        )}
+      {previewIndex >= 0 && (
+        <MediaLightbox
+          items={previewableMedia}
+          index={previewIndex}
+          onChangeIndex={(nextIdx) => {
+            const target = previewableMedia[nextIdx];
+            if (target) setPreviewMediaId(target.id);
+          }}
+          onClose={() => setPreviewMediaId(null)}
+        />
+      )}
     </div>
   );
 }

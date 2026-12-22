@@ -22,6 +22,7 @@ use crate::git_ops::{
 };
 use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
 use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
+use crate::media::{self, MediaRegistry, RegisteredMedia};
 use crate::project_files::{
     self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
     WorkspaceSymbolMatch,
@@ -66,6 +67,7 @@ pub struct AppState {
     pub provider_lock: tokio::sync::Mutex<()>,
     pub(crate) updating_harnesses: Mutex<HashSet<String>>,
     pub(crate) auth_tracker: Arc<crate::auth_watch::AuthTracker>,
+    pub(crate) media: Mutex<MediaRegistry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1610,6 +1612,25 @@ pub async fn list_project_files(cwd: String, query: String) -> Result<Vec<String
 #[tauri::command]
 pub async fn read_image_file(path: String) -> Result<ImageFile, CommandError> {
     tokio::task::spawn_blocking(move || project_files::read_image_file(Path::new(&path)))
+        .await
+        .map_err(io_error)?
+        .map_err(|message| CommandError::new("bad_request", message))
+}
+
+#[tauri::command]
+pub async fn register_media_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<RegisteredMedia, CommandError> {
+    let mut registry = state.media.lock().unwrap();
+    registry
+        .register(Path::new(&path))
+        .map_err(|message| CommandError::new("bad_request", message))
+}
+
+#[tauri::command]
+pub async fn open_media_file(path: String) -> Result<(), CommandError> {
+    tokio::task::spawn_blocking(move || media::open_media_file(Path::new(&path)))
         .await
         .map_err(io_error)?
         .map_err(|message| CommandError::new("bad_request", message))

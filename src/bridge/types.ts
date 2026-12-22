@@ -127,6 +127,13 @@ export interface FileMeta {
   fileKind: "image" | "video" | "code" | "doc" | "file";
 }
 
+export interface RegisteredMedia {
+  url: string;
+  mediaType: string;
+  size: number;
+  name: string;
+}
+
 export interface RewoundSession {
   sessionId: string | null;
   path: string | null;
@@ -1025,6 +1032,8 @@ export interface Bridge {
   inspectFile(path: string): Promise<FileMeta>;
   listProjectFiles(cwd: string, query: string): Promise<string[]>;
   readImageFile(path: string): Promise<ProjectFileImage>;
+  registerMediaFile?(path: string): Promise<RegisteredMedia>;
+  openMediaFile?(path: string): Promise<void>;
   listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean, exactType?: boolean): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceSymbol?(

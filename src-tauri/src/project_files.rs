@@ -156,8 +156,11 @@ pub fn inspect_file(path: &Path) -> Result<FileMeta, String> {
         .extension()
         .and_then(|ext| ext.to_str())
         .map(str::to_lowercase);
-    let media_type = image_media_type(ext.as_deref()).map(String::from);
-    let is_image = media_type.is_some();
+    let image_type = image_media_type(ext.as_deref());
+    let is_image = image_type.is_some();
+    let media_type = image_type
+        .or_else(|| crate::media::video_media_type(ext.as_deref()))
+        .map(String::from);
     let file_kind = match ext.as_deref() {
         Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "ico") => "image",
         Some("mp4" | "mov" | "webm" | "mkv" | "avi" | "m4v") => "video",

@@ -48,6 +48,7 @@ impl Sandbox {
             provider_lock: tokio::sync::Mutex::new(()),
             updating_harnesses: Mutex::new(HashSet::new()),
             auth_tracker: Arc::new(crate::auth_watch::AuthTracker::default()),
+            media: Mutex::new(crate::media::MediaRegistry::default()),
         }
     }
 

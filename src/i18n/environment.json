@@ -1,5 +1,6 @@
 {
   "1 个更新": ["1 update","1 件の更新","업데이트 1개"],
+  "· 剩余": ["· Left","· 残り","· 남음"],
   "Git 仓库地址": ["Git repository URL","Git リポジトリ URL","Git 저장소 URL"],
   "Haiku 档位模型": ["Haiku tier model","Haiku ティアモデル","Haiku 티어 모델"],
   "Opus 档位模型": ["Opus tier model","Opus ティアモデル","Opus 티어 모델"],
@@ -71,6 +72,7 @@
   "将重新拉取并校验 Git 仓库。有新提交时需要重新确认信任，下载或校验失败时保留当前版本。": ["Fetches and verifies the Git repository again. New commits require re-approving trust; the current version is kept if download or verification fails.","Git リポジトリを再取得して検証します。新しいコミットがある場合は信頼の再確認が必要です。ダウンロードや検証に失敗した場合は現在のバージョンを保持します。","Git 저장소를 다시 가져와 검증합니다. 새 커밋이 있으면 신뢰를 다시 승인해야 하며, 다운로드나 검증에 실패하면 현재 버전을 유지합니다."],
   "尚未启用": ["Not enabled","未有効","활성화되지 않음"],
   "尚未导入外部插件。启用后，可在新会话中选择对应的运行环境。": ["No external plugins imported yet. Once enabled, they appear in the runtime picker for new sessions.","外部プラグインはまだインポートされていません。有効にすると、新しいセッションの実行環境選択に表示されます。","아직 가져온 외부 플러그인이 없습니다. 활성화하면 새 세션의 실행 환경 선택 목록에 표시됩니다."],
+  "展开其他额度组": ["Expand other quota groups","他の利用枠グループを展開","다른 한도 그룹 펼치기"],
   "展开更新详情": ["Expand update details","更新の詳細を展開","업데이트 세부정보 펼치기"],
   "已全部更新": ["All up to date","すべて最新です","모두 최신 상태"],
   "已写入的配置": ["Applied changes","書き込み済みの設定","적용된 설정"],
@@ -107,6 +109,7 @@
   "插件配置已保存": ["Plugin settings saved","プラグイン設定を保存しました","플러그인 설정이 저장되었습니다"],
   "插入追问": ["Steer mid-turn","追加指示の挿入","중간 추가 지시"],
   "支持的思考档位": ["Supported effort tiers","対応する思考ティア","지원하는 사고 티어"],
+  "收起其他额度组": ["Collapse other quota groups","他の利用枠グループを折りたたむ","다른 한도 그룹 접기"],
   "收起更新详情": ["Collapse update details","更新の詳細を折りたたむ","업데이트 세부정보 접기"],
   "改用本机网络安装": ["Install over local network","ローカルネットワークでインストール","로컬 네트워크로 설치"],
   "文件引用": ["File references","ファイル参照","파일 참조"],

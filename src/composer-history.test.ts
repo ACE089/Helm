@@ -423,4 +423,48 @@ describe("main composer history, recall, and hidden-attachment safety", () => {
       { type: "text", text: "回复二" },
     ]);
   });
+
+  it("registers video preview URLs when adding file paths or hydrating video attachments", async () => {
+    useApp.getState().newChat("/path/to/workspace/proj-video");
+    const tabId = useApp.getState().activeTabId!;
+
+    vi.spyOn(mockBridge, "inspectFile").mockResolvedValue({
+      name: "demo.mp4",
+      path: "/path/to/workspace/demo.mp4",
+      size: 65536,
+      fileKind: "video",
+      isImage: false,
+      mediaType: "video/mp4",
+    });
+    vi.spyOn(mockBridge, "registerMediaFile").mockResolvedValue({
+      url: "helm-media://localhost/video-token",
+      mediaType: "video/mp4",
+      size: 65536,
+      name: "demo.mp4",
+    });
+
+    await useApp.getState().addFilePaths(["/path/to/workspace/demo.mp4"]);
+    expect(useApp.getState().tabs[tabId].attachments[0]).toMatchObject({
+      kind: "video",
+      name: "demo.mp4",
+      mediaType: "video/mp4",
+      previewUrl: "helm-media://localhost/video-token",
+    });
+
+    useApp.getState().addAttachments([
+      {
+        id: "pending-video",
+        kind: "video",
+        index: 2,
+        name: "clip.mov",
+        path: "/path/to/workspace/clip.mov",
+      },
+    ]);
+    await useApp.getState().hydrateAttachment(tabId, "pending-video", "/path/to/workspace/clip.mov");
+    expect(useApp.getState().tabs[tabId].attachments.find((a) => a.id === "pending-video")).toMatchObject({
+      kind: "video",
+      previewUrl: "helm-media://localhost/video-token",
+      mediaType: "video/mp4",
+    });
+  });
 });

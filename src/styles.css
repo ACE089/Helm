@@ -561,6 +561,129 @@
     animation: popover-enter 110ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
+  .mention-deck__menu {
+    background: var(--surface-elevated);
+    border-radius: 16px;
+    box-shadow: var(--popover-shadow);
+    padding: 6px;
+    overscroll-behavior: contain;
+    transform-origin: bottom left;
+    animation: mention-deck-enter 170ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mention-deck__list {
+    position: relative;
+    isolation: isolate;
+  }
+
+  .mention-deck__highlight {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 0;
+    z-index: 0;
+    pointer-events: none;
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+    will-change: transform, height;
+  }
+
+  .mention-deck__highlight--animated {
+    transition:
+      transform 210ms cubic-bezier(0.22, 1, 0.36, 1),
+      height 210ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 140ms ease;
+  }
+
+  .mention-deck__option {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    width: 100%;
+    align-items: center;
+    gap: 10px;
+    min-height: 42px;
+    padding: 6px 10px 6px 8px;
+    border: 0;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--ink);
+    cursor: pointer;
+    user-select: none;
+    transition: opacity 140ms ease, transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mention-deck__option:active:not(:disabled) {
+    transform: scale(0.99);
+  }
+
+  .mention-deck__option:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .mention-deck__badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+    font-size: 10px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: color-mix(in srgb, var(--md-tint, var(--blue)) 62%, var(--ink));
+    background: color-mix(in srgb, var(--md-tint, var(--blue)) 16%, var(--surface-elevated));
+    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mention-deck__option.is-active .mention-deck__badge {
+    transform: scale(1.03);
+  }
+
+  .mention-deck__return {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    transition: opacity 140ms ease, transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mention-deck__option.is-active .mention-deck__return {
+    transform: translateX(0);
+  }
+
+  .mention-deck__option:not(.is-active) .mention-deck__return {
+    transform: translateX(3px);
+  }
+
+  .mention-deck__chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 36px;
+    max-width: 230px;
+    padding: 0 10px 0 6px;
+    border-radius: 11px;
+    background: color-mix(in srgb, var(--ink) 6%, var(--surface));
+    box-shadow: 0 0 0 1px var(--line);
+    color: var(--ink);
+    cursor: grab;
+    user-select: none;
+    animation: mention-deck-chip-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition:
+      background-color 140ms ease,
+      box-shadow 140ms ease,
+      transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .mention-deck__chip:hover {
+    background: color-mix(in srgb, var(--ink) 10%, var(--surface));
+  }
+
+  .mention-deck__chip:active {
+    cursor: grabbing;
+    transform: scale(0.97);
+  }
+
   .mention-chip {
     display: inline-flex;
     align-items: center;
@@ -1273,8 +1396,18 @@
   .turn-glyph,
   .toast-enter,
   .popover-panel,
+  .mention-deck__menu,
+  .mention-deck__chip,
   .chat-turn-highlight {
     animation: none;
+  }
+
+  .mention-deck__highlight--animated,
+  .mention-deck__badge,
+  .mention-deck__return,
+  .mention-deck__option,
+  .mention-deck__chip {
+    transition: none;
   }
 }
 
@@ -1307,6 +1440,28 @@
   to {
     opacity: 1;
     transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mention-deck-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes mention-deck-chip-enter {
+  from {
+    opacity: 0;
+    transform: translateX(-4px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0) scale(1);
   }
 }
 

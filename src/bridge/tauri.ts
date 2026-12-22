@@ -40,6 +40,7 @@ import type {
   PermissionDecision,
   PluginInfo,
   ProjectFileImage,
+  RegisteredMedia,
   ProviderPreview,
   ProviderProfileInput,
   ProviderResult,
@@ -246,6 +247,8 @@ export function createTauriBridge(): Bridge {
     inspectFile: (path) => invoke<FileMeta>("inspect_file", { path }),
     listProjectFiles: (cwd, query) => invoke<string[]>("list_project_files", { cwd, query }),
     readImageFile: (path) => invoke<ProjectFileImage>("read_image_file", { path }),
+    registerMediaFile: (path) => invoke<RegisteredMedia>("register_media_file", { path }),
+    openMediaFile: (path) => invoke<void>("open_media_file", { path }),
     listWorkspaceDir: (cwd, relDir, showHidden) =>
       invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
     searchWorkspaceFiles: (cwd, query, showHidden, exactType) =>

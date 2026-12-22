@@ -375,10 +375,18 @@ function inferFileMeta(path: string): FileMeta {
     gif: "image/gif",
     webp: "image/webp",
   };
+  const videoMedia: Record<string, string> = {
+    mp4: "video/mp4",
+    mov: "video/quicktime",
+    webm: "video/webm",
+    mkv: "video/x-matroska",
+    avi: "video/x-msvideo",
+    m4v: "video/x-m4v",
+  };
   const isImage = ext in imageMedia || ["svg", "bmp", "ico"].includes(ext);
   const fileKind: FileMeta["fileKind"] = isImage
     ? "image"
-    : ["mp4", "mov", "webm", "mkv", "avi", "m4v"].includes(ext)
+    : ext in videoMedia
       ? "video"
       : ["rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "c", "cpp", "h", "hpp", "css", "scss", "html", "json", "toml", "yaml", "yml", "sh", "zsh", "sql"].includes(ext)
         ? "code"
@@ -390,7 +398,7 @@ function inferFileMeta(path: string): FileMeta {
     name,
     size: 2048,
     isImage: ext in imageMedia,
-    mediaType: imageMedia[ext] ?? null,
+    mediaType: imageMedia[ext] ?? videoMedia[ext] ?? null,
     fileKind,
   };
 }
@@ -3567,6 +3575,10 @@ export function createMockBridge(scenario: string): Bridge {
     readImageFile: async () => {
       throw { code: "bad_request", message: "浏览器预览不支持读取本地图片" };
     },
+    registerMediaFile: async () => {
+      throw { code: "bad_request", message: "浏览器预览不支持读取本地视频" };
+    },
+    openMediaFile: async () => {},
     openExternal: async (url) => console.info("open external (mock):", url),
     pickDirectory: async () => "/Users/demo/app",
     pickFiles: async () => [],

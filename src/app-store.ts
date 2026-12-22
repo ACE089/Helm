@@ -2054,11 +2054,19 @@ function fallbackFileMeta(path: string): FileMeta {
     gif: "image/gif",
     webp: "image/webp",
   };
+  const videoMedia: Record<string, string> = {
+    mp4: "video/mp4",
+    mov: "video/quicktime",
+    webm: "video/webm",
+    mkv: "video/x-matroska",
+    avi: "video/x-msvideo",
+    m4v: "video/x-m4v",
+  };
   const isRaster = ext in imageMedia;
   const fileKind: AttachmentKind =
     isRaster || ["svg", "bmp", "ico"].includes(ext)
       ? "image"
-      : ["mp4", "mov", "webm", "mkv", "avi", "m4v"].includes(ext)
+      : ext in videoMedia
         ? "video"
         : ["rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "c", "cpp", "h", "hpp", "css", "scss", "html", "json", "toml", "yaml", "yml", "sh", "zsh", "sql"].includes(ext)
           ? "code"
@@ -2070,7 +2078,7 @@ function fallbackFileMeta(path: string): FileMeta {
     name,
     size: 0,
     isImage: isRaster,
-    mediaType: imageMedia[ext] ?? null,
+    mediaType: imageMedia[ext] ?? videoMedia[ext] ?? null,
     fileKind,
   };
 }
@@ -4265,6 +4273,8 @@ export const useApp = create<AppState>((set, get) => {
         }
         let mediaType = meta.mediaType ?? undefined;
         let data: string | undefined;
+        let previewUrl: string | undefined;
+        let size = meta.size;
         if (meta.isImage) {
           try {
             const img = await bridge.readImageFile(path);
@@ -4273,6 +4283,15 @@ export const useApp = create<AppState>((set, get) => {
           } catch {
             // keep path-based image attachment when local bytes cannot be read (e.g. browser preview)
           }
+        } else if (meta.fileKind === "video" && bridge.registerMediaFile) {
+          try {
+            const media = await bridge.registerMediaFile(path);
+            previewUrl = media.url;
+            mediaType = media.mediaType;
+            if (!size && media.size > 0) size = media.size;
+          } catch {
+            // keep path-based video attachment when local media cannot be registered
+          }
         }
         built.push({
           id: makeAttachmentId(),
@@ -4280,9 +4299,10 @@ export const useApp = create<AppState>((set, get) => {
           index: 1,
           name: meta.name,
           path: meta.path,
-          size: meta.size,
+          size,
           mediaType,
           data,
+          ...(previewUrl ? { previewUrl } : {}),
         });
       }
       get().addAttachments(built);
@@ -4308,10 +4328,15 @@ export const useApp = create<AppState>((set, get) => {
 
       let mediaType = meta?.mediaType ?? initialItem.mediaType;
       let data = initialItem.data;
+      let previewUrl = initialItem.previewUrl;
       const shouldReadImage =
         (meta ? meta.isImage : initialItem.kind === "image") &&
         !data &&
         !rejectsImages(findTab(get()) ?? initialTab);
+      const shouldRegisterVideo =
+        (meta ? meta.fileKind === "video" : initialItem.kind === "video") &&
+        !previewUrl &&
+        Boolean(bridge.registerMediaFile);
 
       if (shouldReadImage) {
         try {
@@ -4321,6 +4346,14 @@ export const useApp = create<AppState>((set, get) => {
         } catch {
           // keep path-based attachment when image bytes cannot be read
         }
+      } else if (shouldRegisterVideo && bridge.registerMediaFile) {
+        try {
+          const media = await bridge.registerMediaFile(path);
+          previewUrl = media.url;
+          mediaType = media.mediaType;
+        } catch {
+          // keep path-based attachment when video cannot be registered
+        }
       }
 
       set((state) => {
@@ -4328,11 +4361,13 @@ export const useApp = create<AppState>((set, get) => {
           const idx = list.findIndex((item) => item.id === attachmentId);
           if (idx === -1) return null;
           const prev = list[idx];
+          const isVideo = (meta?.fileKind ?? prev.kind) === "video";
           const nextItem: AttachmentItem = {
             ...prev,
             ...(meta?.size !== undefined ? { size: meta.size } : {}),
-            ...(allowImageBytes && mediaType ? { mediaType } : {}),
+            ...((allowImageBytes || isVideo) && mediaType ? { mediaType } : {}),
             ...(allowImageBytes && data ? { data } : {}),
+            ...(isVideo && previewUrl ? { previewUrl } : {}),
           };
           const attachments = list.slice();
           attachments[idx] = nextItem;

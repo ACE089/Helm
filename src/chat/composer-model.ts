@@ -13,6 +13,7 @@ export interface AttachmentItem {
   size?: number;
   mediaType?: string;
   data?: string;
+  previewUrl?: string;
 }
 
 export type DraftSegment =

@@ -7,13 +7,7 @@ import { activeProviderProfile } from "../provider/model-catalog";
 import type { HarnessCatalogEntry } from "../settings";
 import { formatQuotaReset, remainingQuotaPercent, type QuotaResetInfo } from "./QuotaRows";
 
-export interface SelectedSidebarQuota {
-  name: string;
-  loading: boolean;
-  rows: SidebarQuotaRow[];
-}
-
-interface SidebarQuotaRow {
+export interface SidebarQuotaRow {
   key: string;
   label: string;
   ariaLabel: string;
@@ -22,6 +16,41 @@ interface SidebarQuotaRow {
   reset: QuotaResetInfo | null;
   title: string;
 }
+
+export interface SidebarQuotaGroup {
+  key: string;
+  rawName: string;
+  label: string;
+  rows: SidebarQuotaRow[];
+}
+
+export type SelectedSidebarQuota =
+  | {
+      status: "ready";
+      harnessName: string;
+      name: string;
+      rawName: string;
+      loading: boolean;
+      current: SidebarQuotaGroup | null;
+      currentExpired: boolean;
+      unmatched: boolean;
+      others: SidebarQuotaGroup[];
+    }
+  | {
+      status: "expired";
+      harnessName: string;
+      name: string;
+      rawName: string;
+      loading: boolean;
+    }
+  | {
+      status: "error";
+      harnessName: string;
+      name: string;
+      rawName: string;
+      loading: boolean;
+      error: string;
+    };
 
 const CLAUDE_QUALIFIERS = ["opus", "sonnet", "haiku"] as const;
 
@@ -45,6 +74,19 @@ function hasIntersection(a: ReadonlySet<string>, b: ReadonlySet<string>): boolea
     if (b.has(item)) return true;
   }
   return false;
+}
+
+export function formatQuotaGroupLabel(group: string): string {
+  const trimmed = group.trim();
+  const sharedModels = trimmed.match(/^(.+?)\s+and\s+(.+?)\s+models$/i);
+  if (sharedModels) {
+    return `${sharedModels[1].trim()} & ${sharedModels[2].trim()}`;
+  }
+  const singleModels = trimmed.match(/^(.+?)\s+models$/i);
+  if (singleModels) {
+    return singleModels[1].trim();
+  }
+  return trimmed;
 }
 
 export function resolveCurrentModelHint(params: {
@@ -88,10 +130,24 @@ export function resolveCurrentModelHint(params: {
   return parts.length > 0 ? [...new Set(parts)].join(" ") : undefined;
 }
 
+function isMalformedOrIgnored(window: RateLimitWindow): boolean {
+  if (!window.key.trim() || !window.label.trim() || !window.group.trim()) return true;
+  if (window.key.toLowerCase() === "overage") return true;
+  if (!Number.isFinite(window.usedPercent)) return true;
+  return false;
+}
+
+function isExpiredWindow(window: RateLimitWindow, now: number): boolean {
+  if (isMalformedOrIgnored(window)) return false;
+  return (
+    window.resetsAtMs !== undefined &&
+    Number.isFinite(window.resetsAtMs) &&
+    window.resetsAtMs <= now
+  );
+}
+
 function isUsableWindow(window: RateLimitWindow, now: number): boolean {
-  if (!window.key.trim() || !window.label.trim() || !window.group.trim()) return false;
-  if (window.key.toLowerCase() === "overage") return false;
-  if (!Number.isFinite(window.usedPercent)) return false;
+  if (isMalformedOrIgnored(window)) return false;
   if (
     window.resetsAtMs !== undefined &&
     (!Number.isFinite(window.resetsAtMs) || window.resetsAtMs <= now)
@@ -103,12 +159,11 @@ function isUsableWindow(window: RateLimitWindow, now: number): boolean {
 
 function resolveTargetGroup(params: {
   harness: HarnessId;
-  windows: readonly RateLimitWindow[];
+  rawGroups: readonly string[];
   modelTokens: ReadonlySet<string>;
   modelFamilies: ReadonlySet<string>;
 }): { group: string; multiGroup: boolean } | null {
-  const { harness, windows, modelTokens, modelFamilies } = params;
-  const rawGroups = [...new Set(windows.map((window) => window.group).filter((group) => group.trim()))];
+  const { harness, rawGroups, modelTokens, modelFamilies } = params;
   if (rawGroups.length === 0) return null;
 
   if (rawGroups.length === 1) {
@@ -184,6 +239,48 @@ function period(window: RateLimitWindow) {
   return "other";
 }
 
+function buildGroupRows(params: {
+  harnessName: string;
+  group: string;
+  windows: readonly RateLimitWindow[];
+  now: number;
+  includeGroupInAria: boolean;
+}): SidebarQuotaRow[] {
+  const { harnessName, group, windows, now, includeGroupInAria } = params;
+  const byPeriod = new Map<string, RateLimitWindow>();
+  for (const window of windows) {
+    const key = period(window);
+    const previous = byPeriod.get(key);
+    if (!previous || window.usedPercent > previous.usedPercent) byPeriod.set(key, window);
+  }
+
+  const rows: SidebarQuotaRow[] = [];
+  // Stable ordering, even when the most constrained window changes on refresh.
+  for (const key of ["5h", "weekly", "other"]) {
+    const window = byPeriod.get(key);
+    if (!window || (key === "other" && rows.length)) continue;
+    const remaining = remainingQuotaPercent(window.usedPercent);
+    const remainingText = msg("剩余 {percent}%", { percent: remaining });
+    const reset = formatQuotaReset(window.resetsAtMs, now);
+    const label = key === "5h" ? msg("5 小时")
+      : key === "weekly" && !window.key.startsWith("seven_day_") ? msg("每周")
+      : window.label;
+    const ariaLabel = includeGroupInAria
+      ? `${harnessName} · ${group} · ${window.label}`
+      : `${harnessName} · ${window.label}`;
+    rows.push({
+      key: window.key,
+      label,
+      ariaLabel,
+      remaining,
+      remainingText,
+      reset,
+      title: [ariaLabel, remainingText, reset?.text].filter(Boolean).join(" · "),
+    });
+  }
+  return rows;
+}
+
 export function selectSidebarQuota(params: {
   harness: HarnessId;
   quota?: HarnessQuota;
@@ -197,7 +294,26 @@ export function selectSidebarQuota(params: {
   if (harness === "claude" && (thirdPartyClaude ?? activeProviderProfile(provider) !== null)) {
     return null;
   }
-  if (!quota || quota.error || quota.windows.length === 0) return null;
+  if (!quota) return null;
+
+  const harnessName = harnessLabel(harness);
+  const loading = quota.loading === true;
+
+  if (quota.error) {
+    return {
+      status: "error",
+      harnessName,
+      name: harnessName,
+      rawName: harnessName,
+      loading,
+      error: quota.error,
+    };
+  }
+
+  if (quota.windows.length === 0) return null;
+
+  const rawGroups = [...new Set(quota.windows.map((window) => window.group).filter((group) => group.trim()))];
+  if (rawGroups.length === 0) return null;
 
   const modelTokens = new Set(modelHint ? tokenize(modelHint) : []);
   const modelFamilies = extractFamilies(modelTokens);
@@ -205,47 +321,89 @@ export function selectSidebarQuota(params: {
   // Scope model group against all raw windows first so expired active-model data never falls back to another model's group.
   const target = resolveTargetGroup({
     harness,
-    windows: quota.windows,
+    rawGroups,
     modelTokens,
     modelFamilies,
   });
-  if (!target) return null;
 
-  const applicable = quota.windows.filter(
-    (window) =>
-      window.group === target.group &&
-      isUsableWindow(window, now) &&
-      matchesModelQualifiers(window, modelTokens),
-  );
-  if (applicable.length === 0) return null;
-
-  const byPeriod = new Map<string, RateLimitWindow>();
-  for (const window of applicable) {
-    const key = period(window);
-    const previous = byPeriod.get(key);
-    if (!previous || window.usedPercent > previous.usedPercent) byPeriod.set(key, window);
-  }
-
-  const harnessName = harnessLabel(harness);
-  const name = target.multiGroup ? target.group : harnessName;
-  const rows: SidebarQuotaRow[] = [];
-  // Stable ordering, even when the most constrained window changes on refresh.
-  for (const key of ["5h", "weekly", "other"]) {
-    const window = byPeriod.get(key);
-    if (!window || (key === "other" && rows.length)) continue;
-    const remaining = remainingQuotaPercent(window.usedPercent);
-    const remainingText = msg("剩余 {percent}%", { percent: remaining });
-    const reset = formatQuotaReset(window.resetsAtMs, now);
-    const label = key === "5h" ? msg("5 小时")
-      : key === "weekly" && !window.key.startsWith("seven_day_") ? msg("每周")
-      : window.label;
-    const ariaLabel = target.multiGroup
-      ? `${harnessName} · ${name} · ${window.label}`
-      : `${harnessName} · ${window.label}`;
-    rows.push({
-      key: window.key, label, ariaLabel, remaining, remainingText, reset,
-      title: [ariaLabel, remainingText, reset?.text].filter(Boolean).join(" · "),
+  let current: SidebarQuotaGroup | null = null;
+  let currentExpired = false;
+  if (target) {
+    const rawTargetWindows = quota.windows.filter((window) => window.group === target.group);
+    const applicable = rawTargetWindows.filter(
+      (window) => isUsableWindow(window, now) && matchesModelQualifiers(window, modelTokens),
+    );
+    const rows = buildGroupRows({
+      harnessName,
+      group: target.group,
+      windows: applicable,
+      now,
+      includeGroupInAria: target.multiGroup,
     });
+    if (rows.length > 0) {
+      current = {
+        key: target.group,
+        rawName: target.group,
+        label: formatQuotaGroupLabel(target.group),
+        rows,
+      };
+    } else {
+      currentExpired = rawTargetWindows.some(
+        (window) => isExpiredWindow(window, now) && matchesModelQualifiers(window, modelTokens),
+      );
+    }
   }
-  return { name, rows, loading: quota.loading === true };
+
+  const others: SidebarQuotaGroup[] = [];
+  for (const group of rawGroups) {
+    if (target && group === target.group) continue;
+    const usable = quota.windows.filter((window) => window.group === group && isUsableWindow(window, now));
+    if (usable.length === 0) continue;
+    const rows = buildGroupRows({
+      harnessName,
+      group,
+      windows: usable,
+      now,
+      includeGroupInAria: true,
+    });
+    if (rows.length > 0) {
+      others.push({
+        key: group,
+        rawName: group,
+        label: formatQuotaGroupLabel(group),
+        rows,
+      });
+    }
+  }
+
+  const name = target?.multiGroup ? formatQuotaGroupLabel(target.group) : harnessName;
+  const rawName = target?.multiGroup ? target.group : harnessName;
+
+  if (current || others.length > 0) {
+    return {
+      status: "ready",
+      harnessName,
+      name,
+      rawName,
+      loading,
+      current,
+      currentExpired,
+      unmatched: !target,
+      others,
+    };
+  }
+
+  const anyExpired =
+    currentExpired || (!target && quota.windows.some((window) => isExpiredWindow(window, now)));
+  if (anyExpired) {
+    return {
+      status: "expired",
+      harnessName,
+      name,
+      rawName,
+      loading,
+    };
+  }
+
+  return null;
 }

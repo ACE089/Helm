@@ -27,6 +27,7 @@ mod external_subagent;
 mod runner_bridge_tests;
 mod antigravity_skill;
 mod harness_update;
+pub mod media;
 mod plugins;
 mod project_files;
 mod quota;
@@ -126,6 +127,28 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(terminal::Terminals::default())
         .manage(translation::TranslationJobs::default())
+        .register_asynchronous_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let method = request.method().as_str().to_string();
+            let token = request.uri().path().trim_start_matches('/').to_string();
+            let range = request
+                .headers()
+                .get(tauri::http::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                let entry = {
+                    let state = app.state::<AppState>();
+                    let guard = state.media.lock().unwrap();
+                    guard.lookup(&token)
+                };
+                let response = match entry {
+                    Some(entry) => media::build_media_response(&entry, &method, range.as_deref()),
+                    None => media::not_found_response(),
+                };
+                responder.respond(response);
+            });
+        })
         .on_page_load(|view, payload| {
             if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
                 view.state::<terminal::Terminals>().stop_all();
@@ -172,6 +195,7 @@ pub fn run() {
                 provider_lock: tokio::sync::Mutex::new(()),
                 updating_harnesses: Mutex::new(HashSet::new()),
                 auth_tracker,
+                media: Mutex::new(media::MediaRegistry::default()),
             };
             app.manage(state);
             task_notifications::install(app.handle().clone());
@@ -266,6 +290,8 @@ pub fn run() {
         commands::workspace_file_stamps,
         commands::reveal_in_finder,
         commands::read_image_file,
+        commands::register_media_file,
+        commands::open_media_file,
         commands::inspect_file,
         commands::open_external,
         commands::provider_state,
@@ -396,6 +422,8 @@ pub fn run() {
         commands::workspace_file_stamps,
         commands::reveal_in_finder,
         commands::read_image_file,
+        commands::register_media_file,
+        commands::open_media_file,
         commands::inspect_file,
         commands::open_external,
         commands::provider_state,
