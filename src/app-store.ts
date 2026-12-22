@@ -1029,6 +1029,7 @@ function flushEvents() {
   useApp.setState((state) => {
     let tabs = state.tabs;
     let tabsChanged = false;
+    let sessions = state.sessions;
     const sideChats = { ...state.sideChats };
     let sideChatsChanged = false;
     let lastInit = state.lastInit;
@@ -1162,10 +1163,19 @@ function flushEvents() {
       if (event.kind === "acp_update") {
         const upd = event.update as {
           sessionUpdate?: unknown;
+          sessionId?: unknown;
           subagentId?: unknown;
           name?: unknown;
           title?: unknown;
         } | null;
+        if (tab.harness === "codex" && upd?.sessionUpdate === "session_info_update") {
+          const id = tab.chat.sessionId;
+          if (!id || id !== upd.sessionId || typeof upd.title !== "string") continue;
+          const title = upd.title;
+          sessions = sessions.map(s => s.harness === "codex" && s.id === id ? { ...s, title, customTitle: true } : s);
+          // A local rename can happen before the native title arrives.
+          if (state.workspace.sessionAliases[id] || state.workspace.sessionAliases[tabId]) continue;
+        }
         if (upd?.sessionUpdate === "subagent_update" && typeof upd.subagentId === "string" && !tab.chat.subagents?.[upd.subagentId]) {
           subagentsToSync.add(tabId);
         }
@@ -1440,6 +1450,7 @@ function flushEvents() {
 
     return {
       ...(tabsChanged ? { tabs } : {}),
+      ...(sessions !== state.sessions ? { sessions } : {}),
       ...(completed.length ? {
         completedTasks: {
           ...state.completedTasks,

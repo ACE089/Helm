@@ -10,6 +10,10 @@ let activeTurn = false;
 let router = false;
 let steered = false;
 let asyncCall = "";
+const titleCase = process.env.MOCK_CODEX_TITLE;
+let titleModel;
+const tried = [];
+let savedName;
 const skillsOnly = process.env.MOCK_CODEX_SKILLS_ONLY === "1";
 const hasSkills = skillsOnly || process.env.MOCK_CODEX_SKILLS === "1";
 const notify = (method, data) => send({ method, params: { threadId, turnId, ...data } });
@@ -52,8 +56,10 @@ for await (const line of createInterface({input: process.stdin})) {
         reply({config:{mcp_servers:{unrelated:{enabled:true}}}});
         break;
       case "model/list": {
+        const titles = titleCase && titleCase !== "none" ? [{model:"gpt-6-luna"}] : [];
+        if (titles.length && titleCase !== "missing") titles.push({model:"gpt-5.6-luna"});
         const models = () => reply({data:[{model:"demo",displayName:"Demo",isDefault:true,inputModalities:["text","image"],
-          defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}]}]});
+          defaultReasoningEffort:"medium",supportedReasoningEfforts:[{reasoningEffort:"medium"},{reasoningEffort:"ultra"}]}, ...titles]});
         if (process.env.MOCK_RESUME_BARRIER) pendingModels = models;
         else models();
         break;
@@ -74,6 +80,26 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(p.currentAccountOnly, true);
         reply({data:[{id:"saved",name:"任务",updatedAt:123,cwd:"/tmp",source:"cli",privateField:"private"}]});
         break;
+      case "thread/unsubscribe":
+        assert.equal(p.threadId, "temporary-" + titleModel);
+        titleModel = undefined;
+        reply({});
+        if (titleCase === "failed" && tried.length === 2) finish("completed");
+        break;
+      case "thread/read":
+        assert.equal(p.threadId, threadId);
+        reply({thread:{id:threadId, name:titleCase === "renamed" ? "Manual" : null}});
+        if (titleCase === "renamed") finish("completed");
+        break;
+      case "thread/name/set":
+        assert.equal(p.threadId, threadId);
+        assert.equal(p.name, "Login review");
+        assert(!savedName && !titleModel && titleCase !== "renamed");
+        savedName = p.name;
+        reply({});
+        notify("thread/name/updated", {threadName:savedName});
+        finish("completed");
+        break;
       case "thread/compact/start":
         assert.deepEqual(p, { threadId });
         turnId = "compacting";
@@ -89,6 +115,23 @@ for await (const line of createInterface({input: process.stdin})) {
       case "thread/start":
       case "thread/resume":
       case "thread/fork":
+        if (p.threadSource === "thread_title") {
+          assert.equal(method, "thread/start");
+          assert.equal(p.ephemeral, true);
+          assert.equal(p.permissions, ":read-only");
+          assert.equal(p.approvalPolicy, "never");
+          assert.equal(p.allowProviderModelFallback, false);
+          assert.equal(p.config.features.shell_tool, false);
+          assert.equal(p.config.mcp_servers.unrelated.enabled, false);
+          assert.equal(titleModel, undefined);
+          assert.equal(p.model, titleCase === "missing" || tried.length ? "gpt-6-luna" : "gpt-5.6-luna");
+          tried.push(p.model);
+          titleModel = p.model;
+          const substituted = titleCase === "substituted" && tried.length === 1;
+          reply({thread:{id:"temporary-" + titleModel,ephemeral:true}, model:substituted ? "demo" : titleModel,
+            approvalPolicy:"never",sandbox:{type:"readOnly",networkAccess:false}});
+          break;
+        }
         router = p.baseInstructions?.includes("Helm Router") ?? false;
         if (router) {
           assert.equal(p.permissions, "helm_router");
@@ -138,6 +181,20 @@ for await (const line of createInterface({input: process.stdin})) {
       }
       case "turn/start": {
         const text = p.input[0].text;
+        if (p.threadId.startsWith("temporary-")) {
+          assert.equal(p.model, titleModel);
+          assert.equal(p.effort, "low");
+          assert.equal(p.outputSchema.properties.title.type, "string");
+          assert(text.includes("Check login"));
+          assert(titleCase !== "substituted" || tried.length === 2);
+          const ids = { threadId:p.threadId, turnId:"title-turn" };
+          const failed = titleCase === "failed" || (titleCase === "retry" && tried.length === 1);
+          notify("item/agentMessage/delta", {...ids,delta:"hidden"});
+          notify("item/completed", {...ids,item:{type:"agentMessage",text:JSON.stringify({title:"Login review"})}});
+          notify("turn/completed", {...ids,turn:{id:ids.turnId,status:failed ? "failed" : "completed"}});
+          reply({turn:{id:ids.turnId}});
+          break;
+        }
         if (hasSkills) {
           assert.equal(text, "$test-skill check the project");
           assert.deepEqual(p.input[1], {type:"skill",name:"test-skill",path:"/mock/skills/test-skill/SKILL.md"});
@@ -162,6 +219,15 @@ for await (const line of createInterface({input: process.stdin})) {
         assert.equal(p.model,"demo");
         assert.equal(p.effort,"ultra");
         reply({turn:{id:turnId}});
+        if (titleCase) {
+          notify("item/completed", {item:{type:"userMessage",content:p.input}});
+          if (text === "Follow up") {
+            assert.equal(tried.length, {preferred:1, missing:1, retry:2, substituted:2, failed:2, renamed:1, none:0}[titleCase]);
+            assert.equal(Boolean(savedName), !["failed","renamed","none"].includes(titleCase));
+            finish("completed");
+          } else if (titleCase === "none") finish("completed");
+          break;
+        }
         if (turnId === "stop") break;
         if (turnId === "multi-file-edit") {
           notify("item/completed", {

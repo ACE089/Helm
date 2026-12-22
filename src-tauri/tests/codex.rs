@@ -129,6 +129,41 @@ fn mock() -> AcpLaunch {
 }
 
 #[tokio::test]
+async fn automatic_titles_use_only_luna_and_leave_the_main_turn_alone() {
+    for case in ["preferred", "missing", "retry", "substituted", "failed", "renamed", "none"] {
+        let (manager, mut rx) = client();
+        let mut cli = mock();
+        cli.env.insert("MOCK_CODEX_TITLE".into(), case.into());
+        manager.start(args(), &cli).await.unwrap();
+        assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { .. }));
+        manager.set_config("main", "thought_level", "ultra").await.unwrap();
+        assert!(matches!(event(&mut rx).await, SessionEvent::AcpConfig { .. }));
+        for text in ["Check login", "Follow up"] {
+            manager.prompt("main", text, &[]).await.unwrap();
+            let mut titles = 0;
+            for e in through_turn_end(&mut rx).await {
+                match e {
+                    SessionEvent::AcpUpdate { update } if update["sessionUpdate"] == "session_info_update" => {
+                        assert_eq!(update["sessionId"], "fresh");
+                        assert_eq!(update["title"], "Login review");
+                        titles += 1;
+                    }
+                    SessionEvent::AcpUpdate { update } => {
+                        assert_eq!(update["sessionUpdate"], "codex_turn");
+                        assert_eq!(update["turnId"], text);
+                    }
+                    SessionEvent::AcpTurnEnd { .. } => {}
+                    other => panic!("unexpected event in {case}: {other:?}"),
+                }
+            }
+            let generated = text == "Check login" && !matches!(case, "failed" | "renamed" | "none");
+            assert_eq!(titles, usize::from(generated), "{case}");
+        }
+        manager.stop_all();
+    }
+}
+
+#[tokio::test]
 async fn chat_approval_image_usage_and_cancel() {
     let (manager, mut rx) = client();
     assert!(manager.query_codex_usage().await.is_none());

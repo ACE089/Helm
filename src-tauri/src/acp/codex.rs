@@ -5,9 +5,12 @@ use crate::harness::{HarnessModelCapability, HarnessUsage, UsageBucket, UsageGro
 use crate::protocol::{CommandInfo, LoadedSubagentSession, SubagentSummary};
 use std::collections::{HashMap, HashSet};
 
+mod title;
+
 #[derive(Default)]
 pub(super) struct State {
     cwd: PathBuf,
+    title: title::AutoTitle,
     paginated: AtomicBool,
     turn: Mutex<Turn>,
     models: Mutex<Vec<Value>>,
@@ -1020,6 +1023,9 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
     if let Some(bridge) = &shared.subagent { bridge.bind_parent(&session_id); }
     let state = shared.codex.as_ref().unwrap();
     state.paginated.store(!side && result["thread"]["historyMode"] == "paginated", Ordering::SeqCst);
+    if method == "thread/start" && !side && router.is_none() && string(&result["thread"]["name"]).trim().is_empty() {
+        state.title.prepare(&models);
+    }
     let loaded = method == "thread/resume" && !args.resume_without_replay;
     if loaded {
         let mut cursor = Value::Null;
@@ -2144,6 +2150,14 @@ impl State {
             }
         }
         if !own {
+            self.title.receive(method, p);
+            return;
+        }
+        if method == "thread/name/updated" {
+            self.title.cancel();
+            if let Some(name) = p["threadName"].as_str().filter(|name| !name.trim().is_empty()) {
+                update(shared, json!({"sessionUpdate":"session_info_update","title":name,"sessionId":p["threadId"]}));
+            }
             return;
         }
         if method == "serverRequest/resolved" {
@@ -2240,7 +2254,9 @@ impl State {
                 } else {
                     None
                 };
-                if item["type"] != "userMessage" {
+                if item["type"] == "userMessage" && method == "item/completed" && !turn.cancelled {
+                    self.title.start(shared, item);
+                } else if item["type"] != "userMessage" {
                     emit_item(shared, item, method == "item/completed", streamed);
                 }
                 if let Some((turn_id, questions)) = async_question {

@@ -406,3 +406,29 @@ it("runs manual compaction separately from an unsent draft and its attachments",
   expect(tab().attachments.map(a => a.id)).toEqual(["note"]);
   await app().stopProcess(id);
 });
+
+it("shows a late Codex title without replacing a local rename or changing another session", async () => {
+  const app = useApp.getState;
+  app().newChat("/path/to/workspace");
+  app().setHarness("codex");
+  app().setDraft("please check the login flow");
+  await app().send();
+  const tabId = app().activeTabId!;
+  const tab = () => app().tabs[tabId];
+  const summary = () => app().sessions.find(s => s.id === tab().chat.sessionId);
+  await vi.waitFor(() => expect(summary()).toBeDefined(), { timeout: 3000 });
+  const id = tab().chat.sessionId!;
+  const notify = (sessionId: string, title: string) => sessionListener({
+    tabId, event: { kind: "acp_update", update: { sessionUpdate: "session_info_update", sessionId, title } },
+  });
+  notify(id, "Login review");
+  notify("unrelated", "Wrong title");
+  await vi.waitFor(() => expect(tab().title).toBe("Login review"));
+  expect(summary()).toMatchObject({ title: "Login review", customTitle: true });
+  app().renameSession(id, "My title");
+  notify(id, "New native title");
+  await vi.waitFor(() => expect(summary()?.title).toBe("New native title"));
+  expect(tab().title).toBe("My title");
+  expect(tab().chat.status).toBe("idle");
+  await app().stopProcess(tabId);
+});
