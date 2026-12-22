@@ -184,6 +184,21 @@ cd src-tauri && cargo test --locked
 
 ## 常见问题
 
+### 首次打开提示「Apple 无法验证“Helm”」
+
+Helm 的 macOS 安装包目前使用临时签名（ad-hoc），未经 Apple 公证。确认安装包来自本仓库 Release 且已核对 `SHA256SUMS`（或由你自己从源码构建）后，可任选以下方式打开：
+
+1. **系统设置（推荐）**：点击弹窗中的 **「完成」**（不要点「移到废纸篓」），打开 **系统设置 → 隐私与安全性**，向下滚动到「安全性」区域，点击 `"Helm"` 旁的 **「仍要打开」** 并按提示确认。另见 [Apple 官方说明](https://support.apple.com/zh-cn/102445)。
+2. **终端移除隔离属性**：将 `Helm.app` 拖入「应用程序」目录后，运行：
+
+   ```sh
+   xattr -dr com.apple.quarantine /Applications/Helm.app
+   ```
+
+   如果放在其他位置，请将命令中的路径替换为实际路径。
+
+### 其他问题
+
 - 如果未检测到 Claude Code CLI，请确认终端里 `command -v claude` 有输出。从 Finder 启动时 PATH 来自你的登录 shell。
 - 如果保护模式提示「已安装但无法连接」，请先打开 ClaudeGuard。端口被改过时需让两端使用同一个 `CLAUDE_GUARD_UI_PORT`。
 - 如果 `CLAUDE_CONFIG_DIR` 是相对路径，请改为绝对路径后重新打开。
