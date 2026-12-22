@@ -212,7 +212,7 @@ it("keeps optional Codex questions nonblocking, preserves the draft, and follows
   capture.mockRestore();
 });
 
-it("routes Codex side-chat answers to the btw process without auto-denying them", async () => {
+it("routes Codex side-chat answers and tool approvals to the side process", async () => {
   const app = useApp.getState;
   app().newChat("/tmp/helm-codex-side-question");
   app().setHarness("codex");
@@ -226,8 +226,8 @@ it("routes Codex side-chat answers to the btw process without auto-denying them"
     const thread = app().sideChats[mainId].threads.find((item) => item.id === threadId)!;
     expect(thread.chat.pending[0]?.question?.blocking).toBe(true);
   }, { timeout: 3000 });
-  const thread = app().sideChats[mainId].threads.find((item) => item.id === threadId)!;
-  const requestId = thread.chat.pending[0].requestId;
+  const sideChat = () => app().sideChats[mainId].threads.find((item) => item.id === threadId)!.chat;
+  const requestId = sideChat().pending[0].requestId;
   const answer = vi.spyOn(mock, "codexAnswer");
   const permission = vi.spyOn(mock, "acpRespondPermission");
   answer.mockClear();
@@ -235,15 +235,26 @@ it("routes Codex side-chat answers to the btw process without auto-denying them"
   await app().answerQuestion(mainId, requestId, { action: "accept", content: { "mock-q-scope": "基础聊天", "mock-q-note": "侧边" } }, threadId);
   expect(answer).toHaveBeenCalledWith(expect.stringMatching(/^btw:/), requestId, expect.any(Object), false);
   expect(answer.mock.calls[0][0]).toContain(threadId);
+  await vi.waitFor(() => expect(sideChat().status).toBe("idle"), { timeout: 3000 });
+
+  await app().sendSideChat("edit", mainId, threadId);
+  await vi.waitFor(() => expect(sideChat().pending[0]?.acpOptions).toBeDefined(), { timeout: 3000 });
+  const toolRequest = sideChat().pending[0];
   expect(permission).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(app().sideChats[mainId].threads.find((item) => item.id === threadId)?.chat.status).toBe("idle"), { timeout: 3000 });
+  expect(app().tabs[mainId].chat.pending).toEqual([]);
+  await app().respondAcp(toolRequest.requestId, "allow", mainId, threadId);
+  expect(permission).toHaveBeenCalledWith(`btw:${mainId}:${threadId}`, toolRequest.requestId, "allow");
+  await vi.waitFor(() => {
+    expect(sideChat().status).toBe("idle");
+    expect(sideChat().pending).toEqual([]);
+  }, { timeout: 3000 });
   useApp.getState().closeSideChatThread(threadId, mainId);
   await app().stopProcess(mainId);
   answer.mockRestore();
   permission.mockRestore();
 });
 
-it("adapts Claude multi-select responses and isolates side-chat permissions", async () => {
+it("adapts Claude multi-select responses and routes explicit side-chat tool decisions", async () => {
   const app = useApp.getState;
   app().newChat("/path/to/workspace");
   app().setHarness("claude");
@@ -256,15 +267,26 @@ it("adapts Claude multi-select responses and isolates side-chat permissions", as
   expect(answer).toHaveBeenCalledWith(tabId, "claude-q", {
     behavior: "allow", updatedInput: { ...input, answers: { "Features?": "A, Other" } },
   }, false);
+  answer.mockClear();
   const threadId = app().createSideChatThread(tabId)!;
   useApp.setState(state => ({ sideChats: { ...state.sideChats, [tabId]: { ...state.sideChats[tabId],
     threads: state.sideChats[tabId].threads.map(thread => thread.id === threadId ? { ...thread, live: true } : thread) } } }));
   const sideId = `btw:${tabId}:${threadId}`;
-  sessionListener({ tabId: sideId, event: { kind: "permission_request", requestId: "side-tool", toolName: "Bash", toolUseId: "tool-b", input: {} } });
+  const allowInput = { command: "pwd" };
+  sessionListener({ tabId: sideId, event: { kind: "permission_request", requestId: "side-allow", toolName: "Bash", toolUseId: "tool-a", input: allowInput } });
+  sessionListener({ tabId: sideId, event: { kind: "permission_request", requestId: "side-deny", toolName: "Bash", toolUseId: "tool-b", input: {} } });
   sessionListener({ tabId: sideId, event: { kind: "permission_request", requestId: "side-q", toolName: "AskUserQuestion", toolUseId: "tool-q", input } });
+  const sidePending = () => app().sideChats[tabId].threads.find((item) => item.id === threadId)!.chat.pending;
+  await vi.waitFor(() => expect(sidePending().map((request) => request.requestId)).toEqual(["side-allow", "side-deny", "side-q"]));
+  expect(app().tabs[tabId].chat.pending).toEqual([]);
+  expect(answer).not.toHaveBeenCalled();
+  await app().respond("side-allow", { behavior: "allow", updatedInput: allowInput }, false, tabId, threadId);
+  await app().respond("side-deny", { behavior: "deny", message: "Denied by user" }, false, tabId, threadId);
   await app().answerQuestion(tabId, "side-q", { action: "cancel" }, threadId);
-  expect(answer).toHaveBeenCalledWith(sideId, "side-tool", expect.objectContaining({ behavior: "deny" }), false);
+  expect(answer).toHaveBeenCalledWith(sideId, "side-allow", { behavior: "allow", updatedInput: allowInput }, false);
+  expect(answer).toHaveBeenCalledWith(sideId, "side-deny", { behavior: "deny", message: "Denied by user" }, false);
   expect(answer).toHaveBeenCalledWith(sideId, "side-q", expect.objectContaining({ behavior: "deny" }), false);
+  expect(sidePending()).toEqual([]);
   useApp.getState().closeSideChatThread(threadId, tabId);
   await app().stopProcess(tabId);
   answer.mockRestore();
@@ -363,7 +385,7 @@ it.each(["pi", "opencode", "antigravity"] as const)("keeps %s model and effort l
   await app().stopProcess(main);
 });
 
-it("launches a Claude side chat with its own choices and keeps its tools disabled", async () => {
+it("launches a temporary Claude side chat with its own choices and access to configured tools", async () => {
   const app = useApp.getState;
   useApp.setState({ activeTabId: null, guard: await mock.guardStatus() });
   app().setHarness("claude");
@@ -377,12 +399,16 @@ it("launches a Claude side chat with its own choices and keeps its tools disable
   await app().sendSideChat("side", main, side);
   expect(start).toHaveBeenCalledWith(expect.objectContaining({
     tabId: "btw:" + main + ":" + side, model: "sonnet", effort: "high",
-    pinEffort: true, disableTools: true, allowQuestions: true, noSessionPersistence: true,
+    pinEffort: true, mode: "default", noSessionPersistence: true,
   }));
+  const launch = start.mock.lastCall?.[0];
+  expect(launch?.disableTools ?? false).toBe(false);
+  expect(launch?.strictMcpConfig ?? false).toBe(false);
   expect(app().tabs[main].model).toBe(model);
   app().setHarness("opencode");
   expect(app().tabs[main].harness).toBe("claude");
   app().closeSideChatThread(side, main);
+  start.mockRestore();
 });
 
 it("runs manual compaction separately from an unsent draft and its attachments", async () => {

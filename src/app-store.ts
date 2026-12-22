@@ -1026,7 +1026,6 @@ function flushEvents() {
   const completed: CompletedTask[] = [];
   const queuedToSend: { tabId: string; prompt: string; images?: UserImage[]; operation?: string | null }[] = [];
   const sideReady: { harness: HarnessId; tabId: string; id: string; orphan: boolean }[] = [];
-  const sideClaudePermissions: { tabId: string; requestId: string }[] = [];
   const staleTabsToRecycle: { tabId: string; harness: HarnessId }[] = [];
   const staleSidesToRecycle: { processId: string; harness: HarnessId }[] = [];
   const usageToRefresh = new Set<HarnessId>();
@@ -1106,11 +1105,6 @@ function flushEvents() {
         collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd, worktreeSpaces);
         if (event.kind === "acp_ready" && thread.acpWaitingPrompt) chat = { ...chat, status: "running" };
         const deniedToolIds = thread.deniedToolIds ?? [];
-        if (event.kind === "permission_request" && event.toolName !== "AskUserQuestion") {
-          chat = reduceChat(chat, { kind: "local_resolve", requestId: event.requestId }, now);
-          chat = reduceChat(chat, { kind: "local_denied", toolUseId: event.toolUseId }, now);
-          sideClaudePermissions.push({ tabId, requestId: event.requestId });
-        }
         if (event.kind === "acp_update" && event.update && typeof event.update === "object" &&
           "toolCallId" in event.update && typeof event.update.toolCallId === "string" &&
           deniedToolIds.includes(event.update.toolCallId)) {
@@ -1499,8 +1493,6 @@ function flushEvents() {
     if (item.orphan && !sideStopFailed.has(item.tabId)) void stopSideProcessAndWait(item.tabId)
       .then((stopped) => stopped ? deleteSideSession(item.harness, item.id) : undefined).catch(() => undefined);
   }
-  for (const item of sideClaudePermissions) void bridge.respondPermission(item.tabId, item.requestId,
-    { behavior: "deny", message: "侧边会话不允许使用工具。" }, false).catch(() => undefined);
   for (const item of staleTabsToRecycle) {
     void stopProcessForAuthRecycle(item.tabId, item.harness);
   }
@@ -5750,10 +5742,7 @@ export const useApp = create<AppState>((set, get) => {
               resumeSessionId: mainTab.chat.sessionId ?? null,
               forkSession: Boolean(mainTab.chat.sessionId),
               noSessionPersistence: true,
-              disableTools: true,
-              allowQuestions: true,
               disableSlashCommands: true,
-              strictMcpConfig: true,
               forwardSubagentText: false,
               promptSuggestions: false,
             });
