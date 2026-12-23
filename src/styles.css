@@ -1467,27 +1467,25 @@
     animation: caret 1s steps(1) infinite;
   }
 
-  /* Hide outer fallback only when .prose-chat ends with a matched inline caret target. */
+  /* Hide outer fallback only when .prose-chat ends with a matched inline caret target.
+     Keep selectors directly inside :has() (no :where() wrapper) to avoid a WebKit bug
+     that scans the entire document on every CharacterData mutation. */
   .streaming-caret:has(
-    :where(
-      .prose-chat > :is(p, h1, h2, h3, h4, h5, h6):last-child,
-      .prose-chat > div.group\/code:last-child > pre:last-child > code:last-child,
-      .prose-chat > pre:last-child > code:last-child,
-      .prose-chat > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child,
-      .prose-chat > blockquote:last-child > div.group\/code:last-child > pre:last-child > code:last-child,
-      .prose-chat > :is(ul, ol):last-child > li:last-child
-    )
+    .prose-chat > :is(p, h1, h2, h3, h4, h5, h6):last-child,
+    .prose-chat > div.group\/code:last-child > pre:last-child > code:last-child,
+    .prose-chat > pre:last-child > code:last-child,
+    .prose-chat > blockquote:last-child > :is(p, h1, h2, h3, h4, h5, h6):last-child,
+    .prose-chat > blockquote:last-child > div.group\/code:last-child > pre:last-child > code:last-child,
+    .prose-chat > :is(ul, ol):last-child > li:last-child
   )::after {
     display: none;
   }
 
   /* Restore outer fallback when a trailing list item ends with an uncovered block or deeper nesting. */
   .streaming-caret:has(
-    :where(
-      .prose-chat > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre):last-child,
-      .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre):last-child,
-      .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre, div.group\/code, ul, ol):last-child
-    )
+    .prose-chat > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre):last-child,
+    .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre):last-child,
+    .prose-chat > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(ul, ol):last-child > li:last-child > :is(div.md-table-wrap, hr, blockquote, pre, div.group\/code, ul, ol):last-child
   )::after {
     display: inline-block;
   }

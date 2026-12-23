@@ -1,15 +1,23 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { bridge, type MergeConflict, type MergeResolution, type RepoSummary } from "../bridge";
 import { useApp } from "../app-store";
 import { msg, useUiLanguage } from "../locale";
 import {
   choiceText,
+  computeContextFold,
   conflicts,
   editsFor,
+  findCommonContextEdges,
+  MERGE_CONTEXT_EXPAND_STEP,
   mergeError,
   mergeText,
   parseMerge,
+  spliceRawLines,
+  splitRawLines,
+  stripLineEnding,
+  type ContextExpand,
+  type ContextSliceRange,
   type Edit,
   type Part,
 } from "../git/merge";
@@ -22,6 +30,8 @@ import {
   IconArrowUp,
   IconCheck,
   IconChevronDown,
+  IconChevronsUpDown,
+  IconChevronUp,
   IconCopy,
   IconEdit,
   IconGitBranch,
@@ -389,14 +399,19 @@ function asLines(text: string) {
   return text ? text.replace(/\r?\n$/, "").split(/\r?\n/) : [];
 }
 
-const Code = memo(function Code({ path, text, start }: { path: string; text: string; start: number }) {
-  const lines = asLines(text);
-  const highlighted = highlightCodeLines(lines, { filePath: path });
+function hasTextSelection(): boolean {
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  return Boolean(sel && !sel.isCollapsed && sel.toString().length > 0);
+}
+
+const CodeLines = memo(function CodeLines({ path, text }: { path: string; text: string }) {
+  const lines = useMemo(() => asLines(text), [text]);
+  const highlighted = useMemo(() => highlightCodeLines(lines, { filePath: path }), [lines, path]);
   return (
-    <div className={highlightContainerClass({ filePath: path })}>
+    <>
       {lines.map((line, i) => (
         <div className="merge-line" key={i}>
-          <span className="merge-num">{start + i}</span>
+          <span className="merge-num" aria-hidden="true" />
           {highlighted?.[i] !== undefined ? (
             <span dangerouslySetInnerHTML={{ __html: highlighted[i] }} />
           ) : (
@@ -404,17 +419,30 @@ const Code = memo(function Code({ path, text, start }: { path: string; text: str
           )}
         </div>
       ))}
+    </>
+  );
+});
+
+const Code = memo(function Code({ path, text, start }: { path: string; text: string; start: number }) {
+  return (
+    <div
+      className={`${highlightContainerClass({ filePath: path })} merge-code-lines`}
+      style={{ counterReset: `merge-line ${start - 1}` }}
+    >
+      <CodeLines path={path} text={text} />
     </div>
   );
 });
 
-function Input({
+const Input = memo(function Input({
   text,
   update,
   start,
   path,
   index,
   placeholder,
+  autoEdit = false,
+  onDoneEditing,
 }: {
   text: string;
   update: (value: string) => void;
@@ -422,10 +450,16 @@ function Input({
   path: string;
   index: number;
   placeholder?: string;
+  autoEdit?: boolean;
+  onDoneEditing?: () => void;
 }) {
   useUiLanguage();
   const ref = useRef<HTMLTextAreaElement>(null);
-  const [editing, setEditing] = useState(false);
+  const [editing, setEditing] = useState(autoEdit);
+
+  useEffect(() => {
+    if (autoEdit) setEditing(true);
+  }, [autoEdit]);
 
   useEffect(() => {
     const el = ref.current;
@@ -435,10 +469,14 @@ function Input({
     }
   }, [text, editing]);
 
-  const lines = asLines(text);
-  const displayLines = lines.length > 0 ? lines : [""];
+  const finishEditing = () => {
+    setEditing(false);
+    onDoneEditing?.();
+  };
 
   if (editing) {
+    const lines = asLines(text);
+    const displayLines = lines.length > 0 ? lines : [""];
     return (
       <div className="merge-line">
         <span className="merge-num">{displayLines.map((_, i) => i + start).join("\n")}</span>
@@ -447,12 +485,12 @@ function Input({
           aria-label={msg("编辑合并结果 {index}", { index: index + 1 })}
           ref={ref}
           spellCheck={false}
-          onBlur={() => setEditing(false)}
+          onBlur={finishEditing}
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
-              setEditing(false);
+              finishEditing();
             }
           }}
           value={text}
@@ -468,7 +506,9 @@ function Input({
       role="button"
       tabIndex={0}
       title={msg("点击直接编辑合并结果")}
-      onClick={() => setEditing(true)}
+      onClick={() => {
+        if (!hasTextSelection()) setEditing(true);
+      }}
       onKeyDown={(e) => {
         if (e.key === "Enter") {
           e.preventDefault();
@@ -488,28 +528,455 @@ function Input({
       )}
     </div>
   );
+});
+
+const ContextSliceRows = memo(function ContextSliceRows({
+  lines,
+  highlighted,
+  start,
+  end,
+  editTitle,
+  onEditSlice,
+}: {
+  lines: readonly string[];
+  highlighted: readonly string[] | null;
+  start: number;
+  end: number;
+  editTitle: string;
+  onEditSlice: (start: number, end: number) => void;
+}) {
+  const rows = [];
+  for (let idx = start; idx < end; idx += 1) {
+    const html = highlighted?.[idx];
+    const line = lines[idx];
+    const content =
+      html !== undefined ? (
+        <span dangerouslySetInnerHTML={{ __html: html }} />
+      ) : (
+        <span>{line}</span>
+      );
+    rows.push(
+      <div className="merge-grid merge-context-row" key={idx}>
+        <div className="merge-line">
+          <span className="merge-num" aria-hidden="true" />
+          {content}
+        </div>
+        <div
+          className="merge-line merge-context-mid"
+          title={editTitle}
+          onClick={() => {
+            if (!hasTextSelection()) onEditSlice(start, end);
+          }}
+        >
+          <span className="merge-num" aria-hidden="true" />
+          {content}
+        </div>
+        <div className="merge-line">
+          <span className="merge-num" aria-hidden="true" />
+          {content}
+        </div>
+      </div>,
+    );
+  }
+  return <>{rows}</>;
+});
+
+function ContextFoldBar({
+  hiddenCount,
+  direction,
+  onExpandStep,
+  onExpandAll,
+}: {
+  hiddenCount: number;
+  direction: "up" | "down" | "both";
+  onExpandStep: () => void;
+  onExpandAll: () => void;
+}) {
+  useUiLanguage();
+  const canStep = hiddenCount > MERGE_CONTEXT_EXPAND_STEP;
+  const icon =
+    direction === "up" ? (
+      <IconChevronUp size={13} />
+    ) : direction === "down" ? (
+      <IconChevronDown size={13} />
+    ) : (
+      <IconChevronsUpDown size={13} />
+    );
+  const label = canStep
+    ? direction === "up"
+      ? msg("还有 {count} 行未改动代码，向上展开", { count: hiddenCount })
+      : msg("还有 {count} 行未改动代码，继续展开", { count: hiddenCount })
+    : msg("展开 {count} 行未改动代码", { count: hiddenCount });
+
+  return (
+    <div className="merge-fold-bar">
+      <button
+        type="button"
+        className="merge-fold-btn"
+        onClick={canStep ? onExpandStep : onExpandAll}
+      >
+        <span className="merge-fold-icon" aria-hidden="true">
+          {icon}
+        </span>
+        <span>{label}</span>
+      </button>
+      {canStep && (
+        <button type="button" className="merge-fold-all" onClick={onExpandAll}>
+          {msg("展开全部")}
+        </button>
+      )}
+    </div>
+  );
 }
 
-function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivElement | null }) {
+const ContextPart = memo(function ContextPart({
+  index,
+  path,
+  oursText,
+  currentText,
+  eol,
+  oursStart,
+  resultStart,
+  theirsStart,
+  hasPrevConflict,
+  hasNextConflict,
+  expand,
+  onExpand,
+  onManual,
+}: {
+  index: number;
+  path: string;
+  oursText: string;
+  currentText: string;
+  eol: string;
+  oursStart: number;
+  resultStart: number;
+  theirsStart: number;
+  hasPrevConflict: boolean;
+  hasNextConflict: boolean;
+  expand?: ContextExpand;
+  onExpand: (index: number, patch: Partial<ContextExpand>) => void;
+  onManual: (index: number, text: string) => void;
+}) {
   useUiLanguage();
-  const { file, repo, path, cwd, close, open, refresh, busy, setBusy, headerSlot } = props;
-  const key = draftKey(repo.absPath, path);
-  const parts = useMemo(() => parseMerge(file), [file]);
-  const blocks = useMemo(() => parts.flatMap((p, i) => (p.conflict ? [i] : [])), [parts]);
-  const [saved, setSaved] = useState(() => drafts.get(key));
-  const stale = !!saved && saved.version !== file.version;
-  const edits = saved && !stale ? saved.edits : editsFor(parts);
-  const remaining = blocks.filter((i) => !edits[i].choice);
-  const [focus, setFocus] = useState(remaining[0] ?? blocks[0]);
-  const [error, setError] = useState("");
-  const past = useRef<Edit[][]>([]);
-  const future = useRef<Edit[][]>([]);
-  const area = useRef<HTMLDivElement>(null);
-  const next = conflicts(repo).find((f) => f.path !== path);
-  const eol = file.working?.includes("\r\n") ? "\r\n" : "\n";
-  const isMergeHead = Boolean(repo.mergeHead);
-  const special = file.binary || !file.hasOurs || !file.hasTheirs;
+  const [editingEdges, setEditingEdges] = useState<{
+    oursPrefix: number;
+    currentPrefix: number;
+    suffixLen: number;
+  } | null>(null);
 
+  const oursRaw = useMemo(() => splitRawLines(oursText), [oursText]);
+  const oursLines = useMemo(() => oursRaw.map(stripLineEnding), [oursRaw]);
+  const currentRaw = useMemo(
+    () => (currentText === oursText ? oursRaw : splitRawLines(currentText)),
+    [currentText, oursText, oursRaw],
+  );
+  // Highlight unchanged context once per part and share across all 3 columns.
+  const highlighted = useMemo(
+    () => highlightCodeLines(oursLines, { filePath: path }),
+    [oursLines, path],
+  );
+  const hlClass = useMemo(() => highlightContainerClass({ filePath: path }), [path]);
+  const editTitle = msg("点击直接编辑合并结果");
+
+  const startEditingDirectSlice = useCallback(
+    (start: number, end: number) => {
+      setEditingEdges({
+        oursPrefix: start,
+        currentPrefix: start,
+        suffixLen: oursRaw.length - end,
+      });
+    },
+    [oursRaw.length],
+  );
+
+  const startEditingSuffixSlice = useCallback(
+    (start: number, end: number) => {
+      const delta = currentRaw.length - oursRaw.length;
+      setEditingEdges({
+        oursPrefix: start,
+        currentPrefix: start + delta,
+        suffixLen: oursRaw.length - end,
+      });
+    },
+    [currentRaw.length, oursRaw.length],
+  );
+
+  const renderAlignedSlice = (
+    slice: ContextSliceRange,
+    oStart: number,
+    rStart: number,
+    tStart: number,
+    onEditSlice: (start: number, end: number) => void,
+    sliceKey: string,
+  ) => (
+    <div
+      key={sliceKey}
+      className={`${hlClass} merge-context-slice`}
+      style={{
+        counterReset: `merge-ours ${oStart + slice.start - 1} merge-mid ${rStart + slice.start - 1} merge-theirs ${tStart + slice.start - 1}`,
+      }}
+    >
+      <ContextSliceRows
+        lines={oursLines}
+        highlighted={highlighted}
+        start={slice.start}
+        end={slice.end}
+        editTitle={editTitle}
+        onEditSlice={onEditSlice}
+      />
+    </div>
+  );
+
+  // Active inline slice edit OR manually modified context: keep untouched prefix/suffix folded & aligned.
+  if (editingEdges || currentText !== oursText) {
+    const common = editingEdges ? null : findCommonContextEdges(oursRaw, currentRaw);
+    const oursPrefix = Math.min(
+      editingEdges ? editingEdges.oursPrefix : common!.prefixLen,
+      oursRaw.length,
+    );
+    const currentPrefix = Math.min(
+      editingEdges ? editingEdges.currentPrefix : common!.prefixLen,
+      currentRaw.length,
+    );
+    const suffixLen = Math.min(
+      editingEdges ? editingEdges.suffixLen : common!.suffixLen,
+      oursRaw.length - oursPrefix,
+      currentRaw.length - currentPrefix,
+    );
+    const prefixAlignedLen = Math.min(oursPrefix, currentPrefix);
+    const prefixIsAligned = oursPrefix === currentPrefix;
+    const prefixFold = prefixIsAligned
+      ? computeContextFold(prefixAlignedLen, hasPrevConflict, true, expand)
+      : null;
+    const suffixFold = computeContextFold(suffixLen, true, hasNextConflict, expand);
+    const oursMid = oursRaw.slice(oursPrefix, oursRaw.length - suffixLen).join("");
+    const currentMid = currentRaw.slice(currentPrefix, currentRaw.length - suffixLen).join("");
+    const suffixOursBase = oursRaw.length - suffixLen;
+    const suffixResultBase = currentRaw.length - suffixLen;
+
+    const updateMid = (nextSliceText: string) => {
+      onManual(
+        index,
+        spliceRawLines(
+          currentRaw,
+          currentPrefix,
+          currentRaw.length - suffixLen,
+          nextSliceText,
+          eol,
+        ),
+      );
+    };
+
+    return (
+      <div className="merge-context-part">
+        {prefixFold ? (
+          <>
+            {prefixFold.top &&
+              renderAlignedSlice(
+                prefixFold.top,
+                oursStart,
+                resultStart,
+                theirsStart,
+                startEditingDirectSlice,
+                "pre-top",
+              )}
+            {prefixFold.hiddenCount > 0 && (
+              <ContextFoldBar
+                hiddenCount={prefixFold.hiddenCount}
+                direction={hasPrevConflict ? "both" : "up"}
+                onExpandStep={() =>
+                  onExpand(
+                    index,
+                    hasPrevConflict
+                      ? {
+                          top: (expand?.top ?? 0) + MERGE_CONTEXT_EXPAND_STEP / 2,
+                          bottom: (expand?.bottom ?? 0) + MERGE_CONTEXT_EXPAND_STEP / 2,
+                        }
+                      : { bottom: (expand?.bottom ?? 0) + MERGE_CONTEXT_EXPAND_STEP },
+                  )
+                }
+                onExpandAll={() => onExpand(index, { all: true })}
+              />
+            )}
+            {prefixFold.bottom &&
+              renderAlignedSlice(
+                prefixFold.bottom,
+                oursStart,
+                resultStart,
+                theirsStart,
+                startEditingDirectSlice,
+                "pre-bot",
+              )}
+          </>
+        ) : (
+          (oursPrefix > 0 || currentPrefix > 0) && (
+            <div className="merge-grid merge-context-edited">
+              <div>
+                <Code path={path} text={oursRaw.slice(0, oursPrefix).join("")} start={oursStart} />
+              </div>
+              <div>
+                <Code
+                  path={path}
+                  text={currentRaw.slice(0, currentPrefix).join("")}
+                  start={resultStart}
+                />
+              </div>
+              <div>
+                <Code
+                  path={path}
+                  text={oursRaw.slice(0, oursPrefix).join("")}
+                  start={theirsStart}
+                />
+              </div>
+            </div>
+          )
+        )}
+
+        <div className="merge-grid merge-context-edited">
+          <div>
+            <Code path={path} text={oursMid} start={oursStart + oursPrefix} />
+          </div>
+          <div>
+            <Input
+              text={currentMid}
+              update={updateMid}
+              index={index}
+              path={path}
+              start={resultStart + currentPrefix}
+              autoEdit={Boolean(editingEdges)}
+              onDoneEditing={() => setEditingEdges(null)}
+            />
+          </div>
+          <div>
+            <Code path={path} text={oursMid} start={theirsStart + oursPrefix} />
+          </div>
+        </div>
+
+        {suffixFold.top &&
+          renderAlignedSlice(
+            {
+              start: suffixOursBase + suffixFold.top.start,
+              end: suffixOursBase + suffixFold.top.end,
+            },
+            oursStart,
+            resultStart + (suffixResultBase - suffixOursBase),
+            theirsStart,
+            startEditingSuffixSlice,
+            "suf-top",
+          )}
+        {suffixFold.hiddenCount > 0 && (
+          <ContextFoldBar
+            hiddenCount={suffixFold.hiddenCount}
+            direction={hasNextConflict ? "both" : "down"}
+            onExpandStep={() =>
+              onExpand(
+                index,
+                hasNextConflict
+                  ? {
+                      top: (expand?.top ?? 0) + MERGE_CONTEXT_EXPAND_STEP / 2,
+                      bottom: (expand?.bottom ?? 0) + MERGE_CONTEXT_EXPAND_STEP / 2,
+                    }
+                  : { top: (expand?.top ?? 0) + MERGE_CONTEXT_EXPAND_STEP },
+              )
+            }
+            onExpandAll={() => onExpand(index, { all: true })}
+          />
+        )}
+        {suffixFold.bottom &&
+          renderAlignedSlice(
+            {
+              start: suffixOursBase + suffixFold.bottom.start,
+              end: suffixOursBase + suffixFold.bottom.end,
+            },
+            oursStart,
+            resultStart + (suffixResultBase - suffixOursBase),
+            theirsStart,
+            startEditingSuffixSlice,
+            "suf-bot",
+          )}
+      </div>
+    );
+  }
+
+  // Standard unmodified context: row-aligned 3-column grid with long unchanged spans folded.
+  const fold = computeContextFold(oursRaw.length, hasPrevConflict, hasNextConflict, expand);
+  const foldDirection = !hasPrevConflict ? "up" : !hasNextConflict ? "down" : "both";
+  const expandStep = () => {
+    if (foldDirection === "up") {
+      onExpand(index, { bottom: (expand?.bottom ?? 0) + MERGE_CONTEXT_EXPAND_STEP });
+    } else if (foldDirection === "down") {
+      onExpand(index, { top: (expand?.top ?? 0) + MERGE_CONTEXT_EXPAND_STEP });
+    } else {
+      onExpand(index, {
+        top: (expand?.top ?? 0) + MERGE_CONTEXT_EXPAND_STEP / 2,
+        bottom: (expand?.bottom ?? 0) + MERGE_CONTEXT_EXPAND_STEP / 2,
+      });
+    }
+  };
+
+  return (
+    <div className="merge-context-part">
+      {fold.top &&
+        renderAlignedSlice(
+          fold.top,
+          oursStart,
+          resultStart,
+          theirsStart,
+          startEditingDirectSlice,
+          "top",
+        )}
+      {fold.hiddenCount > 0 && (
+        <ContextFoldBar
+          hiddenCount={fold.hiddenCount}
+          direction={foldDirection}
+          onExpandStep={expandStep}
+          onExpandAll={() => onExpand(index, { all: true })}
+        />
+      )}
+      {fold.bottom &&
+        renderAlignedSlice(
+          fold.bottom,
+          oursStart,
+          resultStart,
+          theirsStart,
+          startEditingDirectSlice,
+          "bottom",
+        )}
+    </div>
+  );
+});
+
+const ConflictPart = memo(function ConflictPart({
+  index,
+  hunkNum,
+  part,
+  current,
+  focused,
+  path,
+  isMergeHead,
+  oursStart,
+  resultStart,
+  theirsStart,
+  onFocus,
+  onEdit,
+  onManual,
+}: {
+  index: number;
+  hunkNum: number;
+  part: Part;
+  current: Edit;
+  focused: boolean;
+  path: string;
+  isMergeHead: boolean;
+  oursStart: number;
+  resultStart: number;
+  theirsStart: number;
+  onFocus: (index: number) => void;
+  onEdit: (index: number, value: Edit) => void;
+  onManual: (index: number, text: string) => void;
+}) {
+  useUiLanguage();
   const choiceLabel = (choice: NonNullable<Edit["choice"]>) => {
     switch (choice) {
       case "ours":
@@ -523,60 +990,303 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
     }
   };
 
-  function jump(i: number) {
+  const action = (choice: "ours" | "theirs" | "both") =>
+    onEdit(index, { choice, text: choiceText(part, choice) });
+  const updateManual = useCallback((text: string) => onManual(index, text), [index, onManual]);
+  const pickedOurs = current.choice === "ours" || current.choice === "both";
+  const pickedTheirs = current.choice === "theirs" || current.choice === "both";
+  const cls =
+    "merge-grid merge-conflict-part" +
+    (current.choice ? " chosen" : "") +
+    (focused ? " focused" : "");
+
+  return (
+    <div className={cls} data-block={index} onClick={() => onFocus(index)}>
+      {/* Ours (Left) */}
+      <div className="merge-hunk-cell" data-picked={pickedOurs || undefined}>
+        <div className="merge-hunk-bar">
+          <span className="merge-hunk-index">#{hunkNum}</span>
+          <span className="flex-1" />
+          {pickedOurs ? (
+            <button
+              type="button"
+              className="merge-side-action ours"
+              title={isMergeHead ? msg("仅采用本地版本") : msg("仅采用当前版本")}
+              onClick={(e) => {
+                e.stopPropagation();
+                action("ours");
+              }}
+            >
+              <span className="merge-side-picked ours">
+                <IconCheck size={11} />
+                {msg("已采用")}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="merge-side-action ours"
+              onClick={(e) => {
+                e.stopPropagation();
+                action("ours");
+              }}
+            >
+              {isMergeHead ? msg("采用本地") : msg("采用当前")}
+              <IconArrowRight size={13} />
+            </button>
+          )}
+        </div>
+        <div className="merge-hunk-code">
+          {part.ours ? (
+            <Code path={path} text={part.ours} start={oursStart} />
+          ) : (
+            <div className="merge-empty-side">{msg("（此侧已删除）")}</div>
+          )}
+        </div>
+      </div>
+
+      {/* Result (Center) */}
+      <div className="merge-hunk-cell">
+        <div className="merge-hunk-bar">
+          <span className={`merge-hunk-status ${current.choice ? "resolved" : "pending"}`}>
+            {current.choice ? (
+              <IconCheck size={12} className="shrink-0" />
+            ) : (
+              <span className="merge-dot warn" aria-hidden="true" />
+            )}
+            <span className="truncate">
+              {current.choice ? choiceLabel(current.choice) : msg("待解决")}
+            </span>
+          </span>
+
+          <span className="flex-1" />
+
+          {!current.choice && !!part.initial && (
+            <button
+              type="button"
+              className="merge-hunk-ghost"
+              onClick={(e) => {
+                e.stopPropagation();
+                onManual(index, current.text);
+              }}
+            >
+              {msg("保留工作区")}
+            </button>
+          )}
+
+          {current.choice ? (
+            <button
+              type="button"
+              className="merge-hunk-ghost"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEdit(index, { text: part.initial });
+              }}
+            >
+              {msg("重选")}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="merge-hunk-ghost"
+              onClick={(e) => {
+                e.stopPropagation();
+                action("both");
+              }}
+            >
+              {msg("保留双方")}
+            </button>
+          )}
+        </div>
+
+        <div className="merge-hunk-code">
+          <Input
+            text={current.text}
+            update={updateManual}
+            index={index}
+            path={path}
+            start={resultStart}
+            placeholder={!current.choice ? msg("选择左侧或右侧方案，或点击此处直接编辑…") : undefined}
+          />
+        </div>
+      </div>
+
+      {/* Theirs (Right) */}
+      <div className="merge-hunk-cell" data-picked={pickedTheirs || undefined}>
+        <div className="merge-hunk-bar">
+          {pickedTheirs ? (
+            <button
+              type="button"
+              className="merge-side-action theirs"
+              title={isMergeHead ? msg("仅采用远端版本") : msg("仅采用传入版本")}
+              onClick={(e) => {
+                e.stopPropagation();
+                action("theirs");
+              }}
+            >
+              <span className="merge-side-picked theirs">
+                <IconCheck size={11} />
+                {msg("已采用")}
+              </span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="merge-side-action theirs"
+              onClick={(e) => {
+                e.stopPropagation();
+                action("theirs");
+              }}
+            >
+              <IconArrowLeft size={13} />
+              {isMergeHead ? msg("采用远端") : msg("采用传入")}
+            </button>
+          )}
+        </div>
+        <div className="merge-hunk-code">
+          {part.theirs ? (
+            <Code path={path} text={part.theirs} start={theirsStart} />
+          ) : (
+            <div className="merge-empty-side">{msg("（此侧已删除）")}</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+});
+
+function countLines(text: string): number {
+  if (!text) return 0;
+  let count = 1;
+  const end = text.endsWith("\n") ? text.length - 1 : text.length;
+  for (let i = 0; i < end; i += 1) {
+    if (text.charCodeAt(i) === 10) count += 1;
+  }
+  return count;
+}
+
+function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivElement | null }) {
+  useUiLanguage();
+  const { file, repo, path, cwd, close, open, refresh, busy, setBusy, headerSlot } = props;
+  const key = draftKey(repo.absPath, path);
+  const parts = useMemo(() => parseMerge(file), [file]);
+  const blocks = useMemo(() => parts.flatMap((p, i) => (p.conflict ? [i] : [])), [parts]);
+  const hunkNumByPart = useMemo(() => {
+    const map = new Map<number, number>();
+    blocks.forEach((partIdx, idx) => map.set(partIdx, idx + 1));
+    return map;
+  }, [blocks]);
+  const [saved, setSaved] = useState(() => drafts.get(key));
+  const stale = !!saved && saved.version !== file.version;
+  const edits = useMemo(
+    () => (saved && !stale ? saved.edits : editsFor(parts)),
+    [saved, stale, parts],
+  );
+  const editsRef = useRef(edits);
+  editsRef.current = edits;
+  const remaining = blocks.filter((i) => !edits[i].choice);
+  const [focus, setFocus] = useState(remaining[0] ?? blocks[0]);
+  const [error, setError] = useState("");
+  const [expandedState, setExpandedState] = useState<{
+    version: string;
+    map: Record<number, ContextExpand>;
+  }>(() => ({ version: file.version, map: {} }));
+  const expandedMap = expandedState.version === file.version ? expandedState.map : {};
+  const past = useRef<Edit[][]>([]);
+  const future = useRef<Edit[][]>([]);
+  const area = useRef<HTMLDivElement>(null);
+  const next = conflicts(repo).find((f) => f.path !== path);
+  const eol = file.working?.includes("\r\n") ? "\r\n" : "\n";
+  const isMergeHead = Boolean(repo.mergeHead);
+  const special = file.binary || !file.hasOurs || !file.hasTheirs;
+
+  const jump = useCallback((i: number, behavior: ScrollBehavior = "smooth") => {
     setFocus(i);
     requestAnimationFrame(() =>
       area.current?.querySelector(`[data-block="${i}"]`)?.scrollIntoView({
         block: "center",
-        behavior: "smooth",
+        behavior,
       }),
     );
-  }
+  }, []);
 
-  const nav = (step: number) => {
-    if (!blocks.length) return;
-    const index = blocks.indexOf(focus) + step;
-    if (index >= 0 && index < blocks.length) jump(blocks[index]);
-    else {
-      const files = conflicts(repo);
-      const pos = files.findIndex((f) => f.path === path);
-      if (files.length > 1) open(files[(pos + step + files.length) % files.length].path);
-      else jump(step > 0 ? blocks[0] : blocks[blocks.length - 1]);
-    }
-  };
+  const nav = useCallback(
+    (step: number) => {
+      if (!blocks.length) return;
+      const index = blocks.indexOf(focus) + step;
+      if (index >= 0 && index < blocks.length) jump(blocks[index], "smooth");
+      else {
+        const files = conflicts(repo);
+        const pos = files.findIndex((f) => f.path === path);
+        if (files.length > 1) open(files[(pos + step + files.length) % files.length].path);
+        else jump(step > 0 ? blocks[0] : blocks[blocks.length - 1], "smooth");
+      }
+    },
+    [blocks, focus, jump, repo, path, open],
+  );
 
   useEffect(() => {
     past.current = [];
     future.current = [];
     if (remaining[0] !== undefined || blocks[0] !== undefined) {
-      jump(remaining[0] ?? blocks[0]);
+      jump(remaining[0] ?? blocks[0], "instant");
     }
   }, [file.version]);
 
-  function record(changes: Edit[]) {
-    const draft = { version: file.version, edits: changes };
-    drafts.set(key, draft);
-    setSaved(draft);
-    setError("");
-  }
+  const record = useCallback(
+    (changes: Edit[]) => {
+      const draft = { version: file.version, edits: changes };
+      drafts.set(key, draft);
+      setSaved(draft);
+      setError("");
+    },
+    [file.version, key],
+  );
 
-  function edit(i: number, value: Edit) {
-    past.current = [...past.current.slice(-49), edits];
-    future.current = [];
-    record(edits.map((e, j) => (j === i ? value : e)));
-    if (parts[i].conflict) setFocus(i);
-  }
+  const edit = useCallback(
+    (i: number, value: Edit) => {
+      const currentEdits = editsRef.current;
+      past.current = [...past.current.slice(-49), currentEdits];
+      future.current = [];
+      record(currentEdits.map((e, j) => (j === i ? value : e)));
+      if (parts[i]?.conflict) setFocus(i);
+    },
+    [parts, record],
+  );
 
-  function undo(redo = false) {
-    const prev = (redo ? future : past).current.pop();
-    if (!prev) return;
-    (redo ? past : future).current.push(edits);
-    record(prev);
-  }
+  const undo = useCallback(
+    (redo = false) => {
+      const prev = (redo ? future : past).current.pop();
+      if (!prev) return;
+      (redo ? past : future).current.push(editsRef.current);
+      record(prev);
+    },
+    [record],
+  );
 
-  function manual(i: number, text: string) {
-    edit(i, { text: text.replace(/\r?\n/g, eol), choice: "manual" });
-  }
+  const manual = useCallback(
+    (i: number, text: string) => {
+      edit(i, { text: text.replace(/\r?\n/g, eol), choice: "manual" });
+    },
+    [edit, eol],
+  );
+
+  const handleExpand = useCallback(
+    (partIndex: number, patch: Partial<ContextExpand>) => {
+      setExpandedState((prev) => {
+        const base = prev.version === file.version ? prev.map : {};
+        const prevEntry = base[partIndex] ?? { top: 0, bottom: 0 };
+        return {
+          version: file.version,
+          map: {
+            ...base,
+            [partIndex]: { ...prevEntry, ...patch },
+          },
+        };
+      });
+    },
+    [file.version],
+  );
 
   // Keyboard ergonomics: Cmd+Z / Cmd+Shift+Z for undo/redo, Alt+Up/Down to step conflicts
   useEffect(() => {
@@ -605,7 +1315,7 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  });
+  }, [special, stale, undo, nav]);
 
   async function save(result: MergeResolution) {
     if (busy || stale) return;
@@ -708,195 +1418,51 @@ function Document(props: Props & { file: MergeConflict; headerSlot: HTMLDivEleme
 
   const renderPart = (p: Part, i: number) => {
     const current = edits[i];
-    const addresses = nums.slice();
-    [p.ours, current.text, p.theirs].forEach((t, j) => {
-      nums[j] += asLines(t).length;
-    });
+    const oursStart = nums[0];
+    const resultStart = nums[1];
+    const theirsStart = nums[2];
+    nums[0] += countLines(p.ours);
+    nums[1] += countLines(current.text);
+    nums[2] += countLines(p.theirs);
 
     if (!p.conflict) {
       return (
-        <div key={i} className="merge-grid merge-context-part">
-          <div>
-            <Code path={path} text={p.ours} start={addresses[0]} />
-          </div>
-          <div>
-            <Input
-              text={current.text}
-              update={(text) => manual(i, text)}
-              index={i}
-              path={path}
-              start={addresses[1]}
-            />
-          </div>
-          <div>
-            <Code path={path} text={p.theirs} start={addresses[2]} />
-          </div>
-        </div>
+        <ContextPart
+          key={i}
+          index={i}
+          path={path}
+          oursText={p.ours}
+          currentText={current.text}
+          eol={eol}
+          oursStart={oursStart}
+          resultStart={resultStart}
+          theirsStart={theirsStart}
+          hasPrevConflict={i > 0}
+          hasNextConflict={i < parts.length - 1}
+          expand={expandedMap[i]}
+          onExpand={handleExpand}
+          onManual={manual}
+        />
       );
     }
 
-    const hunkNum = blocks.indexOf(i) + 1;
-    const action = (choice: "ours" | "theirs" | "both") =>
-      edit(i, { choice, text: choiceText(p, choice) });
-    const pickedOurs = current.choice === "ours" || current.choice === "both";
-    const pickedTheirs = current.choice === "theirs" || current.choice === "both";
-    const cls =
-      "merge-grid merge-conflict-part" +
-      (current.choice ? " chosen" : "") +
-      (focus === i ? " focused" : "");
-
     return (
-      <div key={i} className={cls} data-block={i} onClick={() => setFocus(i)}>
-        {/* Ours (Left) */}
-        <div className="merge-hunk-cell" data-picked={pickedOurs || undefined}>
-          <div className="merge-hunk-bar">
-            <span className="merge-hunk-index">#{hunkNum}</span>
-            <span className="flex-1" />
-            {pickedOurs ? (
-              <button
-                type="button"
-                className="merge-side-action ours"
-                title={isMergeHead ? msg("仅采用本地版本") : msg("仅采用当前版本")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  action("ours");
-                }}
-              >
-                <span className="merge-side-picked ours">
-                  <IconCheck size={11} />
-                  {msg("已采用")}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="merge-side-action ours"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  action("ours");
-                }}
-              >
-                {isMergeHead ? msg("采用本地") : msg("采用当前")}
-                <IconArrowRight size={13} />
-              </button>
-            )}
-          </div>
-          <div className="merge-hunk-code">
-            {p.ours ? (
-              <Code path={path} text={p.ours} start={addresses[0]} />
-            ) : (
-              <div className="merge-empty-side">{msg("（此侧已删除）")}</div>
-            )}
-          </div>
-        </div>
-
-        {/* Result (Center) */}
-        <div className="merge-hunk-cell">
-          <div className="merge-hunk-bar">
-            <span className={`merge-hunk-status ${current.choice ? "resolved" : "pending"}`}>
-              {current.choice ? (
-                <IconCheck size={12} className="shrink-0" />
-              ) : (
-                <span className="merge-dot warn" aria-hidden="true" />
-              )}
-              <span className="truncate">
-                {current.choice ? choiceLabel(current.choice) : msg("待解决")}
-              </span>
-            </span>
-
-            <span className="flex-1" />
-
-            {!current.choice && !!p.initial && (
-              <button
-                type="button"
-                className="merge-hunk-ghost"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  manual(i, current.text);
-                }}
-              >
-                {msg("保留工作区")}
-              </button>
-            )}
-
-            {current.choice ? (
-              <button
-                type="button"
-                className="merge-hunk-ghost"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  edit(i, { text: p.initial });
-                }}
-              >
-                {msg("重选")}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="merge-hunk-ghost"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  action("both");
-                }}
-              >
-                {msg("保留双方")}
-              </button>
-            )}
-          </div>
-
-          <div className="merge-hunk-code">
-            <Input
-              text={current.text}
-              update={(text) => manual(i, text)}
-              index={i}
-              path={path}
-              start={addresses[1]}
-              placeholder={!current.choice ? msg("选择左侧或右侧方案，或点击此处直接编辑…") : undefined}
-            />
-          </div>
-        </div>
-
-        {/* Theirs (Right) */}
-        <div className="merge-hunk-cell" data-picked={pickedTheirs || undefined}>
-          <div className="merge-hunk-bar">
-            {pickedTheirs ? (
-              <button
-                type="button"
-                className="merge-side-action theirs"
-                title={isMergeHead ? msg("仅采用远端版本") : msg("仅采用传入版本")}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  action("theirs");
-                }}
-              >
-                <span className="merge-side-picked theirs">
-                  <IconCheck size={11} />
-                  {msg("已采用")}
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="merge-side-action theirs"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  action("theirs");
-                }}
-              >
-                <IconArrowLeft size={13} />
-                {isMergeHead ? msg("采用远端") : msg("采用传入")}
-              </button>
-            )}
-          </div>
-          <div className="merge-hunk-code">
-            {p.theirs ? (
-              <Code path={path} text={p.theirs} start={addresses[2]} />
-            ) : (
-              <div className="merge-empty-side">{msg("（此侧已删除）")}</div>
-            )}
-          </div>
-        </div>
-      </div>
+      <ConflictPart
+        key={i}
+        index={i}
+        hunkNum={hunkNumByPart.get(i) ?? 1}
+        part={p}
+        current={current}
+        focused={focus === i}
+        path={path}
+        isMergeHead={isMergeHead}
+        oursStart={oursStart}
+        resultStart={resultStart}
+        theirsStart={theirsStart}
+        onFocus={setFocus}
+        onEdit={edit}
+        onManual={manual}
+      />
     );
   };
 

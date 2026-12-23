@@ -81,6 +81,9 @@ describe("Markdown & CodeBlock rendering safeguards", () => {
     expect(stylesCss).not.toContain(".streaming-caret:has(.prose-chat)::after");
     // Must never nest :has() inside :has() (invalid in CSS Selectors Level 4)
     expect(stylesCss).not.toMatch(/:has\([^)]*:has\(/);
+    // Must not wrap :has() arguments in :where(), which triggers a WebKit full-DOM
+    // scan on every CharacterData mutation across the entire document.
+    expect(stylesCss).not.toMatch(/:has\(\s*:where\(/);
 
     // Inline targets must cover h4-h6, code blocks, tight vs loose lists, and nested lists
     expect(stylesCss).toContain(":is(p, h1, h2, h3, h4, h5, h6):last-child::after");

@@ -922,8 +922,113 @@
   user-select: text;
 }
 
-.merge-context-part > div {
+.merge-context-part {
+  padding-block: 1px;
+}
+
+.merge-context-edited > div {
   padding: 1px 8px 1px 0;
+}
+
+.merge-context-row > .merge-line {
+  padding-right: 8px;
+}
+
+.merge-context-mid {
+  cursor: text;
+  transition: background-color 110ms ease;
+}
+
+.merge-context-mid:hover {
+  background: color-mix(in srgb, var(--hover) 90%, transparent);
+}
+
+.merge-fold-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 0 10px 0 8px;
+  border-block: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 75%, var(--canvas));
+  user-select: none;
+  transition: background-color 110ms ease;
+}
+
+.merge-fold-bar:hover {
+  background: color-mix(in srgb, var(--hover) 70%, var(--surface));
+}
+
+.merge-fold-btn {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 6px;
+  justify-content: flex-start;
+  gap: 7px;
+  font-size: calc(var(--ui-size) - 2px);
+  color: var(--muted);
+  background: transparent;
+  border-radius: 6px;
+}
+
+.merge-fold-btn:not(:disabled):hover {
+  color: var(--ink-strong);
+}
+
+.merge-ui button.merge-fold-btn:not(:disabled):active {
+  transform: none;
+}
+
+.merge-fold-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--subtle);
+  flex: none;
+  transition: color 110ms ease;
+}
+
+.merge-fold-btn:hover .merge-fold-icon {
+  color: var(--blue);
+}
+
+.merge-fold-all {
+  height: 22px;
+  padding: 0 7px;
+  font-size: calc(var(--ui-size) - 2px);
+  color: var(--muted);
+  background: transparent;
+  border-radius: 6px;
+  flex: none;
+}
+
+.merge-fold-all:not(:disabled):hover {
+  background: var(--hover);
+  color: var(--ink-strong);
+}
+
+.merge-code-lines > .merge-line > .merge-num::before {
+  counter-increment: merge-line;
+  content: counter(merge-line);
+}
+
+.merge-context-slice > .merge-context-row > .merge-line:nth-child(1) > .merge-num::before {
+  counter-increment: merge-ours;
+  content: counter(merge-ours);
+}
+
+.merge-context-slice > .merge-context-row > .merge-line:nth-child(2) > .merge-num::before {
+  counter-increment: merge-mid;
+  content: counter(merge-mid);
+}
+
+.merge-context-slice > .merge-context-row > .merge-line:nth-child(3) > .merge-num::before {
+  counter-increment: merge-theirs;
+  content: counter(merge-theirs);
 }
 
 /* Conflict hunk container */
@@ -1151,8 +1256,8 @@
 
 .merge-num {
   flex: none;
-  width: 3.35em;
-  padding-right: 11px;
+  width: 3.9em;
+  padding: 0 11px 0 6px;
   text-align: right;
   color: var(--subtle);
   font-variant-numeric: tabular-nums;
@@ -1211,7 +1316,7 @@
 }
 
 .merge-keep-initial {
-  margin: 6px 10px 0 3.35em;
+  margin: 6px 10px 0 3.9em;
 }
 
 /* ---------- Special States (Binary / One-side Deleted / Stale / Loading) ---------- */

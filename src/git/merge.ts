@@ -86,3 +86,154 @@ export function mergeText(parts: Part[], edits: Edit[], eol: string) {
     return edit.text + eol;
   }).join("");
 }
+
+export const MERGE_CONTEXT_EDGE = 6;
+export const MERGE_CONTEXT_MIN_FOLD = 5;
+export const MERGE_CONTEXT_EXPAND_STEP = 40;
+
+export interface ContextExpand {
+  top: number;
+  bottom: number;
+  all?: boolean;
+}
+
+export interface ContextSliceRange {
+  start: number;
+  end: number;
+}
+
+export interface ContextFoldLayout {
+  top: ContextSliceRange | null;
+  hiddenCount: number;
+  hiddenStart: number;
+  hiddenEnd: number;
+  bottom: ContextSliceRange | null;
+}
+
+/** Losslessly split text into lines while preserving each line's original line ending. */
+export function splitRawLines(text: string): string[] {
+  return text ? (text.match(/[^\n]*\n|[^\n]+$/g) ?? []) : [];
+}
+
+/** Strip trailing CR/LF from a raw line for display. */
+export function stripLineEnding(line: string): string {
+  return line.replace(/\r?\n$/, "");
+}
+
+/** Compute visible top/bottom context slices and collapsed gap for an unchanged region. */
+export function computeContextFold(
+  lineCount: number,
+  hasPrevConflict: boolean,
+  hasNextConflict: boolean,
+  expand?: ContextExpand,
+): ContextFoldLayout {
+  if (lineCount <= 0) {
+    return { top: null, hiddenCount: 0, hiddenStart: 0, hiddenEnd: 0, bottom: null };
+  }
+  if (expand?.all || (!hasPrevConflict && !hasNextConflict)) {
+    return {
+      top: { start: 0, end: lineCount },
+      hiddenCount: 0,
+      hiddenStart: 0,
+      hiddenEnd: 0,
+      bottom: null,
+    };
+  }
+  if (!hasPrevConflict && hasNextConflict) {
+    const bottomCount = Math.min(lineCount, MERGE_CONTEXT_EDGE + (expand?.bottom ?? 0));
+    const hidden = lineCount - bottomCount;
+    if (hidden < MERGE_CONTEXT_MIN_FOLD) {
+      return {
+        top: { start: 0, end: lineCount },
+        hiddenCount: 0,
+        hiddenStart: 0,
+        hiddenEnd: 0,
+        bottom: null,
+      };
+    }
+    return {
+      top: null,
+      hiddenCount: hidden,
+      hiddenStart: 0,
+      hiddenEnd: hidden,
+      bottom: bottomCount > 0 ? { start: hidden, end: lineCount } : null,
+    };
+  }
+  if (hasPrevConflict && !hasNextConflict) {
+    const topCount = Math.min(lineCount, MERGE_CONTEXT_EDGE + (expand?.top ?? 0));
+    const hidden = lineCount - topCount;
+    if (hidden < MERGE_CONTEXT_MIN_FOLD) {
+      return {
+        top: { start: 0, end: lineCount },
+        hiddenCount: 0,
+        hiddenStart: 0,
+        hiddenEnd: 0,
+        bottom: null,
+      };
+    }
+    return {
+      top: topCount > 0 ? { start: 0, end: topCount } : null,
+      hiddenCount: hidden,
+      hiddenStart: topCount,
+      hiddenEnd: lineCount,
+      bottom: null,
+    };
+  }
+  const topCount = MERGE_CONTEXT_EDGE + (expand?.top ?? 0);
+  const bottomCount = MERGE_CONTEXT_EDGE + (expand?.bottom ?? 0);
+  const hidden = lineCount - topCount - bottomCount;
+  if (hidden < MERGE_CONTEXT_MIN_FOLD) {
+    return {
+      top: { start: 0, end: lineCount },
+      hiddenCount: 0,
+      hiddenStart: 0,
+      hiddenEnd: 0,
+      bottom: null,
+    };
+  }
+  return {
+    top: { start: 0, end: topCount },
+    hiddenCount: hidden,
+    hiddenStart: topCount,
+    hiddenEnd: lineCount - bottomCount,
+    bottom: { start: lineCount - bottomCount, end: lineCount },
+  };
+}
+
+/** Replace line range [start, end) inside rawLines while preserving untouched line endings. */
+export function spliceRawLines(
+  rawLines: readonly string[],
+  start: number,
+  end: number,
+  replacement: string,
+  eol: string,
+): string {
+  const prefix = rawLines.slice(0, start).join("");
+  const suffix = rawLines.slice(end).join("");
+  let middle = replacement.replace(/\r?\n/g, eol);
+  if (suffix && middle && !middle.endsWith("\n")) {
+    middle += eol;
+  }
+  return prefix + middle + suffix;
+}
+
+/** Find unchanged leading and trailing line counts between original and manually edited context. */
+export function findCommonContextEdges(
+  oursRaw: readonly string[],
+  currentRaw: readonly string[],
+): { prefixLen: number; suffixLen: number } {
+  const minLen = Math.min(oursRaw.length, currentRaw.length);
+  let prefixLen = 0;
+  while (prefixLen < minLen && oursRaw[prefixLen] === currentRaw[prefixLen]) {
+    prefixLen += 1;
+  }
+  const remaining = minLen - prefixLen;
+  let suffixLen = 0;
+  while (
+    suffixLen < remaining &&
+    oursRaw[oursRaw.length - 1 - suffixLen] === currentRaw[currentRaw.length - 1 - suffixLen]
+  ) {
+    suffixLen += 1;
+  }
+  return { prefixLen, suffixLen };
+}
