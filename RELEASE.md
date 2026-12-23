@@ -37,6 +37,40 @@
 
 ## 每次发布流程
 
+Helm 支持 **本地快速发布** 与 **云端 GitHub Actions 发布** 两种路径：
+
+### 方式一：本地快速发布（推荐，复用本机 Cargo 缓存）
+
+使用 `scripts/release-local.sh` 在独立的 `git clone --no-local` 干净副本中完成与 CI 一致的校验、Universal 构建、签名、验签与 GitHub Release 发布，并复用独立的持久化 Cargo 编译缓存（默认 `${XDG_CACHE_HOME:-$HOME/Library/Caches}/helm-release-target`，可通过 `HELM_RELEASE_CACHE_DIR` 覆盖）。
+
+所需环境变量（仅从进程环境变量读取，切勿写入仓库）：
+
+- `TAURI_SIGNING_PUBLIC_KEY`（或 `TAURI_SIGNING_PUBLIC_KEY_FILE`）
+- `TAURI_SIGNING_PRIVATE_KEY`（或 `TAURI_SIGNING_PRIVATE_KEY_FILE`）
+- `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+- `GITHUB_TOKEN`（回退 `GH_TOKEN`，无需 `gh` CLI）
+
+示例：
+
+```sh
+TAURI_SIGNING_PUBLIC_KEY_FILE=/path/to/helm-updater.key.pub \
+TAURI_SIGNING_PRIVATE_KEY_FILE=/path/to/helm-updater.key \
+TAURI_SIGNING_PRIVATE_KEY_PASSWORD="..." \
+GITHUB_TOKEN="..." \
+bash scripts/release-local.sh --version v0.2.8 --bump-commit
+```
+
+常用选项：
+
+- `--bump-commit`：同步更新 `package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`（仅 `helm` 包）版本号，按仓库匿名身份提交并创建轻量标签。
+- `--dry-run`：仅本地构建、校验、签名与生成 `SHA256SUMS`，不推送且不创建 GitHub Release（若未提供私钥则跳过签名步骤）；可配合 `--out-dir /path/to/out` 导出产物。
+- `--skip-tests`：跳过前后端单测，仍强制执行 `check-release.sh`、`lipo`、`codesign` 与 `release_signature` 验签。
+- `--repo <owner/name>` / `--no-push`：手动指定目标仓库或跳过远端推送。
+
+本地发布完成并创建对应标签后，若触发了云端工作流，云端 `preflight` 作业会检测到该标签的 GitHub Release 已发布并自动跳过后续 macOS 构建，避免冲突和重复消耗构建分钟数。
+
+### 方式二：云端 GitHub Actions 发布
+
 1. 完成下方“发布前检查”，确保主分支干净且所有测试通过。
 2. 创建并推送稳定语义化版本标签 `vX.Y.Z`（例如 `v0.2.0`；若使用附注标签，请保持仓库匿名身份）：
 
@@ -45,7 +79,7 @@
    git push origin v0.2.0
    ```
 
-3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：工作流会执行 `scripts/check-release.sh`、前后端测试、构建 Universal `Helm.app` 与 `Helm.dmg`、校验二进制架构与签名、对 `Helm.app.tar.gz` 签名并验证签名版本、生成 `latest.json` 与 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
+3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：`preflight` 作业会先在 `ubuntu-latest` 上确认该标签尚未发布 Release，并快速执行配置校验、`scripts/check-release.sh`、`pnpm typecheck` 与 `pnpm test`；随后 macOS 构建作业（启用 Rust 缓存复用，支持跨 runner 池自动回退）执行 `cargo test`、构建 Universal `Helm.app` 与 `Helm.dmg`、校验二进制架构与签名、对 `Helm.app.tar.gz` 签名并验证签名版本、生成 `latest.json` 与 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
 
 ## 发布前检查
 

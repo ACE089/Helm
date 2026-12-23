@@ -37,7 +37,7 @@ runs:
       with:
         workspaces: "src-tauri -> target"
         shared-key: ${{ inputs.cache-key }}
-        save-if: "false"
+        save-if: "true"
     - name: Install dependencies
       shell: bash
       run: |
@@ -46,7 +46,6 @@ runs:
     - name: Test
       shell: bash
       run: |
-        pnpm test
         cargo test --locked --offline --manifest-path src-tauri/Cargo.toml
     - name: Package and verify the universal app
       shell: bash
