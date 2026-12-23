@@ -315,6 +315,16 @@ pub(crate) async fn run_git(
     args: &[&str],
     timeout: Duration,
 ) -> GitOutput {
+    run_git_impl(git_bin, cwd, &[], args, timeout).await
+}
+
+async fn run_git_impl(
+    git_bin: &Path,
+    cwd: &Path,
+    extra_env: &[(&str, &std::ffi::OsStr)],
+    args: &[&str],
+    timeout: Duration,
+) -> GitOutput {
     let mut cmd = Command::new(git_bin);
     cmd.args(args)
         .current_dir(cwd)
@@ -324,6 +334,9 @@ pub(crate) async fn run_git(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
 
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(output)) => GitOutput {
@@ -1977,6 +1990,316 @@ pub async fn perform_git_file_action(
     }
 }
 
+/// Parses `(orig_path, dest_path)` pairs for staged renames (`X == 'R'`) from
+/// `git status --porcelain=v2 -z`. Copies (`C`) are excluded so originals are never deleted.
+fn parse_staged_renames_from_porcelain_v2(output: &[u8]) -> Vec<(String, String)> {
+    let mut renames = Vec::new();
+    let tokens: Vec<&[u8]> = output.split(|&b| b == 0).collect();
+    let mut index = 0;
+
+    while index < tokens.len() {
+        let record_bytes = tokens[index];
+        index += 1;
+        if record_bytes.is_empty() {
+            continue;
+        }
+        let record = String::from_utf8_lossy(record_bytes);
+        if !record.starts_with("2 ") {
+            continue;
+        }
+        let fields: Vec<&str> = record.splitn(10, ' ').collect();
+        let xy = fields.get(1).copied().unwrap_or("..");
+        let dest_path = to_posix_path(fields.get(9).copied().unwrap_or(""))
+            .trim_start_matches("./")
+            .to_string();
+        let orig_path = tokens
+            .get(index)
+            .map(|b| to_posix_path(&String::from_utf8_lossy(b)))
+            .unwrap_or_default()
+            .trim_start_matches("./")
+            .to_string();
+        index += 1;
+
+        if xy.starts_with('R')
+            && !orig_path.is_empty()
+            && !dest_path.is_empty()
+            && orig_path != dest_path
+        {
+            renames.push((orig_path, dest_path));
+        }
+    }
+
+    renames
+}
+
+async fn read_staged_renames(
+    git_bin: &Path,
+    repo_abs_path: &Path,
+) -> Result<Vec<(String, String)>, GitError> {
+    let status_res = run_git(
+        git_bin,
+        repo_abs_path,
+        &["--no-optional-locks", "status", "--porcelain=v2", "-uno", "-z"],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if status_res.exit_code != 0 {
+        return Err(GitError::io(non_empty_error(
+            &status_res,
+            "读取暂存区重命名状态失败",
+        )));
+    }
+    Ok(parse_staged_renames_from_porcelain_v2(&status_res.stdout))
+}
+
+struct TempIndexGuard(PathBuf);
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{}.lock", self.0.display()));
+    }
+}
+
+fn new_temp_index_path() -> TempIndexGuard {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let path = std::env::temp_dir().join(format!(
+        "helm-git-index-{}-{nanos}-{seq}",
+        std::process::id()
+    ));
+    TempIndexGuard(path)
+}
+
+/// Refuses temporary-index partial commits during active merge, cherry-pick, revert,
+/// or when unmerged entries exist in the real index, matching `git commit --only`.
+async fn ensure_no_in_progress_operation(
+    git_bin: &Path,
+    repo_abs_path: &Path,
+) -> Result<(), String> {
+    for (git_ref, label) in [
+        ("MERGE_HEAD", "合并"),
+        ("CHERRY_PICK_HEAD", "拣选 (cherry-pick)"),
+        ("REVERT_HEAD", "回滚 (revert)"),
+    ] {
+        let res = run_git(
+            git_bin,
+            repo_abs_path,
+            &["rev-parse", "--verify", "--quiet", git_ref],
+            GIT_OP_TIMEOUT,
+        )
+        .await;
+        if res.exit_code == 0 {
+            return Err(format!(
+                "当前正在进行{label}，无法通过临时索引部分提交，请先完成或中止该操作"
+            ));
+        }
+    }
+
+    let unmerged_res = run_git(
+        git_bin,
+        repo_abs_path,
+        &["ls-files", "-u", "-z"],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if unmerged_res.exit_code != 0 {
+        return Err(non_empty_error(&unmerged_res, "检查未合并文件失败"));
+    }
+    if !unmerged_res.stdout.is_empty() {
+        return Err("存在未解决的合并冲突，请先解决冲突或完成当前合并".to_string());
+    }
+    Ok(())
+}
+
+/// Commits `selected` working-tree entries while removing `rename_orig_paths` from `HEAD`
+/// via a temporary `GIT_INDEX_FILE`. Used when a rename source path currently exists on disk
+/// (e.g. an unrelated untracked replacement, a staged replacement, or a case-only rename on
+/// case-insensitive filesystems) so the replacement is neither committed nor overwritten.
+async fn commit_with_temp_index(
+    git_bin: &Path,
+    repo_abs_path: &Path,
+    trimmed_message: &str,
+    selected: &[String],
+    rename_orig_paths: &[String],
+) -> Result<(GitOutput, Option<String>), String> {
+    ensure_no_in_progress_operation(git_bin, repo_abs_path).await?;
+    let tmp_index = new_temp_index_path();
+    let index_env = [("GIT_INDEX_FILE", tmp_index.0.as_os_str())];
+
+    let read_res = run_git_impl(
+        git_bin,
+        repo_abs_path,
+        &index_env,
+        &["read-tree", "HEAD"],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if read_res.exit_code != 0 {
+        return Err(non_empty_error(&read_res, "准备临时索引失败"));
+    }
+
+    let mut existing_selected = Vec::new();
+    let mut missing_selected = Vec::new();
+    for path in selected {
+        if std::fs::symlink_metadata(repo_abs_path.join(path)).is_ok() {
+            existing_selected.push(path.as_str());
+        } else {
+            missing_selected.push(path.as_str());
+        }
+    }
+
+    if !existing_selected.is_empty() {
+        // Respect .gitignore for genuinely untracked selections, while allowing
+        // paths already present in the real index (e.g. force-added rename destinations).
+        let mut ls_args = vec![
+            "-c",
+            "core.ignorecase=false",
+            "--literal-pathspecs",
+            "ls-files",
+            "--cached",
+            "-z",
+            "--",
+        ];
+        ls_args.extend(existing_selected.iter().copied());
+        let ls_res = run_git(git_bin, repo_abs_path, &ls_args, GIT_OP_TIMEOUT).await;
+        let tracked_in_real_index: HashSet<String> = if ls_res.exit_code == 0 {
+            ls_res
+                .stdout
+                .split(|&b| b == 0)
+                .filter(|b| !b.is_empty())
+                .map(|b| {
+                    to_posix_path(&String::from_utf8_lossy(b))
+                        .trim_start_matches("./")
+                        .to_string()
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+
+        let mut tracked_existing = Vec::new();
+        let mut untracked_existing = Vec::new();
+        for path in existing_selected {
+            if tracked_in_real_index.contains(path) {
+                tracked_existing.push(path);
+            } else {
+                untracked_existing.push(path);
+            }
+        }
+
+        if !tracked_existing.is_empty() {
+            let mut add_args = vec![
+                "-c",
+                "core.ignorecase=false",
+                "--literal-pathspecs",
+                "add",
+                "-f",
+                "-A",
+                "--",
+            ];
+            add_args.extend(tracked_existing);
+            let add_res =
+                run_git_impl(git_bin, repo_abs_path, &index_env, &add_args, GIT_OP_TIMEOUT).await;
+            if add_res.exit_code != 0 {
+                return Err(non_empty_error(&add_res, "暂存勾选文件失败"));
+            }
+        }
+
+        if !untracked_existing.is_empty() {
+            let mut add_args = vec![
+                "-c",
+                "core.ignorecase=false",
+                "--literal-pathspecs",
+                "add",
+                "-A",
+                "--",
+            ];
+            add_args.extend(untracked_existing);
+            let add_res =
+                run_git_impl(git_bin, repo_abs_path, &index_env, &add_args, GIT_OP_TIMEOUT).await;
+            if add_res.exit_code != 0 {
+                return Err(non_empty_error(&add_res, "暂存勾选文件失败"));
+            }
+        }
+    }
+
+    if !missing_selected.is_empty() {
+        let mut rm_args = vec![
+            "-c",
+            "core.ignorecase=false",
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+        ];
+        rm_args.extend(missing_selected);
+        let rm_res =
+            run_git_impl(git_bin, repo_abs_path, &index_env, &rm_args, GIT_OP_TIMEOUT).await;
+        if rm_res.exit_code != 0 {
+            return Err(non_empty_error(&rm_res, "更新勾选删除失败"));
+        }
+    }
+
+    if !rename_orig_paths.is_empty() {
+        let mut rm_args = vec![
+            "-c",
+            "core.ignorecase=false",
+            "--literal-pathspecs",
+            "rm",
+            "--cached",
+            "--ignore-unmatch",
+            "--",
+        ];
+        rm_args.extend(rename_orig_paths.iter().map(String::as_str));
+        let rm_res =
+            run_git_impl(git_bin, repo_abs_path, &index_env, &rm_args, GIT_OP_TIMEOUT).await;
+        if rm_res.exit_code != 0 {
+            return Err(non_empty_error(&rm_res, "移除重命名旧路径失败"));
+        }
+    }
+
+    let commit_res = run_git_impl(
+        git_bin,
+        repo_abs_path,
+        &index_env,
+        &["commit", "-m", trimmed_message],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if commit_res.exit_code != 0 {
+        return Ok((commit_res, None));
+    }
+
+    // Reconcile only the explicitly selected paths in the real index so unrelated staged
+    // files and any replacement file at a rename source path remain intact.
+    let mut reset_args = vec![
+        "-c",
+        "core.ignorecase=false",
+        "--literal-pathspecs",
+        "reset",
+        "-q",
+        "HEAD",
+        "--",
+    ];
+    reset_args.extend(selected.iter().map(String::as_str));
+    let reset_res = run_git(git_bin, repo_abs_path, &reset_args, GIT_OP_TIMEOUT).await;
+    let index_warning = if reset_res.exit_code != 0 {
+        Some(non_empty_error(&reset_res, "刷新暂存区失败"))
+    } else {
+        None
+    };
+    Ok((commit_res, index_warning))
+}
+
 pub async fn perform_git_commit(
     git_bin: &Path,
     cwd: &Path,
@@ -2014,16 +2337,16 @@ pub async fn perform_git_commit(
         });
     }
 
+    let mut index_warning: Option<String> = None;
     let commit_res = if let Some(raw_files) = files {
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
         for item in raw_files {
-            let trimmed = item.trim();
-            if trimmed.is_empty() {
+            if item.trim().is_empty() {
                 continue;
             }
-            resolve_file_inside_repo(&repo_abs_path, trimmed)?;
-            let normalized = to_posix_path(trimmed).trim_start_matches("./").to_string();
+            resolve_file_inside_repo(&repo_abs_path, &item)?;
+            let normalized = to_posix_path(&item).trim_start_matches("./").to_string();
             if seen.insert(normalized.clone()) {
                 selected.push(normalized);
             }
@@ -2036,63 +2359,78 @@ pub async fn perform_git_commit(
             });
         }
 
-        if has_head_commit(git_bin, &repo_abs_path).await {
-            let mut add_args = vec!["add", "-A", "--"];
-            add_args.extend(selected.iter().map(String::as_str));
-            let add_res = run_git(git_bin, &repo_abs_path, &add_args, GIT_OP_TIMEOUT).await;
-            if add_res.exit_code != 0 {
-                return Ok(GitCommitResult {
-                    ok: false,
-                    commit_hash: None,
-                    message: non_empty_error(&add_res, "暂存勾选文件失败"),
-                });
+        // Pair selected rename destinations with their staged source paths so committing
+        // only the destination row never leaves the old path behind in HEAD.
+        let staged_renames = read_staged_renames(git_bin, &repo_abs_path).await?;
+        let mut rename_orig_paths = Vec::new();
+        let mut rename_orig_seen = HashSet::new();
+        let mut has_present_orig = false;
+        for (orig_path, dest_path) in staged_renames {
+            if seen.contains(&dest_path)
+                && !seen.contains(&orig_path)
+                && rename_orig_seen.insert(orig_path.clone())
+            {
+                if std::fs::symlink_metadata(repo_abs_path.join(&orig_path)).is_ok() {
+                    has_present_orig = true;
+                }
+                rename_orig_paths.push(orig_path);
             }
+        }
 
-            let mut commit_args = vec!["commit", "-m", trimmed_message, "--"];
-            commit_args.extend(selected.iter().map(String::as_str));
-            run_git(git_bin, &repo_abs_path, &commit_args, GIT_OP_TIMEOUT).await
-        } else {
-            let staged_res = run_git(
+        if has_present_orig {
+            match commit_with_temp_index(
                 git_bin,
                 &repo_abs_path,
-                &["diff", "--cached", "--name-only", "-z"],
-                GIT_OP_TIMEOUT,
+                trimmed_message,
+                &selected,
+                &rename_orig_paths,
             )
-            .await;
-            if staged_res.exit_code == 0 {
-                let selected_set: HashSet<&str> = selected.iter().map(String::as_str).collect();
-                let extra: Vec<String> = staged_res
-                    .stdout
-                    .split(|&b| b == 0)
-                    .filter(|b| !b.is_empty())
-                    .map(|b| to_posix_path(&String::from_utf8_lossy(b)))
-                    .filter(|p| !selected_set.contains(p.as_str()))
-                    .collect();
-                if !extra.is_empty() {
-                    let mut rm_args = vec!["rm", "--cached", "--"];
-                    rm_args.extend(extra.iter().map(String::as_str));
-                    let _ = run_git(git_bin, &repo_abs_path, &rm_args, GIT_OP_TIMEOUT).await;
+            .await
+            {
+                Ok((res, warning)) => {
+                    index_warning = warning;
+                    res
+                }
+                Err(message) => {
+                    return Ok(GitCommitResult {
+                        ok: false,
+                        commit_hash: None,
+                        message,
+                    });
+                }
+            }
+        } else {
+            // Git needs to know new paths before a path-limited commit. Intent-to-add
+            // leaves existing staged content intact, including when a hook rejects the commit.
+            // Already staged deletions and absent rename sources have no working file to register.
+            let existing: Vec<_> = selected
+                .iter()
+                .map(String::as_str)
+                .filter(|path| std::fs::symlink_metadata(repo_abs_path.join(path)).is_ok())
+                .collect();
+            if !existing.is_empty() {
+                let mut add_args = vec![
+                    "--literal-pathspecs", "add", "--intent-to-add", "--ignore-removal", "--",
+                ];
+                add_args.extend(existing);
+                let add_res = run_git(git_bin, &repo_abs_path, &add_args, GIT_OP_TIMEOUT).await;
+                if add_res.exit_code != 0 {
+                    return Ok(GitCommitResult {
+                        ok: false,
+                        commit_hash: None,
+                        message: non_empty_error(&add_res, "暂存勾选文件失败"),
+                    });
                 }
             }
 
-            let mut add_args = vec!["add", "-A", "--"];
-            add_args.extend(selected.iter().map(String::as_str));
-            let add_res = run_git(git_bin, &repo_abs_path, &add_args, GIT_OP_TIMEOUT).await;
-            if add_res.exit_code != 0 {
-                return Ok(GitCommitResult {
-                    ok: false,
-                    commit_hash: None,
-                    message: non_empty_error(&add_res, "暂存勾选文件失败"),
-                });
-            }
-
-            run_git(
-                git_bin,
-                &repo_abs_path,
-                &["commit", "-m", trimmed_message],
-                GIT_OP_TIMEOUT,
-            )
-            .await
+            // --only works on an unborn branch too. Never unstage unrelated paths
+            // or fall back to committing the entire index.
+            let mut commit_args = vec![
+                "--literal-pathspecs", "commit", "--only", "-m", trimmed_message, "--",
+            ];
+            commit_args.extend(selected.iter().map(String::as_str));
+            commit_args.extend(rename_orig_paths.iter().map(String::as_str));
+            run_git(git_bin, &repo_abs_path, &commit_args, GIT_OP_TIMEOUT).await
         }
     } else {
         if stage_all_if_empty.unwrap_or(false) {
@@ -2150,11 +2488,15 @@ pub async fn perform_git_commit(
         None
     };
 
+    let base_message = match &commit_hash {
+        Some(hash) => format!("提交成功 ({hash})"),
+        None => "提交成功".to_string(),
+    };
     Ok(GitCommitResult {
         ok: true,
-        message: match &commit_hash {
-            Some(hash) => format!("提交成功 ({hash})"),
-            None => "提交成功".to_string(),
+        message: match index_warning {
+            Some(warning) => format!("{base_message}，但刷新暂存区失败: {warning}"),
+            None => base_message,
         },
         commit_hash,
     })
@@ -3012,7 +3354,7 @@ index 111..222 100644
         .await;
         assert!(traversal.is_err());
 
-        // Partial commit on unborn HEAD commits only pick.txt
+        // A staged but unchecked file must stay staged after the first commit.
         let res = perform_git_commit(
             &git_bin,
             &ws.path,
@@ -3025,18 +3367,681 @@ index 111..222 100644
         .await
         .unwrap();
         assert!(res.ok, "{}", res.message);
-
-        let committed = git_sync_cmd(&repo, &["show", "--name-only", "--pretty=format:", "HEAD"]);
-        let committed_lines: Vec<&str> = committed.lines().filter(|l| !l.is_empty()).collect();
-        assert_eq!(committed_lines, vec!["pick.txt"]);
+        let committed = git_sync_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]);
+        assert_eq!(committed, "pick.txt\n");
 
         let snap = read_workspace_git_snapshot(&git_bin, &ws.path, Some(1))
             .await
             .unwrap();
         let summary = &snap.repos[0];
-        assert!(summary.staged.is_empty());
-        let unstaged_paths: Vec<&str> = summary.unstaged.iter().map(|f| f.path.as_str()).collect();
-        assert_eq!(unstaged_paths, vec!["pre_staged_skip.txt", "untracked_skip.txt"]);
+        assert_eq!(summary.staged.len(), 1);
+        assert_eq!(summary.staged[0].path, "pre_staged_skip.txt");
+        assert_eq!(summary.unstaged.len(), 1);
+        assert_eq!(summary.unstaged[0].path, "untracked_skip.txt");
+    }
+
+    #[tokio::test]
+    async fn partial_commit_on_unborn_repo_preserves_unchecked_edits_across_shapes() {
+        let git_bin = resolve_git_bin(None);
+        for rel in [".", "services/app"] {
+            let ws = TempDir::new("initial-selection");
+            let repo = ws.path.join(rel);
+            init_repo(&repo);
+            if rel != "." {
+                init_repo(&ws.path.join("sibling"));
+            }
+            fs::write(repo.join("other.txt"), "staged\n").unwrap();
+            git_sync_cmd(&repo, &["add", "other.txt"]);
+            fs::write(repo.join("other.txt"), "later edit\n").unwrap();
+            fs::write(repo.join("pick.txt"), "selected\n").unwrap();
+
+            let result = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "initial selection",
+                Some(false),
+                Some(vec!["pick.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(result.ok, "{}", result.message);
+            let committed = git_sync_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]);
+            assert_eq!(committed, "pick.txt\n");
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other.txt"]), "staged\n");
+            let working = fs::read_to_string(repo.join("other.txt")).unwrap();
+            assert_eq!(working, "later edit\n");
+            let status = git_sync_cmd(&repo, &["status", "--porcelain"]);
+            assert_eq!(status, "AM other.txt\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_commit_treats_paths_literally_and_supports_staged_deletions() {
+        let ws = TempDir::new("literal-selection");
+        init_repo(&ws.path);
+        let git_bin = resolve_git_bin(None);
+        let selected = "file[1].txt";
+        fs::write(ws.path.join(selected), "selected\n").unwrap();
+        fs::write(ws.path.join("file1.txt"), "unchecked\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "file1.txt"]);
+
+        for action in ["add", "delete"] {
+            if action == "delete" {
+                git_sync_cmd(&ws.path, &["--literal-pathspecs", "rm", "--", selected]);
+            }
+            let result = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                ".",
+                action,
+                None,
+                Some(vec![selected.to_string()]),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(result.ok, "{}", result.message);
+            let changed = git_sync_cmd(&ws.path, &["show", "--name-only", "--format=", "HEAD"]);
+            assert_eq!(changed.trim(), selected);
+            let staged = git_sync_cmd(&ws.path, &["diff", "--cached", "--name-only"]);
+            assert_eq!(staged, "file1.txt\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_commit_on_unborn_repo_handles_selected_am_and_hook_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let git_bin = resolve_git_bin(None);
+        for rel in [".", "services/app"] {
+            let ws = TempDir::new("unborn-am-hook");
+            let repo = ws.path.join(rel);
+            init_repo(&repo);
+            if rel != "." {
+                init_repo(&ws.path.join("sibling"));
+            }
+            fs::write(repo.join("pick.txt"), "staged pick\n").unwrap();
+            fs::write(repo.join("other_a.txt"), "staged other\n").unwrap();
+            fs::write(repo.join("other_am.txt"), "staged other am\n").unwrap();
+            git_sync_cmd(&repo, &["add", "pick.txt", "other_a.txt", "other_am.txt"]);
+            fs::write(repo.join("pick.txt"), "worktree pick\n").unwrap();
+            fs::write(repo.join("other_am.txt"), "worktree other am\n").unwrap();
+
+            let hook = repo.join(".git/hooks/pre-commit");
+            fs::write(&hook, "#!/bin/sh\necho blocked-by-hook >&2\nexit 1\n").unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let failed = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "should fail",
+                Some(false),
+                Some(vec!["pick.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(!failed.ok);
+            assert!(failed.message.contains("blocked-by-hook"), "{}", failed.message);
+            assert_eq!(git_sync_cmd(&repo, &["show", ":pick.txt"]), "staged pick\n");
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other_a.txt"]), "staged other\n");
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other_am.txt"]), "staged other am\n");
+
+            fs::remove_file(&hook).unwrap();
+            let ok = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "commit selected am",
+                Some(false),
+                Some(vec!["pick.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(ok.ok, "{}", ok.message);
+            assert_eq!(git_sync_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]), "pick.txt\n");
+            assert_eq!(git_sync_cmd(&repo, &["show", "HEAD:pick.txt"]), "worktree pick\n");
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other_a.txt"]), "staged other\n");
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other_am.txt"]), "staged other am\n");
+            assert_eq!(
+                fs::read_to_string(repo.join("other_am.txt")).unwrap(),
+                "worktree other am\n"
+            );
+            assert_eq!(
+                git_sync_cmd(&repo, &["status", "--porcelain"]),
+                "A  other_a.txt\nAM other_am.txt\n"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_staged_renames_extracts_renames_and_ignores_copies() {
+        let raw = b"2 R. N... 100644 100644 100644 aaa bbb R100 dir/new [2].txt\0dir/old [1].txt\0\
+2 RM N... 100644 100644 100644 aaa bbb R085 b.txt\0a.txt\0\
+2 C. N... 100644 100644 100644 aaa bbb C100 copy.txt\0orig.txt\0\
+1 M. N... 100644 100644 100644 aaa bbb plain.txt\0";
+        let renames = parse_staged_renames_from_porcelain_v2(raw);
+        assert_eq!(
+            renames,
+            vec![
+                ("dir/old [1].txt".to_string(), "dir/new [2].txt".to_string()),
+                ("a.txt".to_string(), "b.txt".to_string()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_commit_completes_staged_renames_and_rm_across_shapes() {
+        let git_bin = resolve_git_bin(None);
+        for rel in [".", "services/app"] {
+            let ws = TempDir::new("rename-commit");
+            let repo = ws.path.join(rel);
+            init_repo(&repo);
+            if rel != "." {
+                let sibling = ws.path.join("sibling");
+                init_repo(&sibling);
+                fs::write(sibling.join("s.txt"), "sibling\n").unwrap();
+                git_sync_cmd(&sibling, &["add", "s.txt"]);
+                git_sync_cmd(&sibling, &["commit", "-m", "sibling init"]);
+                fs::write(sibling.join("s.txt"), "sibling dirty\n").unwrap();
+            }
+
+            fs::write(repo.join("old.txt"), "hello world\nline 2\nline 3\nline 4\n").unwrap();
+            fs::write(repo.join("keep_staged.txt"), "base\n").unwrap();
+            fs::write(repo.join("keep_unstaged.txt"), "base\n").unwrap();
+            git_sync_cmd(&repo, &["add", "."]);
+            git_sync_cmd(&repo, &["commit", "-m", "init"]);
+
+            // 1. Plain staged rename (`R `) with unrelated staged and unstaged changes.
+            git_sync_cmd(&repo, &["mv", "old.txt", "new.txt"]);
+            fs::write(repo.join("keep_staged.txt"), "staged edit\n").unwrap();
+            git_sync_cmd(&repo, &["add", "keep_staged.txt"]);
+            fs::write(repo.join("keep_unstaged.txt"), "unstaged edit\n").unwrap();
+
+            let res = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "rename old to new",
+                Some(false),
+                Some(vec!["new.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(res.ok, "{}", res.message);
+            assert_eq!(
+                git_sync_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]),
+                "keep_staged.txt\nkeep_unstaged.txt\nnew.txt\n"
+            );
+            assert_eq!(
+                git_sync_cmd(&repo, &["status", "--porcelain"]),
+                "M  keep_staged.txt\n M keep_unstaged.txt\n"
+            );
+
+            // 2. Staged rename + worktree edit (`RM`).
+            git_sync_cmd(&repo, &["mv", "new.txt", "final.txt"]);
+            fs::write(repo.join("final.txt"), "hello world\nline 2\nline 3\nline 4 edited\n").unwrap();
+
+            let rm_res = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "rename and edit",
+                Some(false),
+                Some(vec!["final.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(rm_res.ok, "{}", rm_res.message);
+            assert_eq!(
+                git_sync_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]),
+                "final.txt\nkeep_staged.txt\nkeep_unstaged.txt\n"
+            );
+            assert_eq!(
+                git_sync_cmd(&repo, &["show", "HEAD:final.txt"]),
+                "hello world\nline 2\nline 3\nline 4 edited\n"
+            );
+            assert_eq!(
+                git_sync_cmd(&repo, &["status", "--porcelain"]),
+                "M  keep_staged.txt\n M keep_unstaged.txt\n"
+            );
+
+            if rel != "." {
+                assert_eq!(
+                    git_sync_cmd(&ws.path.join("sibling"), &["status", "--porcelain"]),
+                    " M s.txt\n"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_commit_completes_rename_with_spaces_and_special_chars() {
+        let ws = TempDir::new("rename-special");
+        let repo = &ws.path;
+        init_repo(repo);
+        fs::create_dir_all(repo.join("dir")).unwrap();
+        let old = "dir/old [1].txt";
+        let new = "dir/new [2].txt";
+        fs::write(repo.join(old), "special content\n").unwrap();
+        fs::write(repo.join("dir/old 1.txt"), "decoy\n").unwrap();
+        git_sync_cmd(repo, &["add", "."]);
+        git_sync_cmd(repo, &["commit", "-m", "init"]);
+
+        git_sync_cmd(repo, &["--literal-pathspecs", "mv", "--", old, new]);
+        let res = perform_git_commit(
+            &git_bin_for_test(),
+            repo,
+            ".",
+            "rename special chars",
+            Some(false),
+            Some(vec![new.to_string()]),
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        assert!(res.ok, "{}", res.message);
+        assert_eq!(
+            git_sync_cmd(repo, &["ls-tree", "-r", "--name-only", "HEAD"]),
+            "dir/new [2].txt\ndir/old 1.txt\n"
+        );
+        assert_eq!(git_sync_cmd(repo, &["status", "--porcelain"]), "");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn partial_commit_rename_never_commits_replacement_file_at_old_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let git_bin = resolve_git_bin(None);
+        for rel in [".", "services/app"] {
+            let ws = TempDir::new("rename-replacement");
+            let repo = ws.path.join(rel);
+            init_repo(&repo);
+            if rel != "." {
+                init_repo(&ws.path.join("sibling"));
+            }
+
+            fs::write(repo.join("old.txt"), "original line 1\nline 2\nline 3\nline 4\n").unwrap();
+            fs::write(repo.join("other.txt"), "base\n").unwrap();
+            git_sync_cmd(&repo, &["add", "."]);
+            git_sync_cmd(&repo, &["commit", "-m", "init"]);
+
+            // Stage rename, edit renamed file (`RM`), create unrelated file at `old.txt`,
+            // and keep an unrelated staged edit on `other.txt`.
+            git_sync_cmd(&repo, &["mv", "old.txt", "new.txt"]);
+            fs::write(repo.join("new.txt"), "original line 1\nline 2\nline 3\nline 4 edited\n").unwrap();
+            fs::write(repo.join("old.txt"), "brand new unrelated content\n").unwrap();
+            fs::write(repo.join("other.txt"), "other staged\n").unwrap();
+            git_sync_cmd(&repo, &["add", "other.txt"]);
+
+            // Hook rejection must leave real index and working tree untouched.
+            let hook = repo.join(".git/hooks/pre-commit");
+            fs::write(&hook, "#!/bin/sh\necho nope >&2\nexit 1\n").unwrap();
+            fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+            let rejected = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "rejected rename",
+                Some(false),
+                Some(vec!["new.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(!rejected.ok);
+            assert!(rejected.message.contains("nope"), "{}", rejected.message);
+            assert_eq!(
+                git_sync_cmd(&repo, &["show", ":new.txt"]),
+                "original line 1\nline 2\nline 3\nline 4\n"
+            );
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other.txt"]), "other staged\n");
+            assert_eq!(
+                fs::read_to_string(repo.join("old.txt")).unwrap(),
+                "brand new unrelated content\n"
+            );
+
+            fs::remove_file(&hook).unwrap();
+            let res = perform_git_commit(
+                &git_bin,
+                &ws.path,
+                rel,
+                "rename without replacement",
+                Some(false),
+                Some(vec!["new.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(res.ok, "{}", res.message);
+            assert_eq!(
+                git_sync_cmd(&repo, &["ls-tree", "--name-only", "HEAD"]),
+                "new.txt\nother.txt\n"
+            );
+            assert_eq!(
+                git_sync_cmd(&repo, &["show", "HEAD:new.txt"]),
+                "original line 1\nline 2\nline 3\nline 4 edited\n"
+            );
+            assert_eq!(
+                fs::read_to_string(repo.join("old.txt")).unwrap(),
+                "brand new unrelated content\n"
+            );
+            assert_eq!(git_sync_cmd(&repo, &["show", ":other.txt"]), "other staged\n");
+            assert_eq!(
+                git_sync_cmd(&repo, &["status", "--porcelain"]),
+                "M  other.txt\n?? old.txt\n"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_commit_rename_preserves_dir_replacement_symlink_and_case_only_rename() {
+        let git_bin = resolve_git_bin(None);
+
+        // 1. Staged rename `old.txt -> new.txt` while an untracked directory `old.txt/` exists on disk.
+        let ws = TempDir::new("rename-dir-replacement");
+        init_repo(&ws.path);
+        fs::write(ws.path.join("old.txt"), "old-alpha\nold-beta\nold-gamma\nold-delta\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "."]);
+        git_sync_cmd(&ws.path, &["commit", "-m", "init"]);
+
+        git_sync_cmd(&ws.path, &["mv", "old.txt", "new.txt"]);
+        fs::create_dir_all(ws.path.join("old.txt")).unwrap();
+        fs::write(ws.path.join("old.txt/nested.txt"), "keep me\n").unwrap();
+        let res = perform_git_commit(
+            &git_bin,
+            &ws.path,
+            ".",
+            "rename with dir at old path",
+            Some(false),
+            Some(vec!["new.txt".to_string()]),
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        assert!(res.ok, "{}", res.message);
+        assert_eq!(
+            git_sync_cmd(&ws.path, &["ls-tree", "--name-only", "HEAD"]),
+            "new.txt\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.path.join("old.txt/nested.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(
+            git_sync_cmd(&ws.path, &["status", "--porcelain"]),
+            "?? old.txt/\n"
+        );
+
+        // 2. Staged rename `old.txt -> new.txt` while an untracked dangling symlink exists at `old.txt`.
+        #[cfg(unix)]
+        {
+            let sym_ws = TempDir::new("rename-symlink-replacement");
+            init_repo(&sym_ws.path);
+            fs::write(sym_ws.path.join("old.txt"), "sym-alpha\nsym-beta\n").unwrap();
+            git_sync_cmd(&sym_ws.path, &["add", "."]);
+            git_sync_cmd(&sym_ws.path, &["commit", "-m", "init"]);
+
+            git_sync_cmd(&sym_ws.path, &["mv", "old.txt", "new.txt"]);
+            std::os::unix::fs::symlink("/nonexistent-target", sym_ws.path.join("old.txt")).unwrap();
+            let sym_res = perform_git_commit(
+                &git_bin,
+                &sym_ws.path,
+                ".",
+                "rename with dangling symlink at old path",
+                Some(false),
+                Some(vec!["new.txt".to_string()]),
+                Some("main"),
+            )
+            .await
+            .unwrap();
+            assert!(sym_res.ok, "{}", sym_res.message);
+            assert_eq!(
+                git_sync_cmd(&sym_ws.path, &["ls-tree", "--name-only", "HEAD"]),
+                "new.txt\n"
+            );
+            assert!(std::fs::symlink_metadata(sym_ws.path.join("old.txt"))
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            assert_eq!(
+                git_sync_cmd(&sym_ws.path, &["status", "--porcelain"]),
+                "?? old.txt\n"
+            );
+        }
+
+        // 3. Case-only rename (`foo.txt -> Foo.txt`).
+        let case_ws = TempDir::new("rename-case-only");
+        init_repo(&case_ws.path);
+        fs::write(case_ws.path.join("foo.txt"), "case content\n").unwrap();
+        git_sync_cmd(&case_ws.path, &["add", "foo.txt"]);
+        git_sync_cmd(&case_ws.path, &["commit", "-m", "init"]);
+
+        git_sync_cmd(&case_ws.path, &["mv", "foo.txt", "Foo.txt"]);
+        let case_res = perform_git_commit(
+            &git_bin,
+            &case_ws.path,
+            ".",
+            "case rename",
+            Some(false),
+            Some(vec!["Foo.txt".to_string()]),
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        assert!(case_res.ok, "{}", case_res.message);
+        assert_eq!(
+            git_sync_cmd(&case_ws.path, &["ls-tree", "--name-only", "HEAD"]),
+            "Foo.txt\n"
+        );
+        assert_eq!(git_sync_cmd(&case_ws.path, &["status", "--porcelain"]), "");
+    }
+
+    fn git_bin_for_test() -> PathBuf {
+        resolve_git_bin(None)
+    }
+
+    #[tokio::test]
+    async fn temp_index_rename_commit_refuses_active_merge_cherry_pick_and_revert() {
+        let git_bin = resolve_git_bin(None);
+
+        // 1. Active merge with unresolved conflict + incoming file + staged rename + replacement.
+        let merge_ws = TempDir::new("temp-index-merge-guard");
+        let repo = &merge_ws.path;
+        init_repo(repo);
+        fs::write(repo.join("shared.txt"), "base\n").unwrap();
+        fs::write(repo.join("old.txt"), "old-alpha\nold-beta\nold-gamma\n").unwrap();
+        git_sync_cmd(repo, &["add", "."]);
+        git_sync_cmd(repo, &["commit", "-m", "base"]);
+
+        git_sync_cmd(repo, &["checkout", "-b", "feature"]);
+        fs::write(repo.join("shared.txt"), "feature\n").unwrap();
+        fs::write(repo.join("incoming.txt"), "from feature\n").unwrap();
+        git_sync_cmd(repo, &["add", "."]);
+        git_sync_cmd(repo, &["commit", "-m", "feature commit"]);
+
+        git_sync_cmd(repo, &["checkout", "main"]);
+        fs::write(repo.join("shared.txt"), "main\n").unwrap();
+        git_sync_cmd(repo, &["add", "shared.txt"]);
+        git_sync_cmd(repo, &["commit", "-m", "main commit"]);
+        let head_before = git_sync_cmd(repo, &["rev-parse", "HEAD"]);
+
+        let merge_out = std::process::Command::new(&git_bin)
+            .args(["merge", "--no-commit", "feature"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success(), "merge should stop on conflict");
+        let merge_head_before = fs::read_to_string(repo.join(".git/MERGE_HEAD")).unwrap();
+
+        git_sync_cmd(repo, &["mv", "old.txt", "new.txt"]);
+        fs::write(repo.join("old.txt"), "replacement\n").unwrap();
+
+        // Direct call to commit_with_temp_index must refuse even if called outside perform_git_commit.
+        let direct_err = match commit_with_temp_index(
+            &git_bin,
+            repo,
+            "should refuse merge",
+            &["new.txt".to_string()],
+            &["old.txt".to_string()],
+        )
+        .await
+        {
+            Err(err) => err,
+            Ok(_) => panic!("commit_with_temp_index must refuse during active merge"),
+        };
+        assert!(direct_err.contains("合并"), "unexpected error: {direct_err}");
+
+        // End-to-end perform_git_commit must also refuse and preserve all merge state.
+        let api_res = perform_git_commit(
+            &git_bin,
+            repo,
+            ".",
+            "should refuse merge via api",
+            Some(false),
+            Some(vec!["new.txt".to_string()]),
+            Some("main"),
+        )
+        .await;
+        match api_res {
+            Ok(res) => assert!(!res.ok, "perform_git_commit must not succeed during merge"),
+            Err(_) => {}
+        }
+        assert_eq!(git_sync_cmd(repo, &["rev-parse", "HEAD"]), head_before);
+        assert_eq!(
+            fs::read_to_string(repo.join(".git/MERGE_HEAD")).unwrap(),
+            merge_head_before
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("incoming.txt")).unwrap(),
+            "from feature\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.join("old.txt")).unwrap(),
+            "replacement\n"
+        );
+        assert!(!git_sync_cmd(repo, &["ls-files", "-u"]).is_empty());
+
+        // 2. Active cherry-pick (conflict resolved, CHERRY_PICK_HEAD still present) + rename replacement.
+        let cp_ws = TempDir::new("temp-index-cherry-pick-guard");
+        let cp_repo = &cp_ws.path;
+        init_repo(cp_repo);
+        fs::write(cp_repo.join("shared.txt"), "base\n").unwrap();
+        fs::write(cp_repo.join("old.txt"), "old-one\nold-two\nold-three\n").unwrap();
+        git_sync_cmd(cp_repo, &["add", "."]);
+        git_sync_cmd(cp_repo, &["commit", "-m", "base"]);
+
+        git_sync_cmd(cp_repo, &["checkout", "-b", "side"]);
+        fs::write(cp_repo.join("shared.txt"), "side\n").unwrap();
+        fs::write(cp_repo.join("picked.txt"), "picked\n").unwrap();
+        git_sync_cmd(cp_repo, &["add", "."]);
+        git_sync_cmd(cp_repo, &["commit", "-m", "side commit"]);
+        let side_sha = git_sync_cmd(cp_repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+        git_sync_cmd(cp_repo, &["checkout", "main"]);
+        fs::write(cp_repo.join("shared.txt"), "main\n").unwrap();
+        git_sync_cmd(cp_repo, &["add", "shared.txt"]);
+        git_sync_cmd(cp_repo, &["commit", "-m", "main commit"]);
+        let cp_head_before = git_sync_cmd(cp_repo, &["rev-parse", "HEAD"]);
+
+        let cp_out = std::process::Command::new(&git_bin)
+            .args(["cherry-pick", &side_sha])
+            .current_dir(cp_repo)
+            .output()
+            .unwrap();
+        assert!(!cp_out.status.success(), "cherry-pick should stop on conflict");
+        fs::write(cp_repo.join("shared.txt"), "resolved\n").unwrap();
+        git_sync_cmd(cp_repo, &["add", "shared.txt"]);
+        git_sync_cmd(cp_repo, &["mv", "old.txt", "new.txt"]);
+        fs::write(cp_repo.join("old.txt"), "replacement\n").unwrap();
+        let cp_ref_before = fs::read_to_string(cp_repo.join(".git/CHERRY_PICK_HEAD")).unwrap();
+
+        let cp_res = perform_git_commit(
+            &git_bin,
+            cp_repo,
+            ".",
+            "should refuse cherry-pick",
+            Some(false),
+            Some(vec!["new.txt".to_string()]),
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        assert!(!cp_res.ok);
+        assert!(cp_res.message.contains("cherry-pick"), "{}", cp_res.message);
+        assert_eq!(git_sync_cmd(cp_repo, &["rev-parse", "HEAD"]), cp_head_before);
+        assert_eq!(
+            fs::read_to_string(cp_repo.join(".git/CHERRY_PICK_HEAD")).unwrap(),
+            cp_ref_before
+        );
+        assert_eq!(
+            fs::read_to_string(cp_repo.join("picked.txt")).unwrap(),
+            "picked\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cp_repo.join("old.txt")).unwrap(),
+            "replacement\n"
+        );
+
+        // 3. Active revert (conflict resolved, REVERT_HEAD still present) + rename replacement.
+        let rv_ws = TempDir::new("temp-index-revert-guard");
+        let rv_repo = &rv_ws.path;
+        init_repo(rv_repo);
+        fs::write(rv_repo.join("shared.txt"), "v1\n").unwrap();
+        fs::write(rv_repo.join("old.txt"), "old-one\nold-two\nold-three\n").unwrap();
+        git_sync_cmd(rv_repo, &["add", "."]);
+        git_sync_cmd(rv_repo, &["commit", "-m", "v1"]);
+        fs::write(rv_repo.join("shared.txt"), "v2\n").unwrap();
+        git_sync_cmd(rv_repo, &["add", "shared.txt"]);
+        git_sync_cmd(rv_repo, &["commit", "-m", "v2"]);
+        let v2_sha = git_sync_cmd(rv_repo, &["rev-parse", "HEAD"]).trim().to_string();
+        fs::write(rv_repo.join("shared.txt"), "v3\n").unwrap();
+        git_sync_cmd(rv_repo, &["add", "shared.txt"]);
+        git_sync_cmd(rv_repo, &["commit", "-m", "v3"]);
+        let rv_head_before = git_sync_cmd(rv_repo, &["rev-parse", "HEAD"]);
+
+        let rv_out = std::process::Command::new(&git_bin)
+            .args(["revert", &v2_sha])
+            .current_dir(rv_repo)
+            .output()
+            .unwrap();
+        assert!(!rv_out.status.success(), "revert should stop on conflict");
+        fs::write(rv_repo.join("shared.txt"), "resolved\n").unwrap();
+        git_sync_cmd(rv_repo, &["add", "shared.txt"]);
+        git_sync_cmd(rv_repo, &["mv", "old.txt", "new.txt"]);
+        fs::write(rv_repo.join("old.txt"), "replacement\n").unwrap();
+        let rv_ref_before = fs::read_to_string(rv_repo.join(".git/REVERT_HEAD")).unwrap();
+
+        let rv_res = perform_git_commit(
+            &git_bin,
+            rv_repo,
+            ".",
+            "should refuse revert",
+            Some(false),
+            Some(vec!["new.txt".to_string()]),
+            Some("main"),
+        )
+        .await
+        .unwrap();
+        assert!(!rv_res.ok);
+        assert!(rv_res.message.contains("revert"), "{}", rv_res.message);
+        assert_eq!(git_sync_cmd(rv_repo, &["rev-parse", "HEAD"]), rv_head_before);
+        assert_eq!(
+            fs::read_to_string(rv_repo.join(".git/REVERT_HEAD")).unwrap(),
+            rv_ref_before
+        );
+        assert_eq!(
+            fs::read_to_string(rv_repo.join("old.txt")).unwrap(),
+            "replacement\n"
+        );
     }
 
     #[tokio::test]
@@ -3168,6 +4173,9 @@ index 111..222 100644
         fs::write(&hook, "#!/bin/sh\nhelm-fake-node checked\n").unwrap();
         fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
 
+        fs::write(repo.join("app.ts"), "staged\n").unwrap();
+        fs::write(repo.join("other.ts"), "unchecked\n").unwrap();
+        git_sync_cmd(&repo, &["add", "app.ts", "other.ts"]);
         fs::write(repo.join("app.ts"), "export const ok = true;\n").unwrap();
         let git_bin = resolve_git_bin(None);
 
@@ -3194,6 +4202,8 @@ index 111..222 100644
             failed.message
         );
         assert!(!marker.exists());
+        assert_eq!(git_sync_cmd(&repo, &["show", ":app.ts"]), "staged\n");
+        assert_eq!(git_sync_cmd(&repo, &["show", ":other.ts"]), "unchecked\n");
 
         // 2. Merged login PATH lets the pre-commit hook locate and execute the tool.
         let injected_path = build_git_path(

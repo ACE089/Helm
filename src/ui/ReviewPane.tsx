@@ -11,7 +11,14 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { isImeComposing } from "./ime";
-import { canLaunchClaude, claudeUnavailableReason, useApp, type TabState } from "../app-store";
+import {
+  canLaunchClaude,
+  canLaunchTab,
+  claudeUnavailableReason,
+  tabUnavailableReason,
+  useApp,
+  type TabState,
+} from "../app-store";
 import { bridge } from "../bridge";
 import { groupChatItems } from "../chat/turn-groups";
 import type {
@@ -24,17 +31,29 @@ import type {
   WorkspaceGitSnapshot,
 } from "../bridge/types";
 import {
+  buildPreCommitReviewedSnapshot,
+  buildRepoFileMap,
+  diffPreCommitSnapshot,
+  filterFreshCommitPaths,
+  findMixedStagedFiles,
+  isCommitMessageStale,
+  type PreCommitDriftResult,
+  type PreCommitReviewedSnapshot,
+} from "../git/commit-consistency";
+import {
   cancelCommitGeneration,
   cancelCommitGenerations,
+  hydrateCommitDrafts,
   setCommitDraft,
   startCommitGeneration,
   useCommitDrafts,
+  useCommitGenBaselines,
   useCommitGenTasks,
   useCommitFocusRequest,
 } from "../git/commit-gen";
 import { commitFileKey, retainCommitFiles, toggleCommitFiles } from "../git/commit-selection";
 import { conflicts, merging } from "../git/merge";
-import { publishGitChangedCount } from "../git/changed-count";
+import { publishGitChangedCount, registerGitChangedCountRefresh } from "../git/changed-count";
 import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
 import { GitCommitHistoryDialog } from "./GitCommitHistoryDialog";
 import { GitModal } from "./GitControls";
@@ -155,6 +174,8 @@ import {
 } from "./review-selection";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+const isModClick = (event: { metaKey?: boolean; ctrlKey?: boolean }): boolean =>
+  IS_MAC ? Boolean(event.metaKey) : Boolean(event.ctrlKey);
 
 export interface ReviewPaneProps {
   tab: TabState;
@@ -169,7 +190,16 @@ type GitDialog =
   | { kind: "create"; repo?: RepoSummary; name?: string }
   | { kind: "merge" | "pull"; repo: RepoSummary }
   | { kind: "history"; repo: RepoSummary }
-  | { kind: "push"; repo: RepoSummary; commit?: { paths: string[]; message: string } };
+  | {
+      kind: "push";
+      repo: RepoSummary;
+      commit?: {
+        paths: string[];
+        message: string;
+        reviewedSnapshot?: PreCommitReviewedSnapshot;
+        mixedCount?: number;
+      };
+    };
 
 const EMPTY_TURNS: TurnRecord[] = [];
 const EMPTY_CHECKPOINTS: Checkpoint[] = [];
@@ -423,7 +453,7 @@ export function SessionChangesView({
   reveal,
 }: {
   files: ChangedFileSummary[];
-  onJumpToFile: (path: string) => void;
+  onJumpToFile: (path: string, newTab?: boolean) => void;
   reveal?: { path: string; seq: number } | null;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -562,7 +592,7 @@ export function SessionChangesView({
                   type="button"
                   onClick={(event) => {
                     event.stopPropagation();
-                    onJumpToFile(file.filePath);
+                    onJumpToFile(file.filePath, isModClick(event));
                   }}
                   title={msg("跳转到源文件")}
                   aria-label={msg("跳转到 {name}", { name: formatted.fileName })}
@@ -1076,7 +1106,7 @@ function ReviewContextMenu({
   triggerEl: HTMLElement | null;
   onClose: (restoreFocus?: boolean) => void;
   onViewDiff: (item: ReviewSelectableItem) => void;
-  onJumpToSource: (item: ReviewSelectableItem) => void;
+  onJumpToSource: (item: ReviewSelectableItem, newTab?: boolean) => void;
   onCopyPaths: (items: ReviewSelectableItem[]) => void;
   onToggleCommit: (items: ReviewSelectableItem[], check: boolean) => void;
   onRequestDiscard: (items: ReviewSelectableItem[]) => void;
@@ -1187,9 +1217,9 @@ function ReviewContextMenu({
             <button
               type="button"
               role="menuitem"
-              onClick={() => {
+              onClick={(event) => {
                 onClose(false);
-                onJumpToSource(single);
+                onJumpToSource(single, isModClick(event));
               }}
               className={itemClass}
             >
@@ -1544,7 +1574,7 @@ function FileChangeRow({
   onRowContextMenu: (event: ReactMouseEvent) => void;
   /** Open the full-pane diff (double click / Enter / 独立查看). */
   onOpenDiff: () => void;
-  onJumpToFile: () => void;
+  onJumpToFile: (newTab?: boolean) => void;
   onToggleCheck: () => void;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
   children?: ReactNode;
@@ -1727,7 +1757,7 @@ function FileChangeRow({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onJumpToFile();
+                onJumpToFile(isModClick(e));
               }}
               title={msg("跳转到源文件")}
               aria-label={msg("跳转到 {name}", { name: formatted.fileName })}
@@ -1781,11 +1811,24 @@ function FileChangeRow({
 
 export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }: ReviewPaneProps) {
   const language = useUiLanguage();
-  const unavailableReason = useApp(claudeUnavailableReason);
+  const supportsCommitGen = tab.harness === "claude" || tab.harness === "codex";
+  const unavailableReason = useApp((s) =>
+    tab.harness === "claude"
+      ? claudeUnavailableReason(s)
+      : tab.harness === "codex"
+        ? tabUnavailableReason(s, tab)
+        : "",
+  );
   const reviewListWidth = useApp((s) => s.workspace.reviewListWidth);
   const reviewViewMode = useApp((s) => s.settings.reviewViewMode);
   const reviewRevealRequest = useApp((s) => taskReveal ?? s.rightPanels[tab.id]?.reviewRevealRequest ?? null);
-  const canLaunch = useApp(canLaunchClaude);
+  const canLaunch = useApp((s) =>
+    tab.harness === "claude"
+      ? canLaunchClaude(s)
+      : tab.harness === "codex"
+        ? canLaunchTab(s, tab)
+        : false,
+  );
   const {
     showToast,
     setReviewListWidth,
@@ -1797,8 +1840,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   // Commit drafts and generations live outside this pane (`src/git/commit-gen.ts`), so collapsing
   // the workbench or switching workbench tabs neither cancels a generation nor loses its result.
   const commitDrafts = useCommitDrafts(tab.id);
+  const commitGenBaselines = useCommitGenBaselines(tab.id);
   const commitGenTasks = useCommitGenTasks(tab.id);
   const focusRequest = useCommitFocusRequest(tab.id);
+
+  useEffect(() => {
+    if (tab.cwd) hydrateCommitDrafts(tab.id, tab.cwd);
+  }, [tab.id, tab.cwd]);
 
   const sessionKey = resolveSessionKey(tab);
   const sessionTurns = useReviewStore((s) => s.turnsBySession[sessionKey]) ?? EMPTY_TURNS;
@@ -1874,6 +1922,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     triggerEl?: HTMLElement | null;
   } | null>(null);
   const [confirmBusy, setConfirmBusy] = useState(false);
+  const [commitDriftDialog, setCommitDriftDialog] = useState<{
+    repo: RepoSummary;
+    message: string;
+    freshRepo: RepoSummary | null;
+    drift: PreCommitDriftResult;
+    mixedCount: number;
+    overridePaths: string[];
+  } | null>(null);
   const handleCloseContextMenu = useCallback(() => setContextMenu(null), []);
   const handleCloseConfirmDialog = useCallback(() => {
     if (confirmBusy) return;
@@ -2349,14 +2405,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     }
   }, [tab.chat.status, turnEndCount, refreshGit]);
 
-  // Refresh on window focus.
+  // Share focus/visibility refresh with the header count; periodic status stays lightweight.
   useEffect(() => {
-    const onFocus = () => {
-      void refreshGit();
-    };
-    window.addEventListener("focus", onFocus);
-    return () => window.removeEventListener("focus", onFocus);
-  }, [refreshGit]);
+    if (!tab.cwd) return;
+    return registerGitChangedCountRefresh(tab.cwd, refreshGit);
+  }, [tab.cwd, refreshGit]);
 
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
@@ -2900,13 +2953,19 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     }
   };
 
-  const handleJumpToWorkspaceFile = (workspaceRelPath: string, line?: number, knownRelative = true) => {
+  const handleJumpToWorkspaceFile = (
+    workspaceRelPath: string,
+    line?: number,
+    knownRelative = true,
+    newTab = false,
+  ) => {
     void openFileInWorkbench(workspaceRelPath, {
       tabId: tab.id,
       cwd: tab.cwd,
       sessionId: tab.chat.sessionId,
       line,
       knownRelative,
+      newTab,
     });
   };
 
@@ -2916,11 +2975,19 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     checkedFiles: UnifiedRepoFile[],
   ) => {
     const requestCwd = tab.cwd;
-    if (!requestCwd || checkedFiles.length === 0 || busyRepo === repo.relPath) return;
+    if (!supportsCommitGen || !requestCwd || checkedFiles.length === 0 || busyRepo === repo.relPath) {
+      return;
+    }
 
     const latest = useApp.getState();
-    if (!canLaunchClaude(latest)) {
-      showToast(claudeUnavailableReason(latest), "warn");
+    const ready = tab.harness === "claude" ? canLaunchClaude(latest) : canLaunchTab(latest, tab);
+    if (!ready) {
+      showToast(
+        tab.harness === "claude"
+          ? claudeUnavailableReason(latest)
+          : tabUnavailableReason(latest, tab),
+        "warn",
+      );
       return;
     }
 
@@ -2936,6 +3003,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           name: repo.name,
           absPath: repo.absPath,
           branch: repo.branch,
+          detached: repo.detached,
         },
         settings: useApp.getState().settings,
         uiLanguage: document.documentElement.lang,
@@ -2948,6 +3016,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             status: item.file.status,
             hasStaged: Boolean(stagedChange),
             hasUnstaged: Boolean(unstagedChange),
+            worktreeHash:
+              unstagedChange?.worktreeHash ??
+              stagedChange?.worktreeHash ??
+              item.file.worktreeHash ??
+              null,
             additions: item.additions,
             deletions: item.deletions,
           };
@@ -2964,12 +3037,12 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     );
   };
 
-  const runCommit = async (
+  const executeCommit = async (
     repo: RepoSummary,
-    checkedPaths: string[],
+    paths: string[],
+    message: string,
   ) => {
-    const message = (commitDrafts[repo.relPath] ?? "").trim();
-    if (!tab.cwd || !message || checkedPaths.length === 0 || busyRepo) return;
+    if (!tab.cwd || !message || paths.length === 0) return;
     cancelCommitGeneration(tab.id, repo.relPath);
     setCommitErrors((prev) => {
       if (!prev[repo.relPath]) return prev;
@@ -2984,7 +3057,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         repo.relPath,
         message,
         false,
-        checkedPaths,
+        paths,
         repo.detached ? undefined : repo.branch,
       );
       if (!res.ok) {
@@ -2995,7 +3068,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
       showToast(res.message, "info");
       setCommitDraft(tab.id, repo.relPath, "");
-      clearCheckedPaths(repo, checkedPaths);
+      clearCheckedPaths(repo, paths);
 
       await refreshGit();
     } catch (err) {
@@ -3005,6 +3078,67 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     } finally {
       setBusyAction(null);
     }
+  };
+
+  const runCommit = async (
+    repo: RepoSummary,
+    checkedFiles: UnifiedRepoFile[],
+  ) => {
+    const message = (commitDrafts[repo.relPath] ?? "").trim();
+    const checkedPaths = checkedFiles.map((item) => item.path);
+    if (!tab.cwd || !message || checkedPaths.length === 0 || busyRepo) return;
+
+    const targetCwd = tab.cwd;
+    const reviewedSnapshot = buildPreCommitReviewedSnapshot(targetCwd, repo, checkedFiles);
+    setCommitErrors((prev) => {
+      if (!prev[repo.relPath]) return prev;
+      const next = { ...prev };
+      delete next[repo.relPath];
+      return next;
+    });
+    setBusyAction({ repo: repo.relPath, kind: "commit" });
+    let freshSnapshot: WorkspaceGitSnapshot;
+    try {
+      freshSnapshot = await bridge.gitWorkspaceSnapshot(targetCwd);
+    } catch (err) {
+      const text = formatError(err);
+      setCommitErrors((prev) => ({ ...prev, [repo.relPath]: text }));
+      showToast(text, "error");
+      setBusyAction(null);
+      return;
+    }
+    if (activeCwdRef.current !== targetCwd) {
+      setBusyAction(null);
+      return;
+    }
+
+    const freshRepo = freshSnapshot.repos.find((item) => item.relPath === repo.relPath) ?? null;
+    const drift = diffPreCommitSnapshot(reviewedSnapshot, freshRepo);
+    if (drift.hasDrift) {
+      setSnapshot(freshSnapshot);
+      setCommitSelection((prev) => retainCommitFiles(prev, freshSnapshot.repos));
+      setSnapshotError(null);
+      publishGitChangedCount(targetCwd, freshSnapshot);
+      const overridePaths = filterFreshCommitPaths(checkedPaths, freshRepo);
+      const overrideSet = new Set(overridePaths);
+      const mixedCount = freshRepo
+        ? findMixedStagedFiles(
+            [...buildRepoFileMap(freshRepo).values()].filter((file) => overrideSet.has(file.path)),
+          ).length
+        : 0;
+      setCommitDriftDialog({
+        repo,
+        message,
+        freshRepo,
+        drift,
+        mixedCount,
+        overridePaths,
+      });
+      setBusyAction(null);
+      return;
+    }
+
+    await executeCommit(repo, checkedPaths, message);
   };
 
   const clearCheckedPaths = (repo: RepoSummary, paths: string[]) => {
@@ -3801,7 +3935,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               setRowSelection(EMPTY_REVIEW_SELECTION);
               handleOpenDiff(repo, item.file);
             }}
-            onJumpToFile={() => handleJumpToWorkspaceFile(wsPath)}
+            onJumpToFile={(newTab) => handleJumpToWorkspaceFile(wsPath, undefined, true, newTab)}
             onToggleCheck={() => toggleChecked(repo, [item])}
             onJumpToTurn={handleJumpToTurn}
           >
@@ -3818,7 +3952,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 readOnlySnapshot={isTreeDiffView || merging(repo)}
                 fallbackContextSource={item.fallbackContextSource}
                 onOpenFullDiff={() => handleOpenDiff(repo, item.file)}
-                onJumpToFile={(line) => handleJumpToWorkspaceFile(wsPath, line)}
+                onJumpToFile={(line, newTab) =>
+                  handleJumpToWorkspaceFile(wsPath, line, true, newTab)
+                }
                 onJumpToTurn={handleJumpToTurn}
               />
             )}
@@ -3840,6 +3976,38 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const checkedFiles = allFiles.filter((item) => isFileChecked(repo, item.path));
     const checkedPaths = checkedFiles.map((item) => item.path);
     const checkedCount = checkedFiles.length;
+    const mixedStagedFiles = findMixedStagedFiles(checkedFiles);
+    const stagedByPath = new Map(repo.staged.map((f) => [f.path, f]));
+    const unstagedByPath = new Map(repo.unstaged.map((f) => [f.path, f]));
+    const rawBaseline = commitGenBaselines[repo.relPath];
+    const activeBaseline =
+      rawBaseline && rawBaseline.cwd === tab.cwd && rawBaseline.repoRelPath === repo.relPath
+        ? rawBaseline
+        : null;
+    const commitStaleness =
+      !isGeneratingRepo && commitMsg.trim().length > 0 && activeBaseline
+        ? isCommitMessageStale(
+            activeBaseline,
+            checkedFiles.map((item) => {
+              const stagedChange = stagedByPath.get(item.path);
+              const unstagedChange = unstagedByPath.get(item.path);
+              return {
+                path: item.path,
+                oldPath: stagedChange?.oldPath ?? unstagedChange?.oldPath ?? item.file.oldPath ?? null,
+                status: item.file.status,
+                hasStaged: Boolean(stagedChange),
+                hasUnstaged: Boolean(unstagedChange),
+                worktreeHash:
+                  unstagedChange?.worktreeHash ??
+                  stagedChange?.worktreeHash ??
+                  item.file.worktreeHash ??
+                  null,
+                additions: item.additions,
+                deletions: item.deletions,
+              };
+            }),
+          )
+        : null;
     const commitDisabled = isRepoBusy || checkedCount === 0 || !commitMsg.trim();
     const commitDisabledReason = isRepoBusy
       ? msg("正在提交或同步，请稍候")
@@ -3945,16 +4113,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               if (isImeComposing(e)) return;
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
                 e.preventDefault();
-                void runCommit(repo, checkedPaths);
+                void runCommit(repo, checkedFiles);
               }
             }}
             aria-label={msg("{name} 提交信息", { name: repo.name })}
             placeholder={placeholder}
             className={`block w-full resize-none bg-transparent px-2.5 py-2 text-ui text-ink placeholder:text-subtle focus:outline-none ${
-              tab.harness === "claude" ? "pr-9" : ""
+              supportsCommitGen ? "pr-9" : ""
             }`}
           />
-          {tab.harness === "claude" && (
+          {supportsCommitGen && (
             <button
               type="button"
               disabled={generateDisabled}
@@ -3989,6 +4157,39 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             </button>
           )}
         </div>
+
+        {commitStaleness?.stale && (
+          <div className="mt-1.5 flex items-center justify-between gap-2 px-0.5 text-ui-xs text-warn">
+            <span className="inline-flex min-w-0 items-center gap-1.5">
+              <IconAlertTriangle size={12} className="shrink-0" />
+              <span className="min-w-0 truncate">
+                {commitStaleness.reason === "selection_changed"
+                  ? msg("勾选文件在生成提交信息后有变动")
+                  : msg("已选文件内容在生成提交信息后有更新")}
+              </span>
+            </span>
+            {supportsCommitGen && canLaunch && checkedCount > 0 && !isRepoBusy && (
+              <button
+                type="button"
+                onClick={() => handleGenerateCommitMessage(repo, checkedFiles)}
+                className="shrink-0 text-ui-xs font-medium text-warn underline-offset-2 transition-colors hover:underline"
+              >
+                {msg("重新生成")}
+              </button>
+            )}
+          </div>
+        )}
+
+        {mixedStagedFiles.length > 0 && (
+          <div className="mt-1.5 flex items-center gap-1.5 px-0.5 text-ui-xs text-muted">
+            <IconAlertCircle size={12} className="shrink-0 text-subtle" />
+            <span className="min-w-0 truncate">
+              {msg("{count} 个文件同时含已暂存与未暂存修改，提交将包含整个文件改动", {
+                count: mixedStagedFiles.length,
+              })}
+            </span>
+          </div>
+        )}
 
         {commitError && (
           <div role="alert" className="mt-2 flex items-start gap-1.5 rounded-[8px] bg-danger-soft px-2.5 py-1.5 text-ui-xs text-danger">
@@ -4031,7 +4232,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 setGitDialog({
                   kind: "push",
                   repo,
-                  commit: { paths: checkedPaths, message: commitMsg },
+                  commit: {
+                    paths: checkedPaths,
+                    message: commitMsg,
+                    reviewedSnapshot: tab.cwd
+                      ? buildPreCommitReviewedSnapshot(tab.cwd, repo, checkedFiles)
+                      : undefined,
+                    mixedCount: mixedStagedFiles.length,
+                  },
                 })
               }
               className="inline-flex h-7 items-center gap-1.5 rounded-md border border-line-default bg-surface-2 px-2.5 text-ui-sm font-medium text-ink-strong transition-colors hover:bg-hover disabled:opacity-50"
@@ -4043,7 +4251,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               disabled={commitDisabled}
               title={commitDisabledReason}
               aria-busy={isCommittingRepo}
-              onClick={() => void runCommit(repo, checkedPaths)}
+              onClick={() => void runCommit(repo, checkedFiles)}
               className="inline-flex h-7 items-center gap-1.5 rounded-md bg-accent px-3 text-ui-sm font-medium text-accent-ink transition-colors hover:opacity-90 disabled:bg-surface disabled:text-subtle disabled:shadow-[inset_0_0_0_1px_var(--line)] disabled:opacity-100 disabled:hover:opacity-100"
             >
               {isCommittingRepo && (
@@ -4633,7 +4841,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         <SessionChangesView
           key={editGroupId ?? "session"}
           files={editGroupFiles ?? sessionFiles}
-          onJumpToFile={(filePath) => handleJumpToWorkspaceFile(filePath, undefined, false)}
+          onJumpToFile={(filePath, newTab) => handleJumpToWorkspaceFile(filePath, undefined, false, newTab)}
           reveal={sessionReveal}
         />
       ) : reviewViewMode === "files" ? (
@@ -4644,8 +4852,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           refreshing={refreshing}
           snapshotError={isTreeDiffView ? null : snapshotError}
           onRefresh={refreshGit}
-          onJumpToFile={(workspaceRelPath, line) =>
-            handleJumpToWorkspaceFile(workspaceRelPath, line)
+          onJumpToFile={(workspaceRelPath, line, newTab) =>
+            handleJumpToWorkspaceFile(workspaceRelPath, line, true, newTab)
           }
           revealKey={flatReveal?.key ?? null}
           revealSeq={flatReveal?.seq ?? 0}
@@ -4673,8 +4881,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 showBackButton={!isWide}
                 onBack={!isWide ? handleCloseDiff : undefined}
                 onClose={handleCloseDiff}
-                onJumpToFile={(line) =>
-                  handleJumpToWorkspaceFile(selectedTarget.file.workspaceRelPath, line)
+                onJumpToFile={(line, newTab) =>
+                  handleJumpToWorkspaceFile(
+                    selectedTarget.file.workspaceRelPath,
+                    line,
+                    true,
+                    newTab,
+                  )
                 }
                 onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
                 onAfterMutate={refreshGit}
@@ -4754,6 +4967,13 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           repo={gitDialog.repo}
           commit={gitDialog.commit}
           onClose={() => setGitDialog(null)}
+          onSnapshotRefreshed={(freshSnapshot) => {
+            if (activeCwdRef.current !== tab.cwd) return;
+            setSnapshot(freshSnapshot);
+            setCommitSelection((prev) => retainCommitFiles(prev, freshSnapshot.repos));
+            setSnapshotError(null);
+            publishGitChangedCount(tab.cwd, freshSnapshot);
+          }}
           onCommitted={
             gitDialog.commit
               ? () => {
@@ -4765,6 +4985,100 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           }
           onDone={() => void refreshGit()}
         />
+      )}
+      {commitDriftDialog && (
+        <GitModal
+          title={msg("提交前检测到文件变化")}
+          icon={<IconAlertTriangle size={17} className="text-warn" />}
+          width={440}
+          busy={Boolean(busyRepo)}
+          onClose={() => setCommitDriftDialog(null)}
+          footer={
+            <>
+              <button
+                type="button"
+                className="git-btn git-btn-ghost"
+                onClick={() => {
+                  const dialog = commitDriftDialog;
+                  setCommitDriftDialog(null);
+                  const firstModified = dialog.drift.modifiedPaths[0];
+                  if (firstModified && dialog.freshRepo) {
+                    const freshFile = mergeRepoFiles(dialog.freshRepo).find(
+                      (item) => item.path === firstModified,
+                    );
+                    if (freshFile) {
+                      handleOpenDiff(dialog.freshRepo, freshFile.file);
+                    }
+                  }
+                }}
+              >
+                {msg("取消并查看最新改动")}
+              </button>
+              <button
+                type="button"
+                className="git-btn git-btn-primary"
+                disabled={!commitDriftDialog.freshRepo || commitDriftDialog.overridePaths.length === 0}
+                onClick={() => {
+                  const dialog = commitDriftDialog;
+                  setCommitDriftDialog(null);
+                  if (!dialog.freshRepo || dialog.overridePaths.length === 0) return;
+                  void executeCommit(dialog.freshRepo, dialog.overridePaths, dialog.message);
+                }}
+              >
+                {msg("仍按最新内容提交")}
+              </button>
+            </>
+          }
+        >
+          <p className="text-ui-sm text-ink">
+            {msg("以下勾选文件在你查看后发生了变化，请确认是否仍按最新内容提交。")}
+          </p>
+          {commitDriftDialog.drift.repoMissing && (
+            <div className="git-note git-note-error">
+              {msg("目标仓库在当前工作区中已不可用，请刷新后重试。")}
+            </div>
+          )}
+          {commitDriftDialog.drift.branchChanged && commitDriftDialog.drift.freshBranch && (
+            <div className="git-note git-note-warn">
+              <IconAlertTriangle size={13} className="mt-px shrink-0" />
+              <span>
+                {msg("当前分支已从 {from} 变为 {to}。", {
+                  from: commitDriftDialog.drift.previousBranch,
+                  to: commitDriftDialog.drift.freshBranch,
+                })}
+              </span>
+            </div>
+          )}
+          {commitDriftDialog.drift.items.length > 0 && (
+            <div className="max-h-40 overflow-y-auto rounded-md bg-surface px-2.5 py-2 shadow-[inset_0_0_0_1px_var(--line)]">
+              <ul className="space-y-1 font-mono text-ui-xs">
+                {commitDriftDialog.drift.items.slice(0, 12).map((item) => (
+                  <li key={`${item.kind}-${item.path}`} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate text-ink-strong">{item.path}</span>
+                    <span className={item.kind === "modified" ? "shrink-0 text-warn" : "shrink-0 text-danger"}>
+                      {item.kind === "modified" ? msg("已更新") : msg("已消失或已提交")}
+                    </span>
+                  </li>
+                ))}
+                {commitDriftDialog.drift.items.length > 12 && (
+                  <li className="text-subtle">
+                    {msg("… 另 {count} 个文件", { count: commitDriftDialog.drift.items.length - 12 })}
+                  </li>
+                )}
+              </ul>
+            </div>
+          )}
+          {commitDriftDialog.mixedCount > 0 && (
+            <div className="git-note git-note-info">
+              <IconAlertCircle size={13} className="mt-px shrink-0" />
+              <span>
+                {msg("{count} 个文件同时含已暂存与未暂存修改，提交将包含整个文件改动", {
+                  count: commitDriftDialog.mixedCount,
+                })}
+              </span>
+            </div>
+          )}
+        </GitModal>
       )}
       {contextMenu && contextMenuModel && (
         <ReviewContextMenu
@@ -4779,7 +5093,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             setCommitTargetRepo(item.repoRelPath);
             handleOpenDiff(item.repo, item.file);
           }}
-          onJumpToSource={(item) => handleJumpToWorkspaceFile(item.workspaceRelPath)}
+          onJumpToSource={(item, newTab) =>
+            handleJumpToWorkspaceFile(item.workspaceRelPath, undefined, true, newTab)
+          }
           onCopyPaths={(items) => void handleCopyItemPaths(items)}
           onToggleCommit={handleBulkToggleCommit}
           onRequestDiscard={(items) =>

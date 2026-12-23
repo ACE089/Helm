@@ -355,9 +355,19 @@ describe("resolveWorkspaceFileCandidates", () => {
     expect(privateTmp?.relPath).toBe("external:/tmp/screenshot.png");
     expect(privateTmp?.preloaded?.isImage).toBe(true);
 
-    const blockedEtc = await resolveWorkspaceFileCandidates(mock, cwd, "/etc/passwd");
-    expect(blockedEtc.candidates).toEqual([]);
-    expect(blockedEtc.blockedReason).toContain("不允许预览");
+    const systemFile = await resolveWorkspaceFileCandidates(mock, cwd, "/etc/hosts");
+    expect(systemFile.candidates[0]?.relPath).toBe("external:/etc/hosts");
+
+    const screenshot = "~/.gemini/antigravity-cli/brain/example/verify/preview.png";
+    const agent = await resolveWorkspaceFileCandidates(mock, cwd, screenshot);
+    expect(agent.candidates[0]).toMatchObject({
+      relPath: `external:${screenshot}`,
+      preloaded: { isImage: true, mediaType: "image/png" },
+    });
+
+    const blocked = await resolveWorkspaceFileCandidates(mock, cwd, "~/.gemini/oauth_creds.json");
+    expect(blocked.candidates).toEqual([]);
+    expect(blocked.blockedReason).toContain("敏感路径");
 
     const blockedSsh = await resolveWorkspaceFileRef(mock, cwd, "~/.ssh/id_rsa");
     expect(blockedSsh?.relPath).toBe("");

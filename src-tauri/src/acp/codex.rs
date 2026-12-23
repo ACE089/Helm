@@ -5,12 +5,14 @@ use crate::harness::{HarnessModelCapability, HarnessUsage, UsageBucket, UsageGro
 use crate::protocol::{CommandInfo, LoadedSubagentSession, SubagentSummary};
 use std::collections::{HashMap, HashSet};
 
+pub(super) mod commit;
 mod title;
 
 #[derive(Default)]
 pub(super) struct State {
     cwd: PathBuf,
     title: title::AutoTitle,
+    pub(super) commit: commit::LiveCommitState,
     paginated: AtomicBool,
     turn: Mutex<Turn>,
     models: Mutex<Vec<Value>>,
@@ -590,21 +592,27 @@ pub async fn history(
 pub(crate) async fn search_history(
     launch: &AcpLaunch, query: &str, targets: Vec<router::search::Target>,
 ) -> router::search::ResultSet {
-    match_history(launch, query, targets, false).await
+    match_history(launch, query, targets, false, false).await
 }
 
 pub(crate) async fn recent_history(
     launch: &AcpLaunch, targets: Vec<router::search::Target>,
 ) -> router::search::ResultSet {
-    match_history(launch, "", targets, true).await
+    match_history(launch, "", targets, true, false).await
+}
+
+pub(crate) async fn search_history_full_text(
+    launch: &AcpLaunch, query: &str, targets: Vec<router::search::Target>,
+) -> router::search::ResultSet {
+    match_history(launch, query, targets, false, true).await
 }
 
 async fn match_history(
-    launch: &AcpLaunch, query: &str, targets: Vec<router::search::Target>, recent: bool,
+    launch: &AcpLaunch, query: &str, targets: Vec<router::search::Target>, recent: bool, full_text: bool,
 ) -> router::search::ResultSet {
     use router::search::{codex_turn, Matcher, RecentOrder, ResultSet};
 
-    let mut result = ResultSet::default();
+    let mut result = if full_text { ResultSet::full_text() } else { ResultSet::default() };
     if targets.is_empty() { return result; }
     let home = dirs::home_dir().unwrap_or_else(std::env::temp_dir);
     let Ok(mut child) = spawn(launch, &home, false) else {
@@ -2017,6 +2025,22 @@ impl State {
             return;
         }
         let p = &msg["params"];
+        if method == "thread/started"
+            && msg.get("id").is_none()
+            && self
+                .commit
+                .handles_thread(thread_subagent_meta(&p["thread"]).0.as_deref())
+        {
+            return;
+        }
+        if self.commit.handles_thread(p["threadId"].as_str()) {
+            if let Some(id) = msg.get("id") {
+                commit::deny_live_request(shared, method, id).await;
+            } else {
+                self.commit.receive(method, p);
+            }
+            return;
+        }
         let thread = shared.session_id.lock().unwrap().clone();
         let own = thread.as_deref().is_some_and(|id| p["threadId"] == id);
         if let Some(id) = msg.get("id") {

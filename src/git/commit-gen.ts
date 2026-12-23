@@ -1,8 +1,19 @@
+import {
+  clearCommitDraft,
+  commitDraftKey,
+  createDebouncedSaver,
+  listCommitDraftsForCwd,
+  saveCommitDraft,
+} from "../persistence";
 import { create } from "zustand";
 import { isAbortError } from "../abort-error";
 import { msg } from "../locale";
 import type { Settings } from "../settings";
 import type { GitCommitContext, GitFileDiff } from "../bridge/types";
+import {
+  buildCommitGenBaseline,
+  type CommitGenBaseline,
+} from "./commit-consistency";
 import {
   buildCommitMessagePrompt,
   DEFAULT_MAX_DIFF_FILES,
@@ -28,13 +39,15 @@ import {
 export type CommitGenFile = Pick<
   CommitFileContext,
   "path" | "oldPath" | "status" | "hasStaged" | "hasUnstaged" | "additions" | "deletions"
->;
+> & {
+  worktreeHash?: string | null;
+};
 
 export interface CommitGenRequest {
   tabId: string;
   /** Workspace cwd of the tab. Diffs are read relative to it. */
   cwd: string;
-  repo: { relPath: string; name: string; absPath: string; branch: string };
+  repo: { relPath: string; name: string; absPath: string; branch: string; detached?: boolean };
   files: CommitGenFile[];
   settings?: Pick<Settings, "commitLanguage" | "commitCustomLanguage" | "commitInstructions">;
   uiLanguage?: string;
@@ -52,6 +65,8 @@ export interface CommitGenTask {
 export interface CommitGenState {
   /** Draft commit message per repo, per tab: `drafts[tabId][repoRelPath]`. */
   drafts: Record<string, Record<string, string>>;
+  /** Baseline fingerprint of checked files captured when the current generated draft was produced. */
+  generatedBaselines: Record<string, Record<string, CommitGenBaseline>>;
   /** In-flight generation per repo, per tab. */
   tasks: Record<string, Record<string, CommitGenTask>>;
   /** The generation that finished last, so the pane can put the caret at the end of it. */
@@ -84,20 +99,80 @@ interface RunningTask {
   request: CommitGenRequest;
   controller: AbortController;
   view: CommitGenTask;
+  /** Draft edit revision captured at start; prevents late results from overwriting manual edits. */
+  draftRevision: number;
+  /** Baseline fingerprint of the checked files this generation summarizes. */
+  baseline: CommitGenBaseline;
 }
 
 export const useCommitGenStore = create<CommitGenState>(() => ({
   drafts: {},
+  generatedBaselines: {},
   tasks: {},
   focusRequests: {},
 }));
 
 const running = new Map<string, RunningTask>();
+const draftRevisions = new Map<string, number>();
+const tabCwds = new Map<string, string>();
+const pendingCommitWrites = new Map<string, { cwd: string; repoRelPath: string; message: string }>();
+const commitDraftSaver = createDebouncedSaver(300);
+
+function flushPendingCommitWrites(): void {
+  if (pendingCommitWrites.size === 0) return;
+  const entries = Array.from(pendingCommitWrites.values());
+  pendingCommitWrites.clear();
+  for (const entry of entries) {
+    saveCommitDraft(entry.cwd, entry.repoRelPath, entry.message);
+  }
+}
+
+function queueCommitDraftSave(cwd: string, repoRelPath: string, message: string): void {
+  const key = commitDraftKey(cwd, repoRelPath);
+  pendingCommitWrites.set(key, { cwd, repoRelPath, message });
+  commitDraftSaver.schedule(flushPendingCommitWrites);
+}
+
+function flushClearCommitDraft(cwd: string, repoRelPath: string): void {
+  const key = commitDraftKey(cwd, repoRelPath);
+  pendingCommitWrites.delete(key);
+  clearCommitDraft(cwd, repoRelPath);
+}
+
+export function setCommitDraftCwd(tabId: string, cwd: string): void {
+  if (cwd.trim()) tabCwds.set(tabId, cwd);
+  else tabCwds.delete(tabId);
+}
+
+export function hydrateCommitDrafts(tabId: string, cwd: string): void {
+  const cleanCwd = cwd.trim();
+  if (!tabId || !cleanCwd) return;
+  tabCwds.set(tabId, cleanCwd);
+  const persisted = listCommitDraftsForCwd(cleanCwd);
+  if (persisted.length === 0) return;
+  useCommitGenStore.setState((state) => {
+    const existing = state.drafts[tabId] ?? {};
+    let nextRepoMap: Record<string, string> | null = null;
+    for (const { repoRelPath, draft } of persisted) {
+      const key = taskKey(tabId, repoRelPath);
+      if (existing[repoRelPath] || getDraftRevision(key) > 0) continue;
+      if (!nextRepoMap) nextRepoMap = { ...existing };
+      nextRepoMap[repoRelPath] = draft.message;
+    }
+    if (!nextRepoMap) return state;
+    return { drafts: { ...state.drafts, [tabId]: nextRepoMap } };
+  });
+}
 
 const EMPTY_DRAFTS: Record<string, string> = {};
+const EMPTY_BASELINES: Record<string, CommitGenBaseline> = {};
 const EMPTY_TASKS: Record<string, CommitGenTask> = {};
 
 const taskKey = (tabId: string, repoRelPath: string): string => `${tabId}\n${repoRelPath}`;
+const getDraftRevision = (key: string): number => draftRevisions.get(key) ?? 0;
+const bumpDraftRevision = (key: string): void => {
+  draftRevisions.set(key, getDraftRevision(key) + 1);
+};
 
 /** `root[tabId][key] = value`, immutably; `null` removes the entry and empty tabs with it. */
 function withEntry<T>(
@@ -119,6 +194,10 @@ export function useCommitDrafts(tabId: string): Record<string, string> {
   return useCommitGenStore((state) => state.drafts[tabId] ?? EMPTY_DRAFTS);
 }
 
+export function useCommitGenBaselines(tabId: string): Record<string, CommitGenBaseline> {
+  return useCommitGenStore((state) => state.generatedBaselines[tabId] ?? EMPTY_BASELINES);
+}
+
 export function useCommitGenTasks(tabId: string): Record<string, CommitGenTask> {
   return useCommitGenStore((state) => state.tasks[tabId] ?? EMPTY_TASKS);
 }
@@ -132,10 +211,19 @@ export function readCommitDraft(tabId: string, repoRelPath: string): string {
 }
 
 export function setCommitDraft(tabId: string, repoRelPath: string, text: string): void {
+  const key = taskKey(tabId, repoRelPath);
+  bumpDraftRevision(key);
+  cancelCommitGeneration(tabId, repoRelPath);
   const value = text === "" ? null : text;
   useCommitGenStore.setState((state) => ({
     drafts: withEntry(state.drafts, tabId, repoRelPath, value),
+    generatedBaselines: withEntry(state.generatedBaselines, tabId, repoRelPath, null),
   }));
+  const cwd = tabCwds.get(tabId);
+  if (cwd) {
+    if (text === "") flushClearCommitDraft(cwd, repoRelPath);
+    else queueCommitDraftSave(cwd, repoRelPath, text);
+  }
 }
 
 /** Stops one generation. Returns whether there was one to stop. */
@@ -164,13 +252,22 @@ export function cancelCommitGenerations(tabId: string): void {
 /** The tab is gone (closed, or its workspace replaced): stop its generations and drop its drafts. */
 export function disposeCommitGen(tabId: string): void {
   cancelCommitGenerations(tabId);
+  tabCwds.delete(tabId);
+  const prefix = `${tabId}\n`;
+  for (const key of [...draftRevisions.keys()]) {
+    if (key.startsWith(prefix)) draftRevisions.delete(key);
+  }
   useCommitGenStore.setState((state) => {
-    if (!state.drafts[tabId] && !state.focusRequests[tabId]) return state;
+    if (!state.drafts[tabId] && !state.generatedBaselines[tabId] && !state.focusRequests[tabId]) {
+      return state;
+    }
     const drafts = { ...state.drafts };
     delete drafts[tabId];
+    const generatedBaselines = { ...state.generatedBaselines };
+    delete generatedBaselines[tabId];
     const focusRequests = { ...state.focusRequests };
     delete focusRequests[tabId];
-    return { drafts, focusRequests };
+    return { drafts, generatedBaselines, focusRequests };
   });
 }
 
@@ -180,14 +277,18 @@ export function startCommitGeneration(request: CommitGenRequest, deps: CommitGen
   const repoRelPath = request.repo.relPath;
   if (!request.cwd || request.files.length === 0) return;
 
+  tabCwds.set(tabId, request.cwd);
   cancelCommitGeneration(tabId, repoRelPath);
 
+  const key = taskKey(tabId, repoRelPath);
   const task: RunningTask = {
     request,
     controller: new AbortController(),
     view: { cwd: request.cwd, startedAtMs: Date.now(), phase: "collecting", retries: 0 },
+    draftRevision: getDraftRevision(key),
+    baseline: buildCommitGenBaseline(request.repo, request.cwd, request.files),
   };
-  running.set(taskKey(tabId, repoRelPath), task);
+  running.set(key, task);
   useCommitGenStore.setState((state) => ({
     tasks: withEntry(state.tasks, tabId, repoRelPath, task.view),
   }));
@@ -203,11 +304,13 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
 
   // False once this repo has a newer generation or was cancelled.
   const isCurrent = () => running.get(key) === task && !controller.signal.aborted;
+  // False once the draft was edited (or cleared) after this generation started.
+  const draftUnchanged = () => getDraftRevision(key) === task.draftRevision;
   // The tab was closed or pointed at another workspace while this generation ran.
   const tabMoved = () => deps.tabCwd(tabId) !== request.cwd;
 
   const setTask = (patch: Partial<CommitGenTask>) => {
-    if (!isCurrent()) return;
+    if (!isCurrent() || !draftUnchanged()) return;
     useCommitGenStore.setState((state) => {
       const current = state.tasks[tabId]?.[repoRelPath];
       if (!current) return state;
@@ -219,9 +322,9 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
     const files: CommitFileContext[] = request.files.map((file) => ({ ...file }));
     const [context] = await Promise.all([
       deps.fetchContext(request.cwd, repoRelPath),
-      collectDiffSnippets(files, request, deps, isCurrent),
+      collectDiffSnippets(files, request, deps, () => isCurrent() && draftUnchanged()),
     ]);
-    if (!isCurrent() || tabMoved()) return;
+    if (!isCurrent() || tabMoved() || !draftUnchanged()) return;
 
     const prompt = buildCommitMessagePrompt({
       repoName: request.repo.name,
@@ -242,18 +345,28 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
       signal: controller.signal,
       onRetry: (attempt) => setTask({ retries: attempt }),
     });
-    if (!isCurrent() || tabMoved()) return;
+    if (!isCurrent() || tabMoved() || !draftUnchanged()) return;
 
-    useCommitGenStore.setState((state) => ({
-      drafts: withEntry(state.drafts, tabId, repoRelPath, generated),
-      focusRequests: {
-        ...state.focusRequests,
-        [tabId]: { repoRelPath, seq: (state.focusRequests[tabId]?.seq ?? 0) + 1 },
-      },
-    }));
+    let wrote = false;
+    useCommitGenStore.setState((state) => {
+      if (!isCurrent() || tabMoved() || !draftUnchanged()) return state;
+      wrote = true;
+      return {
+        drafts: withEntry(state.drafts, tabId, repoRelPath, generated),
+        generatedBaselines: withEntry(state.generatedBaselines, tabId, repoRelPath, task.baseline),
+        focusRequests: {
+          ...state.focusRequests,
+          [tabId]: { repoRelPath, seq: (state.focusRequests[tabId]?.seq ?? 0) + 1 },
+        },
+      };
+    });
+    if (wrote) {
+      queueCommitDraftSave(request.cwd, repoRelPath, generated);
+    }
   } catch (err) {
-    // A cancelled or superseded generation is not a failure, and a closed tab hears nothing.
-    if (!isCurrent() || isAbortError(err) || tabMoved()) return;
+    // A cancelled, superseded, or manually overridden generation is not a failure,
+    // and a closed tab hears nothing.
+    if (!isCurrent() || isAbortError(err) || tabMoved() || !draftUnchanged()) return;
     deps.notify(msg("生成提交信息失败：{error}", { error: errorText(err) }), "error");
   } finally {
     if (running.get(key) === task) {
@@ -366,5 +479,9 @@ function errorText(error: unknown): string {
 export function resetCommitGenForTest(): void {
   for (const task of running.values()) task.controller.abort();
   running.clear();
-  useCommitGenStore.setState({ drafts: {}, tasks: {}, focusRequests: {} });
+  draftRevisions.clear();
+  tabCwds.clear();
+  pendingCommitWrites.clear();
+  commitDraftSaver.cancel();
+  useCommitGenStore.setState({ drafts: {}, generatedBaselines: {}, tasks: {}, focusRequests: {} });
 }

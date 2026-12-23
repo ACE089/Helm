@@ -1,9 +1,31 @@
-import { useEffect, useState, type MouseEvent, type ReactNode } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type MouseEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
 import { createPortal } from "react-dom";
 
 import { bridge } from "../bridge";
+import type { UserImage } from "../chat/types";
 import { msg, useUiLanguage } from "../locale";
-import { IconChevronRight, IconJumpToSource, IconVideo, IconX } from "./Icons";
+import {
+  IconCheck,
+  IconChevronRight,
+  IconCopy,
+  IconFolder,
+  IconImage,
+  IconJumpToSource,
+  IconMinus,
+  IconPlus,
+  IconVideo,
+  IconX,
+} from "./Icons";
 import { isImeComposing } from "./ime";
 
 export interface MediaPreviewItem {
@@ -17,16 +39,40 @@ export interface MediaPreviewItem {
   mediaType?: string;
   data?: string;
   previewUrl?: string;
+  loading?: boolean;
 }
 
-const resolvedVideoUrlCache = new Map<string, Promise<string | null>>();
-
-export function resetResolvedVideoUrlCacheForTests(): void {
-  resolvedVideoUrlCache.clear();
+export interface ImageViewTransform {
+  scale: number;
+  x: number;
+  y: number;
 }
 
-export function resolveVideoUrlForPath(path: string): Promise<string | null> {
-  const existing = resolvedVideoUrlCache.get(path);
+export const MIN_ZOOM = 0.25;
+export const MAX_ZOOM = 8;
+export const ZOOM_STEP = 1.25;
+const MAX_RELATIVE_SCALE = 24;
+const FIT_EPSILON = 0.01;
+const DRAG_CLICK_THRESHOLD_PX = 4;
+
+const IDENTITY_TRANSFORM: ImageViewTransform = { scale: 1, x: 0, y: 0 };
+const RASTER_IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|bmp|ico|avif|heic)$/i;
+
+const resolvedMediaUrlCache = new Map<string, Promise<string | null>>();
+
+export function resetResolvedMediaUrlCacheForTests(): void {
+  resolvedMediaUrlCache.clear();
+}
+
+export const resetResolvedVideoUrlCacheForTests = resetResolvedMediaUrlCacheForTests;
+
+export function isRasterImagePath(path: string): boolean {
+  const clean = path.split(/[?#]/, 1)[0];
+  return RASTER_IMAGE_EXT_RE.test(clean);
+}
+
+export function resolveMediaUrlForPath(path: string): Promise<string | null> {
+  const existing = resolvedMediaUrlCache.get(path);
   if (existing) return existing;
   if (!bridge?.registerMediaFile) {
     return Promise.resolve(null);
@@ -35,12 +81,14 @@ export function resolveVideoUrlForPath(path: string): Promise<string | null> {
     .registerMediaFile(path)
     .then((media) => media.url || null)
     .catch(() => {
-      resolvedVideoUrlCache.delete(path);
+      resolvedMediaUrlCache.delete(path);
       return null;
     });
-  resolvedVideoUrlCache.set(path, promise);
+  resolvedMediaUrlCache.set(path, promise);
   return promise;
 }
+
+export const resolveVideoUrlForPath = resolveMediaUrlForPath;
 
 /** Append a tiny timestamp fragment so WebKit/Chromium paints the first video frame at rest. */
 export function videoFrameSrc(url: string): string {
@@ -48,23 +96,262 @@ export function videoFrameSrc(url: string): string {
   return url.includes("#") ? url : `${url}#t=0.001`;
 }
 
-function formatMediaFileSize(bytes?: number): string | null {
+export function formatMediaFileSize(bytes?: number): string | null {
   if (!bytes || bytes <= 0) return null;
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function useResolvedVideoSrc(src?: string, path?: string): {
+export function imageDataUrl(
+  item: Pick<MediaPreviewItem, "mediaType" | "data"> | null | undefined,
+): string | null {
+  if (!item?.data || !item?.mediaType) return null;
+  return `data:${item.mediaType};base64,${item.data}`;
+}
+
+export function clampZoomScale(scale: number, min = MIN_ZOOM, max = MAX_ZOOM): number {
+  if (!Number.isFinite(scale)) return 1;
+  return Math.min(max, Math.max(min, scale));
+}
+
+export function computeFitScale(
+  naturalWidth: number,
+  naturalHeight: number,
+  maxWidth: number,
+  maxHeight: number,
+): number {
+  if (naturalWidth <= 0 || naturalHeight <= 0 || maxWidth <= 0 || maxHeight <= 0) {
+    return 1;
+  }
+  const ratio = Math.min(maxWidth / naturalWidth, maxHeight / naturalHeight, 1);
+  return ratio > 0 ? ratio : 1;
+}
+
+export function computeActualSizeScale(fitScale: number): number {
+  if (Number.isFinite(fitScale) && fitScale > 0 && fitScale < 0.99) {
+    return Math.min(MAX_RELATIVE_SCALE, 1 / fitScale);
+  }
+  return 2;
+}
+
+export function computeZoomBounds(fitScale: number): { min: number; max: number } {
+  const safeFit = Number.isFinite(fitScale) && fitScale > 0 ? fitScale : 1;
+  const max = Math.min(MAX_RELATIVE_SCALE, Math.max(MAX_ZOOM, MAX_ZOOM / safeFit));
+  return { min: MIN_ZOOM, max };
+}
+
+export function computeDoubleClickScale(currentScale: number, fitScale: number): number {
+  return Math.abs(currentScale - 1) > FIT_EPSILON ? 1 : computeActualSizeScale(fitScale);
+}
+
+export function computeEffectiveZoomPercent(scale: number, fitScale: number): number {
+  const safeFit = Number.isFinite(fitScale) && fitScale > 0 ? fitScale : 1;
+  return Math.max(1, Math.round(scale * safeFit * 100));
+}
+
+export function zoomAroundPoint(
+  prev: ImageViewTransform,
+  nextScale: number,
+  pointerOffsetX: number,
+  pointerOffsetY: number,
+  bounds?: { min?: number; max?: number },
+): ImageViewTransform {
+  const clamped = clampZoomScale(nextScale, bounds?.min ?? MIN_ZOOM, bounds?.max ?? MAX_ZOOM);
+  if (clamped <= 1 + FIT_EPSILON && clamped >= 1 - FIT_EPSILON) {
+    return IDENTITY_TRANSFORM;
+  }
+  if (clamped < 1) {
+    return { scale: clamped, x: 0, y: 0 };
+  }
+  const prevScale = prev.scale > 0 ? prev.scale : 1;
+  const ratio = clamped / prevScale;
+  return {
+    scale: clamped,
+    x: pointerOffsetX - (pointerOffsetX - prev.x) * ratio,
+    y: pointerOffsetY - (pointerOffsetY - prev.y) * ratio,
+  };
+}
+
+export function nextGalleryIndex(currentIndex: number, length: number, delta: number): number {
+  if (length <= 0) return 0;
+  return (((currentIndex + delta) % length) + length) % length;
+}
+
+export function isZoomedTransform(transform: ImageViewTransform): boolean {
+  return transform.scale > 1 + FIT_EPSILON;
+}
+
+export function isScaledTransform(transform: ImageViewTransform): boolean {
+  return Math.abs(transform.scale - 1) > FIT_EPSILON;
+}
+
+export function resolveRevealTarget(
+  path: string | undefined,
+  cwd?: string,
+): { cwd: string; relPath: string } | null {
+  const trimmed = path?.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith("external:/") || trimmed.startsWith("external:~/")) {
+    return { cwd: cwd || "/", relPath: trimmed };
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("~/")) {
+    return { cwd: cwd || "/", relPath: `external:${trimmed}` };
+  }
+  if (cwd) {
+    return { cwd, relPath: trimmed };
+  }
+  return null;
+}
+
+function errorMessageOf(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (
+    err &&
+    typeof err === "object" &&
+    "message" in err &&
+    typeof (err as { message?: unknown }).message === "string"
+  ) {
+    return (err as { message: string }).message;
+  }
+  return String(err);
+}
+
+async function blobToPngBlob(blob: Blob): Promise<Blob> {
+  if (blob.type === "image/png") return blob;
+  if (typeof document === "undefined" || typeof createImageBitmap === "undefined") {
+    return blob;
+  }
+  const bitmap = await createImageBitmap(blob);
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width;
+    canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return blob;
+    ctx.drawImage(bitmap, 0, 0);
+    const converted = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob((result) => resolve(result), "image/png"),
+    );
+    return converted ?? blob;
+  } finally {
+    bitmap.close();
+  }
+}
+
+export function resolveAbsoluteMediaPath(
+  path: string | undefined,
+  cwd?: string,
+): string | undefined {
+  const trimmed = path?.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("external:/") || trimmed.startsWith("external:~/")) {
+    return trimmed.slice("external:".length);
+  }
+  if (trimmed.startsWith("/") || trimmed.startsWith("~/")) {
+    return trimmed;
+  }
+  if (cwd) {
+    return `${cwd.replace(/\/+$/, "")}/${trimmed.replace(/^\/+/, "")}`;
+  }
+  return undefined;
+}
+
+export interface DragClickGuard {
+  suppressNext: () => void;
+  consumeBackdropClick: () => boolean;
+  clear: () => void;
+}
+
+export function createDragClickGuard(): DragClickGuard {
+  let suppressed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const clear = () => {
+    suppressed = false;
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return {
+    suppressNext: () => {
+      clear();
+      suppressed = true;
+      timer = setTimeout(() => {
+        suppressed = false;
+        timer = null;
+      }, 0);
+    },
+    consumeBackdropClick: () => {
+      if (!suppressed) return false;
+      clear();
+      return true;
+    },
+    clear,
+  };
+}
+
+export async function copyImageItemToClipboard(
+  item: MediaPreviewItem,
+  resolvedUrl: string | null,
+  cwd?: string,
+): Promise<boolean> {
+  if (bridge?.copyImageToClipboard && (item.path || item.data)) {
+    const absPath = resolveAbsoluteMediaPath(item.path, cwd);
+    if (absPath) {
+      try {
+        await bridge.copyImageToClipboard({ path: absPath });
+        return true;
+      } catch {
+        // Retry with inline data below before falling back to Web Clipboard API.
+      }
+    }
+    if (item.data) {
+      try {
+        await bridge.copyImageToClipboard({ data: item.data, mediaType: item.mediaType });
+        return true;
+      } catch {
+        // Fall through to Web Clipboard API fallback (e.g., browser preview or unsupported OS path).
+      }
+    }
+  }
+
+  const src = resolvedUrl ?? imageDataUrl(item);
+  if (
+    !src ||
+    typeof navigator === "undefined" ||
+    !navigator.clipboard?.write ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    return false;
+  }
+  try {
+    const response = await fetch(src);
+    if (!response.ok) return false;
+    const rawBlob = await response.blob();
+    const pngBlob = await blobToPngBlob(rawBlob);
+    await navigator.clipboard.write([new ClipboardItem({ [pngBlob.type || "image/png"]: pngBlob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function useResolvedMediaSrc(
+  src?: string,
+  path?: string,
+  fallbackDataUrl?: string | null,
+): {
   url: string | null;
   loading: boolean;
 } {
-  const [resolved, setResolved] = useState<string | null>(src ?? null);
-  const [loading, setLoading] = useState(!src && Boolean(path));
+  const immediate = src || fallbackDataUrl || null;
+  const [resolved, setResolved] = useState<string | null>(immediate);
+  const [loading, setLoading] = useState(!immediate && Boolean(path));
 
   useEffect(() => {
-    if (src) {
-      setResolved(src);
+    if (immediate) {
+      setResolved(immediate);
       setLoading(false);
       return;
     }
@@ -75,7 +362,7 @@ export function useResolvedVideoSrc(src?: string, path?: string): {
     }
     let cancelled = false;
     setLoading(true);
-    void resolveVideoUrlForPath(path).then((url) => {
+    void resolveMediaUrlForPath(path).then((url) => {
       if (cancelled) return;
       setResolved(url);
       setLoading(false);
@@ -83,9 +370,16 @@ export function useResolvedVideoSrc(src?: string, path?: string): {
     return () => {
       cancelled = true;
     };
-  }, [src, path]);
+  }, [immediate, path]);
 
   return { url: resolved, loading };
+}
+
+export function useResolvedVideoSrc(src?: string, path?: string): {
+  url: string | null;
+  loading: boolean;
+} {
+  return useResolvedMediaSrc(src, path, null);
 }
 
 export function VideoThumbnail({
@@ -109,7 +403,7 @@ export function VideoThumbnail({
   onClick?: (event: MouseEvent<HTMLDivElement>) => void;
   onDoubleClick?: (event: MouseEvent<HTMLDivElement>) => void;
 }) {
-  const { url } = useResolvedVideoSrc(src, path);
+  const { url } = useResolvedMediaSrc(src, path);
   const [frameReady, setFrameReady] = useState(false);
   const [failed, setFailed] = useState(false);
 
@@ -195,31 +489,212 @@ export function VideoThumbnail({
   );
 }
 
+function LightboxThumbnailImage({ item }: { item: MediaPreviewItem }) {
+  const { url } = useResolvedMediaSrc(item.previewUrl, item.path, imageDataUrl(item));
+  if (!url) {
+    return (
+      <span className="flex h-full w-full items-center justify-center bg-zinc-900 text-white/60">
+        <IconImage size={14} />
+      </span>
+    );
+  }
+  return (
+    <img
+      src={url}
+      alt={item.label}
+      draggable={false}
+      className="h-full w-full object-cover"
+    />
+  );
+}
+
 export function MediaLightbox({
   items,
   index,
   onChangeIndex,
   onClose,
+  cwd,
+  returnFocusTo,
 }: {
   items: MediaPreviewItem[];
   index: number;
   onChangeIndex: (next: number) => void;
   onClose: () => void;
+  cwd?: string;
+  returnFocusTo?: HTMLElement | null;
 }) {
   useUiLanguage();
   const current = items[index] ?? null;
   const isVideo = current?.kind === "video";
-  const { url: resolvedVideoUrl, loading: videoLoading } = useResolvedVideoSrc(
-    isVideo ? current.previewUrl : undefined,
-    isVideo ? current.path : undefined,
+  const fallbackDataUrl = !isVideo ? imageDataUrl(current) : null;
+  const { url: resolvedMediaUrl, loading: urlLoading } = useResolvedMediaSrc(
+    current?.previewUrl,
+    current?.path,
+    fallbackDataUrl,
   );
+  const mediaLoading = Boolean(current?.loading) || urlLoading;
+
   const [videoError, setVideoError] = useState(false);
+  const [imageError, setImageError] = useState(false);
+  const [imageLoaded, setImageLoaded] = useState(false);
+  const [transform, setTransform] = useState<ImageViewTransform>(IDENTITY_TRANSFORM);
+  const [dragging, setDragging] = useState(false);
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number } | null>(null);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [actionFeedback, setActionFeedback] = useState<{
+    text: string;
+    tone: "info" | "error";
+  } | null>(null);
+  const [copiedImage, setCopiedImage] = useState(false);
   const [openError, setOpenError] = useState<string | null>(null);
 
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(returnFocusTo ?? null);
+  returnFocusRef.current = returnFocusTo ?? null;
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dragClickGuardRef = useRef<DragClickGuard | null>(null);
+  if (!dragClickGuardRef.current) {
+    dragClickGuardRef.current = createDragClickGuard();
+  }
+  const dragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    originX: 0,
+    originY: 0,
+    moved: false,
+  });
+
+  // Focus modal dialog on open and restore focus to the trigger element when closing.
+  useEffect(() => {
+    const previousFocus =
+      typeof document !== "undefined" ? (document.activeElement as HTMLElement | null) : null;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      const target = returnFocusRef.current ?? previousFocus;
+      if (target && target.isConnected) {
+        target.focus({ preventScroll: true });
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+      if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+      dragClickGuardRef.current?.clear();
+    };
+  }, []);
+
+  const showFeedback = useCallback((text: string, tone: "info" | "error" = "info") => {
+    setActionFeedback({ text, tone });
+    if (feedbackTimerRef.current) clearTimeout(feedbackTimerRef.current);
+    feedbackTimerRef.current = setTimeout(() => setActionFeedback(null), 1800);
+  }, []);
+
+  // Track viewport size so double-click 1:1 pixel zoom stays accurate across window resizes.
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const nextW = Math.max(0, el.clientWidth - 96);
+      const nextH = Math.max(0, el.clientHeight - 32);
+      setViewportSize((prev) =>
+        Math.abs(prev.w - nextW) > 1 || Math.abs(prev.h - nextH) > 1
+          ? { w: nextW, h: nextH }
+          : prev,
+      );
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") {
+      window.addEventListener("resize", measure);
+      return () => window.removeEventListener("resize", measure);
+    }
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [current?.id]);
+
+  // Reset media state and zoom/pan whenever switching gallery items or sources.
   useEffect(() => {
     setVideoError(false);
+    setImageError(false);
+    setImageLoaded(false);
     setOpenError(null);
-  }, [current?.id, resolvedVideoUrl]);
+    setTransform(IDENTITY_TRANSFORM);
+    setDragging(false);
+    setNaturalSize(null);
+    setCopiedImage(false);
+    dragRef.current.active = false;
+    dragRef.current.moved = false;
+    dragClickGuardRef.current?.clear();
+  }, [current?.id, resolvedMediaUrl]);
+
+  // Handle cached/already-decoded images without getting stuck on a loading spinner.
+  useLayoutEffect(() => {
+    const img = imgRef.current;
+    if (isVideo || !img || !resolvedMediaUrl) return;
+    if (img.complete && img.naturalWidth > 0) {
+      setImageLoaded(true);
+      setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+    }
+  }, [isVideo, resolvedMediaUrl, current?.id]);
+
+  const fitScale = useMemo(
+    () =>
+      naturalSize
+        ? computeFitScale(naturalSize.w, naturalSize.h, viewportSize.w, viewportSize.h)
+        : 1,
+    [naturalSize, viewportSize.h, viewportSize.w],
+  );
+  const zoomBounds = useMemo(() => computeZoomBounds(fitScale), [fitScale]);
+  const zoomed = isZoomedTransform(transform);
+  const scaled = isScaledTransform(transform);
+  const effectivePercent = computeEffectiveZoomPercent(transform.scale, fitScale);
+
+  const stepZoom = useCallback(
+    (factor: number) => {
+      setTransform((prev) => zoomAroundPoint(prev, prev.scale * factor, 0, 0, zoomBounds));
+    },
+    [zoomBounds],
+  );
+
+  const resetZoom = useCallback(() => {
+    setTransform(IDENTITY_TRANSFORM);
+  }, []);
+
+  // Attach non-passive wheel listener so mouse wheel / trackpad pinch zooms without scrolling behind.
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport || isVideo || !current || imageError || !resolvedMediaUrl) return;
+    const onWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = viewport.getBoundingClientRect();
+      const pointerOffsetX = event.clientX - (rect.left + rect.width / 2);
+      const pointerOffsetY = event.clientY - (rect.top + rect.height / 2);
+      const sensitivity = event.ctrlKey ? 0.01 : 0.0022;
+      const factor = Math.exp(-Math.max(-240, Math.min(240, event.deltaY)) * sensitivity);
+      if (!Number.isFinite(factor) || factor <= 0 || Math.abs(factor - 1) < 0.001) return;
+      setTransform((prev) =>
+        zoomAroundPoint(prev, prev.scale * factor, pointerOffsetX, pointerOffsetY, zoomBounds),
+      );
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", onWheel);
+  }, [current, imageError, isVideo, resolvedMediaUrl, zoomBounds]);
 
   useEffect(() => {
     if (!current) return;
@@ -231,51 +706,167 @@ export function MediaLightbox({
         onClose();
         return;
       }
+      if (!isVideo && !event.metaKey && !event.ctrlKey && !event.altKey) {
+        if (event.key === "0") {
+          event.preventDefault();
+          event.stopPropagation();
+          resetZoom();
+          return;
+        }
+        if (event.key === "+" || event.key === "=") {
+          event.preventDefault();
+          event.stopPropagation();
+          stepZoom(ZOOM_STEP);
+          return;
+        }
+        if (event.key === "-") {
+          event.preventDefault();
+          event.stopPropagation();
+          stepZoom(1 / ZOOM_STEP);
+          return;
+        }
+      }
       if (items.length <= 1) return;
       const focusedTag = (document.activeElement as HTMLElement | null)?.tagName;
       if (current.kind === "video" && focusedTag === "VIDEO") return;
       if (event.key === "ArrowLeft") {
         event.preventDefault();
         event.stopPropagation();
-        onChangeIndex((index - 1 + items.length) % items.length);
+        onChangeIndex(nextGalleryIndex(index, items.length, -1));
       } else if (event.key === "ArrowRight") {
         event.preventDefault();
         event.stopPropagation();
-        onChangeIndex((index + 1) % items.length);
+        onChangeIndex(nextGalleryIndex(index, items.length, 1));
       }
     };
     document.addEventListener("keydown", onKeyDown, true);
     return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [current, items.length, index, onChangeIndex, onClose]);
+  }, [current, items.length, index, isVideo, onChangeIndex, onClose, resetZoom, stepZoom]);
 
   if (!current) return null;
 
   const sizeText = formatMediaFileSize(current.size);
-  const canOpenExternally = Boolean(isVideo && current.path && bridge.openMediaFile);
+  const revealTarget = resolveRevealTarget(current.path, cwd);
+  const canRevealInFinder = Boolean(revealTarget && bridge.revealInFinder);
+  const canOpenExternally = Boolean(current.path && bridge.openMediaFile);
+
   const handleOpenExternal = () => {
     if (!current.path || !bridge.openMediaFile) return;
     setOpenError(null);
-    void bridge.openMediaFile(current.path).catch((err: { message?: string } | unknown) => {
-      const message =
-        err && typeof err === "object" && "message" in err
-          ? String((err as { message: unknown }).message)
-          : String(err);
+    void bridge.openMediaFile(current.path).catch((err: unknown) => {
+      const message = errorMessageOf(err);
       setOpenError(message);
+      showFeedback(message, "error");
     });
+  };
+
+  const handleRevealInFinder = () => {
+    if (!revealTarget || !bridge.revealInFinder) return;
+    setOpenError(null);
+    void bridge.revealInFinder(revealTarget.cwd, revealTarget.relPath).catch((err: unknown) => {
+      const message = msg("无法在 Finder 中打开：{error}", { error: errorMessageOf(err) });
+      setOpenError(message);
+      showFeedback(message, "error");
+    });
+  };
+
+  const handleCopyImage = () => {
+    if (isVideo) return;
+    void copyImageItemToClipboard(current, resolvedMediaUrl, cwd).then((ok) => {
+      if (ok) {
+        setCopiedImage(true);
+        if (copiedTimerRef.current) clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = setTimeout(() => setCopiedImage(false), 1400);
+        showFeedback(msg("已复制图片"), "info");
+      } else {
+        showFeedback(msg("复制图片失败"), "error");
+      }
+    });
+  };
+
+  const handleImageDoubleClick = (event: MouseEvent<HTMLImageElement>) => {
+    event.preventDefault();
+    event.stopPropagation();
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const rect = viewport.getBoundingClientRect();
+    const pointerOffsetX = event.clientX - (rect.left + rect.width / 2);
+    const pointerOffsetY = event.clientY - (rect.top + rect.height / 2);
+    const nextScale = computeDoubleClickScale(transform.scale, fitScale);
+    setTransform((prev) =>
+      nextScale === 1
+        ? IDENTITY_TRANSFORM
+        : zoomAroundPoint(prev, nextScale, pointerOffsetX, pointerOffsetY, zoomBounds),
+    );
+  };
+
+  const handlePointerDown = (event: ReactPointerEvent<HTMLImageElement>) => {
+    if (!zoomed || event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragRef.current = {
+      active: true,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: transform.x,
+      originY: transform.y,
+      moved: false,
+    };
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+    setDragging(true);
+  };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLImageElement>) => {
+    const drag = dragRef.current;
+    if (!drag.active || drag.pointerId !== event.pointerId) return;
+    const dx = event.clientX - drag.startX;
+    const dy = event.clientY - drag.startY;
+    if (!drag.moved && Math.hypot(dx, dy) > DRAG_CLICK_THRESHOLD_PX) {
+      drag.moved = true;
+    }
+    setTransform((prev) => ({
+      scale: prev.scale,
+      x: drag.originX + dx,
+      y: drag.originY + dy,
+    }));
+  };
+
+  const endPointerDrag = (event: ReactPointerEvent<HTMLImageElement>) => {
+    const drag = dragRef.current;
+    if (!drag.active || drag.pointerId !== event.pointerId) return;
+    drag.active = false;
+    if (drag.moved) {
+      dragClickGuardRef.current?.suppressNext();
+    }
+    drag.moved = false;
+    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    setDragging(false);
+  };
+
+  const handleBackdropClick = (event: MouseEvent<HTMLElement>) => {
+    if (dragClickGuardRef.current?.consumeBackdropClick()) {
+      return;
+    }
+    if (event.target === event.currentTarget) {
+      onClose();
+    }
   };
 
   return createPortal(
     <div
+      ref={dialogRef}
+      tabIndex={-1}
       role="dialog"
       aria-modal="true"
       aria-label={isVideo ? msg("视频预览") : msg("图片预览")}
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/82 p-5 backdrop-blur-[3px]"
+      onClick={handleBackdropClick}
+      className="fixed inset-0 z-50 flex flex-col items-center justify-between bg-black/82 p-5 outline-none backdrop-blur-[3px]"
     >
       {/* Top info & actions bar */}
       <div
         onClick={(event) => event.stopPropagation()}
-        className="flex w-full max-w-[1100px] items-center justify-between gap-4"
+        className="flex w-full max-w-[1200px] items-center justify-between gap-4"
       >
         <div className="flex min-w-0 items-center gap-2.5 text-[13px] text-white/90">
           <span className="shrink-0 rounded-full bg-white/14 px-2 py-0.5 font-mono text-[11.5px] font-medium text-white">
@@ -296,18 +887,81 @@ export function MediaLightbox({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1">
+          {!isVideo && resolvedMediaUrl && !imageError && (
+            <div className="mr-1 flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => stepZoom(1 / ZOOM_STEP)}
+                disabled={transform.scale <= zoomBounds.min + 0.001}
+                aria-label={msg("缩小")}
+                title={msg("缩小")}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-35 disabled:hover:bg-transparent"
+              >
+                <IconMinus size={15} />
+              </button>
+              {scaled && (
+                <button
+                  type="button"
+                  onClick={resetZoom}
+                  aria-label={msg("重置缩放")}
+                  title={msg("适应窗口")}
+                  className="inline-flex h-8 min-w-[48px] items-center justify-center rounded-lg px-2 font-mono text-[11.5px] text-white/85 transition-colors hover:bg-white/15 hover:text-white"
+                >
+                  {effectivePercent}%
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => stepZoom(ZOOM_STEP)}
+                disabled={transform.scale >= zoomBounds.max - 0.001}
+                aria-label={msg("放大")}
+                title={msg("放大")}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white disabled:opacity-35 disabled:hover:bg-transparent"
+              >
+                <IconPlus size={15} />
+              </button>
+            </div>
+          )}
+
+          {!isVideo && (resolvedMediaUrl || current.path || current.data) && (
+            <button
+              type="button"
+              onClick={handleCopyImage}
+              aria-label={msg("复制图片")}
+              title={copiedImage ? msg("已复制图片") : msg("复制图片")}
+              className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors hover:bg-white/15 hover:text-white ${
+                copiedImage ? "text-emerald-300" : "text-white/75"
+              }`}
+            >
+              {copiedImage ? <IconCheck size={16} /> : <IconCopy size={15} />}
+            </button>
+          )}
+
+          {canRevealInFinder && (
+            <button
+              type="button"
+              onClick={handleRevealInFinder}
+              aria-label={msg("在 Finder 中显示")}
+              title={msg("在 Finder 中显示")}
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+            >
+              <IconFolder size={16} />
+            </button>
+          )}
+
           {canOpenExternally && (
             <button
               type="button"
               onClick={handleOpenExternal}
+              aria-label={msg("用系统应用打开")}
               title={msg("用系统应用打开")}
-              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] text-white/80 transition-colors hover:bg-white/15 hover:text-white"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/75 transition-colors hover:bg-white/15 hover:text-white"
             >
-              <IconJumpToSource size={14} />
-              <span>{msg("用系统应用打开")}</span>
+              <IconJumpToSource size={15} />
             </button>
           )}
+
           <button
             type="button"
             onClick={onClose}
@@ -321,27 +975,31 @@ export function MediaLightbox({
       </div>
 
       {/* Main viewport + prev/next arrows */}
-      <div className="relative flex min-h-0 w-full flex-1 items-center justify-center px-12 py-4">
+      <div
+        ref={viewportRef}
+        onClick={handleBackdropClick}
+        className="relative flex min-h-0 w-full flex-1 items-center justify-center overflow-hidden px-12 py-4"
+      >
         {items.length > 1 && (
           <button
             type="button"
             onClick={(event) => {
               event.stopPropagation();
-              onChangeIndex((index - 1 + items.length) % items.length);
+              onChangeIndex(nextGalleryIndex(index, items.length, -1));
             }}
             aria-label={msg("上一个")}
             title={msg("上一个 (←)")}
-            className="absolute left-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+            className="absolute left-1 z-10 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
           >
             <IconChevronRight size={22} className="rotate-180" />
           </button>
         )}
 
         {isVideo ? (
-          resolvedVideoUrl && !videoError ? (
+          resolvedMediaUrl && !videoError ? (
             <video
               key={current.id}
-              src={resolvedVideoUrl}
+              src={resolvedMediaUrl}
               controls
               autoPlay
               playsInline
@@ -359,7 +1017,7 @@ export function MediaLightbox({
               </span>
               <div className="space-y-1">
                 <div className="text-[14px] font-medium text-white">
-                  {videoLoading
+                  {mediaLoading
                     ? msg("正在加载视频…")
                     : videoError
                       ? msg("当前格式暂不支持内置播放")
@@ -374,7 +1032,7 @@ export function MediaLightbox({
                   <div className="text-[12px] text-rose-300">{openError}</div>
                 )}
               </div>
-              {canOpenExternally && !videoLoading && (
+              {canOpenExternally && !mediaLoading && (
                 <button
                   type="button"
                   onClick={handleOpenExternal}
@@ -386,14 +1044,107 @@ export function MediaLightbox({
               )}
             </div>
           )
+        ) : resolvedMediaUrl && !imageError ? (
+          <div className="relative flex max-h-full max-w-full items-center justify-center">
+            {!imageLoaded && (
+              <div
+                aria-label={msg("正在加载图片…")}
+                className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center"
+              >
+                <span className="spinner !h-6 !w-6 !border-white/75 !border-t-transparent" />
+              </div>
+            )}
+            <img
+              ref={imgRef}
+              key={`${current.id}:${resolvedMediaUrl}`}
+              src={resolvedMediaUrl}
+              alt={current.name ?? current.label}
+              draggable={false}
+              onClick={(event) => {
+                dragClickGuardRef.current?.clear();
+                event.stopPropagation();
+              }}
+              onDoubleClick={handleImageDoubleClick}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={endPointerDrag}
+              onPointerCancel={endPointerDrag}
+              onLoad={(event) => {
+                const img = event.currentTarget;
+                setImageLoaded(true);
+                if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight });
+                }
+              }}
+              onError={() => {
+                setImageError(true);
+                setImageLoaded(false);
+              }}
+              style={{
+                transform: `translate3d(${transform.x}px, ${transform.y}px, 0) scale(${transform.scale})`,
+                transformOrigin: "center center",
+              }}
+              className={`max-h-[calc(100vh-156px)] max-w-[calc(100vw-136px)] select-none rounded-[10px] object-contain shadow-2xl ring-1 ring-white/12 transition-opacity duration-150 ${
+                imageLoaded ? "opacity-100" : "opacity-0"
+              } ${
+                zoomed
+                  ? dragging
+                    ? "cursor-grabbing touch-none"
+                    : "cursor-grab touch-none"
+                  : "cursor-zoom-in"
+              }`}
+            />
+          </div>
         ) : (
-          <img
-            src={`data:${current.mediaType};base64,${current.data}`}
-            alt={current.label}
-            draggable={false}
+          <div
             onClick={(event) => event.stopPropagation()}
-            className="max-h-[calc(100vh-156px)] max-w-[calc(100vw-136px)] select-none rounded-[10px] object-contain shadow-2xl ring-1 ring-white/12"
-          />
+            className="flex w-full max-w-[380px] flex-col items-center gap-3 rounded-[14px] bg-zinc-900/95 px-6 py-7 text-center text-white shadow-2xl ring-1 ring-white/12"
+          >
+            <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-white/10 text-white/85">
+              <IconImage size={22} />
+            </span>
+            <div className="space-y-1">
+              <div className="text-[14px] font-medium text-white">
+                {mediaLoading
+                  ? msg("正在加载图片…")
+                  : imageError
+                    ? msg("当前图片格式暂不支持内置预览")
+                    : msg("无法加载图片预览")}
+              </div>
+              {current.name && (
+                <div className="max-w-[320px] truncate font-mono text-[12px] text-white/60">
+                  {current.name}
+                </div>
+              )}
+              {openError && (
+                <div className="text-[12px] text-rose-300">{openError}</div>
+              )}
+            </div>
+            {!mediaLoading && (canRevealInFinder || canOpenExternally) && (
+              <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                {canRevealInFinder && (
+                  <button
+                    type="button"
+                    onClick={handleRevealInFinder}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white/14 px-3.5 py-1.5 text-[13px] font-medium text-white transition-colors hover:bg-white/22"
+                  >
+                    <IconFolder size={14} />
+                    <span>{msg("在 Finder 中显示")}</span>
+                  </button>
+                )}
+                {canOpenExternally && (
+                  <button
+                    type="button"
+                    onClick={handleOpenExternal}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-white px-3.5 py-1.5 text-[13px] font-medium text-zinc-950 transition-opacity hover:opacity-90"
+                  >
+                    <IconJumpToSource size={14} />
+                    <span>{msg("用系统应用打开")}</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {items.length > 1 && (
@@ -401,14 +1152,28 @@ export function MediaLightbox({
             type="button"
             onClick={(event) => {
               event.stopPropagation();
-              onChangeIndex((index + 1) % items.length);
+              onChangeIndex(nextGalleryIndex(index, items.length, 1));
             }}
             aria-label={msg("下一个")}
             title={msg("下一个 (→)")}
-            className="absolute right-1 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
+            className="absolute right-1 z-10 flex h-10 w-10 items-center justify-center rounded-full text-white/75 transition-colors hover:bg-white/15 hover:text-white"
           >
             <IconChevronRight size={22} />
           </button>
+        )}
+
+        {actionFeedback && (
+          <div
+            role="status"
+            onClick={(event) => event.stopPropagation()}
+            className={`pointer-events-none absolute bottom-4 left-1/2 z-20 -translate-x-1/2 rounded-full px-3.5 py-1.5 text-[12px] font-medium shadow-lg ring-1 backdrop-blur-[4px] ${
+              actionFeedback.tone === "error"
+                ? "bg-rose-950/90 text-rose-100 ring-rose-400/30"
+                : "bg-zinc-900/90 text-white ring-white/15"
+            }`}
+          >
+            {actionFeedback.text}
+          </div>
         )}
       </div>
 
@@ -440,12 +1205,7 @@ export function MediaLightbox({
                     className="h-full w-full"
                   />
                 ) : (
-                  <img
-                    src={`data:${item.mediaType};base64,${item.data}`}
-                    alt={item.label}
-                    draggable={false}
-                    className="h-full w-full object-cover"
-                  />
+                  <LightboxThumbnailImage item={item} />
                 )}
                 {item.index !== undefined && (
                   <span className="pointer-events-none absolute bottom-0.5 right-0.5 rounded-full bg-black/75 px-1 font-mono text-[9px] leading-[13px] text-white">
@@ -461,5 +1221,39 @@ export function MediaLightbox({
       )}
     </div>,
     document.body,
+  );
+}
+
+export function UserImageLightbox({
+  images,
+  index,
+  onChangeIndex,
+  onClose,
+}: {
+  images: UserImage[];
+  index: number;
+  onChangeIndex: (next: number) => void;
+  onClose: () => void;
+}) {
+  useUiLanguage();
+  const items = useMemo<MediaPreviewItem[]>(
+    () =>
+      images.map((img, idx) => ({
+        id: `${idx}-${img.mediaType}-${img.data.slice(0, 16)}`,
+        kind: "image" as const,
+        label: msg("图片 {index}", { index: idx + 1 }),
+        index: idx + 1,
+        mediaType: img.mediaType,
+        data: img.data,
+      })),
+    [images],
+  );
+  return (
+    <MediaLightbox
+      items={items}
+      index={index}
+      onChangeIndex={onChangeIndex}
+      onClose={onClose}
+    />
   );
 }

@@ -220,7 +220,11 @@ function EditDetail({
       {filePath && (
         <button
           type="button"
-          onClick={() => void useApp.getState().openFileInWorkbench(filePath, { tabId })}
+          onClick={(event) => {
+            const isMac = typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform);
+            const newTab = isMac ? event.metaKey : event.ctrlKey;
+            void useApp.getState().openFileInWorkbench(filePath, { tabId, ...(newTab ? { newTab: true } : {}) });
+          }}
           title={msg("在右侧工作台查看文件")}
           className="inline-flex max-w-full self-start items-center gap-1 rounded px-1 py-0.5 font-mono text-code leading-[1.6] text-muted transition-colors hover:bg-hover hover:text-blue"
         >
@@ -384,7 +388,9 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
             type="button"
             onClick={(event) => {
               event.stopPropagation();
-              void useApp.getState().openFileInWorkbench(fileTarget, { tabId });
+              const isMac = typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform);
+              const newTab = isMac ? event.metaKey : event.ctrlKey;
+              void useApp.getState().openFileInWorkbench(fileTarget, { tabId, ...(newTab ? { newTab: true } : {}) });
             }}
             title={msg("在右侧打开 {path}", { path: displayPath(fileTarget, cwd) })}
             aria-label={msg("在右侧打开文件")}

@@ -76,6 +76,7 @@ import {
   type MenuAnchorRect,
 } from "./sidebar-entries";
 import { msg, useUiLanguage } from "../locale";
+import { searchSessionHistory, type SessionSearchProgress } from "../search/session-search";
 
 interface RowMenuAnchor {
   entry: Entry;
@@ -635,6 +636,7 @@ export function Sidebar() {
   } = useApp.getState();
 
   const [query, setQuery] = useState("");
+  const [bodySearch, setBodySearch] = useState<SessionSearchProgress | null>(null);
   const [expandedScopes, setExpandedScopes] = useState<Record<string, boolean>>({});
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
@@ -790,6 +792,21 @@ export function Sidebar() {
 
   const filter = query.trim().toLowerCase();
   const harnessFilter = workspace.sidebarHarnessFilter;
+  const searchSourceRef = useRef({ entries: allEntries, tabs });
+  searchSourceRef.current = { entries: allEntries, tabs };
+  useEffect(() => {
+    const controller = new AbortController();
+    setBodySearch(null);
+    if (!query.trim()) return () => controller.abort();
+    const timer = window.setTimeout(() => {
+      const source = searchSourceRef.current;
+      void searchSessionHistory({ query, entries: source.entries.filter(entry =>
+        harnessFilter === "all" || entry.harness === harnessFilter), tabs: source.tabs,
+        signal: controller.signal, onProgress: setBodySearch });
+    }, 250);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [query, harnessFilter, sessions]);
+
   const matchesFilter = (entry: Entry) =>
     (harnessFilter === "all" || entry.harness === harnessFilter) && (!filter ||
     entryTitle(entry).toLowerCase().includes(filter) ||
@@ -1556,8 +1573,8 @@ export function Sidebar() {
                 else event.currentTarget.blur();
               } else if (event.key === "ArrowDown") {
                 const firstRow =
-                  scrollListRef.current?.querySelector<HTMLElement>("[data-session-key]") ??
-                  scrollListRef.current?.querySelector<HTMLElement>('[role="button"][tabindex="0"]');
+                  scrollListRef.current?.querySelector<HTMLElement>("[data-session-key], button[data-search-result]") ??
+                  scrollListRef.current?.querySelector<HTMLElement>('[role="button"][tabindex="0"], button[data-search-result]');
                 if (firstRow) {
                   event.preventDefault();
                   firstRow.focus();
@@ -1744,6 +1761,8 @@ export function Sidebar() {
             <button type="button" aria-label={msg("显示全部智能体")} onClick={() => setSidebarHarnessFilter("all")}><IconX size={12} /></button>
           </span>
         </div>}
+        {filter && <div className="sidebar-caption px-2 pb-1 text-muted">{msg("会话标题和项目")}</div>}
+        <div className={filter ? "max-h-[35vh] overflow-y-auto" : undefined}>
         {workspace.sidebarTab === "projects" ? (
           <div className="flex flex-col gap-0.5">
             <button
@@ -2232,6 +2251,36 @@ export function Sidebar() {
             })()}
           </>
         )}
+        </div>
+        {filter && <section aria-label={msg("会话正文")} className="mb-3">
+          <div className="sidebar-caption flex items-center justify-between px-2 pb-1 text-muted">
+            <span>{msg("会话正文")}</span>
+            {(!bodySearch || bodySearch.searching) && <span className="spinner !h-2.5 !w-2.5" aria-label={msg("正在搜索本地历史…")} />}
+          </div>
+          <div className="flex flex-col gap-0.5">
+            {bodySearch?.hits.map((hit, index) => <button
+              key={`${hit.entry.harness}:${hit.entry.key}:${hit.itemId ?? index}`}
+              type="button" data-search-result
+              onClick={() => {
+                selectedDuringFilterRef.current = hit.entry.key;
+                void useApp.getState().openSessionSearchResult(hit);
+              }}
+              className="flex w-full flex-col gap-0.5 rounded-[8px] px-2 py-1.5 text-left transition-colors hover:bg-hover focus-visible:outline-blue/60"
+            >
+              <span className="flex w-full min-w-0 items-center gap-1 text-ui text-ink">
+                <HarnessIcon id={hit.entry.harness} size={11} className="shrink-0 text-subtle" />
+                <span className="truncate">{entryTitle(hit.entry)}</span>
+              </span>
+              <span className="w-full truncate text-ui-xs text-subtle">{entryProjectSubtitle(hit.entry)} · {hit.role === "user" ? msg("用户") : msg("助手")}{hit.entry.archived ? ` · ${msg("已归档")}` : ""}</span>
+              <span className="line-clamp-3 w-full break-words text-ui-sm text-muted [overflow-wrap:anywhere]">{hit.snippet}</span>
+            </button>)}
+          </div>
+          <div role="status" className="px-2 pt-1 text-ui-xs text-subtle">
+            {!bodySearch || bodySearch.searching ? msg("正在搜索本地历史…") : bodySearch.hits.length === 0 ? msg("没有匹配的正文") : null}
+            {bodySearch?.limited && <div>{msg("已达到搜索上限，请缩小关键词范围")}</div>}
+            {!!bodySearch?.unavailable && <div>{msg("部分会话仅搜索已加载的正文，历史不可用或超出读取范围")}</div>}
+          </div>
+        </section>}
       </div>
 
       {/* Floating row action menu */}

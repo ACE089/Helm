@@ -200,19 +200,115 @@ describe("commit generation task", () => {
 
   it("cancels quietly: the CLI process is aborted, nothing is written and nobody is told", async () => {
     const h = parkedDiffs();
+    setCommitDraft("tab-1", "app", "wip");
     startCommitGeneration(request(), h.deps);
     await h.settle();
-    setCommitDraft("tab-1", "app", "wip");
 
     expect(cancelCommitGeneration("tab-1", "app")).toBe(true);
     await h.settle();
 
     expect(h.generateCalls[0].signal.aborted).toBe(true);
     expect(taskOf("tab-1", "app")).toBeUndefined();
-    // A draft the user typed before cancelling is theirs, not the generation's.
+    // A draft the user typed before generating is theirs, not the generation's.
     expect(draftOf("tab-1", "app")).toBe("wip");
     expect(h.notify).not.toHaveBeenCalled();
     expect(cancelCommitGeneration("tab-1", "app")).toBe(false);
+  });
+
+  it("cancels generation silently when the user edits the draft while collecting", async () => {
+    const h = parkedDiffs();
+    let releaseDiff!: (diff: GitFileDiff) => void;
+    (h.deps.fetchFileDiff as ReturnType<typeof vi.fn>).mockImplementationOnce(
+      () => new Promise<GitFileDiff>((resolve) => { releaseDiff = resolve; }),
+    );
+    startCommitGeneration(request(), h.deps);
+
+    expect(taskOf("tab-1", "app")).toMatchObject({ phase: "collecting" });
+    setCommitDraft("tab-1", "app", "feat: manual during collect");
+    releaseDiff(makeDiff("-a\n+b"));
+    await h.settle();
+
+    expect(h.generateCalls).toHaveLength(0);
+    expect(taskOf("tab-1", "app")).toBeUndefined();
+    expect(draftOf("tab-1", "app")).toBe("feat: manual during collect");
+    expect(useCommitGenStore.getState().focusRequests["tab-1"]).toBeUndefined();
+    expect(h.notify).not.toHaveBeenCalled();
+  });
+
+  it("cancels generation silently when the user edits the draft while generating", async () => {
+    const h = parkedDiffs();
+    startCommitGeneration(request(), h.deps);
+    await h.settle();
+
+    expect(taskOf("tab-1", "app")).toMatchObject({ phase: "generating" });
+    setCommitDraft("tab-1", "app", "fix: typed by user");
+    await h.settle();
+
+    expect(h.generateCalls[0].signal.aborted).toBe(true);
+    expect(taskOf("tab-1", "app")).toBeUndefined();
+    expect(draftOf("tab-1", "app")).toBe("fix: typed by user");
+    expect(useCommitGenStore.getState().focusRequests["tab-1"]).toBeUndefined();
+    expect(h.notify).not.toHaveBeenCalled();
+  });
+
+  it("never overwrites manual text or steals focus if a generation resolves or fails late", async () => {
+    const lateCalls: Array<{ resolve: (text: string) => void; reject: (err: unknown) => void }> = [];
+    const h = parkedDiffs();
+    h.deps.generate = () => new Promise<string>((resolve, reject) => {
+      // Intentionally ignore AbortSignal to simulate a resolution racing with cancellation.
+      lateCalls.push({ resolve, reject });
+    });
+
+    startCommitGeneration(request(), h.deps);
+    await h.settle();
+    setCommitDraft("tab-1", "app", "chore: keep my draft");
+    lateCalls[0].resolve("feat: stale generated message");
+    await h.settle();
+
+    expect(draftOf("tab-1", "app")).toBe("chore: keep my draft");
+    expect(useCommitGenStore.getState().focusRequests["tab-1"]).toBeUndefined();
+    expect(h.notify).not.toHaveBeenCalled();
+
+    startCommitGeneration(request(), h.deps);
+    await h.settle();
+    setCommitDraft("tab-1", "app", "chore: edited before failure");
+    lateCalls[1].reject(new Error("late failure"));
+    await h.settle();
+
+    expect(draftOf("tab-1", "app")).toBe("chore: edited before failure");
+    expect(h.notify).not.toHaveBeenCalled();
+  });
+
+  it("keeps another repo's in-flight generation running when editing a sibling repo draft", async () => {
+    const h = parkedDiffs();
+    startCommitGeneration(
+      request({ repo: { relPath: "services/a", name: "a", absPath: "/ws/services/a", branch: "main" } }),
+      h.deps,
+    );
+    startCommitGeneration(
+      request({ repo: { relPath: "services/b", name: "b", absPath: "/ws/services/b", branch: "main" } }),
+      h.deps,
+    );
+    await h.settle();
+
+    setCommitDraft("tab-1", "services/a", "feat(a): manual");
+    await h.settle();
+
+    expect(h.generateCalls[0].signal.aborted).toBe(true);
+    expect(h.generateCalls[1].signal.aborted).toBe(false);
+    expect(taskOf("tab-1", "services/a")).toBeUndefined();
+    expect(taskOf("tab-1", "services/b")).toMatchObject({ phase: "generating" });
+
+    h.generateCalls[1].resolve("feat(b): generated");
+    await h.settle();
+
+    expect(draftOf("tab-1", "services/a")).toBe("feat(a): manual");
+    expect(draftOf("tab-1", "services/b")).toBe("feat(b): generated");
+    expect(useCommitGenStore.getState().focusRequests["tab-1"]).toEqual({
+      repoRelPath: "services/b",
+      seq: 1,
+    });
+    expect(h.notify).not.toHaveBeenCalled();
   });
 
   it("drops a result that arrives after the tab moved to another workspace", async () => {
@@ -275,14 +371,65 @@ describe("commit generation task", () => {
     await h.settle();
 
     expect(h.generateCalls[0].signal.aborted).toBe(true);
-    expect(useCommitGenStore.getState()).toEqual({ drafts: {}, tasks: {}, focusRequests: {} });
+    expect(useCommitGenStore.getState()).toEqual({
+      drafts: {},
+      generatedBaselines: {},
+      tasks: {},
+      focusRequests: {},
+    });
   });
 
   it("ignores a request with no files or no workspace", () => {
     const h = parkedDiffs();
     startCommitGeneration(request({ files: [] }), h.deps);
     startCommitGeneration(request({ cwd: "" }), h.deps);
-    expect(useCommitGenStore.getState()).toEqual({ drafts: {}, tasks: {}, focusRequests: {} });
+    expect(useCommitGenStore.getState()).toEqual({
+      drafts: {},
+      generatedBaselines: {},
+      tasks: {},
+      focusRequests: {},
+    });
+  });
+
+  it("records per-repo generated baselines and clears them on manual edit, commit clear, or dispose", async () => {
+    const h = parkedDiffs();
+    startCommitGeneration(
+      request({
+        repo: { relPath: "services/a", name: "a", absPath: "/ws/services/a", branch: "main" },
+        files: [{ ...FILE, worktreeHash: "hash-a1" }],
+      }),
+      h.deps,
+    );
+    startCommitGeneration(
+      request({
+        repo: { relPath: "services/b", name: "b", absPath: "/ws/services/b", branch: "main" },
+        files: [{ ...FILE, path: "src/b.ts", worktreeHash: "hash-b1" }],
+      }),
+      h.deps,
+    );
+    await h.settle();
+
+    h.generateCalls[0].resolve("feat(a): update app");
+    h.generateCalls[1].resolve("feat(b): update b");
+    await h.settle();
+
+    expect(useCommitGenStore.getState().generatedBaselines["tab-1"]?.["services/a"]).toEqual({
+      cwd: "/ws",
+      repoRelPath: "services/a",
+      branch: "main",
+      detached: false,
+      files: [{ ...FILE, worktreeHash: "hash-a1" }],
+    });
+    expect(useCommitGenStore.getState().generatedBaselines["tab-1"]?.["services/b"]?.files[0].worktreeHash).toBe("hash-b1");
+
+    // Editing repo A clears only repo A's baseline; repo B stays intact.
+    setCommitDraft("tab-1", "services/a", "feat(a): manual edit");
+    expect(useCommitGenStore.getState().generatedBaselines["tab-1"]?.["services/a"]).toBeUndefined();
+    expect(useCommitGenStore.getState().generatedBaselines["tab-1"]?.["services/b"]).toBeDefined();
+
+    // Clearing repo B's draft (as commit success does) clears repo B's baseline.
+    setCommitDraft("tab-1", "services/b", "");
+    expect(useCommitGenStore.getState().generatedBaselines["tab-1"]).toBeUndefined();
   });
 
   it("does not start a generation while diff collection is cancelled", async () => {

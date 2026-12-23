@@ -44,6 +44,7 @@ export interface CodeLineContext {
 export interface FilePickerState {
   entries: WorkspaceFileEntry[];
   ref: FileReference;
+  sourceLine?: number;
 }
 
 export interface SymbolPickerState {
@@ -51,11 +52,13 @@ export interface SymbolPickerState {
   ownerType?: string;
   mode: "usages" | "declarations";
   matches: WorkspaceSymbolMatch[];
+  sourceLine?: number;
 }
 
 export interface UseCodeNavigationOptions {
   cwd?: string;
   tabId?: string;
+  rightTabId?: string;
   sourcePath: string | null;
   active?: boolean;
   containerRef: RefObject<HTMLElement | null>;
@@ -68,6 +71,7 @@ export interface UseCodeNavigationOptions {
 export function useCodeNavigation({
   cwd,
   tabId,
+  rightTabId,
   sourcePath,
   active = true,
   containerRef,
@@ -80,6 +84,7 @@ export function useCodeNavigation({
   const [symbolPicker, setSymbolPicker] = useState<SymbolPickerState | null>(null);
 
   const navSeqRef = useRef(0);
+  const pickerSourceLineRef = useRef<number | undefined>(undefined);
   const livePathRef = useRef<string | null>(sourcePath);
   livePathRef.current = sourcePath;
   const refHoverRef = useRef<{ el: HTMLElement; start: number; rects: DOMRect[] } | null>(null);
@@ -93,6 +98,7 @@ export function useCodeNavigation({
   useEffect(() => {
     setFilePicker(null);
     setSymbolPicker(null);
+    pickerSourceLineRef.current = undefined;
     navSeqRef.current += 1;
     clearReferenceHover();
   }, [sourcePath, clearReferenceHover]);
@@ -205,9 +211,20 @@ export function useCodeNavigation({
   );
 
   const openFileAtLine = useCallback(
-    async (path: string, line: number | undefined, seq: number, expectedSourcePath: string) => {
+    async (
+      path: string,
+      line: number | undefined,
+      seq: number,
+      expectedSourcePath: string,
+      sourceLine?: number,
+    ) => {
       if (!cwd || !tabId) return;
       if (onJumpSameFileLine && path === expectedSourcePath && line) {
+        useApp.getState().recordFileNavJump(
+          tabId,
+          { rightTabId, path: expectedSourcePath, ...(sourceLine ? { line: sourceLine } : {}) },
+          { rightTabId, path, line },
+        );
         onJumpSameFileLine(line);
         return;
       }
@@ -219,6 +236,11 @@ export function useCodeNavigation({
           knownRelative: true,
           newTab: true,
           preloaded: data,
+          sourceLocation: {
+            rightTabId,
+            path: expectedSourcePath,
+            ...(sourceLine ? { line: sourceLine } : {}),
+          },
           ...(line ? { line } : {}),
         });
       } catch (err) {
@@ -227,11 +249,17 @@ export function useCodeNavigation({
         }
       }
     },
-    [cwd, isNavigationCurrent, onJumpSameFileLine, tabId],
+    [cwd, isNavigationCurrent, onJumpSameFileLine, rightTabId, tabId],
   );
 
   const openTarget = useCallback(
-    async (path: string, ref: FileReference, seq: number, expectedSourcePath: string) => {
+    async (
+      path: string,
+      ref: FileReference,
+      seq: number,
+      expectedSourcePath: string,
+      sourceLine?: number,
+    ) => {
       if (!cwd || !tabId) return;
       try {
         const data = await bridge.readWorkspaceFile(cwd, path);
@@ -249,6 +277,11 @@ export function useCodeNavigation({
           knownRelative: true,
           newTab: true,
           preloaded: data,
+          sourceLocation: {
+            rightTabId,
+            path: expectedSourcePath,
+            ...(sourceLine ? { line: sourceLine } : {}),
+          },
           ...(line ? { line } : {}),
         });
       } catch (err) {
@@ -257,13 +290,15 @@ export function useCodeNavigation({
         }
       }
     },
-    [cwd, isNavigationCurrent, tabId],
+    [cwd, isNavigationCurrent, rightTabId, tabId],
   );
 
   const openSymbolMatch = useCallback(
     (match: WorkspaceSymbolMatch) => {
       const seq = ++navSeqRef.current;
-      void openFileAtLine(match.path, match.line, seq, livePathRef.current ?? "");
+      const sourceLine = pickerSourceLineRef.current;
+      pickerSourceLineRef.current = undefined;
+      void openFileAtLine(match.path, match.line, seq, livePathRef.current ?? "", sourceLine);
     },
     [openFileAtLine],
   );
@@ -305,9 +340,18 @@ export function useCodeNavigation({
         // 1. Direct same-file jump (e.g. local method call, nested enum/class member)
         if (ref.sameFileLine) {
           if (onJumpSameFileLine) {
+            useApp.getState().recordFileNavJump(
+              tabId,
+              {
+                rightTabId,
+                path: expectedSourcePath,
+                ...(hit.lineNumber ? { line: hit.lineNumber } : {}),
+              },
+              { rightTabId, path: expectedSourcePath, line: ref.sameFileLine },
+            );
             onJumpSameFileLine(ref.sameFileLine);
           } else {
-            await openFileAtLine(expectedSourcePath, ref.sameFileLine, seq, expectedSourcePath);
+            await openFileAtLine(expectedSourcePath, ref.sameFileLine, seq, expectedSourcePath, hit.lineNumber);
           }
           return;
         }
@@ -318,9 +362,10 @@ export function useCodeNavigation({
           const matches = await searchSymbol(symbol, "usages", ref.ownerType);
           if (!isNavigationCurrent(seq, expectedSourcePath)) return;
           if (matches.length === 1) {
-            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath);
+            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
           } else if (matches.length > 1) {
-            setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "usages", matches });
+            pickerSourceLineRef.current = hit.lineNumber;
+            setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "usages", matches, sourceLine: hit.lineNumber });
           } else {
             useApp.getState().showToast(msg("未找到「{symbol}」的用法", { symbol }), "info");
           }
@@ -333,9 +378,10 @@ export function useCodeNavigation({
           const matches = await searchSymbol(symbol, "declarations", ref.ownerType);
           if (!isNavigationCurrent(seq, expectedSourcePath)) return;
           if (matches.length === 1) {
-            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath);
+            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
           } else if (matches.length > 1) {
-            setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "declarations", matches });
+            pickerSourceLineRef.current = hit.lineNumber;
+            setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "declarations", matches, sourceLine: hit.lineNumber });
           } else {
             useApp.getState().showToast(msg("工作区中未找到方法：{symbol}", { symbol }), "warn");
           }
@@ -344,7 +390,7 @@ export function useCodeNavigation({
 
         // 4. JDK / workspace file lookup (types, constants, typed method calls, TS/JS imports)
         if (ref.jdkPath && !ref.jdkPath.startsWith("jdk:/javax/")) {
-          await openTarget(ref.jdkPath, ref, seq, expectedSourcePath);
+          await openTarget(ref.jdkPath, ref, seq, expectedSourcePath, hit.lineNumber);
           return;
         }
         const hidden = ref.query.split("/").some((seg) => seg.startsWith("."));
@@ -357,23 +403,26 @@ export function useCodeNavigation({
         if (!isNavigationCurrent(seq, expectedSourcePath)) return;
         const found = matchingFiles(ref, entries);
         if (found.length === 1) {
-          await openTarget(found[0].path, ref, seq, expectedSourcePath);
+          await openTarget(found[0].path, ref, seq, expectedSourcePath, hit.lineNumber);
         } else if (found.length > 1) {
-          setFilePicker({ entries: found, ref });
+          pickerSourceLineRef.current = hit.lineNumber;
+          setFilePicker({ entries: found, ref, sourceLine: hit.lineNumber });
         } else if (ref.jdkPath) {
-          await openTarget(ref.jdkPath, ref, seq, expectedSourcePath);
+          await openTarget(ref.jdkPath, ref, seq, expectedSourcePath, hit.lineNumber);
         } else if (ref.methodKind === "call" && ref.member) {
           // Fallback for nested classes or inherited methods whose owner isn't a standalone file
           const matches = await searchSymbol(ref.member, "declarations", ref.ownerType);
           if (!isNavigationCurrent(seq, expectedSourcePath)) return;
           if (matches.length === 1) {
-            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath);
+            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
           } else if (matches.length > 1) {
+            pickerSourceLineRef.current = hit.lineNumber;
             setSymbolPicker({
               symbol: ref.member,
               ownerType: ref.ownerType,
               mode: "declarations",
               matches,
+              sourceLine: hit.lineNumber,
             });
           } else {
             const label = ref.typeName ? `${ref.typeName}.${ref.member}` : ref.member;
@@ -402,6 +451,7 @@ export function useCodeNavigation({
       openFileAtLine,
       openTarget,
       referenceFromPointer,
+      rightTabId,
       sourcePath,
       tabId,
     ],
@@ -410,7 +460,9 @@ export function useCodeNavigation({
   const chooseFileEntry = useCallback(
     (entry: WorkspaceFileEntry, ref: FileReference) => {
       const seq = ++navSeqRef.current;
-      void openTarget(entry.path, ref, seq, livePathRef.current ?? "");
+      const sourceLine = pickerSourceLineRef.current;
+      pickerSourceLineRef.current = undefined;
+      void openTarget(entry.path, ref, seq, livePathRef.current ?? "", sourceLine);
     },
     [openTarget],
   );

@@ -7,7 +7,10 @@ export const SHORTCUTS = [
   { id: "settings", keys: "⌘,", get description() { return msg("打开设置"); }, key: ",", code: "Comma", alt: false },
   { id: "search", keys: "⌘K", get description() { return msg("聚焦会话搜索"); }, key: "k", code: "KeyK", alt: false },
   { id: "quick-open", keys: "⌘O", get description() { return msg("快速打开文件"); }, key: "o", code: "KeyO", alt: false },
-  { id: "file-find", keys: "⌘F", get description() { return msg("在文件中查找"); }, key: "f", code: "KeyF", alt: false },
+  { id: "file-find", keys: "⌘F", get description() { return msg("在当前区域查找"); }, key: "f", code: "KeyF", alt: false },
+  { id: "workspace-search", keys: "⌘⇧F", get description() { return msg("搜索工作区代码"); }, key: "f", code: "KeyF", alt: false, shift: true },
+  { id: "nav-back", keys: "⌘[", get description() { return msg("文件后退"); }, key: "[", code: "BracketLeft", alt: false },
+  { id: "nav-forward", keys: "⌘]", get description() { return msg("文件前进"); }, key: "]", code: "BracketRight", alt: false },
 ] as const;
 
 export type ShortcutId = typeof SHORTCUTS[number]["id"];
@@ -50,7 +53,7 @@ function chordKey(binding: Binding): string {
 
 export function defaultBinding(id: ShortcutId): Binding {
   const entry = SHORTCUTS.find((shortcut) => shortcut.id === id)!;
-  return { code: entry.code, alt: entry.alt, shift: false };
+  return { code: entry.code, alt: entry.alt, shift: "shift" in entry ? entry.shift : false };
 }
 
 export function effectiveBinding(id: ShortcutId, overrides: ShortcutOverrides = {}): Binding {

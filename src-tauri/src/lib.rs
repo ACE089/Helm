@@ -5,6 +5,7 @@ pub mod cli_env;
 pub mod extensions;
 mod commit_context;
 pub mod git_branches;
+mod git_blame;
 pub mod git_commits;
 pub mod git_ops;
 mod git_merge;
@@ -16,6 +17,7 @@ pub mod provider;
 pub mod review_ledger;
 pub mod session;
 pub mod router;
+pub mod workspace_search;
 pub mod worktree;
 
 mod atomic_file;
@@ -236,6 +238,7 @@ pub fn run() {
         commands::router_workspace_validate,
         commands::router_memory,
         commands::router_search_history,
+        commands::cancel_session_history_search,
         commands::router_reply,
         commands::list_slash_commands,
         commands::start_session,
@@ -265,6 +268,8 @@ pub fn run() {
         commands::acp_list_sessions,
         commands::acp_fork_session,
         commands::codex_revert,
+        commands::codex_generate_commit_message,
+        commands::codex_cancel_commit_message,
         commands::harness_models,
         commands::harness_usage,
         commands::check_harness_auth,
@@ -286,6 +291,7 @@ pub fn run() {
         commands::list_project_files,
         commands::list_workspace_dir,
         commands::search_workspace_files,
+        commands::search_workspace_content,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
         commands::workspace_file_stamps,
@@ -293,6 +299,7 @@ pub fn run() {
         commands::read_image_file,
         commands::register_media_file,
         commands::open_media_file,
+        commands::copy_image_to_clipboard,
         commands::inspect_file,
         commands::open_external,
         commands::provider_state,
@@ -307,6 +314,7 @@ pub fn run() {
         commands::git_workspace_snapshot,
         commands::git_commit_context,
         commands::git_file_diff,
+        commands::git_file_blame,
         commands::git_diff_context_lines,
         commands::git_file_action,
         commands::git_commit,
@@ -368,6 +376,7 @@ pub fn run() {
         commands::router_workspace_validate,
         commands::router_memory,
         commands::router_search_history,
+        commands::cancel_session_history_search,
         commands::router_reply,
         commands::list_slash_commands,
         commands::start_session,
@@ -397,6 +406,8 @@ pub fn run() {
         commands::acp_list_sessions,
         commands::acp_fork_session,
         commands::codex_revert,
+        commands::codex_generate_commit_message,
+        commands::codex_cancel_commit_message,
         commands::harness_models,
         commands::harness_usage,
         commands::check_harness_auth,
@@ -418,6 +429,7 @@ pub fn run() {
         commands::list_project_files,
         commands::list_workspace_dir,
         commands::search_workspace_files,
+        commands::search_workspace_content,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
         commands::workspace_file_stamps,
@@ -425,6 +437,7 @@ pub fn run() {
         commands::read_image_file,
         commands::register_media_file,
         commands::open_media_file,
+        commands::copy_image_to_clipboard,
         commands::inspect_file,
         commands::open_external,
         commands::provider_state,
@@ -439,6 +452,7 @@ pub fn run() {
         commands::git_workspace_snapshot,
         commands::git_commit_context,
         commands::git_file_diff,
+        commands::git_file_blame,
         commands::git_diff_context_lines,
         commands::git_file_action,
         commands::git_commit,

@@ -434,8 +434,15 @@ pub fn load_session(projects_root: &Path, path: &Path) -> Result<LoadedSession, 
 }
 
 pub(crate) fn search_claude_history(
-    projects_root: &Path, path: Option<&Path>, native_id: Option<&str>, matcher: &mut crate::router::search::Matcher,
+    projects_root: &Path,
+    path: Option<&Path>,
+    native_id: Option<&str>,
+    matcher: &mut crate::router::search::Matcher,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
 ) -> bool {
+    if cancelled.is_some_and(|flag| *flag.borrow()) {
+        return false;
+    }
     let locate = || -> Option<PathBuf> {
         let root = fs::canonicalize(projects_root).ok()?;
         let path = match path {
@@ -460,7 +467,7 @@ pub(crate) fn search_claude_history(
             let mut partial = Vec::new();
             if reader.seek(SeekFrom::Start(len - TAIL_BYTES)).is_err()
                 || Read::take(&mut reader, TAIL_BYTES).read_until(b'\n', &mut partial).is_err()
-                || !scan_claude_history(&mut reader, matcher, false)
+                || !scan_claude_history(&mut reader, matcher, false, cancelled)
             {
                 return false;
             }
@@ -469,14 +476,24 @@ pub(crate) fn search_claude_history(
             if reader.seek(SeekFrom::Start(0)).is_err() { return false; }
         }
     }
-    scan_claude_history(reader, matcher, true)
+    scan_claude_history(reader, matcher, true, cancelled)
 }
 
-fn scan_claude_history(mut reader: impl BufRead, matcher: &mut crate::router::search::Matcher, absolute_index: bool) -> bool {
+fn scan_claude_history(
+    mut reader: impl BufRead,
+    matcher: &mut crate::router::search::Matcher,
+    absolute_index: bool,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
     let mut line = Vec::new();
     let mut index = None;
     let mut turn_id = None;
+    let mut line_count: usize = 0;
     loop {
+        if line_count % 64 == 0 && cancelled.is_some_and(|flag| *flag.borrow()) {
+            return false;
+        }
+        line_count += 1;
         line.clear();
         // Skip a large attachment without buffering its entire JSON record.
         const MAX_HISTORY_LINE: u64 = 8 * 1024 * 1024;

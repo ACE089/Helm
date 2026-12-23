@@ -16,6 +16,7 @@ import type {
   FileChange,
   FileMeta,
   GitActionResult,
+  GitBlameRange,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitFileStat,
@@ -410,6 +411,8 @@ interface MockWorkspaceFileSpec {
   isImage?: boolean;
   mediaType?: string | null;
   imageData?: string | null;
+  mediaUrl?: string | null;
+  absPath?: string | null;
   size?: number;
   language?: string | null;
 }
@@ -879,6 +882,17 @@ const MOCK_EXTERNAL_FILES: Record<string, MockWorkspaceFileSpec> = {
     imageData: MOCK_PREVIEW_PNG_BASE64,
     size: 68,
   },
+  "~/.gemini/antigravity-cli/brain/example/verify/preview.png": {
+    path: "external:~/.gemini/antigravity-cli/brain/example/verify/preview.png",
+    isImage: true,
+    mediaType: "image/png",
+    imageData: MOCK_PREVIEW_PNG_BASE64,
+    size: 68,
+  },
+  "/etc/hosts": {
+    path: "external:/etc/hosts",
+    content: "# Example host table\n",
+  },
   "/tmp/debug-report.md": {
     path: "external:/tmp/debug-report.md",
     language: "markdown",
@@ -892,10 +906,11 @@ function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
     if (extAbs.split("/").includes("..")) {
       throw { code: "external_preview_unavailable", message: `外部路径不允许包含上级目录跳转: ${extAbs}` };
     }
-    if (extAbs.startsWith("/etc/") || extAbs.startsWith("/System/")) {
-      throw { code: "external_preview_unavailable", message: `该外部路径不允许预览: ${extAbs}` };
-    }
-    if (/(?:^|\/)(?:\.ssh|\.aws|\.claude|\.env|id_rsa|profiles\.json|session\.token)(?:$|\/)/i.test(extAbs)) {
+    if (
+      /\/(?:\.env(?:\.(?!example$|sample$|template$|dist$).*)?|id_(?:rsa|ed25519|ecdsa|dsa)|credentials|session\.token)$/i.test(extAbs) ||
+      /\/(?:profiles|applied|auth|oauth_creds|\.credentials|credentials|\.claude\/settings(?:\.local)?)\.json$/i.test(extAbs) ||
+      /\.(?:key|pem|p12|pfx|ppk|p8)$/i.test(extAbs)
+    ) {
       throw { code: "external_preview_unavailable", message: `涉及敏感路径，禁止预览: ${extAbs}` };
     }
     const normalizedExt = extAbs.startsWith("/private/tmp/")
@@ -921,6 +936,8 @@ function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
         mediaType: extFile.mediaType ?? null,
         imageData: extFile.imageData ?? null,
         language: null,
+        ...(extFile.mediaUrl !== undefined ? { mediaUrl: extFile.mediaUrl } : {}),
+        ...(extFile.absPath !== undefined ? { absPath: extFile.absPath } : {}),
       };
     }
     const content = extFile.content ?? "";
@@ -960,6 +977,8 @@ function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
       mediaType: file.mediaType ?? null,
       imageData: file.imageData ?? null,
       language: null,
+      ...(file.mediaUrl !== undefined ? { mediaUrl: file.mediaUrl } : {}),
+      ...(file.absPath !== undefined ? { absPath: file.absPath } : {}),
     };
   }
   if (file.isBinary) {
@@ -1555,6 +1574,7 @@ export function createMockBridge(scenario: string): Bridge {
     ["agy-demo-2", structuredClone(initialAcpHistory)],
   ]);
   const mockReposByCwd = new Map<string, MockGitRepo[]>();
+  const pendingCodexCommits = new Map<string, () => void>();
 
   const getMockRepos = (cwd: string): MockGitRepo[] => {
     let repos = mockReposByCwd.get(cwd);
@@ -2739,9 +2759,10 @@ export function createMockBridge(scenario: string): Bridge {
       const body=file===undefined?"":files.get(file)??"";
       return {files:[...files.keys()].sort(),text:body,sensitive:/(password|token|secret)\s*[:=]/i.test(body)};
     },
-    routerSearchHistory: async (_query, sessions, recent) => {
+    cancelSessionHistorySearch: async () => {},
+    routerSearchHistory: async (query, sessions, recent) => {
       const samples: Record<string, string> = { "mock-a": "优化轮询的重试间隔", "mock-c": "整理会议决议和后续分工" };
-      const matches = sessions.flatMap(s => recent && samples[s.nativeId]
+      const matches = sessions.flatMap(s => samples[s.nativeId] && (recent || query.trim().split(/\s+/).every(term => samples[s.nativeId].toLowerCase().includes(term.toLowerCase())))
         ? [{ sessionId: s.sessionId, role: "user" as const, snippet: samples[s.nativeId] }] : []);
       const covered = matches.map(m => m.sessionId);
       return { covered, unavailable: sessions.map(s => s.sessionId).filter(id => !covered.includes(id)), matches };
@@ -2971,6 +2992,32 @@ export function createMockBridge(scenario: string): Bridge {
       let start = index;
       while (start && history[start - 1].sessionUpdate !== "codex_turn") start--;
       history.splice(start);
+    },
+    codexGenerateCommitMessage: async ({ requestId, prompt }) => {
+      if (!requestId.trim()) throw { code: "bad_request", message: "提交信息请求 ID 不能为空" };
+      if (!prompt.trim()) throw { code: "bad_request", message: "提交信息提示词为空" };
+      if (pendingCodexCommits.has(requestId)) {
+        throw { code: "codex_commit_error", message: "提交信息生成请求已在进行中" };
+      }
+      return await new Promise<string>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          pendingCodexCommits.delete(requestId);
+          const firstFile = /^-\s+\[[A-Z!]\]\s+([^\s(]+)/m.exec(prompt)?.[1];
+          resolve(
+            firstFile
+              ? `chore: update ${firstFile.split("/").pop()}\n\nGenerated in browser preview.`
+              : "chore: update workspace changes",
+          );
+        }, 350);
+        pendingCodexCommits.set(requestId, () => {
+          clearTimeout(timer);
+          pendingCodexCommits.delete(requestId);
+          reject({ code: "cancelled", message: "已取消生成提交信息" });
+        });
+      });
+    },
+    codexCancelCommitMessage: async (requestId) => {
+      pendingCodexCommits.get(requestId)?.();
     },
     acpForkSession: async (harness, sessionId, cwd, messageId) => {
       const source = acpSessions.find((session) => session.sessionId === sessionId);
@@ -3533,7 +3580,41 @@ export function createMockBridge(scenario: string): Bridge {
       const summary = sessions.find((item) => item.path === path);
       const sessionId = summary?.id ?? "titled";
       const cwd = summary?.cwd ?? "/Users/demo/app";
-      const lines = parseLines(titledHistory).map((line) => ({ ...line, sessionId, cwd }));
+      const sampleBody: Record<string, { prompt: string; reply: string }> = {
+        "mock-a": {
+          prompt: "优化轮询的重试间隔",
+          reply: "已将闸门状态轮询的重试间隔改为按指数退避并在切回前台时立即校验。",
+        },
+        "mock-c": {
+          prompt: "整理会议决议和后续分工",
+          reply: "已整理会议决议、里程碑时间点与后续分工清单。",
+        },
+      };
+      const custom = sampleBody[sessionId];
+      const lines = custom
+        ? [
+            {
+              type: "user",
+              message: { role: "user", content: custom.prompt },
+              uuid: `${sessionId}-u1`,
+              parentUuid: null,
+              isSidechain: false,
+              sessionId,
+              cwd,
+              timestamp: "2026-12-01T10:00:01Z",
+            },
+            {
+              type: "assistant",
+              message: { id: `${sessionId}-msg1`, role: "assistant", content: [{ type: "text", text: custom.reply }] },
+              uuid: `${sessionId}-a1`,
+              parentUuid: `${sessionId}-u1`,
+              isSidechain: false,
+              sessionId,
+              cwd,
+              timestamp: "2026-12-01T10:00:03Z",
+            },
+          ]
+        : parseLines(titledHistory).map((line) => ({ ...line, sessionId, cwd }));
       recordedSessions.set(sessionId, { cwd, lines });
       return {
         sessionId,
@@ -3644,6 +3725,116 @@ export function createMockBridge(scenario: string): Bridge {
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
+    searchWorkspaceContent: async ({ cwd, query, caseSensitive = false, regex = false, maxResults }) => {
+      if (!query.trim()) {
+        return { query, groups: [], totalMatches: 0, totalFiles: 0, truncated: false };
+      }
+      const escaped = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      let re: RegExp;
+      try {
+        re = new RegExp(escaped, caseSensitive ? "g" : "gi");
+      } catch (err) {
+        throw { code: "invalid_regex", message: `无效的正则表达式：${err instanceof Error ? err.message : String(err)}` };
+      }
+      const limit = Math.max(1, Math.min(2000, maxResults ?? 500));
+      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace")
+        .slice()
+        .sort((a, b) => b.relPath.length - a.relPath.length);
+      const rootName = cwd.replace(/\/+$/, "").split("/").filter(Boolean).pop() ?? ".";
+      const repoMap = new Map<string, { repoRelPath: string; repoName: string; files: { path: string; repoPath: string; matchCount: number; matches: { line: number; column: number; length: number; lineText: string; matchStart: number; matchEnd: number }[] }[] }>();
+      let totalMatches = 0;
+      let totalFiles = 0;
+      let truncated = false;
+
+      for (const file of MOCK_WORKSPACE_FILES) {
+        if (file.isBinary || file.content === undefined) continue;
+        const lines = file.content.split(/\r?\n/);
+        const matches: { line: number; column: number; length: number; lineText: string; matchStart: number; matchEnd: number }[] = [];
+        for (let i = 0; i < lines.length; i += 1) {
+          const line = lines[i];
+          re.lastIndex = 0;
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(line)) !== null) {
+            if (m[0].length === 0) {
+              re.lastIndex += 1;
+              continue;
+            }
+            if (totalMatches >= limit || matches.length >= 50) {
+              truncated = true;
+              break;
+            }
+            const rawStart = m.index;
+            const rawEnd = rawStart + m[0].length;
+            let lineText = line;
+            let matchStart = rawStart;
+            let matchEnd = rawEnd;
+            if (line.length > 300) {
+              const winStart = rawStart <= 48 ? 0 : Math.min(rawStart - 48, line.length - 300);
+              const winEnd = Math.min(winStart + 300, line.length);
+              const prefix = winStart > 0 ? "…" : "";
+              const suffix = winEnd < line.length ? "…" : "";
+              lineText = `${prefix}${line.slice(winStart, winEnd)}${suffix}`;
+              matchStart = prefix.length + (Math.max(rawStart, winStart) - winStart);
+              matchEnd = prefix.length + (Math.min(rawEnd, winEnd) - winStart);
+            }
+            matches.push({
+              line: i + 1,
+              column: rawStart + 1,
+              length: m[0].length,
+              lineText,
+              matchStart,
+              matchEnd,
+            });
+            totalMatches += 1;
+          }
+          if (truncated && (totalMatches >= limit || matches.length >= 50)) break;
+        }
+        if (matches.length > 0) {
+          let owner = { repoRelPath: ".", repoName: rootName, repoPath: file.path };
+          for (const repo of repos) {
+            if (repo.relPath === ".") {
+              owner = { repoRelPath: ".", repoName: repo.name, repoPath: file.path };
+              break;
+            }
+            if (file.path.startsWith(`${repo.relPath}/`)) {
+              owner = {
+                repoRelPath: repo.relPath,
+                repoName: repo.name,
+                repoPath: file.path.slice(repo.relPath.length + 1),
+              };
+              break;
+            }
+          }
+          const key = `${owner.repoRelPath}\0${owner.repoName}`;
+          let group = repoMap.get(key);
+          if (!group) {
+            group = { repoRelPath: owner.repoRelPath, repoName: owner.repoName, files: [] };
+            repoMap.set(key, group);
+          }
+          group.files.push({
+            path: file.path,
+            repoPath: owner.repoPath,
+            matchCount: matches.length,
+            matches,
+          });
+          totalFiles += 1;
+        }
+        if (truncated && totalMatches >= limit) break;
+      }
+
+      const groups = [...repoMap.values()]
+        .map((group) => ({
+          ...group,
+          files: group.files.sort((a, b) => a.path.localeCompare(b.path)),
+          matchCount: group.files.reduce((sum, f) => sum + f.matchCount, 0),
+        }))
+        .sort((a, b) => {
+          if (a.repoRelPath === "." && b.repoRelPath !== ".") return -1;
+          if (a.repoRelPath !== "." && b.repoRelPath === ".") return 1;
+          return a.repoName.toLowerCase().localeCompare(b.repoName.toLowerCase()) || a.repoRelPath.localeCompare(b.repoRelPath);
+        });
+      return { query, groups, totalMatches, totalFiles, truncated };
+    },
     searchWorkspaceSymbol: async () => [],
     readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
     workspaceFileStamps: async (_cwd, relPaths) => relPaths.map((rel) => `mock:${rel}`),
@@ -3654,9 +3845,12 @@ export function createMockBridge(scenario: string): Bridge {
       throw { code: "bad_request", message: "浏览器预览不支持读取本地图片" };
     },
     registerMediaFile: async () => {
-      throw { code: "bad_request", message: "浏览器预览不支持读取本地视频" };
+      throw { code: "bad_request", message: "浏览器预览不支持读取本地媒体文件" };
     },
     openMediaFile: async () => {},
+    copyImageToClipboard: async () => {
+      throw { code: "bad_request", message: "浏览器预览使用网页剪贴板复制图片" };
+    },
     openExternal: async (url) => console.info("open external (mock):", url),
     pickDirectory: async () => "/Users/demo/app",
     pickFiles: async () => [],
@@ -3715,6 +3909,45 @@ export function createMockBridge(scenario: string): Bridge {
     },
     gitWorkspaceSnapshot: async (cwd: string) => buildSnapshot(cwd),
     gitCommitContext: async () => ({ recentCommits: [], conventions: [] }),
+    gitFileBlame: async (_cwd: string, relPath: string): Promise<GitBlameRange[]> => {
+      const cleanPath = normalizeMockRelPath(relPath, false);
+      const file = MOCK_WORKSPACE_FILES.find((f) => f.path === cleanPath);
+      if (!file || file.isBinary || file.isImage || file.content === undefined) {
+        throw { code: "bad_request", message: "仅普通文本文件支持显示作者信息" };
+      }
+      const text = file.content ?? "";
+      const normalized = text.replace(/\r\n?/g, "\n");
+      const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+      const lineCount = text.length === 0 ? 0 : trimmed.split("\n").length;
+      if (lineCount === 0) return [];
+      const nowSec = Math.floor(Date.now() / 1000);
+      const day = 86400;
+      const presets = [
+        { author: "alex", time: nowSec - 900 * day, hash: "8a4f21c0e19d72b34a50e819a2c4f671b9d2104a", summary: "chore: bootstrap module structure" },
+        { author: "lin", time: nowSec - 420 * day, hash: "3f92d7b418c5a0e29d17b84a6c30f52e81b4a9c2", summary: "feat: add workspace preview and navigation" },
+        { author: "chen", time: nowSec - 120 * day, hash: "c71e84a92b03d65f41e9a78c20b5d3f16a84c2e9", summary: "refactor: streamline state snapshots and layout" },
+        { author: "alex", time: nowSec - 14 * day, hash: "e5b091f24d7a38c6e12b59a04c83d7f29e16b4a7", summary: "fix: preserve scroll position across switches" },
+        { author: "", time: 0, hash: "", summary: "" },
+      ];
+      const ranges: GitBlameRange[] = [];
+      let line = 1;
+      let idx = 0;
+      while (line <= lineCount) {
+        const preset = presets[idx % presets.length];
+        const span = Math.min(lineCount - line + 1, idx === presets.length - 1 ? 2 : 3 + (idx % 4));
+        ranges.push({
+          startLine: line,
+          lineCount: span,
+          author: preset.author,
+          authorTime: preset.time,
+          hash: preset.hash,
+          summary: preset.summary,
+        });
+        line += span;
+        idx += 1;
+      }
+      return ranges;
+    },
     gitFileDiff: async (
       cwd: string,
       repoRelPath: string,

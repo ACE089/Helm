@@ -1,6 +1,6 @@
 [package]
 name = "helm"
-version = "0.2.5"
+version = "0.2.6"
 description = "Helm desktop chat"
 edition = "2021"
 rust-version = "1.77.2"
@@ -27,6 +27,7 @@ base64 = "=0.23.1"
 dirs = "=7.0.0"
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 ignore = "=0.4.35"
+regex = "=1.13.2"
 libc = "=0.2.191"
 zstd = { version = "=0.14.5", default-features = false }
 rusqlite = { version = "=0.32.1", default-features = false, features = ["bundled"] }

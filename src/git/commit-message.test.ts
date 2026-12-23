@@ -27,7 +27,19 @@ vi.mock("../bridge", () => ({
   }),
 }));
 
-import { isAbortError, useApp } from "../app-store";
+import { isAbortError, useApp, type TabState } from "../app-store";
+import { createChatState } from "../chat/reducer";
+
+function makeTestTab(
+  overrides: Partial<TabState> & Pick<TabState, "id" | "cwd" | "harness">,
+): TabState {
+  const base = useApp.getState().welcomeTab;
+  return {
+    ...base,
+    ...overrides,
+    chat: overrides.chat ?? createChatState({ cwd: overrides.cwd, harness: overrides.harness }),
+  };
+}
 
 function makeDiff(overrides: Partial<GitFileDiff> = {}): GitFileDiff {
   return {
@@ -408,6 +420,7 @@ describe("generateCommitMessage ephemeral btw session", () => {
       sessions: [],
       activeTabId: null,
       lastInit: null,
+      harnessStatuses: {},
     });
   });
 
@@ -688,5 +701,211 @@ describe("generateCommitMessage ephemeral btw session", () => {
         prompt: "Repository: order-core",
       }),
     ).rejects.toThrow(/未登录/);
+  });
+
+  it("generates and normalizes commit messages on Codex tabs with resolved model", async () => {
+    const base = createMockBridge("default");
+    const codexCalls: Array<{
+      requestId: string;
+      tabId?: string;
+      cwd: string;
+      prompt: string;
+      model?: string | null;
+    }> = [];
+    activeBridge = {
+      ...base,
+      codexGenerateCommitMessage: async (params) => {
+        codexCalls.push(params);
+        return "```text\nfeat(api): add codex commit support\n```";
+      },
+      codexCancelCommitMessage: async () => undefined,
+    };
+
+    const codexTab = makeTestTab({
+      id: "tab-codex",
+      harness: "codex",
+      cwd: "/path/to/workspace",
+      acpConfig: { model: "gpt-5-codex" },
+    });
+    codexTab.chat.acp = {
+      configOptions: [
+        {
+          id: "model",
+          category: "model",
+          name: "Model",
+          type: "select",
+          currentValue: "gpt-5.1-codex",
+          options: [],
+        },
+      ],
+      commands: [],
+      supportsImages: false,
+    };
+
+    useApp.setState({
+      tabs: { "tab-codex": codexTab },
+      activeTabId: "tab-codex",
+      harnessStatuses: {
+        codex: {
+          id: "codex",
+          label: "Codex",
+          installed: true,
+          binPath: "/usr/local/bin/codex",
+          version: "0.1.0",
+        },
+      },
+    });
+
+    const msg = await useApp.getState().generateCommitMessage({
+      tabId: "tab-codex",
+      cwd: "/path/to/workspace/services/api",
+      prompt: "Repository: api",
+    });
+
+    expect(msg).toBe("feat(api): add codex commit support");
+    expect(codexCalls).toHaveLength(1);
+    expect(codexCalls[0]).toMatchObject({
+      tabId: "tab-codex",
+      cwd: "/path/to/workspace/services/api",
+      prompt: "Repository: api",
+      model: "gpt-5.1-codex",
+    });
+  });
+
+  it("cancels in-flight Codex commit generation on abort and maps backend cancelled errors", async () => {
+    const base = createMockBridge("default");
+    const cancelledIds: string[] = [];
+    let release!: (text: string) => void;
+    activeBridge = {
+      ...base,
+      codexGenerateCommitMessage: ({ requestId }) =>
+        new Promise<string>((resolve) => {
+          release = resolve;
+          void requestId;
+        }),
+      codexCancelCommitMessage: async (requestId) => {
+        cancelledIds.push(requestId);
+      },
+    };
+
+    const codexTab = makeTestTab({
+      id: "tab-codex-abort",
+      harness: "codex",
+      cwd: "/path/to/workspace",
+    });
+    useApp.setState({
+      tabs: { "tab-codex-abort": codexTab },
+      activeTabId: "tab-codex-abort",
+      harnessStatuses: {
+        codex: {
+          id: "codex",
+          label: "Codex",
+          installed: true,
+          binPath: "/usr/local/bin/codex",
+          version: "0.1.0",
+        },
+      },
+    });
+
+    const controller = new AbortController();
+    const pending = useApp.getState().generateCommitMessage({
+      tabId: "tab-codex-abort",
+      cwd: "/path/to/workspace",
+      prompt: "diff",
+      signal: controller.signal,
+    });
+    controller.abort();
+    release("stale");
+
+    let caught: unknown = null;
+    try {
+      await pending;
+    } catch (err) {
+      caught = err;
+    }
+    expect(isAbortError(caught)).toBe(true);
+    expect(cancelledIds).toHaveLength(1);
+
+    // Backend returning `{ code: "cancelled" }` is also normalized to AbortError.
+    activeBridge = {
+      ...base,
+      codexGenerateCommitMessage: async () => {
+        throw { code: "cancelled", message: "cancelled" };
+      },
+    };
+    let backendCaught: unknown = null;
+    try {
+      await useApp.getState().generateCommitMessage({
+        tabId: "tab-codex-abort",
+        cwd: "/path/to/workspace",
+        prompt: "diff",
+      });
+    } catch (err) {
+      backendCaught = err;
+    }
+    expect(isAbortError(backendCaught)).toBe(true);
+  });
+
+  it("refuses unavailable Codex tabs and strictly blocks Antigravity commit generation", async () => {
+    const base = createMockBridge("default");
+    const codexSpy = vi.fn(async () => "feat: should not run");
+    const claudeSpy = vi.fn(async () => undefined);
+    activeBridge = {
+      ...base,
+      codexGenerateCommitMessage: codexSpy,
+      startSession: claudeSpy,
+    };
+
+    const codexTab = makeTestTab({
+      id: "tab-codex-missing",
+      harness: "codex",
+      cwd: "/path/to/workspace",
+    });
+    const agyTab = makeTestTab({
+      id: "tab-agy",
+      harness: "antigravity",
+      cwd: "/path/to/workspace",
+    });
+
+    useApp.setState({
+      tabs: { "tab-codex-missing": codexTab, "tab-agy": agyTab },
+      activeTabId: "tab-codex-missing",
+      guard: OPEN_GUARD,
+      harnessStatuses: {
+        codex: {
+          id: "codex",
+          label: "Codex",
+          installed: false,
+          binPath: null,
+          version: null,
+        },
+        antigravity: {
+          id: "antigravity",
+          label: "Antigravity",
+          installed: true,
+          binPath: "/usr/local/bin/agy",
+          version: "1.0.0",
+        },
+      },
+    });
+
+    await expect(
+      useApp.getState().generateCommitMessage({
+        tabId: "tab-codex-missing",
+        cwd: "/path/to/workspace",
+        prompt: "diff",
+      }),
+    ).rejects.toThrow(/Codex|不可用|未安装/);
+
+    await expect(
+      useApp.getState().generateCommitMessage({
+        tabId: "tab-agy",
+        cwd: "/path/to/workspace",
+        prompt: "diff",
+      }),
+    ).rejects.toThrow("此运行环境不支持生成提交信息");
+
+    expect(codexSpy).not.toHaveBeenCalled();
+    expect(claudeSpy).not.toHaveBeenCalled();
   });
 });

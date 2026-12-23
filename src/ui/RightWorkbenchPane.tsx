@@ -1,7 +1,8 @@
 import { hasCapability } from "../harness";
 import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
+import { TabStrip, type StripTab } from "./TabStrip";
+import { MAIN_CHAT_TAB, useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
 import { isImeComposing } from "./ime";
@@ -19,7 +20,6 @@ import {
   IconSparkles,
   IconSubagent,
   IconTerminal,
-  IconX,
 } from "./Icons";
 import { BackgroundTasksPane } from "./BackgroundTasksPane";
 import { FilesPane } from "./FilesPane";
@@ -27,7 +27,8 @@ import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
-import { shortcutLabel } from "./shortcuts";
+import { WorkspaceSearchPane } from "./WorkspaceSearchPane";
+import { shortcutLabel, type ShortcutOverrides } from "./shortcuts";
 import { startColumnDrag } from "./column-drag";
 import {
   evaluateRightPanelDrag,
@@ -45,9 +46,10 @@ interface LauncherEntry {
   title: string;
   subtitle: string;
   keywords: string;
+  shortcut?: string;
 }
 
-function getLauncherEntries(): LauncherEntry[] {
+function getLauncherEntries(shortcuts?: ShortcutOverrides): LauncherEntry[] {
   return [
     {
       kind: "review",
@@ -60,6 +62,13 @@ function getLauncherEntries(): LauncherEntry[] {
       title: msg("查看文件"),
       subtitle: msg("浏览工作区目录树、搜索并预览文件内容"),
       keywords: "查看文件 files explorer tree 目录 文件 浏览 搜索 预览",
+    },
+    {
+      kind: "search",
+      title: msg("全文搜索"),
+      subtitle: msg("搜索整个工作区的代码内容"),
+      keywords: "全文搜索 搜索 代码 search grep find regex 工作区",
+      shortcut: shortcutLabel("workspace-search", shortcuts),
     },
     {
       kind: "side_chat",
@@ -99,6 +108,7 @@ export function getWorkbenchQuickMenuEntries(opts: {
     { kind: "terminal", title: msg("终端") },
     { kind: "review", title: "Git" },
     { kind: "files", title: msg("查看文件") },
+    { kind: "search", title: msg("全文搜索") },
   );
   if (opts.allowSubagents) {
     entries.push({ kind: "subagents", title: msg("子智能体") });
@@ -200,6 +210,8 @@ function WorkbenchAddMenu({
         return <IconGitGraph {...props} />;
       case "files":
         return <IconFile {...props} />;
+      case "search":
+        return <IconSearch {...props} />;
       case "subagents":
         return <IconSubagent {...props} />;
       case "terminal":
@@ -278,7 +290,8 @@ function WorkbenchAddMenu({
 
 function displayRightTabTitle(rt: RightWorkbenchTab): string {
   if (rt.kind === "review") return "Git";
-  if (rt.kind === "files" && rt.title === "查看文件") return msg("查看文件");
+  if (rt.kind === "files") return msg("文件");
+  if (rt.kind === "search" && rt.title === "全文搜索") return msg("全文搜索");
   if (rt.kind === "terminal" && rt.title === "终端") return msg("终端");
   if (rt.kind === "subagents" && rt.title === "子智能体") return msg("子智能体");
   if (rt.kind === "tasks" && rt.title === "后台任务") return msg("后台任务");
@@ -297,6 +310,8 @@ function tabIcon(kind: RightWorkbenchTab["kind"]) {
       return <IconGitGraph size={13} className="shrink-0 opacity-80" />;
     case "files":
       return <IconFile size={13} className="shrink-0 opacity-80" />;
+    case "search":
+      return <IconSearch size={13} className="shrink-0 opacity-80" />;
     case "subagents":
       return <IconSubagent size={13} className="shrink-0 opacity-80" />;
     case "tasks":
@@ -347,6 +362,7 @@ export function RightWorkbenchPane({
     selectFullscreenMain,
     selectSubagentInWorkbench,
     setRightPanelWidth,
+    openFileInWorkbench,
   } = useApp.getState();
 
   const allowSideChat = hasCapability(tab.harness, "chat.side");
@@ -374,10 +390,33 @@ export function RightWorkbenchPane({
   const mainRunning = tab.chat.status === "running" || tab.chat.status === "starting";
   const mainPending = tab.chat.pending.length > 0;
 
-  const activeTabRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    activeTabRef.current?.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "instant" });
-  }, [activeTab?.id, fullscreenMainActive]);
+  const statusDot = (pending: boolean, running: boolean) => pending ? (
+    <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={msg("待确认")} />
+  ) : running ? <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} /> : null;
+  const stripTabs: StripTab[] = tabs.map((rt) => {
+    const thread = rt.kind === "side_chat" && sideChat?.threads.find((t) => t.id === rt.threadId);
+    const running = rt.kind === "subagents"
+      ? Object.values(tab.chat.subagents ?? {}).some((item) => item.status === "running")
+      : !!thread && (thread.chat.status === "running" || thread.chat.status === "starting");
+    return {
+      id: rt.id,
+      label: displayRightTabTitle(rt),
+      icon: tabIcon(rt.kind),
+      status: statusDot(!!thread && thread.chat.pending.length > 0, running),
+      onSelect: () => selectRightTab(rt.id, tab.id),
+      onClose: () => closeRightTab(rt.id, tab.id),
+    };
+  });
+  if (fullscreen) {
+    stripTabs.splice(rightPanel?.mainTabIndex ?? 0, 0, {
+      id: MAIN_CHAT_TAB,
+      label: mainTitle,
+      title: autoFullscreen ? msg("主会话 · {title}", { title: mainTitle }) : msg("主会话 · {title}（双击退出全屏）", { title: mainTitle }),
+      icon: tabIcon("side_chat"),
+      status: statusDot(mainPending, mainRunning),
+      onSelect: () => selectFullscreenMain(tab.id, autoFullscreen),
+    });
+  }
 
   const handleHeaderDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
@@ -477,112 +516,14 @@ export function RightWorkbenchPane({
         className="workbench-tabs relative flex h-12 shrink-0 items-center gap-1.5 border-b border-line px-3"
       >
 
-        {/* Multi-tab Strip */}
-        <div
-          role="tablist"
-          aria-label={msg("右侧工作台标签")}
-          className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto"
-        >
-          {fullscreen && (
-            <>
-              <div
-                role="tab"
-                tabIndex={0}
-                aria-selected={fullscreenMainActive}
-                onClick={() => selectFullscreenMain(tab.id, autoFullscreen)}
-                onKeyDown={(event) => {
-                  if (isImeComposing(event)) return;
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    selectFullscreenMain(tab.id, autoFullscreen);
-                  }
-                }}
-                title={autoFullscreen ? msg("主会话 · {title}", { title: mainTitle }) : msg("主会话 · {title}（双击退出全屏）", { title: mainTitle })}
-                className={`flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
-                  fullscreenMainActive
-                    ? "bg-active font-medium text-ink-strong"
-                    : "text-muted hover:bg-hover hover:text-ink"
-                }`}
-              >
-                <IconSideChat size={13} className="shrink-0 opacity-80" />
-                <span className="max-w-[160px] truncate">{mainTitle}</span>
-                {mainPending ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label={msg("待确认")} />
-                ) : mainRunning ? (
-                  <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
-                ) : null}
-              </div>
-              <div className="mx-0.5 h-4 w-px shrink-0 bg-line/80" aria-hidden="true" />
-            </>
-          )}
-
-          {tabs.map((rt) => {
-            const isActive = !fullscreenMainActive && rt.id === activeTab?.id;
-            const thread =
-              rt.kind === "side_chat" && rt.threadId
-                ? sideChat?.threads.find((t) => t.id === rt.threadId)
-                : undefined;
-            const threadPending = (thread?.chat.pending.length ?? 0) > 0;
-            const threadRunning =
-              thread?.chat.status === "running" || thread?.chat.status === "starting";
-            const subagentsRunning =
-              rt.kind === "subagents" &&
-              Object.values(tab.chat.subagents ?? {}).some((item) => item.status === "running");
-            const rtTitle = displayRightTabTitle(rt);
-
-            return (
-              <div
-                key={rt.id}
-                ref={isActive ? activeTabRef : undefined}
-                role="tab"
-                tabIndex={0}
-                aria-selected={isActive}
-                onClick={() => selectRightTab(rt.id, tab.id)}
-                onMouseDown={(event) => {
-                  if (event.button === 1) {
-                    event.preventDefault();
-                    closeRightTab(rt.id, tab.id);
-                  }
-                }}
-                onKeyDown={(event) => {
-                  if (isImeComposing(event)) return;
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    selectRightTab(rt.id, tab.id);
-                  }
-                }}
-                title={rt.fileRevealRequest?.path ?? rtTitle}
-                className={`group flex shrink-0 cursor-pointer items-center gap-1.5 text-ui-sm rounded-[8px] px-2.5 py-1 transition-colors ${
-                  isActive
-                    ? "bg-active font-medium text-ink-strong"
-                    : "text-muted hover:bg-hover hover:text-ink"
-                }`}
-              >
-                {tabIcon(rt.kind)}
-                <span className="max-w-[140px] truncate">{rtTitle}</span>
-                {threadPending ? (
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" aria-label={msg("待确认")} />
-                ) : (threadRunning || subagentsRunning) ? (
-                  <span className="pulse-dot shrink-0 bg-blue" aria-label={msg("运行中")} />
-                ) : null}
-                <button
-                  type="button"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    closeRightTab(rt.id, tab.id);
-                  }}
-                  onDoubleClick={(event) => event.stopPropagation()}
-                  title={msg("关闭标签")}
-                  aria-label={msg("关闭 {title}", { title: rtTitle })}
-                  className={`flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink ${
-                    isActive ? "opacity-75 hover:opacity-100" : "opacity-0 group-hover:opacity-100"
-                  }`}
-                >
-                  <IconX size={12} />
-                </button>
-              </div>
-            );
-          })}
+        <div className="flex min-w-0 flex-1 items-center gap-1">
+          <TabStrip
+            key={tab.id}
+            label={msg("右侧工作台标签")}
+            tabs={stripTabs}
+            activeId={fullscreenMainActive ? MAIN_CHAT_TAB : activeTab?.id}
+            onMove={(id, over) => useApp.getState().moveRightTab(tab.id, id, over, !!fullscreen)}
+          />
           <WorkbenchAddMenu
             tabId={tab.id}
             allowSideChat={allowSideChat}
@@ -646,6 +587,7 @@ export function RightWorkbenchPane({
           allowSubagents={allowSubagents}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
+          shortcuts={shortcuts}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
           onCancel={() => closeRightTab(activeTab.id, tab.id)}
           onToggleFullscreen={() => {
@@ -725,10 +667,33 @@ export function RightWorkbenchPane({
                 <FilesPane
                   tab={tab}
                   workbenchTabId={rt.id}
+                  fileTabs={rt.fileTabs}
                   fileRevealRequest={rt.fileRevealRequest}
                   active={visible}
                   fullscreen={fullscreen}
                   onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+                />
+              </div>
+            );
+          case "search":
+            return (
+              <div
+                key={instanceKey}
+                hidden={!visible}
+                className={visible ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+              >
+                <WorkspaceSearchPane
+                  tabId={tab.id}
+                  cwd={tab.cwd}
+                  focusSeq={rt.focusSeq}
+                  onOpenMatch={(path, line, opts) =>
+                    void openFileInWorkbench(path, {
+                      tabId: tab.id,
+                      line,
+                      knownRelative: true,
+                      newTab: opts?.newTab,
+                    })
+                  }
                 />
               </div>
             );
@@ -749,6 +714,7 @@ function LauncherView({
   allowSubagents,
   launcherTabId,
   fullscreen,
+  shortcuts,
   onChoose,
   onCancel,
   onToggleFullscreen,
@@ -758,6 +724,7 @@ function LauncherView({
   allowSubagents: boolean;
   launcherTabId: string;
   fullscreen: boolean;
+  shortcuts: ShortcutOverrides;
   onChoose: (kind: LauncherKind) => void;
   onCancel: () => void;
   onToggleFullscreen: () => void;
@@ -775,7 +742,7 @@ function LauncherView({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const entries = getLauncherEntries().filter((entry) => {
+    const entries = getLauncherEntries(shortcuts).filter((entry) => {
       if (entry.kind === "side_chat" && !allowSideChat) return false;
       if (entry.kind === "subagents" && !allowSubagents) return false;
       return true;
@@ -787,7 +754,7 @@ function LauncherView({
         entry.subtitle.toLowerCase().includes(q) ||
         entry.keywords.toLowerCase().includes(q),
     );
-  }, [query, allowSideChat, allowSubagents, lang]);
+  }, [query, allowSideChat, allowSubagents, shortcuts, lang]);
 
   useEffect(() => {
     if (selectedIndex >= filtered.length) {
@@ -869,6 +836,8 @@ function LauncherView({
                       <IconGitGraph size={18} />
                     ) : entry.kind === "files" ? (
                       <IconFile size={18} />
+                    ) : entry.kind === "search" ? (
+                      <IconSearch size={18} />
                     ) : entry.kind === "subagents" ? (
                       <IconSubagent size={18} />
                     ) : entry.kind === "terminal" ? (
@@ -885,6 +854,11 @@ function LauncherView({
                       {entry.subtitle}
                     </span>
                   </span>
+                  {entry.shortcut && (
+                    <span className="shrink-0 text-ui-xs text-subtle">
+                      {entry.shortcut}
+                    </span>
+                  )}
                   {active && <IconChevronRight size={15} className="shrink-0 text-muted" />}
                 </button>
               );

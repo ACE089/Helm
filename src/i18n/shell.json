@@ -170,5 +170,20 @@
   "闸门关闭": ["Gate closed","ゲート閉鎖","게이트 닫힘"],
   "闸门关闭 · {reason}": ["Gate closed · {reason}","ゲート閉鎖 · {reason}","게이트 닫힘 · {reason}"],
   "针对引用内容提问…": ["Ask about the quoted content…","引用内容について質問…","인용된 내용에 대해 질문…"],
-  "随时提问…": ["Ask anything…","いつでも質問…","무엇이든 질문하세요…"]
+  "随时提问…": ["Ask anything…","いつでも質問…","무엇이든 질문하세요…"],
+  "在当前区域查找": ["Find in active pane","現在の領域で検索","현재 영역에서 찾기"],
+  "文件后退": ["Navigate back","前のファイルに戻る","이전 파일로 이동"],
+  "文件前进": ["Navigate forward","次のファイルに進む","다음 파일로 이동"],
+  "搜索工作区代码": ["Search workspace code","ワークスペースのコードを検索","작업 공간 코드 검색"],
+  "搜索整个工作区的代码内容": ["Search code content across the entire workspace","ワークスペース全体のコード内容を検索します","전체 작업 공간의 코드 내용 검색"],
+  "全文搜索": ["Search","全文検索","전체 검색"],
+  "会话正文": ["Conversation text","会話本文","대화 본문"],
+  "正在搜索本地历史…": ["Searching local history…","ローカル履歴を検索中…","로컬 기록 검색 중…"],
+  "没有匹配的正文": ["No matching conversation text","一致する本文がありません","일치하는 대화 본문 없음"],
+  "已达到搜索上限，请缩小关键词范围": ["Search limit reached. Narrow your search.","検索上限に達しました。キーワードを絞り込んでください","검색 한도에 도달했습니다. 검색어를 구체화하세요"],
+  "部分会话仅搜索已加载的正文，历史不可用或超出读取范围": ["Some sessions only include loaded text; history is unavailable or exceeds the read limit.","一部の会話は読み込み済みの本文のみを検索します。履歴が利用できないか読み取り上限を超えています","일부 대화는 로드된 본문만 검색합니다. 기록을 사용할 수 없거나 읽기 한도를 초과했습니다"],
+  "助手": ["Assistant","アシスタント","어시스턴트"],
+  "会话标题和项目": ["Session titles and projects","会話タイトルとプロジェクト","대화 제목 및 프로젝트"],
+  "显示隐藏的标签页": ["Show hidden tabs","非表示のタブを表示","숨겨진 탭 표시"],
+  "隐藏的标签页": ["Hidden tabs","非表示のタブ","숨겨진 탭"]
 }

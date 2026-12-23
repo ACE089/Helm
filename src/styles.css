@@ -53,6 +53,14 @@
   font-display: swap;
 }
 @font-face {
+  font-family: "JetBrains Mono NL";
+  src: url("/fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+  font-feature-settings: "calt" 0, "liga" 0;
+}
+@font-face {
   font-family: "IBM Plex Mono";
   src: url("/fonts/ibm-plex-mono.woff2") format("woff2");
   font-weight: 400;
@@ -139,12 +147,21 @@
     --ui-size: clamp(12px, calc(var(--prose-size) - 2px), 15px);
     --code-size: 14px;
     --code-line-height: 22px;
+    --code-ligatures: normal;
+    --code-font-features: normal;
     --ui-offset: calc(var(--ui-size) - 13px);
   }
 
   pre, code {
     font-family: var(--font-mono);
     font-size: var(--code-size);
+    font-variant-ligatures: var(--code-ligatures, normal);
+    font-feature-settings: var(--code-font-features, normal);
+  }
+
+  .font-mono, .code-viewer {
+    font-variant-ligatures: var(--code-ligatures, normal);
+    font-feature-settings: var(--code-font-features, normal);
   }
 
   :root,
@@ -1921,4 +1938,43 @@
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.4;
+}
+
+.tab-track {
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  overflow-anchor: none;
+}
+.tab-track::-webkit-scrollbar { display: none; }
+.tab-track-fade-left {
+  mask-image: linear-gradient(to right, transparent, black 22px);
+}
+.tab-track-fade-right {
+  mask-image: linear-gradient(to right, black calc(100% - 22px), transparent);
+}
+.tab-track-fade-both {
+  mask-image: linear-gradient(to right, transparent, black 22px, black calc(100% - 22px), transparent);
+}
+.tab-track > [role="tab"] {
+  touch-action: pan-y;
+  will-change: transform;
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.tab-track.tab-track-settling > [role="tab"] {
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+.tab-track > .is-dragging {
+  position: relative;
+  z-index: 2;
+  cursor: grabbing;
+  background: var(--surface-elevated);
+  box-shadow: var(--popover-shadow);
+  transition: box-shadow 130ms ease, background-color 130ms ease;
+}
+.blame-gutter-cell {
+  height: var(--code-line-height);
+  line-height: var(--code-line-height);
+}
+@media (prefers-reduced-motion: reduce) {
+  .tab-track > [role="tab"] { transition: none; }
 }

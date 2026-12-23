@@ -32,6 +32,10 @@ describe("font preferences", () => {
         applyTypography(saved);
         expect(properties.get("--font-sans")).toBe(ui.fontFamily);
         expect(properties.get("--font-mono")).toBe(code.fontFamily);
+        expect(properties.get("--code-ligatures")).toBe(code.value === "idea" ? "none" : "normal");
+        expect(properties.get("--code-font-features")).toBe(
+          code.value === "idea" ? '"calt" 0, "liga" 0' : "normal",
+        );
         expect(properties.get("--prose-size")).toBe("18px");
         expect(properties.has("--ui-size")).toBe(false);
         expect(properties.get("--code-size")).toBe("22px");

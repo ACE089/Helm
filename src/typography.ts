@@ -16,6 +16,7 @@ export const CODE_FONTS = [
   { value: "system", get label() { return msg("系统等宽"); }, fontFamily: mono },
   { value: "fira", label: "Fira Code", fontFamily: `"Fira Code", ${mono}` },
   { value: "jetbrains", label: "JetBrains Mono", fontFamily: `"JetBrains Mono", ${mono}` },
+  { value: "idea", label: "JetBrains Mono (IDEA)", fontFamily: `"JetBrains Mono NL", "Platform Chinese", ${mono}` },
   { value: "plex", label: "IBM Plex Mono", fontFamily: `"IBM Plex Mono", ${mono}` },
   { value: "menlo", label: "Menlo", fontFamily: "Menlo, monospace" },
 ] as const;
@@ -60,6 +61,8 @@ export function applyTypography({ uiFont, codeFont, uiFontSize, codeFontSize }: 
   const style = document.documentElement.style;
   style.setProperty("--font-sans", UI_FONTS.find(f => f.value === uiFont)?.fontFamily ?? system);
   style.setProperty("--font-mono", codeFamily(codeFont));
+  style.setProperty("--code-ligatures", codeFont === "idea" ? "none" : "normal");
+  style.setProperty("--code-font-features", codeFont === "idea" ? '"calt" 0, "liga" 0' : "normal");
   style.setProperty("--prose-size", uiFontSize + "px");
   style.setProperty("--code-size", codeFontSize + "px");
   style.setProperty("--code-line-height", Math.round(codeFontSize * 1.6) + "px");

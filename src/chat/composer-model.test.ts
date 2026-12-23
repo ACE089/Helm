@@ -20,6 +20,7 @@ import {
   resolveComposerSubmitMode,
   segmentsToPlainText,
   serializeDraftForSend,
+  stripBtwPrefixFromSegments,
   takeQueuedPromptAt,
   textToSegments,
   type AttachmentItem,
@@ -274,7 +275,7 @@ describe("composer-model", () => {
       }),
     ).toBe("send");
 
-    // Guard gate closed: disabled
+    // Guard gate closed: disabled for normal drafts, send for /btw handoff/open
     expect(
       resolveComposerSubmitMode({
         running: true,
@@ -286,6 +287,28 @@ describe("composer-model", () => {
         isBtw: false,
       }),
     ).toBe("disabled");
+    expect(
+      resolveComposerSubmitMode({
+        running: false,
+        blocked: false,
+        canLaunch: false,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: true,
+      }),
+    ).toBe("send");
+    expect(
+      resolveComposerSubmitMode({
+        running: true,
+        blocked: true,
+        canLaunch: false,
+        hasDraft: true,
+        hasAttachments: false,
+        hasImages: false,
+        isBtw: true,
+      }),
+    ).toBe("send");
   });
 
   it("resolves composer permission mode for non-live tabs, live CLI transitions, and bypass", () => {
@@ -505,5 +528,61 @@ describe("composer-model", () => {
     ]);
 
     expect(parseMarkdownQuotesToSegments("普通文本")).toEqual([{ type: "text", text: "普通文本" }]);
+  });
+
+  it("strips leading /btw prefix from structured segments while preserving mentions and quotes", () => {
+    expect(stripBtwPrefixFromSegments([])).toBeNull();
+    expect(stripBtwPrefixFromSegments([{ type: "text", text: "/btwfoo hi" }])).toBeNull();
+    expect(
+      stripBtwPrefixFromSegments([
+        { type: "text", text: "/btw" },
+        { type: "text", text: "foo" },
+      ]),
+    ).toBeNull();
+    expect(
+      stripBtwPrefixFromSegments([
+        { type: "text", text: "/btw" },
+        { type: "mention", attachmentId: "a1", label: "a.ts", path: "/w/a.ts", kind: "code" },
+      ]),
+    ).toEqual([
+      { type: "mention", attachmentId: "a1", label: "a.ts", path: "/w/a.ts", kind: "code" },
+    ]);
+    expect(
+      stripBtwPrefixFromSegments([
+        { type: "text", text: "/btw" },
+        { type: "quote", id: "q1", text: "quoted" },
+        { type: "text", text: " " },
+      ]),
+    ).toEqual([{ type: "quote", id: "q1", text: "quoted" }]);
+    expect(
+      stripBtwPrefixFromSegments([
+        { type: "quote", id: "q1", text: "quoted" },
+        { type: "text", text: "/btw hi" },
+      ]),
+    ).toBeNull();
+
+    expect(stripBtwPrefixFromSegments([{ type: "text", text: "/btw" }])).toEqual([]);
+    expect(stripBtwPrefixFromSegments([{ type: "text", text: "  /btw   " }])).toEqual([]);
+    expect(stripBtwPrefixFromSegments([{ type: "text", text: "/btw hello  " }])).toEqual([
+      { type: "text", text: "hello" },
+    ]);
+    expect(
+      stripBtwPrefixFromSegments([
+        { type: "text", text: "/btw" },
+        { type: "text", text: "   " },
+        { type: "mention", attachmentId: "a1", label: "a.ts", path: "/w/a.ts", kind: "code" },
+        { type: "text", text: " explain" },
+      ]),
+    ).toEqual([
+      { type: "mention", attachmentId: "a1", label: "a.ts", path: "/w/a.ts", kind: "code" },
+      { type: "text", text: " explain" },
+    ]);
+    expect(
+      stripBtwPrefixFromSegments([
+        { type: "text", text: "  /btw\n" },
+        { type: "quote", id: "q1", text: "line 1" },
+        { type: "text", text: " " },
+      ]),
+    ).toEqual([{ type: "quote", id: "q1", text: "line 1" }]);
   });
 });

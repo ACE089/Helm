@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -517,26 +517,11 @@ pub(crate) fn history_preview(root: &Path, session: &str) -> Vec<PreviewMessage>
     let records = read_tail_lines(&path, 512 * 1024);
     let mut messages = Vec::new();
     for record in records.iter().rev() {
-        let Some(text) = record_text(record).map(str::trim).filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let message = match record["type"].as_str() {
-            Some("USER_INPUT") => {
-                let Some(request) = text.strip_prefix("<USER_REQUEST>")
-                    .and_then(|s| s.split_once("</USER_REQUEST>"))
-                    .map(|(request, _)| request.trim())
-                    .filter(|s| !s.is_empty() && !s.contains("<ADDITIONAL_METADATA>"))
-                else {
-                    continue;
-                };
-                PreviewMessage::User(capped_string(request, MAX_TEXT_BYTES))
-            }
-            Some("PLANNER_RESPONSE") if !text.starts_with('<')
-                && !text.contains("<ADDITIONAL_METADATA>")
-                && !record["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()) => {
-                PreviewMessage::Assistant(capped_string(text, MAX_TEXT_BYTES))
-            }
-            _ => continue,
+        let Some((role, text)) = visible_transcript_text(record) else { continue; };
+        let message = if role == "user" {
+            PreviewMessage::User(capped_string(text, MAX_TEXT_BYTES))
+        } else {
+            PreviewMessage::Assistant(capped_string(text, MAX_TEXT_BYTES))
         };
         messages.push(message);
         if messages.len() == 6 {
@@ -545,6 +530,85 @@ pub(crate) fn history_preview(root: &Path, session: &str) -> Vec<PreviewMessage>
     }
     messages.reverse();
     messages
+}
+
+fn visible_transcript_text(record: &Value) -> Option<(&'static str, &str)> {
+    let text = record_text(record)?.trim();
+    if text.is_empty() { return None; }
+    match record["type"].as_str() {
+        Some("USER_INPUT") => text.strip_prefix("<USER_REQUEST>")
+            .and_then(|text| text.split_once("</USER_REQUEST>"))
+            .map(|(request, _)| request.trim())
+            .filter(|text| !text.is_empty() && !text.contains("<ADDITIONAL_METADATA>"))
+            .map(|text| ("user", text)),
+        Some("PLANNER_RESPONSE") if !text.starts_with('<') && !text.contains("<ADDITIONAL_METADATA>")
+            && !record["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty()) => Some(("assistant", text)),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn search_history(root: &Path, session: &str, matcher: &mut crate::router::search::Matcher) -> bool {
+    search_history_with_cancel(root, session, matcher, None)
+}
+
+pub(crate) fn search_history_with_cancel(
+    root: &Path,
+    session: &str,
+    matcher: &mut crate::router::search::Matcher,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    if cancelled.is_some_and(|flag| *flag.borrow()) {
+        return false;
+    }
+    let Some((_, directory)) = canonical_child(root, session) else { return false; };
+    // The compact transcript may omit content. Prefer the complete local log,
+    // with the same canonical path checks used by history previews.
+    let path = safe_path(&directory, ".system_generated/logs/transcript_full.jsonl")
+        .filter(|path| path.is_file())
+        .or_else(|| session_transcript(root, session));
+    let Some(file) = path.and_then(|path| File::open(path).ok()) else { return false; };
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    let mut covered = true;
+    let mut line_count: usize = 0;
+    loop {
+        if line_count % 64 == 0 && cancelled.is_some_and(|flag| *flag.borrow()) {
+            return false;
+        }
+        line_count += 1;
+        line.clear();
+        const MAX_SEARCH_LINE: u64 = 8 * 1024 * 1024;
+        let size = Read::take(&mut reader, MAX_SEARCH_LINE + 1).read_until(b'\n', &mut line);
+        match size {
+            Ok(0) => break,
+            Ok(size) if size as u64 > MAX_SEARCH_LINE => {
+                covered = false;
+                if line.last() != Some(&b'\n') {
+                    loop {
+                        let Ok(buffer) = reader.fill_buf() else { return false; };
+                        if buffer.is_empty() { return false; }
+                        let end = buffer.iter().position(|byte| *byte == b'\n');
+                        let count = end.map_or(buffer.len(), |index| index + 1);
+                        reader.consume(count);
+                        if end.is_some() { break; }
+                    }
+                }
+                continue;
+            }
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        if !line.ends_with(b"\n") { covered = false; break; }
+        let Ok(record) = serde_json::from_slice::<Value>(&line) else { covered = false; continue; };
+        if record["truncated_fields"].as_array().is_some_and(|fields| !fields.is_empty()) {
+            covered = false;
+        }
+        if let Some((role, text)) = visible_transcript_text(&record) {
+            matcher.add(role, text, None, None, None);
+        }
+    }
+    covered
 }
 
 fn push_update(updates: &mut VecDeque<Value>, update: Value) {
@@ -722,6 +786,62 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.root);
         }
+    }
+
+    #[test]
+    fn local_history_search_reads_main_transcript_without_metadata_or_tools() {
+        let fixture = Fixture::new();
+        fixture.write_log(PARENT, concat!(
+            r#"{"type":"USER_INPUT","content":"<USER_REQUEST>Find needle</USER_REQUEST><ADDITIONAL_METADATA>hidden"}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"Tool needle","tool_calls":[{}]}"#, "\n",
+            r#"{"type":"PLANNER_RESPONSE","content":"Answer needle"}"#, "\n",
+            r#"{"type":"GENERIC","content":"Hidden needle"}"#, "\n",
+        ));
+        let mut matcher = crate::router::search::Matcher::new("needle", PARENT);
+        assert!(search_history(&fixture.root, PARENT, &mut matcher));
+        let hits = serde_json::to_value(matcher.finish()).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 2);
+        assert!(hits.to_string().contains("Find needle"));
+        assert!(!hits.to_string().contains("hidden"));
+        assert!(!hits.to_string().contains("Tool needle"));
+        let mut missing = crate::router::search::Matcher::new("needle", OTHER);
+        assert!(!search_history(&fixture.root, OTHER, &mut missing));
+        assert!(!search_history(&fixture.root, "../escape", &mut missing));
+        fixture.write_log(PARENT, "invalid record\n");
+        assert!(!search_history(&fixture.root, PARENT, &mut missing));
+    }
+
+    #[test]
+    fn local_history_search_reports_partial_transcripts() {
+        let fixture = Fixture::new();
+        let text = "x".repeat(8 * 1024 * 1024 + 1)
+            + "\n{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Latest needle\"}\n";
+        fixture.write_log(PARENT, &text);
+        let mut matcher = crate::router::search::Matcher::new("needle", PARENT);
+        assert!(!search_history(&fixture.root, PARENT, &mut matcher));
+        assert_eq!(matcher.finish().len(), 1);
+        fixture.write_log(PARENT, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Uncommitted needle\"}");
+        let mut matcher = crate::router::search::Matcher::new("needle", PARENT);
+        assert!(!search_history(&fixture.root, PARENT, &mut matcher));
+        assert!(matcher.finish().is_empty());
+    }
+
+    #[test]
+    fn local_history_search_prefers_complete_log_and_reads_beyond_preview_tail() {
+        let fixture = Fixture::new();
+        fixture.write_log(PARENT, "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Compact answer\",\"truncated_fields\":[\"content\"]}\n");
+        let complete = fixture.parent_dir.join(".system_generated/logs/transcript_full.jsonl");
+        let mut text = "{\"type\":\"PLANNER_RESPONSE\",\"content\":\"Oldest needle\"}\n".to_owned();
+        let filler = serde_json::to_string(&json!({"type":"GENERIC","content":"x".repeat(1024)})).unwrap() + "\n";
+        text.push_str(&filler.repeat(2200));
+        fs::write(&complete, text).unwrap();
+        let mut matcher = crate::router::search::Matcher::new("needle", PARENT);
+        assert!(search_history(&fixture.root, PARENT, &mut matcher));
+        assert_eq!(matcher.finish().len(), 1);
+        fs::remove_file(&complete).unwrap();
+        let mut compact = crate::router::search::Matcher::new("Compact", PARENT);
+        assert!(!search_history(&fixture.root, PARENT, &mut compact));
+        assert_eq!(compact.finish().len(), 1);
     }
 
     #[test]

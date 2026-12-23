@@ -35,6 +35,7 @@ import {
 } from "./file-path-resolver";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { IconCheck, IconChevronRight, IconCopy } from "./Icons";
+import { MediaLightbox, isRasterImagePath, type MediaPreviewItem } from "./MediaPreview";
 import { parseMarkdownDetails, type MarkdownSegment } from "./details-markdown";
 import {
   hastTableToMarkdown,
@@ -127,6 +128,417 @@ export function MarkdownNavigationProvider({
     <MarkdownNavigationContext.Provider value={value}>
       {children}
     </MarkdownNavigationContext.Provider>
+  );
+}
+
+const BARE_EXTRA_IMAGE_RE = /^[^/\s\\]+\.(?:avif|heic)$/i;
+
+export function isImageFileRef(ref: ParsedFileRef | string | null | undefined): boolean {
+  if (!ref) return false;
+  const rawPath = typeof ref === "string" ? ref : ref.rawPath;
+  return isRasterImagePath(rawPath);
+}
+
+function parseImageAwareFileRef(
+  input: string,
+  opts?: { allowBareFilename?: boolean; fromLinkHref?: boolean },
+): ParsedFileRef | null {
+  const parsed = parseFileReference(input, opts);
+  if (parsed) return parsed;
+  if (opts?.allowBareFilename) {
+    const trimmed = input.trim().replace(/^[`"']|[`"']$/g, "");
+    if (BARE_EXTRA_IMAGE_RE.test(trimmed)) {
+      return { rawPath: trimmed };
+    }
+  }
+  return null;
+}
+
+export function normalizeImageGalleryKey(rawPath: string): string {
+  let value = rawPath.trim();
+  if (/^external:/i.test(value)) {
+    value = value.slice("external:".length);
+  }
+  if (/^helm-file:\/\//i.test(value)) {
+    value = value.replace(/^helm-file:\/\//i, "");
+  } else if (/^file:\/\//i.test(value)) {
+    value = value.replace(/^file:\/\/(?:localhost)?/i, "");
+    if (/^\/[a-zA-Z]:\//.test(value)) value = value.slice(1);
+  }
+  if (value.includes("%")) {
+    try {
+      value = decodeURIComponent(value);
+    } catch {
+      // keep raw value when percent encoding is malformed
+    }
+  }
+  value = value.replaceAll("\\", "/").replace(/[?#].*$/, "");
+  if (value.startsWith("/private/tmp/")) {
+    value = value.slice("/private".length);
+  }
+  return value.toLowerCase();
+}
+
+function readMarkdownDestination(
+  line: string,
+  startIdx: number,
+): { dest: string; nextIdx: number } | null {
+  let i = startIdx;
+  while (i < line.length && (line[i] === " " || line[i] === "\t")) i += 1;
+  if (i >= line.length) return null;
+
+  if (line[i] === "<") {
+    const endAngle = line.indexOf(">", i + 1);
+    if (endAngle === -1) return null;
+    const dest = line.slice(i + 1, endAngle).trim();
+    const closeParen = line.indexOf(")", endAngle + 1);
+    if (closeParen === -1) return null;
+    return { dest, nextIdx: closeParen + 1 };
+  }
+
+  let depth = 0;
+  let j = i;
+  while (j < line.length) {
+    const ch = line[j];
+    if (ch === "\\" && j + 1 < line.length) {
+      j += 2;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      if (depth === 0) break;
+      depth -= 1;
+    } else if ((ch === " " || ch === "\t") && depth === 0) {
+      break;
+    }
+    j += 1;
+  }
+  const dest = line.slice(i, j).trim();
+  const closeParen = line.indexOf(")", j);
+  if (closeParen === -1) return null;
+  return { dest, nextIdx: closeParen + 1 };
+}
+
+function collectMarkdownImageRefsFromChunk(
+  text: string,
+  seen: Set<string>,
+  out: ParsedFileRef[],
+): void {
+  const push = (ref: ParsedFileRef | null) => {
+    if (!ref || !isImageFileRef(ref)) return;
+    const key = normalizeImageGalleryKey(ref.rawPath);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    out.push({ rawPath: ref.rawPath });
+  };
+
+  const lines = text.split(/\r?\n/);
+  let fenceChar: "`" | "~" | null = null;
+  let fenceLen = 0;
+
+  for (const line of lines) {
+    const fenceMatch = line.match(/^[ ]{0,3}(`{3,}|~{3,})/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const ch = marker[0] as "`" | "~";
+      if (fenceChar === null) {
+        fenceChar = ch;
+        fenceLen = marker.length;
+        continue;
+      }
+      if (ch === fenceChar && marker.length >= fenceLen && line.trim() === marker) {
+        fenceChar = null;
+        fenceLen = 0;
+        continue;
+      }
+    }
+    if (fenceChar !== null) continue;
+
+    let plainStart = 0;
+    const flushPlain = (end: number) => {
+      if (end <= plainStart) return;
+      const chunk = line.slice(plainStart, end);
+      for (const part of splitPlainTextFileRefs(chunk)) {
+        if (part.kind === "file") {
+          push(part.ref);
+        }
+      }
+    };
+
+    let i = 0;
+    while (i < line.length) {
+      const ch = line[i];
+
+      // Inline code span
+      if (ch === "`") {
+        let tickEnd = i;
+        while (tickEnd < line.length && line[tickEnd] === "`") tickEnd += 1;
+        const tickCount = tickEnd - i;
+        const marker = "`".repeat(tickCount);
+        const closeIdx = line.indexOf(marker, tickEnd);
+        if (closeIdx !== -1) {
+          flushPlain(i);
+          const inner = line.slice(tickEnd, closeIdx).trim();
+          push(parseImageAwareFileRef(inner, { allowBareFilename: true }));
+          i = closeIdx + tickCount;
+          plainStart = i;
+          continue;
+        }
+      }
+
+      // Markdown image `![alt](dest)` or link `[label](dest)`
+      if (ch === "[" || (ch === "!" && line[i + 1] === "[")) {
+        const bracketStart = ch === "!" ? i + 1 : i;
+        let bracketDepth = 0;
+        let k = bracketStart;
+        while (k < line.length) {
+          if (line[k] === "\\" && k + 1 < line.length) {
+            k += 2;
+            continue;
+          }
+          if (line[k] === "[") bracketDepth += 1;
+          else if (line[k] === "]") {
+            bracketDepth -= 1;
+            if (bracketDepth === 0) break;
+          }
+          k += 1;
+        }
+        if (bracketDepth === 0 && line[k + 1] === "(") {
+          const parsedDest = readMarkdownDestination(line, k + 2);
+          if (parsedDest) {
+            flushPlain(i);
+            push(
+              parseImageAwareFileRef(parsedDest.dest, {
+                allowBareFilename: true,
+                fromLinkHref: true,
+              }),
+            );
+            i = parsedDest.nextIdx;
+            plainStart = i;
+            continue;
+          }
+        }
+      }
+
+      i += 1;
+    }
+
+    flushPlain(line.length);
+  }
+}
+
+export function collectMarkdownImageRefs(
+  texts: string | readonly string[],
+): ParsedFileRef[] {
+  const list = typeof texts === "string" ? [texts] : texts;
+  const seen = new Set<string>();
+  const out: ParsedFileRef[] = [];
+
+  const visitSegments = (segments: readonly MarkdownSegment[]) => {
+    for (const seg of segments) {
+      if (seg.kind === "markdown") {
+        collectMarkdownImageRefsFromChunk(seg.text, seen, out);
+      } else {
+        visitSegments(seg.children);
+      }
+    }
+  };
+
+  for (const text of list) {
+    if (!text) continue;
+    visitSegments(parseMarkdownDetails(text));
+  }
+  return out;
+}
+
+function fileNameFromPath(path: string): string {
+  const clean = path.replaceAll("\\", "/").replace(/[?#].*$/, "");
+  return clean.split("/").filter(Boolean).pop() ?? clean;
+}
+
+export async function hydrateImageCandidate(
+  api: Pick<typeof bridge, "readWorkspaceFile">,
+  cwd: string | undefined,
+  candidate: FileCandidate,
+): Promise<FileCandidate | null> {
+  if (candidate.preloaded) return candidate;
+  if (!cwd) return candidate;
+  try {
+    const content = await api.readWorkspaceFile(cwd, candidate.relPath);
+    return { ...candidate, preloaded: content };
+  } catch {
+    return null;
+  }
+}
+
+export function buildMediaItemFromCandidate(
+  candidate: FileCandidate,
+  index: number,
+  fallbackRef?: ParsedFileRef,
+): MediaPreviewItem {
+  const content = candidate.preloaded;
+  const name = content?.name || candidate.fileName || fileNameFromPath(fallbackRef?.rawPath ?? candidate.relPath);
+  const rawCandidatePath = content?.absPath ?? candidate.relPath;
+  const safePath =
+    content?.absPath ||
+    rawCandidatePath.startsWith("external:/") ||
+    rawCandidatePath.startsWith("external:~/") ||
+    rawCandidatePath.startsWith("/") ||
+    rawCandidatePath.startsWith("~/")
+      ? rawCandidatePath
+      : undefined;
+  return {
+    id: normalizeImageGalleryKey(candidate.relPath),
+    kind: "image",
+    label: msg("图片 {index}", { index: index + 1 }),
+    name,
+    index: index + 1,
+    path: safePath,
+    size: content?.size,
+    mediaType: content?.mediaType ?? undefined,
+    data: content?.imageData ?? undefined,
+    previewUrl: content?.mediaUrl ?? undefined,
+  };
+}
+
+interface MarkdownImageGalleryState {
+  items: MediaPreviewItem[];
+  index: number;
+  cwd?: string;
+  returnFocusTo?: HTMLElement | null;
+}
+
+interface MarkdownImageGalleryContextValue {
+  refs: readonly ParsedFileRef[];
+  openGallery: (
+    target: FileCandidate,
+    fallbackRef: ParsedFileRef,
+    cwd?: string,
+    sessionPaths?: readonly string[],
+    returnFocusTo?: HTMLElement | null,
+  ) => void;
+}
+
+const MarkdownImageGalleryContext = createContext<MarkdownImageGalleryContextValue | null>(null);
+
+export function MarkdownImageGalleryProvider({
+  texts,
+  children,
+}: {
+  texts: string | readonly string[];
+  children: ReactNode;
+}) {
+  const refs = useMemo(() => collectMarkdownImageRefs(texts), [texts]);
+  const [gallery, setGallery] = useState<MarkdownImageGalleryState | null>(null);
+  const genRef = useRef(0);
+
+  const openGallery = useCallback(
+    (
+      target: FileCandidate,
+      fallbackRef: ParsedFileRef,
+      cwd?: string,
+      sessionPaths?: readonly string[],
+      returnFocusTo?: HTMLElement | null,
+    ) => {
+      const gen = ++genRef.current;
+      const targetKey = normalizeImageGalleryKey(fallbackRef.rawPath);
+      const targetRelKey = normalizeImageGalleryKey(target.relPath);
+      const orderedRefs: ParsedFileRef[] = refs.length > 0 ? [...refs] : [fallbackRef];
+      let targetIndex = orderedRefs.findIndex((ref) => {
+        const key = normalizeImageGalleryKey(ref.rawPath);
+        return key === targetKey || key === targetRelKey;
+      });
+      if (targetIndex < 0) {
+        targetIndex = orderedRefs.length;
+        orderedRefs.push({ rawPath: fallbackRef.rawPath });
+      }
+
+      const targetNeedsHydration = Boolean(cwd && !target.preloaded);
+      const initialItems: MediaPreviewItem[] = orderedRefs.map((ref, idx) => {
+        if (idx === targetIndex) {
+          const item = buildMediaItemFromCandidate(target, idx, ref);
+          return targetNeedsHydration ? { ...item, loading: true } : item;
+        }
+        const name = fileNameFromPath(ref.rawPath);
+        return {
+          id: normalizeImageGalleryKey(ref.rawPath),
+          kind: "image",
+          label: msg("图片 {index}", { index: idx + 1 }),
+          name,
+          index: idx + 1,
+          loading: Boolean(cwd),
+        };
+      });
+
+      setGallery({ items: initialItems, index: targetIndex, cwd, returnFocusTo });
+
+      if (!cwd || (orderedRefs.length <= 1 && !targetNeedsHydration)) return;
+
+      void Promise.allSettled(
+        orderedRefs.map(async (ref, idx) => {
+          if (idx === targetIndex) {
+            if (!targetNeedsHydration) return null;
+            const hydrated = await hydrateImageCandidate(bridge, cwd, target);
+            if (!hydrated) return null;
+            return { idx, item: buildMediaItemFromCandidate(hydrated, idx, ref) };
+          }
+          const resolved = await resolveWorkspaceFileCandidates(bridge, cwd, ref.rawPath, {
+            sessionPaths,
+          });
+          if (resolved.candidates.length !== 1) return null;
+          const hydrated = await hydrateImageCandidate(bridge, cwd, resolved.candidates[0]);
+          if (!hydrated) return null;
+          return { idx, item: buildMediaItemFromCandidate(hydrated, idx, ref) };
+        }),
+      ).then((results) => {
+        if (genRef.current !== gen) return;
+        setGallery((prev) => {
+          if (!prev) return prev;
+          const byIdx = new Map<number, MediaPreviewItem>();
+          for (const result of results) {
+            if (result.status !== "fulfilled" || !result.value) continue;
+            byIdx.set(result.value.idx, result.value.item);
+          }
+          const nextItems = prev.items.map((item, idx) => {
+            const resolved = byIdx.get(idx);
+            if (resolved) return resolved;
+            if (item.loading) return { ...item, loading: false };
+            return item;
+          });
+          return { ...prev, items: nextItems };
+        });
+      });
+    },
+    [refs],
+  );
+
+  const closeGallery = useCallback(() => {
+    genRef.current += 1;
+    setGallery(null);
+  }, []);
+
+  const value = useMemo<MarkdownImageGalleryContextValue>(
+    () => ({ refs, openGallery }),
+    [refs, openGallery],
+  );
+
+  return (
+    <MarkdownImageGalleryContext.Provider value={value}>
+      {children}
+      {gallery && (
+        <MediaLightbox
+          items={gallery.items}
+          index={gallery.index}
+          cwd={gallery.cwd}
+          returnFocusTo={gallery.returnFocusTo}
+          onChangeIndex={(next) =>
+            setGallery((prev) => (prev ? { ...prev, index: next } : prev))
+          }
+          onClose={closeGallery}
+        />
+      )}
+    </MarkdownImageGalleryContext.Provider>
   );
 }
 
@@ -543,6 +955,7 @@ interface CandidatePickerState {
   line?: number;
   endLine?: number;
   tabId: string;
+  newTab?: boolean;
   candidates: FileCandidate[];
 }
 
@@ -557,7 +970,7 @@ function FileCandidatePopover({
   onClose,
 }: {
   picker: CandidatePickerState;
-  onSelect: (candidate: FileCandidate) => void;
+  onSelect: (candidate: FileCandidate, newTab?: boolean) => void;
   onClose: () => void;
 }) {
   useUiLanguage();
@@ -619,7 +1032,9 @@ function FileCandidatePopover({
         event.preventDefault();
         if (event.repeat) return;
         const chosen = picker.candidates[activeIndex];
-        if (chosen) onSelect(chosen);
+        const isMac = typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform);
+        const mod = isMac ? event.metaKey : event.ctrlKey;
+        if (chosen) onSelect(chosen, Boolean(picker.newTab || mod));
       }
     };
     const onResize = () => onClose();
@@ -675,7 +1090,9 @@ function FileCandidatePopover({
             onClick={(event) => {
               event.preventDefault();
               event.stopPropagation();
-              onSelect(cand);
+              const isMac = typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform);
+              const mod = isMac ? event.metaKey : event.ctrlKey;
+              onSelect(cand, Boolean(picker.newTab || mod));
             }}
             className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors ${
               idx === activeIndex ? "bg-hover text-ink" : "text-ink/90 hover:bg-hover"
@@ -711,6 +1128,7 @@ function FileCandidatePopover({
 function useFileReferenceOpener() {
   const pickerInstanceId = useId();
   const navCtx = useContext(MarkdownNavigationContext);
+  const galleryCtx = useContext(MarkdownImageGalleryContext);
   const [picker, setPicker] = useState<CandidatePickerState | null>(null);
   const triggerElRef = useRef<HTMLElement | null>(null);
 
@@ -732,38 +1150,74 @@ function useFileReferenceOpener() {
   }, []);
 
   const handleSelectCandidate = useCallback(
-    (candidate: FileCandidate) => {
+    (candidate: FileCandidate, newTab?: boolean) => {
       if (!picker) return;
       const targetTabId = picker.tabId;
       const targetLine = picker.line;
       const targetEndLine = picker.endLine;
       setPicker(null);
+      if (!newTab && galleryCtx && isImageFileRef(candidate.relPath)) {
+        const appState = useApp.getState();
+        const cwd = appState.tabs[targetTabId]?.cwd ?? navCtx?.cwd;
+        galleryCtx.openGallery(
+          candidate,
+          { rawPath: candidate.relPath },
+          cwd,
+          undefined,
+          triggerElRef.current,
+        );
+        return;
+      }
       void useApp.getState().openFileInWorkbench(candidate.relPath, {
         tabId: targetTabId,
         line: targetLine,
         endLine: targetEndLine,
         knownRelative: true,
+        ...(newTab ? { newTab: true } : {}),
       });
     },
-    [navCtx, picker],
+    [galleryCtx, navCtx, picker],
   );
 
   const openFileRef = useCallback(
-    async (fileRef: ParsedFileRef, anchorEl: HTMLElement | null) => {
+    async (
+      fileRef: ParsedFileRef,
+      anchorEl: HTMLElement | null,
+      opts?: { preferWorkbench?: boolean; newTab?: boolean },
+    ) => {
       triggerElRef.current = anchorEl;
       const appState = useApp.getState();
       const targetTabId = navCtx?.tabId ?? appState.activeTabId ?? undefined;
       const tab = targetTabId ? appState.tabs[targetTabId] : undefined;
       const effectiveCwd = tab?.cwd ?? navCtx?.cwd;
       const effectiveSessionId = tab?.chat.sessionId ?? navCtx?.sessionId;
+      const wantLightbox = Boolean(!opts?.preferWorkbench && galleryCtx && isImageFileRef(fileRef));
 
       if (!effectiveCwd) {
+        if (wantLightbox && galleryCtx) {
+          galleryCtx.openGallery(
+            {
+              relPath: fileRef.rawPath,
+              fileName: fileNameFromPath(fileRef.rawPath),
+              dirPath: "",
+              inSession: false,
+              suffixScore: 1,
+              exactMatch: true,
+            },
+            fileRef,
+            undefined,
+            undefined,
+            anchorEl,
+          );
+          return;
+        }
         await appState.openFileInWorkbench(fileRef.rawPath, {
           tabId: targetTabId,
           cwd: effectiveCwd,
           sessionId: effectiveSessionId,
           line: fileRef.line,
           endLine: fileRef.endLine,
+          ...(opts?.newTab ? { newTab: true } : {}),
         });
         return;
       }
@@ -785,6 +1239,10 @@ function useFileReferenceOpener() {
 
       if (resolved.candidates.length === 1) {
         const only = resolved.candidates[0];
+        if (wantLightbox && galleryCtx && (only.preloaded?.isImage || isImageFileRef(only.relPath))) {
+          galleryCtx.openGallery(only, fileRef, effectiveCwd, sessionPaths, anchorEl);
+          return;
+        }
         await useApp.getState().openFileInWorkbench(only.relPath, {
           tabId: targetTabId,
           cwd: effectiveCwd,
@@ -793,6 +1251,7 @@ function useFileReferenceOpener() {
           endLine: resolved.endLine,
           knownRelative: true,
           preloaded: only.preloaded,
+          ...(opts?.newTab ? { newTab: true } : {}),
         });
         return;
       }
@@ -815,8 +1274,14 @@ function useFileReferenceOpener() {
           line: resolved.line,
           endLine: resolved.endLine,
           tabId: targetTabId,
+          ...(opts?.newTab ? { newTab: true } : {}),
           candidates: resolved.candidates,
         });
+        return;
+      }
+
+      if (wantLightbox && galleryCtx) {
+        useApp.getState().showToast(msg("无法预览图片"), "warn");
         return;
       }
 
@@ -826,9 +1291,10 @@ function useFileReferenceOpener() {
         sessionId: effectiveSessionId,
         line: fileRef.line,
         endLine: fileRef.endLine,
+        ...(opts?.newTab ? { newTab: true } : {}),
       });
     },
-    [navCtx, pickerInstanceId],
+    [galleryCtx, navCtx, pickerInstanceId],
   );
 
   const pickerNode = useMemo(
@@ -892,23 +1358,31 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
   useUiLanguage();
   const { openFileRef, pickerNode } = useFileReferenceOpener();
   const fileRef = href
-    ? parseFileReference(href, { allowBareFilename: true, fromLinkHref: true })
+    ? parseImageAwareFileRef(href, { allowBareFilename: true, fromLinkHref: true })
     : null;
 
   if (fileRef) {
     const lineLabel = formatLineSuffix(fileRef.line, fileRef.endLine);
     const badgeFileName =
       fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
+    const isImage = isImageFileRef(fileRef);
     return (
       <>
         <a
           href={href}
-          title={msg("在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })}
+          title={
+            isImage
+              ? msg("预览图片 {path}（⌘/Ctrl+点击在右侧打开）", { path: fileRef.rawPath })
+              : msg("在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })
+          }
           className="chat-file-link"
           onClick={(event) => {
             event.preventDefault();
             if (hasNonCollapsedSelection()) return;
-            void openFileRef(fileRef, event.currentTarget);
+            void openFileRef(fileRef, event.currentTarget, {
+              preferWorkbench: event.metaKey || event.ctrlKey,
+              newTab: (typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform)) ? event.metaKey : event.ctrlKey,
+            });
           }}
         >
           <InsideLinkContext.Provider value={true}>
@@ -934,6 +1408,41 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
   );
 }
 
+function MarkdownImage({ src, alt }: ComponentPropsWithoutRef<"img">) {
+  useUiLanguage();
+  const { openFileRef, pickerNode } = useFileReferenceOpener();
+  const fileRef = src
+    ? parseImageAwareFileRef(src, { allowBareFilename: true, fromLinkHref: true })
+    : null;
+
+  if (fileRef && isImageFileRef(fileRef)) {
+    const label = alt?.trim() || fileNameFromPath(fileRef.rawPath);
+    return (
+      <>
+        <button
+          type="button"
+          title={msg("预览图片 {path}（⌘/Ctrl+点击在右侧打开）", { path: fileRef.rawPath })}
+          onClick={(event) => {
+            event.preventDefault();
+            if (hasNonCollapsedSelection()) return;
+            void openFileRef(fileRef, event.currentTarget, {
+              preferWorkbench: event.metaKey || event.ctrlKey,
+              newTab: (typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform)) ? event.metaKey : event.ctrlKey,
+            });
+          }}
+          className="chat-file-link"
+        >
+          <FileTypeBadge fileName={fileNameFromPath(fileRef.rawPath)} inline />
+          <span>{label}</span>
+        </button>
+        {pickerNode}
+      </>
+    );
+  }
+
+  return <img src={src} alt={alt ?? ""} />;
+}
+
 function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRef<"code">) {
   useUiLanguage();
   const insidePre = useContext(InsidePreContext);
@@ -949,28 +1458,39 @@ function MarkdownCode({ className, children, ...props }: ComponentPropsWithoutRe
   }
 
   const text = extractText(children).trim();
-  const fileRef = text ? parseFileReference(text, { allowBareFilename: true }) : null;
+  const fileRef = text ? parseImageAwareFileRef(text, { allowBareFilename: true }) : null;
   if (fileRef) {
     const lineLabel = formatLineSuffix(fileRef.line, fileRef.endLine);
     const badgeFileName =
       fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
+    const isImage = isImageFileRef(fileRef);
     return (
       <>
         <code
           role="button"
           tabIndex={0}
-          title={msg("点击在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })}
+          title={
+            isImage
+              ? msg("预览图片 {path}（⌘/Ctrl+点击在右侧打开）", { path: fileRef.rawPath })
+              : msg("点击在右侧查看 {path}{line}", { path: fileRef.rawPath, line: lineLabel })
+          }
           onClick={(event) => {
             event.preventDefault();
             if (hasNonCollapsedSelection()) return;
             event.stopPropagation();
-            void openFileRef(fileRef, event.currentTarget);
+            void openFileRef(fileRef, event.currentTarget, {
+              preferWorkbench: event.metaKey || event.ctrlKey,
+              newTab: (typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform)) ? event.metaKey : event.ctrlKey,
+            });
           }}
           onKeyDown={(event) => {
             if (isImeComposing(event)) return;
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
-              void openFileRef(fileRef, event.currentTarget);
+              void openFileRef(fileRef, event.currentTarget, {
+                preferWorkbench: event.metaKey || event.ctrlKey,
+                newTab: (typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform)) ? event.metaKey : event.ctrlKey,
+              });
             }
           }}
           className="chat-file-link"
@@ -995,6 +1515,7 @@ const MARKDOWN_COMPONENTS: Components = {
   code: MarkdownCode,
   table: TableBlock,
   a: MarkdownLink,
+  img: MarkdownImage,
 };
 
 const TEXT_ONLY_COMPONENTS: Components = {
@@ -1118,15 +1639,22 @@ export const Markdown = memo(function Markdown({
   hideImages?: boolean;
   streaming?: boolean;
 }) {
+  const existingGallery = useContext(MarkdownImageGalleryContext);
   const components = hideImages ? TEXT_ONLY_COMPONENTS : MARKDOWN_COMPONENTS;
   const segments = useMemo(
     () => parseMarkdownDetails(text, { streaming }),
     [text, streaming],
   );
 
-  return (
+  const body = (
     <div className="prose-chat min-w-0 select-text text-ink">
       {renderMarkdownSegments(segments, components)}
     </div>
   );
+
+  if (existingGallery || hideImages) {
+    return body;
+  }
+
+  return <MarkdownImageGalleryProvider texts={text}>{body}</MarkdownImageGalleryProvider>;
 });

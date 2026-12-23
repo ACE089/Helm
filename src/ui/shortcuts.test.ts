@@ -18,7 +18,7 @@ describe("keyboard shortcuts", () => {
     expect(matchShortcut(keyEvent("o", "KeyO", { metaKey: true }), true)?.id).toBe("quick-open");
     expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true }), true)?.id).toBe("file-find");
     expect(matchShortcut(keyEvent("f", "KeyF", { ctrlKey: true }), false)?.id).toBe("file-find");
-    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true, shiftKey: true }), true)).toBeUndefined();
+    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true, shiftKey: true }), true)?.id).toBe("workspace-search");
     expect(matchShortcut(keyEvent("o", "KeyO", { metaKey: true, altKey: true }), true)).toBeUndefined();
     expect(matchShortcut(keyEvent("f", "KeyF", {}), true)).toBeUndefined();
   });
@@ -93,5 +93,31 @@ describe("keyboard shortcuts", () => {
   it("matches ASCII letters by logical key so non-QWERTY layouts keep their defaults", () => {
     expect(matchShortcut(keyEvent("n", "KeyM", { metaKey: true }), true)?.id).toBe("new-chat");
     expect(matchShortcut(keyEvent("∫", "KeyB", { metaKey: true, altKey: true }), true)?.id).toBe("workbench");
+  });
+
+  it("matches file navigation back and forward shortcuts on macOS and non-Mac", () => {
+    expect(matchShortcut(keyEvent("[", "BracketLeft", { metaKey: true }), true)?.id).toBe("nav-back");
+    expect(matchShortcut(keyEvent("]", "BracketRight", { metaKey: true }), true)?.id).toBe("nav-forward");
+    expect(matchShortcut(keyEvent("[", "BracketLeft", { ctrlKey: true }), false)?.id).toBe("nav-back");
+    expect(matchShortcut(keyEvent("]", "BracketRight", { ctrlKey: true }), false)?.id).toBe("nav-forward");
+    expect(matchShortcut(keyEvent("[", "BracketLeft", { metaKey: true, shiftKey: true }), true)).toBeUndefined();
+    expect(shortcutParts("nav-back", {}, true)).toEqual(["⌘", "["]);
+    expect(shortcutParts("nav-forward", {}, false)).toEqual(["Ctrl", "]"]);
+    expect(checkBinding("nav-back", { code: "BracketLeft", alt: false, shift: false }).ok).toBe(true);
+    expect(checkBinding("nav-forward", { code: "BracketRight", alt: false, shift: false }).ok).toBe(true);
+  });
+
+  it("supports workspace-search default Shift chord without conflicting with file-find", () => {
+    expect(matchShortcut(keyEvent("F", "KeyF", { metaKey: true, shiftKey: true }), true)?.id).toBe("workspace-search");
+    expect(matchShortcut(keyEvent("F", "KeyF", { ctrlKey: true, shiftKey: true }), false)?.id).toBe("workspace-search");
+    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true }), true)?.id).toBe("file-find");
+    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true, altKey: true, shiftKey: true }), true)).toBeUndefined();
+    expect(shortcutParts("workspace-search", {}, true)).toEqual(["⌘", "⇧", "F"]);
+    expect(shortcutParts("workspace-search", {}, false)).toEqual(["Ctrl", "Shift", "F"]);
+    expect(readShortcuts({ "workspace-search": { code: "KeyF", alt: false, shift: true } })).toEqual({});
+    const conflict = checkBinding("workspace-search", { code: "KeyF", alt: false, shift: false });
+    expect(conflict.ok).toBe(false);
+    expect(checkBinding("workspace-search", { code: "KeyF", alt: false, shift: true }).ok).toBe(true);
+    expect(shortcutLabel("workspace-search")).toMatch(/F$/);
   });
 });

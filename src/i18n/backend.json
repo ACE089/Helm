@@ -402,7 +402,6 @@
   "路径越界: {path}": ["Path is out of bounds: {path}","パスが許可範囲外です: {path}","경로가 범위를 벗어났습니다: {path}"],
   "无法解析用户主目录": ["Could not resolve the home directory","ホームディレクトリを解決できませんでした","홈 디렉터리를 확인할 수 없습니다"],
   "外部路径不允许包含上级目录跳转: {path}": ["Parent directory traversal is not allowed in external paths: {path}","外部パスに上位ディレクトリ参照（..）は使用できません: {path}","외부 경로에서는 상위 디렉터리 이동(..)을 사용할 수 없습니다: {path}"],
-  "该外部路径不允许预览: {path}": ["This external path is not allowed for preview: {path}","この外部パスはプレビューできません: {path}","이 외부 경로는 미리 보기가 허용되지 않습니다: {path}"],
   "涉及敏感路径，禁止预览: {path}": ["Preview is blocked for sensitive paths: {path}","機密パスのためプレビューはブロックされました: {path}","민감한 경로이므로 미리 보기가 차단되었습니다: {path}"],
   "还原失败": ["Restore failed","復元に失敗しました","복원 실패"],
   "远程仓库参数不合法": ["Invalid remote repository argument","リモートリポジトリの引数が無効です","원격 저장소 인수가 잘못되었습니다"],
@@ -722,5 +721,19 @@
   "已回退 {count} 个提交至 {hash}（已丢弃改动）": ["Reset {count} commit(s) to {hash} (changes discarded)","{count} コミットを {hash} に戻しました（変更を破棄）","{count}개 커밋을 {hash}(으)로 되돌렸습니다 (변경 사항 폐기)"],
   "已生成反向提交": ["Created revert commit","リバートコミットを作成しました","리버트 커밋 생성됨"],
   "已生成反向提交 ({hash})": ["Created revert commit ({hash})","リバートコミットを作成しました ({hash})","리버트 커밋 생성됨 ({hash})"],
-  "当前分支尚未产生提交": ["No commits on the current branch yet","現在のブランチにはまだコミットがありません","현재 브랜치에 아직 커밋이 없습니다"]
+  "当前分支尚未产生提交": ["No commits on the current branch yet","現在のブランチにはまだコミットがありません","현재 브랜치에 아직 커밋이 없습니다"],
+  "无法读取 Git 作者信息，请确认 Git 可用后重试": ["Unable to read Git blame info. Check that Git is available and try again","Git の作成者情報を読み込めませんでした。Git が利用可能か確認して再試行してください","Git 작성자 정보를 읽을 수 없습니다. Git을 사용할 수 있는지 확인하고 다시 시도하세요"],
+  "Git 作者信息不完整，请刷新文件后重试": ["Git blame info is incomplete. Refresh the file and try again","Git の作成者情報が不完全です。ファイルを更新して再試行してください","Git 작성자 정보가 불완전합니다. 파일을 새로 고친 후 다시 시도하세요"],
+  "Git 内部文件不支持显示作者信息": ["Git blame is not supported for internal Git files","Git 内部ファイルでは作成者情報を表示できません","Git 내부 파일에서는 작성자 정보를 표시할 수 없습니다"],
+  "文件不存在或无法访问": ["File does not exist or is inaccessible","ファイルが存在しないかアクセスできません","파일이 없거나 접근할 수 없습니다"],
+  "文件路径超出工作区范围": ["File path is outside the workspace","ファイルパスがワークスペースの範囲外です","파일 경로가 작업 공간 범위를 벗어났습니다"],
+  "仅普通文本文件支持显示作者信息": ["Git blame is only supported for regular text files","作成者情報は通常のテキストファイルでのみ表示できます","작성자 정보는 일반 텍스트 파일에서만 표시할 수 있습니다"],
+  "文件过大，暂不支持显示 Git 作者信息": ["File is too large for Git blame","ファイルが大きすぎるため Git の作成者情報を表示できません","파일이 너무 커서 Git 작성자 정보를 표시할 수 없습니다"],
+  "Git 作者信息过多，暂不支持显示": ["Git blame output is too large to display","Git の作成者情報が多すぎるため表示できません","Git 작성자 정보가 너무 많아 표시할 수 없습니다"],
+  "读取 Git 作者信息超时，请稍后重试": ["Timed out while reading Git blame info. Try again later","Git の作成者情報の読み込みがタイムアウトしました。しばらくしてから再試行してください","Git 작성자 정보를 읽는 중 시간이 초과되었습니다. 잠시 후 다시 시도하세요"],
+  "此文件不在 Git 仓库中": ["This file is not inside a Git repository","このファイルは Git リポジトリ内にありません","이 파일은 Git 저장소 안에 있지 않습니다"],
+  "此文件不在工作区内的 Git 仓库中": ["This file is not inside a Git repository in this workspace","このファイルはこのワークスペース内の Git リポジトリにありません","이 파일은 현재 작업 공간의 Git 저장소 안에 있지 않습니다"],
+  "文件路径编码不受支持": ["File path encoding is not supported","ファイルパスの文字エンコーディングに対応していません","파일 경로 인코딩이 지원되지 않습니다"],
+  "二进制文件不支持显示 Git 作者信息": ["Git blame is not supported for binary files","バイナリファイルでは Git の作成者情報を表示できません","바이너리 파일에서는 Git 작성자 정보를 표시할 수 없습니다"],
+  "文件行数过多，暂不支持显示 Git 作者信息": ["File has too many lines for Git blame","ファイルの行数が多すぎるため Git の作成者情報を表示できません","파일 줄 수가 너무 많아 Git 작성자 정보를 표시할 수 없습니다"]
 }

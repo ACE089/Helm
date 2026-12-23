@@ -610,7 +610,7 @@ export function resolveComposerSubmitMode(params: {
   isBtw: boolean;
 }): ComposerSubmitMode {
   const { running, blocked, canLaunch, hasDraft, hasAttachments, hasImages, isBtw } = params;
-  if (isBtw && canLaunch) {
+  if (isBtw) {
     return "send";
   }
   if (!canLaunch) {
@@ -632,4 +632,81 @@ export function resolveComposerPermissionMode(params: {
 }): UiMode {
   if (params.mode === "bypass") return "bypass";
   return params.live ? params.cliMode : params.mode;
+}
+
+/**
+ * Strip a leading `/btw` command (and separating whitespace) from draft segments
+ * while preserving all remaining text, `@file` mentions, and quote chips.
+ * Returns `null` when the draft does not start with a standalone `/btw` command.
+ */
+export function stripBtwPrefixFromSegments(segments: DraftSegment[]): DraftSegment[] | null {
+  let prefix = "";
+  let i = 0;
+
+  while (i < segments.length) {
+    const seg = segments[i];
+    if (seg.type !== "text") return null;
+
+    const combined = prefix + seg.text;
+    const trimmedStart = combined.replace(/^\s+/, "");
+    if (!trimmedStart) {
+      prefix = combined;
+      i += 1;
+      continue;
+    }
+
+    const match = trimmedStart.match(/^\/btw([\s\S]*)$/);
+    if (!match) return null;
+
+    const after = match[1];
+    const tail: DraftSegment[] = [];
+    if (after.length > 0) {
+      if (!/^\s/.test(after)) return null;
+      const stripped = after.replace(/^\s+/, "");
+      if (stripped) {
+        tail.push({ type: "text", text: stripped });
+      }
+      tail.push(...segments.slice(i + 1));
+    } else {
+      const rest = segments.slice(i + 1);
+      if (rest.length === 0) return [];
+      const firstRest = rest[0];
+      if (firstRest.type === "text" && !/^\s/.test(firstRest.text)) {
+        return null;
+      }
+      tail.push(...rest);
+    }
+
+    // Trim leading whitespace right after `/btw` across consecutive text segments.
+    const out: DraftSegment[] = [];
+    let strippingLeading = true;
+    for (const item of tail) {
+      if (strippingLeading && item.type === "text") {
+        const cleaned = item.text.replace(/^\s+/, "");
+        if (!cleaned) continue;
+        strippingLeading = false;
+        out.push({ type: "text", text: cleaned });
+      } else {
+        strippingLeading = false;
+        out.push(item);
+      }
+    }
+
+    // Trim trailing whitespace-only text segments / trailing spaces on the final text segment.
+    while (out.length > 0) {
+      const last = out[out.length - 1];
+      if (last.type !== "text") break;
+      const trimmedEnd = last.text.replace(/\s+$/, "");
+      if (!trimmedEnd) {
+        out.pop();
+        continue;
+      }
+      out[out.length - 1] = trimmedEnd === last.text ? last : { type: "text", text: trimmedEnd };
+      break;
+    }
+
+    return out;
+  }
+
+  return null;
 }

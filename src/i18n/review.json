@@ -234,5 +234,18 @@
   "该文件的未暂存改动将被还原，操作不可撤销。": ["Unstaged changes in this file will be discarded. This cannot be undone.","このファイルの未ステージ変更を破棄します。この操作は元に戻せません。","이 파일의 스테이징되지 않은 변경 사항이 되돌려지며 복구할 수 없습니다."],
   "这些文件的未暂存改动将被还原，操作不可撤销。": ["Unstaged changes in these files will be discarded. This cannot be undone.","これらのファイルの未ステージ変更を破棄します。この操作は元に戻せません。","이 파일들의 스테이징되지 않은 변경 사항이 되돌려지며 복구할 수 없습니다."],
   "未暂存改动将被还原，已暂存部分将保留。": ["Unstaged changes will be discarded; staged changes will be kept.","未ステージの変更を破棄します。ステージ済みの変更は保持されます。","스테이징되지 않은 변경 사항은 되돌려지며, 스테이징된 부분은 유지됩니다."],
-  "还原中…": ["Discarding…","破棄中…","되돌리는 중…"]
+  "还原中…": ["Discarding…","破棄中…","되돌리는 중…"],
+  "勾选文件在生成提交信息后有变动": ["Selected files changed after the commit message was generated","コミットメッセージ生成後に選択ファイルが変更されました","커밋 메시지 생성 후 선택한 파일이 변경되었습니다"],
+  "已选文件内容在生成提交信息后有更新": ["Selected file contents changed after the commit message was generated","コミットメッセージ生成後に選択ファイルの内容が更新されました","커밋 메시지 생성 후 선택한 파일의 내용이 업데이트되었습니다"],
+  "重新生成": ["Regenerate","再生成","다시 생성"],
+  "{count} 个文件同时含已暂存与未暂存修改，提交将包含整个文件改动": ["{count} file(s) have both staged and unstaged changes; committing includes the entire file","{count} 個のファイルにステージ済みと未ステージの変更があります。コミットするとファイル全体の変更が含まれます","{count}개 파일에 스테이징 및 미스테이징 변경이 모두 있습니다. 커밋하면 파일 전체 변경 사항이 포함됩니다"],
+  "提交前检测到文件变化": ["Files changed before commit","コミット前にファイル変更を検出しました","커밋 전에 파일 변경이 감지되었습니다"],
+  "以下勾选文件在你查看后发生了变化，请确认是否仍按最新内容提交。": ["The following selected files changed since you reviewed them. Confirm whether to commit the latest contents.","以下の選択ファイルは確認後に変更されました。最新の内容でコミットするか確認してください。","다음 선택 파일이 확인 후 변경되었습니다. 최신 내용으로 커밋할지 확인하세요."],
+  "当前分支已从 {from} 变为 {to}。": ["The current branch changed from {from} to {to}.","現在のブランチが {from} から {to} に変わりました。","현재 브랜치가 {from}에서 {to}(으)로 변경되었습니다."],
+  "已消失或已提交": ["Removed or committed","削除またはコミット済み","제거되거나 커밋됨"],
+  "… 另 {count} 个文件": ["… and {count} more file(s)","… 他 {count} ファイル","… 외 {count}개 파일"],
+  "目标仓库在当前工作区中已不可用，请刷新后重试。": ["The target repository is no longer available in this workspace. Refresh and try again.","対象リポジトリは現在のワークスペースで利用できません。更新して再試行してください。","대상 저장소를 현재 작업 공간에서 사용할 수 없습니다. 새로 고침 후 다시 시도하세요."],
+  "取消并查看最新改动": ["Cancel and review latest","キャンセルして最新を確認","취소하고 최신 변경 보기"],
+  "仍按最新内容提交": ["Commit latest changes","最新の内容でコミット","최신 내용으로 커밋"],
+  "当前无法启动 Codex": ["Codex is currently unavailable","現在 Codex を起動できません","현재 Codex를 시작할 수 없습니다"]
 }

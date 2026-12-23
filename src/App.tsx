@@ -13,7 +13,7 @@ import { Composer } from "./ui/Composer";
 import { EmptyState } from "./ui/EmptyState";
 import { Header } from "./ui/Header";
 import { IconAlertCircle, IconCheckCircle } from "./ui/Icons";
-import { MessageList } from "./ui/MessageList";
+import { MessageList, setLastPointerFindScope, type FindPaneTarget } from "./ui/MessageList";
 import { PermissionDock } from "./ui/PermissionDock";
 import { ProviderPanel } from "./ui/ProviderPanel";
 import { RightWorkbenchPane } from "./ui/RightWorkbenchPane";
@@ -29,6 +29,7 @@ import { SidebarRail, expandAndFocusSessionSearch } from "./ui/SidebarRail";
 import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
 import { matchShortcut } from "./ui/shortcuts";
 import { isImeComposing } from "./ui/ime";
+import { bindPersistenceFlushListeners } from "./persistence";
 
 export default function App() {
   useUiLanguage();
@@ -63,6 +64,8 @@ export default function App() {
   useEffect(() => {
     void boot().then(installRouter);
   }, [boot]);
+
+  useEffect(() => bindPersistenceFlushListeners(), []);
 
   useEffect(() => {
     if (!booted) return;
@@ -128,6 +131,34 @@ export default function App() {
   }, [activeTab?.id, activeTab?.chat.sessionId, activeTab?.harness, swarmSyncEnabled]);
 
   useEffect(() => {
+    const scopeOf = (target: EventTarget | null): Exclude<FindPaneTarget, "none"> | null => {
+      const el = target instanceof Element ? target : (target as Node | null)?.parentElement;
+      const scope = el?.closest?.("[data-find-scope]")?.getAttribute("data-find-scope");
+      return scope === "files" || scope === "side_chat" || scope === "main_chat" ? scope : null;
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      const scope = scopeOf(event.target);
+      if (scope) setLastPointerFindScope(scope);
+    };
+    const onFocusIn = (event: FocusEvent) => {
+      const scope = scopeOf(event.target);
+      if (scope) setLastPointerFindScope(scope);
+    };
+    const onInput = (event: Event) => {
+      const scope = scopeOf(event.target);
+      if (scope) setLastPointerFindScope(scope);
+    };
+    window.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("focusin", onFocusIn, true);
+    window.addEventListener("input", onInput, true);
+    return () => {
+      window.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("focusin", onFocusIn, true);
+      window.removeEventListener("input", onInput, true);
+    };
+  }, []);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event)) return;
       const mac = /Mac|iPhone|iPad/.test(navigator.platform);
@@ -137,6 +168,20 @@ export default function App() {
       if (!shortcut) return;
       if (shortcut.id === "file-find") return;
       if (shortcut.id !== "settings" && state.settingsOpen) return;
+      if (shortcut.id === "nav-back" || shortcut.id === "nav-forward") {
+        if (!state.tasksOpen && state.activeTabId) {
+          event.preventDefault();
+          state.navigateFileHistory(shortcut.id === "nav-back" ? -1 : 1, state.activeTabId);
+        }
+        return;
+      }
+      if (shortcut.id === "workspace-search") {
+        if (!state.tasksOpen && state.activeTabId && state.tabs[state.activeTabId]?.cwd) {
+          event.preventDefault();
+          state.openWorkspaceSearch(state.activeTabId);
+        }
+        return;
+      }
       if (shortcut.id === "quick-open" && (state.tasksOpen || !(state.activeTabId && state.tabs[state.activeTabId]?.cwd))) return;
       event.preventDefault();
       switch (shortcut.id) {
@@ -378,8 +423,8 @@ function ChatPaneMain({
       : tab.chat.authRequired || authLoggedIn === false);
 
   const mainChatBody = (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <MessageList tab={tab} visible={!hideMainChat} />
+    <div data-find-scope="main_chat" className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <MessageList key={tab.id} tab={tab} visible={!hideMainChat} />
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {showAuth && <AuthCard tab={tab} custom={providerApplied} />}
         <PermissionDock tab={tab} />

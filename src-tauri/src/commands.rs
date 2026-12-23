@@ -663,51 +663,94 @@ pub fn router_reply(
 
 #[tauri::command]
 pub async fn router_search_history(
-    state: State<'_, AppState>, query: String, sessions: Vec<router::search::Target>, recent: Option<bool>,
+    state: State<'_, AppState>, query: String, sessions: Vec<router::search::Target>, recent: Option<bool>, full_text: Option<bool>, request_id: Option<String>,
 ) -> Result<router::search::ResultSet, CommandError> {
-    let recent = recent.unwrap_or(false) && query.trim().is_empty();
-    let limit = if recent { router::search::MAX_RECENT_SESSIONS } else { router::search::MAX_SESSIONS };
-    let mut claude = Vec::new();
-    let mut codex = Vec::new();
-    let mut result = router::search::ResultSet::default();
-    let mut seen = std::collections::HashSet::new();
-    for session in sessions {
-        if !seen.insert(session.session_id.clone()) { continue; }
-        let cwd = session.path.as_deref().map(Path::new).unwrap_or(Path::new(""));
-        if seen.len() > limit || query.len() > 2_048
-            || (recent && session.native_id.as_deref().unwrap_or_default().is_empty())
-            || state.router.workspaces.is_router(cwd, &session.harness, session.native_id.as_deref()) {
-            result.unavailable.push(session.session_id);
-        } else {
-            match session.harness.as_str() {
-                "claude" => claude.push(session),
-                "codex" => codex.push(session),
-                _ => result.unavailable.push(session.session_id),
+    let full_text = full_text.unwrap_or(false);
+    let mut job = if full_text {
+        request_id.map(router::search::SearchJob::begin).transpose()
+            .map_err(|error| CommandError::new("session_search", error))?
+    } else { None };
+    let cancel_token = job.as_ref().map(router::search::SearchJob::cancel_token);
+    let search = async {
+        let recent = recent.unwrap_or(false) && query.trim().is_empty();
+        let limit = if recent { router::search::MAX_RECENT_SESSIONS } else { router::search::MAX_SESSIONS };
+        let mut claude = Vec::new();
+        let mut codex = Vec::new();
+        let mut antigravity = Vec::new();
+        let mut result = if full_text { router::search::ResultSet::full_text() } else { router::search::ResultSet::default() };
+        let mut seen = std::collections::HashSet::new();
+        for session in sessions {
+            if !seen.insert(session.session_id.clone()) { continue; }
+            let cwd = session.path.as_deref().map(Path::new).unwrap_or(Path::new(""));
+            if seen.len() > limit || query.len() > 2_048
+                || (recent && session.native_id.as_deref().unwrap_or_default().is_empty())
+                || state.router.workspaces.is_router(cwd, &session.harness, session.native_id.as_deref()) {
+                result.unavailable.push(session.session_id);
+            } else {
+                match session.harness.as_str() {
+                    "claude" => claude.push(session),
+                    "codex" => codex.push(session),
+                    "antigravity" if full_text && !recent => antigravity.push(session),
+                    _ => result.unavailable.push(session.session_id),
+                }
             }
         }
-    }
-    let root = state.projects_root.clone();
-    let claude_query = query.clone();
-    let claude_results = tokio::task::spawn_blocking(move || {
-        if recent {
-            router::search::recent_claude(&root, claude)
-        } else {
-            router::search::claude(&root, &claude_query, claude)
-        }
-    });
-    if !codex.is_empty() {
-        if let Ok(launch) = acp_launch(&state, "codex").await {
-            result.merge(if recent {
-                acp::codex::recent_history(&launch, codex).await
+        let root = state.projects_root.clone();
+        let brain = antigravity_brain_root();
+        let claude_query = query.clone();
+        let local_cancel = cancel_token.clone();
+        let claude_results = tokio::task::spawn_blocking(move || {
+            let mut local = if recent {
+                router::search::recent_claude(&root, claude)
+            } else if full_text {
+                router::search::claude_full_text(&root, &claude_query, claude, local_cancel.as_ref())
             } else {
-                acp::codex::search_history(&launch, &query, codex).await
-            });
-        } else {
-            result.unavailable.extend(codex.into_iter().map(|target| target.session_id));
+                router::search::claude(&root, &claude_query, claude)
+            };
+            for target in antigravity {
+                if local_cancel.as_ref().is_some_and(|flag| *flag.borrow()) {
+                    break;
+                }
+                let mut matcher = router::search::Matcher::new(&claude_query, &target.session_id);
+                let covered = brain.as_ref().is_some_and(|root| {
+                    crate::antigravity_subagents::search_history_with_cancel(
+                        root,
+                        target.native_id.as_deref().unwrap_or_default(),
+                        &mut matcher,
+                        local_cancel.as_ref(),
+                    )
+                });
+                if local_cancel.as_ref().is_some_and(|flag| *flag.borrow()) {
+                    break;
+                }
+                local.collect(target.session_id, covered, matcher.finish());
+            }
+            local
+        });
+        if !codex.is_empty() {
+            if let Ok(launch) = acp_launch(&state, "codex").await {
+                result.merge(if recent {
+                    acp::codex::recent_history(&launch, codex).await
+                } else if full_text {
+                    acp::codex::search_history_full_text(&launch, &query, codex).await
+                } else {
+                    acp::codex::search_history(&launch, &query, codex).await
+                });
+            } else {
+                result.unavailable.extend(codex.into_iter().map(|target| target.session_id));
+            }
         }
-    }
-    result.merge(claude_results.await.map_err(io_error)?);
-    Ok(result)
+        result.merge(claude_results.await.map_err(io_error)?);
+        Ok(result)
+    };
+    if let Some(job) = job.as_mut() {
+        job.run(search).await.unwrap_or_else(|| Ok(router::search::ResultSet::default()))
+    } else { search.await }
+}
+
+#[tauri::command]
+pub async fn cancel_session_history_search(request_id: String) -> Result<(), CommandError> {
+    router::search::cancel_search(request_id).map_err(|error| CommandError::new("session_search", error))
 }
 
 async fn reserve_router(
@@ -1183,6 +1226,67 @@ pub async fn codex_revert(state: State<'_, AppState>, tab_id: String, session_id
 }
 
 #[tauri::command]
+pub async fn codex_generate_commit_message(
+    state: State<'_, AppState>,
+    request_id: String,
+    tab_id: Option<String>,
+    cwd: String,
+    prompt: String,
+    model: Option<String>,
+) -> Result<String, CommandError> {
+    if request_id.trim().is_empty() {
+        return Err(CommandError::new("bad_request", "提交信息请求 ID 不能为空"));
+    }
+    if prompt.trim().is_empty() {
+        return Err(CommandError::new("bad_request", "提交信息提示词为空"));
+    }
+    if !Path::new(&cwd).is_dir() {
+        return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
+    }
+    // Resolve via acp_launch so standalone fallback shares cached login PATH/env.
+    let launch = match acp_launch(&state, "codex").await {
+        Ok(launch) => Some(launch),
+        Err(err) => {
+            let has_live_codex = tab_id
+                .as_deref()
+                .is_some_and(|tid| state.acp.tab_harness(tid).as_deref() == Some("codex"));
+            if has_live_codex {
+                None
+            } else {
+                return Err(err);
+            }
+        }
+    };
+    state
+        .acp
+        .generate_codex_commit_message_with_launch(
+            request_id,
+            tab_id,
+            cwd,
+            prompt,
+            model,
+            launch.as_ref(),
+        )
+        .await
+        .map_err(|err| {
+            if err.is_cancelled() {
+                CommandError::new("cancelled", err.message)
+            } else {
+                CommandError::new("codex_commit_error", err.message)
+            }
+        })
+}
+
+#[tauri::command]
+pub async fn codex_cancel_commit_message(
+    state: State<'_, AppState>,
+    request_id: String,
+) -> Result<(), CommandError> {
+    state.acp.cancel_codex_commit_message(&request_id).await;
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn acp_fork_session(
     state: State<'_, AppState>,
     harness: String,
@@ -1622,10 +1726,12 @@ pub async fn register_media_file(
     state: State<'_, AppState>,
     path: String,
 ) -> Result<RegisteredMedia, CommandError> {
+    let validated = tokio::task::spawn_blocking(move || media::validate_media_path(Path::new(&path)))
+        .await
+        .map_err(io_error)?
+        .map_err(|message| CommandError::new("bad_request", message))?;
     let mut registry = state.media.lock().unwrap();
-    registry
-        .register(Path::new(&path))
-        .map_err(|message| CommandError::new("bad_request", message))
+    Ok(registry.register_validated(validated))
 }
 
 #[tauri::command]
@@ -1634,6 +1740,24 @@ pub async fn open_media_file(path: String) -> Result<(), CommandError> {
         .await
         .map_err(io_error)?
         .map_err(|message| CommandError::new("bad_request", message))
+}
+
+#[tauri::command]
+pub async fn copy_image_to_clipboard(
+    path: Option<String>,
+    data: Option<String>,
+    media_type: Option<String>,
+) -> Result<(), CommandError> {
+    tokio::task::spawn_blocking(move || {
+        media::copy_image_to_clipboard(
+            path.as_deref().map(Path::new),
+            data.as_deref(),
+            media_type.as_deref(),
+        )
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(|message| CommandError::new("bad_request", message))
 }
 
 #[tauri::command]
@@ -1762,6 +1886,28 @@ pub async fn search_workspace_files(
 }
 
 #[tauri::command]
+pub async fn search_workspace_content(
+    cwd: String,
+    query: String,
+    case_sensitive: Option<bool>,
+    regex: Option<bool>,
+    max_results: Option<usize>,
+) -> Result<crate::workspace_search::WorkspaceContentSearchResult, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        crate::workspace_search::search_workspace_content(
+            Path::new(&cwd),
+            &query,
+            case_sensitive.unwrap_or(false),
+            regex.unwrap_or(false),
+            max_results,
+        )
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(|err| CommandError::new(err.code, err.message))
+}
+
+#[tauri::command]
 pub async fn search_workspace_symbol(
     cwd: String,
     symbol: String,
@@ -1789,15 +1935,34 @@ pub async fn search_workspace_symbol(
 
 #[tauri::command]
 pub async fn read_workspace_file(
+    state: State<'_, AppState>,
     cwd: String,
     rel_path: String,
 ) -> Result<WorkspaceFileContent, CommandError> {
-    tokio::task::spawn_blocking(move || {
-        project_files::read_workspace_file(Path::new(&cwd), &rel_path)
+    let (mut content, validated_media) = tokio::task::spawn_blocking(move || {
+        let content = project_files::read_workspace_file(Path::new(&cwd), &rel_path)
+            .map_err(CommandError::from)?;
+        let validated = if content.is_image {
+            match content.abs_path.as_deref() {
+                Some(abs) => Some(
+                    media::validate_media_path(Path::new(abs))
+                        .map_err(|message| CommandError::new("external_preview_unavailable", message))?,
+                ),
+                None => None,
+            }
+        } else {
+            None
+        };
+        Ok::<_, CommandError>((content, validated))
     })
     .await
-    .map_err(io_error)?
-    .map_err(CommandError::from)
+    .map_err(io_error)??;
+    if let Some(validated) = validated_media {
+        let mut registry = state.media.lock().unwrap();
+        let registered = registry.register_validated(validated);
+        content.media_url = Some(registered.url);
+    }
+    Ok(content)
 }
 
 #[tauri::command]
@@ -2285,6 +2450,18 @@ pub async fn git_file_diff(
     )
     .await
     .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_file_blame(
+    state: State<'_, AppState>,
+    cwd: String,
+    rel_path: String,
+) -> Result<Vec<crate::git_blame::GitBlameRange>, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_blame::read_file_blame(&git_bin, Path::new(&cwd), &rel_path)
+        .await
+        .map_err(CommandError::from)
 }
 
 #[tauri::command]

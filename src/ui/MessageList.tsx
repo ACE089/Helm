@@ -1,6 +1,16 @@
-import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { MessageWindow, rowAt, WINDOW_THRESHOLD } from "./MessageWindow";
+import { locateMessage } from "../search/message-target";
+import { memo, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { createPortal } from "react-dom";
-import { useApp, type TabState } from "../app-store";
+import {
+  getRestoredChatScroll,
+  seedRestoredChatScroll,
+  notifyWorkspaceChatScrollChanged,
+  registerChatScrollSnapshot,
+  useApp,
+  type TabState,
+  type ChatScrollSnapshot,
+} from "../app-store";
 import {
   attachmentDisplayLabel,
   normalizeQuotedText,
@@ -12,7 +22,7 @@ import { msg, useUiLanguage } from "../locale";
 import { acpForkItemId, groupChatItems, processParts, type AssistantTurnGroup, type ProcessPart, type ProcessStep } from "../chat/turn-groups";
 import { type SubagentRecord } from "../chat/subagents";
 import { navigationTurns } from "../chat/turn-navigation";
-import type { Block, Item, UserImage } from "../chat/types";
+import type { Block, Item } from "../chat/types";
 import { formatSeconds, formatTokens } from "../format";
 import {
   IconArrowDown,
@@ -30,9 +40,16 @@ import {
   IconVideo,
   IconX,
 } from "./Icons";
-import { isImeComposing } from "./ime";
+import { isImeComposing, useImeGuard } from "./ime";
+import { clearHighlight, paintHighlight } from "./file-navigation";
+import { matchShortcut } from "./shortcuts";
 import { TaskNotice } from "./BackgroundTasks";
-import { Markdown, MarkdownNavigationProvider, writeClipboardText } from "./Markdown";
+import {
+  Markdown,
+  MarkdownImageGalleryProvider,
+  MarkdownNavigationProvider,
+  writeClipboardText,
+} from "./Markdown";
 import {
   computeChatTailSignature,
   distanceFromBottom,
@@ -40,7 +57,8 @@ import {
   PIN_REATTACH_THRESHOLD_PX,
   resolveScrollFollowOnScroll,
 } from "./message-list-scroll";
-import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
+import { MediaLightbox, UserImageLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
+export { UserImageLightbox };
 import { SubagentActivityCard } from "./SubagentActivityCard";
 import { ThinkingContent, TranslationVisible } from "./ThinkingContent";
 import { ToolRow } from "./ToolRow";
@@ -77,6 +95,458 @@ import {
 const BOTTOM_THRESHOLD_PX = 80;
 const PROCESS_SCROLL_DEBOUNCE_MS = 100;
 const INACTIVE_TRANSLATION_SCHEDULE = { active: false, priority: 0 };
+const MAX_CHAT_FIND_RANGES = 500;
+const IS_MAC_FIND = typeof navigator === "undefined" || /Mac|iPhone|iPad/.test(navigator.platform);
+
+export type FindPaneTarget = "files" | "side_chat" | "main_chat" | "none";
+
+let lastPointerFindScope: Exclude<FindPaneTarget, "none"> | null = null;
+let currentFindHighlightOwner: symbol | null = null;
+
+export function setLastPointerFindScope(scope: Exclude<FindPaneTarget, "none"> | null) {
+  lastPointerFindScope = scope;
+}
+
+export function getLastPointerFindScope(): Exclude<FindPaneTarget, "none"> | null {
+  return lastPointerFindScope;
+}
+
+export function paintOwnedFindHighlights(owner: symbol, passive: Range[], active: Range[]) {
+  currentFindHighlightOwner = owner;
+  paintHighlight("helm-find", passive);
+  paintHighlight("helm-find-active", active);
+}
+
+export function clearOwnedFindHighlights(owner: symbol) {
+  if (currentFindHighlightOwner !== owner) return;
+  currentFindHighlightOwner = null;
+  clearHighlight("helm-find");
+  clearHighlight("helm-find-active");
+}
+
+function findScopeOfNode(node: Node | Element | null | undefined): Exclude<FindPaneTarget, "none"> | null {
+  if (!node) return null;
+  const el =
+    typeof (node as Element).closest === "function"
+      ? (node as Element)
+      : (node as Node).parentElement;
+  const scope = el?.closest?.("[data-find-scope]")?.getAttribute("data-find-scope");
+  return scope === "files" || scope === "side_chat" || scope === "main_chat" ? scope : null;
+}
+
+export function resolveFindTarget(params: {
+  activeElement?: Element | null;
+  selectionNode?: Node | null;
+  lastPointerScope?: Exclude<FindPaneTarget, "none"> | null;
+  settingsOpen: boolean;
+  tasksOpen: boolean;
+  hasModal: boolean;
+  hasActiveTab: boolean;
+  filesVisible?: boolean;
+  sideChatVisible?: boolean;
+  filesFullscreen?: boolean;
+  sideChatFullscreen?: boolean;
+}): FindPaneTarget {
+  if (params.settingsOpen || params.tasksOpen || params.hasModal || !params.hasActiveTab) {
+    return "none";
+  }
+  const isAllowed = (scope: Exclude<FindPaneTarget, "none">): boolean => {
+    if (scope === "files") return Boolean(params.filesFullscreen || params.filesVisible !== false);
+    if (scope === "side_chat") return Boolean(params.sideChatFullscreen || params.sideChatVisible !== false);
+    return !params.filesFullscreen && !params.sideChatFullscreen;
+  };
+  if (params.lastPointerScope && isAllowed(params.lastPointerScope)) {
+    return params.lastPointerScope;
+  }
+  const activeScope = findScopeOfNode(params.activeElement);
+  if (activeScope && isAllowed(activeScope)) return activeScope;
+  const selectionScope = findScopeOfNode(params.selectionNode);
+  if (selectionScope && isAllowed(selectionScope)) return selectionScope;
+  if (params.filesFullscreen) return "files";
+  if (params.sideChatFullscreen) return "side_chat";
+  return "main_chat";
+}
+
+export function findTextMatchOffsets(
+  text: string,
+  query: string,
+  caseSensitive = false,
+): Array<{ start: number; end: number }> {
+  if (!text || !query) return [];
+  // Unicode case conversion may change the number of UTF-16 code units.
+  // Use offsets in the original string for DOM Range boundaries.
+  const literal = query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const pattern = new RegExp(literal, caseSensitive ? "g" : "giu");
+  const out: Array<{ start: number; end: number }> = [];
+  for (const match of text.matchAll(pattern)) {
+    out.push({ start: match.index, end: match.index + match[0].length });
+  }
+  return out;
+}
+
+export function stepFindIndex(current: number, count: number, delta: -1 | 1): number {
+  if (count <= 0) return 0;
+  return (current + delta + count) % count;
+}
+
+export function collectDomTextMatches(
+  container: HTMLElement,
+  query: string,
+  caseSensitive: boolean,
+): Range[] {
+  if (!query || typeof document === "undefined" || typeof document.createTreeWalker !== "function") {
+    return [];
+  }
+  const ranges: Range[] = [];
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest("[data-chat-find-bar], [data-find-ignore], script, style, textarea, input")) {
+        return NodeFilter.FILTER_REJECT;
+      }
+      if (!node.nodeValue) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    },
+  });
+  let currentNode = walker.nextNode();
+  while (currentNode) {
+    const text = currentNode.nodeValue ?? "";
+    const hits = findTextMatchOffsets(text, query, caseSensitive);
+    for (const hit of hits) {
+      const range = document.createRange();
+      range.setStart(currentNode, hit.start);
+      range.setEnd(currentNode, hit.end);
+      ranges.push(range);
+    }
+    currentNode = walker.nextNode();
+  }
+  return ranges;
+}
+
+export function activeRightPaneFlags(tabId: string | undefined): {
+  filesVisible: boolean;
+  sideChatVisible: boolean;
+  filesFullscreen: boolean;
+  sideChatFullscreen: boolean;
+} {
+  if (!tabId) {
+    return {
+      filesVisible: false,
+      sideChatVisible: false,
+      filesFullscreen: false,
+      sideChatFullscreen: false,
+    };
+  }
+  const state = useApp.getState();
+  const rp = state.rightPanels[tabId];
+  if (!rp || !rp.open) {
+    return {
+      filesVisible: false,
+      sideChatVisible: false,
+      filesFullscreen: false,
+      sideChatFullscreen: false,
+    };
+  }
+  const activeRt = rp.tabs.find((t) => t.id === rp.activeId);
+  const full = Boolean(rp.fullscreen && !rp.fullscreenMainActive);
+  return {
+    filesVisible: !rp.fullscreenMainActive && activeRt?.kind === "files",
+    sideChatVisible: !rp.fullscreenMainActive && activeRt?.kind === "side_chat",
+    filesFullscreen: full && activeRt?.kind === "files",
+    sideChatFullscreen: full && activeRt?.kind === "side_chat",
+  };
+}
+
+export function useChatFind(params: {
+  scope: "main_chat" | "side_chat";
+  scopeKey: string;
+  active: boolean;
+  containerRef: RefObject<HTMLElement | null>;
+  scrollContainerRef?: RefObject<HTMLElement | null>;
+  onBeforeJump?: () => void;
+}) {
+  const { scope, scopeKey, active, containerRef, scrollContainerRef, onBeforeJump } = params;
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [caseSensitive, setCaseSensitive] = useState(false);
+  const [index, setIndex] = useState(0);
+  const [matchCount, setMatchCount] = useState(0);
+  const [domRevision, setDomRevision] = useState(0);
+  const deferredQuery = useDeferredValue(query);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const highlightOwnerRef = useRef<symbol>(Symbol(`chat-find:${scope}`));
+  const lastScrolledRef = useRef<{ query: string; caseSensitive: boolean; index: number } | null>(null);
+
+  const clearMine = useCallback(() => {
+    clearOwnedFindHighlights(highlightOwnerRef.current);
+  }, []);
+
+  useEffect(() => {
+    setOpen(false);
+    setQuery("");
+    setIndex(0);
+    setMatchCount(0);
+    lastScrolledRef.current = null;
+    clearMine();
+  }, [scopeKey, clearMine]);
+
+  useEffect(() => clearMine, [clearMine]);
+
+  useEffect(() => {
+    if (!active) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      const state = useApp.getState();
+      if (matchShortcut(event, IS_MAC_FIND, state.settings.shortcuts)?.id !== "file-find") return;
+      const hasModal = Boolean(document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]'));
+      const flags = activeRightPaneFlags(state.activeTabId ?? undefined);
+      const target = resolveFindTarget({
+        activeElement: document.activeElement,
+        selectionNode: typeof window !== "undefined" ? window.getSelection()?.anchorNode : null,
+        lastPointerScope: lastPointerFindScope,
+        settingsOpen: state.settingsOpen,
+        tasksOpen: state.tasksOpen,
+        hasModal,
+        hasActiveTab: Boolean(state.activeTabId),
+        ...flags,
+      });
+      if (target !== scope) return;
+      event.preventDefault();
+      if (!open && document.activeElement instanceof HTMLElement && !inputRef.current?.contains(document.activeElement)) {
+        previousFocusRef.current = document.activeElement;
+      }
+      setOpen(true);
+      requestAnimationFrame(() => {
+        inputRef.current?.focus();
+        inputRef.current?.select();
+      });
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active, open, scope]);
+
+  useEffect(() => {
+    if (!open || !active) return;
+    const container = containerRef.current;
+    if (!container || typeof MutationObserver === "undefined") return;
+    let raf = 0;
+    const observer = new MutationObserver(() => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        setDomRevision((r) => r + 1);
+      });
+    });
+    observer.observe(container, { childList: true, subtree: true, characterData: true });
+    return () => {
+      if (raf) cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [active, containerRef, open]);
+
+  useEffect(() => {
+    if (!active || !open || !deferredQuery) {
+      setMatchCount(0);
+      lastScrolledRef.current = null;
+      clearMine();
+      return;
+    }
+    const container = containerRef.current;
+    if (!container) {
+      setMatchCount(0);
+      clearMine();
+      return;
+    }
+    const ranges = collectDomTextMatches(container, deferredQuery, caseSensitive);
+    const total = ranges.length;
+    setMatchCount(total);
+    if (total === 0) {
+      lastScrolledRef.current = null;
+      clearMine();
+      return;
+    }
+    const safeIndex = Math.min(index, total - 1);
+    if (safeIndex !== index) {
+      setIndex(safeIndex);
+      return;
+    }
+    const from = Math.max(0, Math.min(safeIndex - Math.floor(MAX_CHAT_FIND_RANGES / 2), total - MAX_CHAT_FIND_RANGES));
+    const to = Math.min(total, from + MAX_CHAT_FIND_RANGES);
+    const passive: Range[] = [];
+    for (let i = from; i < to; i += 1) {
+      if (i !== safeIndex) passive.push(ranges[i]);
+    }
+    paintOwnedFindHighlights(highlightOwnerRef.current, passive, [ranges[safeIndex]]);
+
+    const prev = lastScrolledRef.current;
+    if (!prev || prev.query !== deferredQuery || prev.caseSensitive !== caseSensitive || prev.index !== safeIndex) {
+      lastScrolledRef.current = { query: deferredQuery, caseSensitive, index: safeIndex };
+      onBeforeJump?.();
+      const range = ranges[safeIndex];
+      const scrollEl = scrollContainerRef?.current;
+      const rect = range.getBoundingClientRect();
+      if (scrollEl && rect.height > 0) {
+        const box = scrollEl.getBoundingClientRect();
+        const padding = 40;
+        if (rect.top < box.top + padding) {
+          scrollEl.scrollTop -= box.top + padding - rect.top;
+        } else if (rect.bottom > box.bottom - padding) {
+          scrollEl.scrollTop += rect.bottom - (box.bottom - padding);
+        }
+      } else {
+        range.startContainer.parentElement?.scrollIntoView?.({ block: "center", inline: "nearest" });
+      }
+    }
+  }, [active, caseSensitive, clearMine, containerRef, deferredQuery, domRevision, index, onBeforeJump, open, scrollContainerRef]);
+
+  const close = useCallback(() => {
+    setOpen(false);
+    lastScrolledRef.current = null;
+    clearMine();
+    const restore = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (restore && restore.isConnected) {
+      requestAnimationFrame(() => restore.focus({ preventScroll: true }));
+    }
+  }, [clearMine]);
+
+  const step = useCallback(
+    (delta: -1 | 1) => {
+      if (matchCount <= 0) return;
+      lastScrolledRef.current = null;
+      setIndex((curr) => stepFindIndex(Math.min(curr, matchCount - 1), matchCount, delta));
+    },
+    [matchCount],
+  );
+
+  const activeIndex = matchCount === 0 ? 0 : Math.min(index, matchCount - 1);
+
+  return {
+    open,
+    query,
+    caseSensitive,
+    activeIndex,
+    matchCount,
+    inputRef,
+    setQuery: (next: string) => {
+      setQuery(next);
+      setIndex(0);
+      lastScrolledRef.current = null;
+    },
+    toggleCaseSensitive: () => {
+      setCaseSensitive((prev) => !prev);
+      setIndex(0);
+      lastScrolledRef.current = null;
+    },
+    step,
+    close,
+  };
+}
+
+export function ChatFindBar({
+  query,
+  caseSensitive,
+  activeIndex,
+  matchCount,
+  inputRef,
+  onQueryChange,
+  onToggleCaseSensitive,
+  onStep,
+  onClose,
+  className = "",
+}: {
+  query: string;
+  caseSensitive: boolean;
+  activeIndex: number;
+  matchCount: number;
+  inputRef: RefObject<HTMLInputElement | null>;
+  onQueryChange: (value: string) => void;
+  onToggleCaseSensitive: () => void;
+  onStep: (delta: -1 | 1) => void;
+  onClose: () => void;
+  className?: string;
+}) {
+  const ime = useImeGuard();
+  const countLabel = query === "" ? "" : matchCount === 0 ? "0 / 0" : `${activeIndex + 1} / ${matchCount}`;
+  return (
+    <div
+      role="search"
+      data-chat-find-bar="true"
+      className={`popover-panel flex h-9 max-w-[calc(100%-2rem)] items-center gap-1 px-2 ${className}`}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !ime.isImeEvent(event)) {
+          event.preventDefault();
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+    >
+      <input
+        ref={inputRef}
+        value={query}
+        onChange={(event) => onQueryChange(event.target.value)}
+        onCompositionStart={ime.onCompositionStart}
+        onCompositionEnd={ime.onCompositionEnd}
+        onKeyDown={(event) => {
+          if (event.key !== "Enter" || ime.isImeEvent(event)) return;
+          event.preventDefault();
+          onStep(event.shiftKey ? -1 : 1);
+        }}
+        placeholder={msg("在对话中查找")}
+        aria-label={msg("在对话中查找")}
+        spellCheck={false}
+        autoComplete="off"
+        className="h-6 w-44 min-w-0 bg-transparent px-1 text-ui-sm text-ink outline-none placeholder:text-muted"
+      />
+      <span className="min-w-[44px] text-center font-mono text-code-sm text-muted">
+        {countLabel}
+      </span>
+      <button
+        type="button"
+        onClick={onToggleCaseSensitive}
+        aria-pressed={caseSensitive}
+        title={msg("区分大小写")}
+        aria-label={msg("区分大小写")}
+        className={`flex h-6 w-6 items-center justify-center rounded-md font-mono text-[11px] font-medium transition-colors ${
+          caseSensitive ? "bg-active text-ink" : "text-muted hover:bg-hover hover:text-ink"
+        }`}
+      >
+        Aa
+      </button>
+      <button
+        type="button"
+        onClick={() => onStep(-1)}
+        disabled={matchCount === 0}
+        title={msg("上一个 (Shift+Enter)")}
+        aria-label={msg("上一个匹配")}
+        className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+      >
+        <IconChevronDown size={13} className="rotate-180" />
+      </button>
+      <button
+        type="button"
+        onClick={() => onStep(1)}
+        disabled={matchCount === 0}
+        title={msg("下一个 (Enter)")}
+        aria-label={msg("下一个匹配")}
+        className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+      >
+        <IconChevronDown size={13} />
+      </button>
+      <button
+        type="button"
+        onClick={onClose}
+        title={msg("关闭 (Esc)")}
+        aria-label={msg("关闭查找")}
+        className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+      >
+        <IconX size={12} />
+      </button>
+    </div>
+  );
+}
 
 let visibilityBatchPriority = 0;
 let visibilityBatchActive = false;
@@ -92,7 +562,24 @@ function nextVisibilityPriority(): number {
   return visibilityBatchPriority;
 }
 const EMPTY_REVIEW_TURNS: TurnRecord[] = [];
-const tabScrollMemory = new Map<string, { scrollTop: number; atBottom: boolean }>();
+
+// Absolute offsets alone become stale when unmounted rows use estimated heights.
+function chatSnapshot(el: HTMLElement, atBottom: boolean): ChatScrollSnapshot {
+  const snapshot: ChatScrollSnapshot = { scrollTop: el.scrollTop, atBottom };
+  const rows = !atBottom && el.querySelector("[data-message-rows]")?.children;
+  if (rows && rows.length > WINDOW_THRESHOLD) {
+    const top = el.getBoundingClientRect().top;
+    const index = rowAt(rows, top + 8);
+    snapshot.chatAnchor = { index, offset: rows[index].getBoundingClientRect().top - top };
+  }
+  return snapshot;
+}
+
+function restoredTop(el: HTMLElement, saved: ChatScrollSnapshot | undefined, fallback: number) {
+  const anchor = saved?.chatAnchor;
+  const row = anchor && el.querySelector("[data-message-rows]")?.children[anchor.index];
+  return row ? el.scrollTop + row.getBoundingClientRect().top - el.getBoundingClientRect().top - anchor.offset : fallback;
+}
 
 function escapeAttrValue(value: string): string {
   if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
@@ -347,6 +834,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   const isEmpty = items.length === 0 && !tab.startingPrompt && tab.chat.status !== "starting";
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  const windowRef = useRef<MessageWindow>(null);
   const quoteMenuRef = useRef<HTMLDivElement>(null);
   const selectingInMessagesRef = useRef(false);
   const selectionRafRef = useRef<number | null>(null);
@@ -358,14 +846,20 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     text: string;
     anchor?: SelectionMenuAnchor;
   } | null>(null);
-  const initialPinned = tabScrollMemory.get(tab.id)?.atBottom ?? true;
+  const initialRestoredScroll = getRestoredChatScroll(tab.id);
+  const initialPinned = initialRestoredScroll?.atBottom ?? true;
   const [atBottom, setAtBottom] = useState<boolean>(initialPinned);
   const [showJumpButton, setShowJumpButton] = useState<boolean>(!initialPinned);
   const [hasUnread, setHasUnread] = useState<boolean>(false);
   const pinnedRef = useRef<boolean>(initialPinned);
   const jumpingToBottomRef = useRef<boolean>(false);
   const jumpTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastScrollTopRef = useRef<number>(tabScrollMemory.get(tab.id)?.scrollTop ?? 0);
+  const lastScrollTopRef = useRef<number>(initialRestoredScroll?.scrollTop ?? 0);
+  const pendingRestoreScrollTopRef = useRef<number | null>(
+    initialRestoredScroll && !initialRestoredScroll.atBottom
+      ? initialRestoredScroll.scrollTop
+      : null,
+  );
   const prevTailSigRef = useRef<{ tabId: string; sig: string }>({ tabId: tab.id, sig: "" });
   const programmaticScrollUntilRef = useRef<number>(0);
   const clearJumpTimeout = useCallback(() => {
@@ -378,6 +872,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   const [highlightedAnchor, setHighlightedAnchor] = useState<{
     itemId: string | null;
     turnIndex: number | null;
+    entryIndex?: number;
     key: number;
   } | null>(null);
   const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -453,6 +948,15 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     () => groupChatItems(items, tabRunning),
     [items, tabRunning],
   );
+
+  const search = chatScrollRequest?.search;
+  const searchTarget = useMemo(() => search && locateMessage(displayEntries, search, tab.chat.truncatedHistory),
+    [displayEntries, search, tab.chat.truncatedHistory]);
+  const searchOwner = useRef(Symbol("session-search"));
+  useEffect(() => {
+    const owner = searchOwner.current;
+    return () => clearOwnedFindHighlights(owner);
+  }, [tab.id, visible]);
 
   const turns = useMemo(() => navigationTurns(displayEntries), [displayEntries, lang]);
 
@@ -582,13 +1086,32 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
     el.scrollTop = el.scrollHeight;
     lastScrollTopRef.current = el.scrollTop;
-    tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: true });
+    seedRestoredChatScroll(tab.id, { scrollTop: el.scrollTop, atBottom: true });
     if (jumpingToBottomRef.current) {
       clearJumpTimeout();
       jumpingToBottomRef.current = false;
       programmaticScrollUntilRef.current = 0;
     }
   }, [items, preview, tab.id, tab.startingPrompt, turnActivity?.label, atBottom, visible]);
+
+  const applyPendingRestoreScroll = useCallback((): boolean => {
+    const targetTop = pendingRestoreScrollTopRef.current;
+    if (targetTop === null) return false;
+    if (!contentRef.current?.querySelector("[data-message-rows]")?.childElementCount) return false;
+    const el = scrollRef.current;
+    if (!el || el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight + 1) return false;
+    const clamped = Math.max(0, Math.min(restoredTop(el, getRestoredChatScroll(tab.id), targetTop), el.scrollHeight - el.clientHeight));
+    pendingRestoreScrollTopRef.current = null;
+    pinnedRef.current = false;
+    programmaticScrollUntilRef.current = Date.now() + 200;
+    el.scrollTop = clamped;
+    lastScrollTopRef.current = clamped;
+    seedRestoredChatScroll(tab.id, chatSnapshot(el, false));
+    const dist = distanceFromBottom(el.scrollHeight, clamped, el.clientHeight);
+    setAtBottom(false);
+    setShowJumpButton(dist > PIN_REATTACH_THRESHOLD_PX);
+    return true;
+  }, [tab.id]);
 
   // Keep pinned to bottom when rendered content resizes (streaming markdown, images, tool cards).
   useEffect(() => {
@@ -599,6 +1122,10 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     const observer = new ResizeObserver(() => {
       if (el.clientHeight <= 0) return;
       if (useApp.getState().chatScrollRequest?.tabId === tab.id) return;
+      if (pendingRestoreScrollTopRef.current !== null) {
+        applyPendingRestoreScroll();
+        return;
+      }
       if (!pinnedRef.current) {
         const dist = distanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
         if (el.scrollHeight <= el.clientHeight + 4) {
@@ -614,24 +1141,42 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
       if (!jumpingToBottomRef.current && Date.now() < programmaticScrollUntilRef.current) return;
       el.scrollTop = el.scrollHeight;
       lastScrollTopRef.current = el.scrollTop;
-      tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: true });
+      seedRestoredChatScroll(tab.id, { scrollTop: el.scrollTop, atBottom: true });
     });
     observer.observe(content);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [tab.id, visible, isEmpty]);
+  }, [applyPendingRestoreScroll, tab.id, visible, isEmpty]);
+
+  useEffect(() => {
+    return registerChatScrollSnapshot(tab.id, () => {
+      const el = scrollRef.current;
+      if (el && el.clientHeight > 0 && pendingRestoreScrollTopRef.current === null) {
+        return chatSnapshot(el, pinnedRef.current);
+      }
+      return getRestoredChatScroll(tab.id) ?? null;
+    });
+  }, [tab.id]);
+
+  // Apply persisted non-bottom scroll position once restored messages finish rendering.
+  useEffect(() => {
+    if (!visible || items.length === 0) return;
+    applyPendingRestoreScroll();
+  }, [applyPendingRestoreScroll, items.length, visible]);
 
   useLayoutEffect(() => {
     if (!visible || useApp.getState().chatScrollRequest?.tabId === tab.id) return;
     const el = scrollRef.current;
     if (!el || el.clientHeight <= 0) return;
-    const saved = tabScrollMemory.get(tab.id);
+    const saved = getRestoredChatScroll(tab.id);
     const pinned = saved?.atBottom ?? true;
     pinnedRef.current = pinned;
+    pendingRestoreScrollTopRef.current =
+      !pinned && saved && !contentRef.current?.querySelector("[data-message-rows]")?.childElementCount ? saved.scrollTop : null;
     clearJumpTimeout();
     jumpingToBottomRef.current = false;
     programmaticScrollUntilRef.current = pinned ? 0 : Date.now() + 200;
-    el.scrollTop = pinned ? el.scrollHeight : saved?.scrollTop ?? 0;
+    el.scrollTop = pinned ? el.scrollHeight : restoredTop(el, saved, saved?.scrollTop ?? 0);
     lastScrollTopRef.current = el.scrollTop;
     const dist = distanceFromBottom(el.scrollHeight, el.scrollTop, el.clientHeight);
     setAtBottom(pinned);
@@ -654,8 +1199,12 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     setAtBottom(pinned);
     setShowJumpButton(!pinned && dist > PIN_REATTACH_THRESHOLD_PX);
     if (pinned) setHasUnread(false);
-    tabScrollMemory.set(tab.id, { scrollTop: top, atBottom: pinned });
+    seedRestoredChatScroll(tab.id, { scrollTop: top, atBottom: pinned });
     el.scrollTo({ top, behavior });
+    if (behavior === "instant") {
+      windowRef.current?.reveal(target);
+      seedRestoredChatScroll(tab.id, chatSnapshot(el, pinned));
+    }
   }
 
   // Handle explicit provenance turn jumps.
@@ -663,13 +1212,21 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     if (!visible || !chatScrollRequest || chatScrollRequest.tabId !== tab.id) return;
 
     const req = chatScrollRequest;
+    if (req.search && (tab.task?.restored || tab.chat.acp?.replay || tab.chat.status === "starting")) return;
     const raf = requestAnimationFrame(() => {
       const el = scrollRef.current;
       if (!el) return;
 
       let matchedEl: HTMLElement | null = null;
 
-      if (req.anchorItemId) {
+      if (req.search) {
+        if (!searchTarget) {
+          useApp.getState().showToast(msg("已打开会话，无法定位原轮次"), "info");
+          useApp.getState().clearChatScrollRequest(req.seq);
+          return;
+        }
+        matchedEl = el.querySelector<HTMLElement>("[data-message-rows]")?.children[searchTarget.index] as HTMLElement | null;
+      } else if (req.anchorItemId) {
         matchedEl = el.querySelector<HTMLElement>(
           `[data-chat-item-id="${escapeAttrValue(req.anchorItemId)}"]`,
         );
@@ -679,17 +1236,43 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
           `[data-chat-turn-index="${req.turnIndex}"]`,
         );
       }
-      if (matchedEl) scrollToEntry(matchedEl, "smooth");
+      if (matchedEl) {
+        pendingRestoreScrollTopRef.current = null;
+        if (req.search && searchTarget) {
+          const blocks = matchedEl.querySelectorAll<HTMLElement>(
+            `[data-message-part="${escapeAttrValue(searchTarget.itemId)}"]`,
+          );
+          const roots = blocks.length ? [...blocks] : [matchedEl];
+          const collect = (term: string) => roots.flatMap(root => collectDomTextMatches(root, term, false));
+          let ranges = collect(req.search.query);
+          if (!ranges.length) ranges = req.search.query.split(/\s+/).filter(Boolean).flatMap(collect);
+          scrollToEntry(matchedEl, "instant");
+          clearOwnedFindHighlights(searchOwner.current);
+          if (ranges.length) {
+            paintOwnedFindHighlights(searchOwner.current, [], ranges.slice(0, MAX_CHAT_FIND_RANGES));
+            const rect = ranges[0].getBoundingClientRect();
+            const box = el.getBoundingClientRect();
+            if (rect.height && (rect.top < box.top || rect.bottom > box.bottom - 24)) {
+              el.scrollTop += rect.top - box.top - el.clientHeight / 3;
+              pinnedRef.current = false;
+              setAtBottom(false);
+              seedRestoredChatScroll(tab.id, chatSnapshot(el, false));
+            }
+          }
+        } else scrollToEntry(matchedEl, matchedEl.ariaHidden === "true" ? "instant" : "smooth");
+      }
 
       if (req.highlight) {
         const matchedItemId = matchedEl?.getAttribute("data-chat-item-id") ?? null;
         setHighlightedAnchor({
           itemId: matchedItemId ?? req.anchorItemId ?? null,
           turnIndex: typeof req.turnIndex === "number" ? req.turnIndex : null,
+          entryIndex: searchTarget?.index,
           key: req.seq,
         });
         if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
         highlightTimerRef.current = setTimeout(() => {
+          clearOwnedFindHighlights(searchOwner.current);
           setHighlightedAnchor((curr) => (curr?.key === req.seq ? null : curr));
         }, 1900);
       }
@@ -698,7 +1281,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     });
 
     return () => cancelAnimationFrame(raf);
-  }, [chatScrollRequest, tab.id, displayEntries.length, visible]);
+  }, [chatScrollRequest, tab.id, displayEntries.length, visible, tab.task?.restored, tab.chat.acp?.replay, tab.chat.status, searchTarget]);
 
   const forkingTarget = useApp((state) => state.forkingTabs[tab.id] ?? null);
   const recallingItemId = useApp((state) => state.recallingTabs[tab.id] ?? null);
@@ -928,7 +1511,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
     setHasUnread(false);
     clearJumpTimeout();
     if (el) {
-      if (tabRunning) {
+      if (tabRunning || el.querySelector('[data-message-rows] > [aria-hidden="true"]')) {
         jumpingToBottomRef.current = false;
         programmaticScrollUntilRef.current = 0;
         el.scrollTop = el.scrollHeight;
@@ -948,20 +1531,51 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             pinnedRef.current = false;
             setAtBottom(false);
             setShowJumpButton(true);
-            tabScrollMemory.set(tab.id, { scrollTop: cur.scrollTop, atBottom: false });
+            seedRestoredChatScroll(tab.id, { scrollTop: cur.scrollTop, atBottom: false });
           }
         }, timeoutMs);
         el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
       }
       lastScrollTopRef.current = el.scrollHeight;
-      tabScrollMemory.set(tab.id, { scrollTop: el.scrollHeight, atBottom: true });
+      seedRestoredChatScroll(tab.id, { scrollTop: el.scrollHeight, atBottom: true });
     }
   };
+
+  const beforeFindJump = useCallback(() => {
+    clearJumpTimeout();
+    programmaticScrollUntilRef.current = 0;
+    jumpingToBottomRef.current = false;
+    pinnedRef.current = false;
+    setAtBottom(false);
+  }, []);
+
+  const chatFind = useChatFind({
+    scope: "main_chat",
+    scopeKey: tab.id,
+    active: visible,
+    containerRef: contentRef,
+    scrollContainerRef: scrollRef,
+    onBeforeJump: beforeFindJump,
+  });
 
   return (
     <TranslationVisible value={visible}>
       <MarkdownNavigationProvider value={markdownNavValue}>
-      <div className="relative min-h-0 flex-1">
+      <div data-find-scope="main_chat" className="relative min-h-0 flex-1">
+        {chatFind.open && (
+          <ChatFindBar
+            query={chatFind.query}
+            caseSensitive={chatFind.caseSensitive}
+            activeIndex={chatFind.activeIndex}
+            matchCount={chatFind.matchCount}
+            inputRef={chatFind.inputRef}
+            onQueryChange={chatFind.setQuery}
+            onToggleCaseSensitive={chatFind.toggleCaseSensitive}
+            onStep={chatFind.step}
+            onClose={chatFind.close}
+            className="absolute right-4 top-3 z-30"
+          />
+        )}
         <div
           ref={scrollRef}
           onContextMenu={handleMessageContextMenu}
@@ -1038,6 +1652,9 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
             }
             if (!jumpingToBottomRef.current && now < programmaticScrollUntilRef.current) {
               lastScrollTopRef.current = el.scrollTop;
+              if (pendingRestoreScrollTopRef.current === null) {
+                seedRestoredChatScroll(tab.id, chatSnapshot(el, pinnedRef.current));
+              }
               return;
             }
             const next = resolveScrollFollowOnScroll({
@@ -1057,7 +1674,9 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                 programmaticScrollUntilRef.current = 0;
               }
             }
-            tabScrollMemory.set(tab.id, { scrollTop: el.scrollTop, atBottom: next.pinned });
+            seedRestoredChatScroll(tab.id, chatSnapshot(el, next.pinned));
+            pendingRestoreScrollTopRef.current = null;
+            notifyWorkspaceChatScrollChanged(tab.id);
             setAtBottom(next.pinned);
             setShowJumpButton(next.showScrollButton);
             if (next.pinned) setHasUnread(false);
@@ -1075,7 +1694,10 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                   <UserBubbleContent text={text} />
                 </div>
               ) : <Markdown key={index} text={text} hideImages />)}
-              {entriesWithMeta.map(({ entry, turnIndex, turnUser, isTurnReadOnly, turnIsLive, isLastGroupOfTurn }) => {
+              <MessageWindow ref={windowRef} key={tab.id} entries={displayEntries} full={chatFind.open}
+                initialRow={initialRestoredScroll?.chatAnchor?.index}
+                target={searchTarget?.index ?? highlightedAnchor?.entryIndex ?? -1} renderEntry={(index) => {
+                const { entry, turnIndex, turnUser, isTurnReadOnly, turnIsLive, isLastGroupOfTurn } = entriesWithMeta[index];
                 if (entry.kind === "user") {
                   const isHighlighted = Boolean(
                     highlightedAnchor &&
@@ -1090,6 +1712,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                       turnIndex={turnIndex}
                       highlighted={isHighlighted}
                       tabId={tab.id}
+                      cwd={tab.cwd}
                       tabRunning={tabRunning}
                       allowRecall={tab.harness === "claude" || (tab.harness === "codex" && tab.live && !!entry.item.codexRevertId)}
                       recallingItemId={recallingItemId}
@@ -1109,6 +1732,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                   <AssistantTurnGroupView
                     key={entry.id}
                     group={entry}
+                    revealProcess={searchTarget?.index === index && searchTarget.process}
                     turnIndex={turnIndex}
                     turnUserId={turnUser?.id ?? null}
                     turnUserText={turnUser?.text ?? null}
@@ -1130,7 +1754,7 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
                     subagents={entry.subagentIds.length > 0 || entry.isLive ? tab.chat.subagents : undefined}
                   />
                 );
-              })}
+              }} />
               {tab.startingPrompt && (
                 <div className="flex min-w-0 flex-col items-end gap-1.5">
                   <div className="min-w-0 max-w-[82%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-4 py-2.5 text-prose leading-[1.6] text-user-bubble-ink">
@@ -1252,109 +1876,6 @@ export function MessageList({ tab, visible = true }: { tab: TabState; visible?: 
   );
 }
 
-export function UserImageLightbox({
-  images,
-  index,
-  onChangeIndex,
-  onClose,
-}: {
-  images: UserImage[];
-  index: number;
-  onChangeIndex: (next: number) => void;
-  onClose: () => void;
-}) {
-  useUiLanguage();
-  const current = images[index];
-
-  useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event)) return;
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose();
-      } else if (event.key === "ArrowLeft" && images.length > 1) {
-        event.preventDefault();
-        onChangeIndex((index - 1 + images.length) % images.length);
-      } else if (event.key === "ArrowRight" && images.length > 1) {
-        event.preventDefault();
-        onChangeIndex((index + 1) % images.length);
-      }
-    };
-    document.addEventListener("keydown", onKeyDown, true);
-    return () => document.removeEventListener("keydown", onKeyDown, true);
-  }, [images.length, index, onChangeIndex, onClose]);
-
-  if (!current) return null;
-
-  return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={msg("图片预览")}
-      onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-6 backdrop-blur-[2px]"
-    >
-      <div className="fixed right-4 top-4 z-10 flex items-center gap-2">
-        {images.length > 1 && (
-          <span className="rounded-full bg-black/50 px-2.5 py-1 font-mono text-ui-sm text-white/90">
-            {index + 1} / {images.length}
-          </span>
-        )}
-        <button
-          type="button"
-          onClick={(event) => {
-            event.stopPropagation();
-            onClose();
-          }}
-          title={msg("关闭预览")}
-          aria-label={msg("关闭预览")}
-          className="flex h-8 w-8 items-center justify-center rounded-lg text-white/80 transition-colors hover:bg-white/15 hover:text-white"
-        >
-          <IconX size={18} />
-        </button>
-      </div>
-
-      {images.length > 1 && (
-        <>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              onChangeIndex((index - 1 + images.length) % images.length);
-            }}
-            title={msg("上一张")}
-            aria-label={msg("上一张")}
-            className="fixed left-4 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white"
-          >
-            <IconChevronRight size={20} className="rotate-180" />
-          </button>
-          <button
-            type="button"
-            onClick={(event) => {
-              event.stopPropagation();
-              onChangeIndex((index + 1) % images.length);
-            }}
-            title={msg("下一张")}
-            aria-label={msg("下一张")}
-            className="fixed right-4 top-1/2 flex h-9 w-9 -translate-y-1/2 items-center justify-center rounded-full text-white/80 transition-colors hover:bg-white/15 hover:text-white"
-          >
-            <IconChevronRight size={20} />
-          </button>
-        </>
-      )}
-
-      <img
-        src={`data:${current.mediaType};base64,${current.data}`}
-        alt=""
-        onClick={(event) => event.stopPropagation()}
-        className="max-h-[86vh] max-w-[90vw] rounded-[12px] object-contain shadow-2xl"
-      />
-    </div>,
-    document.body,
-  );
-}
-
 function RevertDialog({ onCancel, onConfirm }: { onCancel: () => void; onConfirm: () => void }) {
   useUiLanguage();
   const ref = useRef<HTMLDialogElement>(null);
@@ -1394,6 +1915,7 @@ const UserItemView = memo(function UserItemView({
   turnIndex,
   highlighted,
   tabId,
+  cwd,
   tabRunning,
   allowRecall,
   recallingItemId,
@@ -1402,6 +1924,7 @@ const UserItemView = memo(function UserItemView({
   turnIndex: number | null;
   highlighted: boolean;
   tabId: string;
+  cwd?: string;
   tabRunning: boolean;
   allowRecall: boolean;
   recallingItemId: string | null;
@@ -1458,7 +1981,7 @@ const UserItemView = memo(function UserItemView({
     <div
       data-chat-item-id={item.id}
       data-chat-turn-index={turnIndex !== null ? String(turnIndex) : undefined}
-      className={`chat-question group flex min-w-0 flex-col items-end gap-1.5 ${highlighted ? "chat-turn-highlight" : ""}`}
+      className={`${item.inlineReply ? "" : "chat-question"} group flex min-w-0 flex-col items-end gap-1.5 ${highlighted ? "chat-turn-highlight" : ""}`}
     >
       {(item.images.length > 0 || videoAttachments.length > 0 || pillAttachments.length > 0) && (
         <div className="flex max-w-[82%] flex-wrap justify-end gap-2">
@@ -1532,6 +2055,7 @@ const UserItemView = memo(function UserItemView({
         <MediaLightbox
           items={mediaItems}
           index={previewMediaIndex}
+          cwd={cwd}
           onChangeIndex={setPreviewMediaIndex}
           onClose={() => setPreviewMediaIndex(null)}
         />
@@ -1666,6 +2190,7 @@ function formatCompletedTurnLabel(group: AssistantTurnGroup): string {
 
 const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   group,
+  revealProcess,
   turnIndex,
   turnUserId,
   turnUserText,
@@ -1687,6 +2212,7 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   subagents,
 }: {
   group: AssistantTurnGroup;
+  revealProcess: boolean;
   turnIndex: number | null;
   turnUserId: string | null;
   turnUserText: string | null;
@@ -1727,6 +2253,9 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
   const defaultOpen = singleThinkingStep
     ? group.isLive
     : group.isLive || group.finalTextBlocks.length === 0;
+  useLayoutEffect(() => {
+    if (revealProcess) setManualOpen(true);
+  }, [revealProcess]);
   const processOpen = manualOpen ?? defaultOpen;
 
   const copyText = useMemo(() => {
@@ -1885,16 +2414,21 @@ const AssistantTurnGroupView = memo(function AssistantTurnGroupView({
       )}
 
       {group.finalTextBlocks.length > 0 && (
-        <div className={`flex min-w-0 flex-col gap-3 ${showProcessHeader ? "mt-1.5" : ""}`}>
-          {group.finalTextBlocks.map((step, idx) => (
-            <div
-              key={`${step.itemId}-final-${idx}`}
-              className={`min-w-0 ${step.isStreamLive ? "streaming-caret" : ""}`}
-            >
-              <Markdown text={step.block.text} streaming={step.isStreamLive} />
-            </div>
-          ))}
-        </div>
+        <MarkdownImageGalleryProvider
+          texts={group.finalTextBlocks.map((step) => step.block.text)}
+        >
+          <div className={`flex min-w-0 flex-col gap-3 ${showProcessHeader ? "mt-1.5" : ""}`}>
+            {group.finalTextBlocks.map((step, idx) => (
+              <div
+                key={`${step.itemId}-final-${idx}`}
+                data-message-part={step.itemId}
+                className={`min-w-0 ${step.isStreamLive ? "streaming-caret" : ""}`}
+              >
+                <Markdown text={step.block.text} streaming={step.isStreamLive} />
+              </div>
+            ))}
+          </div>
+        </MarkdownImageGalleryProvider>
       )}
 
       {isInterrupted && (
@@ -2322,6 +2856,7 @@ export function ProcessTimeline({
           return (
             <div
               key={`${part.step.itemId}-text-${part.start}`}
+              data-message-part={part.step.itemId}
               className={`min-w-0 text-ui leading-[1.6] text-ink/85 [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.6] [&_.prose-chat_p]:my-1 ${
                 part.step.isStreamLive ? "streaming-caret" : ""
               }`}

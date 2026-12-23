@@ -666,6 +666,52 @@ async fn real_agy_router_list_workspaces() {
 }
 
 #[tokio::test]
+async fn sidebar_search_cancel_stops_its_reader_without_blocking_next_query() {
+    use std::os::unix::fs::PermissionsExt;
+    use super::search::{SearchJob, Target, cancel_search};
+
+    let fixture = Fixture::new();
+    let mock = fixture.root.join("search-reader.mjs");
+    let ready = fixture.root.join("reader-ready");
+    fs::write(&mock, r#"#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const request = JSON.parse(line);
+  if (request.method === 'initialize') process.stdout.write(JSON.stringify({id:request.id,result:{}})+'\n');
+  if (request.method === 'thread/turns/list') fs.writeFileSync(process.env.SEARCH_TEST_READY, String(process.pid));
+});
+"#).unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = AcpLaunch {
+        bin: mock, args: vec![], env: [
+            ("PATH".into(), std::env::var("PATH").unwrap()),
+            ("SEARCH_TEST_READY".into(), ready.to_string_lossy().into_owned()),
+        ].into_iter().collect(),
+    };
+    let request = new_uuid_v4();
+    let mut job = SearchJob::begin(request.clone()).unwrap();
+    let task = tokio::spawn(async move {
+        job.run(crate::acp::codex::search_history_full_text(&launch, "needle", vec![Target {
+            session_id: "saved".into(), harness: "codex".into(),
+            native_id: Some("b67d3854-f15a-46be-880e-3c040e44a512".into()), path: None,
+        }])).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ready.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    let pid: i32 = fs::read_to_string(&ready).unwrap().parse().unwrap();
+    cancel_search(request).unwrap();
+    assert!(tokio::time::timeout(Duration::from_secs(1), task).await.unwrap().unwrap().is_none());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while unsafe { libc::kill(pid, 0) } == 0 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+
+    let mut next = SearchJob::begin(new_uuid_v4()).unwrap();
+    assert_eq!(next.run(async { "next query" }).await, Some("next query"));
+}
+
+#[tokio::test]
 async fn router_search_reads_old_claude_and_paged_codex_body() {
     use super::search::{self, Target};
     use std::io::Write;

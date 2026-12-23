@@ -6,11 +6,13 @@ import { localizeBackendError, localizeBackendMessage } from "./localize";
 import type {
   AuthStatus,
   Bridge,
+  CodexGenerateCommitMessageParams,
   ExtensionsSnapshot,
   SkillInstallation,
   ExternalSubagentUpdate,
   FileMeta,
   GitActionResult,
+  GitBlameRange,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitLogPage,
@@ -28,6 +30,8 @@ import type {
   GitSyncResult,
   MergeConflict,
   GuardStatus,
+  SearchWorkspaceContentParams,
+  WorkspaceContentSearchResult,
   HarnessAuthChangedPayload,
   HarnessChangelog,
   HarnessUpdateCheck,
@@ -111,7 +115,8 @@ export function createTauriBridge(): Bridge {
     routerWorkspaceValidate: (path, protectedPaths) => invoke("router_workspace_validate", {path, protectedPaths}),
     // The Router also returns these errors to its agent as tool results.
     routerMemory: (args) => invokeNative("router_memory", args),
-    routerSearchHistory: (query, sessions, recent) => invokeNative("router_search_history", {query, sessions, recent}),
+    routerSearchHistory: (query, sessions, recent, fullText, requestId) => invokeNative("router_search_history", {query, sessions, recent, fullText, requestId}),
+    cancelSessionHistorySearch: requestId => invokeNative("cancel_session_history_search", { requestId }),
     onRouterCall: (handler) => listen<RouterCall>("router-call", ({payload}) => handler(payload)),
     routerReply: (tabId, requestId, result, isError) => invoke("router_reply", {tabId, requestId, result, isError}),
     async openTerminal(cwd, cols, rows) {
@@ -141,6 +146,16 @@ export function createTauriBridge(): Bridge {
     codexHistory: (query) => invoke("codex_history", { ...query }),
     acpListSessions: (harness) => invoke("acp_list_sessions", { harness }),
     codexRevert: (tabId, sessionId, turnId) => invoke("codex_revert", { tabId, sessionId, turnId }),
+    codexGenerateCommitMessage: (params: CodexGenerateCommitMessageParams) =>
+      invoke<string>("codex_generate_commit_message", {
+        requestId: params.requestId,
+        tabId: params.tabId ?? null,
+        cwd: params.cwd,
+        prompt: params.prompt,
+        model: params.model ?? null,
+      }),
+    codexCancelCommitMessage: (requestId: string) =>
+      invoke<void>("codex_cancel_commit_message", { requestId }),
     acpForkSession: (harness, sessionId, cwd, messageId) =>
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),
@@ -249,10 +264,24 @@ export function createTauriBridge(): Bridge {
     readImageFile: (path) => invoke<ProjectFileImage>("read_image_file", { path }),
     registerMediaFile: (path) => invoke<RegisteredMedia>("register_media_file", { path }),
     openMediaFile: (path) => invoke<void>("open_media_file", { path }),
+    copyImageToClipboard: (input) =>
+      invoke<void>("copy_image_to_clipboard", {
+        path: input.path ?? null,
+        data: input.data ?? null,
+        mediaType: input.mediaType ?? null,
+      }),
     listWorkspaceDir: (cwd, relDir, showHidden) =>
       invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
     searchWorkspaceFiles: (cwd, query, showHidden, exactType) =>
       invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden, exactType }),
+    searchWorkspaceContent: (params: SearchWorkspaceContentParams) =>
+      invoke<WorkspaceContentSearchResult>("search_workspace_content", {
+        cwd: params.cwd,
+        query: params.query,
+        caseSensitive: params.caseSensitive ?? false,
+        regex: params.regex ?? false,
+        maxResults: params.maxResults ?? null,
+      }),
     searchWorkspaceSymbol: (cwd, symbol, mode, opts) =>
       invoke<WorkspaceSymbolMatch[]>("search_workspace_symbol", {
         cwd,
@@ -303,6 +332,8 @@ export function createTauriBridge(): Bridge {
     gitCommitContext: (cwd, repoRelPath) => invoke<GitCommitContext>("git_commit_context", { cwd, repoRelPath }),
     gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext = false) =>
       invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked, commitContext }),
+    gitFileBlame: (cwd: string, relPath: string) =>
+      invoke<GitBlameRange[]>("git_file_blame", { cwd, relPath }),
     gitDiffContextLines: (
       cwd: string,
       repoRelPath: string,

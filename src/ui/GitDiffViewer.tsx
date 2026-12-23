@@ -119,6 +119,10 @@ export function resolveGitDiffDisplayDirMeta(
   return repo.name && compactDir ? `${repo.name} · ${compactDir}` : compactDir || repo.name || "";
 }
 
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+const isModClick = (event: { metaKey?: boolean; ctrlKey?: boolean }): boolean =>
+  IS_MAC ? Boolean(event.metaKey) : Boolean(event.ctrlKey);
+
 export interface GitDiffViewerProps {
   cwd: string;
   repo: RepoSummary;
@@ -130,7 +134,7 @@ export interface GitDiffViewerProps {
   showBackButton?: boolean;
   onBack?: () => void;
   onClose?: () => void;
-  onJumpToFile?: (line?: number) => void;
+  onJumpToFile?: (line?: number, newTab?: boolean) => void;
   onOpenFullscreen?: () => void;
   onAfterMutate: () => void;
   tabId: string;
@@ -160,7 +164,7 @@ export interface InlineGitDiffPreviewProps {
   readOnlySnapshot?: boolean;
   fallbackContextSource?: GitDiffContextSource | null;
   onOpenFullDiff?: () => void;
-  onJumpToFile?: (line?: number) => void;
+  onJumpToFile?: (line?: number, newTab?: boolean) => void;
   onJumpToTurn?: (attrib: TurnAttribution) => void;
 }
 
@@ -1046,7 +1050,9 @@ export function GitDiffViewer({
               <button
                 type="button"
                 disabled={isDeleted}
-                onClick={() => onJumpToFile(diffData?.firstChangedLine || undefined)}
+                onClick={(event) =>
+                  onJumpToFile(diffData?.firstChangedLine || undefined, isModClick(event))
+                }
                 title={isDeleted ? msg("文件已删除") : msg("跳转到源文件（在文件树中定位并打开）")}
                 aria-label={msg("跳转到源文件")}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 disabled:opacity-35 disabled:hover:bg-transparent"

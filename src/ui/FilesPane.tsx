@@ -1,8 +1,16 @@
 import { Fragment, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { useApp, type FileRevealRequest, type TabState } from "../app-store";
+import { createPortal } from "react-dom";
+import {
+  useApp,
+  notifyWorkspaceFileScrollChanged,
+  registerFileViewerSnapshot,
+  type FileRevealRequest,
+  type TabState,
+} from "../app-store";
 import { bridge } from "../bridge";
-import type { WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import type { GitBlameRange, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
 import { formatDisplayPath } from "../git/path-format";
+import type { PersistedOpenFileTab } from "../persistence";
 import { startColumnDrag } from "./column-drag";
 import { isImeComposing, useImeGuard, type ImeKeyEventLike } from "./ime";
 import {
@@ -14,6 +22,7 @@ import {
   IconFile,
   IconFolder,
   IconFolderTree,
+  IconGitGraph,
   IconImage,
   IconMaximize,
   IconPlus,
@@ -22,14 +31,33 @@ import {
   IconWrapText,
   IconX,
 } from "./Icons";
+import { TabStrip, type StripTab } from "./TabStrip";
+import {
+  blameCellBackground,
+  buildBlameLineMap,
+  buildFileTabLabels,
+  formatBlameDateTime,
+  type BlameLineEntry,
+} from "./file-blame";
 import { Markdown } from "./Markdown";
+import {
+  activeRightPaneFlags,
+  clearOwnedFindHighlights,
+  getLastPointerFindScope,
+  paintOwnedFindHighlights,
+  resolveFindTarget,
+} from "./MessageList";
+import {
+  MediaLightbox,
+  resolveRevealTarget,
+  useResolvedMediaSrc,
+  type MediaPreviewItem,
+} from "./MediaPreview";
 import { FilePicker } from "./FilePicker";
 import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
 import {
-  clearHighlight,
   clearJavaLookups,
   findMatches,
-  paintHighlight,
   textRangeInElement,
 } from "./file-navigation";
 import { takeFile } from "./file-preload";
@@ -53,6 +81,7 @@ export interface HighlightRange {
 export interface FilesPaneProps {
   tab: TabState;
   workbenchTabId: string;
+  fileTabs?: PersistedOpenFileTab[];
   fileRevealRequest?: FileRevealRequest | null;
   active: boolean;
   fullscreen: boolean;
@@ -342,6 +371,8 @@ export function isSameFileContent(
     a.content === b.content &&
     a.mediaType === b.mediaType &&
     a.imageData === b.imageData &&
+    (a.mediaUrl ?? null) === (b.mediaUrl ?? null) &&
+    (a.absPath ?? null) === (b.absPath ?? null) &&
     a.language === b.language &&
     (a.stamp ?? null) === (b.stamp ?? null)
   );
@@ -534,6 +565,7 @@ export interface FileTreePanelProps {
   nodes: VisibleTreeNode[];
   expandedCount: number;
   selectedPath: string | null;
+  activeFilePath?: string | null;
   refreshing: boolean;
   onToggleSort: () => void;
   onToggleHidden: () => void;
@@ -546,7 +578,7 @@ export interface FileTreePanelProps {
   onCompositionStart: () => void;
   onCompositionEnd: () => void;
   isImeEvent?: (event: ImeKeyEventLike) => boolean;
-  onSelectEntry: (entry: WorkspaceFileEntry, mayOpenInNewTab?: boolean) => void;
+  onSelectEntry: (entry: WorkspaceFileEntry) => void;
   onOpenEntryInTab?: (entry: WorkspaceFileEntry) => void;
   onRevealInFinder?: (entry: WorkspaceFileEntry) => void;
   onCopyEntryPath?: (entry: WorkspaceFileEntry, kind: "relative" | "absolute") => void;
@@ -570,6 +602,7 @@ export function FileTreePanel({
   nodes,
   expandedCount,
   selectedPath,
+  activeFilePath,
   refreshing,
   onToggleSort,
   onToggleHidden,
@@ -709,7 +742,7 @@ export function FileTreePanel({
           </button>
 
           <div className="flex shrink-0 items-center gap-0.5">
-            {selectedPath && onLocateSelected && (
+            {(activeFilePath ?? selectedPath) && onLocateSelected && (
               <button
                 type="button"
                 onClick={onLocateSelected}
@@ -774,7 +807,12 @@ export function FileTreePanel({
                 onSearchClear();
               } else if (e.key === "Enter" && isSearching && sortedSearchResults[0]) {
                 e.preventDefault();
-                onSelectEntry(sortedSearchResults[0]);
+                const first = sortedSearchResults[0];
+                if (!first.isDir && onOpenEntryInTab) {
+                  onOpenEntryInTab(first);
+                } else {
+                  onSelectEntry(first);
+                }
               }
             }}
             placeholder={msg("搜索文件")}
@@ -832,10 +870,11 @@ export function FileTreePanel({
                     aria-selected={selected}
                     title={entry.isDir ? entry.path : msg("{path}（双击在新标签打开）", { path: entry.path })}
                     onClick={(event) => {
-                      if (entry.isDir || !onOpenEntryInTab) {
+                      const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+                      if (!entry.isDir && mod && onOpenEntryInTab) {
+                        onOpenEntryInTab(entry);
+                      } else {
                         onSelectEntry(entry);
-                      } else if (event.detail <= 1) {
-                        onSelectEntry(entry, event.detail === 1);
                       }
                     }}
                     onDoubleClick={
@@ -843,10 +882,16 @@ export function FileTreePanel({
                         ? undefined
                         : () => onOpenEntryInTab(entry)
                     }
+                    onKeyDown={(event) => {
+                      if (!entry.isDir && onOpenEntryInTab && event.key === "Enter" && !isImeComposing(event)) {
+                        event.preventDefault();
+                        onOpenEntryInTab(entry);
+                      }
+                    }}
                     onContextMenu={(event) => openContextMenu(event, entry)}
                     className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
                       selected
-                        ? "bg-blue-soft/75 text-ink"
+                        ? "bg-active text-ink-strong"
                         : contextMenu?.entry.path === entry.path
                           ? "bg-hover text-ink"
                           : "text-ink hover:bg-hover"
@@ -929,10 +974,11 @@ export function FileTreePanel({
                   aria-selected={selected}
                   title={entry.isDir ? entry.path : msg("{path}（双击在新标签打开）", { path: entry.path })}
                   onClick={(event) => {
-                    if (entry.isDir || !onOpenEntryInTab) {
+                    const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+                    if (!entry.isDir && mod && onOpenEntryInTab) {
+                      onOpenEntryInTab(entry);
+                    } else {
                       onSelectEntry(entry);
-                    } else if (event.detail <= 1) {
-                      onSelectEntry(entry, event.detail === 1);
                     }
                   }}
                   onDoubleClick={
@@ -940,11 +986,17 @@ export function FileTreePanel({
                       ? undefined
                       : () => onOpenEntryInTab(entry)
                   }
+                  onKeyDown={(event) => {
+                    if (!entry.isDir && onOpenEntryInTab && event.key === "Enter" && !isImeComposing(event)) {
+                      event.preventDefault();
+                      onOpenEntryInTab(entry);
+                    }
+                  }}
                   onContextMenu={(event) => openContextMenu(event, entry)}
                   style={{ paddingLeft: `${8 + depth * 14}px` }}
                   className={`flex w-full items-center gap-1.5 rounded-md pr-2 py-1 text-left transition-colors ${
                     selected
-                      ? "bg-blue-soft/75 text-ink"
+                      ? "bg-active text-ink-strong"
                       : contextMenu?.entry.path === entry.path
                         ? "bg-hover text-ink"
                         : "text-ink hover:bg-hover"
@@ -1059,6 +1111,16 @@ export interface FileViewerPanelProps {
   treeVisible?: boolean;
   cwd?: string;
   tabId?: string;
+  rightTabId?: string;
+  pendingHistoryRestore?: {
+    path: string;
+    scrollTop?: number;
+    selectionStartLine?: number;
+    selectionEndLine?: number;
+    selectionText?: string;
+    seq: number;
+  } | null;
+  onHistoryRestoreApplied?: (seq: number) => void;
   active?: boolean;
   onToggleTree?: () => void;
   onOpenFullscreen?: () => void;
@@ -1069,6 +1131,12 @@ export interface FileViewerPanelProps {
   onSelectLine?: (line: number) => void;
   onJumpToLine?: (line: number) => void;
   onRetry?: () => void;
+  blameOpen?: boolean;
+  blameLoading?: boolean;
+  blameRanges?: GitBlameRange[] | null;
+  canBlame?: boolean;
+  onToggleBlame?: () => void;
+  onRefreshBlame?: () => void;
 }
 
 export function FileViewerPanel({
@@ -1083,6 +1151,9 @@ export function FileViewerPanel({
   treeVisible,
   cwd,
   tabId,
+  rightTabId,
+  pendingHistoryRestore,
+  onHistoryRestoreApplied,
   active = true,
   onToggleTree,
   onOpenFullscreen,
@@ -1093,29 +1164,100 @@ export function FileViewerPanel({
   onSelectLine,
   onJumpToLine,
   onRetry,
+  blameOpen = false,
+  blameLoading = false,
+  blameRanges = null,
+  canBlame = false,
+  onToggleBlame,
+  onRefreshBlame,
 }: FileViewerPanelProps) {
   const uiLang = useUiLanguage();
   const codeContainerRef = useRef<HTMLDivElement>(null);
   const codeSelectionRef = useRef<HTMLDivElement | HTMLPreElement | null>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const codeContextMenuRef = useRef<HTMLDivElement>(null);
+  const blamePopoverRef = useRef<HTMLDivElement>(null);
   const findImeGuard = useImeGuard();
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const [findIndex, setFindIndex] = useState(0);
+  const [hoveredBlameHash, setHoveredBlameHash] = useState<string | null>(null);
+  const [blamePopover, setBlamePopover] = useState<{
+    entry: BlameLineEntry;
+    lineNumber: number;
+    left: number;
+    top: number;
+  } | null>(null);
+  const [codeContextMenu, setCodeContextMenu] = useState<{
+    left: number;
+    top: number;
+    blameEntry: BlameLineEntry | null;
+  } | null>(null);
   const deferredFindQuery = useDeferredValue(findQuery);
   const rawDisplayPath = fileContent?.path ?? selectedPath ?? "";
   const isExternal = isExternalFilePath(rawDisplayPath);
   const displayPath = isExternal ? stripExternalFilePrefix(rawDisplayPath) : rawDisplayPath;
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
   const isMarkdown = fileContent ? isMarkdownFile(fileContent) : false;
+  const fallbackImageDataUrl =
+    fileContent?.isImage && fileContent.imageData && fileContent.mediaType
+      ? `data:${fileContent.mediaType};base64,${fileContent.imageData}`
+      : null;
+  const { url: resolvedImageUrl, loading: imageResolving } = useResolvedMediaSrc(
+    fileContent?.isImage ? (fileContent.mediaUrl ?? undefined) : undefined,
+    fileContent?.isImage && !fileContent.mediaUrl && !fallbackImageDataUrl
+      ? (fileContent.absPath ?? (isExternal ? rawDisplayPath : undefined))
+      : undefined,
+    fallbackImageDataUrl,
+  );
   const hasRasterImage = Boolean(
     fileContent &&
       fileContent.isImage &&
-      !fileContent.isBinary &&
-      fileContent.imageData &&
-      fileContent.mediaType,
+      fileContent.mediaType &&
+      (fileContent.mediaUrl || fileContent.imageData || fileContent.absPath || resolvedImageUrl),
   );
+  const [imageError, setImageError] = useState(false);
+  const [imageLoaded, setImageLoaded] = useState(Boolean(fallbackImageDataUrl));
+  const [lightboxOpen, setLightboxOpen] = useState(false);
+  const viewerImgRef = useRef<HTMLImageElement>(null);
+  const imageTriggerRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    setImageError(false);
+    setImageLoaded(Boolean(fallbackImageDataUrl));
+    setLightboxOpen(false);
+  }, [fileContent?.path, resolvedImageUrl, fallbackImageDataUrl]);
+
+  useLayoutEffect(() => {
+    const img = viewerImgRef.current;
+    if (!hasRasterImage || !img || !resolvedImageUrl) return;
+    if (img.complete && img.naturalWidth > 0) {
+      setImageLoaded(true);
+    }
+  }, [hasRasterImage, resolvedImageUrl]);
+
+  const lightboxItems = useMemo<MediaPreviewItem[]>(() => {
+    if (!fileContent || !hasRasterImage) return [];
+    return [
+      {
+        id: fileContent.path,
+        kind: "image",
+        label: fileContent.name,
+        name: fileContent.name,
+        path: fileContent.absPath ?? fileContent.path,
+        size: fileContent.size,
+        mediaType: fileContent.mediaType ?? undefined,
+        data: fileContent.imageData ?? undefined,
+        previewUrl: resolvedImageUrl ?? undefined,
+      },
+    ];
+  }, [fileContent, hasRasterImage, resolvedImageUrl]);
+
+  const mediaActionPath = fileContent?.absPath ?? (isExternal ? rawDisplayPath : undefined);
+  const mediaRevealTarget = resolveRevealTarget(mediaActionPath ?? fileContent?.path, cwd);
+  const canRevealImage = Boolean(onRevealInFinder || (mediaRevealTarget && bridge.revealInFinder));
+  const canOpenImageExternally = Boolean(mediaActionPath && bridge.openMediaFile);
   const codeLines = useMemo(() => {
     if (!fileContent || fileContent.content === null) return [];
     return splitCodeLines(fileContent.content);
@@ -1130,10 +1272,20 @@ export function FileViewerPanel({
   }, [codeLines, fileContent]);
 
   const lastHighlight = useRef<HighlightRange | null>(null);
+  const lastHistoryRestoreSeqRef = useRef(0);
   useLayoutEffect(() => {
     if (!highlightLines || !fileContent || fileContent.path !== selectedPath) return;
     if (lastHighlight.current === highlightLines) return;
     if (isMarkdown && markdownPreview) return;
+    if (
+      pendingHistoryRestore &&
+      pendingHistoryRestore.path === fileContent.path &&
+      pendingHistoryRestore.scrollTop !== undefined &&
+      pendingHistoryRestore.seq !== lastHistoryRestoreSeqRef.current
+    ) {
+      lastHighlight.current = highlightLines;
+      return;
+    }
     const container = codeContainerRef.current;
     if (!container) return;
     const lineEl = container.querySelector<HTMLElement>(
@@ -1142,7 +1294,99 @@ export function FileViewerPanel({
     if (!lineEl) return;
     lastHighlight.current = highlightLines;
     lineEl.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
-  }, [highlightLines, fileContent, selectedPath, isMarkdown, markdownPreview]);
+  }, [highlightLines, fileContent, selectedPath, isMarkdown, markdownPreview, pendingHistoryRestore]);
+
+  useLayoutEffect(() => {
+    if (!pendingHistoryRestore || !fileContent || loading) return;
+    if (pendingHistoryRestore.seq === lastHistoryRestoreSeqRef.current) return;
+    if (fileContent.path !== pendingHistoryRestore.path) return;
+    if (isMarkdown && markdownPreview) return;
+    const container = codeContainerRef.current;
+    if (!container) return;
+    lastHistoryRestoreSeqRef.current = pendingHistoryRestore.seq;
+    if (pendingHistoryRestore.scrollTop !== undefined) {
+      container.scrollTop = pendingHistoryRestore.scrollTop;
+    }
+    if (pendingHistoryRestore.selectionText) {
+      try {
+        const startLine = pendingHistoryRestore.selectionStartLine;
+        const endLine = pendingHistoryRestore.selectionEndLine ?? startLine;
+        if (startLine) {
+          const startEl = container.querySelector<HTMLElement>(`[data-code-line="${startLine}"]`);
+          const endEl = container.querySelector<HTMLElement>(`[data-code-line="${endLine}"]`);
+          if (startEl && endEl) {
+            const selection = window.getSelection();
+            if (selection) {
+              const range = document.createRange();
+              if (startLine === endLine) {
+                const lineText = startEl.textContent ?? "";
+                const idx = lineText.indexOf(pendingHistoryRestore.selectionText);
+                const subRange = idx >= 0
+                  ? textRangeInElement(startEl, idx, idx + pendingHistoryRestore.selectionText.length)
+                  : null;
+                if (subRange) {
+                  selection.removeAllRanges();
+                  selection.addRange(subRange);
+                }
+              } else {
+                range.setStart(startEl, 0);
+                range.setEnd(endEl, endEl.childNodes.length);
+                selection.removeAllRanges();
+                selection.addRange(range);
+              }
+            }
+          }
+        }
+      } catch {
+        // Ignore selection restore errors if file contents changed on disk.
+      }
+    }
+    onHistoryRestoreApplied?.(pendingHistoryRestore.seq);
+  }, [fileContent, isMarkdown, loading, markdownPreview, onHistoryRestoreApplied, pendingHistoryRestore]);
+
+  useEffect(() => {
+    if (!rightTabId) return;
+    return registerFileViewerSnapshot(rightTabId, () => {
+      const path = fileContent?.path ?? selectedPath;
+      if (!path) return null;
+      const container = codeContainerRef.current;
+      let selectionStartLine: number | undefined;
+      let selectionEndLine: number | undefined;
+      let selectionText: string | undefined;
+      if (container && typeof window !== "undefined") {
+        const selection = window.getSelection();
+        if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+          const range = selection.getRangeAt(0);
+          const startEl =
+            (range.startContainer instanceof Element
+              ? range.startContainer
+              : range.startContainer.parentElement
+            )?.closest<HTMLElement>("[data-code-line]");
+          const endEl =
+            (range.endContainer instanceof Element
+              ? range.endContainer
+              : range.endContainer.parentElement
+            )?.closest<HTMLElement>("[data-code-line]");
+          if (startEl && container.contains(startEl)) {
+            selectionStartLine = Number(startEl.dataset.codeLine);
+            selectionEndLine = endEl && container.contains(endEl)
+              ? Number(endEl.dataset.codeLine)
+              : selectionStartLine;
+            const text = selection.toString();
+            if (text) selectionText = text;
+          }
+        }
+      }
+      return {
+        path,
+        ...(highlightLines ? { line: highlightLines.start, endLine: highlightLines.end } : {}),
+        ...(container ? { scrollTop: container.scrollTop } : {}),
+        ...(selectionStartLine !== undefined ? { selectionStartLine } : {}),
+        ...(selectionEndLine !== undefined ? { selectionEndLine } : {}),
+        ...(selectionText !== undefined ? { selectionText } : {}),
+      };
+    });
+  }, [fileContent?.path, highlightLines, rightTabId, selectedPath]);
 
   const textPath = fileContent?.path ?? null;
   const language = fileContent ? resolveHighlightLanguage(fileContent.language, fileContent.path) : null;
@@ -1180,6 +1424,7 @@ export function FileViewerPanel({
   } = useCodeNavigation({
     cwd,
     tabId,
+    rightTabId,
     sourcePath: textPath,
     active,
     containerRef: codeContainerRef,
@@ -1199,8 +1444,21 @@ export function FileViewerPanel({
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event) || !active || !canFind) return;
-      if (matchShortcut(event, IS_MAC, useApp.getState().settings.shortcuts)?.id !== "file-find") return;
-      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
+      const state = useApp.getState();
+      if (matchShortcut(event, IS_MAC, state.settings.shortcuts)?.id !== "file-find") return;
+      const hasModal = Boolean(document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]'));
+      const flags = activeRightPaneFlags(tabId ?? state.activeTabId ?? undefined);
+      const target = resolveFindTarget({
+        activeElement: document.activeElement,
+        selectionNode: typeof window !== "undefined" ? window.getSelection()?.anchorNode : null,
+        lastPointerScope: getLastPointerFindScope(),
+        settingsOpen: state.settingsOpen,
+        tasksOpen: state.tasksOpen,
+        hasModal,
+        hasActiveTab: Boolean(state.activeTabId),
+        ...flags,
+      });
+      if (target !== "files") return;
       const root = viewerRef.current;
       if (!root || root.getClientRects().length === 0 || root.closest("[inert]")) return;
       event.preventDefault();
@@ -1213,7 +1471,7 @@ export function FileViewerPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, canFind, isMarkdown, markdownPreview, onToggleMarkdownPreview]);
+  }, [active, canFind, isMarkdown, markdownPreview, onToggleMarkdownPreview, tabId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -1245,11 +1503,12 @@ export function FileViewerPanel({
   }, [active, canFind, isMarkdown, markdownPreview]);
 
   const lastFind = useRef<{ query: string; index: number } | null>(null);
+  const findHighlightOwnerRef = useRef<symbol>(Symbol("files-find"));
   useEffect(() => {
+    const owner = findHighlightOwnerRef.current;
     if (!active || !findOpen || matches.count === 0 || (isMarkdown && markdownPreview)) {
       if (!findOpen || !matches.count) lastFind.current = null;
-      clearHighlight("helm-find");
-      clearHighlight("helm-find-active");
+      clearOwnedFindHighlights(owner);
       return;
     }
     const container = codeContainerRef.current;
@@ -1269,11 +1528,9 @@ export function FileViewerPanel({
       if (range) ranges.push(range);
     }
     const activeRange = rangeFor(activeFindIndex);
-    paintHighlight("helm-find", ranges);
-    paintHighlight("helm-find-active", activeRange ? [activeRange] : []);
+    paintOwnedFindHighlights(owner, ranges, activeRange ? [activeRange] : []);
     const cleanup = () => {
-      clearHighlight("helm-find");
-      clearHighlight("helm-find-active");
+      clearOwnedFindHighlights(owner);
     };
     if (lastFind.current?.query === deferredFindQuery && lastFind.current.index === activeFindIndex) return cleanup;
     lastFind.current = { query: deferredFindQuery, index: activeFindIndex };
@@ -1304,6 +1561,198 @@ export function FileViewerPanel({
   const gutterWidthClass =
     gutterDigits >= 5 ? "w-14" : gutterDigits === 4 ? "w-12" : "w-10";
 
+  const showBlameColumn = Boolean(
+    blameOpen && !(isMarkdown && markdownPreview) && codeLines.length > 0,
+  );
+  const blameEntries = useMemo(
+    () => (showBlameColumn && blameRanges ? buildBlameLineMap(blameRanges, codeLines.length) : null),
+    [blameRanges, codeLines.length, showBlameColumn],
+  );
+
+  useEffect(() => {
+    setCodeContextMenu(null);
+    setBlamePopover(null);
+    setHoveredBlameHash(null);
+  }, [textPath, blameOpen, markdownPreview]);
+
+  useEffect(() => {
+    if (!codeContextMenu) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (codeContextMenuRef.current?.contains(event.target as Node)) return;
+      setCodeContextMenu(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setCodeContextMenu(null);
+    };
+    const close = () => setCodeContextMenu(null);
+    const scroller = codeContainerRef.current;
+    document.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    scroller?.addEventListener("scroll", close, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+      scroller?.removeEventListener("scroll", close);
+    };
+  }, [codeContextMenu]);
+
+  useEffect(() => {
+    if (!blamePopover) return;
+    const onPointerDown = (event: MouseEvent) => {
+      if (blamePopoverRef.current?.contains(event.target as Node)) return;
+      setBlamePopover(null);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setBlamePopover(null);
+    };
+    const close = () => setBlamePopover(null);
+    const scroller = codeContainerRef.current;
+    document.addEventListener("mousedown", onPointerDown, true);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+    scroller?.addEventListener("scroll", close, { passive: true });
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown, true);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("resize", close);
+      scroller?.removeEventListener("scroll", close);
+    };
+  }, [blamePopover]);
+
+  const handleCodeContextMenu = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      const target = event.target as HTMLElement | null;
+      const blameEl = target?.closest<HTMLElement>("[data-blame-line]");
+      const inGutter = Boolean(
+        blameEl || target?.closest("[data-line-number], [data-gutter], [data-blame-gutter]"),
+      );
+      const blameEntry = blameEl
+        ? (blameEntries?.[Number(blameEl.dataset.blameLine) - 1] ?? null)
+        : null;
+
+      if (!inGutter && typeof window !== "undefined") {
+        const selection = window.getSelection();
+        const hasSelectionInViewer = Boolean(
+          selection &&
+            !selection.isCollapsed &&
+            selection.toString().length > 0 &&
+            selection.anchorNode &&
+            codeContainerRef.current?.contains(selection.anchorNode),
+        );
+        if (hasSelectionInViewer) {
+          const codeLineEl = target?.closest<HTMLElement>("[data-code-line]");
+          const isBlank =
+            !codeLineEl || event.clientX > codeLineEl.getBoundingClientRect().right + 4;
+          if (!isBlank) return;
+        }
+      }
+
+      const itemCount =
+        (canBlame && onToggleBlame ? 1 : 0) +
+        (blameOpen && onRefreshBlame ? 1 : 0) +
+        (blameEntry?.committed ? 2 : 0) +
+        2;
+      if (itemCount === 0) return;
+
+      event.preventDefault();
+      event.stopPropagation();
+      setBlamePopover(null);
+      const menuHeight = itemCount * CONTEXT_MENU_ITEM_HEIGHT + 16;
+      const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+      const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+      const pos = clampContextMenuPosition(
+        event.clientX,
+        event.clientY,
+        192,
+        menuHeight,
+        vw,
+        vh,
+      );
+      setCodeContextMenu({ ...pos, blameEntry });
+    },
+    [blameEntries, blameOpen, canBlame, onRefreshBlame, onToggleBlame],
+  );
+
+  const openBlamePopover = useCallback(
+    (event: ReactMouseEvent<HTMLButtonElement>, entry: BlameLineEntry, lineNumber: number) => {
+      event.stopPropagation();
+      setCodeContextMenu(null);
+      const rect = event.currentTarget.getBoundingClientRect();
+      const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+      const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+      const pos = clampContextMenuPosition(rect.right + 8, rect.top, 310, 148, vw, vh);
+      setBlamePopover((prev) =>
+        prev && prev.lineNumber === lineNumber && prev.entry.range.hash === entry.range.hash
+          ? null
+          : { entry, lineNumber, ...pos },
+      );
+    },
+    [],
+  );
+
+  const renderBlameCell = useCallback(
+    (lineNumber: number, entry: BlameLineEntry | null, wrapped: boolean) => {
+      const sameCommitHovered = Boolean(
+        entry?.committed && hoveredBlameHash && entry.range.hash === hoveredBlameHash,
+      );
+      const sameCommitActive = Boolean(
+        entry?.committed &&
+          blamePopover?.entry.committed &&
+          entry.range.hash === blamePopover.entry.range.hash,
+      );
+      const bg = entry
+        ? blameCellBackground(entry.heatLevel, sameCommitHovered || sameCommitActive)
+        : undefined;
+      const cellTitle = entry
+        ? entry.committed
+          ? `${entry.dateLabel} · ${entry.authorLabel} · ${entry.range.hash.slice(0, 8)}\n${entry.range.summary}`
+          : msg("未提交的本地修改")
+        : blameLoading
+          ? msg("正在读取 Git 批注…")
+          : msg("Git 批注");
+
+      return (
+        <button
+          key={wrapped ? undefined : lineNumber}
+          type="button"
+          data-blame-line={lineNumber}
+          style={bg ? { backgroundColor: bg } : undefined}
+          title={cellTitle}
+          onMouseEnter={() => setHoveredBlameHash(entry?.committed ? entry.range.hash : null)}
+          onMouseLeave={() => setHoveredBlameHash(null)}
+          onClick={(e) => {
+            if (entry) openBlamePopover(e, entry, lineNumber);
+          }}
+          className={`${
+            wrapped ? "flex w-[168px] shrink-0 items-start" : "blame-gutter-cell flex w-full items-center"
+          } select-none gap-1.5 border-r border-line/40 px-2 text-left font-sans text-[11.5px] transition-colors ${
+            entry ? "cursor-pointer" : "cursor-default"
+          } ${bg ? "" : "bg-canvas"}`}
+        >
+          {entry ? (
+            entry.committed ? (
+              <>
+                <span className="w-[66px] shrink-0 tabular-nums text-ink/80">{entry.dateLabel}</span>
+                <span className="min-w-0 flex-1 truncate text-ink/90">{entry.authorLabel}</span>
+              </>
+            ) : (
+              <span className="truncate italic text-muted">{msg("未提交")}</span>
+            )
+          ) : blameLoading && lineNumber === 1 ? (
+            <span className="truncate text-subtle">{msg("正在读取 Git 批注…")}</span>
+          ) : null}
+        </button>
+      );
+    },
+    [blameLoading, blamePopover, hoveredBlameHash, openBlamePopover, uiLang],
+  );
+
   const wrappedCodeRows = useMemo(
     () =>
       wrapLines
@@ -1315,6 +1764,7 @@ export function FileViewerPanel({
               lineNumber >= highlightLines.start &&
               lineNumber <= highlightLines.end;
             const htmlLine = highlightedLines?.[idx];
+            const blameEntry = blameEntries?.[idx] ?? null;
 
             return (
               <div
@@ -1326,6 +1776,7 @@ export function FileViewerPanel({
                     : "hover:bg-hover/40"
                 }`}
               >
+                {showBlameColumn && renderBlameCell(lineNumber, blameEntry, true)}
                 <button
                   type="button"
                   onClick={() => onSelectLine?.(lineNumber)}
@@ -1358,7 +1809,26 @@ export function FileViewerPanel({
             );
           })
         : null,
-    [codeLines, gutterWidthClass, highlightLines, highlightedLines, onSelectLine, uiLang, wrapLines],
+    [
+      blameEntries,
+      codeLines,
+      gutterWidthClass,
+      highlightLines,
+      highlightedLines,
+      onSelectLine,
+      renderBlameCell,
+      showBlameColumn,
+      uiLang,
+      wrapLines,
+    ],
+  );
+
+  const blameColumn = useMemo(
+    () =>
+      !wrapLines && showBlameColumn
+        ? codeLines.map((_, idx) => renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, false))
+        : null,
+    [blameEntries, codeLines, renderBlameCell, showBlameColumn, wrapLines],
   );
 
   const gutterColumn = useMemo(
@@ -1434,13 +1904,13 @@ export function FileViewerPanel({
     return (
       <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2 bg-canvas px-6 text-center">
         <IconFile size={24} className="text-subtle" />
-        <p className="text-[12.5px] text-muted">{msg("选择左侧文件查看内容")}</p>
+        <p className="text-[12.5px] text-muted">{msg("双击左侧文件打开标签页")}</p>
       </div>
     );
   }
 
   return (
-    <div ref={viewerRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+    <div ref={viewerRef} data-find-scope="files" className="relative flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Sticky File Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-canvas px-3 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
@@ -1705,26 +2175,120 @@ export function FileViewerPanel({
         ) : !fileContent ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
             <IconFile size={24} className="text-subtle" />
-            <p className="text-[12.5px] text-muted">{msg("选择左侧文件查看内容")}</p>
+            <p className="text-[12.5px] text-muted">{msg("双击左侧文件打开标签页")}</p>
           </div>
         ) : hasRasterImage ? (
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
-            <div className="flex max-h-full max-w-full flex-col items-center gap-2.5 rounded-xl border border-line bg-surface/60 p-4">
-              <img
-                src={`data:${fileContent.mediaType};base64,${fileContent.imageData}`}
-                alt={fileContent.name}
-                className="max-h-[70vh] max-w-full rounded object-contain"
+            {resolvedImageUrl && !imageError ? (
+              <div className="flex max-h-full max-w-full flex-col items-center gap-2.5 rounded-xl border border-line bg-surface/60 p-4">
+                <button
+                  ref={imageTriggerRef}
+                  type="button"
+                  onClick={() => setLightboxOpen(true)}
+                  title={msg("点击查看大图")}
+                  aria-label={msg("点击查看大图")}
+                  className="relative flex cursor-zoom-in items-center justify-center overflow-hidden rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong"
+                >
+                  {!imageLoaded && !imageResolving && (
+                    <span className="spinner absolute !h-5 !w-5" aria-hidden="true" />
+                  )}
+                  <img
+                    ref={viewerImgRef}
+                    src={resolvedImageUrl}
+                    alt={fileContent.name}
+                    onLoad={() => setImageLoaded(true)}
+                    onError={() => {
+                      setImageError(true);
+                      setImageLoaded(false);
+                    }}
+                    className={`max-h-[70vh] max-w-full rounded object-contain transition-opacity duration-150 ${
+                      imageLoaded ? "opacity-100" : "opacity-0"
+                    }`}
+                  />
+                </button>
+                <span className="font-mono text-[11px] text-muted">
+                  {fileContent.name} · {formatFileSize(fileContent.size)}
+                </span>
+              </div>
+            ) : (
+              <div className="flex max-w-[360px] flex-col items-center gap-2.5 text-center text-[12.5px] text-muted">
+                <IconImage size={24} className="text-subtle" />
+                <span>
+                  {imageResolving
+                    ? msg("正在加载图片…")
+                    : imageError
+                      ? msg("当前图片格式暂不支持内置预览")
+                      : msg("无法加载图片预览")}
+                </span>
+                <span className="font-mono text-[11px] text-subtle">
+                  {fileContent.name} · {formatFileSize(fileContent.size)}
+                </span>
+                {!imageResolving && (canRevealImage || canOpenImageExternally) && (
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    {canRevealImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onRevealInFinder) {
+                            onRevealInFinder();
+                          } else if (mediaRevealTarget && bridge.revealInFinder) {
+                            void bridge
+                              .revealInFinder(mediaRevealTarget.cwd, mediaRevealTarget.relPath)
+                              .catch((err) => {
+                                useApp
+                                  .getState()
+                                  .showToast(
+                                    msg("无法在 Finder 中打开：{error}", {
+                                      error: formatError(err),
+                                    }),
+                                    "error",
+                                  );
+                              });
+                          }
+                        }}
+                        className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                      >
+                        {msg("在 Finder 中显示")}
+                      </button>
+                    )}
+                    {canOpenImageExternally && mediaActionPath && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void bridge.openMediaFile?.(mediaActionPath).catch((err) => {
+                            useApp
+                              .getState()
+                              .showToast(
+                                msg("打开失败：{error}", { error: formatError(err) }),
+                                "error",
+                              );
+                          });
+                        }}
+                        className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                      >
+                        {msg("用系统应用打开")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            {lightboxOpen && lightboxItems.length > 0 && (
+              <MediaLightbox
+                items={lightboxItems}
+                index={0}
+                cwd={cwd}
+                returnFocusTo={imageTriggerRef.current}
+                onChangeIndex={() => {}}
+                onClose={() => setLightboxOpen(false)}
               />
-              <span className="font-mono text-[11px] text-muted">
-                {fileContent.name} · {formatFileSize(fileContent.size)}
-              </span>
-            </div>
+            )}
           </div>
         ) : fileContent.isImage && fileContent.isBinary ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-muted">
             <IconImage size={24} className="text-subtle" />
             <span>
-              {msg("图片文件过大（{size}），超出预览上限。", { size: formatFileSize(fileContent.size) })}
+              {msg("图片文件较大（{size}），暂无法在当前环境预览。", { size: formatFileSize(fileContent.size) })}
             </span>
           </div>
         ) : fileContent.isBinary || fileContent.content === null ? (
@@ -1763,8 +2327,12 @@ export function FileViewerPanel({
                 onMouseMove={handleCodeMouseMove}
                 onMouseDown={handleCodeMouseDown}
                 onClick={handleCodeClick}
+                onContextMenu={handleCodeContextMenu}
                 onMouseLeave={clearReferenceHover}
-                onScroll={clearReferenceHover}
+                onScroll={() => {
+                  clearReferenceHover();
+                  if (tabId) notifyWorkspaceFileScrollChanged(tabId);
+                }}
                 className={`code-viewer ${highlightContainerClass({ language })} min-h-0 flex-1 outline-none ${
                   wrapLines ? "overflow-y-auto" : "overflow-auto"
                 } bg-canvas py-2 font-mono text-code`}
@@ -1780,10 +2348,21 @@ export function FileViewerPanel({
                   </div>
                 ) : (
                   <div className="flex min-w-full w-max items-stretch">
-                    <div
-                      className={`${gutterWidthClass} sticky left-0 z-10 shrink-0 select-none border-r border-line/40 bg-canvas`}
-                    >
-                      {gutterColumn}
+                    <div className="sticky left-0 z-10 flex shrink-0 select-none bg-canvas">
+                      {showBlameColumn && (
+                        <div
+                          data-blame-gutter="true"
+                          className="w-[168px] shrink-0 bg-canvas"
+                        >
+                          {blameColumn}
+                        </div>
+                      )}
+                      <div
+                        data-gutter="true"
+                        className={`${gutterWidthClass} shrink-0 border-r border-line/40 bg-canvas`}
+                      >
+                        {gutterColumn}
+                      </div>
                     </div>
                     <div className="relative min-w-0 flex-1">
                       {highlightBandStyle && (
@@ -1812,6 +2391,193 @@ export function FileViewerPanel({
           </div>
         )}
       </div>
+
+      {codeContextMenu &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={codeContextMenuRef}
+            role="menu"
+            aria-label={msg("代码操作菜单")}
+            style={{ top: codeContextMenu.top, left: codeContextMenu.left }}
+            className="popover-panel fixed z-50 flex w-[192px] flex-col gap-0.5 p-1"
+            onContextMenu={(event) => event.preventDefault()}
+          >
+            {canBlame && onToggleBlame && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCodeContextMenu(null);
+                  onToggleBlame();
+                }}
+                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              >
+                <IconGitGraph size={13.5} className="text-muted" />
+                <span>{blameOpen ? msg("关闭 Git 批注") : msg("使用 Git 批注")}</span>
+              </button>
+            )}
+            {blameOpen && onRefreshBlame && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setCodeContextMenu(null);
+                  onRefreshBlame();
+                }}
+                className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+              >
+                <IconRefresh size={13.5} className="text-muted" />
+                <span>{msg("刷新 Git 批注")}</span>
+              </button>
+            )}
+            {codeContextMenu.blameEntry?.committed && (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const hash = codeContextMenu.blameEntry?.range.hash;
+                    setCodeContextMenu(null);
+                    if (!hash) return;
+                    void writeClipboardText(hash).then((ok) => {
+                      if (ok) useApp.getState().showToast(msg("已复制提交哈希"), "info");
+                    });
+                  }}
+                  className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                >
+                  <IconCopy size={13.5} className="text-muted" />
+                  <span>{msg("复制提交哈希")}</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const summary = codeContextMenu.blameEntry?.range.summary;
+                    setCodeContextMenu(null);
+                    if (!summary) return;
+                    void writeClipboardText(summary).then((ok) => {
+                      if (ok) useApp.getState().showToast(msg("已复制提交信息"), "info");
+                    });
+                  }}
+                  className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+                >
+                  <IconCopy size={13.5} className="text-muted" />
+                  <span>{msg("复制提交信息")}</span>
+                </button>
+              </>
+            )}
+            {((canBlame && onToggleBlame) || (blameOpen && onRefreshBlame)) && (
+              <div className="my-0.5 h-px bg-line" role="separator" />
+            )}
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={wrapLines}
+              onClick={() => {
+                setCodeContextMenu(null);
+                onToggleWrap();
+              }}
+              className="flex items-center justify-between gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            >
+              <span className="flex items-center gap-2">
+                <IconWrapText size={13.5} className="text-muted" />
+                <span>{msg("自动换行")}</span>
+              </span>
+              {wrapLines && <IconCheck size={13} className="text-blue" />}
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                setCodeContextMenu(null);
+                onCopyPath();
+              }}
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover"
+            >
+              <IconCopy size={13.5} className="text-muted" />
+              <span>{isExternal ? msg("复制绝对路径") : msg("复制相对路径")}</span>
+            </button>
+          </div>,
+          document.body,
+        )}
+
+      {blamePopover &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            ref={blamePopoverRef}
+            role="dialog"
+            aria-label={msg("提交详情")}
+            style={{ top: blamePopover.top, left: blamePopover.left }}
+            className="popover-panel fixed z-50 w-[308px] max-w-[calc(100vw-16px)] p-3 text-ui-sm text-ink"
+          >
+            {blamePopover.entry.committed ? (
+              <div className="flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 rounded bg-blue-soft px-1.5 py-0.5 font-mono text-code-sm font-medium text-blue">
+                      {blamePopover.entry.range.hash.slice(0, 8)}
+                    </span>
+                    <span className="truncate font-medium text-ink-strong">
+                      {blamePopover.entry.authorLabel}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    title={msg("复制提交哈希")}
+                    aria-label={msg("复制提交哈希")}
+                    onClick={() => {
+                      void writeClipboardText(blamePopover.entry.range.hash).then((ok) => {
+                        if (ok) useApp.getState().showToast(msg("已复制提交哈希"), "info");
+                      });
+                    }}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                  >
+                    <IconCopy size={13} />
+                  </button>
+                </div>
+                {blamePopover.entry.range.summary && (
+                  <p className="break-words text-[12.5px] leading-snug text-ink">
+                    {blamePopover.entry.range.summary}
+                  </p>
+                )}
+                <div className="flex items-center justify-between gap-2 text-ui-xs text-muted">
+                  <span className="tabular-nums">
+                    {formatBlameDateTime(blamePopover.entry.range.authorTime)}
+                  </span>
+                  <span>
+                    {blamePopover.entry.range.lineCount > 1
+                      ? msg("第 {start}–{end} 行", {
+                          start: blamePopover.entry.range.startLine,
+                          end:
+                            blamePopover.entry.range.startLine +
+                            blamePopover.entry.range.lineCount -
+                            1,
+                        })
+                      : msg("第 {line} 行", { line: blamePopover.entry.range.startLine })}
+                  </span>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1.5">
+                <div className="font-medium text-ink-strong">{msg("未提交的本地修改")}</div>
+                <div className="text-ui-xs text-muted">
+                  {blamePopover.entry.range.lineCount > 1
+                    ? msg("第 {start}–{end} 行", {
+                        start: blamePopover.entry.range.startLine,
+                        end:
+                          blamePopover.entry.range.startLine +
+                          blamePopover.entry.range.lineCount -
+                          1,
+                      })
+                    : msg("第 {line} 行", { line: blamePopover.entry.range.startLine })}
+                </div>
+              </div>
+            )}
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -1819,6 +2585,7 @@ export function FileViewerPanel({
 export function FilesPane({
   tab,
   workbenchTabId,
+  fileTabs,
   fileRevealRequest,
   active,
   fullscreen,
@@ -1848,6 +2615,7 @@ export function FilesPane({
   const [isComposing, setIsComposing] = useState(false);
   const imeGuard = useImeGuard();
 
+  const [treeSelectedPath, setTreeSelectedPath] = useState<string | null>(null);
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
@@ -1857,6 +2625,19 @@ export function FilesPane({
   const [markdownPreview, setMarkdownPreview] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [highlightLines, setHighlightLines] = useState<HighlightRange | null>(null);
+  const [blameEnabledByPath, setBlameEnabledByPath] = useState<Record<string, boolean>>({});
+  const [blameCacheByPath, setBlameCacheByPath] = useState<
+    Record<string, { stamp: string | null; contentKey: string; ranges: GitBlameRange[] }>
+  >({});
+  const [blameLoadingPath, setBlameLoadingPath] = useState<string | null>(null);
+  const [pendingHistoryRestore, setPendingHistoryRestore] = useState<{
+    path: string;
+    scrollTop?: number;
+    selectionStartLine?: number;
+    selectionEndLine?: number;
+    selectionText?: string;
+    seq: number;
+  } | null>(null);
   const [treeScrollSeq, setTreeScrollSeq] = useState(0);
 
   const activeCwdRef = useRef(tab.cwd);
@@ -1873,6 +2654,7 @@ export function FilesPane({
   fileErrorRef.current = fileError;
   const lastHandledRevealSeqRef = useRef(0);
   const lineHighlightSeqRef = useRef(0);
+  const blameSeqRef = useRef(0);
 
   const treeGenRef = useRef(0);
   const dirLoadTrackerRef = useRef<DirLoadingTracker>(createDirLoadingTracker(0));
@@ -1884,20 +2666,6 @@ export function FilesPane({
   const dirStampsRef = useRef<Map<string, string | null>>(new Map());
   const probingRef = useRef(false);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const clickPreviewRef = useRef<{
-    path: string;
-    previous: FileRevealRequest | null;
-    provisionalSeq: number | null;
-    content: WorkspaceFileContent | null;
-    highlight: typeof highlightLines;
-    markdown: boolean;
-  } | null>(null);
-
-  useEffect(() => {
-    return () => {
-      clickPreviewRef.current = null;
-    };
-  }, [active, tab.id, tab.cwd, workbenchTabId]);
 
   useEffect(() => {
     return () => {
@@ -2109,6 +2877,7 @@ export function FilesPane({
     setSearchResults([]);
     setSearchLoading(false);
     setSearchError(null);
+    setTreeSelectedPath(null);
     setSelectedPath(null);
     setFileContent(null);
     setFileLoading(false);
@@ -2116,6 +2885,10 @@ export function FilesPane({
     setCompactTreeHidden(false);
     setMarkdownPreview(false);
     setHighlightLines(null);
+    setBlameEnabledByPath({});
+    setBlameCacheByPath({});
+    setBlameLoadingPath(null);
+    blameSeqRef.current += 1;
 
     if (tab.cwd) {
       void refreshTree();
@@ -2359,9 +3132,8 @@ export function FilesPane({
   );
 
   const handleSelectEntry = useCallback(
-    (entry: WorkspaceFileEntry, mayOpenInNewTab = false) => {
+    (entry: WorkspaceFileEntry) => {
       if (entry.isDir) {
-        clickPreviewRef.current = null;
         if (isSearching) {
           setSearchQuery("");
           const dirsToOpen = [...ancestorDirPaths(entry.path), entry.path];
@@ -2383,56 +3155,10 @@ export function FilesPane({
         return;
       }
 
-      const currentRequest =
-        useApp
-          .getState()
-          .rightPanels[tab.id]?.tabs.find((t) => t.kind === "files" && t.id === workbenchTabId)
-          ?.fileRevealRequest ?? null;
-      clickPreviewRef.current = mayOpenInNewTab
-        ? {
-            path: entry.path,
-            previous: currentRequest,
-            provisionalSeq: null,
-            content: fileContent,
-            highlight: highlightLines,
-            markdown: markdownPreview,
-          }
-        : null;
-
-      void useApp.getState().openFileInWorkbench(entry.path, {
-        tabId: tab.id,
-        rightTabId: workbenchTabId,
-        knownRelative: true,
-        fromTree: true,
-      });
-
-      const snapshot = clickPreviewRef.current;
-      const provisional =
-        useApp
-          .getState()
-          .rightPanels[tab.id]?.tabs.find((t) => t.kind === "files" && t.id === workbenchTabId)
-          ?.fileRevealRequest;
-      if (
-        snapshot?.path === entry.path &&
-        provisional?.fromTree &&
-        provisional.path === entry.path &&
-        provisional.seq !== currentRequest?.seq
-      ) {
-        snapshot.provisionalSeq = provisional.seq;
-      }
+      // Single-click only highlights the tree row; double-click opens a file tab.
+      setTreeSelectedPath(entry.path);
     },
-    [
-      dirEntries,
-      fileContent,
-      handleToggleDir,
-      highlightLines,
-      isSearching,
-      loadDirectory,
-      markdownPreview,
-      tab.cwd,
-      tab.id,
-      workbenchTabId,
-    ],
+    [dirEntries, handleToggleDir, isSearching, loadDirectory, tab.cwd],
   );
 
   const revealFileInTree = useCallback(
@@ -2465,6 +3191,7 @@ export function FilesPane({
       }
 
       setSearchQuery("");
+      if (!virtual) setTreeSelectedPath(normalized);
       const ancestors = virtual ? [] : ancestorDirPaths(normalized);
       const nextExpanded: Record<string, boolean> = { ...expandedDirsRef.current };
       for (const dir of ancestors) {
@@ -2516,31 +3243,164 @@ export function FilesPane({
   );
 
   useLayoutEffect(() => {
-    if (!fileRevealRequest || !tab.cwd) return;
+    if (!fileRevealRequest) {
+      if (selectedPathRef.current !== null) {
+        lastHandledRevealSeqRef.current = 0;
+        fileSeqRef.current += 1;
+        fileLoadingRef.current = false;
+        fileStampRef.current = null;
+        selectedPathRef.current = null;
+        setSelectedPath(null);
+        setFileContent(null);
+        setFileLoading(false);
+        setFileError(null);
+        setHighlightLines(null);
+        setPendingHistoryRestore(null);
+        setMarkdownPreview(false);
+      }
+      return;
+    }
+    if (!tab.cwd) return;
     if (fileRevealRequest.seq === lastHandledRevealSeqRef.current) return;
     lastHandledRevealSeqRef.current = fileRevealRequest.seq;
     const preloaded = takeFile(fileRevealRequest);
+    const historyRestore = fileRevealRequest.fromHistory
+      ? {
+          path: fileRevealRequest.path,
+          ...(fileRevealRequest.restoreScrollTop !== undefined
+            ? { scrollTop: fileRevealRequest.restoreScrollTop }
+            : {}),
+          ...(fileRevealRequest.restoreSelectionStartLine !== undefined
+            ? { selectionStartLine: fileRevealRequest.restoreSelectionStartLine }
+            : {}),
+          ...(fileRevealRequest.restoreSelectionEndLine !== undefined
+            ? { selectionEndLine: fileRevealRequest.restoreSelectionEndLine }
+            : {}),
+          ...(fileRevealRequest.restoreSelectionText !== undefined
+            ? { selectionText: fileRevealRequest.restoreSelectionText }
+            : {}),
+          seq: fileRevealRequest.seq,
+        }
+      : null;
+
     if (fileRevealRequest.fromTree) {
       const path = fileRevealRequest.path;
       selectedPathRef.current = path;
       setSelectedPath(path);
-      setHighlightLines(null);
-      void loadFile(path);
+      if (!path.startsWith("jdk:/") && !isExternalFilePath(path)) {
+        setTreeSelectedPath(path);
+      }
+      if (fileRevealRequest.line !== undefined && fileRevealRequest.line > 0) {
+        const seq = ++lineHighlightSeqRef.current;
+        const end =
+          fileRevealRequest.endLine !== undefined && fileRevealRequest.endLine >= fileRevealRequest.line
+            ? fileRevealRequest.endLine
+            : fileRevealRequest.line;
+        setHighlightLines({ start: fileRevealRequest.line, end, seq });
+      } else {
+        setHighlightLines(null);
+      }
+      setPendingHistoryRestore(historyRestore);
+      void loadFile(path, { preserveExisting: fileContentRef.current?.path === path });
     } else {
-      clickPreviewRef.current = null;
       void revealFileInTree(fileRevealRequest.path, {
         line: fileRevealRequest.line,
         endLine: fileRevealRequest.endLine,
         openFile: true,
         ...(preloaded ? { preloaded } : {}),
       });
+      setPendingHistoryRestore(historyRestore);
     }
   }, [fileRevealRequest, tab.cwd, revealFileInTree, loadFile]);
 
+  const loadBlame = useCallback(
+    async (relPath: string, opts?: { silentError?: boolean }) => {
+      const targetCwd = activeCwdRef.current;
+      if (!targetCwd || !bridge.gitFileBlame) return;
+      const seq = ++blameSeqRef.current;
+      setBlameLoadingPath(relPath);
+      try {
+        const ranges = await bridge.gitFileBlame(targetCwd, relPath);
+        if (blameSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        const current = fileContentRef.current;
+        const stamp = current?.path === relPath ? (current.stamp ?? null) : null;
+        const contentKey =
+          current?.path === relPath && current.content !== null
+            ? `${current.size}:${current.content.length}`
+            : "";
+        setBlameCacheByPath((prev) => ({
+          ...prev,
+          [relPath]: { stamp, contentKey, ranges },
+        }));
+      } catch (err) {
+        if (blameSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        setBlameEnabledByPath((prev) => ({ ...prev, [relPath]: false }));
+        if (!opts?.silentError) {
+          showToast(formatError(err), "warn");
+        }
+      } finally {
+        if (blameSeqRef.current === seq && activeCwdRef.current === targetCwd) {
+          setBlameLoadingPath((prev) => (prev === relPath ? null : prev));
+        }
+      }
+    },
+    [showToast],
+  );
+
+  const canBlame = Boolean(
+    bridge.gitFileBlame &&
+      tab.cwd &&
+      selectedPath &&
+      fileContent &&
+      fileContent.path === selectedPath &&
+      !fileContent.isBinary &&
+      !fileContent.isImage &&
+      !fileContent.truncated &&
+      fileContent.content !== null &&
+      fileContent.content.length > 0 &&
+      !isExternalFilePath(selectedPath) &&
+      !selectedPath.startsWith("jdk:/") &&
+      !(isMarkdownFile(fileContent) && markdownPreview),
+  );
+
+  const activeBlameOpen = Boolean(selectedPath && canBlame && blameEnabledByPath[selectedPath]);
+  const activeBlameEntry = selectedPath ? blameCacheByPath[selectedPath] : undefined;
+  const activeContentKey =
+    fileContent && fileContent.content !== null
+      ? `${fileContent.size}:${fileContent.content.length}`
+      : "";
+
+  useEffect(() => {
+    if (!activeBlameOpen || !selectedPath || !fileContent || fileContent.path !== selectedPath) return;
+    const cached = blameCacheByPath[selectedPath];
+    const currentStamp = fileContent.stamp ?? null;
+    if (cached && cached.stamp === currentStamp && cached.contentKey === activeContentKey) return;
+    void loadBlame(selectedPath, { silentError: Boolean(cached) });
+  }, [activeBlameOpen, activeContentKey, blameCacheByPath, fileContent, loadBlame, selectedPath]);
+
+  const handleToggleBlame = useCallback(() => {
+    if (!selectedPath || !canBlame) return;
+    const next = !blameEnabledByPath[selectedPath];
+    setBlameEnabledByPath((prev) => ({ ...prev, [selectedPath]: next }));
+    if (next) {
+      const cached = blameCacheByPath[selectedPath];
+      const currentStamp = fileContent?.path === selectedPath ? (fileContent.stamp ?? null) : null;
+      if (!cached || cached.stamp !== currentStamp || cached.contentKey !== activeContentKey) {
+        void loadBlame(selectedPath);
+      }
+    }
+  }, [activeContentKey, blameCacheByPath, blameEnabledByPath, canBlame, fileContent, loadBlame, selectedPath]);
+
+  const handleRefreshBlame = useCallback(() => {
+    if (!selectedPath || !canBlame) return;
+    void loadBlame(selectedPath);
+  }, [canBlame, loadBlame, selectedPath]);
+
   const handleLocateSelected = useCallback(() => {
-    if (!selectedPath) return;
-    void revealFileInTree(selectedPath, { openFile: false });
-  }, [selectedPath, revealFileInTree]);
+    const target = selectedPath ?? treeSelectedPath;
+    if (!target) return;
+    void revealFileInTree(target, { openFile: false });
+  }, [selectedPath, treeSelectedPath, revealFileInTree]);
 
   const handleSelectLine = useCallback((line: number) => {
     const seq = ++lineHighlightSeqRef.current;
@@ -2557,10 +3417,13 @@ export function FilesPane({
   const handleRefresh = useCallback(() => {
     clearJavaLookups();
     void refreshTree({ includeSelectedFile: true });
+    if (selectedPath && blameEnabledByPath[selectedPath] && canBlame) {
+      void loadBlame(selectedPath);
+    }
     if (trimmedSearch && tab.cwd) {
       void runSearch(trimmedSearch, showHiddenRef.current);
     }
-  }, [refreshTree, runSearch, tab.cwd, trimmedSearch]);
+  }, [blameEnabledByPath, canBlame, loadBlame, refreshTree, runSearch, selectedPath, tab.cwd, trimmedSearch]);
 
   const handleCopyPath = useCallback(async () => {
     const rawPath = fileContent?.path ?? selectedPath;
@@ -2591,55 +3454,15 @@ export function FilesPane({
   const handleOpenEntryInTab = useCallback(
     (entry: WorkspaceFileEntry) => {
       if (entry.isDir) return;
-      const saved = clickPreviewRef.current;
-      clickPreviewRef.current = null;
-      const current = useApp
-        .getState()
-        .rightPanels[tab.id]?.tabs.find((t) => t.kind === "files" && t.id === workbenchTabId)
-        ?.fileRevealRequest;
-      const shouldRestoreSource =
-        saved?.path === entry.path && current?.fromTree && current.seq === saved.provisionalSeq
-          ? saved
-          : null;
-
-      if (shouldRestoreSource) {
-        const previousPath = shouldRestoreSource.previous?.path ?? null;
-        lastHandledRevealSeqRef.current = shouldRestoreSource.previous?.seq ?? 0;
-        fileSeqRef.current += 1;
-        fileLoadingRef.current = false;
-        selectedPathRef.current = previousPath;
-        setSelectedPath(previousPath);
-        setHighlightLines(shouldRestoreSource.highlight);
-        setFileError(null);
-        setFileLoading(false);
-        const restoredContent =
-          shouldRestoreSource.content?.path === previousPath ? shouldRestoreSource.content : null;
-        fileStampRef.current = restoredContent
-          ? { path: restoredContent.path, stamp: restoredContent.stamp ?? null }
-          : null;
-        setFileContent(restoredContent);
-        setMarkdownPreview(shouldRestoreSource.markdown);
-        if (previousPath && shouldRestoreSource.content?.path !== previousPath) {
-          void loadFile(previousPath, { preserveExisting: true });
-        }
-      }
-
+      setTreeSelectedPath(entry.path);
       void useApp.getState().openFileInWorkbench(entry.path, {
         tabId: tab.id,
         rightTabId: workbenchTabId,
         knownRelative: true,
-        newTab: true,
-        ...(shouldRestoreSource && current
-          ? {
-              restoreSourceFile: {
-                request: shouldRestoreSource.previous,
-                expectedSeq: current.seq,
-              },
-            }
-          : {}),
+        fromTree: true,
       });
     },
-    [loadFile, tab.id, workbenchTabId],
+    [tab.id, workbenchTabId],
   );
 
   const handleRevealInFinder = useCallback(
@@ -2682,6 +3505,44 @@ export function FilesPane({
     [expandedDirs],
   );
 
+  const openFileTabs = useMemo(
+    () =>
+      fileTabs && fileTabs.length > 0
+        ? fileTabs
+        : fileRevealRequest
+          ? [{ path: fileRevealRequest.path }]
+          : [],
+    [fileRevealRequest, fileTabs],
+  );
+
+  const fileStripTabs = useMemo<StripTab[]>(() => {
+    if (openFileTabs.length === 0) return [];
+    const labels = buildFileTabLabels(openFileTabs.map((f) => f.path));
+    return openFileTabs.map((file) => {
+      const info = labels.get(file.path) ?? { label: file.path };
+      const fullPath = stripExternalFilePrefix(file.path);
+      return {
+        id: file.path,
+        label: info.label,
+        secondaryLabel: info.secondaryLabel,
+        title: fullPath,
+        icon: (
+          <FileEntryIcon
+            entry={{
+              name: info.label,
+              path: file.path,
+              isDir: false,
+              size: null,
+              isHidden: info.label.startsWith("."),
+            }}
+          />
+        ),
+        onSelect: () => useApp.getState().selectFileTab(tab.id, file.path),
+        onClose: () => useApp.getState().closeFileTab(tab.id, file.path),
+      };
+    });
+  }, [openFileTabs, tab.id]);
+
   const showCompactTree = !compactTreeHidden || selectedPath === null;
 
   const treePanel = (
@@ -2700,7 +3561,8 @@ export function FilesPane({
       treeError={treeError}
       nodes={nodes}
       expandedCount={expandedCount}
-      selectedPath={selectedPath}
+      selectedPath={treeSelectedPath}
+      activeFilePath={selectedPath}
       refreshing={refreshing}
       onToggleSort={() => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"))}
       onToggleHidden={() => setShowHidden((prev) => !prev)}
@@ -2756,6 +3618,11 @@ export function FilesPane({
       treeVisible={showCompactTree}
       cwd={tab.cwd}
       tabId={tab.id}
+      rightTabId={workbenchTabId}
+      pendingHistoryRestore={pendingHistoryRestore}
+      onHistoryRestoreApplied={(seq) => {
+        setPendingHistoryRestore((prev) => (prev?.seq === seq ? null : prev));
+      }}
       active={active}
       onToggleTree={!isWide ? () => setCompactTreeHidden((prev) => !prev) : undefined}
       onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
@@ -2766,17 +3633,36 @@ export function FilesPane({
       onSelectLine={handleSelectLine}
       onJumpToLine={handleJumpToLine}
       onRetry={selectedPath ? () => void loadFile(selectedPath) : undefined}
+      blameOpen={activeBlameOpen}
+      blameLoading={Boolean(selectedPath && blameLoadingPath === selectedPath)}
+      blameRanges={activeBlameEntry?.ranges ?? null}
+      canBlame={canBlame}
+      onToggleBlame={handleToggleBlame}
+      onRefreshBlame={handleRefreshBlame}
     />
   );
 
   return (
-    <div ref={rootRef} className={`flex h-full min-h-0 min-w-0 flex-1 bg-canvas ${isWide ? "" : "flex-col"}`}>
+    <div ref={rootRef} data-find-scope="files" className={`flex h-full min-h-0 min-w-0 flex-1 bg-canvas ${isWide ? "" : "flex-col"}`}>
       <div className={isWide ? "contents" : showCompactTree
         ? "flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line"
         : "hidden"}>
         {treePanel}
       </div>
-      {viewerPanel}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+        {fileStripTabs.length > 0 && (
+          <div className="flex h-10 shrink-0 items-center border-b border-line bg-canvas px-2">
+            <TabStrip
+              label={msg("文件标签")}
+              tabs={fileStripTabs}
+              activeId={selectedPath ?? fileRevealRequest?.path ?? undefined}
+              onMove={(id, over) => useApp.getState().moveFileTab(tab.id, id, over)}
+              files
+            />
+          </div>
+        )}
+        {viewerPanel}
+      </div>
     </div>
   );
 }

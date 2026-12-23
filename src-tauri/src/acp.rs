@@ -57,12 +57,14 @@ pub struct AcpSessionInfo {
 }
 
 #[derive(Debug, Clone)]
-struct RpcError {
-    code: Option<i64>,
-    message: String,
+pub struct RpcError {
+    pub code: Option<i64>,
+    pub message: String,
 }
 
 impl RpcError {
+    pub const CANCELLED_CODE: i64 = -32800;
+
     fn from_value(error: &Value) -> Self {
         let message = error.get("data").and_then(Value::as_str).filter(|s| !s.is_empty())
             .or_else(|| error.get("message").and_then(Value::as_str))
@@ -73,7 +75,23 @@ impl RpcError {
     fn io(error: impl std::fmt::Display) -> Self {
         Self { code: None, message: error.to_string() }
     }
+
+    pub fn cancelled() -> Self {
+        Self { code: Some(Self::CANCELLED_CODE), message: "已取消生成提交信息".to_string() }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.code == Some(Self::CANCELLED_CODE)
+    }
 }
+
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for RpcError {}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadyState {
@@ -256,12 +274,18 @@ impl Shared {
 pub struct AcpManager {
     tabs: Mutex<HashMap<String, Arc<Shared>>>,
     stopping: Mutex<HashMap<String, (u32, Arc<AtomicBool>)>>,
+    commit_jobs: codex::commit::CommitRegistry,
     sink: EventSink,
 }
 
 impl AcpManager {
     pub fn new(sink: EventSink) -> Self {
-        Self { tabs: Mutex::new(HashMap::new()), stopping: Mutex::new(HashMap::new()), sink }
+        Self {
+            tabs: Mutex::new(HashMap::new()),
+            stopping: Mutex::new(HashMap::new()),
+            commit_jobs: codex::commit::CommitRegistry::default(),
+            sink,
+        }
     }
 
     pub(crate) fn preview_antigravity(&self, root: PathBuf, tab_id: String, session_id: String) {
@@ -376,6 +400,46 @@ impl AcpManager {
         self.live(tab_id)
             .ok()
             .filter(|shared| shared.session_id().is_ok())
+    }
+
+    fn live_codex(&self, tab_id: &str) -> Option<Arc<Shared>> {
+        let shared = self.tabs.lock().unwrap().get(tab_id).cloned()?;
+        (shared.codex.is_some()
+            && shared.router.is_none()
+            && shared.alive.load(Ordering::SeqCst)
+            && !shared.stopped.load(Ordering::SeqCst)
+            && *shared.ready.borrow() == ReadyState::Ready
+            && shared.session_id().is_ok())
+        .then_some(shared)
+    }
+
+    pub async fn generate_codex_commit_message(
+        &self,
+        request_id: String,
+        tab_id: Option<String>,
+        cwd: String,
+        prompt: String,
+        model: Option<String>,
+    ) -> Result<String, RpcError> {
+        self.generate_codex_commit_message_with_launch(request_id, tab_id, cwd, prompt, model, None)
+            .await
+    }
+
+    pub async fn generate_codex_commit_message_with_launch(
+        &self,
+        request_id: String,
+        tab_id: Option<String>,
+        cwd: String,
+        prompt: String,
+        model: Option<String>,
+        launch: Option<&AcpLaunch>,
+    ) -> Result<String, RpcError> {
+        let live = tab_id.as_deref().and_then(|id| self.live_codex(id));
+        codex::commit::generate(&self.commit_jobs, request_id, live, launch, cwd, prompt, model).await
+    }
+
+    pub async fn cancel_codex_commit_message(&self, request_id: &str) {
+        self.commit_jobs.cancel(request_id).await;
     }
 
     pub(crate) fn tab_harness(&self, tab_id: &str) -> Option<String> {
@@ -758,6 +822,7 @@ impl AcpManager {
         if let Some(shared) = self.tabs.lock().unwrap().remove(tab_id) {
             if let Some(router) = &shared.router { router.close(); }
             if let Some(bridge) = &shared.subagent { bridge.close(); }
+            if let Some(state) = &shared.codex { state.commit.close_all(); }
             shared.stopped.store(true, Ordering::SeqCst);
             let was_alive = shared.alive.swap(false, Ordering::SeqCst);
             shared.ready.send_replace(ReadyState::Failed);
@@ -790,11 +855,13 @@ impl AcpManager {
     }
 
     pub fn stop_all(&self) {
+        self.commit_jobs.cancel_all();
         let tabs: Vec<_> = self.tabs.lock().unwrap().drain().map(|(_, v)| v).collect();
         let mut pids = Vec::new();
         for tab in tabs {
             if let Some(router) = &tab.router { router.close(); }
             if let Some(bridge) = &tab.subagent { bridge.close(); }
+            if let Some(state) = &tab.codex { state.commit.close_all(); }
             tab.stopped.store(true, Ordering::SeqCst);
             let was_alive = tab.alive.swap(false, Ordering::SeqCst);
             tab.ready.send_replace(ReadyState::Failed);
@@ -1484,6 +1551,7 @@ async fn read_stdout(mut child: Child, stdout: ChildStdout, shared: Arc<Shared>)
 fn close_shared(shared: &Shared) {
     if let Some(router) = &shared.router { router.close(); }
     if let Some(bridge) = &shared.subagent { bridge.close(); }
+    if let Some(state) = &shared.codex { state.commit.close_all(); }
     shared.alive.store(false, Ordering::SeqCst);
     shared.ready.send_replace(ReadyState::Failed);
     shared.pending.lock().unwrap().clear();

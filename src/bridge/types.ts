@@ -451,6 +451,62 @@ export interface SearchWorkspaceSymbolOpts {
   ownerType?: string;
 }
 
+export interface WorkspaceSearchMatch {
+  /** 1-based line number. */
+  line: number;
+  /** 1-based UTF-16 code unit column on the original line. */
+  column: number;
+  /** Match length in UTF-16 code units. */
+  length: number;
+  /** Line preview text (truncated around the match to 300 chars when needed). */
+  lineText: string;
+  /** 0-based inclusive UTF-16 code unit offset into `lineText` for `lineText.slice(matchStart, matchEnd)`. */
+  matchStart: number;
+  /** 0-based exclusive UTF-16 code unit offset into `lineText` for `lineText.slice(matchStart, matchEnd)`. */
+  matchEnd: number;
+}
+
+export interface WorkspaceSearchFileGroup {
+  /** Workspace-relative POSIX file path. */
+  path: string;
+  /** Repository-relative POSIX file path (equals `path` when `repoRelPath === "."`). */
+  repoPath: string;
+  matchCount: number;
+  matches: WorkspaceSearchMatch[];
+}
+
+export interface WorkspaceSearchRepoGroup {
+  /** Repository path relative to workspace root (`"."` for root repo or loose workspace files). */
+  repoRelPath: string;
+  repoName: string;
+  matchCount: number;
+  files: WorkspaceSearchFileGroup[];
+}
+
+export interface WorkspaceContentSearchResult {
+  query: string;
+  groups: WorkspaceSearchRepoGroup[];
+  totalMatches: number;
+  totalFiles: number;
+  truncated: boolean;
+}
+
+export interface SearchWorkspaceContentParams {
+  cwd: string;
+  query: string;
+  caseSensitive?: boolean;
+  regex?: boolean;
+  maxResults?: number;
+}
+
+export interface CodexGenerateCommitMessageParams {
+  requestId: string;
+  tabId?: string;
+  cwd: string;
+  prompt: string;
+  model?: string | null;
+}
+
 export interface WorkspaceFileContent {
   path: string;        // relative to cwd
   name: string;
@@ -459,10 +515,12 @@ export interface WorkspaceFileContent {
   isImage: boolean;
   truncated: boolean;
   content: string | null;     // UTF-8 text when !isBinary (max 512 KB, UTF-8 char-boundary safe)
-  mediaType: string | null;   // MIME for png/jpeg/gif/webp/svg
-  imageData: string | null;   // base64 for raster images <= 5 MB
+  mediaType: string | null;   // MIME for raster images and svg
+  imageData: string | null;   // base64 for inline raster images <= 5 MB
   language: string | null;    // hint e.g. "typescript", "tsx", "rust", "json", "markdown", etc.
   stamp?: string | null;      // lightweight metadata stamp (mtime + size + inode) for change detection
+  mediaUrl?: string | null;   // helm-media:// streaming URL for raster images
+  absPath?: string | null;    // canonical absolute path for media open/reveal actions
 }
 
 export type ProviderRoute = "residential" | "direct";
@@ -686,6 +744,15 @@ export interface GitDiffHunk {
 export interface GitCommitContext {
   recentCommits: string[];
   conventions: [string, string][];
+}
+
+export interface GitBlameRange {
+  startLine: number;
+  lineCount: number;
+  author: string;
+  authorTime: number;
+  hash: string;
+  summary: string;
 }
 
 export interface GitFileDiff {
@@ -945,7 +1012,7 @@ export interface RouterCall {
 }
 export interface HistoryTarget {
   sessionId: string;
-  harness: "claude" | "codex";
+  harness: "claude" | "codex" | "antigravity";
   nativeId: string;
   path?: string;
 }
@@ -965,7 +1032,8 @@ export interface Bridge {
   routerWorkspaceSetup(args: {parent: string; name?: string; existing: boolean; protectedPaths: string[]}): Promise<string>;
   routerWorkspaceValidate(path: string, protectedPaths: string[]): Promise<string>;
   routerMemory(args: RouterMemoryArgs): Promise<{files: string[]; text: string; sensitive?: boolean}>;
-  routerSearchHistory(query: string, sessions: HistoryTarget[], recent?: boolean): Promise<RouterHistory>;
+  routerSearchHistory(query: string, sessions: HistoryTarget[], recent?: boolean, fullText?: boolean, requestId?: string): Promise<RouterHistory>;
+  cancelSessionHistorySearch(requestId: string): Promise<void>;
   onRouterCall(handler: (event: RouterCall) => void): Promise<() => void>;
   routerReply(tabId: string, requestId: string, result: unknown, isError: boolean): Promise<void>;
   openTerminal(cwd: string, cols: number, rows: number): Promise<TerminalSession>;
@@ -983,6 +1051,8 @@ export interface Bridge {
   codexHistory(query: { ids?: string[]; cursor?: string; search?: string; recent: boolean }): Promise<{ data: CodexThread[]; nextCursor: string | null }>;
   acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
   codexRevert(tabId: string, sessionId: string, turnId: string): Promise<void>;
+  codexGenerateCommitMessage?(params: CodexGenerateCommitMessageParams): Promise<string>;
+  codexCancelCommitMessage?(requestId: string): Promise<void>;
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   listSlashCommands(harness: string, cwd: string): Promise<CommandInfo[]>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
@@ -1041,8 +1111,10 @@ export interface Bridge {
   readImageFile(path: string): Promise<ProjectFileImage>;
   registerMediaFile?(path: string): Promise<RegisteredMedia>;
   openMediaFile?(path: string): Promise<void>;
+  copyImageToClipboard?(input: { path?: string; data?: string; mediaType?: string }): Promise<void>;
   listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean, exactType?: boolean): Promise<WorkspaceFileEntry[]>;
+  searchWorkspaceContent?(params: SearchWorkspaceContentParams): Promise<WorkspaceContentSearchResult>;
   searchWorkspaceSymbol?(
     cwd: string,
     symbol: string,
@@ -1074,6 +1146,7 @@ export interface Bridge {
   gitWorkspaceSnapshot(cwd: string, maxDepth?: number): Promise<WorkspaceGitSnapshot>;
   gitCommitContext(cwd: string, repoRelPath: string): Promise<GitCommitContext>;
   gitFileDiff(cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext?: boolean): Promise<GitFileDiff>;
+  gitFileBlame?(cwd: string, relPath: string): Promise<GitBlameRange[]>;
   gitDiffContextLines(
     cwd: string,
     repoRelPath: string,

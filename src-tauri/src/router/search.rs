@@ -1,9 +1,77 @@
 use std::path::Path;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::history;
+
+static SEARCH_JOBS: OnceLock<Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>> = OnceLock::new();
+
+fn search_jobs() -> &'static Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>> {
+    SEARCH_JOBS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn valid_request_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 128 && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+pub(crate) struct SearchJob {
+    id: String,
+    cancelled: tokio::sync::watch::Receiver<bool>,
+}
+
+impl SearchJob {
+    pub fn begin(id: String) -> Result<Self, &'static str> {
+        if !valid_request_id(&id) { return Err("Invalid search request ID"); }
+        let mut jobs = search_jobs().lock().unwrap();
+        let sender = jobs.entry(id.clone()).or_insert_with(|| tokio::sync::watch::channel(false).0);
+        Ok(Self { id, cancelled: sender.subscribe() })
+    }
+
+    pub async fn cancelled(&mut self) {
+        while !*self.cancelled.borrow_and_update() {
+            if self.cancelled.changed().await.is_err() { break; }
+        }
+    }
+
+    pub fn cancel_token(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.cancelled.clone()
+    }
+
+    pub async fn run<T>(&mut self, work: impl std::future::Future<Output = T>) -> Option<T> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled() => None,
+            result = work => Some(result),
+        }
+    }
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) { search_jobs().lock().unwrap().remove(&self.id); }
+}
+
+pub(crate) fn cancel_search(id: String) -> Result<(), &'static str> {
+    if !valid_request_id(&id) { return Err("Invalid search request ID"); }
+    let mut jobs = search_jobs().lock().unwrap();
+    // A cancellation may arrive before its invocation is polled. Retain a
+    // bounded tombstone so that request can never start a stale reader.
+    if jobs.len() >= 128 { jobs.retain(|_, sender| !*sender.borrow()); }
+    let sender = jobs.entry(id.clone()).or_insert_with(|| tokio::sync::watch::channel(false).0);
+    sender.send_replace(true);
+    let sender = sender.clone();
+    drop(jobs);
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        let mut jobs = search_jobs().lock().unwrap();
+        if jobs.get(&id).is_some_and(|current| current.same_channel(&sender)) {
+            jobs.remove(&id);
+        }
+    });
+    Ok(())
+}
 
 pub(crate) const MAX_SESSIONS: usize = 300;
 pub(crate) const MAX_RECENT_SESSIONS: usize = 8;
@@ -38,11 +106,17 @@ pub(crate) struct Match {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ResultSet {
     matches: Vec<Match>,
+    #[serde(skip)]
+    limit: Option<usize>,
     pub covered: Vec<String>,
     pub unavailable: Vec<String>,
 }
 
 impl ResultSet {
+    pub fn full_text() -> Self {
+        Self { limit: Some(MAX_SESSIONS * MAX_SESSION_MATCHES), ..Self::default() }
+    }
+
     pub fn collect(&mut self, id: String, covered: bool, mut matches: Vec<Match>) {
         if covered {
             self.covered.push(id);
@@ -50,14 +124,14 @@ impl ResultSet {
             self.unavailable.push(id);
         }
         self.matches.append(&mut matches);
-        self.matches.truncate(MAX_MATCHES);
+        self.matches.truncate(self.limit.unwrap_or(MAX_MATCHES));
     }
 
     pub fn merge(&mut self, mut other: Self) {
         self.covered.append(&mut other.covered);
         self.unavailable.append(&mut other.unavailable);
         self.matches.append(&mut other.matches);
-        self.matches.truncate(MAX_MATCHES);
+        self.matches.truncate(self.limit.unwrap_or(MAX_MATCHES));
     }
 }
 
@@ -288,23 +362,45 @@ fn looks_sensitive(line: &str) -> bool {
 }
 
 pub(crate) fn claude(root: &Path, query: &str, targets: Vec<Target>) -> ResultSet {
-    claude_matches(root, targets, |id| Matcher::new(query, id))
+    claude_matches(root, targets, false, None, |id| Matcher::new(query, id))
+}
+
+pub(crate) fn claude_full_text(
+    root: &Path,
+    query: &str,
+    targets: Vec<Target>,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+) -> ResultSet {
+    claude_matches(root, targets, true, cancelled, |id| Matcher::new(query, id))
 }
 
 pub(crate) fn recent_claude(root: &Path, targets: Vec<Target>) -> ResultSet {
-    claude_matches(root, targets, |id| Matcher::recent(id, RecentOrder::OldestFirst))
+    claude_matches(root, targets, false, None, |id| Matcher::recent(id, RecentOrder::OldestFirst))
 }
 
-fn claude_matches(root: &Path, targets: Vec<Target>, matcher: impl Fn(&str) -> Matcher) -> ResultSet {
-    let mut results = ResultSet::default();
+fn claude_matches(
+    root: &Path,
+    targets: Vec<Target>,
+    full_text: bool,
+    cancelled: Option<&tokio::sync::watch::Receiver<bool>>,
+    matcher: impl Fn(&str) -> Matcher,
+) -> ResultSet {
+    let mut results = if full_text { ResultSet::full_text() } else { ResultSet::default() };
     for target in targets {
+        if cancelled.is_some_and(|flag| *flag.borrow()) {
+            break;
+        }
         let mut matcher = matcher(&target.session_id);
         let covered = history::search_claude_history(
             root,
             target.path.as_deref().map(Path::new),
             target.native_id.as_deref(),
             &mut matcher,
+            cancelled,
         );
+        if cancelled.is_some_and(|flag| *flag.borrow()) {
+            break;
+        }
         results.collect(target.session_id, covered, matcher.finish());
     }
     results
@@ -362,6 +458,73 @@ pub(crate) fn codex_turn(matcher: &mut Matcher, turn: &Value, index: Option<usiz
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn cancellation_before_registration_is_seen_and_completed_jobs_are_removed() {
+        let id = history::new_uuid_v4();
+        cancel_search(id.clone()).unwrap();
+        let mut job = SearchJob::begin(id.clone()).unwrap();
+        assert_eq!(job.run(async { true }).await, None);
+        drop(job);
+        assert!(!search_jobs().lock().unwrap().contains_key(&id));
+        assert!(SearchJob::begin("invalid/id".into()).is_err());
+    }
+
+    #[test]
+    fn full_text_preserves_more_than_router_result_limit() {
+        let collect = |result: &mut ResultSet| {
+            for index in 0..40 {
+                let id = index.to_string();
+                let mut matcher = Matcher::new("needle", &id);
+                matcher.add("user", "context needle", None, None, Some(index));
+                result.collect(id, true, matcher.finish());
+            }
+        };
+        let mut router = ResultSet::default();
+        let mut full_text = ResultSet::full_text();
+        collect(&mut router);
+        collect(&mut full_text);
+        assert_eq!(router.matches.len(), MAX_MATCHES);
+        assert_eq!(full_text.matches.len(), 40);
+        let serialized = serde_json::to_value(full_text).unwrap();
+        assert!(serialized.get("limit").is_none());
+    }
+
+    #[test]
+    fn claude_full_text_preserves_over_router_limit_and_stops_when_cancelled() {
+        let root = std::env::temp_dir().join(history::new_uuid_v4());
+        let project = root.join("example");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut targets = Vec::new();
+        for index in 0..30 {
+            let native_id = format!("session-{index}");
+            let path = project.join(format!("{native_id}.jsonl"));
+            let line = json!({"type":"user","message":{"content":format!("needle in session {index}")}}).to_string();
+            std::fs::write(&path, format!("{line}\n")).unwrap();
+            targets.push(Target {
+                session_id: index.to_string(),
+                harness: "claude".into(),
+                native_id: Some(native_id),
+                path: Some(path.to_string_lossy().into_owned()),
+            });
+        }
+        let result = claude_full_text(&root, "needle", targets, None);
+        assert_eq!(result.matches.len(), 30);
+        assert_eq!(result.covered.len(), 30);
+
+        let (tx, rx) = tokio::sync::watch::channel(true);
+        let cancelled_targets = vec![Target {
+            session_id: "0".into(),
+            harness: "claude".into(),
+            native_id: Some("session-0".into()),
+            path: Some(project.join("session-0.jsonl").to_string_lossy().into_owned()),
+        }];
+        let aborted = claude_full_text(&root, "needle", cancelled_targets, Some(&rx));
+        drop(tx);
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(aborted.matches.is_empty());
+        assert!(aborted.covered.is_empty());
+    }
 
     #[test]
     fn recent_claude_preserves_latest_intent_beyond_the_tail() {

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import type { GitBranchInfo, GitPushPreview, RepoSummary } from "../bridge/types";
+import type { GitBranchInfo, GitPushPreview, RepoSummary, WorkspaceGitSnapshot } from "../bridge/types";
 import { bridge } from "../bridge";
 import {
   defaultPushSelection,
@@ -7,6 +7,14 @@ import {
   formatGitError,
   orderedPushTargets,
 } from "../git/branch-actions";
+import {
+  buildRepoFileMap,
+  diffPreCommitSnapshot,
+  filterFreshCommitPaths,
+  findMixedStagedFiles,
+  type PreCommitDriftResult,
+  type PreCommitReviewedSnapshot,
+} from "../git/commit-consistency";
 import { useApp } from "../app-store";
 import { msg, useUiLanguage } from "../locale";
 import {
@@ -32,15 +40,30 @@ export interface GitPushDialogProps {
   cwd: string;
   repo: RepoSummary;
   /** When set, the checked files are committed first, then the new tip is pushed. */
-  commit?: { paths: string[]; message: string };
+  commit?: {
+    paths: string[];
+    message: string;
+    reviewedSnapshot?: PreCommitReviewedSnapshot;
+    mixedCount?: number;
+  };
   onClose: () => void;
+  /** Called immediately when the pre-commit freshness check refreshes the workspace snapshot. */
+  onSnapshotRefreshed?: (snapshot: WorkspaceGitSnapshot) => void;
   /** Called right after the local commit succeeds (draft/selection cleanup). */
   onCommitted?: () => void;
   /** Called after any successful mutation so the pane can refresh. */
   onDone: () => void;
 }
 
-export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone }: GitPushDialogProps) {
+export function GitPushDialog({
+  cwd,
+  repo,
+  commit,
+  onClose,
+  onSnapshotRefreshed,
+  onCommitted,
+  onDone,
+}: GitPushDialogProps) {
   const uiLanguage = useUiLanguage();
   const { showToast } = useApp.getState();
   const [info, setInfo] = useState<GitBranchInfo | null>(null);
@@ -52,6 +75,12 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
   const [previewKey, setPreviewKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [driftState, setDriftState] = useState<{
+    freshRepo: RepoSummary | null;
+    drift: PreCommitDriftResult;
+    overridePaths: string[];
+    mixedCount: number;
+  } | null>(null);
   const [remotePicker, setRemotePicker] = useState<HTMLButtonElement | null>(null);
   const [targetPicker, setTargetPicker] = useState<HTMLButtonElement | null>(null);
 
@@ -193,26 +222,67 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
     matchedPreview !== null &&
     (matchedPreview.head !== null || Boolean(commit));
 
-  const confirm = async () => {
+  const confirm = async (forceLatest = false) => {
     if (!canPush || !remote || !target || !matchedPreview) return;
     setBusy(true);
     setError(null);
     let expectedHead = matchedPreview.head;
     if (commit) {
+      let commitRepo = repo;
+      let commitPaths = commit.paths;
+      if (forceLatest) {
+        if (
+          !driftState?.freshRepo ||
+          driftState.drift.branchChanged ||
+          driftState.overridePaths.length === 0
+        ) {
+          setBusy(false);
+          return;
+        }
+        commitRepo = driftState.freshRepo;
+        commitPaths = driftState.overridePaths;
+      } else if (commit.reviewedSnapshot) {
+        try {
+          const freshSnapshot = await bridge.gitWorkspaceSnapshot(cwd);
+          const freshRepo = freshSnapshot.repos.find((item) => item.relPath === repo.relPath) ?? null;
+          const drift = diffPreCommitSnapshot(commit.reviewedSnapshot, freshRepo);
+          if (drift.hasDrift) {
+            onSnapshotRefreshed?.(freshSnapshot);
+            const overridePaths = filterFreshCommitPaths(commit.paths, freshRepo);
+            const overrideSet = new Set(overridePaths);
+            const mixedCount = freshRepo
+              ? findMixedStagedFiles(
+                  [...buildRepoFileMap(freshRepo).values()].filter((file) =>
+                    overrideSet.has(file.path),
+                  ),
+                ).length
+              : 0;
+            setDriftState({ freshRepo, drift, overridePaths, mixedCount });
+            setBusy(false);
+            return;
+          }
+        } catch (err) {
+          setError(formatGitError(err));
+          setBusy(false);
+          return;
+        }
+      }
+
       try {
         const res = await bridge.gitCommit(
           cwd,
-          repo.relPath,
+          commitRepo.relPath,
           commit.message,
           false,
-          commit.paths,
-          repo.detached ? undefined : repo.branch,
+          commitPaths,
+          commitRepo.detached ? undefined : commitRepo.branch,
         );
         if (!res.ok) {
           setError(res.message || msg("提交失败"));
           setBusy(false);
           return;
         }
+        setDriftState(null);
         onCommitted?.();
         if (!res.commitHash) {
           // The commit landed but no hash came back: never retry the commit or
@@ -268,8 +338,8 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       }
     }
   };
-  // Safe Enter on the modal panel itself: only for non-risky pushes.
-  const handleConfirm = canPush && !risky ? () => void confirm() : undefined;
+  // Safe Enter on the modal panel itself: only for non-risky pushes without unresolved drift.
+  const handleConfirm = canPush && !risky && !driftState ? () => void confirm() : undefined;
 
   const ctaLabel = commit
     ? msg("提交并推送")
@@ -290,19 +360,48 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
       onClose={onClose}
       onConfirm={handleConfirm}
       footer={
-        <>
-          <button type="button" className="git-btn git-btn-ghost" disabled={busy} onClick={onClose}>
-            {msg("取消")}
-          </button>
-          <button
-            type="button"
-            className="git-btn git-btn-primary"
-            disabled={!canPush}
-            onClick={() => void confirm()}
-          >
-            {busy ? msg("处理中…") : ctaLabel}
-          </button>
-        </>
+        driftState ? (
+          <>
+            <button
+              type="button"
+              className="git-btn git-btn-ghost"
+              disabled={busy}
+              onClick={() => {
+                onDone();
+                onClose();
+              }}
+            >
+              {msg("刷新并取消")}
+            </button>
+            <button
+              type="button"
+              className="git-btn git-btn-primary"
+              disabled={
+                !canPush ||
+                !driftState.freshRepo ||
+                driftState.drift.branchChanged ||
+                driftState.overridePaths.length === 0
+              }
+              onClick={() => void confirm(true)}
+            >
+              {busy ? msg("处理中…") : msg("仍按最新内容提交并推送")}
+            </button>
+          </>
+        ) : (
+          <>
+            <button type="button" className="git-btn git-btn-ghost" disabled={busy} onClick={onClose}>
+              {msg("取消")}
+            </button>
+            <button
+              type="button"
+              className="git-btn git-btn-primary"
+              disabled={!canPush}
+              onClick={() => void confirm()}
+            >
+              {busy ? msg("处理中…") : ctaLabel}
+            </button>
+          </>
+        )
       }
     >
       {infoError ? (
@@ -438,6 +537,62 @@ export function GitPushDialog({ cwd, repo, commit, onClose, onCommitted, onDone 
             {msg("推送后将上游设为 {remote}/{target}", { remote, target })}
           </span>
         </label>
+      )}
+
+      {commit && !driftState && (commit.mixedCount ?? 0) > 0 && (
+        <div className="git-note git-note-info">
+          <IconAlertTriangle size={13} className="mt-px shrink-0" />
+          <span className="min-w-0">
+            {msg("{count} 个文件同时含已暂存与未暂存修改，提交将包含整个文件改动", {
+              count: commit.mixedCount ?? 0,
+            })}
+          </span>
+        </div>
+      )}
+
+      {driftState && (
+        <div className="git-note git-note-warn">
+          <IconAlertTriangle size={13} className="mt-px shrink-0" />
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="font-medium">{msg("提交前检测到文件变化")}</div>
+            <div>{msg("以下勾选文件在你查看后发生了变化，请确认是否仍按最新内容提交。")}</div>
+            {driftState.drift.repoMissing && (
+              <div>{msg("目标仓库在当前工作区中已不可用，请刷新后重试。")}</div>
+            )}
+            {driftState.drift.branchChanged && driftState.drift.freshBranch && (
+              <div>
+                {msg("当前分支已从 {from} 变为 {to}。", {
+                  from: driftState.drift.previousBranch,
+                  to: driftState.drift.freshBranch,
+                })}
+              </div>
+            )}
+            {driftState.drift.items.length > 0 && (
+              <ul className="space-y-0.5 font-mono text-ui-xs">
+                {driftState.drift.items.slice(0, 8).map((item) => (
+                  <li key={`${item.kind}-${item.path}`} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate">{item.path}</span>
+                    <span className="shrink-0 opacity-80">
+                      {item.kind === "modified" ? msg("已更新") : msg("已消失或已提交")}
+                    </span>
+                  </li>
+                ))}
+                {driftState.drift.items.length > 8 && (
+                  <li className="opacity-80">
+                    {msg("… 另 {count} 个文件", { count: driftState.drift.items.length - 8 })}
+                  </li>
+                )}
+              </ul>
+            )}
+            {driftState.mixedCount > 0 && (
+              <div>
+                {msg("{count} 个文件同时含已暂存与未暂存修改，提交将包含整个文件改动", {
+                  count: driftState.mixedCount,
+                })}
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {error && <div className="git-note git-note-error">{error}</div>}

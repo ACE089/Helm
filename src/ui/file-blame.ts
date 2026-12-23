@@ -1,0 +1,141 @@
+import type { GitBlameRange } from "../bridge/types";
+import { stripExternalFilePrefix } from "./file-path-resolver";
+
+export interface BlameLineEntry {
+  range: GitBlameRange;
+  committed: boolean;
+  dateLabel: string;
+  authorLabel: string;
+  /** -1 = uncommitted, 0 = oldest committed, 1..5 = progressively newer commits */
+  heatLevel: number;
+}
+
+export function formatBlameDate(epochSec: number): string {
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return "";
+  const d = new Date(epochSec * 1000);
+  return `${d.getFullYear()}/${d.getMonth() + 1}/${d.getDate()}`;
+}
+
+export function formatBlameDateTime(epochSec: number): string {
+  if (!Number.isFinite(epochSec) || epochSec <= 0) return "";
+  const d = new Date(epochSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Expand compact Git blame ranges into a 0-based per-line array with recency heat levels. */
+export function buildBlameLineMap(
+  ranges: readonly GitBlameRange[],
+  lineCount: number,
+): (BlameLineEntry | null)[] {
+  const result: (BlameLineEntry | null)[] = new Array(Math.max(0, lineCount)).fill(null);
+  if (lineCount <= 0 || ranges.length === 0) return result;
+
+  let minTime = Infinity;
+  let maxTime = -Infinity;
+  for (const range of ranges) {
+    if (range.hash && range.authorTime > 0) {
+      if (range.authorTime < minTime) minTime = range.authorTime;
+      if (range.authorTime > maxTime) maxTime = range.authorTime;
+    }
+  }
+  const span = maxTime > minTime ? maxTime - minTime : 0;
+
+  for (const range of ranges) {
+    const committed = Boolean(range.hash);
+    let heatLevel = -1;
+    if (committed) {
+      if (!Number.isFinite(minTime) || range.authorTime <= 0) {
+        heatLevel = 2;
+      } else if (span === 0) {
+        heatLevel = 3;
+      } else {
+        const ratio = Math.max(0, Math.min(1, (range.authorTime - minTime) / span));
+        heatLevel = Math.min(5, Math.floor(ratio * 5.999));
+      }
+    }
+
+    const entry: BlameLineEntry = {
+      range,
+      committed,
+      dateLabel: committed ? formatBlameDate(range.authorTime) : "",
+      authorLabel: committed ? range.author : "",
+      heatLevel,
+    };
+
+    const startIdx = Math.max(0, range.startLine - 1);
+    const endIdx = Math.min(lineCount, startIdx + Math.max(0, range.lineCount));
+    for (let i = startIdx; i < endIdx; i += 1) {
+      result[i] = entry;
+    }
+  }
+
+  return result;
+}
+
+const HEAT_PERCENTAGES = [0, 7, 14, 21, 28, 35] as const;
+
+export function blameCellBackground(heatLevel: number, highlighted: boolean): string | undefined {
+  if (highlighted) {
+    return heatLevel < 0
+      ? "color-mix(in srgb, var(--muted) 16%, var(--canvas))"
+      : "color-mix(in srgb, var(--blue) 42%, var(--canvas))";
+  }
+  if (heatLevel < 0) {
+    return "color-mix(in srgb, var(--muted) 8%, var(--canvas))";
+  }
+  const pct = HEAT_PERCENTAGES[Math.max(0, Math.min(HEAT_PERCENTAGES.length - 1, heatLevel))];
+  return pct === 0 ? undefined : `color-mix(in srgb, var(--blue) ${pct}%, var(--canvas))`;
+}
+
+/**
+ * Compute concise display labels for open file tabs, adding the shortest distinguishing
+ * parent folder hint when multiple tabs share the same filename.
+ */
+export function buildFileTabLabels(
+  paths: readonly string[],
+): Map<string, { label: string; secondaryLabel?: string }> {
+  const result = new Map<string, { label: string; secondaryLabel?: string }>();
+  const byName = new Map<string, { path: string; parts: string[] }[]>();
+
+  for (const path of paths) {
+    const clean = stripExternalFilePrefix(path).replaceAll("\\", "/");
+    const parts = clean.split("/").filter(Boolean);
+    const name = parts[parts.length - 1] ?? clean;
+    const key = name.toLowerCase();
+    const list = byName.get(key) ?? [];
+    list.push({ path, parts });
+    byName.set(key, list);
+  }
+
+  for (const group of byName.values()) {
+    if (group.length === 1) {
+      const { path, parts } = group[0];
+      result.set(path, { label: parts[parts.length - 1] ?? path });
+      continue;
+    }
+    for (const item of group) {
+      const label = item.parts[item.parts.length - 1] ?? item.path;
+      const dirs = item.parts.slice(0, -1);
+      if (dirs.length === 0) {
+        result.set(item.path, { label });
+        continue;
+      }
+      // Grow suffix segments until unique among the colliding group.
+      let depth = 1;
+      while (depth < dirs.length) {
+        const candidate = dirs.slice(-depth).join("/");
+        const collides = group.some(
+          (other) =>
+            other.path !== item.path &&
+            other.parts.slice(0, -1).slice(-depth).join("/") === candidate,
+        );
+        if (!collides) break;
+        depth += 1;
+      }
+      result.set(item.path, { label, secondaryLabel: dirs.slice(-depth).join("/") });
+    }
+  }
+
+  return result;
+}

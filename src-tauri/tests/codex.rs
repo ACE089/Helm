@@ -844,3 +844,424 @@ async fn real_codex_one_turn() {
     std::fs::remove_dir(temp).ok();
     assert!(!codex::usage(&cli).await.unwrap().groups.is_empty());
 }
+
+struct CommitMockFixture {
+    dir: PathBuf,
+    script: PathBuf,
+    log: PathBuf,
+    pid_file: PathBuf,
+    ready_file: PathBuf,
+}
+
+impl CommitMockFixture {
+    fn new(name: &str) -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("helm-codex-commit-{name}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("mock-codex-commit.mjs");
+        let log = dir.join("events.jsonl");
+        let pid_file = dir.join("standalone.pid");
+        let ready_file = dir.join("turn.ready");
+        let source = r#"#!/usr/bin/env node
+import { createInterface } from "node:readline";
+import { appendFileSync, writeFileSync } from "node:fs";
+import assert from "node:assert/strict";
+
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+const logFile = process.env.MOCK_LOG_FILE;
+const record = entry => { if (logFile) appendFileSync(logFile, JSON.stringify(entry) + "\n"); };
+const mode = process.env.MOCK_COMMIT_MODE || "ok";
+const writePid = process.env.MOCK_PID_FILE;
+if (writePid) writeFileSync(writePid, String(process.pid));
+const readyFile = process.env.MOCK_TURN_READY_FILE;
+
+let mainThreadId = "main-thread";
+let mainTurnId = null;
+let commitCounter = 0;
+const commitThreads = new Set();
+const commitTurns = new Map();
+let ready = false;
+const notify = (method, params) => send({ method, params });
+
+for await (const line of createInterface({ input: process.stdin })) {
+  const { id, method, params: p, result } = JSON.parse(line);
+  const reply = res => send({ id, result: res });
+  if (method) record({ method, threadId: p?.threadId ?? p?.thread?.id ?? null, model: p?.model ?? null });
+
+  if (method === "initialize") {
+    reply({});
+  } else if (method === "initialized") {
+    ready = true;
+  } else if (method === "config/read") {
+    assert(ready);
+    record({ event: "config_read_cwd", cwd: p.cwd });
+    reply({ config: { mcp_servers: { unrelated: { enabled: true } }, plugins: { extra: { enabled: true } } } });
+  } else if (method === "model/list") {
+    reply({ data: [
+      { model: "demo", displayName: "Demo", isDefault: true, inputModalities: ["text"],
+        defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }] },
+      { model: "alt", displayName: "Alt", isDefault: false, inputModalities: ["text"],
+        defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
+    ]});
+  } else if (method === "skills/list") {
+    send({ id, error: { code: -32601, message: "Method not found" } });
+  } else if (method === "thread/start") {
+    if (p.threadSource === "commit_message") {
+      assert.equal(p.ephemeral, true);
+      assert.equal(p.approvalPolicy, "never");
+      assert.equal(p.permissions, ":read-only");
+      assert.equal(p.allowProviderModelFallback, false);
+      assert.equal(p.config.web_search, "disabled");
+      assert.equal(p.config.mcp_servers.unrelated.enabled, false);
+      assert.equal(p.config.plugins.extra.enabled, false);
+      assert.equal(p.config.features.shell_tool, false);
+      assert.equal(p.config.features.apps, false);
+      assert.equal(p.config.features.plugins, false);
+      assert.equal(p.config.features.hooks, false);
+      assert.equal(p.config.features.memories, false);
+      assert.equal(p.config.features.multi_agent, false);
+      assert.equal(p.config.features.browser_use, false);
+      assert.equal(p.config.features.skip_host_skill_discovery, true);
+      record({ event: "commit_thread_start", cwd: p.cwd, model: p.model });
+
+      commitCounter += 1;
+      let tid = mode === "same_as_parent" ? mainThreadId : `commit-thread-${commitCounter}`;
+      commitThreads.add(tid);
+      let resp = {
+        thread: { id: tid, ephemeral: true },
+        model: p.model ?? "demo",
+        approvalPolicy: "never",
+        sandbox: { type: "readOnly", networkAccess: false },
+      };
+      if (mode === "insecure_ephemeral") resp.thread.ephemeral = false;
+      if (mode === "insecure_approval") resp.approvalPolicy = "on-request";
+      if (mode === "insecure_sandbox") resp.sandbox.type = "workspace-write";
+      if (mode === "insecure_network") resp.sandbox.networkAccess = true;
+      reply(resp);
+    } else {
+      mainThreadId = "main-thread";
+      reply({ thread: { id: mainThreadId, historyMode: "paginated", name: "Existing" }, model: "demo", reasoningEffort: "medium" });
+    }
+  } else if (method === "turn/start") {
+    if (commitThreads.has(p.threadId)) {
+      record({ event: "commit_turn_start", threadId: p.threadId, model: p.model, effort: p.effort, text: p.input[0].text });
+      const turnId = `commit-turn-${p.threadId}`;
+      commitTurns.set(p.threadId, turnId);
+      reply({ turn: { id: turnId } });
+
+      if (mode === "hang") {
+        if (readyFile) writeFileSync(readyFile, p.threadId);
+        continue;
+      }
+
+      if (mode === "delta_only") {
+        send({ method: "item/tool/call", id: 901, params: { threadId: p.threadId, turnId, tool: "shell", arguments: {} } });
+        notify("item/agentMessage/delta", { threadId: p.threadId, turnId, itemId: "d1", delta: "fix(git): handle detached HEAD\n\n" });
+        notify("item/agentMessage/delta", { threadId: p.threadId, turnId, itemId: "d1", delta: "Keep standalone commit generation isolated." });
+        notify("turn/completed", { threadId: p.threadId, turnId, turn: { id: turnId, status: "completed" } });
+        continue;
+      }
+
+      // Live reuse scenario: emit reasoning, forbidden server requests, subagent noise, then delta + completed.
+      notify("thread/started", { thread: { id: "sub-noise", parentThreadId: p.threadId, status: { type: "active" } } });
+      send({ method: "item/commandExecution/requestApproval", id: 801, params: { threadId: p.threadId, turnId, itemId: "c1", command: "id" } });
+      send({ method: "item/tool/requestUserInput", id: 802, params: { threadId: p.threadId, turnId, itemId: "q1", questions: [{ id: "k", question: "q?" }] } });
+      notify("item/completed", { threadId: p.threadId, turnId, item: { type: "reasoning", id: "r1", text: "secret thinking" } });
+      notify("item/agentMessage/delta", { threadId: p.threadId, turnId, itemId: "m1", delta: "partial draft" });
+      notify("item/completed", { threadId: p.threadId, turnId, item: { type: "agentMessage", id: "m1", text: "feat(codex): add commit message generation\n\nReuse live Codex sessions via ephemeral read-only threads." } });
+      notify("turn/completed", { threadId: p.threadId, turnId, turn: { id: turnId, status: "completed" } });
+    } else {
+      mainTurnId = p.input[0].text;
+      reply({ turn: { id: mainTurnId } });
+      notify("item/agentMessage/delta", { threadId: mainThreadId, turnId: mainTurnId, itemId: "main-msg", delta: "main-ok" });
+      if (mainTurnId !== "hold-main") {
+        notify("turn/completed", { threadId: mainThreadId, turnId: mainTurnId, turn: { id: mainTurnId, status: "completed" } });
+      }
+    }
+  } else if (method === "turn/interrupt") {
+    record({ event: "turn_interrupt", threadId: p.threadId, turnId: p.turnId });
+    reply({});
+    if (commitThreads.has(p.threadId)) {
+      notify("turn/completed", { threadId: p.threadId, turnId: p.turnId, turn: { id: p.turnId, status: "interrupted" } });
+    } else {
+      notify("turn/completed", { threadId: p.threadId, turnId: p.turnId, turn: { id: p.turnId, status: "interrupted" } });
+    }
+  } else if (method === "thread/unsubscribe") {
+    record({ event: "thread_unsubscribe", threadId: p.threadId });
+    reply({});
+  } else if (!method) {
+    record({ event: "client_reply", id, result });
+  } else {
+    send({ id, error: { code: -32601, message: "Method not found: " + method } });
+  }
+}
+"#;
+        std::fs::write(&script, source).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        Self { dir, script, log, pid_file, ready_file }
+    }
+
+    fn launch(&self, mode: &str, record_pid: bool) -> AcpLaunch {
+        let mut cli = launch(self.script.clone());
+        cli.env.insert("MOCK_COMMIT_MODE".into(), mode.into());
+        cli.env.insert("MOCK_LOG_FILE".into(), self.log.to_string_lossy().into_owned());
+        cli.env.insert("MOCK_TURN_READY_FILE".into(), self.ready_file.to_string_lossy().into_owned());
+        if record_pid {
+            cli.env.insert("MOCK_PID_FILE".into(), self.pid_file.to_string_lossy().into_owned());
+        }
+        cli
+    }
+
+    fn entries(&self) -> Vec<serde_json::Value> {
+        let Ok(content) = std::fs::read_to_string(&self.log) else {
+            return Vec::new();
+        };
+        content
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+}
+
+impl Drop for CommitMockFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn wait_for_file(path: &std::path::Path) -> String {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if !content.trim().is_empty() {
+                return content;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {}", path.display());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn process_exists(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+async fn wait_for_pid_exit(pid: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if !process_exists(pid) {
+            return;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "standalone process {pid} did not exit");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn commit_message_reuses_live_codex_without_polluting_main_chat() {
+    let fixture = CommitMockFixture::new("live");
+    let (manager, mut rx) = client();
+    let cli = fixture.launch("ok", false);
+    manager
+        .start(AcpStartArgs { cwd: fixture.dir.clone(), ..args() }, &cli)
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { .. }));
+
+    // Start an active main turn so we verify commit generation runs concurrently without cross-talk.
+    manager.prompt("main", "hold-main", &[]).await.unwrap();
+    assert!(matches!(
+        event(&mut rx).await,
+        SessionEvent::AcpUpdate { update }
+            if update["sessionUpdate"] == "agent_message_chunk" && update["content"]["text"] == "main-ok"
+    ));
+
+    let msg = manager
+        .generate_codex_commit_message(
+            "req-live-1".into(),
+            Some("main".into()),
+            fixture.dir.to_string_lossy().into_owned(),
+            "Write a conventional commit message".into(),
+            Some("demo".into()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        msg,
+        "feat(codex): add commit message generation\n\nReuse live Codex sessions via ephemeral read-only threads."
+    );
+
+    // Cancel the held main turn and confirm NO commit-thread events, permissions, questions, or subagents leaked.
+    manager.cancel("main").await.unwrap();
+    for e in through_turn_end(&mut rx).await {
+        match e {
+            SessionEvent::AcpUpdate { update } => {
+                assert_eq!(update["sessionUpdate"], "codex_turn", "unexpected update: {update}");
+                assert_eq!(update["turnId"], "hold-main");
+            }
+            SessionEvent::AcpTurnEnd { stop_reason, .. } => assert_eq!(stop_reason, "cancelled"),
+            other => panic!("unexpected event leaked to main chat: {other:?}"),
+        }
+    }
+
+    let entries = fixture.entries();
+    assert!(entries.iter().any(|e| e["event"] == "commit_turn_start" && e["effort"] == "low" && e["model"] == "demo"));
+    assert!(entries.iter().any(|e| e["event"] == "thread_unsubscribe" && e["threadId"] == "commit-thread-1"));
+    assert!(entries.iter().any(|e| e["event"] == "client_reply" && e["id"] == 801 && e["result"]["decision"] == "decline"));
+    assert!(entries.iter().any(|e| e["event"] == "client_reply" && e["id"] == 802 && e["result"]["answers"] == serde_json::json!({})));
+    manager.stop_all();
+}
+
+#[tokio::test]
+async fn commit_message_spawns_and_cleans_up_standalone_process_with_model_fallback() {
+    let fixture = CommitMockFixture::new("standalone");
+    let (manager, _rx) = client();
+    let cli = fixture.launch("delta_only", true);
+
+    let msg = manager
+        .generate_codex_commit_message_with_launch(
+            "req-standalone-1".into(),
+            Some("no-live-tab".into()),
+            fixture.dir.to_string_lossy().into_owned(),
+            "Summarize diff".into(),
+            Some("unavailable-model".into()),
+            Some(&cli),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        msg,
+        "fix(git): handle detached HEAD\n\nKeep standalone commit generation isolated."
+    );
+
+    let pid: u32 = wait_for_file(&fixture.pid_file).await.trim().parse().unwrap();
+    wait_for_pid_exit(pid).await;
+
+    let entries = fixture.entries();
+    assert!(entries.iter().any(|e| e["event"] == "commit_thread_start" && e["model"] == "demo"));
+    assert!(entries.iter().any(|e| e["event"] == "thread_unsubscribe" && e["threadId"] == "commit-thread-1"));
+    assert!(entries.iter().any(|e| e["event"] == "client_reply" && e["id"] == 901 && e["result"]["success"] == false));
+}
+
+#[tokio::test]
+async fn commit_message_cancel_cleans_up_live_and_standalone_jobs() {
+    // 1. Live cancel
+    let live_fixture = CommitMockFixture::new("cancel-live");
+    let (manager, mut rx) = client();
+    let live_cli = live_fixture.launch("hang", false);
+    manager
+        .start(AcpStartArgs { cwd: live_fixture.dir.clone(), ..args() }, &live_cli)
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { .. }));
+
+    let mgr_arc = Arc::new(manager);
+    let task_mgr = mgr_arc.clone();
+    let cwd = live_fixture.dir.to_string_lossy().into_owned();
+    let live_task = tokio::spawn(async move {
+        task_mgr
+            .generate_codex_commit_message("req-cancel-live".into(), Some("main".into()), cwd, "Hang".into(), Some("alt".into()))
+            .await
+    });
+    let thread_id = wait_for_file(&live_fixture.ready_file).await;
+    mgr_arc.cancel_codex_commit_message("req-cancel-live").await;
+    let err = live_task.await.unwrap().unwrap_err();
+    assert!(err.is_cancelled(), "expected cancelled error, got {err:?}");
+
+    let live_entries = live_fixture.entries();
+    assert!(live_entries.iter().any(|e| e["event"] == "turn_interrupt" && e["threadId"] == thread_id));
+    assert!(live_entries.iter().any(|e| e["event"] == "thread_unsubscribe" && e["threadId"] == thread_id));
+    // Main tab remains alive and usable.
+    mgr_arc.prompt("main", "still-alive", &[]).await.unwrap();
+    let events = through_turn_end(&mut rx).await;
+    assert!(events.iter().any(|e| matches!(e, SessionEvent::AcpUpdate { update } if update["content"]["text"] == "main-ok")));
+    mgr_arc.stop_all();
+
+    // 2. Standalone cancel
+    let solo_fixture = CommitMockFixture::new("cancel-standalone");
+    let (solo_mgr, _rx) = client();
+    let solo_mgr = Arc::new(solo_mgr);
+    let solo_cli = solo_fixture.launch("hang", true);
+    let solo_task_mgr = solo_mgr.clone();
+    let solo_cwd = solo_fixture.dir.to_string_lossy().into_owned();
+    let solo_task = tokio::spawn(async move {
+        solo_task_mgr
+            .generate_codex_commit_message_with_launch("req-cancel-solo".into(), None, solo_cwd, "Hang".into(), None, Some(&solo_cli))
+            .await
+    });
+    let solo_thread_id = wait_for_file(&solo_fixture.ready_file).await;
+    let solo_pid: u32 = wait_for_file(&solo_fixture.pid_file).await.trim().parse().unwrap();
+    solo_mgr.cancel_codex_commit_message("req-cancel-solo").await;
+    let solo_err = solo_task.await.unwrap().unwrap_err();
+    assert!(solo_err.is_cancelled(), "expected cancelled error, got {solo_err:?}");
+    wait_for_pid_exit(solo_pid).await;
+
+    let solo_entries = solo_fixture.entries();
+    assert!(solo_entries.iter().any(|e| e["event"] == "turn_interrupt" && e["threadId"] == solo_thread_id));
+    assert!(solo_entries.iter().any(|e| e["event"] == "thread_unsubscribe" && e["threadId"] == solo_thread_id));
+}
+
+#[tokio::test]
+async fn commit_message_rejects_insecure_thread_start_without_sending_prompt() {
+    for mode in ["insecure_ephemeral", "insecure_approval", "insecure_sandbox", "insecure_network"] {
+        let fixture = CommitMockFixture::new(mode);
+        let (manager, _rx) = client();
+        let cli = fixture.launch(mode, true);
+        let err = manager
+            .generate_codex_commit_message_with_launch(
+                format!("req-{mode}"),
+                None,
+                fixture.dir.to_string_lossy().into_owned(),
+                "Never send this prompt".into(),
+                None,
+                Some(&cli),
+            )
+            .await
+            .unwrap_err();
+        assert!(!err.is_cancelled(), "{mode} should fail with security error");
+
+        let pid: u32 = wait_for_file(&fixture.pid_file).await.trim().parse().unwrap();
+        wait_for_pid_exit(pid).await;
+
+        let entries = fixture.entries();
+        assert!(!entries.iter().any(|e| e["event"] == "commit_turn_start"), "{mode} must not send turn/start");
+        assert!(entries.iter().any(|e| e["event"] == "thread_unsubscribe" && e["threadId"] == "commit-thread-1"), "{mode} must unsubscribe");
+    }
+
+    // Live case where server returns the main thread ID must reject without sending prompt or unsubscribing main.
+    let fixture = CommitMockFixture::new("same-as-parent");
+    let (manager, mut rx) = client();
+    let cli = fixture.launch("same_as_parent", false);
+    manager
+        .start(AcpStartArgs { cwd: fixture.dir.clone(), ..args() }, &cli)
+        .await
+        .unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { .. }));
+    let err = manager
+        .generate_codex_commit_message(
+            "req-same-parent".into(),
+            Some("main".into()),
+            fixture.dir.to_string_lossy().into_owned(),
+            "Never send".into(),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert!(!err.is_cancelled());
+    let entries = fixture.entries();
+    assert!(!entries.iter().any(|e| e["event"] == "commit_turn_start"));
+    assert!(!entries.iter().any(|e| e["event"] == "thread_unsubscribe"));
+    manager.stop_all();
+}

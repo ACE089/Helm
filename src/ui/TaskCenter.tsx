@@ -21,7 +21,7 @@ import { FileTypeBadge } from "./FileTypeBadge";
 import { useImeGuard } from "./ime";
 import { extractClipboardImageFiles, readUserImagesFromFiles } from "./image-files";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
-import { UserImageLightbox } from "./MessageList";
+import { UserImageLightbox } from "./MediaPreview";
 import { PermissionDock } from "./PermissionDock";
 import { SettingSelect } from "./SettingSelect";
 import { ReviewPane } from "./ReviewPane";

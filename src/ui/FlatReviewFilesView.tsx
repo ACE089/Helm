@@ -1,5 +1,9 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useApp } from "../app-store";
+
+const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+const isModClick = (event: { metaKey?: boolean; ctrlKey?: boolean }): boolean =>
+  IS_MAC ? Boolean(event.metaKey) : Boolean(event.ctrlKey);
 import { useFileDiff } from "./use-file-diff";
 import type {
   GitDiffContextSource,
@@ -607,7 +611,7 @@ export function FlatReviewFilesView({
   refreshing: boolean;
   snapshotError: string | null;
   onRefresh: () => void;
-  onJumpToFile: (workspaceRelPath: string, line?: number) => void;
+  onJumpToFile: (workspaceRelPath: string, line?: number, newTab?: boolean) => void;
   revealKey: string | null;
   revealSeq: number;
   onSwitchToSession: () => void;
@@ -1076,7 +1080,7 @@ export function FlatReviewFilesView({
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          onJumpToFile(wsPath);
+                          onJumpToFile(wsPath, undefined, isModClick(event));
                         }}
                         title={msg("跳转到源文件")}
                         aria-label={msg("跳转到 {name}", { name: entry.fileName })}

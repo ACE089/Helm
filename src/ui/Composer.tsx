@@ -18,6 +18,7 @@ import {
   type UiMode,
 } from "../bridge";
 import { msg, useUiLanguage } from "../locale";
+import { WriteOverlapHint } from "./WriteOverlapHint";
 import { rejectsImages, acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import {
   ACP_TURBO_MODE,
@@ -85,6 +86,8 @@ import {
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
   segmentsToPlainText,
+  stripBtwPrefixFromSegments,
+  textToSegments,
   type AttachmentItem,
   type AttachmentKind,
   type DraftSegment,
@@ -1902,7 +1905,8 @@ export function Composer({
     [attachWorkspaceRelPath, handlePickFiles, insertMentionAtCaret, insertSlashCommandFromMenu, restoreEditorFocusAndCaret],
   );
 
-  const isBtwDraft = /^\/btw(?:\s|$)/.test(tab.draft.trim());
+  const isBtwDraft =
+    stripBtwPrefixFromSegments(tab.segments.length > 0 ? tab.segments : textToSegments(tab.draft)) !== null;
   const imagesUnsupported = rejectsImages(tab) && tab.images.length > 0;
   const hasAnyContent =
     tab.draft.trim().length > 0 || tab.attachments.length > 0 || tab.images.length > 0;
@@ -2979,6 +2983,7 @@ export function Composer({
       )}
 
       {/* Queued follow-up messages */}
+      <WriteOverlapHint tabId={tab.id} cwd={tab.chat.cwd || tab.cwd} />
       <QueuedPromptsDock
         tabId={tab.id}
         running={running}

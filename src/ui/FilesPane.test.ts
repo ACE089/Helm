@@ -2,7 +2,7 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../bridge/mock";
-import type { Bridge, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import type { Bridge, GitBlameRange, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
 
 const mockBridge = createMockBridge("default");
 
@@ -46,8 +46,14 @@ import {
   splitBreadcrumbs,
   splitCodeLines,
 } from "./FilesPane";
-import { useApp } from "../app-store";
+import { MAIN_CHAT_TAB, registerFileViewerSnapshot, useApp } from "../app-store";
 import { RightWorkbenchPane } from "./RightWorkbenchPane";
+import {
+  blameCellBackground,
+  buildBlameLineMap,
+  buildFileTabLabels,
+  formatBlameDate,
+} from "./file-blame";
 
 function makeEntry(
   name: string,
@@ -320,7 +326,69 @@ describe("FileViewerPanel rendering", () => {
 
   it("renders empty placeholder when no file is selected", () => {
     const html = renderToStaticMarkup(createElement(FileViewerPanel, baseViewerProps));
-    expect(html).toContain("选择左侧文件查看内容");
+    expect(html).toContain("双击左侧文件打开标签页");
+  });
+
+  it("renders IDEA-style Git blame gutter aligned with line numbers in normal and wrap modes", () => {
+    const content: WorkspaceFileContent = {
+      path: "src/ui/demo.ts",
+      name: "demo.ts",
+      size: 64,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "const a = 1;\nconst b = 2;\nconst c = 3;\n",
+      mediaType: null,
+      imageData: null,
+      language: "typescript",
+    };
+    const ranges: GitBlameRange[] = [
+      {
+        startLine: 1,
+        lineCount: 1,
+        author: "alex",
+        authorTime: Math.floor(new Date(2022, 8, 9, 12, 0).getTime() / 1000),
+        hash: "1111111111111111111111111111111111111111",
+        summary: "initial commit",
+      },
+      {
+        startLine: 2,
+        lineCount: 1,
+        author: "chen",
+        authorTime: Math.floor(new Date(2026, 9, 26, 12, 0).getTime() / 1000),
+        hash: "2222222222222222222222222222222222222222",
+        summary: "update line 2",
+      },
+      {
+        startLine: 3,
+        lineCount: 1,
+        author: "",
+        authorTime: 0,
+        hash: "",
+        summary: "",
+      },
+    ];
+
+    for (const wrapLines of [false, true]) {
+      const html = renderToStaticMarkup(
+        createElement(FileViewerPanel, {
+          ...baseViewerProps,
+          selectedPath: content.path,
+          fileContent: content,
+          wrapLines,
+          blameOpen: true,
+          blameRanges: ranges,
+          canBlame: true,
+        }),
+      );
+      expect(html).toContain("2022/9/9");
+      expect(html).toContain("alex");
+      expect(html).toContain("2026/10/26");
+      expect(html).toContain("chen");
+      expect(html).toContain("未提交");
+      expect(html).toContain('data-blame-line="1"');
+      expect(html).toContain('data-blame-line="3"');
+    }
   });
 
   it("renders line-numbered code, breadcrumbs, metadata, and truncated warning", () => {
@@ -524,15 +592,14 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(afterChoose.tabs[0].title).toBe("查看文件");
     expect(afterChoose.activeId).toBe(afterChoose.tabs[0].id);
 
-    // Open another launcher and pick "files" again -> creates a second blank files tab
+    // Open another launcher and pick "files" again -> reuses the singleton files tab
     useApp.getState().openRightLauncher(tabId);
     expect(useApp.getState().rightPanels[tabId].tabs).toHaveLength(2);
     useApp.getState().chooseLauncherEntry("files", tabId);
     const afterReopen = useApp.getState().rightPanels[tabId];
-    expect(afterReopen.tabs).toHaveLength(2);
-    expect(afterReopen.tabs.every((t) => t.kind === "files")).toBe(true);
-    expect(afterReopen.tabs[0].id).not.toBe(afterReopen.tabs[1].id);
-    expect(afterReopen.activeId).not.toBe(afterChoose.tabs[0].id);
+    expect(afterReopen.tabs).toHaveLength(1);
+    expect(afterReopen.tabs[0].kind).toBe("files");
+    expect(afterReopen.activeId).toBe(afterChoose.tabs[0].id);
 
     // Also test openFilesTab when launcher isn't open
     for (const filesTab of [...afterReopen.tabs]) {
@@ -547,7 +614,7 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
 
     // Render active files tab inside RightWorkbenchPane
     const filesHtml = renderToStaticMarkup(createElement(RightWorkbenchPane, { tab }));
-    expect(filesHtml).toContain("查看文件");
+    expect(filesHtml).toContain("文件");
     expect(filesHtml).toContain("搜索文件");
     expect(filesHtml).toContain("名称");
   });
@@ -571,7 +638,7 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(activeFilesTab?.fileRevealRequest?.endLine).toBe(15);
   });
 
-  it("keeps independent file previews when double-open creates a tab and single-open replaces the current one", async () => {
+  it("manages parallel secondary file tabs (open, switch with scroll restore, reorder, close) under one files tab", async () => {
     useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
     useApp.getState().newChat("/Users/demo/workspace");
     const tabId = useApp.getState().activeTabId!;
@@ -584,123 +651,126 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
       }),
     ).toBe(true);
     let panel = useApp.getState().rightPanels[tabId];
-    const tabAId = panel.activeId;
-    expect(panel.tabs.find((t) => t.id === tabAId)).toMatchObject({
-      title: "App.tsx",
-      fileRevealRequest: expect.objectContaining({ path: "src/App.tsx" }),
-    });
+    const filesTabId = panel.activeId;
+    expect(panel.tabs).toHaveLength(1);
+    expect(panel.tabs[0].fileTabs?.map((f) => f.path)).toEqual(["src/App.tsx"]);
+
+    let liveScroll = 420;
+    const unreg = registerFileViewerSnapshot(filesTabId, () => ({
+      path: useApp.getState().rightPanels[tabId].tabs[0].fileRevealRequest?.path ?? "src/App.tsx",
+      scrollTop: liveScroll,
+    }));
 
     expect(
       await useApp.getState().openFileInWorkbench("src/index.ts", {
         tabId,
-        rightTabId: tabAId,
-        knownRelative: true,
-        newTab: true,
-      }),
-    ).toBe(true);
-    panel = useApp.getState().rightPanels[tabId];
-    const tabBId = panel.activeId;
-    expect(tabBId).not.toBe(tabAId);
-    expect(panel.tabs).toHaveLength(2);
-    expect(panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest?.path).toBe("src/App.tsx");
-    expect(panel.tabs.find((t) => t.id === tabBId)).toMatchObject({
-      title: "index.ts",
-      fileRevealRequest: expect.objectContaining({ path: "src/index.ts" }),
-    });
-
-    expect(
-      await useApp.getState().openFileInWorkbench("package.json", {
-        tabId,
-        rightTabId: tabBId,
+        rightTabId: filesTabId,
         knownRelative: true,
         fromTree: true,
       }),
     ).toBe(true);
-    panel = useApp.getState().rightPanels[tabId];
-    expect(panel.activeId).toBe(tabBId);
-    expect(panel.tabs).toHaveLength(2);
-    expect(panel.tabs.find((t) => t.id === tabAId)).toMatchObject({
-      title: "App.tsx",
-      fileRevealRequest: expect.objectContaining({ path: "src/App.tsx" }),
-    });
-    expect(panel.tabs.find((t) => t.id === tabBId)).toMatchObject({
-      title: "package.json",
-      fileRevealRequest: expect.objectContaining({ path: "package.json", fromTree: true }),
-    });
-
-    useApp.getState().selectRightTab(tabAId, tabId);
-    expect(useApp.getState().rightPanels[tabId].activeId).toBe(tabAId);
-    expect(useApp.getState().rightPanels[tabId].tabs.find((t) => t.id === tabAId)?.fileRevealRequest?.path).toBe("src/App.tsx");
-
-    useApp.getState().closeRightTab(tabBId, tabId);
+    liveScroll = 180;
     expect(
       await useApp.getState().openFileInWorkbench("package.json", {
         tabId,
-        rightTabId: tabBId,
+        rightTabId: filesTabId,
         knownRelative: true,
-        newTab: true,
+        fromTree: true,
       }),
-    ).toBe(false);
+    ).toBe(true);
+
     panel = useApp.getState().rightPanels[tabId];
     expect(panel.tabs).toHaveLength(1);
-    expect(panel.tabs[0]).toMatchObject({
-      id: tabAId,
-      title: "App.tsx",
-      fileRevealRequest: expect.objectContaining({ path: "src/App.tsx" }),
+    expect(panel.tabs[0].fileTabs?.map((f) => f.path)).toEqual([
+      "src/App.tsx",
+      "src/index.ts",
+      "package.json",
+    ]);
+
+    // Switching back to src/App.tsx restores its captured scrollTop
+    useApp.getState().selectFileTab(tabId, "src/App.tsx");
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs[0].fileRevealRequest).toMatchObject({
+      path: "src/App.tsx",
+      fromHistory: true,
+      fromTree: true,
+      restoreScrollTop: 420,
     });
+
+    // Reorder secondary file tabs
+    useApp.getState().moveFileTab(tabId, "package.json", "src/App.tsx");
+    expect(useApp.getState().rightPanels[tabId].tabs[0].fileTabs?.map((f) => f.path)).toEqual([
+      "package.json",
+      "src/App.tsx",
+      "src/index.ts",
+    ]);
+
+    // Closing the active tab switches to its neighbor; closing all clears fileRevealRequest
+    useApp.getState().closeFileTab(tabId, "src/App.tsx");
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs[0].fileTabs?.map((f) => f.path)).toEqual(["package.json", "src/index.ts"]);
+    expect(panel.tabs[0].fileRevealRequest?.path).toBe("src/index.ts");
+
+    useApp.getState().closeFileTab(tabId, "src/index.ts");
+    useApp.getState().closeFileTab(tabId, "package.json");
+    panel = useApp.getState().rightPanels[tabId];
+    expect(panel.tabs[0].fileTabs).toEqual([]);
+    expect(panel.tabs[0].fileRevealRequest).toBeNull();
+    unreg();
   });
 
-  it("restores the source tab request atomically when a provisional click becomes a new-tab open", async () => {
+  it("reorders top-level workbench tabs including the fullscreen main chat tab", () => {
     useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
     useApp.getState().newChat("/Users/demo/workspace");
     const tabId = useApp.getState().activeTabId!;
 
-    expect(
-      await useApp.getState().openFileInWorkbench("src/App.tsx", {
-        tabId,
-        knownRelative: true,
-      }),
-    ).toBe(true);
-    let panel = useApp.getState().rightPanels[tabId];
-    const tabAId = panel.activeId;
-    const originalRequest = panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest;
-    expect(originalRequest?.path).toBe("src/App.tsx");
+    useApp.getState().openFilesTab(tabId);
+    useApp.getState().chooseLauncherEntry("review", tabId);
+    useApp.getState().openWorkspaceSearch(tabId);
 
-    expect(
-      await useApp.getState().openFileInWorkbench("package.json", {
-        tabId,
-        rightTabId: tabAId,
-        knownRelative: true,
-        fromTree: true,
-      }),
-    ).toBe(true);
-    panel = useApp.getState().rightPanels[tabId];
-    const provisional = panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest;
-    expect(provisional?.path).toBe("package.json");
+    const beforeIds = useApp.getState().rightPanels[tabId].tabs.map((t) => t.id);
+    expect(beforeIds).toHaveLength(3);
 
-    expect(
-      await useApp.getState().openFileInWorkbench("package.json", {
-        tabId,
-        rightTabId: tabAId,
-        knownRelative: true,
-        newTab: true,
-        restoreSourceFile: {
-          request: originalRequest ?? null,
-          expectedSeq: provisional!.seq,
-        },
-      }),
-    ).toBe(true);
+    useApp.getState().moveRightTab(tabId, beforeIds[2], beforeIds[0], false);
+    expect(useApp.getState().rightPanels[tabId].tabs.map((t) => t.id)).toEqual([
+      beforeIds[2],
+      beforeIds[0],
+      beforeIds[1],
+    ]);
 
-    panel = useApp.getState().rightPanels[tabId];
-    expect(panel.tabs).toHaveLength(2);
-    expect(panel.tabs.find((t) => t.id === tabAId)?.fileRevealRequest).toEqual(originalRequest);
-    expect(panel.tabs.find((t) => t.id === tabAId)?.title).toBe("App.tsx");
-    const newTab = panel.tabs.find((t) => t.id === panel.activeId);
-    expect(newTab?.id).not.toBe(tabAId);
-    expect(newTab).toMatchObject({
-      title: "package.json",
-      fileRevealRequest: expect.objectContaining({ path: "package.json" }),
-    });
+    // In fullscreen mode, MAIN_CHAT_TAB can also be dragged across top-level tabs
+    useApp.getState().moveRightTab(tabId, MAIN_CHAT_TAB, beforeIds[0], true);
+    expect(useApp.getState().rightPanels[tabId].mainTabIndex).toBe(2);
+  });
+
+  it("computes blame heat-map levels and disambiguated secondary file tab labels", () => {
+    const tOld = Math.floor(new Date(2022, 8, 9, 10, 0).getTime() / 1000);
+    const tMid = Math.floor(new Date(2024, 5, 1, 10, 0).getTime() / 1000);
+    const tNew = Math.floor(new Date(2026, 9, 26, 10, 0).getTime() / 1000);
+    expect(formatBlameDate(tOld)).toBe("2022/9/9");
+    expect(formatBlameDate(0)).toBe("");
+
+    const map = buildBlameLineMap(
+      [
+        { startLine: 1, lineCount: 1, author: "a", authorTime: tOld, hash: "aaa", summary: "old" },
+        { startLine: 2, lineCount: 2, author: "b", authorTime: tMid, hash: "bbb", summary: "mid" },
+        { startLine: 4, lineCount: 1, author: "c", authorTime: tNew, hash: "ccc", summary: "new" },
+        { startLine: 5, lineCount: 1, author: "", authorTime: 0, hash: "", summary: "" },
+      ],
+      5,
+    );
+    expect(map[0]?.heatLevel).toBe(0);
+    expect(blameCellBackground(map[0]!.heatLevel, false)).toBeUndefined();
+    expect(map[1]?.heatLevel).toBeGreaterThan(0);
+    expect(map[3]?.heatLevel).toBe(5);
+    expect(blameCellBackground(map[3]!.heatLevel, false)).toContain("35%");
+    expect(map[4]?.committed).toBe(false);
+    expect(map[4]?.heatLevel).toBe(-1);
+
+    const labels = buildFileTabLabels(["src/a/index.ts", "src/b/index.ts", "src/App.tsx"]);
+    expect(labels.get("src/a/index.ts")).toEqual({ label: "index.ts", secondaryLabel: "a" });
+    expect(labels.get("src/b/index.ts")).toEqual({ label: "index.ts", secondaryLabel: "b" });
+    expect(labels.get("src/App.tsx")).toEqual({ label: "App.tsx" });
   });
 
   it("resolves and opens a file when called for an archived completion whose tab is not currently open", async () => {
@@ -749,7 +819,8 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     const panel = useApp.getState().rightPanels[tabId];
     expect(panel.open).toBe(true);
     const activeTab = panel.tabs.find((t) => t.id === panel.activeId);
-    expect(activeTab?.title).toBe("screenshot.png");
+    expect(activeTab?.kind).toBe("files");
+    expect(activeTab?.fileTabs?.map((f) => f.path)).toContain("external:/tmp/screenshot.png");
     expect(activeTab?.fileRevealRequest?.path).toBe("external:/tmp/screenshot.png");
 
     // Viewer renders an external badge and clean absolute breadcrumb without the internal prefix.
@@ -788,10 +859,86 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(viewerHtml).toContain("在 Finder 中打开");
     expect(viewerHtml).not.toContain("external:/tmp");
 
-    // Sensitive paths are blocked with a clear policy toast rather than a workspace-not-found error.
-    const blocked = await useApp.getState().openFileInWorkbench("/etc/passwd", { tabId });
+    const screenshot = "~/.gemini/antigravity-cli/brain/example/verify/preview.png";
+    expect(await useApp.getState().openFileInWorkbench(screenshot, { tabId })).toBe(true);
+    const updated = useApp.getState().rightPanels[tabId];
+    const selected = updated.tabs.find((t) => t.id === updated.activeId);
+    expect(selected?.fileRevealRequest?.path).toBe(`external:${screenshot}`);
+
+    const blocked = await useApp.getState().openFileInWorkbench("~/.codex/auth.json", { tabId });
     expect(blocked).toBe(false);
-    expect(useApp.getState().toast?.text).toContain("不允许预览");
+    expect(useApp.getState().toast?.text).toContain("敏感路径");
+  });
+
+  it("renders oversized (>5 MB) and extended raster images via helm-media:// URLs without cutoff", () => {
+    const bigHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "assets/large-capture.png",
+        fileContent: {
+          path: "assets/large-capture.png",
+          name: "large-capture.png",
+          size: 8 * 1024 * 1024,
+          isBinary: true,
+          isImage: true,
+          truncated: false,
+          content: null,
+          mediaType: "image/png",
+          imageData: null,
+          mediaUrl: "helm-media://localhost/big-token-1",
+          absPath: "/path/to/workspace/assets/large-capture.png",
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        highlightLines: null,
+        treeVisible: true,
+        cwd: "/path/to/workspace",
+        onToggleWrap: () => {},
+        onToggleMarkdownPreview: () => {},
+        onCopyPath: () => {},
+      }),
+    );
+    expect(bigHtml).toContain('src="helm-media://localhost/big-token-1"');
+    expect(bigHtml).toContain("large-capture.png");
+    expect(bigHtml).toContain("8 MB");
+    expect(bigHtml).not.toContain("图片文件过大");
+    expect(bigHtml).toContain("点击查看大图");
+
+    const avifHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "assets/sample.avif",
+        fileContent: {
+          path: "assets/sample.avif",
+          name: "sample.avif",
+          size: 120 * 1024,
+          isBinary: false,
+          isImage: true,
+          truncated: false,
+          content: null,
+          mediaType: "image/avif",
+          imageData: null,
+          mediaUrl: "helm-media://localhost/avif-token",
+          absPath: "/path/to/workspace/assets/sample.avif",
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        highlightLines: null,
+        treeVisible: true,
+        cwd: "/path/to/workspace",
+        onToggleWrap: () => {},
+        onToggleMarkdownPreview: () => {},
+        onCopyPath: () => {},
+      }),
+    );
+    expect(avifHtml).toContain('src="helm-media://localhost/avif-token"');
+    expect(avifHtml).toContain("sample.avif");
   });
 
 });

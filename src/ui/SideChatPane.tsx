@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatThread, type TabState } from "../app-store";
 import { harnessLabel, hasCapability } from "../harness";
-import { inlineQuotePreview } from "../chat/composer-model";
+import { attachmentDisplayLabel, inlineQuotePreview, type AttachmentItem } from "../chat/composer-model";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
@@ -12,6 +12,8 @@ import {
   IconAlertCircle,
   IconChevronDown,
   IconChevronRight,
+  IconFile,
+  IconImage,
   IconMaximize,
   IconMinimize,
   IconPanelRight,
@@ -20,14 +22,18 @@ import {
   IconSend,
   IconSideChat,
   IconStop,
+  IconVideo,
   IconX,
 } from "./Icons";
+import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
 import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
 import { SideChatPermissionDock } from "./PermissionDock";
 import { ComposerWeather } from "./ComposerWeather";
+import { WriteOverlapHint } from "./WriteOverlapHint";
 import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
+import { ChatFindBar, useChatFind } from "./MessageList";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { UserBubbleContent } from "./UserBubbleContent";
@@ -259,8 +265,34 @@ export function SideChatView({
     toggleRightPanelFullscreen(tab.id);
   };
 
+  const beforeFindJump = () => {
+    followOutput.current = false;
+  };
+  const chatFind = useChatFind({
+    scope: "side_chat",
+    scopeKey: `${tab.id}:${activeThreadId ?? ""}`,
+    active: true,
+    containerRef: scrollRef,
+    scrollContainerRef: scrollRef,
+    onBeforeJump: beforeFindJump,
+  });
+
   return (
-    <>
+    <div data-find-scope="side_chat" className="relative flex min-h-0 flex-1 flex-col">
+      {chatFind.open && (
+        <ChatFindBar
+          query={chatFind.query}
+          caseSensitive={chatFind.caseSensitive}
+          activeIndex={chatFind.activeIndex}
+          matchCount={chatFind.matchCount}
+          inputRef={chatFind.inputRef}
+          onQueryChange={chatFind.setQuery}
+          onToggleCaseSensitive={chatFind.toggleCaseSensitive}
+          onStep={chatFind.step}
+          onClose={chatFind.close}
+          className="absolute right-4 top-2 z-30"
+        />
+      )}
       {/* Scrollable Message Stream */}
       <div
         ref={scrollRef}
@@ -291,6 +323,7 @@ export function SideChatView({
                   key={item.id}
                   item={item}
                   tabId={tab.id}
+                  cwd={tab.cwd}
                   threadId={activeThread?.id}
                   live={index === items.length - 1 && status === "running"}
                   hasAssistant={
@@ -327,6 +360,7 @@ export function SideChatView({
 
       {/* Composer Footer */}
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
+        {activeThread && <WriteOverlapHint tabId={tab.id} threadId={activeThread.id} cwd={activeThread.chat.cwd || tab.cwd} />}
         {!canLaunch && (
           <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
             <IconAlertCircle size={13} />
@@ -478,7 +512,7 @@ export function SideChatView({
           </div>
         </div>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -527,7 +561,7 @@ export function SideChatPane({
     : "flex h-full min-h-0 w-[min(440px,45%)] min-w-[320px] shrink-0 flex-col border-l border-line bg-canvas";
 
   return (
-    <aside aria-label={msg("侧边聊天")} className={containerClass}>
+    <aside data-find-scope="side_chat" aria-label={msg("侧边聊天")} className={containerClass}>
       {/* Top Bar */}
       <div
         onDoubleClick={handleHeaderDoubleClick}
@@ -657,9 +691,153 @@ export function SideChatPane({
   );
 }
 
+function SideChatAttachmentIcon({ kind }: { kind: AttachmentItem["kind"] }) {
+  if (kind === "video") return <IconVideo size={13} className="text-muted" />;
+  if (kind === "image") return <IconImage size={13} className="text-muted" />;
+  return <IconFile size={13} className="text-muted" />;
+}
+
+export function buildSideChatMediaItems(item: Extract<Item, { kind: "user" }>): MediaPreviewItem[] {
+  const imageAttachmentById = new Map<string, AttachmentItem>();
+  for (const att of item.attachments ?? []) {
+    if (att.kind === "image") imageAttachmentById.set(att.id, att);
+  }
+  const videoAttachments = (item.attachments ?? []).filter((att) => att.kind === "video");
+  return [
+    ...item.images.map((img, idx) => {
+      const att = imageAttachmentById.get(img.id);
+      return {
+        id: img.id,
+        kind: "image" as const,
+        label: msg("图片 {index}", { index: idx + 1 }),
+        index: idx + 1,
+        mediaType: img.mediaType,
+        data: img.data,
+        ...(att?.name ? { name: att.name } : {}),
+        ...(att?.path ? { path: att.path } : {}),
+        ...(att?.size !== undefined ? { size: att.size } : {}),
+        ...(att?.previewUrl ? { previewUrl: att.previewUrl } : {}),
+      };
+    }),
+    ...videoAttachments.map((att) => ({
+      id: att.id,
+      kind: "video" as const,
+      label: attachmentDisplayLabel(att),
+      name: att.name,
+      path: att.path,
+      size: att.size,
+      index: att.index,
+      mediaType: att.mediaType,
+      previewUrl: att.previewUrl,
+    })),
+  ];
+}
+
+export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "user" }>; cwd?: string }) {
+  const [previewMediaIndex, setPreviewMediaIndex] = useState<number | null>(null);
+  const imageIds = new Set(item.images.map((img) => img.id));
+  const videoAttachments = useMemo(
+    () => (item.attachments ?? []).filter((att) => att.kind === "video"),
+    [item.attachments],
+  );
+  const pillAttachments = (item.attachments ?? []).filter(
+    (att) =>
+      att.kind !== "video" &&
+      !(att.kind === "image" && (imageIds.has(att.id) || (att.mediaType && att.data))),
+  );
+  const mediaItems = useMemo<MediaPreviewItem[]>(
+    () => buildSideChatMediaItems(item),
+    [item],
+  );
+  const hasSegments = Boolean(item.segments && item.segments.length > 0);
+  const hasMedia = item.images.length > 0 || videoAttachments.length > 0 || pillAttachments.length > 0;
+
+  if (!hasMedia && isInterruptedUserText(item.text)) {
+    return (
+      <div
+        data-sidechat-interactive
+        className="select-text text-[13px] leading-[1.55] text-muted"
+      >
+        {msg("用户已取消执行")}
+      </div>
+    );
+  }
+
+  return (
+    <div data-sidechat-interactive className="flex flex-col items-end gap-1.5">
+      {hasMedia && (
+        <div className="flex max-w-[86%] flex-wrap justify-end gap-1.5">
+          {item.images.map((image, idx) => (
+            <img
+              key={image.id}
+              src={`data:${image.mediaType};base64,${image.data}`}
+              alt=""
+              title={msg("双击查看大图")}
+              onDoubleClick={() => setPreviewMediaIndex(idx)}
+              className="max-h-36 max-w-[220px] cursor-zoom-in rounded-[10px] border border-line object-cover transition-opacity hover:opacity-95"
+            />
+          ))}
+          {videoAttachments.map((att, vIdx) => {
+            const label = attachmentDisplayLabel(att);
+            return (
+              <VideoThumbnail
+                key={att.id}
+                src={att.previewUrl}
+                path={att.path}
+                alt={label}
+                title={
+                  att.name && att.name !== label
+                    ? msg("{label} · {name}（点击预览）", { label, name: att.name })
+                    : msg("{label}（点击预览）", { label })
+                }
+                playIconSize={20}
+                onClick={() => setPreviewMediaIndex(item.images.length + vIdx)}
+                className="h-24 w-40 cursor-pointer rounded-[10px] border border-line transition-opacity hover:opacity-95"
+                badge={
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center justify-between gap-1.5 bg-gradient-to-t from-black/80 via-black/45 to-transparent px-2 pb-1 pt-3 text-[11px] text-white">
+                    <span className="truncate font-medium">{att.name || label}</span>
+                    <span className="shrink-0 rounded-full bg-black/65 px-1.5 font-mono text-[10px] leading-[15px]">
+                      {att.index}
+                    </span>
+                  </span>
+                }
+              />
+            );
+          })}
+          {pillAttachments.map((att) => (
+            <span
+              key={att.id}
+              title={att.path ?? att.name}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-ui-sm text-muted"
+            >
+              <SideChatAttachmentIcon kind={att.kind} />
+              <span className="max-w-[200px] truncate">{attachmentDisplayLabel(att)}</span>
+            </span>
+          ))}
+        </div>
+      )}
+      {(hasSegments || item.text) && (
+        <div className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink">
+          <UserBubbleContent segments={item.segments} text={item.text} />
+        </div>
+      )}
+      {previewMediaIndex !== null && (
+        <MediaLightbox
+          items={mediaItems}
+          index={previewMediaIndex}
+          onChangeIndex={setPreviewMediaIndex}
+          onClose={() => setPreviewMediaIndex(null)}
+          cwd={cwd}
+        />
+      )}
+    </div>
+  );
+}
+
 function SideChatItem({
   item,
   tabId,
+  cwd,
   threadId,
   live,
   hasAssistant = true,
@@ -668,6 +846,7 @@ function SideChatItem({
 }: {
   item: Item;
   tabId: string;
+  cwd?: string;
   threadId?: string;
   live: boolean;
   hasAssistant?: boolean;
@@ -676,26 +855,7 @@ function SideChatItem({
 }) {
   switch (item.kind) {
     case "user":
-      if (item.images.length === 0 && isInterruptedUserText(item.text)) {
-        return (
-          <div
-            data-sidechat-interactive
-            className="select-text text-[13px] leading-[1.55] text-muted"
-          >
-            {msg("用户已取消执行")}
-          </div>
-        );
-      }
-      return (
-        <div className="flex justify-end">
-          <div
-            data-sidechat-interactive
-            className="max-w-[86%] select-text whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-[12px] bg-user-bubble px-3.5 py-2 text-prose leading-[1.6] text-user-bubble-ink"
-          >
-            <UserBubbleContent segments={item.segments} text={item.text} />
-          </div>
-        </div>
-      );
+      return <SideChatUserItem item={item} cwd={cwd} />;
     case "assistant":
       if (!hasVisibleAssistantOutput(item)) return null;
       return (

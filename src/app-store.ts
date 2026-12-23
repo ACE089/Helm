@@ -1,3 +1,5 @@
+import type { SessionSearchHit } from "./search/session-search";
+import type { MessageTarget } from "./search/message-target";
 import { setDirectToolStatus, restoreExternal } from "./chat/external-subagents";
 import { completedTask, loadCompleted, saveCompleted, type CompletedTask } from "./completed-tasks";
 import { bindNativeSession, forgetSession, observeWorker, routerPath, updateJob, type Reference } from "./router/ledger";
@@ -47,6 +49,7 @@ import {
   removeQueuedPromptAt,
   segmentsToPlainText,
   serializeDraftForSend,
+  stripBtwPrefixFromSegments,
   takeQueuedPromptAt,
   textToSegments,
   type AttachmentItem,
@@ -75,6 +78,27 @@ import {
 import { recordFinishedTask, removeShellTask } from "./chat/shell-tasks";
 import type { ChatState, Item, LocalAction, HarnessQuota, UserImage } from "./chat/types";
 import { extractLatestUsageTurnReply, harnessUsageToWindows, parseAcpUsageMarkdown } from "./chat/acp-usage";
+import {
+  clearMainDraft,
+  clearSideChatDraft,
+  createDebouncedSaver,
+  draftSessionKey,
+  draftWelcomeKey,
+  filterRestorableFileTabs,
+  flushPendingPersistence,
+  listSideChatDraftsForSession,
+  loadMainDraft,
+  loadSessionWorkspace,
+  loadWorkspaceState,
+  migrateMainDraft,
+  rehydratePersistedAttachments,
+  saveMainDraft,
+  saveSideChatDraft,
+  saveWorkspaceState,
+  sideChatDraftKey,
+  type PersistedOpenFileTab,
+  type PersistedSessionRef,
+} from "./persistence";
 import { msg } from "./locale";
 import { pluginController, pluginMessage } from "./plugins";
 import { ACP_TURBO_MODE, BUILTINS, HARNESSES, hasCapability, isHarnessId, isPluginId, nativeSessionId, registerPlugins, sessionKeyFor, harnessLabel, isAcp, isExternalAcp, removesLocally, supportsCompact, supportsUsage, type HarnessId } from "./harness";
@@ -130,7 +154,6 @@ import {
 import { createAbortError, isAbortError } from "./abort-error";
 import { disposeCommitGen } from "./git/commit-gen";
 import { normalizeGeneratedCommitMessage, resolveCommitGenModel } from "./git/commit-message";
-import { formatDisplayPath } from "./git/path-format";
 import { resolveSessionKey, useReviewStore } from "./review/store";
 import {
   computeCurrentProjectOrder,
@@ -141,7 +164,6 @@ import {
 import {
   isExternalFilePath,
   resolveWorkspaceFileRef,
-  stripExternalFilePrefix,
 } from "./ui/file-path-resolver";
 
 export { isAbortError };
@@ -211,6 +233,21 @@ export interface SideChatQuote {
   text: string;
 }
 
+export interface SideChatSendOptions {
+  displayText?: string;
+  images?: ImagePayload[];
+  localImages?: UserImage[];
+  attachments?: AttachmentItem[];
+  segments?: DraftSegment[];
+  restoreMainComposer?: {
+    draft: string;
+    segments: DraftSegment[];
+    attachments: AttachmentItem[];
+    images: UserImage[];
+    composerHistory: ComposerHistoryState | null;
+  };
+}
+
 export interface SideChatThread {
   id: string;
   title: string;
@@ -237,7 +274,7 @@ export interface SideChatPanelState {
   threads: SideChatThread[];
 }
 
-export type LauncherKind = "side_chat" | "review" | "files" | "terminal" | "subagents";
+export type LauncherKind = "side_chat" | "review" | "files" | "search" | "terminal" | "subagents";
 export type RightWorkbenchTabKind = LauncherKind | "launcher" | "tasks";
 
 export interface RightWorkbenchTab {
@@ -248,7 +285,10 @@ export interface RightWorkbenchTab {
   subagentId?: string | null;
   /** Selected background command, and the side chat that started it. */
   shellTask?: { id: string; threadId?: string };
+  fileTabs?: PersistedOpenFileTab[];
   fileRevealRequest?: FileRevealRequest | null;
+  /** Monotonic signal to re-focus and select the workspace search input. */
+  focusSeq?: number;
 }
 
 export interface FileRevealRequest {
@@ -256,7 +296,171 @@ export interface FileRevealRequest {
   line?: number;
   endLine?: number;
   fromTree?: boolean;
+  fromHistory?: boolean;
+  restoreScrollTop?: number;
+  restoreSelectionStartLine?: number;
+  restoreSelectionEndLine?: number;
+  restoreSelectionText?: string;
   seq: number;
+}
+
+export interface FileNavLocation {
+  rightTabId?: string;
+  path: string;
+  line?: number;
+  endLine?: number;
+  scrollTop?: number;
+  selectionStartLine?: number;
+  selectionEndLine?: number;
+  selectionText?: string;
+}
+
+export interface FileNavHistory {
+  entries: FileNavLocation[];
+  index: number;
+}
+
+export const MAX_FILE_NAV_HISTORY = 100;
+
+export function sameFileNavLocation(a: FileNavLocation, b: FileNavLocation): boolean {
+  return (
+    a.path === b.path &&
+    (a.line ?? null) === (b.line ?? null) &&
+    (a.endLine ?? null) === (b.endLine ?? null)
+  );
+}
+
+export function pushFileNavLocation(
+  history: FileNavHistory,
+  loc: FileNavLocation,
+  max = MAX_FILE_NAV_HISTORY,
+): FileNavHistory {
+  const base =
+    history.index >= 0 && history.index < history.entries.length
+      ? history.entries.slice(0, history.index + 1)
+      : [];
+  if (base.length > 0 && sameFileNavLocation(base[base.length - 1], loc)) {
+    const prev = base[base.length - 1];
+    base[base.length - 1] = {
+      ...prev,
+      ...(loc.rightTabId !== undefined ? { rightTabId: loc.rightTabId } : {}),
+      ...(loc.scrollTop !== undefined ? { scrollTop: loc.scrollTop } : {}),
+      ...(loc.selectionStartLine !== undefined ? { selectionStartLine: loc.selectionStartLine } : {}),
+      ...(loc.selectionEndLine !== undefined ? { selectionEndLine: loc.selectionEndLine } : {}),
+      ...(loc.selectionText !== undefined ? { selectionText: loc.selectionText } : {}),
+    };
+    return { entries: base, index: base.length - 1 };
+  }
+  const nextEntries = [...base, loc];
+  const overflow = nextEntries.length - max;
+  const trimmed = overflow > 0 ? nextEntries.slice(overflow) : nextEntries;
+  return { entries: trimmed, index: trimmed.length - 1 };
+}
+
+export function updateCurrentFileNavLocation(
+  history: FileNavHistory,
+  patch: Partial<FileNavLocation>,
+): FileNavHistory {
+  if (history.index < 0 || history.index >= history.entries.length) return history;
+  const nextEntries = history.entries.slice();
+  nextEntries[history.index] = { ...nextEntries[history.index], ...patch };
+  return { ...history, entries: nextEntries };
+}
+
+export function stepFileNavHistory(
+  history: FileNavHistory,
+  delta: -1 | 1,
+): { history: FileNavHistory; target: FileNavLocation } | null {
+  const nextIndex = history.index + delta;
+  if (history.index < 0 || nextIndex < 0 || nextIndex >= history.entries.length) {
+    return null;
+  }
+  return {
+    history: { ...history, index: nextIndex },
+    target: history.entries[nextIndex],
+  };
+}
+
+const fileViewerSnapshots = new Map<string, () => Partial<FileNavLocation> | null>();
+
+export function registerFileViewerSnapshot(
+  rightTabId: string,
+  getter: () => Partial<FileNavLocation> | null,
+): () => void {
+  fileViewerSnapshots.set(rightTabId, getter);
+  return () => {
+    if (fileViewerSnapshots.get(rightTabId) === getter) {
+      fileViewerSnapshots.delete(rightTabId);
+    }
+  };
+}
+
+export interface ChatScrollSnapshot {
+  chatAnchor?: { index: number; offset: number };
+  scrollTop: number;
+  atBottom: boolean;
+}
+
+const chatScrollSnapshots = new Map<string, () => ChatScrollSnapshot | null>();
+const restoredChatScrolls = new Map<string, ChatScrollSnapshot>();
+
+export function registerChatScrollSnapshot(
+  tabId: string,
+  getter: () => ChatScrollSnapshot | null,
+): () => void {
+  chatScrollSnapshots.set(tabId, getter);
+  return () => {
+    if (chatScrollSnapshots.get(tabId) === getter) {
+      chatScrollSnapshots.delete(tabId);
+    }
+  };
+}
+
+export function seedRestoredChatScroll(tabId: string, state: ChatScrollSnapshot): void {
+  restoredChatScrolls.set(tabId, state);
+}
+
+export function getRestoredChatScroll(tabId: string): ChatScrollSnapshot | undefined {
+  return restoredChatScrolls.get(tabId);
+}
+
+function captureFileViewerSnapshot(
+  rightPanel: RightPanelState | undefined,
+  preferredRightTabId?: string,
+): FileNavLocation | null {
+  if (!rightPanel) return null;
+  const candidateRt =
+    (preferredRightTabId
+      ? rightPanel.tabs.find((t) => t.kind === "files" && t.id === preferredRightTabId)
+      : undefined) ??
+    rightPanel.tabs.find((t) => t.kind === "files" && t.id === rightPanel.activeId);
+  if (!candidateRt) return null;
+  const live = fileViewerSnapshots.get(candidateRt.id)?.() ?? null;
+  const fallbackReq = candidateRt.fileRevealRequest ?? null;
+  const path = live?.path ?? fallbackReq?.path;
+  if (!path) return null;
+  return {
+    rightTabId: candidateRt.id,
+    path,
+    ...(live?.line !== undefined
+      ? { line: live.line }
+      : fallbackReq?.line !== undefined
+        ? { line: fallbackReq.line }
+        : {}),
+    ...(live?.endLine !== undefined
+      ? { endLine: live.endLine }
+      : fallbackReq?.endLine !== undefined
+        ? { endLine: fallbackReq.endLine }
+        : {}),
+    ...(live?.scrollTop !== undefined ? { scrollTop: live.scrollTop } : {}),
+    ...(live?.selectionStartLine !== undefined
+      ? { selectionStartLine: live.selectionStartLine }
+      : {}),
+    ...(live?.selectionEndLine !== undefined
+      ? { selectionEndLine: live.selectionEndLine }
+      : {}),
+    ...(live?.selectionText !== undefined ? { selectionText: live.selectionText } : {}),
+  };
 }
 
 export type ReviewRevealSource = "turn" | "header" | "launcher";
@@ -272,6 +476,7 @@ export interface ReviewRevealRequest {
 }
 
 export interface ChatScrollRequest {
+  search?: MessageTarget;
   tabId: string;
   anchorItemId?: string | null;
   turnIndex?: number | null;
@@ -283,6 +488,7 @@ export interface RightPanelState {
   open: boolean;
   fullscreen: boolean;
   fullscreenMainActive: boolean;
+  mainTabIndex?: number;
   activeId: string;
   tabs: RightWorkbenchTab[];
   reviewRevealRequest?: ReviewRevealRequest | null;
@@ -327,6 +533,7 @@ export interface AppState {
   welcomeTab: TabState;
   sideChats: Record<string, SideChatPanelState>;
   rightPanels: Record<string, RightPanelState>;
+  fileNavHistories: Record<string, FileNavHistory>;
   activeTabId: string | null;
   lastInit: InitResponse | null;
   initModelCache: Record<string, CachedModelInit>;
@@ -410,6 +617,7 @@ export interface AppState {
   removeWorktreeSpace: (space: WorktreeSpace, opts: { deleteBranch: boolean; force: boolean }) => Promise<void>;
   newChat: (cwd: string, initialDraft?: string) => void;
   setWelcomeCwd: (cwd: string) => void;
+  openSessionSearchResult: (hit: SessionSearchHit) => Promise<void>;
   openSession: (summary: SessionSummary) => Promise<void>;
   selectTab: (tabId: string) => void;
   setDraft: (text: string) => void;
@@ -457,7 +665,12 @@ export interface AppState {
   setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
   askInSideChat: (text: string, tabId?: string) => void;
   removeSideChatQuote: (quoteId: string, tabId?: string, threadId?: string) => void;
-  sendSideChat: (promptOverride?: string, tabId?: string, threadId?: string) => Promise<void>;
+  sendSideChat: (
+    promptOverride?: string,
+    tabId?: string,
+    threadId?: string,
+    options?: SideChatSendOptions,
+  ) => Promise<void>;
   stopSideChat: (tabId?: string, threadId?: string) => Promise<void>;
   clearSideChat: (tabId?: string, threadId?: string) => void;
 
@@ -486,6 +699,7 @@ export interface AppState {
     tabId?: string;
   }) => Promise<boolean>;
   openFilesTab: (tabId?: string) => void;
+  openWorkspaceSearch: (tabId?: string) => void;
   openFileInWorkbench: (
     rawPath: string,
     opts?: {
@@ -497,11 +711,18 @@ export interface AppState {
       knownRelative?: boolean;
       newTab?: boolean;
       fromTree?: boolean;
+      fromHistory?: boolean;
+      sourceLocation?: FileNavLocation;
       rightTabId?: string;
-      restoreSourceFile?: { request: FileRevealRequest | null; expectedSeq: number };
       preloaded?: WorkspaceFileContent;
     },
   ) => Promise<boolean>;
+  navigateFileHistory: (delta: -1 | 1, tabId?: string) => boolean;
+  recordFileNavJump: (tabId: string, from: FileNavLocation, to: FileNavLocation) => void;
+  moveRightTab: (tabId: string, id: string, overId: string, fullscreen: boolean) => void;
+  selectFileTab: (tabId: string, path: string) => void;
+  moveFileTab: (tabId: string, path: string, overPath: string) => void;
+  closeFileTab: (tabId: string, path: string) => void;
   selectRightTab: (rightTabId: string, tabId?: string) => void;
   closeRightTab: (rightTabId: string, tabId?: string) => void;
   setRightPanelFullscreen: (fullscreen: boolean, tabId?: string) => void;
@@ -603,6 +824,7 @@ function stopProcessForAuthRecycle(processId: string, harness: HarnessId): Promi
 let toastSeq = 0;
 let fileRevealSeq = 0;
 let reviewRevealSeq = 0;
+let searchFocusSeq = 0;
 let chatScrollSeq = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const activeEphemeralProcesses = new Set<string>();
@@ -1839,13 +2061,14 @@ function withActiveOrWelcomeTab(state: AppState, patch: (tab: TabState) => TabSt
   return { welcomeTab: patch(state.welcomeTab) };
 }
 
-function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch" | "sub" | "task"): string {
+function newRightTabId(prefix: "sc" | "rev" | "files" | "search" | "term" | "launch" | "sub" | "task"): string {
   return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 const WORKBENCH_TAB_DEFAULTS = {
   review: { prefix: "rev", title: "Git" },
   files: { prefix: "files", title: "查看文件" },
+  search: { prefix: "search", title: "全文搜索" },
   terminal: { prefix: "term", title: "终端" },
   subagents: { prefix: "sub", title: "子智能体" },
   tasks: { prefix: "task", title: "后台任务" },
@@ -1897,6 +2120,54 @@ function openWorkbenchTab(
       activeId: nextTab.id,
       tabs: nextTabs,
     },
+  };
+}
+
+export const MAIN_CHAT_TAB = "main-chat";
+
+function moveItem<T>(items: T[], from: number, to: number): T[] {
+  if (from < 0 || to < 0 || from === to) return items;
+  const next = items.slice();
+  next.splice(to, 0, ...next.splice(from, 1));
+  return next;
+}
+
+// Keep only the active viewer mounted. Capture its position before switching
+// files, and use the same ordered list when saving the workspace.
+function snapshotFiles(rt: RightWorkbenchTab): PersistedOpenFileTab[] {
+  const req = rt.fileRevealRequest;
+  const files = rt.fileTabs ?? [];
+  if (!req) return files.slice();
+  const snapshot = fileViewerSnapshots.get(rt.id)?.();
+  const live = snapshot?.path === req.path ? snapshot : undefined;
+  const current = {
+    path: req.path,
+    line: live ? live.line : req.line,
+    endLine: live ? live.endLine : req.endLine,
+    scrollTop: live?.scrollTop ?? req.restoreScrollTop,
+  };
+  if (!files.length) return [current];
+  return files.some((f) => f.path === req.path)
+    ? files.map((f) => (f.path === req.path ? current : f))
+    : [...files, current];
+}
+
+function restoreFile(file: PersistedOpenFileTab, fromTree = false): FileRevealRequest {
+  return {
+    path: file.path, line: file.line, endLine: file.endLine,
+    fromHistory: true, fromTree, restoreScrollTop: file.scrollTop, seq: ++fileRevealSeq,
+  };
+}
+
+function revealInFiles(rt: RightWorkbenchTab, request: FileRevealRequest): RightWorkbenchTab {
+  const files = snapshotFiles(rt);
+  const existing = files.find((f) => f.path === request.path);
+  if (!existing) files.push({ path: request.path });
+  const resume = existing && request.line === undefined && !request.fromHistory;
+  return {
+    ...rt,
+    fileTabs: files,
+    fileRevealRequest: resume ? restoreFile(existing, request.fromTree) : request,
   };
 }
 
@@ -2028,6 +2299,148 @@ function withSideChatThread(
     threads[idx] = patch(threads[idx]);
     return { ...ready, threads };
   });
+}
+
+function isSideChatThreadBusy(thread: SideChatThread): boolean {
+  return thread.chat.status === "running" || thread.chat.status === "starting";
+}
+
+function hasSideChatThreadDraft(thread: SideChatThread): boolean {
+  return thread.draft.length > 0 || (thread.quotes?.length ?? 0) > 0;
+}
+
+function isReusableBtwThread(
+  thread: SideChatThread | undefined,
+  harness: HarnessId,
+): thread is SideChatThread {
+  return Boolean(
+    thread &&
+      thread.chat.harness === harness &&
+      !isSideChatThreadBusy(thread) &&
+      !hasSideChatThreadDraft(thread),
+  );
+}
+
+function isEmptyIdleBtwThread(
+  thread: SideChatThread | undefined,
+  harness: HarnessId,
+): thread is SideChatThread {
+  return Boolean(isReusableBtwThread(thread, harness) && thread.chat.items.length === 0 && !thread.live);
+}
+
+function splitBtwSegmentsForDraft(segments: DraftSegment[]): {
+  draft: string;
+  quotes: SideChatQuote[];
+} {
+  const quotes: SideChatQuote[] = [];
+  const textGroups: string[] = [];
+  let currentText = "";
+  for (const seg of segments) {
+    if (seg.type === "quote") {
+      if (currentText.trim()) textGroups.push(currentText.trim());
+      currentText = "";
+      quotes.push({
+        id: seg.id || `side-quote-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+        text: seg.text,
+      });
+    } else if (seg.type === "text") {
+      currentText += seg.text;
+    }
+  }
+  if (currentText.trim()) textGroups.push(currentText.trim());
+  return { draft: textGroups.join("\n\n"), quotes };
+}
+
+function resolveBtwTargetThreadInPanels(
+  sidePanel: SideChatPanelState,
+  rightPanel: RightPanelState,
+  cwd: string | undefined,
+  harness: HarnessId,
+  draftHandoff?: { draft: string; quotes: SideChatQuote[] },
+): { sidePanel: SideChatPanelState; rightPanel: RightPanelState; threadId: string } {
+  const existingSideTab =
+    rightPanel.tabs.find((t) => t.id === rightPanel.activeId && t.kind === "side_chat") ??
+    rightPanel.tabs.find((t) => t.kind === "side_chat");
+  const activeCandidate =
+    (existingSideTab?.threadId
+      ? sidePanel.threads.find((t) => t.id === existingSideTab.threadId)
+      : undefined) ?? sidePanel.threads.find((t) => t.id === sidePanel.activeId);
+
+  let chosenThread: SideChatThread | undefined;
+  let chosenRt: RightWorkbenchTab | undefined;
+
+  if (isReusableBtwThread(activeCandidate, harness)) {
+    chosenThread = activeCandidate;
+    chosenRt =
+      rightPanel.tabs.find((t) => t.kind === "side_chat" && t.threadId === activeCandidate.id) ??
+      undefined;
+  } else {
+    for (const rt of rightPanel.tabs) {
+      if (rt.kind !== "side_chat" || !rt.threadId) continue;
+      const candidate = sidePanel.threads.find((t) => t.id === rt.threadId);
+      if (isEmptyIdleBtwThread(candidate, harness)) {
+        chosenThread = candidate;
+        chosenRt = rt;
+        break;
+      }
+    }
+    if (!chosenThread) {
+      chosenThread = sidePanel.threads.find((t) => isEmptyIdleBtwThread(t, harness));
+      if (chosenThread) {
+        chosenRt = rightPanel.tabs.find(
+          (t) => t.kind === "side_chat" && t.threadId === chosenThread!.id,
+        );
+      }
+    }
+  }
+
+  let nextThreads = sidePanel.threads;
+  let nextTabs = rightPanel.tabs;
+
+  if (!chosenThread) {
+    const created = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), harness);
+    chosenThread = created;
+    nextThreads = [...sidePanel.threads, created];
+  }
+
+  const targetId = chosenThread.id;
+  if (draftHandoff) {
+    nextThreads = nextThreads.map((t) =>
+      t.id === targetId
+        ? {
+            ...t,
+            draft: draftHandoff.draft,
+            ...(draftHandoff.quotes.length > 0 ? { quotes: draftHandoff.quotes } : {}),
+            focusSeq: (t.focusSeq ?? 0) + 1,
+          }
+        : t,
+    );
+  }
+
+  if (!chosenRt) {
+    const rt = rightTabForThread(chosenThread);
+    const hasLoneLauncher =
+      rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
+    nextTabs = hasLoneLauncher ? [rt] : [...rightPanel.tabs, rt];
+    chosenRt = rt;
+  }
+
+  return {
+    threadId: targetId,
+    sidePanel: {
+      ...sidePanel,
+      open: true,
+      activeId: targetId,
+      threads: nextThreads,
+    },
+    rightPanel: {
+      ...rightPanel,
+      open: true,
+      fullscreenMainActive: false,
+      activeId: chosenRt.id,
+      tabs: nextTabs,
+    },
+  };
 }
 
 function dispatchLocal(tabId: string, action: LocalAction) {
@@ -2368,12 +2781,19 @@ export const useApp = create<AppState>((set, get) => {
       nextDefaults,
     );
 
-    set((prev) => ({
-      tabs: { ...prev.tabs, [id]: promotedTab },
-      activeTabId: id,
-      welcomeTab: resetWelcome,
-      recentProjects: rememberProject(prev.recentProjects, cwd),
-    }));
+    set((prev) => {
+      skipWelcomeDraftClear = true;
+      try {
+        return {
+          tabs: { ...prev.tabs, [id]: promotedTab },
+          activeTabId: id,
+          welcomeTab: resetWelcome,
+          recentProjects: rememberProject(prev.recentProjects, cwd),
+        };
+      } finally {
+        skipWelcomeDraftClear = false;
+      }
+    });
     if (!isAcp(promotedTab.harness) && get().authLoggedIn === null && canLaunchClaude(get())) {
       void get().checkAuth(cwd);
     }
@@ -2442,6 +2862,7 @@ export const useApp = create<AppState>((set, get) => {
     ),
     sideChats: {},
     rightPanels: {},
+    fileNavHistories: {},
     activeTabId: null,
     lastInit: null,
     initModelCache: initialInitModelCache,
@@ -2556,91 +2977,202 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     boot: async () => {
-      const { settings } = get();
-      applyTheme(settings.theme);
+      const savedWorkspace = loadWorkspaceState();
+      suppressWorkspaceSave = true;
       try {
-        const saved = await loadCompleted();
-        const completedTasks = Object.fromEntries(saved.map(row => [row.key, row]));
-        // Migrate the previous version's pending, unread results once.
-        for (const tab of Object.values(restoredTabs)) {
-          const result = tab.task?.completed?.at(-1);
-          if (!result) continue;
-          const row = completedTask(tab, result);
-          if (!completedTasks[row.key] || completedTasks[row.key].result.at < result.at) {
-            completedTasks[row.key] = row;
-            persistCompletion(row);
+        const { settings } = get();
+        applyTheme(settings.theme);
+        try {
+          const saved = await loadCompleted();
+          const completedTasks = Object.fromEntries(saved.map(row => [row.key, row]));
+          // Migrate the previous version's pending, unread results once.
+          for (const tab of Object.values(restoredTabs)) {
+            const result = tab.task?.completed?.at(-1);
+            if (!result) continue;
+            const row = completedTask(tab, result);
+            if (!completedTasks[row.key] || completedTasks[row.key].result.at < result.at) {
+              completedTasks[row.key] = row;
+              persistCompletion(row);
+            }
+          }
+          set({ completedTasks });
+        } catch {
+          get().showToast(msg("无法读取已完成任务记录"), "error");
+        }
+        await bridge.onSessionEvent((payload) => {
+          if (isEphemeralProcessId(payload.tabId) || payload.tabId.startsWith("router:")) return;
+          if (payload.event.kind === "init") {
+            settleSideInitWaiter(payload.tabId, "ready");
+          } else if (
+            payload.event.kind === "cli" &&
+            payload.event.value.type === "system" &&
+            payload.event.value.subtype === "init"
+          ) {
+            settleSideInitWaiter(payload.tabId, "ready");
+          } else if (payload.event.kind === "exit") {
+            settleSideInitWaiter(payload.tabId, "exited");
+          }
+          eventQueue.push(payload);
+          scheduleFlush();
+        });
+        await bridge.onHarnessUpdateProgress?.((progress) => {
+          if (!progress?.id || !progress.detail) return;
+          set((state) => {
+            if (!state.harnessUpdating[progress.id]) return state;
+            if (state.harnessUpdateProgress[progress.id] === progress.detail) return state;
+            return {
+              harnessUpdateProgress: {
+                ...state.harnessUpdateProgress,
+                [progress.id]: progress.detail,
+              },
+            };
+          });
+        });
+        await bridge.onGuardStatus((status) => {
+          if (get().guardEnabled !== true || get().switchingGuard) return;
+          const shouldFetchVersion = status.reachable && get().cliVersion === null;
+          const wasReady = get().guard?.canLaunch === true;
+          set({
+            guard: status,
+            guardReceivedAt: Date.now(),
+            ...(status.reachable ? {} : { cliVersion: null }),
+          });
+          if (shouldFetchVersion) void get().refreshCliVersion();
+          if (!wasReady && status.canLaunch) void get().checkAuth(get().welcomeTab.cwd);
+          maybeCheckClaudeUpdateOnGuardReady(wasReady, status);
+        });
+        await bridge.onHarnessAuthChanged?.(({ harness, generation }) => {
+          if (isHarnessId(harness)) {
+            void get().handleHarnessAuthChanged(harness, generation);
+          }
+        });
+        refreshPlugins();
+        const harnessInitPromise = get().refreshHarnessStatus();
+        for (const id of get().workspace.acpSideSessionIds) void deleteSideSession("antigravity", id);
+        try {
+          const guardEnabled = await bridge.initClaudeMode(existingHelmInstall);
+          set({ guardEnabled });
+          if (guardEnabled) await get().refreshGuard();
+          else await get().refreshLocalClaude();
+        } catch (error) {
+          get().showToast(msg("无法初始化 Claude 运行环境：{error}", { error: errorText(error) }), "error");
+        }
+        await Promise.all([get().refreshSessions(), get().refreshProvider()]);
+        void get().refreshExtensions();
+
+        // Restore last active session (without starting live CLI processes) or welcome cwd,
+        // only when the user has not already navigated during boot.
+        const tryRestoreSession = async (ref: PersistedSessionRef): Promise<boolean> => {
+          if (get().activeTabId !== null || get().tasksOpen) return true;
+          const existingTab = Object.values(get().tabs).find(
+            (tab) =>
+              tab.chat.sessionId === ref.sessionId &&
+              tab.harness === ref.harness &&
+              (!ref.cwd || !tab.cwd || tab.cwd === ref.cwd),
+          );
+          if (existingTab) {
+            const sKey = draftSessionKey(existingTab.harness, ref.sessionId);
+            hydrateTabDraftIfEmpty(existingTab.id, sKey);
+            restoreSessionWorkbenchAndSideDrafts(existingTab.id, sKey, existingTab.harness, existingTab.cwd);
+            set({ activeTabId: existingTab.id });
+            if (!isAcp(existingTab.harness) && existingTab.task?.restored) {
+              void restoreHistory(existingTab.id);
+            }
+            return true;
+          }
+          const matchedSession = get().sessions.find(
+            (s) =>
+              (s.harness ?? "claude") === ref.harness &&
+              s.id === ref.sessionId &&
+              (!ref.cwd || s.cwd === ref.cwd) &&
+              !routerPath(s.cwd),
+          );
+          if (!matchedSession) return false;
+          const harness = matchedSession.harness ?? "claude";
+          if (isAcp(harness)) {
+            const id = newTabId();
+            const tab = makeTab(
+              {
+                id,
+                cwd: matchedSession.cwd,
+                title: matchedSession.title,
+                harness,
+                updatedAt: matchedSession.modifiedAtMs,
+                task: { restored: true, paused: true },
+                acpConfig:
+                  harness === "codex"
+                    ? { mode: get().acpDefaults.codex?.mode ?? "review" }
+                    : {},
+                chat: createChatState({
+                  cwd: matchedSession.cwd,
+                  sessionId: matchedSession.id,
+                  harness,
+                }),
+              },
+              get().settings,
+            );
+            const sKey = draftSessionKey(harness, matchedSession.id);
+            set((s) => ({
+              tabs: { ...s.tabs, [id]: tab },
+              activeTabId: id,
+              recentProjects: matchedSession.cwd
+                ? rememberProject(s.recentProjects, matchedSession.cwd)
+                : s.recentProjects,
+            }));
+            hydrateTabDraftIfEmpty(id, sKey);
+            restoreSessionWorkbenchAndSideDrafts(id, sKey, harness, matchedSession.cwd);
+            if (matchedSession.cwd) void get().refreshExtensions(matchedSession.cwd);
+            return true;
+          }
+          await get().openSession(matchedSession);
+          return true;
+        };
+
+        let pendingAcpRestore: PersistedSessionRef | null = null;
+        if (get().activeTabId === null && !get().tasksOpen) {
+          const activeRef = savedWorkspace.activeSession;
+          if (activeRef) {
+            const restoredNow = await tryRestoreSession(activeRef);
+            if (!restoredNow && isAcp(activeRef.harness)) {
+              pendingAcpRestore = activeRef;
+            }
+          } else if (
+            savedWorkspace.welcomeCwd &&
+            !tabHasDraftContent(get().welcomeTab)
+          ) {
+            const cleanWelcome = savedWorkspace.welcomeCwd;
+            set((state) => ({
+              welcomeTab: {
+                ...state.welcomeTab,
+                cwd: cleanWelcome,
+                projectName: projectNameOf(cleanWelcome),
+                chat: { ...state.welcomeTab.chat, cwd: cleanWelcome },
+              },
+            }));
+            hydrateTabDraftIfEmpty(WELCOME_TAB_ID, draftWelcomeKey(cleanWelcome));
+          } else if (get().welcomeTab.cwd) {
+            hydrateTabDraftIfEmpty(WELCOME_TAB_ID, draftWelcomeKey(get().welcomeTab.cwd));
           }
         }
-        set({ completedTasks });
-      } catch {
-        get().showToast(msg("无法读取已完成任务记录"), "error");
-      }
-      await bridge.onSessionEvent((payload) => {
-        if (isEphemeralProcessId(payload.tabId) || payload.tabId.startsWith("router:")) return;
-        if (payload.event.kind === "init") {
-          settleSideInitWaiter(payload.tabId, "ready");
-        } else if (
-          payload.event.kind === "cli" &&
-          payload.event.value.type === "system" &&
-          payload.event.value.subtype === "init"
-        ) {
-          settleSideInitWaiter(payload.tabId, "ready");
-        } else if (payload.event.kind === "exit") {
-          settleSideInitWaiter(payload.tabId, "exited");
-        }
-        eventQueue.push(payload);
-        scheduleFlush();
-      });
-      await bridge.onHarnessUpdateProgress?.((progress) => {
-        if (!progress?.id || !progress.detail) return;
-        set((state) => {
-          if (!state.harnessUpdating[progress.id]) return state;
-          if (state.harnessUpdateProgress[progress.id] === progress.detail) return state;
-          return {
-            harnessUpdateProgress: {
-              ...state.harnessUpdateProgress,
-              [progress.id]: progress.detail,
-            },
-          };
+
+        set({ booted: true });
+        void harnessInitPromise.then(async () => {
+          chooseWelcomeHarness();
+          await Promise.allSettled([codexSyncInFlight, ...pendingBuiltinLists()]);
+          if (pendingAcpRestore && get().activeTabId === null && !get().tasksOpen) {
+            const prevSuppress = suppressWorkspaceSave;
+            suppressWorkspaceSave = true;
+            try {
+              await tryRestoreSession(pendingAcpRestore);
+            } finally {
+              suppressWorkspaceSave = prevSuppress;
+            }
+          }
+          if (get().booted) freezeManualProjectOrder();
         });
-      });
-      await bridge.onGuardStatus((status) => {
-        if (get().guardEnabled !== true || get().switchingGuard) return;
-        const shouldFetchVersion = status.reachable && get().cliVersion === null;
-        const wasReady = get().guard?.canLaunch === true;
-        set({
-          guard: status,
-          guardReceivedAt: Date.now(),
-          ...(status.reachable ? {} : { cliVersion: null }),
-        });
-        if (shouldFetchVersion) void get().refreshCliVersion();
-        if (!wasReady && status.canLaunch) void get().checkAuth(get().welcomeTab.cwd);
-        maybeCheckClaudeUpdateOnGuardReady(wasReady, status);
-      });
-      await bridge.onHarnessAuthChanged?.(({ harness, generation }) => {
-        if (isHarnessId(harness)) {
-          void get().handleHarnessAuthChanged(harness, generation);
-        }
-      });
-      refreshPlugins();
-      const harnessInitPromise = get().refreshHarnessStatus();
-      for (const id of get().workspace.acpSideSessionIds) void deleteSideSession("antigravity", id);
-      try {
-        const guardEnabled = await bridge.initClaudeMode(existingHelmInstall);
-        set({ guardEnabled });
-        if (guardEnabled) await get().refreshGuard();
-        else await get().refreshLocalClaude();
-      } catch (error) {
-        get().showToast(msg("无法初始化 Claude 运行环境：{error}", { error: errorText(error) }), "error");
+      } finally {
+        suppressWorkspaceSave = false;
       }
-      await Promise.all([get().refreshSessions(), get().refreshProvider()]);
-      void get().refreshExtensions();
-      set({ booted: true });
-      void harnessInitPromise.then(async () => {
-        chooseWelcomeHarness();
-        await Promise.allSettled([codexSyncInFlight, ...pendingBuiltinLists()]);
-        if (get().booted) freezeManualProjectOrder();
-      });
     },
 
     refreshHarnessUsage: async (harness, reason = "open") => {
@@ -4164,7 +4696,35 @@ export const useApp = create<AppState>((set, get) => {
           chat: { ...state.welcomeTab.chat, cwd: clean },
         },
       }));
+      if (clean && !tabHasDraftContent(get().welcomeTab)) {
+        hydrateTabDraftIfEmpty(WELCOME_TAB_ID, draftWelcomeKey(clean));
+      }
       void get().refreshExtensions(clean || null);
+    },
+
+    openSessionSearchResult: async ({ entry, ...search }) => {
+      // Publish the navigation request with the selected tab. MessageList waits
+      // for replay, so late I/O can never select the session again.
+      const existing = entry.tabId ? get().tabs[entry.tabId] : undefined;
+      let loading: Promise<void> | undefined;
+      if (existing) get().selectTab(existing.id);
+      else if (entry.summary) loading = get().openSession(entry.summary);
+      else return get().showToast(msg("未找到对应的来源会话"), "warn");
+
+      const state = get();
+      const tab = state.activeTabId ? state.tabs[state.activeTabId] : undefined;
+      if (!tab || tab.harness !== entry.harness || (entry.cwd && tab.cwd !== entry.cwd) ||
+          (entry.sessionId ? tab.chat.sessionId !== entry.sessionId : tab.id !== entry.tabId)) return;
+      const seq = ++chatScrollSeq;
+      const panel = state.rightPanels[tab.id];
+      set({
+        chatScrollRequest: { tabId: tab.id, search, seq, highlight: true },
+        ...(panel?.open && panel.fullscreen ? {
+          rightPanels: { ...state.rightPanels, [tab.id]: { ...panel, fullscreenMainActive: true } },
+        } : {}),
+      });
+      await (loading ?? loadingHistory.get(tab.id));
+      if (get().tabs[tab.id]?.task?.restored) get().clearChatScrollRequest(seq);
     },
 
     openSession: async (summary) => {
@@ -4175,6 +4735,11 @@ export const useApp = create<AppState>((set, get) => {
         tab.chat.sessionId === summary.id && tab.harness === harness &&
         (!cwd || !tab.cwd || tab.cwd === cwd));
       if (existing) {
+        const sKey = draftSessionKey(harness, summary.id);
+        hydrateTabDraftIfEmpty(existing.id, sKey);
+        if (!state.rightPanels[existing.id]) {
+          restoreSessionWorkbenchAndSideDrafts(existing.id, sKey, harness, existing.cwd);
+        }
         get().selectTab(existing.id);
         return;
       }
@@ -4196,6 +4761,9 @@ export const useApp = create<AppState>((set, get) => {
         activeTabId: id,
         recentProjects: cwd ? rememberProject(s.recentProjects, cwd) : s.recentProjects,
       }));
+      const sKey = draftSessionKey(harness, summary.id);
+      hydrateTabDraftIfEmpty(id, sKey);
+      restoreSessionWorkbenchAndSideDrafts(id, sKey, harness, cwd);
       if (acp) {
         await startLiveProcess(id);
         return;
@@ -4759,8 +5327,10 @@ export const useApp = create<AppState>((set, get) => {
       if (tabId && recallInFlight.has(tabId)) return;
       if (!tabId) {
         const welcome = state.welcomeTab;
-        const trimmedWelcome = welcome.draft.trim();
-        const isBtwWelcome = /^\/btw(?:\s|$)/.test(trimmedWelcome);
+        const isBtwWelcome =
+          stripBtwPrefixFromSegments(
+            welcome.segments.length > 0 ? welcome.segments : textToSegments(welcome.draft),
+          ) !== null;
         const previewPayload = serializeDraftForSend(
           welcome.segments,
           welcome.attachments,
@@ -4825,19 +5395,133 @@ export const useApp = create<AppState>((set, get) => {
           return;
         }
       }
-      const btwMatch = trimmedDraft.match(/^\/btw(?:\s+([\s\S]*))?$/);
-      if (btwMatch) {
-        if (!hasCapability(tab.harness, "chat.side")) return get().showToast(msg("当前运行环境不支持侧边会话"), "warn");
-        const queryText = (btwMatch[1] ?? "").trim();
-        set((current) => withTab(current, tabId, (t) => ({ ...t, draft: "", segments: [], composerHistory: null })));
-        get().openSideChat(tabId);
-        if (queryText) {
-          if (canLaunchTab(get(), tab)) {
-            await get().sendSideChat(queryText, tabId);
-          } else {
-            get().setSideChatDraft(queryText, tabId);
-          }
+      const sourceSegments = tab.segments.length > 0 ? tab.segments : textToSegments(tab.draft);
+      const btwSegments = stripBtwPrefixFromSegments(sourceSegments);
+      if (btwSegments !== null) {
+        if (!hasCapability(tab.harness, "chat.side")) {
+          get().showToast(msg("当前运行环境不支持侧边会话"), "warn");
+          return;
         }
+        const btwAttachments = tab.attachments;
+        const btwLocalImages = attachmentsToUserImages(btwAttachments);
+        const btwFallbackImages = btwLocalImages.length > 0 ? btwLocalImages : tab.images;
+        const btwSerialized = serializeDraftForSend(btwSegments, btwAttachments, tab.cwd);
+        const btwImages: ImagePayload[] =
+          btwSerialized.images.length > 0
+            ? btwSerialized.images
+            : btwFallbackImages.map(({ mediaType, data }) => ({ mediaType, data }));
+
+        if (rejectsImages(tab) && btwImages.length > 0) {
+          get().showToast(msg("此运行环境不支持图片"), "warn");
+          return;
+        }
+
+        const hasBtwPayload =
+          Boolean(btwSerialized.text) ||
+          btwImages.length > 0 ||
+          btwAttachments.length > 0 ||
+          btwSegments.some((seg) => seg.type === "quote" || seg.type === "mention");
+
+        if (!hasBtwPayload) {
+          set((current) =>
+            withTab(current, tabId, (t) => ({
+              ...t,
+              draft: "",
+              segments: [],
+              attachments: [],
+              images: [],
+              composerHistory: null,
+            })),
+          );
+          get().openSideChat(tabId);
+          return;
+        }
+
+        if (
+          isAcp(tab.harness) &&
+          btwSerialized.text &&
+          /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/i.test(btwSerialized.text)
+        ) {
+          get().showToast(msg("请使用 Helm 界面操作此功能"), "warn");
+          return;
+        }
+
+        const hasRichBtwAttachments =
+          btwAttachments.length > 0 ||
+          btwFallbackImages.length > 0 ||
+          btwSegments.some((seg) => seg.type === "mention");
+
+        if (!canLaunchTab(get(), tab)) {
+          if (hasRichBtwAttachments) {
+            const reason = tabUnavailableReason(get(), tab);
+            if (reason) get().showToast(reason, "warn");
+            return;
+          }
+          const draftHandoff = splitBtwSegmentsForDraft(btwSegments);
+          set((current) => {
+            const cleared = withTab(current, tabId, (t) => ({
+              ...t,
+              draft: "",
+              segments: [],
+              attachments: [],
+              images: [],
+              composerHistory: null,
+            }));
+            const panels = withPanels(current, tabId, (sidePanel, rightPanel, cwd) => {
+              const resolved = resolveBtwTargetThreadInPanels(
+                sidePanel,
+                rightPanel,
+                cwd,
+                tab.harness,
+                draftHandoff,
+              );
+              return { sidePanel: resolved.sidePanel, rightPanel: resolved.rightPanel };
+            });
+            return { ...cleared, ...panels };
+          });
+          return;
+        }
+
+        const prevMainComposer = hasRichBtwAttachments
+          ? {
+              draft: tab.draft,
+              segments: tab.segments,
+              attachments: tab.attachments,
+              images: tab.images,
+              composerHistory: tab.composerHistory ?? null,
+            }
+          : undefined;
+        let targetThreadId = "";
+        set((current) => {
+          const cleared = withTab(current, tabId, (t) => ({
+            ...t,
+            draft: "",
+            segments: [],
+            attachments: [],
+            images: [],
+            composerHistory: null,
+          }));
+          const panels = withPanels(current, tabId, (sidePanel, rightPanel, cwd) => {
+            const resolved = resolveBtwTargetThreadInPanels(
+              sidePanel,
+              rightPanel,
+              cwd,
+              tab.harness,
+            );
+            targetThreadId = resolved.threadId;
+            return { sidePanel: resolved.sidePanel, rightPanel: resolved.rightPanel };
+          });
+          return { ...cleared, ...panels };
+        });
+
+        await get().sendSideChat(btwSerialized.text, tabId, targetThreadId, {
+          displayText: btwSerialized.displayText,
+          images: btwImages,
+          localImages: btwFallbackImages,
+          attachments: btwAttachments,
+          segments: btwSegments,
+          ...(prevMainComposer ? { restoreMainComposer: prevMainComposer } : {}),
+        });
         return;
       }
       if (isAcp(tab.harness) && (
@@ -4924,15 +5608,24 @@ export const useApp = create<AppState>((set, get) => {
         });
         if (!started || get().tabs[tabId]?.chat.interruptRequested) {
           set((current) =>
-            withTab(current, tabId, (t) => ({
-              ...t,
-              draft: prevDraft,
-              segments: prevSegments,
-              attachments: prevAttachments,
-              images: prevImages,
-              composerHistory: prevComposerHistory,
-              startingPrompt: null,
-            })),
+            withTab(current, tabId, (t) => {
+              const hasNewInput =
+                t.draft.length > 0 ||
+                t.segments.length > 0 ||
+                t.attachments.length > 0 ||
+                t.images.length > 0;
+              return hasNewInput
+                ? { ...t, startingPrompt: null }
+                : {
+                    ...t,
+                    draft: prevDraft,
+                    segments: prevSegments,
+                    attachments: prevAttachments,
+                    images: prevImages,
+                    composerHistory: prevComposerHistory,
+                    startingPrompt: null,
+                  };
+            }),
           );
           return;
         }
@@ -5550,7 +6243,7 @@ export const useApp = create<AppState>((set, get) => {
         return next;
       })),
 
-    sendSideChat: async (promptOverride, tabId, threadId) => {
+    sendSideChat: async (promptOverride, tabId, threadId, options) => {
       const state = get();
       const mainId = tabId ?? state.activeTabId;
       const mainTab = mainId ? state.tabs[mainId] : undefined;
@@ -5586,9 +6279,43 @@ export const useApp = create<AppState>((set, get) => {
           ? serializeDraftForSend(outgoingSegments, [], mainTab.cwd).text
           : draftTrimmed
         : promptOverride.trim();
-      if (!prompt) return;
+      const payloadImages: ImagePayload[] = useComposerPayload
+        ? []
+        : options?.images ??
+          (options?.localImages
+            ? options.localImages.map(({ mediaType, data }) => ({ mediaType, data }))
+            : options?.attachments
+              ? attachmentsToUserImages(options.attachments).map(({ mediaType, data }) => ({
+                  mediaType,
+                  data,
+                }))
+              : []);
+      const localImages: UserImage[] = useComposerPayload
+        ? []
+        : options?.localImages && options.localImages.length > 0
+          ? options.localImages
+          : options?.attachments
+            ? attachmentsToUserImages(options.attachments)
+            : payloadImages.map((img, idx) => ({
+                id: `side-img-${Date.now().toString(36)}-${idx}`,
+                mediaType: img.mediaType,
+                data: img.data,
+              }));
+      const itemAttachments = useComposerPayload ? undefined : options?.attachments;
+      const itemSegments = useComposerPayload ? outgoingSegments : options?.segments;
+      const displayText = useComposerPayload
+        ? prompt
+        : options?.displayText !== undefined
+          ? options.displayText
+          : prompt;
+
+      if (!prompt && payloadImages.length === 0) return;
       if (!canLaunchTab(get(), mainTab)) return;
-      if (isAcp(mainTab.harness) && /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/.test(prompt)) {
+      if (rejectsImages(mainTab) && payloadImages.length > 0) {
+        get().showToast(msg("此运行环境不支持图片"), "warn");
+        return;
+      }
+      if (isAcp(mainTab.harness) && prompt && /^\/(?:btw|usage|rewind|fork|compact)(?:\s|$)/i.test(prompt)) {
         get().showToast(msg("请使用 Helm 界面操作此功能"), "warn");
         return;
       }
@@ -5598,9 +6325,82 @@ export const useApp = create<AppState>((set, get) => {
       const claudeModel = selection.model === "default" ? null : selection.model ?? null;
       const prevDraft = targetThread.draft;
       const prevTitle = targetThread.title;
+      const fallbackRestoreDraft = useComposerPayload
+        ? prevDraft
+        : promptOverride.trim() || options?.displayText || prompt;
+      const restoreDraftOnFailure = (t: SideChatThread): Partial<SideChatThread> => {
+        if (t.draft.length > 0 || (t.quotes?.length ?? 0) > 0) return {};
+        if (useComposerPayload) {
+          return {
+            draft: prevDraft,
+            ...(prevQuotes.length > 0 ? { quotes: prevQuotes } : {}),
+          };
+        }
+        const hasMention = itemSegments?.some((seg) => seg.type === "mention") ?? false;
+        if (!hasMention && itemSegments && itemSegments.some((seg) => seg.type === "quote")) {
+          const split = splitBtwSegmentsForDraft(itemSegments);
+          return {
+            draft: split.draft,
+            ...(split.quotes.length > 0 ? { quotes: split.quotes } : {}),
+          };
+        }
+        return { draft: fallbackRestoreDraft };
+      };
+      const buildStartupFailurePatch = (
+        current: AppState,
+        threadPatch: Partial<SideChatThread> = {},
+      ): Partial<AppState> => {
+        const snapshot = options?.restoreMainComposer;
+        const mainTabNow = current.tabs[mainId];
+        const restoreMain = Boolean(
+          snapshot &&
+            mainTabNow &&
+            mainTabNow.draft.length === 0 &&
+            mainTabNow.segments.length === 0 &&
+            mainTabNow.attachments.length === 0 &&
+            mainTabNow.images.length === 0,
+        );
+        const mainPatch =
+          restoreMain && snapshot
+            ? withTab(current, mainId, (tab) => ({
+                ...tab,
+                draft: snapshot.draft,
+                segments: snapshot.segments,
+                attachments: snapshot.attachments,
+                images: snapshot.images,
+                composerHistory: snapshot.composerHistory,
+              }))
+            : {};
+        const sidePatch = withPanels(current, mainId, (sp, rp) => ({
+          sidePanel: {
+            ...sp,
+            threads: sp.threads.map((t) =>
+              t.id === resolvedThreadId
+                ? {
+                    ...t,
+                    ...threadPatch,
+                    title: prevTitle,
+                    ...(restoreMain ? {} : restoreDraftOnFailure(t)),
+                  }
+                : t,
+            ),
+          },
+          rightPanel: {
+            ...rp,
+            tabs: rp.tabs.map((rt) =>
+              rt.kind === "side_chat" && rt.threadId === resolvedThreadId
+                ? { ...rt, title: prevTitle }
+                : rt,
+            ),
+          },
+        }));
+        return { ...mainPatch, ...sidePatch };
+      };
       const titleSource = useComposerPayload
         ? draftTrimmed || (prevQuotes[0] ? inlineQuotePreview(prevQuotes[0].text) : prompt)
-        : prompt;
+        : displayText ||
+          prompt ||
+          (payloadImages.length > 0 ? msg("[{count} 张图片]", { count: payloadImages.length }) : "");
       const snippet = titleSource.replace(/\s+/g, " ").trim().slice(0, 18);
       const nextTitle = isDefaultSideChatTitle(targetThread.title) && snippet ? snippet : targetThread.title;
 
@@ -5678,11 +6478,7 @@ export const useApp = create<AppState>((set, get) => {
           }
         } catch (error) {
           if (!sameProcess()) return;
-          set(s => withSideChatThread(s, mainId, resolvedThreadId, t => ({
-            ...t,
-            draft: t.draft || prevDraft,
-            ...(useComposerPayload && (t.quotes?.length ?? 0) === 0 && prevQuotes.length > 0 ? { quotes: prevQuotes } : {}),
-          })));
+          set((s) => buildStartupFailurePatch(s));
           dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
           dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_notice", level: "error", text: msg("切换侧边模型失败：") + errorText(error) });
           return;
@@ -5759,31 +6555,7 @@ export const useApp = create<AppState>((set, get) => {
             }
             if (initOutcome === "exited") {
               set((current) =>
-                withPanels(current, mainId, (sp, rp) => ({
-                  sidePanel: {
-                    ...sp,
-                    threads: sp.threads.map((t) =>
-                      t.id === resolvedThreadId
-                        ? {
-                            ...t,
-                            live: false,
-                            startToken: undefined,
-                            title: prevTitle,
-                            draft: promptOverride !== undefined ? t.draft : prevDraft,
-                            ...(promptOverride !== undefined ? {} : { quotes: prevQuotes }),
-                          }
-                        : t,
-                    ),
-                  },
-                  rightPanel: {
-                    ...rp,
-                    tabs: rp.tabs.map((rt) =>
-                      rt.kind === "side_chat" && rt.threadId === resolvedThreadId
-                        ? { ...rt, title: prevTitle }
-                        : rt,
-                    ),
-                  },
-                })),
+                buildStartupFailurePatch(current, { live: false, startToken: undefined }),
               );
               return;
             }
@@ -5792,30 +6564,7 @@ export const useApp = create<AppState>((set, get) => {
           settleSideInitWaiter(btwTabId, "cancelled", token);
           if (!currentThread() || !stillStarting()) return;
           set((current) =>
-            withPanels(current, mainId, (sp, rp) => ({
-              sidePanel: {
-                ...sp,
-                threads: sp.threads.map((t) =>
-                  t.id === resolvedThreadId
-                    ? {
-                        ...t,
-                        live: false, startToken: undefined,
-                        title: prevTitle,
-                        draft: promptOverride !== undefined ? t.draft : prevDraft,
-                        ...(promptOverride !== undefined ? {} : { quotes: prevQuotes }),
-                      }
-                    : t,
-                ),
-              },
-              rightPanel: {
-                ...rp,
-                tabs: rp.tabs.map((rt) =>
-                  rt.kind === "side_chat" && rt.threadId === resolvedThreadId
-                    ? { ...rt, title: prevTitle }
-                    : rt,
-                ),
-              },
-            })),
+            buildStartupFailurePatch(current, { live: false, startToken: undefined }),
           );
           dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "idle" });
           dispatchSideChatLocal(mainId, resolvedThreadId, {
@@ -5832,9 +6581,10 @@ export const useApp = create<AppState>((set, get) => {
           thread.chat,
           {
             kind: "local_user",
-            text: prompt,
-            images: [],
-            ...(outgoingSegments ? { segments: outgoingSegments } : {}),
+            text: displayText,
+            images: localImages,
+            ...(itemAttachments && itemAttachments.length > 0 ? { attachments: itemAttachments } : {}),
+            ...(itemSegments && itemSegments.length > 0 ? { segments: itemSegments } : {}),
             timestamp: Date.now(),
           },
           Date.now(),
@@ -5843,8 +6593,8 @@ export const useApp = create<AppState>((set, get) => {
         return { ...thread, acpWaitingPrompt: waiting, chat: waiting ? { ...chat, status: "starting" } : chat };
       }));
       try {
-        if (isAcp(mainTab.harness)) await bridge.acpPrompt(btwTabId, prompt, []);
-        else await bridge.sendUserMessage(btwTabId, prompt, []);
+        if (isAcp(mainTab.harness)) await bridge.acpPrompt(btwTabId, prompt, payloadImages);
+        else await bridge.sendUserMessage(btwTabId, prompt, payloadImages);
       } catch (error) {
         if (!get().sideChats[mainId]?.threads.some((thread) => thread.id === resolvedThreadId && thread.live)) return;
         dispatchSideChatLocal(mainId, resolvedThreadId, {
@@ -6027,8 +6777,21 @@ export const useApp = create<AppState>((set, get) => {
               },
             };
           }
+          if (kind === "search") {
+            const opened = openWorkbenchTab(sidePanel, rightPanel, "search", targetLauncher);
+            const nextSeq = ++searchFocusSeq;
+            return {
+              ...opened,
+              rightPanel: {
+                ...opened.rightPanel,
+                tabs: opened.rightPanel.tabs.map((rt) =>
+                  rt.kind === "search" ? { ...rt, focusSeq: nextSeq } : rt,
+                ),
+              },
+            };
+          }
           if (kind === "files" || kind === "terminal") {
-            return openWorkbenchTab(sidePanel, rightPanel, kind, targetLauncher, false);
+            return openWorkbenchTab(sidePanel, rightPanel, kind, targetLauncher, kind === "files");
           }
           if (kind === "subagents") {
             return openWorkbenchTab(sidePanel, rightPanel, "subagents", targetLauncher, true);
@@ -6316,6 +7079,27 @@ export const useApp = create<AppState>((set, get) => {
       );
     },
 
+    openWorkspaceSearch: (tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      const mainTab = mainId ? get().tabs[mainId] : undefined;
+      if (!mainId || !mainTab || !mainTab.cwd) return;
+      set((state) =>
+        withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "search");
+          const nextSeq = ++searchFocusSeq;
+          return {
+            ...opened,
+            rightPanel: {
+              ...opened.rightPanel,
+              tabs: opened.rightPanel.tabs.map((rt) =>
+                rt.kind === "search" ? { ...rt, focusSeq: nextSeq } : rt,
+              ),
+            },
+          };
+        }),
+      );
+    },
+
     openFileInWorkbench: async (rawPath, opts) => {
       let stateSnap = get();
       let mainId = opts?.tabId ?? stateSnap.activeTabId;
@@ -6420,58 +7204,252 @@ export const useApp = create<AppState>((set, get) => {
       };
       if (preloaded) stageFile(request, preloaded);
 
-      const requestTabTitle = formatDisplayPath(stripExternalFilePrefix(request.path)).fileName;
+      set((state) => {
+        let nextHistory = state.fileNavHistories[resolvedId] ?? { entries: [], index: -1 };
+        const panelResult = withPanels(state, resolvedId, (sidePanel, rightPanel) => {
+          const prevSource = captureFileViewerSnapshot(
+            rightPanel,
+            opts?.sourceLocation?.rightTabId ?? opts?.rightTabId,
+          );
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "files");
+          const targetId = opened.rightPanel.activeId;
 
-      set((state) => ({
-        ...withPanels(state, resolvedId, (sidePanel, rightPanel) => {
-          const opened =
-            opts?.rightTabId && !opts.newTab
-              ? { sidePanel, rightPanel }
-              : openWorkbenchTab(sidePanel, rightPanel, "files", undefined, !opts?.newTab);
-          const targetId = opts?.newTab
-            ? opened.rightPanel.activeId
-            : opts?.rightTabId ?? opened.rightPanel.activeId;
+          if (!opts?.fromHistory) {
+            if (prevSource) {
+              if (nextHistory.index < 0) {
+                nextHistory = pushFileNavLocation(nextHistory, prevSource);
+              } else if (nextHistory.entries[nextHistory.index]?.path === prevSource.path) {
+                nextHistory = updateCurrentFileNavLocation(nextHistory, {
+                  rightTabId: prevSource.rightTabId,
+                  ...(prevSource.scrollTop !== undefined ? { scrollTop: prevSource.scrollTop } : {}),
+                  selectionStartLine: prevSource.selectionStartLine,
+                  selectionEndLine: prevSource.selectionEndLine,
+                  selectionText: prevSource.selectionText,
+                  ...(prevSource.line !== undefined && nextHistory.entries[nextHistory.index]?.line === undefined
+                    ? { line: prevSource.line }
+                    : {}),
+                  ...(prevSource.endLine !== undefined && nextHistory.entries[nextHistory.index]?.endLine === undefined
+                    ? { endLine: prevSource.endLine }
+                    : {}),
+                });
+              }
+            }
+            if (opts?.sourceLocation) {
+              const mergedSource: FileNavLocation = {
+                ...(prevSource && prevSource.path === opts.sourceLocation.path ? prevSource : {}),
+                ...opts.sourceLocation,
+              };
+              nextHistory = pushFileNavLocation(nextHistory, mergedSource);
+            }
+            nextHistory = pushFileNavLocation(nextHistory, {
+              rightTabId: targetId,
+              path: relPath,
+              ...(line !== undefined ? { line } : {}),
+              ...(endLine !== undefined ? { endLine } : {}),
+            });
+          }
+
           return {
-            ...opened,
+            sidePanel: opened.sidePanel,
             rightPanel: {
               ...opened.rightPanel,
-              tabs: opened.rightPanel.tabs.map((rt) => {
-                if (
-                  opts?.newTab &&
-                  rt.id === opts.rightTabId &&
-                  opts.restoreSourceFile &&
-                  rt.fileRevealRequest?.fromTree &&
-                  rt.fileRevealRequest.seq === opts.restoreSourceFile.expectedSeq
-                ) {
-                  const prior = opts.restoreSourceFile.request;
-                  return {
-                    ...rt,
-                    title: prior
-                      ? formatDisplayPath(stripExternalFilePrefix(prior.path)).fileName
-                      : WORKBENCH_TAB_DEFAULTS.files.title,
-                    fileRevealRequest: prior,
-                  };
-                }
-                return rt.id === targetId
-                  ? {
-                      ...rt,
-                      title: requestTabTitle,
-                      fileRevealRequest: request,
-                    }
-                  : rt;
-              }),
+              tabs: opened.rightPanel.tabs.map((rt) =>
+                rt.id === targetId ? revealInFiles(rt, request) : rt,
+              ),
             },
           };
-        }),
-        ...(state.tasksOpen
-          ? {
-              tasksOpen: false,
-              activeTabId: resolvedId,
-              ...withTab(state, resolvedId, (t) => ({ ...t, unread: false })),
-            }
-          : {}),
-      }));
+        });
+        return {
+          ...panelResult,
+          fileNavHistories: {
+            ...state.fileNavHistories,
+            [resolvedId]: nextHistory,
+          },
+          ...(state.tasksOpen
+            ? {
+                tasksOpen: false,
+                activeTabId: resolvedId,
+                ...withTab(state, resolvedId, (t) => ({ ...t, unread: false })),
+              }
+            : {}),
+        };
+      });
       return true;
+    },
+
+    recordFileNavJump: (tabId, from, to) => {
+      set((state) => {
+        if (!state.tabs[tabId]) return {};
+        const prevSource = captureFileViewerSnapshot(state.rightPanels[tabId], from.rightTabId);
+        let nextHistory = state.fileNavHistories[tabId] ?? { entries: [], index: -1 };
+        const mergedFrom: FileNavLocation = {
+          ...(prevSource && prevSource.path === from.path ? prevSource : {}),
+          ...from,
+        };
+        nextHistory = pushFileNavLocation(nextHistory, mergedFrom);
+        nextHistory = pushFileNavLocation(nextHistory, to);
+        return {
+          fileNavHistories: { ...state.fileNavHistories, [tabId]: nextHistory },
+        };
+      });
+    },
+
+    navigateFileHistory: (delta, tabId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return false;
+      const initialHistory = get().fileNavHistories[mainId];
+      if (!initialHistory || initialHistory.index < 0) return false;
+
+      let updatedHistory = initialHistory;
+      const liveSnapshot = captureFileViewerSnapshot(get().rightPanels[mainId]);
+      if (
+        liveSnapshot &&
+        updatedHistory.entries[updatedHistory.index]?.path === liveSnapshot.path
+      ) {
+        updatedHistory = updateCurrentFileNavLocation(updatedHistory, {
+          rightTabId: liveSnapshot.rightTabId,
+          ...(liveSnapshot.scrollTop !== undefined ? { scrollTop: liveSnapshot.scrollTop } : {}),
+          selectionStartLine: liveSnapshot.selectionStartLine,
+          selectionEndLine: liveSnapshot.selectionEndLine,
+          selectionText: liveSnapshot.selectionText,
+        });
+      }
+
+      const stepped = stepFileNavHistory(updatedHistory, delta);
+      if (!stepped) return false;
+
+      const target = stepped.target;
+      const seq = ++fileRevealSeq;
+      const request: FileRevealRequest = {
+        path: target.path,
+        ...(target.line !== undefined ? { line: target.line } : {}),
+        ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        fromHistory: true,
+        ...(target.scrollTop !== undefined ? { restoreScrollTop: target.scrollTop } : {}),
+        ...(target.selectionStartLine !== undefined
+          ? { restoreSelectionStartLine: target.selectionStartLine }
+          : {}),
+        ...(target.selectionEndLine !== undefined
+          ? { restoreSelectionEndLine: target.selectionEndLine }
+          : {}),
+        ...(target.selectionText !== undefined
+          ? { restoreSelectionText: target.selectionText }
+          : {}),
+        seq,
+      };
+
+      set((state) => {
+        let resolvedRightTabId: string | undefined;
+        const panels = withPanels(state, mainId, (sidePanel, rightPanel) => {
+          const opened = openWorkbenchTab(sidePanel, rightPanel, "files");
+          resolvedRightTabId = opened.rightPanel.activeId;
+          return {
+            sidePanel: opened.sidePanel,
+            rightPanel: {
+              ...opened.rightPanel,
+              open: true,
+              fullscreenMainActive: false,
+              tabs: opened.rightPanel.tabs.map((rt) =>
+                rt.id === resolvedRightTabId ? revealInFiles(rt, request) : rt,
+              ),
+            },
+          };
+        });
+        const finalHistory = resolvedRightTabId && resolvedRightTabId !== target.rightTabId
+          ? updateCurrentFileNavLocation(stepped.history, { rightTabId: resolvedRightTabId })
+          : stepped.history;
+        return {
+          ...panels,
+          fileNavHistories: { ...state.fileNavHistories, [mainId]: finalHistory },
+        };
+      });
+      return true;
+    },
+
+    moveRightTab: (tabId, id, overId, fullscreen) => {
+      set((state) => {
+        const panel = state.rightPanels[tabId];
+        if (!panel) return {};
+        const ids = panel.tabs.map((t) => t.id);
+        if (fullscreen) ids.splice(Math.min(panel.mainTabIndex ?? 0, ids.length), 0, MAIN_CHAT_TAB);
+        const order = moveItem(ids, ids.indexOf(id), ids.indexOf(overId));
+        if (order === ids) return {};
+        const byId = new Map(panel.tabs.map((t) => [t.id, t]));
+        const tabs = order.filter((key) => key !== MAIN_CHAT_TAB).map((key) => byId.get(key)!);
+        const mainTabIndex = fullscreen ? order.indexOf(MAIN_CHAT_TAB) : panel.mainTabIndex;
+        return { rightPanels: { ...state.rightPanels, [tabId]: { ...panel, tabs, mainTabIndex } } };
+      });
+    },
+
+    selectFileTab: (tabId, path) => {
+      set((state) => {
+        const panel = state.rightPanels[tabId];
+        if (!panel) return {};
+        const filesTab = panel.tabs.find((rt) => rt.kind === "files");
+        if (!filesTab || filesTab.fileRevealRequest?.path === path) return {};
+        const prevSource = captureFileViewerSnapshot(panel, filesTab.id);
+        const snapped = snapshotFiles(filesTab);
+        const target = snapped.find((f) => f.path === path);
+        if (!target) return {};
+        let nextHistory = state.fileNavHistories[tabId] ?? { entries: [], index: -1 };
+        if (prevSource) {
+          if (nextHistory.index < 0) {
+            nextHistory = pushFileNavLocation(nextHistory, prevSource);
+          } else if (nextHistory.entries[nextHistory.index]?.path === prevSource.path) {
+            nextHistory = updateCurrentFileNavLocation(nextHistory, {
+              rightTabId: prevSource.rightTabId,
+              ...(prevSource.scrollTop !== undefined ? { scrollTop: prevSource.scrollTop } : {}),
+              selectionStartLine: prevSource.selectionStartLine,
+              selectionEndLine: prevSource.selectionEndLine,
+              selectionText: prevSource.selectionText,
+            });
+          }
+        }
+        nextHistory = pushFileNavLocation(nextHistory, {
+          rightTabId: filesTab.id,
+          path: target.path,
+          ...(target.line !== undefined ? { line: target.line } : {}),
+          ...(target.endLine !== undefined ? { endLine: target.endLine } : {}),
+        });
+        const nextReq = restoreFile(target, true);
+        const tabs = panel.tabs.map((rt) =>
+          rt.id === filesTab.id ? { ...rt, fileTabs: snapped, fileRevealRequest: nextReq } : rt,
+        );
+        return {
+          rightPanels: { ...state.rightPanels, [tabId]: { ...panel, tabs } },
+          fileNavHistories: { ...state.fileNavHistories, [tabId]: nextHistory },
+        };
+      });
+    },
+
+    moveFileTab: (tabId, path, overPath) => {
+      set((state) => {
+        const panel = state.rightPanels[tabId];
+        if (!panel) return {};
+        const tabs = panel.tabs.map((rt) => {
+          if (!rt.fileTabs) return rt;
+          const paths = rt.fileTabs.map((f) => f.path);
+          return { ...rt, fileTabs: moveItem(rt.fileTabs, paths.indexOf(path), paths.indexOf(overPath)) };
+        });
+        return { rightPanels: { ...state.rightPanels, [tabId]: { ...panel, tabs } } };
+      });
+    },
+
+    closeFileTab: (tabId, path) => {
+      set((state) => {
+        const panel = state.rightPanels[tabId];
+        if (!panel) return {};
+        const tabs = panel.tabs.map((rt) => {
+          if (!rt.fileTabs) return rt;
+          const index = rt.fileTabs.findIndex((f) => f.path === path);
+          if (index < 0) return rt;
+          const fileTabs = rt.fileTabs.filter((f) => f.path !== path);
+          if (rt.fileRevealRequest?.path !== path) return { ...rt, fileTabs };
+          const next = fileTabs[Math.min(index, fileTabs.length - 1)];
+          return { ...rt, fileTabs, fileRevealRequest: next ? restoreFile(next, true) : null };
+        });
+        return { rightPanels: { ...state.rightPanels, [tabId]: { ...panel, tabs } } };
+      });
     },
 
     selectRightTab: (rightTabId, tabId) => {
@@ -6703,7 +7681,63 @@ export const useApp = create<AppState>((set, get) => {
     generateCommitMessage: async (params) => {
       const state = get();
       const sourceTab = params.tabId ? state.tabs[params.tabId] : state.activeTabId ? state.tabs[state.activeTabId] : undefined;
-      if (sourceTab && isAcp(sourceTab.harness)) throw new Error(msg("此运行环境不支持生成提交信息"));
+      if (sourceTab?.harness === "codex") {
+        if (!canLaunchTab(state, sourceTab) || !bridge.codexGenerateCommitMessage) {
+          throw new Error(tabUnavailableReason(state, sourceTab) || msg("当前无法启动 Codex"));
+        }
+        if (params.signal?.aborted) {
+          throw createAbortError();
+        }
+
+        const modelOpt = findAcpConfigOption(sourceTab.chat.acp?.configOptions, "model");
+        const model =
+          params.model !== undefined
+            ? params.model
+            : (modelOpt?.currentValue ?? sourceTab.acpConfig[modelOpt?.id ?? "model"] ?? null);
+        const requestId = `codex-${newCommitGenProcessId()}`;
+        let rejectAbort!: (err: unknown) => void;
+        const abortPromise = new Promise<never>((_, reject) => {
+          rejectAbort = reject;
+        });
+        abortPromise.catch(() => undefined);
+
+        const onAbort = () => {
+          void bridge.codexCancelCommitMessage?.(requestId).catch(() => undefined);
+          rejectAbort(createAbortError());
+        };
+        params.signal?.addEventListener("abort", onAbort, { once: true });
+
+        try {
+          if (params.signal?.aborted) {
+            void bridge.codexCancelCommitMessage?.(requestId).catch(() => undefined);
+            throw createAbortError();
+          }
+          const genPromise = bridge.codexGenerateCommitMessage({
+            requestId,
+            tabId: params.tabId ?? sourceTab.id,
+            cwd: params.cwd,
+            prompt: params.prompt,
+            model,
+          });
+          genPromise.catch(() => undefined);
+          const rawText = await Promise.race([genPromise, abortPromise]);
+          const normalized = normalizeGeneratedCommitMessage(rawText);
+          if (!normalized) {
+            throw new Error(msg("未能提取到有效的提交信息"));
+          }
+          return normalized;
+        } catch (error) {
+          if (isAbortError(error) || (error as { code?: unknown } | null)?.code === "cancelled") {
+            throw createAbortError();
+          }
+          throw error instanceof Error ? error : new Error(errorText(error));
+        } finally {
+          params.signal?.removeEventListener("abort", onAbort);
+        }
+      }
+      if (sourceTab && sourceTab.harness !== "claude") {
+        throw new Error(msg("此运行环境不支持生成提交信息"));
+      }
       if (!canLaunchClaude(state)) throw new Error(claudeUnavailableReason(state));
       if (params.signal?.aborted) {
         throw createAbortError();
@@ -7728,6 +8762,18 @@ function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
   return promise;
 }
 
+useApp.subscribe((state, previous) => {
+  if (state.tabs !== previous.tabs) {
+    for (const id of restoredChatScrolls.keys()) {
+      if (previous.tabs[id] && !state.tabs[id]) restoredChatScrolls.delete(id);
+    }
+  }
+  const request = state.chatScrollRequest;
+  if (request?.search && (state.activeTabId !== request.tabId || state.tasksOpen)) {
+    state.clearChatScrollRequest(request.seq);
+  }
+});
+
 let lastSnapshot = "";
 useApp.subscribe((state,previous)=>{
   if (state.tabs === previous.tabs) return;
@@ -7746,6 +8792,593 @@ useApp.subscribe((state,previous)=>{
     lastSnapshot=value;
   } catch {
     state.showToast(msg("任务状态保存失败，请检查本地存储空间"),"error");
+  }
+});
+
+// --- Draft autosave & workspace session restore (Wave 3C Phase B) ---
+let suppressWorkspaceSave = false;
+let suppressDraftSave = false;
+let skipWelcomeDraftClear = false;
+
+const mainDraftSaver = createDebouncedSaver(300);
+const sideDraftSaver = createDebouncedSaver(300);
+const workspaceSaver = createDebouncedSaver(300);
+
+const pendingMainDraftWrites = new Map<
+  string,
+  { draft: string; segments: DraftSegment[]; attachments: AttachmentItem[] }
+>();
+const pendingSideDraftWrites = new Map<
+  string,
+  { sessionKey: string; threadId: string; draft: string; quotes: SideChatQuote[] }
+>();
+
+function tabHasDraftContent(tab: Pick<TabState, "draft" | "segments" | "attachments" | "images">): boolean {
+  return (
+    (tab.draft?.length ?? 0) > 0 ||
+    (tab.segments?.length ?? 0) > 0 ||
+    (tab.attachments?.length ?? 0) > 0 ||
+    (tab.images?.length ?? 0) > 0
+  );
+}
+
+function mainDraftKeyOf(tab: Pick<TabState, "harness" | "cwd" | "chat">): string | null {
+  if (tab.chat.sessionId) return draftSessionKey(tab.harness, tab.chat.sessionId);
+  return tab.cwd ? draftWelcomeKey(tab.cwd) : null;
+}
+
+function sideSessionKeyOf(tab: Pick<TabState, "harness" | "chat"> | undefined): string | null {
+  return tab?.chat.sessionId ? draftSessionKey(tab.harness, tab.chat.sessionId) : null;
+}
+
+function workbenchTabKeyOf(rt: RightWorkbenchTab): string {
+  if (rt.kind === "files" && rt.fileRevealRequest?.path) {
+    return `files:${rt.fileRevealRequest.path}`;
+  }
+  if (rt.kind === "side_chat" && rt.threadId) {
+    return `side_chat:${rt.threadId}`;
+  }
+  return rt.kind;
+}
+
+function flushPendingMainDraftWrites(): void {
+  if (pendingMainDraftWrites.size === 0) return;
+  const entries = Array.from(pendingMainDraftWrites.entries());
+  pendingMainDraftWrites.clear();
+  for (const [key, payload] of entries) {
+    saveMainDraft(key, payload);
+  }
+}
+
+function queueMainDraftWrite(
+  key: string,
+  payload: { draft: string; segments: DraftSegment[]; attachments: AttachmentItem[] },
+): void {
+  pendingMainDraftWrites.set(key, payload);
+  mainDraftSaver.schedule(flushPendingMainDraftWrites);
+}
+
+function clearMainDraftNow(key: string): void {
+  pendingMainDraftWrites.delete(key);
+  clearMainDraft(key);
+}
+
+function flushPendingSideDraftWrites(): void {
+  if (pendingSideDraftWrites.size === 0) return;
+  const entries = Array.from(pendingSideDraftWrites.values());
+  pendingSideDraftWrites.clear();
+  for (const entry of entries) {
+    saveSideChatDraft(entry.sessionKey, entry.threadId, {
+      draft: entry.draft,
+      quotes: entry.quotes,
+    });
+  }
+}
+
+function queueSideDraftWrite(
+  sessionKey: string,
+  threadId: string,
+  draft: string,
+  quotes: SideChatQuote[],
+): void {
+  const mapKey = sideChatDraftKey(sessionKey, threadId);
+  pendingSideDraftWrites.set(mapKey, { sessionKey, threadId, draft, quotes });
+  sideDraftSaver.schedule(flushPendingSideDraftWrites);
+}
+
+function clearSideDraftNow(sessionKey: string, threadId: string): void {
+  pendingSideDraftWrites.delete(sideChatDraftKey(sessionKey, threadId));
+  clearSideChatDraft(sessionKey, threadId);
+}
+
+function buildFileTabsSnapshot(rightPanel: RightPanelState | undefined): PersistedOpenFileTab[] {
+  if (!rightPanel) return [];
+  const tabs = rightPanel.tabs.filter((rt) => rt.kind === "files").flatMap(snapshotFiles);
+  return filterRestorableFileTabs(tabs);
+}
+
+function persistWorkspaceSnapshotNow(): void {
+  if (suppressWorkspaceSave) return;
+  const state = useApp.getState();
+  const now = Date.now();
+  const openTabs: PersistedSessionRef[] = [];
+  for (const tab of Object.values(state.tabs)) {
+    if (!tab.chat.sessionId || !tab.cwd || routerPath(tab.cwd)) continue;
+    openTabs.push({
+      harness: tab.harness,
+      sessionId: tab.chat.sessionId,
+      cwd: tab.cwd,
+      ...(tab.title ? { title: tab.title } : {}),
+    });
+  }
+
+  const existing = loadWorkspaceState({ now });
+  const sessions = { ...existing.sessions };
+  for (const tab of Object.values(state.tabs)) {
+    if (!tab.chat.sessionId || !tab.cwd || routerPath(tab.cwd)) continue;
+    const sKey = draftSessionKey(tab.harness, tab.chat.sessionId);
+    const rp = state.rightPanels[tab.id];
+    const scroll = chatScrollSnapshots.get(tab.id)?.() ?? restoredChatScrolls.get(tab.id);
+    if (!rp && !scroll) continue;
+    const activeRt = rp?.tabs.find((t) => t.id === rp.activeId);
+    const fileTabs = buildFileTabsSnapshot(rp);
+    const prevSession = sessions[sKey];
+    sessions[sKey] = {
+      rightPanelOpen: rp ? rp.open : (prevSession?.rightPanelOpen ?? false),
+      rightPanelWidth: state.workspace.rightPanelWidth,
+      ...(activeRt
+        ? { activeWorkbenchTabKey: workbenchTabKeyOf(activeRt) }
+        : prevSession?.activeWorkbenchTabKey
+          ? { activeWorkbenchTabKey: prevSession.activeWorkbenchTabKey }
+          : {}),
+      fileTabs: rp ? fileTabs : (prevSession?.fileTabs ?? []),
+      ...(scroll
+        ? { chatScrollTop: scroll.scrollTop, chatAtBottom: scroll.atBottom, chatAnchor: scroll.chatAnchor }
+        : prevSession?.chatScrollTop !== undefined
+          ? { chatScrollTop: prevSession.chatScrollTop, chatAtBottom: prevSession.chatAtBottom, chatAnchor: prevSession.chatAnchor }
+          : {}),
+      updatedAtMs: now,
+    };
+  }
+
+  const activeTab = state.activeTabId ? state.tabs[state.activeTabId] : undefined;
+  const activeSession =
+    activeTab?.chat.sessionId && activeTab.cwd && !routerPath(activeTab.cwd)
+      ? {
+          harness: activeTab.harness,
+          sessionId: activeTab.chat.sessionId,
+          cwd: activeTab.cwd,
+          ...(activeTab.title ? { title: activeTab.title } : {}),
+        }
+      : undefined;
+  const welcomeCwd = !activeSession
+    ? (activeTab?.cwd && !routerPath(activeTab.cwd)
+        ? activeTab.cwd
+        : state.welcomeTab.cwd || undefined)
+    : undefined;
+
+  saveWorkspaceState(
+    {
+      version: 1,
+      ...(activeSession ? { activeSession } : {}),
+      ...(welcomeCwd ? { welcomeCwd } : {}),
+      openTabs,
+      sessions,
+      updatedAtMs: now,
+    },
+    { now },
+  );
+}
+
+function scheduleWorkspaceSave(): void {
+  if (suppressWorkspaceSave) return;
+  workspaceSaver.schedule(persistWorkspaceSnapshotNow);
+}
+
+export function notifyWorkspaceChatScrollChanged(tabId: string): void {
+  if (suppressWorkspaceSave) return;
+  if (!useApp.getState().tabs[tabId]?.chat.sessionId) return;
+  scheduleWorkspaceSave();
+}
+
+export function notifyWorkspaceFileScrollChanged(tabId: string): void {
+  if (suppressWorkspaceSave) return;
+  if (!useApp.getState().tabs[tabId]?.chat.sessionId) return;
+  scheduleWorkspaceSave();
+}
+
+function rehydrateImageAttachments(
+  tabId: string,
+  attachments: readonly AttachmentItem[],
+): void {
+  if (typeof bridge?.readImageFile !== "function") return;
+  for (const att of attachments) {
+    if (att.kind !== "image" || !att.path || att.data) continue;
+    const targetId = att.id;
+    const targetPath = att.path;
+    let readPromise: Promise<{ mediaType: string; data: string; name: string }>;
+    try {
+      readPromise = Promise.resolve(bridge.readImageFile(targetPath));
+    } catch {
+      continue;
+    }
+    void readPromise
+      .then((img) => {
+        if (!img?.data) throw new Error("empty image");
+        suppressDraftSave = true;
+        try {
+          useApp.setState((state) => {
+            const patch = (tab: TabState): TabState => {
+              const idx = tab.attachments.findIndex((a) => a.id === targetId && !a.data);
+              if (idx < 0) return tab;
+              const nextAttachments = tab.attachments.slice();
+              nextAttachments[idx] = {
+                ...nextAttachments[idx],
+                data: img.data,
+                mediaType: img.mediaType || nextAttachments[idx].mediaType,
+                name: img.name || nextAttachments[idx].name,
+              };
+              return {
+                ...tab,
+                attachments: nextAttachments,
+                images: attachmentsToUserImages(nextAttachments),
+              };
+            };
+            if (tabId === WELCOME_TAB_ID) {
+              const next = patch(state.welcomeTab);
+              return next === state.welcomeTab ? state : { welcomeTab: next };
+            }
+            return withTab(state, tabId, patch);
+          });
+        } finally {
+          suppressDraftSave = false;
+        }
+      })
+      .catch(() => {
+        // File no longer exists on disk — drop the missing image and its dangling mention chip.
+        suppressDraftSave = true;
+        try {
+          useApp.setState((state) => {
+            const patch = (tab: TabState): TabState => {
+              if (!tab.attachments.some((a) => a.id === targetId)) return tab;
+              const nextAttachments = tab.attachments.filter((a) => a.id !== targetId);
+              const nextSegments = tab.segments.filter(
+                (seg) => !(seg.type === "mention" && seg.attachmentId === targetId),
+              );
+              return {
+                ...tab,
+                attachments: nextAttachments,
+                segments: nextSegments,
+                images: attachmentsToUserImages(nextAttachments),
+              };
+            };
+            if (tabId === WELCOME_TAB_ID) {
+              const next = patch(state.welcomeTab);
+              return next === state.welcomeTab ? state : { welcomeTab: next };
+            }
+            return withTab(state, tabId, patch);
+          });
+        } finally {
+          suppressDraftSave = false;
+        }
+      });
+  }
+}
+
+function hydrateTabDraftIfEmpty(tabId: string, key: string): boolean {
+  const persisted = loadMainDraft(key);
+  if (!persisted) return false;
+  const state = useApp.getState();
+  const target = tabId === WELCOME_TAB_ID ? state.welcomeTab : state.tabs[tabId];
+  if (!target || tabHasDraftContent(target)) return false;
+
+  const rehydrated = rehydratePersistedAttachments(persisted.attachments);
+  suppressDraftSave = true;
+  try {
+    useApp.setState((curr) => {
+      const apply = (tab: TabState): TabState =>
+        tabHasDraftContent(tab)
+          ? tab
+          : {
+              ...tab,
+              draft: persisted.draft,
+              segments: persisted.segments,
+              attachments: rehydrated,
+              images: [],
+            };
+      if (tabId === WELCOME_TAB_ID) {
+        const next = apply(curr.welcomeTab);
+        return next === curr.welcomeTab ? curr : { welcomeTab: next };
+      }
+      return withTab(curr, tabId, apply);
+    });
+  } finally {
+    suppressDraftSave = false;
+  }
+  if (rehydrated.some((att) => att.kind === "image" && att.path && !att.data)) {
+    rehydrateImageAttachments(tabId, rehydrated);
+  }
+  return true;
+}
+
+function restoreSessionWorkbenchAndSideDrafts(
+  tabId: string,
+  sessionKey: string,
+  harness: HarnessId,
+  cwd: string,
+): void {
+  const savedSide = listSideChatDraftsForSession(sessionKey);
+  const savedWs = loadSessionWorkspace(sessionKey);
+  if (savedSide.length === 0 && !savedWs) return;
+
+  if (!restoredChatScrolls.has(tabId) && savedWs && (savedWs.chatScrollTop !== undefined || savedWs.chatAtBottom !== undefined)) {
+    seedRestoredChatScroll(tabId, {
+      scrollTop: savedWs.chatScrollTop ?? 0,
+      ...(savedWs.chatAnchor ? { chatAnchor: savedWs.chatAnchor } : {}),
+      atBottom: savedWs.chatAtBottom ?? true,
+    });
+  }
+
+  const previousDraftSave = suppressDraftSave;
+  const previousWorkspaceSave = suppressWorkspaceSave;
+  suppressDraftSave = true;
+  suppressWorkspaceSave = true;
+  try {
+    const state = useApp.getState();
+    const existingPanel = state.sideChats[tabId];
+    const hasSideContent = Boolean(
+      existingPanel &&
+        existingPanel.threads.some(
+          (t) => t.chat.items.length > 0 || t.draft.length > 0 || (t.quotes?.length ?? 0) > 0,
+        ),
+    );
+    const restoredThreads: SideChatThread[] =
+      !hasSideContent && savedSide.length > 0
+        ? savedSide.map(({ threadId, draft }, idx) => ({
+            id: threadId,
+            title: defaultSideChatTitle(idx + 1),
+            live: false,
+            draft: draft.draft,
+            ...(draft.quotes.length > 0 ? { quotes: draft.quotes } : {}),
+            chat: createChatState({ cwd, harness }),
+          }))
+        : [];
+
+    const restorableFiles = savedWs ? filterRestorableFileTabs(savedWs.fileTabs) : [];
+    const wantedKey = savedWs?.activeWorkbenchTabKey;
+    const selected = restorableFiles.find((file) => `files:${file.path}` === wantedKey) ?? restorableFiles[0];
+    const sideRightTabs: RightWorkbenchTab[] = restoredThreads.map(rightTabForThread);
+    const mergedTabs: RightWorkbenchTab[] = [...sideRightTabs];
+    if (selected || wantedKey === "files") {
+      mergedTabs.unshift({
+        id: newRightTabId("files"),
+        kind: "files",
+        title: WORKBENCH_TAB_DEFAULTS.files.title,
+        fileTabs: restorableFiles,
+        fileRevealRequest: selected ? restoreFile(selected) : null,
+      });
+    }
+    if (
+      savedWs?.rightPanelOpen &&
+      (wantedKey === "review" || wantedKey === "search") &&
+      !mergedTabs.some((rt) => rt.kind === wantedKey)
+    ) {
+      const defaults = WORKBENCH_TAB_DEFAULTS[wantedKey];
+      mergedTabs.push({
+        id: newRightTabId(defaults.prefix),
+        kind: wantedKey,
+        title: defaults.title,
+      });
+    }
+
+    useApp.setState((curr) => {
+      const patch: Partial<AppState> = {};
+      if (restoredThreads.length > 0) {
+        patch.sideChats = {
+          ...curr.sideChats,
+          [tabId]: {
+            open: Boolean(savedWs?.rightPanelOpen),
+            fullscreen: false,
+            activeId: restoredThreads[0].id,
+            threads: restoredThreads,
+          },
+        };
+      }
+      const existingRightPanel = curr.rightPanels[tabId];
+      if (mergedTabs.length > 0 && !existingRightPanel) {
+        const matchedTab = wantedKey
+          ? mergedTabs.find((rt) => workbenchTabKeyOf(rt) === wantedKey)
+          : undefined;
+        patch.rightPanels = {
+          ...curr.rightPanels,
+          [tabId]: {
+            open: Boolean(savedWs?.rightPanelOpen),
+            fullscreen: false,
+            fullscreenMainActive: false,
+            activeId: (matchedTab ?? mergedTabs[0]).id,
+            tabs: mergedTabs,
+          },
+        };
+      } else if (existingRightPanel && sideRightTabs.length > 0) {
+        const existingThreadIds = new Set(
+          existingRightPanel.tabs
+            .filter((rt) => rt.kind === "side_chat" && rt.threadId)
+            .map((rt) => rt.threadId!),
+        );
+        const missingSideTabs = sideRightTabs.filter(
+          (rt) => rt.threadId && !existingThreadIds.has(rt.threadId),
+        );
+        if (missingSideTabs.length > 0) {
+          patch.rightPanels = {
+            ...curr.rightPanels,
+            [tabId]: {
+              ...existingRightPanel,
+              tabs: [...existingRightPanel.tabs, ...missingSideTabs],
+            },
+          };
+        }
+      }
+      if (
+        savedWs?.rightPanelWidth !== undefined &&
+        Number.isFinite(savedWs.rightPanelWidth) &&
+        savedWs.rightPanelWidth >= 240 &&
+        savedWs.rightPanelWidth <= 1600
+      ) {
+        patch.workspace = { ...curr.workspace, rightPanelWidth: savedWs.rightPanelWidth };
+      }
+      return patch;
+    });
+  } finally {
+    suppressDraftSave = previousDraftSave;
+    suppressWorkspaceSave = previousWorkspaceSave;
+  }
+}
+
+export function resetAppPersistenceForTest(): void {
+  mainDraftSaver.cancel();
+  sideDraftSaver.cancel();
+  workspaceSaver.cancel();
+  pendingMainDraftWrites.clear();
+  pendingSideDraftWrites.clear();
+  restoredChatScrolls.clear();
+  suppressWorkspaceSave = false;
+  suppressDraftSave = false;
+  skipWelcomeDraftClear = false;
+}
+
+export function flushAppPersistenceForTest(): void {
+  flushPendingPersistence();
+}
+
+useApp.subscribe((state, previous) => {
+  if (!suppressDraftSave) {
+    // 1. Welcome tab draft persistence.
+    if (
+      state.welcomeTab.draft !== previous.welcomeTab.draft ||
+      state.welcomeTab.segments !== previous.welcomeTab.segments ||
+      state.welcomeTab.attachments !== previous.welcomeTab.attachments ||
+      (state.welcomeTab.cwd !== previous.welcomeTab.cwd &&
+        state.welcomeTab.cwd &&
+        tabHasDraftContent(state.welcomeTab))
+    ) {
+      if (!skipWelcomeDraftClear && state.welcomeTab.cwd) {
+        const wKey = draftWelcomeKey(state.welcomeTab.cwd);
+        if (tabHasDraftContent(state.welcomeTab)) {
+          queueMainDraftWrite(wKey, {
+            draft: state.welcomeTab.draft,
+            segments: state.welcomeTab.segments,
+            attachments: state.welcomeTab.attachments,
+          });
+        } else if (tabHasDraftContent(previous.welcomeTab)) {
+          clearMainDraftNow(wKey);
+        }
+      }
+    }
+
+    // 2. Main tab draft persistence & welcome -> session migration.
+    if (state.tabs !== previous.tabs) {
+      for (const tab of Object.values(state.tabs)) {
+        const prev = previous.tabs[tab.id];
+        if (tab === prev) continue;
+        // Migrate welcome draft once a tab with draft content acquires its real sessionId.
+        // Never steal an unrelated Welcome draft for the same cwd when this tab is empty
+        // or when the Welcome composer itself holds active draft content.
+        if (prev && !prev.chat.sessionId && tab.chat.sessionId && tab.cwd && tabHasDraftContent(tab)) {
+          const fromKey = draftWelcomeKey(tab.cwd);
+          const toKey = draftSessionKey(tab.harness, tab.chat.sessionId);
+          flushPendingMainDraftWrites();
+          if (state.welcomeTab.cwd === tab.cwd && tabHasDraftContent(state.welcomeTab)) {
+            saveMainDraft(toKey, {
+              draft: tab.draft ?? "",
+              segments: tab.segments ?? [],
+              attachments: tab.attachments ?? [],
+            });
+          } else {
+            migrateMainDraft(fromKey, toKey);
+          }
+        }
+        const draftChanged =
+          !prev ||
+          tab.draft !== prev.draft ||
+          tab.segments !== prev.segments ||
+          tab.attachments !== prev.attachments;
+        if (!draftChanged) continue;
+        const key = mainDraftKeyOf(tab);
+        if (!key) continue;
+        if (tabHasDraftContent(tab)) {
+          queueMainDraftWrite(key, {
+            draft: tab.draft ?? "",
+            segments: tab.segments ?? [],
+            attachments: tab.attachments ?? [],
+          });
+        } else if (prev && tabHasDraftContent(prev)) {
+          clearMainDraftNow(key);
+        }
+      }
+    }
+
+    // 3. Side-chat draft & quote persistence.
+    if (state.sideChats !== previous.sideChats) {
+      for (const [tabId, panel] of Object.entries(state.sideChats)) {
+        const prevPanel = previous.sideChats[tabId];
+        if (panel === prevPanel) continue;
+        const sKey = sideSessionKeyOf(state.tabs[tabId]);
+        if (!sKey) continue;
+        const prevById = new Map((prevPanel?.threads ?? []).map((t) => [t.id, t]));
+        const nextIds = new Set(panel.threads.map((t) => t.id));
+        for (const [oldId, oldThread] of prevById) {
+          if (!nextIds.has(oldId) && (oldThread.draft.length > 0 || (oldThread.quotes?.length ?? 0) > 0)) {
+            clearSideDraftNow(sKey, oldId);
+          }
+        }
+        for (const thread of panel.threads) {
+          const prevThread = prevById.get(thread.id);
+          if (
+            prevThread &&
+            prevThread.draft === thread.draft &&
+            prevThread.quotes === thread.quotes
+          ) {
+            continue;
+          }
+          const hasContent = thread.draft.length > 0 || (thread.quotes?.length ?? 0) > 0;
+          if (hasContent) {
+            queueSideDraftWrite(sKey, thread.id, thread.draft, thread.quotes ?? []);
+          } else if (
+            prevThread &&
+            (prevThread.draft.length > 0 || (prevThread.quotes?.length ?? 0) > 0)
+          ) {
+            clearSideDraftNow(sKey, thread.id);
+          }
+        }
+      }
+    }
+  }
+
+  // 4. Workspace state persistence (active session, open tabs, right panel & width).
+  if (
+    !suppressWorkspaceSave &&
+    (state.activeTabId !== previous.activeTabId ||
+      state.welcomeTab.cwd !== previous.welcomeTab.cwd ||
+      state.rightPanels !== previous.rightPanels ||
+      state.workspace.rightPanelWidth !== previous.workspace.rightPanelWidth ||
+      state.tabs !== previous.tabs)
+  ) {
+    const tabsMetaChanged =
+      state.tabs !== previous.tabs &&
+      (Object.keys(state.tabs).length !== Object.keys(previous.tabs).length ||
+        Object.values(state.tabs).some((tab) => {
+          const prev = previous.tabs[tab.id];
+          return !prev || prev.chat.sessionId !== tab.chat.sessionId || prev.title !== tab.title || prev.cwd !== tab.cwd;
+        }));
+    if (
+      state.activeTabId !== previous.activeTabId ||
+      state.welcomeTab.cwd !== previous.welcomeTab.cwd ||
+      state.rightPanels !== previous.rightPanels ||
+      state.workspace.rightPanelWidth !== previous.workspace.rightPanelWidth ||
+      tabsMetaChanged
+    ) {
+      scheduleWorkspaceSave();
+    }
   }
 });
 
