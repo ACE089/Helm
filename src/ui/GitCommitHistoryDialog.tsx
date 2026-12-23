@@ -562,6 +562,9 @@ export function GitCommitHistoryDialog({
         <div className="git-history-search">
           <IconSearch size={12.5} className="shrink-0 text-subtle" />
           <input
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             type="text"
             data-escape-clears="true"
             value={searchQuery}

@@ -867,6 +867,9 @@ export function FlatReviewFilesView({
               className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 text-subtle"
             />
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               ref={searchInputRef}
               type="text"
               value={query}

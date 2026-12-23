@@ -129,6 +129,9 @@ function CoordinatorDraftActions({
             <label className="flex min-w-0 flex-col gap-1 text-ui-xs text-muted">
               {msg("任务说明")}
               <textarea
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 className={fieldClassName}
                 rows={2}
                 value={task}
@@ -153,6 +156,9 @@ function CoordinatorDraftActions({
             <label className="flex min-w-0 flex-col gap-1 text-ui-xs text-muted">
               {msg("成员名称")}
               <input
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 className={fieldClassName}
                 value={name}
                 placeholder={msg("例如 tester")}
@@ -162,6 +168,9 @@ function CoordinatorDraftActions({
             <label className="flex min-w-0 flex-col gap-1 text-ui-xs text-muted">
               {msg("任务说明")}
               <textarea
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 className={fieldClassName}
                 rows={2}
                 value={newTask}

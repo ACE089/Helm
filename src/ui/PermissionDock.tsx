@@ -391,6 +391,9 @@ function ToolDock({ request }: { request: PermissionRequest }) {
         </div>
       )}
       <input
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
         value={reason}
         onChange={(event) => setReason(event.target.value)}
         placeholder={msg("拒绝原因（可选）")}
@@ -558,7 +561,7 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
           onClick={() => pick(field, index)} />)}
         {field.isOther && <label className={optionRowClass(picked.includes(-1))}>
           <OptionMark active={picked.includes(-1)} multiple={multiple} />
-          <input type={field.isSecret ? "password" : "text"} data-option autoComplete="off" aria-label={msg("{question}：其他回答", { question: field.question })}
+          <input autoCorrect="off" autoCapitalize="off" spellCheck={false} type={field.isSecret ? "password" : "text"} data-option autoComplete="off" aria-label={msg("{question}：其他回答", { question: field.question })}
             value={own(other, field.id) ?? ""} placeholder={msg("其他，直接输入…")}
             onChange={event => {
               const value = event.currentTarget.value;
@@ -582,7 +585,7 @@ function QuestionDock({ request, tabId, threadId, harness, idle=false }: { reque
             }
             return { ...record, [field.id]: value };
           })} />)}</div>}
-      {free && <input type={field.isSecret ? "password" : field.type === "number" || field.type === "integer" ? "number" : "text"}
+      {free && <input autoCorrect="off" autoCapitalize="off" spellCheck={false} type={field.isSecret ? "password" : field.type === "number" || field.type === "integer" ? "number" : "text"}
         aria-label={field.question} autoComplete="off" value={String(own(values, field.id) ?? "")}
         onChange={event => {
           const value = event.currentTarget.value;
@@ -668,6 +671,9 @@ function PlanDock({ request }: { request: PermissionRequest }) {
         <Markdown text={plan} />
       </div>
       <input
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
         value={note}
         onChange={(event) => setNote(event.target.value)}
         placeholder={msg("补充说明（可选）")}

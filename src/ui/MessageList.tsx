@@ -484,6 +484,8 @@ export function ChatFindBar({
       }}
     >
       <input
+        autoCorrect="off"
+        autoCapitalize="off"
         ref={inputRef}
         value={query}
         onChange={(event) => onQueryChange(event.target.value)}

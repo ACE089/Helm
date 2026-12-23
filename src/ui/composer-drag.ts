@@ -684,6 +684,7 @@ export function startComposerPointerDrag(
     if (dragging) {
       document.body.style.cursor = previousCursor;
       document.body.style.userSelect = previousUserSelect;
+      delete document.body.dataset.helmDragging;
     }
   };
 
@@ -755,6 +756,7 @@ export function startComposerPointerDrag(
       previousUserSelect = document.body.style.userSelect;
       document.body.style.cursor = "grabbing";
       document.body.style.userSelect = "none";
+      document.body.dataset.helmDragging = "true";
       window.getSelection()?.removeAllRanges();
       opts.onDragStart({ x: latestX, y: latestY });
       opts.onPointerMove({ x: latestX, y: latestY });
@@ -778,7 +780,11 @@ export function startComposerPointerDrag(
         clickEvent.stopPropagation();
       };
       window.addEventListener("click", blockClick, { capture: true, once: true });
-      setTimeout(() => window.removeEventListener("click", blockClick, { capture: true }), 0);
+      setTimeout(() => {
+        if (typeof window !== "undefined") {
+          window.removeEventListener("click", blockClick, { capture: true });
+        }
+      }, 0);
       opts.onCommit({ x: latestX, y: latestY });
     } else {
       opts.onClickWithoutDrag?.();

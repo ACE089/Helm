@@ -22,6 +22,15 @@ interface RepoDrag {
   width: number;
 }
 
+const NON_DRAG_INTERACTIVE_SELECTOR =
+  "button:not([data-repo-title]), a, input, select, textarea";
+
+export function shouldIgnoreRepoHeaderMouseDown(target: EventTarget | null): boolean {
+  const raw = target as { closest?: Element["closest"]; parentElement?: Element | null } | null;
+  const element = typeof raw?.closest === "function" ? raw : raw?.parentElement ?? null;
+  return Boolean(element?.closest?.(NON_DRAG_INTERACTIVE_SELECTOR));
+}
+
 export function useRepoReorder<T extends { repo: RepoSummary }>(
   cwd: string,
   repos: RepoSummary[] | undefined,
@@ -38,7 +47,7 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
   // A refresh can change which cards the indices refer to.
   useLayoutEffect(() => () => cancel.current?.(), [entries, cwd]);
 
-  function move(from: number, to: number, button: HTMLButtonElement) {
+  function move(from: number, to: number, anchor: HTMLElement) {
     if (from === to || !entries[to]) return;
     const workspace = orderRepoCards((repos ?? []).map((repo) => ({ repo })), saved);
     const paths = moveRepoCard(
@@ -48,22 +57,25 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
       to,
     );
     useReviewStore.getState().setRepoOrder(cwd, paths);
-    requestAnimationFrame(() => button.scrollIntoView({ block: "nearest" }));
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => anchor.scrollIntoView?.({ block: "nearest" }));
+    }
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLButtonElement>, from: number) {
     if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
     event.preventDefault();
-    move(from, from + (event.key === "ArrowUp" ? -1 : 1), event.currentTarget);
+    const anchor = event.currentTarget.closest?.<HTMLElement>("[data-repo-header]") ?? event.currentTarget;
+    move(from, from + (event.key === "ArrowUp" ? -1 : 1), anchor);
   }
 
-  function onMouseDown(event: MouseEvent<HTMLButtonElement>, from: number) {
-    if (event.button !== 0 || entries.length < 2) return;
+  function onMouseDown(event: MouseEvent<HTMLElement>, from: number) {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || entries.length < 2) return;
+    if (shouldIgnoreRepoHeaderMouseDown(event.target)) return;
     dragged.current = false;
-    const button = event.currentTarget;
-    const header = button.closest<HTMLElement>("[data-repo-header]");
+    const header = event.currentTarget.querySelector?.<HTMLElement>("[data-repo-header]") ?? event.currentTarget;
     const scrollContainer = scrollRef.current;
-    if (!header || !scrollContainer) return;
+    if (!header || !scrollContainer || !entries[from]) return;
     cancel.current?.();
     let offset = 0;
     cancel.current = startListReorderDrag(event, {
@@ -71,10 +83,10 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
       sourceIndex: from,
       sourceElement: header,
       scrollContainer,
-      // Cross the title, regardless of how many files are expanded below it.
+      // Cross each repo's header bar, regardless of how many files are expanded below it.
       getItems: () => Array.from(
-        scrollContainer.querySelectorAll<HTMLElement>("[data-repo-title]"),
-        (element) => ({ id: element.dataset.repoTitle!, element }),
+        scrollContainer.querySelectorAll<HTMLElement>("[data-repo-header]"),
+        (element) => ({ id: element.dataset.repoHeader!, element }),
       ),
       onDragStart: ({ rect, pointerY, grabOffsetY }) => {
         dragged.current = true;
@@ -85,8 +97,11 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
         if (preview.current) preview.current.style.top = `${y - offset}px`;
       },
       onTargetIndexChange: (to) => setDrag((prev) => prev && { ...prev, to }),
-      onCommit: (to) => move(from, to, button),
-      onEnd: () => setDrag(null),
+      onCommit: (to) => move(from, to, header),
+      onEnd: () => {
+        cancel.current = null;
+        setDrag(null);
+      },
     });
   }
 

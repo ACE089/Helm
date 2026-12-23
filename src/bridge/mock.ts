@@ -1052,6 +1052,7 @@ interface MockGitRepo {
   localBranches: string[];
   remoteBranches: string[];
   occupied: string[];
+  refActivityMs?: Record<string, number>;
 }
 
 function mockCommitsRetainedByReset(commits: MockGitCommit[], target: string): Set<string> {
@@ -3725,116 +3726,6 @@ export function createMockBridge(scenario: string): Bridge {
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
-    searchWorkspaceContent: async ({ cwd, query, caseSensitive = false, regex = false, maxResults }) => {
-      if (!query.trim()) {
-        return { query, groups: [], totalMatches: 0, totalFiles: 0, truncated: false };
-      }
-      const escaped = regex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      let re: RegExp;
-      try {
-        re = new RegExp(escaped, caseSensitive ? "g" : "gi");
-      } catch (err) {
-        throw { code: "invalid_regex", message: `无效的正则表达式：${err instanceof Error ? err.message : String(err)}` };
-      }
-      const limit = Math.max(1, Math.min(2000, maxResults ?? 500));
-      const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace")
-        .slice()
-        .sort((a, b) => b.relPath.length - a.relPath.length);
-      const rootName = cwd.replace(/\/+$/, "").split("/").filter(Boolean).pop() ?? ".";
-      const repoMap = new Map<string, { repoRelPath: string; repoName: string; files: { path: string; repoPath: string; matchCount: number; matches: { line: number; column: number; length: number; lineText: string; matchStart: number; matchEnd: number }[] }[] }>();
-      let totalMatches = 0;
-      let totalFiles = 0;
-      let truncated = false;
-
-      for (const file of MOCK_WORKSPACE_FILES) {
-        if (file.isBinary || file.content === undefined) continue;
-        const lines = file.content.split(/\r?\n/);
-        const matches: { line: number; column: number; length: number; lineText: string; matchStart: number; matchEnd: number }[] = [];
-        for (let i = 0; i < lines.length; i += 1) {
-          const line = lines[i];
-          re.lastIndex = 0;
-          let m: RegExpExecArray | null;
-          while ((m = re.exec(line)) !== null) {
-            if (m[0].length === 0) {
-              re.lastIndex += 1;
-              continue;
-            }
-            if (totalMatches >= limit || matches.length >= 50) {
-              truncated = true;
-              break;
-            }
-            const rawStart = m.index;
-            const rawEnd = rawStart + m[0].length;
-            let lineText = line;
-            let matchStart = rawStart;
-            let matchEnd = rawEnd;
-            if (line.length > 300) {
-              const winStart = rawStart <= 48 ? 0 : Math.min(rawStart - 48, line.length - 300);
-              const winEnd = Math.min(winStart + 300, line.length);
-              const prefix = winStart > 0 ? "…" : "";
-              const suffix = winEnd < line.length ? "…" : "";
-              lineText = `${prefix}${line.slice(winStart, winEnd)}${suffix}`;
-              matchStart = prefix.length + (Math.max(rawStart, winStart) - winStart);
-              matchEnd = prefix.length + (Math.min(rawEnd, winEnd) - winStart);
-            }
-            matches.push({
-              line: i + 1,
-              column: rawStart + 1,
-              length: m[0].length,
-              lineText,
-              matchStart,
-              matchEnd,
-            });
-            totalMatches += 1;
-          }
-          if (truncated && (totalMatches >= limit || matches.length >= 50)) break;
-        }
-        if (matches.length > 0) {
-          let owner = { repoRelPath: ".", repoName: rootName, repoPath: file.path };
-          for (const repo of repos) {
-            if (repo.relPath === ".") {
-              owner = { repoRelPath: ".", repoName: repo.name, repoPath: file.path };
-              break;
-            }
-            if (file.path.startsWith(`${repo.relPath}/`)) {
-              owner = {
-                repoRelPath: repo.relPath,
-                repoName: repo.name,
-                repoPath: file.path.slice(repo.relPath.length + 1),
-              };
-              break;
-            }
-          }
-          const key = `${owner.repoRelPath}\0${owner.repoName}`;
-          let group = repoMap.get(key);
-          if (!group) {
-            group = { repoRelPath: owner.repoRelPath, repoName: owner.repoName, files: [] };
-            repoMap.set(key, group);
-          }
-          group.files.push({
-            path: file.path,
-            repoPath: owner.repoPath,
-            matchCount: matches.length,
-            matches,
-          });
-          totalFiles += 1;
-        }
-        if (truncated && totalMatches >= limit) break;
-      }
-
-      const groups = [...repoMap.values()]
-        .map((group) => ({
-          ...group,
-          files: group.files.sort((a, b) => a.path.localeCompare(b.path)),
-          matchCount: group.files.reduce((sum, f) => sum + f.matchCount, 0),
-        }))
-        .sort((a, b) => {
-          if (a.repoRelPath === "." && b.repoRelPath !== ".") return -1;
-          if (a.repoRelPath !== "." && b.repoRelPath === ".") return 1;
-          return a.repoName.toLowerCase().localeCompare(b.repoName.toLowerCase()) || a.repoRelPath.localeCompare(b.repoRelPath);
-        });
-      return { query, groups, totalMatches, totalFiles, truncated };
-    },
     searchWorkspaceSymbol: async () => [],
     readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
     workspaceFileStamps: async (_cwd, relPaths) => relPaths.map((rel) => `mock:${rel}`),
@@ -3909,6 +3800,20 @@ export function createMockBridge(scenario: string): Bridge {
     },
     gitWorkspaceSnapshot: async (cwd: string) => buildSnapshot(cwd),
     gitCommitContext: async () => ({ recentCommits: [], conventions: [] }),
+    gitDiffBlame: async (_cwd, _repoRelPath, _filePath, _source, _expectedOid, hunks) => {
+      const changed = new Set(hunks.flatMap(hunk => hunk.lines.filter(line => line.type === "add").map(line => line.newLine)));
+      const makeRanges = (side: "oldLine" | "newLine") => {
+        const count = Math.max(0, ...hunks.flatMap(hunk => hunk.lines.map(line => line[side] ?? 0)));
+        return Array.from({ length: count }, (_, index) => ({
+          startLine: index + 1, lineCount: 1,
+          author: side === "newLine" && changed.has(index + 1) ? "" : "alex",
+          authorTime: side === "newLine" && changed.has(index + 1) ? 0 : 1_700_000_000,
+          hash: side === "newLine" && changed.has(index + 1) ? "" : "8a4f21c0e19d72b34a50e819a2c4f671b9d2104a",
+          summary: "feat: add sample implementation",
+        }));
+      };
+      return { old: makeRanges("oldLine"), new: makeRanges("newLine") };
+    },
     gitFileBlame: async (_cwd: string, relPath: string): Promise<GitBlameRange[]> => {
       const cleanPath = normalizeMockRelPath(relPath, false);
       const file = MOCK_WORKSPACE_FILES.find((f) => f.path === cleanPath);
@@ -4284,6 +4189,16 @@ ${">>>>>>> incoming"}
       const repo = repos.find((r) => r.relPath === repoRelPath);
       if (!repo) throw { code: "bad_request", message: `未找到仓库 ${repoRelPath}` };
       const defaultRemote = repo.remoteBranches.find((b) => b.endsWith("/main")) ?? repo.remoteBranches[0];
+      const now = Date.now();
+      const refActivityMs: Record<string, number> = {};
+      repo.localBranches.forEach((b, idx) => {
+        const ref = `refs/heads/${b}`;
+        refActivityMs[ref] = repo.refActivityMs?.[ref] ?? now - (idx + 1) * 15 * 60_000;
+      });
+      repo.remoteBranches.forEach((b, idx) => {
+        const ref = `refs/remotes/${b}`;
+        refActivityMs[ref] = repo.refActivityMs?.[ref] ?? now - (idx + 2) * 3_600_000;
+      });
       return {
         relPath: repo.relPath,
         name: repo.name,
@@ -4297,6 +4212,7 @@ ${">>>>>>> incoming"}
         occupied: repo.occupied.map((b) => `refs/heads/${b}`),
         upstream: repo.upstream,
         defaultBranches: defaultRemote ? [`refs/remotes/${defaultRemote}`] : [],
+        refActivityMs,
       };
     },
     gitPrepareBranch: async (
@@ -4335,7 +4251,13 @@ ${">>>>>>> incoming"}
         throw { code: "bad_request", message: `分支 ${plan.branch} 与已有分支冲突` };
       }
       repo.localBranches.push(plan.branch);
+      const now = Date.now();
+      repo.refActivityMs ??= {};
+      repo.refActivityMs[`refs/heads/${plan.branch}`] = now;
       if (plan.checkout) {
+        if (!repo.detached && repo.branch) {
+          repo.refActivityMs[`refs/heads/${repo.branch}`] = now - 1;
+        }
         repo.branch = plan.branch;
         repo.upstream = null;
         repo.ahead = 0;
@@ -4362,6 +4284,12 @@ ${">>>>>>> incoming"}
         }
         if (!repo.localBranches.includes(name)) repo.localBranches.push(name);
       }
+      const now = Date.now();
+      repo.refActivityMs ??= {};
+      if (!repo.detached && repo.branch) {
+        repo.refActivityMs[`refs/heads/${repo.branch}`] = now;
+      }
+      repo.refActivityMs[`refs/heads/${name}`] = now + 1;
       repo.branch = name;
       repo.detached = false;
       repo.upstream = repo.remoteBranches.find((b) => b === `origin/${name}`) ?? null;

@@ -259,6 +259,9 @@ export function MergePanel({ cwd, repo, refresh, compact }: Props) {
                   <label className="flex flex-col gap-1.5">
                     <span className="text-ui-xs font-medium text-muted">{msg("合并提交信息")}</span>
                     <textarea
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
                       aria-label={msg("合并提交信息")}
                       rows={3}
                       value={message}

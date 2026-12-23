@@ -355,17 +355,20 @@ function ProfileForm({
       {active && <span className="self-start rounded border border-line px-1.5 py-0.5 font-mono text-[11px] text-warn">{msg("使用中")}</span>}
       <div className="grid grid-cols-2 gap-x-4 gap-y-3">
         <Field label={msg("名称")}>
-          <input className={inputClass} value={fields.name} onChange={(e) => set({ name: e.target.value })} placeholder="DeepSeek" />
+          <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.name} onChange={(e) => set({ name: e.target.value })} placeholder="DeepSeek" />
         </Field>
         <Field label={msg("主模型")}>
-          <input className={inputClass} value={fields.model} onChange={(e) => set({ model: e.target.value })} placeholder="deepseek-chat" />
+          <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.model} onChange={(e) => set({ model: e.target.value })} placeholder="deepseek-chat" />
         </Field>
       </div>
       <Field label="Base URL">
-        <input className={inputClass} value={fields.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })} placeholder="https://api.deepseek.com/anthropic" />
+        <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.baseUrl} onChange={(e) => set({ baseUrl: e.target.value })} placeholder="https://api.deepseek.com/anthropic" />
       </Field>
       <Field label="API Key">
         <input
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           type="password"
           className={inputClass}
           value={fields.apiKey}
@@ -375,17 +378,17 @@ function ProfileForm({
       </Field>
       <div className="grid grid-cols-3 gap-x-4 gap-y-3">
         <Field label={msg("Opus 档位模型")}>
-          <input className={inputClass} value={fields.opusModel} onChange={(e) => set({ opusModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
+          <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.opusModel} onChange={(e) => set({ opusModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
         </Field>
         <Field label={msg("Sonnet 档位模型")}>
-          <input className={inputClass} value={fields.sonnetModel} onChange={(e) => set({ sonnetModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
+          <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.sonnetModel} onChange={(e) => set({ sonnetModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
         </Field>
         <Field label={msg("Haiku 档位模型")}>
-          <input className={inputClass} value={fields.haikuModel} onChange={(e) => set({ haikuModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
+          <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.haikuModel} onChange={(e) => set({ haikuModel: e.target.value })} placeholder={msg("留空则使用主模型")} />
         </Field>
       </div>
       <Field label={msg("子代理模型（可选）")}>
-        <input className={inputClass} value={fields.subagentModel} onChange={(e) => set({ subagentModel: e.target.value })} placeholder={msg("留空则跟随默认")} />
+        <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={inputClass} value={fields.subagentModel} onChange={(e) => set({ subagentModel: e.target.value })} placeholder={msg("留空则跟随默认")} />
       </Field>
       <div className="flex flex-col gap-3 rounded-[10px] border border-line bg-surface/40 p-3.5">
         <span className="text-[12.5px] font-medium text-ink">{msg("思考与请求（可选）")}</span>
@@ -411,6 +414,9 @@ function ProfileForm({
           </Field>
           <Field label={msg("请求超时（ms）")}>
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               inputMode="numeric"
               className={inputClass}
               value={fields.apiTimeoutMs}
@@ -420,6 +426,9 @@ function ProfileForm({
           </Field>
           <div className="col-span-2"><Field label={msg("上下文长度（tokens）")}>
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               inputMode="numeric"
               className={inputClass}
               value={fields.contextWindow}
@@ -429,7 +438,7 @@ function ProfileForm({
             <span className="text-[11.5px] leading-relaxed text-muted">{msg("告诉 Claude Code 该模型的真实上下文窗口，同时作为上下文占用显示的上限。")}</span>
           </Field></div>
           <div className="col-span-2"><Field label={msg("自动压缩长度（tokens）")}>
-            <input inputMode="numeric" className={inputClass} value={fields.autoCompactWindow}
+            <input autoCorrect="off" autoCapitalize="off" spellCheck={false} inputMode="numeric" className={inputClass} value={fields.autoCompactWindow}
               onChange={(e) => set({ autoCompactWindow: e.target.value })}
               placeholder={msg("留空则由 Claude Code 按上下文长度决定")} />
             <span className="text-[11.5px] leading-relaxed text-muted">{msg("对话达到这个长度时自动压缩，最小 100000，不能大于上下文长度。")}</span>
@@ -514,6 +523,9 @@ function ProfileForm({
             </>
           ) : (
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               className={inputClass}
               value={fields.modelCapabilities}
               onChange={(e) => set({ modelCapabilities: e.target.value })}

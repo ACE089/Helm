@@ -451,9 +451,8 @@ describe("startListReorderDrag slider drag helper", () => {
       removeEventListener: remove,
       getSelection: () => ({ removeAllRanges: () => undefined }),
     });
-    vi.stubGlobal("document", {
-      body: { style: { cursor: "", userSelect: "" } },
-    });
+    const body = { style: { cursor: "", userSelect: "" }, dataset: {} as Record<string, string | undefined> };
+    vi.stubGlobal("document", { body });
 
     const makeEl = (top: number, bottom: number, left = 8, width = 240) =>
       ({
@@ -493,10 +492,14 @@ describe("startListReorderDrag slider drag helper", () => {
     // Small jitter below threshold does not start dragging
     emit("mousemove", { clientX: 21, clientY: 81 });
     expect(events).toEqual([]);
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("");
 
     // Cross threshold starts slider drag
     emit("mousemove", { clientX: 20, clientY: 72 });
     expect(events).toEqual(["start:12"]);
+    expect(body.dataset.helmDragging).toBe("true");
+    expect(body.style.cursor).toBe("grabbing");
 
     // Drag up above "a"'s midpoint (15) -> target index becomes 0
     emit("mousemove", { clientX: 20, clientY: 10 });
@@ -509,6 +512,8 @@ describe("startListReorderDrag slider drag helper", () => {
 
     emit("mouseup", {});
     expect(events).toEqual(["start:12", "move:10", "target:0", "move:10", "commit:0", "end"]);
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("");
 
     let prevented = false;
     let stopped = false;
@@ -527,7 +532,7 @@ describe("startListReorderDrag slider drag helper", () => {
       removeEventListener: (name: string) => listeners.delete(name),
       getSelection: () => null,
     });
-    vi.stubGlobal("document", { body: { style: {} } });
+    vi.stubGlobal("document", { body: { style: {}, dataset: {} } });
     const row = (top: number) => ({
       getBoundingClientRect: () => ({ top, height: 30, left: 0, width: 200 }),
     }) as HTMLElement;
@@ -562,9 +567,8 @@ describe("startListReorderDrag slider drag helper", () => {
       },
       getSelection: () => ({ removeAllRanges: () => undefined }),
     });
-    vi.stubGlobal("document", {
-      body: { style: { cursor: "", userSelect: "" } },
-    });
+    const body = { style: { cursor: "", userSelect: "" }, dataset: {} as Record<string, string | undefined> };
+    vi.stubGlobal("document", { body });
 
     const el = (top: number, bottom: number) =>
       ({
@@ -593,10 +597,90 @@ describe("startListReorderDrag slider drag helper", () => {
     );
 
     for (const fn of [...(listeners.get("mousemove") ?? [])]) fn({ clientX: 10, clientY: 42 });
+    expect(body.dataset.helmDragging).toBe("true");
     for (const fn of [...(listeners.get("mousemove") ?? [])]) fn({ clientX: 10, clientY: 10 });
     for (const fn of [...(listeners.get("keydown") ?? [])]) fn({ key: "Escape" });
 
     expect(events).toEqual(["start", "target:0", "end"]);
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("");
+  });
+
+  it("clears body.dataset.helmDragging on blur and programmatic cancel, and never sets it before threshold", () => {
+    const listeners = new Map<string, Set<(event: unknown) => void>>();
+    const emit = (type: string, event: unknown) => {
+      for (const fn of [...(listeners.get(type) ?? [])]) fn(event);
+    };
+    vi.stubGlobal("window", {
+      addEventListener: (type: string, fn: (event: unknown) => void) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      },
+      removeEventListener: (type: string, fn: (event: unknown) => void) => {
+        listeners.get(type)?.delete(fn);
+      },
+      getSelection: () => ({ removeAllRanges: () => undefined }),
+    });
+    const body = { style: { cursor: "default", userSelect: "" }, dataset: {} as Record<string, string | undefined> };
+    vi.stubGlobal("document", { body });
+
+    const el = (top: number) =>
+      ({
+        getBoundingClientRect: () => ({ top, bottom: top + 30, left: 0, width: 200, height: 30 }),
+      }) as unknown as HTMLElement;
+
+    const elA = el(0);
+    const elB = el(34);
+    const start = (onEnd: () => void) =>
+      startListReorderDrag(
+        { clientX: 10, clientY: 50, button: 0 },
+        {
+          sourceId: "b",
+          sourceIndex: 1,
+          sourceElement: elB,
+          getItems: () => [
+            { id: "a", element: elA },
+            { id: "b", element: elB },
+          ],
+          onDragStart: () => undefined,
+          onPointerMove: () => undefined,
+          onTargetIndexChange: () => undefined,
+          onCommit: () => undefined,
+          onEnd,
+        },
+      );
+
+    // Sub-threshold mouseup never touches helmDragging or cursor.
+    const onEndSub = vi.fn();
+    start(onEndSub);
+    emit("mousemove", { clientX: 11, clientY: 51 });
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("default");
+    emit("mouseup", {});
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("default");
+    expect(onEndSub).not.toHaveBeenCalled();
+
+    // Window blur cleans up active drag.
+    const onEndBlur = vi.fn();
+    start(onEndBlur);
+    emit("mousemove", { clientX: 10, clientY: 40 });
+    expect(body.dataset.helmDragging).toBe("true");
+    expect(body.style.cursor).toBe("grabbing");
+    emit("blur", {});
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("default");
+    expect(onEndBlur).toHaveBeenCalledTimes(1);
+
+    // Programmatic cancel cleans up active drag.
+    const onEndCancel = vi.fn();
+    const cancel = start(onEndCancel);
+    emit("mousemove", { clientX: 10, clientY: 40 });
+    expect(body.dataset.helmDragging).toBe("true");
+    cancel();
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(body.style.cursor).toBe("default");
+    expect(onEndCancel).toHaveBeenCalledTimes(1);
   });
 });
 

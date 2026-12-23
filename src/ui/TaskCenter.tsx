@@ -281,6 +281,9 @@ export function TaskCenter() {
             <label className={field + " flex h-8 min-w-[130px] flex-1 items-center gap-2 shadow-[0_1px_2px_rgb(0_0_0/0.025)] focus-within:border-line-strong"}>
               <IconSearch size={14} className="shrink-0 text-subtle" />
               <input
+                autoCorrect="off"
+                autoCapitalize="off"
+                spellCheck={false}
                 type="search"
                 value={view.query}
                 placeholder={msg("搜索会话或项目")}
@@ -912,6 +915,9 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               {isEditing ? (
                 <>
                   <textarea
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
                     aria-label={msg("编辑排队消息")}
                     className={field + " flex-1"}
                     value={editing.value}
@@ -983,6 +989,9 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
           />
           <div className="flex items-end gap-2">
             <textarea
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               aria-label={msg("追加消息")}
               placeholder={supportsImages ? msg("输入后续指令，支持粘贴、拖拽或添加图片…") : msg("输入后续指令…")}
               className={field + " flex-1"}

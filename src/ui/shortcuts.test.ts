@@ -18,7 +18,7 @@ describe("keyboard shortcuts", () => {
     expect(matchShortcut(keyEvent("o", "KeyO", { metaKey: true }), true)?.id).toBe("quick-open");
     expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true }), true)?.id).toBe("file-find");
     expect(matchShortcut(keyEvent("f", "KeyF", { ctrlKey: true }), false)?.id).toBe("file-find");
-    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true, shiftKey: true }), true)?.id).toBe("workspace-search");
+    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true, shiftKey: true }), true)).toBeUndefined();
     expect(matchShortcut(keyEvent("o", "KeyO", { metaKey: true, altKey: true }), true)).toBeUndefined();
     expect(matchShortcut(keyEvent("f", "KeyF", {}), true)).toBeUndefined();
   });
@@ -105,19 +105,5 @@ describe("keyboard shortcuts", () => {
     expect(shortcutParts("nav-forward", {}, false)).toEqual(["Ctrl", "]"]);
     expect(checkBinding("nav-back", { code: "BracketLeft", alt: false, shift: false }).ok).toBe(true);
     expect(checkBinding("nav-forward", { code: "BracketRight", alt: false, shift: false }).ok).toBe(true);
-  });
-
-  it("supports workspace-search default Shift chord without conflicting with file-find", () => {
-    expect(matchShortcut(keyEvent("F", "KeyF", { metaKey: true, shiftKey: true }), true)?.id).toBe("workspace-search");
-    expect(matchShortcut(keyEvent("F", "KeyF", { ctrlKey: true, shiftKey: true }), false)?.id).toBe("workspace-search");
-    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true }), true)?.id).toBe("file-find");
-    expect(matchShortcut(keyEvent("f", "KeyF", { metaKey: true, altKey: true, shiftKey: true }), true)).toBeUndefined();
-    expect(shortcutParts("workspace-search", {}, true)).toEqual(["⌘", "⇧", "F"]);
-    expect(shortcutParts("workspace-search", {}, false)).toEqual(["Ctrl", "Shift", "F"]);
-    expect(readShortcuts({ "workspace-search": { code: "KeyF", alt: false, shift: true } })).toEqual({});
-    const conflict = checkBinding("workspace-search", { code: "KeyF", alt: false, shift: false });
-    expect(conflict.ok).toBe(false);
-    expect(checkBinding("workspace-search", { code: "KeyF", alt: false, shift: true }).ok).toBe(true);
-    expect(shortcutLabel("workspace-search")).toMatch(/F$/);
   });
 });

@@ -795,7 +795,10 @@ export function FileTreePanel({
             className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-subtle"
           />
           <input
+            autoCorrect="off"
+            autoCapitalize="off"
             type="text"
+            spellCheck={false}
             value={searchQuery}
             onChange={(e) => onSearchChange(e.target.value)}
             onCompositionStart={onCompositionStart}
@@ -1193,6 +1196,7 @@ export function FileViewerPanel({
     left: number;
     top: number;
     blameEntry: BlameLineEntry | null;
+    selection: string;
   } | null>(null);
   const deferredFindQuery = useDeferredValue(findQuery);
   const rawDisplayPath = fileContent?.path ?? selectedPath ?? "";
@@ -1629,35 +1633,19 @@ export function FileViewerPanel({
     (event: ReactMouseEvent<HTMLDivElement>) => {
       const target = event.target as HTMLElement | null;
       const blameEl = target?.closest<HTMLElement>("[data-blame-line]");
-      const inGutter = Boolean(
-        blameEl || target?.closest("[data-line-number], [data-gutter], [data-blame-gutter]"),
-      );
       const blameEntry = blameEl
         ? (blameEntries?.[Number(blameEl.dataset.blameLine) - 1] ?? null)
         : null;
 
-      if (!inGutter && typeof window !== "undefined") {
-        const selection = window.getSelection();
-        const hasSelectionInViewer = Boolean(
-          selection &&
-            !selection.isCollapsed &&
-            selection.toString().length > 0 &&
-            selection.anchorNode &&
-            codeContainerRef.current?.contains(selection.anchorNode),
-        );
-        if (hasSelectionInViewer) {
-          const codeLineEl = target?.closest<HTMLElement>("[data-code-line]");
-          const isBlank =
-            !codeLineEl || event.clientX > codeLineEl.getBoundingClientRect().right + 4;
-          if (!isBlank) return;
-        }
-      }
+      const selection = typeof window !== "undefined" ? window.getSelection() : null;
+      const selected = selection?.anchorNode && codeContainerRef.current?.contains(selection.anchorNode)
+        ? selection.toString() : "";
 
       const itemCount =
         (canBlame && onToggleBlame ? 1 : 0) +
         (blameOpen && onRefreshBlame ? 1 : 0) +
         (blameEntry?.committed ? 2 : 0) +
-        2;
+        3;
       if (itemCount === 0) return;
 
       event.preventDefault();
@@ -1674,7 +1662,7 @@ export function FileViewerPanel({
         vw,
         vh,
       );
-      setCodeContextMenu({ ...pos, blameEntry });
+      setCodeContextMenu({ ...pos, blameEntry, selection: selected });
     },
     [blameEntries, blameOpen, canBlame, onRefreshBlame, onToggleBlame],
   );
@@ -2074,6 +2062,8 @@ export function FileViewerPanel({
           }}
         >
           <input
+            autoCorrect="off"
+            autoCapitalize="off"
             ref={findInputRef}
             value={findQuery}
             onChange={(event) => {
@@ -2403,6 +2393,12 @@ export function FileViewerPanel({
             className="popover-panel fixed z-50 flex w-[192px] flex-col gap-0.5 p-1"
             onContextMenu={(event) => event.preventDefault()}
           >
+            <button type="button" role="menuitem" disabled={!codeContextMenu.selection}
+              onClick={() => { void writeClipboardText(codeContextMenu.selection); setCodeContextMenu(null); }}
+              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover disabled:opacity-40">
+              <IconCopy size={13.5} className="text-muted" />
+              <span>{msg("复制")}</span>
+            </button>
             {canBlame && onToggleBlame && (
               <button
                 type="button"

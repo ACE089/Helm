@@ -1,9 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { DraftSegment } from "../chat/composer-model";
 import {
   insertMentionAtSegmentCursor,
   moveMentionToSegmentCursor,
   moveQuoteToSegmentCursor,
+  startComposerPointerDrag,
 } from "./composer-drag";
 
 const img1: Extract<DraftSegment, { type: "mention" }> = {
@@ -136,5 +137,152 @@ describe("composer-drag pure segment operations", () => {
     // Dropping right onto its current position is a no-op
     expect(moveQuoteToSegmentCursor(start, "q1", { segmentIndex: 0, charOffset: 0 })).toBeNull();
     expect(moveQuoteToSegmentCursor(start, "q1", { segmentIndex: 1, charOffset: 0 })).toBeNull();
+  });
+});
+
+function createFakeDragGlobals() {
+  const listeners = new Map<string, Set<(event: unknown) => void>>();
+  const fakeWindow = {
+    addEventListener(type: string, fn: (event: unknown) => void) {
+      let set = listeners.get(type);
+      if (!set) {
+        set = new Set();
+        listeners.set(type, set);
+      }
+      set.add(fn);
+    },
+    removeEventListener(type: string, fn: (event: unknown) => void) {
+      listeners.get(type)?.delete(fn);
+    },
+    getSelection() {
+      return { removeAllRanges: vi.fn() };
+    },
+    dispatch(type: string, event: unknown) {
+      for (const fn of Array.from(listeners.get(type) ?? [])) {
+        fn(event);
+      }
+    },
+  };
+  const fakeDocument = {
+    body: {
+      style: { cursor: "", userSelect: "" },
+      dataset: {} as Record<string, string | undefined>,
+    },
+  };
+  return { fakeWindow, fakeDocument };
+}
+
+function withFakeDragGlobals(run: (env: ReturnType<typeof createFakeDragGlobals>) => void) {
+  const env = createFakeDragGlobals();
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  vi.useFakeTimers();
+  Object.defineProperty(globalThis, "window", { value: env.fakeWindow, configurable: true });
+  Object.defineProperty(globalThis, "document", { value: env.fakeDocument, configurable: true });
+  try {
+    run(env);
+    vi.runAllTimers();
+  } finally {
+    vi.useRealTimers();
+    Object.defineProperty(globalThis, "window", { value: prevWindow, configurable: true });
+    Object.defineProperty(globalThis, "document", { value: prevDocument, configurable: true });
+  }
+}
+
+describe("startComposerPointerDrag active dragging cursor lifecycle", () => {
+  it("never sets helmDragging on clicks below threshold", () => {
+    withFakeDragGlobals(({ fakeWindow, fakeDocument }) => {
+      const onDragStart = vi.fn();
+      const onPointerMove = vi.fn();
+      const onCommit = vi.fn();
+      const onCancel = vi.fn();
+      const onClickWithoutDrag = vi.fn();
+
+      startComposerPointerDrag(
+        { clientX: 100, clientY: 100, button: 0 },
+        { onDragStart, onPointerMove, onCommit, onCancel, onClickWithoutDrag },
+      );
+
+      // Small jitter (< 5px threshold)
+      fakeWindow.dispatch("mousemove", { clientX: 102, clientY: 102 });
+      expect(fakeDocument.body.dataset.helmDragging).toBeUndefined();
+      expect(fakeDocument.body.style.cursor).toBe("");
+      expect(onDragStart).not.toHaveBeenCalled();
+
+      fakeWindow.dispatch("mouseup", { clientX: 102, clientY: 102 });
+      expect(fakeDocument.body.dataset.helmDragging).toBeUndefined();
+      expect(onClickWithoutDrag).toHaveBeenCalledTimes(1);
+      expect(onCommit).not.toHaveBeenCalled();
+    });
+  });
+
+  it("sets body.dataset.helmDragging only after threshold and deletes it on commit", () => {
+    withFakeDragGlobals(({ fakeWindow, fakeDocument }) => {
+      fakeDocument.body.style.cursor = "auto";
+      fakeDocument.body.style.userSelect = "text";
+      const onDragStart = vi.fn();
+      const onPointerMove = vi.fn();
+      const onCommit = vi.fn();
+      const onCancel = vi.fn();
+
+      startComposerPointerDrag(
+        { clientX: 50, clientY: 50, button: 0 },
+        { onDragStart, onPointerMove, onCommit, onCancel },
+      );
+
+      fakeWindow.dispatch("mousemove", { clientX: 58, clientY: 50 });
+      expect(fakeDocument.body.dataset.helmDragging).toBe("true");
+      expect(fakeDocument.body.style.cursor).toBe("grabbing");
+      expect(fakeDocument.body.style.userSelect).toBe("none");
+      expect(onDragStart).toHaveBeenCalledWith({ x: 58, y: 50 });
+
+      fakeWindow.dispatch("mouseup", { clientX: 70, clientY: 60 });
+      expect("helmDragging" in fakeDocument.body.dataset).toBe(false);
+      expect(fakeDocument.body.style.cursor).toBe("auto");
+      expect(fakeDocument.body.style.userSelect).toBe("text");
+      expect(onCommit).toHaveBeenCalledWith({ x: 70, y: 60 });
+      expect(onCancel).not.toHaveBeenCalled();
+    });
+  });
+
+  it("clears body.dataset.helmDragging on Escape, window blur, and manual cancel", () => {
+    withFakeDragGlobals(({ fakeWindow, fakeDocument }) => {
+      // 1. Escape
+      const onCancelEsc = vi.fn();
+      startComposerPointerDrag(
+        { clientX: 10, clientY: 10, button: 0 },
+        { onDragStart: vi.fn(), onPointerMove: vi.fn(), onCommit: vi.fn(), onCancel: onCancelEsc },
+      );
+      fakeWindow.dispatch("mousemove", { clientX: 20, clientY: 10 });
+      expect(fakeDocument.body.dataset.helmDragging).toBe("true");
+      fakeWindow.dispatch("keydown", { key: "Escape", preventDefault: vi.fn() });
+      expect("helmDragging" in fakeDocument.body.dataset).toBe(false);
+      expect(fakeDocument.body.style.cursor).toBe("");
+      expect(onCancelEsc).toHaveBeenCalledTimes(1);
+
+      // 2. Window blur
+      const onCancelBlur = vi.fn();
+      startComposerPointerDrag(
+        { clientX: 10, clientY: 10, button: 0 },
+        { onDragStart: vi.fn(), onPointerMove: vi.fn(), onCommit: vi.fn(), onCancel: onCancelBlur },
+      );
+      fakeWindow.dispatch("mousemove", { clientX: 20, clientY: 10 });
+      expect(fakeDocument.body.dataset.helmDragging).toBe("true");
+      fakeWindow.dispatch("blur", {});
+      expect("helmDragging" in fakeDocument.body.dataset).toBe(false);
+      expect(onCancelBlur).toHaveBeenCalledTimes(1);
+
+      // 3. Returned cancel handle (e.g. tab switch / unmount)
+      const onCancelHandle = vi.fn();
+      const cancel = startComposerPointerDrag(
+        { clientX: 10, clientY: 10, button: 0 },
+        { onDragStart: vi.fn(), onPointerMove: vi.fn(), onCommit: vi.fn(), onCancel: onCancelHandle },
+      );
+      fakeWindow.dispatch("mousemove", { clientX: 20, clientY: 10 });
+      expect(fakeDocument.body.dataset.helmDragging).toBe("true");
+      cancel();
+      expect("helmDragging" in fakeDocument.body.dataset).toBe(false);
+      expect(onCancelHandle).toHaveBeenCalledTimes(1);
+    });
   });
 });

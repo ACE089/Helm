@@ -963,6 +963,9 @@ export function SettingsPage() {
           <div className="mb-2.5 flex h-9 items-center rounded-[8px] border border-line-default bg-canvas/70 px-2.5 text-muted focus-within:border-line-strong focus-within:bg-canvas">
             <IconSearch size={13.5} className="shrink-0 text-muted" />
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               value={search}
               aria-label={msg("搜索设置")}
               onChange={(event) => setSearch(event.target.value)}
@@ -1252,11 +1255,11 @@ export function SettingsPage() {
                       options={[{ value: "auto", label: msg("自动") }, { value: "zh", label: msg("简体中文") }, { value: "en", label: msg("英文") }, { value: "custom", label: msg("自定义") }]}
                       onChange={(value) => updateSettings({ commitLanguage: value as CommitLanguage })} />} />
                   {settings.commitLanguage === "custom" && <SettingRow title={msg("自定义语言")} description={msg("留空时使用自动模式")}
-                    control={<input aria-label={msg("自定义语言")} placeholder={msg("例如：繁體中文")} value={settings.commitCustomLanguage}
+                    control={<input autoCorrect="off" autoCapitalize="off" spellCheck={false} aria-label={msg("自定义语言")} placeholder={msg("例如：繁體中文")} value={settings.commitCustomLanguage}
                       className="rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink"
                       onChange={(event) => updateSettings({ commitCustomLanguage: event.target.value })} />} />}
                   <label className="setting-label block py-3 text-ink">{msg("补充要求")}
-                    <textarea value={settings.commitInstructions} rows={2} placeholder={msg("例如：正文说明用户可见的影响")}
+                    <textarea autoCorrect="off" autoCapitalize="off" spellCheck={false} value={settings.commitInstructions} rows={2} placeholder={msg("例如：正文说明用户可见的影响")}
                       className="mt-2 block w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm font-normal"
                       onChange={(event) => updateSettings({ commitInstructions: event.target.value })} />
                   </label>

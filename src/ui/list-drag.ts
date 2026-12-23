@@ -85,6 +85,9 @@ export function startListReorderDrag(
     if (dragging) {
       document.body.style.cursor = previousCursor;
       document.body.style.userSelect = previousUserSelect;
+      if (document.body.dataset) {
+        delete document.body.dataset.helmDragging;
+      }
     }
   };
 
@@ -157,6 +160,9 @@ export function startListReorderDrag(
       previousUserSelect = document.body.style.userSelect;
       document.body.style.cursor = "grabbing";
       document.body.style.userSelect = "none";
+      if (document.body.dataset) {
+        document.body.dataset.helmDragging = "true";
+      }
       window.getSelection()?.removeAllRanges();
       opts.onDragStart({
         rect: {

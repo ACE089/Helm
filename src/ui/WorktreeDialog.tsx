@@ -434,6 +434,9 @@ function CreateDialog({ cwd }: { cwd: string }) {
                   {msg("空间名称")} <span className="text-[11px] text-subtle">{msg("必填")}</span>
                 </span>
                 <input
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   autoFocus
                   required
                   className={inputClass}
@@ -455,6 +458,9 @@ function CreateDialog({ cwd }: { cwd: string }) {
               <label className="flex min-w-0 flex-col gap-1">
                 <span className="text-[12px] text-muted">{msg("新分支名")}</span>
                 <input
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
                   className={inputClass}
                   value={effectiveBranch}
                   disabled={busy}

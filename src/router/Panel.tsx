@@ -609,6 +609,9 @@ export function RouterPanel() {
               </button>
             )}
             <textarea
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               ref={input}
               id="router-message"
               rows={1}

@@ -274,7 +274,7 @@ export interface SideChatPanelState {
   threads: SideChatThread[];
 }
 
-export type LauncherKind = "side_chat" | "review" | "files" | "search" | "terminal" | "subagents";
+export type LauncherKind = "side_chat" | "review" | "files" | "terminal" | "subagents";
 export type RightWorkbenchTabKind = LauncherKind | "launcher" | "tasks";
 
 export interface RightWorkbenchTab {
@@ -287,8 +287,6 @@ export interface RightWorkbenchTab {
   shellTask?: { id: string; threadId?: string };
   fileTabs?: PersistedOpenFileTab[];
   fileRevealRequest?: FileRevealRequest | null;
-  /** Monotonic signal to re-focus and select the workspace search input. */
-  focusSeq?: number;
 }
 
 export interface FileRevealRequest {
@@ -618,7 +616,7 @@ export interface AppState {
   newChat: (cwd: string, initialDraft?: string) => void;
   setWelcomeCwd: (cwd: string) => void;
   openSessionSearchResult: (hit: SessionSearchHit) => Promise<void>;
-  openSession: (summary: SessionSummary) => Promise<void>;
+  openSession: (summary: SessionSummary, initialAcpConfig?: Record<string, string>) => Promise<void>;
   selectTab: (tabId: string) => void;
   setDraft: (text: string) => void;
   setDraftSegments: (segments: DraftSegment[]) => void;
@@ -699,7 +697,6 @@ export interface AppState {
     tabId?: string;
   }) => Promise<boolean>;
   openFilesTab: (tabId?: string) => void;
-  openWorkspaceSearch: (tabId?: string) => void;
   openFileInWorkbench: (
     rawPath: string,
     opts?: {
@@ -824,7 +821,6 @@ function stopProcessForAuthRecycle(processId: string, harness: HarnessId): Promi
 let toastSeq = 0;
 let fileRevealSeq = 0;
 let reviewRevealSeq = 0;
-let searchFocusSeq = 0;
 let chatScrollSeq = 0;
 let toastTimer: ReturnType<typeof setTimeout> | null = null;
 const activeEphemeralProcesses = new Set<string>();
@@ -2061,14 +2057,13 @@ function withActiveOrWelcomeTab(state: AppState, patch: (tab: TabState) => TabSt
   return { welcomeTab: patch(state.welcomeTab) };
 }
 
-function newRightTabId(prefix: "sc" | "rev" | "files" | "search" | "term" | "launch" | "sub" | "task"): string {
+function newRightTabId(prefix: "sc" | "rev" | "files" | "term" | "launch" | "sub" | "task"): string {
   return `rt-${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
 const WORKBENCH_TAB_DEFAULTS = {
   review: { prefix: "rev", title: "Git" },
   files: { prefix: "files", title: "查看文件" },
-  search: { prefix: "search", title: "全文搜索" },
   terminal: { prefix: "term", title: "终端" },
   subagents: { prefix: "sub", title: "子智能体" },
   tasks: { prefix: "task", title: "后台任务" },
@@ -4110,7 +4105,14 @@ export const useApp = create<AppState>((set, get) => {
           if (clearThought) delete nextAcpConfig[thoughtId];
           else if (nextThoughtToApply !== undefined) nextAcpConfig[thoughtId] = nextThoughtToApply;
         }
-        return { ...t, acpConfig: nextAcpConfig };
+        return {
+          ...t,
+          acpConfig: nextAcpConfig,
+          ...(!t.live && isModeChange && t.chat.acp ? {
+            chat: { ...t.chat, acp: { ...t.chat.acp, configOptions: t.chat.acp.configOptions.map(option =>
+              option.id === configId ? { ...option, currentValue: value } : option) } },
+          } : {}),
+        };
       };
       if (tabId) set((s) => ({ ...withTab(s, tabId, update), acpDefaults, acpModelThoughts }));
       else set((s) => ({ welcomeTab: update(s.welcomeTab), acpDefaults, acpModelThoughts }));
@@ -4727,7 +4729,7 @@ export const useApp = create<AppState>((set, get) => {
       if (get().tabs[tab.id]?.task?.restored) get().clearChatScrollRequest(seq);
     },
 
-    openSession: async (summary) => {
+    openSession: async (summary, initialAcpConfig) => {
       if (routerPath(summary.cwd)) return get().showToast(msg("请从全局任务进入 Router"), "warn");
       const { cwd, title, modifiedAtMs: updatedAt, harness = "claude" } = summary;
       const state = get();
@@ -4749,7 +4751,8 @@ export const useApp = create<AppState>((set, get) => {
       const acp = isAcp(harness);
       const tab = makeTab({
         id, cwd, title, harness, updatedAt,
-        ...(acp ? { acpConfig: harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {} }
+        ...(acp ? { acpConfig: initialAcpConfig ? { ...initialAcpConfig }
+          : harness === "codex" ? { mode: state.acpDefaults.codex?.mode ?? "review" } : {} }
           : { task: { restored: true } }),
         chat: createChatState({ cwd, sessionId: summary.id, harness }),
       }, state.settings, acp ? undefined : defaultNewChatModelAndEffort(state));
@@ -6777,19 +6780,6 @@ export const useApp = create<AppState>((set, get) => {
               },
             };
           }
-          if (kind === "search") {
-            const opened = openWorkbenchTab(sidePanel, rightPanel, "search", targetLauncher);
-            const nextSeq = ++searchFocusSeq;
-            return {
-              ...opened,
-              rightPanel: {
-                ...opened.rightPanel,
-                tabs: opened.rightPanel.tabs.map((rt) =>
-                  rt.kind === "search" ? { ...rt, focusSeq: nextSeq } : rt,
-                ),
-              },
-            };
-          }
           if (kind === "files" || kind === "terminal") {
             return openWorkbenchTab(sidePanel, rightPanel, kind, targetLauncher, kind === "files");
           }
@@ -7076,27 +7066,6 @@ export const useApp = create<AppState>((set, get) => {
         withPanels(state, mainId, (sidePanel, rightPanel) =>
           openWorkbenchTab(sidePanel, rightPanel, "files"),
         ),
-      );
-    },
-
-    openWorkspaceSearch: (tabId) => {
-      const mainId = tabId ?? get().activeTabId;
-      const mainTab = mainId ? get().tabs[mainId] : undefined;
-      if (!mainId || !mainTab || !mainTab.cwd) return;
-      set((state) =>
-        withPanels(state, mainId, (sidePanel, rightPanel) => {
-          const opened = openWorkbenchTab(sidePanel, rightPanel, "search");
-          const nextSeq = ++searchFocusSeq;
-          return {
-            ...opened,
-            rightPanel: {
-              ...opened.rightPanel,
-              tabs: opened.rightPanel.tabs.map((rt) =>
-                rt.kind === "search" ? { ...rt, focusSeq: nextSeq } : rt,
-              ),
-            },
-          };
-        }),
       );
     },
 
@@ -7958,6 +7927,17 @@ export const useApp = create<AppState>((set, get) => {
         if (!target || target.kind !== "assistant" || !target.acpMessageId) return;
         messageId = target.acpMessageId;
       }
+      // Capture this session's permission at click time, before the fork I/O.
+      // Turbo is a launch setting and is not reflected in ACP's native mode.
+      const sourceMode = findAcpConfigOption(tab.chat.acp?.configOptions, "mode");
+      const modeId = sourceMode?.id
+        ?? findAcpConfigOption(get().harnessCatalog[tab.harness]?.configOptions, "mode")?.id
+        ?? "mode";
+      const turbo = !isPluginId(tab.harness) && (tab.live
+        ? Boolean(tab.acpSkipPermissions)
+        : tab.acpConfig[modeId] === ACP_TURBO_MODE);
+      const mode = turbo ? ACP_TURBO_MODE : sourceMode?.currentValue ?? tab.acpConfig[modeId];
+      const initialAcpConfig = mode ? { [modeId]: mode } : undefined;
       const targetKey = itemId ?? "__acp__";
       forkInFlight.add(tabId);
       set((state) => ({ forkingTabs: { ...state.forkingTabs, [tabId]: targetKey } }));
@@ -7975,7 +7955,7 @@ export const useApp = create<AppState>((set, get) => {
         }
         get().renameSession(id, title);
         await get().openSession({ harness: tab.harness, id, cwd: tab.cwd, path: "",
-          projectName: tab.projectName, title, modifiedAtMs: Date.now() });
+          projectName: tab.projectName, title, modifiedAtMs: Date.now() }, initialAcpConfig);
         if (tab.harness !== "codex") scheduleAcpList(true);
       } catch (error) {
         notice(tabId, msg("无法分叉会话：{error}", { error: errorText(error) }));
@@ -9160,13 +9140,13 @@ function restoreSessionWorkbenchAndSideDrafts(
     }
     if (
       savedWs?.rightPanelOpen &&
-      (wantedKey === "review" || wantedKey === "search") &&
-      !mergedTabs.some((rt) => rt.kind === wantedKey)
+      wantedKey === "review" &&
+      !mergedTabs.some((rt) => rt.kind === "review")
     ) {
-      const defaults = WORKBENCH_TAB_DEFAULTS[wantedKey];
+      const defaults = WORKBENCH_TAB_DEFAULTS.review;
       mergedTabs.push({
         id: newRightTabId(defaults.prefix),
-        kind: wantedKey,
+        kind: "review",
         title: defaults.title,
       });
     }

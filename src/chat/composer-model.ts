@@ -120,6 +120,87 @@ export function inlineQuotePreview(text: string): string {
   return text.replace(/\s+/g, " ").trim();
 }
 
+export interface QuotePreviewParts {
+  start: string;
+  end: string;
+}
+
+const QUOTE_PREVIEW_MIN_SPLIT_GRAPHEMES = 5;
+const QUOTE_PREVIEW_MIN_SPLIT_WIDTH = 9;
+const QUOTE_PREVIEW_MAX_END_WIDTH = 10;
+const WIDE_GRAPHEME_RE =
+  /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Extended_Pictographic}\u{1F1E6}-\u{1F1FF}\u20E3\u3000-\u303F\uFE10-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/u;
+
+let cachedGraphemeSegmenter: Intl.Segmenter | null | undefined;
+
+function segmentGraphemes(text: string): string[] {
+  if (cachedGraphemeSegmenter === undefined) {
+    cachedGraphemeSegmenter =
+      typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+        ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+        : null;
+  }
+  if (cachedGraphemeSegmenter) {
+    const out: string[] = [];
+    for (const seg of cachedGraphemeSegmenter.segment(text)) {
+      out.push(seg.segment);
+    }
+    return out;
+  }
+  return Array.from(text);
+}
+
+function graphemeVisualWidth(grapheme: string): number {
+  return WIDE_GRAPHEME_RE.test(grapheme) ? 2 : 1;
+}
+
+/**
+ * Split normalized single-line quote text into `{ start, end }` along Unicode grapheme
+ * boundaries for responsive CSS middle-ellipsis rendering. `start + end` always equals
+ * `inlineQuotePreview(text)`, so quotes that fit render verbatim while overflowing quotes
+ * truncate cleanly in the middle.
+ */
+export function splitQuotePreview(text: string): QuotePreviewParts {
+  const normalized = inlineQuotePreview(text);
+  if (!normalized) return { start: "", end: "" };
+
+  const graphemes = segmentGraphemes(normalized);
+  const widths = graphemes.map(graphemeVisualWidth);
+  let totalWidth = 0;
+  for (const w of widths) totalWidth += w;
+
+  if (
+    graphemes.length < QUOTE_PREVIEW_MIN_SPLIT_GRAPHEMES ||
+    totalWidth < QUOTE_PREVIEW_MIN_SPLIT_WIDTH
+  ) {
+    return { start: normalized, end: "" };
+  }
+
+  const endBudget = Math.min(QUOTE_PREVIEW_MAX_END_WIDTH, Math.floor(totalWidth * 0.4));
+  let splitIdx = graphemes.length;
+  let endWidth = 0;
+  for (let i = graphemes.length - 1; i >= 1; i -= 1) {
+    const w = widths[i];
+    if (splitIdx < graphemes.length && endWidth + w > endBudget) {
+      break;
+    }
+    endWidth += w;
+    splitIdx = i;
+    if (endWidth >= endBudget) break;
+  }
+
+  // Keep separating spaces on `start` (preserved by `white-space: pre` when fitting,
+  // ellipsized away when overflowing) so the trailing suffix never begins with a stray space.
+  while (splitIdx < graphemes.length - 1 && graphemes[splitIdx] === " ") {
+    splitIdx += 1;
+  }
+
+  return {
+    start: graphemes.slice(0, splitIdx).join(""),
+    end: graphemes.slice(splitIdx).join(""),
+  };
+}
+
 export function formatQuoteMarkdown(text: string): string {
   const normalized = normalizeQuotedText(text);
   if (!normalized) return "";

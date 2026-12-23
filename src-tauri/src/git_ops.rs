@@ -108,7 +108,7 @@ pub struct WorkspaceGitSnapshot {
     pub scanned_at_ms: u64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffLine {
     #[serde(rename = "type")]
@@ -118,7 +118,7 @@ pub struct GitDiffLine {
     pub text: String,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct GitDiffHunk {
     pub header: String,
@@ -1458,6 +1458,27 @@ pub async fn read_diff_context_lines(
         return Err(GitError::bad_request("单次展开行数超过上限"));
     }
 
+    let content = read_diff_old_content(git_bin, cwd, repo_rel_path, file_path, source, expected_old_blob_oid).await?;
+
+    let (lines, total_lines) = slice_lf_lines(&content, start_line, end_line)?;
+
+    Ok(GitDiffContextLines {
+        lines,
+        start_line,
+        end_line,
+        total_lines,
+    })
+}
+
+/// Reads a validated pre-image shared by context expansion and snapshot attribution.
+pub(crate) async fn read_diff_old_content(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    file_path: &str,
+    source: GitDiffContextSource,
+    expected_old_blob_oid: Option<&str>,
+) -> Result<Vec<u8>, GitError> {
     let expected_oid = match expected_old_blob_oid.map(str::trim).filter(|s| !s.is_empty()) {
         Some(oid) => {
             if !is_valid_full_oid(oid) {
@@ -1568,14 +1589,7 @@ pub async fn read_diff_context_lines(
         return Err(GitError::bad_request("二进制文件不支持展开上下文"));
     }
 
-    let (lines, total_lines) = slice_lf_lines(&blob_res.stdout, start_line, end_line)?;
-
-    Ok(GitDiffContextLines {
-        lines,
-        start_line,
-        end_line,
-        total_lines,
-    })
+    Ok(blob_res.stdout)
 }
 
 pub async fn read_file_diff(
@@ -1656,7 +1670,9 @@ pub async fn read_file_diff_with_context(
         let bounded = &buffer[..buffer.len().min(MAX_DIFF_BYTES)];
         let text = String::from_utf8_lossy(bounded).into_owned();
         let normalized = text.replace("\r\n", "\n");
-        let content_lines: Vec<&str> = normalized.split('\n').collect();
+        let content_lines: Vec<&str> = if normalized.is_empty() { Vec::new() } else {
+            normalized.strip_suffix('\n').unwrap_or(&normalized).split('\n').collect()
+        };
         let line_count = content_lines.len() as u64;
         let hunk = GitDiffHunk {
             header: format!("@@ -0,0 +1,{line_count} @@ (新文件)"),
@@ -1682,7 +1698,7 @@ pub async fn read_file_diff_with_context(
             file_path: file_path.to_string(),
             workspace_rel_path,
             staged: false,
-            hunks: vec![hunk],
+            hunks: if line_count == 0 { Vec::new() } else { vec![hunk] },
             additions: line_count,
             deletions: 0,
             first_changed_line: 1,

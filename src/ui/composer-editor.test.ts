@@ -829,7 +829,12 @@ describe("isCaretOnVisualEdgeLine", () => {
     const quote1 = new FakeElement("span", {
       classes: ["quote-chip"],
       dataset: { quoteId: "q1", quoteText: "第一段引用\n第二行" },
-    }).append(new FakeText("第一段引用 第二行"));
+    }).append(
+      new FakeElement("span", { classes: ["quote-chip-text"] }).append(
+        new FakeElement("span", { classes: ["quote-chip-start"] }).append(new FakeText("第一段引用 ")),
+        new FakeElement("span", { classes: ["quote-chip-end"] }).append(new FakeText("第二行")),
+      ),
+    );
     const mid = new FakeText(" 和 ");
     const quote2 = new FakeElement("span", {
       classes: ["quote-chip"],

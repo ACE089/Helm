@@ -63,15 +63,9 @@ vi.mock("./FilesPane", () => ({
   FilesPane: () => null,
 }));
 
-vi.mock("./WorkspaceSearchPane", () => ({
-  WorkspaceSearchPane: () => null,
-}));
-
 vi.mock("./TerminalPane", () => ({
   default: () => null,
 }));
-
-const mockOpenFileInWorkbench = vi.fn();
 
 vi.mock("../app-store", () => {
   const useApp = Object.assign(
@@ -89,7 +83,6 @@ vi.mock("../app-store", () => {
         selectSubagentInWorkbench: vi.fn(),
         setRightPanelWidth: vi.fn(),
         moveRightTab: vi.fn(),
-        openFileInWorkbench: mockOpenFileInWorkbench,
       }),
     },
   );
@@ -104,7 +97,6 @@ import { getWorkbenchQuickMenuEntries, RightWorkbenchPane } from "./RightWorkben
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
-import { WorkspaceSearchPane } from "./WorkspaceSearchPane";
 
 function makeTab(id: string, harness: TabState["harness"] = "claude", cwd = "/path/to/workspace"): TabState {
   return {
@@ -351,110 +343,10 @@ describe("RightWorkbenchPane Activity preservation", () => {
   it("orders quick add menu entries and respects harness capabilities", () => {
     expect(
       getWorkbenchQuickMenuEntries({ allowSideChat: true, allowSubagents: true }).map((entry) => entry.kind),
-    ).toEqual(["side_chat", "terminal", "review", "files", "search", "subagents"]);
+    ).toEqual(["side_chat", "terminal", "review", "files", "subagents"]);
 
     expect(
       getWorkbenchQuickMenuEntries({ allowSideChat: false, allowSubagents: false }).map((entry) => entry.kind),
-    ).toEqual(["terminal", "review", "files", "search"]);
-  });
-
-  it("keeps WorkspaceSearchPane mounted when switching tabs and forwards onOpenMatch with line and newTab", () => {
-    mockOpenFileInWorkbench.mockClear();
-    const tab = makeTab("main-search", "claude", "/path/to/workspace");
-    const tabs: RightWorkbenchTab[] = [
-      { id: "search-1", kind: "search", title: "全文搜索", focusSeq: 4 },
-      { id: "files-1", kind: "files", title: "查看文件" },
-    ];
-
-    const hiddenElements = renderWorkbenchTree(tab, {
-      tabs,
-      activeId: "files-1",
-    });
-    const wrapper = hiddenElements.find(
-      (el) => el.type === "div" && el.key === "main-search:search-1",
-    );
-    expect(wrapper).toBeDefined();
-    expect((wrapper!.props as { hidden?: boolean }).hidden).toBe(true);
-
-    const searchPane = hiddenElements.find((el) => el.type === WorkspaceSearchPane);
-    expect(searchPane).toBeDefined();
-    const props = searchPane!.props as {
-      tabId: string;
-      cwd: string;
-      focusSeq?: number;
-      onOpenMatch: (path: string, line: number, opts?: { newTab?: boolean }) => void;
-    };
-    expect(props.tabId).toBe("main-search");
-    expect(props.cwd).toBe("/path/to/workspace");
-    expect(props.focusSeq).toBe(4);
-
-    props.onOpenMatch("services/app/src/index.ts", 42, { newTab: true });
-    expect(mockOpenFileInWorkbench).toHaveBeenCalledWith("services/app/src/index.ts", {
-      tabId: "main-search",
-      line: 42,
-      knownRelative: true,
-      newTab: true,
-    });
-  });
-
-  it("openWorkspaceSearch creates and reuses the search tab, opens panel, and increments focusSeq", async () => {
-    const actual = await vi.importActual<typeof import("../app-store")>("../app-store");
-    const store = actual.useApp;
-    const prev = store.getState();
-    const tab = {
-      ...makeTab("search-store-tab", "claude", "/path/to/workspace"),
-      injectedPrompts: [],
-      queuedPrompts: [],
-      startingPrompt: null,
-      lastError: null,
-      unread: false,
-    } as unknown as TabState;
-    store.setState({
-      activeTabId: tab.id,
-      tabs: { ...prev.tabs, [tab.id]: tab },
-      rightPanels: {
-        ...prev.rightPanels,
-        [tab.id]: {
-          open: false,
-          fullscreen: true,
-          fullscreenMainActive: true,
-          activeId: "",
-          tabs: [],
-        },
-      },
-    });
-    try {
-      store.getState().openWorkspaceSearch(tab.id);
-      const firstPanel = store.getState().rightPanels[tab.id];
-      expect(firstPanel.open).toBe(true);
-      expect(firstPanel.fullscreenMainActive).toBe(false);
-      expect(firstPanel.tabs).toHaveLength(1);
-      const searchTab = firstPanel.tabs[0];
-      expect(searchTab.kind).toBe("search");
-      expect(firstPanel.activeId).toBe(searchTab.id);
-      const firstSeq = searchTab.focusSeq ?? 0;
-      expect(firstSeq).toBeGreaterThan(0);
-
-      // Re-invoking closes panel or switches tab first, then reuses the same search tab and increments focusSeq.
-      store.setState((s) => ({
-        rightPanels: {
-          ...s.rightPanels,
-          [tab.id]: { ...s.rightPanels[tab.id], open: false, fullscreenMainActive: true },
-        },
-      }));
-      store.getState().openWorkspaceSearch(tab.id);
-      const secondPanel = store.getState().rightPanels[tab.id];
-      expect(secondPanel.open).toBe(true);
-      expect(secondPanel.fullscreenMainActive).toBe(false);
-      expect(secondPanel.tabs).toHaveLength(1);
-      expect(secondPanel.tabs[0].id).toBe(searchTab.id);
-      expect((secondPanel.tabs[0].focusSeq ?? 0)).toBeGreaterThan(firstSeq);
-    } finally {
-      store.setState({
-        activeTabId: prev.activeTabId,
-        tabs: prev.tabs,
-        rightPanels: prev.rightPanels,
-      });
-    }
+    ).toEqual(["terminal", "review", "files"]);
   });
 });

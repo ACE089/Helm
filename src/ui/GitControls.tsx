@@ -90,7 +90,7 @@ export function GitModal({
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
       // Focus inside a child anchored menu (portaled outside the panel) is fine.
-      if (target.closest(".git-menu")) return;
+      if (target.closest(".git-menu, [data-app-context-menu]")) return;
       if (panel && !panel.contains(target)) {
         const first = panel.querySelector<HTMLElement>(
           'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
@@ -409,6 +409,9 @@ export function MenuSearch({
     <div className="git-menu-search">
       <IconSearch size={12} className="shrink-0 text-subtle" />
       <input
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
         autoFocus
         value={value}
         placeholder={placeholder ?? msg("搜索分支…")}

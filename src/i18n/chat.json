@@ -1,6 +1,4 @@
 {
-  "与其他会话修改了相同文件": ["Changed the same files as another session","他のセッションと同じファイルを変更しています","다른 세션과 같은 파일을 수정했습니다"],
-  "与 {count} 个活跃会话修改了相同文件": ["Changed the same files as {count} active sessions","実行中の {count} セッションと同じファイルを変更しています","활성 세션 {count}개와 같은 파일을 수정했습니다"],
   "(无输出)": ["(No output)","(出力なし)","(출력 없음)"],
   "5 小时额度": ["5-hour quota","5時間の利用枠","5시간 한도"],
   "主要额度": ["Primary quota","メイン利用枠","기본 한도"],

@@ -6,7 +6,8 @@
 
 pub mod merge;
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 const PREVIEW_COMMITS: usize = 50;
+const REFLOG_SCAN_LIMIT: usize = 200;
+const REFLOG_TAIL_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +36,7 @@ pub struct GitBranchInfo {
     pub occupied: Vec<String>,
     pub upstream: Option<String>,
     pub default_branches: Vec<String>,
+    pub ref_activity_ms: BTreeMap<String, i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -340,6 +344,186 @@ async fn occupied_branches(git_bin: &Path, repo: &Path) -> Result<Vec<String>, G
     Ok(occupied)
 }
 
+fn bump_activity(map: &mut BTreeMap<String, i64>, full_ref: &str, ms: i64) {
+    if ms <= 0 {
+        return;
+    }
+    map.entry(full_ref.to_string())
+        .and_modify(|cur| {
+            if ms > *cur {
+                *cur = ms;
+            }
+        })
+        .or_insert(ms);
+}
+
+fn parse_reflog_line_unix_secs(line: &str) -> Option<i64> {
+    let meta = line.split('\t').next()?.trim();
+    let mut iter = meta.split_whitespace().rev();
+    let tz = iter.next()?;
+    if tz.len() != 5
+        || !matches!(tz.as_bytes()[0], b'+' | b'-')
+        || !tz[1..].bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let ts: i64 = iter.next()?.parse().ok()?;
+    (ts > 0).then_some(ts)
+}
+
+fn read_branch_reflog_ts_secs(common_dir: &Path, full_ref: &str) -> Option<i64> {
+    let rest = full_ref.strip_prefix("refs/heads/")?;
+    if rest.is_empty()
+        || rest
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.contains('\\'))
+    {
+        return None;
+    }
+    let mut path = common_dir.join("logs").join("refs").join("heads");
+    for seg in rest.split('/') {
+        path.push(seg);
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    if len == 0 {
+        return None;
+    }
+    let start = len.saturating_sub(REFLOG_TAIL_BYTES);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let text = String::from_utf8_lossy(&buf);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            return parse_reflog_line_unix_secs(trimmed);
+        }
+    }
+    None
+}
+
+fn parse_head_reflog_checkout(line: &str) -> Option<(i64, &str, &str)> {
+    let (selector, subject) = line.split_once('\t')?;
+    let start = selector.find("@{")?;
+    let after = &selector[start + 2..];
+    let end = after.find('}')?;
+    let ts: i64 = after[..end].parse().ok()?;
+    if ts <= 0 {
+        return None;
+    }
+    let rest = subject.trim().strip_prefix("checkout: moving from ")?;
+    let (from, to) = rest.split_once(" to ")?;
+    let from = from.trim();
+    let to = to.trim();
+    if from.is_empty() || to.is_empty() {
+        return None;
+    }
+    Some((ts, from, to))
+}
+
+/// Best-effort per-ref activity timestamps (Unix ms) for sorting and display in the
+/// branch switcher. Combines committer dates (all local and remote refs), recent HEAD
+/// reflog switch events, and per-branch reflog last updates (creation, commit, merge).
+async fn collect_ref_activity_ms(
+    git_bin: &Path,
+    repo: &Path,
+    local_branches: &[String],
+    remote_branches: &[String],
+) -> BTreeMap<String, i64> {
+    let mut activity = BTreeMap::new();
+    if local_branches.is_empty() && remote_branches.is_empty() {
+        return activity;
+    }
+
+    let local_set: HashSet<&str> = local_branches.iter().map(String::as_str).collect();
+    let remote_set: HashSet<&str> = remote_branches.iter().map(String::as_str).collect();
+    let limit_arg = format!("-n{REFLOG_SCAN_LIMIT}");
+    let head_reflog_args = [
+        "reflog",
+        "--date=unix",
+        "--format=%gd%x09%gs",
+        limit_arg.as_str(),
+        "HEAD",
+    ];
+
+    let (refs_res, head_reflog_res, common_dir_res) = tokio::join!(
+        run_git(
+            git_bin,
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)%09%(committerdate:unix)",
+                "refs/heads",
+                "refs/remotes",
+            ],
+            QUERY_TIMEOUT,
+        ),
+        run_git(git_bin, repo, &head_reflog_args, QUERY_TIMEOUT),
+        run_git(
+            git_bin,
+            repo,
+            &["rev-parse", "--git-common-dir"],
+            QUERY_TIMEOUT,
+        ),
+    );
+
+    if refs_res.exit_code == 0 {
+        for line in refs_res.stdout_lossy().lines() {
+            let Some((refname, ts_raw)) = line.split_once('\t') else {
+                continue;
+            };
+            let refname = refname.trim();
+            if !local_set.contains(refname) && !remote_set.contains(refname) {
+                continue;
+            }
+            if let Ok(ts) = ts_raw.trim().parse::<i64>() {
+                bump_activity(&mut activity, refname, ts.saturating_mul(1_000));
+            }
+        }
+    }
+
+    if head_reflog_res.exit_code == 0 {
+        for (index, line) in head_reflog_res
+            .stdout_lossy()
+            .lines()
+            .take(REFLOG_SCAN_LIMIT)
+            .enumerate()
+        {
+            let Some((ts, from, to)) = parse_head_reflog_checkout(line) else {
+                continue;
+            };
+            // Preserve exact reflog recency order when multiple switches occur in the same second.
+            let order_bonus = ((REFLOG_SCAN_LIMIT - index) as i64) * 2;
+            let base_ms = ts.saturating_mul(1_000).saturating_add(order_bonus);
+            let to_ref = format!("refs/heads/{to}");
+            if local_set.contains(to_ref.as_str()) {
+                bump_activity(&mut activity, &to_ref, base_ms.saturating_add(1));
+            }
+            let from_ref = format!("refs/heads/{from}");
+            if local_set.contains(from_ref.as_str()) {
+                bump_activity(&mut activity, &from_ref, base_ms);
+            }
+        }
+    }
+
+    if common_dir_res.exit_code == 0 {
+        let raw_dir = common_dir_res.stdout_lossy();
+        let trimmed = raw_dir.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            let common_dir = if p.is_absolute() { p } else { repo.join(p) };
+            for full_ref in local_branches {
+                if let Some(ts) = read_branch_reflog_ts_secs(&common_dir, full_ref) {
+                    bump_activity(&mut activity, full_ref, ts.saturating_mul(1_000));
+                }
+            }
+        }
+    }
+
+    activity
+}
+
 /// Refreshes exactly one remote branch ref; failure is an error, never a stale fallback.
 async fn fetch_remote_branch(
     git_bin: &Path,
@@ -454,6 +638,9 @@ pub async fn info(
     }
     default_branches.sort();
 
+    let ref_activity_ms =
+        collect_ref_activity_ms(git_bin, &abs, &base.local_branches, &base.remote_branches).await;
+
     Ok(GitBranchInfo {
         repo: base,
         remotes,
@@ -461,6 +648,7 @@ pub async fn info(
         occupied,
         upstream,
         default_branches,
+        ref_activity_ms,
     })
 }
 
@@ -1357,5 +1545,119 @@ mod tests {
         let bin = git_bin();
         let count = changed_count(&bin, &ws.path).await.unwrap();
         assert_eq!(count, 3);
+    }
+
+    fn git_with_date(dir: &Path, args: &[&str], iso_date: &str) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_DATE", iso_date)
+            .env("GIT_COMMITTER_DATE", iso_date)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn ref_activity_tracks_switches_creations_and_remote_commits() {
+        let (ws, _r, repo) = setup_repo_with_remote();
+        let bin = git_bin();
+
+        // Create two historical branches with distinct committer dates and clear their reflogs
+        // so only their committer dates remain before user activity.
+        git_sync_cmd(&repo, &["checkout", "-b", "feat/ancient"]);
+        std::fs::write(repo.join("ancient.txt"), "1\n").unwrap();
+        git_sync_cmd(&repo, &["add", "ancient.txt"]);
+        git_with_date(&repo, &["commit", "-m", "ancient"], "2022-01-01T00:00:00Z");
+
+        git_sync_cmd(&repo, &["checkout", "-b", "feat/mid", "main"]);
+        std::fs::write(repo.join("mid.txt"), "1\n").unwrap();
+        git_sync_cmd(&repo, &["add", "mid.txt"]);
+        git_with_date(&repo, &["commit", "-m", "mid"], "2024-06-01T00:00:00Z");
+
+        // Push both as remote branches so remote committer dates differ.
+        git_sync_cmd(&repo, &["push", "origin", "feat/ancient:refs/heads/remote-old"]);
+        git_sync_cmd(&repo, &["push", "origin", "feat/mid:refs/heads/remote-new"]);
+        git_sync_cmd(&repo, &["fetch", "--no-tags", "origin"]);
+
+        // Return to main and expire reflogs to simulate a quiet baseline where
+        // feat/mid (2024) has a newer committer date than feat/ancient (2022).
+        git_sync_cmd(&repo, &["switch", "main"]);
+        git_sync_cmd(&repo, &["reflog", "expire", "--expire=now", "--all"]);
+
+        // Now switch to feat/ancient (older commit) and back to main.
+        git_sync_cmd(&repo, &["switch", "feat/ancient"]);
+        git_sync_cmd(&repo, &["switch", "main"]);
+
+        // Also create a branch without checking it out, based on the older commit.
+        git_sync_cmd(&repo, &["branch", "feat/created-only", "feat/mid"]);
+
+        let branch_info = info(&bin, &ws.path, "repo").await.unwrap();
+        let act = &branch_info.ref_activity_ms;
+
+        let ancient_ms = act["refs/heads/feat/ancient"];
+        let mid_ms = act["refs/heads/feat/mid"];
+        let created_ms = act["refs/heads/feat/created-only"];
+        assert_eq!(mid_ms, 1_717_200_000_000);
+        assert!(
+            ancient_ms > mid_ms,
+            "recently switched branch ({ancient_ms}) should outrank older untouched branch ({mid_ms})"
+        );
+        assert!(
+            created_ms > mid_ms,
+            "newly created non-checkout branch ({created_ms}) should outrank its base commit ({mid_ms})"
+        );
+
+        let remote_new_ms = act["refs/remotes/origin/remote-new"];
+        let remote_old_ms = act["refs/remotes/origin/remote-old"];
+        assert!(
+            remote_new_ms > remote_old_ms,
+            "newer remote branch ({remote_new_ms}) should outrank older remote branch ({remote_old_ms})"
+        );
+        assert!(!act.contains_key("refs/remotes/origin/HEAD"));
+    }
+
+    #[tokio::test]
+    async fn ref_activity_preserves_same_second_switch_order() {
+        let (ws, _r, repo) = setup_repo_with_remote();
+        let bin = git_bin();
+        git_sync_cmd(&repo, &["branch", "feat/first"]);
+        git_sync_cmd(&repo, &["branch", "feat/second"]);
+        git_sync_cmd(&repo, &["switch", "feat/first"]);
+        git_sync_cmd(&repo, &["switch", "feat/second"]);
+        git_sync_cmd(&repo, &["switch", "main"]);
+
+        let branch_info = info(&bin, &ws.path, "repo").await.unwrap();
+        let act = &branch_info.ref_activity_ms;
+        assert!(
+            act["refs/heads/feat/second"] > act["refs/heads/feat/first"],
+            "most recently left branch should rank ahead of earlier switch"
+        );
+    }
+
+    #[test]
+    fn parse_reflog_helpers_handle_valid_and_malformed_lines() {
+        assert_eq!(
+            parse_reflog_line_unix_secs(
+                "00000000 11111111 Dev User <dev@example.com> 1700000123 +0800\tbranch: Created from HEAD"
+            ),
+            Some(1_700_000_123)
+        );
+        assert_eq!(parse_reflog_line_unix_secs("malformed line"), None);
+        assert_eq!(
+            parse_head_reflog_checkout(
+                "HEAD@{1700000456}\tcheckout: moving from feat/a to main"
+            ),
+            Some((1_700_000_456, "feat/a", "main"))
+        );
+        assert_eq!(
+            parse_head_reflog_checkout("HEAD@{1700000456}\tcommit: some message"),
+            None
+        );
     }
 }

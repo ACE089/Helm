@@ -24,6 +24,15 @@ const daemon = (id: string, command: string) => ({
 });
 
 describe("ACP reducer", () => {
+  it.each(["mode", "permission"])("tracks current mode updates for the %s option", (id) => {
+    const state = reduce(createChatState({ harness: "antigravity" }), {
+      ...ready, configOptions: [{ id, ...(id === "permission" ? { category: "mode" } : {}), name: "Mode", currentValue: "default", options: [] }],
+    });
+    const changed = reduce(state, update({ sessionUpdate: "current_mode_update", currentModeId: "plan" }));
+    expect(changed.acp?.configOptions[0].currentValue).toBe("plan");
+    expect(state.acp?.configOptions[0].currentValue).toBe("default");
+  });
+
   it("shows only the current Antigravity preview while replay is pending", () => {
     const initial = createChatState({ harness: "antigravity", sessionId: "s", status: "starting" });
     const waiting = reduce(initial, { kind: "local_acp_replay" });

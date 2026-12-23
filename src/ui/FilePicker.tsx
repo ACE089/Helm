@@ -127,6 +127,8 @@ export function FilePicker({ cwd, tabId, choices, onChoose, onClose }: PickerPro
           <div className="flex shrink-0 items-center gap-2 border-b border-line/70 px-3.5 py-2.5">
             <IconSearch size={14} className="shrink-0 text-muted" />
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
               ref={inputRef}
               value={query}
               onChange={(event) => setQuery(event.target.value)}

@@ -27,8 +27,7 @@ import { ReviewPane } from "./ReviewPane";
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
-import { WorkspaceSearchPane } from "./WorkspaceSearchPane";
-import { shortcutLabel, type ShortcutOverrides } from "./shortcuts";
+import { shortcutLabel } from "./shortcuts";
 import { startColumnDrag } from "./column-drag";
 import {
   evaluateRightPanelDrag,
@@ -46,10 +45,9 @@ interface LauncherEntry {
   title: string;
   subtitle: string;
   keywords: string;
-  shortcut?: string;
 }
 
-function getLauncherEntries(shortcuts?: ShortcutOverrides): LauncherEntry[] {
+function getLauncherEntries(): LauncherEntry[] {
   return [
     {
       kind: "review",
@@ -62,13 +60,6 @@ function getLauncherEntries(shortcuts?: ShortcutOverrides): LauncherEntry[] {
       title: msg("查看文件"),
       subtitle: msg("浏览工作区目录树、搜索并预览文件内容"),
       keywords: "查看文件 files explorer tree 目录 文件 浏览 搜索 预览",
-    },
-    {
-      kind: "search",
-      title: msg("全文搜索"),
-      subtitle: msg("搜索整个工作区的代码内容"),
-      keywords: "全文搜索 搜索 代码 search grep find regex 工作区",
-      shortcut: shortcutLabel("workspace-search", shortcuts),
     },
     {
       kind: "side_chat",
@@ -108,7 +99,6 @@ export function getWorkbenchQuickMenuEntries(opts: {
     { kind: "terminal", title: msg("终端") },
     { kind: "review", title: "Git" },
     { kind: "files", title: msg("查看文件") },
-    { kind: "search", title: msg("全文搜索") },
   );
   if (opts.allowSubagents) {
     entries.push({ kind: "subagents", title: msg("子智能体") });
@@ -210,8 +200,6 @@ function WorkbenchAddMenu({
         return <IconGitGraph {...props} />;
       case "files":
         return <IconFile {...props} />;
-      case "search":
-        return <IconSearch {...props} />;
       case "subagents":
         return <IconSubagent {...props} />;
       case "terminal":
@@ -291,7 +279,6 @@ function WorkbenchAddMenu({
 function displayRightTabTitle(rt: RightWorkbenchTab): string {
   if (rt.kind === "review") return "Git";
   if (rt.kind === "files") return msg("文件");
-  if (rt.kind === "search" && rt.title === "全文搜索") return msg("全文搜索");
   if (rt.kind === "terminal" && rt.title === "终端") return msg("终端");
   if (rt.kind === "subagents" && rt.title === "子智能体") return msg("子智能体");
   if (rt.kind === "tasks" && rt.title === "后台任务") return msg("后台任务");
@@ -310,8 +297,6 @@ function tabIcon(kind: RightWorkbenchTab["kind"]) {
       return <IconGitGraph size={13} className="shrink-0 opacity-80" />;
     case "files":
       return <IconFile size={13} className="shrink-0 opacity-80" />;
-    case "search":
-      return <IconSearch size={13} className="shrink-0 opacity-80" />;
     case "subagents":
       return <IconSubagent size={13} className="shrink-0 opacity-80" />;
     case "tasks":
@@ -362,7 +347,6 @@ export function RightWorkbenchPane({
     selectFullscreenMain,
     selectSubagentInWorkbench,
     setRightPanelWidth,
-    openFileInWorkbench,
   } = useApp.getState();
 
   const allowSideChat = hasCapability(tab.harness, "chat.side");
@@ -587,7 +571,6 @@ export function RightWorkbenchPane({
           allowSubagents={allowSubagents}
           launcherTabId={activeTab.id}
           fullscreen={fullscreen}
-          shortcuts={shortcuts}
           onChoose={(kind) => chooseLauncherEntry(kind, tab.id, activeTab.id)}
           onCancel={() => closeRightTab(activeTab.id, tab.id)}
           onToggleFullscreen={() => {
@@ -675,28 +658,6 @@ export function RightWorkbenchPane({
                 />
               </div>
             );
-          case "search":
-            return (
-              <div
-                key={instanceKey}
-                hidden={!visible}
-                className={visible ? "flex min-h-0 flex-1 flex-col" : "hidden"}
-              >
-                <WorkspaceSearchPane
-                  tabId={tab.id}
-                  cwd={tab.cwd}
-                  focusSeq={rt.focusSeq}
-                  onOpenMatch={(path, line, opts) =>
-                    void openFileInWorkbench(path, {
-                      tabId: tab.id,
-                      line,
-                      knownRelative: true,
-                      newTab: opts?.newTab,
-                    })
-                  }
-                />
-              </div>
-            );
           case "terminal":
           case "launcher":
           default:
@@ -714,7 +675,6 @@ function LauncherView({
   allowSubagents,
   launcherTabId,
   fullscreen,
-  shortcuts,
   onChoose,
   onCancel,
   onToggleFullscreen,
@@ -724,7 +684,6 @@ function LauncherView({
   allowSubagents: boolean;
   launcherTabId: string;
   fullscreen: boolean;
-  shortcuts: ShortcutOverrides;
   onChoose: (kind: LauncherKind) => void;
   onCancel: () => void;
   onToggleFullscreen: () => void;
@@ -742,7 +701,7 @@ function LauncherView({
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const entries = getLauncherEntries(shortcuts).filter((entry) => {
+    const entries = getLauncherEntries().filter((entry) => {
       if (entry.kind === "side_chat" && !allowSideChat) return false;
       if (entry.kind === "subagents" && !allowSubagents) return false;
       return true;
@@ -754,7 +713,7 @@ function LauncherView({
         entry.subtitle.toLowerCase().includes(q) ||
         entry.keywords.toLowerCase().includes(q),
     );
-  }, [query, allowSideChat, allowSubagents, shortcuts, lang]);
+  }, [query, allowSideChat, allowSubagents, lang]);
 
   useEffect(() => {
     if (selectedIndex >= filtered.length) {
@@ -777,6 +736,9 @@ function LauncherView({
         <div className="flex h-11 items-center gap-2.5 rounded-[10px] border border-line bg-surface px-3.5 transition-colors focus-within:border-line-strong">
           <IconSearch size={16} className="shrink-0 text-muted" />
           <input
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             ref={inputRef}
             type="text"
             autoFocus
@@ -836,8 +798,6 @@ function LauncherView({
                       <IconGitGraph size={18} />
                     ) : entry.kind === "files" ? (
                       <IconFile size={18} />
-                    ) : entry.kind === "search" ? (
-                      <IconSearch size={18} />
                     ) : entry.kind === "subagents" ? (
                       <IconSubagent size={18} />
                     ) : entry.kind === "terminal" ? (
@@ -854,11 +814,6 @@ function LauncherView({
                       {entry.subtitle}
                     </span>
                   </span>
-                  {entry.shortcut && (
-                    <span className="shrink-0 text-ui-xs text-subtle">
-                      {entry.shortcut}
-                    </span>
-                  )}
                   {active && <IconChevronRight size={15} className="shrink-0 text-muted" />}
                 </button>
               );

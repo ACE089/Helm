@@ -481,6 +481,8 @@ const Input = memo(function Input({
       <div className="merge-line">
         <span className="merge-num">{displayLines.map((_, i) => i + start).join("\n")}</span>
         <textarea
+          autoCorrect="off"
+          autoCapitalize="off"
           autoFocus
           aria-label={msg("编辑合并结果 {index}", { index: index + 1 })}
           ref={ref}

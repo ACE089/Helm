@@ -104,7 +104,7 @@ function PluginRow({ row, run }: { row: PluginInfo; run: Run }) {
               : item.type === "select" ? <select className={field} value={String(value)} onChange={e => change(e.target.value)}>
                 {!value && <option value="">{msg("请选择")}</option>}
                 {item.options?.map(option => <option key={option}>{option}</option>)}
-              </select> : <input className={field} value={String(value)} onChange={e => change(e.target.value)} />}
+              </select> : <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={field} value={String(value)} onChange={e => change(e.target.value)} />}
           </label>;
         })}
         <button className={button + " mt-2"} onClick={() => void run({ action: "save", id, values })}>{msg("保存配置")}</button>
@@ -219,7 +219,7 @@ export function HarnessPlugins({ onBuiltin }: { onBuiltin: (id: BuiltinHarnessId
         e.preventDefault();
         if (await run({ action: "import", source: url.trim() })) { setUrl(""); setGit(false); }
       }}>
-        <input className={field + " flex-1"} type="url" required pattern="https://.+" aria-label={msg("Git 仓库地址")}
+        <input autoCorrect="off" autoCapitalize="off" spellCheck={false} className={field + " flex-1"} type="url" required pattern="https://.+" aria-label={msg("Git 仓库地址")}
           placeholder="https://example.org/author/plugin.git" value={url} onChange={e => setUrl(e.target.value)} />
         <button className={button} type="submit">{msg("导入")}</button>
       </form>}

@@ -586,7 +586,7 @@ describe("persistence integration across simulated app restarts", () => {
     expect(useApp.getState().welcomeTab.draft).toBe("new chat draft");
   });
 
-  it("persists AI-generated commit drafts, restores review/search workbench tabs, and drops missing image attachments", async () => {
+  it("persists AI-generated commit drafts, restores review workbench tabs, and drops missing image attachments", async () => {
     const cwd = "/path/to/workspace";
     startCommitGeneration(
       {

@@ -978,6 +978,9 @@ function CheckpointsPopover({
 
           <div className="shrink-0 border-b border-line px-3 py-2">
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               type="text"
               value={labelDraft}
               onChange={(e) => setLabelDraft(e.target.value)}
@@ -3658,13 +3661,18 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     const branchDisabled = merging(repo) || isRepoBusy;
 
     return (
-      <div data-repo-header="" className="flex items-start justify-between gap-1.5 px-2.5 py-2">
+      <div
+        data-repo-header={repo.relPath}
+        onMouseDown={collapsible ? (event) => repoReorder.onMouseDown(event, index) : undefined}
+        className={`flex items-start justify-between gap-1.5 px-2.5 py-2${
+          collapsible ? " cursor-default select-none" : ""
+        }`}
+      >
         <div className="min-w-0 flex-1">
           {collapsible ? (
             <button
               type="button"
               data-repo-title={repo.relPath}
-              onMouseDown={(event) => repoReorder.onMouseDown(event, index)}
               onKeyDown={(event) => repoReorder.onKeyDown(event, index)}
               aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
               onClick={(event) => {
@@ -3675,7 +3683,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               aria-expanded={!isCollapsed}
               aria-label={isCollapsed ? msg("展开 {name}", { name: repo.name }) : msg("折叠 {name}", { name: repo.name })}
               title={msg("{name} · 拖动或按 ⌥↑ / ⌥↓ 调整仓库顺序", { name: repo.name })}
-              className="-mx-1 flex w-[calc(100%+8px)] cursor-grab select-none items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-hover active:cursor-grabbing"
+              className="-mx-1 flex w-[calc(100%+8px)] cursor-default select-none items-center gap-1.5 rounded-md px-1 py-0.5 text-left transition-colors hover:bg-hover"
             >
               <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted">
                 <IconChevronRight
@@ -4090,6 +4098,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
         <div className="relative rounded-[10px] bg-surface shadow-[inset_0_0_0_1px_var(--line-default)] transition-shadow focus-within:shadow-[inset_0_0_0_1px_var(--line-strong)]">
           <textarea
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             ref={(el) => {
               if (el) {
                 commitTextareaRefs.current[repo.relPath] = el;
@@ -4309,6 +4320,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
               className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-subtle"
             />
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              spellCheck={false}
               type="text"
               autoFocus
               value={searchQuery}
@@ -4423,6 +4437,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                 <section
                   key={repo.relPath}
                   aria-label={repo.name}
+                  onMouseDown={isMultiRepo ? (event) => {
+                    if (event.target === event.currentTarget) repoReorder.onMouseDown(event, index);
+                  } : undefined}
                   className={repoReorder.draggingPath === repo.relPath
                     ? "rounded-[10px] border border-dashed border-blue/60 bg-blue-soft [&>*:first-child]:invisible [&>*:not(:first-child)]:hidden"
                     : isMultiRepo ? "rounded-[10px] border border-line bg-surface/50" : ""}

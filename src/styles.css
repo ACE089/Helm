@@ -332,6 +332,11 @@
     user-select: none;
   }
 
+  body[data-helm-dragging="true"],
+  body[data-helm-dragging="true"] * {
+    cursor: grabbing !important;
+  }
+
   textarea,
   input,
   [contenteditable] {
@@ -688,7 +693,7 @@
     background: color-mix(in srgb, var(--ink) 6%, var(--surface));
     box-shadow: 0 0 0 1px var(--line);
     color: var(--ink);
-    cursor: grab;
+    cursor: default;
     user-select: none;
     animation: mention-deck-chip-enter 180ms cubic-bezier(0.22, 1, 0.36, 1);
     transition:
@@ -702,7 +707,6 @@
   }
 
   .mention-deck__chip:active {
-    cursor: grabbing;
     transform: scale(0.97);
   }
 
@@ -729,12 +733,7 @@
 
   [contenteditable="true"] .mention-chip,
   [contenteditable="true"] .quote-chip {
-    cursor: grab;
-  }
-
-  [contenteditable="true"] .mention-chip:active,
-  [contenteditable="true"] .quote-chip:active {
-    cursor: grabbing;
+    cursor: default;
   }
 
   .quote-chip {
@@ -757,10 +756,25 @@
   }
 
   .quote-chip-text {
+    display: inline-flex;
+    align-items: center;
     min-width: 0;
+    flex: 0 1 auto;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .quote-chip-start {
+    min-width: 0;
+    flex: 0 1 auto;
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+    white-space: pre;
+  }
+
+  .quote-chip-end {
+    flex-shrink: 0;
+    white-space: pre;
   }
 
   .mention-chip[data-dragging="true"],

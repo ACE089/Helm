@@ -1886,28 +1886,6 @@ pub async fn search_workspace_files(
 }
 
 #[tauri::command]
-pub async fn search_workspace_content(
-    cwd: String,
-    query: String,
-    case_sensitive: Option<bool>,
-    regex: Option<bool>,
-    max_results: Option<usize>,
-) -> Result<crate::workspace_search::WorkspaceContentSearchResult, CommandError> {
-    tokio::task::spawn_blocking(move || {
-        crate::workspace_search::search_workspace_content(
-            Path::new(&cwd),
-            &query,
-            case_sensitive.unwrap_or(false),
-            regex.unwrap_or(false),
-            max_results,
-        )
-    })
-    .await
-    .map_err(io_error)?
-    .map_err(|err| CommandError::new(err.code, err.message))
-}
-
-#[tauri::command]
 pub async fn search_workspace_symbol(
     cwd: String,
     symbol: String,
@@ -2450,6 +2428,17 @@ pub async fn git_file_diff(
     )
     .await
     .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_diff_blame(
+    state: State<'_, AppState>, cwd: String, repo_rel_path: String, file_path: String,
+    source: Option<GitDiffContextSource>, expected_old_blob_oid: Option<String>,
+    hunks: Vec<git_ops::GitDiffHunk>,
+) -> Result<crate::git_blame::GitDiffBlame, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    crate::git_blame::read_diff_blame(&git_bin, Path::new(&cwd), &repo_rel_path, &file_path,
+        source, expected_old_blob_oid.as_deref(), &hunks).await.map_err(CommandError::from)
 }
 
 #[tauri::command]

@@ -23,6 +23,13 @@ pub struct GitBlameRange {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GitDiffBlame {
+    pub old: Vec<GitBlameRange>,
+    pub new: Vec<GitBlameRange>,
+}
+
 impl GitBlameRange {
     fn uncommitted(line_count: u32) -> Self {
         Self {
@@ -153,17 +160,22 @@ pub async fn read_file_blame(git_bin: &Path, cwd: &Path, rel_path: &str) -> Resu
     if line_count == 0 {
         return Ok(Vec::new());
     }
-    if let Some(output) = blame_output(git_bin, &repo, repo_file, &content).await? {
+    blame_contents(git_bin, &repo, repo_file, &content, line_count as u32).await
+}
+
+async fn blame_contents(git_bin: &Path, repo: &Path, file: &str, content: &[u8], line_count: u32) -> Result<Vec<GitBlameRange>, GitError> {
+    if line_count == 0 { return Ok(Vec::new()); }
+    if let Some(output) = blame_output(git_bin, repo, file, content).await? {
         return parse_incremental(&output, line_count as u32);
     }
     // New files (including an unborn repository) have no committed attribution.
     // Check history separately rather than interpreting localized Git error text.
-    let head = git_ops::run_git(git_bin, &repo, &["rev-parse", "--verify", "--quiet", "HEAD"], GIT_OP_TIMEOUT).await;
+    let head = git_ops::run_git(git_bin, repo, &["rev-parse", "--verify", "--quiet", "HEAD"], GIT_OP_TIMEOUT).await;
     let new_file = if head.exit_code == 1 {
         true
     } else if head.exit_code == 0 {
-        let literal = format!(":(literal){repo_file}");
-        let tracked = git_ops::run_git(git_bin, &repo, &["ls-tree", "--name-only", "-z", "HEAD", "--", &literal], GIT_OP_TIMEOUT).await;
+        let literal = format!(":(literal){file}");
+        let tracked = git_ops::run_git(git_bin, repo, &["ls-tree", "--name-only", "-z", "HEAD", "--", &literal], GIT_OP_TIMEOUT).await;
         tracked.exit_code == 0 && tracked.stdout.is_empty()
     } else {
         false
@@ -173,6 +185,85 @@ pub async fn read_file_blame(git_bin: &Path, cwd: &Path, rel_path: &str) -> Resu
     } else {
         Err(unavailable())
     }
+}
+
+fn apply_diff(old: &[String], hunks: &[git_ops::GitDiffHunk]) -> Result<Vec<String>, GitError> {
+    let mut new = Vec::new();
+    let mut cursor = 0usize;
+    for hunk in hunks {
+        let start = if hunk.old_count == 0 { hunk.old_start } else { hunk.old_start.saturating_sub(1) } as usize;
+        if start < cursor || start > old.len() { return Err(invalid_output()); }
+        new.extend_from_slice(&old[cursor..start]);
+        cursor = start;
+        let mut old_count = 0;
+        let mut new_count = 0;
+        let expected_start = if hunk.new_count == 0 { new.len() } else { new.len() + 1 };
+        if hunk.new_start as usize != expected_start { return Err(invalid_output()); }
+        for line in &hunk.lines {
+            match line.kind.as_str() {
+                "context" | "del" => {
+                    if old.get(cursor) != Some(&line.text) { return Err(invalid_output()); }
+                    cursor += 1;
+                    old_count += 1;
+                    if line.kind == "context" { new.push(line.text.clone()); new_count += 1; }
+                }
+                "add" => { new.push(line.text.clone()); new_count += 1; }
+                _ => return Err(invalid_output()),
+            }
+            if new.len() > MAX_FILE_LINES as usize { return Err(invalid_output()); }
+        }
+        if old_count != hunk.old_count || new_count != hunk.new_count { return Err(invalid_output()); }
+    }
+    new.extend_from_slice(&old[cursor..]);
+    Ok(new)
+}
+
+/// Attribute the exact two versions displayed by a diff, including deleted files
+/// and historical snapshots. Never map worktree line numbers onto snapshot lines.
+pub async fn read_diff_blame(
+    git_bin: &Path, cwd: &Path, repo_rel_path: &str, file_path: &str,
+    source: Option<git_ops::GitDiffContextSource>, expected_old_blob_oid: Option<&str>,
+    hunks: &[git_ops::GitDiffHunk],
+) -> Result<GitDiffBlame, GitError> {
+    let repo = git_ops::resolve_repo_path(cwd, repo_rel_path)?;
+    let mut attribution_path = file_path.to_string();
+    if let Some(source) = &source {
+        let old_path = match source {
+            git_ops::GitDiffContextSource::Workspace { old_path, .. } |
+            git_ops::GitDiffContextSource::Tree { old_path, .. } => old_path,
+        };
+        if let Some(path) = old_path { attribution_path = path.clone(); }
+    }
+    for path in [file_path, attribution_path.as_str()] {
+        let clean = git_ops::validate_clean_rel_path(path, false)?;
+        if clean.components().any(|part| part.as_os_str().to_str().is_some_and(|name| name.eq_ignore_ascii_case(".git"))) {
+            return Err(GitError::bad_request("Git 内部文件不支持显示作者信息"));
+        }
+    }
+    hunks.iter().flat_map(|h| &h.lines).try_fold(0usize, |size, line| {
+        size.checked_add(line.text.len() + 1).filter(|size| *size <= MAX_FILE_BYTES as usize)
+    }).ok_or_else(|| GitError::bad_request("Diff 过大，暂不支持 Git 批注"))?;
+    let content = if let Some(source) = source {
+        git_ops::read_diff_old_content(git_bin, cwd, repo_rel_path, file_path, source, expected_old_blob_oid).await?
+    } else {
+        Vec::new()
+    };
+    if content.len() > MAX_FILE_BYTES as usize || content.contains(&0) { return Err(invalid_output()); }
+    let text = std::str::from_utf8(&content).map_err(|_| invalid_output())?;
+    let old: Vec<String> = if text.is_empty() { Vec::new() } else {
+        text.strip_suffix('\n').unwrap_or(text).split('\n').map(|line| line.strip_suffix('\r').unwrap_or(line).to_string()).collect()
+    };
+    if old.len() > MAX_FILE_LINES as usize { return Err(invalid_output()); }
+    let new = apply_diff(&old, hunks)?;
+    let new_content = new.join("\n");
+    if new_content.len() > MAX_FILE_BYTES as usize || new.len() > MAX_FILE_LINES as usize || new_content.contains('\0') { return Err(invalid_output()); }
+    let old_content = if old.is_empty() { String::new() } else { old.join("\n") + "\n" };
+    let new_content = if new.is_empty() { String::new() } else { new_content + "\n" };
+    let (old, new) = tokio::try_join!(
+        blame_contents(git_bin, &repo, &attribution_path, old_content.as_bytes(), old.len() as u32),
+        blame_contents(git_bin, &repo, &attribution_path, new_content.as_bytes(), new.len() as u32),
+    )?;
+    Ok(GitDiffBlame { old, new })
 }
 
 fn parse_incremental(output: &[u8], expected_lines: u32) -> Result<Vec<GitBlameRange>, GitError> {
@@ -264,6 +355,65 @@ mod tests {
         git_sync_cmd(repo, &["add", "."]);
         git_sync_cmd(repo, &["commit", "-m", message]);
         git_sync_cmd(repo, &["rev-parse", "HEAD"]).trim().to_string()
+    }
+
+    #[tokio::test]
+    async fn diff_blame_uses_exact_snapshot_lines_in_single_and_multi_repo_workspaces() {
+        for rel in [".", "group/repo"] {
+            let temp = TempDir::new("diff-blame");
+            let repo = temp.path.join(rel);
+            fs::create_dir_all(&repo).unwrap();
+            init_repo(&repo);
+            fs::write(repo.join("sample.txt"), "alpha\nbeta\ngamma\n").unwrap();
+            let hash = commit(&repo, "Initial lines");
+            fs::write(repo.join("sample.txt"), "alpha\nnew beta\ngamma\nextra\n").unwrap();
+            let git = git_ops::resolve_git_bin(None);
+            let diff = git_ops::read_file_diff(&git, &temp.path, rel, "sample.txt", false, false).await.unwrap();
+            // A later edit must not shift the attribution of the captured diff.
+            fs::write(repo.join("sample.txt"), "other worktree content\n").unwrap();
+            let result = read_diff_blame(&git, &temp.path, rel, "sample.txt",
+                Some(git_ops::GitDiffContextSource::Workspace { staged: false, old_path: None }),
+                diff.old_blob_oid.as_deref(), &diff.hunks).await.unwrap();
+            let old_count: u32 = result.old.iter().map(|range| range.line_count).sum();
+            let new_count: u32 = result.new.iter().map(|range| range.line_count).sum();
+            assert_eq!((old_count, new_count), (3, 4));
+            assert!(result.old.iter().all(|range| range.hash == hash));
+            assert!(result.new.iter().any(|range| range.hash.is_empty() && range.start_line == 2));
+            assert!(result.new.iter().any(|range| range.hash == hash && range.start_line == 3));
+            let tree = git_sync_cmd(&repo, &["rev-parse", "HEAD^{tree}"]).trim().to_string();
+            let historical = read_diff_blame(&git, &temp.path, rel, "sample.txt",
+                Some(git_ops::GitDiffContextSource::Tree { base_tree: tree, old_path: None }),
+                diff.old_blob_oid.as_deref(), &diff.hunks).await.unwrap();
+            assert_eq!(historical.old, result.old);
+            assert_eq!(historical.new, result.new);
+        }
+    }
+
+    #[tokio::test]
+    async fn diff_blame_supports_staged_deleted_and_new_files_and_rejects_stale_patches() {
+        let temp = TempDir::new("diff-blame-stages");
+        init_repo(&temp.path);
+        fs::write(temp.path.join("sample.txt"), "alpha\nbeta\n").unwrap();
+        let hash = commit(&temp.path, "Initial lines");
+        let git = git_ops::resolve_git_bin(None);
+        fs::remove_file(temp.path.join("sample.txt")).unwrap();
+        git_sync_cmd(&temp.path, &["add", "."]);
+        let diff = git_ops::read_file_diff(&git, &temp.path, ".", "sample.txt", true, false).await.unwrap();
+        let source = Some(git_ops::GitDiffContextSource::Workspace { staged: true, old_path: None });
+        let result = read_diff_blame(&git, &temp.path, ".", "sample.txt", source.clone(), diff.old_blob_oid.as_deref(), &diff.hunks).await.unwrap();
+        assert!(result.new.is_empty());
+        assert_eq!(result.old[0].hash, hash);
+        let mut stale = diff.hunks.clone();
+        stale[0].lines[0].text = "mismatched source".into();
+        assert!(read_diff_blame(&git, &temp.path, ".", "sample.txt", source, diff.old_blob_oid.as_deref(), &stale).await.is_err());
+        fs::write(temp.path.join("new.txt"), "new line\n").unwrap();
+        let new = git_ops::read_file_diff(&git, &temp.path, ".", "new.txt", false, true).await.unwrap();
+        let result = read_diff_blame(&git, &temp.path, ".", "new.txt", None, None, &new.hunks).await.unwrap();
+        assert!(result.old.is_empty());
+        assert_eq!(result.new, vec![GitBlameRange::uncommitted(1)]);
+        for path in ["../outside.txt", ".git/config"] {
+            assert!(read_diff_blame(&git, &temp.path, ".", path, None, None, &new.hunks).await.is_err());
+        }
     }
 
     #[tokio::test]

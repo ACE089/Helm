@@ -29,6 +29,9 @@ function EditableSessionTitle({ tabId, title }: { tabId: string; title: string }
   if (editing) {
     return (
       <input
+        autoCorrect="off"
+        autoCapitalize="off"
+        spellCheck={false}
         autoFocus
         value={draft}
         aria-label={msg("重命名会话")}

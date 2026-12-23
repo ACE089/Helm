@@ -1,5 +1,5 @@
-import { inlineQuotePreview, parseMarkdownQuotesToSegments, type DraftSegment } from "../chat/composer-model";
-import { IconQuote } from "./Icons";
+import { parseMarkdownQuotesToSegments, type DraftSegment } from "../chat/composer-model";
+import { QuoteChip } from "./QuoteChip";
 
 export function UserBubbleContent({
   segments,
@@ -21,10 +21,7 @@ export function UserBubbleContent({
               next.type === "mention");
           return (
             <span key={seg.id || idx}>
-              <span className="quote-chip align-baseline" title={seg.text}>
-                <IconQuote size={11} className="opacity-85" />
-                <span className="quote-chip-text">{inlineQuotePreview(seg.text)}</span>
-              </span>
+              <QuoteChip text={seg.text} title={seg.text} className="align-baseline" />
               {needsTrailingSpace ? " " : null}
             </span>
           );

@@ -13,6 +13,8 @@ import type {
   FileMeta,
   GitActionResult,
   GitBlameRange,
+  GitDiffBlame,
+  GitDiffHunk,
   GitBranchInfo,
   GitCommitDetail,
   GitCommitLogPage,
@@ -30,8 +32,6 @@ import type {
   GitSyncResult,
   MergeConflict,
   GuardStatus,
-  SearchWorkspaceContentParams,
-  WorkspaceContentSearchResult,
   HarnessAuthChangedPayload,
   HarnessChangelog,
   HarnessUpdateCheck,
@@ -274,14 +274,6 @@ export function createTauriBridge(): Bridge {
       invoke<WorkspaceFileEntry[]>("list_workspace_dir", { cwd, relDir, showHidden }),
     searchWorkspaceFiles: (cwd, query, showHidden, exactType) =>
       invoke<WorkspaceFileEntry[]>("search_workspace_files", { cwd, query, showHidden, exactType }),
-    searchWorkspaceContent: (params: SearchWorkspaceContentParams) =>
-      invoke<WorkspaceContentSearchResult>("search_workspace_content", {
-        cwd: params.cwd,
-        query: params.query,
-        caseSensitive: params.caseSensitive ?? false,
-        regex: params.regex ?? false,
-        maxResults: params.maxResults ?? null,
-      }),
     searchWorkspaceSymbol: (cwd, symbol, mode, opts) =>
       invoke<WorkspaceSymbolMatch[]>("search_workspace_symbol", {
         cwd,
@@ -334,6 +326,8 @@ export function createTauriBridge(): Bridge {
       invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked, commitContext }),
     gitFileBlame: (cwd: string, relPath: string) =>
       invoke<GitBlameRange[]>("git_file_blame", { cwd, relPath }),
+    gitDiffBlame: (cwd: string, repoRelPath: string, filePath: string, source: GitDiffContextSource | null, expectedOldBlobOid: string | null, hunks: GitDiffHunk[]) =>
+      invoke<GitDiffBlame>("git_diff_blame", { cwd, repoRelPath, filePath, source, expectedOldBlobOid, hunks }),
     gitDiffContextLines: (
       cwd: string,
       repoRelPath: string,

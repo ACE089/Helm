@@ -40,7 +40,8 @@ import {
   IconWrapText,
   IconX,
 } from "./Icons";
-import { computeDiffContextGap } from "../git/diff-context";
+import { computeDiffContextGap, resolveDiffContextSource } from "../git/diff-context";
+import { DiffBlameProvider } from "./DiffBlame";
 import { DiffContextBlock, useDiffContextExpansion } from "./DiffContextBlock";
 import { SplitDiffView, UnifiedDiffRows } from "./DiffRows";
 import { FilePicker } from "./FilePicker";
@@ -396,6 +397,8 @@ export function InlineGitDiffPreview({
           </button>
         </div>
       )}
+      <DiffBlameProvider cwd={cwd} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath} diff={diffData}
+        source={resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}>
       <div className="max-h-[360px] overflow-auto">
         {hunksRender.map(({ hunk, attributions, highlighted, wordDiffs }, idx) => {
           const prevHunk = idx > 0 ? hunksRender[idx - 1].hunk : null;
@@ -432,6 +435,8 @@ export function InlineGitDiffPreview({
           );
         })}
       </div>
+
+      </DiffBlameProvider>
 
       {(diffData.isTruncated || onOpenFullDiff) && (
         <div className="flex items-center justify-between gap-2 border-t border-line bg-canvas px-3 py-1.5 text-ui-xs text-muted">
@@ -1148,6 +1153,9 @@ export function GitDiffViewer({
       </div>
 
       {/* Unified Continuous Diff Body */}
+      <DiffBlameProvider cwd={cwd} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath} diff={diffData}
+        source={resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}
+        wrap={diffWrap} onToggleWrap={() => setReviewDiffWrap(!diffWrap)}>
       <div
         ref={bodyScrollRef}
         onScroll={handleBodyScroll}
@@ -1287,6 +1295,8 @@ export function GitDiffViewer({
           </div>
         )}
       </div>
+
+      </DiffBlameProvider>
 
       {codeNav.filePicker && (
         <FilePicker

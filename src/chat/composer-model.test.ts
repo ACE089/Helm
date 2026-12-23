@@ -20,6 +20,7 @@ import {
   resolveComposerSubmitMode,
   segmentsToPlainText,
   serializeDraftForSend,
+  splitQuotePreview,
   stripBtwPrefixFromSegments,
   takeQueuedPromptAt,
   textToSegments,
@@ -528,6 +529,69 @@ describe("composer-model", () => {
     ]);
 
     expect(parseMarkdownQuotesToSegments("普通文本")).toEqual([{ type: "text", text: "普通文本" }]);
+  });
+
+  it("splits quote previews along Unicode grapheme boundaries for responsive middle ellipsis", () => {
+    // Empty and short strings stay unsplit
+    expect(splitQuotePreview("")).toEqual({ start: "", end: "" });
+    expect(splitQuotePreview("   \n\t  ")).toEqual({ start: "", end: "" });
+    expect(splitQuotePreview("  hi  ")).toEqual({ start: "hi", end: "" });
+    expect(splitQuotePreview("hello")).toEqual({ start: "hello", end: "" });
+    expect(splitQuotePreview("确认一下")).toEqual({ start: "确认一下", end: "" });
+
+    // Longer English & multiline strings collapse whitespace and preserve exact concatenation
+    const english = "  Refactor quote chip preview\n\nto support responsive middle ellipsis  ";
+    const englishParts = splitQuotePreview(english);
+    expect(englishParts.start.length).toBeGreaterThan(0);
+    expect(englishParts.end.length).toBeGreaterThan(0);
+    expect(englishParts.end.startsWith(" ")).toBe(false);
+    expect(englishParts.start + englishParts.end).toBe(inlineQuotePreview(english));
+
+    // Leading space at the split boundary stays on `start` so `end` never begins with a space
+    const spaceBoundary = splitQuotePreview("abcdefghij xyzab");
+    expect(spaceBoundary).toEqual({ start: "abcdefghij ", end: "xyzab" });
+    expect(spaceBoundary.start + spaceBoundary.end).toBe("abcdefghij xyzab");
+
+    // Longer CJK quote reserves a balanced suffix (~5 wide chars)
+    const chinese = "而且引用的样式希望改成中间省略，不要末尾省略，侧边聊天也要保持统一";
+    const chineseParts = splitQuotePreview(chinese);
+    expect(chineseParts.start + chineseParts.end).toBe(chinese);
+    expect(chineseParts.end).toBe("要保持统一");
+    expect(chineseParts.start).toBe("而且引用的样式希望改成中间省略，不要末尾省略，侧边聊天也");
+
+    // Unicode grapheme safety: ZWJ sequences, flags, combining marks, skin tone modifiers
+    const zwj = "前置文本测试内容🎉🚀👨‍👩‍👧‍👦🔥💡🎯🎨";
+    const zwjParts = splitQuotePreview(zwj);
+    expect(zwjParts.start + zwjParts.end).toBe(zwj);
+    // 5th grapheme from the right is the entire ZWJ family cluster, kept intact
+    expect(zwjParts.end).toBe("👨‍👩‍👧‍👦🔥💡🎯🎨");
+    expect(zwjParts.start).toBe("前置文本测试内容🎉🚀");
+
+    const zwjAtSplitLeft = "前置文本测试内容🎉👨‍👩‍👧‍👦🚀🔥💡🎯🎨";
+    const zwjLeftParts = splitQuotePreview(zwjAtSplitLeft);
+    expect(zwjLeftParts.start + zwjLeftParts.end).toBe(zwjAtSplitLeft);
+    expect(zwjLeftParts.start.endsWith("👨‍👩‍👧‍👦")).toBe(true);
+    expect(zwjLeftParts.end).toBe("🚀🔥💡🎯🎨");
+
+    const flags = "国家标志测试数据🇨🇳🇺🇸🇯🇵🇬🇧";
+    const flagsParts = splitQuotePreview(flags);
+    expect(flagsParts.start + flagsParts.end).toBe(flags);
+    expect(flagsParts.end).toBe("🇨🇳🇺🇸🇯🇵🇬🇧");
+
+    const flagsLong = "国家标志测试数据展示区🇨🇳🇺🇸🇯🇵🇬🇧";
+    const flagsLongParts = splitQuotePreview(flagsLong);
+    expect(flagsLongParts.start + flagsLongParts.end).toBe(flagsLong);
+    expect(flagsLongParts.end).toBe("区🇨🇳🇺🇸🇯🇵🇬🇧");
+
+    const combining = `preview prefix ${"e\u0301".repeat(8)}`;
+    const combiningParts = splitQuotePreview(combining);
+    expect(combiningParts.start + combiningParts.end).toBe(combining);
+    expect(combiningParts.end.startsWith("\u0301")).toBe(false);
+
+    const skinTones = "手势测试内容👍🏽👏🏽🙌🏽👌🏽";
+    const skinParts = splitQuotePreview(skinTones);
+    expect(skinParts.start + skinParts.end).toBe(skinTones);
+    expect(skinParts.end).toBe("👍🏽👏🏽🙌🏽👌🏽");
   });
 
   it("strips leading /btw prefix from structured segments while preserving mentions and quotes", () => {

@@ -3,6 +3,7 @@ import type { GitDiffLine } from "../bridge/types";
 import type { SplitDiffCell, SplitDiffRow } from "../git/split-diff";
 import { applyWordHighlightsToHtml, type TextRange } from "../git/word-diff";
 import { msg } from "../locale";
+import { DiffBlameCell } from "./DiffBlame";
 
 function SplitCell({
   cell,
@@ -67,12 +68,15 @@ function SplitCell({
 
   return (
     <div
+      data-diff-old-line={navSide === "left" ? cell.lineNum ?? undefined : undefined}
+      data-diff-new-line={navSide === "right" ? cell.lineNum ?? undefined : undefined}
       className={`flex items-stretch ${
         wrap ? "min-w-0" : "min-h-[1.6em] min-w-full"
       } ${rowTint} ${className}`}
     >
       <div className={`shrink-0 ${wrap ? "" : `sticky left-0 z-10 ${gutterBgClass}`}`}>
         <div className={`flex h-full items-start ${wrap ? "" : rowTint}`}>
+          <DiffBlameCell side={navSide === "left" ? "old" : "new"} line={cell.lineNum} />
           <span aria-hidden="true" className={`w-[2.5px] shrink-0 self-stretch ${barClass}`} />
           <button
             type="button"
@@ -341,10 +345,13 @@ export function UnifiedDiffRows({
           return (
             <div
               key={`${navHunkIdx ?? "ctx"}-${line.oldLine ?? "x"}-${line.newLine ?? "x"}-${lineIdx}`}
+              data-diff-old-line={line.oldLine ?? undefined}
+              data-diff-new-line={line.newLine ?? undefined}
               className={`flex min-h-[1.6em] min-w-full items-stretch ${rowTint}`}
             >
               <div className={`shrink-0 ${wrap ? "" : `sticky left-0 ${stickyZ} ${gutterBgClass}`}`}>
                 <div className={`flex h-full items-start ${wrap ? "" : rowTint}`}>
+                  <DiffBlameCell side={isDel ? "old" : "new"} line={isDel ? line.oldLine : line.newLine} />
                   <span
                     aria-hidden="true"
                     className={`w-[2.5px] shrink-0 self-stretch ${barClass}`}

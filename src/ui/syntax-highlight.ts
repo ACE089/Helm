@@ -17,8 +17,8 @@ hljs.registerLanguage("properties", properties);
 hljs.registerLanguage("protobuf", protobuf);
 hljs.registerLanguage("scala", scala);
 
-const MAX_HIGHLIGHT_CHARS = 320_000;
-const MAX_HIGHLIGHT_LINES = 6_000;
+const MAX_HIGHLIGHT_CHARS = 1_048_576;
+const MAX_HIGHLIGHT_LINES = 20_000;
 const MAX_SINGLE_LINE_CHARS = 10_000;
 
 const LANGUAGE_ALIASES: Record<string, string> = {
@@ -627,27 +627,44 @@ export function highlightCodeLines(
   opts: { language?: string | null; filePath?: string | null },
 ): string[] | null {
   if (lines.length === 0) return [];
-  if (lines.length > MAX_HIGHLIGHT_LINES) return null;
 
   const lang = resolveHighlightLanguage(opts.language, opts.filePath);
   if (!lang) return null;
 
-  let totalChars = 0;
-  for (const line of lines) {
-    if (line.length > MAX_SINGLE_LINE_CHARS) return null;
-    totalChars += line.length + 1;
-    if (totalChars > MAX_HIGHLIGHT_CHARS) return null;
+  const escape = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  const output: string[] = [];
+  let start = 0;
+  while (start < lines.length) {
+    let end = start;
+    let chars = 0;
+    const batch: string[] = [];
+    while (end < lines.length && end - start < MAX_HIGHLIGHT_LINES) {
+      const line = lines[end];
+      // An oversized fixture/string line must not disable the surrounding code.
+      // Retain both ends so a long text-block/comment line can still close its
+      // token before the next normal line. Only this line renders as plain text.
+      const safe = line.length > MAX_SINGLE_LINE_CHARS
+        ? line.slice(0, MAX_SINGLE_LINE_CHARS / 2) + line.slice(-MAX_SINGLE_LINE_CHARS / 2) : line;
+      if (batch.length && chars + safe.length + 1 > MAX_HIGHLIGHT_CHARS) break;
+      batch.push(safe);
+      chars += safe.length + 1;
+      end += 1;
+    }
+    let split: string[] | null = null;
+    try {
+      const result = hljs.highlight(batch.join("\n"), { language: lang, ignoreIllegals: true });
+      split = splitHighlightedHtmlIntoLines(lang === "java" ? enhanceJavaHtml(result.value) : result.value);
+      if (split.length !== batch.length) split = null;
+    } catch {
+      // Keep other bounded batches highlighted if one grammar fails.
+    }
+    for (let index = start; index < end; index += 1) {
+      output.push(lines[index].length > MAX_SINGLE_LINE_CHARS || !split
+        ? escape(lines[index]) : split[index - start]);
+    }
+    start = end;
   }
-
-  try {
-    const joined = lines.join("\n");
-    const result = hljs.highlight(joined, { language: lang, ignoreIllegals: true });
-    const split = splitHighlightedHtmlIntoLines(lang === "java" ? enhanceJavaHtml(result.value) : result.value);
-    if (split.length !== lines.length) return null;
-    return split;
-  } catch {
-    return null;
-  }
+  return output;
 }
 
 export interface DiffLineLike {

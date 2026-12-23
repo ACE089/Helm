@@ -18,7 +18,6 @@ import {
   type UiMode,
 } from "../bridge";
 import { msg, useUiLanguage } from "../locale";
-import { WriteOverlapHint } from "./WriteOverlapHint";
 import { rejectsImages, acpMissingReason, canLaunchClaude, claudeUnavailableAction, claudeUnavailableReason, useApp, type TabState } from "../app-store";
 import {
   ACP_TURBO_MODE,
@@ -78,7 +77,6 @@ import {
 } from "./composer-drag";
 import {
   attachmentDisplayLabel,
-  inlineQuotePreview,
   matchComposerTrigger,
   normalizeAfterEditorInput,
   reconcileEditingQueueIndex,
@@ -134,7 +132,6 @@ import {
   IconPencil,
   IconPlus,
   IconPuzzle,
-  IconQuote,
   IconSearch,
   IconSend,
   IconSideChat,
@@ -150,6 +147,15 @@ import {
   permissionModeTone,
 } from "./PermissionModeIcon";
 import { PILL_TRIGGER_CLASS, PillMenu, type PillOption } from "./PillMenu";
+import { writeClipboardText } from "./clipboard";
+import {
+  QuoteChipIcon,
+  QuoteHoverPopover,
+  QuotePreviewText,
+  computeQuotePopoverAnchor,
+  createQuoteChipDomElement,
+  type QuotePopoverAnchor,
+} from "./QuoteChip";
 
 const ACP_PERMISSION_MODES: Record<string, UiMode> = {
   default: "default",
@@ -172,7 +178,7 @@ interface ActiveTrigger {
 
 type HoveredChip =
   | { variant: "mention"; text: string; kind: AttachmentKind; left: number; top: number }
-  | { variant: "quote"; quoteId: string; text: string; left: number; top: number };
+  | { variant: "quote"; quoteId: string; text: string; anchor: QuotePopoverAnchor };
 
 interface ComposerDragState {
   kind: "tray-attachment" | "editor-mention" | "editor-quote";
@@ -258,10 +264,6 @@ function mentionIconSvg(kind: AttachmentKind): string {
   return '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>';
 }
 
-function quoteIconSvg(): string {
-  return '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M10 7H6a3 3 0 0 0-3 3v3a2 2 0 0 0 2 2h3v1a2 2 0 0 1-2 2H5a1 1 0 1 0 0 2h1a4 4 0 0 0 4-4V7Zm11 0h-4a3 3 0 0 0-3 3v3a2 2 0 0 0 2 2h3v1a2 2 0 0 1-2 2h-1a1 1 0 1 0 0 2h1a4 4 0 0 0 4-4V7Z"/></svg>';
-}
-
 function createMentionChipElement(
   mention: Extract<DraftSegment, { type: "mention" }>,
 ): HTMLSpanElement {
@@ -290,23 +292,7 @@ function createMentionChipElement(
 function createQuoteChipElement(
   quote: Extract<DraftSegment, { type: "quote" }>,
 ): HTMLSpanElement {
-  const chip = document.createElement("span");
-  chip.contentEditable = "false";
-  chip.className = "quote-chip align-baseline";
-  chip.dataset.quoteId = quote.id;
-  chip.dataset.quoteText = quote.text;
-
-  const iconWrap = document.createElement("span");
-  iconWrap.className = "inline-flex shrink-0 items-center opacity-85";
-  iconWrap.innerHTML = quoteIconSvg();
-  chip.appendChild(iconWrap);
-
-  const textSpan = document.createElement("span");
-  textSpan.className = "quote-chip-text";
-  textSpan.textContent = inlineQuotePreview(quote.text);
-  chip.appendChild(textSpan);
-
-  return chip;
+  return createQuoteChipDomElement(quote);
 }
 
 function renderSegmentsToDom(editor: HTMLElement, segments: DraftSegment[]): void {
@@ -569,6 +555,9 @@ function QueuedPromptsDock({
                       {isEditing ? (
                         <>
                           <textarea
+                            autoCorrect="off"
+                            autoCapitalize="off"
+                            spellCheck={false}
                             ref={editRef}
                             rows={1}
                             value={editText}
@@ -2390,7 +2379,7 @@ export function Composer({
           latestDrop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y);
           setComposerDrag({
             kind: "editor-quote",
-            label: inlineQuotePreview(quoteText),
+            label: quoteText,
             pointerX: pt.x,
             pointerY: pt.y,
             indicator: latestDrop?.indicator ?? null,
@@ -2471,15 +2460,17 @@ export function Composer({
         clearTimeout(hoverCloseTimerRef.current);
         hoverCloseTimerRef.current = null;
       }
+      if (copyResetTimerRef.current) {
+        clearTimeout(copyResetTimerRef.current);
+        copyResetTimerRef.current = null;
+      }
       const quoteRect = quote.getBoundingClientRect();
       const wrapRect = editorWrapRef.current.getBoundingClientRect();
-      const centerLeft = quoteRect.left - wrapRect.left + quoteRect.width / 2;
-      const clampedLeft = Math.max(120, Math.min(wrapRect.width - 120, centerLeft));
-      const top = quoteRect.top - wrapRect.top - 6;
+      const anchor = computeQuotePopoverAnchor(quoteRect, wrapRect);
       const quoteId = quote.dataset.quoteId || "";
       const text = quote.dataset.quoteText || "";
       if (text) {
-        setHoveredChip({ variant: "quote", quoteId, text, left: clampedLeft, top });
+        setHoveredChip({ variant: "quote", quoteId, text, anchor });
         setCopiedChip(false);
       }
     }
@@ -2503,13 +2494,10 @@ export function Composer({
 
   const copyHoveredChip = async () => {
     if (!hoveredChip) return;
-    try {
-      await navigator.clipboard.writeText(hoveredChip.text);
+    if (await writeClipboardText(hoveredChip.text)) {
       setCopiedChip(true);
       if (copyResetTimerRef.current) clearTimeout(copyResetTimerRef.current);
       copyResetTimerRef.current = setTimeout(() => setCopiedChip(false), 1500);
-    } catch {
-      // ignore clipboard errors
     }
   };
 
@@ -2983,7 +2971,6 @@ export function Composer({
       )}
 
       {/* Queued follow-up messages */}
-      <WriteOverlapHint tabId={tab.id} cwd={tab.chat.cwd || tab.cwd} />
       <QueuedPromptsDock
         tabId={tab.id}
         running={running}
@@ -3109,9 +3096,7 @@ export function Composer({
                             : msg("{label}（双击预览）", { label: displayLabel })
                           : att.name
                       }
-                      className={`relative h-16 w-16 select-none overflow-hidden rounded-[12px] border border-line bg-surface ${
-                        canPreviewImage ? "cursor-grab active:cursor-grabbing" : "cursor-grab active:cursor-grabbing"
-                      }`}
+                      className="relative h-16 w-16 cursor-default select-none overflow-hidden rounded-[12px] border border-line bg-surface"
                     >
                       {att.data && att.mediaType ? (
                         <img
@@ -3145,7 +3130,7 @@ export function Composer({
                           ? msg("{label} · {name}（双击预览）", { label: displayLabel, name: att.name })
                           : msg("{label}（双击预览）", { label: displayLabel })
                       }
-                      className="h-16 w-16 cursor-grab rounded-[12px] border border-line active:cursor-grabbing"
+                      className="h-16 w-16 cursor-default rounded-[12px] border border-line"
                       badge={
                         <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
                           {att.index}
@@ -3209,65 +3194,57 @@ export function Composer({
         {/* Rich ContentEditable Editor + Chip Hover Tooltip + Drag Drop Indicator */}
         <div ref={editorWrapRef} className="relative grid min-w-0">
           {hoveredChip && !composerDrag && (
-            <div
-              onMouseEnter={() => {
-                if (hoverCloseTimerRef.current) {
-                  clearTimeout(hoverCloseTimerRef.current);
-                  hoverCloseTimerRef.current = null;
+            hoveredChip.variant === "quote" ? (
+              <QuoteHoverPopover
+                text={hoveredChip.text}
+                anchor={hoveredChip.anchor}
+                copied={copiedChip}
+                onCopy={() => void copyHoveredChip()}
+                onRemove={
+                  hoveredChip.quoteId
+                    ? () => removeQuoteFromDraft(hoveredChip.quoteId)
+                    : undefined
                 }
-              }}
-              onMouseLeave={scheduleHoverClose}
-              style={{ left: `${hoveredChip.left}px`, top: `${hoveredChip.top}px` }}
-              className={`popover-panel absolute z-30 flex -translate-x-1/2 -translate-y-full gap-2 rounded-[10px] px-2.5 py-1.5 text-[12px] ${
-                hoveredChip.variant === "quote"
-                  ? "w-max max-w-[min(420px,calc(100%-16px))] items-start"
-                  : "max-w-[340px] items-center"
-              }`}
-            >
-              {hoveredChip.variant === "mention" ? (
-                <>
-                  <span className="shrink-0 text-muted">
-                    <KindIcon kind={hoveredChip.kind} size={13} />
-                  </span>
-                  <span className="min-w-0 flex-1 truncate font-mono text-ink" title={hoveredChip.text}>
-                    {hoveredChip.text}
-                  </span>
-                </>
-              ) : (
-                <>
-                  <span className="mt-0.5 shrink-0 text-muted">
-                    <IconQuote size={12.5} />
-                  </span>
-                  <span className="max-h-[180px] min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words leading-[1.5] text-ink">
-                    {hoveredChip.text}
-                  </span>
-                </>
-              )}
-              <div className="flex shrink-0 items-center gap-0.5">
-                <button
-                  type="button"
-                  aria-label={hoveredChip.variant === "quote" ? msg("复制引用内容") : msg("复制路径")}
-                  title={msg("复制")}
-                  onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => void copyHoveredChip()}
-                  className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-                >
-                  {copiedChip ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
-                </button>
-                {hoveredChip.variant === "quote" && hoveredChip.quoteId && (
+                onMouseEnter={() => {
+                  if (hoverCloseTimerRef.current) {
+                    clearTimeout(hoverCloseTimerRef.current);
+                    hoverCloseTimerRef.current = null;
+                  }
+                }}
+                onMouseLeave={scheduleHoverClose}
+              />
+            ) : (
+              <div
+                onMouseEnter={() => {
+                  if (hoverCloseTimerRef.current) {
+                    clearTimeout(hoverCloseTimerRef.current);
+                    hoverCloseTimerRef.current = null;
+                  }
+                }}
+                onMouseLeave={scheduleHoverClose}
+                style={{ left: `${hoveredChip.left}px`, top: `${hoveredChip.top}px` }}
+                className="popover-panel absolute z-30 flex max-w-[340px] -translate-x-1/2 -translate-y-full items-center gap-2 rounded-[10px] px-2.5 py-1.5 text-[12px]"
+              >
+                <span className="shrink-0 text-muted">
+                  <KindIcon kind={hoveredChip.kind} size={13} />
+                </span>
+                <span className="min-w-0 flex-1 truncate font-mono text-ink" title={hoveredChip.text}>
+                  {hoveredChip.text}
+                </span>
+                <div className="flex shrink-0 items-center gap-0.5">
                   <button
                     type="button"
-                    aria-label={msg("移除引用")}
-                    title={msg("移除引用")}
+                    aria-label={msg("复制路径")}
+                    title={msg("复制")}
                     onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => removeQuoteFromDraft(hoveredChip.quoteId)}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-danger"
+                    onClick={() => void copyHoveredChip()}
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
                   >
-                    <IconX size={13} />
+                    {copiedChip ? <IconCheck size={13} className="text-ok" /> : <IconCopy size={13} />}
                   </button>
-                )}
+                </div>
               </div>
-            </div>
+            )
           )}
 
           {composerDrag?.indicator && (
@@ -3288,6 +3265,8 @@ export function Composer({
             key={`${tab.id}:${editorEpoch}`}
             ref={editorRef}
             contentEditable
+            autoCorrect="off"
+            autoCapitalize="off"
             role="textbox"
             aria-multiline="true"
             aria-label={msg("消息输入框")}
@@ -3459,6 +3438,9 @@ export function Composer({
                       <div className="flex items-center gap-2 rounded-[10px] border border-line bg-canvas/80 px-2.5 py-1.5">
                         <IconAt size={14} className="shrink-0 text-muted" />
                         <input
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          spellCheck={false}
                           type="text"
                           value={contextQuery}
                           onChange={(e) => setContextQuery(e.target.value)}
@@ -3525,6 +3507,9 @@ export function Composer({
                       <div className="flex items-center gap-2 rounded-[10px] border border-line bg-canvas/80 px-2.5 py-1.5">
                         <IconSearch size={13} className="shrink-0 text-muted" />
                         <input
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          spellCheck={false}
                           type="text"
                           value={skillQuery}
                           onChange={(e) => setSkillQuery(e.target.value)}
@@ -3916,8 +3901,8 @@ export function Composer({
           >
             {composerDrag.kind === "editor-quote" ? (
               <div className="flex max-w-[260px] items-center gap-1.5 rounded-[9px] px-2 py-1 text-ui-xs text-blue">
-                <IconQuote size={12} className="shrink-0 opacity-85" />
-                <span className="truncate">{composerDrag.label}</span>
+                <QuoteChipIcon size={12} className="opacity-85" />
+                <QuotePreviewText text={composerDrag.label} />
               </div>
             ) : (
               <div className="flex max-w-[240px] items-center gap-1.5 rounded-[9px] px-2 py-1 font-mono text-ui-xs text-blue">

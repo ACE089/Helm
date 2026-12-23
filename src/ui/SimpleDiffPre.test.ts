@@ -32,7 +32,7 @@ describe("SimpleDiffPre", () => {
     const megaLine = "a".repeat(12_000);
     const lines = lineDiff(megaLine, `${megaLine}_next`);
     const highlighted = highlightSimpleDiffLines(lines, "src/app.ts");
-    expect(highlighted).toBeNull();
+    expect(highlighted).toEqual(lines.map(line => line.text));
 
     const html = renderToStaticMarkup(
       createElement(SimpleDiffPre, {

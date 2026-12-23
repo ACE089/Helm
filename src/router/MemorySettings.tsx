@@ -166,6 +166,8 @@ export function MemorySettings() {
             </div>
           )}
           <textarea
+            autoCorrect="off"
+            autoCapitalize="off"
             aria-label={msg("记忆内容")}
             value={text}
             disabled={loading || saving}

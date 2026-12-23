@@ -169,6 +169,54 @@ export function orderedBaseRefs(
   return [...remotes, ...locals];
 }
 
+/**
+ * Branch-switcher order for a single repository:
+ * - Local branches first, remote branches second.
+ * - Local: current branch -> switchable before worktree-occupied -> pinned common
+ *   names -> most recently active (switch/create/commit) -> alphabetical.
+ * - Remote: pinned common names -> repo defaults -> most recently active ->
+ *   origin first -> alphabetical.
+ */
+export function orderedSwitchRefs(info: GitBranchInfo): string[] {
+  const activity = (ref: string): number => {
+    const ms = info.refActivityMs?.[ref];
+    return typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? ms : 0;
+  };
+  const currentRef =
+    info.currentBranch &&
+    info.currentBranch !== "HEAD" &&
+    info.currentBranch !== "HEAD (detached)"
+      ? `refs/heads/${info.currentBranch}`
+      : null;
+  const occupied = new Set(info.occupied);
+  const localRank = (ref: string) => pinnedRank(ref.slice("refs/heads/".length));
+
+  const locals = [...new Set(info.localBranches)].sort(
+    (a, b) =>
+      Number(b === currentRef) - Number(a === currentRef) ||
+      Number(occupied.has(a)) - Number(occupied.has(b)) ||
+      compareRank(localRank(a), localRank(b)) ||
+      activity(b) - activity(a) ||
+      a.localeCompare(b),
+  );
+
+  const validRemotes = [...new Set(info.remoteBranches.filter(isValidRemoteBranch))];
+  const defaultRank = new Map<string, number>();
+  for (const ref of validRemoteDefaults(info)) {
+    if (!defaultRank.has(ref)) defaultRank.set(ref, defaultRank.size);
+  }
+  const remotes = validRemotes.sort(
+    (a, b) =>
+      compareRank(pinnedRank(remoteShortName(a)), pinnedRank(remoteShortName(b))) ||
+      compareRank(defaultRank.get(a) ?? UNRANKED, defaultRank.get(b) ?? UNRANKED) ||
+      activity(b) - activity(a) ||
+      Number(b.startsWith(ORIGIN_PREFIX)) - Number(a.startsWith(ORIGIN_PREFIX)) ||
+      a.localeCompare(b),
+  );
+
+  return [...locals, ...remotes];
+}
+
 export interface PushTargetOption {
   name: string;
   exists: boolean;

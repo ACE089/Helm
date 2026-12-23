@@ -726,7 +726,7 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
 
     useApp.getState().openFilesTab(tabId);
     useApp.getState().chooseLauncherEntry("review", tabId);
-    useApp.getState().openWorkspaceSearch(tabId);
+    useApp.getState().chooseLauncherEntry("terminal", tabId);
 
     const beforeIds = useApp.getState().rightPanels[tabId].tabs.map((t) => t.id);
     expect(beforeIds).toHaveLength(3);

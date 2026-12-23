@@ -17,7 +17,6 @@ pub mod provider;
 pub mod review_ledger;
 pub mod session;
 pub mod router;
-pub mod workspace_search;
 pub mod worktree;
 
 mod atomic_file;
@@ -291,7 +290,6 @@ pub fn run() {
         commands::list_project_files,
         commands::list_workspace_dir,
         commands::search_workspace_files,
-        commands::search_workspace_content,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
         commands::workspace_file_stamps,
@@ -315,6 +313,7 @@ pub fn run() {
         commands::git_commit_context,
         commands::git_file_diff,
         commands::git_file_blame,
+        commands::git_diff_blame,
         commands::git_diff_context_lines,
         commands::git_file_action,
         commands::git_commit,
@@ -429,7 +428,6 @@ pub fn run() {
         commands::list_project_files,
         commands::list_workspace_dir,
         commands::search_workspace_files,
-        commands::search_workspace_content,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
         commands::workspace_file_stamps,
@@ -453,6 +451,7 @@ pub fn run() {
         commands::git_commit_context,
         commands::git_file_diff,
         commands::git_file_blame,
+        commands::git_diff_blame,
         commands::git_diff_context_lines,
         commands::git_file_action,
         commands::git_commit,

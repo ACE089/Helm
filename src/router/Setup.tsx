@@ -120,6 +120,8 @@ function WorkspaceDialog() {
               <IconChevronDown size={12} />
             </button>
             <input
+              autoCorrect="off"
+              autoCapitalize="off"
               value={name}
               aria-label={msg("文件夹名称")}
               placeholder={msg("文件夹名称")}

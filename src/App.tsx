@@ -21,6 +21,7 @@ import { computeSplitMaxWidth, RIGHT_PANEL_MIN, SPLIT_MAIN_MIN } from "./ui/righ
 import { CodexWelcomeImport } from "./ui/CodexImport";
 import { SettingsPage } from "./ui/SettingsPage";
 import { FilePicker } from "./ui/FilePicker";
+import { AppContextMenu } from "./ui/AppContextMenu";
 import { installRouter } from "./router/controller";
 import { RouterSetup } from "./router/Setup";
 import { WorktreeDialogHost } from "./ui/WorktreeDialog";
@@ -175,13 +176,6 @@ export default function App() {
         }
         return;
       }
-      if (shortcut.id === "workspace-search") {
-        if (!state.tasksOpen && state.activeTabId && state.tabs[state.activeTabId]?.cwd) {
-          event.preventDefault();
-          state.openWorkspaceSearch(state.activeTabId);
-        }
-        return;
-      }
       if (shortcut.id === "quick-open" && (state.tasksOpen || !(state.activeTabId && state.tabs[state.activeTabId]?.cwd))) return;
       event.preventDefault();
       switch (shortcut.id) {
@@ -306,6 +300,7 @@ export default function App() {
         <FilePicker cwd={activeTab.cwd} tabId={activeTab.id} onClose={() => setQuickOpen(false)} />
       )}
       <RouterSetup />
+      <AppContextMenu />
       <CodexWelcomeImport />
       {providerOpen && <ProviderPanel />}
       <WorktreeDialogHost />

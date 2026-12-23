@@ -451,54 +451,6 @@ export interface SearchWorkspaceSymbolOpts {
   ownerType?: string;
 }
 
-export interface WorkspaceSearchMatch {
-  /** 1-based line number. */
-  line: number;
-  /** 1-based UTF-16 code unit column on the original line. */
-  column: number;
-  /** Match length in UTF-16 code units. */
-  length: number;
-  /** Line preview text (truncated around the match to 300 chars when needed). */
-  lineText: string;
-  /** 0-based inclusive UTF-16 code unit offset into `lineText` for `lineText.slice(matchStart, matchEnd)`. */
-  matchStart: number;
-  /** 0-based exclusive UTF-16 code unit offset into `lineText` for `lineText.slice(matchStart, matchEnd)`. */
-  matchEnd: number;
-}
-
-export interface WorkspaceSearchFileGroup {
-  /** Workspace-relative POSIX file path. */
-  path: string;
-  /** Repository-relative POSIX file path (equals `path` when `repoRelPath === "."`). */
-  repoPath: string;
-  matchCount: number;
-  matches: WorkspaceSearchMatch[];
-}
-
-export interface WorkspaceSearchRepoGroup {
-  /** Repository path relative to workspace root (`"."` for root repo or loose workspace files). */
-  repoRelPath: string;
-  repoName: string;
-  matchCount: number;
-  files: WorkspaceSearchFileGroup[];
-}
-
-export interface WorkspaceContentSearchResult {
-  query: string;
-  groups: WorkspaceSearchRepoGroup[];
-  totalMatches: number;
-  totalFiles: number;
-  truncated: boolean;
-}
-
-export interface SearchWorkspaceContentParams {
-  cwd: string;
-  query: string;
-  caseSensitive?: boolean;
-  regex?: boolean;
-  maxResults?: number;
-}
-
 export interface CodexGenerateCommitMessageParams {
   requestId: string;
   tabId?: string;
@@ -755,6 +707,11 @@ export interface GitBlameRange {
   summary: string;
 }
 
+export interface GitDiffBlame {
+  old: GitBlameRange[];
+  new: GitBlameRange[];
+}
+
 export interface GitFileDiff {
   repoRelPath: string;
   filePath: string;
@@ -806,6 +763,7 @@ export interface GitBranchInfo extends WorktreeRepoInfo {
   occupied: string[];
   upstream: string | null;
   defaultBranches: string[];
+  refActivityMs?: Record<string, number>;
 }
 
 export interface GitCreatePlan {
@@ -1114,7 +1072,6 @@ export interface Bridge {
   copyImageToClipboard?(input: { path?: string; data?: string; mediaType?: string }): Promise<void>;
   listWorkspaceDir(cwd: string, relDir: string, showHidden: boolean): Promise<WorkspaceFileEntry[]>;
   searchWorkspaceFiles(cwd: string, query: string, showHidden: boolean, exactType?: boolean): Promise<WorkspaceFileEntry[]>;
-  searchWorkspaceContent?(params: SearchWorkspaceContentParams): Promise<WorkspaceContentSearchResult>;
   searchWorkspaceSymbol?(
     cwd: string,
     symbol: string,
@@ -1147,6 +1104,7 @@ export interface Bridge {
   gitCommitContext(cwd: string, repoRelPath: string): Promise<GitCommitContext>;
   gitFileDiff(cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext?: boolean): Promise<GitFileDiff>;
   gitFileBlame?(cwd: string, relPath: string): Promise<GitBlameRange[]>;
+  gitDiffBlame?(cwd: string, repoRelPath: string, filePath: string, source: GitDiffContextSource | null, expectedOldBlobOid: string | null, hunks: GitDiffHunk[]): Promise<GitDiffBlame>;
   gitDiffContextLines(
     cwd: string,
     repoRelPath: string,

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatThread, type TabState } from "../app-store";
+import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
 import { harnessLabel, hasCapability } from "../harness";
-import { attachmentDisplayLabel, inlineQuotePreview, type AttachmentItem } from "../chat/composer-model";
+import { attachmentDisplayLabel, type AttachmentItem } from "../chat/composer-model";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
@@ -18,7 +18,6 @@ import {
   IconMinimize,
   IconPanelRight,
   IconPlus,
-  IconQuote,
   IconSend,
   IconSideChat,
   IconStop,
@@ -31,12 +30,18 @@ import { Markdown } from "./Markdown";
 import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
 import { SideChatPermissionDock } from "./PermissionDock";
 import { ComposerWeather } from "./ComposerWeather";
-import { WriteOverlapHint } from "./WriteOverlapHint";
 import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
 import { ChatFindBar, useChatFind } from "./MessageList";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
 import { UserBubbleContent } from "./UserBubbleContent";
+import { writeClipboardText } from "./clipboard";
+import {
+  QuoteChip,
+  QuoteHoverPopover,
+  computeQuotePopoverAnchor,
+  type QuotePopoverAnchor,
+} from "./QuoteChip";
 import {
   hasVisibleAssistantOutput,
   resolveSideChatLiveStatus,
@@ -199,6 +204,15 @@ export function SideChatView({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const quotesWrapRef = useRef<HTMLDivElement>(null);
+  const quoteHoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const quoteCopyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [hoveredQuote, setHoveredQuote] = useState<{
+    id: string;
+    text: string;
+    anchor: QuotePopoverAnchor;
+  } | null>(null);
+  const [copiedQuote, setCopiedQuote] = useState(false);
   const ime = useImeGuard();
   const historyIndexRef = useRef(-1);
   const savedDraftRef = useRef("");
@@ -206,6 +220,77 @@ export function SideChatView({
   const previousThread = useRef(activeThreadId);
   const handledFocusSeqRef = useRef(0);
   const promptHistory = useMemo(() => collectPromptHistory(items), [items]);
+
+  const clearQuoteHover = () => {
+    if (quoteHoverCloseTimerRef.current) {
+      clearTimeout(quoteHoverCloseTimerRef.current);
+      quoteHoverCloseTimerRef.current = null;
+    }
+    if (quoteCopyResetTimerRef.current) {
+      clearTimeout(quoteCopyResetTimerRef.current);
+      quoteCopyResetTimerRef.current = null;
+    }
+    setHoveredQuote(null);
+    setCopiedQuote(false);
+  };
+
+  const cancelQuoteHoverClose = () => {
+    if (quoteHoverCloseTimerRef.current) {
+      clearTimeout(quoteHoverCloseTimerRef.current);
+      quoteHoverCloseTimerRef.current = null;
+    }
+  };
+
+  const scheduleQuoteHoverClose = () => {
+    cancelQuoteHoverClose();
+    quoteHoverCloseTimerRef.current = setTimeout(() => {
+      setHoveredQuote(null);
+      setCopiedQuote(false);
+    }, 150);
+  };
+
+  const openHoveredQuote = (quote: SideChatQuote, chipEl: HTMLElement) => {
+    const wrapEl = quotesWrapRef.current;
+    if (!wrapEl) return;
+    cancelQuoteHoverClose();
+    if (quoteCopyResetTimerRef.current) {
+      clearTimeout(quoteCopyResetTimerRef.current);
+      quoteCopyResetTimerRef.current = null;
+    }
+    const anchor = computeQuotePopoverAnchor(
+      chipEl.getBoundingClientRect(),
+      wrapEl.getBoundingClientRect(),
+    );
+    setHoveredQuote({ id: quote.id, text: quote.text, anchor });
+    setCopiedQuote(false);
+  };
+
+  const copyHoveredQuote = async () => {
+    if (!hoveredQuote) return;
+    if (await writeClipboardText(hoveredQuote.text)) {
+      setCopiedQuote(true);
+      if (quoteCopyResetTimerRef.current) clearTimeout(quoteCopyResetTimerRef.current);
+      quoteCopyResetTimerRef.current = setTimeout(() => setCopiedQuote(false), 1500);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (quoteHoverCloseTimerRef.current) clearTimeout(quoteHoverCloseTimerRef.current);
+      if (quoteCopyResetTimerRef.current) clearTimeout(quoteCopyResetTimerRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    clearQuoteHover();
+  }, [tab.id, activeThreadId]);
+
+  useEffect(() => {
+    setHoveredQuote((prev) => {
+      if (!prev) return null;
+      return quotes.some((quote) => quote.id === prev.id) ? prev : null;
+    });
+  }, [quotes]);
 
   useEffect(() => {
     if (previousThread.current === activeThreadId) return;
@@ -360,7 +445,6 @@ export function SideChatView({
 
       {/* Composer Footer */}
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
-        {activeThread && <WriteOverlapHint tabId={tab.id} threadId={activeThread.id} cwd={activeThread.chat.cwd || tab.cwd} />}
         {!canLaunch && (
           <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
             <IconAlertCircle size={13} />
@@ -379,32 +463,41 @@ export function SideChatView({
         <div className="composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5">
           <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || !canLaunch || running} />
           {quotes.length > 0 && (
-            <div className="mb-2 flex flex-wrap items-center gap-1.5" aria-label={msg("已引用内容")}>
-              {quotes.map((quote) => {
-                const preview = inlineQuotePreview(quote.text);
-                return (
-                  <span
-                    key={quote.id}
-                    title={quote.text}
-                    className="inline-flex max-w-full items-center gap-1.5 rounded-[8px] border border-line/80 bg-surface-2/85 py-1 pl-2 pr-1 text-[12px] leading-snug text-ink"
-                  >
-                    <IconQuote size={11.5} className="shrink-0 text-muted" />
-                    <span className="min-w-0 truncate">{preview}</span>
-                    <button
-                      type="button"
-                      onClick={() => removeSideChatQuote(quote.id, tab.id, activeThreadId)}
-                      title={msg("移除引用")}
-                      aria-label={msg("移除引用")}
-                      className="flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink"
-                    >
-                      <IconX size={11} />
-                    </button>
-                  </span>
-                );
-              })}
+            <div
+              ref={quotesWrapRef}
+              className="relative mb-2 flex flex-wrap items-center gap-1.5 text-prose"
+              aria-label={msg("已引用内容")}
+            >
+              {hoveredQuote && (
+                <QuoteHoverPopover
+                  text={hoveredQuote.text}
+                  anchor={hoveredQuote.anchor}
+                  copied={copiedQuote}
+                  onCopy={() => void copyHoveredQuote()}
+                  onRemove={() => {
+                    removeSideChatQuote(hoveredQuote.id, tab.id, activeThreadId);
+                    clearQuoteHover();
+                  }}
+                  onMouseEnter={cancelQuoteHoverClose}
+                  onMouseLeave={scheduleQuoteHoverClose}
+                />
+              )}
+              {quotes.map((quote) => (
+                <QuoteChip
+                  key={quote.id}
+                  quoteId={quote.id}
+                  text={quote.text}
+                  className="mx-0 cursor-default select-none"
+                  onMouseEnter={(event) => openHoveredQuote(quote, event.currentTarget)}
+                  onMouseLeave={scheduleQuoteHoverClose}
+                />
+              ))}
             </div>
           )}
           <textarea
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             ref={textareaRef}
             rows={1}
             value={draft}

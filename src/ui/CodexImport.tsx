@@ -95,7 +95,7 @@ export function CodexImport({ recent, close }: { recent?: CodexThread[]; close: 
           </p>
           {!recent && <label className="mt-3 flex items-center gap-2 rounded-lg border border-line bg-canvas px-3 py-2 text-muted">
             <IconSearch size={14} />
-            <input autoFocus value={search} onChange={e => { setCursor(undefined); setNext(null); setRows([]); setSearch(e.target.value); }}
+            <input autoCorrect="off" autoCapitalize="off" spellCheck={false} autoFocus value={search} onChange={e => { setCursor(undefined); setNext(null); setRows([]); setSearch(e.target.value); }}
               className="w-full bg-transparent text-[13px] text-ink outline-none" placeholder={msg("搜索本机 Codex 历史")} />
           </label>}
         </header>

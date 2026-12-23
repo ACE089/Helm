@@ -11,6 +11,34 @@ import {
 } from "./syntax-highlight";
 
 describe("syntax-highlight", () => {
+  it.each(["SampleTest.java", "sample.test.ts", "sample_test.py", "sample_test.go", "SampleTest.kt"])("keeps highlighting %s around oversized fixture lines", (filePath) => {
+    const code = filePath.endsWith(".py") ? "return True" : "return true;";
+    const fixture = '<fixture>&'.repeat(1500);
+    const highlighted = highlightCodeLines([code, fixture, code], { filePath })!;
+    expect(highlighted).toHaveLength(3);
+    expect(highlighted[0]).toContain("hljs-keyword");
+    expect(highlighted[2]).toContain("hljs-keyword");
+    expect(highlighted[1]).toBe(fixture.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;"));
+  });
+
+  it("highlights long Java test files without losing multiline token state", () => {
+    const lines = [...Array.from({ length: 6500 }, () => 'String value = "fixture text repeated for a large test suite";'), "/**", " * comment", " */", "@Test", "public void checksResult() {}"];
+    const html = highlightCodeLines(lines, { filePath: "SampleTest.java" })!;
+    expect(html).toHaveLength(lines.length);
+    expect(html[6499]).toContain("hljs-string");
+    expect(html[6501]).toContain("hljs-comment");
+    expect(html[6503]).toContain("hljs-meta");
+    expect(html[6504]).toContain("hljs-keyword");
+  });
+
+  it("keeps Java text-block endings on oversized fixture lines", () => {
+    const lines = ['String sql = """', `${"select value ".repeat(1000)}""";`, "return true;"];
+    const html = highlightCodeLines(lines, { filePath: "SampleTest.java" })!;
+    expect(html[0]).toContain("hljs-string");
+    expect(html[2]).toContain("hljs-keyword");
+    expect(html[2]).not.toContain("hljs-string");
+  });
+
   it("resolves languages from explicit hints, extensions, and exact filenames", () => {
     expect(resolveHighlightLanguage("typescript", null)).toBe("typescript");
     expect(resolveHighlightLanguage("tsx", null)).toBe("typescript");

@@ -5,6 +5,7 @@ import { codexMode } from "../codex";
 import { harnessLabel, hasCapability, isPluginId } from "../harness";
 import { msg } from "../locale";
 import { mapAcpToolCall } from "./acp-tool-mapping";
+import { acpOptionCategory } from "./acp-thought";
 import { normalizeQuestions } from "./questions";
 import { isTerminalTaskStatus, removeShellTask, type ShellTask } from "./shell-tasks";
 import {
@@ -1095,7 +1096,7 @@ function reduceAcpUpdate(
     case "config_option_update":
       return Array.isArray(update.configOptions) ? { ...state, acp: { ...acp, configOptions: update.configOptions as AcpConfigOption[] } } : state;
     case "current_mode_update":
-      return typeof update.currentModeId === "string" ? { ...state, acp: { ...acp, configOptions: acp.configOptions.map((option) => option.category === "mode" ? { ...option, currentValue: update.currentModeId as string } : option) } } : state;
+      return typeof update.currentModeId === "string" ? { ...state, acp: { ...acp, configOptions: acp.configOptions.map((option) => acpOptionCategory(option) === "mode" ? { ...option, currentValue: update.currentModeId as string } : option) } } : state;
     default:
       return state;
   }

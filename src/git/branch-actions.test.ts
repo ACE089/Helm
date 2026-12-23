@@ -9,6 +9,7 @@ import {
   defaultTrackForTarget,
   orderedBaseRefs,
   orderedPushTargets,
+  orderedSwitchRefs,
   rankRemoteRefs,
   resolveUnifiedNewBranchBase,
   type BranchRowState,
@@ -500,5 +501,99 @@ describe("orderedPushTargets", () => {
     expect(existing.slice(0, 4).map((t) => t.name)).toEqual(["pre", "dev", "main", "master"]);
     expect(existing.filter((t) => t.isSameName).map((t) => t.name)).toEqual(["main"]);
     expect(orderedPushTargets(repo, "origin", "HEAD", true).map((t) => t.name)[0]).toBe("pre");
+  });
+});
+
+describe("orderedSwitchRefs", () => {
+  it("puts local branches ahead of remote branches, keeps current and pinned on top, and sorts rest by recency", () => {
+    const repo = info({
+      currentBranch: "feat/current",
+      defaultBase: "refs/remotes/origin/release",
+      defaultBranches: ["refs/remotes/origin/release", "refs/remotes/origin/HEAD"],
+      occupied: ["refs/heads/feat/wt-active"],
+      localBranches: [
+        "refs/heads/aaa-old",
+        "refs/heads/feat/current",
+        "refs/heads/feat/mid",
+        "refs/heads/feat/recent",
+        "refs/heads/feat/wt-active",
+        "refs/heads/main",
+        "refs/heads/dev",
+        "refs/heads/pre",
+        "refs/heads/zzz-untouched",
+      ],
+      remoteBranches: [
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/aaa-old",
+        "refs/remotes/origin/zzz-fresh",
+        "refs/remotes/origin/dev",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/release",
+      ],
+      refActivityMs: {
+        "refs/heads/feat/wt-active": 9_000_000,
+        "refs/heads/feat/recent": 8_000_000,
+        "refs/heads/feat/mid": 5_000_000,
+        "refs/heads/aaa-old": 1_000_000,
+        "refs/heads/main": 2_000_000,
+        "refs/remotes/origin/zzz-fresh": 7_000_000,
+        "refs/remotes/origin/aaa-old": 1_000_000,
+      },
+    });
+
+    const ordered = orderedSwitchRefs(repo);
+    expect(ordered).toEqual([
+      // Local: current -> pinned -> recency desc -> alphabetical -> occupied at bottom
+      "refs/heads/feat/current",
+      "refs/heads/pre",
+      "refs/heads/dev",
+      "refs/heads/main",
+      "refs/heads/feat/recent",
+      "refs/heads/feat/mid",
+      "refs/heads/aaa-old",
+      "refs/heads/zzz-untouched",
+      "refs/heads/feat/wt-active",
+      // Remote: pinned -> recency desc -> alphabetical (no */HEAD)
+      "refs/remotes/origin/dev",
+      "refs/remotes/origin/main",
+      "refs/remotes/origin/release",
+      "refs/remotes/origin/zzz-fresh",
+      "refs/remotes/origin/aaa-old",
+    ]);
+
+    // Searching preserves local-first on exact-match ties and recency within partial matches.
+    const options = ordered.map((key) => ({
+      key,
+      group: key.startsWith("refs/remotes/") ? "remote" : "local",
+      label: key.replace(/^refs\/(heads|remotes)\//, ""),
+    }));
+    expect(filterRefOptions(options, "main").map((o) => o.label)).toEqual([
+      "main",
+      "origin/main",
+    ]);
+    expect(filterRefOptions(options, "feat").map((o) => o.label)).toEqual([
+      "feat/current",
+      "feat/recent",
+      "feat/mid",
+      "feat/wt-active",
+    ]);
+  });
+
+  it("handles detached HEAD cleanly without promoting an unrelated local branch", () => {
+    const repo = info({
+      currentBranch: "HEAD (detached)",
+      localBranches: ["refs/heads/feat/old", "refs/heads/feat/new", "refs/heads/main"],
+      remoteBranches: ["refs/remotes/origin/main"],
+      refActivityMs: {
+        "refs/heads/feat/new": 5_000_000,
+        "refs/heads/feat/old": 1_000_000,
+      },
+    });
+    expect(orderedSwitchRefs(repo)).toEqual([
+      "refs/heads/main",
+      "refs/heads/feat/new",
+      "refs/heads/feat/old",
+      "refs/remotes/origin/main",
+    ]);
   });
 });

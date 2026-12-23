@@ -3,11 +3,13 @@ import type { RepoSummary, GitBranchInfo, GitCreatePlan } from "../bridge/types"
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
 import { msg, useUiLanguage } from "../locale";
+import { relativeTime } from "../format";
 import {
   createSelectedBranches,
   defaultNewBranchBase,
   formatGitError,
   orderedBaseRefs,
+  orderedSwitchRefs,
   resolveUnifiedNewBranchBase,
   type BranchRowState,
 } from "../git/branch-actions";
@@ -86,24 +88,38 @@ export function GitBranchMenu({
 
   const options = useMemo<RefOption[]>(() => {
     if (!info) return [];
+    const now = Date.now();
+    const occupied = new Set(info.occupied);
     const out: RefOption[] = [];
-    for (const ref of orderedBaseRefs([info], info.currentBranch)) {
+    for (const ref of orderedSwitchRefs(info)) {
+      const activityMs = info.refActivityMs?.[ref];
+      const timeLabel =
+        typeof activityMs === "number" && Number.isFinite(activityMs) && activityMs > 0
+          ? relativeTime(activityMs, now, uiLanguage)
+          : undefined;
       if (ref.startsWith("refs/remotes/")) {
-        out.push({ key: ref, label: displayRef(ref), group: msg("远程分支") });
+        out.push({
+          key: ref,
+          label: displayRef(ref),
+          group: msg("远程分支"),
+          trailing: timeLabel,
+        });
         continue;
       }
       const name = displayRef(ref);
+      const isCurrent = name === info.currentBranch;
+      const isOccupied = occupied.has(ref);
       out.push({
         key: ref,
         label: name,
         group: msg("本地分支"),
-        tick: name === info.currentBranch,
-        disabled: info.occupied.includes(ref),
-        trailing: info.occupied.includes(ref)
+        tick: isCurrent,
+        disabled: isOccupied,
+        trailing: isOccupied
           ? msg("其他工作树")
-          : name === info.currentBranch
+          : isCurrent
             ? msg("当前")
-            : undefined,
+            : timeLabel,
       });
     }
     return out;
@@ -714,6 +730,9 @@ export function GitCreateBranchDialog({
           {msg("分支名")}
         </label>
         <input
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           ref={nameInputRef}
           id="git-new-branch-name"
           data-autofocus
@@ -771,6 +790,9 @@ export function GitCreateBranchDialog({
                 <div className="git-menu-search !m-0 !h-7 w-40">
                   <IconSearch size={11} className="shrink-0 text-subtle" />
                   <input
+                    autoCorrect="off"
+                    autoCapitalize="off"
+                    spellCheck={false}
                     value={repoFilter}
                     placeholder={msg("筛选仓库…")}
                     onChange={(event) => setRepoFilter(event.target.value)}

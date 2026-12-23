@@ -385,6 +385,9 @@ function SessionRow({
 
       {editing ? (
         <input
+          autoCorrect="off"
+          autoCapitalize="off"
+          spellCheck={false}
           ref={inputRef}
           value={editingValue}
           onChange={(event) => onEditChange(event.target.value)}
@@ -1560,6 +1563,9 @@ export function Sidebar() {
         <div className="group/search flex h-9 items-center rounded-[8px] px-2.5 text-muted transition-colors hover:bg-hover focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
           <IconSearch size={15} className="shrink-0 text-muted transition-colors group-hover/search:text-ink group-focus-within/search:text-ink" />
           <input
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
             ref={searchInputRef}
             data-session-search
             title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
