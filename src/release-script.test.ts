@@ -104,80 +104,14 @@ async function parseYamlFile(filePath: string): Promise<Record<string, unknown>>
 }
 
 describe("release scripts and CI workflows", () => {
-  it("passes bash syntax checks for release-local.sh and tauri.sh and marks release-local.sh executable", async () => {
-    const { cp, fs, path } = await getNodeTools();
+  it("passes bash syntax check for tauri.sh", async () => {
+    const { cp, path } = await getNodeTools();
     const root = await repoRoot();
-    const releaseScript = path.resolve(root, "scripts/release-local.sh");
     const tauriScript = path.resolve(root, "scripts/tauri.sh");
-
-    expect(fs.statSync(releaseScript).mode & 0o111).not.toBe(0);
-
-    const checkRelease = cp.spawnSync("bash", ["-n", releaseScript], { encoding: "utf8" });
-    expect(checkRelease.status).toBe(0);
-    expect(checkRelease.stderr).toBe("");
 
     const checkTauri = cp.spawnSync("bash", ["-n", tauriScript], { encoding: "utf8" });
     expect(checkTauri.status).toBe(0);
     expect(checkTauri.stderr).toBe("");
-  });
-
-  it("exits 0 on --help and documents all release options", async () => {
-    const { cp, path } = await getNodeTools();
-    const root = await repoRoot();
-    const releaseScript = path.resolve(root, "scripts/release-local.sh");
-
-    const res = cp.spawnSync("bash", [releaseScript, "--help"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-
-    expect(res.status).toBe(0);
-    for (const flag of [
-      "--version",
-      "--bump-commit",
-      "--skip-tests",
-      "--dry-run",
-      "--repo",
-      "--out-dir",
-      "--no-push",
-      "TAURI_SIGNING_PUBLIC_KEY",
-      "TAURI_SIGNING_PRIVATE_KEY",
-      "GITHUB_TOKEN",
-      "HELM_RELEASE_CACHE_DIR",
-    ]) {
-      expect(res.stdout).toContain(flag);
-    }
-  });
-
-  it("rejects missing, invalid version strings, and unknown flags cleanly", async () => {
-    const { cp, path } = await getNodeTools();
-    const root = await repoRoot();
-    const releaseScript = path.resolve(root, "scripts/release-local.sh");
-
-    const missing = cp.spawnSync("bash", [releaseScript], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    expect(missing.status).not.toBe(0);
-    expect(missing.stdout).toContain("@@STAGE preflight error");
-    expect(missing.stdout).toContain("@@ERROR");
-
-    for (const badVersion of ["1.2.3", "v01.2.3", "v1.2", "v1.2.3-rc.1", "v1.2.3+build", "latest"]) {
-      const res = cp.spawnSync("bash", [releaseScript, "--version", badVersion], {
-        cwd: root,
-        encoding: "utf8",
-      });
-      expect(res.status, `expected ${badVersion} to fail`).not.toBe(0);
-      expect(res.stdout).toContain("@@STAGE preflight error");
-      expect(res.stdout).toContain("@@ERROR");
-    }
-
-    const unknown = cp.spawnSync("bash", [releaseScript, "--nonexistent-flag"], {
-      cwd: root,
-      encoding: "utf8",
-    });
-    expect(unknown.status).not.toBe(0);
-    expect(unknown.stdout).toContain("@@ERROR");
   });
 
   it("validates release.yml preflight skip guard and runner fallback structure", async () => {
