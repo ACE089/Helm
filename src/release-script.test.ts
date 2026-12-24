@@ -243,7 +243,7 @@ describe("release scripts and CI workflows", () => {
     }
   });
 
-  it("validates check.yml parallel Apple Silicon jobs and deterministic cache keys", async () => {
+  it("validates check.yml single-runner Apple Silicon build and deterministic cache key", async () => {
     const { path } = await getNodeTools();
     const root = await repoRoot();
     const checkPath = path.resolve(root, ".github/workflows/check.yml");
@@ -254,28 +254,20 @@ describe("release scripts and CI workflows", () => {
 
     const jobs = doc.jobs as Record<string, Record<string, unknown>>;
     expect(jobs.frontend?.["runs-on"]).toBe("ubuntu-latest");
-    expect(jobs["rust-test"]?.["runs-on"]).toBe("macos-15");
-    expect(jobs.build?.["runs-on"]).toBe("macos-15");
+    expect(jobs.macos?.["runs-on"]).toBe("macos-15");
 
-    const buildMatrix = (
-      (jobs.build?.strategy as Record<string, unknown>)?.matrix as Record<string, unknown>
-    )?.target;
-    expect(buildMatrix).toEqual(["aarch64-apple-darwin", "x86_64-apple-darwin"]);
-
-    const testCache = (jobs["rust-test"]?.steps as Array<Record<string, unknown>>).find(
+    const macSteps = jobs.macos?.steps as Array<Record<string, unknown>>;
+    const rustCache = macSteps.find(
       (s) => typeof s.uses === "string" && s.uses.startsWith("Swatinem/rust-cache@"),
     );
-    expect((testCache?.with as Record<string, unknown>)?.["shared-key"]).toBe("helm-macos-15-test");
+    expect((rustCache?.with as Record<string, unknown>)?.["shared-key"]).toBe("helm-macos-15");
 
-    const buildCache = (jobs.build?.steps as Array<Record<string, unknown>>).find(
-      (s) => typeof s.uses === "string" && s.uses.startsWith("Swatinem/rust-cache@"),
-    );
-    expect((buildCache?.with as Record<string, unknown>)?.["shared-key"]).toBe(
-      "helm-macos-15-${{ matrix.target }}",
-    );
+    const macRuns = macSteps.map((s) => (typeof s.run === "string" ? s.run : "")).join("\n");
+    expect(macRuns).toContain("cargo test --offline --locked");
+    expect(macRuns).toContain("--target universal-apple-darwin --no-bundle");
   });
 
-  it("validates release.yml parallel Apple Silicon pipeline, DMG script, fallback, and private key isolation", async () => {
+  it("validates release.yml single-runner Apple Silicon pipeline, fallback, and private key isolation", async () => {
     const { path } = await getNodeTools();
     const root = await repoRoot();
     const workflowPath = path.resolve(root, ".github/workflows/release.yml");
@@ -286,6 +278,12 @@ describe("release scripts and CI workflows", () => {
 
     const jobs = doc.jobs as Record<string, Record<string, unknown>>;
     expect(jobs).toBeDefined();
+
+    for (const [jobName, job] of Object.entries(jobs)) {
+      expect(JSON.stringify(job.env ?? {}), `job ${jobName} env must not use runner context`).not.toContain(
+        "runner.",
+      );
+    }
 
     const preflight = jobs.preflight;
     expect(preflight["runs-on"]).toBe("ubuntu-latest");
@@ -300,53 +298,33 @@ describe("release scripts and CI workflows", () => {
     expect(preflightRuns).toContain("node scripts/release.mjs config");
     expect(preflightRuns).toContain("bash scripts/check-release.sh");
 
-    // Primary parallel jobs share main's per-target macos-15 caches and never touch private signing keys.
     expect(jobs.frontend?.needs).toBe("preflight");
-    expect(jobs["rust-test"]?.needs).toBe("preflight");
-    expect(jobs["build-arm64"]?.needs).toBe("preflight");
-    expect(jobs["build-x86_64"]?.needs).toBe("preflight");
-    expect(String(jobs["build-arm64"]?.["runs-on"])).toContain("macos-15");
-    expect(String(jobs["build-x86_64"]?.["runs-on"])).toContain("macos-15");
+    expect(jobs.frontend?.["runs-on"]).toBe("ubuntu-latest");
+    expect(jobs.build?.needs).toBe("preflight");
+    expect(String(jobs.build?.["runs-on"])).toContain("macos-15");
 
-    for (const nonSigningJob of ["preflight", "frontend", "rust-test", "build-arm64", "build-x86_64", "publish"]) {
+    for (const nonSigningJob of ["preflight", "frontend", "publish"]) {
       expect(JSON.stringify(jobs[nonSigningJob])).not.toContain("TAURI_SIGNING_PRIVATE_KEY");
     }
 
-    for (const [jobName, job] of Object.entries(jobs)) {
-      expect(JSON.stringify(job.env ?? {}), `job ${jobName} env must not use runner context`).not.toContain(
-        "runner.",
-      );
-    }
-
-    const pkg = jobs.package;
-    expect(pkg.needs).toEqual(["preflight", "frontend", "rust-test", "build-arm64", "build-x86_64"]);
-    const pkgSteps = pkg.steps as Array<Record<string, unknown>>;
-    const pkgRuns = pkgSteps.map((s) => (typeof s.run === "string" ? s.run : "")).join("\n");
-    expect(pkgRuns).toContain("lipo -create");
-    expect(pkgRuns).toContain("bash scripts/create-dmg.sh");
-    expect(pkgRuns).toContain("node scripts/release.mjs verify");
-    expect(pkgRuns).not.toContain("--bundles app,dmg");
-
-    const pkgSigningSteps = pkgSteps.filter((s) => JSON.stringify(s).includes("TAURI_SIGNING_PRIVATE_KEY"));
-    expect(pkgSigningSteps).toHaveLength(1);
-    expect(pkgSigningSteps[0]?.name).toBe("Sign the updater archive");
-
     const fallback = jobs["build-fallback"];
+    expect(fallback.needs).toEqual(["preflight", "build"]);
     expect(fallback["runs-on"]).toBe("macos-26");
     expect(String(fallback.if)).toContain("needs.preflight.result == 'success'");
-    expect(String(fallback.if)).toContain("needs.frontend.result == 'success'");
-    expect(String(fallback.if)).toContain("needs.package.result != 'success'");
+    expect(String(fallback.if)).toContain("needs.build.outputs.acquired != 'true'");
 
     const fallbackIntel = jobs["build-fallback-intel"];
+    expect(fallbackIntel.needs).toEqual(["preflight", "build", "build-fallback"]);
     expect(fallbackIntel["runs-on"]).toBe("macos-15-intel");
     expect(String(fallbackIntel.if)).toContain("needs.build-fallback.outputs.acquired != 'true'");
 
     const publish = jobs.publish;
-    expect(publish.needs).toEqual(["preflight", "frontend", "package", "build-fallback", "build-fallback-intel"]);
-    expect(String(publish.if)).toContain("needs.package.result == 'success'");
+    expect(publish.needs).toEqual(["preflight", "frontend", "build", "build-fallback", "build-fallback-intel"]);
+    expect(String(publish.if)).toContain("needs.frontend.result == 'success'");
+    expect(String(publish.if)).toContain("needs.build.result == 'success'");
   });
 
-  it("validates build-macos-release fallback action uses direct DMG creation and scopes private key", async () => {
+  it("validates build-macos-release action uses direct DMG creation and scopes private key", async () => {
     const { path } = await getNodeTools();
     const root = await repoRoot();
     const actionPath = path.resolve(root, ".github/actions/build-macos-release/action.yml");
@@ -359,7 +337,7 @@ describe("release scripts and CI workflows", () => {
       (s) => typeof s.uses === "string" && s.uses.startsWith("Swatinem/rust-cache@"),
     );
     expect(rustCacheStep).toBeDefined();
-    expect((rustCacheStep?.with as Record<string, unknown>)?.["save-if"]).toBe("true");
+    expect((rustCacheStep?.with as Record<string, unknown>)?.["save-if"]).toBe("${{ inputs.save-cache }}");
 
     const allRuns = runs.steps.map((s) => (typeof s.run === "string" ? s.run : "")).join("\n");
     expect(allRuns).toContain("--bundles app");

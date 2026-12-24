@@ -45,7 +45,7 @@
    git push origin v0.2.0
    ```
 
-3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：`preflight` 作业会先在 `ubuntu-latest` 上确认该标签尚未发布 Release 并执行配置校验与 `scripts/check-release.sh`；随后并行在 `ubuntu-latest` 执行前端检查、在 Apple Silicon (`macos-15`) 并行执行 `cargo test` 以及 `arm64`/`x86_64` 编译（复用 `main` 分支按目标隔离的 Rust 缓存，且固定 `TMPDIR` 避免路径重映射破坏缓存；若 runner 池获取超时则自动回退到 `macos-26` 与 `macos-15-intel`）；全部通过后由 `package` 作业执行 `lipo` 合成通用二进制、临时签名与校验、通过 `scripts/create-dmg.sh`（`hdiutil create -srcfolder` 重试封装）直接生成 `Helm.dmg`、签名并校验 `Helm.app.tar.gz` 与 `latest.json`、生成 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
+3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：`preflight` 作业会先在 `ubuntu-latest` 上确认该标签尚未发布 Release 并执行配置校验与 `scripts/check-release.sh`；随后 `frontend`（`ubuntu-latest`）与 macOS 构建作业并行启动，macOS 作业优先在单台 Apple Silicon (`macos-15`) 上运行（复用 `main` 分支预热的 `helm-macos-15` Rust 缓存并固定 `TMPDIR` 避免路径重映射破坏缓存，且避免多 runner 排队拥堵；若获取超时则自动回退到 `macos-26` 与 `macos-15-intel`），执行 `cargo test`、构建 Universal `Helm.app`、通过 `scripts/create-dmg.sh`（`hdiutil create -srcfolder` 重试封装）直接生成 `Helm.dmg`、签名并用 `scripts/release.mjs verify` 校验 `Helm.app.tar.gz` 与 `latest.json`、生成 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
 
 ## 发布前检查
 

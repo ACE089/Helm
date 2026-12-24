@@ -1,10 +1,14 @@
 name: Build macOS universal release
-description: Validate, test, build, sign, and upload universal macOS release assets on a single runner (fallback path).
+description: Validate, test, build, sign, and upload universal macOS release assets.
 
 inputs:
   cache-key:
     description: Shared Rust cache key scoped to the runner OS and architecture
     required: true
+  save-cache:
+    description: Whether to save the Rust cache after the build (tags rely on main branch caches)
+    required: false
+    default: "false"
   signing-private-key:
     description: Tauri updater signing private key
     required: true
@@ -37,7 +41,7 @@ runs:
       with:
         workspaces: "src-tauri -> target"
         shared-key: ${{ inputs.cache-key }}
-        save-if: "true"
+        save-if: ${{ inputs.save-cache }}
     - name: Install dependencies
       shell: bash
       run: |

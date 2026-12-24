@@ -226,6 +226,13 @@ emit({event:'result',result:{conversation_id:id,status:'SUCCESS',response:'Read 
         }
         let dir = fs::read_to_string(home.0.join("last-directory")).unwrap();
         assert!(!result.to_string().contains(&dir));
+        // The child exits immediately after sending Finished; allow the bridge task to drop Files.
+        for _ in 0..200 {
+            if !Path::new(&dir).exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         assert!(!Path::new(&dir).exists());
     }
     let resumed = run_with_bridge(
