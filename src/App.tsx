@@ -19,6 +19,7 @@ import { ProviderPanel } from "./ui/ProviderPanel";
 import { RightWorkbenchPane } from "./ui/RightWorkbenchPane";
 import { computeSplitMaxWidth, RIGHT_PANEL_MIN, SPLIT_MAIN_MIN } from "./ui/right-panel-resize";
 import { CodexWelcomeImport } from "./ui/CodexImport";
+import { KimiWelcomeImport } from "./ui/KimiImport";
 import { SettingsPage } from "./ui/SettingsPage";
 import { FilePicker } from "./ui/FilePicker";
 import { AppContextMenu } from "./ui/AppContextMenu";
@@ -51,6 +52,7 @@ export default function App() {
   const { dismissToast } = useApp.getState();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
+  const [codexWelcomeSettled, setCodexWelcomeSettled] = useState(false);
   const hasActiveAntigravitySubagents = Boolean(
     activeTab?.harness === "antigravity" &&
       Object.values(activeTab.chat.subagents ?? {}).some(
@@ -305,7 +307,8 @@ export default function App() {
       )}
       <RouterSetup />
       <AppContextMenu />
-      <CodexWelcomeImport />
+      <CodexWelcomeImport onSettled={() => setCodexWelcomeSettled(true)} />
+      <KimiWelcomeImport ready={codexWelcomeSettled} />
       {providerOpen && <ProviderPanel />}
       <WorktreeDialogHost />
       {toast && (

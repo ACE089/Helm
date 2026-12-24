@@ -4,6 +4,7 @@
   "，请查看设置中的运行环境插件": [", check runtime plugins in settings","、設定の実行環境プラグインを確認してください",", 설정의 실행 환경 플러그인을 확인하세요"],
   "无法读取 Codex 历史：{error}": ["Could not read Codex history: {error}","Codex履歴を読み込めません: {error}","Codex 기록을 읽을 수 없습니다: {error}"],
   "无法保存 Codex 会话关联": ["Could not save Codex session link","Codexセッションの関連付けを保存できません","Codex 세션 연결을 저장할 수 없습니다"],
+  "无法保存 Kimi Code 会话关联": ["Could not save Kimi Code session link","Kimi Codeセッションの関連付けを保存できません","Kimi Code 세션 연결을 저장할 수 없습니다"],
   "正在重试请求": ["Retrying request","リクエストを再試行中","요청 재시도 중"],
   "执行意外中断": ["Execution interrupted unexpectedly","実行が予期せず中断されました","실행이 예기치 않게 중단되었습니다"],
   " 启动失败 · ": [" failed to start · "," の起動に失敗 · "," 시작 실패 · "],
@@ -269,6 +270,7 @@
   "已复制 {login}": ["Copied {login}","{login}をコピーしました","{login} 복사됨"],
   "历史会话": ["Session history","セッション履歴","세션 기록"],
   "从本机 Codex CLI 和桌面端选择对话。归档仅在 Helm 生效。": ["Choose conversations from local Codex CLI and desktop. Archiving applies only in Helm.","ローカルのCodex CLIとデスクトップから会話を選択します。アーカイブはHelm内にのみ適用されます。","로컬 Codex CLI와 데스크톱에서 대화를 선택합니다. 보관은 Helm에만 적용됩니다."],
+  "从本机 Kimi Code CLI 和桌面端选择对话。归档仅在 Helm 生效。": ["Choose conversations from local Kimi Code CLI and desktop. Archiving applies only in Helm.","ローカルのKimi Code CLIとデスクトップから会話を選択します。アーカイブはHelm内にのみ適用されます。","로컬 Kimi Code CLI와 데스크톱에서 대화를 선택합니다. 보관은 Helm에만 적용됩니다."],
   "导入历史会话": ["Import session history","セッション履歴をインポート","세션 기록 가져오기"],
   "等待 Codex 返回模型列表": ["Waiting for Codex model list","Codexのモデル一覧を待機中","Codex 모델 목록 대기 중"],
   "首次连接 {value} 后可以设置默认选项": ["Default options can be set after connecting to {value} for the first time","{value}への初回接続後にデフォルトオプションを設定できます","{value}에 처음 연결한 후 기본 옵션을 설정할 수 있습니다"],
@@ -326,5 +328,6 @@
   "与上方通知开关独立，按待确认请求数显示": ["Independent of notifications above; shows pending confirmation count","上の通知設定とは独立し、確認待ち件数を表示します","위 알림 설정과 독립적으로 확인 대기 요청 수를 표시합니다"],
   "正在切换接入方式…": ["Switching connection mode…","接続方式を切り替え中…","연결 방식 전환 중…"],
   "正在检测接入状态…": ["Detecting connection status…","接続状態を検出中…","연결 상태 확인 중…"],
-  "请先安装 Codex CLI": ["Install Codex CLI first","先に Codex CLI をインストールしてください","먼저 Codex CLI를 설치하세요"]
+  "请先安装 Codex CLI": ["Install Codex CLI first","先に Codex CLI をインストールしてください","먼저 Codex CLI를 설치하세요"],
+  "请先安装 Kimi Code CLI": ["Install Kimi Code CLI first","先に Kimi Code CLI をインストールしてください","먼저 Kimi Code CLI를 설치하세요"]
 }

@@ -8,24 +8,49 @@ import { IconHarnessCodex, IconSearch, IconX } from "./Icons";
 
 const offeredKey = "helm.codex.import-offered";
 
-export function CodexWelcomeImport() {
+function readOffered(): boolean {
+  try { return Boolean(localStorage.getItem(offeredKey)); } catch { return true; }
+}
+
+function markOffered() {
+  try { localStorage.setItem(offeredKey, "1"); } catch { /* ignore unavailable storage */ }
+}
+
+export function CodexWelcomeImport({ onSettled }: { onSettled?: () => void } = {}) {
   const installed = useApp(state => state.harnessStatuses.codex?.installed);
   const [recent, setRecent] = useState<CodexThread[]>([]);
+  const settledRef = useRef(false);
+  const settle = () => {
+    if (settledRef.current) return;
+    settledRef.current = true;
+    onSettled?.();
+  };
   useEffect(() => {
-    if (!installed || localStorage.getItem(offeredKey)) return;
+    if (installed === undefined) return;
+    if (!installed || readOffered()) {
+      settle();
+      return;
+    }
     let active = true;
     void bridge.codexHistory({ recent: true }).then(page => {
       if (!active) return;
       const linked = new Set(codexIds());
       const candidates = page.data.filter(t => t.source !== "Helm" && !linked.has(t.id)).slice(0, 8);
       if (candidates.length) setRecent(candidates);
-      else localStorage.setItem(offeredKey, "1");
-    }).catch(() => { /* Retry on next launch. */ });
+      else {
+        markOffered();
+        settle();
+      }
+    }).catch(() => {
+      /* Retry on next launch, but unblock subsequent welcome imports. */
+      if (active) settle();
+    });
     return () => { active = false; };
   }, [installed]);
   return recent.length ? <CodexImport recent={recent} close={() => {
-    localStorage.setItem(offeredKey, "1");
+    markOffered();
     setRecent([]);
+    settle();
   }} /> : null;
 }
 

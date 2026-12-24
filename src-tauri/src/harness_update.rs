@@ -20,7 +20,14 @@ use crate::harness::{self, AcpLaunch};
 
 const BUILTIN_HARNESSES: [&str; 6] = ["claude", "codex", "antigravity", "pi", "opencode", "kimi"];
 
-const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(10);
+const POST_UPDATE_VERSION_TIMEOUT: Duration = Duration::from_secs(20);
+const POST_UPDATE_VERSION_TOTAL_BUDGET: Duration = Duration::from_secs(35);
+const POST_UPDATE_VERSION_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(300),
+    Duration::from_millis(700),
+    Duration::from_millis(1500),
+];
 const CHECK_CURL_TIMEOUT_SECS: u64 = 10;
 const CLAUDE_CHANGELOG_TIMEOUT_SECS: u64 = 12;
 const GITHUB_CHANGELOG_TIMEOUT_SECS: u64 = 12;
@@ -677,39 +684,197 @@ async fn check_plugin_harness(
     }
 }
 
-async fn read_claude_version(launch: &ClaudeLaunch) -> Option<String> {
-    let cwd = cli_working_dir("");
-    let args = ["--version".to_string()];
-    let mut cmd = launch.command(&args, &cwd).ok()?;
-    cmd.stdin(Stdio::null()).stderr(Stdio::null());
-    let output = tokio::time::timeout(CLI_VERSION_TIMEOUT, cmd.output())
-        .await
-        .ok()?
-        .ok()?;
+fn parse_cli_version_text(text: &str) -> Option<String> {
+    let cleaned = strip_ansi(text);
+    version_in_output(&cleaned)
+        .and_then(|ver| {
+            let trimmed = ver.trim_end_matches(['.', ',', ';', ':', ')', ']', '}']);
+            parse_version(trimmed).map(|_| trimmed.to_string())
+        })
+        .or_else(|| normalize_version_display(&cleaned))
+}
+
+fn extract_cli_version(output: &Output) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    version_in_output(&text).filter(|ver| parse_version(ver).is_some())
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(ver) = parse_cli_version_text(&stdout) {
+        return Some(ver);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    parse_cli_version_text(&stderr)
 }
 
-async fn read_acp_version(bin: &Path, env: &HashMap<String, String>) -> Option<String> {
+async fn read_claude_version_with_timeout(
+    launch: &ClaudeLaunch,
+    timeout: Duration,
+) -> Option<String> {
+    let cwd = cli_working_dir("");
+    let args = ["--version".to_string()];
+    let mut cmd = launch.command(&args, &cwd).ok()?;
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    extract_cli_version(&output)
+}
+
+async fn read_claude_version(launch: &ClaudeLaunch) -> Option<String> {
+    read_claude_version_with_timeout(launch, CLI_VERSION_TIMEOUT).await
+}
+
+async fn read_acp_version_with_timeout(
+    bin: &Path,
+    env: &HashMap<String, String>,
+    timeout: Duration,
+) -> Option<String> {
     let mut cmd = Command::new(bin);
     cmd.arg("--version")
         .env_clear()
         .envs(env.iter().filter(|(k, _)| k.as_str() != "CLAUDE_HELM_CLI"))
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(CLI_VERSION_TIMEOUT, cmd.output())
+    let output = tokio::time::timeout(timeout, cmd.output())
         .await
         .ok()?
         .ok()?;
-    if !output.status.success() {
-        return None;
+    extract_cli_version(&output)
+}
+
+pub(crate) async fn read_acp_version(bin: &Path, env: &HashMap<String, String>) -> Option<String> {
+    read_acp_version_with_timeout(bin, env, CLI_VERSION_TIMEOUT).await
+}
+
+fn should_retry_post_update_version(
+    previous_version: Option<&str>,
+    candidate: Option<&str>,
+    target_version: Option<&str>,
+) -> bool {
+    let Some(current) = candidate else {
+        return true;
+    };
+    let Some(prev) = previous_version else {
+        return false;
+    };
+    let normalized_target = target_version.and_then(normalize_version_display);
+    normalized_target
+        .as_deref()
+        .is_some_and(|target| is_newer_version(prev, target))
+        && !version_advanced(Some(prev), Some(current))
+}
+
+async fn read_post_update_version_with_retries<F, Fut>(
+    previous_version: Option<&str>,
+    target_version: Option<&str>,
+    per_attempt_timeout: Duration,
+    total_budget: Duration,
+    retry_delays: &[Duration],
+    mut read_once: F,
+) -> Option<String>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: std::future::Future<Output = Option<String>>,
+{
+    let deadline = Instant::now() + total_budget;
+    let first_timeout = per_attempt_timeout.min(total_budget).max(Duration::from_millis(1));
+    let mut last = read_once(first_timeout).await;
+    if !should_retry_post_update_version(previous_version, last.as_deref(), target_version) {
+        return last;
     }
-    let text = String::from_utf8_lossy(&output.stdout);
-    version_in_output(&text).filter(|ver| parse_version(ver).is_some())
+    for &delay in retry_delays {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if !delay.is_zero() {
+            let sleep_for = delay.min(remaining);
+            tokio::time::sleep(sleep_for).await;
+        }
+        let attempt_remaining = deadline.saturating_duration_since(Instant::now());
+        if attempt_remaining.is_zero() {
+            break;
+        }
+        let next = read_once(per_attempt_timeout.min(attempt_remaining)).await;
+        if next.is_some() {
+            last = next;
+        }
+        if !should_retry_post_update_version(previous_version, last.as_deref(), target_version) {
+            return last;
+        }
+    }
+    last
+}
+
+async fn read_post_update_acp_version(
+    state: Option<&AppState>,
+    id: &str,
+    fallback_bin: &Path,
+    fallback_env: &HashMap<String, String>,
+    previous_version: Option<&str>,
+    target_version: Option<&str>,
+    per_attempt_timeout: Duration,
+    total_budget: Duration,
+    retry_delays: &[Duration],
+) -> Option<String> {
+    read_post_update_version_with_retries(
+        previous_version,
+        target_version,
+        per_attempt_timeout,
+        total_budget,
+        retry_delays,
+        |timeout| async move {
+            if let Some(state) = state {
+                if let Ok(fresh) = acp_launch(state, id).await {
+                    let fresh_bin = resolve_acp_version_bin(id, &fresh);
+                    if let Some(ver) =
+                        read_acp_version_with_timeout(&fresh_bin, &fresh.env, timeout).await
+                    {
+                        return Some(ver);
+                    }
+                    if fresh_bin == fallback_bin {
+                        return None;
+                    }
+                }
+            }
+            read_acp_version_with_timeout(fallback_bin, fallback_env, timeout).await
+        },
+    )
+    .await
+}
+
+async fn read_post_update_claude_version(
+    state: &AppState,
+    bypass_guard: bool,
+    fallback_launch: &ClaudeLaunch,
+    previous_version: Option<&str>,
+    target_version: Option<&str>,
+) -> Option<String> {
+    read_post_update_version_with_retries(
+        previous_version,
+        target_version,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &POST_UPDATE_VERSION_RETRY_DELAYS,
+        |timeout| async move {
+            let fresh = if bypass_guard {
+                local_claude_launch(state).await.ok()
+            } else {
+                prepare_claude_launch(state).await.ok()
+            };
+            if let Some(ref fresh_launch) = fresh {
+                if let Some(ver) = read_claude_version_with_timeout(fresh_launch, timeout).await {
+                    return Some(ver);
+                }
+                if fresh_launch.bin == fallback_launch.bin {
+                    return None;
+                }
+            }
+            read_claude_version_with_timeout(fallback_launch, timeout).await
+        },
+    )
+    .await
 }
 
 fn read_claude_update_channel_from(settings_path: &Path) -> &'static str {
@@ -1146,7 +1311,14 @@ async fn update_claude_with_options(
     let timeout = (!no_timeout).then_some(UPDATE_TIMEOUT);
     let output = run_command_with_progress(cmd, timeout, app, "claude").await;
     emit_progress(app, "claude", "正在校验安装版本…");
-    let new_version = read_claude_version(&launch).await;
+    let new_version = read_post_update_claude_version(
+        state,
+        bypass_guard,
+        &launch,
+        previous_version.as_deref(),
+        resolved_target.as_deref(),
+    )
+    .await;
     let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
     let expected_advance = previous_version
         .as_deref()
@@ -1376,7 +1548,18 @@ async fn update_codex(
     };
 
     emit_progress(app, "codex", "正在校验安装版本…");
-    let new_version = read_acp_version(&launch.bin, &launch.env).await;
+    let new_version = read_post_update_acp_version(
+        Some(state),
+        "codex",
+        &launch.bin,
+        &launch.env,
+        previous_version.as_deref(),
+        target_version,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &POST_UPDATE_VERSION_RETRY_DELAYS,
+    )
+    .await;
     match final_outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
             if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
@@ -1428,6 +1611,7 @@ async fn update_antigravity(
     let cwd = cli_working_dir("");
     let lock_path = antigravity_updater_lock_path(&launch.env);
     run_antigravity_update_with_timing_and_progress(
+        Some(state),
         &launch.bin,
         &launch.env,
         &cwd,
@@ -1435,6 +1619,9 @@ async fn update_antigravity(
         target_version,
         (!no_timeout).then_some(UPDATE_TIMEOUT),
         ANTIGRAVITY_LOCK_POLL_INTERVAL,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &POST_UPDATE_VERSION_RETRY_DELAYS,
         app,
     )
     .await
@@ -1560,6 +1747,7 @@ async fn run_antigravity_update_with_timing(
     poll_interval: Duration,
 ) -> HarnessUpdateResult {
     run_antigravity_update_with_timing_and_progress(
+        None,
         bin,
         env,
         cwd,
@@ -1567,12 +1755,17 @@ async fn run_antigravity_update_with_timing(
         None,
         total_timeout,
         poll_interval,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &[Duration::from_millis(20), Duration::from_millis(40)],
         None,
     )
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_antigravity_update_with_timing_and_progress(
+    state: Option<&AppState>,
     bin: &Path,
     env: &HashMap<String, String>,
     cwd: &Path,
@@ -1580,6 +1773,9 @@ async fn run_antigravity_update_with_timing_and_progress(
     target_version: Option<&str>,
     total_timeout: Option<Duration>,
     poll_interval: Duration,
+    post_version_timeout: Duration,
+    post_version_budget: Duration,
+    post_version_retry_delays: &[Duration],
     app: Option<&AppHandle>,
 ) -> HarnessUpdateResult {
     let previous_version = read_acp_version(bin, env).await;
@@ -1590,7 +1786,18 @@ async fn run_antigravity_update_with_timing_and_progress(
         let remaining = deadline.map(|d| d.saturating_duration_since(Instant::now()));
         if let Some(left) = remaining {
             if left.is_zero() {
-                let new_version = read_acp_version(bin, env).await;
+                let new_version = read_post_update_acp_version(
+                    state,
+                    "antigravity",
+                    bin,
+                    env,
+                    previous_version.as_deref(),
+                    target_version,
+                    post_version_timeout,
+                    post_version_budget,
+                    post_version_retry_delays,
+                )
+                .await;
                 if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
                     return HarnessUpdateResult {
                         id: "antigravity".to_string(),
@@ -1638,7 +1845,24 @@ async fn run_antigravity_update_with_timing_and_progress(
             "antigravity",
         )
         .await;
-        let new_version = read_acp_version(bin, env).await;
+        let in_progress = matches!(&outcome, Ok(out) if output_indicates_update_in_progress(out));
+        let new_version = if in_progress {
+            read_acp_version(bin, env).await
+        } else {
+            emit_progress(app, "antigravity", "正在校验安装版本…");
+            read_post_update_acp_version(
+                state,
+                "antigravity",
+                bin,
+                env,
+                previous_version.as_deref(),
+                target_version,
+                post_version_timeout,
+                post_version_budget,
+                post_version_retry_delays,
+            )
+            .await
+        };
         let advanced = version_advanced(previous_version.as_deref(), new_version.as_deref());
 
         match outcome {
@@ -1688,7 +1912,23 @@ async fn run_antigravity_update_with_timing_and_progress(
                         }
                     }
                 }
-                let post_wait_version = read_acp_version(bin, env).await;
+                let post_wait_version = if deadline.is_some_and(|d| d <= Instant::now()) {
+                    read_acp_version(bin, env).await
+                } else {
+                    emit_progress(app, "antigravity", "正在校验安装版本…");
+                    read_post_update_acp_version(
+                        state,
+                        "antigravity",
+                        bin,
+                        env,
+                        previous_version.as_deref(),
+                        target_version,
+                        post_version_timeout,
+                        post_version_budget,
+                        post_version_retry_delays,
+                    )
+                    .await
+                };
                 if version_advanced(previous_version.as_deref(), post_wait_version.as_deref()) {
                     return HarnessUpdateResult {
                         id: "antigravity".to_string(),
@@ -1856,7 +2096,18 @@ async fn update_pi(
     )
     .await;
     emit_progress(app, "pi", "正在校验安装版本…");
-    let new_version = read_acp_version(&version_bin, &launch.env).await;
+    let new_version = read_post_update_acp_version(
+        Some(state),
+        "pi",
+        &version_bin,
+        &launch.env,
+        previous_version.as_deref(),
+        target_version,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &POST_UPDATE_VERSION_RETRY_DELAYS,
+    )
+    .await;
     match outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
             if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
@@ -1939,7 +2190,18 @@ async fn update_opencode(
     };
 
     emit_progress(app, "opencode", "正在校验安装版本…");
-    let new_version = read_acp_version(&launch.bin, &launch.env).await;
+    let new_version = read_post_update_acp_version(
+        Some(state),
+        "opencode",
+        &launch.bin,
+        &launch.env,
+        previous_version.as_deref(),
+        target_version,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &POST_UPDATE_VERSION_RETRY_DELAYS,
+    )
+    .await;
     match outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
             if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
@@ -1987,18 +2249,23 @@ async fn update_kimi(
     };
     let version_bin = resolve_acp_version_bin("kimi", &launch);
     let cwd = cli_working_dir("");
-    run_kimi_update(
+    run_kimi_update_with_timing(
+        Some(state),
         &launch.bin,
         &version_bin,
         &launch.env,
         &cwd,
         target_version,
         (!no_timeout).then_some(UPDATE_TIMEOUT),
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &POST_UPDATE_VERSION_RETRY_DELAYS,
         app,
     )
     .await
 }
 
+#[cfg(test)]
 async fn run_kimi_update(
     bin: &Path,
     version_bin: &Path,
@@ -2006,6 +2273,36 @@ async fn run_kimi_update(
     cwd: &Path,
     target_version: Option<&str>,
     timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
+    run_kimi_update_with_timing(
+        None,
+        bin,
+        version_bin,
+        env,
+        cwd,
+        target_version,
+        timeout,
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &[Duration::from_millis(20), Duration::from_millis(40)],
+        app,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_kimi_update_with_timing(
+    state: Option<&AppState>,
+    bin: &Path,
+    version_bin: &Path,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    target_version: Option<&str>,
+    timeout: Option<Duration>,
+    post_version_timeout: Duration,
+    post_version_budget: Duration,
+    post_version_retry_delays: &[Duration],
     app: Option<&AppHandle>,
 ) -> HarnessUpdateResult {
     let previous_version = read_acp_version(version_bin, env).await;
@@ -2030,7 +2327,18 @@ async fn run_kimi_update(
     .await;
 
     emit_progress(app, "kimi", "正在校验安装版本…");
-    let new_version = read_acp_version(version_bin, env).await;
+    let new_version = read_post_update_acp_version(
+        state,
+        "kimi",
+        version_bin,
+        env,
+        previous_version.as_deref(),
+        target_version,
+        post_version_timeout,
+        post_version_budget,
+        post_version_retry_delays,
+    )
+    .await;
     match outcome {
         Err(CommandRunError::TimedOut(elapsed)) => {
             if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
@@ -2144,8 +2452,15 @@ async fn update_plugin_with_launch(
     .await;
 
     emit_progress(app, id, "正在校验安装版本…");
-    let post_check = check_plugin_harness(id, name, launch).await;
-    let new_version = post_check.current_version;
+    let new_version = read_post_update_version_with_retries(
+        previous_version.as_deref(),
+        resolved_target.as_deref(),
+        POST_UPDATE_VERSION_TIMEOUT,
+        POST_UPDATE_VERSION_TOTAL_BUDGET,
+        &[Duration::from_millis(300), Duration::from_millis(700)],
+        |_| async { check_plugin_harness(id, name, launch).await.current_version },
+    )
+    .await;
 
     match outcome {
         Ok(response) => {
@@ -4442,6 +4757,164 @@ done
             .as_deref()
             .unwrap()
             .contains("Error: upgrade failed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_cli_version_strips_ansi_and_falls_back_to_stderr() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            let ansi_stdout = Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: b"\x1b[32m2.11.0\x1b[0m\n".to_vec(),
+                stderr: Vec::new(),
+            };
+            assert_eq!(extract_cli_version(&ansi_stdout).as_deref(), Some("2.11.0"));
+
+            let stderr_only = Output {
+                status: std::process::ExitStatus::from_raw(0),
+                stdout: Vec::new(),
+                stderr: b"codex-cli 0.180.0\n".to_vec(),
+            };
+            assert_eq!(extract_cli_version(&stderr_only).as_deref(), Some("0.180.0"));
+
+            let non_zero = Output {
+                status: std::process::ExitStatus::from_raw(1 << 8),
+                stdout: b"2.11.0\n".to_vec(),
+                stderr: Vec::new(),
+            };
+            assert_eq!(extract_cli_version(&non_zero), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn post_update_version_retries_transient_failures_and_slow_cold_start() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "helm-post-update-ver-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state_file = dir.join("probe-count.txt");
+        let bin = dir.join("fake-kimi-cold");
+
+        // Probe 1 (before update) -> 2.3.1
+        // Upgrade command -> marks upgraded
+        // Probe 2 (first post-update call) -> transient failure (simulating cold-start timeout / swap)
+        // Probe 3 (second post-update call) -> brief stale version 2.3.1
+        // Probe 4 (third post-update call) -> ANSI-colored 2.11.0
+        let script = format!(
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  count=0
+  if [ -f "{0}" ]; then
+    count=$(cat "{0}")
+  fi
+  count=$((count + 1))
+  printf '%s' "$count" > "{0}"
+  if [ "$count" -eq 1 ]; then
+    printf '2.3.1\n'
+    exit 0
+  elif [ "$count" -eq 2 ]; then
+    exit 1
+  elif [ "$count" -eq 3 ]; then
+    printf '2.3.1\n'
+    exit 0
+  else
+    printf '\033[32m2.11.0\033[0m\n'
+    exit 0
+  fi
+fi
+echo "Updated to 2.11.0"
+exit 0
+"#,
+            state_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+        let res = run_kimi_update_with_timing(
+            None,
+            &bin,
+            &bin,
+            &env,
+            &dir,
+            Some("2.11.0"),
+            Some(Duration::from_secs(5)),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            &[
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+            ],
+            None,
+        )
+        .await;
+        assert!(res.success, "expected post-update retry to succeed: {:?}", res);
+        assert_eq!(res.previous_version.as_deref(), Some("2.3.1"));
+        assert_eq!(res.new_version.as_deref(), Some("2.11.0"));
+
+        // Verify the same retry recovery works for Antigravity too.
+        let _ = std::fs::remove_file(&state_file);
+        let agy_res = run_antigravity_update_with_timing_and_progress(
+            None,
+            &bin,
+            &env,
+            &dir,
+            None,
+            Some("2.11.0"),
+            Some(Duration::from_secs(5)),
+            Duration::from_millis(20),
+            Duration::from_secs(5),
+            Duration::from_secs(10),
+            &[
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+                Duration::from_millis(20),
+            ],
+            None,
+        )
+        .await;
+        assert!(agy_res.success, "expected agy post-update retry to succeed: {:?}", agy_res);
+        assert_eq!(agy_res.previous_version.as_deref(), Some("2.3.1"));
+        assert_eq!(agy_res.new_version.as_deref(), Some("2.11.0"));
+
+        // Slow first probe that exceeds per-attempt timeout recovers on the next probe.
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let attempts_ref = Arc::clone(&attempts);
+        let recovered = read_post_update_version_with_retries(
+            Some("0.179.0"),
+            Some("0.180.0"),
+            Duration::from_millis(50),
+            Duration::from_secs(2),
+            &[Duration::from_millis(10)],
+            move |timeout| {
+                let n = attempts_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    if n == 0 {
+                        let _ = tokio::time::timeout(
+                            timeout,
+                            tokio::time::sleep(Duration::from_secs(5)),
+                        )
+                        .await;
+                        None
+                    } else {
+                        Some("0.180.0".to_string())
+                    }
+                }
+            },
+        )
+        .await;
+        assert_eq!(recovered.as_deref(), Some("0.180.0"));
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

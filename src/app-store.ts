@@ -6,6 +6,7 @@ import { bindNativeSession, forgetSession, observeWorker, routerPath, updateJob,
 import { acpRouterConfigKeys } from "./router/effort";
 import { failure, groupOf, readTasks, snapshot, startTask, TASK_STORAGE, trackTask, type TaskInfo } from "./tasks";
 import { codexIds, codexOptions, linkCodex, mergeCodex, unlinkCodex } from "./codex";
+import { kimiIds, linkKimi, mergeKimi, unlinkKimi } from "./kimi";
 import { create } from "zustand";
 import { bridge } from "./bridge";
 import type {
@@ -1070,6 +1071,26 @@ async function refreshCodexSessions(ids?: string[]) {
 }
 
 async function refreshAcpHistory(harness: HarnessId) {
+  if (harness === "kimi") {
+    const linked = new Set(kimiIds());
+    if (linked.size === 0) {
+      useApp.setState((state) => ({
+        sessions: state.sessions.filter((s) => s.harness !== "kimi"),
+        sessionsLoaded: state.sessionsLoaded.kimi
+          ? state.sessionsLoaded
+          : { ...state.sessionsLoaded, kimi: true },
+      }));
+      return;
+    }
+    const sessions = await bridge.acpListSessions("kimi");
+    useApp.setState((state) => ({
+      sessions: mergeKimi(state.sessions, sessions),
+      sessionsLoaded: state.sessionsLoaded.kimi
+        ? state.sessionsLoaded
+        : { ...state.sessionsLoaded, kimi: true },
+    }));
+    return;
+  }
   const sessions = await bridge.acpListSessions(harness);
   if (isPluginId(harness) && !hasCapability(harness, "session.list")) return;
   const converted: SessionSummary[] = sessions.map((session) => {
@@ -1373,6 +1394,11 @@ function flushEvents() {
       if (tab.harness === "codex" && event.kind === "acp_ready") {
         try { linkCodex([event.sessionId]); } catch {
           queueMicrotask(() => useApp.getState().showToast(msg("无法保存 Codex 会话关联"), "error"));
+        }
+      }
+      if (tab.harness === "kimi" && event.kind === "acp_ready") {
+        if (!linkKimi([event.sessionId])) {
+          queueMicrotask(() => useApp.getState().showToast(msg("无法保存 Kimi Code 会话关联"), "error"));
         }
       }
       if (event.kind === "acp_ready" && chat.sessionId && (tab.harness === "codex" || hasCapability(tab.harness, "chat.subagents"))) {
@@ -2669,6 +2695,8 @@ export const useApp = create<AppState>((set, get) => {
       try {
         if (harness === "codex") {
           unlinkCodex(sessionId);
+        } else if (harness === "kimi") {
+          unlinkKimi(sessionId);
         } else if (isExternalAcp(harness)) {
           hideAcpSession(harness, sessionId);
         } else if (isAcp(harness)) {
@@ -7970,6 +7998,9 @@ export const useApp = create<AppState>((set, get) => {
         if (tab.harness === "codex") {
           linkCodex([id]);
           set(state => ({ sessions: mergeCodex(state.sessions, [{ id, title, source: "Helm", cwd: tab.cwd, modifiedAtMs: Date.now() }]) }));
+        } else if (tab.harness === "kimi") {
+          linkKimi([id]);
+          set(state => ({ sessions: mergeKimi(state.sessions, [{ sessionId: id, cwd: tab.cwd, title, updatedAt: new Date().toISOString() }]) }));
         }
         get().renameSession(id, title);
         await get().openSession({ harness: tab.harness, id, cwd: tab.cwd, path: "",

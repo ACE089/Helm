@@ -1058,11 +1058,10 @@ pub async fn harness_status(state: State<'_, AppState>, harness: String) -> Resu
     };
     let version_bin = spec.runtime.cli.and_then(|cli|
         harness::find_in_path(cli, launch.env.get("PATH").map(String::as_str).unwrap_or("")));
-    let result = tokio::time::timeout(Duration::from_secs(5), tokio::process::Command::new(version_bin.as_ref().unwrap_or(&launch.bin))
-        .arg("--version").env_clear().envs(&launch.env).stdin(Stdio::null()).stderr(Stdio::null())
-        .kill_on_drop(true).output()).await;
-    let version = result.ok().and_then(Result::ok).filter(|o| o.status.success())
-        .and_then(|o| version_in_output(&String::from_utf8_lossy(&o.stdout)));
+    let version = crate::harness_update::read_acp_version(
+        version_bin.as_deref().unwrap_or(&launch.bin),
+        &launch.env,
+    ).await;
     Ok(HarnessStatus {
         id: spec.id.into(), label: spec.name.into(), installed: true,
         bin_path: Some(launch.bin.to_string_lossy().into_owned()), version,

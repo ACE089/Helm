@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { codexIds, linkCodex, unlinkCodex } from "./codex";
+import { kimiIds, linkKimi, unlinkKimi } from "./kimi";
 import { DEFAULT_SETTINGS, loadRecentProjects, loadSettings, saveRecentProjects, saveSettings } from "./settings";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -19,6 +20,10 @@ it("keeps settings, recent projects, and Codex links working with available stor
   expect(codexIds()).toEqual(["one", "two"]);
   unlinkCodex("one");
   expect(codexIds()).toEqual(["two"]);
+  expect(linkKimi(["k1", "k1", "k2"])).toBe(true);
+  expect(kimiIds()).toEqual(["k1", "k2"]);
+  unlinkKimi("k1");
+  expect(kimiIds()).toEqual(["k2"]);
 });
 
 it.each(["full", "unavailable"])("does not interrupt actions when storage is %s", (failure) => {
@@ -31,7 +36,10 @@ it.each(["full", "unavailable"])("does not interrupt actions when storage is %s"
   expect(() => saveRecentProjects(["/path/to/project"])).not.toThrow();
   expect(() => linkCodex(["one"])).not.toThrow();
   expect(() => unlinkCodex("one")).not.toThrow();
+  expect(linkKimi(["one"])).toBe(false);
+  expect(() => unlinkKimi("one")).not.toThrow();
   expect(loadSettings()).toEqual(DEFAULT_SETTINGS);
   expect(loadRecentProjects()).toEqual([]);
   expect(codexIds()).toEqual([]);
+  expect(kimiIds()).toEqual([]);
 });

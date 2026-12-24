@@ -56,6 +56,7 @@ import { ShortcutEditor } from "./ShortcutEditor";
 import { useRouter } from "../router/ledger";
 import { MemorySettings } from "../router/MemorySettings";
 import { CodexImport } from "./CodexImport";
+import { KimiImport } from "./KimiImport";
 import { codexMode, confirmCodexFullAccess } from "../codex";
 import {
   destination, languages, services, translationModels,
@@ -743,7 +744,7 @@ export function SettingsPage() {
       id: "kimi",
       label: "Kimi Code",
       subtitle: msg("使用本机 kimi acp 和已有登录配置"),
-      keywords: "kimi code 模型 思考强度 登录 权限 计划 ACP",
+      keywords: "kimi code 模型 思考强度 登录 权限 计划 历史会话 导入 ACP",
       icon: () => <HarnessIcon id="kimi" size={15} />,
     },
     {
@@ -810,6 +811,7 @@ export function SettingsPage() {
   const mascotCover = useRef<MascotCover | null>(null);
   useEffect(() => {
     contentRef.current?.scrollTo({ top: 0 });
+    setImportOpen(false);
   }, [section]);
   useEffect(() => setSection(initialSection), [initialSection]);
   useEffect(() => {
@@ -1795,14 +1797,26 @@ export function SettingsPage() {
                     }
                   />
                 </SettingCard>
-                {agent === "codex" && (
+                {(agent === "codex" || agent === "kimi") && (
                   <SettingCard>
-                    <SettingRow title={msg("历史会话")} description={msg("从本机 Codex CLI 和桌面端选择对话。归档仅在 Helm 生效。")}
+                    <SettingRow
+                      title={msg("历史会话")}
+                      description={
+                        agent === "kimi"
+                          ? msg("从本机 Kimi Code CLI 和桌面端选择对话。归档仅在 Helm 生效。")
+                          : msg("从本机 Codex CLI 和桌面端选择对话。归档仅在 Helm 生效。")
+                      }
                       control={
                         <button
                           type="button"
                           disabled={!status?.installed}
-                          title={!status?.installed ? msg("请先安装 Codex CLI") : undefined}
+                          title={
+                            !status?.installed
+                              ? agent === "kimi"
+                                ? msg("请先安装 Kimi Code CLI")
+                                : msg("请先安装 Codex CLI")
+                              : undefined
+                          }
                           onClick={() => setImportOpen(true)}
                           className={`rounded-lg border border-line px-3 py-1.5 text-[12px] hover:bg-hover ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-50`}
                         >
@@ -1810,7 +1824,11 @@ export function SettingsPage() {
                         </button>
                       }
                     />
-                    {importOpen && <CodexImport close={() => setImportOpen(false)} />}
+                    {importOpen && (
+                      agent === "kimi"
+                        ? <KimiImport close={() => setImportOpen(false)} />
+                        : <CodexImport close={() => setImportOpen(false)} />
+                    )}
                   </SettingCard>
                 )}
                 <h3 className="text-ink">{msg("新会话默认值")}</h3>
