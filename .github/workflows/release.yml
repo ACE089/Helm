@@ -230,7 +230,7 @@ jobs:
     outputs:
       acquired: ${{ steps.acquired.outputs.value }}
     env:
-      RELEASE_DIR: ${{ runner.temp }}/release-assets
+      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
     steps:
       - id: acquired
         run: echo "value=true" >> "$GITHUB_OUTPUT"
@@ -291,7 +291,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: macos
-          path: ${{ runner.temp }}/release-assets
+          path: ${{ github.workspace }}/src-tauri/target/release-assets
           if-no-files-found: error
           retention-days: 3
 
@@ -302,7 +302,7 @@ jobs:
     outputs:
       acquired: ${{ steps.acquired.outputs.value }}
     env:
-      RELEASE_DIR: ${{ runner.temp }}/release-assets
+      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
     steps:
       - id: acquired
         run: echo "value=true" >> "$GITHUB_OUTPUT"
@@ -321,7 +321,7 @@ jobs:
     if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && needs.frontend.result == 'success' && needs.package.result != 'success' && needs.build-fallback.result != 'success' && needs.build-fallback.outputs.acquired != 'true' && !(needs.rust-test.result != 'success' && needs.rust-test.outputs.acquired == 'true') && !(needs.build-arm64.result != 'success' && needs.build-arm64.outputs.acquired == 'true') && !(needs.build-x86_64.result != 'success' && needs.build-x86_64.outputs.acquired == 'true') && !(needs.package.result != 'success' && needs.package.outputs.acquired == 'true') && (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto') }}
     runs-on: macos-15-intel
     env:
-      RELEASE_DIR: ${{ runner.temp }}/release-assets
+      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
     steps:
       - uses: actions/checkout@v4
         with:

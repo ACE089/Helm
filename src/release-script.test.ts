@@ -312,6 +312,12 @@ describe("release scripts and CI workflows", () => {
       expect(JSON.stringify(jobs[nonSigningJob])).not.toContain("TAURI_SIGNING_PRIVATE_KEY");
     }
 
+    for (const [jobName, job] of Object.entries(jobs)) {
+      expect(JSON.stringify(job.env ?? {}), `job ${jobName} env must not use runner context`).not.toContain(
+        "runner.",
+      );
+    }
+
     const pkg = jobs.package;
     expect(pkg.needs).toEqual(["preflight", "frontend", "rust-test", "build-arm64", "build-x86_64"]);
     const pkgSteps = pkg.steps as Array<Record<string, unknown>>;
