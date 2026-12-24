@@ -1,9 +1,110 @@
 import type { ExternalSubagentUpdate } from "../bridge/types";
 import type { SubagentRecord, SubagentStatus } from "./subagents";
-import type { Block, ChatState, Item } from "./types";
+import type { Block, ChatState, Item, UserImage } from "./types";
 
 type Tool = Extract<Block, { kind: "tool" }>;
 type Records = Record<string, SubagentRecord>;
+
+const DIGEST_CACHE_LIMIT = 256;
+const digestCache = new Map<string, string | null>();
+const digestPending = new Map<string, Promise<string | null>>();
+
+function decodeBase64(data: string): Uint8Array<ArrayBuffer> | null {
+  try {
+    const clean = data.replace(/\s+/g, "");
+    const binary = atob(clean);
+    const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+  } catch {
+    return null;
+  }
+}
+
+function setCachedDigest(data: string, digest: string | null) {
+  if (digestCache.size >= DIGEST_CACHE_LIMIT && !digestCache.has(data)) {
+    const oldest = digestCache.keys().next().value;
+    if (oldest !== undefined) digestCache.delete(oldest);
+  }
+  digestCache.set(data, digest);
+}
+
+export async function computeImageDigest(data: string): Promise<string | null> {
+  if (digestCache.has(data)) return digestCache.get(data) ?? null;
+  const inflight = digestPending.get(data);
+  if (inflight) return inflight;
+  const promise = (async () => {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+      setCachedDigest(data, null);
+      return null;
+    }
+    const bytes = decodeBase64(data);
+    if (!bytes || bytes.length === 0) {
+      setCachedDigest(data, null);
+      return null;
+    }
+    try {
+      const hash = new Uint8Array(await subtle.digest("SHA-256", bytes));
+      let hex = "";
+      for (let i = 0; i < hash.length; i += 1) {
+        hex += hash[i].toString(16).padStart(2, "0");
+      }
+      setCachedDigest(data, hex);
+      return hex;
+    } catch {
+      setCachedDigest(data, null);
+      return null;
+    } finally {
+      digestPending.delete(data);
+    }
+  })();
+  digestPending.set(data, promise);
+  return promise;
+}
+
+export function collectParentUserImages(items: readonly Item[] | undefined): UserImage[] {
+  if (!items?.length) return [];
+  const result: UserImage[] = [];
+  for (const item of items) {
+    if (item.kind === "user" && item.images.length > 0) {
+      result.push(...item.images);
+    }
+  }
+  return result;
+}
+
+export function matchCachedSubagentImages(
+  digests: readonly string[] | undefined,
+  userImages: readonly UserImage[],
+): { images: UserImage[]; unhashed: UserImage[] } {
+  if (!digests?.length || !userImages.length) {
+    return { images: [], unhashed: [] };
+  }
+  const byDigest = new Map<string, UserImage>();
+  const unhashed: UserImage[] = [];
+  for (const image of userImages) {
+    if (!digestCache.has(image.data)) {
+      unhashed.push(image);
+      continue;
+    }
+    const digest = digestCache.get(image.data);
+    if (digest && !byDigest.has(digest)) {
+      byDigest.set(digest, image);
+    }
+  }
+  const images: UserImage[] = [];
+  for (const digest of digests) {
+    const matched = byDigest.get(digest);
+    if (matched) images.push(matched);
+  }
+  return { images, unhashed };
+}
+
+export async function prewarmSubagentImageDigests(userImages: readonly UserImage[]): Promise<void> {
+  if (!userImages.length) return;
+  await Promise.all(userImages.map((image) => computeImageDigest(image.data)));
+}
 
 // Only classify the executable at the start of a shell invocation. A mention of
 // agy in a prompt, script body, grep command or a plugin title isn't a launch.
@@ -64,6 +165,12 @@ export function receiveExternal(state: ChatState, event: ExternalSubagentUpdate,
   const priorTurn = event.conversationId && !event.model && !prev?.model
     ? Object.values(state.subagents ?? {}).reverse().find(sub => sub.source === "runner" && sub.sessionId === event.conversationId)
     : undefined;
+  const imageDigests = Array.isArray(event.imageDigests)
+    ? event.imageDigests.filter((d): d is string => typeof d === "string" && d.length > 0)
+    : undefined;
+  const imageCount = typeof event.imageCount === "number" && Number.isInteger(event.imageCount) && event.imageCount > 0
+    ? event.imageCount
+    : imageDigests?.length || undefined;
   const record: SubagentRecord = {
     ...prev, id, source: "runner", harness: event.harness, name: event.name || prev?.name || "Antigravity",
     model: event.model ?? prev?.model ?? priorTurn?.model,
@@ -72,6 +179,8 @@ export function receiveExternal(state: ChatState, event: ExternalSubagentUpdate,
     createdAtMs: prev?.source === "runner" ? prev.createdAtMs : timestampMs,
     updatedAtMs: timestampMs, status, inspectable: true, events: prev?.events ?? [],
     prompt: event.taskMessage ?? prev?.prompt,
+    imageCount: imageCount ?? prev?.imageCount,
+    imageDigests: imageDigests?.length ? imageDigests : prev?.imageDigests,
     summary: event.summary ?? prev?.summary,
   };
   if (event.toolName || event.text || event.activity === "tool") {

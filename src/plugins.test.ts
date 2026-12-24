@@ -84,7 +84,7 @@ describe("external plugin lifecycle", () => {
   });
 
   it("only offers compaction when advertised or supported by the driver", () => {
-    for (const id of ["claude", "codex", "pi", "opencode"] as const) expect(supportsCompact(id)).toBe(true);
+    for (const id of ["claude", "codex", "pi", "opencode", "kimi"] as const) expect(supportsCompact(id)).toBe(true);
     expect(supportsCompact("antigravity")).toBe(false);
     expect(supportsCompact("antigravity", [{ name: "/compact" }])).toBe(true);
     registerPlugins([plugin()]);
@@ -93,7 +93,9 @@ describe("external plugin lifecycle", () => {
     expect(supportsCompact("plugin.echo")).toBe(true);
   });
 
-  it("only allows /usage on Antigravity when advertised in ACP commands", () => {
+  it("allows /usage on Antigravity and Kimi Code when advertised in ACP commands", () => {
+    expect(supportsUsage("kimi")).toBe(false);
+    expect(supportsUsage("kimi", [{ name: "usage" }])).toBe(true);
     expect(supportsUsage("antigravity")).toBe(false);
     expect(supportsUsage("antigravity", [{ name: "compact" }])).toBe(false);
     expect(supportsUsage("antigravity", [{ name: "usage" }])).toBe(true);

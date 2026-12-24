@@ -70,7 +70,7 @@ export function supportsCompact(id: HarnessId, commands: readonly { name: string
 }
 
 export function supportsUsage(id: HarnessId, commands: readonly { name: string }[] = []) {
-  return id === "antigravity" &&
+  return (id === "antigravity" || id === "kimi") &&
     commands.some(c => c.name.replace(/^\//, "").toLowerCase() === "usage");
 }
 
@@ -84,8 +84,8 @@ export function isHarnessId(value: unknown): value is HarnessId {
   return isPluginId(value) || BUILTINS.some(h => h.id === value);
 }
 
-export function isExternalAcp(id: string): id is "pi" | "opencode" | PluginId {
-  return id === "pi" || id === "opencode" || isPluginId(id);
+export function isExternalAcp(id: string): id is "pi" | "opencode" | "kimi" | PluginId {
+  return id === "pi" || id === "opencode" || id === "kimi" || isPluginId(id);
 }
 
 export function removesLocally(id: HarnessId) {
@@ -116,6 +116,8 @@ export function harnessInstallHint(message: string): string {
       return msg("未找到 agy，请先安装 Antigravity CLI 并完成登录");
     case "请安装 Pi CLI 和 pi-acp 适配器，并在 pi 中完成登录":
       return msg("请安装 Pi CLI 和 pi-acp 适配器，并在 pi 中完成登录");
+    case "请安装 Kimi Code CLI 并运行 kimi login":
+      return msg("请安装 Kimi Code CLI 并运行 kimi login");
     case "请安装 OpenCode CLI 并运行 opencode auth login":
       return msg("请安装 OpenCode CLI 并运行 opencode auth login");
     default:
@@ -124,6 +126,7 @@ export function harnessInstallHint(message: string): string {
 }
 
 export const EFFORT_LABELS: Record<string, string> = {
+  get off() { return msg("关"); },
   get none() { return msg("关"); },
   get low() { return msg("低"); },
   get medium() { return msg("中"); },

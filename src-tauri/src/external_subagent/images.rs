@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use base64::prelude::*;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 
 use crate::protocol::ImageInput;
 
@@ -19,6 +20,16 @@ const PREFIX: &str = "helm-agy-images-";
 struct Image {
     ext: &'static str,
     bytes: Vec<u8>,
+    digest: String,
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(64);
+    for byte in Sha256::digest(bytes) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
 }
 
 struct Batch {
@@ -61,7 +72,8 @@ impl Cache {
                     return None;
                 }
                 size += bytes.len();
-                Some(Arc::new(Image { ext, bytes }))
+                let digest = sha256_hex(&bytes);
+                Some(Arc::new(Image { ext, bytes, digest }))
             })
             .collect::<Vec<_>>();
         self.size += size;
@@ -123,6 +135,10 @@ pub(super) struct Files {
 }
 
 impl Selection {
+    pub(super) fn digests(&self) -> Vec<String> {
+        self.0.iter().map(|image| image.digest.clone()).collect()
+    }
+
     pub(super) fn write(self) -> io::Result<Files> {
         let directory = std::env::temp_dir().canonicalize()?.join(format!(
             "{PREFIX}{}-{}",
@@ -217,7 +233,11 @@ mod tests {
         assert!(list[0]["imageIds"][0].is_null());
         let id = list[0]["imageIds"][1].as_str().unwrap().to_owned();
         let ids = std::slice::from_ref(&id);
-        assert!(cache.select(ids).is_some());
+        let selection = cache.select(ids).unwrap();
+        assert_eq!(
+            selection.digests(),
+            vec![sha256_hex(&BASE64_STANDARD.decode(&image.data).unwrap())]
+        );
         assert!(cache.select(&[id.clone(), id.clone()]).is_none());
         other.remember(std::slice::from_ref(&image));
         assert!(other.select(ids).is_none());

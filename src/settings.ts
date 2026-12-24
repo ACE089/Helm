@@ -341,7 +341,7 @@ export function loadSettings(): Settings {
 }
 
 export function saveSettings(settings: Settings): void {
-  localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings)); } catch { return; }
 }
 
 export function loadRecentProjects(): string[] {
@@ -354,7 +354,7 @@ export function loadRecentProjects(): string[] {
 }
 
 export function saveRecentProjects(projects: string[]): void {
-  localStorage.setItem(RECENT_KEY, JSON.stringify(projects.slice(0, 8)));
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(projects.slice(0, 8))); } catch { return; }
 }
 
 export function applyTheme(theme: ThemeMode): void {

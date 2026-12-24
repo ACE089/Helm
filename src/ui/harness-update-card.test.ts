@@ -35,6 +35,7 @@ function makeCheck(
     antigravity: "Google Antigravity",
     pi: "Pi",
     opencode: "OpenCode",
+    kimi: "Kimi Code",
   };
   return {
     id,
@@ -54,6 +55,7 @@ describe("visibleHarnessUpdates", () => {
   it("uses canonical harness ordering regardless of input object key order", () => {
     const updates: Partial<Record<BuiltinHarnessId, HarnessUpdateCheck>> = {
       opencode: makeCheck("opencode"),
+      kimi: makeCheck("kimi"),
       antigravity: makeCheck("antigravity"),
       pi: makeCheck("pi"),
       claude: makeCheck("claude"),

@@ -691,6 +691,7 @@ function QueuedPromptsDock({
 }
 
 function AcpOptionPill({
+  kimi = false,
   option,
   value,
   onChange,
@@ -702,6 +703,7 @@ function AcpOptionPill({
   option: AcpConfigOption;
   value: string;
   onChange: (value: string) => void;
+  kimi?: boolean;
   includeTurbo?: boolean;
   disabled?: boolean;
   busy?: boolean;
@@ -720,13 +722,16 @@ function AcpOptionPill({
       isModeOption && Object.hasOwn(ACP_PERMISSION_MODES, item.value)
         ? ACP_PERMISSION_MODES[item.value]
         : undefined;
-    const description = acpOptionValueDescription(option, item.value);
+    const autoApprove = kimi && isModeOption && (item.value === "auto" || item.value === "yolo");
+    const description = autoApprove
+      ? msg("可能自动批准敏感操作，具体行为取决于 Kimi Code 版本")
+      : acpOptionValueDescription(option, item.value);
     return {
       value: item.value,
       label: acpOptionValueLabel(option, item.value),
       ...(description ? { description } : {}),
       ...(itemMode ? { icon: <PermissionModeIcon mode={itemMode} size={16} /> } : {}),
-      ...(itemMode === "bypass" ? { warn: true } : {}),
+      ...(autoApprove || itemMode === "bypass" ? { warn: true } : {}),
     };
   });
   const mode = isModeOption && Object.hasOwn(ACP_PERMISSION_MODES, value)
@@ -747,7 +752,7 @@ function AcpOptionPill({
       label={label}
       value={value}
       options={options}
-      warn={mode === "bypass"}
+      warn={mode === "bypass" || (kimi && (value === "auto" || value === "yolo"))}
       disabled={disabled || busy}
       title={title}
       triggerClassName={
@@ -3675,12 +3680,14 @@ export function Composer({
             {acpTab ? (modeOption ? (() => {
               const modeVal = tab.live
                 ? (tab.acpSkipPermissions ? ACP_TURBO_MODE : modeOption.currentValue)
-                : (tab.acpConfig[modeOption.id] ?? modeOption.currentValue);
+                : (tab.acpConfig[modeOption.id] ?? (tab.harness === "kimi" && !tab.chat.sessionId
+                  ? "default" : modeOption.currentValue));
               const inLiveTurbo = tab.live && modeVal === ACP_TURBO_MODE;
               const liveBusy = tab.live && (running || blocked);
               const lockTrigger = switchingMode || ((inLiveTurbo || tab.harness === "codex") && liveBusy);
               return (
                 <AcpOptionPill
+                  kimi={tab.harness === "kimi"}
                   option={modeOption}
                   value={modeVal}
                   includeTurbo={tab.harness === "antigravity" && !liveBusy}

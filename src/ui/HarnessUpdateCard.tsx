@@ -31,6 +31,7 @@ export const HARNESS_UPDATE_ORDER: readonly BuiltinHarnessId[] = [
   "antigravity",
   "pi",
   "opencode",
+  "kimi",
 ];
 
 const POPOVER_GAP = 10;

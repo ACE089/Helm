@@ -740,6 +740,13 @@ export function SettingsPage() {
       icon: () => <HarnessIcon id="pi" size={15} />,
     },
     {
+      id: "kimi",
+      label: "Kimi Code",
+      subtitle: msg("使用本机 kimi acp 和已有登录配置"),
+      keywords: "kimi code 模型 思考强度 登录 权限 计划 ACP",
+      icon: () => <HarnessIcon id="kimi" size={15} />,
+    },
+    {
       id: "opencode",
       label: "OpenCode",
       subtitle: msg("使用本机 opencode acp 和已有登录配置"),
@@ -774,7 +781,7 @@ export function SettingsPage() {
   const [section, setSection] = useState<SettingsSection>(initialSection);
   const [importOpen, setImportOpen] = useState(false);
   const agent = section === "codex" || isExternalAcp(section) ? section : "antigravity";
-  const login = { pi: "pi", opencode: "opencode auth login", codex: "codex login", antigravity: "agy" }[agent];
+  const login = { pi: "pi", opencode: "opencode auth login", kimi: "kimi login", codex: "codex login", antigravity: "agy" }[agent];
   const status = useApp((state) => state.harnessStatuses[agent]);
   const catalog = useApp((state) => state.harnessCatalog[agent]);
   const antigravityCatalog = useApp((state) => state.harnessCatalog.antigravity);
@@ -1712,7 +1719,7 @@ export function SettingsPage() {
                 <SettingCard>
                   <SettingRow
                     title={msg("安装状态")}
-                    description={status?.installed === false ? agent === "pi" ? msg("需要 Pi CLI 和 pi-acp 适配器") : agent === "opencode" ? msg("请先安装 OpenCode CLI") : agent === "codex" ? msg("未找到 codex，请先安装 Codex CLI") : msg("未找到 agy，请先安装 Antigravity CLI 并完成登录") : undefined}
+                    description={status?.installed === false ? agent === "pi" ? msg("需要 Pi CLI 和 pi-acp 适配器") : agent === "kimi" ? msg("请安装 Kimi Code CLI 并运行 kimi login") : agent === "opencode" ? msg("请先安装 OpenCode CLI") : agent === "codex" ? msg("未找到 codex，请先安装 Codex CLI") : msg("未找到 agy，请先安装 Antigravity CLI 并完成登录") : undefined}
                     control={
                       <div className="flex items-center gap-3 text-[12px] text-muted">
                         <span>{status ? status.installed ? msg("已安装") : msg("未安装") : msg("检测中")}</span>
@@ -1879,7 +1886,7 @@ export function SettingsPage() {
                   {(isExternalAcp(agent) ? [
                     msg("模型和思考强度以当前 ACP 会话返回的选项为准，暂不提供账户额度。"),
                     msg("侧边分叉和已移除的会话可能仍保存在 CLI 中。"),
-                    agent === "pi" ? msg("Pi 原生工具可能直接执行。请只在可信项目中使用，授权提示取决于 Pi 扩展。") : msg("请在 OpenCode 中配置工具权限。"),
+                    agent === "pi" ? msg("Pi 原生工具可能直接执行。请只在可信项目中使用，授权提示取决于 Pi 扩展。") : agent === "kimi" ? msg("Auto 和 YOLO 可能自动批准敏感操作。需要逐次确认时，请选择询问模式。") : msg("请在 OpenCode 中配置工具权限。"),
                   ] : agent === "codex" ? [
                     msg("侧边聊天是临时分叉，关闭后不保留"),
                     msg("需要你批准的工具请求会显示在侧边聊天中"),

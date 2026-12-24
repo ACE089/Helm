@@ -2460,7 +2460,7 @@ export function Sidebar() {
                 ? deleteConfirm.localOnly
                   ? msg("原会话会保留在对应的 CLI 中。")
                   : msg("确定永久删除「{title}」吗？将同时删除本地会话记录文件，此操作无法恢复。", { title: deleteConfirm.title })
-                : msg("确定清空 {count} 个已归档会话吗？Codex、Pi 和 OpenCode 只会从 Helm 移除，Claude 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.count })}
+                : msg("确定清空 {count} 个已归档会话吗？Codex、Pi、OpenCode 和 Kimi Code 只会从 Helm 移除，Claude 和 Antigravity 的本地记录将永久删除。", { count: deleteConfirm.count })}
             </p>
             <div className="mt-1 flex items-center justify-end gap-2">
               <button

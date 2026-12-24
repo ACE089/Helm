@@ -1,6 +1,6 @@
-import { canLaunchClaude, dispatchWorker, prepareWorker, useApp } from "../app-store";
+import { canRunWorker, dispatchWorker, prepareWorker, useApp } from "../app-store";
 import type { RouterCall } from "../bridge";
-import { HARNESSES, hasCapability, type HarnessId } from "../harness";
+import { HARNESSES, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { catalog, explicitlyNames, findTab, openReference, resolveWorkerSelection, sameTarget, searchSessions, taskDetails, workerModelsFor, workspaces } from "./catalog";
 import { memoryTools, runMemoryTool } from "./memory";
@@ -101,7 +101,7 @@ export async function runTool(id:string, call:RouterCall) {
   const spaces=workspaces(state);
   const workspace=spaces.find(w=>w.workspaceId===args.workspaceId);
   if (args.workspaceId && !workspace) throw new Error("工作区已失效，请重新查找");
-  const agents=HARNESSES.filter(h=>hasCapability(h.id, "router")).filter(h=>h.id==="claude"?canLaunchClaude(state):state.harnessStatuses[h.id]?.installed);
+  const agents=HARNESSES.filter(h=>canRunWorker(state, h.id));
   if ((memoryTools as readonly string[]).includes(tool) || tool==="search_router_history") {
     const result=await runMemoryTool(tool,args,row);
     if (useRouter.getState().busy!==id) throw new Error("查询已取消");

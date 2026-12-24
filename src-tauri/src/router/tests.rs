@@ -85,6 +85,7 @@ fn launch(script_name: &str, arg: &str) -> AcpLaunch {
         args: vec![arg.into()],
         env: [
             ("PATH".into(), std::env::var("PATH").unwrap()),
+            ("TMPDIR".into(), std::env::temp_dir().to_string_lossy().into_owned()),
             ("HELM_ROUTER_STDIO_TEST".into(), "1".into()),
         ]
         .into_iter()
@@ -472,6 +473,7 @@ async fn exercise_router_mcp(guarded: bool) {
     };
     let mut env = HashMap::from([
         ("PATH".into(), std::env::var("PATH").unwrap()),
+        ("TMPDIR".into(), std::env::temp_dir().to_string_lossy().into_owned()),
         ("HELM_ROUTER_STDIO_TEST".into(), "1".into()),
     ]);
     let environment = if guarded {

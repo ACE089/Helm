@@ -622,9 +622,10 @@ async fn connection(
         ready["batches"] = state.images.lock().unwrap().list();
     }
     // Keep the guard alive until finished, EOF, cancellation or revocation.
-    let _files = if let Some(ids) = hello.image_ids {
+    let (mut pending_images, _files) = if let Some(ids) = hello.image_ids {
         let selection = state.images.lock().unwrap().select(&ids);
         let Some(selection) = selection else { return };
+        let digests = selection.digests();
         let Ok(Ok(files)) = tokio::task::spawn_blocking(move || selection.write()).await else {
             return;
         };
@@ -632,9 +633,9 @@ async fn connection(
             return;
         }
         ready["imagePaths"] = json!(files.paths);
-        Some(files)
+        (Some(digests), Some(files))
     } else {
-        None
+        (None, None)
     };
     let ready = format!("{ready}\n");
     if !matches!(
@@ -674,6 +675,9 @@ async fn connection(
                 update["status"] = json!("started");
                 if let Some(message) = task_message.filter(|text| valid_text(text, 6144, true)) {
                     update["taskMessage"] = json!(message);
+                }
+                if let Some(digests) = pending_images.take() {
+                    attach_images(&mut update, &digests);
                 }
                 // Delegated children are Helm-managed work, not resume
                 // targets, so keep them off the Antigravity session list.
@@ -725,6 +729,9 @@ async fn connection(
                     .map_or(true, |summary| valid_text(summary, 2048, true)) =>
             {
                 update["status"] = json!(status.wire());
+                if let Some(digests) = pending_images.take() {
+                    attach_images(&mut update, &digests);
+                }
                 if let Some(summary) = summary {
                     update["summary"] = json!(summary);
                 }
@@ -737,7 +744,17 @@ async fn connection(
     }
     let mut update = run;
     update["status"] = json!("interrupted");
+    if let Some(digests) = pending_images.take() {
+        attach_images(&mut update, &digests);
+    }
     emit(state, &parent_id, conversation_id.as_deref(), update);
+}
+
+fn attach_images(update: &mut Value, digests: &[String]) {
+    if !digests.is_empty() {
+        update["imageCount"] = json!(digests.len());
+        update["imageDigests"] = json!(digests);
+    }
 }
 
 fn emit(state: &ListenerState, parent_id: &str, conversation_id: Option<&str>, mut update: Value) {

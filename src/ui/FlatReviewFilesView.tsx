@@ -43,6 +43,7 @@ import {
   IconX,
 } from "./Icons";
 import { DiffContextBlock, useDiffContextExpansion, type GapExpansionState } from "./DiffContextBlock";
+import { DiffCommentProvider } from "./DiffComments";
 import { UnifiedDiffRows } from "./DiffRows";
 import { FileTypeBadge } from "./FileTypeBadge";
 import {
@@ -303,6 +304,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
 
 const FlatFileDiffBody = memo(function FlatFileDiffBody({
   cwd,
+  tabId,
   entry,
   scrollRootRef,
   onJumpToLine,
@@ -312,6 +314,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
 }: {
   cwd: string;
   entry: FlatReviewEntry;
+  tabId?: string;
   scrollRootRef: RefObject<HTMLDivElement | null>;
   onJumpToLine: (line?: number) => void;
   sessionKey?: string;
@@ -530,6 +533,9 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
   }
 
   return (
+    <DiffCommentProvider key={`${cwd}:${entry.repo.relPath}:${activeFile.path}:${activeFile.staged}:${entry.loadDiffKey ?? ""}`}
+      cwd={cwd} tabId={tabId} repoRelPath={entry.repo.relPath} filePath={activeFile.path} oldPath={diff.oldPath ?? activeFile.oldPath}
+      snapshot={readOnlySnapshot} staged={activeFile.staged}>
     <div className="border-t border-line bg-code-block">
       {stageSwitcher}
       {error && (
@@ -584,6 +590,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
       )}
       {endMarker}
     </div>
+    </DiffCommentProvider>
   );
 });
 
@@ -1105,6 +1112,7 @@ export function FlatReviewFilesView({
 
                   {isOpen && (
                     <FlatFileDiffBody
+                      tabId={tabId}
                       cwd={cwd}
                       entry={entry}
                       scrollRootRef={scrollRootRef}

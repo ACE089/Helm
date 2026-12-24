@@ -4,6 +4,8 @@ import type { SplitDiffCell, SplitDiffRow } from "../git/split-diff";
 import { applyWordHighlightsToHtml, type TextRange } from "../git/word-diff";
 import { msg } from "../locale";
 import { DiffBlameCell } from "./DiffBlame";
+import { DiffCommentButton } from "./DiffComments";
+import type { DiffCommentLine } from "../review/comments";
 
 function SplitCell({
   cell,
@@ -30,6 +32,8 @@ function SplitCell({
   onJumpToLine?: (line: number) => void;
   className?: string;
 }) {
+  const commentLine: DiffCommentLine | null = cell.lineNum === null ? null
+    : { side: navSide === "left" ? "old" : "new", line: cell.lineNum, text: cell.text };
   const isDel = cell.kind === "del";
   const isAdd = cell.kind === "add";
   const isEmpty = cell.kind === "empty";
@@ -70,12 +74,13 @@ function SplitCell({
     <div
       data-diff-old-line={navSide === "left" ? cell.lineNum ?? undefined : undefined}
       data-diff-new-line={navSide === "right" ? cell.lineNum ?? undefined : undefined}
-      className={`flex items-stretch ${
+      className={`group/diff-line flex items-stretch ${
         wrap ? "min-w-0" : "min-h-[1.6em] min-w-full"
       } ${rowTint} ${className}`}
     >
       <div className={`shrink-0 ${wrap ? "" : `sticky left-0 z-10 ${gutterBgClass}`}`}>
         <div className={`flex h-full items-start ${wrap ? "" : rowTint}`}>
+          <DiffCommentButton line={commentLine} />
           <DiffBlameCell side={navSide === "left" ? "old" : "new"} line={cell.lineNum} />
           <span aria-hidden="true" className={`w-[2.5px] shrink-0 self-stretch ${barClass}`} />
           <button
@@ -308,6 +313,10 @@ export function UnifiedDiffRows({
     >
       <div className={wrap ? "min-w-0" : "w-max min-w-full"}>
         {lines.map((line, lineIdx) => {
+          const commentSide = line.type === "del" || line.newLine === null ? "old" : "new";
+          const commentNumber = commentSide === "old" ? line.oldLine : line.newLine;
+          const commentLine: DiffCommentLine | null = commentNumber === null ? null
+            : { side: commentSide, line: commentNumber, text: line.text };
           const isAdd = line.type === "add";
           const isDel = line.type === "del";
           const rowTint = isAdd ? "diff-row-add" : isDel ? "diff-row-del" : "";
@@ -347,10 +356,11 @@ export function UnifiedDiffRows({
               key={`${navHunkIdx ?? "ctx"}-${line.oldLine ?? "x"}-${line.newLine ?? "x"}-${lineIdx}`}
               data-diff-old-line={line.oldLine ?? undefined}
               data-diff-new-line={line.newLine ?? undefined}
-              className={`flex min-h-[1.6em] min-w-full items-stretch ${rowTint}`}
+              className={`group/diff-line flex min-h-[1.6em] min-w-full items-stretch ${rowTint}`}
             >
               <div className={`shrink-0 ${wrap ? "" : `sticky left-0 ${stickyZ} ${gutterBgClass}`}`}>
                 <div className={`flex h-full items-start ${wrap ? "" : rowTint}`}>
+                  <DiffCommentButton line={commentLine} />
                   <DiffBlameCell side={isDel ? "old" : "new"} line={isDel ? line.oldLine : line.newLine} />
                   <span
                     aria-hidden="true"

@@ -39,6 +39,8 @@ export interface SubagentRecord {
   createdAtMs?: number;
   updatedAtMs?: number;
   prompt?: string;
+  imageCount?: number;
+  imageDigests?: string[];
   summary?: string;
   inspectable: boolean;
   events: SubagentTimelineEvent[];

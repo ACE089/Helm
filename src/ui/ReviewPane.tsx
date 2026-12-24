@@ -3949,6 +3949,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           >
             {expanded && (
               <InlineGitDiffPreview
+                tabId={tab.id}
                 cwd={tab.cwd}
                 repo={repo}
                 file={item.file}

@@ -73,7 +73,7 @@ import type {
 
 const TURN_DELAY_MS = 70;
 
-const MOCK_HARNESS_ORDER: readonly BuiltinHarnessId[] = ["claude", "codex", "antigravity", "pi", "opencode"];
+const MOCK_HARNESS_ORDER: readonly BuiltinHarnessId[] = ["claude", "codex", "antigravity", "pi", "opencode", "kimi"];
 
 const MOCK_HARNESS_UPDATE_META: Record<
   BuiltinHarnessId,
@@ -104,6 +104,12 @@ const MOCK_HARNESS_UPDATE_META: Record<
     name: "Pi",
     latest: "1.0.0",
     releaseUrl: "https://github.com/badlogic/pi-mono/releases",
+    notes: "### 更新说明\n- 当前已是最新版本，无额外变更",
+  },
+  kimi: {
+    name: "Kimi Code",
+    latest: "2.3.1",
+    releaseUrl: "https://github.com/MoonshotAI/kimi-code/releases",
     notes: "### 更新说明\n- 当前已是最新版本，无额外变更",
   },
   opencode: {
@@ -1506,6 +1512,7 @@ export function createMockBridge(scenario: string): Bridge {
     antigravity: "1.5.21",
     pi: "1.0.0",
     opencode: "1.0.0",
+    kimi: "2.3.1",
   };
   const activeScenario = (): string => {
     if (typeof window !== "undefined" && typeof window.location?.search === "string") {
@@ -1673,6 +1680,15 @@ export function createMockBridge(scenario: string): Bridge {
   }
   const acpRuns = new Map<string, MockAcpState>();
   let acpPermissionSeq = 0;
+  const kimiOptions = (): AcpConfigOption[] => [
+    { id: "model", name: "Model", category: "model", type: "select", currentValue: "flash", options: [
+      { value: "flash", name: "Kimi K3.2 Flash" }, { value: "default", name: "Kimi Default" },
+    ] },
+    { id: "thinking", name: "Thinking", category: "thought_level", type: "select", currentValue: "high",
+      options: ["off", "low", "high", "max"].map(value => ({ value, name: value })) },
+    { id: "mode", name: "Mode", category: "mode", type: "select", currentValue: "default",
+      options: ["default", "plan", "auto", "yolo"].map(value => ({ value, name: value.toUpperCase() })) },
+  ];
   const acpOptions = (): AcpConfigOption[] => [
     { id: "model", name: "模型", category: "model", type: "select", currentValue: "gemini-neon", options: [
       { value: "gemini-neon", name: "Gemini 4 Neon" }, { value: "gemini-carbon", name: "Gemini 4 Carbon" }, { value: "claude-sonnet", name: "Claude Sonnet 5.5" },
@@ -1736,7 +1752,11 @@ export function createMockBridge(scenario: string): Bridge {
         ? { ...openGuard, gateOpen: false, gateCode: "exit_policy_failed", reason: "出口 IP 校验未通过", canLaunch: false, leaseRemainingSec: 0 }
         : openGuard;
 
-  const mockCommands = (harness: string) => [
+  const mockCommands = (harness: string) => harness === "kimi" ? [
+    { name: "compact", description: "压缩上下文" },
+    { name: "usage", description: "查看用量" },
+    { name: "status", description: "查看会话状态" },
+  ] : [
     { name: "goal", description: "设置目标" },
     { name: "compact", description: "压缩上下文" },
     { name: "plan", description: "规划任务" },
@@ -2781,8 +2801,8 @@ export function createMockBridge(scenario: string): Bridge {
       if (action === "list") return [];
       throw new Error("请在 Helm 桌面端管理本机 CLI 插件");
     },
-    harnessStatus: async (harness) => harness === "pi" || harness === "opencode"
-      ? { id: harness, label: harness === "pi" ? "Pi" : "OpenCode", installed: true, binPath: "/mock/" + harness, version: mockVersions[harness] }
+    harnessStatus: async (harness) => harness === "pi" || harness === "opencode" || harness === "kimi"
+      ? { id: harness, label: MOCK_HARNESS_UPDATE_META[harness].name, installed: true, binPath: "/mock/" + harness, version: mockVersions[harness] }
       : harness === "codex"
         ? { id: harness, label: "Codex", installed: true, binPath: "/mock/codex", version: mockVersions.codex }
         : { id: harness, label: "Antigravity", installed: true, binPath: "/mock/agy", version: mockVersions.antigravity },
@@ -2799,7 +2819,7 @@ export function createMockBridge(scenario: string): Bridge {
       { id: "claude-sonnet", name: "Claude Sonnet 5.5", thoughtLevels: ["low", "medium", "high"] },
     ],
     acpStart: async (args) => {
-      const config = (args.harness === "codex" ? codexOptions(codexModels) : acpOptions()).map((option) => {
+      const config = (args.harness === "codex" ? codexOptions(codexModels) : args.harness === "kimi" ? kimiOptions() : acpOptions()).map((option) => {
         const choice = args.initialConfig.find((item) => item.configId === option.id && option.options.some((candidate) => candidate.value === item.value));
         return choice ? { ...option, currentValue: choice.value } : option;
       });
@@ -2825,7 +2845,7 @@ export function createMockBridge(scenario: string): Bridge {
         } else if (!acpSessions.some((session) => session.sessionId === sessionId)) {
           acpSessions.push({ sessionId, cwd: args.cwd, title: "新会话", updatedAt: new Date().toISOString() });
         }
-        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "codex" ? "Codex" : args.harness === "antigravity" ? "Antigravity" : args.harness, agentVersion: args.harness === "codex" ? mockVersions.codex : args.harness === "antigravity" ? mockVersions.antigravity : "1.0.0", configOptions: state.config, supportsImages: true });
+        emit(args.tabId, { kind: "acp_ready", sessionId, loaded: Boolean(args.resumeSessionId && !args.resumeWithoutReplay), agentName: args.harness === "kimi" ? "Kimi Code CLI" : args.harness === "codex" ? "Codex" : args.harness === "antigravity" ? "Antigravity" : args.harness, agentVersion: args.harness === "kimi" ? mockVersions.kimi : args.harness === "codex" ? mockVersions.codex : args.harness === "antigravity" ? mockVersions.antigravity : "1.0.0", configOptions: state.config, supportsImages: true });
         acpUpdate(args.tabId, { sessionUpdate: "available_commands_update", availableCommands: mockCommands(args.harness) });
         acpUpdate(args.tabId, { sessionUpdate: "usage_update", used: 0, size: 1048576 });
       })();
@@ -2985,7 +3005,7 @@ export function createMockBridge(scenario: string): Bridge {
       stopMockSession(tabId);
       return true;
     },
-    acpListSessions: async (harness) => acpSessions.filter(s => (s.sessionId.startsWith("pi-") ? "pi" : s.sessionId.startsWith("opencode-") ? "opencode" : "antigravity") === harness).map((session) => ({ ...session })),
+    acpListSessions: async (harness) => acpSessions.filter(s => (s.sessionId.startsWith("kimi-") ? "kimi" : s.sessionId.startsWith("pi-") ? "pi" : s.sessionId.startsWith("opencode-") ? "opencode" : "antigravity") === harness).map((session) => ({ ...session })),
     codexRevert: async (tabId, sessionId, turnId) => {
       const history = acpHistories.get(sessionId) ?? [];
       const index = history.findIndex(item => item.turnId === turnId);

@@ -1,13 +1,18 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  collectParentUserImages, matchCachedSubagentImages, prewarmSubagentImageDigests,
+} from "../chat/external-subagents";
 import {
   computeSubagentDurationMs, formatSubagentDuration, formatSubagentModelEffort,
   subagentStatusLabel, type SubagentRecord,
 } from "../chat/subagents";
+import type { Item, UserImage } from "../chat/types";
 import { harnessLabel, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { sanitizeTruncatedMarkdown, summaryHeadline } from "../tasks";
-import { HarnessIcon, IconAlertCircle, IconCheck, IconChevronDown, IconChevronRight } from "./Icons";
+import { HarnessIcon, IconAlertCircle, IconCheck, IconChevronDown, IconChevronRight, IconImage } from "./Icons";
 import { Markdown } from "./Markdown";
+import { UserImageLightbox } from "./MediaPreview";
 import { useNow } from "./use-now";
 
 type Step = NonNullable<SubagentRecord["steps"]>[number];
@@ -71,13 +76,51 @@ export function ExternalSubagentRow({ record, inspect }: { record: SubagentRecor
   );
 }
 
-function TaskMessage({ text, parent }: { text: string; parent?: HarnessId }) {
+function TaskMessage({
+  text,
+  imageCount,
+  imageDigests,
+  parentImages,
+  parent,
+}: {
+  text?: string;
+  imageCount?: number;
+  imageDigests?: string[];
+  parentImages?: readonly UserImage[];
+  parent?: HarnessId;
+}) {
   const body = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
   const [long, setLong] = useState(false);
+  const [resolvedVersion, setResolvedVersion] = useState(0);
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+
+  const expectedCount = imageCount ?? imageDigests?.length ?? 0;
+  const { images, unhashed } = useMemo(
+    () => matchCachedSubagentImages(imageDigests, parentImages ?? []),
+    [imageDigests, parentImages, resolvedVersion],
+  );
+  const needsResolve = Boolean(
+    imageDigests?.length && images.length < imageDigests.length && unhashed.length > 0,
+  );
+
+  useEffect(() => {
+    if (!needsResolve) return;
+    let cancelled = false;
+    void prewarmSubagentImageDigests(unhashed).then(() => {
+      if (!cancelled) setResolvedVersion((v) => v + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsResolve, unhashed]);
+
   useLayoutEffect(() => {
     const node = body.current;
-    if (!node || open) return;
+    if (!node || open || !text) {
+      if (!text) setLong(false);
+      return;
+    }
     const measure = () => setLong(node.scrollHeight > node.clientHeight + 1);
     measure();
     const observer = new ResizeObserver(measure);
@@ -85,24 +128,64 @@ function TaskMessage({ text, parent }: { text: string; parent?: HarnessId }) {
     return () => observer.disconnect();
   }, [open, text]);
 
+  const missingCount = needsResolve ? 0 : Math.max(0, expectedCount - images.length);
+  const missingLabel =
+    images.length > 0
+      ? missingCount === 1
+        ? msg("另有 1 张图片")
+        : msg("另有 {count} 张图片", { count: missingCount })
+      : missingCount === 1
+        ? msg("已附带 1 张图片")
+        : msg("已附带 {count} 张图片", { count: missingCount });
+
   return (
     <div className="mb-5 flex flex-col items-end gap-1.5">
       <div className="flex items-center gap-1.5 text-ui-sm text-muted">
         {parent && <HarnessIcon id={parent} size={14} />}
         {msg("{agent} 委派", { agent: parent ? harnessLabel(parent) : msg("主智能体") })}
       </div>
-      <div className="max-w-[92%] rounded-2xl rounded-tr-md bg-user-bubble px-3.5 py-2.5 text-ui text-user-bubble-ink">
-        <div ref={body} className={`select-text whitespace-pre-wrap leading-[1.65] [overflow-wrap:anywhere] ${open ? "" : "line-clamp-3"}`}>
-          {text}
+      {(images.length > 0 || missingCount > 0) && (
+        <div className="flex max-w-[92%] flex-wrap items-center justify-end gap-2">
+          {images.map((image, idx) => (
+            <img
+              key={`${idx}-${image.id}`}
+              src={`data:${image.mediaType};base64,${image.data}`}
+              alt={msg("图片 {index}", { index: idx + 1 })}
+              title={msg("双击查看大图")}
+              onDoubleClick={() => setPreviewIndex(idx)}
+              className="max-h-36 max-w-[200px] cursor-zoom-in rounded-[12px] border border-line object-cover transition-opacity hover:opacity-95"
+            />
+          ))}
+          {missingCount > 0 && (
+            <span className="inline-flex items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-ui-xs text-muted">
+              <IconImage size={13} className="shrink-0" />
+              <span>{missingLabel}</span>
+            </span>
+          )}
         </div>
-        {long && (
-          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
-            className="mt-1 flex items-center gap-1 rounded text-ui-xs text-muted hover:text-ink">
-            {open ? msg("收起") : msg("展开全文")}
-            <IconChevronDown size={12} className={`transition-transform ${open ? "rotate-180" : ""}`} />
-          </button>
-        )}
-      </div>
+      )}
+      {text && (
+        <div className="max-w-[92%] rounded-2xl rounded-tr-md bg-user-bubble px-3.5 py-2.5 text-ui text-user-bubble-ink">
+          <div ref={body} className={`select-text whitespace-pre-wrap leading-[1.65] [overflow-wrap:anywhere] ${open ? "" : "line-clamp-3"}`}>
+            {text}
+          </div>
+          {long && (
+            <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}
+              className="mt-1 flex items-center gap-1 rounded text-ui-xs text-muted hover:text-ink">
+              {open ? msg("收起") : msg("展开全文")}
+              <IconChevronDown size={12} className={`transition-transform ${open ? "rotate-180" : ""}`} />
+            </button>
+          )}
+        </div>
+      )}
+      {previewIndex !== null && images.length > 0 && (
+        <UserImageLightbox
+          images={images}
+          index={previewIndex}
+          onChangeIndex={setPreviewIndex}
+          onClose={() => setPreviewIndex(null)}
+        />
+      )}
     </div>
   );
 }
@@ -166,8 +249,8 @@ function Activity({ record }: { record: SubagentRecord }) {
   );
 }
 
-export function ExternalSubagentDetail({ record, records, parent }: {
-  record: SubagentRecord; records?: Record<string, SubagentRecord>; parent?: HarnessId;
+export function ExternalSubagentDetail({ record, records, parent, parentItems }: {
+  record: SubagentRecord; records?: Record<string, SubagentRecord>; parent?: HarnessId; parentItems?: readonly Item[];
 }) {
   const turns = useMemo(() => {
     if (!records || record.source !== "runner" || !record.sessionId) return [record];
@@ -175,6 +258,7 @@ export function ExternalSubagentDetail({ record, records, parent }: {
       .filter(turn => turn.source === "runner" && turn.sessionId === record.sessionId && turn.harness === record.harness)
       .sort((a, b) => (a.createdAtMs ?? 0) - (b.createdAtMs ?? 0));
   }, [record, records]);
+  const parentImages = useMemo(() => collectParentUserImages(parentItems), [parentItems]);
   const selected = useRef<HTMLElement>(null);
   const index = turns.findIndex(turn => turn.id === record.id);
   useLayoutEffect(() => {
@@ -197,18 +281,35 @@ export function ExternalSubagentDetail({ record, records, parent }: {
               <span className="h-px flex-1 bg-line" />
             </div>
           )}
-          <ExternalTurn record={turn} parent={parent} />
+          <ExternalTurn record={turn} parent={parent} parentImages={parentImages} />
         </section>
       ))}
     </div>
   );
 }
 
-function ExternalTurn({ record, parent }: { record: SubagentRecord; parent?: HarnessId }) {
+function ExternalTurn({
+  record,
+  parent,
+  parentImages,
+}: {
+  record: SubagentRecord;
+  parent?: HarnessId;
+  parentImages?: readonly UserImage[];
+}) {
   const model = formatSubagentModelEffort(record.model, record.effort) || "Antigravity";
+  const hasImages = Boolean(record.imageCount || record.imageDigests?.length);
   return (
     <div className="min-w-0 [&_.prose-chat]:text-ui [&_.prose-chat]:leading-[1.7] [&_.prose-chat>:first-child]:mt-0">
-      {record.prompt && <TaskMessage text={record.prompt} parent={parent} />}
+      {(record.prompt || hasImages) && (
+        <TaskMessage
+          text={record.prompt}
+          imageCount={record.imageCount}
+          imageDigests={record.imageDigests}
+          parentImages={parentImages}
+          parent={parent}
+        />
+      )}
       <div className="flex items-center gap-2">
         <HarnessIcon id={record.harness ?? "antigravity"} size={17} className="shrink-0" />
         <span title={model} className="min-w-0 flex-1 truncate text-ui-sm font-medium text-ink">{model}</span>

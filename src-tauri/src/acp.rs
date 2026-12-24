@@ -140,13 +140,14 @@ pub(crate) struct Shared {
     router: Option<Arc<RouterSession>>,
     subagent: Option<crate::external_subagent::Bridge>,
     is_antigravity: AtomicBool,
+    close_before_exit: AtomicBool,
     has_usage_command: AtomicBool,
     usage_probe: Mutex<Option<String>>,
     agy_prompts: tokio::sync::Mutex<AntigravityPrompts>,
     forms_enabled: bool,
     forms: Mutex<HashMap<String, elicitation::Pending>>,
     agy_steering: AtomicBool,
-    pi_steering: AtomicBool,
+    extension_steering: AtomicBool,
     suppress_replay: AtomicBool,
     tps: Mutex<crate::tps::AcpTpsTracker>,
     codex: Option<codex::State>,
@@ -237,6 +238,21 @@ impl Shared {
             response.await
         };
         result.map_err(|_| RpcError::io("ACP 进程已退出"))?
+    }
+
+    // Kimi 2.3 can acknowledge a turn before persisting its messages. Give
+    // session/close a bounded chance to flush history before sending SIGTERM.
+    fn close_session(self: &Arc<Self>) -> Option<oneshot::Receiver<()>> {
+        if !self.close_before_exit.load(Ordering::SeqCst) { return None; }
+        let id = self.session_id.lock().unwrap().clone()?;
+        let shared = self.clone();
+        let (tx, rx) = oneshot::channel();
+        tauri::async_runtime::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(1),
+                shared.request("session/close", json!({"sessionId":id}))).await;
+            let _ = tx.send(());
+        });
+        Some(rx)
     }
 
     fn terminate_process(&self) {
@@ -365,11 +381,12 @@ impl AcpManager {
             router,
             subagent: subagent.and_then(Result::ok),
             is_antigravity: AtomicBool::new(false),
+            close_before_exit: AtomicBool::new(false),
             has_usage_command: AtomicBool::new(false),
             usage_probe: Mutex::new(None),
             agy_prompts: Default::default(),
             agy_steering: AtomicBool::new(false),
-            pi_steering: AtomicBool::new(false),
+            extension_steering: AtomicBool::new(false),
             suppress_replay: AtomicBool::new(false),
             tps: Mutex::new(crate::tps::AcpTpsTracker::default()),
             codex: codex.then(|| codex::State::new(args.cwd.clone())),
@@ -383,7 +400,7 @@ impl AcpManager {
         tabs.insert(args.tab_id.clone(), shared.clone());
         let stderr_shared = shared.clone();
         tokio::spawn(read_capped_lines(BufReader::new(stderr), move |line| {
-            if !codex && !external { stderr_shared.emit(SessionEvent::Stderr { line }); }
+            if !codex && !external && stderr_shared.harness_id != "kimi" { stderr_shared.emit(SessionEvent::Stderr { line }); }
         }));
         tokio::spawn(read_stdout(child, stdout, shared.clone()));
         tokio::spawn(startup(shared, args));
@@ -521,7 +538,7 @@ impl AcpManager {
         if shared.codex.is_some() {
             return codex::steer(&shared, session_id, text, images).await;
         }
-        if !shared.agy_steering.load(Ordering::SeqCst) && !shared.pi_steering.load(Ordering::SeqCst) {
+        if !shared.agy_steering.load(Ordering::SeqCst) && !shared.extension_steering.load(Ordering::SeqCst) {
             return Err(SessionError::Refused("当前运行环境或版本不支持插入消息".into()));
         }
         Self::agy_prompt(shared, session_id, text, images, None, true).await
@@ -558,8 +575,8 @@ impl AcpManager {
             prompt.push(json!({"type":"text","text":text}));
         }
         prompt.extend(images.iter().map(|image| json!({"type":"image","mimeType":image.media_type,"data":image.data})));
-        if steer && shared.pi_steering.load(Ordering::SeqCst) {
-            // Pi acknowledges an injection separately. Only the original
+        if steer && shared.extension_steering.load(Ordering::SeqCst) {
+            // The steering extension acknowledges an injection separately. Only the original
             // session/prompt owns the eventual turn completion.
             drop(requests);
             let response = shared.request("_session/steering", json!({
@@ -567,7 +584,7 @@ impl AcpManager {
                 "_meta":{"steering":{"idleBehavior":"promptRequired"}}
             })).await.map_err(|error| SessionError::Refused(error.message))?;
             return if response["outcome"] == "injected" { Ok(()) }
-                else { Err(SessionError::Refused("Pi 未接受插入消息".into())) };
+                else { Err(SessionError::Refused("当前运行环境未接受插入消息".into())) };
         }
         let response = match shared.begin_request("session/prompt", json!({"sessionId":session_id,"prompt":prompt})).await {
             Ok(response) => response,
@@ -829,7 +846,14 @@ impl AcpManager {
             if let Some(pid) = shared.pid {
                 if was_alive || process_exists(pid) {
                     self.stopping.lock().unwrap().insert(tab_id.to_string(), (pid, shared.exited.clone()));
-                    if !shared.exited.load(Ordering::SeqCst) { shared.terminate_process(); }
+                    if let Some(closed) = shared.close_session() {
+                        tauri::async_runtime::spawn(async move {
+                            let _ = closed.await;
+                            if !shared.exited.load(Ordering::SeqCst) { shared.terminate_process(); }
+                        });
+                    } else if !shared.exited.load(Ordering::SeqCst) {
+                        shared.terminate_process();
+                    }
                 }
             }
         }
@@ -858,6 +882,7 @@ impl AcpManager {
         self.commit_jobs.cancel_all();
         let tabs: Vec<_> = self.tabs.lock().unwrap().drain().map(|(_, v)| v).collect();
         let mut pids = Vec::new();
+        let mut closing = Vec::new();
         for tab in tabs {
             if let Some(router) = &tab.router { router.close(); }
             if let Some(bridge) = &tab.subagent { bridge.close(); }
@@ -869,9 +894,17 @@ impl AcpManager {
                 if tab.external {
                     tab.terminate_process();
                 } else if let Some(pid) = tab.pid {
+                    if let Some(closed) = tab.close_session() { closing.push(closed); }
                     pids.push(pid);
                 }
             }
+        }
+        // The desktop exit callback is synchronous. Close all sessions in parallel.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while closing.iter_mut().any(|rx| matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
         }
         pids.extend(self.stopping.lock().unwrap().drain().filter_map(|(_, (pid, exited))|
             (!exited.load(Ordering::SeqCst)).then_some(pid)));
@@ -1033,7 +1066,9 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     // pi-acp 0.0.36 supports load but not resume. Suppress the replay of
     // the inherited conversation in a side thread or on reconnect.
     let pi = !shared.external && init.pointer("/agentInfo/name").and_then(Value::as_str) == Some("pi-acp");
-    let load_only = (pi || shared.external) && !plugin_session_capability(&init, "resume");
+    let kimi = !shared.external && (shared.harness_id == "kimi" || init["agentInfo"]["name"] == "Kimi Code CLI");
+    shared.close_before_exit.store(kimi && plugin_session_capability(&init, "close"), Ordering::SeqCst);
+    let load_only = (pi || kimi || shared.external) && !plugin_session_capability(&init, "resume");
     let can_load = init["agentCapabilities"]["loadSession"].as_bool() == Some(true);
     if shared.external && args.resume_session_id.is_some()
         && !can_load && !plugin_session_capability(&init, "resume")
@@ -1084,6 +1119,9 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
                 option.is_some_and(|option| option["currentValue"] == choice.value),
             )
         };
+        if kimi && matches!(choice.config_id.as_str(), "model" | "mode" | "thinking") && !available && !current {
+            return Err(RpcError::io("Kimi Code 不支持所选设置，请检查模型、思考强度和权限模式"));
+        }
         if shared.tab_id.starts_with("btw:") && choice.config_id == "model" && !available && !current {
             return Err(RpcError::io("此侧边会话不支持所选模型"));
         }
@@ -1092,7 +1130,7 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
         }
         if available && !current {
             if let Err(error) = apply_config(shared, &session_id, &config_id, &choice.value).await {
-                if shared.router.is_some() || shared.tab_id.starts_with("btw:") { return Err(error); }
+                if kimi || shared.router.is_some() || shared.tab_id.starts_with("btw:") { return Err(error); }
                 shared.emit_error("config", error);
             }
         }
@@ -1100,9 +1138,10 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     if !shared.alive.load(Ordering::SeqCst) {
         return Err(RpcError::io("ACP 进程已退出"));
     }
-    let is_antigravity = !shared.external && !pi && init["agentInfo"]["name"] != "OpenCode";
+    let is_antigravity = !shared.external && (shared.harness_id == "antigravity"
+        || (shared.harness_id.is_empty() && init["agentInfo"]["name"] == "Antigravity ACP Server"));
     shared.is_antigravity.store(is_antigravity, Ordering::SeqCst);
-    shared.pi_steering.store(pi && init["_meta"]["steering"]["supported"] == true, Ordering::SeqCst);
+    shared.extension_steering.store((pi || kimi) && init["_meta"]["steering"]["supported"] == true, Ordering::SeqCst);
     shared.agy_steering.store(
         is_antigravity && init.pointer("/agentInfo/version").and_then(Value::as_str)
             .is_some_and(|version| agy_version_at_least(version, (1, 5, 0))),

@@ -349,7 +349,7 @@ it("forks through a completed Codex turn and reverts only after server success",
   await app().stopProcess(main);
 });
 
-it.each(["pi", "opencode", "antigravity"] as const)("keeps %s model and effort local to one side thread", async harness => {
+it.each(["pi", "opencode", "kimi", "antigravity"] as const)("keeps %s model and effort local to one side thread", async harness => {
   const app = useApp.getState;
   useApp.setState({ activeTabId: null });
   app().setHarness(harness);
@@ -363,26 +363,49 @@ it.each(["pi", "opencode", "antigravity"] as const)("keeps %s model and effort l
   const second = app().createSideChatThread(main)!;
   const thread = (id: string) => app().sideChats[main].threads.find(t => t.id === id)!;
   const starts = vi.spyOn(mock, "acpStart");
-  app().setSideChoice(main, first, "model", "gemini-carbon");
+  const firstModel = harness === "kimi" ? "default" : "gemini-carbon";
+  const nextModel = harness === "kimi" ? "flash" : "claude-sonnet";
+  const thoughtId = harness === "kimi" ? "thinking" : "thought_level";
+  app().setSideChoice(main, first, "model", firstModel);
   app().setSideChoice(main, first, "effort", "low");
   await app().sendSideChat("one", main, first);
   await vi.waitFor(() => expect(thread(first).chat.status).toBe("idle"), {timeout: 3000});
   expect(starts).toHaveBeenLastCalledWith(expect.objectContaining({
     harness, resumeWithoutReplay: true, initialConfig: expect.arrayContaining([
-      { configId: "model", value: "gemini-carbon" }, { configId: "thought_level", value: "low" },
+      { configId: "model", value: firstModel }, { configId: thoughtId, value: "low" },
     ]),
   }));
   expect(thread(second).model).toBeUndefined();
   expect(thread(first).chat.sessionId).not.toBe(mainChat.sessionId);
   const config = vi.spyOn(mock, "acpSetConfig");
-  app().setSideChoice(main, first, "model", "claude-sonnet");
+  app().setSideChoice(main, first, "model", nextModel);
   await app().sendSideChat("two", main, first);
-  expect(config).toHaveBeenCalledWith("btw:" + main + ":" + first, "model", "claude-sonnet");
+  expect(config).toHaveBeenCalledWith("btw:" + main + ":" + first, "model", nextModel);
   await vi.waitFor(() => expect(thread(first).chat.status).toBe("idle"), {timeout: 3000});
   expect(app().tabs[main].chat.acp?.configOptions).toEqual(mainChat.acp?.configOptions);
   expect(thread(first).chat.items.filter(i => i.kind === "user")).toHaveLength(2);
   app().closeSideChatThread(first, main);
   await app().stopProcess(main);
+});
+
+it("keeps Kimi approval changes local to the chat and remembers model-specific thinking", async () => {
+  const app = useApp.getState;
+  useApp.setState({ activeTabId: null });
+  app().setHarness("kimi");
+  app().newChat("/project");
+  app().setDraft("hello");
+  await app().send();
+  const id = app().activeTabId!;
+  await vi.waitFor(() => expect(app().tabs[id].chat.status).toBe("idle"), { timeout: 3000 });
+  await app().setAcpConfig("mode", "yolo");
+  expect(app().tabs[id].acpConfig.mode).toBe("yolo");
+  expect(loadAcpDefaults().kimi?.mode).toBeUndefined();
+  await app().setAcpConfig("thinking", "high");
+  await app().setAcpConfig("model", "default");
+  await app().setAcpConfig("thinking", "low");
+  await app().setAcpConfig("model", "flash");
+  expect(loadAcpDefaults().kimi).toEqual({ model: "flash", thinking: "high" });
+  await app().stopProcess(id);
 });
 
 it("launches a temporary Claude side chat with its own choices and access to configured tools", async () => {

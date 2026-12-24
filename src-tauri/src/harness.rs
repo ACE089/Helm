@@ -58,6 +58,10 @@ fn bundled_drivers_have_distinct_launch_and_privilege_rules() {
     assert!(acp_harness("claude").is_none());
     assert!(acp_harness("plugin.echo").is_none());
     assert_eq!(acp_harness("codex").unwrap().runtime.args, ["app-server", "--stdio"]);
+    let kimi = acp_harness("kimi").unwrap();
+    assert_eq!(kimi.runtime.command, "kimi");
+    assert_eq!(kimi.runtime.args, ["acp"]);
+    assert!(!kimi.capabilities.iter().any(|c| matches!(*c, "router" | "turbo" | "session.forkAt")));
     assert_eq!(acp_harness("pi").unwrap().runtime.cli, Some("pi"));
     assert!(!acp_harness("opencode").unwrap().capabilities.contains(&"router"));
     assert!(acp_harness("antigravity").unwrap().capabilities.contains(&"router"));

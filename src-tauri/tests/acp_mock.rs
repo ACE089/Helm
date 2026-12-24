@@ -173,8 +173,56 @@ async fn fork_and_resume_without_replay() {
 }
 
 #[tokio::test]
+async fn kimi_applies_native_options_and_closes_before_exit() {
+    let marker = std::env::temp_dir().join(format!("helm-kimi-close-{}", std::process::id()));
+    let h = Harness::new(&[
+        ("MOCK_ACP_AGENT_NAME", "Kimi Code CLI"),
+        ("MOCK_ACP_CLOSE_FILE", marker.to_str().unwrap()),
+    ]);
+    let choices = [("model", "mock-deep"), ("thinking", "low"), ("mode", "plan")];
+    h.start(None, choices.iter().map(|(key, value)| AcpConfigChoice {
+        config_id: key.to_string(), value: value.to_string(),
+    }).collect()).await;
+    let (_, SessionEvent::AcpReady { config_options, session_id, .. }) = h.ready().await else { unreachable!() };
+    for (key, value) in choices { assert_eq!(option_value(&config_options, key), value); }
+    assert!(h.manager.stop_and_wait("tab", Duration::from_secs(3)).await);
+    let closed = std::fs::read_to_string(&marker).unwrap();
+    std::fs::remove_file(marker).unwrap();
+    assert_eq!(closed, session_id);
+}
+
+#[tokio::test]
+async fn kimi_does_not_use_antigravity_prompt_handoffs() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "Kimi Code CLI"), ("MOCK_ACP_AGENT_VERSION", "2.3.1")]);
+    h.start(None, vec![]).await;
+    h.ready().await;
+    h.manager.prompt("tab", "slow", &[]).await.unwrap();
+    assert!(matches!(h.manager.steer("tab", "more", &[]).await, Err(SessionError::Refused(_))));
+    h.manager.cancel("tab").await.unwrap();
+    h.wait(0, "cancel", |e| matches!(e, SessionEvent::AcpTurnEnd { .. })).await;
+}
+
+#[tokio::test]
+async fn kimi_does_not_send_to_a_fallback_model() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "Kimi Code CLI")]);
+    h.start(None, vec![AcpConfigChoice { config_id: "model".into(), value: "unavailable".into() }]).await;
+    assert!(h.manager.prompt("tab", "hello", &[]).await.is_err());
+    h.wait(0, "configuration error", |e| matches!(e, SessionEvent::AcpError { during, .. } if during == "start")).await;
+    assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpReady { .. })));
+}
+
+#[tokio::test]
 async fn pi_steer_does_not_start_a_second_turn() {
-    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "pi-acp")]);
+    check_extension_steering(&[("MOCK_ACP_AGENT_NAME", "pi-acp")]).await;
+}
+
+#[tokio::test]
+async fn kimi_steers_only_when_advertised() {
+    check_extension_steering(&[("MOCK_ACP_AGENT_NAME", "Kimi Code CLI"), ("MOCK_ACP_STEERING", "1")]).await;
+}
+
+async fn check_extension_steering(env: &[(&str, &str)]) {
+    let h = Harness::new(env);
     h.start(None, vec![]).await;
     h.ready().await;
     assert!(h.manager.steer("tab", "idle", &[]).await.is_err());

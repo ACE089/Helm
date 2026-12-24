@@ -1,11 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
 import type { CompletedTask } from "../completed-tasks";
-import { rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
+import { canRunWorker, rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
 import { bridge } from "../bridge";
 import type { UserImage } from "../chat/types";
 import { formatDisplayPath } from "../git/path-format";
 import { relativeTime } from "../format";
-import { BUILTINS, harnessLabel, hasCapability } from "../harness";
+import { BUILTINS, harnessLabel } from "../harness";
 import { msg, uiLanguage } from "../locale";
 import type { TurnFile } from "../review/types";
 import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, summaryHeadline, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
@@ -492,7 +492,8 @@ export function TaskCenter() {
 function AskRouter({ tab }: { tab: TabState }) {
   const enabled = useRouter(s => !!s.prefs.path && !s.busy && !s.titlePreview);
   const bound = useRouter(s => s.expanded && s.prefs.bound?.tabId === tab.id);
-  if (!enabled || !hasCapability(tab.harness, "router")) return null;
+  const available = useApp(s => canRunWorker(s, tab.harness));
+  if (!enabled || !available) return null;
   return (
     <button
       type="button"

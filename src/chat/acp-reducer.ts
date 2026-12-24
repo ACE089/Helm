@@ -1005,6 +1005,12 @@ function reduceAcpUpdate(
   mutable = false,
 ): ChatState {
   const acp = state.acp ?? emptyAcp();
+  // Kimi 2.3 replays its date reminder as a second user text chunk.
+  if (state.harness === "kimi" && acp.replay && update.sessionUpdate === "user_message_chunk" &&
+      acp.replay.items.at(-1)?.kind === "user") {
+    const text = object(update.content).text;
+    if (typeof text === "string" && /^<system-reminder>\s*Today's date is \d{4}-\d{2}-\d{2}\.[\s\S]*<\/system-reminder>\s*$/.test(text)) return state;
+  }
   switch (update.sessionUpdate) {
     case "codex_turn":
       return state.harness === "codex" ? applyContent(state, update, now, mutable) : state;
@@ -1216,10 +1222,10 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       if (event.during === "start") {
         const { replay: _replay, ...rest } = acp;
         return append({ ...state, status: "idle", acp: rest }, (id) => ({ kind: "notice", id, level: "error",
-          text: event.authRequired && (state.harness === "codex" || state.harness === "antigravity")
+          text: event.authRequired && (state.harness === "codex" || state.harness === "antigravity" || state.harness === "kimi")
             ? msg("{label} 尚未登录。请在终端运行 {command} 完成登录后重新发送。", {
                 label: harnessLabel(state.harness),
-                command: state.harness === "codex" ? "codex login" : "agy",
+                command: state.harness === "codex" ? "codex login" : state.harness === "kimi" ? "kimi login" : "agy",
               })
             : msg("无法启动 {label}：{message}", {
                 label: harnessLabel(state.harness),

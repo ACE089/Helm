@@ -36,5 +36,12 @@
     "runtime": { "command": "opencode", "args": ["acp"] },
     "installHint": "请安装 OpenCode CLI 并运行 opencode auth login",
     "capabilities": ["session.list", "session.resume", "session.fork", "chat.side", "chat.compact", "chat.subagents", "chat.plan", "chat.questions", "model.switch", "chat.images", "chat.files"]
+  },
+  "kimi": {
+    "name": "Kimi Code",
+    "protocol": "acp",
+    "runtime": { "command": "kimi", "args": ["acp"] },
+    "installHint": "请安装 Kimi Code CLI 并运行 kimi login",
+    "capabilities": ["session.list", "session.resume", "session.fork", "chat.side", "chat.compact", "chat.steer", "chat.plan", "chat.questions", "model.switch", "chat.images", "chat.files"]
   }
 }

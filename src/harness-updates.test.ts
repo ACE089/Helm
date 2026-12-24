@@ -189,6 +189,7 @@ describe("mock bridge update simulation", () => {
         ["antigravity", true],
         ["pi", false],
         ["opencode", false],
+        ["kimi", false],
       ]);
 
       const runPromise = localMock.harnessRunUpdate("claude");

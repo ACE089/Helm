@@ -94,6 +94,7 @@ const ANTIGRAVITY_ARCH_PATH =
 export function HarnessIcon({ id, ...props }: IconProps & { id: HarnessId }) {
   switch (id) {
     case "pi": return <Svg {...props}><path d="M3 9q1-3 4-3h14M9 6q0 10-3 14M16 6v11q0 4 5 1" /></Svg>;
+    case "kimi": return <Svg {...props}><path strokeWidth="2.6" d="M5 4v16M6 14l10-10M10 10l9 10" /><circle cx="19" cy="5" r="1.7" stroke="none" fill="currentColor" /></Svg>;
     case "opencode": return <Svg {...props}><rect x="4" y="3" width="16" height="18" rx="2" /><path d="M8 7h8v10H8zM8 13h8" /></Svg>;
     case "codex": return <IconHarnessCodex {...props} />;
     case "antigravity": return <IconHarnessAntigravity {...props} />;

@@ -4,7 +4,7 @@ import { msg } from "../locale";
 
 export type AcpConfigChoiceOption = AcpConfigOption["options"][number];
 
-export const THOUGHT_LEVEL_ORDER = ["none", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const THOUGHT_LEVEL_ORDER = ["none", "off", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
 
 const THOUGHT_LEVEL_INDEX = new Map<string, number>(
   THOUGHT_LEVEL_ORDER.map((level, index) => [level, index]),
@@ -12,6 +12,7 @@ const THOUGHT_LEVEL_INDEX = new Map<string, number>(
 
 function defaultThoughtName(level: string): string | undefined {
   switch (level.toLowerCase()) {
+    case "off": return msg("关");
     case "none": return msg("无");
     case "low": return msg("低");
     case "medium": return msg("中");
@@ -145,7 +146,7 @@ export function orderAcpInitialConfig(
 ): AcpConfigChoice[] {
   const priority = (configId: string): number => {
     if (configId === "model") return 0;
-    if (configId === "thought_level") return 1;
+    if (configId === "thought_level" || configId === "thinking") return 1;
     if (configId === "mode") return 2;
     return 3;
   };
@@ -155,7 +156,7 @@ export function orderAcpInitialConfig(
     if (!value) continue;
     // "bypass" is Helm's synthetic Turbo mode applied via --dangerously-skip-permissions at launch, not via ACP set_config_option.
     if (configId === "mode" && value === "bypass") continue;
-    if (configId === "thought_level" && supportedThoughtLevels !== undefined && supportedThoughtLevels !== null) {
+    if ((configId === "thought_level" || configId === "thinking") && supportedThoughtLevels !== undefined && supportedThoughtLevels !== null) {
       if (supportedThoughtLevels.length === 0) continue;
       const clamped = clampThoughtLevel(value, supportedThoughtLevels);
       if (!clamped) continue;

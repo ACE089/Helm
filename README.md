@@ -7,7 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/platform-macOS%2013%2B-555?style=flat" alt="macOS 13+">
   <img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat" alt="License: GPL-3.0">
-  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi%20%7C%20OpenCode-333?style=flat" alt="Supported Agents">
+  <img src="https://img.shields.io/badge/agents-Claude%20Code%20%7C%20Codex%20%7C%20Antigravity%20%7C%20Pi%20%7C%20OpenCode%20%7C%20Kimi%20Code-333?style=flat" alt="Supported Agents">
 </p>
 
 <p align="center">在 Mac 上管理多个编程智能体，把同一项需求涉及的仓库放在一起审阅，再分开提交。</p>
@@ -18,7 +18,7 @@
 
 ![Helm 工作台，左侧按项目排列会话，中间是 Codex 的修改说明，右侧列出订单与支付两个仓库的变更](docs/screenshots/01-workspace.png)
 
-Helm 是用 Tauri、Rust 和 React 构建的 macOS 开发工作台。它调用本机的 Claude Code、Codex、Antigravity、Pi 或 OpenCode，沿用各自的登录和配置。装好其中一种就能开始。
+Helm 是用 Tauri、Rust 和 React 构建的 macOS 开发工作台。它调用本机的 Claude Code、Codex、Antigravity、Pi、OpenCode 或 Kimi Code，沿用各自的登录和配置。装好其中一种就能开始。
 
 假设你让智能体排查一笔订单。它改了订单服务，也改了支付网关。提交前，你需要知道**这次改了哪些文件、哪些已经看过、哪个仓库还不能提交**。在 Helm 里，打开两个仓库的上级目录，就能对着同一段对话检查两边的改动。
 
@@ -83,7 +83,7 @@ Helm 是用 Tauri、Rust 和 React 构建的 macOS 开发工作台。它调用�
 - **本地记忆，越用越顺手**：开启记忆后，Router 会把你明确表达的偏好、别名和项目事实沉淀为独立的明文 Markdown（`USER.md`、`MEMORY.md` 和 `projects/*.md`），后续在相关话题中按需带入上下文，也会按需检索过往 Router 历史，越用越贴合你的习惯和项目背景。可以在设置中随时开关、查看和直接编辑；关闭记忆不会删除已有文件，写入前还会拦截常见凭据格式。
 - **Skills 与 MCP 不侵入 Worker**：调度所需的 Skill（`.agents/skills/helm-router/SKILL.md`）、专属代理定义与策略文件全部放在你指定的独立 Router 目录中，并禁止与业务项目路径重叠。调度 MCP 通过 Helm 的本机临时 Unix socket（校验当前用户与进程祖先链）运行，只对活跃的 Router 会话开放。普通会话和被派发的 Worker 目录不需要安装任何调度脚本或 MCP 配置。
 
-> 当前边界：Router 主会话支持 **Claude Code、Codex 和 Antigravity（≥ 1.5.22）**，派发 Worker 同样支持这三种运行环境（暂不支持 Pi、OpenCode 和外部插件）；检索未加载的原生历史正文目前覆盖 Claude Code 和已关联历史的 Codex。Router 采用人机确认式调度而非全自动编排，派发后不会主动唤醒汇报，需要点「帮我总结」或再问一句进展。近期标题整理每次最多处理 8 个会话，仅保存为 Helm 本地别名，不改写 CLI 原生标题。
+> 当前边界：Router 主会话支持 **Claude Code、Codex 和 Antigravity（≥ 1.5.22）**，派发 Worker 同样支持这三种运行环境（暂不支持 Pi、OpenCode、Kimi Code 和外部插件）；检索未加载的原生历史正文目前覆盖 Claude Code 和已关联历史的 Codex。Router 采用人机确认式调度而非全自动编排，派发后不会主动唤醒汇报，需要点「帮我总结」或再问一句进展。近期标题整理每次最多处理 8 个会话，仅保存为 Helm 本地别名，不改写 CLI 原生标题。
 
 ![全局任务按运行中和待查看分组，右侧 Router 汇总两个项目的进度](docs/screenshots/03-task-center-router.png)
 
@@ -114,8 +114,9 @@ Helm 是用 Tauri、Rust 和 React 构建的 macOS 开发工作台。它调用�
 | Antigravity | `agy` |
 | Pi | `pi` 和 `pi-acp` |
 | OpenCode | `opencode`，通过 `opencode acp` 连接 |
+| Kimi Code | `kimi`，运行 `kimi login` 登录，Helm 通过 `kimi acp` 连接 |
 
-首次连接 Pi 或 OpenCode 后，可在设置中选择模型。Pi 原生工具可能直接执行，请只在可信项目中使用。登录、历史导入、分叉、撤回、权限和额度因环境而异，详见[完整功能表与安装说明](docs/harness-support.md)。
+首次连接 Pi、OpenCode 或 Kimi Code 后，可在设置中选择模型。Pi 原生工具可能直接执行，请只在可信项目中使用。登录、历史导入、分叉、撤回、权限和额度因环境而异，详见[完整功能表与安装说明](docs/harness-support.md)。
 
 ## 如何选择开发工作台
 
@@ -155,7 +156,7 @@ cd src-tauri && cargo test --locked
 
 - 全新安装默认使用**本机模式**，调用本机 `claude`，沿用你的终端环境和模型来源设置。
 - 需要**保护模式**时，先单独安装并配置 ClaudeGuard，再在「设置 → Claude」中开启「接入 ClaudeGuard」。Helm 启动的 Claude 会话将使用本机网关，具体出口由网关规则决定。网关未运行、闸门关闭、未选出口、找不到 CLI、代理环境不完整或已暂停时，会话不会启动，也**不会静默回退到本机模式**。
-- Codex、Antigravity、Pi 和 OpenCode 始终使用你自己的终端环境，与 ClaudeGuard 无关，Helm 也不会为它们读取 Guard 状态。
+- Codex、Antigravity、Pi、OpenCode 和 Kimi Code 始终使用你自己的终端环境，与 ClaudeGuard 无关，Helm 也不会为它们读取 Guard 状态。
 
 ### 环境变量
 

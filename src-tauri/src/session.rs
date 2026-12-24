@@ -40,7 +40,7 @@ pub(crate) async fn list_slash_commands(
     });
     args.extend(["--settings".into(), json!({"disableAllHooks":true}).to_string()]);
     let mut child = env.command(claude_bin, &args, cwd).map_err(|error| SessionError::Refused(error.to_string()))?
-        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
+        .process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()
         .map_err(|error| SessionError::Io(format!("无法启动 Claude CLI：{error}")))?;
     let mut stdin = child.stdin.take().ok_or_else(|| SessionError::Io("stdin unavailable".into()))?;
     let stdout = child.stdout.take().ok_or_else(|| SessionError::Io("stdout unavailable".into()))?;
@@ -72,6 +72,7 @@ pub(crate) async fn list_slash_commands(
         }
     }).await;
     drop(stdin);
+    if let Some(pid) = child.id() { terminate_group(pid); }
     let _ = child.kill().await;
     result.map_err(|_| SessionError::Io("读取 Claude 命令超时".into()))?
 }
@@ -267,7 +268,7 @@ impl SessionManager {
             });
             let mut child = env.command(claude_bin, &argv, &args.cwd).and_then(|mut command| {
                 Bridge::apply_for_launch(subagent.as_ref(), &mut command);
-                command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
+                command.process_group(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()
             }).map_err(|e| {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
                     SessionError::Refused(e.to_string())
@@ -459,7 +460,12 @@ impl SessionManager {
             if let Some(bridge) = &tab.shared.subagent { bridge.close(); }
             tab.shared.stopped_by_host.store(true, Ordering::SeqCst);
         }
-        terminate_pids(&pids);
+        for pid in &pids { signal_group(*pid, libc::SIGTERM); }
+        let deadline = Instant::now() + TERMINATE_GRACE;
+        while Instant::now() < deadline && pids.iter().any(|pid| signal_group(*pid, 0)) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        for pid in pids { signal_group(pid, libc::SIGKILL); }
     }
 
     fn live(&self, tab_id: &str) -> Result<Arc<TabShared>, SessionError> {
@@ -479,7 +485,22 @@ fn terminate(tab: &Tab) {
     let Some(pid) = tab.pid else {
         return;
     };
-    terminate_pid(pid);
+    terminate_group(pid);
+}
+
+// Only Claude launches use these helpers: other harnesses may share Helm's group.
+fn signal_group(pid: u32, signal: libc::c_int) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
+    pid > 0 && unsafe { libc::kill(-pid, signal) == 0 }
+}
+
+fn terminate_group(pid: u32) {
+    signal_group(pid, libc::SIGTERM);
+    std::thread::spawn(move || {
+        std::thread::sleep(TERMINATE_GRACE);
+        // Descendants can outlive the CLI, so check the group rather than its leader.
+        if signal_group(pid, 0) { signal_group(pid, libc::SIGKILL); }
+    });
 }
 
 pub(crate) fn terminate_pid(pid: u32) {
@@ -666,7 +687,7 @@ async fn read_stdout(
                     },
                 );
                 if let Some(pid) = child.id() {
-                    terminate_pid(pid);
+                    terminate_group(pid);
                 }
                 break;
             }
@@ -701,7 +722,7 @@ async fn read_stdout(
         }
         if shared.router.as_ref().is_some_and(|router| router.is_closed()) {
             if !shared.stopped_by_host.load(Ordering::SeqCst) {
-                if let Some(pid) = child.id() { terminate_pid(pid); }
+                if let Some(pid) = child.id() { terminate_group(pid); }
             }
             break;
         }
@@ -832,6 +853,62 @@ mod tests {
     use super::*;
     // tokio implements AsyncRead/AsyncBufRead for the std cursor.
     use std::io::Cursor;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopping_claude_cleans_children_even_after_the_cli_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        for stop_all in [false, true] {
+            let temp = crate::git_ops::tests::TempDir::new("process-tree");
+            let script = temp.path.join("mock-cli.sh");
+            std::fs::write(&script, r#"#!/bin/sh
+trap 'exit 0' TERM
+/bin/sh -c 'trap "" TERM; printf "{\"type\":\"child_ready\",\"pid\":%s}\n" "$$"; exec /bin/sleep 60' &
+while IFS= read -r line; do :; done
+wait
+"#).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let manager = SessionManager::new(Arc::new(move |_, event| { let _ = tx.send(event); }));
+            let env = HashMap::from([("PATH".into(), "/usr/bin:/bin".into())]);
+            manager.start_with_router(StartArgs {
+                tab_id: "tree".into(), cwd: temp.path.clone(), model: None, effort: None,
+                mode: UiMode::Default, resume_session_id: None, fork_session: false,
+                no_session_persistence: true, disable_tools: false, allow_questions: false,
+                forward_subagent_text: false, prompt_suggestions: false, disable_slash_commands: false,
+                strict_mcp_config: false, session_name: None, pin_effort: false,
+            }, CliEnvironment::Local(&env), &script, None).await.unwrap();
+            let pid = manager.tabs.lock().unwrap()["tree"].pid.unwrap();
+            // Also clean up if an assertion fails, including against the old implementation.
+            struct Cleanup(Option<u32>, Option<u32>);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    if let Some(pid) = self.0 {
+                        signal_group(pid, libc::SIGKILL);
+                        signal(pid, "KILL");
+                    }
+                    if let Some(pid) = self.1 { signal(pid, "KILL"); }
+                }
+            }
+            let mut cleanup = Cleanup(Some(pid), None);
+            let descendant = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let SessionEvent::Cli { value } = rx.recv().await.expect("mock event stream") {
+                        if value["type"] == "child_ready" { break value["pid"].as_u64().unwrap() as u32; }
+                    }
+                }
+            }).await.unwrap();
+            cleanup.1 = Some(descendant);
+            assert_eq!(unsafe { libc::getpgid(pid as libc::pid_t) }, pid as libc::pid_t);
+            if stop_all { manager.stop_all(); } else { manager.stop("tree"); }
+            tokio::time::timeout(Duration::from_secs(8), async {
+                while process_exists(pid) || process_exists(descendant) || manager.has_running_children() {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }).await.expect("CLI and TERM-resistant descendant must both exit");
+            cleanup.0 = None;
+            cleanup.1 = None;
+        }
+    }
 
     #[tokio::test]
     async fn slash_commands_initialize_without_a_claude_prompt() {

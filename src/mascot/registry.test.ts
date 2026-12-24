@@ -3,6 +3,7 @@ import echo from "../../examples/harness-plugins/adapter-echo/mascot.json";
 import type { PluginInfo } from "../bridge/types";
 import { BUILTINS } from "../harness";
 import { mascotFor, pluginMascot } from "./registry";
+import { wearGear } from "./stage";
 
 const plugin = (patch: Partial<PluginInfo> = {}): PluginInfo => ({
   id: "plugin.echo", name: "Echo", version: "1.0.0", apiVersion: "1.7.0", source: "/example", root: "/example",
@@ -15,6 +16,22 @@ describe("mascot registry", () => {
     const packs = BUILTINS.map(harness => mascotFor(harness.id, []));
     expect(new Set(packs.map(pack => pack?.name)).size).toBe(BUILTINS.length);
     expect(mascotFor("codex", [])).toBe(packs[BUILTINS.findIndex(harness => harness.id === "codex")]);
+  });
+
+  it("keeps Kimi's piano visible under snow gear and plays the flute and prism animations", () => {
+    const { on, gear } = mascotFor("kimi", [])!;
+    const piano = on.work!.clips.flat().find(frame => frame.draw.some(layer => layer.slot === "keys"))!;
+    for (const scarf of gear.snow!.wear) {
+      const slots = wearGear(piano, scarf).map(layer => layer.slot);
+      expect(slots.indexOf("wrap")).toBeLessThan(slots.indexOf("keys"));
+    }
+    const solo = on.trick!.clips.flat().filter(frame => frame.draw.some(layer => layer.slot === "flute"));
+    const notes = solo.flatMap(frame => frame.draw.filter(layer => layer.slot === "note"));
+    expect(new Set(notes.map(note => note.dy)).size).toBeGreaterThan(1);
+    expect(on.done!.clips.flat().some(frame => {
+      const slots = frame.draw.map(layer => layer.slot);
+      return slots.includes("prism") && slots.includes("ray");
+    })).toBe(true);
   });
 
   it("uses an enabled plugin's pack and keeps it across refreshes that do not change it", () => {

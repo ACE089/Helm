@@ -188,6 +188,8 @@ export interface ExternalSubagentUpdate {
   model?: string;
   effort?: string;
   taskMessage?: string;
+  imageCount?: number;
+  imageDigests?: string[];
   activity?: "working" | "tool";
   stepIndex?: number;
   stepStatus?: string;

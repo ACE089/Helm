@@ -961,7 +961,7 @@ export function claudeUnavailableAction(state: AppState): ClaudeUnavailableActio
   return guard.gateCode === "guard_not_installed" ? null : "open-guard";
 }
 
-const ACP_COMMANDS: Partial<Record<HarnessId, string>> = { codex: "codex", antigravity: "agy", pi: "pi & pi-acp", opencode: "opencode" };
+const ACP_COMMANDS: Partial<Record<HarnessId, string>> = { codex: "codex", antigravity: "agy", pi: "pi & pi-acp", opencode: "opencode", kimi: "kimi" };
 
 export function acpMissingReason(state: AppState, harness: HarnessId): string | null {
   if (isPluginId(harness)) {
@@ -975,6 +975,14 @@ export function acpMissingReason(state: AppState, harness: HarnessId): string | 
 
 export function rejectsImages(tab: TabState) {
   return isAcp(tab.harness) && (tab.chat.acp?.supportsImages === false || !hasCapability(tab.harness, "chat.images"));
+}
+
+// Worker dispatch uses ordinary sessions, independently of Router tool isolation.
+export function canRunWorker(state: AppState, harness: HarnessId): boolean {
+  if (!HARNESSES.some(h => h.id === harness)) return false;
+  if (harness === "claude") return canLaunchClaude(state);
+  return isPluginId(harness) ? acpMissingReason(state, harness) === null
+    : state.harnessStatuses[harness]?.installed === true;
 }
 
 export function canLaunchTab(state: AppState, tab: TabState): boolean {
@@ -4072,7 +4080,7 @@ export const useApp = create<AppState>((set, get) => {
           ? (thoughtOption?.currentValue ?? tab.acpConfig[thoughtId])
           : (tab.acpConfig[thoughtId] ?? thoughtOption?.currentValue);
         deferToServerDefaultThought = Boolean(
-          tabId && tab.live && harness === "antigravity" && !remembered,
+          tabId && tab.live && (harness === "antigravity" || harness === "kimi") && !remembered,
         );
 
         if (supportedLevels !== null) {
@@ -4095,7 +4103,10 @@ export const useApp = create<AppState>((set, get) => {
         if (clearThought) delete nextHarnessDefaults[thoughtId];
         else if (nextThoughtToApply !== undefined) nextHarnessDefaults[thoughtId] = nextThoughtToApply;
       }
-      const acpDefaults = harness === "codex" && (isModeChange || configId === "collaboration") ? state.acpDefaults : { ...state.acpDefaults, [harness]: nextHarnessDefaults };
+      // Changing permissions in a chat must not enable automatic approval in a new project.
+      const sessionOnly = (harness === "codex" && (isModeChange || configId === "collaboration")) ||
+        (harness === "kimi" && isModeChange);
+      const acpDefaults = sessionOnly ? state.acpDefaults : { ...state.acpDefaults, [harness]: nextHarnessDefaults };
       saveAcpDefaults(acpDefaults);
 
       const update = (t: TabState): TabState => {
@@ -9378,7 +9389,7 @@ export function completedReviewTab(row: CompletedTask): TabState {
 export function prepareWorker(ref:Reference, model?:string, effort?:string): TabState {
   const state = useApp.getState();
   const {cwd,harness,nativeId} = ref;
-  if (!hasCapability(harness, "router")) throw new Error(msg("此运行环境不支持 Router"));
+  if (!canRunWorker(state, harness)) throw new Error(msg("指定的 Agent 不可用，请检查其运行环境"));
   if (!cwd || routerPath(cwd)) throw new Error(msg("无效的业务工作区"));
   const current = ref.tabId ? state.tabs[ref.tabId] : undefined;
   const existing = current ?? (nativeId && Object.values(state.tabs).find(t=>t.harness===harness && t.chat.sessionId===nativeId));
@@ -9387,6 +9398,7 @@ export function prepareWorker(ref:Reference, model?:string, effort?:string): Tab
       throw new Error(msg("目标会话已变化，请重新选择"));
     return existing;
   }
+  if (nativeId && !hasCapability(harness, "session.resume")) throw new Error(msg("此运行环境不支持恢复会话"));
   if (nativeId && !state.sessions.some(s=>s.harness===harness && s.id===nativeId && s.cwd===cwd))
     throw new Error(msg("目标会话已不存在"));
   if (!nativeId && ref.tabId) throw new Error(msg("原会话已关闭"));

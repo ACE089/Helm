@@ -362,7 +362,7 @@ function SubagentDetailView({
             <div className="mb-3 text-ui-sm text-muted">{msg("用时 {duration}", { duration: durationText })}</div>
           )}
 
-          {record?.source ? <ExternalSubagentDetail record={record} records={tab.chat.subagents} parent={tab.harness} /> : entries.length > 0 ? (
+          {record?.source ? <ExternalSubagentDetail record={record} records={tab.chat.subagents} parent={tab.harness} parentItems={tab.chat.items} /> : entries.length > 0 ? (
             <div className="flex min-w-0 flex-col gap-4">
               {entries.map((entry, idx) => {
                 if (entry.kind === "user") {

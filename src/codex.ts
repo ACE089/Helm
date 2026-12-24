@@ -55,11 +55,11 @@ export function codexIds(): string[] {
 }
 
 export function linkCodex(ids: string[]) {
-  localStorage.setItem(key, JSON.stringify([...new Set([...codexIds(), ...ids])]));
+  try { localStorage.setItem(key, JSON.stringify([...new Set([...codexIds(), ...ids])])); } catch { return; }
 }
 
 export function unlinkCodex(id: string) {
-  localStorage.setItem(key, JSON.stringify(codexIds().filter(other => other !== id)));
+  try { localStorage.setItem(key, JSON.stringify(codexIds().filter(other => other !== id))); } catch { return; }
 }
 
 export function codexSummary(thread: CodexThread): SessionSummary {

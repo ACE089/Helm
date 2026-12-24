@@ -190,6 +190,8 @@
   "规划": ["Plan","計画","계획"],
   "计划进度": ["Task plans","計画の進捗","계획 진행"],
   "请先结束该插件正在运行的主会话和侧边会话": ["Stop active main and side chats using this plugin first.","このプラグインを使用中のメインセッションとサイドチャットを先に終了してください。","이 플러그인을 사용 중인 메인 세션과 사이드 채팅을 먼저 종료하세요."],
+  "可能自动批准敏感操作，具体行为取决于 Kimi Code 版本": ["May approve sensitive actions automatically, depending on your Kimi Code version","Kimi Code のバージョンによっては重要な操作が自動承認される場合があります","Kimi Code 버전에 따라 민감한 작업을 자동으로 승인할 수 있습니다"],
+  "请安装 Kimi Code CLI 并运行 kimi login": ["Install Kimi Code CLI and run kimi login.","Kimi Code CLI をインストールして kimi login を実行してください。","Kimi Code CLI를 설치하고 kimi login을 실행하세요."],
   "请安装 OpenCode CLI 并运行 opencode auth login": ["Install the OpenCode CLI and run opencode auth login.","OpenCode CLI をインストールして opencode auth login を実行してください。","OpenCode CLI를 설치하고 opencode auth login을 실행하세요."],
   "请安装 Pi CLI 和 pi-acp 适配器，并在 pi 中完成登录": ["Install the Pi CLI and pi-acp adapter, then sign in with pi.","Pi CLI と pi-acp アダプターをインストールし、pi でサインインしてください。","Pi CLI와 pi-acp 어댑터를 설치한 뒤 pi에서 로그인하세요."],
   "请求批准": ["Ask for approval","承認を求める","승인 요청"],

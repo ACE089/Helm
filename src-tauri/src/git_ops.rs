@@ -1875,7 +1875,7 @@ pub async fn perform_git_file_action(
             let res = run_git(
                 git_bin,
                 &repo_abs_path,
-                &["add", "--", file_path],
+                &["--literal-pathspecs", "add", "--", file_path],
                 GIT_OP_TIMEOUT,
             )
             .await;
@@ -1892,7 +1892,7 @@ pub async fn perform_git_file_action(
             let res = run_git(
                 git_bin,
                 &repo_abs_path,
-                &["reset", "HEAD", "--", file_path],
+                &["--literal-pathspecs", "reset", "HEAD", "--", file_path],
                 GIT_OP_TIMEOUT,
             )
             .await;
@@ -1906,7 +1906,7 @@ pub async fn perform_git_file_action(
                 let rm_res = run_git(
                     git_bin,
                     &repo_abs_path,
-                    &["rm", "--cached", "--", file_path],
+                    &["--literal-pathspecs", "rm", "--cached", "--", file_path],
                     GIT_OP_TIMEOUT,
                 )
                 .await;
@@ -1929,7 +1929,7 @@ pub async fn perform_git_file_action(
                 let res = run_git(
                     git_bin,
                     &repo_abs_path,
-                    &["clean", "-f", "--", file_path],
+                    &["--literal-pathspecs", "clean", "-f", "--", file_path],
                     GIT_OP_TIMEOUT,
                 )
                 .await;
@@ -1945,7 +1945,7 @@ pub async fn perform_git_file_action(
                 let res = run_git(
                     git_bin,
                     &repo_abs_path,
-                    &["checkout", "--", file_path],
+                    &["--literal-pathspecs", "checkout", "--", file_path],
                     GIT_OP_TIMEOUT,
                 )
                 .await;
@@ -3046,6 +3046,65 @@ index 111..222 100644
         let depth3 = discover_repositories(&multi.path, Some(3)).unwrap();
         let rels3: Vec<&str> = depth3.iter().map(|r| r.rel_path.as_str()).collect();
         assert_eq!(rels3, vec!["a/b/deep-repo", "order-core", "services/payment-gateway"]);
+    }
+
+    #[tokio::test]
+    async fn single_file_actions_treat_paths_literally_across_workspace_shapes() {
+        let git = resolve_git_bin(None);
+        for multi in [false, true] {
+            let ws = TempDir::new("literal-file-actions");
+            let rel = if multi { "packages/app" } else { "." };
+            let repo = ws.path.join(rel);
+            init_repo(&repo);
+            fs::create_dir_all(repo.join("src")).unwrap();
+            let paths = ["src/[id].tsx", "src/i.tsx", "src/d.tsx", "src/a*.tsx", "src/ab.tsx", "src/b?.tsx", "src/bc.tsx"];
+            for path in paths { fs::write(repo.join(path), "base\n").unwrap(); }
+
+            // Unborn HEAD exercises the rm --cached fallback.
+            git_sync_cmd(&repo, &["add", "-A"]);
+            let result = perform_git_file_action(&git, &ws.path, rel, "unstage", Some(paths[0]), None).await.unwrap();
+            assert!(result.ok, "{}", result.message);
+            let staged = git_sync_cmd(&repo, &["diff", "--cached", "--name-only"]);
+            assert!(!staged.lines().any(|p| p == paths[0]));
+            assert!(staged.lines().any(|p| p == paths[1]));
+            assert!(staged.lines().any(|p| p == paths[2]));
+            git_sync_cmd(&repo, &["add", "-A"]);
+            git_sync_cmd(&repo, &["commit", "-m", "initial"]);
+
+            for selected in [paths[0], paths[3], paths[5]] {
+                for path in paths { fs::write(repo.join(path), "changed\n").unwrap(); }
+                let result = perform_git_file_action(&git, &ws.path, rel, "stage", Some(selected), None).await.unwrap();
+                assert!(result.ok, "{}", result.message);
+                assert_eq!(git_sync_cmd(&repo, &["diff", "--cached", "--name-only"]).trim(), selected);
+
+                git_sync_cmd(&repo, &["add", "-A"]);
+                let result = perform_git_file_action(&git, &ws.path, rel, "unstage", Some(selected), None).await.unwrap();
+                assert!(result.ok, "{}", result.message);
+                let staged = git_sync_cmd(&repo, &["diff", "--cached", "--name-only"]);
+                for path in paths { assert_eq!(staged.lines().any(|p| p == path), path != selected); }
+                git_sync_cmd(&repo, &["reset", "HEAD"]);
+
+                let result = perform_git_file_action(&git, &ws.path, rel, "discard", Some(selected), Some(false)).await.unwrap();
+                assert!(result.ok, "{}", result.message);
+                for path in paths {
+                    assert_eq!(fs::read_to_string(repo.join(path)).unwrap(), if path == selected { "base\n" } else { "changed\n" });
+                }
+                git_sync_cmd(&repo, &["reset", "--hard", "HEAD"]);
+            }
+
+            let untracked = ["src/[xy].tsx", "src/x.tsx", "src/y.tsx"];
+            for path in untracked { fs::write(repo.join(path), "new\n").unwrap(); }
+            let result = perform_git_file_action(&git, &ws.path, rel, "discard", Some(untracked[0]), Some(true)).await.unwrap();
+            assert!(result.ok, "{}", result.message);
+            assert!(!repo.join(untracked[0]).exists());
+            for path in &untracked[1..] { assert!(repo.join(path).exists()); }
+
+            fs::write(repo.join(untracked[0]), "new\n").unwrap();
+            let result = perform_git_file_action(&git, &ws.path, rel, "delete", Some(untracked[0]), None).await.unwrap();
+            assert!(result.ok, "{}", result.message);
+            assert!(!repo.join(untracked[0]).exists());
+            for path in &untracked[1..] { assert!(repo.join(path).exists()); }
+        }
     }
 
     #[tokio::test]

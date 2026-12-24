@@ -1,6 +1,6 @@
 import { useApp, type AppState, type TabState } from "../app-store";
 import { bridge, type HistoryTarget } from "../bridge";
-import { hasCapability } from "../harness";
+import { HARNESSES } from "../harness";
 import { msg } from "../locale";
 import { saveWorkspaceMeta } from "../settings";
 import { buildEntries, type Entry } from "../sidebar-order";
@@ -20,7 +20,7 @@ function recentEntries(state: AppState) {
     entry.time = Math.max(entry.time, tab?.task?.started ?? 0, last?.at ?? 0);
   }
   return entries.filter(e => e.sessionId && e.time && !e.archived && !routerPath(e.cwd) &&
-    hasCapability(e.harness, "router") && !e.summary?.customTitle &&
+    HARNESSES.some(h => h.id === e.harness) && !e.summary?.customTitle &&
     !(e.tabId && (workspace.sessionAliases[e.tabId] || workspace.archivedIds.includes(e.tabId))) &&
     (!workspace.sessionAliases[e.key] || (workspace.routerTitleAt?.[e.key] ?? Infinity) < e.time)
   ).sort((a, b) => b.time - a.time).slice(0, LIMIT);

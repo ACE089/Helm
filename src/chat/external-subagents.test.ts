@@ -3,7 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { expect, it } from "vitest";
 import { ExternalSubagentDetail, ExternalSubagentRow } from "../ui/ExternalSubagent";
 import { createChatState, reduceChat } from "./reducer";
-import { externalCommandId, restoreExternal } from "./external-subagents";
+import {
+  computeImageDigest, externalCommandId, prewarmSubagentImageDigests, restoreExternal,
+} from "./external-subagents";
 import { shellTaskName } from "./shell-tasks";
 import { groupChatItems, processParts } from "./turn-groups";
 import type { ChatState } from "./types";
@@ -224,4 +226,59 @@ it("does not split active streaming text when an unwrapped external subagent sta
     expect(claudeTurn.finalTextBlocks.map((s) => s.block.text)).toEqual(["前半后半"]);
     expect(processParts(claudeTurn.processSteps).map((p) => p.kind)).toEqual(["subagent_group"]);
   }
+});
+
+it("resolves delegated images from parent chat by SHA-256 digest and falls back cleanly on history without image bytes", async () => {
+  const firstImg = { id: "img-a", mediaType: "image/png", data: "AQIDBA==" };
+  const secondImg = { id: "img-b", mediaType: "image/jpeg", data: "AP9hCg==" };
+  const firstDigest = await computeImageDigest(firstImg.data);
+  const secondDigest = await computeImageDigest(secondImg.data);
+  expect(firstDigest).toBe("9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a");
+  expect(secondDigest).toBe("ab537004c8945f156a7ad256f1458647062a1b9d66c60ee78101daef9b58b01d");
+
+  let chat = reduceChat(createChatState({ harness: "codex" }), {
+    kind: "local_user",
+    text: "Compare these two",
+    images: [secondImg, firstImg],
+  }, 1000);
+  chat = report(chat, {
+    runId: "turn-1",
+    taskMessage: "Inspect both images",
+    imageCount: 2,
+    imageDigests: [firstDigest!, secondDigest!],
+  });
+  chat = report(chat, { runId: "turn-1", status: "completed", timestampMs: 2500, summary: "Done" });
+  chat = report(chat, { runId: "turn-2", timestampMs: 3000, taskMessage: "Follow up without images" });
+
+  const turn1 = chat.subagents!["external:agy:turn-1"];
+  const turn2 = chat.subagents!["external:agy:turn-2"];
+  expect(turn1.imageCount).toBe(2);
+  expect(turn1.imageDigests).toEqual([firstDigest, secondDigest]);
+  expect(turn2.imageCount).toBeUndefined();
+  expect(turn2.imageDigests).toBeUndefined();
+
+  await prewarmSubagentImageDigests([secondImg, firstImg]);
+  const liveHtml = renderToStaticMarkup(createElement(ExternalSubagentDetail, {
+    record: turn1, records: chat.subagents, parent: "codex", parentItems: chat.items,
+  }));
+  // Preserves requested delegation order (firstImg then secondImg), not parent upload order.
+  const firstPos = liveHtml.indexOf("data:image/png;base64,AQIDBA==");
+  const secondPos = liveHtml.indexOf("data:image/jpeg;base64,AP9hCg==");
+  expect(firstPos).toBeGreaterThan(-1);
+  expect(secondPos).toBeGreaterThan(firstPos);
+  expect(liveHtml).not.toContain("已附带");
+
+  // Reopened history without parent image bytes (e.g. Codex replay) degrades to attachment count badge.
+  const historyHtml = renderToStaticMarkup(createElement(ExternalSubagentDetail, {
+    record: turn1, parent: "codex", parentItems: [],
+  }));
+  expect(historyHtml).not.toContain("<img");
+  expect(historyHtml).toContain("已附带 2 张图片");
+
+  // Partial match (only one of two images present in parent history) shows thumbnail + remainder badge.
+  const partialHtml = renderToStaticMarkup(createElement(ExternalSubagentDetail, {
+    record: turn1, parent: "claude", parentItems: [{ kind: "user", id: "u1", text: "", images: [firstImg] }],
+  }));
+  expect(partialHtml).toContain("data:image/png;base64,AQIDBA==");
+  expect(partialHtml).toContain("另有 1 张图片");
 });

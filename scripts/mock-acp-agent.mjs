@@ -32,9 +32,10 @@ let forkSource = null;
 let slowPrompt = null;
 let supportsForms = false;
 const waiting = new Map();
+const kimi = process.env.MOCK_ACP_AGENT_NAME === "Kimi Code CLI";
 const configs = [
   { id: "model", name: "模型", category: "model", type: "select", currentValue: "mock-fast", options: [{ value: "mock-fast", name: "Mock Fast" }, { value: "mock-deep", name: "Mock Deep" }] },
-  { id: "thought_level", name: "思考程度", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
+  { id: kimi ? "thinking" : "thought_level", name: "思考程度", category: "thought_level", type: "select", currentValue: "high", options: [{ value: "low", name: "Low" }, { value: "high", name: "High" }] },
   { id: "mode", name: "模式", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }, { value: "accept-edits", name: "Accept Edits" }, { value: "plan", name: "Plan" }] },
 ];
 const config = (id) => configs.find((option) => option.id === id);
@@ -221,16 +222,17 @@ input.on("line", (line) => {
     }
     else result(id, {
       protocolVersion: process.env.MOCK_ACP_PROTOCOL ? Number(process.env.MOCK_ACP_PROTOCOL) : 1,
-      _meta: { steering: { supported: process.env.MOCK_ACP_AGENT_NAME === "pi-acp" } },
+      _meta: { steering: { supported: process.env.MOCK_ACP_AGENT_NAME === "pi-acp" || process.env.MOCK_ACP_STEERING === "1" } },
       agentCapabilities: {
         loadSession: true,
         ...(process.env.MOCK_ACP_PLAN === "1" ? { _meta: { helm: { plan: true } } } : {}),
         ...(process.env.MOCK_ACP_USAGE === "1" ? { _meta: { helm: { turnUsage: true, usageHistory: true, quota: true } } } : {}),
         promptCapabilities: { image: true },
+        ...(kimi ? { sessionCapabilities: { list: {}, fork: {}, resume: {}, close: {} } } : {}),
         ...(plugin ? { sessionCapabilities: { list: {}, fork: {} } } : {}),
       },
       agentInfo: {
-        name: process.env.MOCK_ACP_AGENT_NAME || "mock-acy",
+        name: process.env.MOCK_ACP_AGENT_NAME || "Antigravity ACP Server",
         version: process.env.MOCK_ACP_AGENT_VERSION || (router ? "1.5.30" : "1.5.21"),
       },
       authMethods: [],
@@ -260,7 +262,8 @@ input.on("line", (line) => {
     sessionId = `fork-${BigInt(`0x${Buffer.from(payload).toString("hex")}`)}`;
     result(id, sessionShape());
   } else if (method === "session/close") {
-    if (commandsOnly) assert.equal(params.sessionId, sessionId);
+    if (commandsOnly || kimi) assert.equal(params.sessionId, sessionId);
+    if (kimi && process.env.MOCK_ACP_CLOSE_FILE) writeFileSync(process.env.MOCK_ACP_CLOSE_FILE, sessionId);
     if (process.env.MOCK_ACP_CLOSE_NO_RESPONSE !== "1") result(id, {});
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     if (process.env.MOCK_ACP_NEW_ERROR === "1") {

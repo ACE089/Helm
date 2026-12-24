@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::{self, BufRead, BufReader as StdReader, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -82,9 +82,123 @@ fn is_descendant(mut pid: u32, ancestor: Process) -> bool {
     false
 }
 
-fn socket_folder(pid: u32) -> PathBuf {
+fn socket_folder(pid: u32) -> Option<PathBuf> {
+    let process = process(pid)?;
     let uid = unsafe { libc::geteuid() };
-    PathBuf::from("/tmp").join(format!("helm-router-{uid}-{pid}"))
+    // Keep the name short for Unix socket path limits. The start time separates
+    // this process from crashed instances whose PID has since been reused.
+    Some(std::env::temp_dir().join(format!("hr-{uid:x}-{pid:x}-{:x}", process.started)))
+}
+
+fn prepare_socket_directory(directory: &Path) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(directory) {
+        Ok(()) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let meta = directory.symlink_metadata()?;
+    if !meta.is_dir()
+        || meta.uid() != unsafe { libc::geteuid() }
+        || meta.permissions().mode() & 0o777 != 0o700
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Unsafe Router socket directory",
+        ));
+    }
+    let socket = directory.join("mcp.sock");
+    match socket.symlink_metadata() {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "Unexpected Router socket entry",
+                ));
+            }
+            match std::os::unix::net::UnixStream::connect(&socket) {
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "Router socket is active",
+                    ))
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                    ) => {}
+                Err(error) => return Err(error),
+            }
+            fs::remove_file(socket)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    // Never recursively remove an existing directory or follow its symlinks.
+    fs::remove_dir(directory)?;
+    fs::DirBuilder::new().mode(0o700).create(directory)
+}
+
+#[cfg(test)]
+mod socket_tests {
+    use super::*;
+    use crate::git_ops::tests::TempDir;
+
+    #[test]
+    fn socket_uses_user_temp_directory_and_process_start_time() {
+        let pid = std::process::id();
+        let directory = socket_folder(pid).unwrap();
+        assert_eq!(directory.parent().unwrap(), std::env::temp_dir());
+        let started = process(pid).unwrap().started;
+        assert!(directory
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .ends_with(&format!("-{started:x}")));
+    }
+
+    #[test]
+    fn socket_directory_recovers_stale_socket_and_preserves_live_socket() {
+        let temp = TempDir::new("socket");
+        fs::remove_dir(&temp.path).unwrap();
+        prepare_socket_directory(&temp.path).unwrap();
+        let path = temp.path.join("mcp.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        assert_eq!(
+            prepare_socket_directory(&temp.path).unwrap_err().kind(),
+            io::ErrorKind::AddrInUse
+        );
+        assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
+        drop(listener);
+        prepare_socket_directory(&temp.path).unwrap();
+        assert!(!path.exists());
+        assert_eq!(
+            temp.path.metadata().unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        // An empty directory left by a failed bind is reusable too.
+        prepare_socket_directory(&temp.path).unwrap();
+    }
+
+    #[test]
+    fn socket_cleanup_refuses_symlinks_and_unexpected_files() {
+        let temp = TempDir::new("socket");
+        fs::set_permissions(&temp.path, fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = temp.path.join("keep.txt");
+        fs::write(&marker, "keep").unwrap();
+        assert!(prepare_socket_directory(&temp.path).is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+        std::os::unix::fs::symlink(&marker, temp.path.join("mcp.sock")).unwrap();
+        assert!(prepare_socket_directory(&temp.path).is_err());
+        assert_eq!(fs::read_to_string(&marker).unwrap(), "keep");
+        let link = temp.path.with_extension("link");
+        std::os::unix::fs::symlink(&temp.path, &link).unwrap();
+        let result = prepare_socket_directory(&link);
+        fs::remove_file(link).unwrap();
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert!(marker.exists());
+    }
 }
 
 pub(super) struct Socket {
@@ -94,10 +208,9 @@ pub(super) struct Socket {
 
 impl Socket {
     pub(super) fn bind(active: Arc<Mutex<Weak<RouterSession>>>) -> Result<Self, String> {
-        let directory = socket_folder(std::process::id());
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&directory)
+        let directory = socket_folder(std::process::id())
+            .ok_or_else(|| "无法读取 Router 进程标识".to_string())?;
+        prepare_socket_directory(&directory)
             .map_err(|e| format!("无法建立 Router 本地通道：{e}"))?;
         let path = directory.join("mcp.sock");
         let listener = match UnixListener::bind(&path) {
@@ -224,21 +337,22 @@ async fn serve(
 fn send(call: &Value) -> io::Result<Reply> {
     let mut pid = unsafe { libc::getppid() } as u32;
     for _ in 0..MAX_ANCESTORS {
-        let directory = socket_folder(pid);
-        if let Ok(meta) = directory.symlink_metadata() {
-            if meta.is_dir()
-                && meta.uid() == unsafe { libc::geteuid() }
-                && meta.permissions().mode() & 0o777 == 0o700
-            {
-                let mut stream =
-                    std::os::unix::net::UnixStream::connect(directory.join("mcp.sock"))?;
-                stream.set_read_timeout(Some(Duration::from_secs(95)))?;
-                stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-                serde_json::to_writer(&mut stream, call).map_err(io::Error::other)?;
-                stream.write_all(b"\n")?;
-                let mut response = Vec::new();
-                capped_line(&mut StdReader::new(stream), REPLY_LIMIT, &mut response)?;
-                return serde_json::from_slice(&response).map_err(io::Error::other);
+        if let Some(directory) = socket_folder(pid) {
+            if let Ok(meta) = directory.symlink_metadata() {
+                if meta.is_dir()
+                    && meta.uid() == unsafe { libc::geteuid() }
+                    && meta.permissions().mode() & 0o777 == 0o700
+                {
+                    let mut stream =
+                        std::os::unix::net::UnixStream::connect(directory.join("mcp.sock"))?;
+                    stream.set_read_timeout(Some(Duration::from_secs(95)))?;
+                    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+                    serde_json::to_writer(&mut stream, call).map_err(io::Error::other)?;
+                    stream.write_all(b"\n")?;
+                    let mut response = Vec::new();
+                    capped_line(&mut StdReader::new(stream), REPLY_LIMIT, &mut response)?;
+                    return serde_json::from_slice(&response).map_err(io::Error::other);
+                }
             }
         }
         let Some(info) = process(pid) else {

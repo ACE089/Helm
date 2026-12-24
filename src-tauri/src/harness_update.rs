@@ -18,7 +18,7 @@ use crate::commands::{
 };
 use crate::harness::{self, AcpLaunch};
 
-const BUILTIN_HARNESSES: [&str; 5] = ["claude", "codex", "antigravity", "pi", "opencode"];
+const BUILTIN_HARNESSES: [&str; 6] = ["claude", "codex", "antigravity", "pi", "opencode", "kimi"];
 
 const CLI_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 const CHECK_CURL_TIMEOUT_SECS: u64 = 10;
@@ -58,6 +58,12 @@ const OPENCODE_NPM_LATEST_URL: &str = "https://registry.npmjs.org/opencode-ai/la
 const OPENCODE_RELEASES_API_URL: &str =
     "https://api.github.com/repos/anomalyco/opencode/releases/latest";
 const OPENCODE_RELEASE_URL: &str = "https://github.com/anomalyco/opencode/releases";
+
+const KIMI_TAG_PREFIX: &str = "@moonshot-ai/kimi-code@";
+const KIMI_NPM_LATEST_URL: &str = "https://registry.npmjs.org/@moonshot-ai/kimi-code/latest";
+const KIMI_RELEASES_API_URL: &str =
+    "https://api.github.com/repos/MoonshotAI/kimi-code/releases?per_page=100";
+const KIMI_RELEASE_URL: &str = "https://github.com/MoonshotAI/kimi-code/releases";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,6 +143,11 @@ fn harness_meta(id: &str) -> Option<HarnessMeta> {
             id: "opencode",
             name: "OpenCode",
             release_url: OPENCODE_RELEASE_URL,
+        }),
+        "kimi" => Some(HarnessMeta {
+            id: "kimi",
+            name: "Kimi Code",
+            release_url: KIMI_RELEASE_URL,
         }),
         _ => None,
     }
@@ -318,6 +329,7 @@ pub async fn harness_run_update(
             "opencode" => {
                 update_opencode(&state, target.as_deref(), disable_timeout, Some(&app)).await
             }
+            "kimi" => update_kimi(&state, target.as_deref(), disable_timeout, Some(&app)).await,
             _ => unreachable!(),
         };
         return Ok(result);
@@ -358,6 +370,7 @@ pub async fn harness_changelog(
             "opencode" => {
                 changelog_github_latest(&state, meta, OPENCODE_RELEASES_API_URL, target).await
             }
+            "kimi" => changelog_github_latest(&state, meta, KIMI_RELEASES_API_URL, target).await,
             _ => unreachable!(),
         };
         return Ok(result);
@@ -538,6 +551,7 @@ async fn check_acp_harness(
         "antigravity" => fetch_antigravity_latest(env).await,
         "pi" => fetch_npm_latest(PI_NPM_LATEST_URL, env).await,
         "opencode" => fetch_npm_latest(OPENCODE_NPM_LATEST_URL, env).await,
+        "kimi" => fetch_kimi_latest(env).await,
         _ => Err("未知的运行环境".to_string()),
     };
     build_check_result(meta, current_version, latest_result)
@@ -768,6 +782,19 @@ fn antigravity_manifest_url() -> Result<&'static str, String> {
 async fn fetch_antigravity_latest(env: &HashMap<String, String>) -> Result<String, String> {
     let url = antigravity_manifest_url()?;
     fetch_npm_latest(url, env).await
+}
+
+// Desktop and CLI builds share the release feed. The npm dist-tag identifies
+// the current CLI without downloading the entire multi-product changelog.
+async fn fetch_kimi_latest(env: &HashMap<String, String>) -> Result<String, String> {
+    if let Ok(version) = fetch_npm_latest(KIMI_NPM_LATEST_URL, env).await {
+        if semver::Version::parse(&version).is_ok_and(|v| v.pre.is_empty()) {
+            return Ok(version);
+        }
+    }
+    let body = curl_get(KIMI_RELEASES_API_URL, env, CHECK_CURL_TIMEOUT_SECS, &[]).await?;
+    let (version, _, _) = parse_kimi_releases(&body, None)?;
+    version.ok_or_else(|| "未找到 Kimi Code 发布说明".to_string())
 }
 
 async fn curl_get(
@@ -1008,6 +1035,10 @@ async fn probe_pi_update_reachable(env: &HashMap<String, String>) -> bool {
 
 async fn probe_opencode_update_reachable(env: &HashMap<String, String>) -> bool {
     probe_urls_reachable(&[OPENCODE_NPM_LATEST_URL, OPENCODE_RELEASES_API_URL], env).await
+}
+
+async fn probe_kimi_update_reachable(env: &HashMap<String, String>) -> bool {
+    probe_urls_reachable(&[KIMI_RELEASES_API_URL, KIMI_NPM_LATEST_URL], env).await
 }
 
 #[cfg(test)]
@@ -1944,6 +1975,97 @@ async fn update_opencode(
     }
 }
 
+async fn update_kimi(
+    state: &AppState,
+    target_version: Option<&str>,
+    no_timeout: bool,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
+    let launch = match acp_launch(state, "kimi").await {
+        Ok(launch) => launch,
+        Err(err) => return failed_update_result("kimi", None, &err.message),
+    };
+    let version_bin = resolve_acp_version_bin("kimi", &launch);
+    let cwd = cli_working_dir("");
+    run_kimi_update(
+        &launch.bin,
+        &version_bin,
+        &launch.env,
+        &cwd,
+        target_version,
+        (!no_timeout).then_some(UPDATE_TIMEOUT),
+        app,
+    )
+    .await
+}
+
+async fn run_kimi_update(
+    bin: &Path,
+    version_bin: &Path,
+    env: &HashMap<String, String>,
+    cwd: &Path,
+    target_version: Option<&str>,
+    timeout: Option<Duration>,
+    app: Option<&AppHandle>,
+) -> HarnessUpdateResult {
+    let previous_version = read_acp_version(version_bin, env).await;
+    emit_progress(
+        app,
+        "kimi",
+        if timeout.is_none() {
+            "正在不限超时更新 Kimi Code…"
+        } else {
+            "正在更新 Kimi Code…"
+        },
+    );
+    let outcome = run_bin_command_with_timeout_and_progress(
+        bin,
+        &["upgrade", "--yes"],
+        env,
+        cwd,
+        timeout,
+        app,
+        "kimi",
+    )
+    .await;
+
+    emit_progress(app, "kimi", "正在校验安装版本…");
+    let new_version = read_acp_version(version_bin, env).await;
+    match outcome {
+        Err(CommandRunError::TimedOut(elapsed)) => {
+            if version_advanced(previous_version.as_deref(), new_version.as_deref()) {
+                return HarnessUpdateResult {
+                    id: "kimi".to_string(),
+                    success: true,
+                    previous_version,
+                    new_version,
+                    message: None,
+                    can_fallback_direct: None,
+                    can_retry_without_timeout: None,
+                };
+            }
+            emit_progress(app, "kimi", "更新超时，正在检测更新源网络连通性…");
+            let reachable = probe_kimi_update_reachable(env).await;
+            build_timeout_result(
+                "kimi",
+                previous_version,
+                new_version,
+                elapsed,
+                reachable,
+                false,
+            )
+        }
+        other => finish_update_result(
+            "kimi",
+            "Kimi Code",
+            previous_version,
+            new_version,
+            target_version,
+            other,
+        ),
+    }
+}
+
 async fn update_plugin(
     state: &AppState,
     id: &str,
@@ -2683,29 +2805,25 @@ async fn changelog_github_latest(
         }
     };
 
-    match curl_get(
+    let release = curl_get(
         api_url,
         &env,
         GITHUB_CHANGELOG_TIMEOUT_SECS,
         &[("Accept", "application/vnd.github+json")],
-    )
-    .await
-    {
-        Ok(body) => match parse_github_latest_release(&body, meta.release_url) {
-            Ok((version, notes, release_url)) => HarnessChangelog {
-                id: meta.id.to_string(),
-                version: version.or(target),
-                notes,
-                release_url,
-                error: None,
-            },
-            Err(err) => HarnessChangelog {
-                id: meta.id.to_string(),
-                version: target,
-                notes: None,
-                release_url: meta.release_url.to_string(),
-                error: Some(sanitize_error(&err)),
-            },
+    ).await.and_then(|body| {
+        if meta.id == "kimi" {
+            parse_kimi_releases(&body, target.as_deref())
+        } else {
+            parse_github_latest_release(&body, meta.release_url)
+        }
+    });
+    match release {
+        Ok((version, notes, release_url)) => HarnessChangelog {
+            id: meta.id.to_string(),
+            version: version.or(target),
+            notes,
+            release_url,
+            error: None,
         },
         Err(err) => HarnessChangelog {
             id: meta.id.to_string(),
@@ -2977,6 +3095,29 @@ fn parse_github_latest_release(
         .to_string();
 
     Ok((version, notes, release_url))
+}
+
+fn parse_kimi_releases(
+    json_body: &str,
+    target_version: Option<&str>,
+) -> Result<(Option<String>, Option<String>, String), String> {
+    let releases: Vec<Value> =
+        serde_json::from_str(json_body).map_err(|_| "无法解析 GitHub 发布说明".to_string())?;
+    let target = target_version.and_then(normalize_version_display);
+    let (version, release) = releases.iter().filter_map(|release| {
+        if release["draft"] == true || release["prerelease"] == true { return None; }
+        let tag = release["tag_name"].as_str()?.strip_prefix(KIMI_TAG_PREFIX)?;
+        let version = semver::Version::parse(tag).ok()?;
+        if !version.pre.is_empty() || target.as_deref().is_some_and(|t| t != tag) {
+            return None;
+        }
+        Some((version, release))
+    }).max_by(|a, b| a.0.cmp(&b.0))
+        .ok_or_else(|| "未找到 Kimi Code 发布说明".to_string())?;
+    let notes = release["body"].as_str().map(str::trim).filter(|s| !s.is_empty())
+        .map(|s| truncate_markdown(s, MAX_CHANGELOG_CHARS));
+    let url = sanitize_http_url(release["html_url"].as_str());
+    Ok((Some(version.to_string()), notes, if url.is_empty() { KIMI_RELEASE_URL.into() } else { url }))
 }
 
 /// Locates `## Antigravity CLI` in `changelog.md` and extracts the entry matching
@@ -3684,7 +3825,7 @@ mod tests {
         let default_ids: Vec<String> = default_list.iter().map(target_id).collect();
         assert_eq!(
             default_ids,
-            vec!["claude", "codex", "antigravity", "pi", "opencode"]
+            vec!["claude", "codex", "antigravity", "pi", "opencode", "kimi"]
         );
 
         let custom = resolve_target_harnesses(
@@ -4190,5 +4331,116 @@ done
         let out = unlimited.expect("unlimited command should complete");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    }
+
+    #[test]
+    fn parses_kimi_github_releases_filtering_desktop_draft_and_canary_tags() {
+        let body = r#"[
+            {"tag_name":"kimi-code-desktop@9.0.0"},
+            {"tag_name":"@moonshot-ai/kimi-code@3.0.0","draft":true},
+            {"tag_name":"@moonshot-ai/kimi-code@2.13.0","prerelease":true},
+            {"tag_name":"@moonshot-ai/kimi-code@2.12.0-canary.1"},
+            {"tag_name":"@moonshot-ai/kimi-code@2.9.0","body":"Older notes"},
+            {"tag_name":"@moonshot-ai/kimi-code@2.11.0","body":"New notes","html_url":"javascript:alert(1)"}
+        ]"#;
+        let (version, notes, url) = parse_kimi_releases(body, None).unwrap();
+        assert_eq!(version.as_deref(), Some("2.11.0"));
+        assert_eq!(notes.as_deref(), Some("New notes"));
+        assert_eq!(url, KIMI_RELEASE_URL);
+        let (_, notes, _) = parse_kimi_releases(body, Some("2.9.0")).unwrap();
+        assert_eq!(notes.as_deref(), Some("Older notes"));
+        assert!(parse_kimi_releases(body, Some("9.0.0")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kimi_update_runs_upgrade_yes_and_verifies_version_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "helm-kimi-update-test-{}",
+            crate::history::new_uuid_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let version_file = dir.join("version.txt");
+        let args_file = dir.join("args.txt");
+        let mode_file = dir.join("mode.txt");
+        let bin = dir.join("fake-kimi");
+
+        let script = format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  cat \"{}\"\n  exit 0\nfi\nprintf '%s\\n' \"$*\" > \"{}\"\nmode=$(cat \"{}\")\nif [ \"$mode\" = \"upgrade\" ]; then\n  printf '2.11.0\\n' > \"{}\"\n  echo \"Upgraded to 2.11.0\"\n  exit 0\nfi\nif [ \"$mode\" = \"regress\" ]; then\n  printf '2.9.0\\n' > \"{}\"\n  echo \"Done\"\n  exit 0\nfi\necho \"Error: upgrade failed\" >&2\nexit 1\n",
+            version_file.display(),
+            args_file.display(),
+            mode_file.display(),
+            version_file.display(),
+            version_file.display()
+        );
+        std::fs::write(&bin, script).unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+
+        let env = HashMap::from([("PATH".to_string(), "/usr/bin:/bin".to_string())]);
+
+        // Upgrade succeeds and invokes `upgrade --yes`.
+        std::fs::write(&version_file, "2.10.2\n").unwrap();
+        std::fs::write(&mode_file, "upgrade").unwrap();
+        let ok = run_kimi_update(
+            &bin,
+            &bin,
+            &env,
+            &dir,
+            Some("2.11.0"),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await;
+        assert!(ok.success, "expected upgrade success: {:?}", ok);
+        assert_eq!(ok.id, "kimi");
+        assert_eq!(ok.previous_version.as_deref(), Some("2.10.2"));
+        assert_eq!(ok.new_version.as_deref(), Some("2.11.0"));
+        assert_eq!(std::fs::read_to_string(&args_file).unwrap().trim(), "upgrade --yes");
+
+        // Regression fails even on exit code 0.
+        std::fs::write(&version_file, "2.10.2\n").unwrap();
+        std::fs::write(&mode_file, "regress").unwrap();
+        let regressed = run_kimi_update(
+            &bin,
+            &bin,
+            &env,
+            &dir,
+            Some("2.11.0"),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await;
+        assert!(!regressed.success);
+        assert!(regressed
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("版本异常回退"));
+
+        // Non-zero exit fails with sanitized stderr.
+        std::fs::write(&version_file, "2.10.2\n").unwrap();
+        std::fs::write(&mode_file, "fail").unwrap();
+        let failed = run_kimi_update(
+            &bin,
+            &bin,
+            &env,
+            &dir,
+            Some("2.11.0"),
+            Some(Duration::from_secs(5)),
+            None,
+        )
+        .await;
+        assert!(!failed.success);
+        assert!(failed
+            .message
+            .as_deref()
+            .unwrap()
+            .contains("Error: upgrade failed"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -41,6 +41,7 @@ import {
   IconX,
 } from "./Icons";
 import { computeDiffContextGap, resolveDiffContextSource } from "../git/diff-context";
+import { DiffCommentProvider } from "./DiffComments";
 import { DiffBlameProvider } from "./DiffBlame";
 import { DiffContextBlock, useDiffContextExpansion } from "./DiffContextBlock";
 import { SplitDiffView, UnifiedDiffRows } from "./DiffRows";
@@ -155,6 +156,7 @@ export interface GitDiffViewerProps {
 
 export interface InlineGitDiffPreviewProps {
   cwd: string;
+  tabId?: string;
   repo: RepoSummary;
   file: RepoFileChange;
   stagedFile?: RepoFileChange | null;
@@ -206,6 +208,7 @@ function buildRawDiffText(diff: GitFileDiff | null): string {
 
 export function InlineGitDiffPreview({
   cwd,
+  tabId,
   repo,
   file,
   stagedFile = null,
@@ -397,6 +400,9 @@ export function InlineGitDiffPreview({
           </button>
         </div>
       )}
+      <DiffCommentProvider key={`${cwd}:${repo.relPath}:${activeFile.path}:${activeFile.staged}:${loadDiffKey ?? ""}`}
+        cwd={cwd} tabId={tabId} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath}
+        snapshot={readOnlySnapshot} staged={activeFile.staged}>
       <DiffBlameProvider cwd={cwd} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath} diff={diffData}
         source={resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}>
       <div className="max-h-[360px] overflow-auto">
@@ -437,6 +443,7 @@ export function InlineGitDiffPreview({
       </div>
 
       </DiffBlameProvider>
+      </DiffCommentProvider>
 
       {(diffData.isTruncated || onOpenFullDiff) && (
         <div className="flex items-center justify-between gap-2 border-t border-line bg-canvas px-3 py-1.5 text-ui-xs text-muted">
@@ -1153,6 +1160,9 @@ export function GitDiffViewer({
       </div>
 
       {/* Unified Continuous Diff Body */}
+      <DiffCommentProvider key={`${cwd}:${repo.relPath}:${activeFile.path}:${activeFile.staged}:${loadDiffKey ?? ""}`}
+        cwd={cwd} tabId={tabId} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath}
+        snapshot={readOnlySnapshot} staged={activeFile.staged}>
       <DiffBlameProvider cwd={cwd} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath} diff={diffData}
         source={resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}
         wrap={diffWrap} onToggleWrap={() => setReviewDiffWrap(!diffWrap)}>
@@ -1297,6 +1307,7 @@ export function GitDiffViewer({
       </div>
 
       </DiffBlameProvider>
+      </DiffCommentProvider>
 
       {codeNav.filePicker && (
         <FilePicker

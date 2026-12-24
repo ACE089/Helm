@@ -187,6 +187,17 @@ describe("ACP reducer", () => {
     expect(state.acp?.replay).toBeUndefined();
   });
 
+  it("keeps Kimi replay free of injected date reminders and preserves ordinary user text", () => {
+    let state = reduce(createChatState({ harness: "kimi" }), { kind: "local_acp_replay" });
+    state = reduce(state, chunk("user_message_chunk", "hello"));
+    state = reduce(state, chunk("user_message_chunk", "<system-reminder>\nToday's date is 2026-01-01.\n</system-reminder>"));
+    state = reduce(state, chunk("user_message_chunk", " world"));
+    state = reduce(state, ready);
+    expect(state.items).toMatchObject([{ kind: "user", text: "hello world" }]);
+    const auth = reduce(state, { kind: "acp_error", during: "start", code: -32000, message: "Authentication required", authRequired: true });
+    expect(auth.items.at(-1)).toMatchObject({ text: expect.stringContaining("kimi login") });
+  });
+
   it("settles a trailing replay thought without inventing a duration", () => {
     let state = reduce(createChatState({ harness: "antigravity" }), { kind: "local_acp_replay" });
     state = reduce(state, chunk("agent_thought_chunk", "thinking"));

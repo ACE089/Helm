@@ -243,7 +243,30 @@ emit({event:'result',result:{conversation_id:id,status:'SUCCESS',response:'Read 
     )
     .await;
     assert_eq!(resumed["status"], "completed", "{resumed}");
-    let events = serde_json::to_string(&history.load(Harness::Codex, &parent).unwrap()).unwrap();
+    let loaded = history.load(Harness::Codex, &parent).unwrap();
+    let started: Vec<_> = loaded
+        .iter()
+        .filter(|event| event["status"] == "started")
+        .collect();
+    // SHA-256 of b"\x01\x02\x03\x04" ("AQIDBA==") and b"\x00\xff\x61\x0a" ("AP9hCg==").
+    let latest_digest = "9f64a747e1b97f131fabb6b447296c9b6f0201e79fb3c5356e6c77e89b6a806a";
+    let second_digest = "ab537004c8945f156a7ad256f1458647062a1b9d66c60ee78101daef9b58b01d";
+    assert_eq!(started.len(), 4);
+    assert_eq!(started[0]["imageCount"], 2);
+    assert_eq!(
+        started[0]["imageDigests"],
+        serde_json::json!([latest_digest, second_digest])
+    );
+    assert_eq!(started[3]["imageCount"], 1);
+    assert_eq!(
+        started[3]["imageDigests"],
+        serde_json::json!([second_digest])
+    );
+    assert!(loaded
+        .iter()
+        .filter(|event| event["status"] != "started")
+        .all(|event| event.get("imageCount").is_none() && event.get("imageDigests").is_none()));
+    let events = serde_json::to_string(&loaded).unwrap();
     assert!(events.contains("compare"));
     for private in [
         "AP9hCg==",

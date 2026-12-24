@@ -31,7 +31,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
   const currentUnavailable =
     (isPluginId(welcomeTab.harness) && harnessStatuses[welcomeTab.harness]?.installed === false) ||
     availability(welcomeTab.harness) === "no";
-  const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy", pi: msg("pi 和 pi-acp"), opencode: "opencode" };
+  const INSTALL_COMMAND: Record<HarnessId, string> = { claude: "claude", codex: "codex", antigravity: "agy", pi: msg("pi 和 pi-acp"), opencode: "opencode", kimi: "kimi" };
   const leaseRemaining = useLeaseRemaining(guard, guardEnabled && !isAcp(welcomeTab.harness));
 
   const knownProjects = useMemo(

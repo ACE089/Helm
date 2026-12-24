@@ -987,6 +987,7 @@ pub(crate) async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, 
     #[cfg(debug_assertions)]
     let override_bin = std::env::var_os(match id {
         "codex" => "HELM_CODEX_BIN",
+        "kimi" => "HELM_ACP_BIN_KIMI",
         "pi" => "HELM_ACP_BIN_PI",
         "opencode" => "HELM_ACP_BIN_OPENCODE",
         _ => "HELM_ACP_BIN_ANTIGRAVITY",
@@ -1000,7 +1001,12 @@ pub(crate) async fn acp_launch(state: &AppState, id: &str) -> Result<AcpLaunch, 
     let bin = match override_bin {
         Some(path) if path.is_file() => Some(path),
         Some(_) => None,
-        None => harness::find_in_path(spec.runtime.command, env.get("PATH").map(String::as_str).unwrap_or("")),
+        None => harness::find_in_path(spec.runtime.command, env.get("PATH").map(String::as_str).unwrap_or(""))
+            .or_else(|| {
+                if id != "kimi" { return None; }
+                let bin = Path::new(env.get("HOME")?).join(".kimi-code/bin/kimi");
+                bin.is_file().then_some(bin)
+            }),
     }.ok_or_else(|| CommandError::new("harness_missing", spec.install_hint))?;
     Ok(AcpLaunch { bin, args: spec.runtime.args.iter().map(|s| s.to_string()).collect(), env })
 }

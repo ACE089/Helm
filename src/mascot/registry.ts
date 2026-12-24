@@ -5,6 +5,7 @@ import { compileMascotPack, loadMascotPack } from "./pack";
 import { cat } from "./packs/cat";
 import { clawd } from "./packs/clawd";
 import { dragon } from "./packs/dragon";
+import { kimi } from "./packs/kimi";
 import { opencode } from "./packs/opencode";
 import { pi } from "./packs/pi";
 import type { MascotPack, MascotPackSource } from "./types";
@@ -15,6 +16,7 @@ export const BUILTIN_MASCOTS: Record<BuiltinHarnessId, MascotPackSource> = {
   antigravity: cat,
   pi,
   opencode,
+  kimi,
 };
 
 const builtins = new Map<string, MascotPack>();

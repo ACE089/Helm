@@ -1,6 +1,6 @@
 import { defaultNewChatModelAndEffort, useApp, type AppState, type TabState } from "../app-store";
 import { bridge, type HistoryTarget, type ModelInfo } from "../bridge";
-import { hasCapability, type HarnessId } from "../harness";
+import { HARNESSES, type HarnessId } from "../harness";
 import { msg } from "../locale";
 import { activeProviderProfile, profileModelAliases, resolveCatalogModels } from "../provider/model-catalog";
 import { groupOf, groups, recentSteps, taskTitle } from "../tasks";
@@ -139,7 +139,7 @@ type Candidate = { ref:Reference; path?:string; updated:number; tab?:TabState };
 export function catalog(state=useApp.getState()) {
   const rows = new Map<string,Candidate>();
   const add = (harness:HarnessId,cwd:string,title:string,time:number,nativeId?:string,tab?:TabState,path?:string) => {
-    if (!cwd || routerPath(cwd) || !hasCapability(harness, "router")) return;
+    if (!cwd || routerPath(cwd) || !HARNESSES.some(h => h.id === harness)) return;
     const key = harness+":"+(nativeId||tab?.id);
     const prev = rows.get(key);
     const alias = state.workspace.sessionAliases[nativeId||tab?.id||""];
