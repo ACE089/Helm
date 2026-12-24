@@ -171,6 +171,14 @@ mod socket_tests {
         );
         assert!(std::os::unix::net::UnixStream::connect(&path).is_ok());
         drop(listener);
+        // On macOS, a concurrent test's fork/exec can briefly inherit the
+        // listener fd during Rust's non-atomic socket()+FD_CLOEXEC window.
+        for _ in 0..500 {
+            if std::os::unix::net::UnixStream::connect(&path).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         prepare_socket_directory(&temp.path).unwrap();
         assert!(!path.exists());
         assert_eq!(
