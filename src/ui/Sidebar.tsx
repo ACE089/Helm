@@ -61,6 +61,7 @@ import { shortcutLabel } from "./shortcuts";
 import { startPrimaryNewChat } from "./sidebar-new-chat";
 import { startColumnDrag } from "./column-drag";
 import { startListReorderDrag } from "./list-drag";
+import { useReorderMotion } from "./use-reorder-motion";
 import { isImeComposing } from "./ime";
 import { maxSidebarWidth } from "./sidebar-width";
 import { HarnessUpdateCard } from "./HarnessUpdateCard";
@@ -186,8 +187,6 @@ type ActiveDragState =
       left: number;
       width: number;
       height: number;
-      pointerY: number;
-      grabOffsetY: number;
     }
   | {
       kind: "session";
@@ -199,8 +198,6 @@ type ActiveDragState =
       left: number;
       width: number;
       height: number;
-      pointerY: number;
-      grabOffsetY: number;
     };
 
 function displayProjectName(name: string): string {
@@ -292,7 +289,6 @@ interface SessionRowProps {
   now: number;
   showHarness: boolean;
   outerRef: (el: HTMLElement | null) => void;
-  flipRef: (el: HTMLElement | null) => void;
   onSelect: () => void;
   onToggleArchive: () => void;
   onRequestDelete?: () => void;
@@ -316,7 +312,6 @@ function SessionRow({
   now,
   showHarness,
   outerRef,
-  flipRef,
   onSelect,
   onToggleArchive,
   onRequestDelete,
@@ -342,7 +337,6 @@ function SessionRow({
   return (
     <div ref={outerRef} className="w-full">
       <div
-        ref={flipRef}
         role="button"
         tabIndex={0}
         title={editing ? undefined : (tooltip ?? displayTitle)}
@@ -672,12 +666,8 @@ export function Sidebar() {
   const selectedDuringFilterRef = useRef<string | null>(null);
   const flashTimerRef = useRef<number | null>(null);
   const sessionRowElsRef = useRef<Map<string, HTMLElement>>(new Map());
-  const sessionFlipElsRef = useRef<Map<string, HTMLElement>>(new Map());
   const projectGroupElsRef = useRef<Map<string, HTMLElement>>(new Map());
-  const projectFlipElsRef = useRef<Map<string, HTMLElement>>(new Map());
-  const prevFlipTopsRef = useRef<Map<string, number>>(new Map());
-  const currentSessionTargetIndexRef = useRef<number>(0);
-  const currentProjectTargetIndexRef = useRef<number>(0);
+  const motion = useReorderMotion(dragState?.targetIndex);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const now = useNow(60_000);
 
@@ -685,49 +675,6 @@ export function Sidebar() {
     dragCleanupRef.current?.();
     if (flashTimerRef.current !== null) window.clearTimeout(flashTimerRef.current);
   }, []);
-
-  useLayoutEffect(() => {
-    if (!dragState) {
-      prevFlipTopsRef.current.clear();
-      for (const el of projectFlipElsRef.current.values()) {
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-      for (const el of sessionFlipElsRef.current.values()) {
-        el.style.transition = "";
-        el.style.transform = "";
-      }
-      return;
-    }
-
-    const outerMap =
-      dragState.kind === "project" ? projectGroupElsRef.current : sessionRowElsRef.current;
-    const innerMap =
-      dragState.kind === "project" ? projectFlipElsRef.current : sessionFlipElsRef.current;
-    const sourceId =
-      dragState.kind === "project" ? dragState.sourceCwd : dragState.sourceKey;
-
-    const nextTops = new Map<string, number>();
-    for (const [id, innerEl] of innerMap) {
-      if (id === sourceId) continue;
-      const outerEl = outerMap.get(id);
-      if (!outerEl) continue;
-      const newTop = outerEl.getBoundingClientRect().top;
-      nextTops.set(id, newTop);
-      const prevTop = prevFlipTopsRef.current.get(id);
-      if (prevTop !== undefined) {
-        const delta = prevTop - newTop;
-        if (Math.abs(delta) >= 1) {
-          innerEl.style.transition = "none";
-          innerEl.style.transform = `translateY(${delta}px)`;
-          void innerEl.getBoundingClientRect();
-          innerEl.style.transition = "transform 160ms cubic-bezier(0.2, 0.8, 0.2, 1)";
-          innerEl.style.transform = "";
-        }
-      }
-    }
-    prevFlipTopsRef.current = nextTops;
-  }, [dragState?.kind, dragState?.sourceIndex, dragState?.targetIndex]);
 
   const tabValues = Object.values(tabs);
   const allEntries = useMemo(
@@ -1195,25 +1142,27 @@ export function Sidebar() {
     if (sourceIndex < 0 || siblings.length < 2) return;
     dragCleanupRef.current?.();
     const siblingKeys = siblings.map((s) => s.key);
+    const getItems = () => {
+      const preview = applyPreviewOrder(
+        siblings,
+        sourceIndex,
+        motion.renderedIndex.current ?? sourceIndex,
+      );
+      return preview.flatMap((sibling) => {
+        const element = sessionRowElsRef.current.get(sibling.key);
+        return element ? [{ id: sibling.key, element }] : [];
+      });
+    };
     dragCleanupRef.current = startListReorderDrag(event, {
       sourceId: entry.key,
       sourceIndex,
       sourceElement: rowEl,
-      getItems: () => {
-        const preview = applyPreviewOrder(
-          siblings,
-          sourceIndex,
-          currentSessionTargetIndexRef.current,
-        );
-        return preview.flatMap((sibling) => {
-          const element = sessionRowElsRef.current.get(sibling.key);
-          return element ? [{ id: sibling.key, element }] : [];
-        });
-      },
+      getItems,
       scrollContainer: scrollListRef.current,
-      onDragStart: ({ rect, pointerY, grabOffsetY }) => {
+      onDragStart: (info) => {
+        const { rect } = info;
+        motion.start(info, entry.key, getItems);
         setRowMenu(null);
-        currentSessionTargetIndexRef.current = sourceIndex;
         setDragState({
           kind: "session",
           scopeKey,
@@ -1224,15 +1173,10 @@ export function Sidebar() {
           left: rect.left,
           width: rect.width,
           height: rect.height,
-          pointerY,
-          grabOffsetY,
         });
       },
-      onPointerMove: (pointerY) => {
-        setDragState((prev) => (prev ? { ...prev, pointerY } : null));
-      },
+      onPointerMove: motion.move,
       onTargetIndexChange: (targetIndex) => {
-        currentSessionTargetIndexRef.current = targetIndex;
         setDragState((prev) => (prev ? { ...prev, targetIndex } : null));
       },
       onCommit: (targetIndex) => {
@@ -1263,25 +1207,27 @@ export function Sidebar() {
     const sourceIndex = opts.cwds.indexOf(opts.cwd);
     if (sourceIndex < 0 || opts.cwds.length < 2) return;
     dragCleanupRef.current?.();
+    const getItems = () => {
+      const preview = applyPreviewOrder(
+        opts.cwds,
+        sourceIndex,
+        motion.renderedIndex.current ?? sourceIndex,
+      );
+      return preview.flatMap((itemCwd) => {
+        const element = projectGroupElsRef.current.get(itemCwd);
+        return element ? [{ id: itemCwd, element }] : [];
+      });
+    };
     dragCleanupRef.current = startListReorderDrag(event, {
       sourceId: opts.cwd,
       sourceIndex,
       sourceElement: sourceEl,
-      getItems: () => {
-        const preview = applyPreviewOrder(
-          opts.cwds,
-          sourceIndex,
-          currentProjectTargetIndexRef.current,
-        );
-        return preview.flatMap((itemCwd) => {
-          const element = projectGroupElsRef.current.get(itemCwd);
-          return element ? [{ id: itemCwd, element }] : [];
-        });
-      },
+      getItems,
       scrollContainer: scrollListRef.current,
-      onDragStart: ({ rect, pointerY, grabOffsetY }) => {
+      onDragStart: (info) => {
+        const { rect } = info;
+        motion.start(info, opts.cwd, getItems);
         setRowMenu(null);
-        currentProjectTargetIndexRef.current = sourceIndex;
         setDragState({
           kind: "project",
           scope: opts.scope,
@@ -1294,15 +1240,10 @@ export function Sidebar() {
           left: rect.left,
           width: rect.width,
           height: rect.height,
-          pointerY,
-          grabOffsetY,
         });
       },
-      onPointerMove: (pointerY) => {
-        setDragState((prev) => (prev ? { ...prev, pointerY } : null));
-      },
+      onPointerMove: motion.move,
       onTargetIndexChange: (targetIndex) => {
-        currentProjectTargetIndexRef.current = targetIndex;
         setDragState((prev) => (prev ? { ...prev, targetIndex } : null));
       },
       onCommit: (targetIndex) => {
@@ -1387,7 +1328,7 @@ export function Sidebar() {
                   else sessionRowElsRef.current.delete(entry.key);
                 }}
                 style={{ height: Math.max(28, dragState.height) }}
-                className="w-full rounded-[9px] border border-dashed border-line-strong/80 bg-hover/35"
+                className="w-full reorder-slot rounded-[9px]"
               />
             );
           }
@@ -1415,10 +1356,6 @@ export function Sidebar() {
               outerRef={(el) => {
                 if (el) sessionRowElsRef.current.set(entry.key, el);
                 else sessionRowElsRef.current.delete(entry.key);
-              }}
-              flipRef={(el) => {
-                if (el) sessionFlipElsRef.current.set(entry.key, el);
-                else sessionFlipElsRef.current.delete(entry.key);
               }}
               onSelect={() => handleSelectEntry(entry, scopeKey)}
               onToggleArchive={() => toggleArchive(entry.key)}
@@ -1893,7 +1830,7 @@ export function Sidebar() {
                               else projectGroupElsRef.current.delete(item.cwd);
                             }}
                             style={{ height: Math.max(40, Math.min(dragState.height, 56)) }}
-                            className="rounded-[9px] border border-dashed border-line-strong/80 bg-hover/35"
+                            className="reorder-slot rounded-[9px]"
                           />
                         );
                       }
@@ -1905,13 +1842,7 @@ export function Sidebar() {
                             else projectGroupElsRef.current.delete(item.cwd);
                           }}
                         >
-                          <div
-                            ref={(el) => {
-                              if (el) projectFlipElsRef.current.set(item.cwd, el);
-                              else projectFlipElsRef.current.delete(item.cwd);
-                            }}
-                            className="flex flex-col gap-0.5"
-                          >
+                          <div className="flex flex-col gap-0.5">
                             {renderProjectTabRow(item.cwd, false, canReorderTabProjects)}
                             {item.spaces.map((spaceCwd) => renderProjectTabRow(spaceCwd, true, false))}
                           </div>
@@ -1971,7 +1902,7 @@ export function Sidebar() {
                         >
                           <div
                             style={{ height: Math.max(28, Math.min(dragState.height, 44)) }}
-                            className="rounded-[9px] border border-dashed border-line-strong/80 bg-hover/35"
+                            className="reorder-slot rounded-[9px]"
                           />
                         </div>
                       );
@@ -1987,12 +1918,7 @@ export function Sidebar() {
                         }}
                         className="mb-3"
                       >
-                        <div
-                          ref={(el) => {
-                            if (el) projectFlipElsRef.current.set(group.cwd, el);
-                            else projectFlipElsRef.current.delete(group.cwd);
-                          }}
-                        >
+                        <div>
                           <ProjectGroupHeader
                             cwd={group.cwd}
                             projectName={displayProjectName(group.projectName)}
@@ -2072,7 +1998,7 @@ export function Sidebar() {
                     >
                       <div
                         style={{ height: Math.max(28, Math.min(dragState.height, 44)) }}
-                        className="rounded-[9px] border border-dashed border-line-strong/80 bg-hover/35"
+                        className="reorder-slot rounded-[9px]"
                       />
                     </div>
                   );
@@ -2090,12 +2016,7 @@ export function Sidebar() {
                     }}
                     className="mb-3"
                   >
-                    <div
-                      ref={(el) => {
-                        if (el) projectFlipElsRef.current.set(group.cwd, el);
-                        else projectFlipElsRef.current.delete(group.cwd);
-                      }}
-                    >
+                    <div>
                       <ProjectGroupHeader
                         cwd={group.cwd}
                         projectName={projectDisplayName}
@@ -2471,18 +2392,10 @@ export function Sidebar() {
       {/* Floating slider card while dragging */}
       {dragState && (
         <div
-          style={{
-            left: dragState.left,
-            width: dragState.width,
-            top: Math.max(
-              8,
-              Math.min(
-                window.innerHeight - dragState.height - 8,
-                dragState.pointerY - dragState.grabOffsetY,
-              ),
-            ),
-          }}
-          className="pointer-events-none fixed z-50 flex items-center gap-2 rounded-[9px] border border-line-strong bg-surface-elevated px-2.5 py-1.5 text-ink shadow-[var(--popover-shadow)]"
+          ref={motion.preview}
+          aria-hidden="true"
+          style={{ left: dragState.left, width: dragState.width, height: dragState.height }}
+          className="reorder-preview fixed top-0 z-50 flex items-center gap-2 rounded-[9px] px-2.5 text-ink"
         >
           {dragState.kind === "project" ? (
             dragState.subtitle ? (

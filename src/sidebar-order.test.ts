@@ -682,6 +682,90 @@ describe("startListReorderDrag slider drag helper", () => {
     expect(body.style.cursor).toBe("default");
     expect(onEndCancel).toHaveBeenCalledTimes(1);
   });
+
+  function dragRows(tops: number[], height: number, from: number, grab: number, render = true) {
+    const listeners = new Map<string, (event: unknown) => void>();
+    vi.stubGlobal("window", {
+      addEventListener: (type: string, fn: (event: unknown) => void) => listeners.set(type, fn),
+      removeEventListener: (type: string) => listeners.delete(type),
+      getSelection: () => null,
+    });
+    vi.stubGlobal("document", { body: { style: {}, dataset: {} } });
+
+    const ids = tops.map((_, i) => String(i));
+    let order = ids;
+    const items = () => order.map((id, i) => ({
+      id,
+      element: {
+        getBoundingClientRect: () => ({ top: tops[i], height, left: 0, width: 240 }),
+      } as HTMLElement,
+    }));
+    const targets: number[] = [];
+    const commit = vi.fn();
+    startListReorderDrag({ clientX: 10, clientY: tops[from] + grab, button: 0 }, {
+      sourceId: ids[from],
+      sourceIndex: from,
+      sourceElement: items()[from].element,
+      getItems: items,
+      onDragStart: vi.fn(),
+      onPointerMove: vi.fn(),
+      onTargetIndexChange: (index) => {
+        targets.push(index);
+        if (render) order = applyPreviewOrder(ids, from, index);
+      },
+      onCommit: commit,
+      onEnd: vi.fn(),
+    });
+    const emit = (type: string, top: number) => listeners.get(type)!({ clientX: 10, clientY: top + grab });
+    return {
+      targets, commit,
+      move: (top: number) => emit("mousemove", top),
+      drop: (top: number) => emit("mouseup", top),
+    };
+  }
+
+  it.each([0, 28, 56])("uses the moving edge in both directions with a %ipx grab offset", (grab) => {
+    const up = dragRows([0, 64], 56, 1, grab);
+    up.move(26);
+    expect(up.targets).toEqual([]);
+    up.move(23);
+    expect(up.targets).toEqual([0]);
+    up.move(26);
+    up.drop(26);
+    expect(up.targets).toEqual([0]);
+    expect(up.commit).toHaveBeenCalledWith(0);
+
+    const down = dragRows([0, 64], 56, 0, grab);
+    down.move(38);
+    expect(down.targets).toEqual([]);
+    down.move(41);
+    expect(down.targets).toEqual([1]);
+    down.move(38);
+    down.drop(38);
+    expect(down.targets).toEqual([1]);
+    expect(down.commit).toHaveBeenCalledWith(1);
+  });
+
+  it("tracks reversals, skipped rows and the final drop before the preview renders", () => {
+    const drag = dragRows([0, 34, 68, 102], 30, 3, 15, false);
+    drag.move(75);
+    drag.move(75);
+    expect(drag.targets).toEqual([2]);
+    drag.move(95);
+    drag.move(40);
+    drag.drop(5);
+    expect(drag.targets).toEqual([2, 3, 1, 0]);
+    expect(drag.commit).toHaveBeenCalledWith(0);
+  });
+
+  it("excludes expanded file lists from the placeholder height during a quick reversal", () => {
+    const drag = dragRows([0, 300, 500], 56, 2, 50, false);
+    drag.move(320);
+    drag.move(338);
+    drag.drop(338);
+    expect(drag.targets).toEqual([1, 2]);
+    expect(drag.commit).not.toHaveBeenCalled();
+  });
 });
 
 describe("sliceVisibleSessions", () => {

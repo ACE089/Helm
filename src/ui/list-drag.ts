@@ -1,6 +1,11 @@
+import { flushSync } from "react-dom";
+import { reorderBounds } from "./use-reorder-motion";
+
 export interface ReorderDragItem {
   id: string;
   element: HTMLElement;
+  /** Animate the whole row when the drop target is only its header. */
+  row?: HTMLElement;
 }
 
 export interface ListReorderDragStartInfo {
@@ -12,26 +17,44 @@ export interface ListReorderDragStartInfo {
 const DRAG_THRESHOLD_PX = 5;
 const EDGE_SCROLL_ZONE_PX = 28;
 const EDGE_SCROLL_STEP_PX = 8;
+const SWAP_HYSTERESIS_PX = 4;
+const MAX_ADJACENT_GAP_PX = 24;
 
 function computeTargetIndex(
-  clientY: number,
+  cardTop: number,
+  cardHeight: number,
   items: ReorderDragItem[],
+  renderedIdx: number,
   currentIndex: number,
 ): number {
-  const rects = items.map((item) => item.element.getBoundingClientRect());
-  for (let i = 0; i < currentIndex; i++) {
-    const r = rects[i];
-    if (clientY < r.top + r.height / 2) {
-      return i;
+  const rects = items.map(reorderBounds);
+  const [slot] = rects.splice(renderedIdx, 1);
+  const current = Math.min(currentIndex, rects.length);
+
+  // If another move arrives before the preview renders, account for the
+  // siblings that will slide into the old slot. Ignore gaps from expanded trees.
+  if (current !== renderedIdx) {
+    const gap = [
+      rects[renderedIdx]?.top - slot.bottom,
+      slot.top - rects[renderedIdx - 1]?.bottom,
+    ].find((value) => value >= 0 && value <= MAX_ADJACENT_GAP_PX) ?? 0;
+    const shift = current < renderedIdx ? Math.min(slot.height, cardHeight) + gap : -slot.height - gap;
+    for (let i = Math.min(current, renderedIdx); i < Math.max(current, renderedIdx); i++) {
+      rects[i].top += shift;
     }
   }
-  for (let j = items.length - 1; j > currentIndex; j--) {
-    const r = rects[j];
-    if (clientY > r.top + r.height / 2) {
-      return j;
-    }
+
+  // Cross a sibling with the leading edge, independent of where it was grabbed.
+  // A small dead band keeps a stationary card from swapping straight back.
+  for (let i = 0; i < current; i++) {
+    const { top, height } = rects[i];
+    if (cardTop < top + height / 2 - SWAP_HYSTERESIS_PX) return i;
   }
-  return currentIndex;
+  for (let i = rects.length - 1; i >= current; i--) {
+    const { top, height } = rects[i];
+    if (cardTop + cardHeight > top + height / 2 + SWAP_HYSTERESIS_PX) return i + 1;
+  }
+  return current;
 }
 
 /**
@@ -94,8 +117,14 @@ export function startListReorderDrag(
   const updateTargetForPointer = (pointerY: number) => {
     const items = opts.getItems();
     const renderedIdx = items.findIndex((item) => item.id === opts.sourceId);
-    if (renderedIdx < 0 || renderedIdx !== currentIndex) return;
-    const nextIndex = computeTargetIndex(pointerY, items, currentIndex);
+    if (renderedIdx < 0 || items.length < 2) return;
+    const nextIndex = computeTargetIndex(
+      pointerY - grabOffsetY,
+      sourceRect.height,
+      items,
+      renderedIdx,
+      currentIndex,
+    );
     if (nextIndex !== currentIndex) {
       currentIndex = nextIndex;
       opts.onTargetIndexChange(nextIndex);
@@ -164,7 +193,9 @@ export function startListReorderDrag(
         document.body.dataset.helmDragging = "true";
       }
       window.getSelection()?.removeAllRanges();
-      opts.onDragStart({
+      // Mount the compact placeholder before the first hit test. An expanded
+      // source can shrink by hundreds of pixels even if the pointer stops here.
+      flushSync(() => opts.onDragStart({
         rect: {
           left: sourceRect.left,
           top: sourceRect.top,
@@ -173,8 +204,7 @@ export function startListReorderDrag(
         },
         pointerY: latestPointerY,
         grabOffsetY,
-      });
-      // A fast drag can cross a sibling on its very first mousemove.
+      }));
       updateTargetForPointer(latestPointerY);
       maybeStartEdgeScroll();
       return;
@@ -185,10 +215,15 @@ export function startListReorderDrag(
     maybeStartEdgeScroll();
   };
 
-  const onUp = () => {
+  const onUp = (upEvent?: MouseEvent) => {
     if (!active) return;
-    // Starting the preview may have collapsed an expanded source row.
-    if (dragging) updateTargetForPointer(latestPointerY);
+    // A quick release can travel beyond the last mousemove.
+    if (dragging) {
+      if (typeof upEvent?.clientY === "number" && Number.isFinite(upEvent.clientY)) {
+        latestPointerY = upEvent.clientY;
+      }
+      updateTargetForPointer(latestPointerY);
+    }
     const wasDragging = dragging;
     const finalIndex = currentIndex;
     cleanup();

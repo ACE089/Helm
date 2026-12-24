@@ -4441,7 +4441,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                     if (event.target === event.currentTarget) repoReorder.onMouseDown(event, index);
                   } : undefined}
                   className={repoReorder.draggingPath === repo.relPath
-                    ? "rounded-[10px] border border-dashed border-blue/60 bg-blue-soft [&>*:first-child]:invisible [&>*:not(:first-child)]:hidden"
+                    ? "reorder-slot rounded-[10px] [&>*:first-child]:invisible [&>*:not(:first-child)]:hidden"
                     : isMultiRepo ? "rounded-[10px] border border-line bg-surface/50" : ""}
                 >
                   {renderRepoHeader(repo, allFiles, index, isCollapsed)}

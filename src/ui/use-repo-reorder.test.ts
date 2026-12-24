@@ -283,6 +283,37 @@ describe("useRepoReorder expanded header drag area", () => {
     expect(dom.headerBScroll).toHaveBeenCalledWith({ block: "nearest" });
   });
 
+  it("reorders upward when the floating header's top edge crosses the previous header midline even before the pointer does", () => {
+    const { body, emit, flushRaf } = setupDragGlobals();
+    const dom = makeMultiRepoDom();
+    const cwd = "/path/to/workspace";
+    const repos = [makeRepo("repo-a"), makeRepo("repo-b")];
+    const api = captureUseRepoReorder(cwd, repos, dom.scrollContainer);
+
+    // Grab near the bottom rail of Repo B's header (top=348, height=56, grabOffsetY=48).
+    api.onMouseDown(
+      {
+        button: 0,
+        clientX: 220,
+        clientY: 396,
+        target: toMockElement(dom.blankRailB),
+        currentTarget: dom.headerBEl,
+      } as unknown as ReactMouseEvent<HTMLElement>,
+      1,
+    );
+
+    // Move so floating card top is 22 (< Repo A midline 28 - 4 = 24), while pointerY=70 is still below Repo A (0..56).
+    emit("mousemove", { clientX: 220, clientY: 70 });
+    expect(body.dataset.helmDragging).toBe("true");
+    // Final mouseup at the same position commits repo-b above repo-a even without a re-render.
+    emit("mouseup", { clientX: 220, clientY: 70 });
+
+    expect("helmDragging" in body.dataset).toBe(false);
+    expect(useReviewStore.getState().repoOrderByCwd[cwd]).toEqual(["repo-b", "repo-a"]);
+    flushRaf();
+    expect(dom.headerBScroll).toHaveBeenCalledWith({ block: "nearest" });
+  });
+
   it("uses the header as the drag anchor when grabbing the repo card frame", () => {
     const { body, emit, flushRaf } = setupDragGlobals();
     const dom = makeMultiRepoDom();

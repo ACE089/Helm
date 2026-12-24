@@ -13,12 +13,13 @@ import { moveRepoCard, orderRepoCards } from "../review/repo-order";
 import { useReviewStore } from "../review/store";
 import { applyPreviewOrder } from "../sidebar-order";
 import { startListReorderDrag } from "./list-drag";
+import { useReorderMotion } from "./use-reorder-motion";
 
 interface RepoDrag {
   from: number;
   to: number;
   left: number;
-  top: number;
+  height: number;
   width: number;
 }
 
@@ -42,7 +43,7 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
   const [drag, setDrag] = useState<RepoDrag | null>(null);
   const cancel = useRef<(() => void) | null>(null);
   const dragged = useRef(false);
-  const preview = useRef<HTMLDivElement>(null);
+  const motion = useReorderMotion(drag?.to);
 
   // A refresh can change which cards the indices refer to.
   useLayoutEffect(() => () => cancel.current?.(), [entries, cwd]);
@@ -77,25 +78,25 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
     const scrollContainer = scrollRef.current;
     if (!header || !scrollContainer || !entries[from]) return;
     cancel.current?.();
-    let offset = 0;
+    const sourceId = entries[from].repo.relPath;
+    // Cross each header independently of the files expanded below it.
+    const getItems = () => Array.from(
+      scrollContainer.querySelectorAll<HTMLElement>("[data-repo-header]"),
+      (element) => ({ id: element.dataset.repoHeader!, element, row: element.parentElement ?? element }),
+    );
     cancel.current = startListReorderDrag(event, {
-      sourceId: entries[from].repo.relPath,
+      sourceId,
       sourceIndex: from,
       sourceElement: header,
       scrollContainer,
-      // Cross each repo's header bar, regardless of how many files are expanded below it.
-      getItems: () => Array.from(
-        scrollContainer.querySelectorAll<HTMLElement>("[data-repo-header]"),
-        (element) => ({ id: element.dataset.repoHeader!, element }),
-      ),
-      onDragStart: ({ rect, pointerY, grabOffsetY }) => {
+      getItems,
+      onDragStart: (info) => {
         dragged.current = true;
-        offset = grabOffsetY;
-        setDrag({ from, to: from, left: rect.left, top: pointerY - offset, width: rect.width });
+        motion.start(info, sourceId, getItems);
+        const { left, width, height } = info.rect;
+        setDrag({ from, to: from, left, width, height });
       },
-      onPointerMove: (y) => {
-        if (preview.current) preview.current.style.top = `${y - offset}px`;
-      },
+      onPointerMove: motion.move,
       onTargetIndexChange: (to) => setDrag((prev) => prev && { ...prev, to }),
       onCommit: (to) => move(from, to, header),
       onEnd: () => {
@@ -116,10 +117,10 @@ export function useRepoReorder<T extends { repo: RepoSummary }>(
     onKeyDown,
     overlay: drag && source && createPortal(
       <div
-        ref={preview}
+        ref={motion.preview}
         aria-hidden="true"
-        style={{ left: drag.left, top: drag.top, width: drag.width }}
-        className="pointer-events-none fixed z-[100] rounded-[10px] border border-blue/50 bg-surface px-3 py-2 shadow-lg"
+        style={{ left: drag.left, height: drag.height, width: drag.width }}
+        className="reorder-preview fixed top-0 z-[100] flex flex-col justify-center rounded-[10px] px-3"
       >
         <div className="truncate text-ui font-semibold text-ink-strong">{source.name}</div>
         <div className="mt-0.5 truncate font-mono text-ui-xs text-muted">{source.branch}</div>
