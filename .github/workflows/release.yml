@@ -6,15 +6,15 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: macOS runner pool ("auto" falls back across Intel and Apple Silicon pools if runner acquisition times out)
+        description: macOS runner pool ("auto" runs parallel Apple Silicon builds on macos-15 with fallback to macos-26 and macos-15-intel)
         type: choice
         default: auto
         options:
           - auto
-          - macos-15-intel
-          - macos-26-intel
           - macos-15
           - macos-26
+          - macos-15-intel
+          - macos-26-intel
 
 permissions:
   contents: read
@@ -24,6 +24,7 @@ concurrency:
 
 env:
   TAURI_SIGNING_PUBLIC_KEY: ${{ vars.TAURI_SIGNING_PUBLIC_KEY }}
+  HELM_CI_TMPDIR: /tmp/helm-ci-tmp
   GIT_AUTHOR_NAME: Helm CI
   GIT_AUTHOR_EMAIL: ci@helm.invalid
   GIT_COMMITTER_NAME: Helm CI
@@ -61,35 +62,175 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: pnpm/action-setup@v4
-        if: ${{ steps.release_check.outputs.already_published != 'true' }}
-        with:
-          version: 10
       - uses: actions/setup-node@v4
         if: ${{ steps.release_check.outputs.already_published != 'true' }}
         with:
           node-version: 22
-          cache: "pnpm"
       - name: Validate release metadata and repository hygiene
         if: ${{ steps.release_check.outputs.already_published != 'true' }}
         run: |
           node scripts/release.mjs config > /dev/null
           bash scripts/check-release.sh
+
+  frontend:
+    needs: preflight
+    if: ${{ needs.preflight.outputs.already_published != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
       - name: Install frontend dependencies and run checks
-        if: ${{ steps.release_check.outputs.already_published != 'true' }}
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
 
-  build:
+  rust-test:
     needs: preflight
     if: ${{ needs.preflight.outputs.already_published != 'true' }}
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15-intel' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}
     outputs:
       acquired: ${{ steps.acquired.outputs.value }}
     env:
-      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - id: acquired
+        run: echo "value=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: helm-${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}-test
+          save-if: "false"
+      - name: Fetch and test Rust crates
+        working-directory: src-tauri
+        run: |
+          export TMPDIR="$HELM_CI_TMPDIR"
+          mkdir -p "$TMPDIR"
+          cargo fetch --locked
+          cargo test --locked --offline
+
+  build-arm64:
+    needs: preflight
+    if: ${{ needs.preflight.outputs.already_published != 'true' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}
+    outputs:
+      acquired: ${{ steps.acquired.outputs.value }}
+    steps:
+      - id: acquired
+        run: echo "value=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+      - name: Prepare public updater settings
+        run: node scripts/release.mjs config > "$RUNNER_TEMP/release.json"
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: helm-${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}-aarch64-apple-darwin
+          save-if: "false"
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build Apple Silicon app
+        run: |
+          export TMPDIR="$HELM_CI_TMPDIR"
+          mkdir -p "$TMPDIR"
+          pnpm tauri build --ci --target aarch64-apple-darwin --bundles app --config "$RUNNER_TEMP/release.json"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/Helm-arm64.app.tar" -C src-tauri/target/aarch64-apple-darwin/release/bundle/macos Helm.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64-app
+          path: ${{ runner.temp }}/Helm-arm64.app.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  build-x86_64:
+    needs: preflight
+    if: ${{ needs.preflight.outputs.already_published != 'true' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}
+    outputs:
+      acquired: ${{ steps.acquired.outputs.value }}
+    steps:
+      - id: acquired
+        run: echo "value=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+      - name: Prepare public updater settings
+        run: node scripts/release.mjs config > "$RUNNER_TEMP/release.json"
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: helm-${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}-x86_64-apple-darwin
+          save-if: "false"
+      - name: Install dependencies
+        run: |
+          pnpm install --frozen-lockfile
+          cargo fetch --locked --manifest-path src-tauri/Cargo.toml
+      - name: Build Intel binary
+        run: |
+          export TMPDIR="$HELM_CI_TMPDIR"
+          mkdir -p "$TMPDIR"
+          pnpm tauri build --ci --target x86_64-apple-darwin --no-bundle --config "$RUNNER_TEMP/release.json"
+          COPYFILE_DISABLE=1 tar -cf "$RUNNER_TEMP/helm-x86_64.tar" -C src-tauri/target/x86_64-apple-darwin/release helm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64-bin
+          path: ${{ runner.temp }}/helm-x86_64.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    needs: [preflight, frontend, rust-test, build-arm64, build-x86_64]
+    if: ${{ needs.preflight.outputs.already_published != 'true' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15' }}
+    outputs:
+      acquired: ${{ steps.acquired.outputs.value }}
+    env:
+      RELEASE_DIR: ${{ runner.temp }}/release-assets
     steps:
       - id: acquired
         run: echo "value=true" >> "$GITHUB_OUTPUT"
@@ -97,20 +238,71 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      - uses: ./.github/actions/build-macos-release
+      - uses: pnpm/action-setup@v4
         with:
-          cache-key: helm-${{ github.event_name == 'workflow_dispatch' && inputs.runner != 'auto' && inputs.runner || 'macos-15-intel' }}
-          signing-private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          signing-private-key-password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+      - name: Install signer CLI
+        run: pnpm install --frozen-lockfile
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-arm64-app
+          path: ${{ runner.temp }}/arm64
+      - uses: actions/download-artifact@v4
+        with:
+          name: macos-x86_64-bin
+          path: ${{ runner.temp }}/x86_64
+      - name: Assemble, verify, and package the universal app
+        run: |
+          export TMPDIR="$HELM_CI_TMPDIR"
+          mkdir -p "$RUNNER_TEMP/stage/app" "$RUNNER_TEMP/stage/x86_64" "$RELEASE_DIR" "$TMPDIR"
+          tar -xf "$RUNNER_TEMP/arm64/Helm-arm64.app.tar" -C "$RUNNER_TEMP/stage/app"
+          tar -xf "$RUNNER_TEMP/x86_64/helm-x86_64.tar" -C "$RUNNER_TEMP/stage/x86_64"
+          app="$RUNNER_TEMP/stage/app/Helm.app"
+          exec_name="$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
+          binary="$app/Contents/MacOS/$exec_name"
+          lipo -create "$binary" "$RUNNER_TEMP/stage/x86_64/helm" -output "$RUNNER_TEMP/stage/$exec_name.universal"
+          mv "$RUNNER_TEMP/stage/$exec_name.universal" "$binary"
+          chmod +x "$binary"
+          codesign --force --sign - "$binary"
+          codesign --force --deep --sign - "$app"
+          test "$(plutil -extract CFBundleShortVersionString raw "$app/Contents/Info.plist")" = "${GITHUB_REF_NAME#v}"
+          lipo "$binary" -verify_arch arm64 x86_64
+          codesign --verify --deep --strict "$app"
+          bash scripts/check-release.sh "$binary"
+          bash scripts/create-dmg.sh "$app" "$RELEASE_DIR/Helm.dmg" "Helm"
+          COPYFILE_DISABLE=1 tar -czf "$RELEASE_DIR/Helm.app.tar.gz" -C "$RUNNER_TEMP/stage/app" Helm.app
+      - name: Sign the updater archive
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          test -n "$TAURI_SIGNING_PRIVATE_KEY" && test -n "$TAURI_SIGNING_PRIVATE_KEY_PASSWORD" || exit 1
+          pnpm tauri signer sign --app-version "${GITHUB_REF_NAME#v}" "$RELEASE_DIR/Helm.app.tar.gz"
+      - name: Verify the signed version and generate checksums
+        run: |
+          node scripts/release.mjs manifest "$RELEASE_DIR"
+          node scripts/release.mjs verify "$RELEASE_DIR"
+          cd "$RELEASE_DIR"
+          shasum -a 256 Helm.dmg Helm.app.tar.gz Helm.app.tar.gz.sig latest.json > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: ${{ runner.temp }}/release-assets
+          if-no-files-found: error
+          retention-days: 3
 
   build-fallback:
-    needs: [preflight, build]
-    if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && needs.build.result != 'success' && needs.build.outputs.acquired != 'true' && (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto') }}
-    runs-on: macos-26-intel
+    needs: [preflight, frontend, rust-test, build-arm64, build-x86_64, package]
+    if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && needs.frontend.result == 'success' && needs.package.result != 'success' && !(needs.rust-test.result != 'success' && needs.rust-test.outputs.acquired == 'true') && !(needs.build-arm64.result != 'success' && needs.build-arm64.outputs.acquired == 'true') && !(needs.build-x86_64.result != 'success' && needs.build-x86_64.outputs.acquired == 'true') && !(needs.package.result != 'success' && needs.package.outputs.acquired == 'true') && (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto') }}
+    runs-on: macos-26
     outputs:
       acquired: ${{ steps.acquired.outputs.value }}
     env:
-      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
+      RELEASE_DIR: ${{ runner.temp }}/release-assets
     steps:
       - id: acquired
         run: echo "value=true" >> "$GITHUB_OUTPUT"
@@ -120,16 +312,16 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/build-macos-release
         with:
-          cache-key: helm-macos-26-intel
+          cache-key: helm-macos-26
           signing-private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           signing-private-key-password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
-  build-fallback-arm64:
-    needs: [preflight, build, build-fallback]
-    if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && needs.build.result != 'success' && needs.build.outputs.acquired != 'true' && needs.build-fallback.result != 'success' && needs.build-fallback.outputs.acquired != 'true' && (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto') }}
-    runs-on: macos-15
+  build-fallback-intel:
+    needs: [preflight, frontend, rust-test, build-arm64, build-x86_64, package, build-fallback]
+    if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && needs.frontend.result == 'success' && needs.package.result != 'success' && needs.build-fallback.result != 'success' && needs.build-fallback.outputs.acquired != 'true' && !(needs.rust-test.result != 'success' && needs.rust-test.outputs.acquired == 'true') && !(needs.build-arm64.result != 'success' && needs.build-arm64.outputs.acquired == 'true') && !(needs.build-x86_64.result != 'success' && needs.build-x86_64.outputs.acquired == 'true') && !(needs.package.result != 'success' && needs.package.outputs.acquired == 'true') && (github.event_name != 'workflow_dispatch' || inputs.runner == 'auto') }}
+    runs-on: macos-15-intel
     env:
-      RELEASE_DIR: ${{ github.workspace }}/src-tauri/target/release-assets
+      RELEASE_DIR: ${{ runner.temp }}/release-assets
     steps:
       - uses: actions/checkout@v4
         with:
@@ -137,13 +329,13 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/build-macos-release
         with:
-          cache-key: helm-macos-15
+          cache-key: helm-macos-15-intel
           signing-private-key: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           signing-private-key-password: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
 
   publish:
-    needs: [preflight, build, build-fallback, build-fallback-arm64]
-    if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && (needs.build.result == 'success' || needs.build-fallback.result == 'success' || needs.build-fallback-arm64.result == 'success') }}
+    needs: [preflight, frontend, package, build-fallback, build-fallback-intel]
+    if: ${{ always() && needs.preflight.result == 'success' && needs.preflight.outputs.already_published != 'true' && needs.frontend.result == 'success' && (needs.package.result == 'success' || needs.build-fallback.result == 'success' || needs.build-fallback-intel.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write

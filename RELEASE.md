@@ -45,7 +45,7 @@
    git push origin v0.2.0
    ```
 
-3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：`preflight` 作业会先在 `ubuntu-latest` 上确认该标签尚未发布 Release，并快速执行配置校验、`scripts/check-release.sh`、`pnpm typecheck` 与 `pnpm test`；随后 macOS 构建作业（启用 Rust 缓存复用，支持跨 runner 池自动回退）执行 `cargo test`、构建 Universal `Helm.app` 与 `Helm.dmg`、校验二进制架构与签名、对 `Helm.app.tar.gz` 签名并验证签名版本、生成 `latest.json` 与 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
+3. 等待 GitHub Actions 工作流 **Publish macOS release** 完成：`preflight` 作业会先在 `ubuntu-latest` 上确认该标签尚未发布 Release 并执行配置校验与 `scripts/check-release.sh`；随后并行在 `ubuntu-latest` 执行前端检查、在 Apple Silicon (`macos-15`) 并行执行 `cargo test` 以及 `arm64`/`x86_64` 编译（复用 `main` 分支按目标隔离的 Rust 缓存，且固定 `TMPDIR` 避免路径重映射破坏缓存；若 runner 池获取超时则自动回退到 `macos-26` 与 `macos-15-intel`）；全部通过后由 `package` 作业执行 `lipo` 合成通用二进制、临时签名与校验、通过 `scripts/create-dmg.sh`（`hdiutil create -srcfolder` 重试封装）直接生成 `Helm.dmg`、签名并校验 `Helm.app.tar.gz` 与 `latest.json`、生成 `SHA256SUMS`，最后直接发布为正式 **Release**（并标记为 Latest）。已安装的正式版 Helm 会在启动后与定期后台检查中自动发现新版本。
 
 ## 发布前检查
 

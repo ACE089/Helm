@@ -1,5 +1,5 @@
 name: Build macOS universal release
-description: Validate, test, build, sign, and upload universal macOS release assets.
+description: Validate, test, build, sign, and upload universal macOS release assets on a single runner (fallback path).
 
 inputs:
   cache-key:
@@ -45,12 +45,18 @@ runs:
         cargo fetch --locked --manifest-path src-tauri/Cargo.toml
     - name: Test
       shell: bash
+      env:
+        CARGO_PROFILE_DEV_DEBUG: "0"
       run: |
+        export TMPDIR="${HELM_CI_TMPDIR:-/tmp/helm-ci-tmp}"
+        mkdir -p "$TMPDIR"
         cargo test --locked --offline --manifest-path src-tauri/Cargo.toml
     - name: Package and verify the universal app
       shell: bash
       run: |
-        pnpm tauri build --ci --target universal-apple-darwin --bundles app,dmg --config "$RUNNER_TEMP/release.json"
+        export TMPDIR="${HELM_CI_TMPDIR:-/tmp/helm-ci-tmp}"
+        mkdir -p "$TMPDIR" "$RELEASE_DIR"
+        pnpm tauri build --ci --target universal-apple-darwin --bundles app --config "$RUNNER_TEMP/release.json"
         bundle=src-tauri/target/universal-apple-darwin/release/bundle
         app="$bundle/macos/Helm.app"
         binary="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw "$app/Contents/Info.plist")"
@@ -58,8 +64,7 @@ runs:
         lipo "$binary" -verify_arch arm64 x86_64
         codesign --verify --deep --strict "$app"
         bash scripts/check-release.sh "$binary"
-        mkdir -p "$RELEASE_DIR"
-        cp "$bundle"/dmg/*.dmg "$RELEASE_DIR/Helm.dmg"
+        bash scripts/create-dmg.sh "$app" "$RELEASE_DIR/Helm.dmg" "Helm"
         COPYFILE_DISABLE=1 tar -czf "$RELEASE_DIR/Helm.app.tar.gz" -C "$bundle/macos" Helm.app
     - name: Sign the updater archive
       shell: bash
@@ -73,12 +78,12 @@ runs:
       shell: bash
       run: |
         node scripts/release.mjs manifest "$RELEASE_DIR"
-        cargo test --manifest-path src-tauri/Cargo.toml --locked --offline --test release_signature -- --ignored
+        node scripts/release.mjs verify "$RELEASE_DIR"
         cd "$RELEASE_DIR"
         shasum -a 256 Helm.dmg Helm.app.tar.gz Helm.app.tar.gz.sig latest.json > SHA256SUMS
     - uses: actions/upload-artifact@v4
       with:
         name: macos
-        path: ${{ github.workspace }}/src-tauri/target/release-assets
+        path: ${{ env.RELEASE_DIR }}
         if-no-files-found: error
         retention-days: 3

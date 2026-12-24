@@ -12,14 +12,69 @@ concurrency:
   group: check-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  HELM_CI_TMPDIR: /tmp/helm-ci-tmp
+  GIT_AUTHOR_NAME: Helm CI
+  GIT_AUTHOR_EMAIL: ci@helm.invalid
+  GIT_COMMITTER_NAME: Helm CI
+  GIT_COMMITTER_EMAIL: ci@helm.invalid
+
 jobs:
-  check:
-    runs-on: macos-15-intel
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "pnpm"
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm typecheck
+      - run: pnpm test
+
+  rust-test:
+    runs-on: macos-15
     env:
-      GIT_AUTHOR_NAME: Helm CI
-      GIT_AUTHOR_EMAIL: ci@helm.invalid
-      GIT_COMMITTER_NAME: Helm CI
-      GIT_COMMITTER_EMAIL: ci@helm.invalid
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+          shared-key: "helm-macos-15-test"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Fetch Rust dependencies
+        working-directory: src-tauri
+        run: cargo fetch --locked
+      - name: Rust tests
+        working-directory: src-tauri
+        run: |
+          export TMPDIR="$HELM_CI_TMPDIR"
+          mkdir -p "$TMPDIR"
+          cargo test --offline --locked
+
+  build:
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,21 +90,18 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "src-tauri -> target"
-          shared-key: "helm-macos-15-intel"
+          shared-key: "helm-macos-15-${{ matrix.target }}"
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm test
       - name: Fetch Rust dependencies
         working-directory: src-tauri
         run: cargo fetch --locked
-      - name: Rust tests
-        working-directory: src-tauri
-        run: cargo test --offline --locked
-      - run: pnpm tauri build --target x86_64-apple-darwin
-      - name: Apple Silicon cross-compile check
-        run: cargo check --locked --target aarch64-apple-darwin --manifest-path src-tauri/Cargo.toml
+      - name: Build ${{ matrix.target }}
+        run: |
+          export TMPDIR="$HELM_CI_TMPDIR"
+          mkdir -p "$TMPDIR"
+          pnpm tauri build --ci --target ${{ matrix.target }} --no-bundle
