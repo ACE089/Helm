@@ -42,6 +42,7 @@ export interface SubagentRecord {
   imageCount?: number;
   imageDigests?: string[];
   summary?: string;
+  latestActivity?: string;
   inspectable: boolean;
   events: SubagentTimelineEvent[];
   liveItems?: Item[];
@@ -228,6 +229,9 @@ export function upsertSubagent(
     ...(updatedAtMs !== undefined ? { updatedAtMs } : {}),
     ...(patch.prompt ?? prev?.prompt ? { prompt: patch.prompt ?? prev?.prompt } : {}),
     ...(patch.summary ?? prev?.summary ? { summary: patch.summary ?? prev?.summary } : {}),
+    ...(patch.latestActivity ?? prev?.latestActivity
+      ? { latestActivity: patch.latestActivity ?? prev?.latestActivity }
+      : {}),
     ...(patch.liveItems !== undefined
       ? { liveItems: patch.liveItems }
       : prev?.liveItems !== undefined
@@ -280,25 +284,104 @@ function resolveDiscoveredStatus(
   return incoming;
 }
 
+function cleanModelValue(model?: string | null): string | undefined {
+  const clean = model?.trim();
+  if (!clean) return undefined;
+  const lower = clean.toLowerCase();
+  if (lower === "inherit" || lower === "default") return undefined;
+  return clean;
+}
+
+function normalizedPromptMatch(a?: string | null, b?: string | null): boolean {
+  const left = a?.trim();
+  const right = b?.trim();
+  if (!left || !right) return false;
+  if (left === right) return true;
+  // Backend caps discovered prompts at 4096 bytes; compare a strong shared prefix.
+  const minLen = Math.min(left.length, right.length);
+  if (minLen < 24) return false;
+  const prefixLen = Math.min(minLen, 200);
+  return left.slice(0, prefixLen) === right.slice(0, prefixLen);
+}
+
+function pickMatchedSubagent(
+  current: Record<string, SubagentRecord>,
+  summary: SubagentSummary,
+): { primary?: SubagentRecord; duplicates: SubagentRecord[] } {
+  const records = Object.values(current).filter((record) => !record.source);
+  const byIdentity = records.filter(
+    (record) =>
+      record.id === summary.id ||
+      (summary.sessionId && record.sessionId === summary.sessionId) ||
+      (summary.toolUseId &&
+        (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId)),
+  );
+  if (byIdentity.length > 0) {
+    // Prefer a tool-keyed record (linked to a timeline block) as primary so chat cards stay in sync.
+    const primary =
+      byIdentity.find((record) => Boolean(record.toolUseId)) ??
+      byIdentity.find((record) => record.id === summary.id) ??
+      byIdentity[0];
+    const duplicates = byIdentity.filter((record) => record.id !== primary.id);
+    return { primary, duplicates };
+  }
+
+  // Correlate an in-flight tool_call whose child sessionId hasn't arrived yet.
+  const unlinked = records.filter((record) => !record.sessionId && Boolean(record.toolUseId));
+  if (unlinked.length > 0) {
+    if (summary.prompt) {
+      const promptMatches = unlinked.filter((record) =>
+        normalizedPromptMatch(record.prompt, summary.prompt),
+      );
+      if (promptMatches.length === 1) {
+        return { primary: promptMatches[0], duplicates: [] };
+      }
+    }
+    const cleanName = summary.name?.trim();
+    if (cleanName && !isGenericSubagentName(cleanName)) {
+      const nameRoleMatches = unlinked.filter(
+        (record) =>
+          record.name.trim() === cleanName &&
+          (!summary.role || !record.role || record.role === summary.role),
+      );
+      if (nameRoleMatches.length === 1) {
+        return { primary: nameRoleMatches[0], duplicates: [] };
+      }
+    }
+  }
+
+  return { primary: undefined, duplicates: [] };
+}
+
 export function mergeDiscoveredSubagents(
   existing: Record<string, SubagentRecord> | undefined,
   summaries: readonly SubagentSummary[],
   options: { preferDiscoveredStatus?: boolean } = {},
 ): Record<string, SubagentRecord> {
-  let next = existing ? { ...existing } : {};
+  if (summaries.length === 0) return existing ?? {};
+  let next: Record<string, SubagentRecord> | null = null;
   for (const summary of summaries) {
-    const matched = Object.values(next).find(
-      (record) => !record.source && (
-        record.id === summary.id ||
-        (summary.sessionId && record.sessionId === summary.sessionId) ||
-        (summary.toolUseId && (record.toolUseId === summary.toolUseId || record.id === summary.toolUseId))
-      ),
-    );
+    const current = next ?? existing ?? {};
+    const { primary: matched, duplicates } = pickMatchedSubagent(current, summary);
+    const baseMap =
+      duplicates.length > 0
+        ? Object.fromEntries(
+            Object.entries(current).filter(
+              ([id]) => !duplicates.some((dup) => dup.id === id),
+            ),
+          )
+        : current;
     const targetId = matched?.id ?? summary.id;
     const status = options.preferDiscoveredStatus
       ? normalizeSubagentStatus(summary.status, matched?.status ?? "running")
       : resolveDiscoveredStatus(matched, summary.status, summary.updatedAtMs);
-    next = upsertSubagent(next, {
+    const dupModel = duplicates.map((d) => cleanModelValue(d.model)).find(Boolean);
+    const dupEffort = duplicates.map((d) => d.effort).find(Boolean);
+    const dupLatestActivity = duplicates.map((d) => d.latestActivity).find(Boolean);
+    const dupPrompt = duplicates.map((d) => d.prompt).find(Boolean);
+    const mergedModel =
+      cleanModelValue(summary.model) ?? cleanModelValue(matched?.model) ?? dupModel;
+    const patch: Partial<SubagentRecord> & { id: string } = {
       id: targetId,
       sessionId: summary.sessionId || matched?.sessionId,
       parentSubagentId: summary.parentSubagentId ?? matched?.parentSubagentId,
@@ -306,16 +389,46 @@ export function mergeDiscoveredSubagents(
       name: summary.name,
       path: summary.path ?? matched?.path,
       role: summary.role ?? matched?.role,
-      model: summary.model ?? matched?.model,
-      effort: summary.effort ?? matched?.effort,
+      model: mergedModel,
+      effort: summary.effort ?? matched?.effort ?? dupEffort,
       status,
       createdAtMs: summary.createdAtMs ?? matched?.createdAtMs,
       updatedAtMs: summary.updatedAtMs ?? matched?.updatedAtMs,
-      prompt: summary.prompt ?? matched?.prompt,
-      inspectable: summary.inspectable || matched?.inspectable || Boolean(matched?.liveItems?.length),
-    });
+      prompt: summary.prompt ?? matched?.prompt ?? dupPrompt,
+      latestActivity: summary.latestActivity ?? matched?.latestActivity ?? dupLatestActivity,
+      inspectable:
+        summary.inspectable ||
+        matched?.inspectable ||
+        duplicates.some((d) => d.inspectable) ||
+        Boolean(matched?.liveItems?.length),
+    };
+    const mergedMap = upsertSubagent(baseMap, patch);
+    const merged = mergedMap[targetId];
+    if (
+      duplicates.length === 0 &&
+      matched &&
+      matched.id === merged.id &&
+      matched.name === merged.name &&
+      matched.status === merged.status &&
+      matched.inspectable === merged.inspectable &&
+      matched.sessionId === merged.sessionId &&
+      matched.parentSubagentId === merged.parentSubagentId &&
+      matched.toolUseId === merged.toolUseId &&
+      matched.path === merged.path &&
+      matched.role === merged.role &&
+      matched.model === merged.model &&
+      matched.effort === merged.effort &&
+      matched.createdAtMs === merged.createdAtMs &&
+      matched.updatedAtMs === merged.updatedAtMs &&
+      matched.prompt === merged.prompt &&
+      matched.summary === merged.summary &&
+      matched.latestActivity === merged.latestActivity
+    ) {
+      continue;
+    }
+    next = mergedMap;
   }
-  return next;
+  return next ?? existing ?? {};
 }
 
 export function settleRunningSubagents(
@@ -368,23 +481,49 @@ function nonEmptyId(raw: unknown): string | undefined {
   return trimmed;
 }
 
+function collectRawOutputTexts(rawOutput: unknown, outObj: Record<string, unknown> | null): string[] {
+  const texts: string[] = [];
+  if (typeof rawOutput === "string") {
+    texts.push(rawOutput);
+    return texts;
+  }
+  if (!outObj) return texts;
+  for (const key of ["output", "result", "text", "message", "response", "content", "combinedOutput", "stdout"]) {
+    const val = outObj[key];
+    if (typeof val === "string" && val.trim()) {
+      texts.push(val);
+    } else if (val && typeof val === "object") {
+      try {
+        texts.push(JSON.stringify(val));
+      } catch {
+        // ignore cyclic values
+      }
+    }
+  }
+  return texts;
+}
+
 export function extractChildSessionId(
   toolName: string,
   input: Record<string, unknown>,
   rawOutput?: unknown,
 ): string | undefined {
   const outObj = asObject(rawOutput);
-  const rawText = typeof rawOutput === "string" ? rawOutput : undefined;
+  const rawTexts = collectRawOutputTexts(rawOutput, outObj);
 
   if (toolName === "invoke_subagent") {
+    const nestedSubagent = asObject(outObj?.subagent) ?? asObject(outObj?.data);
     const direct =
       nonEmptyId(outObj?.conversationId) ??
       nonEmptyId(outObj?.conversation_id) ??
       nonEmptyId(outObj?.sessionId) ??
+      nonEmptyId(outObj?.session_id) ??
+      nonEmptyId(nestedSubagent?.conversationId) ??
+      nonEmptyId(nestedSubagent?.conversation_id) ??
       nonEmptyId(input.conversationId) ??
       nonEmptyId(input.conversation_id);
     if (direct) return direct;
-    if (rawText) {
+    for (const rawText of rawTexts) {
       const m = /(?:conversationId|conversation_id|sessionId|session_id)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]+)/.exec(rawText);
       if (m?.[1]) return m[1];
     }
@@ -402,7 +541,7 @@ export function extractChildSessionId(
       nonEmptyId(input.task_id) ??
       nonEmptyId(input.taskId);
     if (direct) return direct;
-    if (rawText) {
+    for (const rawText of rawTexts) {
       const m = /(?:task_id|taskId|session_id|sessionId)["']?\s*[:=]\s*["']?([A-Za-z0-9_.:-]+)/.exec(rawText);
       if (m?.[1]) return m[1];
     }
@@ -415,7 +554,7 @@ export function extractChildSessionId(
       nonEmptyId(outObj?.agent_id) ??
       nonEmptyId(input.resume);
     if (raw) return raw.replace(/^agent-/, "");
-    if (rawText) {
+    for (const rawText of rawTexts) {
       const m = /agentId["']?\s*[:=]\s*["']?([A-Za-z0-9_-]+)/.exec(rawText);
       if (m?.[1]) return m[1].replace(/^agent-/, "");
     }
@@ -446,10 +585,15 @@ function effortLabel(effort: string): string | undefined {
 }
 
 export function formatSubagentModelName(model?: string): string {
-  const clean = model?.trim();
+  const clean = cleanModelValue(model);
   if (!clean) return "";
+  const orch = /^gemini-pro-orchestrator-(helium|hydrogen|neon|carbon)$/i.exec(clean);
+  if (orch) {
+    const family = orch[1][0].toUpperCase() + orch[1].slice(1).toLowerCase();
+    return `Orchestrator (${family})`;
+  }
   if (/^gemini-(?:4-)?(?:helium|hydrogen|neon|carbon)$/i.test(clean)) {
-    return clean.split("-").map(part => part[0].toUpperCase() + part.slice(1)).join(" ");
+    return clean.split("-").map(part => part[0].toUpperCase() + part.slice(1).toLowerCase()).join(" ");
   }
   if (/^gpt-/i.test(clean)) {
     const parts = clean.split("-");
@@ -472,9 +616,21 @@ export function formatSubagentEffort(effort?: string): string {
 }
 
 export function formatSubagentModelEffort(model?: string, effort?: string): string {
-  const family = model?.startsWith("gemini-") && effort && model.endsWith(`-${effort}`)
-    ? model.slice(0, -effort.length - 1) : model;
-  const parts = [formatSubagentModelName(family), formatSubagentEffort(effort)].filter(Boolean);
+  const cleanModel = cleanModelValue(model);
+  let resolvedModel = cleanModel;
+  let resolvedEffort = effort?.trim() || undefined;
+  if (resolvedModel && /^gemini-/i.test(resolvedModel)) {
+    if (resolvedEffort && resolvedModel.toLowerCase().endsWith(`-${resolvedEffort.toLowerCase()}`)) {
+      resolvedModel = resolvedModel.slice(0, -resolvedEffort.length - 1);
+    } else if (!resolvedEffort) {
+      const suffix = /-(low|medium|high|xhigh|max|ultra)$/i.exec(resolvedModel);
+      if (suffix) {
+        resolvedModel = resolvedModel.slice(0, -suffix[0].length);
+        resolvedEffort = suffix[1].toLowerCase();
+      }
+    }
+  }
+  const parts = [formatSubagentModelName(resolvedModel), formatSubagentEffort(resolvedEffort)].filter(Boolean);
   return parts.join(" · ");
 }
 

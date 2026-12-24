@@ -1513,7 +1513,9 @@ pub(crate) async fn read_diff_old_content(
                 GIT_OP_TIMEOUT,
             )
             .await;
-            if base_type.exit_code != 0 || base_type.stdout_lossy().trim() != "tree" {
+            if base_type.exit_code != 0
+                || !matches!(base_type.stdout_lossy().trim(), "tree" | "commit")
+            {
                 return Err(GitError::bad_request("快照树对象不可用"));
             }
             let target_path = match old_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -4520,6 +4522,26 @@ index 111..222 100644
         )
         .await
         .is_err());
+
+        // Commit OIDs also work as Tree context bases (used when viewing commit diffs),
+        // for both multi-repo and single-repo workspaces.
+        let head_commit = git_sync_cmd(&repo, &["rev-parse", "HEAD"]);
+        let commit_ctx = read_diff_context_lines(
+            &git_bin,
+            &ws.path,
+            "service-a",
+            "sample.txt",
+            GitDiffContextSource::Tree {
+                base_tree: head_commit,
+                old_path: None,
+            },
+            1,
+            2,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(commit_ctx.lines, vec!["v1 line 1", "v1 line 2"]);
     }
 
     #[test]

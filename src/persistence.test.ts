@@ -274,6 +274,27 @@ describe("TTL expiration, byte budget, quota eviction, and corruption resilience
     expect(recovered.side).toEqual({});
     expect(recovered.commit).toEqual({});
 
+    // Preserves folded paste segments across persistence round-trip.
+    const pasteKey = draftSessionKey("claude", "s-paste");
+    const longBody = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n");
+    saveMainDraft(
+      pasteKey,
+      {
+        draft: `Check ${longBody}`,
+        segments: [
+          { type: "text", text: "Check " },
+          { type: "paste", id: "p-1", text: longBody },
+        ],
+        attachments: [],
+      },
+      { storage, now },
+    );
+    const loadedPaste = loadMainDraft(pasteKey, { storage, now });
+    expect(loadedPaste?.segments).toEqual([
+      { type: "text", text: "Check " },
+      { type: "paste", id: "p-1", text: longBody },
+    ]);
+
     storage.data.set(WORKSPACE_STATE_STORAGE_KEY, "corrupted");
     expect(loadWorkspaceState({ storage, now }).openTabs).toEqual([]);
   });
@@ -393,5 +414,31 @@ describe("debounced saver & lifecycle flush", () => {
     unbind();
     expect(winListeners.size).toBe(0);
     expect(docListeners.size).toBe(0);
+  });
+
+  it("caps a single oversized multi-paste draft without wiping unrelated tabs", () => {
+    const storage = makeMemoryStorage();
+    const now = 1_700_000_000_000;
+    const otherKey = draftSessionKey("claude", "other-tab");
+    const bigKey = draftSessionKey("claude", "big-tab");
+
+    expect(saveMainDraft(otherKey, { draft: "keep me safe" }, { storage, now, maxBytes: 8192 })).toBe(true);
+    const hugeChunk = "中文日志".repeat(2000);
+    expect(
+      saveMainDraft(
+        bigKey,
+        {
+          draft: hugeChunk,
+          segments: [
+            { type: "paste", id: "p1", text: hugeChunk },
+            { type: "paste", id: "p2", text: hugeChunk },
+          ],
+        },
+        { storage, now: now + 1000, maxBytes: 8192 },
+      ),
+    ).toBe(true);
+
+    // Other tab's draft must survive intact.
+    expect(loadMainDraft(otherKey, { storage, now: now + 1000 })?.draft).toBe("keep me safe");
   });
 });

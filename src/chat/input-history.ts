@@ -109,7 +109,9 @@ export function hasComposerDraftContent(
     snapshot.draft.trim().length > 0 ||
     snapshot.attachments.length > 0 ||
     snapshot.images.length > 0 ||
-    snapshot.segments.some((seg) => seg.type === "mention" || seg.type === "quote")
+    snapshot.segments.some(
+      (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+    )
   );
 }
 

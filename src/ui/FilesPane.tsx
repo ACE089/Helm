@@ -28,6 +28,7 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconVideo,
   IconWrapText,
   IconX,
 } from "./Icons";
@@ -53,6 +54,14 @@ import {
   useResolvedMediaSrc,
   type MediaPreviewItem,
 } from "./MediaPreview";
+import {
+  buildSvgDataUrl,
+  getBinaryMediaKind,
+  getTextPreviewKind,
+  isTsvFile,
+  parseDelimitedTable,
+  withCacheStamp,
+} from "./file-preview";
 import { FilePicker } from "./FilePicker";
 import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
 import {
@@ -318,6 +327,23 @@ export function isMarkdownFile(
   return /\.(md|mdx|markdown)$/i.test(file.name || file.path);
 }
 
+/** Determine whether opening a previewable file should default to preview mode (source mode on line jumps). */
+export function defaultPreviewModeForReveal(opts?: {
+  line?: number;
+  fromHistory?: boolean;
+  restoreSelectionText?: string;
+  restoreSelectionStartLine?: number;
+}): boolean {
+  if (opts?.line !== undefined && opts.line > 0) return false;
+  if (
+    opts?.fromHistory &&
+    (opts.restoreSelectionText || opts.restoreSelectionStartLine !== undefined)
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Split a workspace-relative path into directory breadcrumb segments and file name. */
 export function splitBreadcrumbs(relPath: string): { dirs: string[]; fileName: string } {
   const normalized = relPath.replaceAll("\\", "/").replace(/^\/+/, "");
@@ -372,6 +398,7 @@ export function isSameFileContent(
     a.mediaType === b.mediaType &&
     a.imageData === b.imageData &&
     (a.mediaUrl ?? null) === (b.mediaUrl ?? null) &&
+    (a.previewUrl ?? null) === (b.previewUrl ?? null) &&
     (a.absPath ?? null) === (b.absPath ?? null) &&
     a.language === b.language &&
     (a.stamp ?? null) === (b.stamp ?? null)
@@ -379,7 +406,32 @@ export function isSameFileContent(
 }
 
 function isImageFileName(name: string): boolean {
-  return /\.(png|jpe?g|gif|webp|svg|ico|bmp)$/i.test(name);
+  return /\.(png|jpe?g|gif|webp|svg|ico|bmp|avif|heic)$/i.test(name);
+}
+
+function isVideoFileName(name: string): boolean {
+  return /\.(mp4|mov|webm|mkv|avi|m4v)$/i.test(name);
+}
+
+function IconMusic({ size = 14, className }: { size?: number; className?: string }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+    >
+      <path d="M9 18V5l12-2v13" />
+      <circle cx="6" cy="18" r="3" />
+      <circle cx="18" cy="16" r="3" />
+    </svg>
+  );
 }
 
 function IconEye({ size = 14, className }: { size?: number; className?: string }) {
@@ -530,6 +582,14 @@ function fileIconColorClass(name: string): string {
     case "md":
     case "mdx":
       return "text-[#7c3aed]/80";
+    case "html":
+    case "htm":
+      return "text-[#e34f26]/85";
+    case "csv":
+    case "tsv":
+      return "text-ok/85";
+    case "pdf":
+      return "text-danger/80";
     default:
       return "text-muted";
   }
@@ -545,6 +605,9 @@ function FileEntryIcon({ entry, expanded }: { entry: WorkspaceFileEntry; expande
   }
   if (isImageFileName(entry.name)) {
     return <IconImage size={14} className="shrink-0 text-ok/80" />;
+  }
+  if (isVideoFileName(entry.name)) {
+    return <IconVideo size={14} className="shrink-0 text-[#7c3aed]/80" />;
   }
   return <IconFile size={14} className={`shrink-0 ${fileIconColorClass(entry.name)}`} />;
 }
@@ -1109,6 +1172,7 @@ export interface FileViewerPanelProps {
   error: string | null;
   wrapLines: boolean;
   markdownPreview: boolean;
+  previewMode?: boolean;
   copiedPath: boolean;
   highlightLines?: HighlightRange | null;
   treeVisible?: boolean;
@@ -1129,6 +1193,7 @@ export interface FileViewerPanelProps {
   onOpenFullscreen?: () => void;
   onToggleWrap: () => void;
   onToggleMarkdownPreview: (preview: boolean) => void;
+  onTogglePreview?: (preview: boolean) => void;
   onCopyPath: () => void;
   onRevealInFinder?: () => void;
   onSelectLine?: (line: number) => void;
@@ -1149,6 +1214,7 @@ export function FileViewerPanel({
   error,
   wrapLines,
   markdownPreview,
+  previewMode,
   copiedPath,
   highlightLines,
   treeVisible,
@@ -1162,6 +1228,7 @@ export function FileViewerPanel({
   onOpenFullscreen,
   onToggleWrap,
   onToggleMarkdownPreview,
+  onTogglePreview,
   onCopyPath,
   onRevealInFinder,
   onSelectLine,
@@ -1174,6 +1241,8 @@ export function FileViewerPanel({
   onToggleBlame,
   onRefreshBlame,
 }: FileViewerPanelProps) {
+  const effectivePreviewMode = previewMode ?? markdownPreview;
+  const handleTogglePreview = onTogglePreview ?? onToggleMarkdownPreview;
   const uiLang = useUiLanguage();
   const codeContainerRef = useRef<HTMLDivElement>(null);
   const codeSelectionRef = useRef<HTMLDivElement | HTMLPreElement | null>(null);
@@ -1203,14 +1272,24 @@ export function FileViewerPanel({
   const isExternal = isExternalFilePath(rawDisplayPath);
   const displayPath = isExternal ? stripExternalFilePrefix(rawDisplayPath) : rawDisplayPath;
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
-  const isMarkdown = fileContent ? isMarkdownFile(fileContent) : false;
+  const previewKind = fileContent ? getTextPreviewKind(fileContent) : null;
+  const isTextPreviewActive = Boolean(previewKind && effectivePreviewMode);
+  const binaryMediaKind = fileContent ? getBinaryMediaKind(fileContent) : null;
+  const stampedMediaUrl = useMemo(
+    () => withCacheStamp(fileContent?.mediaUrl, fileContent?.stamp),
+    [fileContent?.mediaUrl, fileContent?.stamp],
+  );
+  const stampedPreviewUrl = useMemo(
+    () => withCacheStamp(fileContent?.previewUrl, fileContent?.stamp),
+    [fileContent?.previewUrl, fileContent?.stamp],
+  );
   const fallbackImageDataUrl =
     fileContent?.isImage && fileContent.imageData && fileContent.mediaType
       ? `data:${fileContent.mediaType};base64,${fileContent.imageData}`
       : null;
   const { url: resolvedImageUrl, loading: imageResolving } = useResolvedMediaSrc(
-    fileContent?.isImage ? (fileContent.mediaUrl ?? undefined) : undefined,
-    fileContent?.isImage && !fileContent.mediaUrl && !fallbackImageDataUrl
+    fileContent?.isImage ? (stampedMediaUrl ?? undefined) : undefined,
+    fileContent?.isImage && !stampedMediaUrl && !fallbackImageDataUrl
       ? (fileContent.absPath ?? (isExternal ? rawDisplayPath : undefined))
       : undefined,
     fallbackImageDataUrl,
@@ -1221,47 +1300,122 @@ export function FileViewerPanel({
       fileContent.mediaType &&
       (fileContent.mediaUrl || fileContent.imageData || fileContent.absPath || resolvedImageUrl),
   );
+  const svgPreviewSrc = useMemo(() => {
+    if (!fileContent || previewKind !== "svg") return null;
+    if (fileContent.truncated && stampedMediaUrl) return stampedMediaUrl;
+    return buildSvgDataUrl(fileContent.content) ?? stampedMediaUrl;
+  }, [fileContent, previewKind, stampedMediaUrl]);
+  const parsedCsv = useMemo(() => {
+    if (!fileContent || previewKind !== "csv" || !isTextPreviewActive || fileContent.content === null) {
+      return null;
+    }
+    return parseDelimitedTable(
+      fileContent.content,
+      isTsvFile(fileContent) ? "\t" : ",",
+      undefined,
+      fileContent.truncated,
+    );
+  }, [fileContent, isTextPreviewActive, previewKind]);
+  const [useFallbackDataUrl, setUseFallbackDataUrl] = useState(false);
+  const activeImageSrc =
+    useFallbackDataUrl && fallbackImageDataUrl ? fallbackImageDataUrl : resolvedImageUrl;
   const [imageError, setImageError] = useState(false);
-  const [imageLoaded, setImageLoaded] = useState(Boolean(fallbackImageDataUrl));
+  const [imageLoaded, setImageLoaded] = useState(
+    Boolean(activeImageSrc && activeImageSrc.startsWith("data:")),
+  );
+  const [imageDims, setImageDims] = useState<{ w: number; h: number } | null>(null);
+  const [svgError, setSvgError] = useState(false);
+  const [svgDims, setSvgDims] = useState<{ w: number; h: number } | null>(null);
+  const [mediaError, setMediaError] = useState(false);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const viewerImgRef = useRef<HTMLImageElement>(null);
+  const svgImgRef = useRef<HTMLImageElement>(null);
   const imageTriggerRef = useRef<HTMLButtonElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    setUseFallbackDataUrl(false);
     setImageError(false);
-    setImageLoaded(Boolean(fallbackImageDataUrl));
+    setSvgError(false);
+    setMediaError(false);
     setLightboxOpen(false);
-  }, [fileContent?.path, resolvedImageUrl, fallbackImageDataUrl]);
+  }, [fileContent?.path, stampedMediaUrl, fallbackImageDataUrl, svgPreviewSrc]);
 
   useLayoutEffect(() => {
     const img = viewerImgRef.current;
-    if (!hasRasterImage || !img || !resolvedImageUrl) return;
-    if (img.complete && img.naturalWidth > 0) {
+    if (hasRasterImage && img && activeImageSrc && img.complete && img.naturalWidth > 0) {
       setImageLoaded(true);
+      setImageDims({ w: img.naturalWidth, h: img.naturalHeight });
+    } else {
+      setImageLoaded(Boolean(activeImageSrc && activeImageSrc.startsWith("data:")));
+      setImageDims(null);
     }
-  }, [hasRasterImage, resolvedImageUrl]);
+  }, [hasRasterImage, activeImageSrc]);
+
+  useLayoutEffect(() => {
+    const img = svgImgRef.current;
+    if (
+      previewKind === "svg" &&
+      isTextPreviewActive &&
+      img &&
+      svgPreviewSrc &&
+      img.complete &&
+      img.naturalWidth > 0
+    ) {
+      setSvgDims({ w: img.naturalWidth, h: img.naturalHeight });
+    } else {
+      setSvgDims(null);
+    }
+  }, [isTextPreviewActive, previewKind, svgPreviewSrc]);
 
   const lightboxItems = useMemo<MediaPreviewItem[]>(() => {
-    if (!fileContent || !hasRasterImage) return [];
-    return [
-      {
-        id: fileContent.path,
-        kind: "image",
-        label: fileContent.name,
-        name: fileContent.name,
-        path: fileContent.absPath ?? fileContent.path,
-        size: fileContent.size,
-        mediaType: fileContent.mediaType ?? undefined,
-        data: fileContent.imageData ?? undefined,
-        previewUrl: resolvedImageUrl ?? undefined,
-      },
-    ];
-  }, [fileContent, hasRasterImage, resolvedImageUrl]);
+    if (!fileContent) return [];
+    if (hasRasterImage) {
+      return [
+        {
+          id: fileContent.path,
+          kind: "image",
+          label: fileContent.name,
+          name: fileContent.name,
+          path: fileContent.absPath ?? fileContent.path,
+          size: fileContent.size,
+          mediaType: fileContent.mediaType ?? undefined,
+          data: fileContent.imageData ?? undefined,
+          previewUrl: activeImageSrc ?? undefined,
+        },
+      ];
+    }
+    if (previewKind === "svg" && svgPreviewSrc) {
+      return [
+        {
+          id: fileContent.path,
+          kind: "image",
+          label: fileContent.name,
+          name: fileContent.name,
+          path: fileContent.absPath ?? fileContent.path,
+          size: fileContent.size,
+          mediaType: "image/svg+xml",
+          previewUrl: svgPreviewSrc,
+        },
+      ];
+    }
+    return [];
+  }, [activeImageSrc, fileContent, hasRasterImage, previewKind, svgPreviewSrc]);
 
   const mediaActionPath = fileContent?.absPath ?? (isExternal ? rawDisplayPath : undefined);
   const mediaRevealTarget = resolveRevealTarget(mediaActionPath ?? fileContent?.path, cwd);
-  const canRevealImage = Boolean(onRevealInFinder || (mediaRevealTarget && bridge.revealInFinder));
-  const canOpenImageExternally = Boolean(mediaActionPath && bridge.openMediaFile);
+  const canRevealMedia = Boolean(onRevealInFinder || (mediaRevealTarget && bridge.revealInFinder));
+  const canOpenMediaExternally = Boolean(mediaActionPath && bridge.openMediaFile);
+  const usesCheckerboard = Boolean(
+    fileContent?.mediaType &&
+      [
+        "image/png",
+        "image/gif",
+        "image/webp",
+        "image/x-icon",
+        "image/avif",
+        "image/svg+xml",
+      ].includes(fileContent.mediaType.toLowerCase()),
+  );
   const codeLines = useMemo(() => {
     if (!fileContent || fileContent.content === null) return [];
     return splitCodeLines(fileContent.content);
@@ -1280,7 +1434,7 @@ export function FileViewerPanel({
   useLayoutEffect(() => {
     if (!highlightLines || !fileContent || fileContent.path !== selectedPath) return;
     if (lastHighlight.current === highlightLines) return;
-    if (isMarkdown && markdownPreview) return;
+    if (isTextPreviewActive) return;
     if (
       pendingHistoryRestore &&
       pendingHistoryRestore.path === fileContent.path &&
@@ -1298,13 +1452,13 @@ export function FileViewerPanel({
     if (!lineEl) return;
     lastHighlight.current = highlightLines;
     lineEl.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
-  }, [highlightLines, fileContent, selectedPath, isMarkdown, markdownPreview, pendingHistoryRestore]);
+  }, [highlightLines, fileContent, selectedPath, isTextPreviewActive, pendingHistoryRestore]);
 
   useLayoutEffect(() => {
     if (!pendingHistoryRestore || !fileContent || loading) return;
     if (pendingHistoryRestore.seq === lastHistoryRestoreSeqRef.current) return;
     if (fileContent.path !== pendingHistoryRestore.path) return;
-    if (isMarkdown && markdownPreview) return;
+    if (isTextPreviewActive) return;
     const container = codeContainerRef.current;
     if (!container) return;
     lastHistoryRestoreSeqRef.current = pendingHistoryRestore.seq;
@@ -1346,7 +1500,7 @@ export function FileViewerPanel({
       }
     }
     onHistoryRestoreApplied?.(pendingHistoryRestore.seq);
-  }, [fileContent, isMarkdown, loading, markdownPreview, onHistoryRestoreApplied, pendingHistoryRestore]);
+  }, [fileContent, isTextPreviewActive, loading, onHistoryRestoreApplied, pendingHistoryRestore]);
 
   useEffect(() => {
     if (!rightTabId) return;
@@ -1466,7 +1620,7 @@ export function FileViewerPanel({
       const root = viewerRef.current;
       if (!root || root.getClientRects().length === 0 || root.closest("[inert]")) return;
       event.preventDefault();
-      if (isMarkdown && markdownPreview) onToggleMarkdownPreview(false);
+      if (isTextPreviewActive) handleTogglePreview(false);
       setFindOpen(true);
       requestAnimationFrame(() => {
         findInputRef.current?.focus();
@@ -1475,11 +1629,11 @@ export function FileViewerPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, canFind, isMarkdown, markdownPreview, onToggleMarkdownPreview, tabId]);
+  }, [active, canFind, handleTogglePreview, isTextPreviewActive, tabId]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (isImeComposing(event) || !active || !canFind || (isMarkdown && markdownPreview)) return;
+      if (isImeComposing(event) || !active || !canFind || isTextPreviewActive) return;
       const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!mod || event.altKey || event.shiftKey || event.key.toLowerCase() !== "a") return;
       const target = event.target as HTMLElement | null;
@@ -1504,13 +1658,13 @@ export function FileViewerPanel({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, canFind, isMarkdown, markdownPreview]);
+  }, [active, canFind, isTextPreviewActive]);
 
   const lastFind = useRef<{ query: string; index: number } | null>(null);
   const findHighlightOwnerRef = useRef<symbol>(Symbol("files-find"));
   useEffect(() => {
     const owner = findHighlightOwnerRef.current;
-    if (!active || !findOpen || matches.count === 0 || (isMarkdown && markdownPreview)) {
+    if (!active || !findOpen || matches.count === 0 || isTextPreviewActive) {
       if (!findOpen || !matches.count) lastFind.current = null;
       clearOwnedFindHighlights(owner);
       return;
@@ -1547,7 +1701,7 @@ export function FileViewerPanel({
       else if (rect.left < box.left + 64) container.scrollLeft -= box.left + 64 - rect.left + 48;
     }
     return cleanup;
-  }, [active, activeFindIndex, deferredFindQuery, findOpen, isMarkdown, markdownPreview, matches]);
+  }, [active, activeFindIndex, deferredFindQuery, findOpen, isTextPreviewActive, matches]);
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
@@ -1566,7 +1720,7 @@ export function FileViewerPanel({
     gutterDigits >= 5 ? "w-14" : gutterDigits === 4 ? "w-12" : "w-10";
 
   const showBlameColumn = Boolean(
-    blameOpen && !(isMarkdown && markdownPreview) && codeLines.length > 0,
+    blameOpen && !isTextPreviewActive && codeLines.length > 0,
   );
   const blameEntries = useMemo(
     () => (showBlameColumn && blameRanges ? buildBlameLineMap(blameRanges, codeLines.length) : null),
@@ -1577,7 +1731,7 @@ export function FileViewerPanel({
     setCodeContextMenu(null);
     setBlamePopover(null);
     setHoveredBlameHash(null);
-  }, [textPath, blameOpen, markdownPreview]);
+  }, [textPath, blameOpen, effectivePreviewMode]);
 
   useEffect(() => {
     if (!codeContextMenu) return;
@@ -1956,28 +2110,30 @@ export function FileViewerPanel({
             </span>
           )}
 
-          {isMarkdown && fileContent?.content !== null && !fileContent?.isBinary && (
+          {previewKind &&
+            !fileContent?.isBinary &&
+            (fileContent?.content !== null || fileContent?.previewUrl || fileContent?.mediaUrl) && (
             <div
               role="group"
-              aria-label={msg("Markdown 显示模式")}
+              aria-label={msg("文件显示模式")}
               className="seg-track inline-flex h-6 items-center p-0.5"
             >
               <button
                 type="button"
-                onClick={() => onToggleMarkdownPreview(false)}
-                aria-pressed={!markdownPreview}
+                onClick={() => handleTogglePreview(false)}
+                aria-pressed={!effectivePreviewMode}
                 className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
-                  !markdownPreview ? "seg-thumb text-ink" : "text-muted hover:text-ink"
+                  !effectivePreviewMode ? "seg-thumb text-ink" : "text-muted hover:text-ink"
                 }`}
               >
                 {msg("源码")}
               </button>
               <button
                 type="button"
-                onClick={() => onToggleMarkdownPreview(true)}
-                aria-pressed={markdownPreview}
+                onClick={() => handleTogglePreview(true)}
+                aria-pressed={effectivePreviewMode}
                 className={`inline-flex h-full items-center rounded-[5px] px-2 text-ui-xs font-medium transition-colors ${
-                  markdownPreview ? "seg-thumb text-ink" : "text-muted hover:text-ink"
+                  effectivePreviewMode ? "seg-thumb text-ink" : "text-muted hover:text-ink"
                 }`}
               >
                 {msg("预览")}
@@ -1988,7 +2144,7 @@ export function FileViewerPanel({
           {fileContent &&
             fileContent.content !== null &&
             !fileContent.isBinary &&
-            !(isMarkdown && markdownPreview) && (
+            !isTextPreviewActive && (
               <button
                 type="button"
                 onClick={onToggleWrap}
@@ -2169,7 +2325,7 @@ export function FileViewerPanel({
           </div>
         ) : hasRasterImage ? (
           <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
-            {resolvedImageUrl && !imageError ? (
+            {activeImageSrc && !imageError ? (
               <div className="flex max-h-full max-w-full flex-col items-center gap-2.5 rounded-xl border border-line bg-surface/60 p-4">
                 <button
                   ref={imageTriggerRef}
@@ -2177,17 +2333,34 @@ export function FileViewerPanel({
                   onClick={() => setLightboxOpen(true)}
                   title={msg("点击查看大图")}
                   aria-label={msg("点击查看大图")}
-                  className="relative flex cursor-zoom-in items-center justify-center overflow-hidden rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong"
+                  className={`relative flex cursor-zoom-in items-center justify-center overflow-hidden rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong ${
+                    usesCheckerboard ? "preview-checkerboard p-1" : ""
+                  }`}
                 >
                   {!imageLoaded && !imageResolving && (
                     <span className="spinner absolute !h-5 !w-5" aria-hidden="true" />
                   )}
                   <img
+                    key={activeImageSrc}
                     ref={viewerImgRef}
-                    src={resolvedImageUrl}
+                    src={activeImageSrc}
                     alt={fileContent.name}
-                    onLoad={() => setImageLoaded(true)}
+                    onLoad={(event) => {
+                      setImageLoaded(true);
+                      const img = event.currentTarget;
+                      if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                        setImageDims({ w: img.naturalWidth, h: img.naturalHeight });
+                      }
+                    }}
                     onError={() => {
+                      if (
+                        !useFallbackDataUrl &&
+                        fallbackImageDataUrl &&
+                        activeImageSrc !== fallbackImageDataUrl
+                      ) {
+                        setUseFallbackDataUrl(true);
+                        return;
+                      }
                       setImageError(true);
                       setImageLoaded(false);
                     }}
@@ -2197,7 +2370,9 @@ export function FileViewerPanel({
                   />
                 </button>
                 <span className="font-mono text-[11px] text-muted">
-                  {fileContent.name} · {formatFileSize(fileContent.size)}
+                  {fileContent.name}
+                  {imageDims ? ` · ${imageDims.w} × ${imageDims.h}` : ""}
+                  {` · ${formatFileSize(fileContent.size)}`}
                 </span>
               </div>
             ) : (
@@ -2213,9 +2388,9 @@ export function FileViewerPanel({
                 <span className="font-mono text-[11px] text-subtle">
                   {fileContent.name} · {formatFileSize(fileContent.size)}
                 </span>
-                {!imageResolving && (canRevealImage || canOpenImageExternally) && (
+                {!imageResolving && (canRevealMedia || canOpenMediaExternally) && (
                   <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
-                    {canRevealImage && (
+                    {canRevealMedia && (
                       <button
                         type="button"
                         onClick={() => {
@@ -2241,7 +2416,7 @@ export function FileViewerPanel({
                         {msg("在 Finder 中显示")}
                       </button>
                     )}
-                    {canOpenImageExternally && mediaActionPath && (
+                    {canOpenMediaExternally && mediaActionPath && (
                       <button
                         type="button"
                         onClick={() => {
@@ -2274,6 +2449,234 @@ export function FileViewerPanel({
               />
             )}
           </div>
+        ) : binaryMediaKind === "video" ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
+            {stampedMediaUrl && !mediaError ? (
+              <div className="flex max-h-full max-w-full flex-col items-center gap-2.5 rounded-xl border border-line bg-surface/60 p-4">
+                <video
+                  key={stampedMediaUrl}
+                  src={stampedMediaUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  onError={() => setMediaError(true)}
+                  className="max-h-[72vh] max-w-full rounded-lg bg-black"
+                />
+                <span className="font-mono text-[11px] text-muted">
+                  {fileContent.name} · {formatFileSize(fileContent.size)}
+                </span>
+              </div>
+            ) : (
+              <div className="flex max-w-[360px] flex-col items-center gap-2.5 text-center text-[12.5px] text-muted">
+                <IconVideo size={24} className="text-subtle" />
+                <span>
+                  {mediaError
+                    ? msg("当前视频格式暂不支持内置预览")
+                    : msg("无法加载视频预览")}
+                </span>
+                <span className="font-mono text-[11px] text-subtle">
+                  {fileContent.name} · {formatFileSize(fileContent.size)}
+                </span>
+                {(canRevealMedia || canOpenMediaExternally) && (
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    {canRevealMedia && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onRevealInFinder) {
+                            onRevealInFinder();
+                          } else if (mediaRevealTarget && bridge.revealInFinder) {
+                            void bridge
+                              .revealInFinder(mediaRevealTarget.cwd, mediaRevealTarget.relPath)
+                              .catch((err) => {
+                                useApp
+                                  .getState()
+                                  .showToast(
+                                    msg("无法在 Finder 中打开：{error}", {
+                                      error: formatError(err),
+                                    }),
+                                    "error",
+                                  );
+                              });
+                          }
+                        }}
+                        className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                      >
+                        {msg("在 Finder 中显示")}
+                      </button>
+                    )}
+                    {canOpenMediaExternally && mediaActionPath && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void bridge.openMediaFile?.(mediaActionPath).catch((err) => {
+                            useApp
+                              .getState()
+                              .showToast(
+                                msg("打开失败：{error}", { error: formatError(err) }),
+                                "error",
+                              );
+                          });
+                        }}
+                        className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                      >
+                        {msg("用系统应用打开")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : binaryMediaKind === "audio" ? (
+          <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
+            {stampedMediaUrl && !mediaError ? (
+              <div className="flex w-full max-w-[440px] flex-col items-center gap-3 rounded-xl border border-line bg-surface/60 p-5">
+                <div className="flex h-11 w-11 items-center justify-center rounded-full bg-hover text-muted">
+                  <IconMusic size={20} />
+                </div>
+                <div className="max-w-full truncate font-mono text-[12px] font-medium text-ink">
+                  {fileContent.name}
+                </div>
+                <audio
+                  key={stampedMediaUrl}
+                  src={stampedMediaUrl}
+                  controls
+                  preload="metadata"
+                  onError={() => setMediaError(true)}
+                  className="w-full"
+                />
+                <span className="font-mono text-[11px] text-muted">
+                  {formatFileSize(fileContent.size)}
+                </span>
+              </div>
+            ) : (
+              <div className="flex max-w-[360px] flex-col items-center gap-2.5 text-center text-[12.5px] text-muted">
+                <IconMusic size={24} className="text-subtle" />
+                <span>
+                  {mediaError
+                    ? msg("当前音频格式暂不支持内置预览")
+                    : msg("无法加载音频预览")}
+                </span>
+                <span className="font-mono text-[11px] text-subtle">
+                  {fileContent.name} · {formatFileSize(fileContent.size)}
+                </span>
+                {(canRevealMedia || canOpenMediaExternally) && (
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    {canRevealMedia && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (onRevealInFinder) {
+                            onRevealInFinder();
+                          } else if (mediaRevealTarget && bridge.revealInFinder) {
+                            void bridge
+                              .revealInFinder(mediaRevealTarget.cwd, mediaRevealTarget.relPath)
+                              .catch((err) => {
+                                useApp
+                                  .getState()
+                                  .showToast(
+                                    msg("无法在 Finder 中打开：{error}", {
+                                      error: formatError(err),
+                                    }),
+                                    "error",
+                                  );
+                              });
+                          }
+                        }}
+                        className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                      >
+                        {msg("在 Finder 中显示")}
+                      </button>
+                    )}
+                    {canOpenMediaExternally && mediaActionPath && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void bridge.openMediaFile?.(mediaActionPath).catch((err) => {
+                            useApp
+                              .getState()
+                              .showToast(
+                                msg("打开失败：{error}", { error: formatError(err) }),
+                                "error",
+                              );
+                          });
+                        }}
+                        className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                      >
+                        {msg("用系统应用打开")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : binaryMediaKind === "pdf" ? (
+          stampedMediaUrl ? (
+            <iframe
+              key={stampedMediaUrl}
+              src={stampedMediaUrl}
+              title={fileContent.name}
+              className="min-h-0 w-full flex-1 border-0 bg-canvas"
+            />
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-[12.5px] text-muted">
+              <IconFile size={24} className="text-subtle" />
+              <span>{msg("当前环境暂不支持内置 PDF 预览")}</span>
+              <span className="font-mono text-[11px] text-subtle">
+                {fileContent.name} · {formatFileSize(fileContent.size)}
+              </span>
+              {(canRevealMedia || canOpenMediaExternally) && (
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                  {canRevealMedia && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (onRevealInFinder) {
+                          onRevealInFinder();
+                        } else if (mediaRevealTarget && bridge.revealInFinder) {
+                          void bridge
+                            .revealInFinder(mediaRevealTarget.cwd, mediaRevealTarget.relPath)
+                            .catch((err) => {
+                              useApp
+                                .getState()
+                                .showToast(
+                                  msg("无法在 Finder 中打开：{error}", {
+                                    error: formatError(err),
+                                  }),
+                                  "error",
+                                );
+                            });
+                        }
+                      }}
+                      className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                    >
+                      {msg("在 Finder 中显示")}
+                    </button>
+                  )}
+                  {canOpenMediaExternally && mediaActionPath && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void bridge.openMediaFile?.(mediaActionPath).catch((err) => {
+                          useApp
+                            .getState()
+                            .showToast(
+                              msg("打开失败：{error}", { error: formatError(err) }),
+                              "error",
+                            );
+                        });
+                      }}
+                      className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                    >
+                      {msg("用系统应用打开")}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )
         ) : fileContent.isImage && fileContent.isBinary ? (
           <div className="flex flex-1 flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px] text-muted">
             <IconImage size={24} className="text-subtle" />
@@ -2292,13 +2695,17 @@ export function FileViewerPanel({
           </div>
         ) : (
           <div className="flex min-h-0 flex-1 flex-col">
-            {fileContent.truncated && (
+            {fileContent.truncated &&
+              !(
+                (previewKind === "html" && isTextPreviewActive && stampedPreviewUrl) ||
+                (previewKind === "svg" && isTextPreviewActive && stampedMediaUrl)
+              ) && (
               <div className="shrink-0 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn">
                 {msg("文件较大（{size}），仅展示前段内容。", { size: formatFileSize(fileContent.size) })}
               </div>
             )}
 
-            {isMarkdown && markdownPreview ? (
+            {previewKind === "markdown" && isTextPreviewActive ? (
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
                 {fileContent.content.length === 0 ? (
                   <p className="text-[12.5px] italic text-subtle">{msg("（空文件）")}</p>
@@ -2306,6 +2713,141 @@ export function FileViewerPanel({
                   <Markdown text={fileContent.content} />
                 )}
               </div>
+            ) : previewKind === "html" && isTextPreviewActive ? (
+              stampedPreviewUrl ? (
+                <iframe
+                  key={stampedPreviewUrl}
+                  src={stampedPreviewUrl}
+                  title={fileContent.name}
+                  sandbox="allow-scripts allow-forms allow-popups"
+                  className="min-h-0 w-full flex-1 border-0 bg-white"
+                />
+              ) : fileContent.content.length === 0 ? (
+                <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
+                  {msg("（空文件）")}
+                </div>
+              ) : (
+                <iframe
+                  key={`${fileContent.path}:${fileContent.stamp ?? fileContent.size}`}
+                  srcDoc={fileContent.content}
+                  title={fileContent.name}
+                  sandbox="allow-forms allow-popups"
+                  className="min-h-0 w-full flex-1 border-0 bg-white"
+                />
+              )
+            ) : previewKind === "svg" && isTextPreviewActive ? (
+              <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-5">
+                {svgPreviewSrc && !svgError ? (
+                  <div className="flex max-h-full max-w-full flex-col items-center gap-2.5 rounded-xl border border-line bg-surface/60 p-4">
+                    <button
+                      ref={imageTriggerRef}
+                      type="button"
+                      onClick={() => setLightboxOpen(true)}
+                      title={msg("点击查看大图")}
+                      aria-label={msg("点击查看大图")}
+                      className="preview-checkerboard relative flex min-h-[120px] min-w-[120px] cursor-zoom-in items-center justify-center overflow-hidden rounded p-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-line-strong"
+                    >
+                      <img
+                        key={svgPreviewSrc}
+                        ref={svgImgRef}
+                        src={svgPreviewSrc}
+                        alt={fileContent.name}
+                        onLoad={(event) => {
+                          const img = event.currentTarget;
+                          if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                            setSvgDims({ w: img.naturalWidth, h: img.naturalHeight });
+                          }
+                        }}
+                        onError={() => setSvgError(true)}
+                        className="max-h-[68vh] max-w-full object-contain"
+                      />
+                    </button>
+                    <span className="font-mono text-[11px] text-muted">
+                      {fileContent.name}
+                      {svgDims ? ` · ${svgDims.w} × ${svgDims.h}` : ""}
+                      {` · ${formatFileSize(fileContent.size)}`}
+                    </span>
+                  </div>
+                ) : (
+                  <div className="flex max-w-[360px] flex-col items-center gap-2.5 text-center text-[12.5px] text-muted">
+                    <IconImage size={24} className="text-subtle" />
+                    <span>{msg("无法渲染 SVG 预览")}</span>
+                    <button
+                      type="button"
+                      onClick={() => handleTogglePreview(false)}
+                      className="rounded-lg border border-line bg-surface px-3 py-1 text-[12px] text-ink transition-colors hover:bg-hover"
+                    >
+                      {msg("查看源码")}
+                    </button>
+                  </div>
+                )}
+                {lightboxOpen && lightboxItems.length > 0 && (
+                  <MediaLightbox
+                    items={lightboxItems}
+                    index={0}
+                    cwd={cwd}
+                    returnFocusTo={imageTriggerRef.current}
+                    onChangeIndex={() => {}}
+                    onClose={() => setLightboxOpen(false)}
+                  />
+                )}
+              </div>
+            ) : previewKind === "csv" && isTextPreviewActive ? (
+              !parsedCsv || (parsedCsv.headers.length === 0 && parsedCsv.rows.length === 0) ? (
+                <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
+                  {msg("（空文件）")}
+                </div>
+              ) : (
+                <div className="flex min-h-0 flex-1 flex-col">
+                  {parsedCsv.truncated && !fileContent.truncated && (
+                    <div className="shrink-0 border-b border-line bg-surface/70 px-3 py-1.5 text-[11.5px] text-muted">
+                      {msg("仅展示前 {shown} 行（共 {total} 行）", {
+                        shown: parsedCsv.rows.length,
+                        total: parsedCsv.totalRows,
+                      })}
+                    </div>
+                  )}
+                  <div className="min-h-0 flex-1 overflow-auto">
+                    <table className="w-full border-collapse text-left text-[12px] text-ink">
+                      <thead className="sticky top-0 z-10 bg-surface">
+                        <tr className="border-b border-line">
+                          <th className="w-10 select-none border-r border-line/60 px-2.5 py-1.5 text-right font-mono text-[11px] font-normal text-subtle">
+                            #
+                          </th>
+                          {Array.from({ length: parsedCsv.columnCount }, (_, colIdx) => (
+                            <th
+                              key={colIdx}
+                              className="whitespace-nowrap border-r border-line/60 px-3 py-1.5 font-medium text-ink-strong last:border-r-0"
+                            >
+                              {parsedCsv.headers[colIdx] ?? ""}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {parsedCsv.rows.map((row, rowIdx) => (
+                          <tr
+                            key={rowIdx}
+                            className="border-b border-line/50 transition-colors hover:bg-hover/40"
+                          >
+                            <td className="select-none border-r border-line/60 px-2.5 py-1.5 text-right font-mono text-[11px] tabular-nums text-subtle">
+                              {rowIdx + 1}
+                            </td>
+                            {Array.from({ length: parsedCsv.columnCount }, (_, colIdx) => (
+                              <td
+                                key={colIdx}
+                                className="max-w-[320px] whitespace-pre-wrap break-words border-r border-line/50 px-3 py-1.5 align-top tabular-nums last:border-r-0"
+                              >
+                                {row[colIdx] ?? ""}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )
             ) : codeLines.length === 0 ? (
               <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
                 {msg("（空文件）")}
@@ -2618,7 +3160,8 @@ export function FilesPane({
   const [fileError, setFileError] = useState<string | null>(null);
   const [compactTreeHidden, setCompactTreeHidden] = useState(false);
   const [wrapLines, setWrapLines] = useState(false);
-  const [markdownPreview, setMarkdownPreview] = useState(false);
+  const [previewMode, setPreviewMode] = useState(true);
+  const previewModeByPathRef = useRef<Map<string, boolean>>(new Map());
   const [copiedPath, setCopiedPath] = useState(false);
   const [highlightLines, setHighlightLines] = useState<HighlightRange | null>(null);
   const [blameEnabledByPath, setBlameEnabledByPath] = useState<Record<string, boolean>>({});
@@ -2727,8 +3270,36 @@ export function FilesPane({
     [showToast],
   );
 
+  const resolveInitialPreviewMode = useCallback(
+    (relPath: string, forceSource?: boolean, fromHistory?: boolean) => {
+      const remembered = previewModeByPathRef.current.get(relPath);
+      if (fromHistory && remembered !== undefined) return remembered;
+      if (forceSource) return false;
+      return remembered ?? true;
+    },
+    [],
+  );
+
+  const handleTogglePreviewMode = useCallback((next: boolean) => {
+    setPreviewMode(next);
+    if (next) {
+      setHighlightLines(null);
+    }
+    const contentPath = fileContentRef.current?.path;
+    const selPath = selectedPathRef.current;
+    if (contentPath) {
+      previewModeByPathRef.current.set(contentPath, next);
+    }
+    if (selPath) {
+      previewModeByPathRef.current.set(selPath, next);
+    }
+  }, []);
+
   const loadFile = useCallback(
-    async (relPath: string, opts?: { preserveExisting?: boolean; silent?: boolean }) => {
+    async (
+      relPath: string,
+      opts?: { preserveExisting?: boolean; silent?: boolean; forceSource?: boolean; fromHistory?: boolean },
+    ) => {
       const targetCwd = activeCwdRef.current;
       if (!targetCwd) return;
       const seq = ++fileSeqRef.current;
@@ -2739,8 +3310,10 @@ export function FilesPane({
       }
       if (!opts?.preserveExisting) {
         setFileContent(null);
-        setMarkdownPreview(false);
+        setPreviewMode(resolveInitialPreviewMode(relPath, opts?.forceSource, opts?.fromHistory));
         fileStampRef.current = null;
+      } else if (opts?.forceSource && !opts?.fromHistory) {
+        setPreviewMode(false);
       }
 
       try {
@@ -2879,7 +3452,8 @@ export function FilesPane({
     setFileLoading(false);
     setFileError(null);
     setCompactTreeHidden(false);
-    setMarkdownPreview(false);
+    previewModeByPathRef.current.clear();
+    setPreviewMode(true);
     setHighlightLines(null);
     setBlameEnabledByPath({});
     setBlameCacheByPath({});
@@ -3216,11 +3790,14 @@ export function FilesPane({
           };
           setFileError(null);
           setFileLoading(false);
-          setMarkdownPreview(false);
+          const forceSource = !defaultPreviewModeForReveal({ line: opts.line });
+          setPreviewMode(resolveInitialPreviewMode(normalized, forceSource));
           setFileContent(opts.preloaded);
         } else {
+          const forceSource = !defaultPreviewModeForReveal({ line: opts?.line });
           void loadFile(normalized, {
             preserveExisting: fileContent?.path === normalized,
+            forceSource,
           });
         }
       }
@@ -3235,7 +3812,7 @@ export function FilesPane({
         setTreeScrollSeq((prev) => prev + 1);
       }
     },
-    [fileContent?.path, loadDirectory, loadFile],
+    [fileContent?.path, loadDirectory, loadFile, resolveInitialPreviewMode],
   );
 
   useLayoutEffect(() => {
@@ -3252,7 +3829,7 @@ export function FilesPane({
         setFileError(null);
         setHighlightLines(null);
         setPendingHistoryRestore(null);
-        setMarkdownPreview(false);
+        setPreviewMode(true);
       }
       return;
     }
@@ -3260,6 +3837,7 @@ export function FilesPane({
     if (fileRevealRequest.seq === lastHandledRevealSeqRef.current) return;
     lastHandledRevealSeqRef.current = fileRevealRequest.seq;
     const preloaded = takeFile(fileRevealRequest);
+    const forceSource = !defaultPreviewModeForReveal(fileRevealRequest);
     const historyRestore = fileRevealRequest.fromHistory
       ? {
           path: fileRevealRequest.path,
@@ -3297,7 +3875,11 @@ export function FilesPane({
         setHighlightLines(null);
       }
       setPendingHistoryRestore(historyRestore);
-      void loadFile(path, { preserveExisting: fileContentRef.current?.path === path });
+      void loadFile(path, {
+        preserveExisting: fileContentRef.current?.path === path,
+        forceSource,
+        fromHistory: Boolean(fileRevealRequest.fromHistory),
+      });
     } else {
       void revealFileInTree(fileRevealRequest.path, {
         line: fileRevealRequest.line,
@@ -3305,6 +3887,9 @@ export function FilesPane({
         openFile: true,
         ...(preloaded ? { preloaded } : {}),
       });
+      if (forceSource && !fileRevealRequest.fromHistory) {
+        setPreviewMode(false);
+      }
       setPendingHistoryRestore(historyRestore);
     }
   }, [fileRevealRequest, tab.cwd, revealFileInTree, loadFile]);
@@ -3356,7 +3941,7 @@ export function FilesPane({
       fileContent.content.length > 0 &&
       !isExternalFilePath(selectedPath) &&
       !selectedPath.startsWith("jdk:/") &&
-      !(isMarkdownFile(fileContent) && markdownPreview),
+      !(getTextPreviewKind(fileContent) && previewMode),
   );
 
   const activeBlameOpen = Boolean(selectedPath && canBlame && blameEnabledByPath[selectedPath]);
@@ -3608,7 +4193,8 @@ export function FilesPane({
       loading={fileLoading}
       error={fileError}
       wrapLines={wrapLines}
-      markdownPreview={markdownPreview}
+      markdownPreview={previewMode}
+      previewMode={previewMode}
       copiedPath={copiedPath}
       highlightLines={highlightLines}
       treeVisible={showCompactTree}
@@ -3623,7 +4209,8 @@ export function FilesPane({
       onToggleTree={!isWide ? () => setCompactTreeHidden((prev) => !prev) : undefined}
       onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
       onToggleWrap={() => setWrapLines((prev) => !prev)}
-      onToggleMarkdownPreview={setMarkdownPreview}
+      onToggleMarkdownPreview={handleTogglePreviewMode}
+      onTogglePreview={handleTogglePreviewMode}
       onCopyPath={() => void handleCopyPath()}
       onRevealInFinder={bridge.revealInFinder ? () => void handleRevealCurrentFileInFinder() : undefined}
       onSelectLine={handleSelectLine}

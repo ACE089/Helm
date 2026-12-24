@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useApp, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import type { LoadedSubagentSession } from "../bridge/types";
@@ -6,6 +6,7 @@ import { replayAcpUpdates } from "../chat/acp-reducer";
 import { createChatState, reduceChat } from "../chat/reducer";
 import {
   computeSubagentDurationMs,
+  findSubagentBySessionId,
   formatSubagentDuration,
   formatSubagentModelEffort,
   normalizeSubagentStatus,
@@ -50,7 +51,7 @@ function sortSubagents(records: readonly SubagentRecord[]): SubagentRecord[] {
   });
 }
 
-function SubagentTurnView({
+const SubagentTurnView = memo(function SubagentTurnView({
   group,
   tabId,
   subagents,
@@ -116,7 +117,7 @@ function SubagentTurnView({
       )}
     </div>
   );
-}
+});
 
 function SubagentDetailView({
   tab,
@@ -132,12 +133,18 @@ function SubagentDetailView({
   swarmActions?: ReactNode;
 }) {
   const lang = useUiLanguage();
-  const record = tab.chat.subagents?.[selectedSubagentId];
+  const record =
+    tab.chat.subagents?.[selectedSubagentId] ??
+    findSubagentBySessionId(tab.chat.subagents, selectedSubagentId);
   const [loaded, setLoaded] = useState<LoadedSubagentSession | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const inFlightRef = useRef(false);
+  const pendingFinalRefreshRef = useRef(false);
   const seqRef = useRef(0);
+  const revisionRef = useRef<string | null>(null);
+  const recordStatusRef = useRef(record?.status);
+  recordStatusRef.current = record?.status;
 
   const parentSessionId = tab.chat.sessionId
     ? nativeSessionId(tab.harness, tab.chat.sessionId)
@@ -156,9 +163,11 @@ function SubagentDetailView({
   const fetchDetail = useCallback(
     async (silent = false) => {
       if (!canFetchRemote || !bridge?.loadSubagentSession || inFlightRef.current) return;
+      if (silent && document.visibilityState === "hidden") return;
       inFlightRef.current = true;
       const seq = ++seqRef.current;
       if (!silent) {
+        revisionRef.current = null;
         setLoading(true);
         setError(null);
       }
@@ -169,12 +178,19 @@ function SubagentDetailView({
           childSessionId,
           tab.cwd,
           tab.id,
+          silent ? revisionRef.current : null,
         );
         if (seq !== seqRef.current) return;
+        if (res.revision !== undefined) {
+          revisionRef.current = res.revision ?? null;
+        }
+        if (silent && res.unchanged) {
+          return;
+        }
         setLoaded(res);
         setError(null);
         const remoteStatus = res.status ? normalizeSubagentStatus(res.status, "completed") : null;
-        if (record?.status === "running" && remoteStatus && remoteStatus !== "running") {
+        if (remoteStatus && recordStatusRef.current && remoteStatus !== recordStatusRef.current) {
           void useApp.getState().syncTabSubagents(tab.id);
         }
       } catch (err) {
@@ -186,10 +202,16 @@ function SubagentDetailView({
         if (seq === seqRef.current) {
           setLoading(false);
           inFlightRef.current = false;
+          if (pendingFinalRefreshRef.current) {
+            pendingFinalRefreshRef.current = false;
+            if (document.visibilityState !== "hidden") {
+              void fetchDetail(true);
+            }
+          }
         }
       }
     },
-    [canFetchRemote, childSessionId, parentSessionId, record?.status, tab.cwd, tab.harness, tab.id],
+    [canFetchRemote, childSessionId, parentSessionId, tab.cwd, tab.harness, tab.id],
   );
 
   const source = JSON.stringify([tab.id, tab.cwd, tab.harness, parentSessionId, childSessionId, selectedSubagentId, canFetchRemote]);
@@ -197,6 +219,7 @@ function SubagentDetailView({
   useEffect(() => {
     if (source !== lastSource.current) {
       lastSource.current = source;
+      revisionRef.current = null;
       setLoaded(null);
       setError(null);
       setLoading(false);
@@ -204,6 +227,7 @@ function SubagentDetailView({
     if (canFetchRemote) void fetchDetail(false);
     return () => {
       inFlightRef.current = false;
+      pendingFinalRefreshRef.current = false;
       seqRef.current += 1;
     };
   }, [source, canFetchRemote, fetchDetail]);
@@ -214,12 +238,44 @@ function SubagentDetailView({
   const isActive = isRunning || effectiveStatus === "waiting";
   const now = useNow(isRunning && !record?.source ? 1000 : null);
 
+  const prevActiveRef = useRef(isActive);
+  useEffect(() => {
+    const wasActive = prevActiveRef.current;
+    prevActiveRef.current = isActive;
+    if (!wasActive || isActive || !canFetchRemote || tab.harness === "claude") return;
+    if (document.visibilityState === "hidden") {
+      const onVisible = () => {
+        if (document.visibilityState !== "visible") return;
+        document.removeEventListener("visibilitychange", onVisible);
+        if (inFlightRef.current) {
+          pendingFinalRefreshRef.current = true;
+        } else {
+          void fetchDetail(true);
+        }
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      return () => document.removeEventListener("visibilitychange", onVisible);
+    }
+    if (inFlightRef.current) {
+      pendingFinalRefreshRef.current = true;
+    } else {
+      void fetchDetail(true);
+    }
+  }, [isActive, canFetchRemote, tab.harness, fetchDetail]);
+
   useEffect(() => {
     if (!isActive || !canFetchRemote || tab.harness === "claude") return;
     const timer = setInterval(() => {
       void fetchDetail(true);
     }, LIVE_POLL_INTERVAL_MS);
-    return () => clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void fetchDetail(true);
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
   }, [isActive, canFetchRemote, tab.harness, fetchDetail]);
 
   const replayed = useMemo(() => {
@@ -556,13 +612,20 @@ export function SubagentsPane({
             {active.map((sub) => {
               if (sub.source) return <ExternalSubagentRow key={sub.id} record={sub} inspect={() => onSelectSubagent(sub.id)} />;
               const ts = sub.updatedAtMs ?? sub.createdAtMs;
-              const subtitle = sub.role && sub.role !== sub.name ? sub.role : undefined;
+              const modelText = formatSubagentModelEffort(sub.model, sub.effort);
+              const roleSubtitle =
+                sub.role && sub.role !== sub.name && sub.role !== "self" ? sub.role : undefined;
+              const subtitle = sub.latestActivity || modelText || roleSubtitle;
+              const secondaryModel = sub.latestActivity && modelText ? modelText : undefined;
+              const rowTitle = [sub.name, modelText, sub.latestActivity, sub.path ?? roleSubtitle]
+                .filter(Boolean)
+                .join(" · ");
               return (
                 <button
                   key={sub.id}
                   type="button"
                   onClick={() => onSelectSubagent(sub.id)}
-                  title={sub.path ?? sub.role ?? sub.name}
+                  title={rowTitle}
                   className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-hover"
                 >
                   <SubagentAvatar
@@ -574,8 +637,13 @@ export function SubagentsPane({
                   <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
                     {sub.name}
                   </span>
+                  {secondaryModel && (
+                    <span className="max-w-[140px] shrink-0 truncate text-ui-xs text-muted">
+                      {secondaryModel}
+                    </span>
+                  )}
                   {subtitle && (
-                    <span className="max-w-[110px] truncate text-ui-xs text-subtle">
+                    <span className="max-w-[160px] truncate text-ui-xs text-subtle">
                       {subtitle}
                     </span>
                   )}
@@ -604,13 +672,19 @@ export function SubagentsPane({
               {finished.map((sub) => {
                 if (sub.source) return <ExternalSubagentRow key={sub.id} record={sub} inspect={() => onSelectSubagent(sub.id)} />;
                 const ts = sub.updatedAtMs ?? sub.createdAtMs;
-                const subtitle = sub.role && sub.role !== sub.name ? sub.role : undefined;
+                const modelText = formatSubagentModelEffort(sub.model, sub.effort);
+                const roleSubtitle =
+                  sub.role && sub.role !== sub.name && sub.role !== "self" ? sub.role : undefined;
+                const metaText = [modelText, roleSubtitle].filter(Boolean).join(" · ");
+                const rowTitle = [sub.name, modelText, sub.path ?? roleSubtitle]
+                  .filter(Boolean)
+                  .join(" · ");
                 return (
                   <button
                     key={sub.id}
                     type="button"
                     onClick={() => onSelectSubagent(sub.id)}
-                    title={sub.path ?? sub.role ?? sub.name}
+                    title={rowTitle}
                     className="flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors hover:bg-hover"
                   >
                     <SubagentAvatar seed={sub.id || sub.name} size={20} className="shrink-0" />
@@ -621,9 +695,9 @@ export function SubagentsPane({
                       <span className="shrink-0 text-ui-xs text-danger">{msg("失败")}</span>
                     ) : sub.status === "interrupted" ? (
                       <span className="shrink-0 text-ui-xs text-warn">{msg("已中断")}</span>
-                    ) : subtitle ? (
-                      <span className="max-w-[110px] truncate text-ui-xs text-subtle">
-                        {subtitle}
+                    ) : metaText ? (
+                      <span className="max-w-[180px] truncate text-ui-xs text-subtle">
+                        {metaText}
                       </span>
                     ) : null}
                     {ts !== undefined && (

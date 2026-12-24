@@ -51,14 +51,18 @@ export default function App() {
   const { dismissToast } = useApp.getState();
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
+  const hasActiveAntigravitySubagents = Boolean(
+    activeTab?.harness === "antigravity" &&
+      Object.values(activeTab.chat.subagents ?? {}).some(
+        (member) => member.status === "running" || member.status === "waiting",
+      ),
+  );
   const swarmSyncEnabled = Boolean(
     activeTab?.harness === "antigravity" &&
       (
         activeTab.chat.status === "running" ||
         activeTab.chat.status === "starting" ||
-        Object.values(activeTab.chat.subagents ?? {}).some(
-          (member) => member.status === "running" || member.status === "waiting",
-        )
+        hasActiveAntigravitySubagents
       ),
   );
 
@@ -120,7 +124,7 @@ export default function App() {
       });
     };
     sync();
-    const interval = setInterval(sync, 4000);
+    const interval = setInterval(sync, hasActiveAntigravitySubagents ? 2000 : 4000);
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") sync();
     };
@@ -129,7 +133,7 @@ export default function App() {
       clearInterval(interval);
       document.removeEventListener("visibilitychange", onVisibilityChange);
     };
-  }, [activeTab?.id, activeTab?.chat.sessionId, activeTab?.harness, swarmSyncEnabled]);
+  }, [activeTab?.id, activeTab?.chat.sessionId, activeTab?.harness, swarmSyncEnabled, hasActiveAntigravitySubagents]);
 
   useEffect(() => {
     const scopeOf = (target: EventTarget | null): Exclude<FindPaneTarget, "none"> | null => {

@@ -2110,6 +2110,7 @@ pub(crate) async fn list_plugin_subagents(
                     created_at_ms: item["createdAtMs"].as_u64(),
                     updated_at_ms: item["updatedAtMs"].as_u64(),
                     prompt: item["prompt"].as_str().map(|s| truncate_chars(s.trim(), 4096)).filter(|s| !s.is_empty()),
+                    latest_activity: None,
                     inspectable: item["inspectable"].as_bool().unwrap_or(true),
                 });
             }
@@ -2215,6 +2216,8 @@ pub(crate) async fn load_subagent_replay(
             status: None,
             duration_ms: None,
             active_started_at_ms: None,
+            revision: None,
+            unchanged: None,
             updates,
             claude_lines: Vec::new(),
         })

@@ -2,21 +2,30 @@ import { describe, expect, it, vi } from "vitest";
 import composerSrc from "./Composer.tsx?raw";
 import {
   clearEditorContentsNative,
+  clearPasteTextCacheForTest,
   clearRangeNative,
+  deletePasteChipNative,
   deleteQuoteChipNative,
   extractSelectedSegments,
   findAdjacentQuoteForDeletion,
+  findAdjacentRemovableChipForDeletion,
   insertMentionAtRange,
+  insertPasteChipAtRange,
   insertPlainTextAtRange,
   insertSegmentsAtRange,
   isCaretOnVisualEdgeLine,
   isHistoryInputType,
+  isPasteChipNode,
   isQuoteChipNode,
+  isRedoShortcut,
   isUndoRedoShortcut,
+  isUndoShortcut,
   normalizePastedText,
   parseClipboardDraftSegments,
   parseDomToSegments,
   reconcilePastedSegments,
+  registerPasteText,
+  resolvePasteText,
   shouldHandlePlusMenuKey,
   stripOrphanMentions,
   type RectLike,
@@ -154,12 +163,14 @@ class FakeElement implements FakeNode {
     const out: FakeElement[] = [];
     const wantMention = selector.includes(".mention-chip");
     const wantQuote = selector.includes(".quote-chip");
+    const wantPaste = selector.includes(".paste-chip");
     const walk = (el: FakeElement) => {
       for (const child of el.childNodes) {
         if (child instanceof FakeElement) {
           if (
             (wantMention && child.classList.contains("mention-chip")) ||
-            (wantQuote && child.classList.contains("quote-chip"))
+            (wantQuote && child.classList.contains("quote-chip")) ||
+            (wantPaste && child.classList.contains("paste-chip"))
           ) {
             out.push(child);
           }
@@ -1292,5 +1303,175 @@ describe("isCaretOnVisualEdgeLine", () => {
     expect(composerSrc).toContain("targetIsExternalEditable,");
     expect(composerSrc).toContain("hasOtherVisibleOverlay,");
     expect(composerSrc).toContain('[role="menu"], [role="listbox"], [data-sidebar-menu]');
+  });
+
+  it("inserts, parses, deletes, and reconciles paste chips via in-memory cache with native 1-step undo", () => {
+    clearPasteTextCacheForTest();
+    const longLog = Array.from({ length: 200 }, (_, i) => `log line ${i + 1}: event payload`).join("\n");
+    registerPasteText("p-1", longLog);
+    expect(resolvePasteText("p-1")).toBe(longLog);
+
+    const editor = new FakeElement("div");
+    const prefix = new FakeText("check ");
+    editor.append(prefix);
+
+    const chip = new FakeElement("span", {
+      classes: ["paste-chip"],
+      dataset: { pasteId: "p-1", pasteLines: "200", pasteChars: String(longLog.length) },
+    });
+    chip.outerHTML = '<span class="paste-chip" data-paste-id="p-1">已粘贴 · 200 行</span>';
+    expect(isPasteChipNode(chip as unknown as Node)).toBe(true);
+
+    const range = new FakeRange(prefix, 6);
+    const { doc, win } = makeSelectionEnv(range);
+    const commands: string[] = [];
+    let trailingSpace: FakeText | null = null;
+    doc.execCommand = vi.fn((command: string, _showUi?: boolean, _value?: string) => {
+      commands.push(command);
+      if (command === "insertHTML") {
+        trailingSpace = new FakeText(" ");
+        editor.append(chip, trailingSpace);
+        const sel = win.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(new FakeRange(trailingSpace, 1));
+        return true;
+      }
+      if (command === "delete") {
+        const sel = win.getSelection();
+        const cur = sel.getRangeAt();
+        expect(cur.startContainer).toBe(editor);
+        expect(cur.startOffset).toBe(1);
+        expect(cur.endContainer).toBe(trailingSpace);
+        expect(cur.endOffset).toBe(1);
+        editor.childNodes.splice(1, 1);
+        if (trailingSpace) trailingSpace.textContent = trailingSpace.textContent.slice(1);
+        return true;
+      }
+      return false;
+    });
+
+    const inserted = insertPasteChipAtRange(
+      editor as unknown as HTMLElement,
+      range as unknown as Range,
+      chip as unknown as HTMLSpanElement,
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+    expect(inserted.usedNative).toBe(true);
+    expect(commands).toEqual(["insertHTML"]);
+
+    // Parse resolves the full 200-line payload from cache without storing it in DOM attributes.
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "check " },
+      { type: "paste", id: "p-1", text: longLog },
+      { type: "text", text: " " },
+    ]);
+
+    // Caret right after chip detects paste chip for Backspace deletion.
+    const afterChip = new FakeRange(editor, 2);
+    const envAfter = makeSelectionEnv(afterChip);
+    expect(
+      findAdjacentRemovableChipForDeletion(
+        editor as unknown as HTMLElement,
+        "backward",
+        envAfter.win as unknown as Window,
+      ),
+    ).toEqual({ kind: "paste", id: "p-1" });
+
+    // Native delete removes the paste chip cleanly (1-step Cmd+Z undoable).
+    const deleted = deletePasteChipNative(
+      editor as unknown as HTMLElement,
+      "p-1",
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+    expect(deleted).toBe(true);
+    expect(parseDomToSegments(editor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "check " },
+    ]);
+
+    // Clipboard round-trip deduplicates paste IDs and registers reconciled text.
+    const rawClip = JSON.stringify([
+      { type: "paste", id: "p-1", text: "a\r\nb" },
+      { type: "text", text: " tail" },
+    ]);
+    const parsedClip = parseClipboardDraftSegments(rawClip);
+    expect(parsedClip).toEqual([
+      { type: "paste", id: "p-1", text: "a\r\nb" },
+      { type: "text", text: " tail" },
+    ]);
+    let seq = 0;
+    const reconciled = reconcilePastedSegments(
+      parsedClip!,
+      [],
+      new Set(),
+      () => `q-${++seq}`,
+      new Set(["p-1"]),
+      () => `p-new-${++seq}`,
+    );
+    expect(reconciled).toEqual([
+      { type: "paste", id: "p-new-1", text: "a\nb" },
+      { type: "text", text: " tail" },
+    ]);
+    expect(resolvePasteText("p-new-1")).toBe("a\nb");
+  });
+
+  it("bypasses slow execCommand(insertText) for very large plain-text inserts and parses 2000 lines in linear time", () => {
+    const editor = new FakeElement("div");
+    const seed = new FakeText("");
+    editor.append(seed);
+    const range = new FakeRange(seed, 0);
+    const { doc, win } = makeSelectionEnv(range);
+    const execSpy = vi.fn(() => true);
+    doc.execCommand = execSpy;
+
+    const hugeText = Array.from({ length: 100 }, (_, i) => `row-${i}-${"x".repeat(50)}`).join("\n");
+    const res = insertPlainTextAtRange(
+      editor as unknown as HTMLElement,
+      range as unknown as Range,
+      hugeText,
+      doc as unknown as Document,
+      win as unknown as Window,
+    );
+    expect(res.usedNative).toBe(false);
+    expect(execSpy).not.toHaveBeenCalled();
+    expect(editor.textContent).toBe(hugeText);
+
+    // O(N) parseDomToSegments on 2000 <br>-separated lines finishes quickly and preserves exact text.
+    const multiLineEditor = new FakeElement("div");
+    for (let i = 0; i < 2000; i += 1) {
+      multiLineEditor.append(new FakeText(`L${i}`));
+      if (i < 1999) multiLineEditor.append(new FakeElement("br"));
+    }
+    const parsed = parseDomToSegments(multiLineEditor as unknown as HTMLElement);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].type).toBe("text");
+    if (parsed[0].type === "text") {
+      expect(parsed[0].text.startsWith("L0\nL1\n")).toBe(true);
+      expect(parsed[0].text.endsWith("\nL1999")).toBe(true);
+    }
+
+    // Undo / Redo shortcut classification.
+    expect(isUndoShortcut({ key: "z", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false })).toBe(true);
+    expect(isUndoShortcut({ key: "z", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true })).toBe(false);
+    expect(isRedoShortcut({ key: "z", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true })).toBe(true);
+    expect(isRedoShortcut({ key: "y", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false })).toBe(true);
+    expect(isRedoShortcut({ key: "z", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false })).toBe(false);
+
+    // Backspace/Delete at the start/end of a block line must not delete a chip on an adjacent line.
+    const blockEditor = new FakeElement("div");
+    const chip = new FakeElement("span", { classes: ["paste-chip"], dataset: { pasteId: "p-block" } });
+    const nextLine = new FakeElement("div");
+    const nextText = new FakeText("hello");
+    nextLine.append(nextText);
+    blockEditor.append(chip, nextLine);
+    const lineStartEnv = makeSelectionEnv(new FakeRange(nextText, 0));
+    expect(
+      findAdjacentRemovableChipForDeletion(
+        blockEditor as unknown as HTMLElement,
+        "backward",
+        lineStartEnv.win as unknown as Window,
+      ),
+    ).toBeNull();
   });
 });

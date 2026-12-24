@@ -23,6 +23,7 @@ use crate::git_ops::{
 use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
 use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
 use crate::media::{self, MediaRegistry, RegisteredMedia};
+use crate::preview::{self, PreviewRegistry};
 use crate::project_files::{
     self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
     WorkspaceSymbolMatch,
@@ -68,6 +69,7 @@ pub struct AppState {
     pub(crate) updating_harnesses: Mutex<HashSet<String>>,
     pub(crate) auth_tracker: Arc<crate::auth_watch::AuthTracker>,
     pub(crate) media: Mutex<MediaRegistry>,
+    pub(crate) preview: Mutex<PreviewRegistry>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1614,6 +1616,7 @@ pub async fn load_subagent_session(
     subagent_session_id: String,
     cwd: String,
     tab_id: Option<String>,
+    if_none_match: Option<String>,
 ) -> Result<LoadedSubagentSession, CommandError> {
     if subagent_session_id.trim().is_empty() || subagent_session_id.chars().any(char::is_control) {
         return Err(CommandError::new("bad_request", "无效的子代理会话 ID"));
@@ -1646,9 +1649,15 @@ pub async fn load_subagent_session(
         if let Some(root) = antigravity_brain_root() {
             let parent = parent_session_id.clone();
             let child = subagent_session_id.clone();
+            let etag = if_none_match.clone();
             let (known_swarm, local_session) = tokio::task::spawn_blocking(move || {
                 let known_swarm = crate::antigravity_subagents::is_swarm(&root, &parent);
-                let local_session = crate::antigravity_subagents::load(&root, &parent, &child);
+                let local_session = crate::antigravity_subagents::load_with_revision(
+                    &root,
+                    &parent,
+                    &child,
+                    etag.as_deref(),
+                );
                 (known_swarm, local_session)
             })
             .await
@@ -1923,21 +1932,84 @@ pub async fn read_workspace_file(
     cwd: String,
     rel_path: String,
 ) -> Result<WorkspaceFileContent, CommandError> {
-    let (mut content, validated_media) = tokio::task::spawn_blocking(move || {
+    let (mut content, validated_media, validated_preview) = tokio::task::spawn_blocking(move || {
+        let is_external = rel_path.starts_with("external:");
         let content = project_files::read_workspace_file(Path::new(&cwd), &rel_path)
             .map_err(CommandError::from)?;
-        let validated = if content.is_image {
+        let needs_media = content.is_image
+            || content.media_type.as_deref().is_some_and(|mime| {
+                mime.starts_with("video/")
+                    || mime.starts_with("audio/")
+                    || mime == "application/pdf"
+                    || mime == "image/svg+xml"
+            });
+        let exceeds_full_media_cap = content.media_type.as_deref() == Some("application/pdf")
+            && content.size > media::MAX_FULL_IMAGE_BODY_BYTES;
+        let has_inline_fallback =
+            content.content.is_some() || content.image_data.is_some();
+        let validated_media = if needs_media && !exceeds_full_media_cap {
             match content.abs_path.as_deref() {
-                Some(abs) => Some(
-                    media::validate_media_path(Path::new(abs))
-                        .map_err(|message| CommandError::new("external_preview_unavailable", message))?,
-                ),
+                Some(abs) => match media::validate_media_path(Path::new(abs)) {
+                    Ok(validated) => Some(validated),
+                    Err(message) => {
+                        if !is_external && has_inline_fallback {
+                            None
+                        } else {
+                            return Err(CommandError::new("external_preview_unavailable", message));
+                        }
+                    }
+                },
                 None => None,
             }
         } else {
             None
         };
-        Ok::<_, CommandError>((content, validated))
+        let is_html = content.language.as_deref() == Some("html")
+            || content.abs_path.as_deref().is_some_and(|abs| {
+                let ext = Path::new(abs)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase);
+                preview::is_html_extension(ext.as_deref())
+            });
+        let validated_preview =
+            if is_html && !content.is_binary && content.size <= preview::MAX_PREVIEW_FILE_BYTES {
+                match content.abs_path.as_deref() {
+                    Some(abs) => {
+                        let abs_path = Path::new(abs);
+                        let (scope_root, entry_only) = if is_external {
+                            let parent = abs_path.parent().unwrap_or(abs_path);
+                            (parent.to_path_buf(), preview::is_broad_external_scope(parent))
+                        } else {
+                            (
+                                preview::workspace_preview_scope_root(Path::new(&cwd), abs_path),
+                                false,
+                            )
+                        };
+                        match preview::validate_html_preview(&scope_root, abs_path) {
+                            Ok((canon_root, canon_file, encoded_rel)) => {
+                                let final_entry_only =
+                                    entry_only || (is_external && preview::is_broad_external_scope(&canon_root));
+                                Some((canon_root, canon_file, encoded_rel, final_entry_only))
+                            }
+                            Err(message) => {
+                                if !is_external && content.content.is_some() {
+                                    None
+                                } else {
+                                    return Err(CommandError::new(
+                                        "external_preview_unavailable",
+                                        message,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+        Ok::<_, CommandError>((content, validated_media, validated_preview))
     })
     .await
     .map_err(io_error)??;
@@ -1945,6 +2017,11 @@ pub async fn read_workspace_file(
         let mut registry = state.media.lock().unwrap();
         let registered = registry.register_validated(validated);
         content.media_url = Some(registered.url);
+    }
+    if let Some((scope_root, entry_file, encoded_rel, entry_only)) = validated_preview {
+        let mut registry = state.preview.lock().unwrap();
+        let url = registry.register_validated(scope_root, entry_file, &encoded_rel, entry_only);
+        content.preview_url = Some(url);
     }
     Ok(content)
 }

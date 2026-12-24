@@ -266,6 +266,7 @@ export interface SubagentSummary {
   createdAtMs?: number | null;
   updatedAtMs?: number | null;
   prompt?: string | null;
+  latestActivity?: string | null;
   inspectable: boolean;
 }
 
@@ -281,6 +282,8 @@ export interface LoadedSubagentSession {
   status?: "running" | "waiting" | "completed" | "interrupted" | "failed" | null;
   durationMs?: number | null;
   activeStartedAtMs?: number | null;
+  revision?: string | null;
+  unchanged?: boolean | null;
   updates: unknown[];
   claudeLines: Record<string, unknown>[];
 }
@@ -473,7 +476,8 @@ export interface WorkspaceFileContent {
   imageData: string | null;   // base64 for inline raster images <= 5 MB
   language: string | null;    // hint e.g. "typescript", "tsx", "rust", "json", "markdown", etc.
   stamp?: string | null;      // lightweight metadata stamp (mtime + size + inode) for change detection
-  mediaUrl?: string | null;   // helm-media:// streaming URL for raster images
+  mediaUrl?: string | null;   // helm-media:// streaming URL for images, video, audio, pdf, and svg
+  previewUrl?: string | null; // helm-preview:// sandboxed preview URL for HTML documents
   absPath?: string | null;    // canonical absolute path for media open/reveal actions
 }
 
@@ -1037,6 +1041,7 @@ export interface Bridge {
     subagentSessionId: string,
     cwd: string,
     tabId?: string,
+    ifNoneMatch?: string | null,
   ): Promise<LoadedSubagentSession>;
   getSwarmBoard?(sessionId: string): Promise<SwarmBoard | null>;
   initClaudeMode(existingInstall: boolean): Promise<boolean>;

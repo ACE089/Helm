@@ -4640,8 +4640,35 @@ ${">>>>>>> incoming"}
       }
       return { repoRelPath, baseTree, targetTree: target, files, truncated: false };
     },
-    reviewTreeFileDiff: async (_cwd, repoRelPath, baseTree, targetTree, filePath, oldPath) => {
+    reviewTreeFileDiff: async (cwd, repoRelPath, baseTree, targetTree, filePath, oldPath) => {
       const target = targetTree ?? captureMockTree(repoRelPath).tree ?? "empty";
+      if (!mockTrees.has(target)) {
+        const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
+        const repo = repos.find((r) => r.relPath === repoRelPath);
+        const commit = repo?.commits.find((c) => c.hash === target);
+        if (commit) {
+          const stat = commit.files.find((f) => f.path === filePath);
+          const addCount = Math.max(1, Math.min(stat?.additions ?? 2, 6));
+          const delCount = Math.min(stat?.deletions ?? 0, 4);
+          const before =
+            stat?.status === "added"
+              ? null
+              : [
+                  `// ${oldPath ?? filePath} (${commit.parents[0]?.slice(0, 7) ?? "root"})`,
+                  ...Array.from({ length: delCount }, (_, i) => `const previousLine${i + 1} = ${i};`),
+                  `export const ready = true;`,
+                ].join("\n");
+          const after =
+            stat?.status === "deleted"
+              ? null
+              : [
+                  `// ${filePath} (${commit.shortHash}: ${commit.subject})`,
+                  ...Array.from({ length: addCount }, (_, i) => `const updatedLine${i + 1} = ${i + 1};`),
+                  `export const ready = true;`,
+                ].join("\n");
+          return buildMockTreeFileDiff(repoRelPath, baseTree, target, filePath, oldPath ?? null, before, after);
+        }
+      }
       const before = mockTrees.get(baseTree)?.get(oldPath ?? filePath) ?? null;
       const after = mockTrees.get(target)?.get(filePath) ?? null;
       return buildMockTreeFileDiff(repoRelPath, baseTree, target, filePath, oldPath ?? null, before, after);

@@ -29,7 +29,123 @@ export type DraftSegment =
       type: "quote";
       id: string;
       text: string;
+    }
+  | {
+      type: "paste";
+      id: string;
+      text: string;
     };
+
+export const LONG_PASTE_LINE_THRESHOLD = 10;
+export const LONG_PASTE_CHAR_THRESHOLD = 1000;
+
+export function countTextLines(text: string): number {
+  if (!text) return 0;
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) lines += 1;
+  }
+  return lines;
+}
+
+export function shouldCollapsePastedText(text: string): boolean {
+  if (!text || !hasNonWhitespaceChar(text)) return false;
+  if (text.length >= LONG_PASTE_CHAR_THRESHOLD) return true;
+  let lines = 1;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      lines += 1;
+      if (lines >= LONG_PASTE_LINE_THRESHOLD) return true;
+    }
+  }
+  return false;
+}
+
+export function pasteChipLabel(text: string): string {
+  const lines = countTextLines(text);
+  if (lines >= 2) {
+    return msg("已粘贴 · {lines} 行", { lines });
+  }
+  return msg("已粘贴 · {chars} 字", { chars: text.length });
+}
+
+function hasNonWhitespaceChar(text: string): boolean {
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code !== 32 && code !== 9 && code !== 10 && code !== 13 && code !== 160) {
+      if (!/\s/.test(text[i])) return true;
+    }
+  }
+  return false;
+}
+
+export function hasDraftSegmentsContent(segments: readonly DraftSegment[]): boolean {
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "mention" || seg.type === "quote") return true;
+    if (hasNonWhitespaceChar(seg.text)) return true;
+  }
+  return false;
+}
+
+export function hasBtwPrefixInSegments(segments: readonly DraftSegment[]): boolean {
+  let prefix = "";
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type !== "text") return false;
+    const text = seg.text;
+    let start = 0;
+    if (prefix.length === 0) {
+      while (start < text.length && /\s/.test(text[start])) start += 1;
+      if (start >= text.length) continue;
+    }
+    const needed = 5 - prefix.length;
+    prefix += text.slice(start, start + needed);
+    if (prefix.length < 4) {
+      if (!"/btw".startsWith(prefix)) return false;
+      continue;
+    }
+    if (!prefix.startsWith("/btw")) return false;
+    if (prefix.length >= 5) {
+      return /\s/.test(prefix[4]);
+    }
+    const next = segments[i + 1];
+    if (!next) return true;
+    if (next.type !== "text") return true;
+    return next.text.length === 0 || /\s/.test(next.text[0]);
+  }
+  return prefix === "/btw";
+}
+
+export function segmentsStructurallyEqual(
+  a: readonly DraftSegment[],
+  b: readonly DraftSegment[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const sa = a[i];
+    const sb = b[i];
+    if (sa.type !== sb.type) return false;
+    if (sa.type === "text" && sb.type === "text") {
+      if (sa.text !== sb.text) return false;
+    } else if (sa.type === "mention" && sb.type === "mention") {
+      if (
+        sa.attachmentId !== sb.attachmentId ||
+        sa.label !== sb.label ||
+        sa.path !== sb.path ||
+        sa.kind !== sb.kind
+      ) {
+        return false;
+      }
+    } else if (sa.type === "quote" && sb.type === "quote") {
+      if (sa.id !== sb.id || sa.text !== sb.text) return false;
+    } else if (sa.type === "paste" && sb.type === "paste") {
+      if (sa.id !== sb.id || sa.text !== sb.text) return false;
+    }
+  }
+  return true;
+}
 
 export function attachmentDisplayLabel(item: AttachmentItem): string {
   if (item.kind === "image") return msg("图片 {index}", { index: item.index });
@@ -53,27 +169,38 @@ export function matchComposerTrigger(
   textBeforeCaret: string,
   options: { allowSlash?: boolean } = {},
 ): TextTriggerMatch | null {
-  const atMatch = textBeforeCaret.match(/(?:^|[^A-Za-z0-9._%+@-])@([^\s@]*)$/);
-  if (atMatch) {
-    const query = atMatch[1];
-    return {
-      kind: "at",
-      query,
-      startOffset: textBeforeCaret.length - query.length - 1,
-      endOffset: textBeforeCaret.length,
-    };
-  }
+  const len = textBeforeCaret.length;
+  if (len === 0) return null;
 
-  if (options.allowSlash) {
-    const slashMatch = textBeforeCaret.match(/^\/([^\s]*)$/);
-    if (slashMatch) {
+  let tokenStart = len;
+  while (tokenStart > 0) {
+    const ch = textBeforeCaret[tokenStart - 1];
+    if (ch === "@" || /\s/.test(ch)) break;
+    tokenStart -= 1;
+  }
+  if (tokenStart > 0 && textBeforeCaret[tokenStart - 1] === "@") {
+    const atIndex = tokenStart - 1;
+    const prevCh = atIndex > 0 ? textBeforeCaret[atIndex - 1] : "";
+    if (atIndex === 0 || !/[A-Za-z0-9._%+@-]/.test(prevCh)) {
       return {
-        kind: "slash",
-        query: slashMatch[1],
-        startOffset: 0,
-        endOffset: textBeforeCaret.length,
+        kind: "at",
+        query: textBeforeCaret.slice(tokenStart),
+        startOffset: atIndex,
+        endOffset: len,
       };
     }
+  }
+
+  if (options.allowSlash && textBeforeCaret[0] === "/") {
+    for (let i = 1; i < len; i += 1) {
+      if (/\s/.test(textBeforeCaret[i])) return null;
+    }
+    return {
+      kind: "slash",
+      query: textBeforeCaret.slice(1),
+      startOffset: 0,
+      endOffset: len,
+    };
   }
 
   return null;
@@ -227,11 +354,14 @@ function joinSerializedSegments(
       continue;
     }
 
-    const chunk = segment.type === "text" ? segment.text : formatMention(segment);
+    const chunk =
+      segment.type === "text" || segment.type === "paste"
+        ? segment.text
+        : formatMention(segment);
     if (!chunk) continue;
 
     if (prevWasQuote) {
-      if (segment.type === "text" && chunk.trim() === "") {
+      if (segment.type === "text" && !hasNonWhitespaceChar(chunk)) {
         continue;
       }
       const cleaned = segment.type === "text" ? chunk.replace(/^[ \t\n]+/, "") : chunk;
@@ -376,13 +506,13 @@ export function removeQuoteSegment(
       seg.type === "text" &&
       prevSeg?.type === "quote" &&
       prevSeg.id === quoteId &&
-      seg.text.startsWith(" ")
+      /^[ \u00A0]/.test(seg.text)
     ) {
       const prevOut = out[out.length - 1];
       const nextSeg = segments[i + 1];
       const atLeftBoundary =
-        out.length === 0 || (prevOut?.type === "text" && /\s$/.test(prevOut.text));
-      const atRightBoundary = seg.text === " " && !nextSeg;
+        out.length === 0 || (prevOut?.type === "text" && /[\s\u00A0]$/.test(prevOut.text));
+      const atRightBoundary = /^[ \u00A0]$/.test(seg.text) && !nextSeg;
       pushText(atLeftBoundary || atRightBoundary ? seg.text.slice(1) : seg.text);
       continue;
     }
@@ -395,11 +525,130 @@ export function removeQuoteSegment(
 
   if (!removedAny) return segments;
 
-  const hasStructured = out.some((seg) => seg.type === "mention" || seg.type === "quote");
-  if (!hasStructured && segmentsToPlainText(out).trim() === "") {
+  const hasStructured = out.some(
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+  );
+  if (!hasStructured && !hasDraftSegmentsContent(out)) {
     return [];
   }
   return out;
+}
+
+export function removePasteSegment(
+  segments: DraftSegment[],
+  pasteId: string,
+): DraftSegment[] {
+  let removedAny = false;
+  const out: DraftSegment[] = [];
+
+  const pushText = (text: string) => {
+    if (!text) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += text;
+    } else {
+      out.push({ type: "text", text });
+    }
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "paste" && seg.id === pasteId) {
+      removedAny = true;
+      continue;
+    }
+    const prevSeg = i > 0 ? segments[i - 1] : null;
+    if (
+      seg.type === "text" &&
+      prevSeg?.type === "paste" &&
+      prevSeg.id === pasteId &&
+      /^[ \u00A0]/.test(seg.text)
+    ) {
+      const prevOut = out[out.length - 1];
+      const nextSeg = segments[i + 1];
+      const atLeftBoundary =
+        out.length === 0 || (prevOut?.type === "text" && /[\s\u00A0]$/.test(prevOut.text));
+      const atRightBoundary = /^[ \u00A0]$/.test(seg.text) && !nextSeg;
+      pushText(atLeftBoundary || atRightBoundary ? seg.text.slice(1) : seg.text);
+      continue;
+    }
+    if (seg.type === "text") {
+      pushText(seg.text);
+    } else {
+      out.push(seg);
+    }
+  }
+
+  if (!removedAny) return segments;
+
+  const hasStructured = out.some(
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+  );
+  if (!hasStructured && !hasDraftSegmentsContent(out)) {
+    return [];
+  }
+  return out;
+}
+
+export function expandPasteSegment(
+  segments: readonly DraftSegment[],
+  pasteId: string,
+): {
+  segments: DraftSegment[];
+  expandedSegmentIndex: number;
+  expandedStartOffset: number;
+  expandedEndOffset: number;
+} | null {
+  let expandedSegmentIndex = -1;
+  let expandedStartOffset = 0;
+  let expandedEndOffset = 0;
+  const out: DraftSegment[] = [];
+
+  const pushText = (text: string) => {
+    if (!text) return;
+    const prev = out[out.length - 1];
+    if (prev && prev.type === "text") {
+      prev.text += text;
+    } else {
+      out.push({ type: "text", text });
+    }
+  };
+
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type === "paste" && seg.id === pasteId && expandedSegmentIndex === -1) {
+      const prev = out[out.length - 1];
+      if (prev && prev.type === "text") {
+        expandedSegmentIndex = out.length - 1;
+        expandedStartOffset = prev.text.length;
+        prev.text += seg.text;
+        expandedEndOffset = prev.text.length;
+      } else {
+        expandedSegmentIndex = out.length;
+        expandedStartOffset = 0;
+        out.push({ type: "text", text: seg.text });
+        expandedEndOffset = seg.text.length;
+      }
+      const next = segments[i + 1];
+      if (next?.type === "text" && /^[ \u00A0]$/.test(next.text) && i + 1 === segments.length - 1) {
+        i += 1;
+      }
+      continue;
+    }
+    if (seg.type === "text") {
+      pushText(seg.text);
+    } else {
+      out.push({ ...seg });
+    }
+  }
+
+  if (expandedSegmentIndex === -1) return null;
+  return {
+    segments: out,
+    expandedSegmentIndex,
+    expandedStartOffset,
+    expandedEndOffset,
+  };
 }
 
 /**
@@ -435,11 +684,11 @@ export function removeMentionSegments(
       seg.type === "text" &&
       prevSeg?.type === "mention" &&
       prevSeg.attachmentId === attachmentId &&
-      seg.text.startsWith(" ")
+      /^[ \u00A0]/.test(seg.text)
     ) {
       const prevOut = out[out.length - 1];
       const atBoundary =
-        out.length === 0 || (prevOut?.type === "text" && /\s$/.test(prevOut.text));
+        out.length === 0 || (prevOut?.type === "text" && /[\s\u00A0]$/.test(prevOut.text));
       pushText(atBoundary ? seg.text.slice(1) : seg.text);
       continue;
     }
@@ -452,15 +701,17 @@ export function removeMentionSegments(
 
   if (!removedAny) return segments;
 
-  const hasStructured = out.some((seg) => seg.type === "mention" || seg.type === "quote");
-  if (!hasStructured && segmentsToPlainText(out).trim() === "") {
+  const hasStructured = out.some(
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+  );
+  if (!hasStructured && !hasDraftSegmentsContent(out)) {
     return [];
   }
   return out;
 }
 
 /**
- * When all mentions/quotes have been deleted directly in the editor and the previous
+ * When all mentions/quotes/pastes have been deleted directly in the editor and the previous
  * draft held only structured chips and whitespace (such as the auto-inserted trailing
  * space), collapse leftover whitespace to an empty draft so the placeholder reappears.
  */
@@ -470,19 +721,19 @@ export function normalizeAfterEditorInput(
 ): DraftSegment[] {
   if (nextSegments.length === 0) return nextSegments;
   const prevHadStructured = prevSegments.some(
-    (seg) => seg.type === "mention" || seg.type === "quote",
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
   );
   const prevHadNonWhitespaceText = prevSegments.some(
-    (seg) => seg.type === "text" && seg.text.trim() !== "",
+    (seg) => seg.type === "text" && hasNonWhitespaceChar(seg.text),
   );
   const nextHasStructured = nextSegments.some(
-    (seg) => seg.type === "mention" || seg.type === "quote",
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
   );
   if (
     prevHadStructured &&
     !prevHadNonWhitespaceText &&
     !nextHasStructured &&
-    segmentsToPlainText(nextSegments).trim() === ""
+    !hasDraftSegmentsContent(nextSegments)
   ) {
     return [];
   }

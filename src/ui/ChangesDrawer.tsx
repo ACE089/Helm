@@ -232,7 +232,7 @@ export function ChangesDrawer({ tab, onClose }: { tab: TabState; onClose: () => 
             return (
               <div
                 key={file.filePath}
-                className={open ? "helm-card my-1.5 overflow-hidden" : ""}
+                className={open ? "helm-card my-1.5 shrink-0 overflow-hidden" : "shrink-0"}
               >
                 <button
                   type="button"

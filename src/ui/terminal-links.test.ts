@@ -69,7 +69,23 @@ class FakeElement extends FakeTarget {
   attrs = new Map<string, string>();
   offsetWidth = 180;
   offsetHeight = 24;
+  isConnected = true;
   rect = { left: 10, top: 20, width: 400, height: 200 };
+
+  classList = {
+    toggle: (name: string, force?: boolean) => {
+      const tokens = this.className.split(/\s+/).filter(Boolean);
+      const has = tokens.includes(name);
+      const next = force ?? !has;
+      if (next && !has) {
+        this.className = [...tokens, name].join(" ");
+      } else if (!next && has) {
+        this.className = tokens.filter((t) => t !== name).join(" ");
+      }
+      return next;
+    },
+    contains: (name: string) => this.className.split(/\s+/).includes(name),
+  };
 
   setAttribute(name: string, value: string) {
     this.attrs.set(name, value);
@@ -80,6 +96,21 @@ class FakeElement extends FakeTarget {
     child.parentElement = this;
     this.children.push(child);
     return child;
+  }
+
+  replaceChildren(...nodes: FakeElement[]) {
+    for (const child of [...this.children]) child.remove();
+    for (const node of nodes) this.appendChild(node);
+  }
+
+  querySelector(selector: string): FakeElement | null {
+    const className = selector.startsWith(".") ? selector.slice(1) : "";
+    for (const child of this.children) {
+      if (className && child.classList.contains(className)) return child;
+      const found = child.querySelector(selector);
+      if (found) return found;
+    }
+    return null;
   }
 
   remove() {
@@ -201,13 +232,30 @@ function createFakeTerminal(
     oscLinks?: Map<number, { id?: string; uri: string }>;
     oscProvideLinks?: (y: number, callback: (links: ILink[] | undefined) => void) => void;
     initialSelection?: boolean;
+    cols?: number;
+    rows?: number;
+    viewportY?: number;
+    cellWidth?: number;
+    cellHeight?: number;
   } = {},
 ) {
   let selection = options.initialSelection ?? false;
+  let viewportY = options.viewportY ?? 0;
+  const cols = options.cols ?? Math.max(40, ...lines.map((l) => l.length));
+  const rows = options.rows ?? Math.max(10, lines.length);
+  const cellWidth = options.cellWidth ?? 10;
+  const cellHeight = options.cellHeight ?? 20;
   const element = new FakeElement();
+  element.rect = { left: 10, top: 20, width: cols * cellWidth, height: rows * cellHeight };
+  const screenElement = new FakeElement();
+  screenElement.className = "xterm-screen";
+  screenElement.rect = { left: 10, top: 20, width: cols * cellWidth, height: rows * cellHeight };
+  element.appendChild(screenElement);
+
   const selectionListeners: Array<() => void> = [];
   const scrollListeners: Array<() => void> = [];
   const resizeListeners: Array<() => void> = [];
+  const renderListeners: Array<() => void> = [];
   const registeredProviders: ILinkProvider[] = [];
   const disposedProviders: ILinkProvider[] = [];
 
@@ -217,11 +265,16 @@ function createFakeTerminal(
   const internalLines = lines.map(makeInternalLine);
 
   const terminal = {
+    cols,
+    rows,
     element: element as unknown as HTMLElement,
     options: {} as { linkHandler?: Terminal["options"]["linkHandler"] },
     buffer: {
       active: {
         length: lines.length,
+        get viewportY() {
+          return viewportY;
+        },
         getLine: (index: number) => lines[index],
         getNullCell: () => makeFakeCell(),
       },
@@ -247,15 +300,30 @@ function createFakeTerminal(
       resizeListeners.push(cb);
       return { dispose: () => {} };
     },
-    ...(options.withCore && oscProvider
+    onRender(cb: () => void) {
+      renderListeners.push(cb);
+      return { dispose: () => {} };
+    },
+    ...(options.withCore
       ? {
           _core: {
-            _linkProviderService: { linkProviders: [oscProvider] },
-            _oscLinkService: {
-              getLinkData: (id: number) => options.oscLinks?.get(id),
+            screenElement,
+            _renderService: {
+              dimensions: { css: { cell: { width: cellWidth, height: cellHeight } } },
             },
+            ...(oscProvider ? { _linkProviderService: { linkProviders: [oscProvider] } } : {}),
+            ...(options.oscLinks
+              ? {
+                  _oscLinkService: {
+                    getLinkData: (id: number) => options.oscLinks?.get(id),
+                  },
+                }
+              : {}),
             _bufferService: {
               buffer: {
+                get ydisp() {
+                  return viewportY;
+                },
                 lines: {
                   length: internalLines.length,
                   get: (index: number) => {
@@ -276,6 +344,7 @@ function createFakeTerminal(
   return {
     terminal: terminal as unknown as Terminal,
     element,
+    screenElement,
     oscProvider,
     registeredProviders,
     disposedProviders,
@@ -283,11 +352,18 @@ function createFakeTerminal(
       selection = next;
       for (const cb of selectionListeners) cb();
     },
+    setViewportY(next: number) {
+      viewportY = next;
+      for (const cb of scrollListeners) cb();
+    },
     fireScroll() {
       for (const cb of scrollListeners) cb();
     },
     fireResize() {
       for (const cb of resizeListeners) cb();
+    },
+    fireRender() {
+      for (const cb of renderListeners) cb();
     },
   };
 }
@@ -373,204 +449,217 @@ describe("openTerminalLink", () => {
   });
 });
 
-describe("click guard and hover tooltip", () => {
+describe("Cmd+click navigation and Cmd+hover highlight", () => {
   it("sets allowNonHttpProtocols to false", () => {
     const links = createTerminalLinkController();
     expect(links.linkHandler.allowNonHttpProtocols).toBe(false);
   });
 
-  it("delays plain left-click and opens after 240ms", async () => {
-    const fake = createFakeTerminal([]);
+  it("ignores plain left-click and plain hover so normal selection and focus never misfire", async () => {
+    const lines = [makeLine(makeCellsFromText("Open https://example.com/plain now"), false, 40)];
+    const fake = createFakeTerminal(lines, { withCore: true, cols: 40, rows: 10 });
     const links = createTerminalLinkController();
     links.attach(fake.terminal);
 
-    const event = makeMouseEvent();
-    fake.element.dispatch("mousedown", event as unknown as Record<string, unknown>, true);
-    links.linkHandler.activate(event, "https://example.com/plain", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
+    // Move over the URL without Cmd (col 8 => x = 10 + 75 = 85, row 1 => y = 20 + 10 = 30).
+    fake.element.dispatch("mousemove", makeMouseEvent({ clientX: 85, clientY: 30 }) as unknown as Record<string, unknown>);
+    expect(fake.element.classList.contains("helm-terminal-link-pointer")).toBe(false);
+    expect(fake.screenElement.querySelector(".helm-terminal-link-highlight")).toBeNull();
+    const tip = fake.element.children.find((child) => child.className === "xterm-hover");
+    expect(tip?.style.display ?? "none").toBe("none");
 
-    expect(mocks.openExternal).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(239);
-    expect(mocks.openExternal).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1);
-    expect(mocks.openExternal).toHaveBeenCalledWith("https://example.com/plain");
-
-    links.dispose();
-  });
-
-  it("cancels pending plain click on second mousedown (double-click)", async () => {
-    const fake = createFakeTerminal([]);
-    const links = createTerminalLinkController();
-    links.attach(fake.terminal);
-
-    const click1 = makeMouseEvent({ detail: 1 });
-    fake.element.dispatch("mousedown", click1 as unknown as Record<string, unknown>, true);
-    links.linkHandler.activate(click1, "https://example.com/dbl", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-
-    await vi.advanceTimersByTimeAsync(100);
-    const click2 = makeMouseEvent({ detail: 2 });
-    fake.element.dispatch("mousedown", click2 as unknown as Record<string, unknown>, true);
-    links.linkHandler.activate(click2, "https://example.com/dbl", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-
-    await vi.advanceTimersByTimeAsync(300);
-    expect(mocks.openExternal).not.toHaveBeenCalled();
-    links.dispose();
-  });
-
-  it("suppresses out-and-back drag (>4px) even when document calls stopImmediatePropagation()", async () => {
-    const fake = createFakeTerminal([]);
-    const links = createTerminalLinkController();
-    links.attach(fake.terminal);
-
-    // Simulate SelectionService._handleMouseMove on document stopping propagation to bubble window listeners.
-    const dispatchDocumentMove = (clientX: number, clientY: number) => {
-      let stopped = false;
-      const moveEvent = {
-        clientX,
-        clientY,
-        stopImmediatePropagation() {
-          stopped = true;
-        },
-      };
-      fakeWindow.dispatch("mousemove", moveEvent, true);
-      if (stopped) return;
-      moveEvent.stopImmediatePropagation();
-      if (!stopped) fakeWindow.dispatch("mousemove", moveEvent, false);
-    };
-
-    const down = makeMouseEvent({ clientX: 50, clientY: 60 });
+    // Plain click does not open link even after waiting.
+    const down = makeMouseEvent({ clientX: 85, clientY: 30, metaKey: false });
     fake.element.dispatch("mousedown", down as unknown as Record<string, unknown>, true);
-    dispatchDocumentMove(60, 60);
-    dispatchDocumentMove(50, 60);
+    fakeWindow.dispatch("mouseup", makeMouseEvent({ clientX: 85, clientY: 30, metaKey: false }) as unknown as Record<string, unknown>, true);
+    links.linkHandler.activate(down, "https://example.com/plain", { start: { x: 6, y: 1 }, end: { x: 30, y: 1 } });
 
-    // Plain click: pointerState must survive microtask checkpoint between native capture mouseup and Linkifier activate().
-    fakeWindow.dispatch("mouseup", {}, true);
-    await Promise.resolve();
-    links.linkHandler.activate(down, "https://example.com/drag-plain", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-    await vi.advanceTimersByTimeAsync(300);
+    await vi.advanceTimersByTimeAsync(350);
     expect(mocks.openExternal).not.toHaveBeenCalled();
-
-    // Verify macrotask timer clears pointerState once mouseup completes.
-    await vi.advanceTimersByTimeAsync(0);
-
-    // Cmd+click out-and-back drag (also flush microtask before activate)
-    const cmdDown = makeMouseEvent({ clientX: 50, clientY: 60, metaKey: true });
-    fake.element.dispatch("mousedown", cmdDown as unknown as Record<string, unknown>, true);
-    dispatchDocumentMove(60, 60);
-    dispatchDocumentMove(50, 60);
-    fakeWindow.dispatch("mouseup", {}, true);
-    await Promise.resolve();
-    links.linkHandler.activate(cmdDown, "https://example.com/drag-cmd", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-    expect(mocks.openExternal).not.toHaveBeenCalled();
-
-    await vi.advanceTimersByTimeAsync(0);
     links.dispose();
   });
 
-  it("keeps hadSelectionOnMouseDown across microtask checkpoint before activate()", async () => {
-    const fake = createFakeTerminal([], { initialSelection: true });
+  it("opens on the very first Cmd+click in capture phase, intercepts selection, and tolerates micro-jitter or rapid repeat clicks", async () => {
+    const lines = [makeLine(makeCellsFromText("See https://example.com/first-click ok"), false, 45)];
+    const fake = createFakeTerminal(lines, { withCore: true, cols: 45, rows: 10, initialSelection: true });
     const links = createTerminalLinkController();
     links.attach(fake.terminal);
 
-    const plainDown = makeMouseEvent();
-    fake.element.dispatch("mousedown", plainDown as unknown as Record<string, unknown>, true);
-    fake.setSelection(false);
-    fakeWindow.dispatch("mouseup", {}, true);
-    await Promise.resolve();
-    links.linkHandler.activate(plainDown, "https://example.com/clear-microtask", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-    await vi.advanceTimersByTimeAsync(300);
-    expect(mocks.openExternal).not.toHaveBeenCalled();
+    const preventDefault = vi.fn();
+    const stopPropagation = vi.fn();
+    // Click directly on the URL WITHOUT prior mousemove (e.g. after scroll or from unfocused pane),
+    // with detail: 2 and an existing terminal selection.
+    const cmdDown = {
+      ...makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true, detail: 2 }),
+      preventDefault,
+      stopPropagation,
+    };
+    fake.element.dispatch("mousedown", cmdDown as unknown as Record<string, unknown>, true);
+    expect(preventDefault).toHaveBeenCalledTimes(1);
+    expect(stopPropagation).toHaveBeenCalledTimes(1);
 
-    // After macrotask clears pointerState, a fresh click without prior selection opens normally.
-    const freshDown = makeMouseEvent();
-    fake.element.dispatch("mousedown", freshDown as unknown as Record<string, unknown>, true);
-    links.linkHandler.activate(freshDown, "https://example.com/fresh", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-    await vi.advanceTimersByTimeAsync(240);
-    expect(mocks.openExternal).toHaveBeenCalledWith("https://example.com/fresh");
+    // Active pressed highlight is shown immediately on mousedown.
+    const activeBox = fake.screenElement.querySelector(".helm-terminal-link-highlight");
+    expect(activeBox?.classList.contains("is-active")).toBe(true);
+
+    // 5px trackpad jitter during click + releasing Cmd slightly before mouseup still opens immediately!
+    fakeWindow.dispatch("mousemove", makeMouseEvent({ clientX: 90, clientY: 30, metaKey: true }) as unknown as Record<string, unknown>, true);
+    fakeWindow.dispatch("keyup", { key: "Meta", metaKey: false, altKey: false, shiftKey: false, ctrlKey: false }, true);
+    const upEvent = makeMouseEvent({ clientX: 90, clientY: 30, metaKey: false });
+    fakeWindow.dispatch("mouseup", upEvent as unknown as Record<string, unknown>, true);
+
+    expect(mocks.openExternal).toHaveBeenCalledTimes(1);
+    expect(mocks.openExternal).toHaveBeenCalledWith("https://example.com/first-click");
+
+    // Passing the same mouseup event into linkHandler.activate does not double-open.
+    links.linkHandler.activate(upEvent, "https://example.com/first-click", { start: { x: 5, y: 1 }, end: { x: 35, y: 1 } });
+    expect(mocks.openExternal).toHaveBeenCalledTimes(1);
+
     links.dispose();
   });
 
-  it("suppresses plain click when dismissing an existing selection, while Cmd+click opens immediately", async () => {
-    const fake = createFakeTerminal([], { initialSelection: true });
+  it("suppresses Cmd+drag when pointer moves farther than 8px before mouseup", async () => {
+    const lines = [makeLine(makeCellsFromText("See https://example.com/drag-cancel ok"), false, 45)];
+    const fake = createFakeTerminal(lines, { withCore: true, cols: 45, rows: 10 });
     const links = createTerminalLinkController();
     links.attach(fake.terminal);
 
-    const plainDown = makeMouseEvent();
-    fake.element.dispatch("mousedown", plainDown as unknown as Record<string, unknown>, true);
-    // Simulate SelectionService._handleSingleClick clearing selection before mouseup.
-    fake.setSelection(false);
-    links.linkHandler.activate(plainDown, "https://example.com/clear", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-    await vi.advanceTimersByTimeAsync(300);
+    const cmdDown = {
+      ...makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true }),
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    };
+    fake.element.dispatch("mousedown", cmdDown as unknown as Record<string, unknown>, true);
+    // Out-and-back drag of 12px (> 8px).
+    fakeWindow.dispatch("mousemove", makeMouseEvent({ clientX: 97, clientY: 30, metaKey: true }) as unknown as Record<string, unknown>, true);
+    fakeWindow.dispatch("mousemove", makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true }) as unknown as Record<string, unknown>, true);
+    const up = makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true });
+    fakeWindow.dispatch("mouseup", up as unknown as Record<string, unknown>, true);
+
     expect(mocks.openExternal).not.toHaveBeenCalled();
 
-    fake.setSelection(true);
-    const cmdDown = makeMouseEvent({ metaKey: true });
-    fake.element.dispatch("mousedown", cmdDown as unknown as Record<string, unknown>, true);
-    fake.setSelection(false);
-    links.linkHandler.activate(cmdDown, "https://example.com/cmd", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
-    expect(mocks.openExternal).toHaveBeenCalledWith("https://example.com/cmd");
+    // Fallback activate() also respects drag distance across microtask checkpoint.
+    await Promise.resolve();
+    links.linkHandler.activate(up, "https://example.com/drag-cancel", { start: { x: 5, y: 1 }, end: { x: 35, y: 1 } });
+    expect(mocks.openExternal).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(0);
     links.dispose();
   });
 
-  it("ignores active selection and non-primary / modified clicks", async () => {
+  it("highlights wrapped multi-line links reactively when pressing and releasing Cmd while hovering", () => {
+    const lines = [
+      makeLine(makeCellsFromText("See https://example.com/a"), false, 25),
+      makeLine(makeCellsFromText("bcdef/ghijk done"), true, 25),
+    ];
+    const fake = createFakeTerminal(lines, { withCore: true, cols: 25, rows: 5, cellWidth: 10, cellHeight: 20 });
+    const links = createTerminalLinkController();
+    links.attach(fake.terminal);
+
+    // Hover over row 1 URL without Cmd -> no highlight yet.
+    fake.element.dispatch("mousemove", makeMouseEvent({ clientX: 85, clientY: 30, metaKey: false }) as unknown as Record<string, unknown>);
+    expect(fake.element.classList.contains("helm-terminal-link-pointer")).toBe(false);
+    expect(fake.screenElement.querySelector(".helm-terminal-link-highlight")).toBeNull();
+
+    // Press Cmd while cursor stays stationary -> both wrapped rows highlight immediately!
+    fakeWindow.dispatch("keydown", { key: "Meta", metaKey: true, altKey: false, shiftKey: false, ctrlKey: false }, true);
+    expect(fake.element.classList.contains("helm-terminal-link-pointer")).toBe(true);
+    const layer = fake.screenElement.querySelector(".helm-terminal-link-highlight-layer");
+    expect(layer?.style.display).toBe("block");
+    expect(layer?.children).toHaveLength(2);
+    // Row 1: cols 5..25 => left=40px, top=0px, width=210px, height=20px
+    expect(layer?.children[0].style.left).toBe("40px");
+    expect(layer?.children[0].style.top).toBe("0px");
+    expect(layer?.children[0].style.width).toBe("210px");
+    // Row 2: cols 1..11 => left=0px, top=20px, width=110px, height=20px
+    expect(layer?.children[1].style.left).toBe("0px");
+    expect(layer?.children[1].style.top).toBe("20px");
+    expect(layer?.children[1].style.width).toBe("110px");
+
+    const tip = fake.element.children.find((child) => child.className === "xterm-hover");
+    expect(tip?.style.display).toBe("flex");
+    expect(tip?.children[0].textContent).toBe("https://example.com/abcdef/ghijk");
+    expect(tip?.children[1].textContent).toBe("⌘ 点击打开");
+
+    // Releasing Cmd clears highlight, pointer cursor, and tooltip immediately.
+    fakeWindow.dispatch("keyup", { key: "Meta", metaKey: false, altKey: false, shiftKey: false, ctrlKey: false }, true);
+    expect(fake.element.classList.contains("helm-terminal-link-pointer")).toBe(false);
+    expect(layer?.style.display).toBe("none");
+    expect(tip?.style.display).toBe("none");
+
+    // Re-activate and test blur / detach / dispose cleanup.
+    fakeWindow.dispatch("keydown", { key: "Meta", metaKey: true, altKey: false, shiftKey: false, ctrlKey: false }, true);
+    expect(layer?.style.display).toBe("block");
+    fakeWindow.dispatch("blur", {});
+    expect(layer?.style.display).toBe("none");
+
+    fake.element.dispatch("mousemove", makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true }) as unknown as Record<string, unknown>);
+    expect(layer?.style.display).toBe("block");
+    links.onDetach();
+    expect(layer?.style.display).toBe("none");
+    expect(fake.element.classList.contains("helm-terminal-link-pointer")).toBe(false);
+
+    links.dispose();
+    expect(fake.element.children.filter((c) => c.className === "xterm-hover")).toHaveLength(0);
+    expect(fake.screenElement.querySelector(".helm-terminal-link-highlight-layer")).toBeNull();
+    expect(fake.disposedProviders).toHaveLength(1);
+  });
+
+  it("ignores non-primary buttons and extra modifier combinations in activate()", () => {
     const fake = createFakeTerminal([]);
     const links = createTerminalLinkController();
     links.attach(fake.terminal);
     const range = { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } };
 
     for (const override of [
-      { button: 1 },
-      { button: 2 },
-      { detail: 2 },
-      { altKey: true },
-      { shiftKey: true },
-      { ctrlKey: true },
+      { metaKey: false },
+      { metaKey: true, button: 1 },
+      { metaKey: true, button: 2 },
+      { metaKey: true, altKey: true },
+      { metaKey: true, shiftKey: true },
+      { metaKey: true, ctrlKey: true },
     ]) {
       const ev = makeMouseEvent(override);
-      fake.element.dispatch("mousedown", ev as unknown as Record<string, unknown>, true);
       links.linkHandler.activate(ev, "https://example.com/skip", range);
     }
 
-    fake.setSelection(true);
-    const selEvent = makeMouseEvent();
-    links.linkHandler.activate(selEvent, "https://example.com/sel", range);
-
-    await vi.advanceTimersByTimeAsync(300);
     expect(mocks.openExternal).not.toHaveBeenCalled();
     links.dispose();
   });
 
-  it("shows clamped .xterm-hover tooltip and hides on leave, scroll, resize, detach, and dispose", () => {
-    const fake = createFakeTerminal([]);
+  it("opens multi-row OSC 8 links on first Cmd+click and highlights all spanned rows", () => {
+    const uri = "https://example.com/oauth/device?code=xyz";
+    const lines = [
+      makeLine([...makeCellsFromText("  "), ...makeCellsFromText("https://example.com/", 7)], false, 30),
+      makeLine([...makeCellsFromText("  "), ...makeCellsFromText("oauth/device?code=xyz", 7)], false, 30),
+    ];
+    const oscLinks = new Map([[7, { id: "auth-1", uri }]]);
+    const fake = createFakeTerminal(lines, {
+      withCore: true,
+      oscLinks,
+      cols: 30,
+      rows: 5,
+      cellWidth: 10,
+      cellHeight: 20,
+    });
     const links = createTerminalLinkController();
     links.attach(fake.terminal);
-    const range = { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } };
 
-    links.linkHandler.hover?.(makeMouseEvent({ clientX: 400, clientY: 215 }), "https://example.com/hover", range);
-    const tip = fake.element.children.find((child) => child.className === "xterm-hover");
-    expect(tip).toBeDefined();
-    expect(tip?.textContent).toBe("https://example.com/hover");
-    expect(tip?.style.pointerEvents).toBe("none");
-    expect(tip?.style.display).toBe("block");
-    expect(Number.parseFloat(tip?.style.left ?? "0")).toBeLessThanOrEqual(400 - 180 - 4);
+    // Cmd+hover on row 2 col 5 => x = 10 + 45 = 55, y = 20 + 25 = 45.
+    fake.element.dispatch("mousemove", makeMouseEvent({ clientX: 55, clientY: 45, metaKey: true }) as unknown as Record<string, unknown>);
+    const layer = fake.screenElement.querySelector(".helm-terminal-link-highlight-layer");
+    expect(layer?.style.display).toBe("block");
+    expect(layer?.children).toHaveLength(2);
 
-    links.linkHandler.leave?.(makeMouseEvent(), "https://example.com/hover", range);
-    expect(tip?.style.display).toBe("none");
-
-    links.linkHandler.hover?.(makeMouseEvent(), "https://example.com/scroll", range);
-    fake.fireScroll();
-    expect(tip?.style.display).toBe("none");
-
-    links.linkHandler.hover?.(makeMouseEvent(), "https://example.com/resize", range);
-    fake.fireResize();
-    expect(tip?.style.display).toBe("none");
-
-    links.linkHandler.hover?.(makeMouseEvent(), "https://example.com/detach", range);
-    links.onDetach();
-    expect(tip?.style.display).toBe("none");
-
+    // Cmd+click opens immediately.
+    fake.element.dispatch(
+      "mousedown",
+      { ...makeMouseEvent({ clientX: 55, clientY: 45, metaKey: true }), preventDefault: vi.fn(), stopPropagation: vi.fn() },
+      true,
+    );
+    fakeWindow.dispatch("mouseup", makeMouseEvent({ clientX: 55, clientY: 45, metaKey: true }) as unknown as Record<string, unknown>, true);
+    expect(mocks.openExternal).toHaveBeenCalledWith(uri);
     links.dispose();
-    expect(fake.element.children).toHaveLength(0);
-    expect(fake.disposedProviders).toHaveLength(1);
   });
 });
 
@@ -631,13 +720,15 @@ describe("plain-text wrapped URL link provider", () => {
     });
   });
 
-  it("does not join hard-wrapped plain-text lines", () => {
+  it("does not join hard-wrapped plain-text lines and stops at TUI box-drawing borders", () => {
     const lines = [
       makeLine(makeCellsFromText("https://example.com/part1"), false),
       makeLine(makeCellsFromText("/part2"), false),
+      makeLine(makeCellsFromText("│https://example.com/in-box│"), false),
     ];
     expect(queryLinks(lines, 1)?.[0].text).toBe("https://example.com/part1");
     expect(queryLinks(lines, 2)).toBeUndefined();
+    expect(queryLinks(lines, 3)?.[0].text).toBe("https://example.com/in-box");
   });
 });
 
@@ -688,16 +779,20 @@ describe("multi-row OSC 8 link expander", () => {
     expect(fake.oscProvider?.provideLinks).toBe(original);
   });
 
-  it("cancels pending plain click on onDetach()", async () => {
-    const fake = createFakeTerminal([]);
+  it("cancels active Cmd press on onDetach()", async () => {
+    const lines = [makeLine(makeCellsFromText("See https://example.com/detach-click ok"), false, 45)];
+    const fake = createFakeTerminal(lines, { withCore: true, cols: 45, rows: 5 });
     const links = createTerminalLinkController();
     links.attach(fake.terminal);
 
-    const event = makeMouseEvent();
+    const event = {
+      ...makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true }),
+      preventDefault: vi.fn(),
+      stopPropagation: vi.fn(),
+    };
     fake.element.dispatch("mousedown", event as unknown as Record<string, unknown>, true);
-    links.linkHandler.activate(event, "https://example.com/detach-click", { start: { x: 1, y: 1 }, end: { x: 5, y: 1 } });
     links.onDetach();
-    await vi.advanceTimersByTimeAsync(300);
+    fakeWindow.dispatch("mouseup", makeMouseEvent({ clientX: 85, clientY: 30, metaKey: true }) as unknown as Record<string, unknown>, true);
     expect(mocks.openExternal).not.toHaveBeenCalled();
     links.dispose();
   });
@@ -832,6 +927,33 @@ describe("multi-row OSC 8 link expander", () => {
     };
     const { links, out } = runOscQuery([], new Map(), 1, baseLink, false);
     expect(out?.[0].range).toEqual(baseLink.range);
+    links.dispose();
+  });
+
+  it("splits comma-chained URLs, strips TUI block borders and backslashes, and filters links per row", () => {
+    const lines = [
+      makeLine(makeCellsFromText('▌https://a.example.com,https://b.example.com\\▌'), false, 60),
+      makeLine(makeCellsFromText("next https://c.example.com/row2"), true, 60),
+    ];
+    const fake = createFakeTerminal(lines, { withCore: true, cols: 60, rows: 5 });
+    const links = createTerminalLinkController();
+    links.attach(fake.terminal);
+
+    let row1Links: ILink[] | undefined;
+    fake.registeredProviders[0].provideLinks(1, (items) => {
+      row1Links = items;
+    });
+    expect(row1Links?.map((item) => item.text)).toEqual([
+      "https://a.example.com/",
+      "https://b.example.com/",
+    ]);
+
+    let row2Links: ILink[] | undefined;
+    fake.registeredProviders[0].provideLinks(2, (items) => {
+      row2Links = items;
+    });
+    expect(row2Links?.map((item) => item.text)).toEqual(["https://c.example.com/row2"]);
+
     links.dispose();
   });
 });

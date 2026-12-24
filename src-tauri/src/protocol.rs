@@ -308,6 +308,8 @@ pub struct SubagentSummary {
     pub updated_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_activity: Option<String>,
     pub inspectable: bool,
 }
 
@@ -333,6 +335,10 @@ pub struct LoadedSubagentSession {
     pub duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_started_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unchanged: Option<bool>,
     pub updates: Vec<Value>,
     pub claude_lines: Vec<Value>,
 }

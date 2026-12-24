@@ -155,7 +155,7 @@ export function attachCompletionMenu(
   });
   term.textarea?.addEventListener("blur", hide);
   term.textarea?.addEventListener("compositionstart", hide);
-  host.addEventListener("mousedown", hide);
+  host.addEventListener("mousedown", hide, true);
   // Holding Enter to accept must not turn a key repeat into execution.
   let insertedWithEnter = false;
   term.attachCustomKeyEventHandler((event) => {
@@ -189,7 +189,7 @@ export function attachCompletionMenu(
     scroll.dispose();
     term.textarea?.removeEventListener("blur", hide);
     term.textarea?.removeEventListener("compositionstart", hide);
-    host.removeEventListener("mousedown", hide);
+    host.removeEventListener("mousedown", hide, true);
     term.attachCustomKeyEventHandler(() => true);
   };
 }

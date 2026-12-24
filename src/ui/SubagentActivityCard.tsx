@@ -207,7 +207,9 @@ function deriveFromSteps(
 
   const liveSnippet =
     resolvedStatus === "running"
-      ? toolSnippet ?? latestLiveItemsSnippet(record?.liveItems)
+      ? toolSnippet ??
+        latestLiveItemsSnippet(record?.liveItems) ??
+        (record?.latestActivity ? `↳ ${record.latestActivity}` : null)
       : null;
 
   return {
@@ -294,7 +296,8 @@ export const SubagentActivityCard = memo(function SubagentActivityCard({
   const open = manualOpen ?? defaultOpen ?? (isRunning || !compact);
   const avatarSeed = subagentId || name;
   const statusText = isRunning ? msg("工作中…") : subagentStatusLabel(status);
-  const metaTitle = [path, role, formatSubagentModelEffort(model, effort)]
+  const modelEffortText = formatSubagentModelEffort(model, effort);
+  const metaTitle = [path, role, modelEffortText]
     .filter(Boolean)
     .join(" · ");
 
@@ -332,6 +335,11 @@ export const SubagentActivityCard = memo(function SubagentActivityCard({
           >
             {statusText}
           </span>
+          {modelEffortText && (
+            <span className="max-w-[160px] truncate text-ui-xs text-subtle">
+              {modelEffortText}
+            </span>
+          )}
           {open ? (
             <IconChevronDown size={13} className="shrink-0 text-muted opacity-70" />
           ) : (

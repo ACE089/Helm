@@ -187,6 +187,7 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
     const { term, fit, links, opening } = screens.get(tabId) ?? createScreen(host, { mainId, tabId, cwd });
     const element = term.element!;
     if (element.parentElement !== host) host.appendChild(element);
+    links.onAttach?.();
     const refreshTheme = () => { term.options.theme = terminalTheme(); };
     const onWindowFocusChange = () => refreshCursorRow(term);
     refreshTheme();

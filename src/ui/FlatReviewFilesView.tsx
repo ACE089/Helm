@@ -711,6 +711,7 @@ export function FlatReviewFilesView({
   useEffect(() => {
     if (!revealKey || revealSeq <= handledReveal.current) return;
     handledReveal.current = revealSeq;
+    setQuery("");
     setExpanded((prev) => ({ ...prev, [revealKey]: true }));
     setHighlightedKey(revealKey);
     requestAnimationFrame(() => {
@@ -751,7 +752,7 @@ export function FlatReviewFilesView({
 
   const readSummary = useMemo(
     () =>
-      sessionKey
+      !readOnlySnapshot && sessionKey
         ? summarizeReadProgress(
             filtered.map((entry) => ({
               workspaceRelPath: entry.file.workspaceRelPath || entry.file.path,
@@ -760,7 +761,7 @@ export function FlatReviewFilesView({
             readEntriesMap,
           )
         : null,
-    [sessionKey, filtered, readEntriesMap],
+    [readOnlySnapshot, sessionKey, filtered, readEntriesMap],
   );
 
   const provenanceByKey = useMemo(() => {
@@ -969,11 +970,12 @@ export function FlatReviewFilesView({
               const isHighlighted = highlightedKey === entry.key;
               const wsPath = entry.file.workspaceRelPath || entry.file.path;
               const normPath = normalizeReviewPath(wsPath);
-              const readStatus = sessionKey
-                ? getFileReadStatus(readEntriesMap?.[normPath], {
-                    worktreeHash: entry.file.worktreeHash,
-                  })
-                : "unread";
+              const readStatus =
+                !readOnlySnapshot && sessionKey
+                  ? getFileReadStatus(readEntriesMap?.[normPath], {
+                      worktreeHash: entry.file.worktreeHash,
+                    })
+                  : "unread";
               const isRead = readStatus === "read";
               const isUpdated = readStatus === "stale_updated";
               const isTestFile = isTestFilePath(wsPath);
@@ -985,7 +987,7 @@ export function FlatReviewFilesView({
                   ref={(el) => {
                     rowRefs.current[entry.key] = el;
                   }}
-                  className={`${
+                  className={`shrink-0 ${
                     isOpen
                       ? "helm-card my-1.5 overflow-hidden"
                       : "rounded-lg transition-colors"

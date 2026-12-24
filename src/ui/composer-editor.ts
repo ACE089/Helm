@@ -19,6 +19,36 @@ export interface RectLike {
 
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
+const MAX_PASTE_TEXT_CACHE = 200;
+const FAST_PLAIN_TEXT_INSERT_CHARS = 4000;
+const FAST_PLAIN_TEXT_INSERT_NEWLINES = 40;
+
+const pasteTextCache = new Map<string, string>();
+
+export function registerPasteText(id: string, text: string): void {
+  if (!id || !text) return;
+  if (pasteTextCache.has(id)) {
+    pasteTextCache.delete(id);
+  } else if (pasteTextCache.size >= MAX_PASTE_TEXT_CACHE) {
+    const oldest = pasteTextCache.keys().next().value;
+    if (oldest !== undefined) pasteTextCache.delete(oldest);
+  }
+  pasteTextCache.set(id, text);
+}
+
+export function resolvePasteText(id: string): string | undefined {
+  const value = pasteTextCache.get(id);
+  if (value !== undefined) {
+    // Refresh LRU recency on lookup so actively edited chips are never evicted early.
+    pasteTextCache.delete(id);
+    pasteTextCache.set(id, value);
+  }
+  return value;
+}
+
+export function clearPasteTextCacheForTest(): void {
+  pasteTextCache.clear();
+}
 
 export function normalizePastedText(text: string): string {
   return text.replace(/\r\n?/g, "\n");
@@ -26,6 +56,36 @@ export function normalizePastedText(text: string): string {
 
 export function isHistoryInputType(inputType: string | null | undefined): boolean {
   return inputType === "historyUndo" || inputType === "historyRedo";
+}
+
+export function isUndoShortcut(event: {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey?: boolean;
+}): boolean {
+  if (event.altKey || event.shiftKey) return false;
+  const key = event.key.toLowerCase();
+  return key === "z" && ((event.metaKey && !event.ctrlKey) || (event.ctrlKey && !event.metaKey));
+}
+
+export function isRedoShortcut(event: {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  altKey: boolean;
+  shiftKey?: boolean;
+}): boolean {
+  if (event.altKey) return false;
+  const key = event.key.toLowerCase();
+  if (event.metaKey && !event.ctrlKey) {
+    return key === "z" && Boolean(event.shiftKey);
+  }
+  if (event.ctrlKey && !event.metaKey) {
+    return (key === "z" && Boolean(event.shiftKey)) || (key === "y" && !event.shiftKey);
+  }
+  return false;
 }
 
 export function isUndoRedoShortcut(event: {
@@ -57,6 +117,16 @@ export function isQuoteChipNode(node: Node | null | undefined): boolean {
   return Boolean(el.classList?.contains("quote-chip") || el.dataset?.quoteId);
 }
 
+export function isPasteChipNode(node: Node | null | undefined): boolean {
+  if (!node || node.nodeType !== ELEMENT_NODE) return false;
+  const el = node as HTMLElement;
+  return Boolean(el.classList?.contains("paste-chip") || el.dataset?.pasteId);
+}
+
+export function isInlineChipNode(node: Node | null | undefined): boolean {
+  return isMentionChipNode(node) || isQuoteChipNode(node) || isPasteChipNode(node);
+}
+
 function isBlockElement(el: HTMLElement): boolean {
   return el.nodeName === "DIV" || el.nodeName === "P";
 }
@@ -86,9 +156,15 @@ function isTrailingSentinelBr(
   parent: Node,
   index: number,
   precedingEndedWithNewline: boolean,
+  hasFollowingMeaningful?: boolean,
 ): boolean {
   const br = parent.childNodes[index];
-  if (!br || hasMeaningfulNodesAfter(root, br)) return false;
+  if (!br) return false;
+  const hasAfter =
+    hasFollowingMeaningful !== undefined
+      ? hasFollowingMeaningful
+      : hasMeaningfulNodesAfter(root, br);
+  if (hasAfter) return false;
 
   const children = parent.childNodes;
   if (parent !== root && children.length === 1) return true;
@@ -96,13 +172,31 @@ function isTrailingSentinelBr(
 
   const prev = index > 0 ? children[index - 1] : null;
   if (prev && prev.nodeName === "BR") return true;
-  if (isMentionChipNode(prev) || isQuoteChipNode(prev)) return true;
+  if (isInlineChipNode(prev)) return true;
   if (precedingEndedWithNewline) return true;
   return false;
 }
 
-export function parseDomToSegments(root: HTMLElement): DraftSegment[] {
+export function parseDomToSegments(
+  root: HTMLElement,
+  fallbackSegments?: readonly DraftSegment[],
+): DraftSegment[] {
   const raw: DraftSegment[] = [];
+  let fallbackPasteById: Map<string, string> | null = null;
+  const resolveFallbackPaste = (id: string): string | undefined => {
+    if (!id || !fallbackSegments?.length) return undefined;
+    if (!fallbackPasteById) {
+      fallbackPasteById = new Map();
+      for (const seg of fallbackSegments) {
+        if (seg.type === "paste" && seg.id && seg.text) {
+          fallbackPasteById.set(seg.id, seg.text);
+        }
+      }
+    }
+    const text = fallbackPasteById.get(id);
+    if (text) registerPasteText(id, text);
+    return text;
+  };
 
   const pushText = (text: string) => {
     if (!text) return;
@@ -119,12 +213,26 @@ export function parseDomToSegments(root: HTMLElement): DraftSegment[] {
     return Boolean(last && last.type === "text" && last.text.endsWith("\n"));
   };
 
-  const walk = (container: Node, isRoot: boolean) => {
-    const children = Array.from(container.childNodes);
-    for (let i = 0; i < children.length; i += 1) {
+  const walk = (container: Node, isRoot: boolean, hasFollowingAncestor: boolean) => {
+    const children = container.childNodes;
+    const len = children.length;
+    if (len === 0) return;
+
+    let lastMeaningfulIdx = -1;
+    if (!hasFollowingAncestor) {
+      for (let j = len - 1; j >= 0; j -= 1) {
+        if (isMeaningfulNode(children[j])) {
+          lastMeaningfulIdx = j;
+          break;
+        }
+      }
+    }
+
+    for (let i = 0; i < len; i += 1) {
       const node = children[i];
       if (node.nodeType === TEXT_NODE) {
-        pushText((node.textContent ?? "").replace(/\u200B/g, ""));
+        const rawText = node.textContent ?? "";
+        pushText(rawText.includes("\u200B") ? rawText.replace(/\u200B/g, "") : rawText);
         continue;
       }
       if (node.nodeType !== ELEMENT_NODE) continue;
@@ -150,11 +258,29 @@ export function parseDomToSegments(root: HTMLElement): DraftSegment[] {
         continue;
       }
 
+      if (isPasteChipNode(el)) {
+        const id = el.dataset.pasteId || "";
+        const text =
+          (id ? resolvePasteText(id) ?? resolveFallbackPaste(id) : undefined) ??
+          el.dataset.pasteText ??
+          "";
+        if (text) {
+          raw.push({
+            type: "paste",
+            id,
+            text,
+          });
+        }
+        continue;
+      }
+
+      const hasFollowing = hasFollowingAncestor || i < lastMeaningfulIdx;
+
       if (el.nodeName === "BR") {
-        if (isTrailingSentinelBr(root, container, i, endsWithNewline())) {
+        if (isTrailingSentinelBr(root, container, i, endsWithNewline(), hasFollowing)) {
           continue;
         }
-        if (!isRoot && children.length === 1) {
+        if (!isRoot && len === 1) {
           continue;
         }
         pushText("\n");
@@ -165,15 +291,15 @@ export function parseDomToSegments(root: HTMLElement): DraftSegment[] {
         if (i > 0 || raw.length > 0) {
           pushText("\n");
         }
-        walk(el, false);
+        walk(el, false, hasFollowing);
         continue;
       }
 
-      walk(el, false);
+      walk(el, false, hasFollowing);
     }
   };
 
-  walk(root, true);
+  walk(root, true, false);
   return raw.filter((seg) => seg.type !== "text" || seg.text.length > 0);
 }
 
@@ -262,6 +388,18 @@ function breakTypingCoalescing(
   sel.addRange(range);
 }
 
+function shouldUseFastRangeInsert(text: string): boolean {
+  if (text.length >= FAST_PLAIN_TEXT_INSERT_CHARS) return true;
+  let newlines = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) === 10) {
+      newlines += 1;
+      if (newlines >= FAST_PLAIN_TEXT_INSERT_NEWLINES) return true;
+    }
+  }
+  return false;
+}
+
 export function insertPlainTextAtRange(
   editor: HTMLElement,
   range: Range,
@@ -275,7 +413,7 @@ export function insertPlainTextAtRange(
   const sel = win.getSelection();
   applySelectionRange(sel, range);
 
-  if (typeof doc.execCommand === "function") {
+  if (typeof doc.execCommand === "function" && !shouldUseFastRangeInsert(text)) {
     try {
       if (separateUndoStep) {
         breakTypingCoalescing(editor, range, doc, sel);
@@ -331,10 +469,20 @@ function countMentionChips(editor: HTMLElement, attachmentId: string): number {
   return count;
 }
 
+function countPasteChips(editor: HTMLElement, pasteId: string): number {
+  let count = 0;
+  for (const el of Array.from(editor.querySelectorAll<HTMLElement>(".paste-chip"))) {
+    if ((el.dataset.pasteId || "") === pasteId) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 function findEnclosingChip(editor: HTMLElement, node: Node | null): HTMLElement | null {
   let cur: Node | null = node;
   while (cur && cur !== editor) {
-    if (isMentionChipNode(cur) || isQuoteChipNode(cur)) {
+    if (isInlineChipNode(cur)) {
       return cur as HTMLElement;
     }
     cur = cur.parentNode;
@@ -353,13 +501,32 @@ function ensureCaretOutsideChip(
   if (!chip || !chip.parentNode || typeof doc.createRange !== "function") return;
   const fixed = doc.createRange();
   const next = chip.nextSibling;
-  if (next && next.nodeType === TEXT_NODE && (next.textContent ?? "").startsWith(" ")) {
+  if (
+    next &&
+    next.nodeType === TEXT_NODE &&
+    /^[ \u00A0]/.test(next.textContent ?? "")
+  ) {
     fixed.setStart(next, 1);
   } else {
     fixed.setStartAfter(chip);
   }
   fixed.collapse(true);
   applySelectionRange(sel, fixed);
+}
+
+function countChipsInRange(range: Range, selector: string, attachmentId?: string): number {
+  if (range.collapsed || typeof range.cloneContents !== "function") return 0;
+  try {
+    const fragment = range.cloneContents();
+    if (typeof fragment.querySelectorAll !== "function") return 0;
+    const nodes = Array.from(fragment.querySelectorAll<HTMLElement>(selector));
+    if (attachmentId === undefined) return nodes.length;
+    return nodes.filter(
+      (el) => (el.dataset.attachmentId || el.dataset.mentionId || "") === attachmentId,
+    ).length;
+  } catch {
+    return 0;
+  }
 }
 
 export function insertMentionAtRange(
@@ -376,15 +543,66 @@ export function insertMentionAtRange(
   if (typeof doc.execCommand === "function") {
     try {
       const beforeCount = countMentionChips(editor, attachmentId);
+      const selectedCount = countChipsInRange(range, ".mention-chip", attachmentId);
       if (doc.execCommand("insertHTML", false, `${chipElement.outerHTML} `)) {
         const afterCount = countMentionChips(editor, attachmentId);
-        if (afterCount > beforeCount) {
+        if (afterCount >= beforeCount - selectedCount + 1) {
           const sel = win.getSelection();
           ensureCaretOutsideChip(editor, sel, doc);
           if (!hasSpaceImmediatelyBeforeCaret(sel)) {
             doc.execCommand("insertText", false, " ");
           }
           ensureCaretOutsideChip(editor, win.getSelection(), doc);
+          return { usedNative: true };
+        }
+      }
+    } catch {
+      // Fall back to direct Range insertion when execCommand is unavailable.
+    }
+  }
+
+  range.deleteContents();
+  const space = doc.createTextNode(" ");
+  const frag = doc.createDocumentFragment();
+  frag.appendChild(chipElement);
+  frag.appendChild(space);
+  range.insertNode(frag);
+  return { usedNative: false, fallbackSpace: space };
+}
+
+export function insertPasteChipAtRange(
+  editor: HTMLElement,
+  range: Range,
+  chipElement: HTMLSpanElement,
+  doc: Document = document,
+  win: Window = window,
+): { usedNative: boolean; fallbackSpace?: Text } {
+  editor.focus();
+  const sel = win.getSelection();
+  applySelectionRange(sel, range);
+
+  const pasteId = chipElement.dataset.pasteId || "";
+  if (typeof doc.execCommand === "function") {
+    try {
+      const beforeCount = countPasteChips(editor, pasteId);
+      breakTypingCoalescing(editor, range, doc, sel);
+      if (doc.execCommand("insertHTML", false, `${chipElement.outerHTML} `)) {
+        const afterCount = countPasteChips(editor, pasteId);
+        if (afterCount > beforeCount) {
+          const curSel = win.getSelection();
+          ensureCaretOutsideChip(editor, curSel, doc);
+          if (!hasSpaceImmediatelyBeforeCaret(curSel)) {
+            doc.execCommand("insertText", false, " ");
+          }
+          const finalSel = win.getSelection();
+          ensureCaretOutsideChip(editor, finalSel, doc);
+          if (finalSel && finalSel.rangeCount > 0) {
+            const cur = finalSel.getRangeAt(0);
+            if (editor.contains(cur.startContainer)) {
+              const after = typeof cur.cloneRange === "function" ? cur.cloneRange() : cur;
+              breakTypingCoalescing(editor, after, doc, finalSel);
+            }
+          }
           return { usedNative: true };
         }
       }
@@ -469,6 +687,13 @@ export function parseClipboardDraftSegments(raw: string): DraftSegment[] | null 
         item.text.length > 0
       ) {
         out.push({ type: "quote", id: item.id, text: item.text });
+      } else if (
+        item.type === "paste" &&
+        typeof item.id === "string" &&
+        typeof item.text === "string" &&
+        item.text.length > 0
+      ) {
+        out.push({ type: "paste", id: item.id, text: item.text });
       }
     }
     return out.length > 0 ? out : null;
@@ -525,7 +750,9 @@ export function extractSelectedSegments(
   const host = doc.createElement("div");
   host.appendChild(expanded.cloneContents());
   const segments = parseDomToSegments(host);
-  const hasStructured = segments.some((seg) => seg.type === "mention" || seg.type === "quote");
+  const hasStructured = segments.some(
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+  );
   return { segments, hasStructured, expandedRange: expanded };
 }
 
@@ -534,6 +761,8 @@ export function reconcilePastedSegments(
   validAttachments: readonly AttachmentItem[],
   existingQuoteIds: ReadonlySet<string>,
   makeQuoteId: () => string,
+  existingPasteIds: ReadonlySet<string> = new Set(),
+  makePasteId: () => string = makeQuoteId,
 ): DraftSegment[] {
   const byId = new Map<string, AttachmentItem>();
   const byPath = new Map<string, AttachmentItem>();
@@ -543,6 +772,7 @@ export function reconcilePastedSegments(
   }
 
   const usedQuoteIds = new Set(existingQuoteIds);
+  const usedPasteIds = new Set(existingPasteIds);
   const out: DraftSegment[] = [];
   const pushText = (text: string) => {
     const normalized = normalizePastedText(text);
@@ -569,6 +799,19 @@ export function reconcilePastedSegments(
       out.push({ type: "quote", id, text: normalizePastedText(seg.text) });
       continue;
     }
+    if (seg.type === "paste") {
+      let id = seg.id;
+      if (!id || usedPasteIds.has(id)) {
+        id = makePasteId();
+      }
+      usedPasteIds.add(id);
+      const normalized = normalizePastedText(seg.text);
+      if (normalized) {
+        registerPasteText(id, normalized);
+        out.push({ type: "paste", id, text: normalized });
+      }
+      continue;
+    }
     const matched = byId.get(seg.attachmentId) ?? (seg.path ? byPath.get(seg.path) : undefined);
     if (matched) {
       out.push({
@@ -590,11 +833,15 @@ export function insertSegmentsAtRange(
   editor: HTMLElement,
   range: Range,
   segments: readonly DraftSegment[],
-  createChipElement: (segment: Extract<DraftSegment, { type: "mention" | "quote" }>) => HTMLSpanElement,
+  createChipElement: (
+    segment: Extract<DraftSegment, { type: "mention" | "quote" | "paste" }>,
+  ) => HTMLSpanElement,
   doc: Document = document,
   win: Window = window,
 ): { usedNative: boolean; lastInsertedNode?: Node } {
-  const hasStructured = segments.some((seg) => seg.type === "mention" || seg.type === "quote");
+  const hasStructured = segments.some(
+    (seg) => seg.type === "mention" || seg.type === "quote" || seg.type === "paste",
+  );
   if (!hasStructured) {
     const plain = segments
       .map((seg) => (seg.type === "text" ? seg.text : ""))
@@ -620,11 +867,13 @@ export function insertSegmentsAtRange(
 
   if (typeof doc.execCommand === "function") {
     try {
-      const beforeChips = editor.querySelectorAll(".mention-chip, .quote-chip").length;
+      const chipSelector = ".mention-chip, .quote-chip, .paste-chip";
+      const beforeChips = editor.querySelectorAll(chipSelector).length;
+      const selectedChips = countChipsInRange(range, chipSelector);
       breakTypingCoalescing(editor, range, doc, sel);
       if (doc.execCommand("insertHTML", false, htmlParts.join(""))) {
-        const afterChips = editor.querySelectorAll(".mention-chip, .quote-chip").length;
-        if (afterChips >= beforeChips + structuredCount) {
+        const afterChips = editor.querySelectorAll(chipSelector).length;
+        if (afterChips >= beforeChips - selectedChips + structuredCount) {
           ensureCaretOutsideChip(editor, sel, doc);
           if (sel && sel.rangeCount > 0) {
             const cur = sel.getRangeAt(0);
@@ -654,34 +903,36 @@ export function insertSegmentsAtRange(
   return { usedNative: false, lastInsertedNode };
 }
 
-export function deleteQuoteChipNative(
+function deleteStructuredChipNative(
   editor: HTMLElement,
-  quoteId: string,
+  selector: ".quote-chip" | ".paste-chip",
+  dataKey: "quoteId" | "pasteId",
+  targetId: string,
   doc: Document = document,
   win: Window = window,
 ): boolean {
-  if (!quoteId || typeof doc.execCommand !== "function" || typeof doc.createRange !== "function") {
+  if (!targetId || typeof doc.execCommand !== "function" || typeof doc.createRange !== "function") {
     return false;
   }
-  const chips = Array.from(editor.querySelectorAll<HTMLElement>(".quote-chip"));
-  const chip = chips.find((el) => el.dataset.quoteId === quoteId);
+  const chips = Array.from(editor.querySelectorAll<HTMLElement>(selector));
+  const chip = chips.find((el) => el.dataset[dataKey] === targetId);
   if (!chip || !chip.parentNode) return false;
 
   const range = doc.createRange();
   range.setStartBefore(chip);
   range.setEndAfter(chip);
 
-  // Tidy an auto-inserted trailing space at boundaries so native delete matches removeQuoteSegment.
+  // Tidy an auto-inserted trailing space (ASCII space or WebKit NBSP) at boundaries.
   const next = chip.nextSibling;
   if (next && next.nodeType === TEXT_NODE) {
     const nextText = next.textContent ?? "";
-    if (nextText.startsWith(" ")) {
+    if (/^[ \u00A0]/.test(nextText)) {
       const prev = chip.previousSibling;
       const atLeftBoundary =
         !prev ||
         (prev.nodeType === TEXT_NODE &&
-          /^(?:[\u200B]*|[\s\S]*\s)$/.test(prev.textContent ?? ""));
-      const atRightBoundary = nextText === " " && !next.nextSibling;
+          /^(?:[\u200B]*|[\s\S]*[\s\u00A0])$/.test(prev.textContent ?? ""));
+      const atRightBoundary = /^[ \u00A0]$/.test(nextText) && !next.nextSibling;
       if (atLeftBoundary || atRightBoundary) {
         range.setEnd(next, 1);
       }
@@ -694,8 +945,8 @@ export function deleteQuoteChipNative(
   try {
     breakTypingCoalescing(editor, range, doc, sel);
     if (doc.execCommand("delete")) {
-      const stillExists = Array.from(editor.querySelectorAll<HTMLElement>(".quote-chip")).some(
-        (el) => el.dataset.quoteId === quoteId,
+      const stillExists = Array.from(editor.querySelectorAll<HTMLElement>(selector)).some(
+        (el) => el.dataset[dataKey] === targetId,
       );
       return !stillExists;
     }
@@ -703,6 +954,24 @@ export function deleteQuoteChipNative(
     // Fall back to store-driven removal when execCommand fails.
   }
   return false;
+}
+
+export function deleteQuoteChipNative(
+  editor: HTMLElement,
+  quoteId: string,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  return deleteStructuredChipNative(editor, ".quote-chip", "quoteId", quoteId, doc, win);
+}
+
+export function deletePasteChipNative(
+  editor: HTMLElement,
+  pasteId: string,
+  doc: Document = document,
+  win: Window = window,
+): boolean {
+  return deleteStructuredChipNative(editor, ".paste-chip", "pasteId", pasteId, doc, win);
 }
 
 export function clearEditorContentsNative(
@@ -750,7 +1019,7 @@ export function hasHardBreakBeforeCaret(
     if (node.nodeType !== ELEMENT_NODE) return false;
     const el = node as HTMLElement;
 
-    if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+    if (isInlineChipNode(el)) {
       hasSeenBlockOrContent = true;
       return false;
     }
@@ -851,7 +1120,7 @@ export function hasHardBreakAfterCaret(
         }
         if (node.nodeType !== ELEMENT_NODE) continue;
         const el = node as HTMLElement;
-        if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+        if (isInlineChipNode(el)) {
           lastTextEndedWithNewline = false;
           hasSeenContentBeforeBlock = true;
           continue;
@@ -887,7 +1156,7 @@ export function hasHardBreakAfterCaret(
       }
       if (node.nodeType !== ELEMENT_NODE) continue;
       const el = node as HTMLElement;
-      if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+      if (isInlineChipNode(el)) {
         lastTextEndedWithNewline = false;
         hasSeenContentBeforeBlock = true;
         continue;
@@ -1074,7 +1343,7 @@ function collectInlineRects(
       }
       if (node.nodeType !== ELEMENT_NODE) return;
       const el = node as HTMLElement;
-      if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+      if (isInlineChipNode(el)) {
         pushElementRect(el);
         return;
       }
@@ -1113,7 +1382,7 @@ function collectInlineRects(
       }
       if (node.nodeType !== ELEMENT_NODE) continue;
       const el = node as HTMLElement;
-      if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+      if (isInlineChipNode(el)) {
         pushElementRect(el);
         continue;
       }
@@ -1125,6 +1394,45 @@ function collectInlineRects(
   };
   walkAfter(editor);
   return rects;
+}
+
+function isEditorDomEmpty(editor: HTMLElement): boolean {
+  let sawBlock = false;
+  let rootBrCount = 0;
+  const walk = (container: Node, isRoot: boolean): boolean => {
+    const children = container.childNodes;
+    for (let i = 0; i < children.length; i += 1) {
+      const node = children[i];
+      if (node.nodeType === TEXT_NODE) {
+        const raw = node.textContent ?? "";
+        if (raw.length > 0 && (raw.includes("\u200B") ? raw.replace(/\u200B/g, "").length > 0 : true)) {
+          return false;
+        }
+        continue;
+      }
+      if (node.nodeType !== ELEMENT_NODE) continue;
+      const el = node as HTMLElement;
+      if (isInlineChipNode(el)) return false;
+      if (isBlockElement(el)) {
+        if (sawBlock || i > 0) return false;
+        sawBlock = true;
+        if (!walk(el, false)) return false;
+        continue;
+      }
+      if (el.nodeName === "BR") {
+        if (isRoot) {
+          rootBrCount += 1;
+          if (rootBrCount > 1) return false;
+        } else if (children.length > 1) {
+          return false;
+        }
+        continue;
+      }
+      if (!walk(el, false)) return false;
+    }
+    return true;
+  };
+  return walk(editor, true);
 }
 
 /**
@@ -1143,8 +1451,7 @@ export function isCaretOnVisualEdgeLine(
     return false;
   }
 
-  const isEmpty = parseDomToSegments(editor).length === 0;
-  if (isEmpty) {
+  if (isEditorDomEmpty(editor)) {
     return true;
   }
 
@@ -1190,16 +1497,33 @@ export function isCaretOnVisualEdgeLine(
   return true;
 }
 
+export interface AdjacentRemovableChip {
+  kind: "quote" | "paste";
+  id: string;
+}
+
+function toRemovableChip(node: Node): AdjacentRemovableChip | null {
+  if (isQuoteChipNode(node)) {
+    const id = (node as HTMLElement).dataset.quoteId || "";
+    return id ? { kind: "quote", id } : null;
+  }
+  if (isPasteChipNode(node)) {
+    const id = (node as HTMLElement).dataset.pasteId || "";
+    return id ? { kind: "paste", id } : null;
+  }
+  return null;
+}
+
 /**
  * When the collapsed caret is immediately after (Backspace) or immediately before (Delete)
- * a `.quote-chip` block, return that quote's id so keydown can remove it reliably across
- * WebKit/WKWebView contentEditable quirks.
+ * a `.quote-chip` or `.paste-chip` block, return that chip so keydown can remove it reliably
+ * across WebKit/WKWebView contentEditable quirks.
  */
-export function findAdjacentQuoteForDeletion(
+export function findAdjacentRemovableChipForDeletion(
   editor: HTMLElement,
   direction: "backward" | "forward",
   win: Window = window,
-): string | null {
+): AdjacentRemovableChip | null {
   const sel = win.getSelection?.();
   if (!sel || sel.rangeCount === 0 || !sel.isCollapsed) return null;
   const range = sel.getRangeAt(0);
@@ -1220,15 +1544,15 @@ export function findAdjacentQuoteForDeletion(
             if ((prev.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
             continue;
           }
-          if (isQuoteChipNode(prev)) {
-            return (prev as HTMLElement).dataset.quoteId || null;
-          }
-          return null;
+          return toRemovableChip(prev);
         }
       }
     }
 
     while (cur && cur !== editor) {
+      if (cur.nodeType === ELEMENT_NODE && isBlockElement(cur as HTMLElement)) {
+        break;
+      }
       const parent: Node | null = cur.parentNode;
       if (!parent) break;
       const children = parent.childNodes;
@@ -1245,10 +1569,7 @@ export function findAdjacentQuoteForDeletion(
           if ((prev.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
           continue;
         }
-        if (isQuoteChipNode(prev)) {
-          return (prev as HTMLElement).dataset.quoteId || null;
-        }
-        return null;
+        return toRemovableChip(prev);
       }
       cur = parent;
     }
@@ -1267,14 +1588,14 @@ export function findAdjacentQuoteForDeletion(
         if ((next.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
         continue;
       }
-      if (isQuoteChipNode(next)) {
-        return (next as HTMLElement).dataset.quoteId || null;
-      }
-      return null;
+      return toRemovableChip(next);
     }
   }
 
   while (cur && cur !== editor) {
+    if (cur.nodeType === ELEMENT_NODE && isBlockElement(cur as HTMLElement)) {
+      break;
+    }
     const parent: Node | null = cur.parentNode;
     if (!parent) break;
     const children = parent.childNodes;
@@ -1291,12 +1612,23 @@ export function findAdjacentQuoteForDeletion(
         if ((next.textContent ?? "").replace(/\u200B/g, "").length > 0) return null;
         continue;
       }
-      if (isQuoteChipNode(next)) {
-        return (next as HTMLElement).dataset.quoteId || null;
-      }
-      return null;
+      return toRemovableChip(next);
     }
     cur = parent;
   }
   return null;
+}
+
+/**
+ * When the collapsed caret is immediately after (Backspace) or immediately before (Delete)
+ * a `.quote-chip` block, return that quote's id so keydown can remove it reliably across
+ * WebKit/WKWebView contentEditable quirks.
+ */
+export function findAdjacentQuoteForDeletion(
+  editor: HTMLElement,
+  direction: "backward" | "forward",
+  win: Window = window,
+): string | null {
+  const hit = findAdjacentRemovableChipForDeletion(editor, direction, win);
+  return hit?.kind === "quote" ? hit.id : null;
 }

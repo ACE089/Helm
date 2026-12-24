@@ -384,6 +384,12 @@ function sanitizeSegments(
       if (id && text !== null) {
         result.push({ type: "quote", id, text });
       }
+    } else if (entry.type === "paste") {
+      const id = clampString(entry.id, 128);
+      const text = clampString(entry.text, MAX_DRAFT_TEXT_CHARS);
+      if (id && text !== null && text.length > 0) {
+        result.push({ type: "paste", id, text });
+      }
     } else if (entry.type === "mention") {
       const attachmentId = clampString(entry.attachmentId, 128);
       const label = clampString(entry.label, 256);
@@ -660,22 +666,54 @@ export function saveMainDraft(
   const cleanKey = key.trim();
   if (!cleanKey) return false;
   const store = loadDraftStore(opts);
+  const maxBytes = opts?.maxBytes ?? MAX_DRAFTS_BYTES;
   const draft = clampString(input.draft, MAX_DRAFT_TEXT_CHARS) ?? "";
   const { persisted, droppedEphemeralCount, keptIds } = sanitizeAttachmentsForPersistence(
     input.attachments ?? [],
   );
-  const segments = sanitizeSegments(input.segments ?? [], keptIds);
+  let segments = sanitizeSegments(input.segments ?? [], keptIds);
 
   if (draft.length === 0 && segments.length === 0 && persisted.length === 0) {
     delete store.main[cleanKey];
   } else {
-    store.main[cleanKey] = {
+    let entry: PersistedMainDraft = {
       draft,
       segments,
       attachments: persisted,
       ...(droppedEphemeralCount > 0 ? { droppedEphemeralCount } : {}),
       updatedAtMs: opts?.now ?? Date.now(),
     };
+    // Ensure a single oversized draft (e.g. multiple large CJK PasteChips) cannot evict all other
+    // tabs' drafts and self-evict the entire store.
+    const singleEntryBudget = Math.max(512, maxBytes - 512);
+    const entryBytes = () => utf8ByteLength(JSON.stringify({ [cleanKey]: entry }));
+    if (entryBytes() > singleEntryBudget) {
+      // First trim paste/text segments proportionally, keeping metadata/mentions/quotes intact.
+      let pasteCharCap = Math.min(MAX_DRAFT_TEXT_CHARS, 16 * 1024);
+      while (entryBytes() > singleEntryBudget && pasteCharCap >= 256) {
+        segments = segments.map((seg) =>
+          seg.type === "paste" || seg.type === "text"
+            ? { ...seg, text: seg.text.slice(0, pasteCharCap) }
+            : seg,
+        );
+        entry = {
+          ...entry,
+          draft: entry.draft.slice(0, pasteCharCap),
+          segments,
+        };
+        pasteCharCap = Math.floor(pasteCharCap / 2);
+      }
+      if (entryBytes() > singleEntryBudget) {
+        // Still over budget (e.g. tiny custom maxBytes): drop raw paste bodies from storage rather
+        // than wiping unrelated tabs.
+        entry = {
+          ...entry,
+          draft: entry.draft.slice(0, 256),
+          segments: segments.filter((seg) => seg.type !== "paste"),
+        };
+      }
+    }
+    store.main[cleanKey] = entry;
   }
   return saveDraftStore(store, opts);
 }

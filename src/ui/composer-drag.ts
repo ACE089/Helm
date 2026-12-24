@@ -1,9 +1,16 @@
-import type { AttachmentKind, DraftSegment } from "../chat/composer-model";
+import {
+  segmentsStructurallyEqual,
+  type AttachmentKind,
+  type DraftSegment,
+} from "../chat/composer-model";
 import {
   getCaretVisualRect,
+  isInlineChipNode,
   isMentionChipNode,
+  isPasteChipNode,
   isQuoteChipNode,
   parseDomToSegments,
+  resolvePasteText,
   type RectLike,
 } from "./composer-editor";
 
@@ -28,7 +35,8 @@ export interface ResolvedDropTarget {
 
 type MentionSegment = Extract<DraftSegment, { type: "mention" }>;
 type QuoteSegment = Extract<DraftSegment, { type: "quote" }>;
-type InlineChipSegment = MentionSegment | QuoteSegment;
+type PasteSegment = Extract<DraftSegment, { type: "paste" }>;
+type InlineChipSegment = MentionSegment | QuoteSegment | PasteSegment;
 
 const ELEMENT_NODE = 1;
 const TEXT_NODE = 3;
@@ -38,33 +46,6 @@ const EDGE_SCROLL_STEP_PX = 8;
 const EDITOR_HIT_SLACK_PX = 18;
 
 type MarkedItem = DraftSegment | { type: "marker" };
-
-function segmentsStructurallyEqual(
-  a: readonly DraftSegment[],
-  b: readonly DraftSegment[],
-): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    const sa = a[i];
-    const sb = b[i];
-    if (sa.type !== sb.type) return false;
-    if (sa.type === "text" && sb.type === "text") {
-      if (sa.text !== sb.text) return false;
-    } else if (sa.type === "mention" && sb.type === "mention") {
-      if (
-        sa.attachmentId !== sb.attachmentId ||
-        sa.label !== sb.label ||
-        sa.path !== sb.path ||
-        sa.kind !== sb.kind
-      ) {
-        return false;
-      }
-    } else if (sa.type === "quote" && sb.type === "quote") {
-      if (sa.id !== sb.id || sa.text !== sb.text) return false;
-    }
-  }
-  return true;
-}
 
 function insertMarkerAtCursor(
   segments: readonly DraftSegment[],
@@ -101,7 +82,7 @@ function insertMarkerAtCursor(
 
 function needsTrailingSpaceAfterInlineChip(next: MarkedItem | undefined): boolean {
   if (!next) return true;
-  if (next.type === "mention" || next.type === "quote") return true;
+  if (next.type === "mention" || next.type === "quote" || next.type === "paste") return true;
   if (next.type === "text") {
     return next.text.length > 0 && !/^[\s\u00A0]/.test(next.text);
   }
@@ -158,13 +139,13 @@ function moveInlineChipToSegmentCursor(
     if (item === sourceSeg) {
       const next = marked[i + 1];
       const prev = withoutSource[withoutSource.length - 1];
-      // Tidy a single auto-inserted trailing space left behind by the removed inline chip
-      if (next && next.type === "text" && next.text.startsWith(" ")) {
+      // Tidy a single auto-inserted trailing space (ASCII or WebKit NBSP) left behind by the removed inline chip
+      if (next && next.type === "text" && /^[ \u00A0]/.test(next.text)) {
         const afterNext = marked[i + 2];
         const atLeftBoundary =
           !prev || (prev.type === "text" && /[\s\u00A0]$/.test(prev.text));
         const atRightBoundary =
-          (next.text === " " && !afterNext) || next.text.startsWith(" \n");
+          (/^[ \u00A0]$/.test(next.text) && !afterNext) || /^[ \u00A0]\n/.test(next.text);
         if (atLeftBoundary || atRightBoundary) {
           const rest = next.text.slice(1);
           i += 1;
@@ -241,6 +222,22 @@ export function moveQuoteToSegmentCursor(
   return moveInlineChipToSegmentCursor(segments, sourceSeg, targetCursor);
 }
 
+/**
+ * Move the inline paste chip with `sourcePasteId` to `targetCursor`.
+ * Returns `null` when the drop would leave the draft unchanged.
+ */
+export function movePasteToSegmentCursor(
+  segments: readonly DraftSegment[],
+  sourcePasteId: string,
+  targetCursor: SegmentCursor,
+): { segments: DraftSegment[]; insertedSegmentIndex: number } | null {
+  const sourceSeg = segments.find(
+    (seg): seg is PasteSegment => seg.type === "paste" && seg.id === sourcePasteId,
+  );
+  if (!sourceSeg) return null;
+  return moveInlineChipToSegmentCursor(segments, sourceSeg, targetCursor);
+}
+
 function isBlockElement(el: HTMLElement): boolean {
   return el.nodeName === "DIV" || el.nodeName === "P";
 }
@@ -278,7 +275,7 @@ function isTrailingSentinelBr(
   if (parent === root && children.length === 1) return true;
   const prev = index > 0 ? children[index - 1] : null;
   if (prev && prev.nodeName === "BR") return true;
-  if (isMentionChipNode(prev) || isQuoteChipNode(prev)) return true;
+  if (isInlineChipNode(prev)) return true;
   if (precedingEndedWithNewline) return true;
   return false;
 }
@@ -376,6 +373,25 @@ export function resolveDomPointToSegmentCursor(
         continue;
       }
 
+      if (isPasteChipNode(el)) {
+        if (el === targetNode && !found) {
+          found =
+            targetOffset === 0
+              ? { segmentIndex: raw.length, charOffset: 0 }
+              : { segmentIndex: raw.length + 1, charOffset: 0 };
+        }
+        const id = el.dataset.pasteId || "";
+        const text = (id ? resolvePasteText(id) : undefined) ?? el.dataset.pasteText ?? "";
+        if (text) {
+          raw.push({
+            type: "paste",
+            id,
+            text,
+          });
+        }
+        continue;
+      }
+
       if (el.nodeName === "BR") {
         if (isTrailingSentinelBr(root, container, i, endsWithNewline())) {
           continue;
@@ -438,6 +454,12 @@ function findInlineChipSegmentIndex(editor: HTMLElement, chipEl: HTMLElement): n
     if (!quoteId) return -1;
     const segments = parseDomToSegments(editor);
     return segments.findIndex((seg) => seg.type === "quote" && seg.id === quoteId);
+  }
+  if (isPasteChipNode(chipEl)) {
+    const pasteId = chipEl.dataset.pasteId || "";
+    if (!pasteId) return -1;
+    const segments = parseDomToSegments(editor);
+    return segments.findIndex((seg) => seg.type === "paste" && seg.id === pasteId);
   }
   return -1;
 }
@@ -525,8 +547,10 @@ export function resolveInlineDropTarget(
     };
   }
 
-  // Check if hovering directly over any inline chip (mention or quote) -> snap cleanly to its left/right edge
-  const chips = Array.from(editor.querySelectorAll<HTMLElement>(".mention-chip, .quote-chip"));
+  // Check if hovering directly over any inline chip (mention, quote, or paste) -> snap cleanly to its left/right edge
+  const chips = Array.from(
+    editor.querySelectorAll<HTMLElement>(".mention-chip, .quote-chip, .paste-chip"),
+  );
   for (const chip of chips) {
     const rect = chip.getBoundingClientRect();
     if (
@@ -561,7 +585,7 @@ export function resolveInlineDropTarget(
       hitRange.startContainer.nodeType === ELEMENT_NODE
         ? (hitRange.startContainer as HTMLElement)
         : hitRange.startContainer.parentElement;
-    const insideChip = hostEl?.closest?.(".mention-chip, .quote-chip") as HTMLElement | null;
+    const insideChip = hostEl?.closest?.(".mention-chip, .quote-chip, .paste-chip") as HTMLElement | null;
     if (insideChip && editor.contains(insideChip)) {
       const rect = insideChip.getBoundingClientRect();
       const before = clientX < rect.left + rect.width / 2;

@@ -52,10 +52,14 @@ import {
   useCommitFocusRequest,
 } from "../git/commit-gen";
 import { commitFileKey, retainCommitFiles, toggleCommitFiles } from "../git/commit-selection";
+import { resolveCommitDiffBase } from "../git/commit-history";
 import { conflicts, merging } from "../git/merge";
 import { publishGitChangedCount, registerGitChangedCountRefresh } from "../git/changed-count";
 import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
-import { GitCommitHistoryDialog } from "./GitCommitHistoryDialog";
+import {
+  GitCommitHistoryDialog,
+  type OpenCommitInReviewPayload,
+} from "./GitCommitHistoryDialog";
 import { GitModal } from "./GitControls";
 import { GitMergeDialog } from "./GitMergeDialog";
 import { GitPushDialog } from "./GitPushDialog";
@@ -189,7 +193,7 @@ type LiveReviewScope = "session" | "all";
 type GitDialog =
   | { kind: "create"; repo?: RepoSummary; name?: string }
   | { kind: "merge" | "pull"; repo: RepoSummary }
-  | { kind: "history"; repo: RepoSummary }
+  | { kind: "history"; repo: RepoSummary; initialHash?: string | null }
   | {
       kind: "push";
       repo: RepoSummary;
@@ -546,7 +550,7 @@ export function SessionChangesView({
               ref={(el) => {
                 cardRefs.current[file.filePath] = el;
               }}
-              className={open ? "helm-card my-1.5 overflow-hidden" : ""}
+              className={open ? "helm-card my-1.5 shrink-0 overflow-hidden" : "shrink-0"}
             >
               <div
                 data-test-file={isTestFile ? "true" : undefined}
@@ -1869,6 +1873,9 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   );
   const userChoseScopeRef = useRef(tabLastScopeMemory.has(tab.id));
   const [activeTurnKey, setActiveTurnKey] = useState<string | null>(null);
+  const [activeCommitView, setActiveCommitView] = useState<
+    (OpenCommitInReviewPayload & { baseOid: string }) | null
+  >(null);
   const [editGroupId, setEditGroupId] = useState<string | null>(null);
   const [turnMenuOpen, setTurnMenuOpen] = useState(false);
   const turnMenuRef = useRef<HTMLDivElement>(null);
@@ -2028,14 +2035,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       ? netLedgerState.files
       : rawSessionLedgerFiles;
   const hasActiveSessionLedger = activeSessionTurns.length > 0;
+  const isCommitDiffView = activeCommitView !== null;
   const isSessionLedgerView =
+    !isCommitDiffView &&
     !isHistoricalTurn &&
     liveScope === "session" &&
     !editGroupId &&
     (sessionLedgerFiles.length > 0 || hasActiveSessionLedger);
   const showSessionEdits =
-    !isHistoricalTurn && liveScope === "session" && !isSessionLedgerView;
-  const isTreeDiffView = isHistoricalTurn || isSessionLedgerView;
+    !isCommitDiffView && !isHistoricalTurn && liveScope === "session" && !isSessionLedgerView;
+  const isTreeDiffView = isCommitDiffView || isHistoricalTurn || isSessionLedgerView;
   // Branch / push controls exist only in the live "全部" scope.
   const liveGitScope = !isTreeDiffView && !showSessionEdits && liveScope === "all";
   const aiBusy = useApp((s) =>
@@ -2048,15 +2057,16 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     (next: LiveReviewScope) => {
       userChoseScopeRef.current = true;
       tabLastScopeMemory.set(tab.id, next);
-      if (next === liveScope && !activeTurnKey && !editGroupId) return;
+      if (next === liveScope && !activeTurnKey && !activeCommitView && !editGroupId) return;
       setActiveTurnKey(null);
+      setActiveCommitView(null);
       setEditGroupId(null);
       setSessionReveal(null);
       setTurnMenuOpen(false);
       setLiveScope(next);
       resetOpenDiffState();
     },
-    [tab.id, liveScope, activeTurnKey, editGroupId, resetOpenDiffState],
+    [tab.id, liveScope, activeTurnKey, activeCommitView, editGroupId, resetOpenDiffState],
   );
 
   const handleExitHistoricalTurn = useCallback(() => {
@@ -2064,6 +2074,41 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     setTurnMenuOpen(false);
     resetOpenDiffState();
   }, [resetOpenDiffState]);
+
+  const handleExitCommitView = useCallback(() => {
+    setActiveCommitView(null);
+    resetOpenDiffState();
+  }, [resetOpenDiffState]);
+
+  const handleOpenCommitInReview = useCallback(
+    (payload: OpenCommitInReviewPayload) => {
+      const baseOid = resolveCommitDiffBase(payload.commit);
+      setActiveTurnKey(null);
+      setEditGroupId(null);
+      setTurnMenuOpen(false);
+      setSearchQuery("");
+      setOnlyChangedRepos(false);
+      setActiveCommitView({ ...payload, baseOid });
+      const target = {
+        repoRelPath: payload.repo.relPath,
+        filePath: payload.filePath,
+        staged: false,
+      };
+      if (reviewViewMode === "files") {
+        setSelected(null);
+        setFlatReveal({
+          key: `${payload.repo.relPath}::${payload.filePath}`,
+          seq: Date.now(),
+        });
+      } else {
+        suppressAutoPromoteRef.current = false;
+        setSelected(target);
+        setFocused(target);
+        setInlineExpandedOrder([reviewFileKey(payload.repo.relPath, payload.filePath)]);
+      }
+    },
+    [reviewViewMode],
+  );
 
   // Put the caret at the end of a commit message once it arrives. Only a generation that finishes
   // while this pane is mounted does so: reopening the pane must never pull focus from the chat.
@@ -2210,6 +2255,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setFocused(null);
       resetOpenDiffState();
       setActiveTurnKey(null);
+      setActiveCommitView(null);
       setEditGroupId(null);
       setSessionReveal(null);
       setTurnMenuOpen(false);
@@ -2242,6 +2288,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       userChoseScopeRef.current = true;
       setLiveScope("session");
       setActiveTurnKey(null);
+      setActiveCommitView(null);
       setEditGroupId(reviewRevealRequest.editGroupId ?? null);
       setTurnMenuOpen(false);
       setSessionReveal(reviewRevealRequest.filePath
@@ -2257,6 +2304,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       if (turn) {
         lastHandledRevealSeqRef.current = reviewRevealRequest.seq;
         setActiveTurnKey(turn.key);
+        setActiveCommitView(null);
         setEditGroupId(null);
         setTurnMenuOpen(false);
 
@@ -2304,6 +2352,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     if (!reviewRevealRequest.filePath) {
       lastHandledRevealSeqRef.current = reviewRevealRequest.seq;
       setActiveTurnKey(null);
+      setActiveCommitView(null);
       setEditGroupId(null);
       setTurnMenuOpen(false);
       if (reviewRevealRequest.source === "launcher" || reviewRevealRequest.scopeHint === "all") {
@@ -2352,6 +2401,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       const entry = flatEntries.find((item) => item.key === matchedKey);
       lastHandledRevealSeqRef.current = reviewRevealRequest.seq;
       setActiveTurnKey(null);
+      setActiveCommitView(null);
       setEditGroupId(null);
       userChoseScopeRef.current = true;
       setLiveScope("all");
@@ -2441,15 +2491,56 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     hasActiveSessionLedger ? sessionLedgerFiles.length : sessionFiles.length;
 
   useEffect(() => {
-    if (userChoseScopeRef.current || activeTurnKey !== null) return;
+    if (userChoseScopeRef.current || activeTurnKey !== null || activeCommitView !== null) return;
     setLiveScope(sessionScopeCount > 0 ? "session" : "all");
-  }, [sessionScopeCount, activeTurnKey]);
+  }, [sessionScopeCount, activeTurnKey, activeCommitView]);
 
   // Git views use either a historical workspace capture or the live workspace.
   const rawRepoGroups = useMemo<{ repo: RepoSummary; allFiles: UnifiedRepoFile[] }[]>(() => {
     const resolveRepo = (repoRelPath: string) =>
       snapshotRepoByRel.get(normalizeReviewPath(repoRelPath) || ".") ??
       makeFallbackRepo(tab.cwd, repoRelPath);
+
+    if (activeCommitView) {
+      const repo = resolveRepo(activeCommitView.repo.relPath);
+      const { commit, detail, baseOid } = activeCommitView;
+      const allFiles: UnifiedRepoFile[] = detail.files.map((stat) => {
+        const wsRel =
+          repo.relPath && repo.relPath !== "." ? `${repo.relPath}/${stat.path}` : stat.path;
+        const fileChange: RepoFileChange = {
+          path: stat.path,
+          oldPath: stat.oldPath,
+          workspaceRelPath: wsRel,
+          status: stat.status,
+          staged: false,
+          additions: stat.additions,
+          deletions: stat.deletions,
+          worktreeHash: null,
+        };
+        return {
+          path: stat.path,
+          file: fileChange,
+          hasStaged: false,
+          additions: stat.additions,
+          deletions: stat.deletions,
+          loadDiff: () =>
+            bridge.reviewTreeFileDiff(
+              tab.cwd,
+              repo.relPath,
+              baseOid,
+              commit.hash,
+              stat.path,
+              stat.oldPath,
+            ),
+          loadDiffKey: `commit::${repo.relPath}::${commit.hash}::${stat.path}::${stat.oldPath ?? ""}`,
+          fallbackContextSource:
+            stat.status === "added"
+              ? null
+              : { kind: "tree", baseTree: baseOid, oldPath: stat.oldPath },
+        };
+      });
+      return [{ repo, allFiles }];
+    }
 
     if (activeTurn) {
       const byRepo = new Map<string, { repo: RepoSummary; allFiles: UnifiedRepoFile[] }>();
@@ -2537,6 +2628,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       .filter((repo) => (!onlyChangedRepos || merging(repo) || repo.totalChanged > 0))
       .map((repo) => ({ repo, allFiles: mergeRepoFiles(repo) }));
   }, [
+    activeCommitView,
     activeTurn,
     isSessionLedgerView,
     sessionLedgerFiles,
@@ -2616,7 +2708,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const provenanceByFileKey = useMemo(() => {
     const map = new Map<string, TurnAttribution>();
-    if (isHistoricalTurn || sessionTurns.length === 0) return map;
+    if (isHistoricalTurn || isCommitDiffView || sessionTurns.length === 0) return map;
     for (const { repo, allFiles } of rawRepoGroups) {
       for (const item of allFiles) {
         const wsPath = item.file.workspaceRelPath || item.file.path;
@@ -2627,13 +2719,15 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       }
     }
     return map;
-  }, [isHistoricalTurn, sessionTurns, rawRepoGroups]);
+  }, [isHistoricalTurn, isCommitDiffView, sessionTurns, rawRepoGroups]);
 
-  const filterEmptyMessage = activeTurn
-    ? msg("第 {turn} 轮快照无文件改动", { turn: activeTurn.turnIndex + 1 })
-    : isSessionLedgerView
-      ? msg("本会话暂无匹配的文件改动")
-      : undefined;
+  const filterEmptyMessage = activeCommitView
+    ? msg("该提交没有文件改动")
+    : activeTurn
+      ? msg("第 {turn} 轮快照无文件改动", { turn: activeTurn.turnIndex + 1 })
+      : isSessionLedgerView
+        ? msg("本会话暂无匹配的文件改动")
+        : undefined;
 
   const selectedTarget = useMemo<{
     repo: RepoSummary;
@@ -2941,7 +3035,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   };
 
   const markFileReadIfNeeded = (file: RepoFileChange) => {
-    if (isHistoricalTurn) return;
+    if (isHistoricalTurn || isCommitDiffView) return;
     const wsPath = file.workspaceRelPath || file.path;
     const normPath = normalizeReviewPath(wsPath);
     const store = useReviewStore.getState();
@@ -3913,15 +4007,23 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       {visibleFiles.map((item) => {
         const wsPath = item.file.workspaceRelPath || item.file.path;
         const normPath = normalizeReviewPath(wsPath);
-        const readStatus = getFileReadStatus(readEntriesMap?.[normPath], {
-          worktreeHash: item.file.worktreeHash,
-        });
+        const readStatus =
+          isHistoricalTurn || isCommitDiffView
+            ? "unread"
+            : getFileReadStatus(readEntriesMap?.[normPath], {
+                worktreeHash: item.file.worktreeHash,
+              });
         const fileKey = reviewFileKey(repo.relPath, item.path);
         const latestTurn = provenanceByFileKey.get(fileKey);
         const expanded = !isWide && inlineExpandedSet.has(fileKey);
         return (
           <FileChangeRow
-            key={JSON.stringify([tab.id, activeTurn?.key ?? liveScope, repo.relPath, item.path])}
+            key={JSON.stringify([
+              tab.id,
+              activeCommitView?.commit.hash ?? activeTurn?.key ?? liveScope,
+              repo.relPath,
+              item.path,
+            ])}
             itemKey={fileKey}
             item={item}
             isWide={isWide}
@@ -4554,16 +4656,60 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       active ? "seg-thumb text-ink-strong" : "text-muted hover:text-ink"
     }`;
 
-  const isSessionTabSelected = !isHistoricalTurn && liveScope === "session" && !editGroupId;
+  const isSessionTabSelected =
+    !isCommitDiffView && !isHistoricalTurn && liveScope === "session" && !editGroupId;
   const showRepoSearch = !showSessionEdits && reviewViewMode === "repo";
   const showReadProgress =
-    !activeTurn && !showSessionEdits && reviewViewMode === "repo" && readSummary.totalCount > 0;
+    !isCommitDiffView &&
+    !activeTurn &&
+    !showSessionEdits &&
+    reviewViewMode === "repo" &&
+    readSummary.totalCount > 0;
 
   return (
     <div ref={rootRef} className="@container relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Unified context bar: turn chip + scope + read progress | search, view mode, checkpoints, refresh */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
         <div className="flex min-w-0 items-center gap-2">
+          {/* Removable commit snapshot chip */}
+          {activeCommitView && (
+            <div className="inline-flex h-7 min-w-0 max-w-[220px] shrink items-center rounded-[8px] bg-blue-soft pl-2 pr-0.5 text-ui-sm font-medium text-blue">
+              <button
+                type="button"
+                onClick={() => {
+                  const freshRepo =
+                    snapshotRepoByRel.get(
+                      normalizeReviewPath(activeCommitView.repo.relPath) || ".",
+                    ) ?? activeCommitView.repo;
+                  setGitDialog({
+                    kind: "history",
+                    repo: freshRepo,
+                    initialHash: activeCommitView.commit.hash,
+                  });
+                }}
+                title={msg("返回提交历史：{subject}", {
+                  subject: activeCommitView.commit.subject,
+                })}
+                className="inline-flex min-w-0 cursor-pointer items-center gap-1 hover:opacity-85"
+              >
+                <IconGitCommit size={12} className="shrink-0" />
+                <span className="shrink-0 font-mono text-ui-xs">
+                  {activeCommitView.commit.shortHash}
+                </span>
+                <span className="min-w-0 truncate">{activeCommitView.commit.subject}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleExitCommitView}
+                title={msg("退出提交视图，返回工作区改动")}
+                aria-label={msg("退出提交视图")}
+                className="ml-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] transition-colors hover:bg-blue-soft"
+              >
+                <IconX size={11} />
+              </button>
+            </div>
+          )}
+
           {/* Removable historical turn chip */}
           {activeTurn && (
             <div ref={turnMenuRef} className="relative shrink-0">
@@ -4712,10 +4858,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <button
               type="button"
               role="tab"
-              aria-selected={!isHistoricalTurn && liveScope === "all"}
+              aria-selected={!isCommitDiffView && !isHistoricalTurn && liveScope === "all"}
               onClick={() => handleSelectLiveScope("all")}
               title={msg("查看当前工作区全部未提交 Git 改动")}
-              className={segTabClass(!isHistoricalTurn && liveScope === "all")}
+              className={segTabClass(!isCommitDiffView && !isHistoricalTurn && liveScope === "all")}
             >
               <span className="whitespace-nowrap">{msg("全部")}</span>
               {allScopeCount > 0 && (
@@ -4846,14 +4992,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       )}
 
       {(isTreeDiffView || showSessionEdits || reviewViewMode === "files" || (!isWide && selectedTarget)) &&
-        snapshot?.repos.some(merging) && !isHistoricalTurn && (
+        snapshot?.repos.some(merging) && !isHistoricalTurn && !isCommitDiffView && (
           <div className="max-h-[35%] shrink-0 overflow-auto pt-2">
             {snapshot.repos.filter(merging).map(repo =>
               <MergePanel key={repo.absPath + repo.mergeHead} compact cwd={tab.cwd}
                 repo={repo} refresh={refreshGit} />)}
           </div>
         )}
-      {snapshot && !isHistoricalTurn && <RecoveredMergeDrafts repos={snapshot.repos}/>}
+      {snapshot && !isHistoricalTurn && !isCommitDiffView && <RecoveredMergeDrafts repos={snapshot.repos}/>}
       {/* Main Body */}
       {showSessionEdits ? (
         <SessionChangesView
@@ -4969,13 +5115,23 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         />
       )}
 
-      {liveGitScope && gitDialog?.kind === "history" && tab.cwd && (
+      {gitDialog?.kind === "history" && tab.cwd && (
         <GitCommitHistoryDialog
+          key={`${gitDialog.repo.relPath}::${gitDialog.initialHash ?? ""}`}
           cwd={tab.cwd}
+          tabId={tab.id}
           repo={gitDialog.repo}
           aiBusy={aiBusy}
+          initialHash={gitDialog.initialHash ?? null}
           onClose={() => setGitDialog(null)}
-          onChanged={afterBranchChanged}
+          onChanged={() => {
+            setActiveCommitView(null);
+            afterBranchChanged();
+          }}
+          onJumpToFile={(workspaceRelPath, line, newTab) =>
+            handleJumpToWorkspaceFile(workspaceRelPath, line, true, newTab)
+          }
+          onOpenInReview={handleOpenCommitInReview}
         />
       )}
 

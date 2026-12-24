@@ -89,6 +89,8 @@ pub struct WorkspaceFileContent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub media_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub abs_path: Option<String>,
 }
 
@@ -601,6 +603,7 @@ fn read_jdk_source(source: &str) -> Result<WorkspaceFileContent, ProjectFileErro
         language: Some("java".to_string()),
         stamp: Some("virtual".to_string()),
         media_url: None,
+        preview_url: None,
         abs_path: None,
     })
 }
@@ -1623,6 +1626,7 @@ fn read_file_content(
                 language: None,
                 stamp,
                 media_url: None,
+                preview_url: None,
                 abs_path,
             });
         }
@@ -1646,6 +1650,39 @@ fn read_file_content(
             language: None,
             stamp,
             media_url: None,
+            preview_url: None,
+            abs_path,
+        });
+    }
+
+    if let Some(mime) = crate::media::video_media_type(ext.as_deref())
+        .or_else(|| crate::media::audio_media_type(ext.as_deref()))
+        .or_else(|| crate::media::pdf_media_type(ext.as_deref()))
+    {
+        let size = path_meta.len();
+        let stamp = Some(metadata_stamp(&path_meta));
+        let abs_path = Some(to_posix_rel(canon_file));
+        let mut header_buf = [0u8; 128];
+        let mut file = File::open(canon_file)
+            .map_err(|err| ProjectFileError::io(format!("打开文件失败: {err}")))?;
+        let n = file
+            .read(&mut header_buf)
+            .map_err(|err| ProjectFileError::io(format!("读取文件失败: {err}")))?;
+        check_key_header(&header_buf[..n])?;
+        return Ok(WorkspaceFileContent {
+            path: display_path,
+            name,
+            size,
+            is_binary: true,
+            is_image: false,
+            truncated: false,
+            content: None,
+            media_type: Some(mime.to_string()),
+            image_data: None,
+            language: None,
+            stamp,
+            media_url: None,
+            preview_url: None,
             abs_path,
         });
     }
@@ -1655,6 +1692,7 @@ fn read_file_content(
     } else {
         None
     };
+    let needs_preview_path = matches!(ext.as_deref(), Some("svg" | "html" | "htm"));
     let language = infer_language(&name, ext.as_deref()).map(String::from);
 
     let file = File::open(canon_file)
@@ -1691,6 +1729,7 @@ fn read_file_content(
             language: None,
             stamp,
             media_url: None,
+            preview_url: None,
             abs_path: None,
         });
     }
@@ -1717,6 +1756,7 @@ fn read_file_content(
                     language: None,
                     stamp,
                     media_url: None,
+                    preview_url: None,
                     abs_path: None,
                 });
             }
@@ -1736,7 +1776,8 @@ fn read_file_content(
         language,
         stamp,
         media_url: None,
-        abs_path: None,
+        preview_url: None,
+        abs_path: needs_preview_path.then(|| to_posix_rel(canon_file)),
     })
 }
 
@@ -2400,5 +2441,43 @@ public class SessionSearchFilterTest {
 
         let _ = fs::remove_dir_all(&workspace);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn reads_preview_metadata_for_video_audio_pdf_html_and_svg() {
+        let root = temp_workspace("preview-meta");
+        fs::write(root.join("demo.mp4"), b"0000ftypisom").unwrap();
+        fs::write(root.join("sound.mp3"), b"ID3\x03\x00").unwrap();
+        fs::write(root.join("doc.pdf"), b"%PDF-1.7\n").unwrap();
+        fs::write(root.join("page.html"), b"<!doctype html><h1>Hi</h1>").unwrap();
+        fs::write(root.join("logo.svg"), b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+
+        let mp4 = read_workspace_file(&root, "demo.mp4").unwrap();
+        assert!(mp4.is_binary);
+        assert!(!mp4.is_image);
+        assert_eq!(mp4.media_type.as_deref(), Some("video/mp4"));
+        assert!(mp4.abs_path.is_some());
+
+        let mp3 = read_workspace_file(&root, "sound.mp3").unwrap();
+        assert!(mp3.is_binary);
+        assert_eq!(mp3.media_type.as_deref(), Some("audio/mpeg"));
+        assert!(mp3.abs_path.is_some());
+
+        let pdf = read_workspace_file(&root, "doc.pdf").unwrap();
+        assert!(pdf.is_binary);
+        assert_eq!(pdf.media_type.as_deref(), Some("application/pdf"));
+        assert!(pdf.abs_path.is_some());
+
+        let html = read_workspace_file(&root, "page.html").unwrap();
+        assert!(!html.is_binary);
+        assert_eq!(html.language.as_deref(), Some("html"));
+        assert!(html.abs_path.is_some());
+
+        let svg = read_workspace_file(&root, "logo.svg").unwrap();
+        assert!(!svg.is_binary);
+        assert_eq!(svg.media_type.as_deref(), Some("image/svg+xml"));
+        assert!(svg.abs_path.is_some());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

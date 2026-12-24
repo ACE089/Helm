@@ -937,25 +937,78 @@ function correlateAcpToolCall(
     extractChildSessionId(tool.name, tool.input, update.rawOutput) ??
     extractChildSessionId(tool.name, tool.input, tool.result?.text) ??
     existing?.sessionId;
+  // If background local discovery already created an entry keyed by childSessionId before
+  // invoke_subagent returned its conversationId, fold it into toolId and remove the duplicate key.
+  const duplicateBySession = childSessionId
+    ? Object.values(currentMap ?? {}).find(
+        (record) =>
+          !record.source &&
+          record.id !== toolId &&
+          (record.id === childSessionId || record.sessionId === childSessionId),
+      )
+    : undefined;
+  const baseMap =
+    duplicateBySession && currentMap
+      ? Object.fromEntries(
+          Object.entries(currentMap).filter(([id]) => id !== duplicateBySession.id),
+        )
+      : currentMap;
   const name =
     strProp(tool.input.Role) ??
     strProp(tool.input.description) ??
     strProp(tool.input.TypeName) ??
     strProp(tool.input.subagent_type);
   const role = strProp(tool.input.TypeName) ?? strProp(tool.input.subagent_type);
-  const model = strProp(tool.input.Model) ?? strProp(tool.input.model);
-  const prompt = strProp(tool.input.Prompt) ?? strProp(tool.input.prompt);
+  const rawInputModel = strProp(tool.input.Model) ?? strProp(tool.input.model);
+  const inputModel =
+    rawInputModel && !/^(?:inherit|default)$/i.test(rawInputModel) ? rawInputModel : undefined;
+  const model = duplicateBySession?.model ?? inputModel;
+  const effort = duplicateBySession?.effort;
+  const prompt = strProp(tool.input.Prompt) ?? strProp(tool.input.prompt) ?? duplicateBySession?.prompt;
+  const rawOutputObj =
+    update.rawOutput && typeof update.rawOutput === "object" && !Array.isArray(update.rawOutput)
+      ? (update.rawOutput as Record<string, unknown>)
+      : null;
+  const resultText = tool.result?.text;
+  const hasExplicitSyncSummary =
+    rawOutputObj !== null &&
+    ("summary" in rawOutputObj ||
+      "result" in rawOutputObj ||
+      "output" in rawOutputObj ||
+      "text" in rawOutputObj);
+  const isAsyncAntigravityLaunch =
+    state.harness === "antigravity" &&
+    tool.name === "invoke_subagent" &&
+    Boolean(childSessionId) &&
+    (
+      (typeof resultText === "string" && /Created the following subagent/i.test(resultText)) ||
+      (typeof update.rawOutput === "string" && /Created the following subagent/i.test(update.rawOutput)) ||
+      (rawOutputObj !== null && !hasExplicitSyncSummary) ||
+      (rawOutputObj === null && !resultText && existing?.status === "running")
+    );
+  const knownStatus = duplicateBySession?.status ?? existing?.status;
   const status =
     tool.status === "done"
-      ? "completed"
+      ? isAsyncAntigravityLaunch
+        ? replay
+          ? knownStatus && knownStatus !== "running"
+            ? knownStatus
+            : "completed"
+          : knownStatus && knownStatus !== "running"
+            ? knownStatus
+            : "running"
+        : "completed"
       : tool.status === "error" || tool.status === "denied"
         ? "failed"
         : tool.status === "interrupted"
           ? "interrupted"
           : "running";
 
+  const summary =
+    !isAsyncAntigravityLaunch && resultText ? resultText : undefined;
+
   let nextSubagents = upsertSubagent(
-    currentMap,
+    baseMap,
     {
       id: toolId,
       sessionId: childSessionId,
@@ -963,12 +1016,27 @@ function correlateAcpToolCall(
       name,
       role,
       model,
+      effort,
       prompt,
-      summary: tool.result?.text ? tool.result.text : undefined,
+      summary,
+      latestActivity: duplicateBySession?.latestActivity ?? existing?.latestActivity,
       status,
-      ...(existing ? {} : !replay ? { createdAtMs: now } : {}),
-      ...(!replay ? { updatedAtMs: now } : {}),
-      inspectable: Boolean(childSessionId || existing?.inspectable),
+      ...(duplicateBySession?.createdAtMs !== undefined
+        ? { createdAtMs: duplicateBySession.createdAtMs }
+        : existing
+          ? {}
+          : !replay
+            ? { createdAtMs: now }
+            : {}),
+      ...(duplicateBySession?.updatedAtMs !== undefined
+        ? { updatedAtMs: duplicateBySession.updatedAtMs }
+        : !replay
+          ? { updatedAtMs: now }
+          : {}),
+      ...(duplicateBySession?.liveItems !== undefined && existing?.liveItems === undefined
+        ? { liveItems: duplicateBySession.liveItems, liveSeq: duplicateBySession.liveSeq }
+        : {}),
+      inspectable: Boolean(childSessionId || existing?.inspectable || duplicateBySession?.inspectable),
     },
     existing?.events.some((e) => e.id === `${toolId}:started`)
       ? undefined
@@ -978,15 +1046,23 @@ function correlateAcpToolCall(
           ...(!replay ? { timestampMs: now } : {}),
         },
   );
+  if (duplicateBySession?.events.length) {
+    for (const dupEvent of duplicateBySession.events) {
+      nextSubagents = upsertSubagent(nextSubagents, { id: toolId }, dupEvent);
+    }
+  }
 
-  if (status !== "running") {
+  if (
+    (status === "completed" || status === "failed" || status === "interrupted") &&
+    (!isAsyncAntigravityLaunch || tool.status !== "done")
+  ) {
     nextSubagents = upsertSubagent(
       nextSubagents,
       { id: toolId, status },
       {
         id: `${toolId}:${status}`,
         kind: status,
-        ...(tool.result?.text ? { detail: tool.result.text } : {}),
+        ...(summary ? { detail: summary } : {}),
         ...(!replay ? { timestampMs: now } : {}),
       },
     );
@@ -1126,9 +1202,45 @@ export function reduceAcpEvent(state: ChatState, event: AcpEvent, now: number): 
       const replayedSubagents = replay?.subagents && Object.keys(replay.subagents).length > 0
         ? (shouldSettle ? settleRunningSubagents(replay.subagents, "interrupted", now) ?? replay.subagents : replay.subagents)
         : undefined;
-      const mergedSubagents = replayedSubagents
-        ? { ...(state.subagents ?? {}), ...replayedSubagents }
-        : state.subagents;
+      let mergedSubagents: Record<string, SubagentRecord> | undefined = state.subagents;
+      if (replayedSubagents) {
+        const nextMap: Record<string, SubagentRecord> = { ...replayedSubagents };
+        for (const [id, existing] of Object.entries(state.subagents ?? {})) {
+          if (existing.source) {
+            if (!nextMap[id]) nextMap[id] = existing;
+            continue;
+          }
+          const matchedReplay = Object.values(nextMap).find(
+            (r) =>
+              !r.source &&
+              (r.id === id ||
+                (existing.sessionId && r.sessionId === existing.sessionId) ||
+                (r.sessionId && r.sessionId === id)),
+          );
+          if (matchedReplay) {
+            nextMap[matchedReplay.id] = upsertSubagent(
+              { [matchedReplay.id]: matchedReplay },
+              {
+                id: matchedReplay.id,
+                sessionId: matchedReplay.sessionId ?? existing.sessionId,
+                model: existing.model ?? matchedReplay.model,
+                effort: existing.effort ?? matchedReplay.effort,
+                status:
+                  state.harness === "antigravity"
+                    ? existing.status
+                    : matchedReplay.status,
+                createdAtMs: existing.createdAtMs ?? matchedReplay.createdAtMs,
+                updatedAtMs: existing.updatedAtMs ?? matchedReplay.updatedAtMs,
+                latestActivity: existing.latestActivity ?? matchedReplay.latestActivity,
+                inspectable: matchedReplay.inspectable || existing.inspectable,
+              },
+            )[matchedReplay.id];
+          } else {
+            nextMap[id] = existing;
+          }
+        }
+        mergedSubagents = nextMap;
+      }
       let nextItems = state.items;
       if (replay && shouldSettle) {
         const settled = settle(replay.items, "interrupted", now, true);

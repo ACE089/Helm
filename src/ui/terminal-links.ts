@@ -11,19 +11,21 @@ import { bridge } from "../bridge";
 import { msg } from "../locale";
 import { writeClipboardText } from "./clipboard";
 
-const MAX_CLICK_MOVE_PX = 4;
-const PLAIN_CLICK_DELAY_MS = 240;
+const MAX_CLICK_MOVE_PX = 8;
+const CLICK_FLASH_MS = 160;
 const MAX_WRAP_SCAN_ROWS = 32;
-const URL_PATTERN = /https?:\/\/[^\s<>"'`]+/gi;
-const TRAILING_PUNCT_RE = /[.,;:!?'"`>。\uff0c\u3001\uff1b\uff1a\uff01\uff1f\u300b\u3011\u300d\u300f\u201d\u2019\uff09]$/;
+const URL_PATTERN = /https?:\/\/[^\s<>"'`\\\u2500-\u259f]+/gi;
+const TRAILING_PUNCT_RE = /[.,;:!?'"`\\>。\uff0c\u3001\uff1b\uff1a\uff1a\uff01\uff1f\u300b\u3011\u300d\u300f\u201d\u2019\uff09]$/;
 const CONTROL_OR_SPACE_RE = /[\s\u0000-\u001f\u007f-\u009f]/;
 
 export interface TerminalLinkController {
   /** Pass to `new Terminal({ linkHandler: links.linkHandler, ... })`. */
   linkHandler: ILinkHandler;
-  /** Call right after `term.open(host)` to attach click-guard, hover preview, multi-row OSC 8 range expansion, and soft-wrapped plain-text URL provider. */
+  /** Call right after `term.open(host)` to attach Cmd+hover highlight, Cmd+click capture, multi-row OSC 8 range expansion, and soft-wrapped plain-text URL provider. */
   attach(term: Terminal): void;
-  /** Call on React unmount (panel collapse/tab switch while screen stays cached): hides hover tooltip, cancels pending click timer, clears active drag listeners. */
+  /** Call on React re-mount of a cached terminal screen to re-bind window key listeners. */
+  onAttach?(): void;
+  /** Call on React unmount (panel collapse/tab switch while screen stays cached): hides highlight/tooltip and clears active drag/window listeners. */
   onDetach(): void;
   /** Call on permanent tab close before `term.dispose()`: cleans up everything and restores wrapped OscLinkProvider. */
   dispose(): void;
@@ -33,7 +35,19 @@ interface PointerState {
   x: number;
   y: number;
   button: number;
-  hadSelection: boolean;
+  maxDistance: number;
+}
+
+interface ResolvedTerminalLink {
+  url: string;
+  range: IBufferRange;
+}
+
+interface ActiveCmdPress {
+  url: string;
+  range: IBufferRange;
+  startX: number;
+  startY: number;
   maxDistance: number;
 }
 
@@ -62,10 +76,21 @@ interface LinkProviderLike {
   provideLinks(y: number, callback: (links: ILink[] | undefined) => void): void;
 }
 
+interface RenderDimensionsLike {
+  css?: {
+    cell?: {
+      width?: number;
+      height?: number;
+    };
+  };
+}
+
 interface XtermCoreLike {
+  screenElement?: HTMLElement;
   _linkProviderService?: { linkProviders?: LinkProviderLike[] };
   _oscLinkService?: OscLinkServiceLike;
-  _bufferService?: { buffer?: { lines?: BufferLinesLike } };
+  _bufferService?: { buffer?: { lines?: BufferLinesLike; ydisp?: number } };
+  _renderService?: { dimensions?: RenderDimensionsLike };
 }
 
 interface OscSpan {
@@ -82,6 +107,15 @@ interface MatchedTextUrl {
   url: string;
   start: number; // UTF-16 offset inclusive
   end: number; // UTF-16 offset exclusive
+}
+
+function isLinkModifier(event: {
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  ctrlKey?: boolean;
+}): boolean {
+  return Boolean(event.metaKey) && !event.altKey && !event.shiftKey && !event.ctrlKey;
 }
 
 /** Validate that a string is an http/https URL without whitespace or control characters. */
@@ -168,7 +202,15 @@ function matchUrlsInText(text: string): MatchedTextUrl[] {
   URL_PATTERN.lastIndex = 0;
   let match: RegExpExecArray | null;
   while ((match = URL_PATTERN.exec(text)) !== null) {
-    const trimmed = trimMatchedUrl(match[0]);
+    const raw = match[0];
+    // Split comma/semicolon-chained URLs (e.g. "https://a.com,https://b.com") without breaking
+    // query values like "?redirect=https://b.com".
+    const chainSplit = /[,;](?=https?:\/\/)/i.exec(raw);
+    const segment = chainSplit ? raw.slice(0, chainSplit.index) : raw;
+    if (chainSplit) {
+      URL_PATTERN.lastIndex = match.index + chainSplit.index + 1;
+    }
+    const trimmed = trimMatchedUrl(segment);
     const url = parseWebUrl(trimmed);
     if (!url) continue;
     matches.push({ url, start: match.index, end: match.index + trimmed.length });
@@ -179,6 +221,24 @@ function matchUrlsInText(text: string): MatchedTextUrl[] {
 function lineTrimmedLength(line: { length: number; getTrimmedLength?: () => number }): number {
   if (typeof line.getTrimmedLength === "function") return line.getTrimmedLength();
   return line.length;
+}
+
+function isCellInRange(col: number, row: number, range: IBufferRange, cols: number): boolean {
+  const width = Math.max(1, cols);
+  const start = range.start.y * width + range.start.x;
+  const end = range.end.y * width + range.end.x;
+  const pos = row * width + col;
+  return start <= pos && pos <= end;
+}
+
+function rangesEqual(a: IBufferRange | undefined, b: IBufferRange | undefined): boolean {
+  if (!a || !b) return false;
+  return (
+    a.start.x === b.start.x &&
+    a.start.y === b.start.y &&
+    a.end.x === b.end.x &&
+    a.end.y === b.end.y
+  );
 }
 
 function readBufferLinksInLine(
@@ -217,7 +277,16 @@ function readBufferLinksInLine(
     const line = buffer.getLine(row);
     if (!line) break;
     const isFinalRow = row === endLine;
-    const limit = isFinalRow ? lineTrimmedLength(line) : line.length;
+    let limit = isFinalRow ? lineTrimmedLength(line) : line.length;
+    if (isFinalRow && typeof (line as { getTrimmedLength?: unknown }).getTrimmedLength !== "function") {
+      // Public xterm BufferLineApiView omits getTrimmedLength(); find the rightmost non-empty cell
+      // so we don't allocate trailing spaces across full terminal width.
+      while (limit > 0) {
+        if (!line.getCell(limit - 1, cell)) break;
+        if (cell.getWidth() !== 0 && cell.getChars()) break;
+        limit -= 1;
+      }
+    }
     const oneBasedY = row + 1;
 
     for (let col = 0; col < limit; col++) {
@@ -248,10 +317,14 @@ function readBufferLinksInLine(
     const start = charStarts[matched.start];
     const end = charEnds[matched.end - 1];
     if (!start || !end) continue;
+    // xterm's ILinkProvider contract expects links returned for bufferLineNumber to intersect that row.
+    if (bufferLineNumber < start.y || bufferLineNumber > end.y) continue;
     const range: IBufferRange = { start, end };
     links.push({
       text: matched.url,
       range,
+      // Visual highlight and pointer cursor are driven exclusively by Cmd+hover.
+      decorations: { underline: false, pointerCursor: false },
       activate: (event, uri) => callbacks.activate(event, uri, range),
       hover: callbacks.hover ? (event, uri) => callbacks.hover!(event, uri, range) : undefined,
       leave: callbacks.leave ? (event, uri) => callbacks.leave!(event, uri, range) : undefined,
@@ -359,6 +432,97 @@ function findMatchingSpan(
   );
 }
 
+function expandOscSpanRange(
+  bufferLines: BufferLinesLike,
+  oscLinkService: OscLinkServiceLike,
+  cell: IBufferCell,
+  y: number,
+  anchor: OscSpan,
+): IBufferRange {
+  const lineCount = bufferLines.length;
+  let topRow = y;
+  let topSpan = anchor;
+  for (let step = 0; step < MAX_WRAP_SCAN_ROWS; step++) {
+    const prevRow = topRow - 1;
+    if (prevRow < 1) break;
+    const prevLine = bufferLines.get(prevRow - 1);
+    const currentLine = bufferLines.get(topRow - 1);
+    if (
+      !prevLine ||
+      !currentLine ||
+      typeof prevLine.loadCell !== "function" ||
+      typeof currentLine.loadCell !== "function"
+    ) {
+      break;
+    }
+    const prevSpans = readOscSpansOnLine(prevLine, anchor.uri, oscLinkService, cell);
+    const match = findMatchingSpan(prevSpans, topSpan, currentLine, "up");
+    if (!match) break;
+    topRow = prevRow;
+    topSpan = match;
+  }
+
+  let bottomRow = y;
+  let bottomSpan = anchor;
+  for (let step = 0; step < MAX_WRAP_SCAN_ROWS; step++) {
+    const nextRow = bottomRow + 1;
+    if (nextRow > lineCount) break;
+    const nextLine = bufferLines.get(nextRow - 1);
+    if (!nextLine || typeof nextLine.loadCell !== "function") break;
+    const nextSpans = readOscSpansOnLine(nextLine, anchor.uri, oscLinkService, cell);
+    const match = findMatchingSpan(nextSpans, bottomSpan, nextLine, "down");
+    if (!match) break;
+    bottomRow = nextRow;
+    bottomSpan = match;
+  }
+
+  return {
+    start: { x: topSpan.startX, y: topRow },
+    end: { x: bottomSpan.endX, y: bottomRow },
+  };
+}
+
+function resolveOscLinkAtCell(
+  term: Terminal,
+  col: number,
+  bufferRow: number,
+): ResolvedTerminalLink | null {
+  const core = (term as unknown as { _core?: XtermCoreLike })._core;
+  const oscLinkService = core?._oscLinkService;
+  const bufferLines = core?._bufferService?.buffer?.lines;
+  const getNullCell = term.buffer?.active?.getNullCell;
+  if (
+    !oscLinkService ||
+    typeof oscLinkService.getLinkData !== "function" ||
+    !bufferLines ||
+    typeof bufferLines.get !== "function" ||
+    typeof bufferLines.length !== "number" ||
+    typeof getNullCell !== "function"
+  ) {
+    return null;
+  }
+  if (bufferRow < 1 || bufferRow > bufferLines.length) return null;
+  const line = bufferLines.get(bufferRow - 1);
+  if (!line || typeof line.loadCell !== "function") return null;
+
+  const cell = term.buffer.active.getNullCell();
+  if (!line.loadCell(col - 1, cell)) return null;
+  const urlId = getExtendedUrlId(cell);
+  if (urlId === 0) return null;
+
+  const data = oscLinkService.getLinkData(urlId);
+  if (!data?.uri) return null;
+  const url = parseWebUrl(data.uri);
+  if (!url) return null;
+
+  const spans = readOscSpansOnLine(line, data.uri, oscLinkService, cell);
+  const anchor = spans.find((span) => col >= span.startX && col <= span.endX);
+  if (!anchor) return null;
+
+  const range = expandOscSpanRange(bufferLines, oscLinkService, cell, bufferRow, anchor);
+  return { url, range };
+}
+
 function attachOscLinkExpander(term: Terminal, fallbackHandler: ILinkHandler): (() => void) | null {
   const core = (term as unknown as { _core?: XtermCoreLike })._core;
   const oscProvider = core?._linkProviderService?.linkProviders?.[0];
@@ -417,59 +581,26 @@ function attachOscLinkExpander(term: Terminal, fallbackHandler: ILinkHandler): (
       const activeHandler = term.options.linkHandler ?? fallbackHandler;
       const lineCount = bufferLines.length;
       const expanded = links.map((item) => {
-        if (y < 1 || y > lineCount) return item;
+        if (y < 1 || y > lineCount) {
+          return { ...item, decorations: { underline: false, pointerCursor: false } };
+        }
         const line = bufferLines.get(y - 1);
-        if (!line || typeof line.loadCell !== "function") return item;
+        if (!line || typeof line.loadCell !== "function") {
+          return { ...item, decorations: { underline: false, pointerCursor: false } };
+        }
         const rowSpans = readOscSpansOnLine(line, item.text, oscLinkService, cell);
         const anchor = rowSpans.find(
           (span) => span.startX === item.range.start.x && span.endX === item.range.end.x,
         );
-        if (!anchor) return item;
-
-        let topRow = y;
-        let topSpan = anchor;
-        for (let step = 0; step < MAX_WRAP_SCAN_ROWS; step++) {
-          const prevRow = topRow - 1;
-          if (prevRow < 1) break;
-          const prevLine = bufferLines.get(prevRow - 1);
-          const currentLine = bufferLines.get(topRow - 1);
-          if (
-            !prevLine ||
-            !currentLine ||
-            typeof prevLine.loadCell !== "function" ||
-            typeof currentLine.loadCell !== "function"
-          ) {
-            break;
-          }
-          const prevSpans = readOscSpansOnLine(prevLine, item.text, oscLinkService, cell);
-          const match = findMatchingSpan(prevSpans, topSpan, currentLine, "up");
-          if (!match) break;
-          topRow = prevRow;
-          topSpan = match;
+        if (!anchor) {
+          return { ...item, decorations: { underline: false, pointerCursor: false } };
         }
 
-        let bottomRow = y;
-        let bottomSpan = anchor;
-        for (let step = 0; step < MAX_WRAP_SCAN_ROWS; step++) {
-          const nextRow = bottomRow + 1;
-          if (nextRow > lineCount) break;
-          const nextLine = bufferLines.get(nextRow - 1);
-          if (!nextLine || typeof nextLine.loadCell !== "function") break;
-          const nextSpans = readOscSpansOnLine(nextLine, item.text, oscLinkService, cell);
-          const match = findMatchingSpan(nextSpans, bottomSpan, nextLine, "down");
-          if (!match) break;
-          bottomRow = nextRow;
-          bottomSpan = match;
-        }
-
-        if (topRow === y && bottomRow === y) return item;
-        const range: IBufferRange = {
-          start: { x: topSpan.startX, y: topRow },
-          end: { x: bottomSpan.endX, y: bottomRow },
-        };
+        const range = expandOscSpanRange(bufferLines, oscLinkService, cell, y, anchor);
         return {
           ...item,
           range,
+          decorations: { underline: false, pointerCursor: false },
           activate: (event: MouseEvent, text: string) => activeHandler.activate(event, text, range),
           hover: activeHandler.hover
             ? (event: MouseEvent, text: string) => activeHandler.hover!(event, text, range)
@@ -489,24 +620,93 @@ function attachOscLinkExpander(term: Terminal, fallbackHandler: ILinkHandler): (
   };
 }
 
+function getTerminalScreenElement(term: Terminal): HTMLElement | null {
+  const core = (term as unknown as { _core?: XtermCoreLike })._core;
+  if (core?.screenElement) return core.screenElement;
+  const el = term.element;
+  if (!el) return null;
+  if (typeof el.querySelector === "function") {
+    return el.querySelector<HTMLElement>(".xterm-screen") ?? el;
+  }
+  return el;
+}
+
+function getTerminalCellMetrics(term: Terminal): {
+  screen: HTMLElement;
+  rect: { left: number; top: number; width: number; height: number };
+  cellWidth: number;
+  cellHeight: number;
+  cols: number;
+  rows: number;
+  viewportY: number;
+} | null {
+  const screen = getTerminalScreenElement(term);
+  if (!screen || typeof screen.getBoundingClientRect !== "function") return null;
+  const rect = screen.getBoundingClientRect();
+  const cols = term.cols || 0;
+  const rows = term.rows || 0;
+  if (cols <= 0 || rows <= 0) return null;
+
+  const core = (term as unknown as { _core?: XtermCoreLike })._core;
+  const cssCell = core?._renderService?.dimensions?.css?.cell;
+  const cellWidth =
+    cssCell?.width && cssCell.width > 0
+      ? cssCell.width
+      : rect.width > 0
+        ? rect.width / cols
+        : 0;
+  const cellHeight =
+    cssCell?.height && cssCell.height > 0
+      ? cssCell.height
+      : rect.height > 0
+        ? rect.height / rows
+        : 0;
+  if (cellWidth <= 0 || cellHeight <= 0) return null;
+
+  const viewportY =
+    typeof term.buffer?.active?.viewportY === "number"
+      ? term.buffer.active.viewportY
+      : (core?._bufferService?.buffer?.ydisp ?? 0);
+
+  return { screen, rect, cellWidth, cellHeight, cols, rows, viewportY };
+}
+
+function toggleClass(el: HTMLElement | null | undefined, className: string, enabled: boolean): void {
+  if (!el) return;
+  if (el.classList && typeof el.classList.toggle === "function") {
+    el.classList.toggle(className, enabled);
+    return;
+  }
+  const current = (el.className || "").split(/\s+/).filter(Boolean);
+  const has = current.includes(className);
+  if (enabled && !has) {
+    el.className = [...current, className].join(" ");
+  } else if (!enabled && has) {
+    el.className = current.filter((token) => token !== className).join(" ");
+  }
+}
+
 export function createTerminalLinkController(): TerminalLinkController {
   let term: Terminal | null = null;
   let disposed = false;
-  let pendingTimer: ReturnType<typeof setTimeout> | null = null;
   let pointerResetTimer: ReturnType<typeof setTimeout> | null = null;
+  let clickFlashTimer: ReturnType<typeof setTimeout> | null = null;
   let tooltip: HTMLDivElement | null = null;
+  let tooltipUrlEl: HTMLSpanElement | null = null;
+  let tooltipHintEl: HTMLSpanElement | null = null;
+  let highlightLayer: HTMLDivElement | null = null;
   let pointerState: PointerState | null = null;
+  let activeCmdPress: ActiveCmdPress | null = null;
+  let hoveredLink: ResolvedTerminalLink | null = null;
+  let lastHoveredCell: { col: number; bufferRow: number; viewportY: number } | null = null;
+  let lastPointer: { clientX: number; clientY: number } | null = null;
+  let metaHeld = false;
+  let lastHandledMouseUpEvent: MouseEvent | null = null;
   let windowDragCleanup: (() => void) | null = null;
-  let elementMouseDownCleanup: (() => void) | null = null;
+  let elementListenersCleanup: (() => void) | null = null;
+  let windowKeyListenersCleanup: (() => void) | null = null;
   let restoreOscProvider: (() => void) | null = null;
   const disposables: Array<{ dispose(): void }> = [];
-
-  function clearPendingClick() {
-    if (pendingTimer !== null) {
-      clearTimeout(pendingTimer);
-      pendingTimer = null;
-    }
-  }
 
   function clearPointerResetTimer() {
     if (pointerResetTimer !== null) {
@@ -515,15 +715,90 @@ export function createTerminalLinkController(): TerminalLinkController {
     }
   }
 
+  function clearClickFlashTimer() {
+    if (clickFlashTimer !== null) {
+      clearTimeout(clickFlashTimer);
+      clickFlashTimer = null;
+    }
+  }
+
   function detachWindowDragListeners() {
     windowDragCleanup?.();
     windowDragCleanup = null;
   }
 
+  function clearHighlightOverlay() {
+    if (!highlightLayer) return;
+    if (typeof highlightLayer.replaceChildren === "function") {
+      highlightLayer.replaceChildren();
+    } else {
+      highlightLayer.textContent = "";
+      const children = (highlightLayer as unknown as { children?: Array<{ remove?: () => void }> }).children;
+      if (Array.isArray(children)) {
+        for (const child of [...children]) child.remove?.();
+      }
+    }
+    highlightLayer.style.display = "none";
+  }
+
+  function ensureHighlightLayer(screen: HTMLElement): HTMLDivElement {
+    if (highlightLayer && highlightLayer.parentElement === screen) return highlightLayer;
+    if (!highlightLayer) {
+      highlightLayer = document.createElement("div");
+      highlightLayer.className = "helm-terminal-link-highlight-layer";
+      highlightLayer.setAttribute("aria-hidden", "true");
+      highlightLayer.style.position = "absolute";
+      highlightLayer.style.inset = "0";
+      highlightLayer.style.pointerEvents = "none";
+      highlightLayer.style.zIndex = "6";
+      highlightLayer.style.display = "none";
+    }
+    screen.appendChild(highlightLayer);
+    return highlightLayer;
+  }
+
+  function renderHighlightRange(range: IBufferRange, active = false) {
+    if (disposed || !term) return;
+    const metrics = getTerminalCellMetrics(term);
+    if (!metrics) {
+      clearHighlightOverlay();
+      return;
+    }
+    const { screen, cellWidth, cellHeight, cols, rows, viewportY } = metrics;
+    const firstVisibleRow = Math.max(range.start.y, viewportY + 1);
+    const lastVisibleRow = Math.min(range.end.y, viewportY + rows);
+    if (firstVisibleRow > lastVisibleRow) {
+      clearHighlightOverlay();
+      return;
+    }
+
+    const layer = ensureHighlightLayer(screen);
+    clearHighlightOverlay();
+    layer.style.display = "block";
+
+    for (let row = firstVisibleRow; row <= lastVisibleRow; row++) {
+      const startCol = Math.max(1, row === range.start.y ? range.start.x : 1);
+      const endCol = Math.min(cols, row === range.end.y ? range.end.x : cols);
+      if (endCol < startCol) continue;
+
+      const box = document.createElement("div");
+      box.className = active
+        ? "helm-terminal-link-highlight is-active"
+        : "helm-terminal-link-highlight";
+      box.style.position = "absolute";
+      box.style.left = `${(startCol - 1) * cellWidth}px`;
+      box.style.top = `${(row - viewportY - 1) * cellHeight}px`;
+      box.style.width = `${(endCol - startCol + 1) * cellWidth}px`;
+      box.style.height = `${cellHeight}px`;
+      layer.appendChild(box);
+    }
+  }
+
   function hideTooltip() {
     if (!tooltip) return;
     tooltip.style.display = "none";
-    tooltip.textContent = "";
+    if (tooltipUrlEl) tooltipUrlEl.textContent = "";
+    else tooltip.textContent = "";
   }
 
   function ensureTooltip(host: HTMLElement): HTMLDivElement {
@@ -536,12 +811,19 @@ export function createTerminalLinkController(): TerminalLinkController {
       tooltip.style.pointerEvents = "none";
       tooltip.style.zIndex = "20";
       tooltip.style.display = "none";
+
+      tooltipUrlEl = document.createElement("span");
+      tooltipUrlEl.className = "helm-terminal-hover-url";
+      tooltipHintEl = document.createElement("span");
+      tooltipHintEl.className = "helm-terminal-hover-hint";
+      tooltip.appendChild(tooltipUrlEl);
+      tooltip.appendChild(tooltipHintEl);
     }
     host.appendChild(tooltip);
     return tooltip;
   }
 
-  function showTooltip(event: MouseEvent, rawUri: string) {
+  function showTooltip(clientX: number, clientY: number, rawUri: string) {
     if (disposed || !term?.element) return;
     const url = parseWebUrl(rawUri);
     if (!url) {
@@ -549,16 +831,21 @@ export function createTerminalLinkController(): TerminalLinkController {
       return;
     }
     const el = ensureTooltip(term.element);
-    el.textContent = url;
+    if (tooltipUrlEl && tooltipHintEl) {
+      tooltipUrlEl.textContent = url;
+      tooltipHintEl.textContent = msg("⌘ 点击打开");
+    } else {
+      el.textContent = url;
+    }
     el.style.left = "4px";
     el.style.top = "4px";
-    el.style.display = "block";
+    el.style.display = "flex";
 
     const rect = term.element.getBoundingClientRect();
     const tipWidth = el.offsetWidth || 0;
     const tipHeight = el.offsetHeight || 0;
-    const relX = event.clientX - rect.left;
-    const relY = event.clientY - rect.top;
+    const relX = clientX - rect.left;
+    const relY = clientY - rect.top;
     const maxLeft = Math.max(4, rect.width - tipWidth - 4);
     const maxTop = Math.max(4, rect.height - tipHeight - 4);
     const preferBelow = relY + 14;
@@ -570,65 +857,293 @@ export function createTerminalLinkController(): TerminalLinkController {
     el.style.top = `${Math.min(Math.max(4, top), maxTop)}px`;
   }
 
+  function setPointerCursor(enabled: boolean) {
+    toggleClass(term?.element, "helm-terminal-link-pointer", enabled);
+  }
+
+  function clearHoverVisuals() {
+    hoveredLink = null;
+    lastHoveredCell = null;
+    clearClickFlashTimer();
+    clearHighlightOverlay();
+    hideTooltip();
+    setPointerCursor(false);
+  }
+
+  function isScrollbarEvent(event: Event): boolean {
+    const target = event.target as { closest?: (sel: string) => unknown } | null;
+    return Boolean(target && typeof target.closest === "function" && target.closest(".scrollbar"));
+  }
+
+  function resolvePointerCell(clientX: number, clientY: number): { col: number; bufferRow: number; viewportY: number; cols: number } | null {
+    if (disposed || !term) return null;
+    const metrics = getTerminalCellMetrics(term);
+    if (!metrics) return null;
+    const { rect, cellWidth, cellHeight, cols, rows, viewportY } = metrics;
+    const relX = clientX - rect.left;
+    const relY = clientY - rect.top;
+    if (relX < 0 || relY < 0 || relX >= cols * cellWidth || relY >= rows * cellHeight) {
+      return null;
+    }
+    const col = Math.min(cols, Math.floor(relX / cellWidth) + 1);
+    const viewportRow = Math.min(rows, Math.floor(relY / cellHeight) + 1);
+    return { col, bufferRow: viewportRow + viewportY, viewportY, cols };
+  }
+
+  function resolveLinkAtCell(col: number, bufferRow: number, cols: number): ResolvedTerminalLink | null {
+    if (disposed || !term) return null;
+    const oscHit = resolveOscLinkAtCell(term, col, bufferRow);
+    if (oscHit) return oscHit;
+
+    const textLinks = readBufferLinksInLine(term, bufferRow, linkHandler);
+    if (!textLinks) return null;
+    for (const candidate of textLinks) {
+      if (isCellInRange(col, bufferRow, candidate.range, cols)) {
+        const url = parseWebUrl(candidate.text);
+        if (url) return { url, range: candidate.range };
+      }
+    }
+    return null;
+  }
+
+  function resolveLinkAtPointer(clientX: number, clientY: number): ResolvedTerminalLink | null {
+    const cell = resolvePointerCell(clientX, clientY);
+    if (!cell) return null;
+    return resolveLinkAtCell(cell.col, cell.bufferRow, cell.cols);
+  }
+
+  function syncCmdHoverVisuals(forceResolve = false) {
+    if (disposed || !term) return;
+    if (activeCmdPress) return;
+    if (!metaHeld || !lastPointer) {
+      clearHoverVisuals();
+      return;
+    }
+    const el = term.element as (HTMLElement & { isConnected?: boolean }) | undefined;
+    if (el && el.isConnected === false) {
+      clearHoverVisuals();
+      return;
+    }
+
+    const cell = resolvePointerCell(lastPointer.clientX, lastPointer.clientY);
+    if (!cell) {
+      clearHoverVisuals();
+      return;
+    }
+
+    const sameCell =
+      !forceResolve &&
+      lastHoveredCell !== null &&
+      lastHoveredCell.col === cell.col &&
+      lastHoveredCell.bufferRow === cell.bufferRow &&
+      lastHoveredCell.viewportY === cell.viewportY;
+    if (sameCell) {
+      if (hoveredLink) {
+        showTooltip(lastPointer.clientX, lastPointer.clientY, hoveredLink.url);
+      }
+      return;
+    }
+
+    lastHoveredCell = { col: cell.col, bufferRow: cell.bufferRow, viewportY: cell.viewportY };
+    const hit = resolveLinkAtCell(cell.col, cell.bufferRow, cell.cols);
+    if (!hit) {
+      hoveredLink = null;
+      clearClickFlashTimer();
+      clearHighlightOverlay();
+      hideTooltip();
+      setPointerCursor(false);
+      return;
+    }
+
+    const changed = !hoveredLink || hoveredLink.url !== hit.url || !rangesEqual(hoveredLink.range, hit.range);
+    hoveredLink = hit;
+    setPointerCursor(true);
+    if (changed || highlightLayer?.style.display !== "block") {
+      renderHighlightRange(hit.range, false);
+    }
+    showTooltip(lastPointer.clientX, lastPointer.clientY, hit.url);
+  }
+
+  function flashLinkActivation(hit: ResolvedTerminalLink) {
+    clearClickFlashTimer();
+    hoveredLink = hit;
+    renderHighlightRange(hit.range, true);
+    clickFlashTimer = setTimeout(() => {
+      clickFlashTimer = null;
+      if (disposed) return;
+      if (metaHeld && lastPointer) {
+        syncCmdHoverVisuals(true);
+      } else {
+        clearHoverVisuals();
+      }
+    }, CLICK_FLASH_MS);
+  }
+
   const linkHandler: ILinkHandler = {
     allowNonHttpProtocols: false,
     activate(event: MouseEvent, text: string) {
       if (disposed || !term) return;
-      if (event.button !== 0 || event.detail > 1 || event.altKey || event.shiftKey || event.ctrlKey) {
+      if (event === lastHandledMouseUpEvent) {
+        lastHandledMouseUpEvent = null;
+        return;
+      }
+      if (event.button !== 0 || !isLinkModifier(event)) {
         return;
       }
       const dragDistance = pointerState?.maxDistance ?? 0;
-      const hadSelection = pointerState?.hadSelection ?? false;
-      if (dragDistance > MAX_CLICK_MOVE_PX || term.hasSelection()) return;
-
-      clearPendingClick();
-      if (event.metaKey) {
-        void openTerminalLink(text);
-        return;
-      }
-      if (hadSelection) return;
-
-      const snapshot = text;
-      pendingTimer = setTimeout(() => {
-        pendingTimer = null;
-        if (disposed || !term || term.hasSelection()) return;
-        void openTerminalLink(snapshot);
-      }, PLAIN_CLICK_DELAY_MS);
+      if (dragDistance > MAX_CLICK_MOVE_PX) return;
+      void openTerminalLink(text);
     },
-    hover(event: MouseEvent, text: string) {
-      showTooltip(event, text);
-    },
-    leave() {
-      hideTooltip();
-    },
+    // Visual highlight, pointer cursor, and tooltip are owned solely by syncCmdHoverVisuals()
+    // to prevent dual-owner flicker against xterm Linkifier render ticks.
+    hover() {},
+    leave() {},
   };
 
-  function handleMouseDownCapture(event: MouseEvent) {
-    clearPendingClick();
-    clearPointerResetTimer();
-    hideTooltip();
+  function handleMouseMove(event: MouseEvent) {
+    if (disposed || !term) return;
+    if (isScrollbarEvent(event)) {
+      lastPointer = null;
+      clearHoverVisuals();
+      return;
+    }
+    lastPointer = { clientX: event.clientX, clientY: event.clientY };
+    metaHeld = isLinkModifier(event);
+    syncCmdHoverVisuals();
+  }
+
+  function handleMouseLeave() {
+    lastPointer = null;
+    if (!activeCmdPress && clickFlashTimer === null) {
+      clearHoverVisuals();
+    }
+  }
+
+  function handleWindowKeyDown(event: KeyboardEvent) {
+    if (disposed || !term) return;
+    const nextMeta = isLinkModifier(event);
+    if (nextMeta === metaHeld) return;
+    metaHeld = nextMeta;
+    syncCmdHoverVisuals(true);
+  }
+
+  function handleWindowKeyUp(event: KeyboardEvent) {
+    if (disposed || !term) return;
+    const nextMeta = event.key === "Meta" && !event.metaKey ? false : isLinkModifier(event);
+    if (nextMeta === metaHeld) return;
+    metaHeld = nextMeta;
+    syncCmdHoverVisuals(true);
+  }
+
+  function handleWindowBlur() {
+    metaHeld = false;
+    lastPointer = null;
+    activeCmdPress = null;
     detachWindowDragListeners();
+    clearPointerResetTimer();
+    pointerState = null;
+    clearHoverVisuals();
+  }
+
+  function handleMouseDownCapture(event: MouseEvent) {
+    if (isScrollbarEvent(event)) return;
+    clearPointerResetTimer();
+    detachWindowDragListeners();
+    activeCmdPress = null;
 
     const state: PointerState = {
       x: event.clientX,
       y: event.clientY,
       button: event.button,
-      hadSelection: term?.hasSelection() ?? false,
       maxDistance: 0,
     };
     pointerState = state;
 
     if (event.button !== 0) return;
 
+    const cmdActive = isLinkModifier(event);
+    metaHeld = cmdActive;
+    lastPointer = { clientX: event.clientX, clientY: event.clientY };
+
+    // Cmd+click on a link: intercept in capture phase so xterm SelectionService and TUI mouse
+    // reporting never create a micro-jitter selection or swallow the first click.
+    if (cmdActive) {
+      const hit = resolveLinkAtPointer(event.clientX, event.clientY);
+      if (hit) {
+        event.preventDefault?.();
+        event.stopPropagation?.();
+
+        const press: ActiveCmdPress = {
+          url: hit.url,
+          range: hit.range,
+          startX: event.clientX,
+          startY: event.clientY,
+          maxDistance: 0,
+        };
+        activeCmdPress = press;
+        hoveredLink = hit;
+        setPointerCursor(true);
+        renderHighlightRange(hit.range, true);
+        showTooltip(event.clientX, event.clientY, hit.url);
+
+        const onCmdMove = (moveEvent: MouseEvent) => {
+          lastPointer = { clientX: moveEvent.clientX, clientY: moveEvent.clientY };
+          const distance = Math.hypot(
+            moveEvent.clientX - press.startX,
+            moveEvent.clientY - press.startY,
+          );
+          if (distance > press.maxDistance) press.maxDistance = distance;
+          if (distance > state.maxDistance) state.maxDistance = distance;
+          if (press.maxDistance > MAX_CLICK_MOVE_PX) {
+            renderHighlightRange(hit.range, false);
+          }
+        };
+        const onCmdUp = (upEvent: MouseEvent) => {
+          if (upEvent.button !== 0) return;
+          detachWindowDragListeners();
+          clearPointerResetTimer();
+          activeCmdPress = null;
+          pointerResetTimer = setTimeout(() => {
+            pointerResetTimer = null;
+            if (pointerState === state) pointerState = null;
+          }, 0);
+
+          if (press.maxDistance <= MAX_CLICK_MOVE_PX) {
+            lastHandledMouseUpEvent = upEvent;
+            flashLinkActivation({ url: press.url, range: press.range });
+            void openTerminalLink(press.url);
+            return;
+          }
+          syncCmdHoverVisuals(true);
+        };
+        const onCmdBlur = () => {
+          detachWindowDragListeners();
+          clearPointerResetTimer();
+          activeCmdPress = null;
+          if (pointerState === state) pointerState = null;
+          clearHoverVisuals();
+        };
+        window.addEventListener("mousemove", onCmdMove, true);
+        window.addEventListener("mouseup", onCmdUp, true);
+        window.addEventListener("blur", onCmdBlur);
+        windowDragCleanup = () => {
+          window.removeEventListener("mousemove", onCmdMove, true);
+          window.removeEventListener("mouseup", onCmdUp, true);
+          window.removeEventListener("blur", onCmdBlur);
+        };
+        return;
+      }
+    }
+
+    hideTooltip();
+
     const onMove = (moveEvent: MouseEvent) => {
       const distance = Math.hypot(moveEvent.clientX - state.x, moveEvent.clientY - state.y);
       if (distance > state.maxDistance) state.maxDistance = distance;
-      if (state.maxDistance > MAX_CLICK_MOVE_PX) clearPendingClick();
     };
     const onMouseUp = () => {
       detachWindowDragListeners();
       clearPointerResetTimer();
-      // Macrotask runs after all capture+bubble mouseup listeners (including native WKWebView microtask checkpoints).
       pointerResetTimer = setTimeout(() => {
         pointerResetTimer = null;
         if (pointerState === state) pointerState = null;
@@ -649,6 +1164,23 @@ export function createTerminalLinkController(): TerminalLinkController {
     };
   }
 
+  function attachWindowKeyListeners() {
+    if (windowKeyListenersCleanup || disposed) return;
+    window.addEventListener("keydown", handleWindowKeyDown, true);
+    window.addEventListener("keyup", handleWindowKeyUp, true);
+    window.addEventListener("blur", handleWindowBlur);
+    windowKeyListenersCleanup = () => {
+      window.removeEventListener("keydown", handleWindowKeyDown, true);
+      window.removeEventListener("keyup", handleWindowKeyUp, true);
+      window.removeEventListener("blur", handleWindowBlur);
+    };
+  }
+
+  function detachWindowKeyListeners() {
+    windowKeyListenersCleanup?.();
+    windowKeyListenersCleanup = null;
+  }
+
   function attach(nextTerm: Terminal) {
     if (disposed || term === nextTerm) return;
     term = nextTerm;
@@ -656,10 +1188,16 @@ export function createTerminalLinkController(): TerminalLinkController {
     const element = nextTerm.element;
     if (element) {
       element.addEventListener("mousedown", handleMouseDownCapture, true);
-      elementMouseDownCleanup = () => {
+      element.addEventListener("mousemove", handleMouseMove);
+      element.addEventListener("mouseleave", handleMouseLeave);
+      elementListenersCleanup = () => {
         element.removeEventListener("mousedown", handleMouseDownCapture, true);
+        element.removeEventListener("mousemove", handleMouseMove);
+        element.removeEventListener("mouseleave", handleMouseLeave);
       };
     }
+
+    attachWindowKeyListeners();
 
     const provider: ILinkProvider = {
       provideLinks(bufferLineNumber, callback) {
@@ -668,39 +1206,73 @@ export function createTerminalLinkController(): TerminalLinkController {
     };
     disposables.push(nextTerm.registerLinkProvider(provider));
     disposables.push(
-      nextTerm.onSelectionChange(() => {
-        if (nextTerm.hasSelection()) clearPendingClick();
+      nextTerm.onScroll(() => {
+        if (metaHeld && lastPointer) {
+          syncCmdHoverVisuals(true);
+        } else {
+          clearHoverVisuals();
+        }
       }),
     );
-    disposables.push(nextTerm.onScroll(() => hideTooltip()));
-    disposables.push(nextTerm.onResize(() => hideTooltip()));
+    disposables.push(
+      nextTerm.onResize(() => {
+        if (metaHeld && lastPointer) {
+          syncCmdHoverVisuals(true);
+        } else {
+          clearHoverVisuals();
+        }
+      }),
+    );
+    if (typeof nextTerm.onRender === "function") {
+      disposables.push(
+        nextTerm.onRender(() => {
+          if (metaHeld && lastPointer && !activeCmdPress && clickFlashTimer === null) {
+            syncCmdHoverVisuals(true);
+          }
+        }),
+      );
+    }
 
     restoreOscProvider = attachOscLinkExpander(nextTerm, linkHandler);
   }
 
+  function onAttach() {
+    if (disposed || !term) return;
+    attachWindowKeyListeners();
+  }
+
   function onDetach() {
-    clearPendingClick();
     clearPointerResetTimer();
-    hideTooltip();
+    clearClickFlashTimer();
     detachWindowDragListeners();
+    detachWindowKeyListeners();
+    activeCmdPress = null;
     pointerState = null;
+    lastPointer = null;
+    metaHeld = false;
+    lastHandledMouseUpEvent = null;
+    clearHoverVisuals();
   }
 
   function dispose() {
     if (disposed) return;
     disposed = true;
     onDetach();
-    elementMouseDownCleanup?.();
-    elementMouseDownCleanup = null;
+    elementListenersCleanup?.();
+    elementListenersCleanup = null;
     restoreOscProvider?.();
     restoreOscProvider = null;
     for (const disposable of disposables.splice(0)) {
       disposable.dispose();
     }
+    highlightLayer?.remove();
+    highlightLayer = null;
     tooltip?.remove();
     tooltip = null;
+    tooltipUrlEl = null;
+    tooltipHintEl = null;
     term = null;
   }
 
-  return { linkHandler, attach, onDetach, dispose };
+  return { linkHandler, attach, onAttach, onDetach, dispose };
 }

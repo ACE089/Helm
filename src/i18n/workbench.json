@@ -355,5 +355,6 @@
   "正在保存记忆": ["Saving memory","メモリを保存中","메모리 저장 중"],
   "正在更新记忆": ["Updating memory","メモリを更新中","메모리 업데이트 중"],
   "正在删除记忆": ["Deleting memory","メモリを削除中","메모리 삭제 중"],
-  "正在检索历史对话": ["Searching conversation history","会話履歴を検索中","대화 기록 검색 중"]
+  "正在检索历史对话": ["Searching conversation history","会話履歴を検索中","대화 기록 검색 중"],
+  "⌘ 点击打开": ["⌘ Click to open","⌘ クリックで開く","⌘ 클릭하여 열기"]
 }

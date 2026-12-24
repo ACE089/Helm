@@ -404,7 +404,7 @@ export function InlineGitDiffPreview({
         cwd={cwd} tabId={tabId} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath}
         snapshot={readOnlySnapshot} staged={activeFile.staged}>
       <DiffBlameProvider cwd={cwd} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath} diff={diffData}
-        source={resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}>
+        source={readOnlySnapshot ? null : resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}>
       <div className="max-h-[360px] overflow-auto">
         {hunksRender.map(({ hunk, attributions, highlighted, wordDiffs }, idx) => {
           const prevHunk = idx > 0 ? hunksRender[idx - 1].hunk : null;
@@ -680,12 +680,14 @@ export function GitDiffViewer({
   );
   const fileReadStatus = useMemo(
     () =>
-      getFileReadStatus(readEntry, {
-        worktreeHash: activeFile.worktreeHash,
-        diffFingerprint,
-        hunkFingerprints,
-      }),
-    [readEntry, activeFile.worktreeHash, diffFingerprint, hunkFingerprints],
+      readOnlySnapshot
+        ? "unread"
+        : getFileReadStatus(readEntry, {
+            worktreeHash: activeFile.worktreeHash,
+            diffFingerprint,
+            hunkFingerprints,
+          }),
+    [readOnlySnapshot, readEntry, activeFile.worktreeHash, diffFingerprint, hunkFingerprints],
   );
 
   const fileProvenance = useMemo(
@@ -1164,7 +1166,7 @@ export function GitDiffViewer({
         cwd={cwd} tabId={tabId} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath}
         snapshot={readOnlySnapshot} staged={activeFile.staged}>
       <DiffBlameProvider cwd={cwd} repoRelPath={repo.relPath} filePath={activeFile.path} oldPath={diffData?.oldPath ?? activeFile.oldPath} diff={diffData}
-        source={resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}
+        source={readOnlySnapshot ? null : resolveDiffContextSource(diffData, { readOnlySnapshot, isUntracked, fileOldPath: activeFile.oldPath, fallbackSource: fallbackContextSource })}
         wrap={diffWrap} onToggleWrap={() => setReviewDiffWrap(!diffWrap)}>
       <div
         ref={bodyScrollRef}
@@ -1242,6 +1244,7 @@ export function GitDiffViewer({
                 const prevHunk = hunkIdx > 0 ? hunkRenderData[hunkIdx - 1].hunk : null;
                 const gap = computeDiffContextGap(hunk, prevHunk, hunkIdx);
                 const hunkRead =
+                  !readOnlySnapshot &&
                   fileReadStatus !== "read" &&
                   isHunkRead(readEntry, fp, {
                     worktreeHash: activeFile.worktreeHash,

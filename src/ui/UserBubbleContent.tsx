@@ -16,7 +16,7 @@ export function UserBubbleContent({
           const next = resolved[idx + 1];
           const needsTrailingSpace =
             Boolean(next) &&
-            ((next.type === "text" && !/^[\s\u00A0]/.test(next.text)) ||
+            (((next.type === "text" || next.type === "paste") && !/^[\s\u00A0]/.test(next.text)) ||
               next.type === "quote" ||
               next.type === "mention");
           return (

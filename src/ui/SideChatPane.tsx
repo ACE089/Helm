@@ -204,6 +204,11 @@ export function SideChatView({
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const lastMeasuredRef = useRef<{ tabId: string; threadId: string; draft: string }>({
+    tabId: "",
+    threadId: "",
+    draft: "",
+  });
   const quotesWrapRef = useRef<HTMLDivElement>(null);
   const quoteHoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const quoteCopyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -323,8 +328,20 @@ export function SideChatView({
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
+    const prev = lastMeasuredRef.current;
+    const sameThread = prev.tabId === tab.id && prev.threadId === activeThreadId;
+    lastMeasuredRef.current = { tabId: tab.id, threadId: activeThreadId, draft };
     if (!draft) {
       el.style.height = "";
+      return;
+    }
+    const currentHeight = Number.parseFloat(el.style.height) || 0;
+    if (
+      sameThread &&
+      currentHeight >= 240 &&
+      draft.length >= prev.draft.length &&
+      draft.startsWith(prev.draft)
+    ) {
       return;
     }
     el.style.height = "auto";

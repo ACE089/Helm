@@ -30,6 +30,7 @@ mod antigravity_skill;
 mod harness_update;
 pub mod media;
 mod plugins;
+pub mod preview;
 mod project_files;
 mod quota;
 mod task_output;
@@ -151,6 +152,38 @@ pub fn run() {
                 responder.respond(response);
             });
         })
+        .register_asynchronous_uri_scheme_protocol(preview::PREVIEW_SCHEME, |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let method = request.method().as_str().to_string();
+            let uri_path = request.uri().path().to_string();
+            let range = request
+                .headers()
+                .get(tauri::http::header::RANGE)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            tauri::async_runtime::spawn_blocking(move || {
+                let response = match preview::split_request_path(&uri_path) {
+                    Some((token, rel_path)) => {
+                        let entry = {
+                            let state = app.state::<AppState>();
+                            let guard = state.preview.lock().unwrap();
+                            guard.lookup(token)
+                        };
+                        match entry {
+                            Some(entry) => preview::build_preview_response(
+                                &entry,
+                                &method,
+                                rel_path,
+                                range.as_deref(),
+                            ),
+                            None => preview::not_found_response(),
+                        }
+                    }
+                    None => preview::not_found_response(),
+                };
+                responder.respond(response);
+            });
+        })
         .on_page_load(|view, payload| {
             if view.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
                 view.state::<terminal::Terminals>().stop_all();
@@ -199,6 +232,7 @@ pub fn run() {
                 updating_harnesses: Mutex::new(HashSet::new()),
                 auth_tracker,
                 media: Mutex::new(media::MediaRegistry::default()),
+                preview: Mutex::new(preview::PreviewRegistry::default()),
             };
             app.manage(state);
             task_notifications::install(app.handle().clone());

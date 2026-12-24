@@ -49,6 +49,7 @@ impl Sandbox {
             updating_harnesses: Mutex::new(HashSet::new()),
             auth_tracker: Arc::new(crate::auth_watch::AuthTracker::default()),
             media: Mutex::new(crate::media::MediaRegistry::default()),
+            preview: Mutex::new(crate::preview::PreviewRegistry::default()),
         }
     }
 

@@ -2,10 +2,14 @@ import { describe, expect, it } from "vitest";
 import type { GitCommitItem } from "../bridge/types";
 import {
   canRevertCommit,
+  EMPTY_TREE_SHA1,
+  EMPTY_TREE_SHA256,
   filterCommits,
   filterDistinctRefs,
   requiresConfirmation,
+  resolveCommitDiffBase,
   resolveResetPlan,
+  resolveSmartCommitActions,
 } from "./commit-history";
 
 function makeCommit(overrides: Partial<GitCommitItem> & Pick<GitCommitItem, "hash" | "shortHash" | "subject">): GitCommitItem {
@@ -186,5 +190,125 @@ describe("filterDistinctRefs", () => {
       { name: "v0.1.0", kind: "tag" },
     ]);
     expect(filterDistinctRefs(refs, "feat/order", true)).toEqual(refs);
+  });
+});
+
+describe("resolveCommitDiffBase", () => {
+  it("uses the first parent for normal and merge commits", () => {
+    expect(
+      resolveCommitDiffBase({
+        hash: "3333333333333333333333333333333333333333",
+        parents: ["2222222222222222222222222222222222222222"],
+      }),
+    ).toBe("2222222222222222222222222222222222222222");
+
+    expect(
+      resolveCommitDiffBase({
+        hash: "4444444444444444444444444444444444444444",
+        parents: [
+          "1111111111111111111111111111111111111111",
+          "2222222222222222222222222222222222222222",
+        ],
+      }),
+    ).toBe("1111111111111111111111111111111111111111");
+  });
+
+  it("uses the canonical empty tree OID matching hash length for root commits", () => {
+    expect(
+      resolveCommitDiffBase({
+        hash: "1111111111111111111111111111111111111111",
+        parents: [],
+      }),
+    ).toBe(EMPTY_TREE_SHA1);
+
+    expect(
+      resolveCommitDiffBase({
+        hash: "a".repeat(64),
+        parents: [],
+      }),
+    ).toBe(EMPTY_TREE_SHA256);
+  });
+});
+
+describe("resolveSmartCommitActions", () => {
+  it("recommends keep-edits reset for unpushed commits and hides hard reset behind confirmation", () => {
+    const plan = resolveResetPlan(sampleHistory, sampleHistory[0].hash);
+    const result = resolveSmartCommitActions(sampleHistory[0], plan, {
+      head: sampleHistory[0].hash,
+      target: sampleHistory[1].hash,
+      count: 1,
+      pushedCount: 0,
+    });
+    expect(result.includesPushed).toBe(false);
+    expect(result.revertBlockedReason).toBeNull();
+    expect(result.actions).toEqual([
+      { kind: "reset-mixed", recommended: true, requiresConfirm: false, danger: false, forcePush: false },
+      { kind: "reset-hard", recommended: false, requiresConfirm: true, danger: true, forcePush: false },
+      { kind: "revert", recommended: false, requiresConfirm: false, danger: false, forcePush: false },
+    ]);
+  });
+
+  it("recommends non-rewriting revert when the commit is already pushed", () => {
+    const plan = resolveResetPlan(sampleHistory, sampleHistory[1].hash);
+    const result = resolveSmartCommitActions(sampleHistory[1], plan, {
+      head: sampleHistory[0].hash,
+      target: sampleHistory[1].hash,
+      count: 1,
+      pushedCount: 0,
+    });
+    expect(result.includesPushed).toBe(true);
+    expect(result.actions[0]).toEqual({
+      kind: "revert",
+      recommended: true,
+      requiresConfirm: false,
+      danger: false,
+      forcePush: false,
+    });
+    expect(result.actions.map((a) => a.kind)).toEqual(["revert", "reset-mixed", "reset-hard"]);
+  });
+
+  it("marks resets as forcePush + confirmation when pushed commits would be removed", () => {
+    const plan = resolveResetPlan(sampleHistory, sampleHistory[2].hash);
+    const result = resolveSmartCommitActions(sampleHistory[2], plan, {
+      head: sampleHistory[0].hash,
+      target: sampleHistory[2].hash,
+      count: 2,
+      pushedCount: 1,
+    });
+    expect(result.includesPushed).toBe(true);
+    expect(result.revertBlockedReason).toBe("root");
+    expect(result.actions).toEqual([
+      { kind: "reset-mixed", recommended: false, requiresConfirm: true, danger: false, forcePush: true },
+      { kind: "reset-hard", recommended: false, requiresConfirm: true, danger: true, forcePush: true },
+    ]);
+  });
+
+  it("reports merge revert block while still offering confirmed reset options", () => {
+    const mergeCommit = makeCommit({
+      hash: "4444444444444444444444444444444444444444",
+      shortHash: "4444444",
+      subject: "Merge branch 'fix/a'",
+      parents: [sampleHistory[1].hash, sampleHistory[2].hash],
+      pushed: true,
+    });
+    const history = [sampleHistory[0], mergeCommit, sampleHistory[1]];
+    const plan = resolveResetPlan(history, mergeCommit.hash);
+    const result = resolveSmartCommitActions(mergeCommit, plan, {
+      head: sampleHistory[0].hash,
+      target: mergeCommit.hash,
+      count: 1,
+      pushedCount: 0,
+    });
+    expect(result.revertBlockedReason).toBe("merge");
+    expect(result.actions.some((a) => a.kind === "revert")).toBe(false);
+    expect(result.actions.map((a) => a.kind)).toEqual(["reset-mixed", "reset-hard"]);
+  });
+
+  it("returns no actions when HEAD is the root commit", () => {
+    const rootOnly = [sampleHistory[2]];
+    const plan = resolveResetPlan(rootOnly, rootOnly[0].hash);
+    const result = resolveSmartCommitActions(rootOnly[0], plan, undefined);
+    expect(result.actions).toEqual([]);
+    expect(result.revertBlockedReason).toBe("root");
   });
 });

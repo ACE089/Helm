@@ -287,13 +287,12 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
         items: settleItems(loaded.items, "interrupted"),
       };
     }
-    case "local_subagents_sync":
-      return {
-        ...state,
-        subagents: mergeDiscoveredSubagents(state.subagents, event.summaries, {
-          preferDiscoveredStatus: state.harness === "antigravity",
-        }),
-      };
+    case "local_subagents_sync": {
+      const subagents = mergeDiscoveredSubagents(state.subagents, event.summaries, {
+        preferDiscoveredStatus: state.harness === "antigravity",
+      });
+      return subagents === state.subagents ? state : { ...state, subagents };
+    }
     case "local_mode":
       return { ...state, cliMode: event.mode === "bypass" ? "default" : event.mode };
     case "local_auth":

@@ -34,6 +34,8 @@ export interface GitModalProps {
   headerExtra?: ReactNode;
   busy?: boolean;
   onClose: () => void;
+  /** Optional Escape interceptor; return true to consume Escape without closing the modal. */
+  onEscape?: () => boolean;
   /** Safe-Enter default action; only fires when focus is on the panel itself. */
   onConfirm?: () => void;
   footer?: ReactNode;
@@ -50,6 +52,7 @@ export function GitModal({
   headerExtra,
   busy,
   onClose,
+  onEscape,
   onConfirm,
   footer,
   children,
@@ -72,8 +75,10 @@ export function GitModal({
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (isImeComposing(event)) return;
-      // A floating .git-menu owns Escape while it is open.
-      if (document.querySelector(".git-menu")) return;
+      // A floating .git-menu, context menu, or child modal overlay owns Escape while open.
+      if (document.querySelector(".git-menu, [data-app-context-menu], [data-modal-overlay='true']")) {
+        return;
+      }
       // Allow an opt-in search input to consume the first Escape to clear its query.
       if (
         event.target instanceof HTMLInputElement &&
@@ -83,14 +88,15 @@ export function GitModal({
         return;
       }
       event.stopPropagation();
+      if (onEscape?.()) return;
       if (!busy) onClose();
     };
     const onFocusIn = (event: FocusEvent) => {
       const panel = panelRef.current;
       const target = event.target;
       if (!(target instanceof HTMLElement)) return;
-      // Focus inside a child anchored menu (portaled outside the panel) is fine.
-      if (target.closest(".git-menu, [data-app-context-menu]")) return;
+      // Focus inside a child anchored menu or overlay (portaled outside the panel) is fine.
+      if (target.closest(".git-menu, [data-app-context-menu], [data-modal-overlay='true']")) return;
       if (panel && !panel.contains(target)) {
         const first = panel.querySelector<HTMLElement>(
           'input:not(:disabled), textarea:not(:disabled), button:not(:disabled), [tabindex]:not([tabindex="-1"])',
@@ -104,7 +110,7 @@ export function GitModal({
       document.removeEventListener("keydown", onKey, true);
       document.removeEventListener("focusin", onFocusIn);
     };
-  }, [busy, onClose]);
+  }, [busy, onClose, onEscape]);
 
   return createPortal(
     <div

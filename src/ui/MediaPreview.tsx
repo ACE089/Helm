@@ -291,12 +291,57 @@ export function createDragClickGuard(): DragClickGuard {
   };
 }
 
+async function rasterizeImageUrlToPngBase64(src: string): Promise<string | null> {
+  if (typeof Image === "undefined" || typeof document === "undefined") return null;
+  return await new Promise<string | null>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const w = Math.max(1, Math.min(4096, img.naturalWidth || 512));
+        const h = Math.max(1, Math.min(4096, img.naturalHeight || 512));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, w, h);
+        const dataUrl = canvas.toDataURL("image/png");
+        const comma = dataUrl.indexOf(",");
+        resolve(comma >= 0 ? dataUrl.slice(comma + 1) : null);
+      } catch {
+        resolve(null);
+      }
+    };
+    img.onerror = () => resolve(null);
+    img.src = src;
+  });
+}
+
 export async function copyImageItemToClipboard(
   item: MediaPreviewItem,
   resolvedUrl: string | null,
   cwd?: string,
 ): Promise<boolean> {
-  if (bridge?.copyImageToClipboard && (item.path || item.data)) {
+  const isSvg = item.mediaType?.toLowerCase() === "image/svg+xml";
+  if (isSvg) {
+    const src = resolvedUrl ?? imageDataUrl(item);
+    if (src && bridge?.copyImageToClipboard) {
+      const pngBase64 = await rasterizeImageUrlToPngBase64(src);
+      if (pngBase64) {
+        try {
+          await bridge.copyImageToClipboard({ data: pngBase64, mediaType: "image/png" });
+          return true;
+        } catch {
+          // Fall through to Web Clipboard API below.
+        }
+      }
+    }
+  }
+
+  if (!isSvg && bridge?.copyImageToClipboard && (item.path || item.data)) {
     const absPath = resolveAbsoluteMediaPath(item.path, cwd);
     if (absPath) {
       try {
@@ -372,7 +417,10 @@ export function useResolvedMediaSrc(
     };
   }, [immediate, path]);
 
-  return { url: resolved, loading };
+  return {
+    url: immediate ?? resolved,
+    loading: immediate ? false : loading,
+  };
 }
 
 export function useResolvedVideoSrc(src?: string, path?: string): {

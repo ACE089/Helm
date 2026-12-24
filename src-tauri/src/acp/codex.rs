@@ -387,6 +387,7 @@ pub(crate) async fn list_subagents(
                 created_at_ms: sec_to_ms(&t["createdAt"]),
                 updated_at_ms: sec_to_ms(&t["updatedAt"]),
                 prompt,
+                latest_activity: None,
                 inspectable: true,
             });
         }
@@ -553,6 +554,8 @@ pub(crate) async fn load_subagent_session(
         status: Some(status),
         duration_ms,
         active_started_at_ms,
+        revision: None,
+        unchanged: None,
         updates,
         claude_lines: Vec::new(),
     })

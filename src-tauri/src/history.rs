@@ -1183,6 +1183,7 @@ fn summarize_claude_subagent_file(
         created_at_ms: created_at_ms.or(modified_ms),
         updated_at_ms: updated_at_ms.or(modified_ms),
         prompt: link.and_then(|l| l.prompt.clone()).or(first_prompt),
+        latest_activity: None,
         inspectable: true,
     })
 }
@@ -1331,6 +1332,8 @@ pub fn load_claude_subagent(
         status,
         duration_ms,
         active_started_at_ms,
+        revision: None,
+        unchanged: None,
         updates: Vec::new(),
         claude_lines: lines,
     })

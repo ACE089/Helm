@@ -15,7 +15,7 @@ pub const MEDIA_SCHEME: &str = "helm-media";
 const EXTERNAL_FILE_PREFIX: &str = "external:";
 const MAX_OPEN_RANGE_CHUNK_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_FULL_BODY_BYTES: u64 = 16 * 1024 * 1024;
-const MAX_FULL_IMAGE_BODY_BYTES: u64 = 128 * 1024 * 1024;
+pub const MAX_FULL_IMAGE_BODY_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +72,35 @@ pub fn image_media_type(ext: Option<&str>) -> Option<&'static str> {
         Some("ico") => Some("image/x-icon"),
         Some("avif") => Some("image/avif"),
         Some("heic") => Some("image/heic"),
+        _ => None,
+    }
+}
+
+pub fn audio_media_type(ext: Option<&str>) -> Option<&'static str> {
+    match ext {
+        Some("mp3") => Some("audio/mpeg"),
+        Some("wav") => Some("audio/wav"),
+        Some("m4a") => Some("audio/mp4"),
+        Some("aac") => Some("audio/aac"),
+        Some("ogg") => Some("audio/ogg"),
+        Some("flac") => Some("audio/flac"),
+        Some("opus") => Some("audio/opus"),
+        Some("weba") => Some("audio/webm"),
+        Some("aiff") | Some("aif") => Some("audio/aiff"),
+        _ => None,
+    }
+}
+
+pub fn pdf_media_type(ext: Option<&str>) -> Option<&'static str> {
+    match ext {
+        Some("pdf") => Some("application/pdf"),
+        _ => None,
+    }
+}
+
+pub fn svg_media_type(ext: Option<&str>) -> Option<&'static str> {
+    match ext {
+        Some("svg") => Some("image/svg+xml"),
         _ => None,
     }
 }
@@ -140,7 +169,11 @@ pub fn validate_media_path(path: &Path) -> Result<ValidatedMedia, String> {
         .map(str::to_lowercase);
     let (media_type, is_image) = if let Some(mime) = image_media_type(ext.as_deref()) {
         (mime, true)
-    } else if let Some(mime) = video_media_type(ext.as_deref()) {
+    } else if let Some(mime) = video_media_type(ext.as_deref())
+        .or_else(|| audio_media_type(ext.as_deref()))
+        .or_else(|| pdf_media_type(ext.as_deref()))
+        .or_else(|| svg_media_type(ext.as_deref()))
+    {
         (mime, false)
     } else {
         return Err("不支持的媒体格式".to_string());
@@ -448,6 +481,22 @@ pub fn not_found_response() -> Response<Vec<u8>> {
     empty_response(StatusCode::NOT_FOUND)
 }
 
+fn apply_media_security_headers(
+    mut builder: tauri::http::response::Builder,
+    media_type: &str,
+) -> tauri::http::response::Builder {
+    builder = builder.header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if media_type == "image/svg+xml" {
+        builder = builder.header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;",
+        );
+    } else if media_type == "application/pdf" {
+        builder = builder.header(header::CONTENT_DISPOSITION, "inline");
+    }
+    builder
+}
+
 pub fn build_media_response(
     entry: &MediaEntry,
     method: &str,
@@ -470,7 +519,10 @@ pub fn build_media_response(
         .and_then(|e| e.to_str())
         .map(str::to_lowercase);
     let resolved_media_type = image_media_type(ext.as_deref())
-        .or_else(|| video_media_type(ext.as_deref()));
+        .or_else(|| video_media_type(ext.as_deref()))
+        .or_else(|| audio_media_type(ext.as_deref()))
+        .or_else(|| pdf_media_type(ext.as_deref()))
+        .or_else(|| svg_media_type(ext.as_deref()));
     if resolved_media_type != Some(entry.media_type) {
         return empty_response(StatusCode::FORBIDDEN);
     }
@@ -483,8 +535,9 @@ pub fn build_media_response(
         Ok(meta) if meta.is_file() => meta.len(),
         _ => return not_found_response(),
     };
-    let is_image = entry.media_type.starts_with("image/");
-    let cache_control = if is_image {
+    let is_full_document =
+        entry.media_type.starts_with("image/") || entry.media_type == "application/pdf";
+    let cache_control = if is_full_document {
         "no-store"
     } else {
         "private, max-age=300"
@@ -502,15 +555,18 @@ pub fn build_media_response(
     }
 
     if file_size == 0 {
-        return Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, entry.media_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_LENGTH, "0")
-            .header(header::CACHE_CONTROL, cache_control)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(Vec::new())
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+        return apply_media_security_headers(
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, entry.media_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_LENGTH, "0")
+                .header(header::CACHE_CONTROL, cache_control)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            entry.media_type,
+        )
+        .body(Vec::new())
+        .unwrap_or_else(|_| Response::new(Vec::new()));
     }
 
     let range = match range_header {
@@ -527,7 +583,7 @@ pub fn build_media_response(
             }
         },
         None => {
-            if is_image {
+            if is_full_document {
                 if !is_head && file_size > MAX_FULL_IMAGE_BODY_BYTES {
                     return empty_response(StatusCode::PAYLOAD_TOO_LARGE);
                 }
@@ -555,37 +611,52 @@ pub fn build_media_response(
             }
             buf
         };
-        return Response::builder()
-            .status(StatusCode::PARTIAL_CONTENT)
-            .header(header::CONTENT_TYPE, entry.media_type)
-            .header(header::ACCEPT_RANGES, "bytes")
-            .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
-            .header(header::CONTENT_LENGTH, len.to_string())
-            .header(header::CACHE_CONTROL, cache_control)
-            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-            .body(body)
-            .unwrap_or_else(|_| Response::new(Vec::new()));
+        return apply_media_security_headers(
+            Response::builder()
+                .status(StatusCode::PARTIAL_CONTENT)
+                .header(header::CONTENT_TYPE, entry.media_type)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{file_size}"))
+                .header(header::CONTENT_LENGTH, len.to_string())
+                .header(header::CACHE_CONTROL, cache_control)
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+            entry.media_type,
+        )
+        .body(body)
+        .unwrap_or_else(|_| Response::new(Vec::new()));
     }
 
-    let body = if is_head {
-        Vec::new()
+    let max_body = if is_full_document {
+        MAX_FULL_IMAGE_BODY_BYTES
     } else {
-        let mut buf = Vec::with_capacity(file_size as usize);
-        if file.read_to_end(&mut buf).is_err() {
+        MAX_FULL_BODY_BYTES
+    };
+    let (body, content_length) = if is_head {
+        (Vec::new(), file_size)
+    } else {
+        let mut buf = Vec::with_capacity((file_size.min(max_body)) as usize);
+        if file.take(max_body + 1).read_to_end(&mut buf).is_err() {
             return empty_response(StatusCode::INTERNAL_SERVER_ERROR);
         }
-        buf
+        if buf.len() as u64 > max_body {
+            return empty_response(StatusCode::PAYLOAD_TOO_LARGE);
+        }
+        let len = buf.len() as u64;
+        (buf, len)
     };
 
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, entry.media_type)
-        .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, file_size.to_string())
-        .header(header::CACHE_CONTROL, cache_control)
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(body)
-        .unwrap_or_else(|_| Response::new(Vec::new()))
+    apply_media_security_headers(
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, entry.media_type)
+            .header(header::ACCEPT_RANGES, "bytes")
+            .header(header::CONTENT_LENGTH, content_length.to_string())
+            .header(header::CACHE_CONTROL, cache_control)
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        entry.media_type,
+    )
+    .body(body)
+    .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
 #[cfg(test)]
@@ -880,5 +951,61 @@ mod tests {
         assert_eq!(method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
         let _ = fs::remove_dir_all(video.parent().unwrap());
+    }
+
+    #[test]
+    fn supports_audio_pdf_and_svg_media_with_security_headers() {
+        let dir = std::env::temp_dir().join(format!(
+            "helm-media-ext-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mp3 = dir.join("clip.mp3");
+        let pdf = dir.join("doc.pdf");
+        let svg = dir.join("logo.svg");
+        fs::write(&mp3, b"ID3audio").unwrap();
+        fs::write(&pdf, b"%PDF-1.7\n").unwrap();
+        fs::write(&svg, b"<svg xmlns='http://www.w3.org/2000/svg'/>").unwrap();
+
+        let mut registry = MediaRegistry::default();
+        let reg_mp3 = registry.register(&mp3).unwrap();
+        assert_eq!(reg_mp3.media_type, "audio/mpeg");
+        let reg_pdf = registry.register(&pdf).unwrap();
+        assert_eq!(reg_pdf.media_type, "application/pdf");
+        let reg_svg = registry.register(&svg).unwrap();
+        assert_eq!(reg_svg.media_type, "image/svg+xml");
+
+        let pdf_entry = registry
+            .lookup(reg_pdf.url.trim_start_matches("helm-media://localhost/"))
+            .unwrap();
+        let pdf_resp = build_media_response(&pdf_entry, "GET", None);
+        assert_eq!(pdf_resp.status(), StatusCode::OK);
+        assert_eq!(
+            pdf_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "inline"
+        );
+        assert_eq!(
+            pdf_resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+            "nosniff"
+        );
+
+        let svg_entry = registry
+            .lookup(reg_svg.url.trim_start_matches("helm-media://localhost/"))
+            .unwrap();
+        let svg_resp = build_media_response(&svg_entry, "GET", None);
+        assert_eq!(svg_resp.status(), StatusCode::OK);
+        assert_eq!(
+            svg_resp.headers().get(header::CONTENT_SECURITY_POLICY).unwrap(),
+            "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;"
+        );
+
+        // SVG still rejected by raster clipboard helper
+        assert!(prepare_clipboard_image_source(Some(&svg), None, None).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

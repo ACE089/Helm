@@ -420,6 +420,17 @@
     box-shadow: var(--seg-thumb-shadow);
   }
 
+  .preview-checkerboard {
+    background-color: var(--surface);
+    background-image:
+      linear-gradient(45deg, var(--hover) 25%, transparent 25%),
+      linear-gradient(-45deg, var(--hover) 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, var(--hover) 75%),
+      linear-gradient(-45deg, transparent 75%, var(--hover) 75%);
+    background-size: 16px 16px;
+    background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  }
+
   .git-file-modified {
     color: var(--git-modified);
   }
@@ -736,6 +747,42 @@
     cursor: default;
   }
 
+  [contenteditable="true"] .paste-chip {
+    cursor: pointer;
+  }
+
+  .paste-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: min(260px, 85%);
+    overflow: hidden;
+    padding: 0 7px;
+    margin: 0 2px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--ink) 7%, var(--surface));
+    box-shadow: inset 0 0 0 1px var(--line-default);
+    color: var(--ink);
+    font-size: 0.88em;
+    line-height: 1.45;
+    vertical-align: baseline;
+    user-select: all;
+    white-space: nowrap;
+    transition: background-color 120ms ease, box-shadow 120ms ease, opacity 120ms ease;
+  }
+
+  .paste-chip:hover {
+    background: color-mix(in srgb, var(--ink) 11%, var(--surface));
+    box-shadow: inset 0 0 0 1px var(--line-strong);
+  }
+
+  .paste-chip-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .quote-chip {
     display: inline-flex;
     align-items: center;
@@ -778,7 +825,8 @@
   }
 
   .mention-chip[data-dragging="true"],
-  .quote-chip[data-dragging="true"] {
+  .quote-chip[data-dragging="true"],
+  .paste-chip[data-dragging="true"] {
     opacity: 0.35;
   }
 
@@ -1959,23 +2007,78 @@
   color: var(--canvas) !important;
 }
 
+.helm-terminal .xterm.helm-terminal-link-pointer,
+.helm-terminal .xterm.helm-terminal-link-pointer .xterm-screen,
+.helm-terminal .xterm.helm-terminal-link-pointer .xterm-viewport {
+  cursor: pointer !important;
+}
+
+.helm-terminal .helm-terminal-link-highlight-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 6;
+}
+
+.helm-terminal .helm-terminal-link-highlight {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--blue) 18%, transparent);
+  box-shadow: inset 0 -1.5px 0 var(--blue);
+  transition: background-color 90ms ease;
+}
+
+[data-theme="dark"] .helm-terminal .helm-terminal-link-highlight {
+  background: color-mix(in srgb, var(--blue) 26%, transparent);
+}
+
+.helm-terminal .helm-terminal-link-highlight.is-active {
+  background: color-mix(in srgb, var(--blue) 32%, transparent);
+  box-shadow: inset 0 -2px 0 var(--blue);
+}
+
+[data-theme="dark"] .helm-terminal .helm-terminal-link-highlight.is-active {
+  background: color-mix(in srgb, var(--blue) 40%, transparent);
+}
+
 .helm-terminal .xterm-hover {
   position: absolute;
   z-index: 20;
   pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   max-width: calc(100% - 16px);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   border-radius: 6px;
-  border: 1px solid var(--line);
-  background: var(--surface);
+  border: 1px solid var(--line-default);
+  background: var(--surface-elevated);
   color: var(--ink);
   box-shadow: var(--raised-shadow);
-  padding: 2px 6px;
+  padding: 3px 8px;
   font-family: var(--font-mono);
   font-size: 11px;
   line-height: 1.4;
+}
+
+.helm-terminal .helm-terminal-hover-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.helm-terminal .helm-terminal-hover-hint {
+  flex-shrink: 0;
+  border-radius: 4px;
+  background: var(--blue-soft);
+  color: var(--blue);
+  padding: 0 5px;
+  font-family: var(--font-sans);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .tab-track {

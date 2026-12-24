@@ -810,6 +810,7 @@ pub async fn diff_tree_file(
                     "diff-tree",
                     "-r",
                     "-M",
+                    "-C",
                     "--name-status",
                     "-z",
                     &base_oid,
@@ -829,12 +830,12 @@ pub async fn diff_tree_file(
                 )));
             }
             let entries = parse_tree_name_status(&status_res.stdout);
-            if entries.iter().any(|e| {
-                e.status == "renamed"
+            if let Some(matched) = entries.iter().find(|e| {
+                matches!(e.status, "renamed" | "copied")
                     && e.path == clean_file_path
                     && e.old_path.as_deref() == Some(old.as_str())
             }) {
-                ("renamed", vec![old.clone(), clean_file_path.clone()])
+                (matched.status, vec![old.clone(), clean_file_path.clone()])
             } else {
                 let single_status = entries
                     .iter()
@@ -884,6 +885,7 @@ pub async fn diff_tree_file(
         "diff-tree",
         "-p",
         "-M",
+        "-C",
         "--full-index",
         "--no-ext-diff",
         "--no-textconv",

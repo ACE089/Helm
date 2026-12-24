@@ -3727,6 +3727,7 @@ mod tests {
             updating_harnesses: Mutex::new(HashSet::new()),
             auth_tracker: std::sync::Arc::new(crate::auth_watch::AuthTracker::default()),
             media: Mutex::new(crate::media::MediaRegistry::default()),
+            preview: Mutex::new(crate::preview::PreviewRegistry::default()),
         };
 
         let check = check_claude(&state).await;
@@ -3814,6 +3815,7 @@ mod tests {
             updating_harnesses: Mutex::new(HashSet::new()),
             auth_tracker: std::sync::Arc::new(crate::auth_watch::AuthTracker::default()),
             media: Mutex::new(crate::media::MediaRegistry::default()),
+            preview: Mutex::new(crate::preview::PreviewRegistry::default()),
         };
 
         let target_id = |target: &TargetHarness| match target {

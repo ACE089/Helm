@@ -3,8 +3,12 @@ import {
   appendQueuedPrompt,
   appendQuoteSegment,
   attachmentDisplayLabel,
+  countTextLines,
   editQueuedPrompt,
+  expandPasteSegment,
   formatQuoteMarkdown,
+  hasBtwPrefixInSegments,
+  hasDraftSegmentsContent,
   inlineQuotePreview,
   matchComposerTrigger,
   matchesAttachmentQuery,
@@ -12,14 +16,18 @@ import {
   normalizeAttachments,
   normalizeQuotedText,
   parseMarkdownQuotesToSegments,
+  pasteChipLabel,
   reconcileEditingQueueIndex,
   removeMentionSegments,
+  removePasteSegment,
   removeQueuedPromptAt,
   removeQuoteSegment,
   resolveComposerPermissionMode,
   resolveComposerSubmitMode,
+  segmentsStructurallyEqual,
   segmentsToPlainText,
   serializeDraftForSend,
+  shouldCollapsePastedText,
   splitQuotePreview,
   stripBtwPrefixFromSegments,
   takeQueuedPromptAt,
@@ -648,5 +656,81 @@ describe("composer-model", () => {
         { type: "text", text: " " },
       ]),
     ).toEqual([{ type: "quote", id: "q1", text: "line 1" }]);
+  });
+
+  it("collapses long pasted text, formats labels, serializes verbatim, expands, and removes cleanly", () => {
+    const shortText = "line1\nline2\nline3";
+    const tenLines = Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join("\n");
+    const longSingleLine = "x".repeat(1000);
+
+    expect(shouldCollapsePastedText("")).toBe(false);
+    expect(shouldCollapsePastedText(shortText)).toBe(false);
+    expect(shouldCollapsePastedText(tenLines)).toBe(true);
+    expect(shouldCollapsePastedText(longSingleLine)).toBe(true);
+
+    expect(countTextLines(tenLines)).toBe(10);
+    expect(pasteChipLabel(tenLines)).toBe("已粘贴 · 10 行");
+    expect(pasteChipLabel(longSingleLine)).toBe("已粘贴 · 1000 字");
+
+    const mixed: DraftSegment[] = [
+      { type: "text", text: "请帮我分析：" },
+      { type: "paste", id: "p1", text: tenLines },
+      { type: "text", text: " 为什么报错" },
+    ];
+    expect(hasDraftSegmentsContent(mixed)).toBe(true);
+    expect(segmentsToPlainText(mixed)).toBe(`请帮我分析：${tenLines} 为什么报错`);
+    expect(serializeDraftForSend(mixed, [], "/path/to/workspace").text).toBe(
+      `请帮我分析：${tenLines} 为什么报错`,
+    );
+
+    const expanded = expandPasteSegment(mixed, "p1");
+    expect(expanded).not.toBeNull();
+    expect(expanded?.segments).toEqual([
+      { type: "text", text: `请帮我分析：${tenLines} 为什么报错` },
+    ]);
+    expect(expanded?.expandedSegmentIndex).toBe(0);
+    expect(expanded?.expandedStartOffset).toBe("请帮我分析：".length);
+    expect(expanded?.expandedEndOffset).toBe("请帮我分析：".length + tenLines.length);
+
+    // Removing the only paste chip plus trailing space (ASCII or WebKit NBSP) collapses to empty.
+    expect(
+      removePasteSegment(
+        [
+          { type: "paste", id: "p1", text: tenLines },
+          { type: "text", text: "\u00A0" },
+        ],
+        "p1",
+      ),
+    ).toEqual([]);
+    expect(
+      expandPasteSegment(
+        [
+          { type: "paste", id: "p1", text: tenLines },
+          { type: "text", text: "\u00A0" },
+        ],
+        "p1",
+      )?.segments,
+    ).toEqual([{ type: "text", text: tenLines }]);
+    expect(shouldCollapsePastedText("\n\n\n\n\n\n\n\n\n\n\n\n")).toBe(false);
+    expect(shouldCollapsePastedText(" ".repeat(1200))).toBe(false);
+
+    // Fast helpers match full semantics without scanning huge text unnecessarily.
+    expect(hasBtwPrefixInSegments([{ type: "text", text: "  /btw " + longSingleLine }])).toBe(true);
+    expect(hasBtwPrefixInSegments([{ type: "text", text: "/btw" }, { type: "paste", id: "p1", text: tenLines }])).toBe(true);
+    expect(hasBtwPrefixInSegments([{ type: "text", text: "/btwx " + longSingleLine }])).toBe(false);
+    expect(hasBtwPrefixInSegments([{ type: "paste", id: "p1", text: "/btw hi" }])).toBe(false);
+
+    expect(
+      segmentsStructurallyEqual(
+        [{ type: "paste", id: "p1", text: tenLines }],
+        [{ type: "paste", id: "p1", text: tenLines }],
+      ),
+    ).toBe(true);
+    expect(
+      segmentsStructurallyEqual(
+        [{ type: "paste", id: "p1", text: tenLines }],
+        [{ type: "paste", id: "p2", text: tenLines }],
+      ),
+    ).toBe(false);
   });
 });

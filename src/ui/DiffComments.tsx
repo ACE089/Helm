@@ -81,9 +81,9 @@ function CommentForm({ source, selection: { line, anchor }, drafts, close }: {
     drafts.delete(key);
     close();
   };
-  return <div ref={root} role="dialog" aria-label={msg("行批注")}
+  return <div ref={root} role="dialog" aria-label={msg("行批注")} data-modal-overlay="true"
     style={{ ...position, width: "min(420px, calc(100vw - 16px))", maxHeight: "calc(100vh - 16px)" }}
-    className="fixed z-[80] overflow-y-auto rounded-lg border border-line bg-surface p-3 font-sans text-ui-sm leading-normal shadow-lg"
+    className="fixed z-[100] overflow-y-auto rounded-lg border border-line bg-surface p-3 font-sans text-ui-sm leading-normal shadow-lg"
     onKeyDown={event => {
       if (isImeComposing(event)) return;
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); anchor.focus(); }

@@ -34,6 +34,7 @@ import {
   buildVisibleTreeNodes,
   clampContextMenuPosition,
   createDirLoadingTracker,
+  defaultPreviewModeForReveal,
   finishDirLoad,
   formatFileSize,
   hasHiddenSegment,
@@ -941,6 +942,226 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     );
     expect(avifHtml).toContain('src="helm-media://localhost/avif-token"');
     expect(avifHtml).toContain("sample.avif");
+  });
+
+  it("renders sandboxed HTML, SVG, CSV, video, audio, and PDF previews and supports source switching", () => {
+    const htmlWithProtocol = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "docs/demo.html",
+        fileContent: {
+          path: "docs/demo.html",
+          name: "demo.html",
+          size: 4096,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: "<!doctype html><h1>Preview</h1>",
+          mediaType: null,
+          imageData: null,
+          previewUrl: "helm-preview://localhost/tok-1/docs/demo.html",
+          stamp: "f:10.0:4096:1",
+          language: "html",
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        previewMode: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(htmlWithProtocol).toContain('src="helm-preview://localhost/tok-1/docs/demo.html?v=f%3A10.0%3A4096%3A1"');
+    expect(htmlWithProtocol).toContain('sandbox="allow-scripts allow-forms allow-popups"');
+    expect(htmlWithProtocol).not.toContain("allow-same-origin");
+    expect(htmlWithProtocol).not.toContain("allow-modals");
+    expect(htmlWithProtocol).toContain("源码");
+    expect(htmlWithProtocol).toContain("预览");
+
+    const htmlSrcDoc = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "docs/demo.html",
+        fileContent: {
+          path: "docs/demo.html",
+          name: "demo.html",
+          size: 32,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: "<!doctype html><p>Inline</p>",
+          mediaType: null,
+          imageData: null,
+          language: "html",
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        previewMode: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(htmlSrcDoc).toContain("srcDoc=");
+    expect(htmlSrcDoc).toContain("Inline");
+
+    const svgHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "assets/icon.svg",
+        fileContent: {
+          path: "assets/icon.svg",
+          name: "icon.svg",
+          size: 120,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/></svg>',
+          mediaType: "image/svg+xml",
+          imageData: null,
+          language: "xml",
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        previewMode: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(svgHtml).toContain("data:image/svg+xml;charset=utf-8,");
+    expect(svgHtml).toContain("preview-checkerboard");
+    expect(svgHtml).toContain("源码");
+    expect(svgHtml).toContain("预览");
+
+    const csvHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "data/metrics.csv",
+        fileContent: {
+          path: "data/metrics.csv",
+          name: "metrics.csv",
+          size: 64,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: "Name,Score\nAlice,99\nBob,88\n",
+          mediaType: null,
+          imageData: null,
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        previewMode: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(csvHtml).toContain("<table");
+    expect(csvHtml).toContain("Alice");
+    expect(csvHtml).toContain("99");
+
+    const videoHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "clips/demo.mp4",
+        fileContent: {
+          path: "clips/demo.mp4",
+          name: "demo.mp4",
+          size: 1024 * 1024,
+          isBinary: true,
+          isImage: false,
+          truncated: false,
+          content: null,
+          mediaType: "video/mp4",
+          imageData: null,
+          mediaUrl: "helm-media://localhost/vid-1",
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(videoHtml).toContain("<video");
+    expect(videoHtml).toContain('src="helm-media://localhost/vid-1"');
+
+    const audioHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "clips/voice.mp3",
+        fileContent: {
+          path: "clips/voice.mp3",
+          name: "voice.mp3",
+          size: 512 * 1024,
+          isBinary: true,
+          isImage: false,
+          truncated: false,
+          content: null,
+          mediaType: "audio/mpeg",
+          imageData: null,
+          mediaUrl: "helm-media://localhost/aud-1",
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(audioHtml).toContain("<audio");
+    expect(audioHtml).toContain('src="helm-media://localhost/aud-1"');
+
+    const pdfHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: "docs/spec.pdf",
+        fileContent: {
+          path: "docs/spec.pdf",
+          name: "spec.pdf",
+          size: 204800,
+          isBinary: true,
+          isImage: false,
+          truncated: false,
+          content: null,
+          mediaType: "application/pdf",
+          imageData: null,
+          mediaUrl: "helm-media://localhost/pdf-1",
+          language: null,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: true,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+    expect(pdfHtml).toContain("<iframe");
+    expect(pdfHtml).toContain('src="helm-media://localhost/pdf-1"');
+    expect(pdfHtml).not.toContain("sandbox=");
+
+    expect(defaultPreviewModeForReveal()).toBe(true);
+    expect(defaultPreviewModeForReveal({ line: 42 })).toBe(false);
+    expect(defaultPreviewModeForReveal({ fromHistory: true, restoreSelectionText: "abc" })).toBe(false);
+    expect(defaultPreviewModeForReveal({ fromHistory: true })).toBe(true);
   });
 
 });

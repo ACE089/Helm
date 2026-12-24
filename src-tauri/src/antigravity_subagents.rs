@@ -1,17 +1,24 @@
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::protocol::{LoadedSubagentSession, SubagentSummary};
 
 const MAX_TRANSCRIPT_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_STATUS_TRANSCRIPT_BYTES: u64 = 64 * 1024;
+const MAX_STATUS_TRANSCRIPT_BYTES: u64 = 32 * 1024;
+const MAX_HEAD_TRANSCRIPT_BYTES: u64 = 256 * 1024;
+const MAX_HEAD_SCAN_LINES: usize = 8;
 const MAX_BOARD_BYTES: u64 = 1024 * 1024;
 const MAX_TEXT_BYTES: usize = 32 * 1024;
+const MAX_ARG_BYTES: usize = 16 * 1024;
+const MAX_ACTIVITY_BYTES: usize = 140;
 const MAX_UPDATES: usize = 800;
+const MAX_META_CACHE_ENTRIES: usize = 64;
+const MAX_LOAD_CACHE_ENTRIES: usize = 16;
 
 fn is_uuid(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -111,7 +118,13 @@ fn status_value(raw: &str) -> Option<&'static str> {
         Some("completed")
     } else if value.contains("waiting") || value.contains("parked") || value.contains("idle") {
         Some("waiting")
-    } else if value.contains("running") || value.contains("alive") {
+    } else if value.contains("running")
+        || value.contains("alive")
+        || value.contains("in_progress")
+        || value.contains("pending")
+        || value.contains("generating")
+        || value.contains("streaming")
+    {
         Some("running")
     } else {
         None
@@ -160,12 +173,143 @@ fn descriptor_text<'a>(metadata: &'a Value, key: &str) -> Option<&'a str> {
 
 fn descriptor_name(metadata: &Value) -> Option<String> {
     descriptor_text(metadata, "role")
-        .and_then(|role| {
-            let (_, tail) = role.rsplit_once('(')?;
-            tail.strip_suffix(')').map(str::trim)
+        .map(str::trim)
+        .filter(|role| !role.is_empty())
+        .map(|role| {
+            role.rsplit_once('(')
+                .and_then(|(prefix, tail)| {
+                    let prefix_lower = prefix.trim().to_ascii_lowercase();
+                    let is_swarm_wrapper =
+                        prefix_lower.contains("swarm") || prefix_lower == "worker";
+                    is_swarm_wrapper.then(|| tail.strip_suffix(')')).flatten()
+                })
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(role)
+                .to_owned()
         })
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileSig {
+    len: u64,
+    modified_nanos: u128,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn file_sig(path: &Path) -> Option<FileSig> {
+    let meta = fs::metadata(path).ok()?;
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    Some(FileSig {
+        len: meta.len(),
+        modified_nanos,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+fn sig_modified_ms(sig: FileSig) -> Option<u64> {
+    if sig.modified_nanos == 0 {
+        return None;
+    }
+    u64::try_from(sig.modified_nanos / 1_000_000).ok()
+}
+
+fn parse_rfc3339_ms(raw: &str) -> Option<u64> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':' || bytes[16] != b':'
+    {
+        return None;
+    }
+    let digit2 = |i: usize| -> Option<i64> {
+        let a = bytes.get(i)?.checked_sub(b'0')?;
+        let b = bytes.get(i + 1)?.checked_sub(b'0')?;
+        (a <= 9 && b <= 9).then_some(i64::from(a) * 10 + i64::from(b))
+    };
+    let year = digit2(0)? * 100 + digit2(2)?;
+    let month = digit2(5)?;
+    let day = digit2(8)?;
+    let hour = digit2(11)?;
+    let minute = digit2(14)?;
+    let second = digit2(17)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let mut pos = 19;
+    let mut millis: i64 = 0;
+    if bytes.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        let mut scale = 100;
+        while let Some(&ch) = bytes.get(pos) {
+            if !ch.is_ascii_digit() {
+                break;
+            }
+            if scale > 0 {
+                millis += i64::from(ch - b'0') * scale;
+                scale /= 10;
+            }
+            pos += 1;
+        }
+        if pos == frac_start {
+            return None;
+        }
+    }
+    let tz_offset_secs: i64 = match bytes.get(pos)? {
+        b'Z' | b'z' => {
+            if pos + 1 != bytes.len() {
+                return None;
+            }
+            0
+        }
+        sign @ (b'+' | b'-') => {
+            if pos + 6 != bytes.len() || bytes[pos + 3] != b':' {
+                return None;
+            }
+            let tz_h = digit2(pos + 1)?;
+            let tz_m = digit2(pos + 4)?;
+            if tz_h > 23 || tz_m > 59 {
+                return None;
+            }
+            let total = tz_h * 3600 + tz_m * 60;
+            if *sign == b'+' { total } else { -total }
+        }
+        _ => return None,
+    };
+    // Howard Hinnant civil-from-days inverse: days since 1970-01-01.
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3600 + minute * 60 + second)?
+        .checked_sub(tz_offset_secs)?;
+    let total_ms = secs.checked_mul(1000)?.checked_add(millis)?;
+    u64::try_from(total_ms).ok()
+}
+
+fn record_created_at_ms(record: &Value) -> Option<u64> {
+    record
+        .get("created_at")
+        .or_else(|| record.get("createdAt"))
+        .and_then(Value::as_str)
+        .and_then(parse_rfc3339_ms)
 }
 
 fn canonical_child(root: &Path, child: &str) -> Option<(PathBuf, PathBuf)> {
@@ -189,19 +333,320 @@ fn session_transcript(root: &Path, session: &str) -> Option<PathBuf> {
         .or_else(|| full.filter(|path| path.is_file()))
 }
 
-fn latest_planner_wait(path: Option<&Path>) -> bool {
-    let Some(path) = path else {
-        return false;
+/// Extracts delegated task/message content from a `SYSTEM_MESSAGE` sent by `parent_id`.
+/// Regular system notices (`sender=system`, raw system prompts) return `None`.
+fn extract_parent_system_message<'a>(record: &'a Value, parent_id: &str) -> Option<&'a str> {
+    if record.get("type").and_then(Value::as_str) != Some("SYSTEM_MESSAGE") {
+        return None;
+    }
+    let text = record_text(record)?;
+    let expected_sender = format!("sender={parent_id}");
+    for (idx, _) in text.match_indices("<SYSTEM_MESSAGE>") {
+        let after = &text[idx + "<SYSTEM_MESSAGE>".len()..];
+        let block_end = after
+            .find("</SYSTEM_MESSAGE>")
+            .into_iter()
+            .chain(after.find("<SYSTEM_MESSAGE>"))
+            .min()
+            .unwrap_or(after.len());
+        let block = &after[..block_end];
+        let trimmed = block.trim_start();
+        let Some(msg_line) = trimmed.strip_prefix("[Message]") else {
+            continue;
+        };
+        let msg_line = msg_line.trim_start();
+        let marker = "content=";
+        let Some(content_pos) = msg_line.find(marker) else {
+            continue;
+        };
+        let header = &msg_line[..content_pos];
+        if header.contains('\n') || !header.split_whitespace().any(|token| token == expected_sender)
+        {
+            continue;
+        }
+        let content = msg_line[content_pos + marker.len()..].trim();
+        if !content.is_empty() {
+            return Some(content);
+        }
+    }
+    None
+}
+
+fn path_leaf(path: &str) -> &str {
+    let trimmed = path.trim().trim_end_matches(['/', '\\']);
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .filter(|leaf| !leaf.is_empty())
+        .unwrap_or(trimmed)
+}
+
+fn compact_line(text: &str, max_bytes: usize) -> Option<String> {
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())?;
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    if collapsed.len() <= max_bytes {
+        return Some(collapsed);
+    }
+    let capped = capped_string(&collapsed, max_bytes.saturating_sub(3));
+    Some(format!("{}…", capped.trim_end()))
+}
+
+fn activity_for_tool_call(call: &Value) -> Option<String> {
+    let name = call.get("name").and_then(Value::as_str)?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let args = call.get("args").and_then(Value::as_object);
+    let str_arg = |keys: &[&str]| -> Option<&str> {
+        let map = args?;
+        keys.iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     };
-    read_tail_lines(path, MAX_STATUS_TRANSCRIPT_BYTES)
-        .into_iter()
+    let text = match name {
+        "read_file" => str_arg(&["Path", "path"])
+            .map(|p| format!("读取 {}", path_leaf(p)))
+            .unwrap_or_else(|| "读取文件".to_owned()),
+        "edit_file" => str_arg(&["Path", "path"])
+            .map(|p| format!("编辑 {}", path_leaf(p)))
+            .unwrap_or_else(|| "编辑文件".to_owned()),
+        "write_file" => str_arg(&["Path", "path"])
+            .map(|p| format!("写入 {}", path_leaf(p)))
+            .unwrap_or_else(|| "写入文件".to_owned()),
+        "run_command" => str_arg(&["toolSummary", "CommandLine", "command"])
+            .and_then(|summary| compact_line(summary, 96))
+            .map(|summary| format!("执行 {summary}"))
+            .unwrap_or_else(|| "执行命令".to_owned()),
+        "grep_search" | "search_web" | "find_by_name" => str_arg(&["Query", "query", "Pattern", "pattern"])
+            .and_then(|q| compact_line(q, 80))
+            .map(|q| format!("搜索 {q}"))
+            .unwrap_or_else(|| "搜索代码".to_owned()),
+        "read_url_content" | "web_fetch" => str_arg(&["Url", "url"])
+            .and_then(|u| compact_line(u, 80))
+            .map(|u| format!("获取 {u}"))
+            .unwrap_or_else(|| "获取网页".to_owned()),
+        "send_message" => "汇报结果".to_owned(),
+        "post_message" => "同步进展".to_owned(),
+        "swarm_wait" => "等待消息".to_owned(),
+        "read_board" => "查看消息板".to_owned(),
+        _ => format!("调用 {}", capped_string(name, 64)),
+    };
+    Some(capped_string(&text, MAX_ACTIVITY_BYTES))
+}
+
+#[derive(Debug, Clone)]
+struct TranscriptMeta {
+    first_created_at_ms: Option<u64>,
+    prompt: Option<String>,
+    model: Option<String>,
+    tail_status: Option<&'static str>,
+    latest_activity: Option<String>,
+    updated_at_ms: Option<u64>,
+}
+
+struct CachedMetaEntry {
+    sig: FileSig,
+    access: u64,
+    head_resolved: bool,
+    meta: TranscriptMeta,
+}
+
+#[derive(Default)]
+struct MetaCache {
+    seq: u64,
+    entries: HashMap<(PathBuf, String, bool), CachedMetaEntry>,
+}
+
+fn meta_cache() -> &'static Mutex<MetaCache> {
+    static CACHE: OnceLock<Mutex<MetaCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MetaCache::default()))
+}
+
+fn read_head_meta(path: &Path, parent_id: &str) -> (Option<u64>, Option<String>, bool) {
+    let Ok(file) = File::open(path) else {
+        return (None, None, false);
+    };
+    let mut reader = BufReader::new(file);
+    let mut remaining = MAX_HEAD_TRANSCRIPT_BYTES;
+    let mut bytes = Vec::new();
+    let mut first_created_at_ms: Option<u64> = None;
+    let mut prompt: Option<String> = None;
+    let mut parsed_any = false;
+
+    for _ in 0..MAX_HEAD_SCAN_LINES {
+        if remaining == 0 {
+            break;
+        }
+        bytes.clear();
+        let Ok(n) = Read::take(&mut reader, remaining).read_until(b'\n', &mut bytes) else {
+            break;
+        };
+        if n == 0 || !bytes.ends_with(b"\n") {
+            break;
+        }
+        remaining = remaining.saturating_sub(n as u64);
+        let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        if !record.is_object() {
+            continue;
+        }
+        parsed_any = true;
+        if first_created_at_ms.is_none() {
+            first_created_at_ms = record_created_at_ms(&record);
+        }
+        if prompt.is_none() {
+            prompt = extract_parent_system_message(&record, parent_id)
+                .or_else(|| {
+                    (record.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
+                        .then(|| record_text(&record))
+                        .flatten()
+                })
+                .map(|text| capped_string(text.trim(), 4096))
+                .filter(|text| !text.is_empty());
+        }
+        if first_created_at_ms.is_some() && prompt.is_some() {
+            break;
+        }
+    }
+
+    (first_created_at_ms, prompt, parsed_any)
+}
+
+fn analyze_tail_records(records: &[Value], parent_id: &str) -> (Option<String>, Option<&'static str>, Option<String>, Option<u64>) {
+    let mut model: Option<String> = None;
+    let mut last_created_at_ms: Option<u64> = None;
+    let mut tail_status: Option<&'static str> = None;
+    let mut latest_activity: Option<String> = None;
+
+    for record in records.iter().rev() {
+        if last_created_at_ms.is_none() {
+            last_created_at_ms = record_created_at_ms(record);
+        }
+        let kind = record.get("type").and_then(Value::as_str).unwrap_or_default();
+        if model.is_none() && kind == "PLANNER_RESPONSE" {
+            model = record
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| capped_string(value, 128));
+        }
+
+        let parent_message = extract_parent_system_message(record, parent_id);
+        let relevant = parent_message.is_some()
+            || (!is_internal_type(kind) && matches!(kind, "USER_INPUT" | "PLANNER_RESPONSE" | "GENERIC" | "ERROR_MESSAGE"));
+        if !relevant {
+            continue;
+        }
+
+        if tail_status.is_none() {
+            tail_status = Some(classify_tail_record(record, kind));
+        }
+        if latest_activity.is_none() {
+            latest_activity = activity_from_record(record, kind);
+        }
+        if model.is_some() && last_created_at_ms.is_some() && tail_status.is_some() && latest_activity.is_some() {
+            break;
+        }
+    }
+
+    (model, tail_status, latest_activity, last_created_at_ms)
+}
+
+fn classify_tail_record(record: &Value, kind: &str) -> &'static str {
+    let raw_status = record.get("status").and_then(Value::as_str).unwrap_or_default();
+    let parsed_status = status_value(raw_status);
+    match kind {
+        "ERROR_MESSAGE" => "failed",
+        "PLANNER_RESPONSE" => {
+            if matches!(parsed_status, Some("failed")) {
+                return "failed";
+            }
+            if matches!(parsed_status, Some("interrupted")) {
+                return "interrupted";
+            }
+            let tool_calls = record.get("tool_calls").and_then(Value::as_array);
+            if let Some(calls) = tool_calls.filter(|calls| !calls.is_empty()) {
+                if calls
+                    .last()
+                    .and_then(|call| call.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("swarm_wait")
+                {
+                    "waiting"
+                } else {
+                    "running"
+                }
+            } else if parsed_status == Some("completed") || raw_status.trim().is_empty() {
+                "completed"
+            } else {
+                "running"
+            }
+        }
+        "GENERIC" => {
+            // A GENERIC record is a tool result; the child is running until the next PLANNER_RESPONSE
+            // unless the tool call itself was interrupted/failed and followed by nothing else.
+            // Wait: if the preceding PLANNER_RESPONSE was `swarm_wait`, let the caller check that via
+            // scanning non-GENERIC records for swarm workers.
+            if matches!(parsed_status, Some("interrupted")) {
+                "interrupted"
+            } else {
+                "running"
+            }
+        }
+        _ => "running",
+    }
+}
+
+fn activity_from_record(record: &Value, kind: &str) -> Option<String> {
+    match kind {
+        "PLANNER_RESPONSE" => {
+            if let Some(call) = record
+                .get("tool_calls")
+                .and_then(Value::as_array)
+                .and_then(|calls| calls.last())
+            {
+                if let Some(activity) = activity_for_tool_call(call) {
+                    return Some(activity);
+                }
+            }
+            if let Some(text) = record_text(record) {
+                if let Some(line) = compact_line(text, MAX_ACTIVITY_BYTES) {
+                    return Some(line);
+                }
+            }
+            if record
+                .get("thinking")
+                .and_then(Value::as_str)
+                .is_some_and(|t| !t.trim().is_empty())
+            {
+                return Some("思考中…".to_owned());
+            }
+            None
+        }
+        "ERROR_MESSAGE" => record_text(record)
+            .and_then(|text| compact_line(text, MAX_ACTIVITY_BYTES))
+            .or_else(|| Some("执行出错".to_owned())),
+        _ => None,
+    }
+}
+
+fn latest_planner_wait_in_records(records: &[Value], parent_id: &str) -> bool {
+    records
+        .iter()
         .rev()
         .find(|record| {
-            let kind = record
-                .get("type")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            !is_internal_type(kind) && kind != "GENERIC"
+            let kind = record.get("type").and_then(Value::as_str).unwrap_or_default();
+            extract_parent_system_message(record, parent_id).is_some()
+                || (!is_internal_type(kind) && kind != "GENERIC")
         })
         .is_some_and(|record| {
             record.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
@@ -215,17 +660,129 @@ fn latest_planner_wait(path: Option<&Path>) -> bool {
         })
 }
 
-fn modified_at_ms(path: Option<&Path>) -> Option<u64> {
-    let modified = fs::metadata(path?).ok()?.modified().ok()?;
-    let millis = modified
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_millis();
-    u64::try_from(millis).ok()
+fn read_transcript_meta(path: &Path, parent_id: &str, is_swarm_member: bool) -> Option<TranscriptMeta> {
+    let sig = file_sig(path)?;
+    let key = (path.to_path_buf(), parent_id.to_owned(), is_swarm_member);
+    let mut cached_head: Option<(Option<u64>, Option<String>)> = None;
+    let mut cached_model: Option<String> = None;
+
+    if let Ok(mut cache) = meta_cache().lock() {
+        let next_seq = cache.seq.wrapping_add(1);
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            if entry.sig == sig {
+                entry.access = next_seq;
+                let meta = entry.meta.clone();
+                cache.seq = next_seq;
+                return Some(meta);
+            }
+            #[cfg(unix)]
+            let same_file = entry.sig.ino == sig.ino && sig.len >= entry.sig.len;
+            #[cfg(not(unix))]
+            let same_file = sig.len >= entry.sig.len;
+            if same_file {
+                if entry.head_resolved {
+                    cached_head = Some((entry.meta.first_created_at_ms, entry.meta.prompt.clone()));
+                }
+                cached_model = entry.meta.model.clone();
+            }
+        }
+    }
+
+    let (first_created_at_ms, prompt, head_resolved) = match cached_head {
+        Some((ts, prompt)) => (ts, prompt, true),
+        None => read_head_meta(path, parent_id),
+    };
+
+    const TAIL_WINDOWS: [u64; 3] = [MAX_STATUS_TRANSCRIPT_BYTES, 256 * 1024, MAX_TRANSCRIPT_BYTES];
+    let mut records = Vec::new();
+    let mut model: Option<String> = None;
+    let mut tail_status: Option<&'static str> = None;
+    let mut latest_activity: Option<String> = None;
+    let mut last_created_at_ms: Option<u64> = None;
+
+    for (idx, &window) in TAIL_WINDOWS.iter().enumerate() {
+        records = read_tail_lines(path, window);
+        let analyzed = analyze_tail_records(&records, parent_id);
+        model = analyzed.0;
+        tail_status = analyzed.1;
+        latest_activity = analyzed.2;
+        last_created_at_ms = analyzed.3;
+        let has_model = model.is_some() || cached_model.is_some();
+        let sufficient = !records.is_empty()
+            && tail_status.is_some()
+            && has_model
+            && (latest_activity.is_some() || tail_status == Some("completed"));
+        if sufficient || sig.len <= window || idx + 1 == TAIL_WINDOWS.len() {
+            break;
+        }
+    }
+    if model.is_none() {
+        model = cached_model;
+    }
+    if tail_status == Some("running") && latest_planner_wait_in_records(&records, parent_id) {
+        tail_status = Some("waiting");
+    }
+    let updated_at_ms = sig_modified_ms(sig).or(last_created_at_ms);
+
+    let meta = TranscriptMeta {
+        first_created_at_ms,
+        prompt,
+        model,
+        tail_status,
+        latest_activity,
+        updated_at_ms,
+    };
+
+    if let Ok(mut cache) = meta_cache().lock() {
+        if cache.entries.len() >= MAX_META_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
+            if let Some(evict) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.access)
+                .map(|(k, _)| k.clone())
+            {
+                cache.entries.remove(&evict);
+            }
+        }
+        cache.seq = cache.seq.wrapping_add(1);
+        let access = cache.seq;
+        cache.entries.insert(
+            key,
+            CachedMetaEntry {
+                sig,
+                access,
+                head_resolved,
+                meta: meta.clone(),
+            },
+        );
+    }
+
+    Some(meta)
+}
+
+fn resolve_effective_status(
+    member: Option<&Value>,
+    metadata: Option<&Value>,
+    tail_status: Option<&'static str>,
+) -> &'static str {
+    let base = member_status(member, metadata);
+    if matches!(base, "interrupted" | "failed" | "completed") {
+        return base;
+    }
+    if member.is_some() {
+        return match tail_status {
+            Some("waiting") => "waiting",
+            Some("failed") => "failed",
+            Some("interrupted") => "interrupted",
+            _ => base,
+        };
+    }
+    tail_status.unwrap_or(base)
 }
 
 fn summary_for(
     root: &Path,
+    parent: &str,
     id: &str,
     name: Option<&str>,
     member: Option<&Value>,
@@ -239,11 +796,20 @@ fn summary_for(
         .or_else(|| descriptor_role.map(str::to_owned))
         .unwrap_or_else(|| "子智能体".to_owned());
     let log = session_transcript(root, id);
-    let mut status = member_status(member, Some(metadata));
-    if status == "running" && latest_planner_wait(log.as_deref()) {
-        status = "waiting";
-    }
-    let updated_at_ms = modified_at_ms(log.as_deref());
+    let meta = log
+        .as_deref()
+        .and_then(|path| read_transcript_meta(path, parent, member.is_some()));
+    let status = resolve_effective_status(
+        member,
+        Some(metadata),
+        meta.as_ref().and_then(|m| m.tail_status),
+    );
+    let model = member
+        .and_then(|value| value.get("model"))
+        .and_then(Value::as_str)
+        .or_else(|| metadata.get("model").and_then(Value::as_str))
+        .map(str::to_owned)
+        .or_else(|| meta.as_ref().and_then(|m| m.model.clone()));
     SubagentSummary {
         id: id.to_owned(),
         session_id: id.to_owned(),
@@ -256,16 +822,13 @@ fn summary_for(
         } else {
             descriptor_role.map(str::to_owned)
         },
-        model: member
-            .and_then(|value| value.get("model"))
-            .and_then(Value::as_str)
-            .or_else(|| metadata.get("model").and_then(Value::as_str))
-            .map(str::to_owned),
+        model,
         effort: None,
         status: status.to_owned(),
-        created_at_ms: None,
-        updated_at_ms,
-        prompt: None,
+        created_at_ms: meta.as_ref().and_then(|m| m.first_created_at_ms),
+        updated_at_ms: meta.as_ref().and_then(|m| m.updated_at_ms),
+        prompt: meta.as_ref().and_then(|m| m.prompt.clone()),
+        latest_activity: meta.and_then(|m| m.latest_activity),
         inspectable: log.is_some(),
     }
 }
@@ -276,7 +839,7 @@ struct Membership {
 }
 
 impl Membership {
-    fn summary(&self, root: &Path, id: &str) -> Option<SubagentSummary> {
+    fn summary(&self, root: &Path, parent: &str, id: &str) -> Option<SubagentSummary> {
         let member = self.members.get(id);
         let metadata = self.metadata.get(id);
         if member.is_none() && metadata.is_none() {
@@ -284,6 +847,7 @@ impl Membership {
         }
         Some(summary_for(
             root,
+            parent,
             id,
             member.map(|(name, _)| name.as_str()),
             member.map(|(_, value)| value),
@@ -377,7 +941,7 @@ pub fn list(root: &Path, parent: &str) -> Vec<SubagentSummary> {
     };
     let ids: std::collections::BTreeSet<_> = membership.ids().cloned().collect();
     ids.into_iter()
-        .filter_map(|id| membership.summary(root, &id))
+        .filter_map(|id| membership.summary(root, parent, &id))
         .collect()
 }
 
@@ -618,73 +1182,243 @@ fn push_update(updates: &mut VecDeque<Value>, update: Value) {
     updates.push_back(update);
 }
 
-fn transcript_updates(path: &Path) -> Vec<Value> {
-    let records = read_tail_lines(path, MAX_TRANSCRIPT_BYTES);
-    let mut updates = VecDeque::new();
-    let mut pending = VecDeque::<String>::new();
-    for record in &records {
+fn sanitize_arg_value(value: &Value, depth: usize) -> Value {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => value.clone(),
+        Value::String(text) => Value::String(capped_string(text, MAX_ARG_BYTES)),
+        Value::Array(items) => {
+            if depth >= 3 {
+                return Value::Array(Vec::new());
+            }
+            Value::Array(
+                items
+                    .iter()
+                    .take(24)
+                    .map(|item| sanitize_arg_value(item, depth + 1))
+                    .collect(),
+            )
+        }
+        Value::Object(entries) => {
+            if depth >= 3 {
+                return Value::Object(Map::new());
+            }
+            let mut out = Map::new();
+            for (k, v) in entries.iter().take(32) {
+                out.insert(capped_string(k, 128), sanitize_arg_value(v, depth + 1));
+            }
+            Value::Object(out)
+        }
+    }
+}
+
+fn tool_call_kind(name: &str) -> Option<&'static str> {
+    match name {
+        "read_file" => Some("read"),
+        "edit_file" | "write_file" => Some("edit"),
+        "run_command" => Some("execute"),
+        "grep_search" | "find_by_name" | "search_web" => Some("search"),
+        "read_url_content" | "web_fetch" => Some("fetch"),
+        _ => None,
+    }
+}
+
+fn build_tool_call_update(step: u64, index: usize, call: &Value) -> Option<(String, Value)> {
+    let raw_name = call.get("name").and_then(Value::as_str)?.trim();
+    if raw_name.is_empty() {
+        return None;
+    }
+    let name = capped_string(raw_name, 128);
+    let id = format!("swarm-{step}-{index}");
+    let args = call.get("args").and_then(Value::as_object);
+    let kind = tool_call_kind(raw_name);
+
+    let str_arg = |keys: &[&str]| -> Option<&str> {
+        let map = args?;
+        keys.iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+
+    let mut obj = Map::new();
+    obj.insert("sessionUpdate".to_owned(), json!("tool_call"));
+    obj.insert("toolCallId".to_owned(), json!(id.clone()));
+    obj.insert("name".to_owned(), json!(name.clone()));
+
+    let title = match raw_name {
+        "read_file" | "edit_file" | "write_file" => str_arg(&["Path", "path"])
+            .map(|p| capped_string(path_leaf(p), 256))
+            .unwrap_or_else(|| name.clone()),
+        "run_command" => str_arg(&["toolSummary", "CommandLine", "command"])
+            .and_then(|s| compact_line(s, 256))
+            .unwrap_or_else(|| name.clone()),
+        "grep_search" | "find_by_name" | "search_web" => str_arg(&["Query", "query", "Pattern", "pattern"])
+            .and_then(|s| compact_line(s, 256))
+            .unwrap_or_else(|| name.clone()),
+        _ => name.clone(),
+    };
+    obj.insert("title".to_owned(), json!(title));
+    obj.insert("status".to_owned(), json!("in_progress"));
+
+    if let Some(kind) = kind {
+        obj.insert("kind".to_owned(), json!(kind));
+    }
+
+    if let Some(args_map) = args {
+        let sanitized = sanitize_arg_value(&Value::Object(args_map.clone()), 0);
+        if matches!(raw_name, "read_file" | "edit_file" | "write_file") {
+            if let Some(path) = str_arg(&["Path", "path"]) {
+                let capped_path = capped_string(path, 1024);
+                obj.insert("locations".to_owned(), json!([{ "path": capped_path }]));
+                if raw_name == "edit_file" {
+                    let mut diffs = Vec::new();
+                    if let Some(edits) = args_map.get("Edits").and_then(Value::as_array) {
+                        for edit in edits.iter().take(12) {
+                            let old_text = edit.get("Target").and_then(Value::as_str).unwrap_or_default();
+                            let new_text = edit.get("Replacement").and_then(Value::as_str).unwrap_or_default();
+                            if !old_text.is_empty() || !new_text.is_empty() {
+                                diffs.push(json!({
+                                    "type": "diff",
+                                    "path": capped_path,
+                                    "oldText": capped_string(old_text, MAX_ARG_BYTES),
+                                    "newText": capped_string(new_text, MAX_ARG_BYTES),
+                                }));
+                            }
+                        }
+                    } else {
+                        let old_text = args_map.get("Target").and_then(Value::as_str).unwrap_or_default();
+                        let new_text = args_map.get("Replacement").and_then(Value::as_str).unwrap_or_default();
+                        if !old_text.is_empty() || !new_text.is_empty() {
+                            diffs.push(json!({
+                                "type": "diff",
+                                "path": capped_path,
+                                "oldText": capped_string(old_text, MAX_ARG_BYTES),
+                                "newText": capped_string(new_text, MAX_ARG_BYTES),
+                            }));
+                        }
+                    }
+                    if !diffs.is_empty() {
+                        obj.insert("content".to_owned(), Value::Array(diffs));
+                    }
+                }
+            }
+        }
+        obj.insert("rawInput".to_owned(), sanitized);
+    }
+
+    Some((id, Value::Object(obj)))
+}
+
+#[derive(Default, Clone)]
+struct TranscriptParserState {
+    updates: VecDeque<Value>,
+    pending: VecDeque<String>,
+    model: Option<String>,
+    first_created_at_ms: Option<u64>,
+    last_created_at_ms: Option<u64>,
+    active_started_at_ms: Option<u64>,
+}
+
+impl TranscriptParserState {
+    fn ingest_record(&mut self, record: &Value, parent_id: &str) {
+        if let Some(ts) = record_created_at_ms(record) {
+            if self.first_created_at_ms.is_none() {
+                self.first_created_at_ms = Some(ts);
+            }
+            self.last_created_at_ms = Some(ts);
+        }
         let kind = record
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if is_internal_type(kind) {
-            continue;
+
+        if let Some(parent_msg) = extract_parent_system_message(record, parent_id) {
+            self.pending.clear();
+            if let Some(ts) = record_created_at_ms(record) {
+                self.active_started_at_ms = Some(ts);
+            }
+            push_update(
+                &mut self.updates,
+                json!({
+                    "sessionUpdate": "user_message_chunk",
+                    "inlineReply": false,
+                    "content": { "type": "text", "text": capped_string(parent_msg, MAX_TEXT_BYTES) },
+                }),
+            );
+            return;
         }
+
+        if is_internal_type(kind) {
+            return;
+        }
+
         match kind {
             "USER_INPUT" => {
-                pending.clear();
+                self.pending.clear();
+                if let Some(ts) = record_created_at_ms(record) {
+                    self.active_started_at_ms = Some(ts);
+                }
                 if let Some(text) = record_text(record) {
                     push_update(
-                        &mut updates,
+                        &mut self.updates,
                         json!({
                             "sessionUpdate": "user_message_chunk",
+                            "inlineReply": false,
                             "content": { "type": "text", "text": capped_string(text, MAX_TEXT_BYTES) },
                         }),
                     );
                 }
             }
             "PLANNER_RESPONSE" => {
-                pending.clear();
+                self.pending.clear();
+                if let Some(model) = record
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                {
+                    self.model = Some(capped_string(model, 128));
+                }
+                if let Some(thinking) = record
+                    .get("thinking")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    push_update(
+                        &mut self.updates,
+                        json!({
+                            "sessionUpdate": "agent_thought_chunk",
+                            "content": { "type": "text", "text": capped_string(thinking, MAX_TEXT_BYTES) },
+                            "done": true,
+                        }),
+                    );
+                }
                 if let Some(text) = record_text(record).filter(|text| !text.is_empty()) {
                     push_update(
-                        &mut updates,
+                        &mut self.updates,
                         json!({
                             "sessionUpdate": "agent_message_chunk",
                             "content": { "type": "text", "text": capped_string(text, MAX_TEXT_BYTES) },
+                            "done": true,
                         }),
                     );
                 }
                 let Some(step) = record.get("step_index").and_then(Value::as_u64) else {
-                    continue;
+                    return;
                 };
                 if let Some(tool_calls) = record.get("tool_calls").and_then(Value::as_array) {
                     for (index, call) in tool_calls.iter().enumerate() {
-                        let Some(name) = call
-                            .get("name")
-                            .and_then(Value::as_str)
-                            .filter(|name| !name.trim().is_empty())
-                        else {
-                            continue;
-                        };
-                        let name = capped_string(name.trim(), 128);
-                        let id = format!("swarm-{step}-{index}");
-                        push_update(
-                            &mut updates,
-                            json!({
-                                "sessionUpdate": "tool_call",
-                                "toolCallId": id,
-                                "name": name.clone(),
-                                "title": name,
-                                "status": "in_progress",
-                            }),
-                        );
-                        pending.push_back(id);
+                        if let Some((id, update)) = build_tool_call_update(step, index, call) {
+                            push_update(&mut self.updates, update);
+                            self.pending.push_back(id);
+                        }
                     }
                 }
             }
             "GENERIC" => {
-                let Some(id) = pending.pop_front() else {
-                    continue;
+                let Some(id) = self.pending.pop_front() else {
+                    return;
                 };
                 let raw_status = record
                     .get("status")
@@ -699,7 +1433,7 @@ fn transcript_updates(path: &Path) -> Vec<Value> {
                 };
                 let output = record_text(record).unwrap_or_default();
                 push_update(
-                    &mut updates,
+                    &mut self.updates,
                     json!({
                         "sessionUpdate": "tool_call_update",
                         "toolCallId": id,
@@ -708,19 +1442,280 @@ fn transcript_updates(path: &Path) -> Vec<Value> {
                     }),
                 );
             }
+            "ERROR_MESSAGE" => {
+                self.pending.clear();
+                if let Some(text) = record_text(record).filter(|text| !text.trim().is_empty()) {
+                    push_update(
+                        &mut self.updates,
+                        json!({
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": { "type": "text", "text": capped_string(text, MAX_TEXT_BYTES) },
+                            "done": true,
+                        }),
+                    );
+                }
+            }
             _ => {}
         }
     }
-    updates.into_iter().collect()
+}
+
+struct CachedLoadEntry {
+    sig: FileSig,
+    parsed_offset: u64,
+    full_file: bool,
+    access: u64,
+    state: TranscriptParserState,
+}
+
+#[derive(Default)]
+struct LoadCache {
+    seq: u64,
+    entries: HashMap<(PathBuf, String), CachedLoadEntry>,
+}
+
+fn load_cache() -> &'static Mutex<LoadCache> {
+    static CACHE: OnceLock<Mutex<LoadCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LoadCache::default()))
+}
+
+fn read_lines_from_offset(
+    path: &Path,
+    start: u64,
+    limit: u64,
+    max_len: u64,
+) -> Option<(Vec<Value>, u64)> {
+    let mut file = File::open(path).ok()?;
+    let live_len = file.metadata().ok()?.len();
+    if live_len < start {
+        return None;
+    }
+    let effective_len = live_len.min(max_len);
+    if start >= effective_len {
+        return Some((Vec::new(), start));
+    }
+    let to_read = (effective_len - start).min(limit);
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(to_read).read_to_end(&mut bytes).ok()?;
+    let Some(last_newline) = bytes.iter().rposition(|byte| *byte == b'\n') else {
+        return Some((Vec::new(), start));
+    };
+    let consumed = last_newline + 1;
+    bytes.truncate(consumed);
+    let records = String::from_utf8_lossy(&bytes)
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .filter(Value::is_object)
+        .collect();
+    Some((records, start + consumed as u64))
+}
+
+fn load_parsed_transcript(path: &Path, parent_id: &str, sig: FileSig) -> TranscriptParserState {
+    let key = (path.to_path_buf(), parent_id.to_owned());
+
+    // Fast path: exact cache hit or incremental append on the same file.
+    let incremental_base = if let Ok(mut cache) = load_cache().lock() {
+        let next_seq = cache.seq.wrapping_add(1);
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            if entry.sig == sig {
+                entry.access = next_seq;
+                let state = entry.state.clone();
+                cache.seq = next_seq;
+                return state;
+            }
+            #[cfg(unix)]
+            let same_inode = entry.sig.ino == sig.ino;
+            #[cfg(not(unix))]
+            let same_inode = true;
+            if same_inode
+                && entry.full_file
+                && sig.len >= entry.parsed_offset
+                && sig.len <= MAX_TRANSCRIPT_BYTES
+            {
+                Some((entry.parsed_offset, entry.state.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (state, parsed_offset, full_file) = if let Some((offset, mut state)) = incremental_base {
+        if let Some((delta_records, next_offset)) =
+            read_lines_from_offset(path, offset, MAX_TRANSCRIPT_BYTES.saturating_sub(offset), sig.len)
+        {
+            for record in &delta_records {
+                state.ingest_record(record, parent_id);
+            }
+            (state, next_offset, true)
+        } else {
+            parse_full_transcript(path, parent_id, sig.len)
+        }
+    } else {
+        parse_full_transcript(path, parent_id, sig.len)
+    };
+
+    if let Ok(mut cache) = load_cache().lock() {
+        if cache.entries.len() >= MAX_LOAD_CACHE_ENTRIES && !cache.entries.contains_key(&key) {
+            if let Some(evict) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.access)
+                .map(|(k, _)| k.clone())
+            {
+                cache.entries.remove(&evict);
+            }
+        }
+        cache.seq = cache.seq.wrapping_add(1);
+        let access = cache.seq;
+        cache.entries.insert(
+            key,
+            CachedLoadEntry {
+                sig,
+                parsed_offset,
+                full_file,
+                access,
+                state: state.clone(),
+            },
+        );
+    }
+
+    state
+}
+
+fn parse_full_transcript(path: &Path, parent_id: &str, length: u64) -> (TranscriptParserState, u64, bool) {
+    let mut state = TranscriptParserState::default();
+    if length <= MAX_TRANSCRIPT_BYTES {
+        if let Some((records, parsed_offset)) = read_lines_from_offset(path, 0, MAX_TRANSCRIPT_BYTES, length) {
+            for record in &records {
+                state.ingest_record(record, parent_id);
+            }
+            return (state, parsed_offset, true);
+        }
+    }
+    let records = read_tail_lines(path, MAX_TRANSCRIPT_BYTES);
+    for record in &records {
+        state.ingest_record(record, parent_id);
+    }
+    (state, length, false)
 }
 
 pub fn load(root: &Path, parent: &str, child: &str) -> Option<LoadedSubagentSession> {
+    load_with_revision(root, parent, child, None)
+}
+
+pub fn load_with_revision(
+    root: &Path,
+    parent: &str,
+    child: &str,
+    if_none_match: Option<&str>,
+) -> Option<LoadedSubagentSession> {
     if !is_uuid(child) {
         return None;
     }
     let membership = read_membership(root, parent)?;
-    let summary = membership.summary(root, child)?;
-    let log = session_transcript(root, child)?;
+    let summary = membership.summary(root, parent, child)?;
+    let Some(log) = session_transcript(root, child) else {
+        // Reject redirected/symlinked child directories or symlinked transcripts; only return an
+        // empty pending session when the child directory or transcript simply does not exist yet.
+        let canon_root = fs::canonicalize(root).ok()?;
+        let raw_child = canon_root.join(child);
+        if fs::symlink_metadata(&raw_child).is_ok() {
+            let (_, child_dir) = canonical_child(root, child)?;
+            let raw_log = child_dir.join(".system_generated/logs/transcript.jsonl");
+            let raw_full = child_dir.join(".system_generated/logs/transcript_full.jsonl");
+            if fs::symlink_metadata(&raw_log).is_ok() || fs::symlink_metadata(&raw_full).is_ok() {
+                return None;
+            }
+        }
+        let revision = format!(
+            "empty:{}:{}:{}",
+            summary.status,
+            summary.name,
+            summary.model.as_deref().unwrap_or(""),
+        );
+        let unchanged = (if_none_match == Some(revision.as_str())).then_some(true);
+        return Some(LoadedSubagentSession {
+            protocol: "acp".to_owned(),
+            subagent_id: child.to_owned(),
+            session_id: child.to_owned(),
+            name: Some(summary.name),
+            path: None,
+            role: summary.role,
+            model: summary.model,
+            effort: None,
+            status: Some(summary.status),
+            duration_ms: None,
+            active_started_at_ms: None,
+            revision: Some(revision),
+            unchanged,
+            updates: Vec::new(),
+            claude_lines: Vec::new(),
+        });
+    };
+    let sig = file_sig(&log)?;
+    #[cfg(unix)]
+    let revision = format!(
+        "{}:{}:{}:{}:{}:{}",
+        sig.ino,
+        sig.len,
+        sig.modified_nanos,
+        summary.status,
+        summary.name,
+        summary.model.as_deref().unwrap_or(""),
+    );
+    #[cfg(not(unix))]
+    let revision = format!(
+        "{}:{}:{}:{}:{}",
+        sig.len,
+        sig.modified_nanos,
+        summary.status,
+        summary.name,
+        summary.model.as_deref().unwrap_or(""),
+    );
+
+    if if_none_match == Some(revision.as_str()) {
+        return Some(LoadedSubagentSession {
+            protocol: "acp".to_owned(),
+            subagent_id: child.to_owned(),
+            session_id: child.to_owned(),
+            name: Some(summary.name),
+            path: None,
+            role: summary.role,
+            model: summary.model,
+            effort: None,
+            status: Some(summary.status),
+            duration_ms: None,
+            active_started_at_ms: None,
+            revision: Some(revision),
+            unchanged: Some(true),
+            updates: Vec::new(),
+            claude_lines: Vec::new(),
+        });
+    }
+
+    let parsed = load_parsed_transcript(&log, parent, sig);
+    let model = summary.model.or(parsed.model);
+    let first_ts = summary.created_at_ms.or(parsed.first_created_at_ms);
+    let last_ts = parsed.last_created_at_ms.or(summary.updated_at_ms);
+    let is_running = summary.status == "running";
+    let duration_ms = if is_running {
+        None
+    } else {
+        first_ts
+            .zip(last_ts)
+            .and_then(|(start, end)| (end >= start).then_some(end - start))
+    };
+    let active_started_at_ms = if is_running {
+        parsed.active_started_at_ms.or(first_ts)
+    } else {
+        None
+    };
+
     Some(LoadedSubagentSession {
         protocol: "acp".to_owned(),
         subagent_id: child.to_owned(),
@@ -728,12 +1723,14 @@ pub fn load(root: &Path, parent: &str, child: &str) -> Option<LoadedSubagentSess
         name: Some(summary.name),
         path: None,
         role: summary.role,
-        model: summary.model,
+        model,
         effort: None,
         status: Some(summary.status),
-        duration_ms: None,
-        active_started_at_ms: None,
-        updates: transcript_updates(&log),
+        duration_ms,
+        active_started_at_ms,
+        revision: Some(revision),
+        unchanged: None,
+        updates: parsed.updates.into_iter().collect(),
         claude_lines: Vec::new(),
     })
 }
@@ -1177,5 +2174,261 @@ mod tests {
         assert_eq!(updates.len(), MAX_UPDATES);
         assert_eq!(updates.front().unwrap()["value"], 2);
         assert_eq!(updates.back().unwrap()["value"], MAX_UPDATES + 1);
+    }
+
+    #[test]
+    fn parses_rfc3339_timestamps() {
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T08:00:01.25+08:00"), Some(1250));
+        assert_eq!(parse_rfc3339_ms("2026-12-21T09:00:49.500Z"), parse_rfc3339_ms("2026-12-21T17:00:49.500+08:00"));
+        assert_eq!(parse_rfc3339_ms("invalid"), None);
+    }
+
+    #[test]
+    fn parses_non_swarm_subagent_role_thinking_tools_parent_message_and_completion() {
+        let fixture = Fixture::new();
+        fs::remove_dir_all(fixture.parent_dir.join(".system_generated/swarm")).unwrap();
+        fixture.write_json(
+            &format!(".system_generated/subagents/{WORKER}.json"),
+            json!({
+                "conversationId": WORKER,
+                "subagentDescriptor": { "typeName": "self", "role": "Backend Engineer" },
+                "state": "SUBAGENT_STATE_ALIVE",
+            }),
+        );
+        let parent_task = format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T09:00:00Z sender={PARENT} priority=MESSAGE_PRIORITY_HIGH content=Inspect the parser and fix edge cases.\n</SYSTEM_MESSAGE>"
+        );
+        let system_notice = "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-21T09:00:01Z sender=system priority=MESSAGE_PRIORITY_LOW content=Internal server notice\n</SYSTEM_MESSAGE>";
+        let initial_lines = [
+            json!({ "step_index": 0, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-21T09:00:00Z", "content": parent_task }),
+            json!({ "step_index": 1, "type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": "2026-12-21T09:00:01Z", "content": system_notice }),
+            json!({
+                "step_index": 2,
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-21T09:00:05Z",
+                "model": "gemini-4-neon-xhigh",
+                "thinking": "Check the parser file first.",
+                "tool_calls": [
+                    { "name": "read_file", "args": { "Path": "/path/to/workspace/src/parser.rs" } },
+                    { "name": "edit_file", "args": { "Path": "/path/to/workspace/src/parser.rs", "Target": "old", "Replacement": "new" } },
+                    { "name": "run_command", "args": { "CommandLine": "cargo test", "toolSummary": "Run tests" } },
+                ],
+            }),
+            json!({ "step_index": 3, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-21T09:00:08Z", "content": "file contents" }),
+            json!({ "step_index": 4, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-21T09:00:10Z", "content": "edited" }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        fixture.write_log(WORKER, &initial_lines);
+
+        let listed = list(&fixture.root, PARENT);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "Backend Engineer");
+        assert_eq!(listed[0].model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(listed[0].status, "running");
+        assert_eq!(listed[0].prompt.as_deref(), Some("Inspect the parser and fix edge cases."));
+        assert_eq!(listed[0].latest_activity.as_deref(), Some("执行 Run tests"));
+        assert_eq!(listed[0].created_at_ms, parse_rfc3339_ms("2026-12-21T09:00:00Z"));
+
+        let loaded = load(&fixture.root, PARENT, WORKER).unwrap();
+        assert_eq!(loaded.status.as_deref(), Some("running"));
+        assert_eq!(loaded.active_started_at_ms, parse_rfc3339_ms("2026-12-21T09:00:00Z"));
+        assert!(loaded.duration_ms.is_none());
+        let serialized = serde_json::to_string(&loaded.updates).unwrap();
+        assert!(serialized.contains("Inspect the parser and fix edge cases."));
+        assert!(!serialized.contains("Internal server notice"));
+        assert!(loaded.updates.iter().any(|u| {
+            u["sessionUpdate"] == "agent_thought_chunk"
+                && u["content"]["text"] == "Check the parser file first."
+        }));
+        assert!(loaded.updates.iter().any(|u| {
+            u["sessionUpdate"] == "tool_call"
+                && u["name"] == "read_file"
+                && u["kind"] == "read"
+                && u["locations"][0]["path"] == "/path/to/workspace/src/parser.rs"
+        }));
+        assert!(loaded.updates.iter().any(|u| {
+            u["sessionUpdate"] == "tool_call"
+                && u["name"] == "edit_file"
+                && u["kind"] == "edit"
+                && u["content"][0]["type"] == "diff"
+                && u["content"][0]["oldText"] == "old"
+                && u["content"][0]["newText"] == "new"
+        }));
+
+        // Append tool result and final response without tool_calls -> status becomes completed.
+        let appended = [
+            json!({ "step_index": 5, "type": "GENERIC", "status": "DONE", "created_at": "2026-12-21T09:00:15Z", "content": "ok" }),
+            json!({ "step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-21T09:00:25Z", "model": "gemini-4-neon-xhigh", "content": "All edge cases fixed." }),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let path = fixture
+            .root
+            .join(WORKER)
+            .join(".system_generated/logs/transcript.jsonl");
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        use std::io::Write;
+        file.write_all(appended.as_bytes()).unwrap();
+        file.flush().unwrap();
+
+        let listed_after = list(&fixture.root, PARENT);
+        assert_eq!(listed_after[0].status, "completed");
+        assert_eq!(listed_after[0].latest_activity.as_deref(), Some("All edge cases fixed."));
+
+        let loaded_after = load(&fixture.root, PARENT, WORKER).unwrap();
+        assert_eq!(loaded_after.status.as_deref(), Some("completed"));
+        assert_eq!(loaded_after.duration_ms, Some(25_000));
+        assert!(loaded_after.updates.iter().any(|u| {
+            u["sessionUpdate"] == "agent_message_chunk"
+                && u["content"]["text"] == "All edge cases fixed."
+        }));
+    }
+
+    #[test]
+    fn supports_if_none_match_and_incremental_append_and_truncation_fallback() {
+        let fixture = Fixture::new();
+        fs::remove_dir_all(fixture.parent_dir.join(".system_generated/swarm")).unwrap();
+        fixture.write_json(
+            &format!(".system_generated/subagents/{WORKER}.json"),
+            json!({
+                "conversationId": WORKER,
+                "subagentDescriptor": { "typeName": "research", "role": "Code Researcher" },
+                "state": "SUBAGENT_STATE_ALIVE",
+            }),
+        );
+        let first = json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Step one",
+            "tool_calls": [{ "name": "read_file", "args": { "Path": "/path/to/a.ts" } }],
+        });
+        fixture.write_log(WORKER, &format!("{first}\n"));
+
+        let loaded = load_with_revision(&fixture.root, PARENT, WORKER, None).unwrap();
+        let rev = loaded.revision.clone().expect("revision should be present");
+        assert!(loaded.unchanged.is_none());
+        assert_eq!(loaded.updates.len(), 2);
+
+        // Matching revision skips parsing and returns unchanged with empty updates.
+        let hit = load_with_revision(&fixture.root, PARENT, WORKER, Some(&rev)).unwrap();
+        assert_eq!(hit.unchanged, Some(true));
+        assert!(hit.updates.is_empty());
+        assert_eq!(hit.revision.as_deref(), Some(rev.as_str()));
+
+        // Partial line without trailing newline is ignored until completed.
+        let path = fixture
+            .root
+            .join(WORKER)
+            .join(".system_generated/logs/transcript.jsonl");
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"{\"step_index\":2,\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"ok\"}").unwrap();
+        }
+        let partial = load_with_revision(&fixture.root, PARENT, WORKER, Some(&rev)).unwrap();
+        assert_eq!(partial.updates.len(), 2);
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        let appended = load_with_revision(&fixture.root, PARENT, WORKER, Some(&rev)).unwrap();
+        assert!(appended.unchanged.is_none());
+        assert_eq!(appended.updates.len(), 3);
+        assert_eq!(appended.updates[2]["sessionUpdate"], "tool_call_update");
+
+        // Rewriting/truncating the file falls back to a full re-parse without stale entries.
+        let replacement = json!({
+            "step_index": 0,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "content": "Fresh log",
+        });
+        fixture.write_log(WORKER, &format!("{replacement}\n"));
+        let reloaded = load_with_revision(&fixture.root, PARENT, WORKER, None).unwrap();
+        assert_eq!(reloaded.updates.len(), 1);
+        assert_eq!(reloaded.updates[0]["content"]["text"], "Fresh log");
+    }
+
+    #[test]
+    fn handles_large_tail_records_waking_messages_and_parenthetical_roles() {
+        let fixture = Fixture::new();
+        fs::remove_dir_all(fixture.parent_dir.join(".system_generated/swarm")).unwrap();
+        fixture.write_json(
+            &format!(".system_generated/subagents/{WORKER}.json"),
+            json!({
+                "conversationId": WORKER,
+                "subagentDescriptor": { "typeName": "research", "role": "Backend Engineer (Rust)" },
+                "state": "SUBAGENT_STATE_ALIVE",
+            }),
+        );
+
+        // Before transcript exists, load_with_revision returns an empty session with revision.
+        let pending = load_with_revision(&fixture.root, PARENT, WORKER, None).unwrap();
+        assert!(pending.updates.is_empty());
+        assert!(pending.revision.as_deref().unwrap().starts_with("empty:"));
+        assert_eq!(pending.name.as_deref(), Some("Backend Engineer (Rust)"));
+
+        // Empty 0-byte transcript must not poison meta_cache head fields once records are written.
+        fixture.write_log(WORKER, "");
+        let _ = list(&fixture.root, PARENT);
+
+        let multi_block = format!(
+            "<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T07:00:00Z sender={PARENT} content=Inspect module\n</SYSTEM_MESSAGE>\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-24T07:00:00Z sender=system content=Internal notice\n</SYSTEM_MESSAGE>"
+        );
+        let head = json!({
+            "step_index": 0,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-24T07:00:00Z",
+            "content": multi_block,
+        });
+        let big_reply = "A".repeat(48 * 1024);
+        let tail = json!({
+            "step_index": 1,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "created_at": "2026-12-24T07:01:00Z",
+            "model": "gemini-4-neon-xhigh",
+            "content": big_reply,
+        });
+        fixture.write_log(WORKER, &format!("{head}\n{tail}\n"));
+
+        let summaries = list(&fixture.root, PARENT);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].name, "Backend Engineer (Rust)");
+        assert_eq!(summaries[0].status, "completed");
+        assert_eq!(summaries[0].model.as_deref(), Some("gemini-4-neon-xhigh"));
+        assert_eq!(summaries[0].prompt.as_deref(), Some("Inspect module"));
+        assert!(summaries[0].created_at_ms.is_some());
+
+        // A waking parent SYSTEM_MESSAGE after swarm_wait must transition back to running.
+        let wait_call = json!({
+            "step_index": 2,
+            "type": "PLANNER_RESPONSE",
+            "status": "DONE",
+            "model": "gemini-4-neon-xhigh",
+            "tool_calls": [{ "name": "swarm_wait", "args": {} }],
+        });
+        let wake_msg = json!({
+            "step_index": 3,
+            "type": "SYSTEM_MESSAGE",
+            "status": "DONE",
+            "created_at": "2026-12-24T07:02:00Z",
+            "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={PARENT} content=Resume work\n</SYSTEM_MESSAGE>"),
+        });
+        fixture.write_log(WORKER, &format!("{head}\n{wait_call}\n{wake_msg}\n"));
+        let woken = list(&fixture.root, PARENT);
+        assert_eq!(woken[0].status, "running");
     }
 }

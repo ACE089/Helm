@@ -975,4 +975,257 @@ describe("turn-groups and UI SSR rendering", () => {
     });
     expect(waitingDuration).toBe(20_000);
   });
+
+  it("keeps async Antigravity invoke_subagent running, renders latestActivity, and preserves identity on unchanged sync", () => {
+    let state = createChatState({ harness: "antigravity" });
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "agy-async-1",
+        name: "invoke_subagent",
+        status: "in_progress",
+        rawInput: { TypeName: "self", Role: "Backend Engineer", Prompt: "Audit parser" },
+      },
+    }, 100);
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "agy-async-1",
+        status: "completed",
+        rawOutput: "Created At: 2026-12-24T06:00:00Z\nCompleted At: 2026-12-24T06:00:01Z\nCreated the following subagent:\n{\n  \"conversationId\": \"child-uuid-1\"\n}",
+      },
+    }, 200);
+
+    expect(state.subagents?.["agy-async-1"]).toMatchObject({
+      sessionId: "child-uuid-1",
+      name: "Backend Engineer",
+      status: "running",
+      inspectable: true,
+    });
+    expect(state.subagents?.["agy-async-1"].summary).toBeUndefined();
+    expect(state.subagents?.["agy-async-1"].events.map((e) => e.kind)).toEqual(["started"]);
+
+    const syncSummary = {
+      id: "child-uuid-1",
+      sessionId: "child-uuid-1",
+      name: "Backend Engineer",
+      role: "self",
+      model: "gemini-4-neon-xhigh",
+      status: "running" as const,
+      createdAtMs: 100,
+      updatedAtMs: 300,
+      latestActivity: "读取 parser.rs",
+      inspectable: true,
+    };
+    const synced = reduceChat(state, { kind: "local_subagents_sync", summaries: [syncSummary] }, 300);
+    expect(synced.subagents?.["agy-async-1"]).toMatchObject({
+      status: "running",
+      model: "gemini-4-neon-xhigh",
+      latestActivity: "读取 parser.rs",
+    });
+
+    // Identical sync returns the exact same ChatState and subagents reference (no redundant re-renders).
+    const syncedAgain = reduceChat(synced, { kind: "local_subagents_sync", summaries: [syncSummary] }, 400);
+    expect(syncedAgain).toBe(synced);
+    expect(syncedAgain.subagents).toBe(synced.subagents);
+
+    // Card displays the live latestActivity snippet and formatted model while running.
+    const cardHtml = renderToStaticMarkup(
+      createElement(SubagentActivityCard, {
+        subagentId: "agy-async-1",
+        record: synced.subagents?.["agy-async-1"],
+        tabId: "tab-1",
+      }),
+    );
+    expect(cardHtml).toContain("Backend Engineer");
+    expect(cardHtml).toContain("Gemini 4 Neon · 超高");
+    expect(cardHtml).toContain("读取 parser.rs");
+
+    // Once backend reports completed, status settles cleanly.
+    const finished = reduceChat(
+      synced,
+      { kind: "local_subagents_sync", summaries: [{ ...syncSummary, status: "completed", updatedAtMs: 500 }] },
+      500,
+    );
+    expect(finished.subagents?.["agy-async-1"]?.status).toBe("completed");
+  });
+
+  it("deduplicates Antigravity invoke_subagent against early local discovery, replays async launches as completed, and renders model in list", () => {
+    expect(formatSubagentModelEffort("gemini-4-neon-xhigh")).toBe("Gemini 4 Neon · 超高");
+    expect(formatSubagentModelEffort("gemini-pro-orchestrator-neon")).toBe("Orchestrator (Neon)");
+    expect(formatSubagentModelEffort("inherit")).toBe("");
+
+    // Scenario A: local_subagents_sync discovers child UUID before invoke_subagent returns conversationId.
+    let state = createChatState({ harness: "antigravity" });
+    state = reduceChat(state, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-1",
+        name: "invoke_subagent",
+        status: "in_progress",
+        rawInput: { TypeName: "research", Role: "Preview & Files Auditor", Model: "inherit", Prompt: "Audit file preview security in full detail" },
+      },
+    }, 100);
+    // Simulate early discovery before conversationId arrives on tool_call_update.
+    state = reduceChat(state, {
+      kind: "local_subagents_sync",
+      summaries: [{
+        id: "uuid-child-1",
+        sessionId: "uuid-child-1",
+        name: "Preview & Files Auditor",
+        role: "research",
+        model: "gemini-4-neon-xhigh",
+        status: "running",
+        prompt: "Audit file preview security in full detail",
+        latestActivity: "读取 preview.rs",
+        inspectable: true,
+      }],
+    }, 150);
+    expect(Object.keys(state.subagents ?? {})).toEqual(["call-1"]);
+    expect(state.subagents?.["call-1"]).toMatchObject({
+      sessionId: "uuid-child-1",
+      model: "gemini-4-neon-xhigh",
+      status: "running",
+    });
+
+    // Even if an orphan entry keyed by child UUID already existed, tool_call_update collapses it.
+    let dupState = createChatState({
+      harness: "antigravity",
+      subagents: {
+        "uuid-child-2": {
+          id: "uuid-child-2",
+          sessionId: "uuid-child-2",
+          name: "research",
+          role: "research",
+          model: "gemini-4-carbon-high",
+          status: "running",
+          inspectable: true,
+          events: [],
+        },
+      },
+    });
+    dupState = reduceChat(dupState, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-2",
+        name: "invoke_subagent",
+        status: "in_progress",
+        rawInput: { TypeName: "research", Role: "Git History Auditor", Prompt: "Audit git history" },
+      },
+    }, 100);
+    dupState = reduceChat(dupState, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-2",
+        status: "completed",
+        rawOutput: { output: "Created the following subagent:\n{\"conversationId\":  \"uuid-child-2\"}" },
+      },
+    }, 200);
+    expect(Object.keys(dupState.subagents ?? {})).toEqual(["call-2"]);
+    expect(dupState.subagents?.["call-2"]).toMatchObject({
+      sessionId: "uuid-child-2",
+      name: "Git History Auditor",
+      model: "gemini-4-carbon-high",
+      status: "running",
+    });
+
+    // Scenario B: replay of async invoke_subagent settles as completed (not interrupted) and deduplicates on acp_ready.
+    let replaying = createChatState({
+      harness: "antigravity",
+      subagents: {
+        "uuid-child-3": {
+          id: "uuid-child-3",
+          sessionId: "uuid-child-3",
+          name: "Terminal Links Auditor",
+          role: "research",
+          model: "gemini-4-neon-xhigh",
+          status: "completed",
+          inspectable: true,
+          events: [],
+        },
+      },
+    });
+    replaying = reduceChat(replaying, { kind: "local_acp_replay" }, 100);
+    replaying = reduceChat(replaying, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "call-3",
+        name: "invoke_subagent",
+        status: "in_progress",
+        rawInput: { TypeName: "research", Role: "Terminal Links Auditor", Prompt: "Audit terminal links" },
+      },
+    }, 110);
+    replaying = reduceChat(replaying, {
+      kind: "acp_update",
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-3",
+        status: "completed",
+        rawOutput: "Created the following subagent:\n{\"conversationId\":\"uuid-child-3\"}",
+      },
+    }, 120);
+    replaying = reduceChat(replaying, {
+      kind: "acp_ready",
+      sessionId: "main-1",
+      loaded: true,
+      agentName: null,
+      agentVersion: null,
+      configOptions: [],
+      supportsImages: true,
+    }, 130);
+    expect(Object.keys(replaying.subagents ?? {})).toEqual(["call-3"]);
+    expect(replaying.subagents?.["call-3"]).toMatchObject({
+      sessionId: "uuid-child-3",
+      name: "Terminal Links Auditor",
+      model: "gemini-4-neon-xhigh",
+      status: "completed",
+    });
+
+    // SubagentsPane list view visibly renders formatted model for both active and finished subagents.
+    const listTab = {
+      id: "tab-agy",
+      harness: "antigravity",
+      acpConfig: {},
+      cwd: "/example/repo",
+      projectName: "repo",
+      title: "Audit",
+      mode: "default",
+      model: null,
+      effort: null,
+      queuedPrompts: [],
+      injectedPrompts: [],
+      startingPrompt: null,
+      live: true,
+      lastActiveAt: 1000,
+      draft: "",
+      segments: [],
+      attachments: [],
+      images: [],
+      unread: false,
+      lastError: false,
+      chat: {
+        ...createChatState({ harness: "antigravity", sessionId: "main-1" }),
+        subagents: {
+          "call-1": state.subagents!["call-1"],
+          "call-3": replaying.subagents!["call-3"],
+        },
+      },
+    } as unknown as TabState;
+    const listHtml = renderToStaticMarkup(
+      createElement(SubagentsPane, {
+        tab: listTab,
+        selectedSubagentId: null,
+        onSelectSubagent: () => {},
+      }),
+    );
+    expect(listHtml).toContain("Gemini 4 Neon · 超高");
+    expect(listHtml).toContain("Preview &amp; Files Auditor");
+    expect(listHtml).toContain("Terminal Links Auditor");
+  });
 });

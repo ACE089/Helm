@@ -40,6 +40,7 @@ import {
   appendQuoteSegment,
   attachmentsToUserImages,
   editQueuedPrompt,
+  hasDraftSegmentsContent,
   imagesToAttachments,
   inlineQuotePreview,
   normalizeAttachments,
@@ -618,7 +619,7 @@ export interface AppState {
   openSession: (summary: SessionSummary, initialAcpConfig?: Record<string, string>) => Promise<void>;
   selectTab: (tabId: string) => void;
   setDraft: (text: string) => void;
-  setDraftSegments: (segments: DraftSegment[]) => void;
+  setDraftSegments: (segments: DraftSegment[], tabId?: string) => void;
   applyComposerHistory: (
     tabId: string,
     draft: ComposerDraftSnapshot,
@@ -1396,13 +1397,13 @@ function flushEvents() {
         if (upd?.sessionUpdate === "subagent_update" && typeof upd.subagentId === "string" && !tab.chat.subagents?.[upd.subagentId]) {
           subagentsToSync.add(tabId);
         }
-        const swarmTool = [upd?.name, upd?.title].some(
-          (value) => typeof value === "string" && /\bswarm\b/i.test(value),
+        const subagentTool = [upd?.name, upd?.title].some(
+          (value) => typeof value === "string" && /\b(?:swarm|invoke_subagent|send_message)\b/i.test(value),
         );
         if (
           tab.harness === "antigravity" &&
           !tab.chat.acp?.replay &&
-          (chat.subagents !== tab.chat.subagents || swarmTool)
+          (chat.subagents !== tab.chat.subagents || subagentTool)
         ) {
           subagentsToSync.add(tabId);
         }
@@ -2345,7 +2346,7 @@ function splitBtwSegmentsForDraft(segments: DraftSegment[]): {
         id: seg.id || `side-quote-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
         text: seg.text,
       });
-    } else if (seg.type === "text") {
+    } else if (seg.type === "text" || seg.type === "paste") {
       currentText += seg.text;
     }
   }
@@ -4826,15 +4827,25 @@ export const useApp = create<AppState>((set, get) => {
       );
     },
 
-    setDraftSegments: (segments) => {
-      set((state) =>
-        withActiveOrWelcomeTab(state, (tab) => ({
-          ...tab,
-          segments,
-          draft: segmentsToPlainText(segments),
-          composerHistory: null,
-        })),
-      );
+    setDraftSegments: (segments, targetTabId) => {
+      const updater = (tab: TabState): TabState => ({
+        ...tab,
+        segments,
+        draft: segmentsToPlainText(segments),
+        composerHistory: null,
+      });
+      set((state) => {
+        if (!targetTabId) {
+          return withActiveOrWelcomeTab(state, updater);
+        }
+        if (state.welcomeTab.id === targetTabId) {
+          return { welcomeTab: updater(state.welcomeTab) };
+        }
+        if (state.tabs[targetTabId]) {
+          return withTab(state, targetTabId, updater);
+        }
+        return state;
+      });
     },
 
     applyComposerHistory: (tabId, draft, history) => {
@@ -5433,7 +5444,7 @@ export const useApp = create<AppState>((set, get) => {
           Boolean(btwSerialized.text) ||
           btwImages.length > 0 ||
           btwAttachments.length > 0 ||
-          btwSegments.some((seg) => seg.type === "quote" || seg.type === "mention");
+          hasDraftSegmentsContent(btwSegments);
 
         if (!hasBtwPayload) {
           set((current) =>
@@ -6921,16 +6932,14 @@ export const useApp = create<AppState>((set, get) => {
           ]);
           if (!summaries.length && !external.length) return;
           set((state) =>
-            withTab(state, tabId, (current) =>
-              current.chat.sessionId !== requestedSessionId
-                ? current
-                : {
-                    ...current,
-                    chat: restoreExternal(
-                      reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()), external,
-                    ),
-                  },
-            ),
+            withTab(state, tabId, (current) => {
+              if (current.chat.sessionId !== requestedSessionId) return current;
+              const nextChat = restoreExternal(
+                reduceChat(current.chat, { kind: "local_subagents_sync", summaries }, Date.now()),
+                external,
+              );
+              return nextChat === current.chat ? current : { ...current, chat: nextChat };
+            }),
           );
         } catch {
           // Background discovery should not surface errors into chat.

@@ -200,14 +200,22 @@ export function createTauriBridge(): Bridge {
       invoke<HarnessChangelog>("harness_changelog", { harness, targetVersion: targetVersion ?? null }).then(localizeWithError),
     acpDeleteSessions: (harness, sessionIds) => invoke("acp_delete_sessions", { harness, sessionIds }),
     listSubagents: (harness, sessionId, cwd, tabId) =>
-      invoke<SubagentSummary[]>("list_subagents", { harness, sessionId, cwd, tabId: tabId ?? null }),
-    loadSubagentSession: (harness, parentSessionId, subagentSessionId, cwd, tabId) =>
+      invoke<SubagentSummary[]>("list_subagents", { harness, sessionId, cwd, tabId: tabId ?? null }).then(
+        (items) =>
+          items.map((item) =>
+            item.latestActivity
+              ? { ...item, latestActivity: localizeBackendMessage(item.latestActivity) }
+              : item,
+          ),
+      ),
+    loadSubagentSession: (harness, parentSessionId, subagentSessionId, cwd, tabId, ifNoneMatch) =>
       invoke<LoadedSubagentSession>("load_subagent_session", {
         harness,
         parentSessionId,
         subagentSessionId,
         cwd,
         tabId: tabId ?? null,
+        ifNoneMatch: ifNoneMatch ?? null,
       }),
     getSwarmBoard: (sessionId) => invoke<SwarmBoard | null>("get_swarm_board", { sessionId }),
     initClaudeMode: (existingInstall) => invoke("init_claude_mode", { existingInstall }),

@@ -73,7 +73,8 @@ export function SymbolMatchesPicker({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/20 px-4 pt-[14vh]"
+      data-modal-overlay="true"
+      className="fixed inset-0 z-[100] flex items-start justify-center bg-black/20 px-4 pt-[14vh]"
       onMouseDown={onClose}
     >
       <div
