@@ -21,6 +21,7 @@ interface Props {
   activeId?: string;
   onMove: (id: string, over: string) => void;
   files?: boolean;
+  pinFirstTab?: boolean;
 }
 
 const REVEAL_PADDING = 20;
@@ -50,7 +51,7 @@ function reveal(node: HTMLElement, smooth: boolean) {
   }
 }
 
-export function TabStrip({ label, tabs, activeId, onMove, files }: Props) {
+export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = false }: Props) {
   const trackRef = useRef<HTMLDivElement>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -148,7 +149,14 @@ export function TabStrip({ label, tabs, activeId, onMove, files }: Props) {
 
   function beginDrag(event: PointerEvent<HTMLDivElement>, index: number) {
     suppressClick.current = false;
-    if (tabs.length <= 1 || event.button !== 0 || !event.isPrimary || (event.target as Element).closest("button")) {
+    const firstMovableIndex = pinFirstTab ? 1 : 0;
+    if (
+      index < firstMovableIndex ||
+      tabs.length - firstMovableIndex <= 1 ||
+      event.button !== 0 ||
+      !event.isPrimary ||
+      (event.target as Element).closest("button")
+    ) {
       return;
     }
     const node = event.currentTarget;
@@ -160,6 +168,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files }: Props) {
     const bounds = track.getBoundingClientRect();
     const gap = parseFloat(getComputedStyle(track).columnGap) || 0;
     const width = node.offsetWidth + gap;
+    const minDx = pinFirstTab ? peers[firstMovableIndex].offsetLeft - node.offsetLeft : -Infinity;
     const centers = peers.map((el) => el.offsetLeft + el.offsetWidth / 2);
     let x = startX;
     let to = index;
@@ -177,7 +186,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files }: Props) {
       );
       const before = track.scrollLeft;
       if (speed) track.scrollLeft += speed;
-      const dx = x - startX + track.scrollLeft - scroll;
+      const dx = Math.max(minDx, x - startX + track.scrollLeft - scroll);
       const center = centers[index] + dx;
       to = centers.reduce((n, c, i) => n + Number(i !== index && center > c), 0);
       peers.forEach((el, i) => {

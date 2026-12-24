@@ -91,7 +91,7 @@ async function setup(t) {
   };
 }
 
-async function bridgeFor(t, fixture, { bypass = false, supportsTaskMessage, onProgress } = {}) {
+async function bridgeFor(t, fixture, { bypass = false, supportsTaskMessage, onProgress, batches } = {}) {
   const path = join(fixture.cwd, 's');
   const events = [];
   const sockets = new Set();
@@ -109,9 +109,10 @@ async function bridgeFor(t, fixture, { bypass = false, supportsTaskMessage, onPr
         }
         const ready = `${JSON.stringify({
           type: 'ready', bypass, supportsTaskMessage, home: fixture.cwd, path: fixture.path,
+          batches: event.operation === 'images' ? batches : undefined,
           env: { LANG: 'mock-helm-locale', HTTP_PROXY: 'forbidden-value' },
         })}\n`;
-        if (event.operation === 'models') socket.end(ready);
+        if (event.operation === 'models' || event.operation === 'images') socket.end(ready);
         else socket.write(ready);
       }
       if (event.type === 'progress') onProgress?.(event, socket);
@@ -277,4 +278,55 @@ test('suppresses raw failure diagnostics and marks UTF-8 summary truncation', { 
   assert.equal(success.code, 0);
   assert.ok(Buffer.byteLength(success.result.summary) <= 2048);
   assert.match(success.result.summary, /^界+…$/);
+});
+
+test('standalone image lookup finishes normally without launching agy or requiring storage', async (t) => {
+  const fixture = await setup(t);
+  const lookup = await fixture.run(['images'], { env: { CODEX_SANDBOX: 'seatbelt' } });
+  assert.equal(lookup.code, 0);
+  assert.equal(lookup.stderr, '');
+  assert.deepEqual(lookup.result, { status: 'completed', supported: false, batches: [] });
+  await assert.rejects(fixture.record(), { code: 'ENOENT' });
+  assert.equal((await fixture.run(['run', '--prompt', 'Continue with text'])).code, 0);
+});
+
+test('image lookup distinguishes an empty Helm session from a broken connection', async (t) => {
+  const fixture = await setup(t);
+  const { env } = await bridgeFor(t, fixture, { batches: [] });
+  const lookup = await fixture.run(['images'], { env });
+  assert.equal(lookup.code, 0);
+  assert.deepEqual(lookup.result, { status: 'completed', supported: true, batches: [] });
+  for (const broken of [
+    { HELM_ANTIGRAVITY_SOCKET: '' },
+    { HELM_ANTIGRAVITY_CAPABILITY: capability },
+    { ...env, HELM_ANTIGRAVITY_CAPABILITY: 'wrong-capability' },
+  ]) {
+    const failure = await fixture.run(['images'], { env: broken });
+    assert.equal(failure.code, 1);
+    assert.equal(failure.result.status, 'failed');
+    assert.match(failure.result.error, /bridge is unavailable/);
+    assert.equal(failure.result.supported, undefined);
+  }
+  await assert.rejects(fixture.record(), { code: 'ENOENT' });
+});
+
+test('image handoff requires Helm and never accepts file paths or starts a text-only fallback', async (t) => {
+  const fixture = await setup(t);
+  const id = conversation + '-1';
+  for (const args of [['run'], ['resume', '--conversation-id', conversation]]) {
+    const { result } = await fixture.run([...args, '--image', id, '--prompt', 'Inspect']);
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /live Helm session/);
+  }
+  const bridge = await bridgeFor(t, fixture);
+  const missing = await fixture.run(['images'], { env: bridge.env });
+  assert.equal(missing.code, 1);
+  assert.match(missing.result.error, /listing is unavailable/);
+  for (const ref of ['example.png', '../image.png', 'data:image/png;base64,AQ==', id]) {
+    const { result } = await fixture.run(['run', '--image', ref, '--prompt', 'Inspect'], { env: bridge.env });
+    assert.equal(result.status, 'failed');
+    assert.match(result.error, /image IDs|requested images/);
+  }
+  assert.equal(bridge.events.filter(e => e.operation === 'run').length, 1);
+  await assert.rejects(fixture.record(), { code: 'ENOENT' });
 });

@@ -17,11 +17,29 @@ Both `run` and `resume` need writable Antigravity session storage outside the wo
 
 ## Prepare a handoff
 
-Run from the intended working directory. Resolve the bundled runner relative to this SKILL.md. Use Node.js 20.3+ and an authenticated agy CLI with stream-json input and output. If authentication is missing, report the blocker to the caller.
+Run from the intended working directory. Set `RUNNER` to the path of `scripts/agy-runner.mjs` beside this skill. Use Node.js 20.3+ and an authenticated agy CLI with stream-json input and output. If authentication is missing, report the blocker to the caller.
 
 Before delegating edits, note existing changes in each affected repository so you can distinguish the user's work during review. Define observable acceptance criteria.
 
 Give the child a specific objective, relevant files or context, allowed changes, constraints, and a way to verify completion. Ask for a short handoff with changed files or evidence, checks run, and unresolved risks. Send only what the task needs. Omit credentials and unrelated conversation history. Keep the child within the user's scope, including any read-only restriction. Avoid further delegation unless explicitly requested.
+
+## User images
+
+Skip this check for text-only work. When authorized work depends on a screenshot or other user image, run this local check once. It does not launch a child or require Antigravity session storage.
+
+```sh
+node "$RUNNER" images
+```
+
+Let the runner detect Helm. Never inspect or print the bridge environment.
+
+- `supported: false` is normal outside Helm. Skip `--image` for the rest of this session. Do not retry, troubleshoot, request permissions for image access, or look for a workaround. If your own description suffices, include it in the text handoff and continue. If the child must see the original, report that limitation and proceed only with independent work.
+- `supported: true` means Helm is connected. An empty `batches` list means no images are available. Continue text-only work normally.
+- If the check fails, report the connection or listing error once. Do not repeatedly probe or bypass the bridge.
+
+Helm lists image-bearing messages in chronological order with `sentAtMs`, `imageCount` and `imageIds` in attachment order. Match the intended message and positions, including earlier turns. A null or missing ID means that attachment is unavailable. Only images sent during the current parent process are available. The cache holds up to 128 images and 64 MiB, evicting the oldest batches first.
+
+For either `run` or `resume`, repeat `--image ID` in the desired order using only IDs needed for this task. For example, add `--image "$FIRST_ID" --image "$SECOND_ID"` to compare two screenshots. Reattach relevant originals on follow-ups. Helm supplies temporary files for that invocation and the runner checks for successful reads. Do not put paths or base64 into the prompt. If a reference is ambiguous, unavailable or unread, report the gap. Never silently substitute a description or another image.
 
 ## Choose reasoning for the subtask
 
@@ -32,7 +50,7 @@ Give the child a specific objective, relevant files or context, allowed changes,
 
 ## Run and follow up
 
-Set RUNNER to the path of scripts/agy-runner.mjs beside this skill. Use a fresh unique run ID (1–64 letters, digits, underscores or hyphens) for **each** invocation, including follow-ups. Put it immediately after run or resume. Give the task a short descriptive name in the user's language.
+Use a fresh unique run ID (1–64 letters, digits, underscores or hyphens) for **each** invocation, including follow-ups. Put it immediately after run or resume. Give the task a short descriptive name in the user's language.
 
 ```sh
 node "$RUNNER" run --run-id auth-review-01 --name "Review retry handling" --effort high --prompt-stdin <<'TASK'

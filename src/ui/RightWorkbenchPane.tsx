@@ -392,7 +392,7 @@ export function RightWorkbenchPane({
     };
   });
   if (fullscreen) {
-    stripTabs.splice(rightPanel?.mainTabIndex ?? 0, 0, {
+    stripTabs.unshift({
       id: MAIN_CHAT_TAB,
       label: mainTitle,
       title: autoFullscreen ? msg("主会话 · {title}", { title: mainTitle }) : msg("主会话 · {title}（双击退出全屏）", { title: mainTitle }),
@@ -506,7 +506,8 @@ export function RightWorkbenchPane({
             label={msg("右侧工作台标签")}
             tabs={stripTabs}
             activeId={fullscreenMainActive ? MAIN_CHAT_TAB : activeTab?.id}
-            onMove={(id, over) => useApp.getState().moveRightTab(tab.id, id, over, !!fullscreen)}
+            onMove={(id, over) => useApp.getState().moveRightTab(tab.id, id, over)}
+            pinFirstTab={fullscreen}
           />
           <WorkbenchAddMenu
             tabId={tab.id}

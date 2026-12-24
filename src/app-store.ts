@@ -486,7 +486,6 @@ export interface RightPanelState {
   open: boolean;
   fullscreen: boolean;
   fullscreenMainActive: boolean;
-  mainTabIndex?: number;
   activeId: string;
   tabs: RightWorkbenchTab[];
   reviewRevealRequest?: ReviewRevealRequest | null;
@@ -716,7 +715,7 @@ export interface AppState {
   ) => Promise<boolean>;
   navigateFileHistory: (delta: -1 | 1, tabId?: string) => boolean;
   recordFileNavJump: (tabId: string, from: FileNavLocation, to: FileNavLocation) => void;
-  moveRightTab: (tabId: string, id: string, overId: string, fullscreen: boolean) => void;
+  moveRightTab: (tabId: string, id: string, overId: string) => void;
   selectFileTab: (tabId: string, path: string) => void;
   moveFileTab: (tabId: string, path: string, overPath: string) => void;
   closeFileTab: (tabId: string, path: string) => void;
@@ -7335,18 +7334,17 @@ export const useApp = create<AppState>((set, get) => {
       return true;
     },
 
-    moveRightTab: (tabId, id, overId, fullscreen) => {
+    moveRightTab: (tabId, id, overId) => {
       set((state) => {
         const panel = state.rightPanels[tabId];
         if (!panel) return {};
-        const ids = panel.tabs.map((t) => t.id);
-        if (fullscreen) ids.splice(Math.min(panel.mainTabIndex ?? 0, ids.length), 0, MAIN_CHAT_TAB);
-        const order = moveItem(ids, ids.indexOf(id), ids.indexOf(overId));
-        if (order === ids) return {};
-        const byId = new Map(panel.tabs.map((t) => [t.id, t]));
-        const tabs = order.filter((key) => key !== MAIN_CHAT_TAB).map((key) => byId.get(key)!);
-        const mainTabIndex = fullscreen ? order.indexOf(MAIN_CHAT_TAB) : panel.mainTabIndex;
-        return { rightPanels: { ...state.rightPanels, [tabId]: { ...panel, tabs, mainTabIndex } } };
+        const tabs = moveItem(
+          panel.tabs,
+          panel.tabs.findIndex((tab) => tab.id === id),
+          panel.tabs.findIndex((tab) => tab.id === overId),
+        );
+        if (tabs === panel.tabs) return {};
+        return { rightPanels: { ...state.rightPanels, [tabId]: { ...panel, tabs } } };
       });
     },
 

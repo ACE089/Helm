@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { accessSync, constants } from 'node:fs';
 import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { parseArgs } from 'node:util';
 
 const levels = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -25,21 +25,23 @@ class RunnerError extends Error {}
 function usage() {
   return [
     'node agy-runner.mjs models',
-    'node agy-runner.mjs run [--run-id ID] [--name NAME] [--model ID] [--effort LEVEL] (--prompt TEXT | --prompt-stdin)',
-    'node agy-runner.mjs resume --conversation-id UUID [--run-id ID] [--name NAME] [--model ID] [--effort LEVEL] (--prompt TEXT | --prompt-stdin)',
+    'node agy-runner.mjs images (checks Helm support and lists available images)',
+    'node agy-runner.mjs run [--run-id ID] [--name NAME] [--model ID] [--effort LEVEL] [--image ID ...] (--prompt TEXT | --prompt-stdin)',
+    'node agy-runner.mjs resume --conversation-id UUID [--run-id ID] [--name NAME] [--model ID] [--effort LEVEL] [--image ID ...] (--prompt TEXT | --prompt-stdin)',
     `Effort levels: ${levels.join(', ')}, highest.`,
   ].join('\n');
 }
 
 function parseInvocation(args) {
   const [operation, ...flags] = args;
-  if (flags.length === 0 && ['models', '--help', 'help'].includes(operation)) return { operation };
-  if (operation !== 'run' && operation !== 'resume') throw new RunnerError('Choose run, resume, or models. See --help.');
+  if (flags.length === 0 && ['models', 'images', '--help', 'help'].includes(operation)) return { operation };
+  if (operation !== 'run' && operation !== 'resume') throw new RunnerError('Choose run, resume, images, or models. See --help.');
   let values;
   try {
     ({ values } = parseArgs({ args: flags, options: {
       'run-id': { type: 'string' }, name: { type: 'string' }, model: { type: 'string' },
       effort: { type: 'string' }, 'conversation-id': { type: 'string' },
+      image: { type: 'string', multiple: true },
       prompt: { type: 'string' }, 'prompt-stdin': { type: 'boolean' },
     } }));
   } catch {
@@ -55,7 +57,12 @@ function parseInvocation(args) {
   if (operation === 'resume' && !uuid.test(resumeId ?? '')) throw new RunnerError('Resume requires a full conversation UUID.');
   if (operation === 'run' && resumeId !== undefined) throw new RunnerError('Use resume to load a conversation ID.');
   if (Boolean(stdin) === (prompt !== undefined)) throw new RunnerError('Supply exactly one of --prompt and --prompt-stdin.');
-  return { operation, runId: id, name: name.trim(), model, effort, prompt, stdin, resumeId: resumeId?.toLowerCase() };
+  const imageIds = values.image;
+  if (imageIds && (imageIds.length > 128 || new Set(imageIds).size !== imageIds.length ||
+      imageIds.some((id) => !uuid.test(id.slice(0, 36)) || !/^-[1-9][0-9]{0,2}$/.test(id.slice(36))))) {
+    throw new RunnerError('Use unique image IDs from the Helm images command.');
+  }
+  return { operation, imageIds, runId: id, name: name.trim(), model, effort, prompt, stdin, resumeId: resumeId?.toLowerCase() };
 }
 
 async function readPrompt(invocation, signal) {
@@ -116,7 +123,10 @@ function cleanEnvironment(ready) {
 async function openBridge(hello, controller) {
   const path = process.env.HELM_ANTIGRAVITY_SOCKET;
   const token = process.env.HELM_ANTIGRAVITY_CAPABILITY;
-  if (path === undefined && token === undefined) return undefined;
+  if (path === undefined && token === undefined) {
+    if (hello.imageIds) throw new RunnerError('Image references require a live Helm session.');
+    return undefined;
+  }
   if (!path || !token) throw new RunnerError('The Helm Antigravity bridge is unavailable.');
   controller.signal.throwIfAborted();
   const socket = createConnection(path);
@@ -129,13 +139,15 @@ async function openBridge(hello, controller) {
   try {
     ready = await new Promise((resolve, reject) => {
       let response = '';
-      const unavailable = () => new RunnerError('The Helm Antigravity bridge is unavailable.');
+      const unavailable = () => new RunnerError(hello.imageIds
+        ? 'Helm could not prepare the requested images. Check the live session and image IDs.'
+        : 'The Helm Antigravity bridge is unavailable.');
       const timeout = setTimeout(() => socket.destroy(), 3000);
       socket.on('error', () => reject(unavailable()));
       socket.on('close', () => {
         clearTimeout(timeout);
         reject(unavailable());
-        if (ready && hello.operation !== 'models' && !closing) controller.abort();
+        if (ready && hello.operation === 'run' && !closing) controller.abort();
       });
       socket.once('connect', () => socket.write(`${JSON.stringify({ type: 'hello', token, pid: process.pid, ...hello })}\n`));
       socket.setEncoding('utf8');
@@ -318,7 +330,7 @@ function limitUtf8(text, max) {
   return `${bytes.subarray(0, end).toString('utf8')}…`;
 }
 
-const inheritedSecrets = Object.entries(process.env)
+const redactions = Object.entries(process.env)
   .filter(([key, value]) => /(?:token|secret|password|proxy|api.?key|authorization|capability)/i.test(key) && value.length >= 8)
   .map(([, value]) => value).sort((a, b) => b.length - a.length);
 
@@ -326,7 +338,7 @@ function publicText(value, prompt, maxBytes = maxPublicText) {
   if (typeof value !== 'string') return undefined;
   let text = value.slice(0, 32768);
   if (prompt?.length >= 8) text = text.replaceAll(prompt, '[task prompt]');
-  for (const secret of inheritedSecrets) text = text.replaceAll(secret, '[redacted]');
+  for (const secret of redactions) text = text.replaceAll(secret, '[redacted]');
   text = text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]')
     .replace(/(\b(?:bearer|authorization:\s*basic)\s+)[\w.+/=-]+/gi, '$1[redacted]')
@@ -338,12 +350,38 @@ function publicText(value, prompt, maxBytes = maxPublicText) {
   return text ? limitUtf8(text, maxBytes) : undefined;
 }
 
+// stream-json supports text input only. Require a successful multimodal read
+// for each selected file before reporting an image-dependent task as complete.
+function readPath(parameters) {
+  if (typeof parameters === 'string') {
+    try { parameters = JSON.parse(parameters); } catch { return undefined; }
+  }
+  if (!parameters || typeof parameters !== 'object') return undefined;
+  return Object.entries(parameters).find(([key]) => /^(?:absolute_?path|file_?path|path|target_?file)$/i.test(key))?.[1];
+}
+
 async function runAgent(invocation, prompt, selection, bridge, signal, state) {
   const args = ['--input-format', 'stream-json', '--output-format', 'stream-json'];
   if (invocation.resumeId) args.push('--conversation', invocation.resumeId);
   if (selection.model) args.push('--model', selection.model);
   if (selection.effortFlag) args.push('--effort', selection.effortFlag);
   if (bridge?.ready.bypass) args.push('--dangerously-skip-permissions');
+
+  let content = prompt;
+  const unread = new Set();
+  const pendingReads = new Map();
+  if (invocation.imageIds) {
+    const paths = bridge?.ready.imagePaths;
+    if (!Array.isArray(paths) || paths.length !== invocation.imageIds.length || new Set(paths).size !== paths.length ||
+        paths.some((path) => typeof path !== 'string' || !isAbsolute(path) || dirname(path) !== dirname(paths[0]))) {
+      throw new RunnerError('Helm did not provide all requested images.');
+    }
+    const directory = dirname(paths[0]);
+    args.push('--add-dir', directory);
+    redactions.push(directory);
+    for (const path of paths) unread.add(path);
+    content += '\n\nOriginal images from the user, in order. Before working, call read_file on each absolute path below to inspect the image. If any cannot be viewed, stop and report it. Do not copy the files or repeat their temporary paths.\n' + paths.join('\n');
+  }
 
   let result;
   let mismatchedConversation = false;
@@ -396,7 +434,15 @@ async function runAgent(invocation, prompt, selection, bridge, signal, state) {
     const stepIndex = step.step_index;
     if (!Number.isInteger(stepIndex) || stepIndex < 0 || stepIndex > 10000) return;
     if (step.step_type === 'tool' && ['ACTIVE', 'DONE'].includes(step.state)) {
-      const rawName = step.tool_name;
+      const rawName = step.tool_name ?? step.tool_info?.name;
+      if (unread.size && rawName === 'read_file') {
+        const path = readPath(step.tool_info?.parameters) ?? pendingReads.get(stepIndex);
+        if (step.state === 'ACTIVE' && unread.has(path)) pendingReads.set(stepIndex, path);
+        if (step.state === 'DONE') {
+          pendingReads.delete(stepIndex);
+          if (!step.tool_info?.error) unread.delete(path);
+        }
+      }
       const safeName = typeof rawName === 'string' && /^[a-z0-9_.:-]{1,120}$/i.test(rawName) ? publicText(rawName) : undefined;
       const toolName = safeName && limitUtf8(safeName, 120);
       const status = step.state === 'ACTIVE' ? 'running' : step.tool_info?.error ? 'failed' : 'completed';
@@ -412,7 +458,7 @@ async function runAgent(invocation, prompt, selection, bridge, signal, state) {
       }
     }
   });
-  const input = `${JSON.stringify({ event: 'user', message: { content: prompt } })}\n`;
+  const input = `${JSON.stringify({ event: 'user', message: { content } })}\n`;
   const exit = await execute(args, cleanEnvironment(bridge?.ready), signal, stream.write, input);
   stream.flush();
   signal.throwIfAborted();
@@ -425,6 +471,7 @@ async function runAgent(invocation, prompt, selection, bridge, signal, state) {
     const error = typeof result?.error === 'string' ? result.error : '';
     throw new RunnerError(safeFailure(`${error}\n${exit.stderr}`, 'Antigravity ended without a successful result.'));
   }
+  if (unread.size) throw new RunnerError('Antigravity did not confirm reading every requested image. Verify the files and model support.');
   return { status: 'completed', summary: publicText(result.response, prompt) };
 }
 
@@ -443,7 +490,13 @@ async function main() {
       process.stdout.write(`${usage()}\n`);
       return;
     }
-    if (invocation.operation === 'models') {
+    if (invocation.operation === 'images') {
+      const listing = await openBridge({ operation: 'images' }, controller);
+      listing?.close();
+      const batches = listing ? listing.ready.batches : [];
+      if (!Array.isArray(batches)) throw new RunnerError('Helm image listing is unavailable.');
+      outcome = { status: 'completed', supported: Boolean(listing), batches };
+    } else if (invocation.operation === 'models') {
       const ids = await discoverModels(controller);
       outcome = { status: 'completed', models: ids.map((id) => ({ id, ...splitModel(id) })) };
     } else {
@@ -453,7 +506,7 @@ async function main() {
       const selection = await resolveModel(invocation, controller);
       bridge = await openBridge({
         operation: 'run', runId: invocation.runId, name: limitUtf8(publicText(invocation.name, prompt) ?? 'Antigravity', 120),
-        model: selection.model, effort: selection.effort, resumeId: invocation.resumeId,
+        model: selection.model, effort: selection.effort, resumeId: invocation.resumeId, imageIds: invocation.imageIds,
       }, controller);
       if (bridge && bridge.ready.home !== home) checkSessionStorage(bridge.ready.home);
       outcome = await runAgent(invocation, prompt, selection, bridge, controller.signal, state);

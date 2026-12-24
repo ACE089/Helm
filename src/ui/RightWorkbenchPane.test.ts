@@ -97,6 +97,7 @@ import { getWorkbenchQuickMenuEntries, RightWorkbenchPane } from "./RightWorkben
 import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
+import { TabStrip } from "./TabStrip";
 
 function makeTab(id: string, harness: TabState["harness"] = "claude", cwd = "/path/to/workspace"): TabState {
   return {
@@ -138,6 +139,7 @@ function renderWorkbenchTree(
     fullscreen?: boolean;
     fullscreenMainActive?: boolean;
     mainChatSlot?: ReactNode;
+    mainTabIndex?: number;
   },
 ): ReactElement[] {
   mockState = {
@@ -149,6 +151,7 @@ function renderWorkbenchTree(
         open: true,
         fullscreen: Boolean(opts.fullscreen),
         fullscreenMainActive: Boolean(opts.fullscreenMainActive),
+        mainTabIndex: opts.mainTabIndex,
         activeId: opts.activeId,
         tabs: opts.tabs,
       },
@@ -178,6 +181,23 @@ function findActivities(elements: ReactElement[]) {
 describe("RightWorkbenchPane Activity preservation", () => {
   beforeEach(() => {
     mockState = {};
+  });
+
+  it("pins the fullscreen main chat ahead of the workbench tabs despite a previous main chat position", () => {
+    const elements = renderWorkbenchTree(makeTab("main-1"), {
+      tabs: [
+        { id: "rev-1", kind: "review", title: "Git" },
+        { id: "files-1", kind: "files", title: "查看文件" },
+      ],
+      activeId: "rev-1",
+      fullscreen: true,
+      mainTabIndex: 2,
+    });
+    const strip = elements.find((el) => el.type === TabStrip);
+    expect(strip?.props).toMatchObject({
+      tabs: [{ id: "main-chat" }, { id: "rev-1" }, { id: "files-1" }],
+      pinFirstTab: true,
+    });
   });
 
   it("keeps ReviewPane mounted inside Activity when switching to fullscreen main chat and back", () => {

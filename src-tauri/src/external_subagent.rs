@@ -14,8 +14,11 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, Semaphore};
 
-use crate::protocol::SessionEvent;
+use crate::protocol::{ImageInput, SessionEvent};
 use crate::session::EventSink;
+
+mod images;
+pub(crate) use images::cleanup_stale;
 
 pub(crate) const SOCKET_ENV: &str = "HELM_ANTIGRAVITY_SOCKET";
 // Codex's default shell environment policy filters names containing TOKEN.
@@ -252,6 +255,7 @@ struct ListenerState {
     path: String,
     parent_id: Mutex<Option<String>>,
     run_ids: Mutex<HashSet<String>>,
+    images: Mutex<images::Cache>,
     history: Option<(History, Harness)>,
 }
 
@@ -308,6 +312,7 @@ impl Bridge {
             home: home.to_string_lossy().into_owned(),
             parent_id: Mutex::new(None),
             run_ids: Mutex::new(HashSet::new()),
+            images: Mutex::default(),
             history,
         });
         let (policy, receiver) = watch::channel(Policy {
@@ -355,6 +360,19 @@ impl Bridge {
         }
     }
 
+    pub(crate) fn remember_images(&self, images: &[ImageInput]) {
+        if !images.is_empty() {
+            let mut cache = self.state.images.lock().unwrap();
+            if !self.policy.borrow().closed {
+                cache.remember(images);
+            }
+        }
+    }
+
+    pub(crate) fn clear_images(&self) {
+        *self.state.images.lock().unwrap() = images::Cache::default();
+    }
+
     pub(crate) fn set_bypass(&self, bypass: bool) {
         self.policy.send_modify(|policy| {
             if policy.bypass && !bypass {
@@ -370,6 +388,7 @@ impl Bridge {
 
     pub(crate) fn close(&self) {
         self.policy.send_modify(|policy| policy.closed = true);
+        self.clear_images();
         self.directory.cleanup();
     }
 }
@@ -420,6 +439,7 @@ struct Hello {
     model: Option<String>,
     effort: Option<String>,
     resume_id: Option<String>,
+    image_ids: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -543,12 +563,16 @@ async fn connection(
     if granted.closed {
         return;
     }
-    let models = match hello.operation.as_deref() {
+    let listing = hello.operation.as_deref() == Some("images");
+    let query = match hello.operation.as_deref() {
         None | Some("run") => false,
-        Some("models") => true,
+        Some("models" | "images") => true,
         Some(_) => return,
     };
-    let run = if models {
+    let run = if query {
+        if hello.image_ids.is_some() {
+            return;
+        }
         None
     } else {
         let Some(run_id) = hello.run_id.as_ref().filter(|s| valid_id(s)) else {
@@ -593,10 +617,26 @@ async fn connection(
         }
         Some(update)
     };
-    let ready = format!(
-        "{}\n",
-        json!({"type":"ready","supportsTaskMessage":!models,"bypass":!models && granted.bypass,"path":state.path,"home":state.home})
-    );
+    let mut ready = json!({"type":"ready","supportsTaskMessage":!query,"bypass":!query && granted.bypass,"path":state.path,"home":state.home});
+    if listing {
+        ready["batches"] = state.images.lock().unwrap().list();
+    }
+    // Keep the guard alive until finished, EOF, cancellation or revocation.
+    let _files = if let Some(ids) = hello.image_ids {
+        let selection = state.images.lock().unwrap().select(&ids);
+        let Some(selection) = selection else { return };
+        let Ok(Ok(files)) = tokio::task::spawn_blocking(move || selection.write()).await else {
+            return;
+        };
+        if revoked(*policy.borrow(), granted) {
+            return;
+        }
+        ready["imagePaths"] = json!(files.paths);
+        Some(files)
+    } else {
+        None
+    };
+    let ready = format!("{ready}\n");
     if !matches!(
         tokio::time::timeout(HELLO_TIMEOUT, stream.get_mut().write_all(ready.as_bytes())).await,
         Ok(Ok(()))
@@ -788,6 +828,35 @@ mod tests {
         assert_eq!(receive(&mut replacement).await.unwrap()["bypass"], false);
         bridge.close();
         assert_eq!(receive(&mut replacement).await, None);
+    }
+
+    #[tokio::test]
+    async fn image_files_are_isolated_and_revoked_on_interrupt_or_close() {
+        let bridge = Bridge::bind("main".into(), Arc::new(|_, _| {}), false, None, None).unwrap();
+        bridge.bind_parent(&crate::history::new_uuid_v4());
+        let bytes = vec![0x42; FRAME_BYTES * 3];
+        bridge.remember_images(&[ImageInput {
+            media_type: "image/png".into(),
+            data: BASE64_STANDARD.encode(&bytes),
+        }]);
+        let id = bridge.state.images.lock().unwrap().list()[0]["imageIds"][0].clone();
+        for run in ["interrupt", "close"] {
+            let mut stream = BufReader::new(UnixStream::connect(&bridge.socket).await.unwrap());
+            send(&mut stream, json!({
+                "type":"hello","token":bridge.state.token,"name":"Inspect","runId":run,"imageIds":[id]
+            })).await;
+            let ready = receive(&mut stream).await.unwrap();
+            let path = Path::new(ready["imagePaths"][0].as_str().unwrap());
+            assert_eq!(fs::read(path).unwrap(), bytes);
+            if run == "interrupt" {
+                bridge.interrupt();
+            } else {
+                bridge.close();
+            }
+            assert!(receive(&mut stream).await.is_none());
+            assert!(!path.parent().unwrap().exists());
+        }
+        assert_eq!(bridge.state.images.lock().unwrap().list(), json!([]));
     }
 
     #[test]

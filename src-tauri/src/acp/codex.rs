@@ -1170,6 +1170,7 @@ pub(super) async fn steer(shared: &Shared, session_id: String, text: &str, image
     shared.request("turn/steer", json!({
         "threadId": session_id, "expectedTurnId": turn_id, "input": user_prompt_input(shared, text, images).await,
     })).await.map_err(|error| SessionError::Refused(error.message))?;
+    if let Some(bridge) = &shared.subagent { bridge.remember_images(images); }
     Ok(())
 }
 
@@ -1227,9 +1228,13 @@ pub(super) async fn prompt(
             shared.in_flight.store(false, Ordering::SeqCst);
             io(e.message)
         })?;
+    let originals = shared.subagent.as_ref().map(|_| images.to_vec());
     tokio::spawn(async move {
         match rx.await {
             Ok(Ok(r)) => {
+                if let (Some(bridge), Some(images)) = (&shared.subagent, originals) {
+                    bridge.remember_images(&images);
+                }
                 let state = shared.codex.as_ref().unwrap();
                 let cancel = {
                     let mut turn = state.turn.lock().unwrap();
@@ -1280,6 +1285,7 @@ impl State {
         }
         shared.request("thread/revert", json!({"threadId":thread,"beforeTurnId":before}))
             .await.map_err(|e| io(e.message))?;
+        if let Some(bridge) = &shared.subagent { bridge.clear_images(); }
         self.clear_questions(shared, false);
         Ok(())
     }

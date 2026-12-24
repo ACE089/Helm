@@ -158,6 +158,7 @@ pub fn run() {
         })
         .setup(|app| {
             app_update::setup(app)?;
+            tauri::async_runtime::spawn_blocking(external_subagent::cleanup_stale);
             let home = dirs::home_dir().unwrap_or_default();
             resolve_claude_root(std::env::var_os("CLAUDE_CONFIG_DIR").as_deref(), &home)?;
             let handle = app.handle().clone();

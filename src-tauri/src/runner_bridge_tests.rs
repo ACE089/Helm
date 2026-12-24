@@ -114,3 +114,153 @@ echo '{"event":"result","result":{"status":"SUCCESS","conversation_id":"12345678
     // reports the conversation ID in a different case.
     assert!(history.is_hidden("12345678-AAAA-BBBB-CCCC-123456789ABC"));
 }
+
+async fn run_with_bridge(bridge: &Bridge, home: &Path, args: &[&str]) -> Value {
+    let mut cmd = Command::new("node");
+    cmd.current_dir(home)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", home)
+        .arg(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../skills/antigravity-subagent/scripts/agy-runner.mjs"),
+        )
+        .args(args)
+        .kill_on_drop(true);
+    bridge.apply(&mut cmd);
+    let out = timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .unwrap()
+        .unwrap();
+    let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        out.status.success(),
+        result["status"] == "completed",
+        "{result}"
+    );
+    result
+}
+
+#[tokio::test]
+async fn runner_hands_off_only_selected_originals_and_checks_reads() {
+    use crate::protocol::ImageInput;
+    let home = TestHome(std::env::temp_dir().join(crate::history::new_uuid_v4()));
+    let bin = home.0.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let mock = bin.join("agy");
+    fs::write(&mock, r#"#!/usr/bin/env node
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const args = process.argv.slice(2);
+const directory = args[args.indexOf('--add-dir') + 1];
+const content = JSON.parse(fs.readFileSync(0, 'utf8')).message.content;
+const files = content.split('\n').filter(line => line.startsWith(directory + '/'));
+const resume = args.includes('--conversation');
+assert.equal(files.length, resume ? 1 : 2);
+assert.equal(fs.readdirSync(directory).length, files.length);
+assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
+fs.writeFileSync('last-directory', directory);
+const id = '12345678-aaaa-bbbb-cccc-123456789abc';
+const emit = event => console.log(JSON.stringify(event));
+emit({event:'init', conversation_id:id});
+const actual = files.map((file, index) => {
+  assert.equal(path.dirname(file), directory);
+  assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+  const bytes = fs.readFileSync(file);
+  if (content.startsWith('skip') && index === 1) return bytes.toString('base64');
+  const error = content.startsWith('deny') ? {message:'denied'} : undefined;
+  emit({event:'step_update', step_update:{conversation_id:id, step_index:index,
+    step_type:'tool', tool_name:'read_file', state:'DONE', tool_info:{parameters:{Path:file}, error}}});
+  return bytes.toString('base64');
+});
+assert.deepEqual(actual, resume ? ['AP9hCg=='] : ['AQIDBA==','AP9hCg==']);
+emit({event:'result',result:{conversation_id:id,status:'SUCCESS',response:'Read ' + files[0]}});
+"#).unwrap();
+    fs::set_permissions(&mock, fs::Permissions::from_mode(0o700)).unwrap();
+    let history = History::new(home.0.join("history"));
+    let bridge = Bridge::bind_with_home(
+        "main".into(),
+        Arc::new(|_, _| {}),
+        false,
+        std::env::var("PATH").ok().as_deref(),
+        Some((history.clone(), Harness::Codex)),
+        home.0.clone(),
+    )
+    .unwrap();
+    let parent = crate::history::new_uuid_v4();
+    bridge.bind_parent(&parent);
+    let image = |data: &str| ImageInput {
+        media_type: "image/png".into(),
+        data: data.into(),
+    };
+    bridge.remember_images(&[image("AQ=="), image("AP9hCg==")]);
+    bridge.remember_images(&[]);
+    bridge.remember_images(&[image("AQIDBA==")]);
+    let list = run_with_bridge(&bridge, &home.0, &["images"]).await;
+    assert_eq!(list["supported"], true);
+    assert_eq!(list["batches"].as_array().unwrap().len(), 2);
+    let second = list["batches"][0]["imageIds"][1].as_str().unwrap();
+    let latest = list["batches"][1]["imageIds"][0].as_str().unwrap();
+    assert!(!list.to_string().contains("AP9hCg=="));
+
+    for prompt in ["compare", "skip one", "deny read"] {
+        let result = run_with_bridge(
+            &bridge,
+            &home.0,
+            &[
+                "run", "--prompt", prompt, "--image", latest, "--image", second,
+            ],
+        )
+        .await;
+        if prompt == "compare" {
+            assert_eq!(result["status"], "completed", "{result}");
+        } else {
+            assert!(
+                result["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("confirm reading"),
+                "{result}"
+            );
+        }
+        let dir = fs::read_to_string(home.0.join("last-directory")).unwrap();
+        assert!(!result.to_string().contains(&dir));
+        assert!(!Path::new(&dir).exists());
+    }
+    let resumed = run_with_bridge(
+        &bridge,
+        &home.0,
+        &[
+            "resume",
+            "--conversation-id",
+            "12345678-aaaa-bbbb-cccc-123456789abc",
+            "--prompt",
+            "check again",
+            "--image",
+            second,
+        ],
+    )
+    .await;
+    assert_eq!(resumed["status"], "completed", "{resumed}");
+    let events = serde_json::to_string(&history.load(Harness::Codex, &parent).unwrap()).unwrap();
+    assert!(events.contains("compare"));
+    for private in [
+        "AP9hCg==",
+        "helm-agy-images-",
+        "Original images from",
+        second,
+    ] {
+        assert!(!events.contains(private));
+    }
+    bridge.clear_images();
+    let stale = run_with_bridge(
+        &bridge,
+        &home.0,
+        &[
+            "run", "--prompt", "compare", "--image", latest, "--image", second,
+        ],
+    )
+    .await;
+    assert_eq!(stale["status"], "failed");
+}

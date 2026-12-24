@@ -719,28 +719,30 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     unreg();
   });
 
-  it("reorders top-level workbench tabs including the fullscreen main chat tab", () => {
+  it.each([false, true])("reorders only top-level workbench tabs (fullscreen: %s)", (fullscreen) => {
     useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
-    useApp.getState().newChat("/Users/demo/workspace");
+    useApp.getState().newChat("/path/to/workspace");
     const tabId = useApp.getState().activeTabId!;
 
     useApp.getState().openFilesTab(tabId);
     useApp.getState().chooseLauncherEntry("review", tabId);
     useApp.getState().chooseLauncherEntry("terminal", tabId);
+    useApp.getState().setRightPanelFullscreen(fullscreen, tabId);
 
-    const beforeIds = useApp.getState().rightPanels[tabId].tabs.map((t) => t.id);
+    const panel = useApp.getState().rightPanels[tabId];
+    const beforeIds = panel.tabs.map((t) => t.id);
     expect(beforeIds).toHaveLength(3);
 
-    useApp.getState().moveRightTab(tabId, beforeIds[2], beforeIds[0], false);
+    useApp.getState().moveRightTab(tabId, MAIN_CHAT_TAB, beforeIds[0]);
+    useApp.getState().moveRightTab(tabId, beforeIds[2], MAIN_CHAT_TAB);
+    expect(useApp.getState().rightPanels[tabId]).toBe(panel);
+
+    useApp.getState().moveRightTab(tabId, beforeIds[2], beforeIds[0]);
     expect(useApp.getState().rightPanels[tabId].tabs.map((t) => t.id)).toEqual([
       beforeIds[2],
       beforeIds[0],
       beforeIds[1],
     ]);
-
-    // In fullscreen mode, MAIN_CHAT_TAB can also be dragged across top-level tabs
-    useApp.getState().moveRightTab(tabId, MAIN_CHAT_TAB, beforeIds[0], true);
-    expect(useApp.getState().rightPanels[tabId].mainTabIndex).toBe(2);
   });
 
   it("computes blame heat-map levels and disambiguated secondary file tab labels", () => {

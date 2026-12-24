@@ -325,7 +325,9 @@ impl SessionManager {
             router.begin_turn(mode.unwrap_or(TurnMode::Dispatch))?;
         }
         let result = write_line(&shared, &user_message(text, images)).await;
-        if result.is_err() {
+        if result.is_ok() {
+            if let Some(bridge) = &shared.subagent { bridge.remember_images(images); }
+        } else {
             if let Some(router) = &shared.router { router.end_turn(); }
         }
         result
