@@ -5,7 +5,7 @@ import { completedTask, loadCompleted, saveCompleted, type CompletedTask } from 
 import { bindNativeSession, forgetSession, observeWorker, routerPath, updateJob, type Reference } from "./router/ledger";
 import { acpRouterConfigKeys } from "./router/effort";
 import { failure, groupOf, readTasks, snapshot, startTask, TASK_STORAGE, trackTask, type TaskInfo } from "./tasks";
-import { codexIds, codexOptions, linkCodex, mergeCodex, unlinkCodex } from "./codex";
+import { codexIds, codexMode, codexOptions, linkCodex, mergeCodex, unlinkCodex } from "./codex";
 import { kimiIds, linkKimi, mergeKimi, unlinkKimi } from "./kimi";
 import { create } from "zustand";
 import { bridge } from "./bridge";
@@ -50,6 +50,7 @@ import {
   parseMarkdownQuotesToSegments,
   removeMentionSegments,
   removeQueuedPromptAt,
+  resolveComposerPermissionMode,
   segmentsToPlainText,
   serializeDraftForSend,
   stripBtwPrefixFromSegments,
@@ -270,6 +271,10 @@ export interface SideChatThread {
   chat: ChatState;
   model?: string;
   effort?: string;
+  mode?: UiMode;
+  acpConfig?: Record<string, string>;
+  acpSkipPermissions?: boolean;
+  switchingPermission?: boolean;
   appliedModel?: string | null;
   acpSessionId?: string;
   startToken?: number;
@@ -671,6 +676,7 @@ export interface AppState {
   selectSideChatThread: (threadId: string, tabId?: string) => void;
   closeSideChatThread: (threadId: string, tabId?: string) => void;
   setSideChoice: (mainId: string, threadId: string, key: "model" | "effort", value: string) => void;
+  setSidePermission: (mainId: string, threadId: string, value: string) => Promise<void>;
   setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
   askInSideChat: (text: string, tabId?: string) => void;
   removeSideChatQuote: (quoteId: string, tabId?: string, threadId?: string) => void;
@@ -2150,6 +2156,59 @@ function nextSideChatIndex(threads: SideChatThread[]): number {
   return idx;
 }
 
+function inheritSideChatPermissions(state: Pick<AppState, "harnessCatalog">, tab: TabState) {
+  const catalog = getHarnessCatalogEntry(state.harnessCatalog, tab.harness, tab.cwd);
+  const options = resolveEffectiveAcpOptions({
+    harness: tab.harness, live: tab.live, liveOptions: tab.chat.acp?.configOptions,
+    catalogConfigOptions: catalog?.configOptions, defaultMode: catalog?.defaultMode,
+  });
+  const modeOption = findAcpConfigOption(tab.chat.acp?.configOptions, "mode")
+    ?? findAcpConfigOption(options.options, "mode")
+    ?? (tab.harness === "codex" ? codexMode : undefined);
+  const modeId = modeOption?.id ?? "mode";
+  const turbo = tab.harness === "antigravity" && (tab.live
+    ? Boolean(tab.acpSkipPermissions) : tab.acpConfig[modeId] === ACP_TURBO_MODE);
+  const liveMode = findAcpConfigOption(tab.chat.acp?.configOptions, "mode");
+  const permission = turbo ? ACP_TURBO_MODE
+    : tab.live && liveMode?.currentValue ? liveMode.currentValue
+    : tab.acpConfig[modeId] ?? tab.acpConfig.mode ?? modeOption?.currentValue;
+  return {
+    mode: resolveComposerPermissionMode({ mode: tab.mode, live: tab.live, cliMode: tab.chat.cliMode }),
+    acpConfig: permission ? { [modeId]: permission } : {},
+  };
+}
+
+export function sideChatPermissionOptions(
+  state: Pick<AppState, "harnessCatalog">,
+  tab: TabState,
+  thread: SideChatThread,
+) {
+  const inherited = inheritSideChatPermissions(state, tab);
+  const catalog = getHarnessCatalogEntry(state.harnessCatalog, tab.harness, tab.cwd);
+  const effective = resolveEffectiveAcpOptions({
+    harness: tab.harness, live: thread.live, liveOptions: thread.chat.acp?.configOptions,
+    catalogConfigOptions: catalog?.configOptions, defaultMode: catalog?.defaultMode,
+  });
+  const observed = findAcpConfigOption(thread.live ? thread.chat.acp?.configOptions : undefined, "mode")
+    ?? findAcpConfigOption(tab.chat.acp?.configOptions, "mode");
+  const fallback = findAcpConfigOption(effective.options, "mode")
+    ?? (tab.harness === "codex" ? codexMode : undefined);
+  const modeOption = observed
+    ? { ...observed, options: observed.options.length ? observed.options : fallback?.options ?? [] }
+    : fallback;
+  const configId = modeOption?.id ?? "mode";
+  const config = thread.acpConfig ?? inherited.acpConfig;
+  const requested = config[configId] ?? config.mode;
+  const turbo = tab.harness === "antigravity" && (thread.live
+    ? Boolean(thread.acpSkipPermissions) : requested === ACP_TURBO_MODE);
+  const value = turbo ? ACP_TURBO_MODE : thread.live && effective.liveHasMode
+    ? modeOption!.currentValue : requested ?? modeOption?.currentValue ?? "";
+  const claudeMode = resolveComposerPermissionMode({
+    mode: thread.mode ?? inherited.mode, live: thread.live, cliMode: thread.chat.cliMode,
+  });
+  return { claudeMode, modeOption, configId, value, turbo };
+}
+
 export function sideChatOptions(
   state: Pick<AppState, "lastInit" | "initModelCache" | "provider" | "guardEnabled" | "harnessCatalog">,
   tab: TabState,
@@ -2199,21 +2258,35 @@ export function sideChatOptions(
   if (effort) config[reported?.id ?? sideThought?.id ?? "thought_level"] = effort;
   const initial = { ...tab.acpConfig };
   clearAcpThought(initial, thought?.id ?? "thought_level");
-  return { models, efforts, model, mainModel, effort, autoEffort, config, initial: orderAcpInitialConfig({ ...initial, ...config }) };
+  const permission = sideChatPermissionOptions(state, tab, thread);
+  delete initial.mode;
+  delete initial[permission.configId];
+  const primaryMode = findAcpConfigOption(primary, "mode");
+  if (primaryMode) delete initial[primaryMode.id];
+  if (permission.value && !permission.turbo) initial[permission.configId] = permission.value;
+  const initialConfig = orderAcpInitialConfig({ ...initial, ...config });
+  if (!permission.turbo && permission.configId === "mode" && permission.value === ACP_TURBO_MODE) {
+    initialConfig.push({ configId: permission.configId, value: permission.value });
+  }
+  return { models, efforts, model, mainModel, effort, autoEffort, config, initial: initialConfig };
 }
 
-function makeSideChatThread(cwd?: string, index = 1, harness: HarnessId = "claude"): SideChatThread {
+function makeSideChatThread(
+  cwd?: string, index = 1, harness: HarnessId = "claude",
+  permissions?: Pick<SideChatThread, "mode" | "acpConfig">,
+): SideChatThread {
   return {
     id: newSideChatId(),
     title: defaultSideChatTitle(index),
     live: false,
     draft: "",
-    chat: createChatState({ cwd, harness }),
+    ...permissions,
+    chat: createChatState({ cwd, harness, cliMode: permissions?.mode === "bypass" ? "default" : permissions?.mode ?? "default" }),
   };
 }
 
-function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> = {}, harness: HarnessId = "claude"): SideChatPanelState {
-  const first = makeSideChatThread(cwd, 1, harness);
+function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> = {}, harness: HarnessId = "claude", permissions?: Pick<SideChatThread, "mode" | "acpConfig">): SideChatPanelState {
+  const first = makeSideChatThread(cwd, 1, harness, permissions);
   return {
     open: false,
     fullscreen: false,
@@ -2223,14 +2296,14 @@ function makeSideChatPanel(cwd?: string, overrides: Partial<SideChatPanelState> 
   };
 }
 
-function ensurePanelHasThread(panel: SideChatPanelState, cwd?: string, harness: HarnessId = "claude"): SideChatPanelState {
+function ensurePanelHasThread(panel: SideChatPanelState, cwd?: string, harness: HarnessId = "claude", permissions?: Pick<SideChatThread, "mode" | "acpConfig">): SideChatPanelState {
   if (panel.threads.length > 0) {
     const validActive = panel.threads.some((t) => t.id === panel.activeId)
       ? panel.activeId
       : panel.threads[0].id;
     return validActive === panel.activeId ? panel : { ...panel, activeId: validActive };
   }
-  const first = makeSideChatThread(cwd, 1, harness);
+  const first = makeSideChatThread(cwd, 1, harness, permissions);
   return { ...panel, threads: [first], activeId: first.id };
 }
 
@@ -2481,8 +2554,10 @@ function withSideChatPanel(
   mainTabId: string,
   patch: (panel: SideChatPanelState, cwd?: string) => SideChatPanelState,
 ): Partial<AppState> {
-  const cwd = state.tabs[mainTabId]?.cwd;
-  const existing = state.sideChats[mainTabId] ?? makeSideChatPanel(cwd, {}, state.tabs[mainTabId]?.harness);
+  const tab = state.tabs[mainTabId];
+  if (!tab) return {};
+  const cwd = tab.cwd;
+  const existing = state.sideChats[mainTabId] ?? makeSideChatPanel(cwd, {}, tab.harness, inheritSideChatPermissions(state, tab));
   return { sideChats: { ...state.sideChats, [mainTabId]: patch(existing, cwd) } };
 }
 
@@ -2493,7 +2568,8 @@ function withSideChatThread(
   patch: (thread: SideChatThread) => SideChatThread,
 ): Partial<AppState> {
   return withSideChatPanel(state, mainTabId, (panel, cwd) => {
-    const ready = ensurePanelHasThread(panel, cwd, state.tabs[mainTabId]?.harness);
+    const tab = state.tabs[mainTabId];
+    const ready = ensurePanelHasThread(panel, cwd, tab.harness, inheritSideChatPermissions(state, tab));
     const targetId = threadId ?? ready.activeId;
     const idx = ready.threads.findIndex((t) => t.id === targetId);
     if (idx < 0) return ready;
@@ -2559,6 +2635,7 @@ function resolveBtwTargetThreadInPanels(
   cwd: string | undefined,
   harness: HarnessId,
   draftHandoff?: { draft: string; quotes: SideChatQuote[] },
+  permissions?: Pick<SideChatThread, "mode" | "acpConfig">,
 ): { sidePanel: SideChatPanelState; rightPanel: RightPanelState; threadId: string } {
   const existingSideTab =
     rightPanel.tabs.find((t) => t.id === rightPanel.activeId && t.kind === "side_chat") ??
@@ -2600,7 +2677,7 @@ function resolveBtwTargetThreadInPanels(
   let nextTabs = rightPanel.tabs;
 
   if (!chosenThread) {
-    const created = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), harness);
+    const created = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), harness, permissions);
     chosenThread = created;
     nextThreads = [...sidePanel.threads, created];
   }
@@ -4173,7 +4250,7 @@ export const useApp = create<AppState>((set, get) => {
         ? Boolean(tab.acpSkipPermissions)
         : tab.acpConfig[modeId] === ACP_TURBO_MODE;
 
-      // Codex approval settings and Antigravity Turbo are fixed at session startup.
+      // Main Codex permission changes reconnect; Antigravity Turbo is a launch option.
       if (tabId && tab.live && isModeChange && !isPluginId(harness) && (harness === "codex" || targetTurbo !== currentlyTurbo)) {
         const isBusy =
           tab.chat.status === "running" ||
@@ -5725,6 +5802,7 @@ export const useApp = create<AppState>((set, get) => {
                 cwd,
                 tab.harness,
                 draftHandoff,
+                inheritSideChatPermissions(current, tab),
               );
               return { sidePanel: resolved.sidePanel, rightPanel: resolved.rightPanel };
             });
@@ -5758,6 +5836,8 @@ export const useApp = create<AppState>((set, get) => {
               rightPanel,
               cwd,
               tab.harness,
+              undefined,
+              inheritSideChatPermissions(current, tab),
             );
             targetThreadId = resolved.threadId;
             return { sidePanel: resolved.sidePanel, rightPanel: resolved.rightPanel };
@@ -6251,7 +6331,7 @@ export const useApp = create<AppState>((set, get) => {
         const liveThreads = panel.threads.filter((t) => t.live || (acp && t.acpSessionId));
         for (const thread of liveThreads) {
           dispatchSideChatLocal(tabId, thread.id, { kind: "local_status", status: "exited" });
-          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false })));
+          set((state) => withSideChatThread(state, tabId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false, switchingPermission: false })));
           try {
             const processId = sideChatProcessId(tabId, thread.id);
             settleSideInitWaiter(processId, "cancelled");
@@ -6322,7 +6402,7 @@ export const useApp = create<AppState>((set, get) => {
               },
             };
           }
-          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);
+          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness, inheritSideChatPermissions(state, mainTab));
           const rt = rightTabForThread(thread);
           const hasLoneLauncher =
             rightPanel.tabs.length === 1 && rightPanel.tabs[0].kind === "launcher";
@@ -6375,7 +6455,7 @@ export const useApp = create<AppState>((set, get) => {
       if (!mainId || !mainTab || !hasCapability(mainTab.harness, "chat.side")) return null;
       const existing = get().sideChats[mainId];
       const existingThreads = existing ? existing.threads : [];
-      const thread = makeSideChatThread(mainTab.cwd, nextSideChatIndex(existingThreads), mainTab.harness);
+      const thread = makeSideChatThread(mainTab.cwd, nextSideChatIndex(existingThreads), mainTab.harness, inheritSideChatPermissions(get(), mainTab));
       const rt = rightTabForThread(thread);
       set((state) =>
         withPanels(state, mainId, (sidePanel, rightPanel) => {
@@ -6524,7 +6604,7 @@ export const useApp = create<AppState>((set, get) => {
           }
 
           const thread: SideChatThread = {
-            ...makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness),
+            ...makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness, inheritSideChatPermissions(state, mainTab)),
             quotes: [quote],
             focusSeq: 1,
           };
@@ -6599,7 +6679,7 @@ export const useApp = create<AppState>((set, get) => {
 
     setSideChoice: (mainId, threadId, key, value) => set(state =>
       withSideChatThread(state, mainId, threadId, thread => {
-        if (thread.chat.status === "running" || thread.chat.status === "starting") return thread;
+        if (thread.switchingPermission || thread.chat.status === "running" || thread.chat.status === "starting") return thread;
         if (key === "effort") return { ...thread, effort: value || undefined };
         const next = { ...thread, model: value || undefined };
         if (thread.live && thread.chat.harness === "claude") return next;
@@ -6607,6 +6687,64 @@ export const useApp = create<AppState>((set, get) => {
         if (tab && thread.effort && !sideChatOptions(state, tab, next).effort) next.effort = undefined;
         return next;
       })),
+
+    setSidePermission: async (mainId, threadId, value) => {
+      flushEvents();
+      const tab = get().tabs[mainId];
+      const thread = get().sideChats[mainId]?.threads.find(t => t.id === threadId);
+      if (!tab || !thread || thread.switchingPermission || thread.chat.status === "starting") return;
+      const permission = sideChatPermissionOptions(get(), tab, thread);
+      const acp = isAcp(tab.harness);
+      const nextTurbo = tab.harness === "antigravity" && value === ACP_TURBO_MODE;
+      if (acp) {
+        if (!nextTurbo && !permission.modeOption?.options.some(item => item.value === value)) return;
+        const busy = thread.chat.status === "running" || thread.chat.pending.length > 0;
+        if (thread.live && (!thread.acpReady || (busy && (tab.harness === "codex" || permission.turbo || nextTurbo)))) return;
+      } else if (!["default", "auto", "acceptEdits", "plan", "bypass"].includes(value)) return;
+      if (value === (acp ? permission.value : permission.claudeMode)) return;
+      const patch = acp
+        ? { acpConfig: { ...thread.acpConfig, [permission.configId]: value } }
+        : { mode: value as UiMode };
+      const apply = (t: SideChatThread): SideChatThread => ({
+        ...t, ...patch,
+        chat: !acp ? reduceChat(t.chat, { kind: "local_mode", mode: value as UiMode }, Date.now())
+          : t.chat.acp ? { ...t.chat, acp: { ...t.chat.acp, configOptions: t.chat.acp.configOptions.map(option =>
+            option.id === permission.configId ? { ...option, currentValue: value } : option) } } : t.chat,
+      });
+      if (!thread.live) {
+        set(state => withSideChatThread(state, mainId, threadId, apply));
+        return;
+      }
+      const processId = sideChatProcessId(mainId, threadId);
+      const current = () => get().sideChats[mainId]?.threads.find(t => t.id === threadId);
+      const sameProcess = () => current()?.live && current()?.startToken === thread.startToken;
+      set(state => withSideChatThread(state, mainId, threadId, t => ({ ...t, switchingPermission: true })));
+      try {
+        if (acp && nextTurbo !== permission.turbo) {
+          const stopped = await stopSideProcessAndWait(processId);
+          if (!sameProcess()) return;
+          set(state => withSideChatThread(state, mainId, threadId, t => ({
+            ...(stopped ? apply(t) : t), live: false, acpReady: false,
+            acpSkipPermissions: false, acpWaitingPrompt: false,
+          })));
+          if (!stopped) throw new Error(msg("会话进程尚未退出，暂无法切换权限模式"));
+        } else {
+          if (acp) await bridge.acpSetConfig(processId, permission.configId, value);
+          else await bridge.setPermissionMode(processId, value as UiMode);
+          if (!sameProcess()) return;
+          set(state => withSideChatThread(state, mainId, threadId, apply));
+        }
+      } catch (error) {
+        if (!current() || current()?.startToken !== thread.startToken) return;
+        dispatchSideChatLocal(mainId, threadId, {
+          kind: "local_notice", level: "warn", text: msg("切换权限模式失败：{error}", { error: errorText(error) }),
+        });
+      } finally {
+        if (current() && current()?.startToken === thread.startToken) {
+          set(state => withSideChatThread(state, mainId, threadId, t => ({ ...t, switchingPermission: false })));
+        }
+      }
+    },
 
     sendSideChat: async (promptOverride, tabId, threadId, options) => {
       const state = get();
@@ -6626,7 +6764,7 @@ export const useApp = create<AppState>((set, get) => {
         (threadId ? panel.threads.find((t) => t.id === threadId) : undefined) ??
         panel.threads.find((t) => t.id === panel!.activeId) ??
         panel.threads[0];
-      if (!targetThread || targetThread.chat.harness !== mainTab.harness) return;
+      if (!targetThread || targetThread.switchingPermission || targetThread.chat.harness !== mainTab.harness) return;
 
       const resolvedThreadId = targetThread.id;
       const prevQuotes = targetThread.quotes ?? [];
@@ -6691,6 +6829,7 @@ export const useApp = create<AppState>((set, get) => {
       if (targetThread.chat.status === "running" || targetThread.chat.status === "starting") return;
 
       const selection = sideChatOptions(state, mainTab, targetThread);
+      const permission = sideChatPermissionOptions(state, mainTab, targetThread);
       const claudeModel = selection.model === "default" ? null : selection.model ?? null;
       const prevDraft = targetThread.draft;
       const prevTitle = targetThread.title;
@@ -6865,7 +7004,12 @@ export const useApp = create<AppState>((set, get) => {
         const stillStarting = () => currentThread()?.live === true && currentThread()?.startToken === token;
         dispatchSideChatLocal(mainId, resolvedThreadId, { kind: "local_status", status: "starting" });
         set((current) =>
-          withSideChatThread(current, mainId, resolvedThreadId, (t) => ({ ...t, live: true, appliedModel: claudeModel, startToken: token, acpReady: false })),
+          withSideChatThread(current, mainId, resolvedThreadId, (t) => ({
+            ...t, live: true, appliedModel: claudeModel, startToken: token, acpReady: false,
+            mode: t.mode ?? permission.claudeMode,
+            acpConfig: t.acpConfig ?? (permission.value ? { [permission.configId]: permission.value } : {}),
+            acpSkipPermissions: permission.turbo,
+          })),
         );
         try {
           if (isAcp(mainTab.harness)) {
@@ -6890,6 +7034,7 @@ export const useApp = create<AppState>((set, get) => {
                 tabId: btwTabId, harness: mainTab.harness, cwd: mainTab.cwd,
                 resumeSessionId: (mainTab.harness === "codex" ? mainTab.chat.sessionId : forkId) ?? null, resumeWithoutReplay: Boolean(forkId),
                 initialConfig: selection.initial,
+                ...(permission.turbo ? { dangerouslySkipPermissions: true } : {}),
               });
               if (!stillStarting()) {
                 if (!currentThread() && sideStopFailed.has(btwTabId)) throw new Error(msg("会话仍在退出，请稍后再删"));
@@ -6910,7 +7055,7 @@ export const useApp = create<AppState>((set, get) => {
               model: claudeModel,
               effort: selection.effort ?? null,
               pinEffort: Boolean(selection.effort),
-              mode: "default",
+              mode: permission.claudeMode,
               resumeSessionId: mainTab.chat.sessionId ?? null,
               forkSession: Boolean(mainTab.chat.sessionId),
               noSessionPersistence: true,
@@ -7009,7 +7154,7 @@ export const useApp = create<AppState>((set, get) => {
       }
       dispatchSideChatLocal(mainId, thread.id, { kind: "local_status", status: "exited" });
       settleSideInitWaiter(btwTabId, "cancelled");
-      set((state) => withSideChatThread(state, mainId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false })));
+      set((state) => withSideChatThread(state, mainId, thread.id, (t) => ({ ...t, live: false, startToken: undefined, acpReady: false, acpWaitingPrompt: false, switchingPermission: false })));
       try {
         if (isAcp(get().tabs[mainId]?.harness ?? "claude")) await stopSideProcessAndWait(btwTabId);
         else await bridge.stopSession(btwTabId);
@@ -7045,6 +7190,8 @@ export const useApp = create<AppState>((set, get) => {
                     deniedToolIds: undefined,
                     acpReady: false,
                     acpWaitingPrompt: false,
+                    switchingPermission: false,
+                    acpSkipPermissions: false,
                     draft: "",
                     quotes: [],
                     attachments: [],
@@ -7162,7 +7309,7 @@ export const useApp = create<AppState>((set, get) => {
             return openWorkbenchTab(sidePanel, rightPanel, "subagents", targetLauncher, true);
           }
 
-          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness);
+          const thread = makeSideChatThread(cwd, nextSideChatIndex(sidePanel.threads), mainTab.harness, inheritSideChatPermissions(state, mainTab));
           const sideTab = rightTabForThread(thread);
           const nextTabs = targetLauncher
             ? rightPanel.tabs.map((t) => (t.id === targetLauncher.id ? sideTab : t))

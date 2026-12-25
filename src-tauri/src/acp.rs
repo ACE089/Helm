@@ -691,7 +691,7 @@ impl AcpManager {
             return Err(SessionError::Refused("Router 使用固定权限和协作模式".into()));
         }
         let session_id = shared.session_id()?;
-        if shared.codex.is_some() { return codex::set_config(&shared, config_id, value); }
+        if shared.codex.is_some() { return codex::set_config(&shared, config_id, value).await; }
         match apply_config(&shared, &session_id, config_id, value).await {
             Ok(()) => Ok(()),
             Err(error) => Err(SessionError::Io(error.message)),

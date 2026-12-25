@@ -26,6 +26,7 @@
   "正在更新中": ["Updating","更新中","업데이트 중"],
   "请先关闭已有侧边会话，或新建对话切换运行环境": ["Close the existing side chat or start a new conversation to switch runtimes","既存のサイドチャットを閉じるか、新しい会話を開始して実行環境を切り替えてください","기존 사이드 채팅을 닫거나 새 대화를 시작하여 실행 환경을 전환하세요"],
   "会话进程尚未退出，暂无法切换权限模式": ["Cannot switch permission mode while the session process is exiting","セッションプロセスの終了前は権限モードを切り替えられません","세션 프로세스가 종료되기 전에는 권한 모드를 전환할 수 없습니다"],
+  "当前轮次结束后可切换权限模式": ["Permission mode can be changed after this turn finishes","このターンの終了後に権限モードを変更できます","현재 차례가 끝나면 권한 모드를 변경할 수 있습니다"],
   "切换权限模式失败：{error}": ["Failed to switch permission mode: {error}","権限モードの切り替えに失敗: {error}","권한 모드 전환 실패: {error}"],
   "设置未生效：{error}": ["Setting could not be applied: {error}","設定を適用できません: {error}","설정을 적용할 수 없습니다: {error}"],
   "无法提交回答：{error}": ["Could not submit answer: {error}","回答を送信できません: {error}","답변을 제출할 수 없습니다: {error}"],

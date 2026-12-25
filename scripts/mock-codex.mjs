@@ -14,6 +14,10 @@ const titleCase = process.env.MOCK_CODEX_TITLE;
 let titleModel;
 const tried = [];
 let savedName;
+const sidePermissionCase = process.env.MOCK_CODEX_SIDE_PERMISSIONS;
+let permissionProbe;
+let sidePermission;
+let probeCount = 0;
 const skillsOnly = process.env.MOCK_CODEX_SKILLS_ONLY === "1";
 const hasSkills = skillsOnly || process.env.MOCK_CODEX_SKILLS === "1";
 const notify = (method, data) => send({ method, params: { threadId, turnId, ...data } });
@@ -81,6 +85,11 @@ for await (const line of createInterface({input: process.stdin})) {
         reply({data:[{id:"saved",name:"任务",updatedAt:123,cwd:"/tmp",source:"cli",privateField:"private"}]});
         break;
       case "thread/unsubscribe":
+        if (permissionProbe && p.threadId === permissionProbe.id) {
+          permissionProbe.closed = true;
+          reply({});
+          break;
+        }
         assert.equal(p.threadId, "temporary-" + titleModel);
         titleModel = undefined;
         reply({});
@@ -115,6 +124,24 @@ for await (const line of createInterface({input: process.stdin})) {
       case "thread/start":
       case "thread/resume":
       case "thread/fork":
+        if (sidePermissionCase && method === "thread/start" && threadId === "side" && p.ephemeral) {
+          assert.equal(typeof p.cwd, "string");
+          assert.equal(p.model, "demo");
+          assert.equal(activeTurn, false);
+          const mode = p.approvalPolicy === "never" ? "full" : p.approvalsReviewer === "auto_review" ? "review"
+            : p.approvalsReviewer === "user" ? "ask" : "custom";
+          permissionProbe = { id: `permission-probe-${++probeCount}`, mode, closed: false };
+          const response = {
+            thread: { id: permissionProbe.id, ephemeral: true },
+            approvalPolicy: mode === "custom" ? "untrusted" : p.approvalPolicy,
+            approvalsReviewer: mode === "custom" ? "user" : p.approvalsReviewer,
+            sandbox: { type: mode === "full" ? "dangerFullAccess" : mode === "custom" ? "readOnly" : "workspaceWrite" },
+            ...(mode === "custom" ? { activePermissionProfile: { id: "test-custom-profile" } } : {}),
+          };
+          if (sidePermissionCase === "invalid") response.approvalPolicy = "never";
+          reply(response);
+          break;
+        }
         if (p.threadSource === "thread_title") {
           assert.equal(method, "thread/start");
           assert.equal(p.ephemeral, true);
@@ -166,6 +193,26 @@ for await (const line of createInterface({input: process.stdin})) {
         // Hold the model list until the resume request arrives, then reply out of order.
         if (method === "thread/resume") pendingModels?.();
         break;
+      case "thread/settings/update":
+        assert.equal(p.threadId, "side");
+        assert.equal(threadId, "side");
+        assert.equal(permissionProbe.closed, true);
+        assert.equal(activeTurn, false);
+        if (sidePermissionCase === "unsupported") {
+          send({ id, error: { code: -32601, message: "unsupported method" } });
+          break;
+        }
+        sidePermission = permissionProbe.mode;
+        if (sidePermission === "custom") {
+          assert.equal(p.permissions, "test-custom-profile");
+          assert.equal(p.approvalPolicy, "untrusted");
+          assert(!p.sandboxPolicy);
+        } else {
+          assert.equal(p.sandboxPolicy.type, sidePermission === "full" ? "dangerFullAccess" : "workspaceWrite");
+          assert.equal(p.approvalsReviewer, sidePermission === "review" ? "auto_review" : "user");
+        }
+        reply({});
+        break;
       case "thread/turns/list": {
         assert.equal(p.itemsView, "full");
         const answers = ["侧边聊天", "选中导入\n保留原记录"].map((answer, i) => ({
@@ -181,6 +228,15 @@ for await (const line of createInterface({input: process.stdin})) {
       }
       case "turn/start": {
         const text = p.input[0].text;
+        if (sidePermissionCase && text.startsWith("check-permission-")) {
+          assert.equal(p.threadId, "side");
+          assert.equal(threadId, "side");
+          assert.equal(text, `check-permission-${sidePermission}`);
+          reply({turn:{id:text}});
+          turnId = text;
+          finish("completed");
+          break;
+        }
         if (p.threadId.startsWith("temporary-")) {
           assert.equal(p.model, titleModel);
           assert.equal(p.effort, "low");

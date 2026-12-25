@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type MouseEvent } from "react";
-import { canLaunchTab, rejectsSideChatImages, tabUnavailableReason, sideChatOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
+import { canLaunchTab, rejectsSideChatImages, tabUnavailableReason, sideChatOptions, sideChatPermissionOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
 import { bridge } from "../bridge";
-import { harnessLabel, hasCapability } from "../harness";
+import { harnessLabel, hasCapability, isAcp } from "../harness";
+import { confirmCodexFullAccess } from "../codex";
 import { findAcpConfigOption } from "../chat/acp-thought";
 import { attachmentDisplayLabel, type AttachmentItem } from "../chat/composer-model";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
@@ -35,6 +36,9 @@ import { BackgroundTasks, TaskNotice } from "./BackgroundTasks";
 import { SideChatPermissionDock } from "./PermissionDock";
 import { ComposerWeather } from "./ComposerWeather";
 import { formatEffortLabel, UnifiedModelEffortPill } from "./ModelEffortPill";
+import { AcpOptionPill } from "./AcpOptionPill";
+import { PillMenu, PILL_TRIGGER_CLASS } from "./PillMenu";
+import { PERMISSION_MODE_META, PermissionModeIcon, permissionModeTone } from "./PermissionModeIcon";
 import { ChatFindBar, useChatFind } from "./MessageList";
 import { ToolRow } from "./ToolRow";
 import { TurnPlanCard } from "./TurnPlanCard";
@@ -65,6 +69,42 @@ function displaySideChatTitle(title: string): string {
   const numbered = /^侧边聊天 (\d+)$/.exec(title);
   if (numbered) return msg("侧边聊天 {count}", { count: Number(numbered[1]) });
   return title;
+}
+
+export function SideChatPermissionPill({ tab, thread }: { tab: TabState; thread: SideChatThread }) {
+  const harnessCatalog = useApp(state => state.harnessCatalog);
+  const permission = sideChatPermissionOptions({ harnessCatalog }, tab, thread);
+  const choose = (value: string) => useApp.getState().setSidePermission(tab.id, thread.id, value);
+  const starting = thread.chat.status === "starting";
+  const busy = starting || thread.chat.status === "running" || thread.chat.pending.length > 0;
+  if (isAcp(tab.harness)) {
+    if (!permission.modeOption?.options.length) return null;
+    const locked = starting || (thread.live && (!thread.acpReady || (busy && (tab.harness === "codex" || permission.turbo))));
+    return <AcpOptionPill
+      harness={tab.harness}
+      option={permission.modeOption}
+      value={permission.value}
+      includeTurbo={tab.harness === "antigravity" && !busy}
+      disabled={locked}
+      busy={thread.switchingPermission}
+      title={locked ? msg("当前轮次结束后可切换权限模式") : undefined}
+      onChange={async value => {
+        if (tab.harness === "codex" && value === "full" && !await confirmCodexFullAccess(false)) return;
+        await choose(value);
+      }}
+    />;
+  }
+  const selected = PERMISSION_MODE_META.find(item => item.value === permission.claudeMode)!;
+  return <PillMenu
+    icon={<PermissionModeIcon mode={selected.value} size={14} />}
+    label={selected.label}
+    value={selected.value}
+    title={selected.description}
+    options={PERMISSION_MODE_META.map(item => ({ ...item, icon: <PermissionModeIcon mode={item.value} size={16} /> }))}
+    disabled={starting || thread.switchingPermission}
+    triggerClassName={`${PILL_TRIGGER_CLASS} min-w-0 max-w-[120px] whitespace-nowrap transition-colors hover:bg-hover ${permissionModeTone(selected.value)}`}
+    onChange={value => void choose(value)}
+  />;
 }
 
 function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThread; busy: boolean }) {
@@ -226,7 +266,7 @@ export function SideChatView({
   const supportsImages = !rejectsSideChatImages(tab, activeThread);
   const imagesUnsupported = !supportsImages && attachments.length > 0;
   const hasSendContent = hasSideChatSendContent(draft, quotes.length, attachments.length);
-  const canSend = Boolean(hasSendContent && !running && canLaunch && !imagesUnsupported);
+  const canSend = Boolean(hasSendContent && !running && !activeThread?.switchingPermission && canLaunch && !imagesUnsupported);
   const liveStatus = resolveSideChatLiveStatus(activeThread?.chat);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -839,7 +879,8 @@ export function SideChatView({
               >
                 <IconImage size={15} />
               </button>
-              {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running} />}
+              {activeThread && <SideChatPermissionPill tab={tab} thread={activeThread} />}
+              {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running || Boolean(activeThread.switchingPermission)} />}
             </div>
             <div className="-mr-1.5 flex shrink-0 items-center gap-1.5">
               {running ? (

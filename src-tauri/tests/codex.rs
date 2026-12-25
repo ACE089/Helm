@@ -292,6 +292,43 @@ async fn resume_and_model_list_can_complete_out_of_order() {
 }
 
 #[tokio::test]
+async fn side_permissions_update_the_existing_ephemeral_thread() {
+    let (manager, mut rx) = client();
+    let mut cli = mock();
+    cli.env.insert("MOCK_CODEX_SIDE_PERMISSIONS".into(), "ok".into());
+    let mut side = args();
+    side.tab_id = "btw:main:side".into();
+    side.resume_session_id = Some("saved".into());
+    manager.start(side, &cli).await.unwrap();
+    assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { session_id, .. } if session_id == "side"));
+    for mode in ["full", "ask", "review", "custom"] {
+        manager.set_config("btw:main:side", "mode", mode).await.unwrap();
+        assert!(matches!(event(&mut rx).await, SessionEvent::AcpConfig { config_options }
+            if config_options.as_array().unwrap().iter().any(|option| option["id"] == "mode" && option["currentValue"] == mode)));
+        manager.prompt("btw:main:side", &format!("check-permission-{mode}"), &[]).await.unwrap();
+        through_turn_end(&mut rx).await;
+    }
+    manager.stop_all();
+}
+
+#[tokio::test]
+async fn failed_side_permission_updates_do_not_report_the_new_mode() {
+    for case in ["invalid", "unsupported"] {
+        let (manager, mut rx) = client();
+        let mut cli = mock();
+        cli.env.insert("MOCK_CODEX_SIDE_PERMISSIONS".into(), case.into());
+        let mut side = args();
+        side.tab_id = "btw:main:side".into();
+        side.resume_session_id = Some("saved".into());
+        manager.start(side, &cli).await.unwrap();
+        assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { .. }));
+        assert!(manager.set_config("btw:main:side", "mode", "ask").await.is_err());
+        assert!(tokio::time::timeout(Duration::from_millis(100), rx.recv()).await.is_err());
+        manager.stop_all();
+    }
+}
+
+#[tokio::test]
 async fn history_paging_fork_and_ephemeral_side_chat() {
     let cli = mock();
     let page = codex::history(&cli, None, None, None, true).await.unwrap();

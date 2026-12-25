@@ -1109,12 +1109,65 @@ pub(super) async fn start(shared: &Shared, args: AcpStartArgs) -> Result<(), Rpc
     Ok(())
 }
 
-pub(super) fn set_config(shared: &Shared, id: &str, value: &str) -> Result<(), SessionError> {
+async fn update_side_permissions(shared: &Shared, value: &str) -> Result<(), SessionError> {
+    if shared.in_flight.load(Ordering::SeqCst) {
+        return Err(io("当前轮次结束后可切换权限模式"));
+    }
+    let session_id = shared.session_id()?;
+    // Resolve the selected policy through app-server itself, including custom
+    // profiles and workspace rules. No prompt is sent to this temporary thread.
+    let mut params = permissions(value).map_err(|error| io(error.message))?;
+    params["cwd"] = json!(shared.codex.as_ref().unwrap().cwd);
+    params["ephemeral"] = json!(true);
+    params["threadSource"] = json!("helm");
+    if let Some(model) = shared.config.lock().unwrap().0.iter().find(|option| option["id"] == "model") {
+        params["model"] = model["currentValue"].clone();
+    }
+    let resolved = shared.request("thread/start", params).await.map_err(|error| io(error.message))?;
+    let temporary_id = resolved["thread"]["id"].as_str().filter(|id| !id.is_empty() && *id != session_id)
+        .ok_or_else(|| io("Codex 未返回独立的临时权限会话"))?;
+    let settings = (|| {
+        if resolved["thread"]["ephemeral"] != true {
+            return Err(io("Codex 未确认临时权限会话"));
+        }
+        let approval = resolved.get("approvalPolicy").filter(|value| !value.is_null())
+            .ok_or_else(|| io("Codex 未返回审批设置"))?;
+        let reviewer = resolved.get("approvalsReviewer").filter(|value| !value.is_null())
+            .ok_or_else(|| io("Codex 未返回审批方式"))?;
+        if value != "custom" {
+            let expected = permissions(value).map_err(|error| io(error.message))?;
+            let sandbox = if value == "full" { "dangerFullAccess" } else { "workspaceWrite" };
+            if *approval != expected["approvalPolicy"] || *reviewer != expected["approvalsReviewer"]
+                || resolved["sandbox"]["type"] != sandbox
+            {
+                return Err(io("Codex 未应用所选权限模式"));
+            }
+        }
+        let mut settings = json!({"threadId":session_id,"approvalPolicy":approval,"approvalsReviewer":reviewer});
+        if let Some(profile) = resolved["activePermissionProfile"]["id"].as_str().filter(|id| !id.is_empty()) {
+            settings["permissions"] = json!(profile);
+        } else {
+            settings["sandboxPolicy"] = resolved.get("sandbox").filter(|value| value.is_object())
+                .ok_or_else(|| io("Codex 未返回沙箱设置"))?.clone();
+        }
+        Ok::<_, SessionError>(settings)
+    })();
+    shared.request("thread/unsubscribe", json!({"threadId":temporary_id})).await
+        .map_err(|error| io(error.message))?;
+    shared.request("thread/settings/update", settings?).await.map_err(|error| io(error.message))?;
+    Ok(())
+}
+
+pub(super) async fn set_config(shared: &Shared, id: &str, value: &str) -> Result<(), SessionError> {
+    let side_permission = id == "mode" && shared.tab_id.starts_with("btw:");
+    if side_permission {
+        update_side_permissions(shared, value).await?;
+    }
     let mut cfg = shared.config.lock().unwrap();
     let Some(opt) = cfg.0.iter_mut().find(|o| o["id"] == id) else {
         return Err(io("无效的 Codex 设置"));
     };
-    if !items(&opt["options"]).iter().any(|o| o["value"] == value) {
+    if !side_permission && !items(&opt["options"]).iter().any(|o| o["value"] == value) {
         return Err(io("当前模型不支持此选项"));
     }
     opt["currentValue"] = json!(value);
