@@ -65,6 +65,7 @@ function position(term: Terminal, host: HTMLElement, items: Choice[]) {
 export function attachCompletionMenu(
   term: Terminal, opening: Promise<TerminalSession>, host: HTMLElement,
   render: (menu: CompletionMenu | null) => void,
+  registerKeyHandler?: (handler: (event: KeyboardEvent) => boolean) => () => void,
 ) {
   let menu: CompletionMenu | null = null;
   let context: ReturnType<TerminalSession["gitContext"]> | undefined;
@@ -158,7 +159,7 @@ export function attachCompletionMenu(
   host.addEventListener("mousedown", hide, true);
   // Holding Enter to accept must not turn a key repeat into execution.
   let insertedWithEnter = false;
-  term.attachCustomKeyEventHandler((event) => {
+  const onKeyEvent = (event: KeyboardEvent) => {
     if (event.key === "Enter" && event.type === "keyup") insertedWithEnter = false;
     if (insertedWithEnter && event.key === "Enter" && event.repeat) {
       event.preventDefault();
@@ -179,7 +180,13 @@ export function attachCompletionMenu(
       menu.select((menu.index + delta + menu.items.length) % menu.items.length);
     }
     return false;
-  });
+  };
+  const detachKeyHandler = registerKeyHandler
+    ? registerKeyHandler(onKeyEvent)
+    : (() => {
+        term.attachCustomKeyEventHandler(onKeyEvent);
+        return () => term.attachCustomKeyEventHandler(() => true);
+      })();
 
   return () => {
     hide();
@@ -190,7 +197,7 @@ export function attachCompletionMenu(
     term.textarea?.removeEventListener("blur", hide);
     term.textarea?.removeEventListener("compositionstart", hide);
     host.removeEventListener("mousedown", hide, true);
-    term.attachCustomKeyEventHandler(() => true);
+    detachKeyHandler();
   };
 }
 

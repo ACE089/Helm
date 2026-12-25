@@ -5,7 +5,8 @@ import { TaskCenter } from "./ui/TaskCenter";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { bridge } from "./bridge";
 import { useAppUpdate } from "./app-update";
-import { canLaunchClaude, useApp, type TabState } from "./app-store";
+import { canLaunchClaude, rejectsSideChatImages, useApp, type TabState } from "./app-store";
+import { attachSideChatImagePaths } from "./ui/side-chat-images";
 import { isAcp } from "./harness";
 import { AuthCard } from "./ui/AuthCard";
 import { BackgroundTasks } from "./ui/BackgroundTasks";
@@ -209,17 +210,33 @@ export default function App() {
         setDraggingFiles(false);
         const state = useApp.getState();
         if (state.settingsOpen) return;
-        if (!state.tasksOpen) {
-          void state.addFilePaths(paths);
-          return;
-        }
         if (position) {
           const dpr = window.devicePixelRatio || 1;
-          const target = document
-            .elementFromPoint(position.x / dpr, position.y / dpr)
-            ?.closest<HTMLElement>("[data-task-queue-drop]");
-          const tabId = target?.dataset.taskQueueDrop;
-          if (tabId) void state.addTaskImagePaths(tabId, paths);
+          const hit = document.elementFromPoint(position.x / dpr, position.y / dpr);
+          if (state.tasksOpen) {
+            const tabId = hit?.closest<HTMLElement>("[data-task-queue-drop]")?.dataset.taskQueueDrop;
+            if (tabId) void state.addTaskImagePaths(tabId, paths);
+            return;
+          }
+          const sideTarget = hit?.closest<HTMLElement>("[data-side-chat-drop-tab]");
+          const sideTabId = sideTarget?.dataset.sideChatDropTab;
+          const sideThreadId = sideTarget?.dataset.sideChatDropThread;
+          if (sideTabId && sideThreadId) {
+            const mainTab = state.tabs[sideTabId];
+            const thread = state.sideChats[sideTabId]?.threads.find((t) => t.id === sideThreadId);
+            if (mainTab && thread) {
+              void attachSideChatImagePaths({
+                paths,
+                supportsImages: !rejectsSideChatImages(mainTab, thread),
+                onAdd: (images) => state.addSideChatImages(images, sideTabId, sideThreadId),
+                onToast: state.showToast,
+              });
+              return;
+            }
+          }
+        }
+        if (!state.tasksOpen) {
+          void state.addFilePaths(paths);
         }
       })
       .then((off) => {

@@ -3,6 +3,7 @@ import { Terminal, type ILinkHandler, type ITerminalOptions } from "@xterm/xterm
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { attachCompletionMenu, TerminalCompletionMenu, type CompletionMenu } from "./TerminalCompletionMenu";
+import { attachTerminalEditing } from "./terminal-editing";
 import { createTerminalLinkController, type TerminalLinkController } from "./terminal-links";
 import { codeFamily } from "../typography";
 import { useApp } from "../app-store";
@@ -121,7 +122,22 @@ function createScreen(host: HTMLElement, { mainId, tabId, cwd }: TerminalProps) 
   links.attach(term);
   fitTerminal(term, fit);
   const opening = bridge.openTerminal(cwd, term.cols, term.rows);
-  const screen = { term, fit, links, opening };
+  const keyHandlers: Array<(event: KeyboardEvent) => boolean> = [];
+  term.attachCustomKeyEventHandler((event) => {
+    for (const handler of keyHandlers) {
+      if (handler(event) === false) return false;
+    }
+    return true;
+  });
+  const registerKeyHandler = (handler: (event: KeyboardEvent) => boolean) => {
+    keyHandlers.unshift(handler);
+    return () => {
+      const index = keyHandlers.indexOf(handler);
+      if (index >= 0) keyHandlers.splice(index, 1);
+    };
+  };
+  const detachEditing = attachTerminalEditing(term, opening, registerKeyHandler);
+  const screen = { term, fit, links, opening, registerKeyHandler };
   screens.set(tabId, screen);
 
   let disposed = false;
@@ -143,6 +159,7 @@ function createScreen(host: HTMLElement, { mainId, tabId, cwd }: TerminalProps) 
     screens.delete(tabId);
     disposed = true;
     finish();
+    detachEditing();
     links.dispose();
     term.dispose();
   });
@@ -184,7 +201,7 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const host = hostRef.current!;
-    const { term, fit, links, opening } = screens.get(tabId) ?? createScreen(host, { mainId, tabId, cwd });
+    const { term, fit, links, opening, registerKeyHandler } = screens.get(tabId) ?? createScreen(host, { mainId, tabId, cwd });
     const element = term.element!;
     if (element.parentElement !== host) host.appendChild(element);
     links.onAttach?.();
@@ -202,7 +219,7 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
       if (host.clientWidth && host.clientHeight) fitTerminal(term, fit);
     });
     resize.observe(host);
-    const detachMenu = attachCompletionMenu(term, opening, host, setMenu);
+    const detachMenu = attachCompletionMenu(term, opening, host, setMenu, registerKeyHandler);
     return () => {
       detachMenu();
       resize.disconnect();

@@ -23,6 +23,18 @@ struct Session {
     master: Arc<AsyncFd<File>>,
     child: Option<Child>,
     closed: watch::Sender<()>,
+    digit_argument: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShellEditingState {
+    pub foreground: bool,
+    pub digit_argument: bool,
+}
+
+fn supports_digit_argument(shell: &Path) -> bool {
+    matches!(shell.file_name().and_then(|name| name.to_str()), Some("zsh" | "bash"))
 }
 
 fn size(cols: u16, rows: u16) -> libc::winsize {
@@ -97,6 +109,7 @@ impl Session {
             master,
             child: Some(child),
             closed: watch::channel(()).0,
+            digit_argument: supports_digit_argument(shell),
         })
     }
 }
@@ -130,6 +143,22 @@ impl Drop for Session {
 impl Terminals {
     pub fn stop_all(&self) {
         self.sessions.lock().unwrap().clear();
+    }
+
+    pub(crate) fn shell_editing_state(&self, id: u32) -> ShellEditingState {
+        let sessions = self.sessions.lock().unwrap();
+        let Some(session) = sessions.get(&id) else {
+            return ShellEditingState { foreground: false, digit_argument: false };
+        };
+        let Some(pid) = session.child.as_ref().and_then(|child| child.id()) else {
+            return ShellEditingState { foreground: false, digit_argument: false };
+        };
+        // SAFETY: the master fd remains open while holding the sessions lock.
+        let foreground = unsafe { libc::tcgetpgrp(session.master.as_raw_fd()) == pid as libc::pid_t };
+        ShellEditingState {
+            foreground,
+            digit_argument: foreground && session.digit_argument,
+        }
     }
 
     // Track cd without injecting shell hooks or parsing the user's prompt.
@@ -251,6 +280,11 @@ pub fn terminal_resize(
 }
 
 #[tauri::command]
+pub fn terminal_shell_editing_state(state: State<'_, Terminals>, id: u32) -> ShellEditingState {
+    state.shell_editing_state(id)
+}
+
+#[tauri::command]
 pub fn terminal_close(state: State<'_, Terminals>, id: u32) {
     state.sessions.lock().unwrap().remove(&id);
 }
@@ -266,7 +300,7 @@ mod tests {
         terminals.sessions.lock().unwrap().insert(id, session);
     }
 
-    async fn until(terminals: &Terminals, id: u32, marker: &str) {
+    async fn until(terminals: &Terminals, id: u32, marker: &str) -> String {
         let mut bytes = Vec::new();
         let result = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
@@ -277,6 +311,7 @@ mod tests {
             }
         }).await;
         assert!(result.is_ok(), "waiting for {marker:?}, got {:?}", String::from_utf8_lossy(&bytes));
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     #[tokio::test]
@@ -347,13 +382,63 @@ mod tests {
     async fn ctrl_c_interrupts_foreground_job_and_keeps_shell_alive() {
         let terminals = Terminals::default();
         open(&terminals, 1, "/");
+        until(&terminals, 1, "\x1b[?2004h").await;
+        assert_eq!(
+            terminals.shell_editing_state(1),
+            ShellEditingState { foreground: true, digit_argument: true },
+        );
         terminals.write(1, b"/bin/sh -c 'echo ready-$$; exec sleep 15'\n").await.unwrap();
         until(&terminals, 1, "\r\nready-").await;
         assert!(terminals.shell_cwd(1).is_none());
+        assert_eq!(
+            terminals.shell_editing_state(1),
+            ShellEditingState { foreground: false, digit_argument: false },
+        );
         terminals.write(1, b"\x03").await.unwrap();
-        until(&terminals, 1, "\r\n").await;
+        until(&terminals, 1, "\x1b[?2004h").await;
         terminals.write(1, b"echo interrupted-$?\n").await.unwrap();
-        until(&terminals, 1, "interrupted-130").await;
+        let out = until(&terminals, 1, "\x1b[?2004h").await;
+        assert!(out.contains("interrupted-130"), "unexpected output: {out:?}");
+        assert_eq!(
+            terminals.shell_editing_state(1),
+            ShellEditingState { foreground: true, digit_argument: true },
+        );
         terminals.stop_all();
+        assert_eq!(
+            terminals.shell_editing_state(1),
+            ShellEditingState { foreground: false, digit_argument: false },
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_prompt_supports_atomic_bulk_delete_replace_and_single_step_undo() {
+        let terminals = Terminals::default();
+        open(&terminals, 1, "/");
+        until(&terminals, 1, "\x1b[?2004h").await;
+        // Edit "echo hello world": move left 6, atomically delete "hello" (ESC 5 DEL), insert "helm".
+        terminals.write(1, b"echo hello world").await.unwrap();
+        until(&terminals, 1, "hello world").await;
+        terminals
+            .write(1, b"\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b[D\x1b5\x7fhelm\r")
+            .await
+            .unwrap();
+        let edited = until(&terminals, 1, "\x1b[?2004h").await;
+        assert!(edited.contains("\r\nhelm world\r\n"), "unexpected edited output: {edited:?}");
+        // Type "echo keep_me", atomically delete 7 chars (ESC 7 DEL), then restore all 7 with one Ctrl+_ (\x1f).
+        terminals.write(1, b"echo keep_me").await.unwrap();
+        until(&terminals, 1, "keep_me").await;
+        terminals.write(1, b"\x1b7\x7f").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        terminals.write(1, b"\x1f\r").await.unwrap();
+        let undone = until(&terminals, 1, "\x1b[?2004h").await;
+        assert!(undone.contains("\r\nkeep_me\r\n"), "unexpected undo output: {undone:?}");
+        terminals.stop_all();
+    }
+
+    #[test]
+    fn digit_argument_support_matches_zsh_and_bash_only() {
+        assert!(supports_digit_argument(Path::new("/bin/zsh")));
+        assert!(supports_digit_argument(Path::new("/opt/homebrew/bin/bash")));
+        assert!(!supports_digit_argument(Path::new("/opt/homebrew/bin/fish")));
     }
 }

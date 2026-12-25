@@ -11,6 +11,7 @@
   "进程意外退出": ["Process exited unexpectedly","プロセスが予期せず終了しました","프로세스가 예기치 않게 종료되었습니다"],
   "运行环境插件检测失败：": ["Runtime plugin detection failed:","実行環境プラグインの検出に失敗:","실행 환경 플러그인 감지 실패:"],
   "会话仍在退出，请稍后再删": ["Session is still exiting; try deleting later","セッションの終了処理中です。後で削除してください","세션 종료 중입니다. 나중에 삭제하세요"],
+  "会话仍在退出，请稍后再试": ["Session is still exiting; try again later","セッションの終了処理中です。後で再試行してください","세션 종료 중입니다. 나중에 다시 시도하세요"],
   "未删除会话": ["Session not deleted","セッションは削除されませんでした","세션이 삭제되지 않았습니다"],
   "删除会话失败：{error}": ["Failed to delete session: {error}","セッションの削除に失敗: {error}","세션 삭제 실패: {error}"],
   "已从 Helm 移除，原会话已保留": ["Removed from Helm; original session retained","Helmから削除しました。元のセッションは保持されています","Helm에서 제거했으며 원래 세션은 유지됩니다"],

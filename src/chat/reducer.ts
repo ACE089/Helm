@@ -304,6 +304,22 @@ function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState
         interruptRequested: active,
       };
     }
+    case "local_cancel": {
+      const currentTurn = [...state.items].reverse().find(item => item.kind === "user" || item.kind === "turn_end");
+      const interrupted = { ...state, interruptRequested: true };
+      const cancelled = currentTurn?.kind === "user"
+        ? recordInterruptedTurn(interrupted, now)
+        : appendItem(interrupted, id => ({ kind: "notice", id, level: "info", text: msg("用户已取消执行") }));
+      return {
+        ...cancelled,
+        status: "idle",
+        pending: [],
+        shellTasks: [],
+        promptSuggestion: null,
+        ...(state.subagents ? { subagents: settleRunningSubagents(state.subagents, "interrupted", now) } : {}),
+        ...(state.acp ? { acp: { ...state.acp, replay: undefined, optionalQuestions: [] } } : {}),
+      };
+    }
     case "local_rewind": {
       const cut = state.items.findIndex((item) => item.id === event.beforeItemId);
       return {

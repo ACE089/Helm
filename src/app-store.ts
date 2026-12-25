@@ -265,6 +265,7 @@ export interface SideChatThread {
   live: boolean;
   draft: string;
   quotes?: SideChatQuote[];
+  attachments?: AttachmentItem[];
   focusSeq?: number;
   chat: ChatState;
   model?: string;
@@ -673,6 +674,8 @@ export interface AppState {
   setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
   askInSideChat: (text: string, tabId?: string) => void;
   removeSideChatQuote: (quoteId: string, tabId?: string, threadId?: string) => void;
+  addSideChatImages: (images: AttachmentItem[], tabId?: string, threadId?: string) => void;
+  removeSideChatImage: (imageId: string, tabId?: string, threadId?: string) => void;
   sendSideChat: (
     promptOverride?: string,
     tabId?: string,
@@ -778,6 +781,11 @@ const usageForceInFlight = new Set<HarnessId>();
 const usageEpoch = new Map<HarnessId, number>();
 const harnessAuthGen = new Map<HarnessId, number>();
 const authRecycleInFlight = new Map<string, Promise<void>>();
+const mainStartsInFlight = new Map<string, { cancelled: boolean; promise: Promise<boolean> }>();
+const mainStopsInFlight = new Map<string, Promise<void>>();
+const mainStarting = new Set<string>();
+const cancelledMainProcesses = new Set<string>();
+const preparingMainPrompts = new Map<string, { cancelled: boolean; onCancel: () => void }>();
 interface CatalogRefreshAttempt {
   revision: number;
   version: string | null;
@@ -957,6 +965,12 @@ function stopProcessForAuthRecycle(processId: string, harness: HarnessId): Promi
   return stopping;
 }
 
+async function stopMainProcessAndWait(tabId: string, harness: HarnessId): Promise<void> {
+  if (isAcp(harness)) {
+    if (!await bridge.acpStopWait(tabId)) throw new Error(msg("会话仍在退出，请稍后再试"));
+  } else await bridge.stopSession(tabId);
+}
+
 let toastSeq = 0;
 let fileRevealSeq = 0;
 let reviewRevealSeq = 0;
@@ -1115,6 +1129,10 @@ export function acpMissingReason(state: AppState, harness: HarnessId): string | 
 
 export function rejectsImages(tab: TabState) {
   return isAcp(tab.harness) && (tab.chat.acp?.supportsImages === false || !hasCapability(tab.harness, "chat.images"));
+}
+
+export function rejectsSideChatImages(tab: TabState, thread?: Pick<SideChatThread, "chat"> | null) {
+  return rejectsImages(tab) || (isAcp(tab.harness) && thread?.chat.acp?.supportsImages === false);
 }
 
 // Worker dispatch uses ordinary sessions, independently of Router tool isolation.
@@ -1561,6 +1579,8 @@ function flushEvents() {
 
       const tab = tabs[tabId];
       if (!tab) continue;
+      if (cancelledMainProcesses.has(tabId)) continue;
+      if (event.kind === "init" || event.kind === "acp_ready" || event.kind === "exit") mainStarting.delete(tabId);
       if (event.kind === "init") recordInit(event.response);
       let chat = reduceChat(tab.chat, event.kind === "acp_ready" && isPluginId(tab.harness)
         ? { ...event, sessionId: sessionKeyFor(tab.harness, event.sessionId) } : event, now);
@@ -2488,7 +2508,7 @@ function isSideChatThreadBusy(thread: SideChatThread): boolean {
 }
 
 function hasSideChatThreadDraft(thread: SideChatThread): boolean {
-  return thread.draft.length > 0 || (thread.quotes?.length ?? 0) > 0;
+  return thread.draft.length > 0 || (thread.quotes?.length ?? 0) > 0 || (thread.attachments?.length ?? 0) > 0;
 }
 
 function isReusableBtwThread(
@@ -5832,72 +5852,96 @@ export const useApp = create<AppState>((set, get) => {
         }));
       };
 
-      set((current) =>
-        withTab(current, tabId, (t) => ({
-          ...t,
-          draft: "",
-          segments: [],
-          attachments: [],
-          images: [],
-          composerHistory: null,
-          lastError: false,
-          task:startTask(t,Date.now()),
-          startingPrompt: optimisticPrompt,
-        })),
-      );
-
-      let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
-      if (tab.live && (tab.authStale || tab.lastQuotaOrAuthError)) {
-        await ensureFreshAuthBeforeSend(tabId);
-      }
-      if (!get().tabs[tabId]?.live) {
-        const started = await startLiveProcess(tabId, (cwd) => {
-          prefetchedCapture = prefetchTurnCapture(cwd);
-        });
-        if (!started || get().tabs[tabId]?.chat.interruptRequested) {
+      let localUserAdded = false;
+      const preparation = {
+        cancelled: false,
+        onCancel: () => {
+          if (!localUserAdded) dispatchLocal(tabId, {
+            kind: "local_user", text: displayText,
+            images: localImages.length > 0 ? localImages : prevImages,
+            ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
+            ...(prevSegments.length > 0 ? { segments: prevSegments } : {}),
+          });
           restoreUnsentDraft();
+        },
+      };
+      preparingMainPrompts.set(tabId, preparation);
+      try {
+        set((current) =>
+          withTab(current, tabId, (t) => ({
+            ...t,
+            draft: "",
+            segments: [],
+            attachments: [],
+            images: [],
+            composerHistory: null,
+            lastError: false,
+            task:startTask(t,Date.now()),
+            startingPrompt: optimisticPrompt,
+            chat: { ...t.chat, status: "starting" },
+          })),
+        );
+
+        let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
+        if (tab.live && (tab.authStale || tab.lastQuotaOrAuthError)) {
+          await ensureFreshAuthBeforeSend(tabId);
+        }
+        if (preparation.cancelled) return;
+        if (!get().tabs[tabId]?.live) {
+          const started = await startLiveProcess(tabId, (cwd) => {
+            prefetchedCapture = prefetchTurnCapture(cwd);
+          });
+          if (preparation.cancelled) return;
+          if (!started || get().tabs[tabId]?.chat.interruptRequested) {
+            restoreUnsentDraft();
+            return;
+          }
+        }
+        const now = Date.now();
+        set((current) =>
+          withTab(current, tabId, (t) => ({
+            ...t,
+            startingPrompt: null,
+            lastActiveAt: now,
+            updatedAt: now,
+            chat: reduceChat(
+              t.chat,
+              {
+                kind: "local_user",
+                text: displayText,
+                images: localImages.length > 0 ? localImages : prevImages,
+                ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
+                ...(prevSegments.length > 0 ? { segments: prevSegments } : {}),
+                timestamp: now,
+              },
+              now,
+            ),
+          })),
+        );
+        localUserAdded = true;
+        await triggerTurnStartCapture(tabId, displayText || text, undefined, prefetchedCapture);
+        if (preparation.cancelled) return;
+        const firstAcpSend = isAcp(tab.harness) && !tab.live && !tab.chat.sessionId;
+        if (cancelBeforeSend(tabId)) {
+          if (firstAcpSend && get().tabs[tabId]?.lastError) restoreUnsentDraft(now);
           return;
         }
-      }
-      const now = Date.now();
-      set((current) =>
-        withTab(current, tabId, (t) => ({
-          ...t,
-          startingPrompt: null,
-          lastActiveAt: now,
-          updatedAt: now,
-          chat: reduceChat(
-            t.chat,
-            {
-              kind: "local_user",
-              text: displayText,
-              images: localImages.length > 0 ? localImages : prevImages,
-              ...(prevAttachments.length > 0 ? { attachments: prevAttachments } : {}),
-              ...(prevSegments.length > 0 ? { segments: prevSegments } : {}),
-              timestamp: now,
-            },
-            now,
-          ),
-        })),
-      );
-      await triggerTurnStartCapture(tabId, displayText || text, undefined, prefetchedCapture);
-      const firstAcpSend = isAcp(tab.harness) && !tab.live && !tab.chat.sessionId;
-      if (cancelBeforeSend(tabId)) {
-        if (firstAcpSend && get().tabs[tabId]?.lastError) restoreUnsentDraft(now);
-        return;
-      }
-      try {
-        await sendTabPromptWithAuthRetry(tabId, tab.harness, text, payloadImages);
-      } catch (error) {
-        if (get().tabs[tabId]?.task?.paused && !get().tabs[tabId]?.lastError) return;
-        if (isAcp(tab.harness) && (error as { code?: string })?.code === "not_running") {
-          if (firstAcpSend) restoreUnsentDraft(now);
-        } else {
-          notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
+        try {
+          await sendTabPromptWithAuthRetry(tabId, tab.harness, text, payloadImages, () => preparation.cancelled);
+        } catch (error) {
+          if (preparation.cancelled) return;
+          if (get().tabs[tabId]?.task?.paused && !get().tabs[tabId]?.lastError) return;
+          if (isAcp(tab.harness) && (error as { code?: string })?.code === "not_running") {
+            if (firstAcpSend) restoreUnsentDraft(now);
+          } else {
+            notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
+          }
+          failTask(tabId,errorText(error));
+          dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+          dispatchLocal(tabId, { kind: "local_status", status: "idle" });
         }
-        failTask(tabId,errorText(error));
-        dispatchLocal(tabId, { kind: "local_interrupt", active: false });
-        dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+      } finally {
+        if (preparingMainPrompts.get(tabId) === preparation) preparingMainPrompts.delete(tabId);
       }
     },
 
@@ -5906,6 +5950,48 @@ export const useApp = create<AppState>((set, get) => {
       const tabId = target ?? get().activeTabId;
       if (!tabId) return;
       const tab = get().tabs[tabId];
+      if (!tab) return;
+      const preparation = preparingMainPrompts.get(tabId);
+      const previousStop = mainStopsInFlight.get(tabId);
+      if (previousStop && !preparation) return;
+      if (preparation || mainStarting.has(tabId) || mainStartsInFlight.has(tabId)) {
+        if (preparation) {
+          preparation.cancelled = true;
+          preparation.onCancel();
+          preparingMainPrompts.delete(tabId);
+        }
+        const launch = mainStartsInFlight.get(tabId);
+        if (launch) launch.cancelled = true;
+        cancelledMainProcesses.add(tabId);
+        mainStarting.delete(tabId);
+        set(state => withTab(state, tabId, t => ({
+          ...restoreInjectedFields(t), live: false, startingPrompt: null, lastError: false,
+          task: { ...t.task, paused: true },
+          chat: reduceChat(t.chat, { kind: "local_cancel" }, Date.now()),
+        })));
+        const stopProcess = () => stopMainProcessAndWait(tabId, tab.harness);
+        const stopping = (async () => {
+          await previousStop?.catch(() => undefined);
+          // A launch may still be resolving the executable/environment before registering a process.
+          const initialStop = stopProcess();
+          if (launch) {
+            await initialStop.catch(() => undefined);
+            await launch.promise;
+            await stopProcess();
+          } else await initialStop;
+          flushEvents();
+        })().catch(error => {
+          notice(tabId, msg("无法结束进程：{error}", { error: errorText(error) }));
+          throw error;
+        });
+        mainStopsInFlight.set(tabId, stopping);
+        // Keep failed cleanup as a barrier: a new send must never overlap an unconfirmed stop.
+        void stopping.then(() => {
+          if (mainStopsInFlight.get(tabId) === stopping) mainStopsInFlight.delete(tabId);
+        }, () => undefined);
+        await stopping.catch(() => undefined);
+        return;
+      }
       const hadInjected = Boolean(tab && tab.injectedPrompts.length > 0);
       const isInterruptible = Boolean(
         tab?.live &&
@@ -5930,6 +6016,13 @@ export const useApp = create<AppState>((set, get) => {
         if (tab && isAcp(tab.harness)) await bridge.acpCancel(tabId);
         else await bridge.interrupt(tabId);
       } catch (error) {
+        if ((error as { code?: string })?.code === "not_running") {
+          set(state => withTab(state, tabId, t => ({
+            ...t, live: false, startingPrompt: null,
+            chat: reduceChat(t.chat, { kind: "local_cancel" }, Date.now()),
+          })));
+          return;
+        }
         dispatchLocal(tabId, { kind: "local_interrupt", active: false });
         set(state=>withTab(state,tabId,t=>({...t,task:{...t.task,paused:false}})));
         if (get().tasksOpen) get().showToast(errorText(error),"error");
@@ -6150,6 +6243,7 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     stopProcess: async (tabId) => {
+      mainStarting.delete(tabId);
       const acp = isAcp(get().tabs[tabId]?.harness ?? "claude");
       let stopped = true;
       const panel = get().sideChats[tabId];
@@ -6467,6 +6561,42 @@ export const useApp = create<AppState>((set, get) => {
       );
     },
 
+    addSideChatImages: (images, tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      const mainTab = mainId ? get().tabs[mainId] : undefined;
+      if (!mainId || !mainTab) return;
+      const panel = get().sideChats[mainId];
+      if (!panel) return;
+      const targetId = threadId ?? panel.activeId;
+      const targetThread = panel.threads.find((t) => t.id === targetId);
+      if (!targetThread) return;
+      if (rejectsSideChatImages(mainTab, targetThread)) {
+        get().showToast(msg("此运行环境不支持图片"), "warn");
+        return;
+      }
+      const valid = images.filter(
+        (item) => item.kind === "image" && Boolean(item.mediaType && item.data),
+      );
+      if (valid.length === 0) return;
+      set((state) =>
+        withSideChatThread(state, mainId, targetId, (t) => ({
+          ...t,
+          attachments: normalizeAttachments(t.attachments ?? [], valid),
+        })),
+      );
+    },
+
+    removeSideChatImage: (imageId, tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withSideChatThread(state, mainId, threadId, (t) => ({
+          ...t,
+          attachments: (t.attachments ?? []).filter((item) => item.id !== imageId),
+        })),
+      );
+    },
+
     setSideChoice: (mainId, threadId, key, value) => set(state =>
       withSideChatThread(state, mainId, threadId, thread => {
         if (thread.chat.status === "running" || thread.chat.status === "starting") return thread;
@@ -6501,6 +6631,8 @@ export const useApp = create<AppState>((set, get) => {
       const resolvedThreadId = targetThread.id;
       const prevQuotes = targetThread.quotes ?? [];
       const useComposerPayload = promptOverride === undefined;
+      const prevAttachments = useComposerPayload ? (targetThread.attachments ?? []) : [];
+      const prevLocalImages = useComposerPayload ? attachmentsToUserImages(prevAttachments) : [];
       const draftTrimmed = targetThread.draft.trim();
       const outgoingSegments: DraftSegment[] | undefined =
         useComposerPayload && prevQuotes.length > 0
@@ -6515,7 +6647,7 @@ export const useApp = create<AppState>((set, get) => {
           : draftTrimmed
         : promptOverride.trim();
       const payloadImages: ImagePayload[] = useComposerPayload
-        ? []
+        ? prevLocalImages.map(({ mediaType, data }) => ({ mediaType, data }))
         : options?.images ??
           (options?.localImages
             ? options.localImages.map(({ mediaType, data }) => ({ mediaType, data }))
@@ -6526,7 +6658,7 @@ export const useApp = create<AppState>((set, get) => {
                 }))
               : []);
       const localImages: UserImage[] = useComposerPayload
-        ? []
+        ? prevLocalImages
         : options?.localImages && options.localImages.length > 0
           ? options.localImages
           : options?.attachments
@@ -6536,7 +6668,9 @@ export const useApp = create<AppState>((set, get) => {
                 mediaType: img.mediaType,
                 data: img.data,
               }));
-      const itemAttachments = useComposerPayload ? undefined : options?.attachments;
+      const itemAttachments = useComposerPayload
+        ? (prevAttachments.length > 0 ? prevAttachments : undefined)
+        : options?.attachments;
       const itemSegments = useComposerPayload ? outgoingSegments : options?.segments;
       const displayText = useComposerPayload
         ? prompt
@@ -6546,7 +6680,7 @@ export const useApp = create<AppState>((set, get) => {
 
       if (!prompt && payloadImages.length === 0) return;
       if (!canLaunchTab(get(), mainTab)) return;
-      if (rejectsImages(mainTab) && payloadImages.length > 0) {
+      if (rejectsSideChatImages(mainTab, targetThread) && payloadImages.length > 0) {
         get().showToast(msg("此运行环境不支持图片"), "warn");
         return;
       }
@@ -6564,11 +6698,15 @@ export const useApp = create<AppState>((set, get) => {
         ? prevDraft
         : promptOverride.trim() || options?.displayText || prompt;
       const restoreDraftOnFailure = (t: SideChatThread): Partial<SideChatThread> => {
-        if (t.draft.length > 0 || (t.quotes?.length ?? 0) > 0) return {};
+        const restoredImages = useComposerPayload && prevAttachments.length > 0
+          ? { attachments: normalizeAttachments(prevAttachments, t.attachments ?? []) }
+          : {};
+        if (hasSideChatThreadDraft(t)) return restoredImages;
         if (useComposerPayload) {
           return {
             draft: prevDraft,
             ...(prevQuotes.length > 0 ? { quotes: prevQuotes } : {}),
+            ...restoredImages,
           };
         }
         const hasMention = itemSegments?.some((seg) => seg.type === "mention") ?? false;
@@ -6632,7 +6770,10 @@ export const useApp = create<AppState>((set, get) => {
         return { ...mainPatch, ...sidePatch };
       };
       const titleSource = useComposerPayload
-        ? draftTrimmed || (prevQuotes[0] ? inlineQuotePreview(prevQuotes[0].text) : prompt)
+        ? draftTrimmed ||
+          (prevQuotes[0] ? inlineQuotePreview(prevQuotes[0].text) : "") ||
+          prompt ||
+          (payloadImages.length > 0 ? msg("[{count} 张图片]", { count: payloadImages.length }) : "")
         : displayText ||
           prompt ||
           (payloadImages.length > 0 ? msg("[{count} 张图片]", { count: payloadImages.length }) : "");
@@ -6647,7 +6788,7 @@ export const useApp = create<AppState>((set, get) => {
                   ...t,
                   title: nextTitle,
                   draft: promptOverride !== undefined ? t.draft : "",
-                  ...(promptOverride !== undefined ? {} : { quotes: [] }),
+                  ...(promptOverride !== undefined ? {} : { quotes: [], attachments: [] }),
                 }
               : t,
           );
@@ -6832,6 +6973,7 @@ export const useApp = create<AppState>((set, get) => {
         else await bridge.sendUserMessage(btwTabId, prompt, payloadImages);
       } catch (error) {
         if (!get().sideChats[mainId]?.threads.some((thread) => thread.id === resolvedThreadId && thread.live)) return;
+        set((current) => buildStartupFailurePatch(current));
         dispatchSideChatLocal(mainId, resolvedThreadId, {
           kind: "local_notice",
           level: "error",
@@ -6905,6 +7047,7 @@ export const useApp = create<AppState>((set, get) => {
                     acpWaitingPrompt: false,
                     draft: "",
                     quotes: [],
+                    attachments: [],
                     chat: createChatState({ cwd, harness: get().tabs[mainId]?.harness ?? "claude" }),
                   }
                 : t,
@@ -8631,12 +8774,14 @@ async function sendTabPromptWithAuthRetry(
   harness: HarnessId,
   text: string,
   images: ImagePayload[],
+  cancelled: () => boolean = () => false,
 ): Promise<void> {
   const sendOnce = () =>
     isAcp(harness) ? bridge.acpPrompt(tabId, text, images) : bridge.sendUserMessage(tabId, text, images);
   try {
     await sendOnce();
   } catch (error) {
+    if (cancelled()) return;
     if ((error as { code?: string })?.code !== "auth_stale") throw error;
     useApp.setState((s) =>
       withTab(s, tabId, (t) => ({
@@ -8647,8 +8792,9 @@ async function sendTabPromptWithAuthRetry(
       })),
     );
     await stopProcessForAuthRecycle(tabId, harness);
+    if (cancelled()) return;
     const restarted = await startLiveProcess(tabId, undefined, { resumeWithoutReplay: true });
-    if (!restarted || useApp.getState().tabs[tabId]?.chat.interruptRequested) return;
+    if (cancelled() || !restarted || useApp.getState().tabs[tabId]?.chat.interruptRequested) return;
     dispatchLocal(tabId, { kind: "local_status", status: "running" });
     if (cancelBeforeSend(tabId)) return;
     await sendOnce();
@@ -8660,8 +8806,46 @@ async function startLiveProcess(
   onBeforeStart?: (cwd: string) => void,
   options?: { resumeWithoutReplay?: boolean },
 ): Promise<boolean> {
+  const previousStop = mainStopsInFlight.get(tabId);
+  const previousStart = mainStartsInFlight.get(tabId);
+  const launch = { cancelled: false, promise: Promise.resolve(false) };
+  launch.promise = (async () => {
+    try {
+      if (previousStop) await previousStop.catch(async () => {
+        const tab = useApp.getState().tabs[tabId];
+        if (tab) await stopMainProcessAndWait(tabId, tab.harness);
+        if (mainStopsInFlight.get(tabId) === previousStop) mainStopsInFlight.delete(tabId);
+        flushEvents();
+      });
+      if (previousStart) await previousStart.promise;
+      if (launch.cancelled || !useApp.getState().tabs[tabId]) return false;
+      cancelledMainProcesses.delete(tabId);
+      const started = await launchLiveProcess(tabId, launch, onBeforeStart, options);
+      if (!started && !launch.cancelled) dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+      return started;
+    } catch (error) {
+      if (!launch.cancelled) {
+        dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+        failTask(tabId, errorText(error));
+      }
+      return false;
+    } finally {
+      if (mainStartsInFlight.get(tabId) === launch) mainStartsInFlight.delete(tabId);
+    }
+  })();
+  mainStartsInFlight.set(tabId, launch);
+  return launch.promise;
+}
+
+async function launchLiveProcess(
+  tabId: string,
+  launch: { cancelled: boolean },
+  onBeforeStart?: (cwd: string) => void,
+  options?: { resumeWithoutReplay?: boolean },
+): Promise<boolean> {
   const pendingRecycle = authRecycleInFlight.get(tabId);
   if (pendingRecycle) await pendingRecycle;
+  if (launch.cancelled) return false;
   const state = useApp.getState();
   const tab = state.tabs[tabId];
   if (!tab) return false;
@@ -8696,7 +8880,9 @@ async function startLiveProcess(
     dispatchLocal(tabId, { kind: "local_acp_replay" });
   }
   if (!isAcp(tab.harness)) dispatchLocal(tabId, { kind: "local_mode", mode: tab.mode });
+  dispatchLocal(tabId, { kind: "local_interrupt", active: false });
   dispatchLocal(tabId, { kind: "local_status", status: "starting" });
+  mainStarting.add(tabId);
   useApp.setState((s) =>
     withTab(s, tabId, (t) => ({
       ...t,
@@ -8707,7 +8893,7 @@ async function startLiveProcess(
   );
   try {
     if (idle.length) await Promise.all(idle.map(t=>bridge.stopSession(t.id)));
-    if (!useApp.getState().tabs[tabId]?.live) return false;
+    if (launch.cancelled || !useApp.getState().tabs[tabId]?.live) return false;
     onBeforeStart?.(tab.cwd);
     if (isAcp(tab.harness)) {
       const catalog = getHarnessCatalogEntry(useApp.getState().harnessCatalog, tab.harness, tab.cwd);
@@ -8764,8 +8950,10 @@ async function startLiveProcess(
       promptSuggestions: state.settings.promptSuggestions,
       sessionName: tab.title,
     });
-    return true;
+    return !launch.cancelled;
   } catch (error) {
+    if (launch.cancelled) return false;
+    mainStarting.delete(tabId);
     restoreInjectedPromptsToQueue(tabId);
     useApp.setState((s) => withTab(s, tabId, (t) => {
       if (!isAcp(t.harness) || !t.chat.acp?.replay) return { ...t, live: false };
@@ -8862,62 +9050,83 @@ async function sendQueuedPrompt(
   }
 
   const displayPrompt = prompt || msg("[{count} 张图片]", { count: imgs.length });
-  useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,task:{...startTask(t,Date.now()),routerJob:operation ?? undefined}})));
-  let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
-  if (tab.live && (tab.authStale || tab.lastQuotaOrAuthError)) {
-    await ensureFreshAuthBeforeSend(tabId);
-  }
-  if (!useApp.getState().tabs[tabId]?.live) {
-    useApp.setState((current) => withTab(current, tabId, (t) => ({ ...t, startingPrompt: displayPrompt })));
-    const started = await startLiveProcess(tabId, (cwd) => {
-      prefetchedCapture = prefetchTurnCapture(cwd);
-    });
-    if (!started || useApp.getState().tabs[tabId]?.chat.interruptRequested) {
-      useApp.setState((current) =>
-        withTab(current, tabId, (t) => ({
-          ...t,
-          startingPrompt: null,
-        })),
-      );
+  let localUserAdded = false;
+  const preparation = {
+    cancelled: false,
+    onCancel: () => {
+      if (!localUserAdded) dispatchLocal(tabId, { kind: "local_user", text: prompt, images: imgs });
+      restorePrompt();
+    },
+  };
+  preparingMainPrompts.set(tabId, preparation);
+  try {
+    useApp.setState(s => withTab(s,tabId,t=>({...t,lastError:false,task:{...startTask(t,Date.now()),routerJob:operation ?? undefined},
+      chat: { ...t.chat, status: "starting" },
+    })));
+    let prefetchedCapture: Promise<WorkspaceTreeCapture | null> | undefined;
+    if (tab.live && (tab.authStale || tab.lastQuotaOrAuthError)) {
+      await ensureFreshAuthBeforeSend(tabId);
+    }
+    if (preparation.cancelled) return;
+    if (!useApp.getState().tabs[tabId]?.live) {
+      useApp.setState((current) => withTab(current, tabId, (t) => ({ ...t, startingPrompt: displayPrompt })));
+      const started = await startLiveProcess(tabId, (cwd) => {
+        prefetchedCapture = prefetchTurnCapture(cwd);
+      });
+      if (preparation.cancelled) return;
+      if (!started || useApp.getState().tabs[tabId]?.chat.interruptRequested) {
+        useApp.setState((current) =>
+          withTab(current, tabId, (t) => ({
+            ...t,
+            startingPrompt: null,
+          })),
+        );
+        restorePrompt();
+        return;
+      }
+    }
+    const now = Date.now();
+    const attachments = imgs.length > 0 ? imagesToAttachments(imgs) : undefined;
+    useApp.setState((current) =>
+      withTab(current, tabId, (t) => ({
+        ...t,
+        startingPrompt: null,
+        lastActiveAt: now,
+        updatedAt: now,
+        lastError: false,
+        chat: reduceChat(
+          t.chat,
+          {
+            kind: "local_user",
+            text: prompt,
+            images: imgs,
+            ...(attachments ? { attachments } : {}),
+            timestamp: now,
+          },
+          now,
+        ),
+      })),
+    );
+    localUserAdded = true;
+    await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
+    if (preparation.cancelled) return;
+    if (cancelBeforeSend(tabId)) {
       restorePrompt();
       return;
     }
-  }
-  const now = Date.now();
-  const attachments = imgs.length > 0 ? imagesToAttachments(imgs) : undefined;
-  useApp.setState((current) =>
-    withTab(current, tabId, (t) => ({
-      ...t,
-      startingPrompt: null,
-      lastActiveAt: now,
-      updatedAt: now,
-      lastError: false,
-      chat: reduceChat(
-        t.chat,
-        {
-          kind: "local_user",
-          text: prompt,
-          images: imgs,
-          ...(attachments ? { attachments } : {}),
-          timestamp: now,
-        },
-        now,
-      ),
-    })),
-  );
-  await triggerTurnStartCapture(tabId, displayPrompt, undefined, prefetchedCapture);
-  if (cancelBeforeSend(tabId)) {
-    restorePrompt();
-    return;
-  }
-  try {
-    await sendTabPromptWithAuthRetry(tabId, tab.harness, prompt, imgs);
-  } catch (error) {
-    if (!useApp.getState().tabs[tabId]?.task?.paused) failTask(tabId,errorText(error));
-    restorePrompt();
-    notice(tabId, msg("排队消息未发出：{error}", { error: errorText(error) }));
-    dispatchLocal(tabId, { kind: "local_interrupt", active: false });
-    dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+    try {
+      await sendTabPromptWithAuthRetry(tabId, tab.harness, prompt, imgs, () => preparation.cancelled);
+    } catch (error) {
+      if (preparation.cancelled) return;
+      if (useApp.getState().tabs[tabId]?.task?.paused && !useApp.getState().tabs[tabId]?.lastError) return;
+      if (!useApp.getState().tabs[tabId]?.task?.paused) failTask(tabId,errorText(error));
+      restorePrompt();
+      notice(tabId, msg("排队消息未发出：{error}", { error: errorText(error) }));
+      dispatchLocal(tabId, { kind: "local_interrupt", active: false });
+      dispatchLocal(tabId, { kind: "local_status", status: "idle" });
+    }
+  } finally {
+    if (preparingMainPrompts.get(tabId) === preparation) preparingMainPrompts.delete(tabId);
   }
 }
 

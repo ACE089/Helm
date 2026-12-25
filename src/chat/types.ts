@@ -205,5 +205,6 @@ export type LocalAction =
   | { kind: "local_mode"; mode: UiMode }
   | { kind: "local_auth"; authRequired: boolean }
   | { kind: "local_interrupt"; active?: boolean }
+  | { kind: "local_cancel" }
   | { kind: "local_rewind"; beforeItemId: string; sessionId?: string }
   | { kind: "local_subagents_sync"; summaries: SubagentSummary[] };

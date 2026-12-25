@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
-import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type MouseEvent } from "react";
+import { canLaunchTab, rejectsSideChatImages, tabUnavailableReason, sideChatOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
+import { bridge } from "../bridge";
 import { harnessLabel, hasCapability } from "../harness";
 import { findAcpConfigOption } from "../chat/acp-thought";
 import { attachmentDisplayLabel, type AttachmentItem } from "../chat/composer-model";
@@ -22,9 +23,11 @@ import {
   IconSend,
   IconSideChat,
   IconStop,
+  IconTrash,
   IconVideo,
   IconX,
 } from "./Icons";
+import { extractClipboardImageFiles } from "./image-files";
 import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
@@ -43,6 +46,12 @@ import {
   computeQuotePopoverAnchor,
   type QuotePopoverAnchor,
 } from "./QuoteChip";
+import {
+  attachSideChatBrowserFiles,
+  attachSideChatImagePaths,
+  buildSideChatDraftMediaItems,
+  hasSideChatSendContent,
+} from "./side-chat-images";
 import {
   hasVisibleAssistantOutput,
   resolveSideChatLiveStatus,
@@ -191,8 +200,11 @@ export function SideChatView({
   const {
     setSideChatDraft,
     removeSideChatQuote,
+    addSideChatImages,
+    removeSideChatImage,
     sendSideChat,
     stopSideChat,
+    showToast,
     toggleRightPanelFullscreen,
   } = useApp.getState();
 
@@ -207,14 +219,20 @@ export function SideChatView({
   const items = activeThread?.chat.items ?? [];
   const draft = activeThread?.draft ?? "";
   const quotes = activeThread?.quotes ?? [];
+  const attachments = activeThread?.attachments ?? [];
   const focusSeq = activeThread?.focusSeq ?? 0;
   const status = activeThread?.chat.status ?? "idle";
   const running = status === "running" || status === "starting";
-  const canSend = Boolean((draft.trim() || quotes.length > 0) && !running && canLaunch);
+  const supportsImages = !rejectsSideChatImages(tab, activeThread);
+  const imagesUnsupported = !supportsImages && attachments.length > 0;
+  const hasSendContent = hasSideChatSendContent(draft, quotes.length, attachments.length);
+  const canSend = Boolean(hasSendContent && !running && canLaunch && !imagesUnsupported);
   const liveStatus = resolveSideChatLiveStatus(activeThread?.chat);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
   const lastMeasuredRef = useRef<{ tabId: string; threadId: string; draft: string }>({
     tabId: "",
     threadId: "",
@@ -229,6 +247,15 @@ export function SideChatView({
     anchor: QuotePopoverAnchor;
   } | null>(null);
   const [copiedQuote, setCopiedQuote] = useState(false);
+  const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
+  const [localDragOver, setLocalDragOver] = useState(false);
+  const draftPreviewItems = useMemo(
+    () => buildSideChatDraftMediaItems(attachments),
+    [attachments],
+  );
+  const draftPreviewIndex = previewMediaId
+    ? draftPreviewItems.findIndex((item) => item.id === previewMediaId)
+    : -1;
   const ime = useImeGuard();
   const historyIndexRef = useRef(-1);
   const savedDraftRef = useRef("");
@@ -299,7 +326,16 @@ export function SideChatView({
 
   useEffect(() => {
     clearQuoteHover();
+    setPreviewMediaId(null);
+    dragDepthRef.current = 0;
+    setLocalDragOver(false);
   }, [tab.id, activeThreadId]);
+
+  useEffect(() => {
+    if (previewMediaId && draftPreviewIndex === -1) {
+      setPreviewMediaId(null);
+    }
+  }, [previewMediaId, draftPreviewIndex]);
 
   useEffect(() => {
     setHoveredQuote((prev) => {
@@ -360,11 +396,106 @@ export function SideChatView({
   }, [draft, tab.id, activeThreadId]);
 
   const handleSend = () => {
+    if (imagesUnsupported) {
+      showToast(msg("此运行环境不支持图片"), "warn");
+      return;
+    }
     if (!canSend) return;
     followOutput.current = true;
     historyIndexRef.current = -1;
     savedDraftRef.current = "";
     void sendSideChat(undefined, tab.id, activeThreadId);
+  };
+
+  const attachFilesToThread = (
+    files: FileList | File[],
+    targetTabId = tab.id,
+    targetThreadId = activeThreadId,
+  ) => {
+    void attachSideChatBrowserFiles({
+      files,
+      supportsImages,
+      onAdd: (images) => addSideChatImages(images, targetTabId, targetThreadId),
+      onToast: showToast,
+    });
+  };
+
+  const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const imageFiles = extractClipboardImageFiles(event.clipboardData);
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    attachFilesToThread(imageFiles);
+  };
+
+  const handlePickImages = async () => {
+    if (!supportsImages) {
+      showToast(msg("此运行环境不支持图片"), "warn");
+      return;
+    }
+    const targetTabId = tab.id;
+    const targetThreadId = activeThreadId;
+    const inTauri = "__TAURI_INTERNALS__" in window;
+    try {
+      const paths = await bridge.pickFiles();
+      if (paths.length > 0) {
+        await attachSideChatImagePaths({
+          paths,
+          supportsImages,
+          onAdd: (images) => addSideChatImages(images, targetTabId, targetThreadId),
+          onToast: showToast,
+        });
+        textareaRef.current?.focus();
+        return;
+      }
+      if (inTauri) {
+        textareaRef.current?.focus();
+        return;
+      }
+    } catch (error: unknown) {
+      if (inTauri) {
+        const message =
+          error && typeof error === "object" && "message" in error
+            ? String((error as { message: unknown }).message)
+            : String(error);
+        showToast(msg("无法添加附件：{message}", { message }), "error");
+        textareaRef.current?.focus();
+        return;
+      }
+      // fall through in browser preview
+    }
+    if (!inTauri) {
+      fileInputRef.current?.click();
+    }
+  };
+
+  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setLocalDragOver(true);
+  };
+
+  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    if (!localDragOver) setLocalDragOver(true);
+  };
+
+  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setLocalDragOver(false);
+  };
+
+  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepthRef.current = 0;
+    setLocalDragOver(false);
+    if (event.dataTransfer?.files?.length) {
+      attachFilesToThread(event.dataTransfer.files);
+    }
   };
 
   const handleBodyDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
@@ -391,7 +522,16 @@ export function SideChatView({
   });
 
   return (
-    <div data-find-scope="side_chat" className="relative flex min-h-0 flex-1 flex-col">
+    <div
+      data-find-scope="side_chat"
+      data-side-chat-drop-tab={tab.id}
+      data-side-chat-drop-thread={activeThreadId ?? ""}
+      onDragEnter={handleDragEnter}
+      onDragOver={handleDragOver}
+      onDragLeave={handleDragLeave}
+      onDrop={handleDrop}
+      className="relative flex min-h-0 flex-1 flex-col"
+    >
       {chatFind.open && (
         <ChatFindBar
           query={chatFind.query}
@@ -488,8 +628,78 @@ export function SideChatView({
           />
         )}
         {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
-        <div className="composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5">
-          <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || !canLaunch || running} />
+        {imagesUnsupported && (
+          <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
+            <IconAlertCircle size={13} />
+            <span>{msg("此运行环境不支持图片")}</span>
+          </div>
+        )}
+        <div
+          className={`composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5 ${
+            localDragOver
+              ? "!border-dashed !border-blue bg-blue-soft/30 shadow-[0_0_0_3px_var(--blue-soft)]"
+              : ""
+          }`}
+        >
+          <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || attachments.length > 0 || !canLaunch || running} />
+          {localDragOver && (
+            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
+              <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">
+                {supportsImages ? msg("松开以上传图片") : msg("此运行环境不支持图片")}
+              </div>
+            </div>
+          )}
+          {attachments.length > 0 && (
+            <div className="mb-2.5 flex flex-wrap items-center gap-2">
+              {attachments.map((att) => {
+                const displayLabel = attachmentDisplayLabel(att);
+                const canPreviewImage = att.kind === "image" && Boolean(att.data && att.mediaType);
+                const previewTitle =
+                  att.name && att.name !== displayLabel && att.name !== "图片"
+                    ? msg("{label} · {name}（点击预览）", { label: displayLabel, name: att.name })
+                    : msg("{label}（点击预览）", { label: displayLabel });
+                return (
+                  <div key={att.id} className="group relative">
+                    <button
+                      type="button"
+                      disabled={!canPreviewImage}
+                      onClick={() => canPreviewImage && setPreviewMediaId(att.id)}
+                      title={canPreviewImage ? previewTitle : att.name}
+                      aria-label={canPreviewImage ? previewTitle : displayLabel}
+                      className="relative block h-16 w-16 cursor-zoom-in select-none overflow-hidden rounded-[12px] border border-line bg-surface transition-opacity hover:opacity-95 disabled:cursor-default"
+                    >
+                      {att.data && att.mediaType ? (
+                        <img
+                          src={`data:${att.mediaType};base64,${att.data}`}
+                          alt={displayLabel}
+                          draggable={false}
+                          className="h-full w-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-full w-full flex-col items-center justify-center gap-1 p-1 text-muted">
+                          <IconImage size={18} />
+                          <span className="max-w-full truncate text-[10px]">{att.name}</span>
+                        </div>
+                      )}
+                      <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
+                        {att.index}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={msg("移除图片")}
+                      title={msg("移除图片")}
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => removeSideChatImage(att.id, tab.id, activeThreadId)}
+                      className="absolute -right-1.5 -top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface-elevated text-muted opacity-0 shadow-sm transition-[color,background-color,border-color,opacity] hover:border-danger hover:bg-danger hover:text-white focus:opacity-100 group-hover:opacity-100"
+                    >
+                      <IconTrash size={11} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {quotes.length > 0 && (
             <div
               ref={quotesWrapRef}
@@ -534,6 +744,7 @@ export function SideChatView({
               savedDraftRef.current = "";
               setSideChatDraft(event.target.value, tab.id, activeThreadId);
             }}
+            onPaste={handlePaste}
             onCompositionStart={ime.onCompositionStart}
             onCompositionEnd={ime.onCompositionEnd}
             onKeyDown={(event) => {
@@ -602,8 +813,32 @@ export function SideChatView({
             placeholder={quotes.length > 0 ? msg("针对引用内容提问…") : msg("随时提问…")}
             className="block max-h-[240px] min-h-[24px] w-full resize-none bg-transparent p-0 text-prose leading-[1.6] text-ink outline-none placeholder:text-subtle"
           />
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            onChange={(event) => {
+              if (event.target.files?.length) {
+                attachFilesToThread(event.target.files);
+              }
+              event.target.value = "";
+              textareaRef.current?.focus();
+            }}
+          />
           <div className="mt-3.5 flex items-center justify-between gap-x-2">
             <div className="-ml-1.5 flex min-w-0 flex-1 items-center gap-0.5">
+              <button
+                type="button"
+                disabled={!supportsImages}
+                onClick={() => void handlePickImages()}
+                title={supportsImages ? msg("上传图片") : msg("此运行环境不支持图片")}
+                aria-label={msg("上传图片")}
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted"
+              >
+                <IconImage size={15} />
+              </button>
               {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running} />}
             </div>
             <div className="-mr-1.5 flex shrink-0 items-center gap-1.5">
@@ -633,6 +868,18 @@ export function SideChatView({
           </div>
         </div>
       </div>
+      {draftPreviewIndex >= 0 && (
+        <MediaLightbox
+          items={draftPreviewItems}
+          index={draftPreviewIndex}
+          onChangeIndex={(nextIdx) => {
+            const target = draftPreviewItems[nextIdx];
+            if (target) setPreviewMediaId(target.id);
+          }}
+          onClose={() => setPreviewMediaId(null)}
+          cwd={tab.cwd}
+        />
+      )}
     </div>
   );
 }

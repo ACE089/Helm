@@ -991,9 +991,15 @@ export interface TerminalPathEntry {
   isDir: boolean;
 }
 
+export interface TerminalShellEditingState {
+  foreground: boolean;
+  digitArgument: boolean;
+}
+
 export interface TerminalSession {
   pathEntries(directory: string, prefix: string, directoriesOnly: boolean): Promise<TerminalPathEntry[]>;
   gitContext(): Promise<TerminalGitContext | null>;
+  shellEditingState(): Promise<TerminalShellEditingState>;
   read(): Promise<ArrayBuffer>;
   write(data: string): Promise<void>;
   resize(cols: number, rows: number): Promise<void>;

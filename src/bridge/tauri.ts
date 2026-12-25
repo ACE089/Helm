@@ -61,6 +61,7 @@ import type {
   SubagentSummary,
   TerminalGitContext,
   TerminalPathEntry,
+  TerminalShellEditingState,
   TreeDiffFiles,
   TreeFileDiff,
   TreeRestoreResult,
@@ -129,6 +130,7 @@ export function createTauriBridge(): Bridge {
         pathEntries: (directory, prefix, directoriesOnly) =>
           invoke<TerminalPathEntry[]>("terminal_path_entries", { id, directory, prefix, directoriesOnly }),
         gitContext: () => invoke<TerminalGitContext | null>("terminal_git_context", { id }),
+        shellEditingState: () => invoke<TerminalShellEditingState>("terminal_shell_editing_state", { id }),
         read: () => invoke<ArrayBuffer>("terminal_read", { id }),
         write: (data) => invoke<void>("terminal_write", { id, data }),
         resize: (cols, rows) => invoke<void>("terminal_resize", { id, cols, rows }),
