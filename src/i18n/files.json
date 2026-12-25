@@ -191,5 +191,11 @@
   "第 {start}–{end} 行": ["Lines {start}–{end}","{start}～{end} 行目","{start}–{end}행"],
   "代码操作菜单": ["Code actions menu","コード操作メニュー","코드 작업 메뉴"],
   "提交详情": ["Commit details","コミット詳細","커밋 세부 정보"],
-  "文件标签": ["File tabs","ファイルタブ","파일 탭"]
+  "文件标签": ["File tabs","ファイルタブ","파일 탭"],
+  "依赖": ["Dep","依存","의존"],
+  "外部依赖只读源码": ["External dependency (read-only)","外部依存関係（読み取り専用）","외부 의존성(읽기 전용)"],
+  "外部依赖只读源码（{origin}）": ["External dependency (read-only: {origin})","外部依存関係（読み取り専用：{origin}）","외부 의존성(읽기 전용: {origin})"],
+  "外部依赖只读源码 · {origin}": ["External dependency (read-only) · {origin}","外部依存関係（読み取り専用）・{origin}","외부 의존성(읽기 전용) · {origin}"],
+  "反编译 .class 文件": ["Decompiled .class file","逆コンパイルされた .class ファイル","디컴파일된 .class 파일"],
+  "反编译 .class 文件 · {origin}": ["Decompiled .class file · {origin}","逆コンパイルされた .class ファイル・{origin}","디컴파일된 .class 파일 · {origin}"]
 }

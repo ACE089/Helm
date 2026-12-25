@@ -16,9 +16,9 @@ const MAX_SYMBOL_MATCHES: usize = 150;
 const MAX_SYMBOL_RAW_COLLECT: usize = 400;
 const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
-const MAX_TEXT_BYTES: usize = 512 * 1024;
+pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
-const EXTERNAL_FILE_PREFIX: &str = "external:";
+pub(crate) const EXTERNAL_FILE_PREFIX: &str = "external:";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectFileError {
@@ -92,6 +92,10 @@ pub struct WorkspaceFileContent {
     pub preview_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub abs_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_decompiled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -201,11 +205,11 @@ pub fn inspect_file(path: &Path) -> Result<FileMeta, String> {
     })
 }
 
-fn to_posix_rel(path: &Path) -> String {
+pub(crate) fn to_posix_rel(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
-fn canonicalize_cwd(cwd: &Path) -> Result<PathBuf, ProjectFileError> {
+pub(crate) fn canonicalize_cwd(cwd: &Path) -> Result<PathBuf, ProjectFileError> {
     if cwd.as_os_str().is_empty() {
         return Err(ProjectFileError::bad_request("工作区目录不能为空"));
     }
@@ -277,7 +281,7 @@ fn resolve_inside_cwd(
     Ok((canon_cwd, clean_rel, canon_target))
 }
 
-fn infer_language(name: &str, ext: Option<&str>) -> Option<&'static str> {
+pub(crate) fn infer_language(name: &str, ext: Option<&str>) -> Option<&'static str> {
     match ext {
         Some("ts" | "mts" | "cts") => Some("typescript"),
         Some("tsx") => Some("tsx"),
@@ -492,7 +496,7 @@ pub fn search_workspace_files(
     Ok(results)
 }
 
-fn is_java_identifier(segment: &str) -> bool {
+pub(crate) fn is_java_identifier(segment: &str) -> bool {
     let mut chars = segment.chars();
     matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
@@ -550,7 +554,7 @@ fn jdk_source_archive() -> Result<PathBuf, ProjectFileError> {
     find_jdk_source_zip(&home).ok_or_else(unavailable)
 }
 
-fn unzip_entry(archive: &Path, pattern: &str) -> Result<Vec<u8>, ProjectFileError> {
+pub(crate) fn unzip_entry(archive: &Path, pattern: &str) -> Result<Vec<u8>, ProjectFileError> {
     let mut child = Command::new("/usr/bin/unzip")
         .env_remove("UNZIP")
         .env_remove("UNZIPOPT")
@@ -605,6 +609,8 @@ fn read_jdk_source(source: &str) -> Result<WorkspaceFileContent, ProjectFileErro
         media_url: None,
         preview_url: None,
         abs_path: None,
+        origin_label: None,
+        is_decompiled: None,
     })
 }
 
@@ -1284,7 +1290,7 @@ fn metadata_stamp(meta: &fs::Metadata) -> String {
     }
 }
 
-fn home_dir_from_env() -> Option<PathBuf> {
+pub(crate) fn home_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
@@ -1398,7 +1404,7 @@ pub(crate) fn is_sensitive_external_path(path: &Path) -> bool {
     )
 }
 
-fn friendly_external_display_path(canon: &Path) -> String {
+pub(crate) fn friendly_external_display_path(canon: &Path) -> String {
     for alias in ["/tmp", "/var/tmp", "/var"] {
         let alias_path = Path::new(alias);
         if let Ok(alias_canon) = fs::canonicalize(alias_path) {
@@ -1507,7 +1513,7 @@ pub fn workspace_file_stamps(
     let canon_cwd = canonicalize_cwd(cwd)?;
     let mut stamps = Vec::with_capacity(rel_paths.len());
     for raw_rel in rel_paths {
-        if raw_rel.starts_with("jdk:/") {
+        if raw_rel.starts_with("jdk:/") || raw_rel.starts_with("jar:") {
             stamps.push(Some("virtual".to_string()));
             continue;
         }
@@ -1628,6 +1634,8 @@ fn read_file_content(
                 media_url: None,
                 preview_url: None,
                 abs_path,
+                origin_label: None,
+                is_decompiled: None,
             });
         }
         let mut header_buf = [0u8; 128];
@@ -1652,6 +1660,8 @@ fn read_file_content(
             media_url: None,
             preview_url: None,
             abs_path,
+            origin_label: None,
+            is_decompiled: None,
         });
     }
 
@@ -1684,6 +1694,8 @@ fn read_file_content(
             media_url: None,
             preview_url: None,
             abs_path,
+            origin_label: None,
+            is_decompiled: None,
         });
     }
 
@@ -1731,6 +1743,8 @@ fn read_file_content(
             media_url: None,
             preview_url: None,
             abs_path: None,
+            origin_label: None,
+            is_decompiled: None,
         });
     }
 
@@ -1758,6 +1772,8 @@ fn read_file_content(
                     media_url: None,
                     preview_url: None,
                     abs_path: None,
+                    origin_label: None,
+                    is_decompiled: None,
                 });
             }
         }
@@ -1778,7 +1794,48 @@ fn read_file_content(
         media_url: None,
         preview_url: None,
         abs_path: needs_preview_path.then(|| to_posix_rel(canon_file)),
+        origin_label: None,
+        is_decompiled: None,
     })
+}
+
+pub(crate) fn read_external_dependency_file(
+    cwd: &Path,
+    canon_file: &Path,
+    origin_label: Option<String>,
+) -> Result<WorkspaceFileContent, ProjectFileError> {
+    if is_sensitive_external_path(canon_file) {
+        return Err(ProjectFileError::external_preview_unavailable(format!(
+            "涉及敏感路径，禁止预览: {}",
+            canon_file.display()
+        )));
+    }
+    let canon_cwd = canonicalize_cwd(cwd).ok();
+    let (display_path, raw_label) = match canon_cwd
+        .as_ref()
+        .and_then(|root| canon_file.strip_prefix(root).ok())
+    {
+        Some(rel) => {
+            let rel_posix = to_posix_rel(rel);
+            let raw = format!("{EXTERNAL_FILE_PREFIX}{}", to_posix_rel(canon_file));
+            (rel_posix, raw)
+        }
+        None => {
+            let disp = format!(
+                "{EXTERNAL_FILE_PREFIX}{}",
+                friendly_external_display_path(canon_file)
+            );
+            (disp.clone(), disp)
+        }
+    };
+    let name = canon_file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| display_path.clone());
+    let mut content = read_file_content(canon_file, display_path, name, &raw_label)?;
+    content.origin_label = origin_label;
+    content.is_decompiled = None;
+    Ok(content)
 }
 
 pub fn read_workspace_file(
@@ -1787,6 +1844,9 @@ pub fn read_workspace_file(
 ) -> Result<WorkspaceFileContent, ProjectFileError> {
     if let Some(source) = rel_path.strip_prefix("jdk:/") {
         return read_jdk_source(source);
+    }
+    if rel_path.starts_with("jar:") {
+        return crate::external_deps::read_jar_entry(cwd, rel_path);
     }
     if let Some(ext_path) = rel_path.strip_prefix(EXTERNAL_FILE_PREFIX) {
         let (canon_file, display_path) = resolve_external_file(ext_path)?;

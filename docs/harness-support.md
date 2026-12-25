@@ -18,7 +18,16 @@
 | 在 Helm 管理模型服务地址和密钥 | ✓ | — | — | — | — | — |
 | 设为默认、跟随最近、新会话改选 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 
-安装 [Kimi Code CLI](https://moonshotai.github.io/kimi-code/) 后，在终端运行 `kimi login`，已有可用配置时可跳过。在 Helm 中选择「Kimi Code」，打开已有会话或发送第一条消息后，即可选择 CLI 提供的模型、思考强度和权限模式。需要逐次审批时选择「询问」。Auto 和 YOLO 的自动批准范围随版本变化。会话公布 `/usage` 时可查看本次会话用量。
+安装 [Kimi Code CLI](https://moonshotai.github.io/kimi-code/) 后，在终端运行 `kimi login`，已有可用配置时可跳过。在 Helm 中选择「Kimi Code」，发送第一条消息前就可以选择模型和权限模式。新会话跟随 CLI 的默认权限，在输入框中切换权限只影响当前会话。会话公布 `/usage` 时可查看本次会话用量。
+
+Kimi Code 2.11 的[权限模式](https://www.kimi.com/code/docs/en/kimi-code-cli/guides/interaction.html)如下，旧版本的自动审批范围可能不同。
+
+| 模式 | 执行行为 |
+|---|---|
+| 询问 | 只读操作可自动执行，修改文件和其他命令通常需要逐项确认。 |
+| 计划 | 先分析并提出计划，等你确认后再执行。 |
+| 按需询问（YOLO） | 自动批准常规操作，敏感文件和危险命令仍需确认。 |
+| 全放行（Auto） | 敏感操作也可自动执行，Agent 自行决策，计划仍需确认。 |
 
 Pi 使用 [pi-acp](https://www.npmjs.com/package/pi-acp) 启动本地 Pi。可在终端用 `npm install -g @earendil-works/pi-coding-agent pi-acp` 安装，运行 `pi` 完成登录。OpenCode 可用 `npm install -g opencode-ai` 安装，再运行 `opencode auth login`。安装后在 Helm 的设置中重新检测。Helm 不代为安装或登录。
 
@@ -66,8 +75,8 @@ Pi 使用 [pi-acp](https://www.npmjs.com/package/pi-acp) 启动本地 Pi。可�
 
 | 功能 | Claude Code | Codex | Antigravity | Pi | OpenCode | Kimi Code |
 |---|---|---|---|---|---|---|
-| 模型列表来源 | CLI 初始化、配置与缓存 | model/list | agy models 与 ACP | ACP 会话配置 | ACP 会话配置 | ACP 会话配置 |
-| 初次使用、发消息前列出模型 | 有缓存或预置列表 | ✓ | ✓ | 首次连接后 | 首次连接后 | 首次连接后 |
+| 模型列表来源 | CLI 初始化、配置与缓存 | model/list | agy models 与 ACP | pi --list-models 与 ACP | opencode models 与 ACP | kimi provider list 与 ACP |
+| 初次使用、发消息前列出模型 | 有缓存或预置列表 | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 指定新会话默认模型 | ✓ | ✓ | ✓ | 有目录后 | 有目录后 | 有目录后 |
 | 主会话切换模型 | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | 思考强度 | 按模型，可能重连 | 按模型 | 按模型 | 按模型 | 取决于变体 | 按模型 |
@@ -78,6 +87,8 @@ Pi 使用 [pi-acp](https://www.npmjs.com/package/pi-acp) 启动本地 Pi。可�
 | 每轮及累计输入、输出、缓存 token | 有统计时 | 有统计时 | ACP 上报时 | ACP 上报时 | ACP 上报时 | ACP 上报时 |
 | 费用金额 | CLI 上报时 | — | — | — | — | — |
 | 上下文面板手动压缩 | /compact | 原生压缩接口 | 公布 compact 时 | /compact | /compact | /compact |
+
+**模型列表** 保存在本地。打开模型菜单只读取已有选项，不会定时查询，也不会为了获取列表创建临时聊天。Pi、OpenCode 和 Kimi Code 的本地配置发生变化后，Helm 会刷新对应目录。服务端的新增模型尚未出现时，可在该运行环境的设置中点击「重新检测」。思考强度只显示已经确认的档位。实际会话不支持所选模型或模式时，Helm 会停止发送，方便你重新选择。
 
 **手动压缩** 在已有对话空闲时，点击输入框旁的上下文圆环，选择「压缩上下文」。操作保留草稿和附件。压缩由 CLI 处理，可能消耗模型额度，原始消息仍可在界面查看。若上下文太短，CLI 可能跳过压缩。Antigravity 只在 ACP 命令列表包含 compact 时显示入口；当其 ACP 命令列表公布 `usage` 时，在空闲主会话中直接发送 `/usage` 也可查看上下文占用、累计 token 与账户额度，并同步刷新额度面板。
 

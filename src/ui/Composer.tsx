@@ -23,9 +23,11 @@ import { registerPendingFlush } from "../persistence";
 import {
   ACP_TURBO_MODE,
   HARNESSES,
+  KIMI_MODE_ORDER,
   hasCapability,
   isPluginId,
   supportsCompact,
+  acpOptionLabel,
   acpOptionValueDescription,
   acpOptionValueLabel,
   harnessLabel,
@@ -34,12 +36,12 @@ import {
 } from "../harness";
 import { codexCollaboration, codexMode, confirmCodexFullAccess } from "../codex";
 import {
-  clampThoughtLevel,
   findAcpConfigOption,
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
 import type { AcpConfigOption } from "../bridge/types";
+import { getHarnessCatalogEntry } from "../settings";
 import type { UserImage } from "../chat/types";
 import { isUntouchedNewChat } from "../provider/model-catalog";
 import { resolveCatalogModels } from "../provider/model-catalog";
@@ -156,6 +158,7 @@ import {
   IconX,
 } from "./Icons";
 import {
+  acpModePresentation,
   PermissionModeIcon,
   PERMISSION_MODE_META,
   permissionModeTone,
@@ -175,17 +178,6 @@ import {
   PasteHoverPopover,
   createPasteChipDomElement,
 } from "./PasteChip";
-
-const ACP_PERMISSION_MODES: Record<string, UiMode> = {
-  default: "default",
-  "accept-edits": "acceptEdits",
-  acceptEdits: "acceptEdits",
-  ask: "default", review: "auto", full: "bypass", custom: "plan",
-  auto: "auto",
-  plan: "plan",
-  bypass: "bypass",
-  "bypass-permissions": "bypass",
-};
 
 interface ActiveTrigger {
   kind: "at" | "slash";
@@ -747,20 +739,24 @@ function QueuedPromptsDock({
 }
 
 function AcpOptionPill({
-  kimi = false,
+  harness,
   option,
   value,
   onChange,
   includeTurbo = false,
+  allowFollowCli = false,
+  followingCli = false,
   disabled = false,
   busy = false,
   title,
 }: {
+  harness: HarnessId;
   option: AcpConfigOption;
   value: string;
   onChange: (value: string) => void;
-  kimi?: boolean;
   includeTurbo?: boolean;
+  allowFollowCli?: boolean;
+  followingCli?: boolean;
   disabled?: boolean;
   busy?: boolean;
   title?: string;
@@ -773,47 +769,49 @@ function AcpOptionPill({
     !option.options.some((item) => item.value === ACP_TURBO_MODE)
       ? [...option.options, { value: ACP_TURBO_MODE, name: msg("全放行") }]
       : option.options;
-  const options: PillOption[] = rawItems.map((item) => {
-    const itemMode =
-      isModeOption && Object.hasOwn(ACP_PERMISSION_MODES, item.value)
-        ? ACP_PERMISSION_MODES[item.value]
-        : undefined;
-    const autoApprove = kimi && isModeOption && (item.value === "auto" || item.value === "yolo");
-    const description = autoApprove
-      ? msg("可能自动批准敏感操作，具体行为取决于 Kimi Code 版本")
-      : acpOptionValueDescription(option, item.value);
+  const sortedItems = isModeOption && harness === "kimi"
+    ? [
+        ...KIMI_MODE_ORDER.flatMap((mode) => rawItems.filter((item) => (item.value === "manual" ? "default" : item.value) === mode)),
+        ...rawItems.filter((item) => item.value !== "manual" && !KIMI_MODE_ORDER.includes(item.value)),
+      ]
+    : rawItems;
+  const options: PillOption[] = sortedItems.map((item) => {
+    const presentation = isModeOption ? acpModePresentation(harness, item.value) : undefined;
     return {
       value: item.value,
-      label: acpOptionValueLabel(option, item.value),
-      ...(description ? { description } : {}),
-      ...(itemMode ? { icon: <PermissionModeIcon mode={itemMode} size={16} /> } : {}),
-      ...(autoApprove || itemMode === "bypass" ? { warn: true } : {}),
+      label: acpOptionValueLabel(option, item.value, harness),
+      description: acpOptionValueDescription(option, item.value, harness),
+      ...(presentation ? { icon: <PermissionModeIcon mode={presentation.icon} size={16} />, color: presentation.color } : {}),
     };
   });
-  const mode = isModeOption && Object.hasOwn(ACP_PERMISSION_MODES, value)
-    ? ACP_PERMISSION_MODES[value]
-    : undefined;
-  const label =
-    options.find((item) => item.value === value)?.label ??
-    acpOptionValueLabel(option, value);
+  if (allowFollowCli) {
+    options.push({
+      value: "",
+      label: msg("跟随 CLI"),
+      description: option.currentValue ? acpOptionValueLabel(option, option.currentValue, harness) : undefined,
+    });
+  }
+  const presentation = isModeOption ? acpModePresentation(harness, value) : undefined;
+  const label = acpOptionValueLabel(option, value, harness);
+  const optionLabel = acpOptionLabel(option, harness);
   return (
     <PillMenu
       icon={
         busy ? (
           <span className="spinner !h-3 !w-3 !border-blue !border-t-transparent" aria-hidden="true" />
-        ) : mode ? (
-          <PermissionModeIcon mode={mode} size={14} />
+        ) : presentation ? (
+          <PermissionModeIcon mode={presentation.icon} size={14} />
         ) : undefined
       }
       label={label}
-      value={value}
+      value={followingCli ? "" : value}
       options={options}
-      warn={mode === "bypass" || (kimi && (value === "auto" || value === "yolo"))}
       disabled={disabled || busy}
-      title={title}
+      title={title ?? (isModeOption ? (acpOptionValueDescription(option, value, harness) ?? optionLabel) : undefined)}
+      ariaLabel={isModeOption && harness === "opencode" ? `${optionLabel} · ${label}` : undefined}
       triggerClassName={
-        mode
-          ? `${PILL_TRIGGER_CLASS} min-w-0 max-w-[120px] whitespace-nowrap transition-colors hover:bg-hover ${permissionModeTone(mode)}`
+        isModeOption
+          ? `${PILL_TRIGGER_CLASS} min-w-0 max-w-[120px] whitespace-nowrap transition-colors hover:bg-hover ${presentation?.color ?? "text-muted hover:text-ink"}`
           : undefined
       }
       onChange={onChange}
@@ -978,26 +976,29 @@ export function Composer({
   const allowFiles = hasCapability(tab.harness, "chat.files");
   const allowUploads = allowFiles || !rejectsImages(tab);
   const allowCompact = supportsCompact(tab.harness, tab.chat.acp?.commands);
-  const acpCatalogEntry = harnessCatalog[tab.harness];
+  const acpCatalogEntry = getHarnessCatalogEntry(harnessCatalog, tab.harness, tab.cwd);
+  const hasAcpSession = tab.live || Boolean(tab.chat.sessionId);
   const effectiveAcp = useMemo(
     () =>
       acpTab
         ? resolveEffectiveAcpOptions({
             harness: tab.harness,
-            live: tab.live,
+            live: hasAcpSession,
             liveOptions: tab.chat.acp?.configOptions,
             catalogConfigOptions: acpCatalogEntry?.configOptions,
             modelCapabilities: acpCatalogEntry?.modelCapabilities,
+            defaultMode: acpCatalogEntry?.defaultMode,
             defaults: acpDefaults[tab.harness],
           })
-        : { options: [], liveHasModel: false, liveHasThought: false },
+        : { options: [], liveHasModel: false, liveHasThought: false, liveHasMode: false },
     [
       acpTab,
       tab.harness,
-      tab.live,
+      hasAcpSession,
       tab.chat.acp?.configOptions,
       acpCatalogEntry?.configOptions,
       acpCatalogEntry?.modelCapabilities,
+      acpCatalogEntry?.defaultMode,
       acpDefaults,
       lang,
     ],
@@ -1005,7 +1006,8 @@ export function Composer({
   const acpOptions = effectiveAcp.options;
   const selectOptions = acpOptions.filter(option => (!option.type || option.type === "select") &&
     ((option.category ?? option.id) !== "model" || hasCapability(tab.harness, "model.switch")));
-  const modeOption = tab.harness === "codex" && !tab.live ? codexMode : findAcpConfigOption(selectOptions, "mode");
+  const modeOption = tab.harness === "codex" && !tab.live && !effectiveAcp.liveHasMode
+    ? codexMode : findAcpConfigOption(selectOptions, "mode");
   const otherOptions = selectOptions.filter((option) => (option.category ?? option.id) !== "mode").sort((a, b) => {
     const priority = (option: AcpConfigOption) => ({ model: 0, thought_level: 1 } as Record<string, number>)[option.category ?? option.id] ?? 2;
     return priority(a) - priority(b);
@@ -3196,19 +3198,23 @@ export function Composer({
     ? [...baseAcpExtraOptions, catalogCollaboration ?? codexCollaboration]
     : baseAcpExtraOptions;
   const acpModelValue = acpModelOption
-    ? effectiveAcp.liveHasModel
+    ? tab.live && effectiveAcp.liveHasModel
       ? acpModelOption.currentValue
       : (tab.acpConfig[acpModelOption.id] ?? acpModelOption.currentValue)
     : undefined;
   const acpModelChoice = acpModelOption?.options.find((item) => item.value === acpModelValue);
+  const discoveredCatalog = tab.harness === "kimi" || tab.harness === "pi" || tab.harness === "opencode";
+  const sameSessionModel = !effectiveAcp.liveHasModel || acpModelOption?.currentValue === acpModelValue;
   const acpThoughtChoices = useMemo(
-    () =>
-      resolveAcpThoughtChoices({
+    () => discoveredCatalog && effectiveAcp.liveHasThought && sameSessionModel
+      ? acpThoughtOption?.options ?? []
+      : resolveAcpThoughtChoices({
         modelValue: acpModelValue,
         modelName: acpModelChoice?.name,
         rawThoughtOption: acpThoughtOption,
         modelCapabilities: acpCatalogEntry?.modelCapabilities,
         thoughtLevelsByModel: acpCatalogEntry?.thoughtLevelsByModel,
+        allowRawForUnknownModel: !discoveredCatalog,
       }),
     [
       acpModelValue,
@@ -3216,19 +3222,18 @@ export function Composer({
       acpThoughtOption,
       acpCatalogEntry?.modelCapabilities,
       acpCatalogEntry?.thoughtLevelsByModel,
+      effectiveAcp.liveHasThought,
+      discoveredCatalog,
+      sameSessionModel,
       lang,
     ],
   );
   const rawAcpThoughtValue = acpThoughtOption
-    ? effectiveAcp.liveHasThought
+    ? tab.live && effectiveAcp.liveHasThought
       ? acpThoughtOption.currentValue
-      : (tab.acpConfig[acpThoughtOption.id] ?? acpThoughtOption.currentValue)
+      : (tab.acpConfig[acpThoughtOption.id] ?? (sameSessionModel ? acpThoughtOption.currentValue : undefined))
     : undefined;
-  const acpThoughtValue = clampThoughtLevel(
-    rawAcpThoughtValue,
-    acpThoughtChoices.map((item) => item.value),
-    acpThoughtOption?.currentValue,
-  );
+  const acpThoughtValue = acpThoughtChoices.find((item) => item.value === rawAcpThoughtValue)?.value;
   const acpThoughtDefault = acpThoughtChoices.find(
     (item) => item.value === "" || item.value === "default",
   );
@@ -4362,19 +4367,22 @@ export function Composer({
               </span>
             )}
             {acpTab ? (modeOption ? (() => {
-              const modeVal = tab.live
-                ? (tab.acpSkipPermissions ? ACP_TURBO_MODE : modeOption.currentValue)
-                : (tab.acpConfig[modeOption.id] ?? (tab.harness === "kimi" && !tab.chat.sessionId
-                  ? "default" : modeOption.currentValue));
+              const requestedMode = tab.acpConfig[modeOption.id] ?? tab.acpConfig.mode;
+              const modeVal = tab.live && tab.acpSkipPermissions ? ACP_TURBO_MODE
+                : tab.live && effectiveAcp.liveHasMode ? modeOption.currentValue
+                  : requestedMode ?? modeOption.currentValue;
               const inLiveTurbo = tab.live && modeVal === ACP_TURBO_MODE;
               const liveBusy = tab.live && (running || blocked);
               const lockTrigger = switchingMode || ((inLiveTurbo || tab.harness === "codex") && liveBusy);
+              const allowFollowCli = tab.harness === "kimi" && !tab.live && !tab.chat.sessionId;
               return (
                 <AcpOptionPill
-                  kimi={tab.harness === "kimi"}
+                  harness={tab.harness}
                   option={modeOption}
                   value={modeVal}
                   includeTurbo={tab.harness === "antigravity" && !liveBusy}
+                  allowFollowCli={allowFollowCli}
+                  followingCli={allowFollowCli && !requestedMode}
                   disabled={lockTrigger}
                   busy={switchingMode}
                   title={inLiveTurbo && liveBusy ? msg("运行中暂不可切换出全放行模式") : undefined}
@@ -4385,7 +4393,7 @@ export function Composer({
                   }}
                 />
               );
-            })() : selectOptions.length === 0 && !tab.live && hasCapability(tab.harness, "model.switch") ? <span className="text-ui-sm text-subtle">{msg("首次发送后可选择模型与模式")}</span> : tab.harness === "antigravity" ? <span className="text-ui-sm text-subtle">{msg("首次发送后可选择模式")}</span> : null) : (
+            })() : null) : (
             <PillMenu
               icon={<PermissionModeIcon mode={modeValue} size={14} />}
               label={modeLabel}
@@ -4423,6 +4431,7 @@ export function Composer({
                 {acpExtraOptions.map((option) => (
                   <AcpOptionPill
                     key={option.id}
+                    harness={tab.harness}
                     option={option}
                     value={
                       tab.live
@@ -4437,9 +4446,9 @@ export function Composer({
                 {(acpModelOption || acpThoughtOption) && (
                   <UnifiedModelEffortPill
                     modelLabel={
-                      acpModelOption && acpModelValue !== undefined
+                      acpModelOption && acpModelValue
                         ? acpOptionValueLabel(acpModelOption, acpModelValue)
-                        : harnessLabel(tab.harness)
+                        : (acpModelOption ? msg("跟随 CLI") : harnessLabel(tab.harness))
                     }
                     modelValue={acpModelValue}
                     modelOptions={

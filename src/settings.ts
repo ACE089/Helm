@@ -72,10 +72,38 @@ export interface HarnessCatalogEntry {
   modelCapabilities?: HarnessModelCapability[];
   thoughtLevelsByModel?: Record<string, string[]>;
   agentVersion?: string;
+  defaultMode?: string;
+  defaultModel?: string;
   updatedAtMs: number;
 }
 
-export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>>;
+type WorkspaceCatalogHarness = "pi" | "opencode";
+
+export type HarnessCatalog = Partial<Record<HarnessId, HarnessCatalogEntry>> & {
+  workspaces?: Partial<Record<WorkspaceCatalogHarness, Record<string, HarnessCatalogEntry>>>;
+};
+
+export function isWorkspaceCatalogHarness(harness: HarnessId): harness is WorkspaceCatalogHarness {
+  return harness === "pi" || harness === "opencode";
+}
+
+export function harnessCatalogCwd(cwd?: string): string {
+  return cwd?.replace(/\/+$/, "") || (cwd ? "/" : "");
+}
+
+export function getHarnessCatalogEntry(catalog: HarnessCatalog, harness: HarnessId, cwd?: string): HarnessCatalogEntry | undefined {
+  return isWorkspaceCatalogHarness(harness)
+    ? catalog.workspaces?.[harness]?.[harnessCatalogCwd(cwd)]
+    : catalog[harness];
+}
+
+export function withHarnessCatalogEntry(catalog: HarnessCatalog, harness: HarnessId, cwd: string | undefined, entry: HarnessCatalogEntry): HarnessCatalog {
+  if (!isWorkspaceCatalogHarness(harness)) return { ...catalog, [harness]: entry };
+  return { ...catalog, workspaces: {
+    ...catalog.workspaces,
+    [harness]: { ...catalog.workspaces?.[harness], [harnessCatalogCwd(cwd)]: entry },
+  } };
+}
 export type AcpDefaults = Partial<Record<HarnessId, Record<string, string>>>;
 export type AcpModelThoughts = Partial<Record<HarnessId, Record<string, string>>>;
 export type DismissedUpdates = Partial<Record<HarnessId, string>>;
@@ -125,54 +153,77 @@ export function saveRecentHarness(harness: HarnessId): void {
   try { localStorage.setItem(RECENT_HARNESS_KEY, harness); } catch { return; }
 }
 
+function sanitizeHarnessCatalogEntry(raw: unknown): HarnessCatalogEntry | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  const entry = raw as Record<string, unknown>;
+  if (!Array.isArray(entry.configOptions) || typeof entry.updatedAtMs !== "number" || !Number.isFinite(entry.updatedAtMs)) return;
+  const options: AcpConfigOption[] = entry.configOptions.flatMap((value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+    const option = value as Record<string, unknown>;
+    if (typeof option.id !== "string" || typeof option.name !== "string" ||
+      typeof option.currentValue !== "string" || !Array.isArray(option.options)) return [];
+    const choices = option.options.flatMap((value: unknown) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+      const choice = value as Record<string, unknown>;
+      if (typeof choice.value !== "string" || typeof choice.name !== "string") return [];
+      return [{ value: choice.value, name: choice.name,
+        ...(typeof choice.description === "string" || choice.description === null ? { description: choice.description } : {}) }];
+    });
+    return [{ id: option.id, name: option.name, currentValue: option.currentValue, options: choices,
+      ...(typeof option.type === "string" ? { type: option.type } : {}),
+      ...(typeof option.category === "string" || option.category === null ? { category: option.category } : {}) }];
+  });
+  const modelCapabilities: HarnessModelCapability[] | undefined = Array.isArray(entry.modelCapabilities)
+    ? entry.modelCapabilities.flatMap((item: unknown) => {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return [];
+        const cap = item as Record<string, unknown>;
+        if (typeof cap.id !== "string" || typeof cap.name !== "string" || !Array.isArray(cap.thoughtLevels)) return [];
+        const levels = cap.thoughtLevels.filter((v): v is string => typeof v === "string");
+        return [{ id: cap.id, name: cap.name, thoughtLevels: levels, ...(typeof cap.defaultEffort === "string" ? { defaultEffort: cap.defaultEffort } : {}) }];
+      })
+    : undefined;
+  const thoughtLevelsByModel: Record<string, string[]> | undefined =
+    entry.thoughtLevelsByModel && typeof entry.thoughtLevelsByModel === "object" && !Array.isArray(entry.thoughtLevelsByModel)
+      ? Object.fromEntries(
+          Object.entries(entry.thoughtLevelsByModel as Record<string, unknown>).flatMap(([k, v]) =>
+            Array.isArray(v) ? [[k, v.filter((lvl): lvl is string => typeof lvl === "string")]] : [],
+          ),
+        )
+      : undefined;
+  return {
+    configOptions: options,
+    updatedAtMs: entry.updatedAtMs,
+    ...(typeof entry.agentVersion === "string" ? { agentVersion: entry.agentVersion } : {}),
+    ...(typeof entry.defaultMode === "string" ? { defaultMode: entry.defaultMode } : {}),
+    ...(typeof entry.defaultModel === "string" ? { defaultModel: entry.defaultModel } : {}),
+    ...(modelCapabilities ? { modelCapabilities } : {}),
+    ...(thoughtLevelsByModel ? { thoughtLevelsByModel } : {}),
+  };
+}
+
 export function loadHarnessCatalog(): HarnessCatalog {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(HARNESS_CATALOG_KEY) ?? "{}");
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
-    const result: HarnessCatalog = {};
-    for (const id of Object.keys(raw).filter(isHarnessId)) {
-      const entry = (raw as Record<string, unknown>)[id] as Record<string, unknown> | null;
-      if (!entry || typeof entry !== "object" || !Array.isArray(entry.configOptions) || typeof entry.updatedAtMs !== "number" || !Number.isFinite(entry.updatedAtMs)) continue;
-      const options: AcpConfigOption[] = entry.configOptions.flatMap((value: unknown) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-        const option = value as Record<string, unknown>;
-        if (typeof option.id !== "string" || typeof option.name !== "string" ||
-          typeof option.currentValue !== "string" || !Array.isArray(option.options)) return [];
-        const choices = option.options.flatMap((value: unknown) => {
-          if (!value || typeof value !== "object" || Array.isArray(value)) return [];
-          const choice = value as Record<string, unknown>;
-          if (typeof choice.value !== "string" || typeof choice.name !== "string") return [];
-          return [{ value: choice.value, name: choice.name,
-            ...(typeof choice.description === "string" || choice.description === null ? { description: choice.description } : {}) }];
-        });
-        return [{ id: option.id, name: option.name, currentValue: option.currentValue, options: choices,
-          ...(typeof option.type === "string" ? { type: option.type } : {}),
-          ...(typeof option.category === "string" || option.category === null ? { category: option.category } : {}) }];
-      });
-      const modelCapabilities: HarnessModelCapability[] | undefined = Array.isArray(entry.modelCapabilities)
-        ? entry.modelCapabilities.flatMap((item: unknown) => {
-            if (!item || typeof item !== "object" || Array.isArray(item)) return [];
-            const cap = item as Record<string, unknown>;
-            if (typeof cap.id !== "string" || typeof cap.name !== "string" || !Array.isArray(cap.thoughtLevels)) return [];
-            const levels = cap.thoughtLevels.filter((v): v is string => typeof v === "string");
-            return [{ id: cap.id, name: cap.name, thoughtLevels: levels, ...(typeof cap.defaultEffort === "string" ? { defaultEffort: cap.defaultEffort } : {}) }];
-          })
-        : undefined;
-      const thoughtLevelsByModel: Record<string, string[]> | undefined =
-        entry.thoughtLevelsByModel && typeof entry.thoughtLevelsByModel === "object" && !Array.isArray(entry.thoughtLevelsByModel)
-          ? Object.fromEntries(
-              Object.entries(entry.thoughtLevelsByModel as Record<string, unknown>).flatMap(([k, v]) =>
-                Array.isArray(v) ? [[k, v.filter((lvl): lvl is string => typeof lvl === "string")]] : [],
-              ),
-            )
-          : undefined;
-      result[id] = {
-        configOptions: options,
-        updatedAtMs: entry.updatedAtMs,
-        ...(typeof entry.agentVersion === "string" ? { agentVersion: entry.agentVersion } : {}),
-        ...(modelCapabilities ? { modelCapabilities } : {}),
-        ...(thoughtLevelsByModel ? { thoughtLevelsByModel } : {}),
-      };
+    const stored = raw as Record<string, unknown>;
+    let result: HarnessCatalog = {};
+    for (const id of Object.keys(stored).filter(isHarnessId)) {
+      // Older project-sensitive caches had no cwd, so they cannot be reused safely.
+      if (isWorkspaceCatalogHarness(id)) continue;
+      const entry = sanitizeHarnessCatalogEntry(stored[id]);
+      if (entry) result[id] = entry;
+    }
+    if (stored.workspaces && typeof stored.workspaces === "object") {
+      const workspaces = stored.workspaces as Record<string, unknown>;
+      for (const id of Object.keys(workspaces).filter(isHarnessId).filter(isWorkspaceCatalogHarness)) {
+        const entries = workspaces[id];
+        if (!entries || typeof entries !== "object" || Array.isArray(entries)) continue;
+        for (const [cwd, rawEntry] of Object.entries(entries)) {
+          if (cwd !== "" && !cwd.startsWith("/")) continue;
+          const entry = sanitizeHarnessCatalogEntry(rawEntry);
+          if (entry) result = withHarnessCatalogEntry(result, id, cwd, entry);
+        }
+      }
     }
     return result;
   } catch { return {}; }
@@ -190,7 +241,9 @@ export function loadAcpDefaults(): AcpDefaults {
     for (const id of Object.keys(raw).filter(isHarnessId)) {
       const entry = (raw as Record<string, unknown>)[id];
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      result[id] = Object.fromEntries(Object.entries(entry).filter(([, value]) => typeof value === "string"));
+      result[id] = Object.fromEntries(Object.entries(entry).filter(([key, value]) =>
+        typeof value === "string" && !(id === "kimi" && key === "mode"),
+      ));
     }
     return result;
   } catch { return {}; }

@@ -946,9 +946,10 @@ fn router_config(id: &str) -> bool {
 }
 
 fn initial_config_option<'a>(options: &'a [Value], id: &str) -> Option<&'a Value> {
+    let thought = |key: &str| key == "thinking" || effort_config(key);
     options.iter().find(|option| option["id"] == id).or_else(|| {
-        if effort_config(id) {
-            options.iter().find(|option| option["id"].as_str().is_some_and(effort_config))
+        if thought(id) {
+            options.iter().find(|option| option["id"].as_str().is_some_and(thought))
         } else {
             None
         }
@@ -1108,7 +1109,18 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
     let mut config = normalize_config(&result, shared.external);
     if shared.router.is_some() { config.0.retain(|value| value["id"].as_str().is_some_and(router_config)); }
     *shared.config.lock().unwrap() = config;
-    for choice in args.initial_config {
+    // A cached menu can outlive the model or permission it advertised. Check
+    // again after all changes: switching agents can also switch models.
+    let required = |choice: &AcpConfigChoice| {
+        !shared.external && (matches!(choice.config_id.as_str(), "model" | "mode" | "thinking")
+            || effort_config(&choice.config_id))
+    };
+    let unsupported = || RpcError::io(if kimi {
+        "Kimi Code 不支持所选设置，请检查模型、思考强度和权限模式"
+    } else {
+        "未能应用所选设置，请检查模型、思考强度和模式"
+    });
+    for choice in &args.initial_config {
         let (config_id, available, current) = {
             let config = shared.config.lock().unwrap();
             let option = initial_config_option(&config.0, &choice.config_id);
@@ -1119,19 +1131,29 @@ async fn startup_inner(shared: &Shared, args: AcpStartArgs) -> Result<(), RpcErr
                 option.is_some_and(|option| option["currentValue"] == choice.value),
             )
         };
-        if kimi && matches!(choice.config_id.as_str(), "model" | "mode" | "thinking") && !available && !current {
-            return Err(RpcError::io("Kimi Code 不支持所选设置，请检查模型、思考强度和权限模式"));
-        }
         if shared.tab_id.starts_with("btw:") && choice.config_id == "model" && !available && !current {
             return Err(RpcError::io("此侧边会话不支持所选模型"));
         }
         if shared.router.is_some() && !available && !current {
             return Err(RpcError::io(format!("当前 Router 不支持所选设置：{}", choice.config_id)));
         }
+        if required(choice) && !available && !current {
+            return Err(unsupported());
+        }
         if available && !current {
             if let Err(error) = apply_config(shared, &session_id, &config_id, &choice.value).await {
-                if kimi || shared.router.is_some() || shared.tab_id.starts_with("btw:") { return Err(error); }
+                if required(choice) || kimi || shared.router.is_some() || shared.tab_id.starts_with("btw:") { return Err(error); }
                 shared.emit_error("config", error);
+            }
+        }
+    }
+    {
+        let config = shared.config.lock().unwrap();
+        for choice in &args.initial_config {
+            if required(choice) && !initial_config_option(&config.0, &choice.config_id)
+                .is_some_and(|option| option["currentValue"] == choice.value)
+            {
+                return Err(unsupported());
             }
         }
     }
@@ -2444,6 +2466,8 @@ mod tests {
         assert_eq!(effort["id"], "reasoning_effort");
         let exact = initial_config_option(&options, "reasoning_effort").unwrap();
         assert!(std::ptr::eq(exact, effort));
+        let kimi = [json!({"id":"thinking"})];
+        assert_eq!(initial_config_option(&kimi, "thought_level").unwrap()["id"], "thinking");
         assert!(initial_config_option(&options, "mode").is_none());
     }
 

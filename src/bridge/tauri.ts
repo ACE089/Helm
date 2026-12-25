@@ -8,6 +8,7 @@ import type {
   Bridge,
   CodexGenerateCommitMessageParams,
   ExtensionsSnapshot,
+  ExternalDependencyQuery,
   SkillInstallation,
   ExternalSubagentUpdate,
   FileMeta,
@@ -33,6 +34,7 @@ import type {
   MergeConflict,
   GuardStatus,
   HarnessAuthChangedPayload,
+  HarnessCatalogChangedPayload,
   HarnessChangelog,
   HarnessUpdateCheck,
   HarnessUpdateProgress,
@@ -49,6 +51,7 @@ import type {
   ProviderProfileInput,
   ProviderResult,
   ProviderState,
+  ResolvedExternalDependency,
   RewoundSession,
   RouterCall,
   SessionEventPayload,
@@ -70,6 +73,7 @@ import type {
   WorktreeRepoStatus,
   WorkspaceFileContent,
   WorkspaceFileEntry,
+  WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceSymbolMatch,
   WorkspaceTreeCapture,
@@ -160,6 +164,10 @@ export function createTauriBridge(): Bridge {
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),
     harnessModels: (harness) => invoke("harness_models", { harness }),
+    harnessCatalog: (harness, cwd) => invoke("harness_catalog", { harness, cwd: cwd || null }),
+    watchHarnessCatalog: (harness, cwd) => invoke("watch_harness_catalog", { harness, cwd: cwd || null }),
+    onHarnessCatalogChanged: (handler) =>
+      listen<HarnessCatalogChangedPayload>("harness-catalog-changed", ({ payload }) => handler(payload)),
     async harnessUsage(harness, force) {
       const result = await invoke<HarnessUsage>("harness_usage", { harness, force: force ?? false });
       if (harness !== "claude") return result;
@@ -296,6 +304,8 @@ export function createTauriBridge(): Bridge {
       invoke<WorkspaceFileContent>("read_workspace_file", { cwd, relPath }),
     workspaceFileStamps: (cwd, relPaths) =>
       invoke<(string | null)[]>("workspace_file_stamps", { cwd, relPaths }),
+    resolveExternalDependency: (cwd, query: ExternalDependencyQuery) =>
+      invoke<ResolvedExternalDependency | null>("resolve_external_dependency", { cwd, query }),
     revealInFinder: (cwd, relPath) =>
       invoke<void>("reveal_in_finder", { cwd, relPath }),
     openExternal: (url) => invoke("open_external", { url }),
@@ -329,6 +339,8 @@ export function createTauriBridge(): Bridge {
     gitWorkspaceSnapshot: (cwd: string, maxDepth?: number) =>
       invoke<WorkspaceGitSnapshot>("git_workspace_snapshot", { cwd, maxDepth: maxDepth ?? null })
         .then(snapshot => ({ ...snapshot, repos: snapshot.repos.map(localizeWithError) })),
+    gitWorkspaceFileStatuses: (cwd: string, maxDepth?: number) =>
+      invoke<WorkspaceGitFileStatuses>("git_workspace_file_statuses", { cwd, maxDepth: maxDepth ?? null }),
     gitCommitContext: (cwd, repoRelPath) => invoke<GitCommitContext>("git_commit_context", { cwd, repoRelPath }),
     gitFileDiff: (cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext = false) =>
       invoke<GitFileDiff>("git_file_diff", { cwd, repoRelPath, filePath, staged, untracked, commitContext }),

@@ -116,7 +116,7 @@ Helm 是用 Tauri、Rust 和 React 构建的 macOS 开发工作台。它调用�
 | OpenCode | `opencode`，通过 `opencode acp` 连接 |
 | Kimi Code | `kimi`，运行 `kimi login` 登录，Helm 通过 `kimi acp` 连接 |
 
-首次连接 Pi、OpenCode 或 Kimi Code 后，可在设置中选择模型。Pi 原生工具可能直接执行，请只在可信项目中使用。登录、历史导入、分叉、撤回、权限和额度因环境而异，详见[完整功能表与安装说明](docs/harness-support.md)。
+Pi、OpenCode 和 Kimi Code 可以在发送第一条消息前选择模型。Kimi Code 新会话跟随本地 CLI 的默认权限，也可以在输入框中为当前会话单独选择。Pi 原生工具可能直接执行，请只在可信项目中使用。登录、历史导入、分叉、撤回、权限和额度因环境而异，详见[完整功能表与安装说明](docs/harness-support.md)。
 
 ## 如何选择开发工作台
 

@@ -32,6 +32,7 @@ const stateRef: {
   harnessCatalog: Record<
     string,
     {
+      defaultMode?: string;
       configOptions?: Array<{
         id: string;
         name: string;
@@ -142,6 +143,7 @@ afterEach(() => {
   stateRef.switchingGuard = false;
   stateRef.harnessStatuses = { codex: { installed: false } };
   stateRef.harnessCatalog = {};
+  stateRef.acpDefaults = {};
 });
 
 function renderSection(section: SettingsSection, settingsPatch?: Partial<typeof DEFAULT_SETTINGS>) {
@@ -277,6 +279,27 @@ describe("Settings UX & accessibility regressions", () => {
     const codexHtml = renderSection("codex");
     expect(codexHtml).toContain('aria-label="权限"');
     expect(codexHtml).toContain('aria-label="模型"');
+  });
+
+  it("shows Kimi's local permission default without a global mode selector", () => {
+    stateRef.acpDefaults = { kimi: { mode: "auto" } };
+    const withoutCatalog = renderSection("kimi");
+    expect(withoutCatalog).toContain(">跟随 CLI<");
+    expect(withoutCatalog).not.toContain('aria-label="模式"');
+
+    stateRef.harnessCatalog = { kimi: { configOptions: [], defaultMode: "yolo", updatedAtMs: 1 } };
+    const withCatalog = renderSection("kimi");
+    expect(withCatalog).toContain("跟随 CLI · 按需询问");
+    expect(withCatalog).toContain("旧版可能也会放行敏感操作");
+    expect(withCatalog).toContain("text-warn");
+    expect(withCatalog).not.toContain('aria-label="模式"');
+  });
+
+  it("offers Antigravity's mode controls before a conversation when the catalog is empty", () => {
+    const html = renderSection("antigravity");
+    expect(html).toContain('aria-label="模式"');
+    expect(html).toContain(">跟随 CLI<");
+    expect(html).not.toContain("发送第一条 Antigravity 消息后");
   });
 
   it("cancels ProviderPanel sub-state on Escape before closing and respects defaultPrevented and IME", () => {

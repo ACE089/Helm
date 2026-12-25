@@ -188,6 +188,7 @@
     --blue: #2563eb;
     --blue-soft: rgb(37 99 235 / 0.10);
     --code-selection: rgb(37 99 235 / 0.18);
+    --code-nav-hover: #2563eb;
     --ok: #15803d;
     --ok-soft: rgb(21 128 61 / 0.10);
     --warn: #d97706;
@@ -259,6 +260,7 @@
     --blue: #3b82f6;
     --blue-soft: rgb(59 130 246 / 0.15);
     --code-selection: rgb(59 130 246 / 0.30);
+    --code-nav-hover: #589df6;
     --ok: #34d399;
     --ok-soft: rgb(52 211 153 / 0.14);
     --warn: #f59e0b;
@@ -430,7 +432,9 @@
     background-size: 16px 16px;
     background-position: 0 0, 0 8px, 8px -8px, -8px 0;
   }
+}
 
+@layer utilities {
   .git-file-modified {
     color: var(--git-modified);
   }
@@ -456,6 +460,31 @@
     color: var(--git-conflicted);
   }
 
+  .git-dir-dot-modified {
+    background-color: var(--git-modified);
+  }
+
+  .git-dir-dot-added {
+    background-color: var(--git-added);
+  }
+
+  .git-dir-dot-untracked {
+    background-color: var(--git-untracked);
+  }
+
+  .git-dir-dot-renamed,
+  .git-dir-dot-copied {
+    background-color: var(--git-renamed);
+  }
+
+  .git-dir-dot-conflicted {
+    background-color: var(--git-conflicted);
+  }
+
+  .git-dir-dot-deleted {
+    background-color: var(--git-deleted);
+  }
+
   .review-row-test {
     --row-bg: var(--test-file-bg);
     background: var(--test-file-bg);
@@ -470,6 +499,25 @@
   .review-row-test[data-active="true"] {
     --row-bg: var(--test-file-bg-active);
     background: var(--test-file-bg-active);
+  }
+
+  .file-tree-row-test {
+    background-color: var(--test-file-bg);
+  }
+
+  .file-tree-row-test:hover {
+    background-color: var(--test-file-bg-hover);
+  }
+
+  .file-tree-row-test[aria-selected="true"] {
+    background-color: var(--test-file-bg-active);
+  }
+}
+
+@layer components {
+  .code-wrap-chunk {
+    content-visibility: auto;
+    contain-intrinsic-size: auto 1100px;
   }
 
   .diff-row-add {
@@ -1145,8 +1193,13 @@
   }
 
   ::highlight(helm-ref) {
-    color: var(--blue);
-    text-decoration: underline;
+    color: var(--code-nav-hover);
+  }
+
+  .code-ref-hover,
+  .code-ref-hover * {
+    color: var(--code-nav-hover) !important;
+    text-decoration: none !important;
   }
 
   ::highlight(helm-find) {

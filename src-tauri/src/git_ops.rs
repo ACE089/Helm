@@ -15,6 +15,7 @@ pub(crate) const MAX_WORKTREE_HASH_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONTEXT_BLOB_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONTEXT_LINES_PER_REQUEST: u32 = 500;
 const HASH_OBJECT_BATCH_SIZE: usize = 200;
+const MAX_FILE_STATUS_ENTRIES: usize = 20_000;
 pub(crate) const GIT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const GIT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -106,6 +107,13 @@ pub struct WorkspaceGitSnapshot {
     pub total_additions: u64,
     pub total_deletions: u64,
     pub scanned_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceGitFileStatuses {
+    pub files: HashMap<String, String>,
+    pub repo_stamps: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1205,6 +1213,105 @@ pub async fn read_workspace_git_snapshot(
         total_deletions,
         scanned_at_ms,
     })
+}
+
+fn git_file_status_priority(status: &str) -> u8 {
+    match status {
+        "conflicted" => 7,
+        "added" => 6,
+        "renamed" => 5,
+        "copied" => 4,
+        "modified" => 3,
+        "untracked" => 2,
+        "deleted" => 1,
+        _ => 0,
+    }
+}
+
+fn merge_file_status(
+    map: &mut HashMap<String, String>,
+    workspace_rel_path: String,
+    status: String,
+    limit: usize,
+) {
+    if workspace_rel_path.is_empty() {
+        return;
+    }
+    if let Some(existing) = map.get_mut(&workspace_rel_path) {
+        if git_file_status_priority(&status) > git_file_status_priority(existing) {
+            *existing = status;
+        }
+    } else if map.len() < limit {
+        map.insert(workspace_rel_path, status);
+    }
+}
+
+pub async fn read_workspace_git_file_statuses(
+    git_bin: &Path,
+    cwd: &Path,
+    max_depth: Option<u32>,
+) -> Result<WorkspaceGitFileStatuses, GitError> {
+    let discovered = discover_repositories(cwd, max_depth)?;
+    if discovered.is_empty() {
+        return Ok(WorkspaceGitFileStatuses {
+            files: HashMap::new(),
+            repo_stamps: HashMap::new(),
+        });
+    }
+
+    let mut set = JoinSet::new();
+    for repo in discovered {
+        let bin = git_bin.to_path_buf();
+        set.spawn(async move {
+            let stamp = crate::git_merge::stamp(&repo.abs_path);
+            let res = run_git(
+                &bin,
+                &repo.abs_path,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain=v2",
+                    "-z",
+                    "--untracked-files=all",
+                ],
+                GIT_OP_TIMEOUT,
+            )
+            .await;
+
+            let mut repo_files = HashMap::new();
+            if res.exit_code == 0 {
+                let parsed = parse_porcelain_v2_status(&res.stdout, &repo.rel_path);
+                for item in parsed.staged.into_iter().chain(parsed.unstaged.into_iter()) {
+                    merge_file_status(
+                        &mut repo_files,
+                        item.workspace_rel_path,
+                        item.status,
+                        MAX_FILE_STATUS_ENTRIES,
+                    );
+                }
+            }
+            (repo.rel_path, stamp, repo_files)
+        });
+    }
+
+    let mut repo_results: Vec<(String, String, HashMap<String, String>)> = Vec::new();
+    while let Some(res) = set.join_next().await {
+        if let Ok(entry) = res {
+            repo_results.push(entry);
+        }
+    }
+    repo_results.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut files = HashMap::new();
+    let mut repo_stamps = HashMap::new();
+    for (rel_path, stamp, repo_files) in repo_results {
+        repo_stamps.insert(rel_path, stamp);
+        for (path, status) in repo_files {
+            merge_file_status(&mut files, path, status, MAX_FILE_STATUS_ENTRIES);
+        }
+    }
+
+    Ok(WorkspaceGitFileStatuses { files, repo_stamps })
 }
 
 fn parse_range_pair(part: &str) -> Option<(u32, u32)> {
@@ -4696,5 +4803,169 @@ index 111..222 100644
             assert!(fs::symlink_metadata(&link_path).is_err());
             assert!(outside.path.join("secret.txt").exists());
         }
+    }
+
+    #[tokio::test]
+    async fn read_workspace_git_file_statuses_single_repo_semantics() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("file-statuses-single");
+        init_repo(&ws.path);
+
+        fs::create_dir_all(ws.path.join("src")).unwrap();
+        fs::write(ws.path.join("src/modified.ts"), "v1\n").unwrap();
+        fs::write(ws.path.join("src/staged-mod.ts"), "v1\n").unwrap();
+        fs::write(ws.path.join("src/both-mod.ts"), "v1\n").unwrap();
+        fs::write(ws.path.join("src/old-name.ts"), "rename me with enough content\nline 2\nline 3\n").unwrap();
+        fs::write(ws.path.join("src/uncached.ts"), "was tracked\n").unwrap();
+        fs::write(ws.path.join("src/deleted.ts"), "remove me\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "."]);
+        git_sync_cmd(&ws.path, &["commit", "-m", "initial"]);
+
+        // Clean repo returns empty files map and "." stamp.
+        let clean = read_workspace_git_file_statuses(&git_bin, &ws.path, None)
+            .await
+            .unwrap();
+        assert!(clean.files.is_empty());
+        assert!(clean.repo_stamps.contains_key("."));
+        assert!(!clean.repo_stamps["."].is_empty());
+
+        // Unstaged modified (.M)
+        fs::write(ws.path.join("src/modified.ts"), "v2\n").unwrap();
+        // Staged modified (M.)
+        fs::write(ws.path.join("src/staged-mod.ts"), "v2\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "src/staged-mod.ts"]);
+        // Both staged and unstaged modified (MM)
+        fs::write(ws.path.join("src/both-mod.ts"), "v2\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "src/both-mod.ts"]);
+        fs::write(ws.path.join("src/both-mod.ts"), "v3\n").unwrap();
+        // Staged new file (A.)
+        fs::write(ws.path.join("src/added.ts"), "new\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "src/added.ts"]);
+        // Staged new file + worktree modified (AM -> added)
+        fs::write(ws.path.join("src/added-modified.ts"), "new\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "src/added-modified.ts"]);
+        fs::write(ws.path.join("src/added-modified.ts"), "new + edited\n").unwrap();
+        // Untracked file (??)
+        fs::write(ws.path.join("src/untracked.ts"), "untracked\n").unwrap();
+        // git rm --cached (D. + ?? -> untracked)
+        git_sync_cmd(&ws.path, &["rm", "--cached", "src/uncached.ts"]);
+        // Renamed (R.)
+        git_sync_cmd(&ws.path, &["mv", "src/old-name.ts", "src/new-name.ts"]);
+        // Deleted (.D)
+        fs::remove_file(ws.path.join("src/deleted.ts")).unwrap();
+
+        let res = read_workspace_git_file_statuses(&git_bin, &ws.path, None)
+            .await
+            .unwrap();
+        assert_eq!(res.files.get("src/modified.ts").map(String::as_str), Some("modified"));
+        assert_eq!(res.files.get("src/staged-mod.ts").map(String::as_str), Some("modified"));
+        assert_eq!(res.files.get("src/both-mod.ts").map(String::as_str), Some("modified"));
+        assert_eq!(res.files.get("src/added.ts").map(String::as_str), Some("added"));
+        assert_eq!(res.files.get("src/added-modified.ts").map(String::as_str), Some("added"));
+        assert_eq!(res.files.get("src/untracked.ts").map(String::as_str), Some("untracked"));
+        assert_eq!(res.files.get("src/uncached.ts").map(String::as_str), Some("untracked"));
+        assert_eq!(res.files.get("src/new-name.ts").map(String::as_str), Some("renamed"));
+        assert_eq!(res.files.get("src/deleted.ts").map(String::as_str), Some("deleted"));
+        assert!(!res.files.contains_key("src/old-name.ts"));
+        assert!(res.repo_stamps.contains_key("."));
+    }
+
+    #[tokio::test]
+    async fn read_workspace_git_file_statuses_conflict_has_highest_priority() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("file-statuses-conflict");
+        init_repo(&ws.path);
+
+        fs::write(ws.path.join("conflict.txt"), "base\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "conflict.txt"]);
+        git_sync_cmd(&ws.path, &["commit", "-m", "base"]);
+
+        git_sync_cmd(&ws.path, &["checkout", "-b", "feature"]);
+        fs::write(ws.path.join("conflict.txt"), "feature\n").unwrap();
+        git_sync_cmd(&ws.path, &["commit", "-am", "feature"]);
+
+        git_sync_cmd(&ws.path, &["checkout", "main"]);
+        fs::write(ws.path.join("conflict.txt"), "main\n").unwrap();
+        git_sync_cmd(&ws.path, &["commit", "-am", "main"]);
+
+        let merge_out = StdCommand::new("git")
+            .args(["merge", "feature"])
+            .current_dir(&ws.path)
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success());
+
+        let res = read_workspace_git_file_statuses(&git_bin, &ws.path, None)
+            .await
+            .unwrap();
+        assert_eq!(res.files.get("conflict.txt").map(String::as_str), Some("conflicted"));
+    }
+
+    #[tokio::test]
+    async fn read_workspace_git_file_statuses_multi_repo_and_nested() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("file-statuses-multi");
+
+        let repo_a = ws.path.join("repo-a");
+        init_repo(&repo_a);
+        fs::create_dir_all(repo_a.join("src")).unwrap();
+        fs::write(repo_a.join("src/App.ts"), "export const v = 1;\n").unwrap();
+        git_sync_cmd(&repo_a, &["add", "."]);
+        git_sync_cmd(&repo_a, &["commit", "-m", "init a"]);
+        fs::write(repo_a.join("src/App.ts"), "export const v = 2;\n").unwrap();
+        fs::write(repo_a.join("src/new.ts"), "export const n = 1;\n").unwrap();
+
+        let repo_b = ws.path.join("repo-b");
+        init_repo(&repo_b);
+        fs::create_dir_all(repo_b.join("com/example")).unwrap();
+        fs::write(repo_b.join("com/example/Foo.java"), "class Foo {}\n").unwrap();
+        git_sync_cmd(&repo_b, &["add", "com/example/Foo.java"]);
+        fs::write(repo_b.join("com/example/Foo.java"), "class Foo { int x; }\n").unwrap();
+
+        let repo_c = ws.path.join("services/repo-c");
+        init_repo(&repo_c);
+        fs::write(repo_c.join("orig.txt"), "content for rename detection\nline 2\n").unwrap();
+        git_sync_cmd(&repo_c, &["add", "."]);
+        git_sync_cmd(&repo_c, &["commit", "-m", "init c"]);
+        git_sync_cmd(&repo_c, &["mv", "orig.txt", "moved.txt"]);
+
+        let non_git = ws.path.join("docs");
+        fs::create_dir_all(&non_git).unwrap();
+        fs::write(non_git.join("notes.md"), "# notes\n").unwrap();
+
+        let res = read_workspace_git_file_statuses(&git_bin, &ws.path, Some(2))
+            .await
+            .unwrap();
+
+        assert_eq!(res.files.get("repo-a/src/App.ts").map(String::as_str), Some("modified"));
+        assert_eq!(res.files.get("repo-a/src/new.ts").map(String::as_str), Some("untracked"));
+        assert_eq!(
+            res.files.get("repo-b/com/example/Foo.java").map(String::as_str),
+            Some("added")
+        );
+        assert_eq!(
+            res.files.get("services/repo-c/moved.txt").map(String::as_str),
+            Some("renamed")
+        );
+        assert!(!res.files.contains_key("docs/notes.md"));
+
+        assert_eq!(res.repo_stamps.len(), 3);
+        assert!(res.repo_stamps.contains_key("repo-a"));
+        assert!(res.repo_stamps.contains_key("repo-b"));
+        assert!(res.repo_stamps.contains_key("services/repo-c"));
+    }
+
+    #[tokio::test]
+    async fn read_workspace_git_file_statuses_non_git_workspace_returns_empty() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("file-statuses-non-git");
+        fs::create_dir_all(ws.path.join("sub")).unwrap();
+        fs::write(ws.path.join("sub/plain.txt"), "hello\n").unwrap();
+
+        let res = read_workspace_git_file_statuses(&git_bin, &ws.path, None)
+            .await
+            .unwrap();
+        assert!(res.files.is_empty());
+        assert!(res.repo_stamps.is_empty());
     }
 }

@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
-import type { WorkspaceFileEntry, WorkspaceSymbolMatch } from "../bridge/types";
+import type { WorkspaceFileContent, WorkspaceFileEntry, WorkspaceSymbolMatch } from "../bridge/types";
+import {
+  applyCodeRefHover,
+  clearStaleCodeRefHovers,
+  type CodeRefHoverHandle,
+} from "./code-hover-highlight";
 import {
   caretOffsetAt,
-  clearHighlight,
+  declarationLineForLanguage,
   javaDeclarationLine,
-  javaMethodDeclarationLine,
+  lookupExternalDependency,
   lookupJavaFiles,
   matchingFiles,
-  paintHighlight,
   plainOffsetInElement,
+  readRelativeFileReference,
   referenceAt,
   textRangeInElement,
   type FileReference,
@@ -18,6 +23,15 @@ import {
 import { msg } from "../locale";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
+function inferLanguageFromPath(path: string): string | undefined {
+  const sep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("!"));
+  const name = path.slice(sep + 1);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return undefined;
+  const ext = name.slice(dot + 1).toLowerCase();
+  return ext === "class" ? "java" : ext;
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -60,6 +74,7 @@ export interface UseCodeNavigationOptions {
   tabId?: string;
   rightTabId?: string;
   sourcePath: string | null;
+  dependencySource?: boolean;
   active?: boolean;
   containerRef: RefObject<HTMLElement | null>;
   lineSelector: string;
@@ -73,6 +88,7 @@ export function useCodeNavigation({
   tabId,
   rightTabId,
   sourcePath,
+  dependencySource = false,
   active = true,
   containerRef,
   lineSelector,
@@ -87,13 +103,110 @@ export function useCodeNavigation({
   const pickerSourceLineRef = useRef<number | undefined>(undefined);
   const livePathRef = useRef<string | null>(sourcePath);
   livePathRef.current = sourcePath;
-  const refHoverRef = useRef<{ el: HTMLElement; start: number; rects: DOMRect[] } | null>(null);
+  const refHoverRef = useRef<CodeRefHoverHandle | null>(null);
+  const pointerRef = useRef<{ x: number; y: number; inside: boolean }>({ x: 0, y: 0, inside: false });
+  const hoverRafRef = useRef<number | null>(null);
+  const pendingHoverRef = useRef<{ x: number; y: number; target: Element | null } | null>(null);
 
-  const clearReferenceHover = useCallback(() => {
-    refHoverRef.current = null;
-    clearHighlight("helm-ref");
-    if (containerRef.current) containerRef.current.style.cursor = "";
+  const cancelPendingHover = useCallback(() => {
+    if (hoverRafRef.current !== null) {
+      cancelAnimationFrame(hoverRafRef.current);
+      hoverRafRef.current = null;
+    }
+    pendingHoverRef.current = null;
+  }, []);
+
+  const clearHoverVisual = useCallback(() => {
+    if (refHoverRef.current) {
+      refHoverRef.current.clear();
+      refHoverRef.current = null;
+    }
+    if (containerRef.current && containerRef.current.style.cursor === "pointer") {
+      containerRef.current.style.cursor = "";
+    }
   }, [containerRef]);
+
+  const clearReferenceHover = useCallback(
+    (event?: { type?: string }) => {
+      if (event?.type === "mouseleave") {
+        pointerRef.current.inside = false;
+      }
+      cancelPendingHover();
+      clearHoverVisual();
+    },
+    [cancelPendingHover, clearHoverVisual],
+  );
+
+  const referenceAtPoint = useCallback(
+    (
+      clientX: number,
+      clientY: number,
+      target: Element | null,
+      hoverOnly: boolean,
+    ): { ref: FileReference; lineEl: HTMLElement; lineNumber?: number } | null => {
+      if (!sourcePath) return null;
+      const effectiveTarget =
+        target && target.isConnected ? target : document.elementFromPoint(clientX, clientY);
+      if (!effectiveTarget) return null;
+      onModifierHoverStart?.();
+      const lineEl = effectiveTarget.closest<HTMLElement>(lineSelector);
+      if (!lineEl) return null;
+      const ctx = resolveLineContext(lineEl);
+      if (!ctx) return null;
+      const caret = caretOffsetAt(clientX, clientY);
+      const offset = caret ? plainOffsetInElement(lineEl, caret.node, caret.offset) : null;
+      if (offset === null) return null;
+      const ref = referenceAt(ctx.line, offset, sourcePath, ctx.lines, ctx.lineIndex, { hoverOnly });
+      if (!ref) return null;
+      const range = textRangeInElement(lineEl, ref.start, ref.end);
+      if (!range) return null;
+      const inside = Array.from(range.getClientRects()).some(
+        (rect) =>
+          clientX >= rect.left - 1 &&
+          clientX <= rect.right + 1 &&
+          clientY >= rect.top - 1 &&
+          clientY <= rect.bottom + 1,
+      );
+      return inside ? { ref, lineEl, lineNumber: ctx.lineNumber } : null;
+    },
+    [lineSelector, onModifierHoverStart, resolveLineContext, sourcePath],
+  );
+
+  const evaluateHoverAt = useCallback(
+    (clientX: number, clientY: number, target: Element | null) => {
+      const hit = referenceAtPoint(clientX, clientY, target, true);
+      if (!hit) {
+        if (refHoverRef.current) clearHoverVisual();
+        return;
+      }
+      const prev = refHoverRef.current;
+      if (
+        prev &&
+        prev.el === hit.lineEl &&
+        prev.start === hit.ref.start &&
+        prev.end === hit.ref.end &&
+        prev.el.isConnected
+      ) {
+        return;
+      }
+      if (prev) {
+        prev.clear();
+        refHoverRef.current = null;
+      }
+      const handle = applyCodeRefHover(hit.lineEl, hit.ref.start, hit.ref.end);
+      if (!handle) {
+        if (containerRef.current && containerRef.current.style.cursor === "pointer") {
+          containerRef.current.style.cursor = "";
+        }
+        return;
+      }
+      refHoverRef.current = handle;
+      if (containerRef.current && containerRef.current.style.cursor !== "progress") {
+        containerRef.current.style.cursor = "pointer";
+      }
+    },
+    [clearHoverVisual, containerRef, referenceAtPoint],
+  );
 
   useEffect(() => {
     setFilePicker(null);
@@ -101,64 +214,120 @@ export function useCodeNavigation({
     pickerSourceLineRef.current = undefined;
     navSeqRef.current += 1;
     clearReferenceHover();
-  }, [sourcePath, clearReferenceHover]);
+    if (containerRef.current) containerRef.current.style.cursor = "";
+    clearStaleCodeRefHovers(containerRef.current);
+  }, [cwd, tabId, rightTabId, sourcePath, clearReferenceHover, containerRef]);
 
-  useEffect(() => clearReferenceHover, [clearReferenceHover]);
+  useEffect(() => {
+    if (!active) {
+      pointerRef.current.inside = false;
+      clearReferenceHover();
+      if (containerRef.current) containerRef.current.style.cursor = "";
+      clearStaleCodeRefHovers(containerRef.current);
+    }
+  }, [active, clearReferenceHover, containerRef]);
+
+  useEffect(
+    () => () => {
+      clearReferenceHover();
+      if (containerRef.current) containerRef.current.style.cursor = "";
+      clearStaleCodeRefHovers(containerRef.current);
+    },
+    [clearReferenceHover, containerRef],
+  );
 
   useEffect(
     () => () => {
       navSeqRef.current += 1;
     },
-    [active, cwd, tabId, sourcePath],
+    [active, cwd, tabId, rightTabId, sourcePath],
   );
 
   useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!active || event.repeat) return;
+      const isModKey = IS_MAC ? event.key === "Meta" : event.key === "Control";
+      if (!isModKey) return;
+      const { x, y, inside } = pointerRef.current;
+      if (!inside) return;
+      const container = containerRef.current;
+      if (!container) return;
+      const target = document.elementFromPoint(x, y);
+      if (!target || !container.contains(target)) {
+        pointerRef.current.inside = false;
+        return;
+      }
+      evaluateHoverAt(x, y, target);
+    };
     const onRelease = (event: KeyboardEvent) => {
-      if (event.key === "Meta" || event.key === "Control") clearReferenceHover();
+      if (event.key === "Meta" || event.key === "Control") {
+        clearReferenceHover();
+        clearStaleCodeRefHovers(containerRef.current);
+      }
     };
+    const onBlur = () => {
+      pointerRef.current.inside = false;
+      clearReferenceHover();
+      clearStaleCodeRefHovers(containerRef.current);
+    };
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        pointerRef.current.inside = false;
+        clearReferenceHover();
+        clearStaleCodeRefHovers(containerRef.current);
+      }
+    };
+    const onResize = () => {
+      clearReferenceHover();
+      clearStaleCodeRefHovers(containerRef.current);
+    };
+    const onMouseLeave = () => {
+      pointerRef.current.inside = false;
+      clearReferenceHover();
+    };
+    const container = containerRef.current;
+    window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onRelease);
-    window.addEventListener("blur", clearReferenceHover);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("resize", onResize);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    container?.addEventListener("mouseleave", onMouseLeave);
     return () => {
+      window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onRelease);
-      window.removeEventListener("blur", clearReferenceHover);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("resize", onResize);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      container?.removeEventListener("mouseleave", onMouseLeave);
     };
-  }, [clearReferenceHover]);
+  }, [active, clearReferenceHover, containerRef, evaluateHoverAt, sourcePath]);
 
   const referenceFromPointer = useCallback(
     (
       event: MouseEvent,
+      hoverOnly = false,
     ): { ref: FileReference; lineEl: HTMLElement; lineNumber?: number } | null => {
       if (!sourcePath || !(IS_MAC ? event.metaKey : event.ctrlKey)) return null;
-      onModifierHoverStart?.();
-      const lineEl = (event.target as Element).closest<HTMLElement>(lineSelector);
-      if (!lineEl) return null;
-      const ctx = resolveLineContext(lineEl);
-      if (!ctx) return null;
-      const caret = caretOffsetAt(event.clientX, event.clientY);
-      const offset = caret ? plainOffsetInElement(lineEl, caret.node, caret.offset) : null;
-      if (offset === null) return null;
-      const ref = referenceAt(ctx.line, offset, sourcePath, ctx.lines, ctx.lineIndex);
-      if (!ref) return null;
-      const range = textRangeInElement(lineEl, ref.start, ref.end);
-      if (!range) return null;
-      const inside = Array.from(range.getClientRects()).some(
-        (rect) =>
-          event.clientX >= rect.left - 1 &&
-          event.clientX <= rect.right + 1 &&
-          event.clientY >= rect.top - 1 &&
-          event.clientY <= rect.bottom + 1,
-      );
-      return inside ? { ref, lineEl, lineNumber: ctx.lineNumber } : null;
+      const target = event.target instanceof Element ? event.target : null;
+      return referenceAtPoint(event.clientX, event.clientY, target, hoverOnly);
     },
-    [lineSelector, onModifierHoverStart, resolveLineContext, sourcePath],
+    [referenceAtPoint, sourcePath],
   );
 
   const handleCodeMouseMove = useCallback(
     (event: MouseEvent) => {
+      pointerRef.current = { x: event.clientX, y: event.clientY, inside: true };
+      const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+      if (!mod) {
+        if (refHoverRef.current || hoverRafRef.current !== null) {
+          clearReferenceHover();
+        }
+        return;
+      }
       const cached = refHoverRef.current;
       if (
         cached &&
-        (IS_MAC ? event.metaKey : event.ctrlKey) &&
+        cached.el.isConnected &&
         cached.rects.some(
           (rect) =>
             event.clientX >= rect.left - 1 &&
@@ -169,30 +338,28 @@ export function useCodeNavigation({
       ) {
         return;
       }
-      const hit = referenceFromPointer(event);
-      if (!hit) {
-        if (refHoverRef.current) clearReferenceHover();
-        return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (hoverRafRef.current === null) {
+        evaluateHoverAt(event.clientX, event.clientY, target);
+        hoverRafRef.current = requestAnimationFrame(() => {
+          hoverRafRef.current = null;
+          const pending = pendingHoverRef.current;
+          pendingHoverRef.current = null;
+          if (pending && pointerRef.current.inside) {
+            evaluateHoverAt(pending.x, pending.y, pending.target);
+          }
+        });
+      } else {
+        pendingHoverRef.current = { x: event.clientX, y: event.clientY, target };
       }
-      const prev = refHoverRef.current;
-      if (prev && prev.el === hit.lineEl && prev.start === hit.ref.start) return;
-      const range = textRangeInElement(hit.lineEl, hit.ref.start, hit.ref.end);
-      if (!range) return;
-      refHoverRef.current = {
-        el: hit.lineEl,
-        start: hit.ref.start,
-        rects: Array.from(range.getClientRects()),
-      };
-      paintHighlight("helm-ref", [range]);
-      if (containerRef.current) containerRef.current.style.cursor = "pointer";
     },
-    [clearReferenceHover, containerRef, referenceFromPointer],
+    [clearReferenceHover, evaluateHoverAt],
   );
 
   const handleCodeMouseDown = useCallback(
     (event: MouseEvent) => {
       if (event.button !== 0) return;
-      if (referenceFromPointer(event)) event.preventDefault();
+      if (referenceFromPointer(event, true)) event.preventDefault();
     },
     [referenceFromPointer],
   );
@@ -259,17 +426,24 @@ export function useCodeNavigation({
       seq: number,
       expectedSourcePath: string,
       sourceLine?: number,
+      preloaded?: WorkspaceFileContent,
     ) => {
       if (!cwd || !tabId) return;
       try {
-        const data = await bridge.readWorkspaceFile(cwd, path);
+        const data = preloaded ?? await bridge.readWorkspaceFile(cwd, path);
         if (!isNavigationCurrent(seq, expectedSourcePath)) return;
         let line: number | undefined;
         if (data.content != null) {
+          const symbol = ref.member ?? ref.externalDep?.symbol;
           if (ref.typeName) {
             line = javaDeclarationLine(data.content, ref.typeName, ref.member);
-          } else if (ref.member) {
-            line = javaMethodDeclarationLine(data.content, ref.member, ref.ownerType);
+          } else if (symbol) {
+            line = declarationLineForLanguage(
+              data.content,
+              data.language ?? inferLanguageFromPath(path),
+              symbol,
+              ref.ownerType,
+            );
           }
         }
         void useApp.getState().openFileInWorkbench(path, {
@@ -289,6 +463,55 @@ export function useCodeNavigation({
           useApp.getState().showToast(msg("打开失败：{error}", { error: formatError(err) }), "error");
         }
       }
+    },
+    [cwd, isNavigationCurrent, rightTabId, tabId],
+  );
+
+  const tryResolveExternalDep = useCallback(
+    async (
+      ref: FileReference,
+      seq: number,
+      expectedSourcePath: string,
+      sourceLine?: number,
+    ): Promise<boolean> => {
+      const externalDep = ref.externalDep;
+      const resolver = bridge.resolveExternalDependency;
+      if (!externalDep || !resolver || !cwd || !tabId) return false;
+      const sourceDir = ref.sourceDir ?? "";
+      const result = await lookupExternalDependency(cwd, externalDep, sourceDir, () =>
+        resolver(cwd, {
+          ecosystem: externalDep.ecosystem,
+          specifier: externalDep.specifier,
+          ...(externalDep.symbol ? { symbol: externalDep.symbol } : {}),
+          ...(externalDep.extraPackages ? { extraPackages: externalDep.extraPackages } : {}),
+          sourcePath: expectedSourcePath,
+        }),
+      );
+      if (!isNavigationCurrent(seq, expectedSourcePath)) return true;
+      if (!result) return false;
+      const line =
+        result.line ??
+        (result.content.content != null && externalDep.symbol
+          ? declarationLineForLanguage(
+              result.content.content,
+              result.content.language ?? inferLanguageFromPath(result.path),
+              externalDep.symbol,
+              ref.typeName ?? ref.ownerType,
+            )
+          : undefined);
+      void useApp.getState().openFileInWorkbench(result.path, {
+        tabId,
+        knownRelative: true,
+        newTab: true,
+        preloaded: result.content,
+        sourceLocation: {
+          rightTabId,
+          path: expectedSourcePath,
+          ...(sourceLine ? { line: sourceLine } : {}),
+        },
+        ...(line ? { line } : {}),
+      });
+      return true;
     },
     [cwd, isNavigationCurrent, rightTabId, tabId],
   );
@@ -388,13 +611,42 @@ export function useCodeNavigation({
           return;
         }
 
-        // 4. JDK / workspace file lookup (types, constants, typed method calls, TS/JS imports)
+        // Relative imports inside dependency sources are outside workspace search roots.
+        if (ref.targetPath && !ref.suffix && !ref.typeName &&
+          (dependencySource || ref.targetPath.startsWith("external:/"))) {
+          const resolved = await readRelativeFileReference(
+            cwd, ref, bridge.readWorkspaceFile,
+            () => isNavigationCurrent(seq, expectedSourcePath),
+          );
+          if (!isNavigationCurrent(seq, expectedSourcePath)) return;
+          if (resolved) {
+            await openTarget(resolved.path, ref, seq, expectedSourcePath, hit.lineNumber, resolved.content);
+          } else {
+            useApp.getState().showToast(msg("工作区中未找到：{label}", { label: ref.targetPath }), "warn");
+          }
+          return;
+        }
+
+        // 4. Direct external dependency references without a local workspace target (Rust crates, Node packages, Go imports)
+        if (ref.externalDep && !ref.targetPath && !ref.typeName && !ref.jdkPath) {
+          const resolved = await tryResolveExternalDep(ref, seq, expectedSourcePath, hit.lineNumber);
+          if (!isNavigationCurrent(seq, expectedSourcePath)) return;
+          if (!resolved) {
+            const label = ref.externalDep.symbol
+              ? `${ref.externalDep.specifier} (${ref.externalDep.symbol})`
+              : ref.externalDep.specifier;
+            useApp.getState().showToast(msg("工作区中未找到：{label}", { label }), "warn");
+          }
+          return;
+        }
+
+        // 5. JDK / workspace file lookup (types, constants, typed method calls, local modules)
         if (ref.jdkPath && !ref.jdkPath.startsWith("jdk:/javax/")) {
           await openTarget(ref.jdkPath, ref, seq, expectedSourcePath, hit.lineNumber);
           return;
         }
         const hidden = ref.query.split("/").some((seg) => seg.startsWith("."));
-        const exactJava = Boolean(ref.typeName) && /\.(?:java|kt|kts)$/i.test(expectedSourcePath);
+        const exactJava = Boolean(ref.typeName) && /\.(?:java|kt|kts|class)$/i.test(expectedSourcePath);
         const entries = exactJava
           ? await lookupJavaFiles(cwd, ref.query, () =>
               bridge.searchWorkspaceFiles(cwd, ref.query, hidden, true),
@@ -407,30 +659,36 @@ export function useCodeNavigation({
         } else if (found.length > 1) {
           pickerSourceLineRef.current = hit.lineNumber;
           setFilePicker({ entries: found, ref, sourceLine: hit.lineNumber });
-        } else if (ref.jdkPath) {
-          await openTarget(ref.jdkPath, ref, seq, expectedSourcePath, hit.lineNumber);
-        } else if (ref.methodKind === "call" && ref.member) {
-          // Fallback for nested classes or inherited methods whose owner isn't a standalone file
-          const matches = await searchSymbol(ref.member, "declarations", ref.ownerType);
-          if (!isNavigationCurrent(seq, expectedSourcePath)) return;
-          if (matches.length === 1) {
-            await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
-          } else if (matches.length > 1) {
-            pickerSourceLineRef.current = hit.lineNumber;
-            setSymbolPicker({
-              symbol: ref.member,
-              ownerType: ref.ownerType,
-              mode: "declarations",
-              matches,
-              sourceLine: hit.lineNumber,
-            });
+        } else {
+          if (ref.externalDep) {
+            const resolved = await tryResolveExternalDep(ref, seq, expectedSourcePath, hit.lineNumber);
+            if (resolved || !isNavigationCurrent(seq, expectedSourcePath)) return;
+          }
+          if (ref.jdkPath) {
+            await openTarget(ref.jdkPath, ref, seq, expectedSourcePath, hit.lineNumber);
+          } else if (ref.methodKind === "call" && ref.member) {
+            // Fallback for nested classes or inherited methods whose owner isn't a standalone file
+            const matches = await searchSymbol(ref.member, "declarations", ref.ownerType);
+            if (!isNavigationCurrent(seq, expectedSourcePath)) return;
+            if (matches.length === 1) {
+              await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
+            } else if (matches.length > 1) {
+              pickerSourceLineRef.current = hit.lineNumber;
+              setSymbolPicker({
+                symbol: ref.member,
+                ownerType: ref.ownerType,
+                mode: "declarations",
+                matches,
+                sourceLine: hit.lineNumber,
+              });
+            } else {
+              const label = ref.typeName ? `${ref.typeName}.${ref.member}` : ref.member;
+              useApp.getState().showToast(msg("工作区中未找到：{label}", { label }), "warn");
+            }
           } else {
-            const label = ref.typeName ? `${ref.typeName}.${ref.member}` : ref.member;
+            const label = ref.typeName ?? ref.query.split("/").pop() ?? ref.query;
             useApp.getState().showToast(msg("工作区中未找到：{label}", { label }), "warn");
           }
-        } else {
-          const label = ref.typeName ?? ref.query.split("/").pop() ?? ref.query;
-          useApp.getState().showToast(msg("工作区中未找到：{label}", { label }), "warn");
         }
       };
 
@@ -446,6 +704,7 @@ export function useCodeNavigation({
       clearReferenceHover,
       containerRef,
       cwd,
+      dependencySource,
       isNavigationCurrent,
       onJumpSameFileLine,
       openFileAtLine,
@@ -454,6 +713,7 @@ export function useCodeNavigation({
       rightTabId,
       sourcePath,
       tabId,
+      tryResolveExternalDep,
     ],
   );
 

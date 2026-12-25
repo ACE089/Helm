@@ -7,6 +7,7 @@ import { isImeComposing } from "./ime";
 export interface StripTab {
   id: string;
   label: string;
+  labelClassName?: string;
   secondaryLabel?: string;
   title?: string;
   icon: ReactNode;
@@ -347,7 +348,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
               }`}
             >
               {tab.icon}
-              <span className={files ? "max-w-[200px] truncate" : "max-w-[150px] truncate"}>
+              <span className={`${files ? "max-w-[200px] truncate" : "max-w-[150px] truncate"}${tab.labelClassName ? ` ${tab.labelClassName}` : ""}`}>
                 {tab.label}
               </span>
               {tab.secondaryLabel && (
@@ -415,7 +416,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
                     className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-ui-sm text-ink"
                   >
                     {tab.icon}
-                    <span className={`truncate ${isActive ? "font-medium text-ink-strong" : ""}`}>
+                    <span className={`truncate ${isActive ? "font-medium" : ""} ${tab.labelClassName ? tab.labelClassName : isActive ? "text-ink-strong" : ""}`}>
                       {tab.label}
                     </span>
                     {tab.secondaryLabel && (

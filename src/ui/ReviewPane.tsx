@@ -55,6 +55,7 @@ import { commitFileKey, retainCommitFiles, toggleCommitFiles } from "../git/comm
 import { resolveCommitDiffBase } from "../git/commit-history";
 import { conflicts, merging } from "../git/merge";
 import { publishGitChangedCount, registerGitChangedCountRefresh } from "../git/changed-count";
+import { publishGitFileStatusesFromSnapshot } from "../git/file-statuses";
 import { GitBranchMenu, GitCreateBranchDialog } from "./GitBranches";
 import {
   GitCommitHistoryDialog,
@@ -2193,6 +2194,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
         setCommitSelection((prev) => retainCommitFiles(prev, data.repos));
         setSnapshotError(null);
         publishGitChangedCount(targetCwd, data);
+        publishGitFileStatusesFromSnapshot(targetCwd, data);
       }
     } catch (err) {
       if (activeCwdRef.current === targetCwd) {
@@ -3216,6 +3218,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setCommitSelection((prev) => retainCommitFiles(prev, freshSnapshot.repos));
       setSnapshotError(null);
       publishGitChangedCount(targetCwd, freshSnapshot);
+      publishGitFileStatusesFromSnapshot(targetCwd, freshSnapshot);
       const overridePaths = filterFreshCommitPaths(checkedPaths, freshRepo);
       const overrideSet = new Set(overridePaths);
       const mixedCount = freshRepo
@@ -5147,6 +5150,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             setCommitSelection((prev) => retainCommitFiles(prev, freshSnapshot.repos));
             setSnapshotError(null);
             publishGitChangedCount(tab.cwd, freshSnapshot);
+            publishGitFileStatusesFromSnapshot(tab.cwd, freshSnapshot);
           }}
           onCommitted={
             gitDialog.commit

@@ -203,9 +203,35 @@ async fn kimi_does_not_use_antigravity_prompt_handoffs() {
 }
 
 #[tokio::test]
-async fn kimi_does_not_send_to_a_fallback_model() {
-    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "Kimi Code CLI")]);
-    h.start(None, vec![AcpConfigChoice { config_id: "model".into(), value: "unavailable".into() }]).await;
+async fn native_catalogs_do_not_send_to_a_fallback_model() {
+    for agent in ["Kimi Code CLI", "pi-acp", "OpenCode", "Antigravity ACP Server"] {
+        let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", agent)]);
+        h.start(None, vec![AcpConfigChoice { config_id: "model".into(), value: "unavailable".into() }]).await;
+        assert!(h.manager.prompt("tab", "hello", &[]).await.is_err());
+        h.wait(0, "configuration error", |e| matches!(e, SessionEvent::AcpError { during, .. } if during == "start")).await;
+        assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpReady { .. })));
+    }
+}
+
+#[tokio::test]
+async fn kimi_follows_cli_permissions_unless_explicitly_overridden() {
+    for selected in [None, Some("default"), Some("auto"), Some("plan")] {
+        let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "Kimi Code CLI"), ("MOCK_ACP_DEFAULT_MODE", "yolo")]);
+        h.start(None, selected.into_iter().map(|value| AcpConfigChoice {
+            config_id: "mode".into(), value: value.into(),
+        }).collect()).await;
+        let (_, SessionEvent::AcpReady { config_options, .. }) = h.ready().await else { unreachable!() };
+        assert_eq!(option_value(&config_options, "mode"), selected.unwrap_or("yolo"));
+    }
+}
+
+#[tokio::test]
+async fn changing_agent_cannot_silently_replace_a_preselected_model() {
+    let h = Harness::new(&[("MOCK_ACP_AGENT_NAME", "OpenCode"), ("MOCK_ACP_MODE_RESETS_MODEL", "1")]);
+    h.start(None, vec![
+        AcpConfigChoice { config_id: "model".into(), value: "mock-deep".into() },
+        AcpConfigChoice { config_id: "mode".into(), value: "plan".into() },
+    ]).await;
     assert!(h.manager.prompt("tab", "hello", &[]).await.is_err());
     h.wait(0, "configuration error", |e| matches!(e, SessionEvent::AcpError { during, .. } if during == "start")).await;
     assert!(!h.events().iter().any(|e| matches!(e, SessionEvent::AcpReady { .. })));
@@ -411,9 +437,9 @@ async fn resume_replay_precedes_ready() {
 }
 
 #[tokio::test]
-async fn initial_config_applies_only_valid_choices() {
+async fn initial_config_ignores_unknown_extension_fields() {
     let h = Harness::new(&[]);
-    let choices = [("model", "mock-deep"), ("mode", "plan"), ("model", "nonexistent"), ("bogus", "x")]
+    let choices = [("model", "mock-deep"), ("mode", "plan"), ("bogus", "x")]
         .into_iter().map(|(id, value)| AcpConfigChoice { config_id: id.into(), value: value.into() }).collect();
     h.start(None, choices).await;
     let (_, SessionEvent::AcpReady { config_options, .. }) = h.ready().await else { unreachable!() };

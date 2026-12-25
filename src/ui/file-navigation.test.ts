@@ -4,12 +4,17 @@ import { describe, expect, it } from "vitest";
 import type { WorkspaceFileEntry } from "../bridge/types";
 import {
   clearJavaLookups,
+  declarationLineForLanguage,
   findMatches,
   javaDeclarationLine,
   javaMethodDeclarationLine,
+  lookupExternalDependency,
   lookupJavaFiles,
+  maskJavaSource,
   matchingFiles,
   normalizeRelativePath,
+  plainOffsetInElement,
+  readRelativeFileReference,
   referenceAt,
 } from "./file-navigation";
 import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
@@ -69,7 +74,9 @@ describe("referenceAt", () => {
     expect(at('import a from "../../../../a";', "../../../../a", "web/src/Panel.ts")).toBeNull();
     expect(normalizeRelativePath("a", "../../x")).toBeNull();
     expect(at('const t = "application/json";', "application/json", "a.ts")).toBeNull();
-    expect(at('import React from "react";', "react", "a.ts")).toBeNull();
+    expect(at('import React from "react";', "react", "a.ts")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "react" },
+    });
   });
 });
 
@@ -430,5 +437,850 @@ describe("java method navigation", () => {
     expect(html).toContain("SessionSearchFilterTest.java");
     expect(html).toContain("review-row-test");
     expect(html.match(/data-test-file="true"/g)).toHaveLength(1);
+  });
+});
+
+describe("referenceAt hoverOnly parity", () => {
+  const javaSource = "app/src/main/java/com/example/OrderService.java";
+  const javaLines = [
+    "package com.example;",
+    "import com.example.model.Order;",
+    "import static com.example.Constants.DEFAULT_LIMIT;",
+    "public class OrderService {",
+    "    public enum Status { OPEN, CLOSED; }",
+    "    private final OrderRepository repo;",
+    "    // Order.findAll() should be ignored",
+    '    private String label = "OrderService.process(Status.OPEN)";',
+    '    private String block = """',
+    "        Order.fakeCall();",
+    '        """;',
+    "    public Order process(Order input) {",
+    "        Status st = Status.OPEN;",
+    "        int lim = DEFAULT_LIMIT;",
+    "        int x = UNKNOWN_CONST;",
+    "        var fn = repo::save;",
+    "        return repo.save(input);",
+    "    }",
+    "}",
+  ];
+
+  const cases: Array<{ label: string; lineIdx: number; token: string; expectHit: boolean }> = [
+    { label: "import type", lineIdx: 1, token: "Order", expectHit: true },
+    { label: "static import constant", lineIdx: 2, token: "DEFAULT_LIMIT", expectHit: true },
+    { label: "keyword public", lineIdx: 3, token: "public", expectHit: false },
+    { label: "keyword return", lineIdx: 16, token: "return", expectHit: false },
+    { label: "type declaration", lineIdx: 3, token: "OrderService", expectHit: true },
+    { label: "nested enum type", lineIdx: 4, token: "Status", expectHit: true },
+    { label: "field type", lineIdx: 5, token: "OrderRepository", expectHit: true },
+    { label: "line comment token", lineIdx: 6, token: "Order", expectHit: false },
+    { label: "string literal token", lineIdx: 7, token: "OrderService", expectHit: false },
+    { label: "text block token", lineIdx: 9, token: "Order", expectHit: false },
+    { label: "method declaration", lineIdx: 11, token: "process", expectHit: true },
+    { label: "parameter type", lineIdx: 11, token: "Order", expectHit: true },
+    { label: "qualified constant", lineIdx: 12, token: "OPEN", expectHit: true },
+    { label: "static imported constant", lineIdx: 13, token: "DEFAULT_LIMIT", expectHit: true },
+    { label: "unqualified unknown constant", lineIdx: 14, token: "UNKNOWN_CONST", expectHit: false },
+    { label: "method reference", lineIdx: 15, token: "save", expectHit: true },
+    { label: "instance method call", lineIdx: 16, token: "save", expectHit: true },
+    { label: "local variable", lineIdx: 16, token: "input", expectHit: false },
+  ];
+
+  it("matches full resolution on null/non-null and [start, end] across all Java constructs", () => {
+    for (const c of cases) {
+      const line = javaLines[c.lineIdx];
+      const offset = line.indexOf(c.token) + 1;
+      const full = referenceAt(line, offset, javaSource, javaLines, c.lineIdx);
+      const hover = referenceAt(line, offset, javaSource, javaLines, c.lineIdx, { hoverOnly: true });
+      expect(Boolean(full), c.label).toBe(c.expectHit);
+      expect(Boolean(hover), c.label).toBe(c.expectHit);
+      if (full && hover) {
+        expect(hover.start, c.label).toBe(full.start);
+        expect(hover.end, c.label).toBe(full.end);
+      }
+    }
+  });
+
+  it("matches full resolution for TS imports and quoted file paths", () => {
+    const tsSource = "web/src/ui/View.tsx";
+    const tsLines = [
+      'import { Helper } from "../lib/Helper";',
+      'const p = "./config.json";',
+      "const x = Helper;",
+    ];
+    for (const [lineIdx, token] of [
+      [0, "../lib/Helper"],
+      [0, "Helper"],
+      [1, "./config.json"],
+      [2, "Helper"],
+    ] as const) {
+      const line = tsLines[lineIdx];
+      const offset = line.indexOf(token) + 1;
+      const full = referenceAt(line, offset, tsSource, tsLines, lineIdx);
+      const hover = referenceAt(line, offset, tsSource, tsLines, lineIdx, { hoverOnly: true });
+      expect(hover).not.toBeNull();
+      expect(hover?.start).toBe(full?.start);
+      expect(hover?.end).toBe(full?.end);
+    }
+  });
+});
+
+describe("maskJavaSource", () => {
+  function referenceMask(text: string): string {
+    const out: string[] = [];
+    const blank = (ch: string) => (ch === "\n" ? "\n" : " ");
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (ch === "/" && next === "/") {
+        while (i < text.length && text[i] !== "\n") {
+          out.push(" ");
+          i += 1;
+        }
+      } else if (ch === "/" && next === "*") {
+        out.push("  ");
+        i += 2;
+        while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+          out.push(blank(text[i]));
+          i += 1;
+        }
+        if (i < text.length) {
+          out.push("  ");
+          i += 2;
+        }
+      } else if (ch === '"' && next === '"' && text[i + 2] === '"') {
+        out.push("   ");
+        i += 3;
+        while (i < text.length && !(text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"')) {
+          if (text[i] === "\\" && i + 1 < text.length) {
+            out.push(" ", blank(text[i + 1]));
+            i += 2;
+          } else {
+            out.push(blank(text[i]));
+            i += 1;
+          }
+        }
+        if (i < text.length) {
+          out.push("   ");
+          i += 3;
+        }
+      } else if (ch === '"' || ch === "'") {
+        out.push(" ");
+        i += 1;
+        while (i < text.length && text[i] !== ch && text[i] !== "\n") {
+          if (text[i] === "\\" && i + 1 < text.length) {
+            out.push(" ", blank(text[i + 1]));
+            i += 2;
+          } else {
+            out.push(" ");
+            i += 1;
+          }
+        }
+        if (i < text.length && text[i] === ch) {
+          out.push(" ");
+          i += 1;
+        }
+      } else {
+        out.push(ch);
+        i += 1;
+      }
+    }
+    return out.join("");
+  }
+
+  it("matches the character-by-character reference across edge cases", () => {
+    const samples = [
+      "int a = 10 / 2;",
+      'String s = "nested \'single\' and \\"escaped\\" quotes"; char c = \'\\"\';',
+      'String tb = """\n  line1 \\"\\"\\"\n  class Fake {}\n""";\nint ok = 1;',
+      "/* block\r\n * comment /* nested? */\r\nint x = 2; // tail comment\r\n",
+      'String unterminated = "abc\\',
+      "/* unterminated block\nstill comment",
+      'String unterminatedBlock = """\n  no closing',
+      'String escapedNewline = "abc\\\ndef"; int after = 3;',
+      "int x = 1; // EOF comment without newline",
+    ];
+    for (const sample of samples) {
+      const actual = maskJavaSource(sample);
+      const expected = referenceMask(sample);
+      expect(actual).toBe(expected);
+      expect(actual.length).toBe(sample.length);
+    }
+  });
+});
+
+describe("plainOffsetInElement", () => {
+  interface SimpleNode {
+    nodeType: number;
+    nodeValue?: string;
+    childNodes: SimpleNode[];
+    parentNode: SimpleNode | null;
+    contains(target: SimpleNode): boolean;
+  }
+
+  function makeNode(nodeType: number, nodeValue?: string): SimpleNode {
+    const node: SimpleNode = {
+      nodeType,
+      nodeValue,
+      childNodes: [],
+      parentNode: null,
+      contains(target: SimpleNode) {
+        let cur: SimpleNode | null = target;
+        while (cur) {
+          if (cur === node) return true;
+          cur = cur.parentNode;
+        }
+        return false;
+      },
+    };
+    return node;
+  }
+
+  function append(parent: SimpleNode, child: SimpleNode): SimpleNode {
+    child.parentNode = parent;
+    parent.childNodes.push(child);
+    return child;
+  }
+
+  it("computes offsets across nested spans, element child offsets, and invalid targets", () => {
+    const root = makeNode(1);
+    const span1 = append(root, makeNode(1));
+    const t1 = append(span1, makeNode(3, "public "));
+    const span2 = append(root, makeNode(1));
+    const inner = append(span2, makeNode(1));
+    const t2 = append(inner, makeNode(3, "Foo"));
+    const t3 = append(root, makeNode(3, ".bar()"));
+
+    const outside = makeNode(3, "outside");
+
+    const asElement = (n: SimpleNode) => n as unknown as Element;
+    const asNode = (n: SimpleNode) => n as unknown as Node;
+
+    expect(plainOffsetInElement(asElement(root), asNode(t1), 0)).toBe(0);
+    expect(plainOffsetInElement(asElement(root), asNode(t1), 4)).toBe(4);
+    expect(plainOffsetInElement(asElement(root), asNode(t2), 2)).toBe(9);
+    expect(plainOffsetInElement(asElement(root), asNode(t3), 3)).toBe(13);
+
+    // Element node offsets count all text inside preceding childNodes
+    expect(plainOffsetInElement(asElement(root), asNode(root), 0)).toBe(0);
+    expect(plainOffsetInElement(asElement(root), asNode(root), 1)).toBe(7);
+    expect(plainOffsetInElement(asElement(root), asNode(root), 2)).toBe(10);
+    expect(plainOffsetInElement(asElement(root), asNode(root), 3)).toBe(16);
+    expect(plainOffsetInElement(asElement(root), asNode(span2), 0)).toBe(7);
+    expect(plainOffsetInElement(asElement(root), asNode(span2), 1)).toBe(10);
+
+    // Invalid offsets / detached nodes return null
+    expect(plainOffsetInElement(asElement(root), asNode(outside), 0)).toBeNull();
+    expect(plainOffsetInElement(asElement(root), asNode(t1), -1)).toBeNull();
+    expect(plainOffsetInElement(asElement(root), asNode(t1), 99)).toBeNull();
+    expect(plainOffsetInElement(asElement(root), asNode(root), 99)).toBeNull();
+  });
+});
+
+describe("Java external deps, wildcards, and decompiled .class files", () => {
+  const jarClassSource = "jar:/repo/example-dep-1.0.jar!com/example/dep/WidgetParam.class";
+  const lines = [
+    "package com.example.dep;",
+    "import com.example.common.*;",
+    "import com.example.options.RenderOption;",
+    "public class WidgetParam {",
+    "    private WidgetMode mode;",
+    "    private RenderOption option;",
+    "    public void check() {",
+    "        var m = WidgetMode.FAST;",
+    "        RenderOption.normalize(option);",
+    "    }",
+    "}",
+  ];
+
+  const atLine = (lineIdx: number, token: string) => {
+    const line = lines[lineIdx];
+    return referenceAt(line, line.indexOf(token) + 1, jarClassSource, lines, lineIdx);
+  };
+
+  it("attaches externalDep with explicit package or extraPackages inside .class files", () => {
+    expect(atLine(4, "WidgetMode")).toMatchObject({
+      typeName: "WidgetMode",
+      externalDep: {
+        ecosystem: "jvm",
+        specifier: "WidgetMode",
+        symbol: "WidgetMode",
+        extraPackages: ["com/example/dep", "com/example/common"],
+      },
+    });
+    expect(atLine(5, "RenderOption")).toMatchObject({
+      typeName: "RenderOption",
+      targetPath: "com/example/options/RenderOption",
+      externalDep: {
+        ecosystem: "jvm",
+        specifier: "com/example/options/RenderOption",
+        symbol: "RenderOption",
+      },
+    });
+    expect(atLine(7, "FAST")).toMatchObject({
+      typeName: "WidgetMode",
+      member: "FAST",
+      externalDep: {
+        ecosystem: "jvm",
+        specifier: "WidgetMode",
+        symbol: "FAST",
+        extraPackages: ["com/example/dep", "com/example/common"],
+      },
+    });
+    expect(atLine(8, "normalize")).toMatchObject({
+      typeName: "RenderOption",
+      member: "normalize",
+      methodKind: "call",
+      externalDep: {
+        ecosystem: "jvm",
+        specifier: "com/example/options/RenderOption",
+        symbol: "normalize",
+      },
+    });
+  });
+});
+
+describe("Rust navigation", () => {
+  const rsSource = "src-tauri/src/acp/client.rs";
+  const rsLines = [
+    "pub mod helper;",
+    "use serde::{Serialize, Deserialize as De};",
+    "use tokio::sync::{",
+    "    Mutex,",
+    "    mpsc::Sender,",
+    "};",
+    "use crate::git_ops::discover_repositories;",
+    "use super::types::SessionInfo;",
+    "fn demo<'a>(input: &'a str) -> std::collections::HashMap<String, De> {",
+    "    let _ = serde_json::from_str::<De>(input);",
+    "    let _ = tokio::time::sleep(dur);",
+    "    let _ = Mutex::new(1);",
+    "    let _ = discover_repositories(cwd);",
+    "    let _ = crate::git_ops::discover_repositories(cwd);",
+    "    let _ = LocalEnum::Variant;",
+    '    // serde_json::from_str("tokio::time::sleep")',
+    '    let s = "serde::Deserialize";',
+    "    let _ = SessionInfo::default();",
+    "}",
+  ];
+
+  const atLine = (lineIdx: number, token: string, nth = 0) => {
+    const line = rsLines[lineIdx];
+    let from = -1;
+    for (let i = 0; i <= nth; i += 1) from = line.indexOf(token, from + 1);
+    return referenceAt(line, from + 1, rsSource, rsLines, lineIdx);
+  };
+
+  it("resolves mod declarations and crate/super local paths to workspace files", () => {
+    const modRef = atLine(0, "helper")!;
+    expect(modRef.targetPath).toBe("src-tauri/src/acp/client/helper");
+    expect(modRef.externalDep).toBeUndefined();
+    expect(matchingFiles(modRef, [file("src-tauri/src/acp/client/helper.rs")]).map((e) => e.path)).toEqual([
+      "src-tauri/src/acp/client/helper.rs",
+    ]);
+
+    const useLocal = atLine(6, "discover_repositories")!;
+    expect(useLocal).toMatchObject({
+      targetPath: "src-tauri/src/git_ops/discover_repositories",
+      query: "src-tauri/src/git_ops",
+      member: "discover_repositories",
+    });
+    expect(useLocal.externalDep).toBeUndefined();
+    expect(matchingFiles(useLocal, [file("src-tauri/src/git_ops.rs")]).map((e) => e.path)).toEqual([
+      "src-tauri/src/git_ops.rs",
+    ]);
+
+    const callLocal = atLine(12, "discover_repositories")!;
+    expect(callLocal).toMatchObject({
+      targetPath: "src-tauri/src/git_ops/discover_repositories",
+      member: "discover_repositories",
+    });
+
+    const qualLocal = atLine(13, "git_ops")!;
+    expect(qualLocal.targetPath).toBe("src-tauri/src/git_ops");
+    expect(atLine(13, "crate")).toBeNull();
+
+    const superRef = atLine(7, "SessionInfo")!;
+    expect(superRef.targetPath).toBe("src-tauri/src/acp/types/SessionInfo");
+    expect(matchingFiles(superRef, [file("src-tauri/src/acp/types.rs")]).map((e) => e.path)).toEqual([
+      "src-tauri/src/acp/types.rs",
+    ]);
+  });
+
+  it("resolves single-line and multi-line use statements, aliases, and qualified external crates", () => {
+    expect(atLine(1, "serde")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde" },
+    });
+    expect(atLine(1, "Serialize")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde::Serialize", symbol: "Serialize" },
+    });
+    expect(atLine(1, "Deserialize")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde::Deserialize", symbol: "Deserialize" },
+    });
+    expect(atLine(1, "De")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde::Deserialize", symbol: "Deserialize" },
+    });
+    expect(atLine(3, "Mutex")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "tokio::sync::Mutex", symbol: "Mutex" },
+    });
+    expect(atLine(4, "Sender")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "tokio::sync::mpsc::Sender", symbol: "Sender" },
+    });
+
+    // Lifetimes on the same line do not break parsing of std::collections::HashMap or De
+    expect(atLine(8, "HashMap")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "std::collections::HashMap", symbol: "HashMap" },
+    });
+    expect(atLine(8, "De")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde::Deserialize", symbol: "Deserialize" },
+    });
+
+    expect(atLine(9, "serde_json")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde_json" },
+    });
+    expect(atLine(9, "from_str")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "serde_json::from_str", symbol: "from_str" },
+    });
+    expect(atLine(10, "sleep")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "tokio::time::sleep", symbol: "sleep" },
+    });
+    expect(atLine(11, "Mutex")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "tokio::sync::Mutex", symbol: "Mutex" },
+    });
+    expect(atLine(11, "new")).toMatchObject({
+      externalDep: { ecosystem: "rust", specifier: "tokio::sync::Mutex::new", symbol: "new" },
+    });
+  });
+
+  it("ignores unimported PascalCase paths, keywords, comments, and strings", () => {
+    expect(atLine(14, "LocalEnum")).toBeNull();
+    expect(atLine(14, "Variant")).toBeNull();
+    expect(atLine(15, "from_str")).toBeNull();
+    expect(atLine(16, "Deserialize")).toBeNull();
+    expect(atLine(8, "fn")).toBeNull();
+  });
+});
+
+describe("Python navigation", () => {
+  const pySource = "pkg/sub/service.py";
+  const pyLines = [
+    "import requests",
+    "import urllib.parse as urlparse",
+    "from fastapi import FastAPI",
+    "from .utils import helper as run_helper",
+    "from ..core.db import (",
+    "    Session,",
+    ")",
+    "app = FastAPI()",
+    "resp = requests.get(url)",
+    "joined = urlparse.urljoin(base, path)",
+    "out = run_helper(Session)",
+    '# requests.get("ignored")',
+    'text = "requests.get"',
+  ];
+
+  const atLine = (lineIdx: number, token: string) => {
+    const line = pyLines[lineIdx];
+    return referenceAt(line, line.indexOf(token) + 1, pySource, pyLines, lineIdx);
+  };
+
+  it("resolves imports, aliases, module.attr, and relative workspace modules", () => {
+    expect(atLine(0, "requests")).toMatchObject({
+      targetPath: "requests",
+      externalDep: { ecosystem: "python", specifier: "requests" },
+    });
+    expect(atLine(1, "parse")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "urllib.parse" },
+    });
+    expect(atLine(1, "urlparse")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "urllib.parse" },
+    });
+    expect(atLine(2, "FastAPI")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "fastapi", symbol: "FastAPI" },
+    });
+    expect(atLine(7, "FastAPI")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "fastapi", symbol: "FastAPI" },
+    });
+    expect(atLine(8, "requests")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "requests" },
+    });
+    expect(atLine(8, "get")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "requests", symbol: "get" },
+    });
+    expect(atLine(9, "urljoin")).toMatchObject({
+      externalDep: { ecosystem: "python", specifier: "urllib.parse", symbol: "urljoin" },
+    });
+
+    // Relative imports resolve locally without externalDep
+    const relMod = atLine(3, "utils")!;
+    expect(relMod.targetPath).toBe("pkg/sub/utils");
+    expect(relMod.externalDep).toBeUndefined();
+    expect(matchingFiles(relMod, [file("pkg/sub/utils.py")]).map((e) => e.path)).toEqual(["pkg/sub/utils.py"]);
+
+    const relSym = atLine(10, "run_helper")!;
+    expect(relSym).toMatchObject({ targetPath: "pkg/sub/utils", member: "helper" });
+    expect(relSym.externalDep).toBeUndefined();
+
+    const parentSym = atLine(10, "Session")!;
+    expect(parentSym).toMatchObject({ targetPath: "pkg/core/db", member: "Session" });
+    expect(parentSym.externalDep).toBeUndefined();
+    expect(matchingFiles(parentSym, [file("pkg/core/db/__init__.py")]).map((e) => e.path)).toEqual([
+      "pkg/core/db/__init__.py",
+    ]);
+
+    // Comments and strings are ignored
+    expect(atLine(11, "get")).toBeNull();
+    expect(atLine(12, "get")).toBeNull();
+  });
+});
+
+describe("TypeScript/JS bare npm package navigation", () => {
+  const tsSource = "src/ui/App.tsx";
+  const tsLines = [
+    'import { create as createStore } from "zustand";',
+    'import { invoke } from "@tauri-apps/api/core";',
+    'import hljs from "highlight.js/lib/common";',
+    'const lodash = require("lodash/merge");',
+    'const mime = "application/json";',
+    'const url = "https://example.com/lib.js";',
+    "const useStore = createStore(() => ({}));",
+    "invoke('ping');",
+    "hljs.highlightAuto(code);",
+    "lodash({}, {});",
+    "// createStore() in comment",
+  ];
+
+  const atLine = (lineIdx: number, token: string) => {
+    const line = tsLines[lineIdx];
+    return referenceAt(line, line.indexOf(token) + 1, tsSource, tsLines, lineIdx);
+  };
+
+  it("resolves bare package strings, imported identifiers, aliases, and require()", () => {
+    expect(atLine(0, "zustand")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "zustand" },
+    });
+    expect(atLine(0, "create")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "zustand", symbol: "create" },
+    });
+    expect(atLine(0, "createStore")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "zustand", symbol: "create" },
+    });
+    expect(atLine(6, "createStore")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "zustand", symbol: "create" },
+    });
+    expect(atLine(1, "@tauri-apps/api/core")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "@tauri-apps/api/core" },
+    });
+    expect(atLine(7, "invoke")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "@tauri-apps/api/core", symbol: "invoke" },
+    });
+    expect(atLine(2, "highlight.js/lib/common")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "highlight.js/lib/common" },
+    });
+    expect(atLine(8, "hljs")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "highlight.js/lib/common", symbol: "hljs" },
+    });
+    expect(atLine(3, "lodash/merge")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "lodash/merge" },
+    });
+    expect(atLine(9, "lodash")).toMatchObject({
+      externalDep: { ecosystem: "node", specifier: "lodash/merge" },
+    });
+    expect(atLine(4, "application/json")).toBeNull();
+    expect(atLine(5, "https://example.com/lib.js")).toBeNull();
+    expect(atLine(10, "createStore")).toBeNull();
+  });
+});
+
+describe("Go navigation", () => {
+  const goSource = "cmd/server/main.go";
+  const goLines = [
+    "package main",
+    'import "net/http"',
+    "import (",
+    '    "context"',
+    '    gin "github.com/example/gin/v2"',
+    ")",
+    "func main() {",
+    '    msg := "net/http"',
+    "    ctx := context.Background()",
+    "    r := gin.Default()",
+    "    _ = http.ListenAndServe(addr, r)",
+    "    // http.ListenAndServe(addr, nil)",
+    "}",
+  ];
+
+  const atLine = (lineIdx: number, token: string) => {
+    const line = goLines[lineIdx];
+    return referenceAt(line, line.indexOf(token) + 1, goSource, goLines, lineIdx);
+  };
+
+  it("resolves single and grouped imports as well as pkg.Symbol references", () => {
+    expect(atLine(1, "net/http")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "net/http" },
+    });
+    expect(atLine(3, "context")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "context" },
+    });
+    expect(atLine(4, "github.com/example/gin/v2")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "github.com/example/gin/v2" },
+    });
+    expect(atLine(4, "gin")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "github.com/example/gin/v2" },
+    });
+    expect(atLine(8, "Background")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "context", symbol: "Background" },
+    });
+    expect(atLine(9, "gin")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "github.com/example/gin/v2" },
+    });
+    expect(atLine(9, "Default")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "github.com/example/gin/v2", symbol: "Default" },
+    });
+    expect(atLine(10, "http")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "net/http" },
+    });
+    expect(atLine(10, "ListenAndServe")).toMatchObject({
+      externalDep: { ecosystem: "go", specifier: "net/http", symbol: "ListenAndServe" },
+    });
+    // Non-import strings and comments ignored
+    expect(atLine(7, "net/http")).toBeNull();
+    expect(atLine(11, "ListenAndServe")).toBeNull();
+  });
+});
+
+describe("declarationLineForLanguage", () => {
+  it("locates Rust, Python, TypeScript, Go, and Java declarations", () => {
+    const rustSrc = [
+      "fn private_helper() {}",
+      "pub async fn sleep(dur: Duration) {}",
+      "pub(crate) struct Mutex<T>(T);",
+      "macro_rules! json {",
+      "    () => {};",
+      "}",
+    ].join("\n");
+    expect(declarationLineForLanguage(rustSrc, "rust", "sleep")).toBe(2);
+    expect(declarationLineForLanguage(rustSrc, "rust", "Mutex")).toBe(3);
+    expect(declarationLineForLanguage(rustSrc, "rust", "json")).toBe(4);
+    expect(declarationLineForLanguage(rustSrc, "rust", "private_helper")).toBe(1);
+
+    const pySrc = [
+      "DEFAULT_TIMEOUT = 30",
+      "class FastAPI:",
+      "    async def get(self, path):",
+      "        pass",
+      "def urljoin(base, url):",
+      "    return base",
+    ].join("\n");
+    expect(declarationLineForLanguage(pySrc, "python", "DEFAULT_TIMEOUT")).toBe(1);
+    expect(declarationLineForLanguage(pySrc, "python", "FastAPI")).toBe(2);
+    expect(declarationLineForLanguage(pySrc, "python", "get")).toBe(3);
+    expect(declarationLineForLanguage(pySrc, "python", "urljoin")).toBe(5);
+
+    const tsSrc = [
+      "const internal = 1;",
+      "export interface StoreApi<T> {}",
+      "export const create = () => {};",
+      "export default function Widget() {}",
+    ].join("\n");
+    expect(declarationLineForLanguage(tsSrc, "typescript", "StoreApi")).toBe(2);
+    expect(declarationLineForLanguage(tsSrc, "typescript", "create")).toBe(3);
+    expect(declarationLineForLanguage(tsSrc, "tsx", "Widget")).toBe(4);
+    expect(declarationLineForLanguage(tsSrc, "typescript", "internal")).toBe(1);
+
+    const goSrc = [
+      "package http",
+      "const (",
+      "    StatusOK = 200",
+      ")",
+      "type Server struct {}",
+      "func (s *Server) ListenAndServe() error { return nil }",
+      "func HandleFunc(pattern string) {}",
+    ].join("\n");
+    expect(declarationLineForLanguage(goSrc, "go", "StatusOK")).toBe(3);
+    expect(declarationLineForLanguage(goSrc, "go", "Server")).toBe(5);
+    expect(declarationLineForLanguage(goSrc, "go", "ListenAndServe")).toBe(6);
+    expect(declarationLineForLanguage(goSrc, "go", "HandleFunc")).toBe(7);
+
+    const javaSrc = [
+      "public class WidgetParam {",
+      "    public void apply() {}",
+      "}",
+    ].join("\n");
+    expect(declarationLineForLanguage(javaSrc, "java", "WidgetParam")).toBe(1);
+    expect(declarationLineForLanguage(javaSrc, "java", "apply", "WidgetParam")).toBe(2);
+  });
+});
+
+describe("lookupExternalDependency", () => {
+  it("shares in-flight requests, releases settled source content, and retries null/error results", async () => {
+    clearJavaLookups();
+    let calls = 0;
+    const hit = {
+      path: "external:/cache/serde/src/lib.rs",
+      content: {
+        path: "external:/cache/serde/src/lib.rs",
+        name: "lib.rs",
+        size: 10,
+        isBinary: false,
+        isImage: false,
+        truncated: false,
+        content: "pub trait Deserialize {}",
+        mediaType: null,
+        imageData: null,
+        language: "rust",
+      },
+      line: 1,
+    };
+    const query = { ecosystem: "rust" as const, specifier: "serde::Deserialize", symbol: "Deserialize" };
+    await expect(
+      lookupExternalDependency("/w", query, "src", async () => {
+        calls += 1;
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow();
+    await Promise.resolve();
+    expect(
+      await lookupExternalDependency("/w", query, "src", async () => {
+        calls += 1;
+        return null;
+      }),
+    ).toBeNull();
+    await Promise.resolve();
+    const [a, b] = await Promise.all([
+      lookupExternalDependency("/w", query, "src", async () => {
+        calls += 1;
+        return hit;
+      }),
+      lookupExternalDependency("/w", query, "src", async () => {
+        calls += 1;
+        return hit;
+      }),
+    ]);
+    expect(a).toBe(hit);
+    expect(b).toBe(hit);
+    expect(calls).toBe(3);
+    const updated = { ...hit, line: 3, content: { ...hit.content, content: "\n\npub trait Deserialize {}" } };
+    const next = await lookupExternalDependency("/w", query, "src", async () => {
+      calls += 1;
+      return updated;
+    });
+    expect(next).toBe(updated);
+    expect(calls).toBe(4);
+    clearJavaLookups();
+    await lookupExternalDependency("/w", query, "src", async () => {
+      calls += 1;
+      return hit;
+    });
+    expect(calls).toBe(5);
+  });
+});
+
+describe("relative navigation within dependency sources", () => {
+  it.each([
+    ['import { run } from "./helpers.js";', "./helpers.js", "external:/cache/demo/index.d.ts", "external:/cache/demo/helpers.d.ts"],
+    ["from .helpers import run", "run", "external:/cache/demo/__init__.py", "external:/cache/demo/helpers.py"],
+    ["use crate::helpers::Run;", "Run", "external:/cache/demo/src/lib.rs", "external:/cache/demo/src/helpers.rs"],
+    ['import { run } from "./helpers.js";', "./helpers.js", "node_modules/demo/index.d.ts", "node_modules/demo/helpers.d.ts"],
+    ["from .helpers import run", "run", ".venv/lib/site-packages/demo/__init__.py", ".venv/lib/site-packages/demo/helpers.py"],
+  ])("opens a dependency's relative module: %s", async (line, token, source, target) => {
+    const ref = at(line, token, source)!;
+    expect(ref).not.toBeNull();
+    const data = { path: target, name: target.split("/").pop()!, size: 1, content: "source", isBinary: false, isImage: false, truncated: false, mediaType: null, imageData: null, language: null };
+    const attempted: string[] = [];
+    const resolved = await readRelativeFileReference("/workspace", ref, async (_, path) => {
+      attempted.push(path);
+      if (path !== target) throw new Error("not found");
+      return data;
+    });
+    expect(resolved?.content).toBe(data);
+    expect(resolved?.path).toBe(target);
+    expect(attempted.every(path => path.startsWith(target.slice(0, target.lastIndexOf("/") + 1)))).toBe(true);
+  });
+
+  it("keeps the external root boundary when normalizing parent imports", () => {
+    expect(normalizeRelativePath("external:/cache/demo", "../shared")).toBe("external:/cache/shared");
+    expect(normalizeRelativePath("external:/cache", "../../escape")).toBeNull();
+  });
+
+  it("stops probing dependency candidates when the user leaves the source file", async () => {
+    const ref = at('import { run } from "./helpers";', "./helpers", "external:/cache/demo/index.d.ts")!;
+    let current = true;
+    let calls = 0;
+    const result = await readRelativeFileReference("/workspace", ref, async () => {
+      calls++;
+      current = false;
+      throw new Error("not found");
+    }, () => current);
+    expect(result).toBeNull();
+    expect(calls).toBe(1);
+  });
+});
+
+describe("hoverOnly parity across all 5 languages", () => {
+  it("matches full resolution on null/non-null and [start, end] for Rust, Python, TS, and Go", () => {
+    const samples: Array<{
+      source: string;
+      lines: string[];
+      checks: Array<{ lineIdx: number; token: string; expectHit: boolean }>;
+    }> = [
+      {
+        source: "src/lib.rs",
+        lines: [
+          "use serde::Deserialize;",
+          "fn run() { let _ = serde_json::from_str::<Deserialize>(s); }",
+        ],
+        checks: [
+          { lineIdx: 0, token: "Deserialize", expectHit: true },
+          { lineIdx: 1, token: "from_str", expectHit: true },
+          { lineIdx: 1, token: "Deserialize", expectHit: true },
+          { lineIdx: 1, token: "let", expectHit: false },
+        ],
+      },
+      {
+        source: "app/main.py",
+        lines: ["import requests", "r = requests.get(u)"],
+        checks: [
+          { lineIdx: 0, token: "requests", expectHit: true },
+          { lineIdx: 1, token: "get", expectHit: true },
+          { lineIdx: 0, token: "import", expectHit: false },
+        ],
+      },
+      {
+        source: "src/App.tsx",
+        lines: ['import { create } from "zustand";', "const s = create();"],
+        checks: [
+          { lineIdx: 0, token: "zustand", expectHit: true },
+          { lineIdx: 0, token: "create", expectHit: true },
+          { lineIdx: 1, token: "create", expectHit: true },
+          { lineIdx: 1, token: "const", expectHit: false },
+        ],
+      },
+      {
+        source: "main.go",
+        lines: ['import "net/http"', "func f() { http.Get(u) }"],
+        checks: [
+          { lineIdx: 0, token: "net/http", expectHit: true },
+          { lineIdx: 1, token: "http", expectHit: true },
+          { lineIdx: 1, token: "Get", expectHit: true },
+          { lineIdx: 1, token: "func", expectHit: false },
+        ],
+      },
+    ];
+
+    for (const s of samples) {
+      for (const c of s.checks) {
+        const line = s.lines[c.lineIdx];
+        const offset = line.indexOf(c.token) + 1;
+        const full = referenceAt(line, offset, s.source, s.lines, c.lineIdx);
+        const hover = referenceAt(line, offset, s.source, s.lines, c.lineIdx, { hoverOnly: true });
+        expect(Boolean(full), `${s.source}:${c.token}`).toBe(c.expectHit);
+        expect(Boolean(hover), `${s.source}:${c.token}`).toBe(c.expectHit);
+        if (full && hover) {
+          expect(hover.start).toBe(full.start);
+          expect(hover.end).toBe(full.end);
+        }
+      }
+    }
   });
 });

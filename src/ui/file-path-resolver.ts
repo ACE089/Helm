@@ -2,6 +2,8 @@ import type { Bridge, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge
 import type { Item } from "../chat/types";
 
 export const EXTERNAL_FILE_PREFIX = "external:";
+export const JAR_FILE_PREFIX = "jar:";
+export const JDK_FILE_PREFIX = "jdk:/";
 
 export function isExternalFilePath(path: string): boolean {
   return path.startsWith("external:/") || path.startsWith("external:~/");
@@ -14,6 +16,56 @@ export function stripExternalFilePrefix(path: string): string {
 export function toExternalFilePath(absPath: string): string {
   const normalized = absPath.replaceAll("\\", "/").trim();
   return isExternalFilePath(normalized) ? normalized : `${EXTERNAL_FILE_PREFIX}${normalized}`;
+}
+
+export function isJarFilePath(path: string): boolean {
+  return path.startsWith(JAR_FILE_PREFIX) && path.includes("!");
+}
+
+export function isJdkFilePath(path: string): boolean {
+  return path.startsWith(JDK_FILE_PREFIX);
+}
+
+export function isVirtualDependencyPath(path: string): boolean {
+  return isJarFilePath(path) || isJdkFilePath(path);
+}
+
+export function parseJarFilePath(
+  path: string,
+): { jarPath: string; jarName: string; entryPath: string } | null {
+  if (!path.startsWith(JAR_FILE_PREFIX)) return null;
+  const body = path.slice(JAR_FILE_PREFIX.length);
+  const bangIdx = body.lastIndexOf("!");
+  if (bangIdx <= 0) return null;
+
+  const jarPath = body.slice(0, bangIdx).replaceAll("\\", "/").trim();
+  const rawEntry = body.slice(bangIdx + 1).replaceAll("\\", "/").trim();
+  let start = 0;
+  while (start < rawEntry.length && rawEntry.charCodeAt(start) === 47) {
+    start += 1;
+  }
+  const entryPath = start > 0 ? rawEntry.slice(start) : rawEntry;
+  if (!jarPath || !entryPath) return null;
+
+  const lastSlash = jarPath.lastIndexOf("/");
+  const jarName = lastSlash >= 0 ? jarPath.slice(lastSlash + 1) : jarPath;
+  if (!jarName) return null;
+
+  return { jarPath, jarName, entryPath };
+}
+
+export function displayVirtualFilePath(path: string): string {
+  if (isJarFilePath(path)) {
+    const parsed = parseJarFilePath(path);
+    if (parsed) return parsed.entryPath;
+  }
+  if (isJdkFilePath(path)) {
+    return path.slice(JDK_FILE_PREFIX.length);
+  }
+  if (isExternalFilePath(path)) {
+    return stripExternalFilePrefix(path);
+  }
+  return path;
 }
 
 export interface ParsedFileRef {

@@ -1,10 +1,11 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../bridge/mock";
-import type { Bridge, SessionEventPayload, SessionSummary } from "../bridge/types";
-import { loadAcpDefaults, saveAcpDefaults } from "../settings";
+import type { Bridge, HarnessCatalogChangedPayload, HarnessCatalogResponse, SessionEventPayload, SessionSummary } from "../bridge/types";
+import { getHarnessCatalogEntry, loadAcpDefaults, loadHarnessCatalog, saveAcpDefaults, withHarnessCatalogEntry } from "../settings";
 
 const mockBridge = createMockBridge("guard-down");
 let dispatchSessionEvent: ((payload: SessionEventPayload) => void) | null = null;
+let dispatchCatalogChanged: ((payload: HarnessCatalogChangedPayload) => void) | null = null;
 
 vi.mock("../bridge", () => ({
   bridge: new Proxy({} as Bridge, {
@@ -13,6 +14,12 @@ vi.mock("../bridge", () => ({
         return async (cb: (payload: SessionEventPayload) => void) => {
           dispatchSessionEvent = cb;
           return mockBridge.onSessionEvent(cb);
+        };
+      }
+      if (property === "onHarnessCatalogChanged") {
+        return async (callback: (payload: HarnessCatalogChangedPayload) => void) => {
+          dispatchCatalogChanged = callback;
+          return () => { dispatchCatalogChanged = null; };
         };
       }
       return mockBridge[property as keyof Bridge];
@@ -623,7 +630,7 @@ describe("ACP model catalog resilience", () => {
       "claude-sonnet",
     ]);
 
-    // Corrupted recent catalog (has mode only + cached modelCapabilities, within 5-minute TTL)
+    // An arbitrarily old cache is still usable, including mode-only entries from earlier versions.
     const modelsSpy = vi.spyOn(mockBridge, "harnessModels");
     modelsSpy.mockClear();
     useApp.setState({
@@ -631,7 +638,7 @@ describe("ACP model catalog resilience", () => {
         antigravity: {
           configOptions: [modeOnly],
           modelCapabilities: fresh.modelCapabilities,
-          updatedAtMs: Date.now(),
+          updatedAtMs: 1,
         },
       },
     });
@@ -674,7 +681,8 @@ describe("ACP model catalog resilience", () => {
     await vi.waitFor(() => {
       const catalog = useApp.getState().harnessCatalog.antigravity!;
       expect(catalog.configOptions.map((o) => o.id)).toEqual(["model", "thought_level", "mode"]);
-      expect(catalog.configOptions[2].currentValue).toBe("auto");
+      expect(catalog.configOptions[2].currentValue).toBe("");
+      expect(useApp.getState().tabs[tabId].chat.acp?.configOptions[0].currentValue).toBe("auto");
     });
   });
 
@@ -762,7 +770,7 @@ describe("ACP model catalog resilience", () => {
     await useApp.getState().stopProcess(tabId);
   });
 
-  it("bypasses the 5-minute catalog cache when CLI version changes", async () => {
+  it("refreshes a cached catalog when the CLI version changes", async () => {
     const modelsSpy = vi.spyOn(mockBridge, "harnessModels");
     useApp.setState((s) => ({
       harnessStatuses: {
@@ -775,7 +783,7 @@ describe("ACP model catalog resilience", () => {
     expect(modelsSpy).toHaveBeenCalledTimes(1);
     expect(useApp.getState().harnessCatalog.codex?.agentVersion).toBe("codex-cli 0.177.4");
 
-    // Same version within TTL -> cache hit.
+    // Reusing a known directory hits the cache.
     await useApp.getState().refreshHarnessModels("codex");
     expect(modelsSpy).toHaveBeenCalledTimes(1);
 
@@ -789,7 +797,7 @@ describe("ACP model catalog resilience", () => {
     await useApp.getState().refreshHarnessModels("codex");
     expect(modelsSpy).toHaveBeenCalledTimes(1);
 
-    // Upgraded CLI version -> immediately bypasses TTL cache.
+    // The upgraded CLI invalidates the previous version's catalog.
     useApp.setState((s) => ({
       harnessStatuses: {
         ...s.harnessStatuses,
@@ -1075,5 +1083,90 @@ describe("seamless terminal account switching", () => {
       startSpy.mockRestore();
       await useApp.getState().stopProcess(tabId);
     }
+  });
+});
+
+
+describe("discovered harness catalogs", () => {
+  it("loads the local Kimi, Pi, and OpenCode choices before any chat starts", async () => {
+    const models = vi.spyOn(mockBridge, "harnessCatalog");
+    const start = vi.spyOn(mockBridge, "acpStart");
+    const state = useApp.getState();
+    useApp.setState({ harnessCatalog: {} });
+    const cwd = "/path/to/workspace";
+    await Promise.all((["kimi", "pi", "opencode"] as const).map((harness) => state.refreshHarnessModels(harness, true, cwd)));
+    expect(models.mock.calls).toEqual([["kimi", undefined], ["pi", cwd], ["opencode", cwd]]);
+    expect(start).not.toHaveBeenCalled();
+    const persisted = loadHarnessCatalog();
+    expect(getHarnessCatalogEntry(persisted, "kimi", cwd)).toMatchObject({ defaultMode: "default", defaultModel: "flash" });
+    expect(getHarnessCatalogEntry(persisted, "pi", cwd)?.configOptions[0].options[0].value).toBe("demo:fast");
+    expect(getHarnessCatalogEntry(persisted, "opencode", cwd)?.configOptions[0].options[0].value).toBe("demo/fast");
+    expect(getHarnessCatalogEntry(persisted, "pi", "/path/to/other")).toBeUndefined();
+    start.mockRestore();
+    models.mockRestore();
+  });
+
+  it("coalesces requests within one directory and keeps late results scoped", async () => {
+    const left = "/path/to/left";
+    const right = "/path/to/right";
+    const app = useApp.getState;
+    let releaseLeft!: (response: HarnessCatalogResponse) => void;
+    const leftResponse = new Promise<HarnessCatalogResponse>((resolve) => { releaseLeft = resolve; });
+    const models = vi.spyOn(mockBridge, "harnessCatalog").mockImplementation(async (_harness, cwd) =>
+      cwd === left ? leftResponse : { models: [{ id: "demo:right", name: "Right", thoughtLevels: [] }] },
+    );
+    const first = app().refreshHarnessModels("pi", true, left);
+    const duplicate = app().refreshHarnessModels("pi", true, `${left}/`);
+    await app().refreshHarnessModels("pi", true, right);
+    expect(getHarnessCatalogEntry(app().harnessCatalog, "pi", right)?.modelCapabilities?.[0].id).toBe("demo:right");
+    releaseLeft({ models: [{ id: "demo:left", name: "Left", thoughtLevels: [] }] });
+    await Promise.all([first, duplicate]);
+    expect(getHarnessCatalogEntry(app().harnessCatalog, "pi", left)?.modelCapabilities?.[0].id).toBe("demo:left");
+    expect(getHarnessCatalogEntry(app().harnessCatalog, "pi", right)?.modelCapabilities?.[0].id).toBe("demo:right");
+    for (const cwd of [right, left, right]) await app().refreshHarnessModels("pi", false, cwd);
+    expect(models.mock.calls).toEqual([["pi", left], ["pi", right]]);
+    models.mockRestore();
+  });
+
+  it("watches restored project caches and leaves closed projects for on-demand refresh", async () => {
+    const app = useApp.getState;
+    const cwd = "/path/to/closed-project";
+    const cached = { configOptions: [], modelCapabilities: [], updatedAtMs: 1 };
+    useApp.setState((state) => ({ harnessCatalog: withHarnessCatalogEntry(state.harnessCatalog, "opencode", cwd, cached) }));
+    const watch = vi.spyOn(mockBridge, "watchHarnessCatalog");
+    const models = vi.spyOn(mockBridge, "harnessCatalog");
+    await app().refreshHarnessModels("opencode", false, cwd);
+    await app().refreshHarnessModels("opencode", false, cwd);
+    expect(watch.mock.calls).toEqual([["opencode", cwd]]);
+    expect(models).not.toHaveBeenCalled();
+    dispatchCatalogChanged?.({ harness: "opencode" });
+    await vi.waitFor(() => expect(models).toHaveBeenCalled());
+    expect(models).not.toHaveBeenCalledWith("opencode", cwd);
+    await app().refreshHarnessModels("opencode", false, cwd);
+    expect(models).toHaveBeenCalledWith("opencode", cwd);
+    watch.mockRestore();
+    models.mockRestore();
+  });
+
+  it("drops an obsolete reply after a configuration change and preserves cache on a later failure", async () => {
+    const app = useApp.getState;
+    let release!: (response: HarnessCatalogResponse) => void;
+    const stale = new Promise<HarnessCatalogResponse>((resolve) => { release = resolve; });
+    const models = vi.spyOn(mockBridge, "harnessCatalog")
+      .mockImplementationOnce(() => stale)
+      .mockResolvedValueOnce({ models: [{ id: "new", name: "New", thoughtLevels: [] }], defaultMode: "auto" })
+      .mockRejectedValueOnce(new Error("CLI unavailable"));
+    const probe = app().refreshHarnessModels("kimi", true);
+    await vi.waitFor(() => expect(models).toHaveBeenCalledTimes(1));
+    dispatchCatalogChanged?.({ harness: "kimi" });
+    release({ models: [{ id: "old", name: "Old", thoughtLevels: [] }], defaultMode: "yolo" });
+    await probe;
+    await vi.waitFor(() => expect(app().harnessCatalog.kimi?.defaultMode).toBe("auto"));
+    const current = app().harnessCatalog.kimi;
+    expect(current?.modelCapabilities?.map((model) => model.id)).toEqual(["new"]);
+    await app().refreshHarnessModels("kimi", true);
+    expect(app().harnessCatalog.kimi).toBe(current);
+    expect(models).toHaveBeenCalledTimes(3);
+    models.mockRestore();
   });
 });

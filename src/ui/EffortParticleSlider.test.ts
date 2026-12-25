@@ -42,7 +42,8 @@ describe("EffortParticleSlider stop mapping and clamping", () => {
     expect(resolveEffortIndex(CLAUDE_OPTIONS, "")).toBe(0);
     expect(resolveEffortIndex(CLAUDE_OPTIONS, "medium")).toBe(2);
     expect(resolveEffortIndex(CLAUDE_OPTIONS, "max")).toBe(4);
-    expect(resolveEffortIndex(CLAUDE_OPTIONS, "unknown-tier")).toBe(0);
+    expect(resolveEffortIndex(CLAUDE_OPTIONS, "unknown-tier")).toBe(-1);
+    expect(resolveEffortIndex(CLAUDE_OPTIONS, undefined)).toBe(-1);
     expect(resolveEffortIndex([], "high")).toBe(-1);
   });
 });
@@ -237,6 +238,17 @@ describe("EffortParticleSlider SSR & reduced-motion rendering", () => {
     expect(acpHtml).not.toContain('aria-label="重置为默认"');
     expect(acpHtml).not.toContain('aria-label="开启快速模式"');
     expect(acpHtml).not.toContain("M13 2 4.5 13.5");
+  });
+
+  it("shows effort choices without selecting an unreported current level", () => {
+    const html = renderToStaticMarkup(createElement(EffortParticleSlider, {
+      options: ACP_OPTIONS,
+      onChange: () => undefined,
+    }));
+    expect(html).toContain(">未知<");
+    expect(html).toContain('role="listbox"');
+    expect(html).not.toContain('aria-selected="true"');
+    expect(html).not.toContain('role="slider"');
   });
 
   it.each([

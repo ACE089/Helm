@@ -2,7 +2,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "../bridge/mock";
-import type { Bridge, GitBlameRange, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import type { Bridge, GitBlameRange, GitFileStatus, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import { computeDirGitStatuses } from "../git/file-statuses";
 
 const mockBridge = createMockBridge("default");
 
@@ -40,6 +41,7 @@ import {
   hasHiddenSegment,
   isMarkdownFile,
   isSameFileContent,
+  isTestEntryPath,
   joinAbsoluteWorkspacePath,
   resetDirLoadingTracker,
   sortSearchEntries,
@@ -48,6 +50,7 @@ import {
   splitCodeLines,
 } from "./FilesPane";
 import { MAIN_CHAT_TAB, registerFileViewerSnapshot, useApp } from "../app-store";
+import { filterRestorableFileTabs } from "../persistence";
 import { RightWorkbenchPane } from "./RightWorkbenchPane";
 import {
   blameCellBackground,
@@ -214,6 +217,17 @@ describe("FilesPane pure helpers", () => {
     expect(isSameFileContent(sampleFile, { ...sampleFile })).toBe(true);
     expect(isSameFileContent(sampleFile, { ...sampleFile, stamp: "f:2.0:10:1" })).toBe(false);
     expect(isSameFileContent(sampleFile, { ...sampleFile, content: "select 2;" })).toBe(false);
+
+    expect(isTestEntryPath("src/test", true)).toBe(true);
+    expect(isTestEntryPath("src/test/java", true)).toBe(true);
+    expect(isTestEntryPath("repo-a/src/test/", true)).toBe(true);
+    expect(isTestEntryPath("__tests__", true)).toBe(true);
+    expect(isTestEntryPath("src/test/SampleTest.java", false)).toBe(true);
+    expect(isTestEntryPath("src/foo.test.ts", false)).toBe(true);
+    expect(isTestEntryPath("services/repo-b/FooTest.java", false)).toBe(true);
+    expect(isTestEntryPath("src/main", true)).toBe(false);
+    expect(isTestEntryPath("src/main/App.tsx", false)).toBe(false);
+    expect(isTestEntryPath("", true)).toBe(false);
   });
 });
 
@@ -308,6 +322,141 @@ describe("FileTreePanel rendering", () => {
       }),
     );
     expect(emptyResults).toContain("未找到匹配的文件");
+  });
+
+  it("renders IDEA-style Git status colors, directory dots, and test-scope tint for single-repo and multi-repo trees", () => {
+    const dirEntries: Record<string, WorkspaceFileEntry[]> = {
+      "": [
+        makeEntry("repo-a", "repo-a", { isDir: true }),
+        makeEntry("services", "services", { isDir: true }),
+        makeEntry("src", "src", { isDir: true }),
+      ],
+      src: [
+        makeEntry("main", "src/main", { isDir: true }),
+        makeEntry("test", "src/test", { isDir: true }),
+        makeEntry("added.ts", "src/added.ts"),
+        makeEntry("modified.ts", "src/modified.ts"),
+        makeEntry("untracked.ts", "src/untracked.ts"),
+        makeEntry("renamed.ts", "src/renamed.ts"),
+        makeEntry("conflicted.ts", "src/conflicted.ts"),
+        makeEntry("foo.test.ts", "src/foo.test.ts"),
+      ],
+      "src/main": [makeEntry("App.tsx", "src/main/App.tsx")],
+      "src/test": [makeEntry("SampleTest.java", "src/test/SampleTest.java")],
+      "repo-a": [makeEntry("src", "repo-a/src", { isDir: true })],
+      "repo-a/src": [makeEntry("App.tsx", "repo-a/src/App.tsx")],
+      services: [makeEntry("repo-b", "services/repo-b", { isDir: true })],
+      "services/repo-b": [makeEntry("Foo.java", "services/repo-b/Foo.java")],
+    };
+
+    const expanded = {
+      src: true,
+      "src/main": true,
+      "src/test": true,
+      "repo-a": true,
+      "repo-a/src": true,
+      services: true,
+      "services/repo-b": true,
+    };
+
+    const gitFileStatuses: Record<string, GitFileStatus> = {
+      "src/added.ts": "added",
+      "src/modified.ts": "modified",
+      "src/untracked.ts": "untracked",
+      "src/renamed.ts": "renamed",
+      "src/conflicted.ts": "conflicted",
+      "src/main/App.tsx": "modified",
+      "src/test/SampleTest.java": "untracked",
+      "repo-a/src/App.tsx": "added",
+      "services/repo-b/Foo.java": "modified",
+    };
+    const gitDirStatuses = computeDirGitStatuses(gitFileStatuses);
+
+    const html = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        ...baseProps,
+        nodes: buildVisibleTreeNodes(dirEntries, expanded, {}, "asc"),
+        selectedPath: "src/modified.ts",
+        gitFileStatuses,
+        gitDirStatuses,
+      }),
+    );
+
+    // File Git status classes on filename spans (single-repo & multi-repo)
+    expect(html).toMatch(/data-tree-path="src\/added\.ts"[\s\S]*?git-file-added[^>]*>added\.ts<\/span>/);
+    expect(html).toMatch(/data-tree-path="src\/modified\.ts"[\s\S]*?git-file-modified[^>]*>modified\.ts<\/span>/);
+    expect(html).toMatch(/data-tree-path="src\/untracked\.ts"[\s\S]*?git-file-untracked[^>]*>untracked\.ts<\/span>/);
+    expect(html).toMatch(/data-tree-path="src\/renamed\.ts"[\s\S]*?git-file-renamed[^>]*>renamed\.ts<\/span>/);
+    expect(html).toMatch(/data-tree-path="src\/conflicted\.ts"[\s\S]*?git-file-conflicted[^>]*>conflicted\.ts<\/span>/);
+    expect(html).toMatch(/data-tree-path="repo-a\/src\/App\.tsx"[\s\S]*?git-file-added[^>]*>App\.tsx<\/span>/);
+    expect(html).toMatch(/data-tree-path="services\/repo-b\/Foo\.java"[\s\S]*?git-file-modified[^>]*>Foo\.java<\/span>/);
+
+    // Directory status dots with neutral folder names
+    expect(html).toMatch(/data-tree-path="src\/main"[\s\S]*?git-dir-dot-modified/);
+    expect(html).toMatch(/data-tree-path="repo-a\/src"[\s\S]*?git-dir-dot-added/);
+    expect(html).toMatch(/data-tree-path="src\/test"[\s\S]*?git-dir-dot-untracked/);
+    expect(html).toMatch(/data-tree-path="services\/repo-b"[\s\S]*?git-dir-dot-modified/);
+    expect(html).not.toMatch(/git-file-[a-z]+[^>]*>main<\/span>/);
+    expect(html).not.toMatch(/git-file-[a-z]+[^>]*>repo-a<\/span>/);
+
+    // Test-scope tint on test folders and test files, but not on normal source rows
+    const testDirRow = html.match(/<button[^>]*data-tree-path="src\/test"[^>]*>/)?.[0] ?? "";
+    const testFileRow = html.match(/<button[^>]*data-tree-path="src\/test\/SampleTest\.java"[^>]*>/)?.[0] ?? "";
+    const unitTestRow = html.match(/<button[^>]*data-tree-path="src\/foo\.test\.ts"[^>]*>/)?.[0] ?? "";
+    const mainDirRow = html.match(/<button[^>]*data-tree-path="src\/main"[^>]*>/)?.[0] ?? "";
+    expect(testDirRow).toContain("file-tree-row-test");
+    expect(testFileRow).toContain("file-tree-row-test");
+    expect(unitTestRow).toContain("file-tree-row-test");
+    expect(mainDirRow).not.toContain("file-tree-row-test");
+  });
+
+  it("applies Git status colors and test-scope tint in search results", () => {
+    const gitFileStatuses: Record<string, GitFileStatus> = {
+      "src/test/SampleTest.java": "added",
+      "repo-a/src/App.tsx": "modified",
+    };
+    const gitDirStatuses = computeDirGitStatuses(gitFileStatuses);
+
+    const html = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        ...baseProps,
+        searchQuery: "a",
+        isSearching: true,
+        gitFileStatuses,
+        gitDirStatuses,
+        searchResults: [
+          makeEntry("SampleTest.java", "src/test/SampleTest.java", { size: 512 }),
+          makeEntry("App.tsx", "repo-a/src/App.tsx", { size: 1024 }),
+          makeEntry("test", "src/test", { isDir: true }),
+        ],
+      }),
+    );
+
+    expect(html).toContain("git-file-added");
+    expect(html).toContain("git-file-modified");
+    expect(html).toContain("git-dir-dot-added");
+    expect(html).toContain("file-tree-row-test");
+  });
+
+  it("virtualizes large file trees to the initial SSR slice instead of mounting every node", () => {
+    const entries: WorkspaceFileEntry[] = Array.from({ length: 300 }, (_, i) =>
+      makeEntry(`file-${String(i).padStart(3, "0")}.ts`, `file-${String(i).padStart(3, "0")}.ts`),
+    );
+    const nodes = buildVisibleTreeNodes({ "": entries }, {}, {}, "asc");
+
+    const html = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        ...baseProps,
+        nodes,
+        selectedPath: null,
+      }),
+    );
+
+    const renderedCount = (html.match(/role="treeitem"/g) ?? []).length;
+    expect(renderedCount).toBe(120);
+    expect(html).toContain('data-tree-path="file-000.ts"');
+    expect(html).toContain('data-tree-path="file-119.ts"');
+    expect(html).not.toContain('data-tree-path="file-299.ts"');
   });
 });
 
@@ -521,6 +670,138 @@ describe("FileViewerPanel rendering", () => {
     );
     expect(errorHtml).toContain("读取文件失败：ENOENT");
     expect(errorHtml).toContain("重试");
+  });
+
+  it("renders Git status color on the viewer header filename when fileGitStatus is provided", () => {
+    const content: WorkspaceFileContent = {
+      path: "repo-a/src/OrderService.java",
+      name: "OrderService.java",
+      size: 64,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "class OrderService {}\n",
+      mediaType: null,
+      imageData: null,
+      language: "java",
+    };
+
+    const modifiedHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: content.path,
+        fileContent: content,
+        fileGitStatus: "modified",
+      }),
+    );
+    expect(modifiedHtml).toMatch(/git-file-modified[^>]*>OrderService\.java<\/span>/);
+
+    const addedHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: content.path,
+        fileContent: content,
+        fileGitStatus: "added",
+      }),
+    );
+    expect(addedHtml).toMatch(/git-file-added[^>]*>OrderService\.java<\/span>/);
+
+    const untrackedHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: content.path,
+        fileContent: content,
+        fileGitStatus: "untracked",
+      }),
+    );
+    expect(untrackedHtml).toMatch(/git-file-untracked[^>]*>OrderService\.java<\/span>/);
+  });
+
+  it("skips syntax highlighting while the file viewer is hidden", () => {
+    const file: WorkspaceFileContent = {
+      path: "src/demo.ts", name: "demo.ts", size: 22,
+      content: "export const value = 1;", language: "typescript",
+      isBinary: false, isImage: false, truncated: false, mediaType: null, imageData: null,
+    };
+    const hiddenHtml = renderToStaticMarkup(createElement(FileViewerPanel, {
+      ...baseViewerProps, selectedPath: file.path, fileContent: file, active: false,
+    }));
+    expect(hiddenHtml).toContain("export const value = 1;");
+    expect(hiddenHtml).not.toContain("hljs-keyword");
+    const visibleHtml = renderToStaticMarkup(createElement(FileViewerPanel, {
+      ...baseViewerProps, selectedPath: file.path, fileContent: file, active: true,
+    }));
+    expect(visibleHtml).toContain("hljs-keyword");
+  });
+
+  it("virtualizes large unwrapped code files while rendering small files completely and chunking large wrapped files", () => {
+    const largeLines = Array.from(
+      { length: 1000 },
+      (_, i) => `const value${i + 1} = ${i + 1};`,
+    );
+    const largeFile: WorkspaceFileContent = {
+      path: "src/large.ts",
+      name: "large.ts",
+      size: largeLines.join("\n").length,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: `${largeLines.join("\n")}\n`,
+      mediaType: null,
+      imageData: null,
+      language: "typescript",
+    };
+
+    const largeHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: largeFile.path,
+        fileContent: largeFile,
+        wrapLines: false,
+      }),
+    );
+    const largeRenderedLines = (largeHtml.match(/data-code-line="/g) ?? []).length;
+    expect(largeRenderedLines).toBe(120);
+    expect(largeHtml).toContain('data-code-line="1"');
+    expect(largeHtml).toContain('data-code-line="120"');
+    expect(largeHtml).not.toContain('data-code-line="500"');
+    expect(largeHtml).not.toContain('data-code-line="1000"');
+    expect(largeHtml).toContain("hljs-keyword");
+
+    const largeWrappedHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: largeFile.path,
+        fileContent: largeFile,
+        wrapLines: true,
+      }),
+    );
+    expect(largeWrappedHtml).toContain("code-wrap-chunk");
+
+    const smallLines = Array.from({ length: 50 }, (_, i) => `const item${i + 1} = ${i + 1};`);
+    const smallFile: WorkspaceFileContent = {
+      path: "src/small.ts",
+      name: "small.ts",
+      size: smallLines.join("\n").length,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: `${smallLines.join("\n")}\n`,
+      mediaType: null,
+      imageData: null,
+      language: "typescript",
+    };
+
+    const smallHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...baseViewerProps,
+        selectedPath: smallFile.path,
+        fileContent: smallFile,
+        wrapLines: false,
+      }),
+    );
+    expect((smallHtml.match(/data-code-line="/g) ?? []).length).toBe(50);
+    expect(smallHtml).toContain('data-code-line="50"');
   });
 });
 
@@ -1162,6 +1443,165 @@ describe("RightWorkbenchPane and app-store tab integration", () => {
     expect(defaultPreviewModeForReveal({ line: 42 })).toBe(false);
     expect(defaultPreviewModeForReveal({ fromHistory: true, restoreSelectionText: "abc" })).toBe(false);
     expect(defaultPreviewModeForReveal({ fromHistory: true })).toBe(true);
+  });
+
+  it("renders decompiled jar dependency with clean breadcrumbs, dependency badge, banner, and Java highlighting", () => {
+    const jarPath = "jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.class";
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: jarPath,
+        fileContent: {
+          path: jarPath,
+          name: "WidgetParam.class",
+          size: 256,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: "package com.example.dep;\n\npublic final class WidgetParam {\n  public String name;\n}\n",
+          mediaType: null,
+          imageData: null,
+          language: "java",
+          originLabel: "demo-lib-1.0.0.jar",
+          isDecompiled: true,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+
+    expect(html).toContain("com / example / dep");
+    expect(html).toContain("WidgetParam.class");
+    expect(html).toContain(">依赖<");
+    expect(html).toContain("反编译 .class 文件 · demo-lib-1.0.0.jar");
+    expect(html).toContain("hljs-keyword");
+    expect(html).not.toContain("jar:/path/to/");
+    expect(html).not.toContain(">外部<");
+  });
+
+  it("renders sources-jar and Rust external dependencies with read-only dependency banner and badge", () => {
+    const sourcesJarPath = "jar:/path/to/demo-lib-1.0.0-sources.jar!com/example/dep/WidgetParam.java";
+    const sourcesHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: sourcesJarPath,
+        fileContent: {
+          path: sourcesJarPath,
+          name: "WidgetParam.java",
+          size: 180,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: "package com.example.dep;\npublic class WidgetParam {}\n",
+          mediaType: null,
+          imageData: null,
+          language: "java",
+          originLabel: "demo-lib-1.0.0-sources.jar",
+          isDecompiled: false,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+
+    expect(sourcesHtml).toContain("com / example / dep");
+    expect(sourcesHtml).toContain("WidgetParam.java");
+    expect(sourcesHtml).toContain(">依赖<");
+    expect(sourcesHtml).toContain("外部依赖只读源码 · demo-lib-1.0.0-sources.jar");
+    expect(sourcesHtml).not.toContain("反编译 .class 文件");
+    expect(sourcesHtml).not.toContain("jar:/path/to/");
+
+    const rustExternalPath = "external:/path/to/cargo/serde/src/lib.rs";
+    const rustHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        selectedPath: rustExternalPath,
+        fileContent: {
+          path: rustExternalPath,
+          name: "lib.rs",
+          size: 120,
+          isBinary: false,
+          isImage: false,
+          truncated: false,
+          content: "pub trait Serialize {}\n",
+          mediaType: null,
+          imageData: null,
+          language: "rust",
+          originLabel: "serde 1.0.0",
+          isDecompiled: false,
+        },
+        loading: false,
+        error: null,
+        wrapLines: false,
+        markdownPreview: false,
+        copiedPath: false,
+        onToggleWrap: noop,
+        onToggleMarkdownPreview: noop,
+        onCopyPath: noop,
+      }),
+    );
+
+    expect(rustHtml).toContain(">依赖<");
+    expect(rustHtml).not.toContain(">外部<");
+    expect(rustHtml).toContain("外部依赖只读源码 · serde 1.0.0");
+    expect(rustHtml).toContain("lib.rs");
+    expect(rustHtml).not.toContain("external:/path/to/");
+  });
+
+  it("preserves jar virtual dependency paths intact in openFileInWorkbench", async () => {
+    useApp.setState({ tabs: {}, sideChats: {}, rightPanels: {}, activeTabId: null });
+    useApp.getState().newChat("/path/to/workspace");
+    const tabId = useApp.getState().activeTabId!;
+
+    const jarPath = "jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.class";
+    const ok = await useApp.getState().openFileInWorkbench(jarPath, {
+      tabId,
+      knownRelative: true,
+      line: 7,
+    });
+    expect(ok).toBe(true);
+
+    const panel = useApp.getState().rightPanels[tabId];
+    const activeTab = panel.tabs.find((t) => t.id === panel.activeId);
+    expect(activeTab?.kind).toBe("files");
+    expect(activeTab?.fileTabs?.map((f) => f.path)).toEqual([jarPath]);
+    expect(activeTab?.fileRevealRequest?.path).toBe(jarPath);
+    expect(activeTab?.fileRevealRequest?.line).toBe(7);
+  });
+
+  it("filters restorable jar and jdk virtual dependency tabs safely", () => {
+    const jarValid = "jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.class";
+    const jdkValid = "jdk:/java.base/java/lang/String.java";
+    const tabs = [
+      { path: "src/App.tsx", line: 10 },
+      { path: "external:/path/to/cargo/serde/src/lib.rs" },
+      { path: jarValid, line: 4 },
+      { path: jdkValid },
+      { path: "jar:/path/to/../escape.jar!com/example/dep/WidgetParam.class" },
+      { path: "jar:/path/to/demo-lib-1.0.0.jar!com/example/../../etc/passwd" },
+      { path: "jar:/path/to/no-entry.jar!" },
+      { path: "jdk:/java.base/../../etc/passwd" },
+    ];
+
+    expect(filterRestorableFileTabs(tabs).map((t) => t.path)).toEqual([
+      "src/App.tsx",
+      "external:/path/to/cargo/serde/src/lib.rs",
+      jarValid,
+      jdkValid,
+    ]);
+
+    expect(filterRestorableFileTabs(tabs, { skipExternal: true }).map((t) => t.path)).toEqual([
+      "src/App.tsx",
+    ]);
   });
 
 });

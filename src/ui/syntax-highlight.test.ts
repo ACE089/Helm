@@ -1,12 +1,17 @@
 import { describe, expect, it } from "vitest";
 import {
+  LARGE_HIGHLIGHT_CHAR_THRESHOLD,
+  LARGE_HIGHLIGHT_LINE_THRESHOLD,
   enhanceJavaHtml,
   highlightCodeLines,
+  highlightCodeLinesAsync,
+  highlightCodeSlice,
   highlightContainerClass,
   highlightDiffHunkLines,
   highlightSimpleDiffLines,
   highlightSplitDiffRows,
   resolveHighlightLanguage,
+  shouldUseProgressiveHighlight,
   splitHighlightedHtmlIntoLines,
 } from "./syntax-highlight";
 
@@ -262,5 +267,137 @@ describe("syntax-highlight", () => {
     const html = highlightCodeLines(["const MAX_SIZE = 1;"], { filePath: "a.ts" })![0];
     expect(html).not.toContain("hl-const");
     expect(enhanceJavaHtml("plain &lt;ABC&gt;")).toBe('plain &lt;ABC&gt;'.replace("ABC", '<span class="hl-const">ABC</span>'));
+  });
+
+  it("fast-paths Java imports, package declarations, comments, and mid-line comment exits accurately", () => {
+    const lines = [
+      "package com.example.demo;",
+      "import java.util.List;",
+      "import static java.util.Collections.EMPTY_LIST;",
+      "public class SampleService {",
+      "    /* multi-line comment",
+      "     * private static final int IGNORED = 1;",
+      "     */ private static final int ACTIVE_LIMIT = 42;",
+      "    /* end */ int x = MAX_COUNT;",
+      "    }",
+      "}",
+    ];
+    const html = highlightCodeLines(lines, { filePath: "SampleService.java" })!;
+    expect(html).toHaveLength(lines.length);
+    // Import / package lines are untouched by Java constant wrapping
+    expect(html[0]).not.toContain("hl-const");
+    expect(html[2]).not.toContain("hl-const");
+    // Inside comment ignored
+    expect(html[5]).not.toContain("hl-const");
+    // Token after closing block comment on line 6 & 7 still highlighted
+    expect(html[6]).toContain('<span class="hl-const">ACTIVE_LIMIT</span>');
+    expect(html[7]).toContain('<span class="hl-const">MAX_COUNT</span>');
+    for (const line of html) {
+      expect(line.match(/<span/g)?.length ?? 0).toBe(line.match(/<\/span>/g)?.length ?? 0);
+    }
+  });
+
+  it("handles trailing newlines and unclosed tags cleanly in splitHighlightedHtmlIntoLines", () => {
+    expect(splitHighlightedHtmlIntoLines("")).toEqual([""]);
+    expect(splitHighlightedHtmlIntoLines("a\n")).toEqual(["a", ""]);
+    expect(splitHighlightedHtmlIntoLines("a\nb<unclosed")).toEqual(["a", "b<unclosed"]);
+    expect(splitHighlightedHtmlIntoLines('<span class="x">a\n\nb</span>')).toEqual([
+      '<span class="x">a</span>',
+      '<span class="x"></span>',
+      '<span class="x">b</span>',
+    ]);
+  });
+
+  it("detects progressive highlighting thresholds by line count and char count", () => {
+    expect(LARGE_HIGHLIGHT_LINE_THRESHOLD).toBe(600);
+    expect(LARGE_HIGHLIGHT_CHAR_THRESHOLD).toBe(48_000);
+
+    expect(shouldUseProgressiveHighlight(["const x = 1;"])).toBe(false);
+    expect(shouldUseProgressiveHighlight(Array.from({ length: 600 }, () => "x"))).toBe(false);
+    expect(shouldUseProgressiveHighlight(Array.from({ length: 601 }, () => "x"))).toBe(true);
+    expect(shouldUseProgressiveHighlight(["a"], 48_001)).toBe(true);
+    expect(shouldUseProgressiveHighlight(["a".repeat(48_001)])).toBe(true);
+  });
+
+  it("highlights clamped slices synchronously via highlightCodeSlice", () => {
+    const lines = [
+      "const a = 1;",
+      "const b = 2;",
+      'const c = "ok";',
+      "return a + b;",
+    ];
+    expect(highlightCodeSlice(lines, 0, 2, { filePath: "notes.txt" })).toBeNull();
+
+    const slice = highlightCodeSlice(lines, 1, 3, { filePath: "src/demo.ts" })!;
+    expect(slice).toBeInstanceOf(Map);
+    expect([...slice.keys()]).toEqual([1, 2]);
+    expect(slice.get(1)).toContain("hljs-keyword");
+    expect(slice.get(2)).toContain("hljs-string");
+
+    // Clamping out-of-range bounds
+    const clamped = highlightCodeSlice(lines, -5, 99, { filePath: "src/demo.ts" })!;
+    expect(clamped.size).toBe(4);
+    expect(highlightCodeSlice(lines, 3, 2, { filePath: "src/demo.ts" })!.size).toBe(0);
+  });
+
+  it("produces exact line-for-line parity between highlightCodeLinesAsync and highlightCodeLines on large files", async () => {
+    const javaLines = [
+      "package com.example.demo;",
+      "public class SampleService {",
+      "    /**",
+      "     * Multi-line javadoc comment",
+      "     */",
+      ...Array.from(
+        { length: 700 },
+        (_, i) =>
+          i % 10 === 0
+            ? `    private static final int LIMIT_${i} = ${i};`
+            : `    private final String field${i} = "val_${i}";`,
+      ),
+      "    public int compute() { return this.field1.length() + Math.max(1, LIMIT_0); }",
+      "}",
+    ];
+    const syncJava = highlightCodeLines(javaLines, { filePath: "SampleService.java" });
+    const asyncJava = await highlightCodeLinesAsync(javaLines, {
+      filePath: "SampleService.java",
+      chunkSize: 120,
+    });
+    expect(asyncJava).toEqual(syncJava);
+
+    const tsLines = Array.from({ length: 650 }, (_, i) => `export const item${i} = "${i}";`);
+    const syncTs = highlightCodeLines(tsLines, { filePath: "src/demo.ts" });
+    const asyncTs = await highlightCodeLinesAsync(tsLines, { filePath: "src/demo.ts" });
+    expect(asyncTs).toEqual(syncTs);
+
+    // Small file delegates cleanly
+    expect(await highlightCodeLinesAsync(["const x = 1;"], { filePath: "src/demo.ts" })).toEqual(
+      highlightCodeLines(["const x = 1;"], { filePath: "src/demo.ts" }),
+    );
+    // Unsupported language returns null immediately
+    expect(await highlightCodeLinesAsync(["plain"], { filePath: "notes.txt" })).toBeNull();
+  });
+
+  it("cancels highlightCodeLinesAsync cleanly when AbortSignal aborts", async () => {
+    const lines = Array.from({ length: 1200 }, (_, i) => `private static final int N_${i} = ${i};`);
+
+    // Already aborted before start
+    const preAborted = new AbortController();
+    preAborted.abort();
+    expect(
+      await highlightCodeLinesAsync(lines, {
+        filePath: "SampleService.java",
+        signal: preAborted.signal,
+      }),
+    ).toBeNull();
+
+    // Aborted mid-flight
+    const midController = new AbortController();
+    const promise = highlightCodeLinesAsync(lines, {
+      filePath: "SampleService.java",
+      signal: midController.signal,
+      chunkSize: 100,
+    });
+    midController.abort();
+    expect(await promise).toBeNull();
   });
 });

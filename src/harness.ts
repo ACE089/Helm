@@ -75,6 +75,22 @@ export function supportsUsage(id: HarnessId, commands: readonly { name: string }
 }
 
 export const ACP_TURBO_MODE = "bypass";
+export const KIMI_MODE_ORDER: readonly string[] = ["default", "plan", "yolo", "auto"];
+
+export function fallbackAcpMode(harness: HarnessId, defaultMode?: string): AcpConfigOption | undefined {
+  const modes = harness === "kimi" ? KIMI_MODE_ORDER
+    : harness === "antigravity" ? ["default", "accept-edits", "auto", "plan"]
+      : undefined;
+  if (!modes) return undefined;
+  return {
+    id: "mode",
+    name: msg("模式"),
+    category: "mode",
+    type: "select",
+    currentValue: defaultMode ?? "",
+    options: modes.map((value) => ({ value, name: modeLabel(harness, value) ?? value })),
+  };
+}
 
 export function isPluginId(value: unknown): value is PluginId {
   return typeof value === "string" && /^plugin\.[a-z0-9][a-z0-9_-]{0,95}$/.test(value);
@@ -137,12 +153,17 @@ export const EFFORT_LABELS: Record<string, string> = {
   get persistent() { return msg("持续"); },
 };
 
-export function acpOptionValueLabel(option: AcpConfigOption, value: string): string {
-  const category = option.category ?? option.id;
-  if (category === "thought_level") {
-    return EFFORT_LABELS[value] ?? option.options.find((item) => item.value === value)?.name ?? value;
+function modeLabel(harness: HarnessId, value: string): string | undefined {
+  if (harness === "kimi") {
+    switch (value) {
+      case "manual":
+      case "default": return msg("询问");
+      case "plan": return msg("计划");
+      case "yolo": return msg("按需询问");
+      case "auto": return msg("全放行");
+    }
   }
-  if (category === "mode") {
+  if (harness === "antigravity") {
     switch (value) {
       case "default": return msg("询问");
       case "accept-edits":
@@ -153,11 +174,32 @@ export function acpOptionValueLabel(option: AcpConfigOption, value: string): str
       case "bypass-permissions": return msg("全放行");
     }
   }
+}
+
+export function acpOptionValueLabel(option: AcpConfigOption, value: string, harness?: HarnessId): string {
+  const category = option.category ?? option.id;
+  if (category === "thought_level") {
+    return EFFORT_LABELS[value] ?? option.options.find((item) => item.value === value)?.name ?? value;
+  }
+  if (category === "mode" && harness) {
+    if (!value) return msg("跟随 CLI");
+    return modeLabel(harness, value) ?? option.options.find((item) => item.value === value)?.name ?? value;
+  }
   return option.options.find((item) => item.value === value)?.name ?? value;
 }
 
-export function acpOptionValueDescription(option: AcpConfigOption, value: string): string | undefined {
-  if ((option.category ?? option.id) === "mode") {
+export function acpOptionValueDescription(option: AcpConfigOption, value: string, harness: HarnessId): string | undefined {
+  const isMode = (option.category ?? option.id) === "mode";
+  if (isMode && harness === "kimi") {
+    switch (value) {
+      case "manual":
+      case "default": return msg("执行修改或命令前询问确认");
+      case "plan": return msg("先进行只读分析与规划，确认计划后再执行");
+      case "yolo": return msg("常规操作自动放行，敏感操作仍需确认。旧版可能也会放行敏感操作。");
+      case "auto": return msg("敏感操作也自动放行，执行计划仍需确认。请谨慎使用。");
+    }
+  }
+  if (isMode && harness === "antigravity") {
     switch (value) {
       case "default": return msg("执行修改或命令前询问确认");
       case "accept-edits":
@@ -171,9 +213,9 @@ export function acpOptionValueDescription(option: AcpConfigOption, value: string
   return option.options.find((item) => item.value === value)?.description ?? undefined;
 }
 
-export function acpOptionLabel(option: AcpConfigOption): string {
+export function acpOptionLabel(option: AcpConfigOption, harness?: HarnessId): string {
   switch (option.category ?? option.id) {
-    case "mode": return msg("模式");
+    case "mode": return harness === "opencode" ? msg("智能体") : msg("模式");
     case "model": return msg("模型");
     case "thought_level": return msg("思考强度");
     default: return option.name;

@@ -15,7 +15,7 @@ export type EffortParticleOption = ModelEffortOption;
 
 export interface EffortParticleSliderProps {
   options: EffortParticleOption[];
-  value: string;
+  value?: string;
   onChange: (value: string) => void;
   onDismiss?: () => void;
   compact?: boolean;
@@ -43,11 +43,9 @@ export function clampStopIndex(index: number, count: number): number {
 
 export function resolveEffortIndex(
   options: readonly Pick<EffortParticleOption, "value">[],
-  value: string,
+  value: string | undefined,
 ): number {
-  if (options.length === 0) return -1;
-  const matched = options.findIndex((option) => option.value === value);
-  return matched >= 0 ? matched : 0;
+  return options.findIndex((option) => option.value === value);
 }
 
 export function snapPointerToStopIndex(params: {
@@ -393,13 +391,14 @@ export function EffortParticleSlider({
   const [reducedMotion, setReducedMotion] = useState<boolean>(() => prefersReducedMotion());
 
   const controlledIndex = resolveEffortIndex(options, value);
+  const currentView = controlledIndex < 0 ? "list" : mode;
   const displayIndex = dragIndex !== null
     ? clampStopIndex(dragIndex, options.length)
-    : Math.max(0, controlledIndex);
+    : controlledIndex;
   const activeOption = options[displayIndex];
   const optionCount = options.length;
   const stopRatio = (index: number) => optionCount <= 1 ? 0.5 : index / (optionCount - 1);
-  const activeRatio = stopRatio(displayIndex);
+  const activeRatio = stopRatio(Math.max(0, displayIndex));
   const energy = computeEffortEnergy(displayIndex, optionCount, activeOption?.value);
 
   const animStateRef = useRef({
@@ -519,7 +518,7 @@ export function EffortParticleSlider({
       if (rafId) window.cancelAnimationFrame(rafId);
       observer?.disconnect();
     };
-  }, [mode, disabled, optionCount, reducedMotion, drawStaticCanvasFrame]);
+  }, [currentView, disabled, optionCount, reducedMotion, drawStaticCanvasFrame]);
 
   useEffect(() => {
     if (!reducedMotion || optionCount === 0) return;
@@ -639,7 +638,7 @@ export function EffortParticleSlider({
     ? "0 2px 8px rgb(15 23 42 / 0.32), 0 0 14px rgb(139 92 246 / 0.56)"
     : `0 1px 4px rgb(15 23 42 / 0.26), 0 0 10px rgb(99 102 241 / ${thumbGlowAlpha})`;
 
-  const currentLabel = activeOption?.headerLabel ?? activeOption?.label ?? value;
+  const currentLabel = activeOption?.headerLabel ?? activeOption?.label ?? msg("未知");
   const labelWidth = optionCount <= 1
     ? "100%"
     : `calc((100% - ${EFFORT_TRACK_HEIGHT}px) / ${optionCount - 1})`;
@@ -690,12 +689,12 @@ export function EffortParticleSlider({
               <button
                 key={view}
                 type="button"
-                disabled={disabled}
+                disabled={disabled || (view === "slider" && controlledIndex < 0)}
                 title={title}
                 aria-label={title}
-                aria-pressed={mode === view}
+                aria-pressed={currentView === view}
                 onClick={() => changeMode(view)}
-                className={`flex h-[22px] w-7 items-center justify-center rounded-md transition-colors ${mode === view ? "seg-thumb" : "text-muted hover:text-ink"}`}
+                className={`flex h-[22px] w-7 items-center justify-center rounded-md transition-colors ${currentView === view ? "seg-thumb" : "text-muted hover:text-ink"} disabled:opacity-50`}
               >
                 <Icon size={14} />
               </button>
@@ -704,7 +703,7 @@ export function EffortParticleSlider({
         </div>
       </div>
 
-      {mode === "list" ? (
+      {currentView === "list" ? (
         <ModelEffortList
           label={label}
           options={options}

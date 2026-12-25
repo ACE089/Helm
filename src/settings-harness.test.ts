@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { loadAcpDefaults, loadHarnessCatalog, loadRecentHarness, loadSettings, loadWorkspaceMeta, saveAcpDefaults, saveHarnessCatalog, saveRecentHarness, saveWorkspaceMeta } from "./settings";
+import { getHarnessCatalogEntry, loadAcpDefaults, loadHarnessCatalog, loadRecentHarness, loadSettings, loadWorkspaceMeta, saveAcpDefaults, saveHarnessCatalog, saveRecentHarness, saveWorkspaceMeta } from "./settings";
 
 describe("harness persistence", () => {
   beforeEach(() => {
@@ -27,6 +27,23 @@ describe("harness persistence", () => {
     expect(loadHarnessCatalog()).toEqual(catalog);
     localStorage.setItem("claude-helm.harness-catalog", JSON.stringify({ antigravity: { configOptions: [{ id: 1 }], updatedAtMs: 1 } }));
     expect(loadHarnessCatalog()).toEqual({ antigravity: { configOptions: [], updatedAtMs: 1 } });
+  });
+
+  it("keeps project catalogs isolated and discards past Kimi permission preferences", () => {
+    const entry = { configOptions: [], updatedAtMs: 1 };
+    saveHarnessCatalog({
+      kimi: { ...entry, defaultMode: "auto", defaultModel: "configured" },
+      pi: entry,
+      workspaces: { pi: { "/path/to/one": entry }, opencode: { "/path/to/two": entry } },
+    });
+    const restored = loadHarnessCatalog();
+    expect(restored.pi).toBeUndefined();
+    expect(getHarnessCatalogEntry(restored, "pi", "/path/to/one/")).toEqual(entry);
+    expect(getHarnessCatalogEntry(restored, "pi", "/path/to/two")).toBeUndefined();
+    expect(getHarnessCatalogEntry(restored, "opencode", "/path/to/two")).toEqual(entry);
+    expect(getHarnessCatalogEntry(restored, "kimi", "/path/to/one")).toMatchObject({ defaultMode: "auto", defaultModel: "configured" });
+    saveAcpDefaults({ kimi: { mode: "yolo", model: "configured" } });
+    expect(loadAcpDefaults()).toEqual({ kimi: { model: "configured" } });
   });
 
   it("persists and clamps the sidebar width", () => {

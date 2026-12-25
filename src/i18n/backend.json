@@ -424,6 +424,8 @@
   "当前轮次正在停止": ["The current turn is stopping","現在のターンを停止しています","현재 턴을 중지하는 중입니다"],
   "当前运行环境未接受插入消息": ["The agent did not accept the steering message","エージェントがターン途中のメッセージを受け付けませんでした","에이전트가 턴 도중에 보낸 메시지를 수락하지 않았습니다"],
   "Kimi Code 不支持所选设置，请检查模型、思考强度和权限模式": ["Kimi Code does not support this selection. Check the model, thinking level and permissions.","Kimi Code でこの設定は使えません。モデル、思考レベル、権限を確認してください。","Kimi Code가 이 설정을 지원하지 않습니다. 모델, 사고 수준과 권한 모드를 확인하세요."],
+  "无法读取模型列表": ["Could not load the model list","モデル一覧を読み込めませんでした","모델 목록을 불러올 수 없습니다"],
+  "未能应用所选设置，请检查模型、思考强度和模式": ["Could not apply your selection. Check the model, thinking level and mode.","選択した設定を適用できませんでした。モデル、思考レベル、モードを確認してください。","선택한 설정을 적용하지 못했습니다. 모델, 사고 수준 및 모드를 확인하세요."],
   "请等待当前会话就绪后撤回": ["Wait until the current session is ready before rolling back","現在のセッションの準備ができてからロールバックしてください","현재 세션이 준비된 후 되돌리세요"],
   "Router 使用固定权限和协作模式": ["Router uses fixed permissions and collaboration mode","Router の権限とコラボレーションモードは固定されています","Router의 권한 및 협업 모드는 고정되어 있습니다"],
   "无法启动 {path}：{e}": ["Could not start {path}: {e}","{path} を起動できません: {e}","{path}을(를) 시작할 수 없습니다: {e}"],

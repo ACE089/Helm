@@ -22,11 +22,13 @@ pub mod worktree;
 mod atomic_file;
 mod app_update;
 mod commands;
+mod external_deps;
 mod external_links;
 mod external_subagent;
 #[cfg(test)]
 mod runner_bridge_tests;
 mod antigravity_skill;
+mod harness_catalog;
 mod harness_update;
 pub mod media;
 mod plugins;
@@ -129,6 +131,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(terminal::Terminals::default())
+        .manage(harness_catalog::CatalogWatch::default())
         .manage(translation::TranslationJobs::default())
         .register_asynchronous_uri_scheme_protocol(media::MEDIA_SCHEME, |ctx, request, responder| {
             let app = ctx.app_handle().clone();
@@ -305,6 +308,8 @@ pub fn run() {
         commands::codex_generate_commit_message,
         commands::codex_cancel_commit_message,
         commands::harness_models,
+        commands::harness_catalog,
+        commands::watch_harness_catalog,
         commands::harness_usage,
         commands::check_harness_auth,
         commands::acp_delete_sessions,
@@ -328,6 +333,7 @@ pub fn run() {
         commands::search_workspace_symbol,
         commands::read_workspace_file,
         commands::workspace_file_stamps,
+        commands::resolve_external_dependency,
         commands::reveal_in_finder,
         commands::read_image_file,
         commands::register_media_file,
@@ -345,6 +351,7 @@ pub fn run() {
         translation::translate_thinking,
         translation::cancel_translation,
         commands::git_workspace_snapshot,
+        commands::git_workspace_file_statuses,
         commands::git_commit_context,
         commands::git_file_diff,
         commands::git_file_blame,
@@ -443,6 +450,8 @@ pub fn run() {
         commands::codex_generate_commit_message,
         commands::codex_cancel_commit_message,
         commands::harness_models,
+        commands::harness_catalog,
+        commands::watch_harness_catalog,
         commands::harness_usage,
         commands::check_harness_auth,
         commands::acp_delete_sessions,
@@ -466,6 +475,7 @@ pub fn run() {
         commands::search_workspace_symbol,
         commands::read_workspace_file,
         commands::workspace_file_stamps,
+        commands::resolve_external_dependency,
         commands::reveal_in_finder,
         commands::read_image_file,
         commands::register_media_file,
@@ -483,6 +493,7 @@ pub fn run() {
         translation::translate_thinking,
         translation::cancel_translation,
         commands::git_workspace_snapshot,
+        commands::git_workspace_file_statuses,
         commands::git_commit_context,
         commands::git_file_diff,
         commands::git_file_blame,
@@ -522,6 +533,7 @@ pub fn run() {
     app.run(|handle, event| {
         if let RunEvent::Exit = event {
             handle.state::<terminal::Terminals>().stop_all();
+            handle.state::<harness_catalog::CatalogWatch>().stop();
             handle.state::<AppState>().router.shutdown();
             handle.state::<AppState>().sessions.stop_all();
             handle.state::<AppState>().acp.stop_all();

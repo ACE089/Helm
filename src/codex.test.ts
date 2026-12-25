@@ -358,14 +358,19 @@ it.each(["pi", "opencode", "kimi", "antigravity"] as const)("keeps %s model and 
   app().setDraft("main");
   await app().send();
   await vi.waitFor(() => expect(app().tabs[main].chat.status).toBe("idle"), { timeout: 3000 });
+  const firstModel = harness === "kimi" ? "default" : harness === "pi" ? "demo:balanced" : harness === "opencode" ? "demo/balanced" : "gemini-carbon";
+  const nextModel = harness === "kimi" ? "flash" : harness === "pi" ? "demo:fast" : harness === "opencode" ? "demo/fast" : "claude-sonnet";
+  const thoughtId = harness === "kimi" ? "thinking" : harness === "opencode" ? "effort" : "thought_level";
+  if (harness !== "antigravity") {
+    // The external CLI only advertises effort values after it loads each model.
+    await app().setAcpConfig("model", firstModel);
+    await app().setAcpConfig("model", nextModel);
+  }
   const mainChat = app().tabs[main].chat;
   const first = app().createSideChatThread(main)!;
   const second = app().createSideChatThread(main)!;
   const thread = (id: string) => app().sideChats[main].threads.find(t => t.id === id)!;
   const starts = vi.spyOn(mock, "acpStart");
-  const firstModel = harness === "kimi" ? "default" : "gemini-carbon";
-  const nextModel = harness === "kimi" ? "flash" : "claude-sonnet";
-  const thoughtId = harness === "kimi" ? "thinking" : "thought_level";
   app().setSideChoice(main, first, "model", firstModel);
   app().setSideChoice(main, first, "effort", "low");
   await app().sendSideChat("one", main, first);

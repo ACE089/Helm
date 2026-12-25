@@ -39,6 +39,10 @@ const configs = [
   { id: "mode", name: "模式", category: "mode", type: "select", currentValue: "default", options: [{ value: "default", name: "Default" }, { value: "accept-edits", name: "Accept Edits" }, { value: "plan", name: "Plan" }] },
 ];
 const config = (id) => configs.find((option) => option.id === id);
+if (kimi) {
+  config("mode").options.push({ value: "yolo", name: "Ask When Needed" }, { value: "auto", name: "Never Ask" });
+  config("mode").currentValue = process.env.MOCK_ACP_DEFAULT_MODE || "default";
+}
 const sessionShape = () => ({
   sessionId,
   models: { currentModelId: config("model").currentValue, availableModels: config("model").options.map((o) => ({ modelId: o.value, name: o.name })) },
@@ -333,6 +337,7 @@ input.on("line", (line) => {
     const option = config(configId);
     if (!option || !option.options.some((o) => o.value === value)) { error(id, -32602, "Invalid option"); return; }
     option.currentValue = value;
+    if (configId === "mode" && process.env.MOCK_ACP_MODE_RESETS_MODEL === "1") config("model").currentValue = "mock-fast";
     if (method === "session/set_config_option") {
       update({ sessionUpdate: "config_option_update", configOptions: configs });
       result(id, { configOptions: configs });

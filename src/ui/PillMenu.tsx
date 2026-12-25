@@ -10,6 +10,7 @@ export interface PillOption {
   description?: string;
   icon?: ReactNode;
   warn?: boolean;
+  color?: string;
   disabled?: boolean;
 }
 
@@ -25,6 +26,7 @@ export function PillMenu({
   triggerClassName,
   disabled = false,
   title,
+  ariaLabel,
 }: {
   label: string;
   options: PillOption[];
@@ -37,6 +39,7 @@ export function PillMenu({
   triggerClassName?: string;
   disabled?: boolean;
   title?: string;
+  ariaLabel?: string;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -83,6 +86,7 @@ export function PillMenu({
         type="button"
         disabled={disabled}
         title={title}
+        aria-label={ariaLabel}
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => {
@@ -103,6 +107,7 @@ export function PillMenu({
         >
           {options.map((option) => {
             const active = option.value === value;
+            const color = option.color ?? (option.warn ? "text-warn" : undefined);
             return (
               <button
                 key={option.value}
@@ -120,12 +125,12 @@ export function PillMenu({
                     : "items-start justify-between gap-2.5 px-2.5 py-1.5"
                 } rounded-lg text-left transition-colors hover:bg-hover ${
                   active ? "bg-hover/70" : ""
-                } ${option.warn ? "text-warn" : "text-ink"} disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent`}
+                } ${color ?? "text-ink"} disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent`}
               >
                 {hasIcons && (
                   <span
                     className={`flex h-5 w-5 shrink-0 items-center justify-center ${
-                      option.warn ? "text-warn" : active ? "text-ink" : "text-ink/75"
+                      color ?? (active ? "text-ink" : "text-ink/75")
                     }`}
                   >
                     {option.icon}
@@ -142,7 +147,7 @@ export function PillMenu({
                 {hasIcons ? (
                   <span className="flex h-4 w-4 shrink-0 items-center justify-center">
                     {active && (
-                      <IconCheck size={14} className={option.warn ? "text-warn" : "text-ink"} />
+                      <IconCheck size={14} className={color ?? "text-ink"} />
                     )}
                   </span>
                 ) : (

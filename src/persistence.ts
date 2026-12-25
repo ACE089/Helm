@@ -925,9 +925,27 @@ export function filterRestorableFileTabs(
     const clean = sanitizeOpenFileTab(tab);
     if (!clean) continue;
     const isExternal = clean.path.startsWith("external:");
-    const stripped = isExternal ? clean.path.slice("external:".length) : clean.path;
-    if (stripped.split("/").includes("..")) continue;
-    if (opts?.skipExternal && isExternal) continue;
+    const isJar = clean.path.startsWith("jar:");
+    const isJdk = clean.path.startsWith("jdk:/");
+    const isVirtual = isJar || isJdk;
+
+    if (isJar) {
+      const body = clean.path.slice("jar:".length);
+      const bangIdx = body.lastIndexOf("!");
+      if (bangIdx <= 0) continue;
+      const jarPath = body.slice(0, bangIdx).replaceAll("\\", "/");
+      const entryPath = body.slice(bangIdx + 1).replaceAll("\\", "/");
+      if (!jarPath.trim() || !entryPath.replace(/^\/+/, "").trim()) continue;
+      if (jarPath.split("/").includes("..") || entryPath.split("/").includes("..")) continue;
+    } else if (isJdk) {
+      const jdkPath = clean.path.slice("jdk:/".length).replaceAll("\\", "/");
+      if (!jdkPath.trim() || jdkPath.split("/").includes("..")) continue;
+    } else {
+      const stripped = isExternal ? clean.path.slice("external:".length) : clean.path;
+      if (stripped.replaceAll("\\", "/").split("/").includes("..")) continue;
+    }
+
+    if (opts?.skipExternal && (isExternal || isVirtual)) continue;
     if (opts?.existingPaths && !opts.existingPaths.has(clean.path)) continue;
     if (seen.has(clean.path)) continue;
     seen.add(clean.path);

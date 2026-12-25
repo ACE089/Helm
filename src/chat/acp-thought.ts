@@ -1,5 +1,5 @@
 import type { AcpConfigChoice, AcpConfigOption, HarnessModelCapability } from "../bridge/types";
-import type { HarnessId } from "../harness";
+import { fallbackAcpMode, type HarnessId } from "../harness";
 import { msg } from "../locale";
 
 export type AcpConfigChoiceOption = AcpConfigOption["options"][number];
@@ -47,16 +47,10 @@ export function findModelThoughtLevels(params: {
   const normId = normalizeKey(params.modelValue);
   const normName = normalizeKey(params.modelName);
 
-  if (params.modelCapabilities && params.modelCapabilities.length > 0) {
-    if (normId) {
-      const byId = params.modelCapabilities.find((cap) => normalizeKey(cap.id) === normId);
-      if (byId) return sortThoughtLevels(byId.thoughtLevels);
-    }
-    if (normName) {
-      const byName = params.modelCapabilities.find((cap) => normalizeKey(cap.name) === normName);
-      if (byName) return sortThoughtLevels(byName.thoughtLevels);
-    }
-  }
+  const capabilities = params.modelCapabilities;
+  const match = (normId ? capabilities?.find((cap) => normalizeKey(cap.id) === normId) : undefined) ??
+    (normName ? capabilities?.find((cap) => normalizeKey(cap.name) === normName) : undefined);
+  if (match?.thoughtLevels.length) return sortThoughtLevels(match.thoughtLevels);
 
   if (params.thoughtLevelsByModel && normId) {
     for (const [key, levels] of Object.entries(params.thoughtLevelsByModel)) {
@@ -66,7 +60,7 @@ export function findModelThoughtLevels(params: {
     }
   }
 
-  return null;
+  return match ? [] : null;
 }
 
 export function resolveAcpThoughtChoices(params: {
@@ -75,6 +69,7 @@ export function resolveAcpThoughtChoices(params: {
   rawThoughtOption?: AcpConfigOption;
   modelCapabilities?: readonly HarnessModelCapability[];
   thoughtLevelsByModel?: Readonly<Record<string, readonly string[]>>;
+  allowRawForUnknownModel?: boolean;
 }): AcpConfigChoiceOption[] {
   const knownLevels = findModelThoughtLevels({
     modelValue: params.modelValue,
@@ -85,7 +80,7 @@ export function resolveAcpThoughtChoices(params: {
 
   const rawChoices = params.rawThoughtOption?.options ?? [];
   if (knownLevels === null) {
-    return rawChoices;
+    return params.allowRawForUnknownModel === false ? [] : rawChoices;
   }
   if (knownLevels.length === 0) {
     return [];
@@ -146,7 +141,7 @@ export function orderAcpInitialConfig(
 ): AcpConfigChoice[] {
   const priority = (configId: string): number => {
     if (configId === "model") return 0;
-    if (configId === "thought_level" || configId === "thinking") return 1;
+    if (isAcpThoughtConfigId(configId)) return 1;
     if (configId === "mode") return 2;
     return 3;
   };
@@ -156,7 +151,7 @@ export function orderAcpInitialConfig(
     if (!value) continue;
     // "bypass" is Helm's synthetic Turbo mode applied via --dangerously-skip-permissions at launch, not via ACP set_config_option.
     if (configId === "mode" && value === "bypass") continue;
-    if ((configId === "thought_level" || configId === "thinking") && supportedThoughtLevels !== undefined && supportedThoughtLevels !== null) {
+    if (isAcpThoughtConfigId(configId) && supportedThoughtLevels !== undefined && supportedThoughtLevels !== null) {
       if (supportedThoughtLevels.length === 0) continue;
       const clamped = clampThoughtLevel(value, supportedThoughtLevels);
       if (!clamped) continue;
@@ -170,9 +165,13 @@ export function orderAcpInitialConfig(
   return entries;
 }
 
+export function isAcpThoughtConfigId(id: string): boolean {
+  return id === "thought_level" || id === "thinking" || id === "reasoning_effort" || id === "effort";
+}
+
 export function acpOptionCategory(option: AcpConfigOption): string {
   const raw = (option.category ?? option.id).trim().toLowerCase();
-  return raw === "reasoning_effort" || raw === "effort" ? "thought_level" : raw;
+  return isAcpThoughtConfigId(raw) ? "thought_level" : raw;
 }
 
 export function findAcpConfigOption(
@@ -277,7 +276,7 @@ export function buildAntigravityOptions(params: {
       (params.preferredThought &&
         allLevels.includes(params.preferredThought) &&
         params.preferredThought) ||
-      (allLevels.includes("high") ? "high" : allLevels[0]);
+      capabilities.find((cap) => cap.id === modelOption?.currentValue)?.defaultEffort || "";
     thoughtOption = {
       id: existingThought?.id ?? "thought_level",
       name: existingThought?.name ?? msg("思考程度"),
@@ -323,6 +322,41 @@ export function mergeCatalogAcpOptions(params: {
   return mergeMissingOptions(params.incoming, fallback, ["model", "thought_level", "mode"]);
 }
 
+export function buildDiscoveredAcpOptions(params: {
+  capabilities: readonly HarnessModelCapability[];
+  defaultModel?: string;
+  modelTemplate?: AcpConfigOption;
+  thoughtTemplate?: AcpConfigOption;
+  thoughtConfigId?: string;
+  thoughtLevelsByModel?: Readonly<Record<string, readonly string[]>>;
+}): AcpConfigOption[] {
+  if (!params.capabilities.length) return [];
+  const { capabilities, defaultModel, modelTemplate, thoughtTemplate } = params;
+  const model = capabilities.find((cap) => cap.id === defaultModel);
+  const modelOption: AcpConfigOption = {
+    id: modelTemplate?.id ?? "model",
+    name: modelTemplate?.name ?? msg("模型"),
+    category: "model",
+    type: "select",
+    currentValue: model?.id ?? "",
+    options: capabilities.map(({ id, name }) => ({ value: id, name })),
+  };
+  const levels = sortThoughtLevels(capabilities.flatMap((cap) =>
+    cap.thoughtLevels.length ? cap.thoughtLevels : params.thoughtLevelsByModel?.[cap.id] ?? [],
+  ));
+  if (!levels.length) return [modelOption];
+  return [modelOption, {
+    id: thoughtTemplate?.id ?? params.thoughtConfigId ?? "thought_level",
+    name: thoughtTemplate?.name ?? msg("思考程度"),
+    category: "thought_level",
+    type: "select",
+    currentValue: model?.defaultEffort ?? "",
+    options: levels.map((value) => thoughtTemplate?.options.find((item) => item.value === value) ?? {
+      value, name: defaultThoughtName(value) ?? value,
+    }),
+  }];
+}
+
 export function resolveEffectiveAcpOptions(params: {
   harness: HarnessId;
   live: boolean;
@@ -330,12 +364,14 @@ export function resolveEffectiveAcpOptions(params: {
   catalogConfigOptions?: readonly AcpConfigOption[];
   modelCapabilities?: readonly HarnessModelCapability[];
   defaults?: Readonly<Record<string, string>>;
+  defaultMode?: string;
 }): {
   options: AcpConfigOption[];
   liveHasModel: boolean;
   liveHasThought: boolean;
+  liveHasMode: boolean;
 } {
-  const catalogOptions =
+  let catalogOptions =
     params.harness === "antigravity"
       ? buildAntigravityOptions({
           capabilities: params.modelCapabilities,
@@ -345,8 +381,20 @@ export function resolveEffectiveAcpOptions(params: {
         })
       : [...(params.catalogConfigOptions ?? [])];
 
+  const savedMode = findAcpConfigOption(catalogOptions, "mode");
+  if (params.harness === "kimi" || params.harness === "antigravity") {
+    if (savedMode?.options.length) {
+      catalogOptions = catalogOptions.map((option) => option === savedMode
+        ? { ...option, currentValue: params.defaultMode ?? "" }
+        : option);
+    } else {
+      const fallbackMode = fallbackAcpMode(params.harness, params.defaultMode);
+      if (fallbackMode) catalogOptions = mergeMissingOptions(catalogOptions, [fallbackMode], ["mode"]);
+    }
+  }
+
   if (!params.live) {
-    return { options: catalogOptions, liveHasModel: false, liveHasThought: false };
+    return { options: catalogOptions, liveHasModel: false, liveHasThought: false, liveHasMode: false };
   }
 
   const live = params.liveOptions ?? [];
@@ -359,5 +407,6 @@ export function resolveEffectiveAcpOptions(params: {
     ? mergeMissingOptions(live, catalogOptions, ["mode"])
     : mergeMissingOptions(live, catalogOptions, ["model", "thought_level", "mode"]);
 
-  return { options, liveHasModel, liveHasThought };
+  const liveHasMode = Boolean(findAcpConfigOption(live, "mode")?.options.length);
+  return { options, liveHasModel, liveHasThought, liveHasMode };
 }

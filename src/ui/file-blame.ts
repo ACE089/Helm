@@ -1,5 +1,5 @@
 import type { GitBlameRange } from "../bridge/types";
-import { stripExternalFilePrefix } from "./file-path-resolver";
+import { displayVirtualFilePath, parseJarFilePath } from "./file-path-resolver";
 
 export interface BlameLineEntry {
   range: GitBlameRange;
@@ -96,15 +96,19 @@ export function buildFileTabLabels(
   paths: readonly string[],
 ): Map<string, { label: string; secondaryLabel?: string }> {
   const result = new Map<string, { label: string; secondaryLabel?: string }>();
-  const byName = new Map<string, { path: string; parts: string[] }[]>();
+  const byName = new Map<
+    string,
+    { path: string; parts: string[]; jarName?: string }[]
+  >();
 
   for (const path of paths) {
-    const clean = stripExternalFilePrefix(path).replaceAll("\\", "/");
+    const parsedJar = parseJarFilePath(path);
+    const clean = displayVirtualFilePath(path).replaceAll("\\", "/");
     const parts = clean.split("/").filter(Boolean);
     const name = parts[parts.length - 1] ?? clean;
     const key = name.toLowerCase();
     const list = byName.get(key) ?? [];
-    list.push({ path, parts });
+    list.push({ path, parts, jarName: parsedJar?.jarName });
     byName.set(key, list);
   }
 
@@ -118,22 +122,29 @@ export function buildFileTabLabels(
       const label = item.parts[item.parts.length - 1] ?? item.path;
       const dirs = item.parts.slice(0, -1);
       if (dirs.length === 0) {
-        result.set(item.path, { label });
+        result.set(
+          item.path,
+          item.jarName ? { label, secondaryLabel: item.jarName } : { label },
+        );
         continue;
       }
       // Grow suffix segments until unique among the colliding group.
       let depth = 1;
-      while (depth < dirs.length) {
+      let stillCollides = false;
+      while (depth <= dirs.length) {
         const candidate = dirs.slice(-depth).join("/");
         const collides = group.some(
           (other) =>
             other.path !== item.path &&
             other.parts.slice(0, -1).slice(-depth).join("/") === candidate,
         );
-        if (!collides) break;
+        stillCollides = collides;
+        if (!collides || depth === dirs.length) break;
         depth += 1;
       }
-      result.set(item.path, { label, secondaryLabel: dirs.slice(-depth).join("/") });
+      const secondaryLabel =
+        stillCollides && item.jarName ? item.jarName : dirs.slice(-depth).join("/");
+      result.set(item.path, { label, secondaryLabel });
     }
   }
 

@@ -16,14 +16,14 @@ import { HarnessIcon } from "./Icons";
 import { BuiltinSkills } from "./BuiltinSkills";
 import { HarnessPlugins } from "./HarnessPlugins";
 import { pluginProblem } from "../plugins";
-import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel, type HarnessId } from "../harness";
+import { HARNESSES, isExternalAcp, harnessLabel, ACP_TURBO_MODE, acpOptionLabel, acpOptionValueLabel, acpOptionValueDescription, type HarnessId } from "../harness";
 import {
   acpOptionCategory,
   findAcpConfigOption,
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
-import { COMPOSER_WEATHER, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
+import { COMPOSER_WEATHER, getHarnessCatalogEntry, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
 import { UI_FONTS, CODE_FONTS, FONT_SIZES, DEFAULT_TYPOGRAPHY, type Typography } from "../typography";
 import { ComposerWeather } from "./ComposerWeather";
 import { ComposerMascot } from "./ComposerMascot";
@@ -48,7 +48,7 @@ import {
   IconSparkles,
   IconX,
 } from "./Icons";
-import { PermissionModeIcon } from "./PermissionModeIcon";
+import { acpModePresentation, PermissionModeIcon } from "./PermissionModeIcon";
 import { PillMenu, type PillOption } from "./PillMenu";
 import { SHORTCUTS, shortcutLabel } from "./shortcuts";
 import { SettingSelect } from "./SettingSelect";
@@ -784,8 +784,9 @@ export function SettingsPage() {
   const agent = section === "codex" || isExternalAcp(section) ? section : "antigravity";
   const login = { pi: "pi", opencode: "opencode auth login", kimi: "kimi login", codex: "codex login", antigravity: "agy" }[agent];
   const status = useApp((state) => state.harnessStatuses[agent]);
-  const catalog = useApp((state) => state.harnessCatalog[agent]);
-  const antigravityCatalog = useApp((state) => state.harnessCatalog.antigravity);
+  const cwd = useApp((state) => (state.activeTabId ? state.tabs[state.activeTabId] : state.welcomeTab)?.cwd);
+  const catalog = useApp((state) => getHarnessCatalogEntry(state.harnessCatalog, agent, cwd));
+  const antigravityCatalog = useApp((state) => getHarnessCatalogEntry(state.harnessCatalog, "antigravity", cwd));
   const defaults = useApp((state) => state.acpDefaults[agent]);
   const antigravityDefaults = useApp((state) => state.acpDefaults.antigravity);
   const harnessUpdates = useApp((state) => state.harnessUpdates);
@@ -815,11 +816,12 @@ export function SettingsPage() {
   }, [section]);
   useEffect(() => setSection(initialSection), [initialSection]);
   useEffect(() => {
-    if (section === "antigravity" || section === "codex") {
-      void useApp.getState().refreshHarnessUsage(section);
-      void useApp.getState().refreshHarnessModels(section);
+    const state = useApp.getState();
+    if (section === "antigravity" || section === "codex") void state.refreshHarnessUsage(section);
+    if (section === "antigravity" || section === "codex" || isExternalAcp(section)) {
+      void state.refreshHarnessModels(section, false, cwd);
     }
-  }, [section]);
+  }, [section, cwd]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -869,9 +871,10 @@ export function SettingsPage() {
         live: false,
         catalogConfigOptions: antigravityCatalog?.configOptions,
         modelCapabilities: antigravityCatalog?.modelCapabilities,
+        defaultMode: antigravityCatalog?.defaultMode,
         defaults: antigravityDefaults,
       }).options,
-    [antigravityCatalog?.configOptions, antigravityCatalog?.modelCapabilities, antigravityDefaults, language],
+    [antigravityCatalog?.configOptions, antigravityCatalog?.modelCapabilities, antigravityCatalog?.defaultMode, antigravityDefaults, language],
   );
   const resolvedAcpOptions = useMemo(
     () =>
@@ -882,9 +885,10 @@ export function SettingsPage() {
             live: false,
             catalogConfigOptions: catalog?.configOptions,
             modelCapabilities: catalog?.modelCapabilities,
+            defaultMode: catalog?.defaultMode,
             defaults,
           }).options,
-    [agent, resolvedAntigravityOptions, catalog?.configOptions, catalog?.modelCapabilities, defaults, language],
+    [agent, resolvedAntigravityOptions, catalog?.configOptions, catalog?.modelCapabilities, catalog?.defaultMode, defaults, language],
   );
 
   const visibleSections = useMemo(() => {
@@ -899,7 +903,7 @@ export function SettingsPage() {
         (item.id === "claude" && (guardEnabled ? "映射模型与路由 网关与状态 ClaudeGuard 连接状态 出口与租约" : "本机 Claude CLI 登录 认证 重新检测").toLowerCase().includes(q)) ||
         (item.id === "general" && SHORTCUTS.some((shortcut) => `${shortcut.description} ${shortcutLabel(shortcut.id, settings.shortcuts)}`.toLowerCase().includes(q))) ||
         (item.id === "antigravity" && resolvedAntigravityOptions.some((option) =>
-          `${option.name} ${option.id} ${acpOptionLabel(option)} ${option.options.map((value) => `${value.name} ${value.value}`).join(" ")}`.toLowerCase().includes(q))),
+          `${option.name} ${option.id} ${acpOptionLabel(option, "antigravity")} ${option.options.map((value) => `${value.name} ${value.value}`).join(" ")}`.toLowerCase().includes(q))),
     );
     return matched;
   }, [language, search, resolvedAntigravityOptions, settings.shortcuts, guardEnabled]);
@@ -946,7 +950,11 @@ export function SettingsPage() {
     try {
       await runDetectHarness({
         agent,
-        refreshHarnessStatus,
+        refreshHarnessStatus: async () => {
+          await refreshHarnessStatus();
+          const state = useApp.getState();
+          if (state.harnessStatuses[agent]?.installed) await state.refreshHarnessModels(agent, true, cwd);
+        },
         getStatus: (id) => useApp.getState().harnessStatuses[id],
         showToast,
       });
@@ -1840,10 +1848,9 @@ export function SettingsPage() {
                         setAcpDefault("codex", "mode", value);
                       }} />} />}
                   {resolvedAcpOptions.length === 0 ? (
-                    <div className="setting-note py-3">{agent === "codex" ? msg("等待 Codex 返回模型列表") : (msg("首次连接 {value} 后可以设置默认选项", { value: harnessLabel(agent) }))}</div>
+                    <div className="setting-note py-3">{msg("当前未获取到可选设置")}</div>
                   ) : (() => {
                     const modelOpt = findAcpConfigOption(resolvedAcpOptions, "model");
-                    const hasModeOpt = Boolean(findAcpConfigOption(resolvedAcpOptions, "mode"));
                     const selectedModel = modelOpt ? (defaults?.[modelOpt.id] || modelOpt.currentValue) : undefined;
                     const selectedModelChoice = modelOpt?.options.find((o) => o.value === selectedModel);
                     return (
@@ -1853,6 +1860,16 @@ export function SettingsPage() {
                           const isThought = category === "thought_level";
                           const isMode = category === "mode";
                           if ((isMode || option.id === "collaboration") && agent === "codex") return null;
+                          if (isMode && agent === "kimi") {
+                            const value = option.currentValue;
+                            const mode = acpModePresentation(agent, value);
+                            return <SettingRow key={option.id} title={acpOptionLabel(option, agent)}
+                              description={acpOptionValueDescription(option, value, agent)}
+                              control={<span className={`flex items-center gap-1.5 text-ui-sm ${mode?.color ?? "text-muted"}`}>
+                                {mode && <PermissionModeIcon mode={mode.icon} size={14} />}
+                                {value ? `${msg("跟随 CLI")} · ${acpOptionValueLabel(option, value, agent)}` : msg("跟随 CLI")}
+                              </span>} />;
+                          }
                           const choices = isThought
                             ? resolveAcpThoughtChoices({
                                 modelValue: selectedModel,
@@ -1860,36 +1877,47 @@ export function SettingsPage() {
                                 rawThoughtOption: option,
                                 modelCapabilities: catalog?.modelCapabilities,
                                 thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
+                                allowRawForUnknownModel: agent !== "kimi" && agent !== "pi" && agent !== "opencode",
                               })
                             : agent === "antigravity" && isMode && !option.options.some((item) => item.value === ACP_TURBO_MODE)
                               ? [...option.options, { value: ACP_TURBO_MODE, name: msg("全放行") }]
                               : option.options;
                           if (isThought && choices.length === 0) return null;
                           const currentDefault = defaults?.[option.id] ?? "";
+                          const label = acpOptionLabel(option, agent);
+                          const cliValue = choices.find((choice) => choice.value === option.currentValue)?.value;
+                          const followLabel = isMode && agent === "antigravity"
+                            ? msg("跟随 CLI") : msg("跟随 {value} 默认", { value: harnessLabel(agent) });
+                          const modeDescription = isMode
+                            ? acpOptionValueDescription(option, currentDefault || cliValue || "", agent)
+                            : undefined;
                           return (
                             <SettingRow
                               key={option.id}
-                              title={acpOptionLabel(option)}
+                              title={label}
+                              description={modeDescription}
                               control={
-                                <SettingSelect ariaLabel={acpOptionLabel(option)} value={currentDefault} onChange={(value) => setAcpDefault(agent, option.id, value || null)}
+                                <SettingSelect ariaLabel={label} value={currentDefault} onChange={(value) => setAcpDefault(agent, option.id, value || null)}
                                   options={[
-                                    { value: "", label: msg("跟随 {value} 默认", { value: harnessLabel(agent) }) },
+                                    { value: "", label: cliValue ? `${followLabel} · ${acpOptionValueLabel(option, cliValue, agent)}` : followLabel },
                                     ...(currentDefault && !choices.some((value) => value.value === currentDefault)
-                                      ? [{ value: currentDefault, label: acpOptionValueLabel(option, currentDefault) }] : []),
-                                    ...choices.map((value) => ({
-                                      value: value.value,
-                                      label: value.value === ACP_TURBO_MODE
-                                        ? msg("全放行 (Turbo)")
-                                        : acpOptionValueLabel(option, value.value),
-                                    })),
+                                      ? [{ value: currentDefault, label: acpOptionValueLabel(option, currentDefault, agent) }] : []),
+                                    ...choices.map((choice) => {
+                                      const mode = isMode ? acpModePresentation(agent, choice.value) : undefined;
+                                      return {
+                                        value: choice.value,
+                                        label: agent === "antigravity" && choice.value === ACP_TURBO_MODE
+                                          ? msg("全放行 (Turbo)")
+                                          : acpOptionValueLabel(option, choice.value, agent),
+                                        hint: acpOptionValueDescription(option, choice.value, agent),
+                                        icon: mode && <PermissionModeIcon mode={mode.icon} size={14} className={mode.color} />,
+                                      };
+                                    }),
                                   ]} />
                               }
                             />
                           );
                         })}
-                        {agent === "antigravity" && !hasModeOpt && (
-                          <div className="setting-note py-2.5">{msg("发送第一条 Antigravity 消息后，这里可额外设置默认模式")}</div>
-                        )}
                       </>
                     );
                   })()}
@@ -1904,7 +1932,9 @@ export function SettingsPage() {
                   {(isExternalAcp(agent) ? [
                     msg("模型和思考强度以当前 ACP 会话返回的选项为准，暂不提供账户额度。"),
                     msg("侧边分叉和已移除的会话可能仍保存在 CLI 中。"),
-                    agent === "pi" ? msg("Pi 原生工具可能直接执行。请只在可信项目中使用，授权提示取决于 Pi 扩展。") : agent === "kimi" ? msg("Auto 和 YOLO 可能自动批准敏感操作。需要逐次确认时，请选择询问模式。") : msg("请在 OpenCode 中配置工具权限。"),
+                    agent === "pi" ? msg("Pi 原生工具可能直接执行。请只在可信项目中使用，授权提示取决于 Pi 扩展。")
+                      : agent === "kimi" ? msg("按需询问会自动放行常规操作，敏感操作仍需确认。全放行也会自动批准敏感操作，执行计划仍需确认。旧版 Kimi Code 的模式或行为可能不同；需要逐次确认时请选择询问。")
+                        : msg("请在 OpenCode 中配置工具权限。"),
                   ] : agent === "codex" ? [
                     msg("侧边聊天是临时分叉，关闭后不保留"),
                     msg("需要你批准的工具请求会显示在侧边聊天中"),

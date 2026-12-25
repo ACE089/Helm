@@ -336,6 +336,17 @@ export interface HarnessModelCapability {
   defaultEffort?: string;
 }
 
+export interface HarnessCatalogResponse {
+  models: HarnessModelCapability[];
+  defaultMode?: string;
+  defaultModel?: string;
+}
+
+export interface HarnessCatalogChangedPayload {
+  harness: string;
+  cwd?: string;
+}
+
 export interface HarnessUsage {
   groups: {
     name: string;
@@ -464,6 +475,22 @@ export interface CodexGenerateCommitMessageParams {
   model?: string | null;
 }
 
+export type ExternalDependencyEcosystem = "jvm" | "rust" | "python" | "node" | "go";
+
+export interface ExternalDependencyQuery {
+  ecosystem: ExternalDependencyEcosystem;
+  specifier: string;
+  symbol?: string;
+  extraPackages?: string[];
+  sourcePath: string;
+}
+
+export interface ResolvedExternalDependency {
+  path: string;
+  content: WorkspaceFileContent;
+  line?: number | null;
+}
+
 export interface WorkspaceFileContent {
   path: string;        // relative to cwd
   name: string;
@@ -479,6 +506,8 @@ export interface WorkspaceFileContent {
   mediaUrl?: string | null;   // helm-media:// streaming URL for images, video, audio, pdf, and svg
   previewUrl?: string | null; // helm-preview:// sandboxed preview URL for HTML documents
   absPath?: string | null;    // canonical absolute path for media open/reveal actions
+  originLabel?: string | null;
+  isDecompiled?: boolean | null;
 }
 
 export type ProviderRoute = "residential" | "direct";
@@ -680,6 +709,11 @@ export interface WorkspaceGitSnapshot {
   totalAdditions: number;
   totalDeletions: number;
   scannedAtMs: number;
+}
+
+export interface WorkspaceGitFileStatuses {
+  files: Record<string, GitFileStatus>;
+  repoStamps: Record<string, string>;
 }
 
 export interface GitDiffLine {
@@ -1020,6 +1054,9 @@ export interface Bridge {
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   listSlashCommands(harness: string, cwd: string): Promise<CommandInfo[]>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
+  harnessCatalog(harness: string, cwd?: string): Promise<HarnessCatalogResponse>;
+  watchHarnessCatalog?(harness: string, cwd: string): Promise<void>;
+  onHarnessCatalogChanged?(handler: (payload: HarnessCatalogChangedPayload) => void): Promise<() => void>;
   harnessUsage(harness: string, force?: boolean): Promise<HarnessUsage>;
   checkHarnessAuth?(harness: string, verify?: boolean): Promise<boolean>;
   onHarnessAuthChanged?(handler: (payload: HarnessAuthChangedPayload) => void): Promise<() => void>;
@@ -1087,6 +1124,10 @@ export interface Bridge {
   ): Promise<WorkspaceSymbolMatch[]>;
   readWorkspaceFile(cwd: string, relPath: string): Promise<WorkspaceFileContent>;
   workspaceFileStamps?(cwd: string, relPaths: string[]): Promise<(string | null)[]>;
+  resolveExternalDependency?(
+    cwd: string,
+    query: ExternalDependencyQuery,
+  ): Promise<ResolvedExternalDependency | null>;
   revealInFinder?(cwd: string, relPath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
   pickDirectory(): Promise<string | null>;
@@ -1108,6 +1149,7 @@ export interface Bridge {
   providerApply(profileId: string): Promise<ProviderResult>;
   providerRestore(): Promise<ProviderResult>;
   gitWorkspaceSnapshot(cwd: string, maxDepth?: number): Promise<WorkspaceGitSnapshot>;
+  gitWorkspaceFileStatuses?(cwd: string, maxDepth?: number): Promise<WorkspaceGitFileStatuses>;
   gitCommitContext(cwd: string, repoRelPath: string): Promise<GitCommitContext>;
   gitFileDiff(cwd: string, repoRelPath: string, filePath: string, staged: boolean, untracked: boolean, commitContext?: boolean): Promise<GitFileDiff>;
   gitFileBlame?(cwd: string, relPath: string): Promise<GitBlameRange[]>;

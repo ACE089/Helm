@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent } from "react";
 import { canLaunchTab, tabUnavailableReason, sideChatOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
 import { harnessLabel, hasCapability } from "../harness";
+import { findAcpConfigOption } from "../chat/acp-thought";
 import { attachmentDisplayLabel, type AttachmentItem } from "../chat/composer-model";
 import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
 import { isInterruptedUserText } from "../chat/reducer";
@@ -81,14 +82,22 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
   const choose = (key: "model" | "effort", value: string) =>
     useApp.getState().setSideChoice(tab.id, thread.id, key, value);
   const locked = thread.live && tab.harness === "claude";
+  const sessionOptions = thread.live || thread.acpSessionId ? thread.chat.acp?.configOptions : undefined;
+  const sessionModel = findAcpConfigOption(sessionOptions, "model")?.currentValue || undefined;
+  const sessionThought = findAcpConfigOption(sessionOptions, "thought_level");
+  const selectedModel = thread.model ?? sessionModel;
+  const sameSessionModel = !thread.model || thread.model === sessionModel;
+  const discoveredCatalog = tab.harness === "kimi" || tab.harness === "pi" || tab.harness === "opencode";
+  const visibleEfforts = discoveredCatalog && sameSessionModel && sessionThought?.options.length
+    ? sessionThought.options : efforts;
 
-  if (models.length === 0 && efforts.length === 0) return null;
+  if (models.length === 0 && visibleEfforts.length === 0) return null;
 
   const mainModelName =
     models.find((m) => m.value === mainModel)?.name ??
     (mainModel && mainModel !== "default" ? mainModel : undefined);
-  const selectedModelName = thread.model
-    ? (models.find((m) => m.value === thread.model)?.name ?? thread.model)
+  const selectedModelName = selectedModel
+    ? (models.find((m) => m.value === selectedModel)?.name ?? selectedModel)
     : undefined;
   const modelLabel =
     selectedModelName ?? mainModelName ?? (models.length > 0 ? msg("跟随主会话") : harnessLabel(tab.harness));
@@ -112,9 +121,11 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
       : [];
 
   const autoEffortLabel = autoEffort ? formatEffortLabel(autoEffort) : undefined;
-  const effortLabel = effort ? formatEffortLabel(effort) : undefined;
+  const selectedEffort = thread.effort ?? (sameSessionModel ? sessionThought?.currentValue || effort : effort);
+  const currentEffort = visibleEfforts.find((item) => item.value === selectedEffort);
+  const effortLabel = currentEffort && formatEffortLabel(currentEffort.value, currentEffort.name);
   const effortOptions =
-    efforts.length > 0
+    visibleEfforts.length > 0
       ? [
           {
             value: "",
@@ -124,7 +135,7 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
               ? msg("跟随主会话（当前：{effort}）", { effort: autoEffortLabel })
               : msg("使用模型默认思考强度"),
           },
-          ...efforts.map((e) => ({
+          ...visibleEfforts.map((e) => ({
             value: e.value,
             label: formatEffortLabel(e.value, e.name),
             ...("description" in e && typeof e.description === "string" && e.description
@@ -134,7 +145,7 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
         ]
       : [];
 
-  const baseTitle = !thread.model && mainModelName ? msg("跟随主会话 · {model}", { model: mainModelName }) : modelLabel;
+  const baseTitle = !selectedModel && mainModelName ? msg("跟随主会话 · {model}", { model: mainModelName }) : modelLabel;
   const withEffortTitle = effortLabel ? `${baseTitle} · ${effortLabel}` : baseTitle;
   const triggerTitle = locked
     ? msg("{title}（Claude 思考强度在启动时确定，清空后可重新选择）", { title: withEffortTitle })
@@ -151,8 +162,8 @@ function SideChoices({ tab, thread, busy }: { tab: TabState; thread: SideChatThr
       effortLabel={effortLabel}
       effortValue={thread.effort ?? ""}
       effortOptions={effortOptions}
-      onEffortChange={efforts.length > 0 && !locked ? (value) => choose("effort", value) : undefined}
-      onEffortReset={efforts.length > 0 && !locked ? () => choose("effort", "") : undefined}
+      onEffortChange={visibleEfforts.length > 0 && !locked ? (value) => choose("effort", value) : undefined}
+      onEffortReset={visibleEfforts.length > 0 && !locked ? () => choose("effort", "") : undefined}
       effortResetDisabled={!thread.effort}
       disabled={busy || (models.length === 0 && locked)}
       align="left"

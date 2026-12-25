@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { Fragment, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   useApp,
@@ -8,7 +8,11 @@ import {
   type TabState,
 } from "../app-store";
 import { bridge } from "../bridge";
-import type { GitBlameRange, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import type { GitBlameRange, GitFileStatus, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import {
+  normalizeWorkspaceRelPath,
+  useWorkspaceGitFileStatuses,
+} from "../git/file-statuses";
 import { formatDisplayPath } from "../git/path-format";
 import type { PersistedOpenFileTab } from "../persistence";
 import { startColumnDrag } from "./column-drag";
@@ -70,13 +74,30 @@ import {
   textRangeInElement,
 } from "./file-navigation";
 import { takeFile } from "./file-preload";
-import { isExternalFilePath, stripExternalFilePrefix } from "./file-path-resolver";
+import {
+  displayVirtualFilePath,
+  isExternalFilePath,
+  isJdkFilePath,
+  isVirtualDependencyPath,
+  parseJarFilePath,
+} from "./file-path-resolver";
 import { matchShortcut } from "./shortcuts";
 import {
   highlightCodeLines,
+  highlightCodeLinesAsync,
+  highlightCodeSlice,
   highlightContainerClass,
   resolveHighlightLanguage,
+  shouldUseProgressiveHighlight,
 } from "./syntax-highlight";
+import { FileTypeBadge } from "./FileTypeBadge";
+import {
+  gitStatusFileNameClass,
+  gitStatusLabel,
+  isTestFilePath,
+} from "./ReviewVisuals";
+import { computeMaxLineChars, fileViewerCache } from "./file-viewer-cache";
+import { computeScrollTopForIndex, computeVirtualRange } from "./virtual-list";
 import { useCodeNavigation } from "./use-code-navigation";
 import { msg, useUiLanguage } from "../locale";
 
@@ -116,13 +137,45 @@ export type VisibleTreeNode =
 const WIDE_BREAKPOINT = 680;
 const DEFAULT_TREE_WIDTH = 260;
 const MIN_TREE_WIDTH = 180;
+const TREE_ROW_HEIGHT = 26;
+const TREE_VIRTUAL_THRESHOLD = 150;
+const TREE_VIRTUAL_OVERSCAN = 24;
+const TREE_VIRTUAL_STEP = 12;
+const TREE_VIRTUAL_SSR_COUNT = 120;
+const DEFAULT_CODE_LINE_HEIGHT = 22;
+const CODE_VIRTUAL_THRESHOLD = 200;
+const CODE_VIRTUAL_OVERSCAN = 40;
+const CODE_VIRTUAL_STEP = 16;
+const CODE_VIRTUAL_SSR_COUNT = 120;
+const CODE_PADDING_TOP = 8;
+const WRAP_CHUNK_SIZE = 50;
+const SCROLL_NOTIFY_THROTTLE_MS = 250;
 const SEARCH_DEBOUNCE_MS = 180;
 const FILE_POLL_INTERVAL_MS = 1000;
 const MAX_PAINTED_FIND_RANGES = 800;
+const MAX_BLAME_CACHE_ENTRIES = 6;
+const MAX_CACHED_COLLAPSED_DIRS = 120;
+const MAX_PREVIEW_MODE_ENTRIES = 64;
 const CONTEXT_MENU_WIDTH = 176;
 const CONTEXT_MENU_ITEM_HEIGHT = 32;
 const CONTEXT_MENU_MARGIN = 8;
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
+/** Return true if a workspace file or directory belongs to a test scope (IDEA Tests color). */
+export function isTestEntryPath(entryPath: string, isDir: boolean): boolean {
+  const normalized = entryPath.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!normalized) return false;
+  return isTestFilePath(isDir ? `${normalized}/_` : normalized);
+}
+
+function readCodeLineHeight(el: HTMLElement | null): number {
+  if (!el || typeof window === "undefined" || typeof getComputedStyle !== "function") {
+    return DEFAULT_CODE_LINE_HEIGHT;
+  }
+  const raw = getComputedStyle(el).getPropertyValue("--code-line-height").trim();
+  const parsed = parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_CODE_LINE_HEIGHT;
+}
 
 function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -401,8 +454,29 @@ export function isSameFileContent(
     (a.previewUrl ?? null) === (b.previewUrl ?? null) &&
     (a.absPath ?? null) === (b.absPath ?? null) &&
     a.language === b.language &&
-    (a.stamp ?? null) === (b.stamp ?? null)
+    (a.stamp ?? null) === (b.stamp ?? null) &&
+    (a.originLabel ?? null) === (b.originLabel ?? null) &&
+    Boolean(a.isDecompiled) === Boolean(b.isDecompiled)
   );
+}
+
+function updateDirEntriesBounded(
+  prev: Record<string, WorkspaceFileEntry[]>,
+  relDir: string,
+  entries: WorkspaceFileEntry[],
+  expandedDirs: Readonly<Record<string, boolean>>,
+): Record<string, WorkspaceFileEntry[]> {
+  const next: Record<string, WorkspaceFileEntry[]> = { ...prev, [relDir]: entries };
+  const keys = Object.keys(next);
+  let remaining = keys.length;
+  if (remaining <= MAX_CACHED_COLLAPSED_DIRS) return next;
+  for (const key of keys) {
+    if (key === "" || key === relDir || expandedDirs[key]) continue;
+    delete next[key];
+    remaining -= 1;
+    if (remaining <= MAX_CACHED_COLLAPSED_DIRS) break;
+  }
+  return next;
 }
 
 function isImageFileName(name: string): boolean {
@@ -539,62 +613,6 @@ function IconLocate({ size = 14, className }: { size?: number; className?: strin
   );
 }
 
-function fileIconColorClass(name: string): string {
-  const lower = name.toLowerCase();
-  const dot = lower.lastIndexOf(".");
-  const ext = dot > 0 ? lower.slice(dot + 1) : "";
-  switch (ext) {
-    case "ts":
-    case "tsx":
-    case "mts":
-    case "cts":
-      return "text-blue/80";
-    case "js":
-    case "jsx":
-    case "mjs":
-    case "cjs":
-      return "text-warn/85";
-    case "java":
-    case "kt":
-    case "kts":
-    case "rs":
-    case "swift":
-      return "text-[#d97757]";
-    case "go":
-    case "css":
-    case "scss":
-    case "less":
-      return "text-[#0891b2]";
-    case "py":
-    case "sh":
-    case "bash":
-    case "zsh":
-    case "vue":
-      return "text-ok/85";
-    case "json":
-    case "yaml":
-    case "yml":
-    case "toml":
-    case "xml":
-    case "properties":
-    case "ini":
-      return "text-[#9e880d]";
-    case "md":
-    case "mdx":
-      return "text-[#7c3aed]/80";
-    case "html":
-    case "htm":
-      return "text-[#e34f26]/85";
-    case "csv":
-    case "tsv":
-      return "text-ok/85";
-    case "pdf":
-      return "text-danger/80";
-    default:
-      return "text-muted";
-  }
-}
-
 function FileEntryIcon({ entry, expanded }: { entry: WorkspaceFileEntry; expanded?: boolean }) {
   if (entry.isDir) {
     return expanded ? (
@@ -609,8 +627,151 @@ function FileEntryIcon({ entry, expanded }: { entry: WorkspaceFileEntry; expande
   if (isVideoFileName(entry.name)) {
     return <IconVideo size={14} className="shrink-0 text-[#7c3aed]/80" />;
   }
-  return <IconFile size={14} className={`shrink-0 ${fileIconColorClass(entry.name)}`} />;
+  return <FileTypeBadge fileName={entry.name} inline className="shrink-0 !mr-0" />;
 }
+
+interface FileTreeRowProps {
+  node: VisibleTreeNode;
+  selected: boolean;
+  contextMenuActive: boolean;
+  fileStatus?: GitFileStatus;
+  dirStatus?: GitFileStatus;
+  onSelectEntry: (entry: WorkspaceFileEntry) => void;
+  onOpenEntryInTab?: (entry: WorkspaceFileEntry) => void;
+  onOpenContextMenu: (event: ReactMouseEvent, entry: WorkspaceFileEntry) => void;
+}
+
+const FileTreeRow = memo(function FileTreeRow({
+  node,
+  selected,
+  contextMenuActive,
+  fileStatus,
+  dirStatus,
+  onSelectEntry,
+  onOpenEntryInTab,
+  onOpenContextMenu,
+}: FileTreeRowProps) {
+  if (node.kind === "empty") {
+    const isTest = isTestEntryPath(node.parentPath, true);
+    return (
+      <div
+        style={{ paddingLeft: `${8 + node.depth * 14 + 20}px` }}
+        className={`relative flex h-[26px] items-center text-[11.5px] italic text-subtle ${
+          isTest ? "file-tree-row-test rounded-md" : ""
+        }`}
+      >
+        {node.depth > 0 &&
+          Array.from({ length: node.depth }, (_, level) => (
+            <span
+              key={level}
+              aria-hidden="true"
+              style={{ left: `${15 + level * 14}px` }}
+              className="pointer-events-none absolute inset-y-0 w-px bg-line/70"
+            />
+          ))}
+        <span className="truncate">{msg("空文件夹")}</span>
+      </div>
+    );
+  }
+
+  const { entry, depth, isExpanded, isLoading } = node;
+  const isTest = isTestEntryPath(entry.path, entry.isDir);
+  const rowTitle = entry.isDir
+    ? dirStatus
+      ? `${entry.path} · ${gitStatusLabel(dirStatus)}`
+      : entry.path
+    : fileStatus
+      ? msg("{path}（双击在新标签打开）", {
+          path: `${entry.path} · ${gitStatusLabel(fileStatus)}`,
+        })
+      : msg("{path}（双击在新标签打开）", { path: entry.path });
+
+  return (
+    <button
+      type="button"
+      role="treeitem"
+      data-tree-path={entry.path}
+      data-active={selected ? "true" : undefined}
+      data-focused={contextMenuActive ? "true" : undefined}
+      aria-level={depth + 1}
+      aria-expanded={entry.isDir ? isExpanded : undefined}
+      aria-selected={selected}
+      title={rowTitle}
+      onClick={(event) => {
+        const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+        if (!entry.isDir && mod && onOpenEntryInTab) {
+          onOpenEntryInTab(entry);
+        } else {
+          onSelectEntry(entry);
+        }
+      }}
+      onDoubleClick={
+        entry.isDir || !onOpenEntryInTab
+          ? undefined
+          : () => onOpenEntryInTab(entry)
+      }
+      onKeyDown={(event) => {
+        if (!entry.isDir && onOpenEntryInTab && event.key === "Enter" && !isImeComposing(event)) {
+          event.preventDefault();
+          onOpenEntryInTab(entry);
+        }
+      }}
+      onContextMenu={(event) => onOpenContextMenu(event, entry)}
+      style={{ paddingLeft: `${8 + depth * 14}px` }}
+      className={`relative flex h-[26px] w-full items-center gap-1.5 rounded-md pr-2 text-left transition-colors ${
+        isTest ? "file-tree-row-test " : ""
+      }${
+        selected
+          ? isTest
+            ? "text-ink-strong"
+            : "bg-active text-ink-strong"
+          : contextMenuActive
+            ? isTest
+              ? "text-ink"
+              : "bg-hover text-ink"
+            : isTest
+              ? "text-ink"
+              : "text-ink hover:bg-hover"
+      } ${entry.isHidden ? "opacity-75" : ""}`}
+    >
+      {depth > 0 &&
+        Array.from({ length: depth }, (_, level) => (
+          <span
+            key={level}
+            aria-hidden="true"
+            style={{ left: `${15 + level * 14}px` }}
+            className="pointer-events-none absolute inset-y-0 w-px bg-line/70"
+          />
+        ))}
+      <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-muted">
+        {entry.isDir ? (
+          isLoading ? (
+            <span className="spinner !h-2.5 !w-2.5" />
+          ) : isExpanded ? (
+            <IconChevronDown size={12} />
+          ) : (
+            <IconChevronRight size={12} />
+          )
+        ) : null}
+      </span>
+      <FileEntryIcon entry={entry} expanded={isExpanded} />
+      <span
+        className={`min-w-0 flex-1 truncate text-ui ${
+          !entry.isDir && fileStatus ? gitStatusFileNameClass(fileStatus) : ""
+        }`}
+      >
+        {entry.name}
+      </span>
+      {entry.isDir && dirStatus && (
+        <span
+          aria-label={gitStatusLabel(dirStatus)}
+          title={gitStatusLabel(dirStatus)}
+          className={`h-1.5 w-1.5 shrink-0 rounded-full git-dir-dot-${dirStatus}`}
+        />
+      )}
+    </button>
+  );
+});
 
 export interface FileTreePanelProps {
   cwd: string;
@@ -629,6 +790,8 @@ export interface FileTreePanelProps {
   expandedCount: number;
   selectedPath: string | null;
   activeFilePath?: string | null;
+  gitFileStatuses?: Readonly<Record<string, GitFileStatus>>;
+  gitDirStatuses?: Readonly<Record<string, GitFileStatus>>;
   refreshing: boolean;
   onToggleSort: () => void;
   onToggleHidden: () => void;
@@ -649,7 +812,7 @@ export interface FileTreePanelProps {
   onResetTreeWidth?: () => void;
 }
 
-export function FileTreePanel({
+export const FileTreePanel = memo(function FileTreePanel({
   cwd,
   isWide,
   treeWidth,
@@ -666,6 +829,8 @@ export function FileTreePanel({
   expandedCount,
   selectedPath,
   activeFilePath,
+  gitFileStatuses,
+  gitDirStatuses,
   refreshing,
   onToggleSort,
   onToggleHidden,
@@ -696,6 +861,87 @@ export function FileTreePanel({
     left: number;
     top: number;
   } | null>(null);
+  const [treeScrollTop, setTreeScrollTop] = useState(0);
+  const [treeViewportHeight, setTreeViewportHeight] = useState(0);
+  const treeViewportHeightRef = useRef(0);
+  treeViewportHeightRef.current = treeViewportHeight;
+  const nodesLengthRef = useRef(nodes.length);
+  nodesLengthRef.current = nodes.length;
+  const treeScrollRafRef = useRef<number | null>(null);
+
+  const treeVirtualRange = useMemo(
+    () =>
+      computeVirtualRange({
+        scrollTop: treeScrollTop,
+        viewportHeight: treeViewportHeight,
+        totalCount: nodes.length,
+        itemHeight: TREE_ROW_HEIGHT,
+        threshold: TREE_VIRTUAL_THRESHOLD,
+        overscan: TREE_VIRTUAL_OVERSCAN,
+        step: TREE_VIRTUAL_STEP,
+        ssrCount: TREE_VIRTUAL_SSR_COUNT,
+      }),
+    [nodes.length, treeScrollTop, treeViewportHeight],
+  );
+  const treeRangeRef = useRef(treeVirtualRange);
+  treeRangeRef.current = treeVirtualRange;
+
+  useLayoutEffect(() => {
+    const el = treeContainerRef.current;
+    if (el) el.scrollTop = 0;
+    setTreeScrollTop(0);
+  }, [cwd]);
+
+  useLayoutEffect(() => {
+    const el = treeContainerRef.current;
+    if (!el) return;
+    const measure = () => {
+      const h = Math.round(el.clientHeight);
+      if (h > 0) setTreeViewportHeight((prev) => (prev === h ? prev : h));
+    };
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [cwd, isSearching]);
+
+  useEffect(() => {
+    return () => {
+      if (treeScrollRafRef.current !== null) {
+        cancelAnimationFrame(treeScrollRafRef.current);
+        treeScrollRafRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleTreeScroll = useCallback(() => {
+    if (treeScrollRafRef.current !== null) return;
+    treeScrollRafRef.current = requestAnimationFrame(() => {
+      treeScrollRafRef.current = null;
+      const el = treeContainerRef.current;
+      if (!el) return;
+      const nextScrollTop = el.scrollTop;
+      const next = computeVirtualRange({
+        scrollTop: nextScrollTop,
+        viewportHeight: el.clientHeight || treeViewportHeightRef.current,
+        totalCount: nodesLengthRef.current,
+        itemHeight: TREE_ROW_HEIGHT,
+        threshold: TREE_VIRTUAL_THRESHOLD,
+        overscan: TREE_VIRTUAL_OVERSCAN,
+        step: TREE_VIRTUAL_STEP,
+        ssrCount: TREE_VIRTUAL_SSR_COUNT,
+      });
+      const prev = treeRangeRef.current;
+      if (
+        prev.virtualized !== next.virtualized ||
+        prev.startIndex !== next.startIndex ||
+        prev.endIndex !== next.endIndex
+      ) {
+        setTreeScrollTop(nextScrollTop);
+      }
+    });
+  }, []);
 
   const hasContextMenuActions = Boolean(onRevealInFinder || onCopyEntryPath || onOpenEntryInTab);
 
@@ -755,13 +1001,30 @@ export function FileTreePanel({
     if (!treeScrollSeq || lastTreeScroll.current === treeScrollSeq || !selectedPath || isSearching) return;
     const container = treeContainerRef.current;
     if (!container) return;
+    const nodeIndex = nodes.findIndex(
+      (n) => n.kind === "entry" && n.entry.path === selectedPath,
+    );
+    if (nodeIndex === -1) return;
+    lastTreeScroll.current = treeScrollSeq;
+    const vh = container.clientHeight || treeViewportHeightRef.current;
+    if (treeVirtualRange.virtualized && vh > 0) {
+      const targetTop = computeScrollTopForIndex({
+        index: nodeIndex,
+        itemHeight: TREE_ROW_HEIGHT,
+        viewportHeight: vh,
+        totalCount: nodes.length,
+        align: "center",
+        paddingTop: 6,
+      });
+      container.scrollTop = targetTop;
+      setTreeScrollTop(targetTop);
+      return;
+    }
     const target = Array.from(container.querySelectorAll<HTMLElement>("[data-tree-path]")).find(
       (el) => el.dataset.treePath === selectedPath,
     );
-    if (!target) return;
-    lastTreeScroll.current = treeScrollSeq;
-    target.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
-  }, [treeScrollSeq, selectedPath, isSearching, nodes]);
+    target?.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
+  }, [treeScrollSeq, selectedPath, isSearching, nodes, treeVirtualRange.virtualized]);
 
   return (
     <div
@@ -900,7 +1163,11 @@ export function FileTreePanel({
       </div>
 
       {/* Tree / Search Results Body */}
-      <div ref={treeContainerRef} className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5">
+      <div
+        ref={treeContainerRef}
+        onScroll={isSearching ? undefined : handleTreeScroll}
+        className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5"
+      >
         {!cwd ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
             <IconFolder size={20} className="text-subtle" />
@@ -928,13 +1195,30 @@ export function FileTreePanel({
                 const selected = !entry.isDir && selectedPath === entry.path;
                 const formatted = formatDisplayPath(entry.path);
                 const sizeLabel = entry.isDir ? "" : formatFileSize(entry.size);
+                const normPath = normalizeWorkspaceRelPath(entry.path);
+                const fileStatus = !entry.isDir ? gitFileStatuses?.[normPath] : undefined;
+                const dirStatus = entry.isDir ? gitDirStatuses?.[normPath] : undefined;
+                const isTest = isTestEntryPath(entry.path, entry.isDir);
+                const contextActive = contextMenu?.entry.path === entry.path;
                 return (
                   <button
                     key={entry.path}
                     type="button"
                     role="option"
                     aria-selected={selected}
-                    title={entry.isDir ? entry.path : msg("{path}（双击在新标签打开）", { path: entry.path })}
+                    data-active={selected ? "true" : undefined}
+                    data-focused={contextActive ? "true" : undefined}
+                    title={
+                      entry.isDir
+                        ? dirStatus
+                          ? `${entry.path} · ${gitStatusLabel(dirStatus)}`
+                          : entry.path
+                        : fileStatus
+                          ? msg("{path}（双击在新标签打开）", {
+                              path: `${entry.path} · ${gitStatusLabel(fileStatus)}`,
+                            })
+                          : msg("{path}（双击在新标签打开）", { path: entry.path })
+                    }
                     onClick={(event) => {
                       const mod = IS_MAC ? event.metaKey : event.ctrlKey;
                       if (!entry.isDir && mod && onOpenEntryInTab) {
@@ -956,16 +1240,28 @@ export function FileTreePanel({
                     }}
                     onContextMenu={(event) => openContextMenu(event, entry)}
                     className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors ${
+                      isTest ? "file-tree-row-test " : ""
+                    }${
                       selected
-                        ? "bg-active text-ink-strong"
-                        : contextMenu?.entry.path === entry.path
-                          ? "bg-hover text-ink"
-                          : "text-ink hover:bg-hover"
+                        ? isTest
+                          ? "text-ink-strong"
+                          : "bg-active text-ink-strong"
+                        : contextActive
+                          ? isTest
+                            ? "text-ink"
+                            : "bg-hover text-ink"
+                          : isTest
+                            ? "text-ink"
+                            : "text-ink hover:bg-hover"
                     } ${entry.isHidden ? "opacity-75" : ""}`}
                   >
                     <FileEntryIcon entry={entry} />
                     <div className="min-w-0 flex-1">
-                      <div className="truncate text-ui font-medium text-ink">
+                      <div
+                        className={`truncate text-ui font-medium ${
+                          fileStatus ? gitStatusFileNameClass(fileStatus) : "text-ink"
+                        }`}
+                      >
                         {formatted.fileName}
                       </div>
                       {formatted.compactDir && (
@@ -977,6 +1273,13 @@ export function FileTreePanel({
                         </div>
                       )}
                     </div>
+                    {entry.isDir && dirStatus && (
+                      <span
+                        aria-label={gitStatusLabel(dirStatus)}
+                        title={gitStatusLabel(dirStatus)}
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full git-dir-dot-${dirStatus}`}
+                      />
+                    )}
                     {sizeLabel && (
                       <span className="shrink-0 text-code-sm text-subtle">
                         {sizeLabel}
@@ -1012,80 +1315,48 @@ export function FileTreePanel({
             <span>{msg("当前目录为空")}</span>
           </div>
         ) : (
-          <div role="tree" aria-label={msg("工作区文件树")} className="flex flex-col gap-0.5">
-            {nodes.map((node) => {
-              if (node.kind === "empty") {
+          <div role="tree" aria-label={msg("工作区文件树")} className="flex flex-col">
+            {treeVirtualRange.topSpacerPx > 0 && (
+              <div aria-hidden="true" style={{ height: treeVirtualRange.topSpacerPx }} />
+            )}
+            {nodes
+              .slice(treeVirtualRange.startIndex, treeVirtualRange.endIndex)
+              .map((node) => {
+                if (node.kind === "empty") {
+                  return (
+                    <FileTreeRow
+                      key={`empty:${node.parentPath}`}
+                      node={node}
+                      selected={false}
+                      contextMenuActive={false}
+                      onSelectEntry={onSelectEntry}
+                      onOpenEntryInTab={onOpenEntryInTab}
+                      onOpenContextMenu={openContextMenu}
+                    />
+                  );
+                }
+                const normPath = normalizeWorkspaceRelPath(node.entry.path);
+                const fileStatus = !node.entry.isDir ? gitFileStatuses?.[normPath] : undefined;
+                const dirStatus = node.entry.isDir ? gitDirStatuses?.[normPath] : undefined;
+                const selected = !node.entry.isDir && selectedPath === node.entry.path;
+                const contextActive = contextMenu?.entry.path === node.entry.path;
                 return (
-                  <div
-                    key={`empty:${node.parentPath}`}
-                    style={{ paddingLeft: `${8 + node.depth * 14 + 20}px` }}
-                    className="py-1 text-[11.5px] italic text-subtle"
-                  >
-                    {msg("空文件夹")}
-                  </div>
+                  <FileTreeRow
+                    key={node.entry.path}
+                    node={node}
+                    selected={selected}
+                    contextMenuActive={contextActive}
+                    fileStatus={fileStatus}
+                    dirStatus={dirStatus}
+                    onSelectEntry={onSelectEntry}
+                    onOpenEntryInTab={onOpenEntryInTab}
+                    onOpenContextMenu={openContextMenu}
+                  />
                 );
-              }
-
-              const { entry, depth, isExpanded, isLoading } = node;
-              const selected = !entry.isDir && selectedPath === entry.path;
-
-              return (
-                <button
-                  key={entry.path}
-                  type="button"
-                  role="treeitem"
-                  data-tree-path={entry.path}
-                  aria-level={depth + 1}
-                  aria-expanded={entry.isDir ? isExpanded : undefined}
-                  aria-selected={selected}
-                  title={entry.isDir ? entry.path : msg("{path}（双击在新标签打开）", { path: entry.path })}
-                  onClick={(event) => {
-                    const mod = IS_MAC ? event.metaKey : event.ctrlKey;
-                    if (!entry.isDir && mod && onOpenEntryInTab) {
-                      onOpenEntryInTab(entry);
-                    } else {
-                      onSelectEntry(entry);
-                    }
-                  }}
-                  onDoubleClick={
-                    entry.isDir || !onOpenEntryInTab
-                      ? undefined
-                      : () => onOpenEntryInTab(entry)
-                  }
-                  onKeyDown={(event) => {
-                    if (!entry.isDir && onOpenEntryInTab && event.key === "Enter" && !isImeComposing(event)) {
-                      event.preventDefault();
-                      onOpenEntryInTab(entry);
-                    }
-                  }}
-                  onContextMenu={(event) => openContextMenu(event, entry)}
-                  style={{ paddingLeft: `${8 + depth * 14}px` }}
-                  className={`flex w-full items-center gap-1.5 rounded-md pr-2 py-1 text-left transition-colors ${
-                    selected
-                      ? "bg-active text-ink-strong"
-                      : contextMenu?.entry.path === entry.path
-                        ? "bg-hover text-ink"
-                        : "text-ink hover:bg-hover"
-                  } ${entry.isHidden ? "opacity-75" : ""}`}
-                >
-                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-muted">
-                    {entry.isDir ? (
-                      isLoading ? (
-                        <span className="spinner !h-2.5 !w-2.5" />
-                      ) : isExpanded ? (
-                        <IconChevronDown size={12} />
-                      ) : (
-                        <IconChevronRight size={12} />
-                      )
-                    ) : null}
-                  </span>
-                  <FileEntryIcon entry={entry} expanded={isExpanded} />
-                  <span className="min-w-0 flex-1 truncate text-ui">
-                    {entry.name}
-                  </span>
-                </button>
-              );
-            })}
+              })}
+            {treeVirtualRange.bottomSpacerPx > 0 && (
+              <div aria-hidden="true" style={{ height: treeVirtualRange.bottomSpacerPx }} />
+            )}
           </div>
         )}
       </div>
@@ -1163,11 +1434,12 @@ export function FileTreePanel({
       )}
     </div>
   );
-}
+});
 
 export interface FileViewerPanelProps {
   selectedPath: string | null;
   fileContent: WorkspaceFileContent | null;
+  fileGitStatus?: GitFileStatus | null;
   loading: boolean;
   error: string | null;
   wrapLines: boolean;
@@ -1207,9 +1479,10 @@ export interface FileViewerPanelProps {
   onRefreshBlame?: () => void;
 }
 
-export function FileViewerPanel({
+export const FileViewerPanel = memo(function FileViewerPanel({
   selectedPath,
   fileContent,
+  fileGitStatus = null,
   loading,
   error,
   wrapLines,
@@ -1270,7 +1543,13 @@ export function FileViewerPanel({
   const deferredFindQuery = useDeferredValue(findQuery);
   const rawDisplayPath = fileContent?.path ?? selectedPath ?? "";
   const isExternal = isExternalFilePath(rawDisplayPath);
-  const displayPath = isExternal ? stripExternalFilePrefix(rawDisplayPath) : rawDisplayPath;
+  const isVirtualDep = isVirtualDependencyPath(rawDisplayPath);
+  const parsedJar = isVirtualDep ? parseJarFilePath(rawDisplayPath) : null;
+  const displayPath = displayVirtualFilePath(rawDisplayPath);
+  const originLabel =
+    fileContent?.originLabel ?? parsedJar?.jarName ?? (isJdkFilePath(rawDisplayPath) ? "JDK" : null);
+  const isDecompiled = Boolean(fileContent?.isDecompiled);
+  const showDependencyBadge = Boolean(isVirtualDep || originLabel);
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
   const previewKind = fileContent ? getTextPreviewKind(fileContent) : null;
   const isTextPreviewActive = Boolean(previewKind && effectivePreviewMode);
@@ -1416,18 +1695,280 @@ export function FileViewerPanel({
         "image/svg+xml",
       ].includes(fileContent.mediaType.toLowerCase()),
   );
+  const cachedEntry = useMemo(() => {
+    if (!cwd || !fileContent) return undefined;
+    const entry = fileViewerCache.get(cwd, fileContent.path);
+    if (!entry) return undefined;
+    const stamp = fileContent.stamp ?? null;
+    if (entry.stamp !== stamp || !isSameFileContent(entry.content, fileContent)) {
+      return undefined;
+    }
+    return entry;
+  }, [cwd, fileContent]);
+
   const codeLines = useMemo(() => {
     if (!fileContent || fileContent.content === null) return [];
+    if (cachedEntry) return cachedEntry.lines;
     return splitCodeLines(fileContent.content);
-  }, [fileContent]);
+  }, [cachedEntry, fileContent]);
 
-  const highlightedLines = useMemo(() => {
-    if (!fileContent || codeLines.length === 0) return null;
+  const maxLineChars = useMemo(() => {
+    if (codeLines.length === 0) return 0;
+    if (cachedEntry) return cachedEntry.maxLineChars;
+    return computeMaxLineChars(codeLines);
+  }, [cachedEntry, codeLines]);
+
+  const [codeScrollTop, setCodeScrollTop] = useState(0);
+  const [codeViewportHeight, setCodeViewportHeight] = useState(0);
+  const [rowHeight, setRowHeight] = useState(DEFAULT_CODE_LINE_HEIGHT);
+  const codeViewportHeightRef = useRef(0);
+  codeViewportHeightRef.current = codeViewportHeight;
+  const rowHeightRef = useRef(DEFAULT_CODE_LINE_HEIGHT);
+  rowHeightRef.current = rowHeight;
+  const codeLinesLenRef = useRef(codeLines.length);
+  codeLinesLenRef.current = codeLines.length;
+  const wrapLinesRef = useRef(wrapLines);
+  wrapLinesRef.current = wrapLines;
+  const scrollRafRef = useRef<number | null>(null);
+  const scrollNotifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastScrollNotifyAtRef = useRef(0);
+  const virtualSelectAllRef = useRef(false);
+  const suppressSelectionClearRef = useRef(false);
+  const pendingSelectionRestoreRef = useRef<{
+    path: string;
+    startLine: number;
+    endLine: number;
+    selectionText: string;
+  } | null>(null);
+
+  const virtualRange = useMemo(
+    () =>
+      wrapLines
+        ? {
+            virtualized: false,
+            startIndex: 0,
+            endIndex: codeLines.length,
+            topSpacerPx: 0,
+            bottomSpacerPx: 0,
+            totalHeightPx: codeLines.length * rowHeight,
+          }
+        : computeVirtualRange({
+            scrollTop: codeScrollTop,
+            viewportHeight: codeViewportHeight,
+            totalCount: codeLines.length,
+            itemHeight: rowHeight,
+            threshold: CODE_VIRTUAL_THRESHOLD,
+            overscan: CODE_VIRTUAL_OVERSCAN,
+            step: CODE_VIRTUAL_STEP,
+            ssrCount: CODE_VIRTUAL_SSR_COUNT,
+          }),
+    [codeLines.length, codeScrollTop, codeViewportHeight, rowHeight, wrapLines],
+  );
+  const virtualRangeRef = useRef(virtualRange);
+  virtualRangeRef.current = virtualRange;
+
+  const hasCodeSurface = Boolean(
+    fileContent &&
+      !hasRasterImage &&
+      !binaryMediaKind &&
+      !(fileContent.isImage && fileContent.isBinary) &&
+      !fileContent.isBinary &&
+      fileContent.content !== null &&
+      !isTextPreviewActive &&
+      codeLines.length > 0,
+  );
+
+  useLayoutEffect(() => {
+    if (!hasCodeSurface) return;
+    const container = codeContainerRef.current;
+    if (!container) return;
+    const measure = () => {
+      const nextHeight = Math.round(container.clientHeight);
+      if (nextHeight > 0) {
+        setCodeViewportHeight((prev) => (prev === nextHeight ? prev : nextHeight));
+      }
+      const nextLineHeight = readCodeLineHeight(container);
+      setRowHeight((prev) => (prev === nextLineHeight ? prev : nextLineHeight));
+    };
+    measure();
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    resizeObserver?.observe(container);
+    const mutationObserver =
+      typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+        ? new MutationObserver(measure)
+        : null;
+    if (mutationObserver && document.documentElement) {
+      mutationObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["style", "data-theme"],
+      });
+    }
+    return () => {
+      resizeObserver?.disconnect();
+      mutationObserver?.disconnect();
+    };
+  }, [hasCodeSurface, fileContent?.path, wrapLines]);
+
+  useEffect(() => {
+    return () => {
+      if (scrollRafRef.current !== null) {
+        cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = null;
+      }
+      if (scrollNotifyTimerRef.current !== null) {
+        clearTimeout(scrollNotifyTimerRef.current);
+        scrollNotifyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const prevCodePathRef = useRef<string | null>(fileContent?.path ?? null);
+  useLayoutEffect(() => {
+    const nextPath = fileContent?.path ?? null;
+    if (prevCodePathRef.current === nextPath) return;
+    prevCodePathRef.current = nextPath;
+    virtualSelectAllRef.current = false;
+    pendingSelectionRestoreRef.current = null;
+    if (
+      pendingHistoryRestore &&
+      pendingHistoryRestore.path === nextPath &&
+      pendingHistoryRestore.scrollTop !== undefined
+    ) {
+      return;
+    }
+    const container = codeContainerRef.current;
+    if (container) container.scrollTop = 0;
+    setCodeScrollTop(0);
+  }, [fileContent?.path, pendingHistoryRestore]);
+
+  const useProgressive = Boolean(
+    active && !isTextPreviewActive &&
+      fileContent &&
+      codeLines.length > 0 &&
+      shouldUseProgressiveHighlight(codeLines, fileContent.content?.length),
+  );
+  const cachedCompleteHighlights =
+    cachedEntry?.highlightedComplete && cachedEntry.highlightedLines
+      ? cachedEntry.highlightedLines
+      : null;
+
+  const syncHighlightedLines = useMemo(() => {
+    if (!active || isTextPreviewActive || !fileContent || codeLines.length === 0) return null;
+    if (cachedCompleteHighlights) return cachedCompleteHighlights;
+    if (useProgressive) return null;
     return highlightCodeLines(codeLines, {
       language: fileContent.language,
       filePath: fileContent.path,
     });
-  }, [codeLines, fileContent]);
+  }, [active, cachedCompleteHighlights, codeLines, fileContent, isTextPreviewActive, useProgressive]);
+
+  useEffect(() => {
+    if (!cwd || !fileContent || !syncHighlightedLines || cachedCompleteHighlights) return;
+    fileViewerCache.updateHighlightedLines(
+      cwd,
+      fileContent.path,
+      fileContent.stamp ?? null,
+      syncHighlightedLines,
+      true,
+    );
+  }, [cachedCompleteHighlights, cwd, fileContent, syncHighlightedLines]);
+
+  const [asyncHighlight, setAsyncHighlight] = useState<{
+    file: WorkspaceFileContent;
+    lines: string[] | null;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!useProgressive || !fileContent || codeLines.length === 0 || cachedCompleteHighlights) {
+      setAsyncHighlight((prev) => (prev ? null : prev));
+      return;
+    }
+    const controller = new AbortController();
+    setAsyncHighlight((prev) => (prev?.file === fileContent ? prev : null));
+    const targetCwd = cwd;
+    const targetPath = fileContent.path;
+    const targetStamp = fileContent.stamp ?? null;
+    void highlightCodeLinesAsync(codeLines, {
+      language: fileContent.language,
+      filePath: fileContent.path,
+      signal: controller.signal,
+    }).then((result) => {
+      if (controller.signal.aborted) return;
+      setAsyncHighlight({ file: fileContent, lines: result });
+      if (targetCwd && result) {
+        fileViewerCache.updateHighlightedLines(targetCwd, targetPath, targetStamp, result, true);
+      }
+    });
+    return () => {
+      controller.abort();
+    };
+  }, [cachedCompleteHighlights, codeLines, cwd, fileContent, useProgressive]);
+
+  const fullHighlightedLines =
+    syncHighlightedLines ?? (asyncHighlight?.file === fileContent ? asyncHighlight?.lines ?? null : null);
+
+  const viewportHighlightSlice = useMemo(() => {
+    if (
+      isTextPreviewActive ||
+      !useProgressive ||
+      fullHighlightedLines ||
+      !fileContent ||
+      codeLines.length === 0
+    ) {
+      return null;
+    }
+    const sliceStart = wrapLines ? 0 : Math.max(0, virtualRange.startIndex - 20);
+    const sliceEnd = wrapLines
+      ? Math.min(codeLines.length, 200)
+      : Math.min(codeLines.length, virtualRange.endIndex + 20);
+    return highlightCodeSlice(codeLines, sliceStart, sliceEnd, {
+      language: fileContent.language,
+      filePath: fileContent.path,
+    });
+  }, [
+    codeLines,
+    fileContent,
+    fullHighlightedLines,
+    isTextPreviewActive,
+    useProgressive,
+    virtualRange.endIndex,
+    virtualRange.startIndex,
+    wrapLines,
+  ]);
+
+  const applySelectionRestore = useCallback(
+    (container: HTMLElement, startLine: number, endLine: number, selectionText: string): boolean => {
+      try {
+        const startEl = container.querySelector<HTMLElement>(`[data-code-line="${startLine}"]`);
+        const endEl = container.querySelector<HTMLElement>(`[data-code-line="${endLine}"]`);
+        if (!startEl || !endEl) return false;
+        const selection = window.getSelection();
+        if (!selection) return true;
+        const range = document.createRange();
+        if (startLine === endLine) {
+          const lineText = startEl.textContent ?? "";
+          const idx = lineText.indexOf(selectionText);
+          const subRange =
+            idx >= 0 ? textRangeInElement(startEl, idx, idx + selectionText.length) : null;
+          if (subRange) {
+            selection.removeAllRanges();
+            selection.addRange(subRange);
+          }
+        } else {
+          range.setStart(startEl, 0);
+          range.setEnd(endEl, endEl.childNodes.length);
+          selection.removeAllRanges();
+          selection.addRange(range);
+        }
+        return true;
+      } catch {
+        // Ignore selection restore errors if file contents changed on disk.
+        return true;
+      }
+    },
+    [],
+  );
 
   const lastHighlight = useRef<HighlightRange | null>(null);
   const lastHistoryRestoreSeqRef = useRef(0);
@@ -1446,13 +1987,37 @@ export function FileViewerPanel({
     }
     const container = codeContainerRef.current;
     if (!container) return;
+    if (!wrapLines && virtualRange.virtualized) {
+      lastHighlight.current = highlightLines;
+      const vh = container.clientHeight || codeViewportHeightRef.current;
+      const targetScrollTop = computeScrollTopForIndex({
+        index: highlightLines.start - 1,
+        itemHeight: rowHeightRef.current,
+        viewportHeight: vh,
+        totalCount: codeLines.length,
+        align: "center",
+        paddingTop: CODE_PADDING_TOP,
+      });
+      container.scrollTop = targetScrollTop;
+      setCodeScrollTop(targetScrollTop);
+      return;
+    }
     const lineEl = container.querySelector<HTMLElement>(
       `[data-line-number="${highlightLines.start}"]`,
     );
     if (!lineEl) return;
     lastHighlight.current = highlightLines;
     lineEl.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
-  }, [highlightLines, fileContent, selectedPath, isTextPreviewActive, pendingHistoryRestore]);
+  }, [
+    codeLines.length,
+    highlightLines,
+    fileContent,
+    selectedPath,
+    isTextPreviewActive,
+    pendingHistoryRestore,
+    virtualRange.virtualized,
+    wrapLines,
+  ]);
 
   useLayoutEffect(() => {
     if (!pendingHistoryRestore || !fileContent || loading) return;
@@ -1464,43 +2029,51 @@ export function FileViewerPanel({
     lastHistoryRestoreSeqRef.current = pendingHistoryRestore.seq;
     if (pendingHistoryRestore.scrollTop !== undefined) {
       container.scrollTop = pendingHistoryRestore.scrollTop;
+      setCodeScrollTop(pendingHistoryRestore.scrollTop);
     }
-    if (pendingHistoryRestore.selectionText) {
-      try {
-        const startLine = pendingHistoryRestore.selectionStartLine;
-        const endLine = pendingHistoryRestore.selectionEndLine ?? startLine;
-        if (startLine) {
-          const startEl = container.querySelector<HTMLElement>(`[data-code-line="${startLine}"]`);
-          const endEl = container.querySelector<HTMLElement>(`[data-code-line="${endLine}"]`);
-          if (startEl && endEl) {
-            const selection = window.getSelection();
-            if (selection) {
-              const range = document.createRange();
-              if (startLine === endLine) {
-                const lineText = startEl.textContent ?? "";
-                const idx = lineText.indexOf(pendingHistoryRestore.selectionText);
-                const subRange = idx >= 0
-                  ? textRangeInElement(startEl, idx, idx + pendingHistoryRestore.selectionText.length)
-                  : null;
-                if (subRange) {
-                  selection.removeAllRanges();
-                  selection.addRange(subRange);
-                }
-              } else {
-                range.setStart(startEl, 0);
-                range.setEnd(endEl, endEl.childNodes.length);
-                selection.removeAllRanges();
-                selection.addRange(range);
-              }
-            }
-          }
-        }
-      } catch {
-        // Ignore selection restore errors if file contents changed on disk.
+    if (pendingHistoryRestore.selectionText && pendingHistoryRestore.selectionStartLine) {
+      const startLine = pendingHistoryRestore.selectionStartLine;
+      const endLine = pendingHistoryRestore.selectionEndLine ?? startLine;
+      const applied = applySelectionRestore(
+        container,
+        startLine,
+        endLine,
+        pendingHistoryRestore.selectionText,
+      );
+      if (!applied && !wrapLines && virtualRange.virtualized) {
+        pendingSelectionRestoreRef.current = {
+          path: fileContent.path,
+          startLine,
+          endLine,
+          selectionText: pendingHistoryRestore.selectionText,
+        };
       }
     }
     onHistoryRestoreApplied?.(pendingHistoryRestore.seq);
-  }, [fileContent, isTextPreviewActive, loading, onHistoryRestoreApplied, pendingHistoryRestore]);
+  }, [
+    applySelectionRestore,
+    fileContent,
+    isTextPreviewActive,
+    loading,
+    onHistoryRestoreApplied,
+    pendingHistoryRestore,
+    virtualRange.virtualized,
+    wrapLines,
+  ]);
+
+  useLayoutEffect(() => {
+    const pending = pendingSelectionRestoreRef.current;
+    if (!pending) return;
+    if (!fileContent || fileContent.path !== pending.path) {
+      pendingSelectionRestoreRef.current = null;
+      return;
+    }
+    const container = codeContainerRef.current;
+    if (!container) return;
+    if (applySelectionRestore(container, pending.startLine, pending.endLine, pending.selectionText)) {
+      pendingSelectionRestoreRef.current = null;
+    }
+  }, [applySelectionRestore, fileContent, virtualRange.startIndex, virtualRange.endIndex]);
 
   useEffect(() => {
     if (!rightTabId) return;
@@ -1584,6 +2157,7 @@ export function FileViewerPanel({
     tabId,
     rightTabId,
     sourcePath: textPath,
+    dependencySource: Boolean(originLabel || isExternal || isVirtualDep),
     active,
     containerRef: codeContainerRef,
     lineSelector: "[data-code-line]",
@@ -1632,6 +2206,13 @@ export function FileViewerPanel({
   }, [active, canFind, handleTogglePreview, isTextPreviewActive, tabId]);
 
   useEffect(() => {
+    const onSelectionChange = () => {
+      if (suppressSelectionClearRef.current) {
+        suppressSelectionClearRef.current = false;
+        return;
+      }
+      virtualSelectAllRef.current = false;
+    };
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event) || !active || !canFind || isTextPreviewActive) return;
       const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
@@ -1652,15 +2233,26 @@ export function FileViewerPanel({
       if (selection) {
         const range = document.createRange();
         range.selectNodeContents(codeContent);
+        if (!wrapLinesRef.current && virtualRangeRef.current.virtualized) {
+          suppressSelectionClearRef.current = true;
+          virtualSelectAllRef.current = true;
+          setTimeout(() => {
+            suppressSelectionClearRef.current = false;
+          }, 0);
+        }
         selection.removeAllRanges();
         selection.addRange(range);
       }
     };
+    document.addEventListener("selectionchange", onSelectionChange);
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("selectionchange", onSelectionChange);
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [active, canFind, isTextPreviewActive]);
 
-  const lastFind = useRef<{ query: string; index: number } | null>(null);
+  const lastFind = useRef<{ query: string; index: number; scrolledHorizontally: boolean } | null>(null);
   const findHighlightOwnerRef = useRef<symbol>(Symbol("files-find"));
   useEffect(() => {
     const owner = findHighlightOwnerRef.current;
@@ -1671,37 +2263,100 @@ export function FileViewerPanel({
     }
     const container = codeContainerRef.current;
     if (!container) return;
-    const lineEls = container.querySelectorAll<HTMLElement>("[data-code-line]");
+
+    const mountedLines = new Map<number, HTMLElement>();
+    const lineNodes = container.querySelectorAll<HTMLElement>("[data-code-line]");
+    for (let i = 0; i < lineNodes.length; i += 1) {
+      const el = lineNodes[i];
+      const lineNo = Number(el.dataset.codeLine);
+      if (lineNo > 0) mountedLines.set(lineNo - 1, el);
+    }
+
     const rangeFor = (index: number) => {
-      const lineEl = lineEls[matches.lines[index]];
+      const lineEl = mountedLines.get(matches.lines[index]);
       if (!lineEl) return null;
       return textRangeInElement(lineEl, matches.columns[index], matches.columns[index] + matches.length);
     };
-    const from = Math.max(0, Math.min(activeFindIndex - MAX_PAINTED_FIND_RANGES / 2, matches.count - MAX_PAINTED_FIND_RANGES));
-    const to = Math.min(matches.count, from + MAX_PAINTED_FIND_RANGES);
+
     const ranges: Range[] = [];
-    for (let index = from; index < to; index += 1) {
-      if (index === activeFindIndex) continue;
-      const range = rangeFor(index);
-      if (range) ranges.push(range);
+    if (!wrapLines && virtualRange.virtualized) {
+      for (let index = 0; index < matches.count && ranges.length < MAX_PAINTED_FIND_RANGES; index += 1) {
+        if (index === activeFindIndex) continue;
+        const lineIdx = matches.lines[index];
+        if (lineIdx < virtualRange.startIndex || lineIdx >= virtualRange.endIndex) continue;
+        const range = rangeFor(index);
+        if (range) ranges.push(range);
+      }
+    } else {
+      const from = Math.max(0, Math.min(activeFindIndex - MAX_PAINTED_FIND_RANGES / 2, matches.count - MAX_PAINTED_FIND_RANGES));
+      const to = Math.min(matches.count, from + MAX_PAINTED_FIND_RANGES);
+      for (let index = from; index < to; index += 1) {
+        if (index === activeFindIndex) continue;
+        const range = rangeFor(index);
+        if (range) ranges.push(range);
+      }
     }
     const activeRange = rangeFor(activeFindIndex);
     paintOwnedFindHighlights(owner, ranges, activeRange ? [activeRange] : []);
     const cleanup = () => {
       clearOwnedFindHighlights(owner);
     };
-    if (lastFind.current?.query === deferredFindQuery && lastFind.current.index === activeFindIndex) return cleanup;
-    lastFind.current = { query: deferredFindQuery, index: activeFindIndex };
-    const lineEl = lineEls[matches.lines[activeFindIndex]];
-    lineEl?.scrollIntoView({ block: "nearest" });
-    if (activeRange) {
+
+    const isNewTarget =
+      lastFind.current?.query !== deferredFindQuery ||
+      lastFind.current?.index !== activeFindIndex;
+    if (isNewTarget) {
+      lastFind.current = {
+        query: deferredFindQuery,
+        index: activeFindIndex,
+        scrolledHorizontally: false,
+      };
+      const targetLineIdx = matches.lines[activeFindIndex];
+      if (!wrapLines && virtualRange.virtualized) {
+        const targetScrollTop = computeScrollTopForIndex({
+          index: targetLineIdx,
+          itemHeight: rowHeightRef.current,
+          viewportHeight: container.clientHeight || codeViewportHeightRef.current,
+          totalCount: codeLines.length,
+          align: "nearest",
+          currentScrollTop: container.scrollTop,
+          paddingTop: CODE_PADDING_TOP,
+        });
+        if (
+          Math.abs(targetScrollTop - container.scrollTop) > 0.5 ||
+          targetLineIdx < virtualRange.startIndex ||
+          targetLineIdx >= virtualRange.endIndex
+        ) {
+          container.scrollTop = targetScrollTop;
+          setCodeScrollTop(targetScrollTop);
+        }
+      } else {
+        const lineEl = mountedLines.get(targetLineIdx);
+        lineEl?.scrollIntoView({ block: "nearest" });
+      }
+    }
+
+    if (activeRange && lastFind.current && !lastFind.current.scrolledHorizontally) {
+      lastFind.current.scrolledHorizontally = true;
       const rect = activeRange.getBoundingClientRect();
       const box = container.getBoundingClientRect();
       if (rect.right > box.right - 8) container.scrollLeft += rect.right - box.right + 48;
       else if (rect.left < box.left + 64) container.scrollLeft -= box.left + 64 - rect.left + 48;
     }
     return cleanup;
-  }, [active, activeFindIndex, deferredFindQuery, findOpen, isTextPreviewActive, matches]);
+  }, [
+    active,
+    activeFindIndex,
+    codeLines.length,
+    deferredFindQuery,
+    findOpen,
+    isTextPreviewActive,
+    matches,
+    virtualRange.endIndex,
+    virtualRange.startIndex,
+    virtualRange.virtualized,
+    wrapLines,
+  ]);
 
   const closeFind = useCallback(() => {
     setFindOpen(false);
@@ -1792,8 +2447,12 @@ export function FileViewerPanel({
         : null;
 
       const selection = typeof window !== "undefined" ? window.getSelection() : null;
-      const selected = selection?.anchorNode && codeContainerRef.current?.contains(selection.anchorNode)
-        ? selection.toString() : "";
+      const selected =
+        virtualSelectAllRef.current && !wrapLinesRef.current && virtualRangeRef.current.virtualized
+          ? codeLines.join("\n")
+          : selection?.anchorNode && codeContainerRef.current?.contains(selection.anchorNode)
+            ? selection.toString()
+            : "";
 
       const itemCount =
         (canBlame && onToggleBlame ? 1 : 0) +
@@ -1804,6 +2463,7 @@ export function FileViewerPanel({
 
       event.preventDefault();
       event.stopPropagation();
+      clearReferenceHover();
       setBlamePopover(null);
       const menuHeight = itemCount * CONTEXT_MENU_ITEM_HEIGHT + 16;
       const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
@@ -1818,7 +2478,7 @@ export function FileViewerPanel({
       );
       setCodeContextMenu({ ...pos, blameEntry, selection: selected });
     },
-    [blameEntries, blameOpen, canBlame, onRefreshBlame, onToggleBlame],
+    [blameEntries, blameOpen, canBlame, clearReferenceHover, codeLines, onRefreshBlame, onToggleBlame],
   );
 
   const openBlamePopover = useCallback(
@@ -1895,142 +2555,234 @@ export function FileViewerPanel({
     [blameLoading, blamePopover, hoveredBlameHash, openBlamePopover, uiLang],
   );
 
-  const wrappedCodeRows = useMemo(
-    () =>
-      wrapLines
-        ? codeLines.map((line, idx) => {
-            const lineNumber = idx + 1;
-            const isHighlighted =
-              highlightLines !== null &&
-              highlightLines !== undefined &&
-              lineNumber >= highlightLines.start &&
-              lineNumber <= highlightLines.end;
-            const htmlLine = highlightedLines?.[idx];
-            const blameEntry = blameEntries?.[idx] ?? null;
+  const wrappedCodeRows = useMemo(() => {
+    if (!wrapLines) return null;
+    const renderRow = (line: string, idx: number) => {
+      const lineNumber = idx + 1;
+      const isHighlighted =
+        highlightLines !== null &&
+        highlightLines !== undefined &&
+        lineNumber >= highlightLines.start &&
+        lineNumber <= highlightLines.end;
+      const htmlLine = fullHighlightedLines
+        ? fullHighlightedLines[idx]
+        : viewportHighlightSlice?.get(idx);
+      const blameEntry = blameEntries?.[idx] ?? null;
 
-            return (
-              <div
-                key={idx}
-                data-line-number={lineNumber}
-                className={`flex min-h-[19px] items-stretch transition-colors ${
-                  isHighlighted
-                    ? `bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${highlightLines?.flash ? " jump-flash" : ""}`
-                    : "hover:bg-hover/40"
-                }`}
-              >
-                {showBlameColumn && renderBlameCell(lineNumber, blameEntry, true)}
-                <button
-                  type="button"
-                  onClick={() => onSelectLine?.(lineNumber)}
-                  title={msg("第 {line} 行", { line: lineNumber })}
-                  className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-code-sm transition-colors hover:text-ink ${
-                    isHighlighted
-                      ? "bg-blue-soft/40 font-medium text-blue"
-                      : "bg-canvas text-subtle"
-                  }`}
-                >
-                  {lineNumber}
-                </button>
-                {htmlLine !== undefined ? (
-                  <span
-                    data-code-line={lineNumber}
-                    className="min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
-                    dangerouslySetInnerHTML={{
-                      __html: htmlLine.length > 0 ? htmlLine : "\u200B",
-                    }}
-                  />
-                ) : (
-                  <span
-                    data-code-line={lineNumber}
-                    className="min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
-                  >
-                    {line.length > 0 ? line : "\u200B"}
-                  </span>
-                )}
-              </div>
-            );
-          })
-        : null,
-    [
-      blameEntries,
-      codeLines,
-      gutterWidthClass,
-      highlightLines,
-      highlightedLines,
-      onSelectLine,
-      renderBlameCell,
-      showBlameColumn,
-      uiLang,
-      wrapLines,
-    ],
-  );
+      return (
+        <div
+          key={idx}
+          data-line-number={lineNumber}
+          className={`flex min-h-[19px] items-stretch transition-colors ${
+            isHighlighted
+              ? `bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${highlightLines?.flash ? " jump-flash" : ""}`
+              : "hover:bg-hover/40"
+          }`}
+        >
+          {showBlameColumn && renderBlameCell(lineNumber, blameEntry, true)}
+          <button
+            type="button"
+            onClick={() => onSelectLine?.(lineNumber)}
+            title={msg("第 {line} 行", { line: lineNumber })}
+            className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-code-sm transition-colors hover:text-ink ${
+              isHighlighted
+                ? "bg-blue-soft/40 font-medium text-blue"
+                : "bg-canvas text-subtle"
+            }`}
+          >
+            {lineNumber}
+          </button>
+          {htmlLine !== undefined ? (
+            <span
+              data-code-line={lineNumber}
+              className="min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
+              dangerouslySetInnerHTML={{
+                __html: htmlLine.length > 0 ? htmlLine : "\u200B",
+              }}
+            />
+          ) : (
+            <span
+              data-code-line={lineNumber}
+              className="min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
+            >
+              {line.length > 0 ? line : "\u200B"}
+            </span>
+          )}
+        </div>
+      );
+    };
 
-  const blameColumn = useMemo(
-    () =>
-      !wrapLines && showBlameColumn
-        ? codeLines.map((_, idx) => renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, false))
-        : null,
-    [blameEntries, codeLines, renderBlameCell, showBlameColumn, wrapLines],
-  );
+    if (codeLines.length <= CODE_VIRTUAL_THRESHOLD) {
+      return codeLines.map((line, idx) => renderRow(line, idx));
+    }
 
-  const gutterColumn = useMemo(
-    () =>
-      !wrapLines
-        ? codeLines.map((_, idx) => {
-            const lineNumber = idx + 1;
-            const isHighlighted =
-              highlightLines !== null &&
-              highlightLines !== undefined &&
-              lineNumber >= highlightLines.start &&
-              lineNumber <= highlightLines.end;
+    const chunks = [];
+    for (let start = 0; start < codeLines.length; start += WRAP_CHUNK_SIZE) {
+      const end = Math.min(codeLines.length, start + WRAP_CHUNK_SIZE);
+      const rows = [];
+      for (let idx = start; idx < end; idx += 1) {
+        rows.push(renderRow(codeLines[idx], idx));
+      }
+      chunks.push(
+        <div key={start} className="code-wrap-chunk">
+          {rows}
+        </div>,
+      );
+    }
+    return chunks;
+  }, [
+    blameEntries,
+    codeLines,
+    fullHighlightedLines,
+    gutterWidthClass,
+    highlightLines,
+    onSelectLine,
+    renderBlameCell,
+    showBlameColumn,
+    uiLang,
+    viewportHighlightSlice,
+    wrapLines,
+  ]);
 
-            return (
-              <button
-                key={idx}
-                type="button"
-                data-line-number={lineNumber}
-                onClick={() => onSelectLine?.(lineNumber)}
-                title={msg("第 {line} 行", { line: lineNumber })}
-                className={`code-viewer-gutter-row block w-full select-none px-2 text-right text-code-sm transition-colors hover:text-ink ${
-                  isHighlighted
-                    ? "bg-blue-soft/40 font-medium text-blue"
-                    : "bg-canvas text-subtle"
-                }`}
-              >
-                {lineNumber}
-              </button>
-            );
-          })
-        : null,
-    [codeLines, highlightLines, onSelectLine, uiLang, wrapLines],
-  );
+  const blameColumn = useMemo(() => {
+    if (wrapLines || !showBlameColumn) return null;
+    const rows = [];
+    for (let idx = virtualRange.startIndex; idx < virtualRange.endIndex; idx += 1) {
+      rows.push(renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, false));
+    }
+    return rows;
+  }, [
+    blameEntries,
+    renderBlameCell,
+    showBlameColumn,
+    virtualRange.endIndex,
+    virtualRange.startIndex,
+    wrapLines,
+  ]);
 
-  const continuousCodeSpans = useMemo(
-    () =>
-      !wrapLines
-        ? codeLines.map((line, idx) => {
-            const lineNumber = idx + 1;
-            const htmlLine = highlightedLines?.[idx];
-            const isLast = idx === codeLines.length - 1;
-            const trailingNewline = !isLast ? "\n" : line.length === 0 ? "\n" : null;
+  const gutterColumn = useMemo(() => {
+    if (wrapLines) return null;
+    const rows = [];
+    for (let idx = virtualRange.startIndex; idx < virtualRange.endIndex; idx += 1) {
+      const lineNumber = idx + 1;
+      const isHighlighted =
+        highlightLines !== null &&
+        highlightLines !== undefined &&
+        lineNumber >= highlightLines.start &&
+        lineNumber <= highlightLines.end;
 
-            return (
-              <Fragment key={idx}>
-                {htmlLine !== undefined ? (
-                  <span
-                    data-code-line={lineNumber}
-                    dangerouslySetInnerHTML={{ __html: htmlLine }}
-                  />
-                ) : (
-                  <span data-code-line={lineNumber}>{line}</span>
-                )}
-                {trailingNewline}
-              </Fragment>
-            );
-          })
-        : null,
-    [codeLines, highlightedLines, wrapLines],
-  );
+      rows.push(
+        <button
+          key={idx}
+          type="button"
+          data-line-number={lineNumber}
+          onClick={() => onSelectLine?.(lineNumber)}
+          title={msg("第 {line} 行", { line: lineNumber })}
+          className={`code-viewer-gutter-row block w-full select-none px-2 text-right text-code-sm transition-colors hover:text-ink ${
+            isHighlighted
+              ? "bg-blue-soft/40 font-medium text-blue"
+              : "bg-canvas text-subtle"
+          }`}
+        >
+          {lineNumber}
+        </button>,
+      );
+    }
+    return rows;
+  }, [
+    highlightLines,
+    onSelectLine,
+    uiLang,
+    virtualRange.endIndex,
+    virtualRange.startIndex,
+    wrapLines,
+  ]);
+
+  const continuousCodeSpans = useMemo(() => {
+    if (wrapLines) return null;
+    const sliceStart = virtualRange.startIndex;
+    const sliceEnd = virtualRange.endIndex;
+    const spans = [];
+    for (let idx = sliceStart; idx < sliceEnd; idx += 1) {
+      const line = codeLines[idx];
+      const lineNumber = idx + 1;
+      const htmlLine = fullHighlightedLines
+        ? fullHighlightedLines[idx]
+        : viewportHighlightSlice?.get(idx);
+      const isLastInSlice = idx === sliceEnd - 1;
+      const trailingNewline = !isLastInSlice ? "\n" : line.length === 0 ? "\n" : null;
+
+      spans.push(
+        <Fragment key={idx}>
+          {htmlLine !== undefined ? (
+            <span
+              data-code-line={lineNumber}
+              dangerouslySetInnerHTML={{ __html: htmlLine }}
+            />
+          ) : (
+            <span data-code-line={lineNumber}>{line}</span>
+          )}
+          {trailingNewline}
+        </Fragment>,
+      );
+    }
+    return spans;
+  }, [
+    codeLines,
+    fullHighlightedLines,
+    viewportHighlightSlice,
+    virtualRange.endIndex,
+    virtualRange.startIndex,
+    wrapLines,
+  ]);
+
+  const handleCodeScroll = useCallback(() => {
+    clearReferenceHover();
+    if (tabId) {
+      const now = Date.now();
+      const elapsed = now - lastScrollNotifyAtRef.current;
+      if (elapsed >= SCROLL_NOTIFY_THROTTLE_MS) {
+        lastScrollNotifyAtRef.current = now;
+        if (scrollNotifyTimerRef.current !== null) {
+          clearTimeout(scrollNotifyTimerRef.current);
+          scrollNotifyTimerRef.current = null;
+        }
+        notifyWorkspaceFileScrollChanged(tabId);
+      } else if (scrollNotifyTimerRef.current === null) {
+        scrollNotifyTimerRef.current = setTimeout(() => {
+          scrollNotifyTimerRef.current = null;
+          lastScrollNotifyAtRef.current = Date.now();
+          notifyWorkspaceFileScrollChanged(tabId);
+        }, SCROLL_NOTIFY_THROTTLE_MS - elapsed);
+      }
+    }
+    if (wrapLinesRef.current) return;
+    if (scrollRafRef.current !== null) return;
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      const el = codeContainerRef.current;
+      if (!el) return;
+      const nextScrollTop = el.scrollTop;
+      const nextRange = computeVirtualRange({
+        scrollTop: nextScrollTop,
+        viewportHeight: el.clientHeight || codeViewportHeightRef.current,
+        totalCount: codeLinesLenRef.current,
+        itemHeight: rowHeightRef.current,
+        threshold: CODE_VIRTUAL_THRESHOLD,
+        overscan: CODE_VIRTUAL_OVERSCAN,
+        step: CODE_VIRTUAL_STEP,
+        ssrCount: CODE_VIRTUAL_SSR_COUNT,
+      });
+      const prevRange = virtualRangeRef.current;
+      if (
+        prevRange.virtualized !== nextRange.virtualized ||
+        prevRange.startIndex !== nextRange.startIndex ||
+        prevRange.endIndex !== nextRange.endIndex
+      ) {
+        setCodeScrollTop(nextScrollTop);
+      }
+    });
+  }, [clearReferenceHover, tabId]);
 
   const highlightBandStyle = useMemo(() => {
     if (wrapLines || !highlightLines || codeLines.length === 0) return null;
@@ -2069,14 +2821,25 @@ export function FileViewerPanel({
             </button>
           )}
 
-          {isExternal && (
+          {showDependencyBadge ? (
+            <span
+              title={
+                originLabel
+                  ? msg("外部依赖只读源码（{origin}）", { origin: originLabel })
+                  : msg("外部依赖只读源码")
+              }
+              className="shrink-0 rounded-[5px] bg-blue-soft/70 px-1.5 py-px text-[10.5px] font-medium text-blue"
+            >
+              {msg("依赖")}
+            </span>
+          ) : isExternal ? (
             <span
               title={msg("工作区外文件（只读预览）")}
               className="shrink-0 rounded-[5px] bg-hover px-1.5 py-px text-[10.5px] font-medium text-muted"
             >
               {msg("外部")}
             </span>
-          )}
+          ) : null}
 
           <div
             className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden font-mono text-ui-sm"
@@ -2092,7 +2855,9 @@ export function FileViewerPanel({
               </>
             )}
             <span
-              className={`min-w-0 truncate font-medium text-ink ${
+              className={`min-w-0 truncate font-medium ${
+                fileGitStatus ? gitStatusFileNameClass(fileGitStatus) : "text-ink"
+              } ${
                 breadcrumbs.dirs.length > 0 ? "max-w-[70%] shrink-0" : "flex-1"
               }`}
             >
@@ -2705,6 +3470,18 @@ export function FileViewerPanel({
               </div>
             )}
 
+            {(isDecompiled || originLabel) && !isTextPreviewActive && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface/65 px-3 py-1 text-[11.5px] text-muted">
+                <span className="min-w-0 truncate">
+                  {isDecompiled
+                    ? originLabel
+                      ? msg("反编译 .class 文件 · {origin}", { origin: originLabel })
+                      : msg("反编译 .class 文件")
+                    : msg("外部依赖只读源码 · {origin}", { origin: originLabel! })}
+                </span>
+              </div>
+            )}
+
             {previewKind === "markdown" && isTextPreviewActive ? (
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
                 {fileContent.content.length === 0 ? (
@@ -2857,14 +3634,20 @@ export function FileViewerPanel({
                 ref={codeContainerRef}
                 tabIndex={-1}
                 onMouseMove={handleCodeMouseMove}
-                onMouseDown={handleCodeMouseDown}
+                onMouseDown={(event) => {
+                  virtualSelectAllRef.current = false;
+                  handleCodeMouseDown(event);
+                }}
                 onClick={handleCodeClick}
+                onCopy={(event) => {
+                  if (virtualSelectAllRef.current && !wrapLines && virtualRange.virtualized) {
+                    event.preventDefault();
+                    event.clipboardData?.setData("text/plain", codeLines.join("\n"));
+                  }
+                }}
                 onContextMenu={handleCodeContextMenu}
                 onMouseLeave={clearReferenceHover}
-                onScroll={() => {
-                  clearReferenceHover();
-                  if (tabId) notifyWorkspaceFileScrollChanged(tabId);
-                }}
+                onScroll={handleCodeScroll}
                 className={`code-viewer ${highlightContainerClass({ language })} min-h-0 flex-1 outline-none ${
                   wrapLines ? "overflow-y-auto" : "overflow-auto"
                 } bg-canvas py-2 font-mono text-code`}
@@ -2886,14 +3669,26 @@ export function FileViewerPanel({
                           data-blame-gutter="true"
                           className="w-[168px] shrink-0 bg-canvas"
                         >
+                          {virtualRange.topSpacerPx > 0 && (
+                            <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
+                          )}
                           {blameColumn}
+                          {virtualRange.bottomSpacerPx > 0 && (
+                            <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
+                          )}
                         </div>
                       )}
                       <div
                         data-gutter="true"
                         className={`${gutterWidthClass} shrink-0 border-r border-line/40 bg-canvas`}
                       >
+                        {virtualRange.topSpacerPx > 0 && (
+                          <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
+                        )}
                         {gutterColumn}
+                        {virtualRange.bottomSpacerPx > 0 && (
+                          <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
+                        )}
                       </div>
                     </div>
                     <div className="relative min-w-0 flex-1">
@@ -2907,14 +3702,25 @@ export function FileViewerPanel({
                           }`}
                         />
                       )}
+                      {virtualRange.topSpacerPx > 0 && (
+                        <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
+                      )}
                       <pre
                         ref={(el) => {
                           codeSelectionRef.current = el;
                         }}
+                        style={
+                          virtualRange.virtualized && maxLineChars > 0
+                            ? { minWidth: `calc(${maxLineChars}ch + 48px)` }
+                            : undefined
+                        }
                         className="code-viewer-pre relative z-[1] m-0 select-text whitespace-pre pl-3 pr-4 font-mono text-code text-ink"
                       >
                         {continuousCodeSpans}
                       </pre>
+                      {virtualRange.bottomSpacerPx > 0 && (
+                        <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
+                      )}
                     </div>
                   </div>
                 )}
@@ -3118,7 +3924,7 @@ export function FileViewerPanel({
         )}
     </div>
   );
-}
+});
 
 export function FilesPane({
   tab,
@@ -3130,6 +3936,11 @@ export function FilesPane({
   onRequestFullscreen,
 }: FilesPaneProps) {
   const { showToast } = useApp.getState();
+  const {
+    fileStatuses: gitFileStatuses,
+    dirStatuses: gitDirStatuses,
+    refresh: refreshGitStatuses,
+  } = useWorkspaceGitFileStatuses(tab.cwd, { active });
 
   const rootRef = useRef<HTMLDivElement>(null);
   const [panelWidth, setPanelWidth] = useState(0);
@@ -3244,7 +4055,9 @@ export function FilesPane({
       try {
         const entries = await bridge.listWorkspaceDir(targetCwd, relDir, hidden);
         if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return null;
-        setDirEntries((prev) => ({ ...prev, [relDir]: entries }));
+        setDirEntries((prev) =>
+          updateDirEntriesBounded(prev, relDir, entries, expandedDirsRef.current),
+        );
         if (relDir === "") setTreeError(null);
         return entries;
       } catch (err) {
@@ -3280,19 +4093,51 @@ export function FilesPane({
     [],
   );
 
-  const handleTogglePreviewMode = useCallback((next: boolean) => {
-    setPreviewMode(next);
-    if (next) {
-      setHighlightLines(null);
+  const rememberPreviewMode = useCallback((path: string, mode: boolean) => {
+    const map = previewModeByPathRef.current;
+    if (map.has(path)) map.delete(path);
+    map.set(path, mode);
+    while (map.size > MAX_PREVIEW_MODE_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest === undefined) break;
+      map.delete(oldest);
     }
-    const contentPath = fileContentRef.current?.path;
-    const selPath = selectedPathRef.current;
-    if (contentPath) {
-      previewModeByPathRef.current.set(contentPath, next);
+  }, []);
+
+  const handleTogglePreviewMode = useCallback(
+    (next: boolean) => {
+      setPreviewMode(next);
+      if (next) {
+        setHighlightLines(null);
+      }
+      const contentPath = fileContentRef.current?.path;
+      const selPath = selectedPathRef.current;
+      if (contentPath) {
+        rememberPreviewMode(contentPath, next);
+      }
+      if (selPath && selPath !== contentPath) {
+        rememberPreviewMode(selPath, next);
+      }
+    },
+    [rememberPreviewMode],
+  );
+
+  const cacheLoadedFile = useCallback((targetCwd: string, data: WorkspaceFileContent) => {
+    const stamp = data.stamp ?? null;
+    const existing = fileViewerCache.get(targetCwd, data.path);
+    if (existing && existing.stamp === stamp && isSameFileContent(existing.content, data)) {
+      return;
     }
-    if (selPath) {
-      previewModeByPathRef.current.set(selPath, next);
-    }
+    const lines = data.content !== null ? splitCodeLines(data.content) : [];
+    const maxLineChars = lines.length > 0 ? computeMaxLineChars(lines) : 0;
+    fileViewerCache.set(targetCwd, data.path, {
+      stamp,
+      content: data,
+      lines,
+      maxLineChars,
+      highlightedLines: null,
+      highlightedComplete: false,
+    });
   }, []);
 
   const loadFile = useCallback(
@@ -3303,6 +4148,50 @@ export function FilesPane({
       const targetCwd = activeCwdRef.current;
       if (!targetCwd) return;
       const seq = ++fileSeqRef.current;
+      const cached = fileViewerCache.get(targetCwd, relPath);
+      if (!opts?.preserveExisting && !opts?.silent && cached) {
+        fileStampRef.current = { path: cached.content.path, stamp: cached.stamp };
+        fileLoadingRef.current = false;
+        setFileError(null);
+        setFileLoading(false);
+        setPreviewMode(resolveInitialPreviewMode(relPath, opts?.forceSource, opts?.fromHistory));
+        setFileContent(cached.content);
+
+        const isVirtualDep = isVirtualDependencyPath(relPath);
+        if (!isVirtualDep && cached.stamp !== null && bridge.workspaceFileStamps) {
+          void bridge
+            .workspaceFileStamps(targetCwd, [relPath])
+            .then((stamps) => {
+              if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+              const liveStamp = stamps[0] ?? null;
+              if (liveStamp !== cached.stamp) {
+                void loadFile(relPath, { preserveExisting: true, silent: true });
+              }
+            })
+            .catch(() => {
+              // Ignore transient stat failures; polling will catch updates.
+            });
+        } else if (!isVirtualDep && cached.stamp === null) {
+          void bridge
+            .readWorkspaceFile(targetCwd, relPath)
+            .then((data) => {
+              if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+              cacheLoadedFile(targetCwd, data);
+              fileStampRef.current = { path: data.path, stamp: data.stamp ?? null };
+              if (isSameFileContent(fileContentRef.current, data) && fileErrorRef.current === null) {
+                return;
+              }
+              clearJavaLookups();
+              setFileContent(data);
+              setFileError(null);
+            })
+            .catch(() => {
+              // Keep cached content if background confirmation fails transiently.
+            });
+        }
+        return;
+      }
+
       fileLoadingRef.current = true;
       if (!opts?.silent) {
         setFileLoading(true);
@@ -3319,6 +4208,7 @@ export function FilesPane({
       try {
         const data = await bridge.readWorkspaceFile(targetCwd, relPath);
         if (fileSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
+        cacheLoadedFile(targetCwd, data);
         fileStampRef.current = { path: data.path, stamp: data.stamp ?? null };
         if (isSameFileContent(fileContentRef.current, data) && fileErrorRef.current === null) {
           return;
@@ -3337,7 +4227,7 @@ export function FilesPane({
         }
       }
     },
-    [],
+    [cacheLoadedFile, resolveInitialPreviewMode],
   );
 
   const refreshTree = useCallback(
@@ -3380,7 +4270,9 @@ export function FilesPane({
         .listWorkspaceDir(targetCwd, "", hidden)
         .then((entries) => {
           if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
-          setDirEntries((prev) => ({ ...prev, "": entries }));
+          setDirEntries((prev) =>
+            updateDirEntriesBounded(prev, "", entries, expandedDirsRef.current),
+          );
           setTreeError(null);
         })
         .catch((err) => {
@@ -3396,7 +4288,9 @@ export function FilesPane({
           .listWorkspaceDir(targetCwd, dir, hidden)
           .then((entries) => {
             if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
-            setDirEntries((prev) => ({ ...prev, [dir]: entries }));
+            setDirEntries((prev) =>
+              updateDirEntriesBounded(prev, dir, entries, expandedDirsRef.current),
+            );
           })
           .catch(() => {
             if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
@@ -3427,7 +4321,9 @@ export function FilesPane({
   // Reset state and load root when workspace cwd changes.
   const initializedCwd = useRef<string | null>(null);
   useLayoutEffect(() => {
-    if (initializedCwd.current === tab.cwd) return;
+    const prevCwd = initializedCwd.current;
+    if (prevCwd === tab.cwd) return;
+    if (prevCwd) fileViewerCache.clearCwd(prevCwd);
     initializedCwd.current = tab.cwd;
     const nextGen = ++treeGenRef.current;
     resetDirLoadingTracker(dirLoadTrackerRef.current, nextGen);
@@ -3510,9 +4406,10 @@ export function FilesPane({
     if (active && pendingTurnRefreshRef.current) {
       pendingTurnRefreshRef.current = false;
       clearJavaLookups();
+      refreshGitStatuses();
       void refreshTree({ includeSelectedFile: true });
     }
-  }, [tab.id, tab.chat.status, turnEndCount, refreshTree, active]);
+  }, [tab.id, tab.chat.status, turnEndCount, refreshGitStatuses, refreshTree, active]);
 
   // Lightweight metadata-stamp probe (mtime + size + inode) for fast external/AI file updates.
   const probeWorkspaceChanges = useCallback(async () => {
@@ -3523,7 +4420,7 @@ export function FilesPane({
     probingRef.current = true;
     try {
       const currentPath = selectedPathRef.current;
-      const watchFile = currentPath && !currentPath.startsWith("jdk:/") ? currentPath : null;
+      const watchFile = currentPath && !isVirtualDependencyPath(currentPath) ? currentPath : null;
       const hidden = showHiddenRef.current;
       const watchedDirs = [
         "",
@@ -3535,12 +4432,14 @@ export function FilesPane({
       const stamps = await bridge.workspaceFileStamps(targetCwd, relPaths);
       if (activeCwdRef.current !== targetCwd) return;
 
+      let detectedWorkspaceChange = false;
       if (watchFile && selectedPathRef.current === watchFile && !fileLoadingRef.current) {
         const nextFileStamp = stamps[0] ?? null;
         const prev = fileStampRef.current;
         if (!prev || prev.path !== watchFile) {
           fileStampRef.current = { path: watchFile, stamp: nextFileStamp };
         } else if (prev.stamp !== nextFileStamp) {
+          detectedWorkspaceChange = true;
           fileStampRef.current = { path: watchFile, stamp: nextFileStamp };
           void loadFile(watchFile, { preserveExisting: true, silent: true });
         }
@@ -3562,6 +4461,7 @@ export function FilesPane({
       }
 
       if (changedDirs.length > 0) {
+        detectedWorkspaceChange = true;
         const gen = treeGenRef.current;
         clearJavaLookups();
         await Promise.all(
@@ -3570,7 +4470,9 @@ export function FilesPane({
               .listWorkspaceDir(targetCwd, dir, hidden)
               .then((entries) => {
                 if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
-                setDirEntries((prev) => ({ ...prev, [dir]: entries }));
+                setDirEntries((prev) =>
+                  updateDirEntriesBounded(prev, dir, entries, expandedDirsRef.current),
+                );
                 if (dir === "") setTreeError(null);
               })
               .catch(() => {
@@ -3587,12 +4489,15 @@ export function FilesPane({
           ),
         );
       }
+      if (detectedWorkspaceChange && activeCwdRef.current === targetCwd) {
+        refreshGitStatuses();
+      }
     } catch {
       // Ignore transient stat failures; next poll or manual refresh will recover.
     } finally {
       probingRef.current = false;
     }
-  }, [loadFile]);
+  }, [loadFile, refreshGitStatuses]);
 
   useEffect(() => {
     if (!active || !tab.cwd) return;
@@ -3693,7 +4598,9 @@ export function FilesPane({
           .listWorkspaceDir(targetCwd, entry.path, showHiddenRef.current)
           .then((entries) => {
             if (treeGenRef.current !== gen || activeCwdRef.current !== targetCwd) return;
-            setDirEntries((prev) => ({ ...prev, [entry.path]: entries }));
+            setDirEntries((prev) =>
+              updateDirEntriesBounded(prev, entry.path, entries, expandedDirsRef.current),
+            );
           })
           .catch(() => undefined);
       }
@@ -3746,11 +4653,11 @@ export function FilesPane({
 
       const rawNorm = relPath.replaceAll("\\", "/");
       const normalized =
-        rawNorm.startsWith("jdk:/") || isExternalFilePath(rawNorm)
+        isVirtualDependencyPath(rawNorm) || isExternalFilePath(rawNorm)
           ? rawNorm
           : rawNorm.replace(/^\.\/+/, "").replace(/^\/+/, "");
       if (!normalized) return;
-      const virtual = normalized.startsWith("jdk:/") || isExternalFilePath(normalized);
+      const virtual = isVirtualDependencyPath(normalized) || isExternalFilePath(normalized);
       if (virtual && opts?.openFile === false) return;
 
       const needsHidden = !virtual && hasHiddenSegment(normalized);
@@ -3784,6 +4691,7 @@ export function FilesPane({
         if (opts?.preloaded) {
           fileSeqRef.current += 1;
           fileLoadingRef.current = false;
+          cacheLoadedFile(targetCwd, opts.preloaded);
           fileStampRef.current = {
             path: opts.preloaded.path,
             stamp: opts.preloaded.stamp ?? null,
@@ -3796,7 +4704,7 @@ export function FilesPane({
         } else {
           const forceSource = !defaultPreviewModeForReveal({ line: opts?.line });
           void loadFile(normalized, {
-            preserveExisting: fileContent?.path === normalized,
+            preserveExisting: fileContentRef.current?.path === normalized,
             forceSource,
           });
         }
@@ -3812,7 +4720,7 @@ export function FilesPane({
         setTreeScrollSeq((prev) => prev + 1);
       }
     },
-    [fileContent?.path, loadDirectory, loadFile, resolveInitialPreviewMode],
+    [cacheLoadedFile, loadDirectory, loadFile, resolveInitialPreviewMode],
   );
 
   useLayoutEffect(() => {
@@ -3861,7 +4769,7 @@ export function FilesPane({
       const path = fileRevealRequest.path;
       selectedPathRef.current = path;
       setSelectedPath(path);
-      if (!path.startsWith("jdk:/") && !isExternalFilePath(path)) {
+      if (!isVirtualDependencyPath(path) && !isExternalFilePath(path)) {
         setTreeSelectedPath(path);
       }
       if (fileRevealRequest.line !== undefined && fileRevealRequest.line > 0) {
@@ -3909,10 +4817,22 @@ export function FilesPane({
           current?.path === relPath && current.content !== null
             ? `${current.size}:${current.content.length}`
             : "";
-        setBlameCacheByPath((prev) => ({
-          ...prev,
-          [relPath]: { stamp, contentKey, ranges },
-        }));
+        setBlameCacheByPath((prev) => {
+          const next: Record<
+            string,
+            { stamp: string | null; contentKey: string; ranges: GitBlameRange[] }
+          > = {};
+          for (const [k, v] of Object.entries(prev)) {
+            if (k !== relPath) next[k] = v;
+          }
+          next[relPath] = { stamp, contentKey, ranges };
+          const keys = Object.keys(next);
+          while (keys.length > MAX_BLAME_CACHE_ENTRIES) {
+            const oldest = keys.shift();
+            if (oldest !== undefined) delete next[oldest];
+          }
+          return next;
+        });
       } catch (err) {
         if (blameSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
         setBlameEnabledByPath((prev) => ({ ...prev, [relPath]: false }));
@@ -3940,7 +4860,7 @@ export function FilesPane({
       fileContent.content !== null &&
       fileContent.content.length > 0 &&
       !isExternalFilePath(selectedPath) &&
-      !selectedPath.startsWith("jdk:/") &&
+      !isVirtualDependencyPath(selectedPath) &&
       !(getTextPreviewKind(fileContent) && previewMode),
   );
 
@@ -3969,6 +4889,13 @@ export function FilesPane({
       if (!cached || cached.stamp !== currentStamp || cached.contentKey !== activeContentKey) {
         void loadBlame(selectedPath);
       }
+    } else {
+      setBlameCacheByPath((prev) => {
+        if (!(selectedPath in prev)) return prev;
+        const updated = { ...prev };
+        delete updated[selectedPath];
+        return updated;
+      });
     }
   }, [activeContentKey, blameCacheByPath, blameEnabledByPath, canBlame, fileContent, loadBlame, selectedPath]);
 
@@ -3997,6 +4924,8 @@ export function FilesPane({
 
   const handleRefresh = useCallback(() => {
     clearJavaLookups();
+    if (tab.cwd) fileViewerCache.clearCwd(tab.cwd);
+    refreshGitStatuses();
     void refreshTree({ includeSelectedFile: true });
     if (selectedPath && blameEnabledByPath[selectedPath] && canBlame) {
       void loadBlame(selectedPath);
@@ -4004,12 +4933,15 @@ export function FilesPane({
     if (trimmedSearch && tab.cwd) {
       void runSearch(trimmedSearch, showHiddenRef.current);
     }
-  }, [blameEnabledByPath, canBlame, loadBlame, refreshTree, runSearch, selectedPath, tab.cwd, trimmedSearch]);
+  }, [blameEnabledByPath, canBlame, loadBlame, refreshGitStatuses, refreshTree, runSearch, selectedPath, tab.cwd, trimmedSearch]);
 
   const handleCopyPath = useCallback(async () => {
     const rawPath = fileContent?.path ?? selectedPath;
     if (!rawPath) return;
-    const pathToCopy = stripExternalFilePrefix(rawPath);
+    const parsedJar = parseJarFilePath(rawPath);
+    const pathToCopy = parsedJar
+      ? `${parsedJar.jarName}!${parsedJar.entryPath}`
+      : displayVirtualFilePath(rawPath);
     const ok = await writeClipboardText(pathToCopy);
     if (ok) {
       setCopiedPath(true);
@@ -4101,12 +5033,20 @@ export function FilesPane({
     const labels = buildFileTabLabels(openFileTabs.map((f) => f.path));
     return openFileTabs.map((file) => {
       const info = labels.get(file.path) ?? { label: file.path };
-      const fullPath = stripExternalFilePrefix(file.path);
+      const parsedJar = parseJarFilePath(file.path);
+      const fullPath = parsedJar
+        ? `${parsedJar.jarName}!${parsedJar.entryPath}`
+        : displayVirtualFilePath(file.path);
+      const isVirtual = isVirtualDependencyPath(file.path) || isExternalFilePath(file.path);
+      const status = isVirtual
+        ? undefined
+        : gitFileStatuses[normalizeWorkspaceRelPath(file.path)];
       return {
         id: file.path,
         label: info.label,
+        labelClassName: status ? gitStatusFileNameClass(status) : undefined,
         secondaryLabel: info.secondaryLabel,
-        title: fullPath,
+        title: status ? `${fullPath} · ${gitStatusLabel(status)}` : fullPath,
         icon: (
           <FileEntryIcon
             entry={{
@@ -4122,9 +5062,82 @@ export function FilesPane({
         onClose: () => useApp.getState().closeFileTab(tab.id, file.path),
       };
     });
-  }, [openFileTabs, tab.id]);
+  }, [gitFileStatuses, openFileTabs, tab.id]);
+
+  const activeFileGitStatus = useMemo<GitFileStatus | null>(() => {
+    const path = fileContent?.path ?? selectedPath;
+    if (!path || isVirtualDependencyPath(path) || isExternalFilePath(path)) return null;
+    return gitFileStatuses[normalizeWorkspaceRelPath(path)] ?? null;
+  }, [fileContent?.path, gitFileStatuses, selectedPath]);
 
   const showCompactTree = !compactTreeHidden || selectedPath === null;
+
+  const handleToggleSort = useCallback(
+    () => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc")),
+    [],
+  );
+  const handleToggleHidden = useCallback(() => setShowHidden((prev) => !prev), []);
+  const handleCollapseAll = useCallback(() => {
+    expandedDirsRef.current = {};
+    setExpandedDirs({});
+    setDirEntries((prev) => {
+      const next: Record<string, WorkspaceFileEntry[]> = {};
+      if ("" in prev) next[""] = prev[""];
+      return next;
+    });
+  }, []);
+  const handleSearchClear = useCallback(() => setSearchQuery(""), []);
+  const handleCompositionStart = useCallback(() => {
+    imeGuard.onCompositionStart();
+    setIsComposing(true);
+  }, [imeGuard]);
+  const handleCompositionEnd = useCallback(() => {
+    imeGuard.onCompositionEnd();
+    setIsComposing(false);
+  }, [imeGuard]);
+  const handleTreeRevealInFinder = useCallback(
+    (entry: WorkspaceFileEntry) => {
+      void handleRevealInFinder(entry);
+    },
+    [handleRevealInFinder],
+  );
+  const handleTreeCopyEntryPath = useCallback(
+    (entry: WorkspaceFileEntry, kind: "relative" | "absolute") => {
+      void handleCopyEntryPath(entry, kind);
+    },
+    [handleCopyEntryPath],
+  );
+  const handleStartTreeResize = useCallback(
+    (event: { clientX: number; preventDefault(): void }) => {
+      startColumnDrag(event, {
+        startWidth: effectiveTreeWidth,
+        direction: 1,
+        min: MIN_TREE_WIDTH,
+        max: maxTreeWidth,
+        onChange: (w) => setDragTreeWidth(w),
+        onEnd: (w, _overshoot, moved) => {
+          setDragTreeWidth(null);
+          if (moved) setStoredTreeWidth(w);
+        },
+      });
+    },
+    [effectiveTreeWidth, maxTreeWidth],
+  );
+  const handleResetTreeWidth = useCallback(() => setStoredTreeWidth(DEFAULT_TREE_WIDTH), []);
+  const handleHistoryRestoreApplied = useCallback((seq: number) => {
+    setPendingHistoryRestore((prev) => (prev?.seq === seq ? null : prev));
+  }, []);
+  const handleToggleCompactTree = useCallback(() => setCompactTreeHidden((prev) => !prev), []);
+  const handleToggleWrap = useCallback(() => setWrapLines((prev) => !prev), []);
+  const handleViewerCopyPath = useCallback(() => {
+    void handleCopyPath();
+  }, [handleCopyPath]);
+  const handleViewerRevealInFinder = useCallback(() => {
+    void handleRevealCurrentFileInFinder();
+  }, [handleRevealCurrentFileInFinder]);
+  const handleViewerRetry = useCallback(() => {
+    if (selectedPathRef.current) void loadFile(selectedPathRef.current);
+  }, [loadFile]);
 
   const treePanel = (
     <FileTreePanel
@@ -4144,45 +5157,26 @@ export function FilesPane({
       expandedCount={expandedCount}
       selectedPath={treeSelectedPath}
       activeFilePath={selectedPath}
+      gitFileStatuses={gitFileStatuses}
+      gitDirStatuses={gitDirStatuses}
       refreshing={refreshing}
-      onToggleSort={() => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc"))}
-      onToggleHidden={() => setShowHidden((prev) => !prev)}
-      onCollapseAll={() => setExpandedDirs({})}
+      onToggleSort={handleToggleSort}
+      onToggleHidden={handleToggleHidden}
+      onCollapseAll={handleCollapseAll}
       onLocateSelected={handleLocateSelected}
       onRefresh={handleRefresh}
       treeScrollSeq={treeScrollSeq}
       onSearchChange={setSearchQuery}
-      onSearchClear={() => setSearchQuery("")}
-      onCompositionStart={() => {
-        imeGuard.onCompositionStart();
-        setIsComposing(true);
-      }}
-      onCompositionEnd={() => {
-        imeGuard.onCompositionEnd();
-        setIsComposing(false);
-      }}
+      onSearchClear={handleSearchClear}
+      onCompositionStart={handleCompositionStart}
+      onCompositionEnd={handleCompositionEnd}
       isImeEvent={imeGuard.isImeEvent}
       onSelectEntry={handleSelectEntry}
       onOpenEntryInTab={handleOpenEntryInTab}
-      onRevealInFinder={(entry) => void handleRevealInFinder(entry)}
-      onCopyEntryPath={(entry, kind) => void handleCopyEntryPath(entry, kind)}
-      onStartResize={
-        isWide
-          ? (event) =>
-              startColumnDrag(event, {
-                startWidth: effectiveTreeWidth,
-                direction: 1,
-                min: MIN_TREE_WIDTH,
-                max: maxTreeWidth,
-                onChange: (w) => setDragTreeWidth(w),
-                onEnd: (w, _overshoot, moved) => {
-                  setDragTreeWidth(null);
-                  if (moved) setStoredTreeWidth(w);
-                },
-              })
-          : undefined
-      }
-      onResetTreeWidth={() => setStoredTreeWidth(DEFAULT_TREE_WIDTH)}
+      onRevealInFinder={handleTreeRevealInFinder}
+      onCopyEntryPath={handleTreeCopyEntryPath}
+      onStartResize={isWide ? handleStartTreeResize : undefined}
+      onResetTreeWidth={handleResetTreeWidth}
     />
   );
 
@@ -4190,6 +5184,7 @@ export function FilesPane({
     <FileViewerPanel
       selectedPath={selectedPath}
       fileContent={fileContent}
+      fileGitStatus={activeFileGitStatus}
       loading={fileLoading}
       error={fileError}
       wrapLines={wrapLines}
@@ -4202,20 +5197,18 @@ export function FilesPane({
       tabId={tab.id}
       rightTabId={workbenchTabId}
       pendingHistoryRestore={pendingHistoryRestore}
-      onHistoryRestoreApplied={(seq) => {
-        setPendingHistoryRestore((prev) => (prev?.seq === seq ? null : prev));
-      }}
+      onHistoryRestoreApplied={handleHistoryRestoreApplied}
       active={active}
-      onToggleTree={!isWide ? () => setCompactTreeHidden((prev) => !prev) : undefined}
+      onToggleTree={!isWide ? handleToggleCompactTree : undefined}
       onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
-      onToggleWrap={() => setWrapLines((prev) => !prev)}
+      onToggleWrap={handleToggleWrap}
       onToggleMarkdownPreview={handleTogglePreviewMode}
       onTogglePreview={handleTogglePreviewMode}
-      onCopyPath={() => void handleCopyPath()}
-      onRevealInFinder={bridge.revealInFinder ? () => void handleRevealCurrentFileInFinder() : undefined}
+      onCopyPath={handleViewerCopyPath}
+      onRevealInFinder={bridge.revealInFinder ? handleViewerRevealInFinder : undefined}
       onSelectLine={handleSelectLine}
       onJumpToLine={handleJumpToLine}
-      onRetry={selectedPath ? () => void loadFile(selectedPath) : undefined}
+      onRetry={selectedPath ? handleViewerRetry : undefined}
       blameOpen={activeBlameOpen}
       blameLoading={Boolean(selectedPath && blameLoadingPath === selectedPath)}
       blameRanges={activeBlameEntry?.ranges ?? null}

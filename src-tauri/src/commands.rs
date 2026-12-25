@@ -17,8 +17,7 @@ use crate::extensions::{self, ExtensionsSnapshot};
 use crate::external_links::{is_web_url, needs_guarded_browser};
 use crate::git_ops::{
     self, GitActionResult, GitCommitResult, GitDiffContextLines, GitDiffContextSource, GitError,
-    GitFileDiff, GitSyncResult,
-    WorkspaceGitSnapshot,
+    GitFileDiff, GitSyncResult, WorkspaceGitFileStatuses, WorkspaceGitSnapshot,
 };
 use crate::guard::{fetch_status, GuardClient, GuardError, GuardStatus};
 use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
@@ -1359,6 +1358,71 @@ pub async fn harness_models(state: State<'_, AppState>, harness: String) -> Resu
     Ok(parsed)
 }
 
+#[tauri::command]
+pub async fn harness_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watch: State<'_, crate::harness_catalog::CatalogWatch>,
+    harness: String,
+    cwd: Option<String>,
+) -> Result<crate::harness_catalog::HarnessCatalog, CommandError> {
+    use crate::harness_catalog::{self, CatalogHarness, HarnessCatalog};
+
+    if matches!(harness.as_str(), "antigravity" | "codex") {
+        return harness_models(state, harness).await.map(HarnessCatalog::with_models);
+    }
+    let selected = CatalogHarness::from_id(&harness)
+        .ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let (bin, env) = if selected == CatalogHarness::Pi {
+        let env = harness::user_env(&state.base_env, cached_login_env(&state).await);
+        let bin = harness::find_in_path("pi", env.get("PATH").map(String::as_str).unwrap_or(""))
+            .ok_or_else(|| CommandError::new("harness_missing", "未找到 Pi CLI"))?;
+        (bin, env)
+    } else {
+        let launch = acp_launch(&state, &harness).await?;
+        (launch.bin, launch.env)
+    };
+    let (scope, directory, paths) = harness_catalog_paths(selected, cwd, &env)?;
+    watch.track(&app, selected, scope, &paths);
+    harness_catalog::discover(selected, &bin, &directory, &env, paths.kimi_config(selected)).await
+        .ok_or_else(|| CommandError::new("models_failed", "无法读取模型列表"))
+}
+
+#[tauri::command]
+pub async fn watch_harness_catalog(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    watch: State<'_, crate::harness_catalog::CatalogWatch>,
+    harness: String,
+    cwd: Option<String>,
+) -> Result<(), CommandError> {
+    if matches!(harness.as_str(), "antigravity" | "codex") {
+        return Ok(());
+    }
+    let selected = crate::harness_catalog::CatalogHarness::from_id(&harness)
+        .ok_or_else(|| CommandError::new("bad_request", "未知的运行环境"))?;
+    let env = harness::user_env(&state.base_env, cached_login_env(&state).await);
+    let (scope, _, paths) = harness_catalog_paths(selected, cwd, &env)?;
+    watch.track(&app, selected, scope, &paths);
+    Ok(())
+}
+
+fn harness_catalog_paths(
+    harness: crate::harness_catalog::CatalogHarness,
+    cwd: Option<String>,
+    env: &HashMap<String, String>,
+) -> Result<(Option<String>, PathBuf, crate::harness_catalog::ConfigPaths), CommandError> {
+    let scope = cwd.filter(|cwd| harness.project_scoped() && !cwd.is_empty());
+    if scope.as_deref().is_some_and(|cwd| !Path::new(cwd).is_absolute() || !Path::new(cwd).is_dir()) {
+        return Err(CommandError::new("bad_request", "工作目录不存在"));
+    }
+    let home = env.get("HOME").map(PathBuf::from).filter(|path| path.is_absolute() && path.is_dir())
+        .or_else(dirs::home_dir).unwrap_or_else(std::env::temp_dir);
+    let directory = scope.as_deref().map(PathBuf::from).unwrap_or_else(|| home.clone());
+    let paths = crate::harness_catalog::ConfigPaths::new(harness, env, &home, &directory);
+    Ok((scope, directory, paths))
+}
+
 /// Claude quota goes out through ClaudeGuard or not at all; local mode never asks.
 async fn claude_quota(state: &AppState) -> Result<harness::HarnessUsage, CommandError> {
     let mode = claude_mode(state).await?;
@@ -2039,6 +2103,19 @@ pub async fn workspace_file_stamps(
 }
 
 #[tauri::command]
+pub async fn resolve_external_dependency(
+    cwd: String,
+    query: crate::external_deps::ExternalDependencyQuery,
+) -> Result<Option<crate::external_deps::ResolvedExternalDependency>, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        crate::external_deps::resolve_external_dependency(Path::new(&cwd), &query)
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
 pub async fn reveal_in_finder(
     cwd: String,
     rel_path: String,
@@ -2472,6 +2549,18 @@ pub async fn git_workspace_snapshot(
 ) -> Result<WorkspaceGitSnapshot, CommandError> {
     let git_bin = cached_git_bin(&state).await;
     git_ops::read_workspace_git_snapshot(&git_bin, Path::new(&cwd), max_depth)
+        .await
+        .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn git_workspace_file_statuses(
+    state: State<'_, AppState>,
+    cwd: String,
+    max_depth: Option<u32>,
+) -> Result<WorkspaceGitFileStatuses, CommandError> {
+    let git_bin = cached_git_bin(&state).await;
+    git_ops::read_workspace_git_file_statuses(&git_bin, Path::new(&cwd), max_depth)
         .await
         .map_err(CommandError::from)
 }

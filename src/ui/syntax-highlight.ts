@@ -21,6 +21,10 @@ const MAX_HIGHLIGHT_CHARS = 1_048_576;
 const MAX_HIGHLIGHT_LINES = 20_000;
 const MAX_SINGLE_LINE_CHARS = 10_000;
 
+export const LARGE_HIGHLIGHT_LINE_THRESHOLD = 600;
+export const LARGE_HIGHLIGHT_CHAR_THRESHOLD = 48_000;
+const DEFAULT_PROGRESSIVE_CHUNK_SIZE = 500;
+
 const LANGUAGE_ALIASES: Record<string, string> = {
   ts: "typescript",
   tsx: "typescript",
@@ -213,7 +217,12 @@ const JAVA_METHOD_MODIFIERS = new Set([
 const JAVA_ALL_CAPS_RE = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*\b/g;
 const JAVA_THIS_FIELD_RE = /\b(?:this|super)\.([A-Za-z_$][A-Za-z0-9_$]*)\b/g;
 const JAVA_STATIC_CALL_RE = /\b([A-Z][A-Za-z0-9_$]*[a-z][A-Za-z0-9_$]*)\.([a-z_$][A-Za-z0-9_$]*)\s*\(/g;
-const HTML_ENTITY_RE = /^&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/;
+const HTML_ENTITY_STICKY_RE = /&(?:#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/y;
+
+const JAVA_SCRATCH_CAP = 4096;
+const SCRATCH_CAN_WRAP = new Uint8Array(JAVA_SCRATCH_CAP);
+const SCRATCH_HTML_START = new Int32Array(JAVA_SCRATCH_CAP);
+const SCRATCH_HTML_END = new Int32Array(JAVA_SCRATCH_CAP);
 
 /** Return the `.hljs` container class list for a file/language (adds `hl-java` for Java). */
 export function highlightContainerClass(opts: {
@@ -223,23 +232,27 @@ export function highlightContainerClass(opts: {
   return resolveHighlightLanguage(opts.language, opts.filePath) === "java" ? "hljs hl-java" : "hljs";
 }
 
-function isIdentStart(ch: string): boolean {
-  return /[A-Za-z_$]/.test(ch);
+function isIdentStartCode(c: number): boolean {
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || c === 36;
 }
 
-function isIdentPart(ch: string): boolean {
-  return /[A-Za-z0-9_$]/.test(ch);
+function isIdentPartCode(c: number): boolean {
+  return isIdentStartCode(c) || (c >= 48 && c <= 57);
 }
 
 function skipWs(text: string, pos: number): number {
-  while (pos < text.length && (text[pos] === " " || text[pos] === "\t")) pos += 1;
+  while (pos < text.length) {
+    const c = text.charCodeAt(pos);
+    if (c !== 32 && c !== 9) break;
+    pos += 1;
+  }
   return pos;
 }
 
 function readIdent(text: string, pos: number): [string, number] | null {
-  if (pos >= text.length || !isIdentStart(text[pos])) return null;
+  if (pos >= text.length || !isIdentStartCode(text.charCodeAt(pos))) return null;
   let end = pos + 1;
-  while (end < text.length && isIdentPart(text[end])) end += 1;
+  while (end < text.length && isIdentPartCode(text.charCodeAt(end))) end += 1;
   return [text.slice(pos, end), end];
 }
 
@@ -398,56 +411,217 @@ interface JavaHtmlState {
   stack: { isProtected: boolean; isCommentOrString: boolean; isHlSpan: boolean }[];
 }
 
-function advanceTagState(tag: string, state: JavaHtmlState): void {
-  if (tag.startsWith("</")) {
+function createJavaHtmlState(): JavaHtmlState {
+  return {
+    protectedDepth: 0,
+    commentOrStringDepth: 0,
+    hlSpanDepth: 0,
+    stack: [],
+  };
+}
+
+function isHlSpanClass(name: string): boolean {
+  return (
+    name === "hl-const" ||
+    name === "hl-field" ||
+    name === "hl-method" ||
+    name === "hl-static-call"
+  );
+}
+
+function advanceTagStateRange(
+  html: string,
+  tagStart: number,
+  tagEnd: number,
+  state: JavaHtmlState,
+): void {
+  // Closing tag `</...>`
+  if (tagStart + 1 < tagEnd && html.charCodeAt(tagStart + 1) === 47) {
     const popped = state.stack.pop();
     if (popped) {
       if (popped.isProtected) state.protectedDepth -= 1;
       if (popped.isCommentOrString) state.commentOrStringDepth -= 1;
       if (popped.isHlSpan) state.hlSpanDepth -= 1;
     }
-  } else if (!tag.endsWith("/>")) {
-    const classes = /class="([^"]*)"/.exec(tag)?.[1]?.split(/\s+/).filter(Boolean) ?? [];
-    const isHlSpan = classes.some(
-      (name) =>
-        name === "hl-const" ||
-        name === "hl-field" ||
-        name === "hl-method" ||
-        name === "hl-static-call",
-    );
-    const isCommentOrString = classes.some((name) => JAVA_COMMENT_OR_STRING_SCOPES.has(name));
-    const isProtected =
-      classes.length === 0 || !classes.every((name) => UNPROTECTED_JAVA_SCOPES.has(name));
-    state.stack.push({ isProtected, isCommentOrString, isHlSpan });
-    if (isProtected) state.protectedDepth += 1;
-    if (isCommentOrString) state.commentOrStringDepth += 1;
-    if (isHlSpan) state.hlSpanDepth += 1;
+    return;
+  }
+  // Self-closing tag `<.../>`
+  if (tagEnd > tagStart + 1 && html.charCodeAt(tagEnd - 1) === 47) {
+    return;
+  }
+
+  let isHlSpan = false;
+  let isCommentOrString = false;
+  let classCount = 0;
+  let allUnprotected = true;
+
+  const classAttrIdx = html.indexOf('class="', tagStart + 1);
+  if (classAttrIdx !== -1 && classAttrIdx < tagEnd) {
+    let pos = classAttrIdx + 7;
+    const quoteEnd = html.indexOf('"', pos);
+    const limit = quoteEnd !== -1 && quoteEnd < tagEnd ? quoteEnd : tagEnd;
+    while (pos < limit) {
+      while (pos < limit && html.charCodeAt(pos) <= 32) pos += 1;
+      if (pos >= limit) break;
+      let end = pos + 1;
+      while (end < limit && html.charCodeAt(end) > 32) end += 1;
+      const token = html.slice(pos, end);
+      classCount += 1;
+      if (!isHlSpan && isHlSpanClass(token)) isHlSpan = true;
+      if (!isCommentOrString && JAVA_COMMENT_OR_STRING_SCOPES.has(token)) {
+        isCommentOrString = true;
+      }
+      if (allUnprotected && !UNPROTECTED_JAVA_SCOPES.has(token)) {
+        allUnprotected = false;
+      }
+      pos = end;
+    }
+  }
+
+  const isProtected = classCount === 0 || !allUnprotected;
+  state.stack.push({ isProtected, isCommentOrString, isHlSpan });
+  if (isProtected) state.protectedDepth += 1;
+  if (isCommentOrString) state.commentOrStringDepth += 1;
+  if (isHlSpan) state.hlSpanDepth += 1;
+}
+
+function advanceTagsOnly(lineHtml: string, fromPos: number, state: JavaHtmlState): void {
+  let pos = lineHtml.indexOf("<", fromPos);
+  while (pos !== -1) {
+    const end = lineHtml.indexOf(">", pos + 1);
+    if (end === -1) break;
+    advanceTagStateRange(lineHtml, pos, end, state);
+    pos = lineHtml.indexOf("<", end + 1);
   }
 }
 
-function enhanceJavaLine(lineHtml: string, state: JavaHtmlState): string {
-  const startedInCommentOrString = state.commentOrStringDepth > 0;
-  let parsePlain = "";
-  const canWrapAt: boolean[] = [];
-  const htmlStartAt: number[] = [];
-  const htmlEndAt: number[] = [];
+function startsWithKeywordFollowedByWs(text: string, pos: number, keyword: string): boolean {
+  if (!text.startsWith(keyword, pos)) return false;
+  const nextPos = pos + keyword.length;
+  if (nextPos >= text.length) return false;
+  const nextCode = text.charCodeAt(nextPos);
+  return nextCode === 32 || nextCode === 9;
+}
 
-  let i = 0;
-  while (i < lineHtml.length) {
-    if (lineHtml[i] === "<") {
-      const end = lineHtml.indexOf(">", i);
+function isFastImportOrPackageLine(lineHtml: string, lead: number): boolean {
+  if (
+    startsWithKeywordFollowedByWs(lineHtml, lead, "import") ||
+    startsWithKeywordFollowedByWs(lineHtml, lead, "package")
+  ) {
+    return true;
+  }
+  const importSpan = '<span class="hljs-keyword">import</span>';
+  if (lineHtml.startsWith(importSpan, lead)) {
+    const after = lead + importSpan.length;
+    if (after < lineHtml.length) {
+      const c = lineHtml.charCodeAt(after);
+      if (c === 32 || c === 9) return true;
+    }
+  }
+  const packageSpan = '<span class="hljs-keyword">package</span>';
+  if (lineHtml.startsWith(packageSpan, lead)) {
+    const after = lead + packageSpan.length;
+    if (after < lineHtml.length) {
+      const c = lineHtml.charCodeAt(after);
+      if (c === 32 || c === 9) return true;
+    }
+  }
+  return false;
+}
+
+function enhanceJavaLine(lineHtml: string, state: JavaHtmlState): string {
+  const len = lineHtml.length;
+  if (len === 0) return lineHtml;
+
+  const startedInCommentOrString = state.commentOrStringDepth > 0;
+  const firstLt = lineHtml.indexOf("<");
+
+  // Fast-path: no tags at all on this line, so `state` cannot change.
+  if (firstLt === -1) {
+    if (state.protectedDepth > 0 || state.hlSpanDepth > 0 || startedInCommentOrString) {
+      return lineHtml;
+    }
+  }
+
+  let scanStart = 0;
+
+  // Fast-path: line starts inside a comment or multiline string.
+  // Advance tag stack cleanly and bail without allocations if it stays in comment/string to EOL.
+  if (startedInCommentOrString) {
+    let pos = firstLt;
+    while (pos !== -1) {
+      const end = lineHtml.indexOf(">", pos + 1);
+      if (end === -1) return lineHtml;
+      advanceTagStateRange(lineHtml, pos, end, state);
+      pos = end + 1;
+      if (state.commentOrStringDepth === 0) {
+        if (pos >= len) return lineHtml;
+        scanStart = pos;
+        break;
+      }
+      pos = lineHtml.indexOf("<", pos);
+    }
+    if (pos === -1) return lineHtml;
+  } else {
+    // Fast-path: `import ...` / `package ...` lines never declare fields/methods/constants.
+    const lead = skipWs(lineHtml, 0);
+    if (lead >= len) return lineHtml;
+    if (isFastImportOrPackageLine(lineHtml, lead)) {
+      if (firstLt !== -1) advanceTagsOnly(lineHtml, firstLt, state);
+      return lineHtml;
+    }
+  }
+
+  const needAlloc = len + 1 > JAVA_SCRATCH_CAP;
+  const canWrapAt = needAlloc ? new Uint8Array(len + 1) : SCRATCH_CAN_WRAP;
+  const htmlStartAt = needAlloc ? new Int32Array(len + 1) : SCRATCH_HTML_START;
+  const htmlEndAt = needAlloc ? new Int32Array(len + 1) : SCRATCH_HTML_END;
+
+  const plainParts: string[] = [];
+  let plainLen = 0;
+  let hasWrappableIdent = false;
+  let hasUpper = false;
+  let hasDot = false;
+  let hasOpenParen = false;
+
+  if (startedInCommentOrString) {
+    // Preserve leading word boundary after the skipped comment/string prefix.
+    plainParts.push(" ");
+    canWrapAt[0] = 0;
+    htmlStartAt[0] = 0;
+    htmlEndAt[0] = 0;
+    plainLen = 1;
+  }
+
+  let i = scanStart;
+  while (i < len) {
+    const code = lineHtml.charCodeAt(i);
+    if (code === 60) {
+      const end = lineHtml.indexOf(">", i + 1);
       if (end === -1) break;
-      advanceTagState(lineHtml.slice(i, end + 1), state);
+      advanceTagStateRange(lineHtml, i, end, state);
       i = end + 1;
       continue;
     }
 
-    const canWrap = state.protectedDepth === 0 && state.hlSpanDepth === 0;
-    const hideFromParse = state.commentOrStringDepth > 0;
+    if (state.commentOrStringDepth > 0) {
+      // Collapse any hidden comment/string text run up to the next `<` into a single space.
+      const nextLt = lineHtml.indexOf("<", i);
+      const runEnd = nextLt === -1 ? len : nextLt;
+      plainParts.push(" ");
+      canWrapAt[plainLen] = 0;
+      htmlStartAt[plainLen] = i;
+      htmlEndAt[plainLen] = runEnd;
+      plainLen += 1;
+      i = runEnd;
+      continue;
+    }
 
-    if (lineHtml[i] === "&") {
-      const entity = HTML_ENTITY_RE.exec(lineHtml.slice(i))?.[0];
-      if (entity) {
+    if (code === 38) {
+      HTML_ENTITY_STICKY_RE.lastIndex = i;
+      const entityMatch = HTML_ENTITY_STICKY_RE.exec(lineHtml);
+      if (entityMatch) {
+        const entity = entityMatch[0];
         const decoded =
           entity === "&lt;"
             ? "<"
@@ -460,34 +634,72 @@ function enhanceJavaLine(lineHtml: string, state: JavaHtmlState): string {
                   : entity === "&#x27;" || entity === "&#39;" || entity === "&apos;"
                     ? "'"
                     : " ";
-        parsePlain += hideFromParse ? " " : decoded;
-        canWrapAt.push(false);
-        htmlStartAt.push(i);
-        htmlEndAt.push(i + entity.length);
+        plainParts.push(decoded);
+        canWrapAt[plainLen] = 0;
+        htmlStartAt[plainLen] = i;
+        htmlEndAt[plainLen] = i + entity.length;
+        plainLen += 1;
         i += entity.length;
         continue;
       }
+      const canWrap = state.protectedDepth === 0 && state.hlSpanDepth === 0 ? 1 : 0;
+      plainParts.push("&");
+      canWrapAt[plainLen] = canWrap;
+      htmlStartAt[plainLen] = i;
+      htmlEndAt[plainLen] = i + 1;
+      plainLen += 1;
+      i += 1;
+      continue;
     }
 
-    parsePlain += hideFromParse ? " " : lineHtml[i];
-    canWrapAt.push(canWrap);
-    htmlStartAt.push(i);
-    htmlEndAt.push(i + 1);
-    i += 1;
+    const canWrap = state.protectedDepth === 0 && state.hlSpanDepth === 0 ? 1 : 0;
+    const runStart = i;
+    while (i < len) {
+      const c = lineHtml.charCodeAt(i);
+      if (c === 60 || c === 38) break;
+      if (canWrap === 1 && !hasWrappableIdent && isIdentStartCode(c)) {
+        hasWrappableIdent = true;
+      }
+      if (c >= 65 && c <= 90) hasUpper = true;
+      else if (c === 46) hasDot = true;
+      else if (c === 40) hasOpenParen = true;
+      canWrapAt[plainLen] = canWrap;
+      htmlStartAt[plainLen] = i;
+      htmlEndAt[plainLen] = i + 1;
+      plainLen += 1;
+      i += 1;
+    }
+    plainParts.push(lineHtml.slice(runStart, i));
   }
 
-  if (parsePlain.length === 0) return lineHtml;
+  if (plainLen === 0 || !hasWrappableIdent) return lineHtml;
+
+  const parsePlain = plainParts.length === 1 ? plainParts[0] : plainParts.join("");
+
+  if (!startedInCommentOrString) {
+    const plainLead = skipWs(parsePlain, 0);
+    if (
+      startsWithKeywordFollowedByWs(parsePlain, plainLead, "import") ||
+      startsWithKeywordFollowedByWs(parsePlain, plainLead, "package")
+    ) {
+      return lineHtml;
+    }
+  }
 
   const targets: JavaHighlightSpan[] = [];
   const canWrapRange = (start: number, end: number): boolean => {
-    if (start < 0 || end <= start || end > canWrapAt.length) return false;
+    if (start < 0 || end <= start || end > plainLen) return false;
     for (let idx = start; idx < end; idx += 1) {
-      if (!canWrapAt[idx]) return false;
+      if (canWrapAt[idx] === 0) return false;
     }
     return true;
   };
-  const overlapsExisting = (start: number, end: number): boolean =>
-    targets.some((t) => start < t.end && end > t.start);
+  const overlapsExisting = (start: number, end: number): boolean => {
+    for (let t = 0; t < targets.length; t += 1) {
+      if (start < targets[t].end && end > targets[t].start) return true;
+    }
+    return false;
+  };
 
   if (!startedInCommentOrString) {
     const memberDecl = findJavaMemberDeclaration(parsePlain);
@@ -496,47 +708,56 @@ function enhanceJavaLine(lineHtml: string, state: JavaHtmlState): string {
     }
   }
 
-  JAVA_THIS_FIELD_RE.lastIndex = 0;
-  let thisMatch: RegExpExecArray | null;
-  while ((thisMatch = JAVA_THIS_FIELD_RE.exec(parsePlain)) !== null) {
-    const ident = thisMatch[1];
-    const start = thisMatch.index + thisMatch[0].length - ident.length;
-    const end = start + ident.length;
-    const nextChar = parsePlain[skipWs(parsePlain, end)];
-    if (nextChar === "(") continue;
-    if (!canWrapRange(start, end) || overlapsExisting(start, end)) continue;
-    const isAllCaps = ident.length >= 2 && /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/.test(ident);
-    targets.push({ start, end, className: isAllCaps ? "hl-const" : "hl-field" });
+  if (hasDot && (parsePlain.includes("this.") || parsePlain.includes("super."))) {
+    JAVA_THIS_FIELD_RE.lastIndex = 0;
+    let thisMatch: RegExpExecArray | null;
+    while ((thisMatch = JAVA_THIS_FIELD_RE.exec(parsePlain)) !== null) {
+      const ident = thisMatch[1];
+      const start = thisMatch.index + thisMatch[0].length - ident.length;
+      const end = start + ident.length;
+      const nextChar = parsePlain[skipWs(parsePlain, end)];
+      if (nextChar === "(") continue;
+      if (!canWrapRange(start, end) || overlapsExisting(start, end)) continue;
+      const isAllCaps = ident.length >= 2 && /^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$/.test(ident);
+      targets.push({ start, end, className: isAllCaps ? "hl-const" : "hl-field" });
+    }
   }
 
-  JAVA_STATIC_CALL_RE.lastIndex = 0;
-  let staticCallMatch: RegExpExecArray | null;
-  while ((staticCallMatch = JAVA_STATIC_CALL_RE.exec(parsePlain)) !== null) {
-    const methodName = staticCallMatch[2];
-    const dotPos = staticCallMatch.index + staticCallMatch[1].length;
-    const start = dotPos + 1;
-    const end = start + methodName.length;
-    if (!canWrapRange(start, end) || overlapsExisting(start, end)) continue;
-    targets.push({ start, end, className: "hl-static-call" });
+  if (hasDot && hasOpenParen && hasUpper) {
+    JAVA_STATIC_CALL_RE.lastIndex = 0;
+    let staticCallMatch: RegExpExecArray | null;
+    while ((staticCallMatch = JAVA_STATIC_CALL_RE.exec(parsePlain)) !== null) {
+      const methodName = staticCallMatch[2];
+      const dotPos = staticCallMatch.index + staticCallMatch[1].length;
+      const start = dotPos + 1;
+      const end = start + methodName.length;
+      if (!canWrapRange(start, end) || overlapsExisting(start, end)) continue;
+      targets.push({ start, end, className: "hl-static-call" });
+    }
   }
 
-  JAVA_ALL_CAPS_RE.lastIndex = 0;
-  let constMatch: RegExpExecArray | null;
-  while ((constMatch = JAVA_ALL_CAPS_RE.exec(parsePlain)) !== null) {
-    const match = constMatch[0];
-    if (match.length < 2) continue;
-    const start = constMatch.index;
-    const end = start + match.length;
-    if (!canWrapRange(start, end) || overlapsExisting(start, end)) continue;
-    targets.push({ start, end, className: "hl-const" });
+  if (hasUpper) {
+    JAVA_ALL_CAPS_RE.lastIndex = 0;
+    let constMatch: RegExpExecArray | null;
+    while ((constMatch = JAVA_ALL_CAPS_RE.exec(parsePlain)) !== null) {
+      const match = constMatch[0];
+      if (match.length < 2) continue;
+      const start = constMatch.index;
+      const end = start + match.length;
+      if (!canWrapRange(start, end) || overlapsExisting(start, end)) continue;
+      targets.push({ start, end, className: "hl-const" });
+    }
   }
 
   if (targets.length === 0) return lineHtml;
 
-  targets.sort((a, b) => a.start - b.start);
+  if (targets.length > 1) {
+    targets.sort((a, b) => a.start - b.start);
+  }
   let out = "";
   let cursor = 0;
-  for (const target of targets) {
+  for (let t = 0; t < targets.length; t += 1) {
+    const target = targets[t];
     const hStart = htmlStartAt[target.start];
     const hEnd = htmlEndAt[target.end - 1];
     if (hStart < cursor || hEnd - hStart !== target.end - target.start) continue;
@@ -555,12 +776,7 @@ function enhanceJavaLine(lineHtml: string, state: JavaHtmlState): string {
  * - Instance member fields & `this.field` / `super.field` accesses -> `hl-field` (purple regular)
  */
 export function enhanceJavaHtml(html: string): string {
-  const state: JavaHtmlState = {
-    protectedDepth: 0,
-    commentOrStringDepth: 0,
-    hlSpanDepth: 0,
-    stack: [],
-  };
+  const state = createJavaHtmlState();
   const lines = html.split("\n");
   for (let i = 0; i < lines.length; i += 1) {
     lines[i] = enhanceJavaLine(lines[i], state);
@@ -578,44 +794,149 @@ export function splitHighlightedHtmlIntoLines(html: string): string[] {
 
   const lines: string[] = [];
   const openTags: string[] = [];
-  let current = "";
+  let openPrefix = "";
+  let lineStart = 0;
   let i = 0;
+  const len = html.length;
+  let nextLt = html.indexOf("<", 0);
+  let nextNl = html.indexOf("\n", 0);
 
-  while (i < html.length) {
-    const ch = html[i];
-    if (ch === "<") {
-      const closeIdx = html.indexOf(">", i);
+  while (i < len) {
+    if (nextNl !== -1 && (nextLt === -1 || nextNl < nextLt)) {
+      const segment = html.slice(lineStart, nextNl);
+      if (openTags.length > 0) {
+        lines.push(openPrefix + segment + "</span>".repeat(openTags.length));
+        openPrefix = openTags.join("");
+      } else {
+        lines.push(openPrefix.length > 0 ? openPrefix + segment : segment);
+        openPrefix = "";
+      }
+      i = nextNl + 1;
+      lineStart = i;
+      nextNl = html.indexOf("\n", i);
+      continue;
+    }
+
+    if (nextLt !== -1) {
+      const closeIdx = html.indexOf(">", nextLt + 1);
       if (closeIdx === -1) {
-        current += html.slice(i);
         break;
       }
-      const tag = html.slice(i, closeIdx + 1);
-      if (tag.startsWith("</")) {
+      if (html.charCodeAt(nextLt + 1) === 47) {
         if (openTags.length > 0) openTags.pop();
-      } else if (!tag.endsWith("/>")) {
-        openTags.push(tag);
+      } else if (html.charCodeAt(closeIdx - 1) !== 47) {
+        openTags.push(html.slice(nextLt, closeIdx + 1));
       }
-      current += tag;
       i = closeIdx + 1;
-      continue;
-    }
-
-    if (ch === "\n") {
-      if (openTags.length > 0) {
-        current += "</span>".repeat(openTags.length);
+      nextLt = html.indexOf("<", i);
+      if (nextNl !== -1 && nextNl < i) {
+        nextNl = html.indexOf("\n", i);
       }
-      lines.push(current);
-      current = openTags.join("");
-      i += 1;
       continue;
     }
 
-    current += ch;
-    i += 1;
+    break;
   }
 
-  lines.push(current);
+  const tail = html.slice(lineStart);
+  lines.push(openPrefix.length > 0 ? openPrefix + tail : tail);
   return lines;
+}
+
+function escapeHtmlPlain(text: string): string {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+}
+
+function buildHighlightBatch(
+  lines: readonly string[],
+  start: number,
+): { end: number; batch: string[] } {
+  let end = start;
+  let chars = 0;
+  const batch: string[] = [];
+  while (end < lines.length && end - start < MAX_HIGHLIGHT_LINES) {
+    const line = lines[end];
+    // An oversized fixture/string line must not disable the surrounding code.
+    // Retain both ends so a long text-block/comment line can still close its
+    // token before the next normal line. Only this line renders as plain text.
+    const safe =
+      line.length > MAX_SINGLE_LINE_CHARS
+        ? line.slice(0, MAX_SINGLE_LINE_CHARS / 2) + line.slice(-MAX_SINGLE_LINE_CHARS / 2)
+        : line;
+    if (batch.length && chars + safe.length + 1 > MAX_HIGHLIGHT_CHARS) break;
+    batch.push(safe);
+    chars += safe.length + 1;
+    end += 1;
+  }
+  return { end, batch };
+}
+
+/**
+ * Return true when a file is large enough to benefit from viewport-first slice highlighting
+ * followed by cancellable asynchronous full-file highlighting.
+ */
+export function shouldUseProgressiveHighlight(
+  lines: readonly string[],
+  charCount?: number,
+): boolean {
+  if (lines.length > LARGE_HIGHLIGHT_LINE_THRESHOLD) return true;
+  if (charCount !== undefined) {
+    return charCount > LARGE_HIGHLIGHT_CHAR_THRESHOLD;
+  }
+  let total = lines.length > 0 ? lines.length - 1 : 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    total += lines[i].length;
+    if (total > LARGE_HIGHLIGHT_CHAR_THRESHOLD) return true;
+  }
+  return false;
+}
+
+/**
+ * Synchronously highlight only a clamped `[startIndex, endIndex)` slice of lines for instant
+ * viewport-first painting on large files. Returns a Map from 0-based file line index to HTML,
+ * or `null` if the language is unsupported.
+ */
+export function highlightCodeSlice(
+  lines: readonly string[],
+  startIndex: number,
+  endIndex: number,
+  opts: { language?: string | null; filePath?: string | null },
+): Map<number, string> | null {
+  const lang = resolveHighlightLanguage(opts.language, opts.filePath);
+  if (!lang) return null;
+
+  const start = Number.isFinite(startIndex)
+    ? Math.max(0, Math.min(lines.length, Math.floor(startIndex)))
+    : 0;
+  const end = Number.isFinite(endIndex)
+    ? Math.max(start, Math.min(lines.length, Math.floor(endIndex)))
+    : start;
+
+  const result = new Map<number, string>();
+  if (start >= end) return result;
+
+  const highlighted = highlightCodeLines(lines.slice(start, end), { language: lang });
+  if (!highlighted) return null;
+
+  for (let i = 0; i < highlighted.length; i += 1) {
+    result.set(start + i, highlighted[i]);
+  }
+  return result;
+}
+
+function yieldFrame(signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, 0);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 /**
@@ -631,40 +952,116 @@ export function highlightCodeLines(
   const lang = resolveHighlightLanguage(opts.language, opts.filePath);
   if (!lang) return null;
 
-  const escape = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   const output: string[] = [];
   let start = 0;
   while (start < lines.length) {
-    let end = start;
-    let chars = 0;
-    const batch: string[] = [];
-    while (end < lines.length && end - start < MAX_HIGHLIGHT_LINES) {
-      const line = lines[end];
-      // An oversized fixture/string line must not disable the surrounding code.
-      // Retain both ends so a long text-block/comment line can still close its
-      // token before the next normal line. Only this line renders as plain text.
-      const safe = line.length > MAX_SINGLE_LINE_CHARS
-        ? line.slice(0, MAX_SINGLE_LINE_CHARS / 2) + line.slice(-MAX_SINGLE_LINE_CHARS / 2) : line;
-      if (batch.length && chars + safe.length + 1 > MAX_HIGHLIGHT_CHARS) break;
-      batch.push(safe);
-      chars += safe.length + 1;
-      end += 1;
-    }
+    const { end, batch } = buildHighlightBatch(lines, start);
     let split: string[] | null = null;
     try {
       const result = hljs.highlight(batch.join("\n"), { language: lang, ignoreIllegals: true });
-      split = splitHighlightedHtmlIntoLines(lang === "java" ? enhanceJavaHtml(result.value) : result.value);
+      split = splitHighlightedHtmlIntoLines(
+        lang === "java" ? enhanceJavaHtml(result.value) : result.value,
+      );
       if (split.length !== batch.length) split = null;
     } catch {
       // Keep other bounded batches highlighted if one grammar fails.
     }
     for (let index = start; index < end; index += 1) {
-      output.push(lines[index].length > MAX_SINGLE_LINE_CHARS || !split
-        ? escape(lines[index]) : split[index - start]);
+      output.push(
+        lines[index].length > MAX_SINGLE_LINE_CHARS || !split
+          ? escapeHtmlPlain(lines[index])
+          : split[index - start],
+      );
     }
     start = end;
   }
   return output;
+}
+
+/**
+ * Cancellable, frame-yielded version of `highlightCodeLines`.
+ * Produces exact line-for-line parity with `highlightCodeLines` while yielding to the main thread
+ * on large files so frame 0 paints immediately and rapid tab switches cancel cleanly.
+ */
+export async function highlightCodeLinesAsync(
+  lines: readonly string[],
+  opts: {
+    language?: string | null;
+    filePath?: string | null;
+    signal?: AbortSignal;
+    chunkSize?: number;
+  },
+): Promise<string[] | null> {
+  if (opts.signal?.aborted) return null;
+
+  const lang = resolveHighlightLanguage(opts.language, opts.filePath);
+  if (!lang) return null;
+
+  if (!shouldUseProgressiveHighlight(lines)) {
+    return highlightCodeLines(lines, { language: lang });
+  }
+
+  // Yield before heavy work so frame 0 (plain text or viewport slice) can paint first.
+  await yieldFrame(opts.signal);
+  if (opts.signal?.aborted) return null;
+
+  const chunkSize =
+    opts.chunkSize !== undefined && Number.isFinite(opts.chunkSize)
+      ? Math.max(1, Math.floor(opts.chunkSize))
+      : DEFAULT_PROGRESSIVE_CHUNK_SIZE;
+
+  const output: string[] = [];
+  let start = 0;
+  while (start < lines.length) {
+    if (opts.signal?.aborted) return null;
+    const { end, batch } = buildHighlightBatch(lines, start);
+
+    let split: string[] | null = null;
+    try {
+      const result = hljs.highlight(batch.join("\n"), { language: lang, ignoreIllegals: true });
+      await yieldFrame(opts.signal);
+      if (opts.signal?.aborted) return null;
+
+      let htmlValue = result.value;
+      if (lang === "java") {
+        const rawLines = htmlValue.split("\n");
+        const state = createJavaHtmlState();
+        for (let offset = 0; offset < rawLines.length; offset += chunkSize) {
+          if (opts.signal?.aborted) return null;
+          const limit = Math.min(rawLines.length, offset + chunkSize);
+          for (let idx = offset; idx < limit; idx += 1) {
+            rawLines[idx] = enhanceJavaLine(rawLines[idx], state);
+          }
+          if (limit < rawLines.length) {
+            await yieldFrame(opts.signal);
+            if (opts.signal?.aborted) return null;
+          }
+        }
+        htmlValue = rawLines.join("\n");
+      }
+
+      split = splitHighlightedHtmlIntoLines(htmlValue);
+      if (split.length !== batch.length) split = null;
+    } catch {
+      // Keep other bounded batches highlighted if one grammar fails.
+    }
+
+    for (let index = start; index < end; index += 1) {
+      output.push(
+        lines[index].length > MAX_SINGLE_LINE_CHARS || !split
+          ? escapeHtmlPlain(lines[index])
+          : split[index - start],
+      );
+    }
+    start = end;
+
+    if (start < lines.length) {
+      await yieldFrame(opts.signal);
+      if (opts.signal?.aborted) return null;
+    }
+  }
+
+  return opts.signal?.aborted ? null : output;
 }
 
 export interface DiffLineLike {

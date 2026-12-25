@@ -3,14 +3,22 @@ import { createMockBridge } from "../bridge/mock";
 import type { Bridge, WorkspaceFileEntry } from "../bridge/types";
 import type { Item } from "../chat/types";
 import {
+  JAR_FILE_PREFIX,
+  JDK_FILE_PREFIX,
+  displayVirtualFilePath,
   extractSessionFilePaths,
+  isJarFilePath,
+  isJdkFilePath,
+  isVirtualDependencyPath,
   parseFileReference,
+  parseJarFilePath,
   pickBestWorkspaceMatch,
   rankWorkspaceMatches,
   resolveWorkspaceFileCandidates,
   resolveWorkspaceFileRef,
   splitPlainTextFileRefs,
 } from "./file-path-resolver";
+import { buildFileTabLabels } from "./file-blame";
 
 describe("parseFileReference", () => {
   it("extracts explicit paths with Unicode filenames from chat text", () => {
@@ -385,5 +393,124 @@ describe("resolveWorkspaceFileCandidates", () => {
 
     const result = await resolveWorkspaceFileCandidates(api, cwd, "external:/tmp/screenshot.png");
     expect(result.candidates[0]?.relPath).toBe("external:/tmp/screenshot.png");
+  });
+});
+
+describe("virtual dependency path helpers", () => {
+  it("exports expected prefixes and identifies jar and jdk virtual paths", () => {
+    expect(JAR_FILE_PREFIX).toBe("jar:");
+    expect(JDK_FILE_PREFIX).toBe("jdk:/");
+
+    const jarPath = "jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.java";
+    const jdkPath = "jdk:/java/util/List.java";
+
+    expect(isJarFilePath(jarPath)).toBe(true);
+    expect(isJarFilePath("jar:/path/to/demo-lib-1.0.0.jar")).toBe(false);
+    expect(isJarFilePath(jdkPath)).toBe(false);
+    expect(isJarFilePath("src/App.tsx")).toBe(false);
+
+    expect(isJdkFilePath(jdkPath)).toBe(true);
+    expect(isJdkFilePath("jdk:java/util/List.java")).toBe(false);
+    expect(isJdkFilePath(jarPath)).toBe(false);
+
+    expect(isVirtualDependencyPath(jarPath)).toBe(true);
+    expect(isVirtualDependencyPath(jdkPath)).toBe(true);
+    expect(isVirtualDependencyPath("external:/tmp/screenshot.png")).toBe(false);
+    expect(isVirtualDependencyPath("src/App.tsx")).toBe(false);
+  });
+
+  it("parses jar paths using the last bang separator and normalizes slashes", () => {
+    expect(
+      parseJarFilePath("jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.java"),
+    ).toEqual({
+      jarPath: "/path/to/demo-lib-1.0.0.jar",
+      jarName: "demo-lib-1.0.0.jar",
+      entryPath: "com/example/dep/WidgetParam.java",
+    });
+
+    // Leading slash after `!` and nested `!` in path
+    expect(
+      parseJarFilePath("jar:/path/to/dir!v1/demo-lib-1.0.0.jar!/com/example/dep/WidgetParam.class"),
+    ).toEqual({
+      jarPath: "/path/to/dir!v1/demo-lib-1.0.0.jar",
+      jarName: "demo-lib-1.0.0.jar",
+      entryPath: "com/example/dep/WidgetParam.class",
+    });
+
+    // Backslashes normalized
+    expect(
+      parseJarFilePath("jar:C:\\repo\\demo-lib-1.0.0.jar!\\com\\example\\dep\\WidgetParam.java"),
+    ).toEqual({
+      jarPath: "C:/repo/demo-lib-1.0.0.jar",
+      jarName: "demo-lib-1.0.0.jar",
+      entryPath: "com/example/dep/WidgetParam.java",
+    });
+
+    // Malformed / empty parts return null
+    expect(parseJarFilePath("jar:/path/to/demo-lib-1.0.0.jar")).toBeNull();
+    expect(parseJarFilePath("jar:!com/example/dep/WidgetParam.java")).toBeNull();
+    expect(parseJarFilePath("jar:/path/to/demo-lib-1.0.0.jar!")).toBeNull();
+    expect(parseJarFilePath("jar:/path/to/demo-lib-1.0.0.jar!///")).toBeNull();
+    expect(parseJarFilePath("jar:/path/to/dir/!com/example/dep/WidgetParam.java")).toBeNull();
+    expect(parseJarFilePath("src/App.tsx")).toBeNull();
+  });
+
+  it("formats display paths for jar, jdk, external, and normal paths", () => {
+    expect(
+      displayVirtualFilePath("jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.class"),
+    ).toBe("com/example/dep/WidgetParam.class");
+    expect(displayVirtualFilePath("jdk:/java/util/List.java")).toBe("java/util/List.java");
+    expect(displayVirtualFilePath("external:/tmp/screenshot.png")).toBe("/tmp/screenshot.png");
+    expect(displayVirtualFilePath("src/ui/FilesPane.tsx")).toBe("src/ui/FilesPane.tsx");
+    expect(displayVirtualFilePath("jar:/path/to/demo-lib-1.0.0.jar!")).toBe(
+      "jar:/path/to/demo-lib-1.0.0.jar!",
+    );
+  });
+});
+
+describe("buildFileTabLabels virtual dependency paths", () => {
+  it("renders clean basenames for unique jar and jdk tabs", () => {
+    const jarClass = "jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.class";
+    const jdkList = "jdk:/java/util/List.java";
+    const labels = buildFileTabLabels([jarClass, jdkList, "src/App.tsx", "external:/tmp/shot.png"]);
+
+    expect(labels.get(jarClass)).toEqual({ label: "WidgetParam.class" });
+    expect(labels.get(jdkList)).toEqual({ label: "List.java" });
+    expect(labels.get("src/App.tsx")).toEqual({ label: "App.tsx" });
+    expect(labels.get("external:/tmp/shot.png")).toEqual({ label: "shot.png" });
+  });
+
+  it("disambiguates colliding workspace and jar tabs by parent segments or jarName", () => {
+    // Different packages -> shortest distinguishing parent segment
+    const wsPath = "src/main/java/com/example/app/WidgetParam.java";
+    const jarPath = "jar:/path/to/demo-lib-1.0.0-sources.jar!com/example/dep/WidgetParam.java";
+    const diffPkg = buildFileTabLabels([wsPath, jarPath]);
+    expect(diffPkg.get(wsPath)).toEqual({ label: "WidgetParam.java", secondaryLabel: "app" });
+    expect(diffPkg.get(jarPath)).toEqual({ label: "WidgetParam.java", secondaryLabel: "dep" });
+
+    // Two jars with identical entry path -> fall back to jarName
+    const jarV1 = "jar:/path/to/demo-lib-1.0.0.jar!com/example/dep/WidgetParam.java";
+    const jarV2 = "jar:/path/to/demo-lib-2.0.0.jar!com/example/dep/WidgetParam.java";
+    const sameEntry = buildFileTabLabels([jarV1, jarV2]);
+    expect(sameEntry.get(jarV1)).toEqual({
+      label: "WidgetParam.java",
+      secondaryLabel: "demo-lib-1.0.0.jar",
+    });
+    expect(sameEntry.get(jarV2)).toEqual({
+      label: "WidgetParam.java",
+      secondaryLabel: "demo-lib-2.0.0.jar",
+    });
+
+    // Workspace file sharing the full jar package suffix -> jar falls back to jarName
+    const wsSamePkg = "src/main/java/com/example/dep/WidgetParam.java";
+    const sameSuffix = buildFileTabLabels([wsSamePkg, jarPath]);
+    expect(sameSuffix.get(wsSamePkg)).toEqual({
+      label: "WidgetParam.java",
+      secondaryLabel: "java/com/example/dep",
+    });
+    expect(sameSuffix.get(jarPath)).toEqual({
+      label: "WidgetParam.java",
+      secondaryLabel: "demo-lib-1.0.0-sources.jar",
+    });
   });
 });

@@ -14,6 +14,7 @@ import type {
   FileMeta,
   GuardStatus,
   HarnessChangelog,
+  HarnessCatalogResponse,
   HarnessStatus,
   HarnessUpdateCheck,
   HarnessUpdateResult,
@@ -68,9 +69,11 @@ import { collectUsage, recordUsage, type UsageBucket } from "./usage";
 import { createChatState, isInterruptedUserText, parseRateLimitEvent, reduceChat } from "./chat/reducer";
 import {
   buildAntigravityOptions,
+  buildDiscoveredAcpOptions,
   clampThoughtLevel,
   findAcpConfigOption,
   findModelThoughtLevels,
+  isAcpThoughtConfigId,
   mergeCatalogAcpOptions,
   orderAcpInitialConfig,
   resolveEffectiveAcpOptions,
@@ -107,6 +110,9 @@ import { ACP_TURBO_MODE, BUILTINS, HARNESSES, hasCapability, isHarnessId, isPlug
 import {
   applyTheme,
   hasExistingHelmPreferences,
+  getHarnessCatalogEntry,
+  harnessCatalogCwd,
+  isWorkspaceCatalogHarness,
   loadDismissedUpdates,
   loadInitModelCache,
   loadAcpDefaults,
@@ -130,11 +136,13 @@ import {
   saveRecentProjects,
   saveSettings,
   saveWorkspaceMeta,
+  withHarnessCatalogEntry,
   type CachedModelInit,
   type AcpDefaults,
   type AcpModelThoughts,
   type DismissedUpdates,
   type HarnessCatalog,
+  type HarnessCatalogEntry,
   type RecentModelPref,
   type Settings,
   type SettingsSection,
@@ -165,6 +173,7 @@ import {
 } from "./sidebar-order";
 import {
   isExternalFilePath,
+  isVirtualDependencyPath,
   resolveWorkspaceFileRef,
 } from "./ui/file-path-resolver";
 
@@ -573,9 +582,9 @@ export interface AppState {
   refreshGuard: () => Promise<void>;
   refreshCliVersion: (cwd?: string | null) => Promise<void>;
   refreshSessions: () => Promise<void>;
-  refreshHarnessStatus: () => Promise<void>;
+  refreshHarnessStatus: (catalogRefresh?: "startup" | "force", cwd?: string) => Promise<void>;
   refreshEnvironments: () => Promise<void>;
-  refreshHarnessModels: (harness: HarnessId, force?: boolean) => Promise<void>;
+  refreshHarnessModels: (harness: HarnessId, force?: boolean, cwd?: string) => Promise<void>;
   /** `background` is for automatic triggers, `open` for a panel the user looks at, `force` for a click. */
   refreshHarnessUsage: (harness: HarnessId, reason?: "background" | "open" | "force") => Promise<void>;
   handleHarnessAuthChanged: (harness: HarnessId, generation?: number) => Promise<void>;
@@ -769,7 +778,22 @@ const usageForceInFlight = new Set<HarnessId>();
 const usageEpoch = new Map<HarnessId, number>();
 const harnessAuthGen = new Map<HarnessId, number>();
 const authRecycleInFlight = new Map<string, Promise<void>>();
-const modelsInFlight = new Set<HarnessId>();
+interface CatalogRefreshAttempt {
+  revision: number;
+  version: string | null;
+}
+
+interface CatalogRefreshState {
+  harness: HarnessId;
+  cwd?: string;
+  revision: number;
+  lastAttempt?: CatalogRefreshAttempt;
+  pending?: CatalogRefreshAttempt & { promise: Promise<void> };
+  watching?: boolean;
+}
+
+const catalogRefreshes = new Map<string, CatalogRefreshState>();
+const startupCatalogRefreshes = new Set<HarnessId>();
 let harnessUpdateCheckDepth = 0;
 const harnessUpdateInFlight = new Map<HarnessId, Promise<HarnessUpdateResult>>();
 const knownSideSessionIds = new Set<string>();
@@ -786,6 +810,120 @@ const previewAgy = typeof window !== "undefined" && new URLSearchParams(window.l
 let recentHarness: HarnessId = previewAgy ? "antigravity" : loadRecentHarness();
 const QUOTA_FRESH_MS = 60_000;
 const QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"];
+
+function usesDiscoveredCatalog(harness: HarnessId): boolean {
+  return harness === "kimi" || isWorkspaceCatalogHarness(harness);
+}
+
+function hasCliCatalog(harness: HarnessId): boolean {
+  return harness !== "claude" && !isPluginId(harness);
+}
+
+function activeCatalogTab(state: Pick<AppState, "tabs" | "activeTabId" | "welcomeTab">): TabState {
+  return (state.activeTabId ? state.tabs[state.activeTabId] : undefined) ?? state.welcomeTab;
+}
+
+function catalogRefreshState(harness: HarnessId, cwd?: string): CatalogRefreshState {
+  const scope = isWorkspaceCatalogHarness(harness) ? harnessCatalogCwd(cwd) : undefined;
+  const key = JSON.stringify([harness, scope]);
+  let refresh = catalogRefreshes.get(key);
+  if (!refresh) {
+    refresh = { harness, cwd: scope, revision: 0 };
+    catalogRefreshes.set(key, refresh);
+  }
+  return refresh;
+}
+
+function refreshAffectedHarnessCatalog(harness: HarnessId, cwd?: string): Promise<void> {
+  if (!hasCliCatalog(harness)) return Promise.resolve();
+  const state = useApp.getState();
+  const visible = new Set([harnessCatalogCwd(activeCatalogTab(state).cwd)]);
+  if (isWorkspaceCatalogHarness(harness)) {
+    for (const tab of Object.values(state.tabs)) {
+      if (tab.harness === harness && !state.workspace.archivedIds.includes(tab.id) &&
+        (!tab.chat.sessionId || !state.workspace.archivedIds.includes(tab.chat.sessionId))) visible.add(harnessCatalogCwd(tab.cwd));
+    }
+    if (cwd !== undefined) {
+      const scope = harnessCatalogCwd(cwd);
+      catalogRefreshState(harness, scope).revision++;
+      return visible.has(scope) ? state.refreshHarnessModels(harness, true, scope) : Promise.resolve();
+    }
+    const scopes = new Set(Object.keys(state.harnessCatalog.workspaces?.[harness] ?? {}));
+    for (const refresh of catalogRefreshes.values()) {
+      if (refresh.harness === harness && refresh.cwd !== undefined) scopes.add(refresh.cwd);
+    }
+    for (const scope of scopes) {
+      if (!visible.has(scope)) catalogRefreshState(harness, scope).revision++;
+    }
+  }
+  return Promise.all([...visible].map((scope) => {
+    catalogRefreshState(harness, scope).revision++;
+    return state.refreshHarnessModels(harness, true, scope);
+  })).then(() => undefined);
+}
+
+function discoveredCatalogOptions(
+  harness: HarnessId,
+  response: HarnessCatalogResponse,
+  entry?: HarnessCatalogEntry,
+  observations = entry?.configOptions,
+) {
+  const options = buildDiscoveredAcpOptions({
+    capabilities: response.models,
+    defaultModel: response.defaultModel,
+    modelTemplate: findAcpConfigOption(observations, "model"),
+    thoughtTemplate: findAcpConfigOption(observations, "thought_level"),
+    thoughtConfigId: harness === "kimi" ? "thinking" : harness === "opencode" ? "effort" : undefined,
+    thoughtLevelsByModel: entry?.thoughtLevelsByModel,
+  });
+  const mode = findAcpConfigOption(observations, "mode") ?? findAcpConfigOption(entry?.configOptions, "mode");
+  return mode?.options.length ? [...options, { ...mode, currentValue: "" }] : options;
+}
+
+function harnessCatalogFromResponse(
+  state: Pick<AppState, "acpDefaults">,
+  harness: HarnessId,
+  previous: HarnessCatalogEntry | undefined,
+  response: HarnessCatalogResponse,
+  agentVersion: string | undefined,
+  updatedAtMs: number,
+): HarnessCatalogEntry {
+  const configOptions = harness === "codex" ? codexOptions(response.models)
+    : harness === "antigravity" ? buildAntigravityOptions({
+        capabilities: response.models,
+        existingOptions: previous?.configOptions,
+        preferredModel: state.acpDefaults[harness]?.model,
+        preferredThought: state.acpDefaults[harness]?.thought_level,
+        preferCapabilities: true,
+      })
+    : discoveredCatalogOptions(harness, response, previous);
+  return {
+    configOptions,
+    modelCapabilities: response.models,
+    thoughtLevelsByModel: previous?.thoughtLevelsByModel,
+    ...(response.defaultMode ? { defaultMode: response.defaultMode } : {}),
+    ...(response.defaultModel ? { defaultModel: response.defaultModel } : {}),
+    ...(agentVersion ? { agentVersion } : {}),
+    updatedAtMs,
+  };
+}
+
+function isAcpCatalogObservation(event: SessionEventPayload["event"]): boolean {
+  return event.kind === "acp_ready" || event.kind === "acp_config" ||
+    (event.kind === "acp_update" && (event.update as { sessionUpdate?: string } | null)?.sessionUpdate === "config_option_update");
+}
+
+function freshAcpConfig(defaults: AcpDefaults, harness: HarnessId): Record<string, string> {
+  const config = { ...defaults[harness] };
+  if (harness === "kimi") delete config.mode;
+  return config;
+}
+
+function clearAcpThought(config: Record<string, string>, thoughtId: string): void {
+  for (const id of Object.keys(config)) {
+    if (id === thoughtId || isAcpThoughtConfigId(id)) delete config[id];
+  }
+}
 
 function quotaOrder(key: string): number {
   const index = QUOTA_ORDER.indexOf(key);
@@ -1033,7 +1171,7 @@ export function chooseWelcomeHarness(): void {
     welcomeTab: {
       ...current.welcomeTab,
       harness: tentative,
-      acpConfig: { ...(current.acpDefaults[tentative] ?? {}) },
+      acpConfig: freshAcpConfig(current.acpDefaults, tentative),
       chat: { ...current.welcomeTab.chat, harness: tentative, acp: undefined },
     },
   }));
@@ -1312,6 +1450,39 @@ function flushEvents() {
       }
     };
 
+    const recordAcpCatalog = (harness: HarnessId, cwd: string, acp: NonNullable<ChatState["acp"]>) => {
+      const previous = getHarnessCatalogEntry(harnessCatalog, harness, cwd);
+      const model = findAcpConfigOption(acp.configOptions, "model");
+      const thought = findAcpConfigOption(acp.configOptions, "thought_level");
+      const next: HarnessCatalogEntry = { configOptions: [], updatedAtMs: now, ...previous };
+      if (model?.currentValue && thought?.options.length) {
+        next.thoughtLevelsByModel = { ...next.thoughtLevelsByModel,
+          [model.currentValue]: sortThoughtLevels(thought.options.map((item) => item.value)),
+        };
+      }
+      if (usesDiscoveredCatalog(harness)) {
+        next.configOptions = discoveredCatalogOptions(harness, {
+          models: next.modelCapabilities ?? model?.options.map(({ value, name }) => ({ id: value, name, thoughtLevels: [] })) ?? [],
+          defaultModel: next.defaultModel,
+        }, next, acp.configOptions);
+      } else {
+        const incoming = harness === "antigravity" ? acp.configOptions.map((option) =>
+          option === findAcpConfigOption(acp.configOptions, "mode") ? { ...option, currentValue: "" } : option,
+        ) : acp.configOptions;
+        next.configOptions = harness === "codex" && next.modelCapabilities ? codexOptions(next.modelCapabilities)
+          : mergeCatalogAcpOptions({
+              incoming,
+              previous: next.configOptions,
+              capabilities: next.modelCapabilities,
+              preferredModel: state.acpDefaults[harness]?.model,
+              preferredThought: state.acpDefaults[harness]?.thought_level,
+            });
+        if (!previous?.modelCapabilities && acp.agentVersion) next.agentVersion = acp.agentVersion;
+      }
+      harnessCatalog = withHarnessCatalogEntry(harnessCatalog, harness, cwd, next);
+      catalogChanged = true;
+    };
+
     for (const { tabId, event } of batch) {
       if (isEphemeralProcessId(tabId)) continue;
       if (event.kind === "cli") {
@@ -1349,6 +1520,9 @@ function flushEvents() {
         if (isTurnEnd(event)) usageToRefresh.add(thread.chat.harness);
         const nextThreads = panel.threads.slice();
         let chat = reduceChat(thread.chat, event, now);
+        if (!thread.authStale && chat.acp && isAcpCatalogObservation(event)) {
+          recordAcpCatalog(thread.chat.harness, tabs[mainId]?.cwd ?? thread.chat.cwd ?? "", chat.acp);
+        }
         collectUsage(usageBatch, thread.chat, chat, event, now, tabs[mainId]?.cwd, worktreeSpaces);
         if (event.kind === "acp_ready" && thread.acpWaitingPrompt) chat = { ...chat, status: "running" };
         const deniedToolIds = thread.deniedToolIds ?? [];
@@ -1444,39 +1618,8 @@ function flushEvents() {
       const turnEnd = isAcpEnd
         ? [...chat.items].reverse().find((item) => item.kind === "turn_end") ?? null
         : lastItem?.kind === "turn_end" ? lastItem : null;
-      if (isAcp(tab.harness) && (event.kind === "acp_ready" || event.kind === "acp_config" ||
-        (event.kind === "acp_update" && (event.update as { sessionUpdate?: string } | null)?.sessionUpdate === "config_option_update"))) {
-        if (chat.acp) {
-          const prevEntry = harnessCatalog[tab.harness];
-          const modelOpt = findAcpConfigOption(chat.acp.configOptions, "model");
-          const thoughtOpt = findAcpConfigOption(chat.acp.configOptions, "thought_level");
-          const nextThoughtMap = { ...(prevEntry?.thoughtLevelsByModel ?? {}) };
-          if (modelOpt?.currentValue) {
-            nextThoughtMap[modelOpt.currentValue] = thoughtOpt
-              ? sortThoughtLevels(thoughtOpt.options.map((o) => o.value))
-              : [];
-          }
-          harnessCatalog = {
-            ...harnessCatalog,
-            [tab.harness]: {
-              ...prevEntry,
-              configOptions:
-                tab.harness === "codex" && prevEntry?.modelCapabilities
-                  ? codexOptions(prevEntry.modelCapabilities)
-                  : mergeCatalogAcpOptions({
-                      incoming: chat.acp.configOptions,
-                      previous: prevEntry?.configOptions,
-                      capabilities: prevEntry?.modelCapabilities,
-                      preferredModel: state.acpDefaults[tab.harness]?.model,
-                      preferredThought: state.acpDefaults[tab.harness]?.thought_level,
-                    }),
-              thoughtLevelsByModel: nextThoughtMap,
-              ...(chat.acp.agentVersion ? { agentVersion: chat.acp.agentVersion } : {}),
-              updatedAtMs: now,
-            },
-          };
-          catalogChanged = true;
-        }
+      if (!tab.authStale && chat.acp && isAcpCatalogObservation(event)) {
+        recordAcpCatalog(tab.harness, tab.cwd, chat.acp);
       }
       const ended = cliTurnFinished || isAcpEnd;
       const stopped = ended && (turnEnd?.interrupted || tab.chat.interruptRequested);
@@ -1903,7 +2046,7 @@ function makeTab(
   const now = Date.now();
   return {
     harness,
-    acpConfig: { ...(loadAcpDefaults()[harness] ?? {}) },
+    acpConfig: freshAcpConfig(loadAcpDefaults(), harness),
     projectName: projectNameOf(overrides.cwd),
     title: null,
     mode,
@@ -1992,14 +2135,18 @@ export function sideChatOptions(
   tab: TabState,
   thread: SideChatThread,
 ) {
-  const catalog = state.harnessCatalog[tab.harness];
-  const primary = tab.live ? tab.chat.acp?.configOptions : undefined;
+  const catalog = getHarnessCatalogEntry(state.harnessCatalog, tab.harness, tab.cwd);
+  const primary = tab.live || tab.chat.sessionId ? tab.chat.acp?.configOptions : undefined;
   const active = thread.live ? thread.chat.acp?.configOptions : undefined;
-  const modelOpt = findAcpConfigOption(primary, "model") ?? findAcpConfigOption(catalog?.configOptions, "model");
-  const thought = findAcpConfigOption(primary, "thought_level") ?? findAcpConfigOption(catalog?.configOptions, "thought_level");
+  const primaryModel = findAcpConfigOption(primary, "model");
+  const primaryThought = findAcpConfigOption(primary, "thought_level");
+  const activeModel = findAcpConfigOption(active, "model");
+  const activeThought = findAcpConfigOption(active, "thought_level");
+  const modelOpt = primaryModel ?? findAcpConfigOption(catalog?.configOptions, "model");
+  const thought = primaryThought ?? findAcpConfigOption(catalog?.configOptions, "thought_level");
   const switchModel = hasCapability(tab.harness, "model.switch");
-  const sideModel = switchModel ? findAcpConfigOption(active, "model") ?? modelOpt : undefined;
-  const sideThought = findAcpConfigOption(active, "thought_level") ?? thought;
+  const sideModel = switchModel ? activeModel ?? modelOpt : undefined;
+  const sideThought = activeThought ?? thought;
   const claude = tab.harness === "claude";
   const claudeModels = claude ? resolveCatalogModels({
     tabInit: tab.chat.init, lastInit: state.lastInit, provider: state.provider,
@@ -2009,23 +2156,29 @@ export function sideChatOptions(
     ? claudeModels.map(m => ({ value: m.value, name: m.displayName, ...(m.description ? { description: m.description } : {}) }))
     : sideModel?.options ?? [];
   const mainModel = claude ? tab.model ?? "default"
-    : findAcpConfigOption(primary, "model")?.currentValue ?? tab.acpConfig[modelOpt?.id ?? "model"] ?? modelOpt?.currentValue;
-  const model = switchModel ? thread.model || mainModel : undefined;
+    : primaryModel?.currentValue ?? tab.acpConfig[modelOpt?.id ?? "model"] ?? modelOpt?.currentValue;
+  const model = switchModel ? thread.model || activeModel?.currentValue || mainModel : undefined;
   const modelName = models.find(m => m.value === model)?.name;
+  const externalCatalog = usesDiscoveredCatalog(tab.harness);
+  const reported = activeModel?.currentValue === model ? activeThought
+    : primaryModel?.currentValue === model ? primaryThought : undefined;
   const efforts = claude
     ? (claudeModels.find(m => m.value === model)?.supportedEffortLevels ?? []).map(value => ({ value, name: value }))
+    : externalCatalog && reported?.options.length ? reported.options
     : resolveAcpThoughtChoices({ modelValue: model, modelName, rawThoughtOption: sideThought,
-        modelCapabilities: catalog?.modelCapabilities, thoughtLevelsByModel: catalog?.thoughtLevelsByModel });
-  const mainEffort = claude ? tab.effort : findAcpConfigOption(primary, "thought_level")?.currentValue
+        modelCapabilities: catalog?.modelCapabilities, thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
+        allowRawForUnknownModel: !externalCatalog });
+  const mainEffort = claude ? tab.effort : primaryThought?.currentValue
     ?? tab.acpConfig[thought?.id ?? "thought_level"] ?? thought?.currentValue;
-  const autoEffort = mainEffort && efforts.some(e => e.value === mainEffort) ? mainEffort : undefined;
-  const requested = thread.effort || mainEffort;
+  const inheritedEffort = externalCatalog && model !== mainModel ? undefined : mainEffort;
+  const autoEffort = inheritedEffort && efforts.some(e => e.value === inheritedEffort) ? inheritedEffort : undefined;
+  const requested = thread.effort || (activeModel?.currentValue === model ? activeThought?.currentValue : undefined) || inheritedEffort;
   const effort = requested && efforts.some(e => e.value === requested) ? requested : undefined;
   const config: Record<string, string> = {};
   if (model) config[sideModel?.id ?? "model"] = model;
-  if (effort) config[sideThought?.id ?? "thought_level"] = effort;
+  if (effort) config[reported?.id ?? sideThought?.id ?? "thought_level"] = effort;
   const initial = { ...tab.acpConfig };
-  delete initial[thought?.id ?? "thought_level"];
+  clearAcpThought(initial, thought?.id ?? "thought_level");
   return { models, efforts, model, mainModel, effort, autoEffort, config, initial: orderAcpInitialConfig({ ...initial, ...config }) };
 }
 
@@ -3077,8 +3230,11 @@ export const useApp = create<AppState>((set, get) => {
             void get().handleHarnessAuthChanged(harness, generation);
           }
         });
+        await bridge.onHarnessCatalogChanged?.(({ harness, cwd }) => {
+          if (isHarnessId(harness)) void refreshAffectedHarnessCatalog(harness, cwd);
+        });
         refreshPlugins();
-        const harnessInitPromise = get().refreshHarnessStatus();
+        const harnessInitPromise = get().refreshHarnessStatus("startup", savedWorkspace.activeSession?.cwd ?? savedWorkspace.welcomeCwd);
         for (const id of get().workspace.acpSideSessionIds) void deleteSideSession("antigravity", id);
         try {
           const guardEnabled = await bridge.initClaudeMode(existingHelmInstall);
@@ -3258,6 +3414,7 @@ export const useApp = create<AppState>((set, get) => {
         if (generation <= previousGen) return;
         harnessAuthGen.set(harness, generation);
       }
+      void refreshAffectedHarnessCatalog(harness);
       const idleTabsToStop: { id: string; harness: HarnessId }[] = [];
       const idleSidesToStop: { processId: string; harness: HarnessId }[] = [];
 
@@ -3356,9 +3513,6 @@ export const useApp = create<AppState>((set, get) => {
       } else {
         if (hasCapability(harness, "quota")) {
           void latest.refreshHarnessUsage(harness, "force");
-        }
-        if (isAcp(harness)) {
-          void latest.refreshHarnessModels(harness, true);
         }
       }
     },
@@ -3494,10 +3648,10 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
-    refreshHarnessStatus: async () => {
+    refreshHarnessStatus: async (catalogRefresh, cwd) => {
       const initial = !get().booted;
       await Promise.allSettled(BUILTINS.filter(h => isAcp(h.id)).map(async ({ id, protocol }) => {
-        const prevVersion = normalizeCliVersion(get().harnessStatuses[id]?.version);
+        const previous = get().harnessStatuses[id];
         const status = await bridge.harnessStatus(id);
         if (status.id !== id) return;
         set((state) => ({ harnessStatuses: { ...state.harnessStatuses, [id]: status } }));
@@ -3515,10 +3669,18 @@ export const useApp = create<AppState>((set, get) => {
           acpListLastRun = Date.now();
           refreshAcpHistoryOnce(id);
         }
-        if (!isExternalAcp(id)) {
-          const nextVersion = normalizeCliVersion(status.version);
-          const versionChanged = Boolean(prevVersion && nextVersion && prevVersion !== nextVersion);
-          void get().refreshHarnessModels(id, versionChanged);
+        const versionChanged = previous?.installed && (
+          normalizeCliVersion(previous.version) !== normalizeCliVersion(status.version) || previous.binPath !== status.binPath
+        );
+        if (catalogRefresh === "force") {
+          await refreshAffectedHarnessCatalog(id);
+        } else if (versionChanged || previous?.installed === false) {
+          void refreshAffectedHarnessCatalog(id);
+        } else if (catalogRefresh === "startup" && !startupCatalogRefreshes.has(id)) {
+          startupCatalogRefreshes.add(id);
+          void get().refreshHarnessModels(id, true, get().booted ? undefined : cwd);
+        } else if (!previous) {
+          void get().refreshHarnessModels(id, false, cwd);
         }
       }));
       if (!initial) scheduleAcpList();
@@ -3772,7 +3934,7 @@ export const useApp = create<AppState>((set, get) => {
       try {
         const mode = get().guardEnabled;
         await Promise.allSettled([
-          get().refreshHarnessStatus(),
+          get().refreshHarnessStatus("force"),
           mode === true ? get().refreshGuard() : mode === false ? get().refreshLocalClaude() : Promise.resolve(),
         ]);
         chooseWelcomeHarness();
@@ -3781,70 +3943,66 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
-    refreshHarnessModels: async (harness, force = false) => {
-      if (!isAcp(harness) || isExternalAcp(harness) || modelsInFlight.has(harness)) return;
-      const existing = get().harnessCatalog[harness];
-      const cliVersion = normalizeCliVersion(get().harnessStatuses[harness]?.version);
+    refreshHarnessModels: async (harness, force = false, cwd = activeCatalogTab(get()).cwd) => {
+      if (!hasCliCatalog(harness) || get().harnessStatuses[harness]?.installed === false) return;
+      const refresh = catalogRefreshState(harness, cwd);
+      const statusVersion = get().harnessStatuses[harness]?.version;
+      const version = normalizeCliVersion(statusVersion);
+      const { revision, pending } = refresh;
+      if (pending) {
+        if (pending.revision === revision && pending.version === version) return pending.promise;
+        await pending.promise;
+        return get().refreshHarnessModels(harness, true, cwd);
+      }
+
+      const existing = getHarnessCatalogEntry(get().harnessCatalog, harness, cwd);
       const cachedVersion = normalizeCliVersion(existing?.agentVersion);
-      const versionChanged = Boolean(cliVersion && cachedVersion && cliVersion !== cachedVersion);
-      const hasModelOpt = Boolean(findAcpConfigOption(existing?.configOptions, "model")?.options.length);
-      if (!force && !versionChanged && existing?.modelCapabilities && existing.modelCapabilities.length > 0 && Date.now() - existing.updatedAtMs < 300_000) {
-        if (!hasModelOpt) {
+      const versionChanged = Boolean(version && cachedVersion && version !== cachedVersion);
+      const alreadyTried = refresh.lastAttempt?.revision === revision && refresh.lastAttempt.version === version;
+      const needsRefresh = revision > (refresh.lastAttempt?.revision ?? 0) || versionChanged;
+      if (!force && existing?.modelCapabilities && (!needsRefresh || alreadyTried)) {
+        if (refresh.cwd !== undefined && !refresh.watching && bridge.watchHarnessCatalog) {
+          refresh.watching = true;
+          void bridge.watchHarnessCatalog(harness, refresh.cwd).catch(() => { refresh.watching = false; });
+        }
+        if (!findAcpConfigOption(existing.configOptions, "model")?.options.length && existing.modelCapabilities.length) {
           set((state) => {
-            const prev = state.harnessCatalog[harness];
-            if (!prev?.modelCapabilities?.length) return {};
-            const repaired = harness === "codex"
-              ? codexOptions(prev.modelCapabilities)
-              : buildAntigravityOptions({
-                  capabilities: prev.modelCapabilities,
-                  existingOptions: prev.configOptions,
-                  preferredModel: state.acpDefaults[harness]?.model,
-                  preferredThought: state.acpDefaults[harness]?.thought_level,
-                });
-            const nextCatalog: HarnessCatalog = {
-              ...state.harnessCatalog,
-              [harness]: { ...prev, configOptions: repaired },
-            };
-            saveHarnessCatalog(nextCatalog);
-            return { harnessCatalog: nextCatalog };
+            const entry = harnessCatalogFromResponse(state, harness, existing, {
+              models: existing.modelCapabilities!, defaultMode: existing.defaultMode, defaultModel: existing.defaultModel,
+            }, existing.agentVersion, existing.updatedAtMs);
+            const harnessCatalog = withHarnessCatalogEntry(state.harnessCatalog, harness, cwd, entry);
+            saveHarnessCatalog(harnessCatalog);
+            return { harnessCatalog };
           });
         }
         return;
       }
-      modelsInFlight.add(harness);
-      try {
-        const capabilities = await bridge.harnessModels(harness);
-        if (!Array.isArray(capabilities) || capabilities.length === 0) return;
-        set((state) => {
-          const prev = state.harnessCatalog[harness];
-          const nextAgentVersion = state.harnessStatuses[harness]?.version ?? prev?.agentVersion;
-          const nextCatalog: HarnessCatalog = {
-            ...state.harnessCatalog,
-            [harness]: {
-              configOptions:
-                harness === "codex"
-                  ? codexOptions(capabilities)
-                  : buildAntigravityOptions({
-                      capabilities,
-                      existingOptions: prev?.configOptions,
-                      preferredModel: state.acpDefaults[harness]?.model,
-                      preferredThought: state.acpDefaults[harness]?.thought_level,
-                      preferCapabilities: true,
-                    }),
-              ...(nextAgentVersion ? { agentVersion: nextAgentVersion } : {}),
-              ...(prev?.thoughtLevelsByModel ? { thoughtLevelsByModel: prev.thoughtLevelsByModel } : {}),
-              modelCapabilities: capabilities,
-              updatedAtMs: Date.now(),
-            },
-          };
-          saveHarnessCatalog(nextCatalog);
-          return { harnessCatalog: nextCatalog };
-        });
-      } catch {
-        // Preserve any cached capabilities on transient CLI errors.
-      } finally {
-        modelsInFlight.delete(harness);
-      }
+
+      const promise = Promise.resolve().then(async () => {
+        try {
+          if (refresh.revision !== revision || normalizeCliVersion(get().harnessStatuses[harness]?.version) !== version) return;
+          const result = usesDiscoveredCatalog(harness)
+            ? await bridge.harnessCatalog(harness, isWorkspaceCatalogHarness(harness) ? refresh.cwd : undefined)
+            : { models: await bridge.harnessModels(harness) };
+          if (refresh.cwd !== undefined) refresh.watching = true;
+          if (refresh.revision !== revision || normalizeCliVersion(get().harnessStatuses[harness]?.version) !== version) return;
+          if (!usesDiscoveredCatalog(harness) && !result.models.length) return;
+          set((state) => {
+            const previous = getHarnessCatalogEntry(state.harnessCatalog, harness, cwd);
+            const entry = harnessCatalogFromResponse(state, harness, previous, result, statusVersion ?? previous?.agentVersion, Date.now());
+            const harnessCatalog = withHarnessCatalogEntry(state.harnessCatalog, harness, cwd, entry);
+            saveHarnessCatalog(harnessCatalog);
+            return { harnessCatalog };
+          });
+        } catch {
+          // Keep the last successful catalog when the CLI cannot be queried.
+        } finally {
+          refresh.lastAttempt = { revision, version };
+          refresh.pending = undefined;
+        }
+      });
+      refresh.pending = { revision, version, promise };
+      return promise;
     },
 
     setHarness: (harness) => {
@@ -3865,25 +4023,27 @@ export const useApp = create<AppState>((set, get) => {
       recentHarness = harness;
       saveRecentHarness(harness);
       set({ needsHarnessChoice: false });
-      const update = (t: TabState): TabState => ({ ...t, harness, acpConfig: { ...(state.acpDefaults[harness] ?? {}) }, chat: { ...t.chat, harness, acp: undefined } });
+      const update = (t: TabState): TabState => ({ ...t, harness, acpConfig: freshAcpConfig(state.acpDefaults, harness), chat: { ...t.chat, harness, acp: undefined } });
       if (state.activeTabId) set((s) => withTab(s, state.activeTabId!, update));
       else set((s) => ({ welcomeTab: update(s.welcomeTab) }));
     },
 
     setAcpDefault: (harness, configId, value) => {
       set((state) => {
-        const catalog = state.harnessCatalog[harness];
+        const catalog = getHarnessCatalogEntry(state.harnessCatalog, harness, activeCatalogTab(state).cwd);
         const effectiveOptions = resolveEffectiveAcpOptions({
           harness,
           live: false,
           catalogConfigOptions: catalog?.configOptions,
           modelCapabilities: catalog?.modelCapabilities,
           defaults: state.acpDefaults[harness],
+          defaultMode: catalog?.defaultMode,
         }).options;
         const modelOption = findAcpConfigOption(effectiveOptions, "model");
         const thoughtOption = findAcpConfigOption(effectiveOptions, "thought_level");
         const modelId = modelOption?.id ?? "model";
         const thoughtId = thoughtOption?.id ?? "thought_level";
+        if (harness === "kimi" && (configId === "mode" || configId === findAcpConfigOption(effectiveOptions, "mode")?.id)) return state;
         const values = { ...state.acpDefaults[harness] };
         let acpModelThoughts = state.acpModelThoughts;
 
@@ -3912,17 +4072,22 @@ export const useApp = create<AppState>((set, get) => {
             const remembered = acpModelThoughts[harness]?.[targetModel];
             if (supported !== null) {
               if (supported.length === 0) {
-                delete values[thoughtId];
+                clearAcpThought(values, thoughtId);
               } else {
-                const candidate = remembered ?? values[thoughtId];
+                const candidate = remembered ?? (usesDiscoveredCatalog(harness) ? undefined : values[thoughtId]);
+                if (usesDiscoveredCatalog(harness)) clearAcpThought(values, thoughtId);
                 if (candidate) {
                   const clamped = clampThoughtLevel(candidate, supported, thoughtOption?.currentValue);
                   if (clamped) values[thoughtId] = clamped;
                 }
               }
+            } else if (usesDiscoveredCatalog(harness)) {
+              clearAcpThought(values, thoughtId);
             } else if (remembered) {
               values[thoughtId] = remembered;
             }
+          } else if (usesDiscoveredCatalog(harness)) {
+            clearAcpThought(values, thoughtId);
           }
         }
 
@@ -3933,8 +4098,8 @@ export const useApp = create<AppState>((set, get) => {
         if (value === null) delete acpConfig[configId];
         else acpConfig[configId] = value;
         if (configId === modelId) {
+          clearAcpThought(acpConfig, thoughtId);
           if (values[thoughtId]) acpConfig[thoughtId] = values[thoughtId];
-          else delete acpConfig[thoughtId];
         }
         return { acpDefaults, acpModelThoughts, welcomeTab: { ...state.welcomeTab, acpConfig } };
       });
@@ -3946,7 +4111,7 @@ export const useApp = create<AppState>((set, get) => {
       const tab = tabId ? state.tabs[tabId] : state.welcomeTab;
       if (!tab || !isAcp(tab.harness)) return;
       const harness = tab.harness;
-      const catalog = state.harnessCatalog[harness];
+      const catalog = getHarnessCatalogEntry(state.harnessCatalog, harness, tab.cwd);
       const {
         options: acpOptions,
         liveHasModel,
@@ -3958,6 +4123,7 @@ export const useApp = create<AppState>((set, get) => {
         catalogConfigOptions: catalog?.configOptions,
         modelCapabilities: catalog?.modelCapabilities,
         defaults: state.acpDefaults[harness],
+        defaultMode: catalog?.defaultMode,
       });
       const modelOption = findAcpConfigOption(acpOptions, "model");
       const thoughtOption = findAcpConfigOption(acpOptions, "thought_level");
@@ -3967,8 +4133,20 @@ export const useApp = create<AppState>((set, get) => {
       const modeId = modeOption?.id ?? "mode";
       const isModelChange = configId === modelId;
       const isThoughtChange = configId === thoughtId;
-      const isModeChange = configId === modeId;
+      const isModeChange = configId === modeId || (harness === "kimi" && configId === "mode");
 
+      if (harness === "kimi" && isModeChange && value === "") {
+        if (tab.live) return;
+        const reset = (target: TabState): TabState => {
+          const acpConfig = { ...target.acpConfig };
+          delete acpConfig[modeId];
+          delete acpConfig.mode;
+          return { ...target, acpConfig };
+        };
+        if (tabId) set((s) => withTab(s, tabId, reset));
+        else set((s) => ({ welcomeTab: reset(s.welcomeTab) }));
+        return;
+      }
       if (isModelChange && !hasCapability(harness, "model.switch")) return;
       const targetTurbo = !isPluginId(harness) && isModeChange && value === ACP_TURBO_MODE;
       const currentlyTurbo = tab.live
@@ -4023,7 +4201,7 @@ export const useApp = create<AppState>((set, get) => {
 
           const latestTab = get().tabs[tabId];
           if (!latestTab) return;
-          const latestCatalog = get().harnessCatalog[harness];
+          const latestCatalog = getHarnessCatalogEntry(get().harnessCatalog, harness, latestTab.cwd);
           const selectedModel = liveMergedConfig[modelId] ?? modelOption?.currentValue;
           const modelChoice = modelOption?.options.find((o) => o.value === selectedModel);
           const supportedLevels = findModelThoughtLevels({
@@ -4108,11 +4286,12 @@ export const useApp = create<AppState>((set, get) => {
         const currentThought = liveHasThought
           ? (thoughtOption?.currentValue ?? tab.acpConfig[thoughtId])
           : (tab.acpConfig[thoughtId] ?? thoughtOption?.currentValue);
-        deferToServerDefaultThought = Boolean(
-          tabId && tab.live && (harness === "antigravity" || harness === "kimi") && !remembered,
-        );
+        deferToServerDefaultThought = Boolean(tabId && tab.live && harness === "antigravity" && !remembered);
 
-        if (supportedLevels !== null) {
+        if (usesDiscoveredCatalog(harness)) {
+          clearThought = true;
+          if (remembered && supportedLevels?.includes(remembered)) nextThoughtToApply = remembered;
+        } else if (supportedLevels !== null) {
           if (supportedLevels.length === 0) {
             clearThought = true;
           } else if (!deferToServerDefaultThought) {
@@ -4129,8 +4308,8 @@ export const useApp = create<AppState>((set, get) => {
 
       const nextHarnessDefaults = { ...state.acpDefaults[harness], [configId]: value };
       if (isModelChange) {
-        if (clearThought) delete nextHarnessDefaults[thoughtId];
-        else if (nextThoughtToApply !== undefined) nextHarnessDefaults[thoughtId] = nextThoughtToApply;
+        if (clearThought) clearAcpThought(nextHarnessDefaults, thoughtId);
+        if (nextThoughtToApply !== undefined) nextHarnessDefaults[thoughtId] = nextThoughtToApply;
       }
       // Changing permissions in a chat must not enable automatic approval in a new project.
       const sessionOnly = (harness === "codex" && (isModeChange || configId === "collaboration")) ||
@@ -4141,8 +4320,8 @@ export const useApp = create<AppState>((set, get) => {
       const update = (t: TabState): TabState => {
         const nextAcpConfig = { ...t.acpConfig, [configId]: value };
         if (isModelChange) {
-          if (clearThought) delete nextAcpConfig[thoughtId];
-          else if (nextThoughtToApply !== undefined) nextAcpConfig[thoughtId] = nextThoughtToApply;
+          if (clearThought) clearAcpThought(nextAcpConfig, thoughtId);
+          if (nextThoughtToApply !== undefined) nextAcpConfig[thoughtId] = nextThoughtToApply;
         }
         return {
           ...t,
@@ -4199,7 +4378,7 @@ export const useApp = create<AppState>((set, get) => {
                 await bridge.acpSetConfig(tabId, latestThought.id, nextThoughtToApply).catch(() => undefined);
                 flushEvents();
               }
-            } else if (supportedLevels !== null && supportedLevels.includes(nextThoughtToApply)) {
+            } else if (!usesDiscoveredCatalog(harness) && supportedLevels !== null && supportedLevels.includes(nextThoughtToApply)) {
               await bridge.acpSetConfig(tabId, thoughtId, nextThoughtToApply).catch(() => undefined);
               flushEvents();
             }
@@ -5635,6 +5814,23 @@ export const useApp = create<AppState>((set, get) => {
       const localImages = attachmentsToUserImages(prevAttachments);
 
       const optimisticPrompt = !tab.live ? (displayText || prevDraft.trim() || null) : null;
+      // ACP can reject a cached selection after process launch, before the
+      // first prompt is accepted. Preserve any newer input typed meanwhile.
+      const restoreUnsentDraft = (timestamp?: number) => {
+        set((current) => withTab(current, tabId, (t) => {
+          if (t.draft || t.segments.length || t.attachments.length || t.images.length) {
+            return { ...t, startingPrompt: null };
+          }
+          const chat = timestamp === undefined ? t.chat : {
+            ...t.chat,
+            items: t.chat.items.filter(item => !(item.kind === "user" && item.timestamp === timestamp)),
+          };
+          return {
+            ...t, chat, draft: prevDraft, segments: prevSegments, attachments: prevAttachments,
+            images: prevImages, composerHistory: prevComposerHistory, startingPrompt: null,
+          };
+        }));
+      };
 
       set((current) =>
         withTab(current, tabId, (t) => ({
@@ -5659,26 +5855,7 @@ export const useApp = create<AppState>((set, get) => {
           prefetchedCapture = prefetchTurnCapture(cwd);
         });
         if (!started || get().tabs[tabId]?.chat.interruptRequested) {
-          set((current) =>
-            withTab(current, tabId, (t) => {
-              const hasNewInput =
-                t.draft.length > 0 ||
-                t.segments.length > 0 ||
-                t.attachments.length > 0 ||
-                t.images.length > 0;
-              return hasNewInput
-                ? { ...t, startingPrompt: null }
-                : {
-                    ...t,
-                    draft: prevDraft,
-                    segments: prevSegments,
-                    attachments: prevAttachments,
-                    images: prevImages,
-                    composerHistory: prevComposerHistory,
-                    startingPrompt: null,
-                  };
-            }),
-          );
+          restoreUnsentDraft();
           return;
         }
       }
@@ -5704,12 +5881,18 @@ export const useApp = create<AppState>((set, get) => {
         })),
       );
       await triggerTurnStartCapture(tabId, displayText || text, undefined, prefetchedCapture);
-      if (cancelBeforeSend(tabId)) return;
+      const firstAcpSend = isAcp(tab.harness) && !tab.live && !tab.chat.sessionId;
+      if (cancelBeforeSend(tabId)) {
+        if (firstAcpSend && get().tabs[tabId]?.lastError) restoreUnsentDraft(now);
+        return;
+      }
       try {
         await sendTabPromptWithAuthRetry(tabId, tab.harness, text, payloadImages);
       } catch (error) {
         if (get().tabs[tabId]?.task?.paused && !get().tabs[tabId]?.lastError) return;
-        if (!(isAcp(tab.harness) && (error as { code?: string })?.code === "not_running")) {
+        if (isAcp(tab.harness) && (error as { code?: string })?.code === "not_running") {
+          if (firstAcpSend) restoreUnsentDraft(now);
+        } else {
           notice(tabId, msg("消息未发出：{error}", { error: errorText(error) }));
         }
         failTask(tabId,errorText(error));
@@ -7173,7 +7356,7 @@ export const useApp = create<AppState>((set, get) => {
       if (opts?.knownRelative) {
         const normalized = rawPath.replaceAll("\\", "/");
         relPath =
-          isExternalFilePath(normalized) || normalized.startsWith("jdk:/")
+          isExternalFilePath(normalized) || isVirtualDependencyPath(normalized)
             ? normalized
             : normalized.replace(/^\.\/+/, "").replace(/^\/+/, "");
       } else {
@@ -7977,7 +8160,7 @@ export const useApp = create<AppState>((set, get) => {
       // Turbo is a launch setting and is not reflected in ACP's native mode.
       const sourceMode = findAcpConfigOption(tab.chat.acp?.configOptions, "mode");
       const modeId = sourceMode?.id
-        ?? findAcpConfigOption(get().harnessCatalog[tab.harness]?.configOptions, "mode")?.id
+        ?? findAcpConfigOption(getHarnessCatalogEntry(get().harnessCatalog, tab.harness, tab.cwd)?.configOptions, "mode")?.id
         ?? "mode";
       const turbo = !isPluginId(tab.harness) && (tab.live
         ? Boolean(tab.acpSkipPermissions)
@@ -8527,24 +8710,34 @@ async function startLiveProcess(
     if (!useApp.getState().tabs[tabId]?.live) return false;
     onBeforeStart?.(tab.cwd);
     if (isAcp(tab.harness)) {
-      const catalog = useApp.getState().harnessCatalog[tab.harness];
+      const catalog = getHarnessCatalogEntry(useApp.getState().harnessCatalog, tab.harness, tab.cwd);
       const catalogOptions = resolveEffectiveAcpOptions({
         harness: tab.harness,
         live: false,
         catalogConfigOptions: catalog?.configOptions,
         modelCapabilities: catalog?.modelCapabilities,
         defaults: useApp.getState().acpDefaults[tab.harness],
+        defaultMode: catalog?.defaultMode,
       }).options;
-      const modelOpt = findAcpConfigOption(catalogOptions, "model");
-      const modeOpt = findAcpConfigOption(catalogOptions, "mode");
+      const previousOptions = tab.chat.sessionId ? tab.chat.acp?.configOptions : undefined;
+      const previousModel = findAcpConfigOption(previousOptions, "model");
+      const previousThought = findAcpConfigOption(previousOptions, "thought_level");
+      const modelOpt = previousModel ?? findAcpConfigOption(catalogOptions, "model");
+      const modeOpt = findAcpConfigOption(previousOptions, "mode") ?? findAcpConfigOption(catalogOptions, "mode");
       const selectedModel = tab.acpConfig[modelOpt?.id ?? "model"] ?? modelOpt?.currentValue;
       const modelChoice = modelOpt?.options.find((o) => o.value === selectedModel);
-      const supportedLevels = findModelThoughtLevels({
-        modelValue: selectedModel,
-        modelName: modelChoice?.name,
-        modelCapabilities: catalog?.modelCapabilities,
-        thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
-      });
+      const supportedLevels = previousModel?.currentValue === selectedModel && previousThought?.options.length
+        ? previousThought.options.map((item) => item.value)
+        : findModelThoughtLevels({
+            modelValue: selectedModel,
+            modelName: modelChoice?.name,
+            modelCapabilities: catalog?.modelCapabilities,
+            thoughtLevelsByModel: catalog?.thoughtLevelsByModel,
+          });
+      const discovered = usesDiscoveredCatalog(tab.harness);
+      const initialConfig = orderAcpInitialConfig(tab.acpConfig, discovered ? null : supportedLevels).filter(({ configId, value }) =>
+        !discovered || (!isAcpThoughtConfigId(configId) && configId !== previousThought?.id) || supportedLevels?.includes(value),
+      );
       const dangerouslySkipPermissions =
         !isPluginId(tab.harness) && tab.acpConfig[modeOpt?.id ?? "mode"] === ACP_TURBO_MODE;
       useApp.setState((s) =>
@@ -8557,7 +8750,7 @@ async function startLiveProcess(
         resumeSessionId: tab.chat.sessionId ? nativeSessionId(tab.harness, tab.chat.sessionId) : null,
         ...(skipReplay ? { resumeWithoutReplay: true } : {}),
         ...(dangerouslySkipPermissions ? { dangerouslySkipPermissions: true } : {}),
-        initialConfig: orderAcpInitialConfig(tab.acpConfig, supportedLevels),
+        initialConfig,
       });
     } else await bridge.startSession({
       tabId,
@@ -8790,6 +8983,16 @@ function restoreHistory(id:string, source?: SessionSummary): Promise<boolean> {
   loadingHistory.set(id,promise);
   return promise;
 }
+
+useApp.subscribe((state, previous) => {
+  if (!state.booted) return;
+  const tab = activeCatalogTab(state);
+  if (!hasCliCatalog(tab.harness) || !state.harnessStatuses[tab.harness]?.installed) return;
+  const previousTab = activeCatalogTab(previous);
+  if (previous.booted && tab.harness === previousTab.harness &&
+    (!isWorkspaceCatalogHarness(tab.harness) || harnessCatalogCwd(tab.cwd) === harnessCatalogCwd(previousTab.cwd))) return;
+  void state.refreshHarnessModels(tab.harness, false, tab.cwd);
+});
 
 useApp.subscribe((state, previous) => {
   if (state.tabs !== previous.tabs) {

@@ -13,6 +13,7 @@ import type {
   Bridge,
   BuiltinHarnessId,
   ExtensionsSnapshot,
+  ExternalDependencyQuery,
   FileChange,
   FileMeta,
   GitActionResult,
@@ -48,6 +49,7 @@ import type {
   ProviderState,
   RepoFileChange,
   RepoSummary,
+  ResolvedExternalDependency,
   SessionEvent,
   SessionEventPayload,
   SessionSummary,
@@ -67,6 +69,7 @@ import type {
   WorktreeRepoStatus,
   WorkspaceFileContent,
   WorkspaceFileEntry,
+  WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceTreeCapture,
 } from "./types";
@@ -906,7 +909,115 @@ const MOCK_EXTERNAL_FILES: Record<string, MockWorkspaceFileSpec> = {
   },
 };
 
+const MOCK_EXTERNAL_DEPS: Record<string, WorkspaceFileContent> = {
+  "jar:/Users/demo/.m2/repository/com/example/dep/demo-lib/1.2.0/demo-lib-1.2.0-sources.jar!com/example/dep/WidgetParam.java": {
+    path: "jar:/Users/demo/.m2/repository/com/example/dep/demo-lib/1.2.0/demo-lib-1.2.0-sources.jar!com/example/dep/WidgetParam.java",
+    name: "WidgetParam.java",
+    size: 168,
+    isBinary: false,
+    isImage: false,
+    truncated: false,
+    content: [
+      "package com.example.dep;",
+      "",
+      "public class WidgetParam {",
+      "    private final String code;",
+      "    public WidgetParam(String code) { this.code = code; }",
+      "    public String getCode() { return code; }",
+      "}",
+    ].join("\n"),
+    mediaType: null,
+    imageData: null,
+    language: "java",
+    stamp: "virtual",
+    originLabel: "demo-lib-1.2.0-sources.jar",
+    isDecompiled: false,
+  },
+  "external:/Users/demo/.cargo/registry/src/index.example/serde-1.0.229/src/de/mod.rs": {
+    path: "external:/Users/demo/.cargo/registry/src/index.example/serde-1.0.229/src/de/mod.rs",
+    name: "mod.rs",
+    size: 108,
+    isBinary: false,
+    isImage: false,
+    truncated: false,
+    content: [
+      "/// Sample deserialization trait.",
+      "pub trait Deserialize<'de>: Sized {",
+      "    fn deserialize() -> Self;",
+      "}",
+    ].join("\n"),
+    mediaType: null,
+    imageData: null,
+    language: "rust",
+    stamp: "mock:serde",
+    originLabel: "serde 1.0.229",
+  },
+  "external:/Users/demo/app/.venv/lib/python3.12/site-packages/requests/sessions.py": {
+    path: "external:/Users/demo/app/.venv/lib/python3.12/site-packages/requests/sessions.py",
+    name: "sessions.py",
+    size: 86,
+    isBinary: false,
+    isImage: false,
+    truncated: false,
+    content: [
+      "class Session:",
+      "    def get(self, url: str, **kwargs):",
+      "        return self.request('GET', url, **kwargs)",
+    ].join("\n"),
+    mediaType: null,
+    imageData: null,
+    language: "python",
+    stamp: "mock:requests",
+    originLabel: "site-packages · requests",
+  },
+  "node_modules/zustand/esm/index.d.ts": {
+    path: "node_modules/zustand/esm/index.d.ts",
+    name: "index.d.ts",
+    size: 76,
+    isBinary: false,
+    isImage: false,
+    truncated: false,
+    content: [
+      "export declare function create<T>(initializer: () => T): () => T;",
+    ].join("\n"),
+    mediaType: null,
+    imageData: null,
+    language: "typescript",
+    stamp: "mock:zustand",
+    originLabel: "zustand@5.0.0",
+  },
+};
+
+function mockResolveExternalDependency(
+  query: ExternalDependencyQuery,
+): ResolvedExternalDependency | null {
+  const spec = query.specifier.trim();
+  if (query.ecosystem === "jvm" && (spec.includes("WidgetParam") || query.extraPackages?.some((p) => p.includes("com.example.dep")))) {
+    const content = MOCK_EXTERNAL_DEPS["jar:/Users/demo/.m2/repository/com/example/dep/demo-lib/1.2.0/demo-lib-1.2.0-sources.jar!com/example/dep/WidgetParam.java"];
+    return { path: content.path, content, line: query.symbol === "getCode" ? 6 : 3 };
+  }
+  if (query.ecosystem === "rust" && spec.startsWith("serde")) {
+    const content = MOCK_EXTERNAL_DEPS["external:/Users/demo/.cargo/registry/src/index.example/serde-1.0.229/src/de/mod.rs"];
+    return { path: content.path, content, line: 2 };
+  }
+  if (query.ecosystem === "python" && spec.startsWith("requests")) {
+    const content = MOCK_EXTERNAL_DEPS["external:/Users/demo/app/.venv/lib/python3.12/site-packages/requests/sessions.py"];
+    return { path: content.path, content, line: 1 };
+  }
+  if (query.ecosystem === "node" && spec.startsWith("zustand")) {
+    const content = MOCK_EXTERNAL_DEPS["node_modules/zustand/esm/index.d.ts"];
+    return { path: content.path, content, line: 1 };
+  }
+  return null;
+}
+
 function mockReadWorkspaceFile(relPath: string): WorkspaceFileContent {
+  if (relPath in MOCK_EXTERNAL_DEPS) {
+    return MOCK_EXTERNAL_DEPS[relPath];
+  }
+  if (relPath.startsWith("jar:")) {
+    throw { code: "bad_request", message: `JAR 中不存在条目: ${relPath}` };
+  }
   if (relPath.startsWith("external:")) {
     const extAbs = relPath.slice("external:".length).replaceAll("\\", "/");
     if (extAbs.split("/").includes("..")) {
@@ -1603,6 +1714,21 @@ export function createMockBridge(scenario: string): Bridge {
     return repos;
   };
 
+  const MOCK_FILE_STATUS_PRIORITY: Record<GitFileStatus, number> = {
+    conflicted: 7,
+    added: 6,
+    renamed: 5,
+    copied: 4,
+    modified: 3,
+    untracked: 2,
+    deleted: 1,
+  };
+
+  const mockRepoStamp = (repo: MockGitRepo): string => {
+    const sig = repo.entries.map((e) => `${e.staged ? "S" : "U"}:${e.status}:${e.path}`).join("|");
+    return `${repo.branch}:${repo.mergeHead ?? ""}:${repo.commits.length}:${sig}`;
+  };
+
   const buildSnapshot = (cwd: string): WorkspaceGitSnapshot => {
     const baseCwd = cwd.replace(/\/+$/, "") || "/Users/demo/workspace";
     const repos = getMockRepos(baseCwd);
@@ -1680,6 +1806,13 @@ export function createMockBridge(scenario: string): Bridge {
   }
   const acpRuns = new Map<string, MockAcpState>();
   let acpPermissionSeq = 0;
+  const workspaceModels = (harness: "pi" | "opencode") => {
+    const provider = harness === "pi" ? "demo:" : "demo/";
+    return [
+      { id: `${provider}fast`, name: harness === "pi" ? "Pi Fast" : "OpenCode Fast", thoughtLevels: [] },
+      { id: `${provider}balanced`, name: "Balanced", thoughtLevels: [] },
+    ];
+  };
   const kimiOptions = (): AcpConfigOption[] => [
     { id: "model", name: "Model", category: "model", type: "select", currentValue: "flash", options: [
       { value: "flash", name: "Kimi K3.2 Flash" }, { value: "default", name: "Kimi Default" },
@@ -2813,13 +2946,32 @@ export function createMockBridge(scenario: string): Bridge {
       }
       return mockCommands(harness);
     },
-    harnessModels: async harness => harness === "codex" ? codexModels : [
+    harnessModels: async (harness) => harness === "codex" ? codexModels : [
       { id: "gemini-neon", name: "Gemini 4 Neon", thoughtLevels: ["low", "medium", "high", "xhigh"] },
       { id: "gemini-carbon", name: "Gemini 4 Carbon", thoughtLevels: ["low", "medium", "high"] },
       { id: "claude-sonnet", name: "Claude Sonnet 5.5", thoughtLevels: ["low", "medium", "high"] },
     ],
+    harnessCatalog: async (harness) => {
+      if (harness === "kimi") return {
+        models: kimiOptions()[0].options.map(({ value, name }) => ({ id: value, name, thoughtLevels: [] })),
+        defaultModel: "flash",
+        defaultMode: "default",
+      };
+      return { models: harness === "pi" || harness === "opencode" ? workspaceModels(harness) : [] };
+    },
     acpStart: async (args) => {
-      const config = (args.harness === "codex" ? codexOptions(codexModels) : args.harness === "kimi" ? kimiOptions() : acpOptions()).map((option) => {
+      const harness = args.harness;
+      const options: AcpConfigOption[] = harness === "codex" ? codexOptions(codexModels)
+        : harness === "kimi" ? kimiOptions()
+        : harness === "pi" || harness === "opencode" ? [{
+            id: "model", category: "model", name: "Model", currentValue: workspaceModels(harness)[0].id,
+            options: workspaceModels(harness).map(({ id, name }) => ({ value: id, name })),
+          }, {
+            id: harness === "pi" ? "thought_level" : "effort", category: "thought_level", name: "Thinking", currentValue: "medium",
+            options: ["low", "medium", "high"].map((value) => ({ value, name: value })),
+          }]
+        : acpOptions();
+      const config = options.map((option) => {
         const choice = args.initialConfig.find((item) => item.configId === option.id && option.options.some((candidate) => candidate.value === item.value));
         return choice ? { ...option, currentValue: choice.value } : option;
       });
@@ -3390,6 +3542,8 @@ export function createMockBridge(scenario: string): Bridge {
     },
     checkHarnessAuth: async () => false,
     onHarnessAuthChanged: async (_handler: (payload: HarnessAuthChangedPayload) => void) => () => {},
+    watchHarnessCatalog: async () => {},
+    onHarnessCatalogChanged: async () => () => {},
     onHarnessUpdateProgress: async () => () => {},
     harnessChangelog: async (harness, targetVersion): Promise<HarnessChangelog> => {
       await delay(180);
@@ -3748,7 +3902,9 @@ export function createMockBridge(scenario: string): Bridge {
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
     searchWorkspaceSymbol: async () => [],
     readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
-    workspaceFileStamps: async (_cwd, relPaths) => relPaths.map((rel) => `mock:${rel}`),
+    workspaceFileStamps: async (_cwd, relPaths) =>
+      relPaths.map((rel) => (rel.startsWith("jar:") || rel.startsWith("jdk:/") ? "virtual" : `mock:${rel}`)),
+    resolveExternalDependency: async (_cwd, query) => mockResolveExternalDependency(query),
     revealInFinder: async (_cwd, relPath) => {
       console.info("reveal in finder (mock):", relPath);
     },
@@ -3819,6 +3975,23 @@ export function createMockBridge(scenario: string): Bridge {
       return { state: providerState(), warnings: [] };
     },
     gitWorkspaceSnapshot: async (cwd: string) => buildSnapshot(cwd),
+    gitWorkspaceFileStatuses: async (cwd: string): Promise<WorkspaceGitFileStatuses> => {
+      const baseCwd = cwd.replace(/\/+$/, "") || "/Users/demo/workspace";
+      const repos = getMockRepos(baseCwd);
+      const files: Record<string, GitFileStatus> = {};
+      const repoStamps: Record<string, string> = {};
+      for (const repo of repos) {
+        repoStamps[repo.relPath] = mockRepoStamp(repo);
+        for (const entry of repo.entries) {
+          const workspaceRelPath = repo.relPath === "." ? entry.path : `${repo.relPath}/${entry.path}`;
+          const prev = files[workspaceRelPath];
+          if (!prev || MOCK_FILE_STATUS_PRIORITY[entry.status] > MOCK_FILE_STATUS_PRIORITY[prev]) {
+            files[workspaceRelPath] = entry.status;
+          }
+        }
+      }
+      return { files, repoStamps };
+    },
     gitCommitContext: async () => ({ recentCommits: [], conventions: [] }),
     gitDiffBlame: async (_cwd, _repoRelPath, _filePath, _source, _expectedOid, hunks) => {
       const changed = new Set(hunks.flatMap(hunk => hunk.lines.filter(line => line.type === "add").map(line => line.newLine)));
@@ -4128,7 +4301,14 @@ export function createMockBridge(scenario: string): Bridge {
       const hash = prependCommit(trimmed, committedEntries);
       return { ok: true, commitHash: hash, message: `[${repo.branch} ${hash.slice(0, 7)}] ${trimmed}` };
     },
-    gitIndexStamps: async () => [],
+    gitIndexStamps: async (cwd: string, repoRelPaths: string[]): Promise<string[]> => {
+      const baseCwd = cwd.replace(/\/+$/, "") || "/Users/demo/workspace";
+      const repos = getMockRepos(baseCwd);
+      return repoRelPaths.map((rel) => {
+        const repo = repos.find((r) => r.relPath === rel);
+        return repo ? mockRepoStamp(repo) : "";
+      });
+    },
     gitMerge: async (cwd, rel, request) => {
       const repo = getMockRepos(cwd.replace(/\/+$/, "")).find(r => r.relPath === rel)!;
       if (request.kind === "read") {

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { UiMode } from "../bridge";
+import type { HarnessId } from "../harness";
 import { msg } from "../locale";
 
 export interface PermissionModeIconProps {
@@ -68,6 +69,43 @@ export function permissionModeTone(mode: UiMode): string {
   if (mode === "bypass") return "text-warn";
   if (mode === "plan") return "text-blue";
   return "text-muted hover:text-ink";
+}
+
+const antigravityModeIcons: Record<string, UiMode> = {
+  default: "default",
+  "accept-edits": "acceptEdits",
+  acceptEdits: "acceptEdits",
+  auto: "auto",
+  plan: "plan",
+  bypass: "bypass",
+  "bypass-permissions": "bypass",
+};
+
+const kimiModeIcons: Record<string, UiMode> = {
+  default: "default",
+  manual: "default",
+  plan: "plan",
+  yolo: "auto",
+  auto: "bypass",
+};
+
+const codexModeIcons: Record<string, UiMode> = {
+  ask: "default",
+  review: "auto",
+  full: "bypass",
+  custom: "plan",
+};
+
+export function acpModePresentation(harness: HarnessId, value: string) {
+  const icons = harness === "kimi" ? kimiModeIcons
+    : harness === "antigravity" ? antigravityModeIcons
+      : harness === "codex" ? codexModeIcons : undefined;
+  if (!icons || !Object.hasOwn(icons, value)) return undefined;
+  const icon = icons[value];
+  const color = harness === "kimi" && value === "auto" ? "text-danger"
+    : icon === "bypass" || (harness === "kimi" && value === "yolo") ? "text-warn"
+      : icon === "plan" ? "text-blue" : undefined;
+  return { icon, color };
 }
 
 const SHIELD_OUTLINE =

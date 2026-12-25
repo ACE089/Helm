@@ -149,7 +149,7 @@ export function UnifiedModelEffortPill({
               subtitle={modelSubtitle ?? modelLabel}
               onSubtitleClick={hasModels ? () => setChoosingModel(true) : undefined}
               options={effortOptions}
-              value={effortValue ?? ""}
+              value={effortValue}
               onReset={onEffortReset}
               resetDisabled={effortResetDisabled}
               onChange={onEffortChange}
