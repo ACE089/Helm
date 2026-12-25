@@ -122,6 +122,13 @@ export function nativeSessionId(id: HarnessId, key: string) {
   return isPluginId(id) && key.startsWith(id + ":") ? key.slice(id.length + 1) : key;
 }
 
+export function formatSessionIdForCopy(id: HarnessId, sessionId: string): string {
+  const raw = nativeSessionId(id, sessionId).trim();
+  if (!raw) return "";
+  const prefix = id === "kimi" ? "kimi-code" : id;
+  return `${prefix}-session:${raw}`;
+}
+
 export function harnessInstallHint(message: string): string {
   switch (message) {
     case "未找到 Claude Code CLI":

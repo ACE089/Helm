@@ -1107,6 +1107,7 @@ export interface Bridge {
   stopSession(tabId: string): Promise<void>;
   listSessions(): Promise<SessionSummary[]>;
   loadSession(path: string): Promise<LoadedSession>;
+  resolveSessionPath?(harness: HarnessId, sessionId: string, hintPath?: string | null): Promise<string | null>;
   forkSession(sessionId: string, targetUuid: string | null): Promise<LoadedSession>;
   rewindSession(sessionId: string, targetUuid: string | null, userTurnIndex: number): Promise<RewoundSession>;
   renameSession(sessionId: string, title: string): Promise<void>;

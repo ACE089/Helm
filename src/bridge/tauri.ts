@@ -268,6 +268,12 @@ export function createTauriBridge(): Bridge {
     stopSession: (tabId) => invoke("stop_session", { tabId }),
     listSessions: () => invoke<SessionSummary[]>("list_sessions"),
     loadSession: (path) => invoke<LoadedSession>("load_session", { path }),
+    resolveSessionPath: (harness, sessionId, hintPath) =>
+      invoke<string | null>("resolve_session_path", {
+        harness,
+        sessionId,
+        hintPath: hintPath ?? null,
+      }),
     forkSession: (sessionId, targetUuid) => invoke<LoadedSession>("fork_session", { sessionId, targetUuid }),
     rewindSession: (sessionId, targetUuid, userTurnIndex) =>
       invoke<RewoundSession>("rewind_session", { sessionId, targetUuid, userTurnIndex }),

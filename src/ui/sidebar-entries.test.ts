@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { TabState } from "../app-store";
+import { createMockBridge } from "../bridge/mock";
+import { formatSessionIdForCopy } from "../harness";
 import { nextMenuItemIndex, shouldHandleSidebarMenuEscape } from "./Sidebar";
 import {
   collectProjectGroupEntries,
@@ -198,5 +200,44 @@ describe("shouldHandleSidebarMenuEscape", () => {
     expect(shouldHandleSidebarMenuEscape(esc(), el(true), doc([]))).toBe(false);
     expect(shouldHandleSidebarMenuEscape(esc(), el(false), doc([el(false)]))).toBe(false);
     expect(shouldHandleSidebarMenuEscape(esc(), el(false), doc([el(true)]))).toBe(true);
+  });
+});
+
+describe("formatSessionIdForCopy", () => {
+  it("prefixes built-in harness session IDs with <runtime>-session:<id>", () => {
+    expect(formatSessionIdForCopy("claude", "abc-123")).toBe("claude-session:abc-123");
+    expect(formatSessionIdForCopy("codex", "00000000-0000-4000-8000-000000000001")).toBe(
+      "codex-session:00000000-0000-4000-8000-000000000001",
+    );
+    expect(formatSessionIdForCopy("antigravity", "11111111-1111-4111-8111-111111111111")).toBe(
+      "antigravity-session:11111111-1111-4111-8111-111111111111",
+    );
+    expect(formatSessionIdForCopy("kimi", "session_demo")).toBe("kimi-code-session:session_demo");
+    expect(formatSessionIdForCopy("opencode", "ses_demo")).toBe("opencode-session:ses_demo");
+    expect(formatSessionIdForCopy("pi", "pi-demo")).toBe("pi-session:pi-demo");
+  });
+
+  it("strips internal plugin namespace and ignores empty IDs", () => {
+    expect(formatSessionIdForCopy("plugin.acme", "plugin.acme:native-9")).toBe("plugin.acme-session:native-9");
+    expect(formatSessionIdForCopy("plugin.acme", "native-9")).toBe("plugin.acme-session:native-9");
+    expect(formatSessionIdForCopy("codex", "   ")).toBe("");
+  });
+});
+
+describe("mock resolveSessionPath", () => {
+  it("resolves built-in paths and returns null for external plugins", async () => {
+    const mock = createMockBridge("default");
+    expect(await mock.resolveSessionPath!("claude", "abc", "/path/to/abc.jsonl")).toBe("/path/to/abc.jsonl");
+    expect(await mock.resolveSessionPath!("codex", "demo-1", null)).toContain("rollout-");
+    expect(await mock.resolveSessionPath!("antigravity", "demo-2", null)).toBe(
+      "/Users/demo/.gemini/antigravity-cli/brain/demo-2",
+    );
+    expect(await mock.resolveSessionPath!("kimi", "session_1", null)).toBe(
+      "/Users/demo/.kimi-code/sessions/wd_demo/session_1",
+    );
+    expect(await mock.resolveSessionPath!("pi", "pi-1", null)).toBe(
+      "/Users/demo/.pi/agent/sessions/demo/pi-1.jsonl",
+    );
+    expect(await mock.resolveSessionPath!("plugin.acme", "native-1", null)).toBeNull();
   });
 });

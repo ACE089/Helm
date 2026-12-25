@@ -35,6 +35,7 @@ mod plugins;
 pub mod preview;
 mod project_files;
 mod quota;
+mod session_path;
 mod task_output;
 mod terminal;
 mod task_notifications;
@@ -319,6 +320,7 @@ pub fn run() {
         commands::get_swarm_board,
         commands::list_sessions,
         commands::load_session,
+        commands::resolve_session_path,
         commands::fork_session,
         commands::rewind_session,
         commands::rename_session,
@@ -462,6 +464,7 @@ pub fn run() {
         commands::get_swarm_board,
         commands::list_sessions,
         commands::load_session,
+        commands::resolve_session_path,
         commands::fork_session,
         commands::rewind_session,
         commands::rename_session,

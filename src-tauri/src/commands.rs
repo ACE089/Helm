@@ -1785,6 +1785,32 @@ pub async fn load_session(state: State<'_, AppState>, path: String) -> Result<Lo
 }
 
 #[tauri::command]
+pub async fn resolve_session_path(
+    state: State<'_, AppState>,
+    harness: String,
+    session_id: String,
+    hint_path: Option<String>,
+) -> Result<Option<String>, CommandError> {
+    let projects_root = state.projects_root.clone();
+    let login = cached_login_env(&state).await;
+    let env = harness::user_env(&state.base_env, login);
+    let home = env.get("HOME").map(PathBuf::from).or_else(dirs::home_dir);
+    tokio::task::spawn_blocking(move || {
+        crate::session_path::resolve_session_path(
+            &harness,
+            &session_id,
+            hint_path.as_deref(),
+            &projects_root,
+            home.as_deref(),
+            &env,
+        )
+        .map(|path| path.to_string_lossy().into_owned())
+    })
+    .await
+    .map_err(io_error)
+}
+
+#[tauri::command]
 pub async fn list_project_files(cwd: String, query: String) -> Result<Vec<String>, CommandError> {
     tokio::task::spawn_blocking(move || project_files::list_project_files(Path::new(&cwd), &query))
         .await

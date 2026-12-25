@@ -11,7 +11,7 @@ import {
 import { bridge } from "../bridge";
 import { useApp } from "../app-store";
 import { pluginProblem } from "../plugins";
-import { BUILTINS, harnessLabel, isAcp, removesLocally } from "../harness";
+import { BUILTINS, formatSessionIdForCopy, harnessLabel, isAcp, isPluginId, nativeSessionId, removesLocally } from "../harness";
 import { relativeTime } from "../format";
 import { DEFAULT_WORKSPACE_META, type SidebarTab, type SidebarView } from "../settings";
 import {
@@ -78,6 +78,7 @@ import {
 } from "./sidebar-entries";
 import { msg, useUiLanguage } from "../locale";
 import { searchSessionHistory, type SessionSearchProgress } from "../search/session-search";
+import { writeClipboardText } from "./clipboard";
 
 interface RowMenuAnchor {
   entry: Entry;
@@ -638,6 +639,8 @@ export function Sidebar() {
   const [newMenuOpen, setNewMenuOpen] = useState(false);
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<RowMenuAnchor | null>(null);
+  const [rowMenuPath, setRowMenuPath] = useState<{ key: string; path: string | null } | null>(null);
+  const rowMenuPathReqRef = useRef<{ key: string; promise: Promise<string | null> } | null>(null);
   const [renamingKey, setRenamingKey] = useState<string | null>(null);
   const [renamingTitle, setRenamingTitle] = useState("");
   const [dragState, setDragState] = useState<ActiveDragState | null>(null);
@@ -965,6 +968,30 @@ export function Sidebar() {
       setRowMenu((prev) => (prev ? { ...prev, top: pos.top, left: pos.left } : null));
     }
   }, [rowMenu?.entry.key, rowMenu?.anchor.top, rowMenu?.anchor.left]);
+
+  useEffect(() => {
+    if (!rowMenu || !rowMenu.entry.sessionId || isPluginId(rowMenu.entry.harness)) {
+      setRowMenuPath(null);
+      rowMenuPathReqRef.current = null;
+      return;
+    }
+    const { harness, sessionId, summary } = rowMenu.entry;
+    const key = `${harness}:${sessionId}`;
+    const hintPath = summary?.path || null;
+    const promise = bridge.resolveSessionPath
+      ? bridge
+          .resolveSessionPath(harness, nativeSessionId(harness, sessionId), hintPath)
+          .catch(() => null)
+      : Promise.resolve(hintPath);
+    rowMenuPathReqRef.current = { key, promise };
+    let cancelled = false;
+    void promise.then((path) => {
+      if (!cancelled) setRowMenuPath({ key, path });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [rowMenu?.entry.harness, rowMenu?.entry.sessionId, rowMenu?.entry.summary?.path]);
 
   useEffect(() => {
     if (!rowMenu) return;
@@ -2286,26 +2313,75 @@ export function Sidebar() {
             <span>{msg("重命名")}</span>
           </button>
 
-          {rowMenu.entry.sessionId && (
-            <button
-              type="button"
-              role="menuitem"
-              title={rowMenu.entry.sessionId}
-              onClick={() => {
-                const sessionId = rowMenu.entry.sessionId;
-                setRowMenu(null);
-                if (!sessionId) return;
-                void navigator.clipboard
-                  .writeText(sessionId)
-                  .then(() => showToast(msg("已复制会话 ID"), "info"))
-                  .catch(() => showToast(msg("复制会话 ID 失败"), "error"));
-              }}
-              className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
-            >
-              <IconCopy size={13.5} className="text-muted" />
-              <span>{msg("复制会话 ID")}</span>
-            </button>
-          )}
+          {rowMenu.entry.sessionId && (() => {
+            const { harness, sessionId, summary } = rowMenu.entry;
+            const copiedSessionId = formatSessionIdForCopy(harness, sessionId);
+            const menuPathKey = `${harness}:${sessionId}`;
+            const prefetchedPath = rowMenuPath?.key === menuPathKey ? rowMenuPath.path : undefined;
+            return (
+              <>
+                <button
+                  type="button"
+                  role="menuitem"
+                  title={copiedSessionId}
+                  onClick={() => {
+                    setRowMenu(null);
+                    if (!copiedSessionId) return;
+                    void writeClipboardText(copiedSessionId).then((ok) =>
+                      showToast(ok ? msg("已复制会话 ID") : msg("复制会话 ID 失败"), ok ? "info" : "error"),
+                    );
+                  }}
+                  className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
+                >
+                  <IconCopy size={13.5} className="text-muted" />
+                  <span>{msg("复制会话 ID")}</span>
+                </button>
+                {!isPluginId(harness) && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    title={prefetchedPath ?? (summary?.path || undefined)}
+                    onClick={() => {
+                      const cachedPath = prefetchedPath;
+                      const inFlight =
+                        rowMenuPathReqRef.current?.key === menuPathKey
+                          ? rowMenuPathReqRef.current.promise
+                          : null;
+                      setRowMenu(null);
+                      const copyResolved = (resolved: string | null) => {
+                        if (!resolved) {
+                          showToast(msg("未找到该会话的本地路径"), "warn");
+                          return;
+                        }
+                        void writeClipboardText(resolved).then((ok) =>
+                          showToast(
+                            ok ? msg("已复制会话路径") : msg("复制会话路径失败"),
+                            ok ? "info" : "error",
+                          ),
+                        );
+                      };
+                      if (cachedPath !== undefined) {
+                        copyResolved(cachedPath);
+                        return;
+                      }
+                      const pending =
+                        inFlight ??
+                        (bridge.resolveSessionPath
+                          ? bridge
+                              .resolveSessionPath(harness, nativeSessionId(harness, sessionId), summary?.path || null)
+                              .catch(() => null)
+                          : Promise.resolve(summary?.path || null));
+                      void pending.then(copyResolved);
+                    }}
+                    className="flex items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
+                  >
+                    <IconFolder size={13.5} className="text-muted" />
+                    <span>{msg("复制会话路径")}</span>
+                  </button>
+                )}
+              </>
+            );
+          })()}
 
           {rowMenu.entry.tabId && !isAcp(rowMenu.entry.harness) && (
             <button

@@ -3751,6 +3751,27 @@ export function createMockBridge(scenario: string): Bridge {
     },
     stopSession: async (tabId) => { stopMockSession(tabId); },
     listSessions: async () => (scenario === "empty" ? [] : sessions),
+    resolveSessionPath: async (harness, sessionId, hintPath) => {
+      if (hintPath) return hintPath;
+      const matched = sessions.find((item) => item.harness === harness && item.id === sessionId);
+      if (matched?.path) return matched.path;
+      switch (harness) {
+        case "claude":
+          return `/Users/demo/.claude/projects/-Users-demo-app/${sessionId}.jsonl`;
+        case "codex":
+          return `/Users/demo/.codex/sessions/2026/01/01/rollout-2026-01-01T00-00-00-${sessionId}.jsonl`;
+        case "antigravity":
+          return `/Users/demo/.gemini/antigravity-cli/brain/${sessionId}`;
+        case "kimi":
+          return `/Users/demo/.kimi-code/sessions/wd_demo/${sessionId}`;
+        case "pi":
+          return `/Users/demo/.pi/agent/sessions/demo/${sessionId}.jsonl`;
+        case "opencode":
+          return `/Users/demo/.local/share/opencode/storage/session/demo/${sessionId}.json`;
+        default:
+          return null;
+      }
+    },
     loadSession: async (path) => {
       const summary = sessions.find((item) => item.path === path);
       const sessionId = summary?.id ?? "titled";
