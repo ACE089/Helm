@@ -2,21 +2,16 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::path::{Component, Path, PathBuf};
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    Mutex,
-};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
 
 const MAX_RESULTS: usize = 50;
 const MAX_SEARCH_RESULTS: usize = 200;
-const MAX_SYMBOL_MATCHES: usize = 150;
-const MAX_SYMBOL_RAW_COLLECT: usize = 400;
 const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
+const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
 pub(crate) const EXTERNAL_FILE_PREFIX: &str = "external:";
 
@@ -47,6 +42,13 @@ impl ProjectFileError {
             message: message.into(),
         }
     }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            code: "file_conflict",
+            message: message.into(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -61,6 +63,14 @@ pub struct WorkspaceFileEntry {
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileWriteResult {
+    pub path: String,
+    pub size: u64,
+    pub stamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct WorkspaceSymbolMatch {
     pub path: String,
     pub name: String,
@@ -69,6 +79,10 @@ pub struct WorkspaceSymbolMatch {
     pub match_start: usize,
     pub match_end: usize,
     pub is_declaration: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -670,322 +684,9 @@ pub fn search_java_types(
     Ok(results)
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
+pub use crate::code_nav::{search_workspace_symbol_with_options, SearchSymbolOptions};
 
-fn contains_whole_word(haystack: &[u8], word: &[u8]) -> bool {
-    if word.is_empty() || haystack.len() < word.len() {
-        return false;
-    }
-    let mut from = 0;
-    while from + word.len() <= haystack.len() {
-        let Some(pos) = haystack[from..]
-            .windows(word.len())
-            .position(|w| w == word)
-        else {
-            break;
-        };
-        let idx = from + pos;
-        let end = idx + word.len();
-        let left_ok = idx == 0 || !is_ident_byte(haystack[idx - 1]);
-        let right_ok = end == haystack.len() || !is_ident_byte(haystack[end]);
-        if left_ok && right_ok {
-            return true;
-        }
-        from = idx + 1;
-    }
-    false
-}
-
-/// Mask comments (`//`, `/* */`) and string/char/text-block literals with ASCII spaces
-/// while preserving newlines and exact byte length.
-fn mask_java_like_source(src: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(src.len());
-    let mut i = 0;
-    while i < src.len() {
-        let b = src[i];
-        let next = src.get(i + 1).copied();
-        if b == b'/' && next == Some(b'/') {
-            while i < src.len() && src[i] != b'\n' && src[i] != b'\r' {
-                out.push(b' ');
-                i += 1;
-            }
-        } else if b == b'/' && next == Some(b'*') {
-            out.extend_from_slice(b"  ");
-            i += 2;
-            while i < src.len() && !(src[i] == b'*' && src.get(i + 1) == Some(&b'/')) {
-                out.push(if src[i] == b'\n' || src[i] == b'\r' {
-                    src[i]
-                } else {
-                    b' '
-                });
-                i += 1;
-            }
-            if i + 1 < src.len() {
-                out.extend_from_slice(b"  ");
-                i += 2;
-            }
-        } else if b == b'"' && next == Some(b'"') && src.get(i + 2) == Some(&b'"') {
-            out.extend_from_slice(b"   ");
-            i += 3;
-            while i < src.len()
-                && !(src[i] == b'"'
-                    && src.get(i + 1) == Some(&b'"')
-                    && src.get(i + 2) == Some(&b'"'))
-            {
-                if src[i] == b'\\' && i + 1 < src.len() {
-                    out.push(b' ');
-                    out.push(if src[i + 1] == b'\n' || src[i + 1] == b'\r' {
-                        src[i + 1]
-                    } else {
-                        b' '
-                    });
-                    i += 2;
-                } else {
-                    out.push(if src[i] == b'\n' || src[i] == b'\r' {
-                        src[i]
-                    } else {
-                        b' '
-                    });
-                    i += 1;
-                }
-            }
-            if i + 2 < src.len() {
-                out.extend_from_slice(b"   ");
-                i += 3;
-            }
-        } else if b == b'"' || b == b'\'' {
-            let quote = b;
-            out.push(b' ');
-            i += 1;
-            while i < src.len() && src[i] != quote && src[i] != b'\n' && src[i] != b'\r' {
-                if src[i] == b'\\' && i + 1 < src.len() {
-                    out.push(b' ');
-                    out.push(if src[i + 1] == b'\n' || src[i + 1] == b'\r' {
-                        src[i + 1]
-                    } else {
-                        b' '
-                    });
-                    i += 2;
-                } else {
-                    out.push(b' ');
-                    i += 1;
-                }
-            }
-            if i < src.len() && src[i] == quote {
-                out.push(b' ');
-                i += 1;
-            }
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn skip_ws_fwd(bytes: &[u8], mut pos: usize) -> usize {
-    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
-        pos += 1;
-    }
-    pos
-}
-
-fn prev_non_ws(bytes: &[u8], pos: usize) -> Option<usize> {
-    let mut i = pos;
-    while i > 0 {
-        i -= 1;
-        if !bytes[i].is_ascii_whitespace() {
-            return Some(i);
-        }
-    }
-    None
-}
-
-fn word_ending_at(bytes: &[u8], end_inclusive: usize) -> &[u8] {
-    let mut start = end_inclusive;
-    while start > 0 && is_ident_byte(bytes[start - 1]) {
-        start -= 1;
-    }
-    &bytes[start..=end_inclusive]
-}
-
-fn word_starting_at(bytes: &[u8], start: usize) -> &[u8] {
-    let mut end = start;
-    while end < bytes.len() && is_ident_byte(bytes[end]) {
-        end += 1;
-    }
-    &bytes[start..end]
-}
-
-fn find_matching_paren(bytes: &[u8], open_pos: usize, limit: usize) -> Option<usize> {
-    if bytes.get(open_pos) != Some(&b'(') {
-        return None;
-    }
-    let max_end = (open_pos + limit).min(bytes.len());
-    let mut depth = 0usize;
-    let mut i = open_pos;
-    while i < max_end {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn is_java_method_declaration_at(
-    masked: &[u8],
-    idx: usize,
-    end_idx: usize,
-    symbol: &[u8],
-) -> bool {
-    let next_pos = skip_ws_fwd(masked, end_idx);
-    if masked.get(next_pos) != Some(&b'(') {
-        return false;
-    }
-    let Some(prev) = prev_non_ws(masked, idx) else {
-        return false;
-    };
-    let prev_byte = masked[prev];
-    if prev_byte == b'.' || (prev_byte == b':' && prev > 0 && masked[prev - 1] == b':') {
-        return false;
-    }
-
-    let Some(close_paren) = find_matching_paren(masked, next_pos, 2048) else {
-        return false;
-    };
-    let after_paren = skip_ws_fwd(masked, close_paren + 1);
-    let after_byte = masked.get(after_paren).copied();
-    let valid_tail = match after_byte {
-        Some(b'{' | b';' | b':' | b'=') => true,
-        Some(b) if is_ident_byte(b) => {
-            let kw = word_starting_at(masked, after_paren);
-            kw == b"throws" || kw == b"default"
-        }
-        _ => false,
-    };
-    if !valid_tail {
-        return false;
-    }
-
-    if prev_byte == b'>' || prev_byte == b']' {
-        return true;
-    }
-    if is_ident_byte(prev_byte) {
-        let prev_word = word_ending_at(masked, prev);
-        return !matches!(
-            prev_word,
-            b"return"
-                | b"new"
-                | b"else"
-                | b"case"
-                | b"throw"
-                | b"yield"
-                | b"assert"
-                | b"instanceof"
-                | b"extends"
-                | b"implements"
-                | b"throws"
-                | b"if"
-                | b"for"
-                | b"while"
-                | b"switch"
-                | b"catch"
-                | b"synchronized"
-        );
-    }
-    // Package-private constructor inside class/enum body (e.g. `SearchDimension(...) {`)
-    if matches!(prev_byte, b'{' | b';' | b'}')
-        && symbol.first().is_some_and(u8::is_ascii_uppercase)
-    {
-        return matches!(after_byte, Some(b'{'))
-            || (after_byte.is_some_and(is_ident_byte)
-                && word_starting_at(masked, after_paren) == b"throws");
-    }
-    false
-}
-
-fn is_test_source_path(rel_path: &str) -> bool {
-    let parts: Vec<&str> = rel_path.split('/').collect();
-    if parts.len() > 1
-        && parts[..parts.len() - 1].iter().any(|seg| {
-            matches!(
-                seg.to_ascii_lowercase().as_str(),
-                "test" | "tests" | "__tests__" | "spec" | "specs" | "androidtest" | "testfixtures"
-            )
-        })
-    {
-        return true;
-    }
-    let name = parts.last().copied().unwrap_or("");
-    name.ends_with("Test.java")
-        || name.ends_with("Tests.java")
-        || name.ends_with("IT.java")
-        || name.ends_with("Test.kt")
-        || name.ends_with("Tests.kt")
-        || name.ends_with("Spec.kt")
-}
-
-fn common_dir_prefix_len(a: &str, b: &str) -> usize {
-    let dir_a = a.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let dir_b = b.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    dir_a
-        .split('/')
-        .zip(dir_b.split('/'))
-        .take_while(|(x, y)| !x.is_empty() && x == y)
-        .count()
-}
-
-fn build_line_preview(raw_line: &str, rel_byte_start: usize, sym_len: usize) -> (String, usize, usize) {
-    let trimmed_start = raw_line.len() - raw_line.trim_start().len();
-    let trimmed = raw_line.trim();
-    let start_in_trimmed = rel_byte_start.saturating_sub(trimmed_start).min(trimmed.len());
-    let end_in_trimmed = (start_in_trimmed + sym_len).min(trimmed.len());
-
-    const MAX_PREVIEW_CHARS: usize = 200;
-    if trimmed.chars().count() <= MAX_PREVIEW_CHARS {
-        let match_start = trimmed[..start_in_trimmed].encode_utf16().count();
-        let match_end = match_start + trimmed[start_in_trimmed..end_in_trimmed].encode_utf16().count();
-        return (trimmed.to_string(), match_start, match_end);
-    }
-
-    // Center window around the match on char boundaries.
-    let mut byte_start = start_in_trimmed;
-    let mut left_chars = 0usize;
-    for (idx, _) in trimmed[..start_in_trimmed].char_indices().rev() {
-        byte_start = idx;
-        left_chars += 1;
-        if left_chars >= 60 {
-            break;
-        }
-    }
-    let mut byte_end = end_in_trimmed;
-    let mut right_chars = 0usize;
-    for (idx, ch) in trimmed[end_in_trimmed..].char_indices() {
-        byte_end = end_in_trimmed + idx + ch.len_utf8();
-        right_chars += 1;
-        if right_chars >= 120 {
-            break;
-        }
-    }
-    let prefix = if byte_start > 0 { "…" } else { "" };
-    let suffix = if byte_end < trimmed.len() { "…" } else { "" };
-    let snippet = format!("{prefix}{}{suffix}", &trimmed[byte_start..byte_end]);
-    let match_start = prefix.encode_utf16().count()
-        + trimmed[byte_start..start_in_trimmed].encode_utf16().count();
-    let match_end = match_start + trimmed[start_in_trimmed..end_in_trimmed].encode_utf16().count();
-    (snippet, match_start, match_end)
-}
-
+#[cfg(test)]
 pub fn search_workspace_symbol(
     cwd: &Path,
     symbol: &str,
@@ -995,274 +696,18 @@ pub fn search_workspace_symbol(
     source_line: Option<usize>,
     owner_type: Option<&str>,
 ) -> Result<Vec<WorkspaceSymbolMatch>, ProjectFileError> {
-    let canon_cwd = canonicalize_cwd(cwd)?;
-    let symbol = symbol.trim();
-    if symbol.is_empty() || symbol.len() > 128 || !is_java_identifier(symbol) {
-        return Err(ProjectFileError::bad_request(format!("非法符号名称: {symbol}")));
-    }
-    let search_declarations = match mode {
-        "usages" => false,
-        "declarations" => true,
-        _ => {
-            return Err(ProjectFileError::bad_request(format!(
-                "不支持的符号搜索模式: {mode}"
-            )))
-        }
-    };
-
-    let allowed_exts: Vec<String> = if exts.is_empty() {
-        vec!["java".to_string(), "kt".to_string()]
-    } else {
-        exts.iter()
-            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
-            .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
-            .collect()
-    };
-    let norm_source_path = source_path
-        .map(|p| p.trim().replace('\\', "/").trim_start_matches("./").trim_start_matches('/').to_string())
-        .filter(|p| !p.is_empty());
-    let owner_bytes = owner_type
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && is_java_identifier(s))
-        .map(|s| s.as_bytes().to_vec());
-
-    struct RankedMatch {
-        tier: u8,
-        is_test: bool,
-        prefix_overlap: usize,
-        item: WorkspaceSymbolMatch,
-    }
-
-    let collected: Mutex<Vec<RankedMatch>> = Mutex::new(Vec::new());
-    let total_found = AtomicUsize::new(0);
-    let sym_bytes = symbol.as_bytes();
-
-    let walker = ignore::WalkBuilder::new(&canon_cwd)
-        .standard_filters(true)
-        .hidden(false)
-        .filter_entry(|entry| {
-            entry.depth() == 0
-                || !matches!(
-                    entry.file_name().to_str(),
-                    Some(".git" | "node_modules" | "target" | ".idea" | "dist")
-                )
-        })
-        .build_parallel();
-
-    walker.run(|| {
-        let canon_cwd = &canon_cwd;
-        let allowed_exts = &allowed_exts;
-        let norm_source_path = norm_source_path.as_deref();
-        let owner_bytes = owner_bytes.as_deref();
-        let collected = &collected;
-        let total_found = &total_found;
-
-        Box::new(move |entry| {
-            if total_found.load(Ordering::Relaxed) >= MAX_SYMBOL_RAW_COLLECT {
-                return ignore::WalkState::Quit;
-            }
-            let Ok(dir_entry) = entry else {
-                return ignore::WalkState::Continue;
-            };
-            if dir_entry.depth() == 0 {
-                return ignore::WalkState::Continue;
-            }
-            let Some(ft) = dir_entry.file_type() else {
-                return ignore::WalkState::Continue;
-            };
-            if !ft.is_file() || ft.is_symlink() {
-                return ignore::WalkState::Continue;
-            }
-            let path = dir_entry.path();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            let Some(ext) = ext else {
-                return ignore::WalkState::Continue;
-            };
-            if !allowed_exts.iter().any(|allowed| allowed == &ext) {
-                return ignore::WalkState::Continue;
-            }
-            let Ok(meta) = fs::metadata(path) else {
-                return ignore::WalkState::Continue;
-            };
-            if meta.len() == 0 || meta.len() > MAX_TEXT_BYTES as u64 {
-                return ignore::WalkState::Continue;
-            }
-            let Ok(bytes) = fs::read(path) else {
-                return ignore::WalkState::Continue;
-            };
-            let check_len = bytes.len().min(BINARY_CHECK_BYTES);
-            if bytes[..check_len].contains(&0) {
-                return ignore::WalkState::Continue;
-            }
-            let Ok(content) = std::str::from_utf8(&bytes) else {
-                return ignore::WalkState::Continue;
-            };
-            if !content.contains(symbol) {
-                return ignore::WalkState::Continue;
-            }
-
-            let Ok(rel) = path.strip_prefix(canon_cwd) else {
-                return ignore::WalkState::Continue;
-            };
-            let rel_str = to_posix_rel(rel);
-            let file_name = dir_entry.file_name().to_string_lossy().into_owned();
-            let masked = mask_java_like_source(bytes.as_slice());
-
-            let is_same_file = norm_source_path == Some(rel_str.as_str());
-            let mentions_owner = owner_bytes.is_none()
-                || is_same_file
-                || owner_bytes.is_some_and(|owner| contains_whole_word(&masked, owner));
-
-            // Precompute line start byte offsets for O(log L) line lookup.
-            let mut line_starts = vec![0usize];
-            for (idx, &b) in bytes.iter().enumerate() {
-                if b == b'\n' {
-                    line_starts.push(idx + 1);
-                }
-            }
-
-            let mut local_matches = Vec::new();
-            let mut search_from = 0usize;
-            while search_from + sym_bytes.len() <= masked.len() {
-                let Some(rel_pos) = masked[search_from..]
-                    .windows(sym_bytes.len())
-                    .position(|w| w == sym_bytes)
-                else {
-                    break;
-                };
-                let idx = search_from + rel_pos;
-                let end_idx = idx + sym_bytes.len();
-                search_from = end_idx;
-
-                let left_ok = idx == 0 || !is_ident_byte(masked[idx - 1]);
-                let right_ok = end_idx == masked.len() || !is_ident_byte(masked[end_idx]);
-                if !left_ok || !right_ok {
-                    continue;
-                }
-
-                let line_idx = match line_starts.binary_search(&idx) {
-                    Ok(i) => i,
-                    Err(i) => i.saturating_sub(1),
-                };
-                let line_num = line_idx + 1;
-                let line_start = line_starts[line_idx];
-                let line_end_raw = line_starts
-                    .get(line_idx + 1)
-                    .map(|&s| s.saturating_sub(1))
-                    .unwrap_or(bytes.len());
-                let line_end = if line_end_raw > line_start && bytes[line_end_raw - 1] == b'\r' {
-                    line_end_raw - 1
-                } else {
-                    line_end_raw
-                };
-
-                // Skip `import` / `package` lines.
-                let line_prefix = masked[line_start..line_end]
-                    .iter()
-                    .position(|b| !b.is_ascii_whitespace())
-                    .map(|off| word_starting_at(&masked, line_start + off))
-                    .unwrap_or(b"");
-                if line_prefix == b"import" || line_prefix == b"package" {
-                    continue;
-                }
-
-                let is_decl = is_java_method_declaration_at(&masked, idx, end_idx, sym_bytes);
-                if search_declarations {
-                    if !is_decl {
-                        continue;
-                    }
-                } else {
-                    if is_decl {
-                        continue;
-                    }
-                    if is_same_file && source_line == Some(line_num) {
-                        continue;
-                    }
-                    let next_pos = skip_ws_fwd(&masked, end_idx);
-                    let has_paren = masked.get(next_pos) == Some(&b'(');
-                    let prev_pos = prev_non_ws(&masked, idx);
-                    let is_method_ref = prev_pos
-                        .is_some_and(|p| p > 0 && masked[p] == b':' && masked[p - 1] == b':');
-                    if !has_paren && !is_method_ref {
-                        continue;
-                    }
-                }
-
-                // Demote explicit static calls on an unrelated PascalCase type (e.g. `OtherUtil.foo(`).
-                let mut tier = if mentions_owner { 0u8 } else { 1u8 };
-                if !search_declarations {
-                    if let (Some(owner), Some(p)) = (owner_bytes, prev_non_ws(&masked, idx)) {
-                        let qual_end = if masked[p] == b'.' {
-                            prev_non_ws(&masked, p)
-                        } else if masked[p] == b':' && p > 0 && masked[p - 1] == b':' {
-                            prev_non_ws(&masked, p - 1)
-                        } else {
-                            None
-                        };
-                        if let Some(qe) = qual_end {
-                            if is_ident_byte(masked[qe]) {
-                                let qual = word_ending_at(&masked, qe);
-                                let looks_like_type = qual.first().is_some_and(u8::is_ascii_uppercase)
-                                    && qual.iter().any(u8::is_ascii_lowercase);
-                                if looks_like_type && qual != owner {
-                                    tier = 2;
-                                }
-                            }
-                        }
-                    }
-                }
-
-                let raw_line = &content[line_start..line_end];
-                let (line_text, match_start, match_end) =
-                    build_line_preview(raw_line, idx - line_start, sym_bytes.len());
-                let is_test = is_test_source_path(&rel_str);
-                let prefix_overlap = norm_source_path
-                    .map(|src| common_dir_prefix_len(&rel_str, src))
-                    .unwrap_or(0);
-
-                local_matches.push(RankedMatch {
-                    tier,
-                    is_test,
-                    prefix_overlap,
-                    item: WorkspaceSymbolMatch {
-                        path: rel_str.clone(),
-                        name: file_name.clone(),
-                        line: line_num,
-                        line_text,
-                        match_start,
-                        match_end,
-                        is_declaration: is_decl,
-                    },
-                });
-            }
-
-            if !local_matches.is_empty() {
-                total_found.fetch_add(local_matches.len(), Ordering::Relaxed);
-                if let Ok(mut guard) = collected.lock() {
-                    guard.extend(local_matches);
-                }
-            }
-            ignore::WalkState::Continue
-        })
-    });
-
-    let mut ranked = collected
-        .into_inner()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    ranked.sort_by(|a, b| {
-        a.tier
-            .cmp(&b.tier)
-            .then_with(|| a.is_test.cmp(&b.is_test))
-            .then_with(|| b.prefix_overlap.cmp(&a.prefix_overlap))
-            .then_with(|| a.item.path.cmp(&b.item.path))
-            .then_with(|| a.item.line.cmp(&b.item.line))
-            .then_with(|| a.item.match_start.cmp(&b.item.match_start))
-    });
-    ranked.truncate(MAX_SYMBOL_MATCHES);
-    Ok(ranked.into_iter().map(|r| r.item).collect())
+    search_workspace_symbol_with_options(
+        cwd,
+        &SearchSymbolOptions {
+            symbol,
+            mode,
+            exts,
+            source_path,
+            source_line,
+            owner_type,
+            ..Default::default()
+        },
+    )
 }
 
 fn metadata_stamp(meta: &fs::Metadata) -> String {
@@ -1864,6 +1309,61 @@ pub fn read_workspace_file(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| rel_posix.clone());
     read_file_content(&canon_file, rel_posix, name, rel_path)
+}
+
+pub fn write_workspace_file(
+    cwd: &Path,
+    rel_path: &str,
+    content: &str,
+    expected_stamp: Option<&str>,
+) -> Result<WorkspaceFileWriteResult, ProjectFileError> {
+    if rel_path.starts_with("jdk:/")
+        || rel_path.starts_with("jar:")
+        || rel_path.starts_with(EXTERNAL_FILE_PREFIX)
+    {
+        return Err(ProjectFileError::bad_request("只读文件不支持直接保存"));
+    }
+    if content.len() > MAX_WRITE_BYTES {
+        return Err(ProjectFileError::bad_request("保存内容超过大小限制（2 MB）"));
+    }
+    let (canon_cwd, clean_rel, canon_file) = resolve_inside_cwd(cwd, rel_path, false)?;
+    let meta = fs::metadata(&canon_file)
+        .map_err(|err| ProjectFileError::io(format!("读取文件元数据失败: {err}")))?;
+    if !meta.is_file() {
+        return Err(ProjectFileError::bad_request(format!(
+            "目标路径不是有效文件: {rel_path}"
+        )));
+    }
+    if let Some(expected) = expected_stamp.filter(|s| !s.is_empty()) {
+        let current = metadata_stamp(&meta);
+        if current != expected {
+            return Err(ProjectFileError::conflict(
+                "文件已在外部修改，请重新加载或覆盖保存",
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    };
+    #[cfg(not(unix))]
+    let mode = None;
+
+    crate::atomic_file::write_file_atomic(&canon_file, content.as_bytes(), mode)
+        .map_err(|err| ProjectFileError::io(format!("保存文件失败: {err}")))?;
+
+    let rel_posix = to_posix_rel(&clean_rel);
+    crate::code_nav::invalidate_workspace_file(&canon_cwd, &rel_posix);
+
+    let updated = fs::metadata(&canon_file)
+        .map_err(|err| ProjectFileError::io(format!("读取保存后元数据失败: {err}")))?;
+    Ok(WorkspaceFileWriteResult {
+        path: rel_posix,
+        size: updated.len(),
+        stamp: Some(metadata_stamp(&updated)),
+    })
 }
 
 #[cfg(test)]
@@ -2539,5 +2039,76 @@ public class SessionSearchFilterTest {
         assert!(svg.abs_path.is_some());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_workspace_file_saves_atomically_preserves_mode_detects_conflict_and_blocks_escapes() {
+        let root = temp_workspace("write-file");
+        let outside = temp_workspace("write-outside");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let target = root.join("src/script.sh");
+        fs::write(&target, "#!/bin/sh\necho one\n").unwrap();
+        let outside_file = outside.join("secret.txt");
+        fs::write(&outside_file, "secret").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let initial = read_workspace_file(&root, "src/script.sh").unwrap();
+        let saved = write_workspace_file(
+            &root,
+            "src/script.sh",
+            "#!/bin/sh\necho two\n",
+            initial.stamp.as_deref(),
+        )
+        .unwrap();
+        assert_eq!(saved.path, "src/script.sh");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\necho two\n");
+        assert!(saved.stamp.is_some());
+        assert_ne!(saved.stamp, initial.stamp);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+
+        let conflict = write_workspace_file(
+            &root,
+            "src/script.sh",
+            "#!/bin/sh\necho three\n",
+            initial.stamp.as_deref(),
+        )
+        .unwrap_err();
+        assert_eq!(conflict.code, "file_conflict");
+
+        write_workspace_file(&root, "src/script.sh", "#!/bin/sh\necho force\n", None).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "#!/bin/sh\necho force\n");
+
+        assert!(write_workspace_file(&root, "jdk:/java/lang/String.java", "x", None).is_err());
+        assert!(write_workspace_file(&root, "jar:/a.jar!/A.class", "x", None).is_err());
+        assert!(
+            write_workspace_file(
+                &root,
+                &format!("external:{}", to_posix_rel(&outside_file)),
+                "x",
+                None
+            )
+            .is_err()
+        );
+        assert!(write_workspace_file(&root, "../write-outside/secret.txt", "x", None).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_file, root.join("escape.txt")).unwrap();
+            assert!(write_workspace_file(&root, "escape.txt", "x", None).is_err());
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

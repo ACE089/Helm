@@ -6,6 +6,11 @@ import { isTestFilePath } from "./ReviewVisuals";
 import { useImeGuard } from "./ime";
 import { msg } from "../locale";
 
+function stripExt(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot <= 0 ? name : name.slice(0, dot);
+}
+
 export interface SymbolMatchesPickerProps {
   symbol: string;
   ownerType?: string;
@@ -116,6 +121,8 @@ export function SymbolMatchesPicker({
           {matches.map((match, index) => {
             const isSelected = index === clampedSelected;
             const isTestFile = isTestFilePath(match.path);
+            const showOwnerType = Boolean(match.ownerType && match.ownerType !== stripExt(match.name));
+            const isPossible = match.confidence === "possible";
             const before = match.lineText.slice(0, match.matchStart);
             const hit = match.lineText.slice(match.matchStart, match.matchEnd);
             const after = match.lineText.slice(match.matchEnd);
@@ -129,6 +136,7 @@ export function SymbolMatchesPicker({
                 data-index={index}
                 data-test-file={isTestFile ? "true" : undefined}
                 data-active={isSelected ? "true" : undefined}
+                data-confidence={match.confidence}
                 onClick={() => choose(match)}
                 onMouseMove={() => setSelected(index)}
                 className={`flex w-full items-center gap-2 rounded-[7px] px-2.5 py-1.5 text-left text-ui-sm transition-colors ${
@@ -137,12 +145,17 @@ export function SymbolMatchesPicker({
                     : isSelected
                       ? "bg-active text-ink"
                       : "text-ink hover:bg-hover"
-                }`}
+                }${isPossible ? " opacity-75" : ""}`}
               >
                 <FileTypeBadge fileName={match.path} />
                 <span className="max-w-[200px] shrink-0 truncate font-medium text-ink-strong">
                   {match.name}
                 </span>
+                {showOwnerType && (
+                  <span className="max-w-[160px] shrink-0 truncate font-mono text-ui-xs text-subtle">
+                    {match.ownerType}
+                  </span>
+                )}
                 <span className="w-9 shrink-0 text-right font-mono text-code-sm tabular-nums text-subtle">
                   {match.line}
                 </span>

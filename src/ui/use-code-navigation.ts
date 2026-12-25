@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type RefObject } from "react";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
-import type { WorkspaceFileContent, WorkspaceFileEntry, WorkspaceSymbolMatch } from "../bridge/types";
+import type {
+  SearchWorkspaceSymbolOpts,
+  WorkspaceFileContent,
+  WorkspaceFileEntry,
+  WorkspaceSymbolMatch,
+} from "../bridge/types";
 import {
   applyCodeRefHover,
   clearStaleCodeRefHovers,
@@ -11,6 +16,7 @@ import {
   caretOffsetAt,
   declarationLineForLanguage,
   javaDeclarationLine,
+  javaMethodLineInType,
   lookupExternalDependency,
   lookupJavaFiles,
   matchingFiles,
@@ -23,6 +29,11 @@ import {
 import { msg } from "../locale";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
+function dirnameOf(path: string): string {
+  const idx = path.lastIndexOf("/");
+  return idx < 0 ? "" : path.slice(0, idx);
+}
 
 function inferLanguageFromPath(path: string): string | undefined {
   const sep = Math.max(path.lastIndexOf("/"), path.lastIndexOf("!"));
@@ -104,9 +115,42 @@ export function useCodeNavigation({
   const livePathRef = useRef<string | null>(sourcePath);
   livePathRef.current = sourcePath;
   const refHoverRef = useRef<CodeRefHoverHandle | null>(null);
+  const cursorModeRef = useRef<"" | "pointer" | "progress">("");
+  const navModActiveRef = useRef(false);
+  const lastMissRef = useRef<{ lineEl: HTMLElement; offset: number; x: number; y: number } | null>(null);
   const pointerRef = useRef<{ x: number; y: number; inside: boolean }>({ x: 0, y: 0, inside: false });
   const hoverRafRef = useRef<number | null>(null);
   const pendingHoverRef = useRef<{ x: number; y: number; target: Element | null } | null>(null);
+
+  const setCursorMode = useCallback(
+    (mode: "" | "pointer" | "progress") => {
+      const container = containerRef.current;
+      if (cursorModeRef.current === mode) return;
+      cursorModeRef.current = mode;
+      if (container) container.style.cursor = mode;
+    },
+    [containerRef],
+  );
+
+  const setNavMod = useCallback(
+    (enabled: boolean) => {
+      const container = containerRef.current;
+      if (!container) {
+        if (!enabled) navModActiveRef.current = false;
+        return;
+      }
+      if (navModActiveRef.current === enabled) return;
+      navModActiveRef.current = enabled;
+      if (container.dataset) {
+        if (enabled) container.dataset.navMod = "true";
+        else delete container.dataset.navMod;
+      } else if (typeof container.setAttribute === "function") {
+        if (enabled) container.setAttribute("data-nav-mod", "true");
+        else container.removeAttribute("data-nav-mod");
+      }
+    },
+    [containerRef],
+  );
 
   const cancelPendingHover = useCallback(() => {
     if (hoverRafRef.current !== null) {
@@ -121,16 +165,17 @@ export function useCodeNavigation({
       refHoverRef.current.clear();
       refHoverRef.current = null;
     }
-    if (containerRef.current && containerRef.current.style.cursor === "pointer") {
-      containerRef.current.style.cursor = "";
+    if (cursorModeRef.current === "pointer") {
+      setCursorMode("");
     }
-  }, [containerRef]);
+  }, [setCursorMode]);
 
   const clearReferenceHover = useCallback(
     (event?: { type?: string }) => {
       if (event?.type === "mouseleave") {
         pointerRef.current.inside = false;
       }
+      lastMissRef.current = null;
       cancelPendingHover();
       clearHoverVisual();
     },
@@ -143,11 +188,26 @@ export function useCodeNavigation({
       clientY: number,
       target: Element | null,
       hoverOnly: boolean,
-    ): { ref: FileReference; lineEl: HTMLElement; lineNumber?: number } | null => {
+    ): { ref: FileReference; lineEl: HTMLElement; lineNumber?: number; rects: DOMRect[] } | null => {
       if (!sourcePath) return null;
       const effectiveTarget =
         target && target.isConnected ? target : document.elementFromPoint(clientX, clientY);
       if (!effectiveTarget) return null;
+
+      // Fast miss-cache check for sub-2px jitter while not hovering a hit.
+      if (hoverOnly && !refHoverRef.current) {
+        const prevMiss = lastMissRef.current;
+        if (
+          prevMiss &&
+          prevMiss.lineEl.isConnected &&
+          Math.abs(clientX - prevMiss.x) < 2 &&
+          Math.abs(clientY - prevMiss.y) < 2 &&
+          prevMiss.lineEl.contains(effectiveTarget)
+        ) {
+          return null;
+        }
+      }
+
       onModifierHoverStart?.();
       const lineEl = effectiveTarget.closest<HTMLElement>(lineSelector);
       if (!lineEl) return null;
@@ -156,18 +216,41 @@ export function useCodeNavigation({
       const caret = caretOffsetAt(clientX, clientY);
       const offset = caret ? plainOffsetInElement(lineEl, caret.node, caret.offset) : null;
       if (offset === null) return null;
+
+      // Skip referenceAt & textRangeInElement when pointer remains on the same missed (lineEl, offset).
+      if (hoverOnly && !refHoverRef.current) {
+        const prevMiss = lastMissRef.current;
+        if (prevMiss && prevMiss.lineEl === lineEl && prevMiss.offset === offset && prevMiss.lineEl.isConnected) {
+          prevMiss.x = clientX;
+          prevMiss.y = clientY;
+          return null;
+        }
+      }
+
       const ref = referenceAt(ctx.line, offset, sourcePath, ctx.lines, ctx.lineIndex, { hoverOnly });
-      if (!ref) return null;
+      if (!ref) {
+        if (hoverOnly) lastMissRef.current = { lineEl, offset, x: clientX, y: clientY };
+        return null;
+      }
       const range = textRangeInElement(lineEl, ref.start, ref.end);
-      if (!range) return null;
-      const inside = Array.from(range.getClientRects()).some(
+      if (!range) {
+        if (hoverOnly) lastMissRef.current = { lineEl, offset, x: clientX, y: clientY };
+        return null;
+      }
+      const rects = Array.from(range.getClientRects());
+      const inside = rects.some(
         (rect) =>
           clientX >= rect.left - 1 &&
           clientX <= rect.right + 1 &&
           clientY >= rect.top - 1 &&
           clientY <= rect.bottom + 1,
       );
-      return inside ? { ref, lineEl, lineNumber: ctx.lineNumber } : null;
+      if (!inside) {
+        if (hoverOnly) lastMissRef.current = { lineEl, offset, x: clientX, y: clientY };
+        return null;
+      }
+      lastMissRef.current = null;
+      return { ref, lineEl, lineNumber: ctx.lineNumber, rects };
     },
     [lineSelector, onModifierHoverStart, resolveLineContext, sourcePath],
   );
@@ -193,19 +276,19 @@ export function useCodeNavigation({
         prev.clear();
         refHoverRef.current = null;
       }
-      const handle = applyCodeRefHover(hit.lineEl, hit.ref.start, hit.ref.end);
+      const handle = applyCodeRefHover(hit.lineEl, hit.ref.start, hit.ref.end, hit.rects);
       if (!handle) {
-        if (containerRef.current && containerRef.current.style.cursor === "pointer") {
-          containerRef.current.style.cursor = "";
+        if (cursorModeRef.current === "pointer") {
+          setCursorMode("");
         }
         return;
       }
       refHoverRef.current = handle;
-      if (containerRef.current && containerRef.current.style.cursor !== "progress") {
-        containerRef.current.style.cursor = "pointer";
+      if (cursorModeRef.current !== "progress") {
+        setCursorMode("pointer");
       }
     },
-    [clearHoverVisual, containerRef, referenceAtPoint],
+    [clearHoverVisual, referenceAtPoint, setCursorMode],
   );
 
   useEffect(() => {
@@ -213,27 +296,30 @@ export function useCodeNavigation({
     setSymbolPicker(null);
     pickerSourceLineRef.current = undefined;
     navSeqRef.current += 1;
+    setNavMod(false);
     clearReferenceHover();
-    if (containerRef.current) containerRef.current.style.cursor = "";
+    setCursorMode("");
     clearStaleCodeRefHovers(containerRef.current);
-  }, [cwd, tabId, rightTabId, sourcePath, clearReferenceHover, containerRef]);
+  }, [cwd, tabId, rightTabId, sourcePath, clearReferenceHover, containerRef, setCursorMode, setNavMod]);
 
   useEffect(() => {
     if (!active) {
       pointerRef.current.inside = false;
+      setNavMod(false);
       clearReferenceHover();
-      if (containerRef.current) containerRef.current.style.cursor = "";
+      setCursorMode("");
       clearStaleCodeRefHovers(containerRef.current);
     }
-  }, [active, clearReferenceHover, containerRef]);
+  }, [active, clearReferenceHover, containerRef, setCursorMode, setNavMod]);
 
   useEffect(
     () => () => {
+      setNavMod(false);
       clearReferenceHover();
-      if (containerRef.current) containerRef.current.style.cursor = "";
+      setCursorMode("");
       clearStaleCodeRefHovers(containerRef.current);
     },
-    [clearReferenceHover, containerRef],
+    [clearReferenceHover, containerRef, setCursorMode, setNavMod],
   );
 
   useEffect(
@@ -248,6 +334,7 @@ export function useCodeNavigation({
       if (!active || event.repeat) return;
       const isModKey = IS_MAC ? event.key === "Meta" : event.key === "Control";
       if (!isModKey) return;
+      setNavMod(true);
       const { x, y, inside } = pointerRef.current;
       if (!inside) return;
       const container = containerRef.current;
@@ -261,18 +348,21 @@ export function useCodeNavigation({
     };
     const onRelease = (event: KeyboardEvent) => {
       if (event.key === "Meta" || event.key === "Control") {
+        setNavMod(false);
         clearReferenceHover();
         clearStaleCodeRefHovers(containerRef.current);
       }
     };
     const onBlur = () => {
       pointerRef.current.inside = false;
+      setNavMod(false);
       clearReferenceHover();
       clearStaleCodeRefHovers(containerRef.current);
     };
     const onVisibilityChange = () => {
       if (document.hidden) {
         pointerRef.current.inside = false;
+        setNavMod(false);
         clearReferenceHover();
         clearStaleCodeRefHovers(containerRef.current);
       }
@@ -280,6 +370,9 @@ export function useCodeNavigation({
     const onResize = () => {
       clearReferenceHover();
       clearStaleCodeRefHovers(containerRef.current);
+    };
+    const onScroll = () => {
+      lastMissRef.current = null;
     };
     const onMouseLeave = () => {
       pointerRef.current.inside = false;
@@ -292,6 +385,7 @@ export function useCodeNavigation({
     window.addEventListener("resize", onResize);
     document.addEventListener("visibilitychange", onVisibilityChange);
     container?.addEventListener("mouseleave", onMouseLeave);
+    container?.addEventListener("scroll", onScroll, { passive: true, capture: true });
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onRelease);
@@ -299,27 +393,31 @@ export function useCodeNavigation({
       window.removeEventListener("resize", onResize);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       container?.removeEventListener("mouseleave", onMouseLeave);
+      container?.removeEventListener("scroll", onScroll, true);
     };
-  }, [active, clearReferenceHover, containerRef, evaluateHoverAt, sourcePath]);
+  }, [active, clearReferenceHover, containerRef, evaluateHoverAt, setNavMod, sourcePath]);
 
   const referenceFromPointer = useCallback(
     (
       event: MouseEvent,
       hoverOnly = false,
-    ): { ref: FileReference; lineEl: HTMLElement; lineNumber?: number } | null => {
+    ): { ref: FileReference; lineEl: HTMLElement; lineNumber?: number; rects: DOMRect[] } | null => {
       if (!sourcePath || !(IS_MAC ? event.metaKey : event.ctrlKey)) return null;
-      const target = event.target instanceof Element ? event.target : null;
+      if (active) setNavMod(true);
+      const rawTarget = event.target instanceof Element ? event.target : null;
+      const target = rawTarget && rawTarget.tagName === "TEXTAREA" ? null : rawTarget;
       return referenceAtPoint(event.clientX, event.clientY, target, hoverOnly);
     },
-    [referenceAtPoint, sourcePath],
+    [active, referenceAtPoint, setNavMod, sourcePath],
   );
 
   const handleCodeMouseMove = useCallback(
     (event: MouseEvent) => {
       pointerRef.current = { x: event.clientX, y: event.clientY, inside: true };
       const mod = IS_MAC ? event.metaKey : event.ctrlKey;
+      setNavMod(active && mod);
       if (!mod) {
-        if (refHoverRef.current || hoverRafRef.current !== null) {
+        if (refHoverRef.current || hoverRafRef.current !== null || lastMissRef.current !== null) {
           clearReferenceHover();
         }
         return;
@@ -338,7 +436,8 @@ export function useCodeNavigation({
       ) {
         return;
       }
-      const target = event.target instanceof Element ? event.target : null;
+      const rawTarget = event.target instanceof Element ? event.target : null;
+      const target = rawTarget && rawTarget.tagName === "TEXTAREA" ? null : rawTarget;
       if (hoverRafRef.current === null) {
         evaluateHoverAt(event.clientX, event.clientY, target);
         hoverRafRef.current = requestAnimationFrame(() => {
@@ -353,7 +452,7 @@ export function useCodeNavigation({
         pendingHoverRef.current = { x: event.clientX, y: event.clientY, target };
       }
     },
-    [clearReferenceHover, evaluateHoverAt],
+    [active, clearReferenceHover, evaluateHoverAt, setNavMod],
   );
 
   const handleCodeMouseDown = useCallback(
@@ -435,14 +534,55 @@ export function useCodeNavigation({
         let line: number | undefined;
         if (data.content != null) {
           const symbol = ref.member ?? ref.externalDep?.symbol;
-          if (ref.typeName) {
-            line = javaDeclarationLine(data.content, ref.typeName, ref.member);
+          if (ref.methodKind === "call" && ref.member && ref.typeName) {
+            const directMethodLine = javaMethodLineInType(
+              data.content,
+              ref.typeName,
+              ref.member,
+              ref.arity,
+            );
+            if (directMethodLine !== undefined) {
+              line = directMethodLine;
+            } else if (!path.startsWith("jdk:/") && bridge.searchWorkspaceSymbol) {
+              const ownerPkg = ref.targetPath ? dirnameOf(ref.targetPath) || undefined : ref.ownerPackage;
+              const matches = await bridge.searchWorkspaceSymbol(cwd, ref.member, "declarations", {
+                exts: ref.exts,
+                sourcePath: expectedSourcePath,
+                sourceLine,
+                ownerType: ref.typeName,
+                ...(ownerPkg ? { ownerPackage: ownerPkg } : {}),
+                ...(ref.arity !== undefined ? { arity: ref.arity } : {}),
+                callKind: "inherited",
+              });
+              if (!isNavigationCurrent(seq, expectedSourcePath)) return;
+              if (matches.length === 1) {
+                await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, sourceLine);
+                return;
+              }
+              if (matches.length > 1) {
+                pickerSourceLineRef.current = sourceLine;
+                setSymbolPicker({
+                  symbol: ref.member,
+                  ownerType: ref.typeName,
+                  mode: "declarations",
+                  matches,
+                  sourceLine,
+                });
+                return;
+              }
+              line = javaDeclarationLine(data.content, ref.typeName);
+            } else {
+              line = javaDeclarationLine(data.content, ref.typeName);
+            }
+          } else if (ref.typeName) {
+            line = javaDeclarationLine(data.content, ref.typeName, ref.member, ref.arity);
           } else if (symbol) {
             line = declarationLineForLanguage(
               data.content,
               data.language ?? inferLanguageFromPath(path),
               symbol,
               ref.ownerType,
+              ref.arity,
             );
           }
         }
@@ -464,7 +604,7 @@ export function useCodeNavigation({
         }
       }
     },
-    [cwd, isNavigationCurrent, rightTabId, tabId],
+    [cwd, isNavigationCurrent, openFileAtLine, rightTabId, tabId],
   );
 
   const tryResolveExternalDep = useCallback(
@@ -497,6 +637,7 @@ export function useCodeNavigation({
               result.content.language ?? inferLanguageFromPath(result.path),
               externalDep.symbol,
               ref.typeName ?? ref.ownerType,
+              ref.arity,
             )
           : undefined);
       void useApp.getState().openFileInWorkbench(result.path, {
@@ -538,10 +679,10 @@ export function useCodeNavigation({
       const seq = ++navSeqRef.current;
       const expectedSourcePath = sourcePath;
       const ref = hit.ref;
-      if (containerRef.current) containerRef.current.style.cursor = "progress";
+      setCursorMode("progress");
       const done = () => {
-        if (navSeqRef.current === seq && containerRef.current) {
-          containerRef.current.style.cursor = "";
+        if (navSeqRef.current === seq) {
+          setCursorMode("");
         }
       };
 
@@ -549,6 +690,7 @@ export function useCodeNavigation({
         symbol: string,
         mode: "usages" | "declarations",
         ownerType?: string,
+        overrides?: Partial<SearchWorkspaceSymbolOpts>,
       ): Promise<WorkspaceSymbolMatch[]> => {
         if (!bridge.searchWorkspaceSymbol) return [];
         return bridge.searchWorkspaceSymbol(cwd, symbol, mode, {
@@ -556,6 +698,11 @@ export function useCodeNavigation({
           sourcePath: expectedSourcePath,
           sourceLine: hit.lineNumber,
           ownerType,
+          ...(ref.ownerPackage ? { ownerPackage: ref.ownerPackage } : {}),
+          ...(ref.arity !== undefined ? { arity: ref.arity } : {}),
+          ...(ref.receiverExpr ? { receiverExpr: ref.receiverExpr } : {}),
+          ...(ref.callKind ? { callKind: ref.callKind } : {}),
+          ...overrides,
         });
       };
 
@@ -702,7 +849,6 @@ export function useCodeNavigation({
     },
     [
       clearReferenceHover,
-      containerRef,
       cwd,
       dependencySource,
       isNavigationCurrent,
@@ -711,6 +857,7 @@ export function useCodeNavigation({
       openTarget,
       referenceFromPointer,
       rightTabId,
+      setCursorMode,
       sourcePath,
       tabId,
       tryResolveExternalDep,

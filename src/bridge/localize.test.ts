@@ -10,6 +10,9 @@ describe("backend messages", () => {
     expect(localizeBackendMessage("工作目录不存在", "en")).toBe("The working directory does not exist");
     expect(localizeBackendMessage("工作目录不存在", "ja")).toBe("作業ディレクトリが存在しません");
     expect(localizeBackendMessage("工作目录不存在", "ko-KR")).toBe("작업 디렉터리가 없습니다");
+    expect(localizeBackendMessage("重试中…", "en")).toBe("Retrying…");
+    expect(localizeBackendMessage("重试中…", "ja")).toBe("再試行中…");
+    expect(localizeBackendMessage("重试中…", "ko-KR")).toBe("재시도 중…");
     expect(localizeBackendMessage("工作目录不存在", "fr")).toBe("工作目录不存在");
   });
 

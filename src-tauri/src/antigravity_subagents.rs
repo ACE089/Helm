@@ -1,9 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
+use rusqlite::{params_from_iter, types::ValueRef, Connection, OpenFlags};
 use serde_json::{json, Map, Value};
 
 use crate::protocol::{LoadedSubagentSession, SubagentSummary};
@@ -606,9 +609,24 @@ fn classify_tail_record(record: &Value, kind: &str) -> &'static str {
     }
 }
 
+fn record_error_text(record: &Value) -> Option<&str> {
+    record_text(record).or_else(|| record.get("error").and_then(Value::as_str))
+}
+
 fn activity_from_record(record: &Value, kind: &str) -> Option<String> {
     match kind {
         "PLANNER_RESPONSE" => {
+            if matches!(
+                record
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .and_then(status_value),
+                Some("failed")
+            ) {
+                return record_error_text(record)
+                    .and_then(|text| compact_line(text, MAX_ACTIVITY_BYTES))
+                    .or_else(|| Some("执行出错".to_owned()));
+            }
             if let Some(call) = record
                 .get("tool_calls")
                 .and_then(Value::as_array)
@@ -632,7 +650,7 @@ fn activity_from_record(record: &Value, kind: &str) -> Option<String> {
             }
             None
         }
-        "ERROR_MESSAGE" => record_text(record)
+        "ERROR_MESSAGE" => record_error_text(record)
             .and_then(|text| compact_line(text, MAX_ACTIVITY_BYTES))
             .or_else(|| Some("执行出错".to_owned())),
         _ => None,
@@ -760,14 +778,259 @@ fn read_transcript_meta(path: &Path, parent_id: &str, is_swarm_member: bool) -> 
     Some(meta)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SummaryRunState {
+    Running,
+    Idle,
+    Killed,
+    Failed,
+    Completed,
+}
+
+fn summary_db_path(root: &Path) -> Option<PathBuf> {
+    let canon_root = fs::canonicalize(root).ok()?;
+    if canon_root.file_name() != Some(OsStr::new("brain")) {
+        return None;
+    }
+    let db_path = canon_root.parent()?.join("conversation_summaries.db");
+    let meta = fs::symlink_metadata(&db_path).ok()?;
+    meta.file_type().is_file().then_some(db_path)
+}
+
+fn companion_file_exists(db_path: &Path, suffix: &str) -> bool {
+    let mut path = db_path.as_os_str().to_os_string();
+    path.push(suffix);
+    fs::symlink_metadata(Path::new(&path)).is_ok()
+}
+
+fn wal_has_data(db_path: &Path) -> bool {
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    match fs::symlink_metadata(Path::new(&wal_os)) {
+        Ok(meta) => !meta.file_type().is_file() || meta.len() > 0,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
+fn sqlite_immutable_uri(db_path: &Path) -> Option<String> {
+    let raw = db_path.to_str()?;
+    let mut encoded = String::with_capacity(raw.len() + 32);
+    encoded.push_str("file:");
+    for ch in raw.chars() {
+        match ch {
+            '%' => encoded.push_str("%25"),
+            '?' => encoded.push_str("%3F"),
+            '#' => encoded.push_str("%23"),
+            _ => encoded.push(ch),
+        }
+    }
+    encoded.push_str("?mode=ro&immutable=1");
+    Some(encoded)
+}
+
+fn open_sqlite_readonly(path: &Path) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let _ = conn.busy_timeout(Duration::from_millis(500));
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    Ok(conn)
+}
+
+fn open_sqlite_readonly_immutable(path: &Path) -> Option<Connection> {
+    let uri = sqlite_immutable_uri(path)?;
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX
+        | OpenFlags::SQLITE_OPEN_URI;
+    let conn = Connection::open_with_flags(uri, flags).ok()?;
+    let _ = conn.execute_batch("PRAGMA query_only = ON;");
+    Some(conn)
+}
+
+fn query_summary_db<T>(
+    db_path: &Path,
+    query: impl Fn(&Connection) -> rusqlite::Result<T>,
+) -> Option<T> {
+    // When neither -shm nor a non-empty -wal is present, no WAL writer is active
+    // and all committed pages live in the main DB file. Opening with immutable=1
+    // first avoids creating a stray -shm file (or failing with SQLITE_CANTOPEN
+    // when -shm cannot be created).
+    if !companion_file_exists(db_path, "-shm") && !wal_has_data(db_path) {
+        if let Some(result) =
+            open_sqlite_readonly_immutable(db_path).and_then(|conn| query(&conn).ok())
+        {
+            return Some(result);
+        }
+    }
+    if let Ok(conn) = open_sqlite_readonly(db_path) {
+        if let Ok(result) = query(&conn) {
+            return Some(result);
+        }
+    }
+    if !companion_file_exists(db_path, "-shm") && !wal_has_data(db_path) {
+        return open_sqlite_readonly_immutable(db_path).and_then(|conn| query(&conn).ok());
+    }
+    None
+}
+
+fn sqlite_bool(value: ValueRef<'_>) -> bool {
+    match value {
+        ValueRef::Integer(n) => n != 0,
+        ValueRef::Real(f) => f != 0.0,
+        ValueRef::Text(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            matches!(text.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+        }
+        _ => false,
+    }
+}
+
+fn classify_summary_row(
+    status: Option<&str>,
+    not_fully_idle: bool,
+    killed: bool,
+) -> Option<SummaryRunState> {
+    if killed {
+        return Some(SummaryRunState::Killed);
+    }
+    match status.and_then(status_value) {
+        Some("interrupted") => Some(SummaryRunState::Killed),
+        Some("failed") => Some(SummaryRunState::Failed),
+        Some("completed") => Some(SummaryRunState::Completed),
+        Some("running") => Some(SummaryRunState::Running),
+        Some("waiting") => {
+            if not_fully_idle {
+                Some(SummaryRunState::Running)
+            } else {
+                Some(SummaryRunState::Idle)
+            }
+        }
+        _ => not_fully_idle.then_some(SummaryRunState::Running),
+    }
+}
+
+fn is_sql_error(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqlInputError { error, .. } => {
+            error.extended_code == rusqlite::ffi::SQLITE_ERROR
+        }
+        rusqlite::Error::SqliteFailure(error, _) => {
+            error.extended_code == rusqlite::ffi::SQLITE_ERROR
+        }
+        _ => false,
+    }
+}
+
+fn query_summary_states_chunk(
+    conn: &Connection,
+    chunk: &[String],
+    out: &mut HashMap<String, SummaryRunState>,
+) -> rusqlite::Result<()> {
+    let placeholders = vec!["?"; chunk.len()].join(", ");
+    let full_sql = format!(
+        "SELECT conversation_id, status, not_fully_idle, killed \
+         FROM conversation_summaries WHERE conversation_id IN ({placeholders})"
+    );
+    match conn.prepare(&full_sql) {
+        Ok(mut stmt) => {
+            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                let Some(cid) = row.get::<_, Option<String>>(0)? else {
+                    continue;
+                };
+                let status = row.get::<_, Option<String>>(1)?;
+                let not_fully_idle = row.get_ref(2).map(sqlite_bool).unwrap_or(false);
+                let killed = row.get_ref(3).map(sqlite_bool).unwrap_or(false);
+                if let Some(state) = classify_summary_row(status.as_deref(), not_fully_idle, killed)
+                {
+                    out.insert(cid.to_ascii_lowercase(), state);
+                }
+            }
+            Ok(())
+        }
+        Err(ref err) if is_sql_error(err) => {
+            let fallback_sql = format!(
+                "SELECT conversation_id, status \
+                 FROM conversation_summaries WHERE conversation_id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&fallback_sql)?;
+            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+            while let Some(row) = rows.next()? {
+                let Some(cid) = row.get::<_, Option<String>>(0)? else {
+                    continue;
+                };
+                let status = row.get::<_, Option<String>>(1)?;
+                if let Some(state) = classify_summary_row(status.as_deref(), false, false) {
+                    out.insert(cid.to_ascii_lowercase(), state);
+                }
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn read_summary_run_states<'a>(
+    root: &Path,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> HashMap<String, SummaryRunState> {
+    let mut lookup = Vec::new();
+    let mut seen = HashSet::new();
+    for id in ids {
+        if !is_uuid(id) {
+            continue;
+        }
+        if seen.insert(id.to_owned()) {
+            lookup.push(id.to_owned());
+        }
+        let lower = id.to_ascii_lowercase();
+        if seen.insert(lower.clone()) {
+            lookup.push(lower);
+        }
+    }
+    if lookup.is_empty() {
+        return HashMap::new();
+    }
+    let Some(db_path) = summary_db_path(root) else {
+        return HashMap::new();
+    };
+    query_summary_db(&db_path, |conn| {
+        let mut states = HashMap::new();
+        for chunk in lookup.chunks(256) {
+            query_summary_states_chunk(conn, chunk, &mut states)?;
+        }
+        Ok(states)
+    })
+    .unwrap_or_default()
+}
+
+fn read_summary_run_state(root: &Path, id: &str) -> Option<SummaryRunState> {
+    read_summary_run_states(root, std::iter::once(id))
+        .get(&id.to_ascii_lowercase())
+        .copied()
+}
+
 fn resolve_effective_status(
     member: Option<&Value>,
     metadata: Option<&Value>,
+    summary_state: Option<SummaryRunState>,
     tail_status: Option<&'static str>,
 ) -> &'static str {
     let base = member_status(member, metadata);
     if matches!(base, "interrupted" | "failed" | "completed") {
         return base;
+    }
+    match summary_state {
+        Some(SummaryRunState::Killed) => return "interrupted",
+        Some(SummaryRunState::Failed) => return "failed",
+        Some(SummaryRunState::Completed) => return "completed",
+        Some(SummaryRunState::Running) => {
+            if member.is_some() && tail_status == Some("waiting") {
+                return "waiting";
+            }
+            return "running";
+        }
+        Some(SummaryRunState::Idle) | None => {}
     }
     if member.is_some() {
         return match tail_status {
@@ -787,6 +1050,7 @@ fn summary_for(
     name: Option<&str>,
     member: Option<&Value>,
     metadata: Option<&Value>,
+    summary_state: Option<SummaryRunState>,
 ) -> SubagentSummary {
     let metadata = metadata.unwrap_or(&Value::Null);
     let descriptor_role = descriptor_text(metadata, "typeName");
@@ -799,17 +1063,19 @@ fn summary_for(
     let meta = log
         .as_deref()
         .and_then(|path| read_transcript_meta(path, parent, member.is_some()));
-    let status = resolve_effective_status(
-        member,
-        Some(metadata),
-        meta.as_ref().and_then(|m| m.tail_status),
-    );
+    let tail_status = meta.as_ref().and_then(|m| m.tail_status);
+    let status = resolve_effective_status(member, Some(metadata), summary_state, tail_status);
     let model = member
         .and_then(|value| value.get("model"))
         .and_then(Value::as_str)
         .or_else(|| metadata.get("model").and_then(Value::as_str))
         .map(str::to_owned)
         .or_else(|| meta.as_ref().and_then(|m| m.model.clone()));
+    let latest_activity = if status == "running" && tail_status == Some("failed") {
+        Some("重试中…".to_owned())
+    } else {
+        meta.as_ref().and_then(|m| m.latest_activity.clone())
+    };
     SubagentSummary {
         id: id.to_owned(),
         session_id: id.to_owned(),
@@ -828,7 +1094,7 @@ fn summary_for(
         created_at_ms: meta.as_ref().and_then(|m| m.first_created_at_ms),
         updated_at_ms: meta.as_ref().and_then(|m| m.updated_at_ms),
         prompt: meta.as_ref().and_then(|m| m.prompt.clone()),
-        latest_activity: meta.and_then(|m| m.latest_activity),
+        latest_activity,
         inspectable: log.is_some(),
     }
 }
@@ -839,7 +1105,13 @@ struct Membership {
 }
 
 impl Membership {
-    fn summary(&self, root: &Path, parent: &str, id: &str) -> Option<SubagentSummary> {
+    fn summary(
+        &self,
+        root: &Path,
+        parent: &str,
+        id: &str,
+        summary_state: Option<SummaryRunState>,
+    ) -> Option<SubagentSummary> {
         let member = self.members.get(id);
         let metadata = self.metadata.get(id);
         if member.is_none() && metadata.is_none() {
@@ -852,6 +1124,7 @@ impl Membership {
             member.map(|(name, _)| name.as_str()),
             member.map(|(_, value)| value),
             metadata,
+            summary_state,
         ))
     }
 
@@ -940,8 +1213,12 @@ pub fn list(root: &Path, parent: &str) -> Vec<SubagentSummary> {
         return Vec::new();
     };
     let ids: std::collections::BTreeSet<_> = membership.ids().cloned().collect();
+    let summary_states = read_summary_run_states(root, ids.iter().map(String::as_str));
     ids.into_iter()
-        .filter_map(|id| membership.summary(root, parent, &id))
+        .filter_map(|id| {
+            let state = summary_states.get(&id.to_ascii_lowercase()).copied();
+            membership.summary(root, parent, &id, state)
+        })
         .collect()
 }
 
@@ -1618,7 +1895,8 @@ pub fn load_with_revision(
         return None;
     }
     let membership = read_membership(root, parent)?;
-    let summary = membership.summary(root, parent, child)?;
+    let summary_state = read_summary_run_state(root, child);
+    let summary = membership.summary(root, parent, child, summary_state)?;
     let Some(log) = session_transcript(root, child) else {
         // Reject redirected/symlinked child directories or symlinked transcripts; only return an
         // empty pending session when the child directory or transcript simply does not exist yet.
@@ -2430,5 +2708,294 @@ mod tests {
         fixture.write_log(WORKER, &format!("{head}\n{wait_call}\n{wake_msg}\n"));
         let woken = list(&fixture.root, PARENT);
         assert_eq!(woken[0].status, "running");
+    }
+
+    #[test]
+    fn retrying_subagent_stays_running_when_summary_db_is_running_and_handles_wal() {
+        let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir()
+            .join(format!("helm-agy-retry-test-{}-{suffix}", std::process::id()));
+        let brain = base.join("brain");
+        let parent_dir = brain.join(PARENT);
+        fs::create_dir_all(parent_dir.join(".system_generated/subagents")).unwrap();
+
+        let write_meta = |child: &str, role: &str| {
+            let path = parent_dir.join(format!(".system_generated/subagents/{child}.json"));
+            fs::write(
+                path,
+                serde_json::to_vec(&json!({
+                    "conversationId": child,
+                    "subagentDescriptor": { "typeName": "self", "role": role },
+                    "state": "SUBAGENT_STATE_ALIVE",
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        };
+        let write_log = |child: &str, lines: &[Value]| {
+            let path = brain
+                .join(child)
+                .join(".system_generated/logs/transcript.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(path, text).unwrap();
+        };
+
+        write_meta(WORKER, "Backend Engineer");
+        write_meta(OTHER, "Frontend Engineer");
+        write_meta(FAILED, "Editor Engineer");
+
+        write_log(
+            WORKER,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-25T09:26:00Z",
+                    "content": format!("<SYSTEM_MESSAGE>\n[Message] sender={PARENT} content=Implement feature\n</SYSTEM_MESSAGE>"),
+                }),
+                json!({
+                    "step_index": 1,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "DONE",
+                    "created_at": "2026-12-25T09:26:10Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "tool_calls": [{ "name": "read_file", "args": { "Path": "/path/to/workspace/a.rs" } }],
+                }),
+                json!({
+                    "step_index": 2,
+                    "type": "GENERIC",
+                    "status": "DONE",
+                    "created_at": "2026-12-25T09:26:12Z",
+                    "content": "contents",
+                }),
+                json!({
+                    "step_index": 3,
+                    "type": "ERROR_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-25T09:29:10Z",
+                    "error_code": 2,
+                    "error": "API error (attempt 1): stream reading error: unexpected EOF",
+                }),
+            ],
+        );
+        write_log(
+            OTHER,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "PLANNER_RESPONSE",
+                    "status": "ERROR",
+                    "created_at": "2026-12-25T09:29:10Z",
+                    "model": "gemini-4-neon-xhigh",
+                    "thinking": "Planning implementation",
+                    "error_code": 2,
+                    "error": "stream reading error: unexpected EOF",
+                }),
+            ],
+        );
+        write_log(
+            FAILED,
+            &[
+                json!({
+                    "step_index": 0,
+                    "type": "ERROR_MESSAGE",
+                    "status": "DONE",
+                    "created_at": "2026-12-25T09:29:10Z",
+                    "error_code": 2,
+                    "error": "API error (attempt 4): stream reading error: unexpected EOF",
+                }),
+            ],
+        );
+
+        let db_path = base.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (
+                     conversation_id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL DEFAULT '',
+                     not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                     killed NUMERIC NOT NULL DEFAULT 0
+                 );",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0)",
+                [WORKER],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING', 1, 0)",
+                [OTHER],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_IDLE', 0, 0)",
+                [FAILED],
+            )
+            .unwrap();
+
+            // Open WAL writer (uncheckpointed changes in -wal): retrying subagents stay running.
+            let listed = list(&brain, PARENT);
+            let by_id: HashMap<&str, &SubagentSummary> =
+                listed.iter().map(|s| (s.id.as_str(), s)).collect();
+            assert_eq!(by_id[WORKER].status, "running");
+            assert_eq!(by_id[WORKER].latest_activity.as_deref(), Some("重试中…"));
+            assert_eq!(by_id[OTHER].status, "running");
+            assert_eq!(by_id[OTHER].latest_activity.as_deref(), Some("重试中…"));
+            assert_eq!(by_id[FAILED].status, "failed");
+            assert_eq!(
+                by_id[FAILED].latest_activity.as_deref(),
+                Some("API error (attempt 4): stream reading error: unexpected EOF")
+            );
+
+            let loaded = load_with_revision(&brain, PARENT, WORKER, None).unwrap();
+            assert_eq!(loaded.status.as_deref(), Some("running"));
+            assert!(loaded.duration_ms.is_none());
+            assert!(loaded.active_started_at_ms.is_some());
+            let running_rev = loaded.revision.clone().unwrap();
+
+            // Transition WORKER to idle (stopped retrying -> failed) and OTHER to killed -> interrupted.
+            conn.execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0 WHERE conversation_id = ?1",
+                [WORKER],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_IDLE', not_fully_idle = 0, killed = 1 WHERE conversation_id = ?1",
+                [OTHER],
+            )
+            .unwrap();
+            // Dropping conn checkpoints and removes -shm/-wal, leaving a WAL-mode DB with no -shm.
+            drop(conn);
+
+            let shm_path = base.join("conversation_summaries.db-shm");
+            assert!(!shm_path.exists());
+
+            // Must still read cleanly via immutable fallback without recreating -shm on disk.
+            let after_close = list(&brain, PARENT);
+            assert!(!shm_path.exists());
+            let after_map: HashMap<&str, &SubagentSummary> =
+                after_close.iter().map(|s| (s.id.as_str(), s)).collect();
+            assert_eq!(after_map[WORKER].status, "failed");
+            assert_eq!(
+                after_map[WORKER].latest_activity.as_deref(),
+                Some("API error (attempt 1): stream reading error: unexpected EOF")
+            );
+            assert_eq!(after_map[OTHER].status, "interrupted");
+
+            // Revision invalidates when DB status transitions even though transcript.jsonl is unchanged.
+            let reloaded = load_with_revision(&brain, PARENT, WORKER, Some(&running_rev)).unwrap();
+            assert!(reloaded.unchanged.is_none());
+            assert_eq!(reloaded.status.as_deref(), Some("failed"));
+            assert!(reloaded.duration_ms.is_some());
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn summary_db_preserves_swarm_wait_supports_legacy_schema_uri_chars_and_rejects_symlinks() {
+        let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "helm-agy-uri #?test-{}-{suffix}",
+            std::process::id()
+        ));
+        let brain = base.join("brain");
+        let parent_dir = brain.join(PARENT);
+        fs::create_dir_all(parent_dir.join(".system_generated/swarm")).unwrap();
+
+        fs::write(
+            parent_dir.join(".system_generated/swarm/members.json"),
+            serde_json::to_vec(&json!({
+                "members": {
+                    "waiter": { "conversation_id": WORKER, "role": "worker", "phase": "RUNNING" },
+                    "retrying": { "conversation_id": OTHER, "role": "worker", "phase": "RUNNING" },
+                    "killed": { "conversation_id": FAILED, "role": "worker", "phase": "RUNNING", "killed": true },
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let write_log = |child: &str, lines: &[Value]| {
+            let path = brain
+                .join(child)
+                .join(".system_generated/logs/transcript.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = lines
+                .iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+                + "\n";
+            fs::write(path, text).unwrap();
+        };
+        write_log(
+            WORKER,
+            &[
+                json!({ "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{ "name": "swarm_wait" }] }),
+                json!({ "step_index": 2, "type": "GENERIC", "status": "DONE", "content": "waiting" }),
+            ],
+        );
+        write_log(
+            OTHER,
+            &[json!({ "step_index": 1, "type": "ERROR_MESSAGE", "status": "DONE", "error": "API error (attempt 1): EOF" })],
+        );
+        write_log(
+            FAILED,
+            &[json!({ "step_index": 1, "type": "ERROR_MESSAGE", "status": "DONE", "error": "API error (attempt 1): EOF" })],
+        );
+
+        // Legacy schema with only (conversation_id, status), closed WAL mode, and #/?/space in path.
+        let db_path = base.join("conversation_summaries.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE conversation_summaries (
+                     conversation_id TEXT PRIMARY KEY,
+                     status TEXT NOT NULL DEFAULT ''
+                 );",
+            )
+            .unwrap();
+            for cid in [WORKER, OTHER, FAILED] {
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, 'CASCADE_RUN_STATUS_RUNNING')",
+                    [cid],
+                )
+                .unwrap();
+            }
+        }
+
+        let listed = list(&brain, PARENT);
+        let by_id: HashMap<&str, &SubagentSummary> =
+            listed.iter().map(|s| (s.id.as_str(), s)).collect();
+        assert_eq!(by_id[WORKER].status, "waiting");
+        assert_eq!(by_id[OTHER].status, "running");
+        assert_eq!(by_id[OTHER].latest_activity.as_deref(), Some("重试中…"));
+        assert_eq!(by_id[FAILED].status, "interrupted");
+
+        // Symlinked summary DB is ignored, falling back safely to transcript status.
+        #[cfg(unix)]
+        {
+            let target_db = base.join("elsewhere.db");
+            fs::rename(&db_path, &target_db).unwrap();
+            std::os::unix::fs::symlink(&target_db, &db_path).unwrap();
+            let fallback = list(&brain, PARENT);
+            let fallback_map: HashMap<&str, &SubagentSummary> =
+                fallback.iter().map(|s| (s.id.as_str(), s)).collect();
+            assert_eq!(fallback_map[OTHER].status, "failed");
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

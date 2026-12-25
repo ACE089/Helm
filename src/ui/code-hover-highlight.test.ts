@@ -505,4 +505,58 @@ describe("applyCodeRefHover", () => {
     expect(applyCodeRefHover(asEl(line), 2, 2)).toBeNull();
     expect(applyCodeRefHover(asEl(line), 5, 8)).toBeNull();
   });
+
+  it("uses precomputedRects without triggering post-mutation getClientRects reflow on fast and wrap paths", () => {
+    const doc = new MockDocument();
+    const precomputed = [
+      {
+        x: 12,
+        y: 34,
+        width: 56,
+        height: 16,
+        top: 34,
+        left: 12,
+        right: 68,
+        bottom: 50,
+        toJSON: () => ({}),
+      } as DOMRect,
+    ];
+
+    // Fast path
+    const line1 = doc.createElement("div");
+    doc.root.appendChild(line1);
+    const span = doc.createElement("span", { classes: ["hljs-title"] });
+    span.appendChild(doc.createTextNode("ArchiveService"));
+    let fastRectCalls = 0;
+    span.getClientRects = () => {
+      fastRectCalls += 1;
+      return [span.rect];
+    };
+    line1.appendChild(span);
+
+    const h1 = applyCodeRefHover(asEl(line1), 0, 14, precomputed)!;
+    expect(fastRectCalls).toBe(0);
+    expect(h1.rects).toBe(precomputed);
+    h1.clear();
+
+    // Surgical wrap path
+    const line2 = doc.createElement("div");
+    doc.root.appendChild(line2);
+    line2.appendChild(doc.createTextNode("svc.archive();"));
+    let wrapRectCalls = 0;
+    const origCreate = doc.createElement.bind(doc);
+    doc.createElement = (tag, opts) => {
+      const el = origCreate(tag, opts);
+      el.getClientRects = () => {
+        wrapRectCalls += 1;
+        return [el.rect];
+      };
+      return el;
+    };
+
+    const h2 = applyCodeRefHover(asEl(line2), 4, 11, precomputed)!;
+    expect(wrapRectCalls).toBe(0);
+    expect(h2.rects).toBe(precomputed);
+    h2.clear();
+  });
 });

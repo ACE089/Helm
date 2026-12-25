@@ -1638,3 +1638,135 @@ describe("DirLoadingTracker", () => {
     expect(finishDirLoad(tracker, "src/ui", second!)).toBe(true);
   });
 });
+
+describe("Editable FileViewerPanel and collapsible FileTreePanel", () => {
+  const viewerBase = {
+    selectedPath: null as string | null,
+    fileContent: null as WorkspaceFileContent | null,
+    loading: false,
+    error: null as string | null,
+    wrapLines: false,
+    markdownPreview: false,
+    copiedPath: false,
+    active: true,
+    onToggleWrap: noop,
+    onToggleMarkdownPreview: noop,
+    onCopyPath: noop,
+  };
+
+  it("renders editable textarea overlay, dirty save/discard actions, conflict banner, and IDE status bar", () => {
+    const javaFile: WorkspaceFileContent = {
+      path: "src/main/java/com/example/Demo.java",
+      name: "Demo.java",
+      size: 120,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "public class Demo {\n    void run() {}\n}\n",
+      mediaType: null,
+      imageData: null,
+      language: "java",
+      stamp: "f:1:120:1",
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...viewerBase,
+        selectedPath: javaFile.path,
+        fileContent: javaFile,
+        draftText: "public class Demo {\n    void run() { /* edited */ }\n}",
+        dirty: true,
+        externalConflict: true,
+        onDraftChange: noop,
+        onSave: noop,
+        onDiscardDraft: noop,
+        onReloadFromDisk: noop,
+      }),
+    );
+
+    expect(html).toContain('aria-label="编辑代码"');
+    expect(html).toContain("保存");
+    expect(html).toContain('aria-label="放弃修改"');
+    expect(html).toContain("文件已在外部修改");
+    expect(html).toContain("重新加载");
+    expect(html).toContain("覆盖保存");
+    expect(html).toContain("4 空格");
+    expect(html).toContain("LF");
+    expect(html).toContain("未保存");
+  });
+
+  it("keeps external/dependency/truncated files strictly read-only with a read-only indicator", () => {
+    const depFile: WorkspaceFileContent = {
+      path: "jar:/path/to/lib.jar!com/example/Lib.class",
+      name: "Lib.class",
+      size: 64,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "public class Lib {}\n",
+      mediaType: null,
+      imageData: null,
+      language: "java",
+      originLabel: "lib.jar",
+      isDecompiled: true,
+    };
+
+    const html = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...viewerBase,
+        selectedPath: depFile.path,
+        fileContent: depFile,
+        onDraftChange: noop,
+        onSave: noop,
+      }),
+    );
+
+    expect(html).not.toContain('aria-label="编辑代码"');
+    expect(html).toContain("只读");
+  });
+
+  it("renders tree collapse button in FileTreePanel and restore toggle in FileViewerPanel empty state", () => {
+    const treeHtml = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        cwd: "/path/to/workspace",
+        isWide: true,
+        treeWidth: 260,
+        sortOrder: "asc",
+        showHidden: false,
+        searchQuery: "",
+        isSearching: false,
+        searchLoading: false,
+        searchError: null,
+        searchResults: [],
+        rootLoading: false,
+        treeError: null,
+        nodes: [],
+        expandedCount: 0,
+        selectedPath: null,
+        refreshing: false,
+        onToggleSort: noop,
+        onToggleHidden: noop,
+        onCollapseAll: noop,
+        onRefresh: noop,
+        onSearchChange: noop,
+        onSearchClear: noop,
+        onCompositionStart: noop,
+        onCompositionEnd: noop,
+        onSelectEntry: noop,
+        onCollapseTree: noop,
+      }),
+    );
+    expect(treeHtml).toContain('aria-label="收起文件树"');
+
+    const emptyViewerHtml = renderToStaticMarkup(
+      createElement(FileViewerPanel, {
+        ...viewerBase,
+        selectedPath: null,
+        treeVisible: false,
+        onToggleTree: noop,
+      }),
+    );
+    expect(emptyViewerHtml).toContain('aria-label="展开文件树"');
+    expect(emptyViewerHtml).toContain("展开左侧文件树");
+  });
+});

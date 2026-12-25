@@ -24,8 +24,8 @@ use crate::history::{self, LoadedSession, RewoundSession, SessionSummary};
 use crate::media::{self, MediaRegistry, RegisteredMedia};
 use crate::preview::{self, PreviewRegistry};
 use crate::project_files::{
-    self, FileMeta, ImageFile, ProjectFileError, WorkspaceFileContent, WorkspaceFileEntry,
-    WorkspaceSymbolMatch,
+    self, FileMeta, ImageFile, ProjectFileError, SearchSymbolOptions, WorkspaceFileContent,
+    WorkspaceFileEntry, WorkspaceFileWriteResult, WorkspaceSymbolMatch,
 };
 use crate::protocol::{CommandInfo, ImageInput, LoadedSubagentSession, SubagentSummary, UiMode};
 use crate::provider::{
@@ -1998,16 +1998,47 @@ pub async fn search_workspace_symbol(
     source_path: Option<String>,
     source_line: Option<usize>,
     owner_type: Option<String>,
+    owner_package: Option<String>,
+    arity: Option<usize>,
+    receiver_expr: Option<String>,
+    call_kind: Option<String>,
 ) -> Result<Vec<WorkspaceSymbolMatch>, CommandError> {
     tokio::task::spawn_blocking(move || {
-        project_files::search_workspace_symbol(
+        let exts_vec = exts.unwrap_or_default();
+        project_files::search_workspace_symbol_with_options(
             Path::new(&cwd),
-            &symbol,
-            &mode,
-            exts.as_deref().unwrap_or(&[]),
-            source_path.as_deref(),
-            source_line,
-            owner_type.as_deref(),
+            &SearchSymbolOptions {
+                symbol: &symbol,
+                mode: &mode,
+                exts: &exts_vec,
+                source_path: source_path.as_deref(),
+                source_line,
+                owner_type: owner_type.as_deref(),
+                owner_package: owner_package.as_deref(),
+                arity,
+                receiver_expr: receiver_expr.as_deref(),
+                call_kind: call_kind.as_deref(),
+            },
+        )
+    })
+    .await
+    .map_err(io_error)?
+    .map_err(CommandError::from)
+}
+
+#[tauri::command]
+pub async fn write_workspace_file(
+    cwd: String,
+    rel_path: String,
+    content: String,
+    expected_stamp: Option<String>,
+) -> Result<WorkspaceFileWriteResult, CommandError> {
+    tokio::task::spawn_blocking(move || {
+        project_files::write_workspace_file(
+            Path::new(&cwd),
+            &rel_path,
+            &content,
+            expected_stamp.as_deref(),
         )
     })
     .await

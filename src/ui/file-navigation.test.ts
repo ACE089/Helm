@@ -1,13 +1,17 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
+import { createMockBridge } from "../bridge/mock";
 import type { WorkspaceFileEntry } from "../bridge/types";
 import {
   clearJavaLookups,
+  countJavaCallArgs,
+  countJavaDeclParams,
   declarationLineForLanguage,
   findMatches,
   javaDeclarationLine,
   javaMethodDeclarationLine,
+  javaMethodLineInType,
   lookupExternalDependency,
   lookupJavaFiles,
   maskJavaSource,
@@ -1282,5 +1286,394 @@ describe("hoverOnly parity across all 5 languages", () => {
         }
       }
     }
+  });
+});
+
+describe("fast O(1) Java hoverOnly path (cold cache)", () => {
+  it("handles a 5,000-line Java file on cold cache without full-file masking", () => {
+    clearJavaLookups();
+    const lines: string[] = [
+      "package com.example.big;",
+      "import com.example.service.ArchiveService;",
+      "public class BigService {",
+    ];
+    for (let i = 0; i < 4950; i += 1) {
+      lines.push(`    private int field_${i} = ${i}; // ArchiveService comment`);
+    }
+    lines.push(
+      "    /**",
+      "     * ArchiveService.archive() in javadoc",
+      "     */",
+      '    private String sql = """',
+      "        ArchiveService.fakeCall();",
+      '        """;',
+      "    public void run(",
+      "        ArchiveService svc",
+      "    ) {",
+      "        svc.archive(1, 2);",
+      "    }",
+      "}",
+    );
+
+    const source = "app/src/main/java/com/example/big/BigService.java";
+    const javadocLine = lines.length - 11;
+    const textBlockLine = lines.length - 8;
+    const declLine = lines.length - 6;
+    const paramLine = lines.length - 5;
+    const callLine = lines.length - 3;
+
+    const startMs = performance.now();
+    // Comments & text blocks rejected on cold cache
+    expect(referenceAt(lines[javadocLine], lines[javadocLine].indexOf("ArchiveService") + 1, source, lines, javadocLine, { hoverOnly: true })).toBeNull();
+    expect(referenceAt(lines[textBlockLine], lines[textBlockLine].indexOf("ArchiveService") + 1, source, lines, textBlockLine, { hoverOnly: true })).toBeNull();
+    expect(referenceAt(lines[10], lines[10].indexOf("ArchiveService") + 1, source, lines, 10, { hoverOnly: true })).toBeNull();
+
+    // Multi-line method declaration, parameter type, and call all detected cleanly on cold cache
+    const declRef = referenceAt(lines[declLine], lines[declLine].indexOf("run") + 1, source, lines, declLine, { hoverOnly: true });
+    expect(declRef).toMatchObject({ methodKind: "declaration", member: "run" });
+
+    const paramRef = referenceAt(lines[paramLine], lines[paramLine].indexOf("ArchiveService") + 1, source, lines, paramLine, { hoverOnly: true });
+    expect(paramRef).toMatchObject({ typeName: "ArchiveService" });
+
+    const callRef = referenceAt(lines[callLine], lines[callLine].indexOf("archive") + 1, source, lines, callLine, { hoverOnly: true });
+    expect(callRef).toMatchObject({ methodKind: "call", member: "archive" });
+    const elapsedMs = performance.now() - startMs;
+    expect(elapsedMs).toBeLessThan(50);
+  });
+});
+
+describe("scoped Java & Kotlin variable type inference", () => {
+  const source = "app/src/main/java/com/example/ImportExecutor.java";
+
+  const atLine = (lines: readonly string[], lineIdx: number, token: string, filePath = source, nth = 0) => {
+    const line = lines[lineIdx];
+    let from = -1;
+    for (let i = 0; i <= nth; i += 1) from = line.indexOf(token, from + 1);
+    return referenceAt(line, from + 1, filePath, lines, lineIdx);
+  };
+
+  it("isolates local variables across sibling methods and closed sibling blocks", () => {
+    const lines = [
+      "package com.example;",
+      "import com.example.service.ArchiveService;",
+      "import com.example.service.AlphaEngine;",
+      "import com.example.service.BetaEngine;",
+      "public class ImportExecutor {",
+      "    private ArchiveService engine;",
+      "    void firstMethod() {",
+      "        AlphaEngine engine = new AlphaEngine();",
+      "        engine.start();",
+      "    }",
+      "    void secondMethod() {",
+      "        if (true) {",
+      "            BetaEngine scoped = new BetaEngine();",
+      "            scoped.run();",
+      "        }",
+      "        engine.archive();",
+      "        scoped.run();",
+      "    }",
+      "}",
+    ];
+
+    expect(atLine(lines, 8, "start")).toMatchObject({
+      typeName: "AlphaEngine",
+      targetPath: "com/example/service/AlphaEngine",
+      callKind: "instance",
+      arity: 0,
+    });
+    expect(atLine(lines, 13, "run")).toMatchObject({
+      typeName: "BetaEngine",
+      targetPath: "com/example/service/BetaEngine",
+    });
+    // Must resolve to class field ArchiveService, NOT AlphaEngine leaked from firstMethod!
+    expect(atLine(lines, 15, "archive")).toMatchObject({
+      typeName: "ArchiveService",
+      targetPath: "com/example/service/ArchiveService",
+    });
+    // Closed `if` block variable `scoped` must NOT leak after `}`!
+    const leaked = atLine(lines, 16, "run")!;
+    expect(leaked.methodKind).toBe("call");
+    expect(leaked.typeName).toBeUndefined();
+    expect(leaked.callKind).toBe("instance");
+  });
+
+  it("resolves parameters, multi-declarator fields, outer class fields, var casts, local methods, generic containers, and this.field", () => {
+    const lines = [
+      "package com.example;",
+      "import com.example.service.ArchiveService;",
+      "import com.example.service.OrderService;",
+      "import com.example.service.AlphaEngine;",
+      "import com.example.model.OrderItem;",
+      "import java.util.List;",
+      "import java.util.Map;",
+      "import java.util.Optional;",
+      "public class ImportExecutor {",
+      "    private final OrderService primary, secondary;",
+      "    private ArchiveService archive;",
+      "    private ArchiveService createArchive() { return archive; }",
+      "    public void run(",
+      "        @NotNull final AlphaEngine engine,",
+      "        Optional<ArchiveService> optArchive,",
+      "        Map<String, List<OrderItem>> itemsByKey,",
+      "        Object raw",
+      "    ) {",
+      "        AlphaEngine archive = engine;",
+      "        archive.boot();",
+      "        this.archive.flush();",
+      "        secondary.submit();",
+      "        var created = new OrderService();",
+      "        created.cancel();",
+      "        var casted = (ArchiveService) raw;",
+      "        casted.verify();",
+      "        var fromLocal = createArchive();",
+      "        fromLocal.seal();",
+      "        var unwrapped = optArchive.get();",
+      "        unwrapped.sync();",
+      "        var list = itemsByKey.get(\"k\");",
+      "        var first = list.get(0);",
+      "        first.validate();",
+      "    }",
+      "    class InnerRunner {",
+      "        void go() {",
+      "            primary.dispatch();",
+      "        }",
+      "    }",
+      "}",
+    ];
+
+    expect(atLine(lines, 19, "boot")).toMatchObject({ typeName: "AlphaEngine", callKind: "instance" });
+    // `this.archive` bypasses local shadowing variable and resolves class field `ArchiveService`
+    expect(atLine(lines, 20, "flush")).toMatchObject({ typeName: "ArchiveService", callKind: "instance" });
+    expect(atLine(lines, 21, "submit")).toMatchObject({ typeName: "OrderService", callKind: "instance" });
+    expect(atLine(lines, 23, "cancel")).toMatchObject({ typeName: "OrderService", callKind: "instance" });
+    expect(atLine(lines, 25, "verify")).toMatchObject({ typeName: "ArchiveService", callKind: "instance" });
+    expect(atLine(lines, 27, "seal")).toMatchObject({ typeName: "ArchiveService", callKind: "instance" });
+    expect(atLine(lines, 29, "sync")).toMatchObject({ typeName: "ArchiveService", callKind: "instance" });
+    expect(atLine(lines, 32, "validate")).toMatchObject({ typeName: "OrderItem", callKind: "instance" });
+    // Outer class field accessed inside nested class
+    expect(atLine(lines, 36, "dispatch")).toMatchObject({ typeName: "OrderService", callKind: "instance" });
+  });
+
+  it("handles direct call-site casts, constructors, chained expressions, super, and Kotlin declarations", () => {
+    const javaLines = [
+      "package com.example.flow;",
+      "import com.example.service.ArchiveService;",
+      "import com.example.service.OrderService;",
+      "public class ReviewModule extends BaseModule {",
+      "    public void execute(Object raw, Object selector, Object ds) {",
+      "        ((ArchiveService) raw).compact(1, 2);",
+      "        new OrderService(ds).place(\"ord-1\");",
+      "        selector.select(ds).preCheck(raw);",
+      "        get(ds).postCheck();",
+      "        super.onFinish(raw);",
+      "    }",
+      "}",
+    ];
+
+    expect(atLine(javaLines, 5, "compact")).toMatchObject({
+      typeName: "ArchiveService",
+      targetPath: "com/example/service/ArchiveService",
+      member: "compact",
+      arity: 2,
+      receiverExpr: "((ArchiveService) raw)",
+      callKind: "chained",
+    });
+    expect(atLine(javaLines, 6, "place")).toMatchObject({
+      typeName: "OrderService",
+      targetPath: "com/example/service/OrderService",
+      member: "place",
+      arity: 1,
+      receiverExpr: "new OrderService(ds)",
+      callKind: "chained",
+    });
+    const chained1 = atLine(javaLines, 7, "preCheck")!;
+    expect(chained1).toMatchObject({
+      member: "preCheck",
+      arity: 1,
+      receiverExpr: "selector.select(ds)",
+      callKind: "chained",
+      ownerPackage: "com/example/flow",
+    });
+    expect(chained1.typeName).toBeUndefined();
+
+    const chained2 = atLine(javaLines, 8, "postCheck")!;
+    expect(chained2).toMatchObject({
+      member: "postCheck",
+      arity: 0,
+      receiverExpr: "get(ds)",
+      callKind: "chained",
+      ownerPackage: "com/example/flow",
+    });
+
+    const superCall = atLine(javaLines, 9, "onFinish")!;
+    expect(superCall).toMatchObject({
+      member: "onFinish",
+      ownerType: "ReviewModule",
+      ownerPackage: "com/example/flow",
+      arity: 1,
+      callKind: "super",
+    });
+    expect(superCall.sameFileLine).toBeUndefined();
+
+    // Kotlin support
+    const ktSource = "app/src/main/kotlin/com/example/Runner.kt";
+    const ktLines = [
+      "package com.example",
+      "import com.example.service.ArchiveService",
+      "import com.example.service.AlphaEngine",
+      "class Runner(private val engine: AlphaEngine) {",
+      "    fun start(svc: ArchiveService?) {",
+      "        val local: ArchiveService = svc!!",
+      "        local.flush()",
+      "        engine.boot()",
+      "        svc.close()",
+      "    }",
+      "}",
+    ];
+    expect(atLine(ktLines, 6, "flush", ktSource)).toMatchObject({ typeName: "ArchiveService", arity: 0 });
+    expect(atLine(ktLines, 7, "boot", ktSource)).toMatchObject({ typeName: "AlphaEngine", arity: 0 });
+    expect(atLine(ktLines, 8, "close", ktSource)).toMatchObject({ typeName: "ArchiveService", arity: 0 });
+  });
+});
+
+describe("Java arity counting & overload resolution", () => {
+  it("counts call arguments accurately across strings, generics, comparisons, lambdas, and arrays", () => {
+    const check = (call: string, expected: number | undefined) => {
+      expect(countJavaCallArgs(call, call.indexOf("(")), call).toBe(expected);
+    };
+    check("run()", 0);
+    check("run(   )", 0);
+    check("run(/* empty */)", 0);
+    check('run("hello")', 1);
+    check('run("a, b", "c, d")', 2);
+    check("run(a < b, c > d)", 2);
+    check("run(new HashMap<String, List<Integer>>(), x)", 2);
+    check("run(Collections.<String, Integer>emptyMap(), x, y)", 3);
+    check("run(x -> compute(x, 1), new int[]{1, 2, 3})", 2);
+    check("run(a,\n  b,\n  c)", 3);
+    check("run(unclosed", undefined);
+  });
+
+  it("counts declared parameters including annotations, generics, and varargs", () => {
+    const check = (sig: string, expected: { min: number; max: number } | undefined) => {
+      expect(countJavaDeclParams(sig, sig.indexOf("(")), sig).toEqual(expected);
+    };
+    check("void run()", { min: 0, max: 0 });
+    check('void run(@Param("a, b") Map<String, List<Integer>> m, int count)', { min: 2, max: 2 });
+    check('void run(@Param("...") String label)', { min: 1, max: 1 });
+    check("void run(String fmt, Object... args)", { min: 1, max: Infinity });
+    check("void run(String... args)", { min: 0, max: Infinity });
+    check("fun run(a: Int, vararg rest: String)", { min: 1, max: Infinity });
+  });
+
+  it("resolves overloaded methods by arity (exact -> varargs -> fallback) and detects missing inherited methods", () => {
+    const text = [
+      "package com.example;",
+      "public class ImportExecutor extends BaseExecutor {",
+      "    public void execute(String id) {}",
+      "    public void execute(String id, boolean dryRun) {}",
+      "    public void execute(String id, Object... extras) {}",
+      "    public void runAll() {",
+      '        execute("a", true);',
+      '        execute("a", 1, 2, 3);',
+      '        execute("a");',
+      "    }",
+      "}",
+    ].join("\n");
+
+    expect(javaDeclarationLine(text, "ImportExecutor", "execute", 1)).toBe(3);
+    expect(javaDeclarationLine(text, "ImportExecutor", "execute", 2)).toBe(4);
+    expect(javaDeclarationLine(text, "ImportExecutor", "execute", 4)).toBe(5);
+    expect(javaDeclarationLine(text, "ImportExecutor", "execute", 0)).toBe(3);
+    expect(javaMethodDeclarationLine(text, "execute", "ImportExecutor", 2)).toBe(4);
+    expect(declarationLineForLanguage(text, "java", "execute", "ImportExecutor", 2)).toBe(4);
+    expect(javaMethodLineInType(text, "ImportExecutor", "execute", 2)).toBe(4);
+    // Inherited method not declared on ImportExecutor -> javaMethodLineInType returns undefined, javaDeclarationLine falls back to class line 2
+    expect(javaMethodLineInType(text, "ImportExecutor", "inheritedReset", 0)).toBeUndefined();
+    expect(javaDeclarationLine(text, "ImportExecutor", "inheritedReset", 0)).toBe(2);
+
+    // Same-file calls jump to exact overload lines and carry arity/ownerPackage
+    const lines = text.split("\n");
+    const src = "app/src/main/java/com/example/ImportExecutor.java";
+    const call2 = referenceAt(lines[6], lines[6].indexOf("execute") + 1, src, lines, 6)!;
+    expect(call2).toMatchObject({ sameFileLine: 4, arity: 2, callKind: "unqualified", ownerPackage: "com/example" });
+    const callVarargs = referenceAt(lines[7], lines[7].indexOf("execute") + 1, src, lines, 7)!;
+    expect(callVarargs).toMatchObject({ sameFileLine: 5, arity: 4, callKind: "unqualified" });
+    const call1 = referenceAt(lines[8], lines[8].indexOf("execute") + 1, src, lines, 8)!;
+    expect(call1).toMatchObject({ sameFileLine: 3, arity: 1, callKind: "unqualified" });
+
+    // Declaration arity: fixed arity populated; varargs omits arity
+    const decl2 = referenceAt(lines[3], lines[3].indexOf("execute") + 1, src, lines, 3)!;
+    expect(decl2).toMatchObject({ methodKind: "declaration", arity: 2, ownerPackage: "com/example" });
+    const declVarargs = referenceAt(lines[4], lines[4].indexOf("execute") + 1, src, lines, 4)!;
+    expect(declVarargs.methodKind).toBe("declaration");
+    expect(declVarargs.arity).toBeUndefined();
+  });
+});
+
+describe("SymbolMatchesPicker ownerType and confidence rendering", () => {
+  it("renders distinct ownerType next to filename and dims possible-confidence matches", () => {
+    const html = renderToStaticMarkup(
+      createElement(SymbolMatchesPicker, {
+        symbol: "execute",
+        mode: "declarations",
+        matches: [
+          {
+            path: "app/src/main/java/com/example/ImportExecutor.java",
+            name: "ImportExecutor.java",
+            line: 12,
+            lineText: "public void execute() {}",
+            matchStart: 12,
+            matchEnd: 19,
+            isDeclaration: true,
+            ownerType: "ImportExecutor",
+            confidence: "exact",
+          },
+          {
+            path: "app/src/main/java/com/example/ArchiveService.java",
+            name: "ArchiveService.java",
+            line: 44,
+            lineText: "public void execute() {}",
+            matchStart: 12,
+            matchEnd: 19,
+            isDeclaration: true,
+            ownerType: "NestedRunner",
+            confidence: "possible",
+          },
+        ],
+        onChoose: () => {},
+        onClose: () => {},
+      }),
+    );
+
+    // Identical ownerType ("ImportExecutor") is not duplicated; distinct nested ownerType ("NestedRunner") is shown
+    expect(html).toContain("NestedRunner");
+    expect(html.match(/ImportExecutor/g)).toHaveLength(2); // row filename + active path footer only
+    expect(html.match(/opacity-75/g)).toHaveLength(1);
+  });
+});
+
+describe("mock bridge writeWorkspaceFile", () => {
+  it("persists content in memory, bumps stamps, and rejects stale expectedStamp conflicts", async () => {
+    const mock = createMockBridge("default");
+    const initial = await mock.readWorkspaceFile("/path/to/workspace", "README.md");
+    expect(initial.stamp).toBe("mock:README.md");
+
+    const written = await mock.writeWorkspaceFile!(
+      "/path/to/workspace",
+      "README.md",
+      "# Updated\n",
+      initial.stamp,
+    );
+    expect(written).toMatchObject({ path: "README.md", size: 10, stamp: "mock:README.md:v1" });
+
+    const reloaded = await mock.readWorkspaceFile("/path/to/workspace", "README.md");
+    expect(reloaded.content).toBe("# Updated\n");
+    expect(reloaded.stamp).toBe("mock:README.md:v1");
+    expect(await mock.workspaceFileStamps!("/path/to/workspace", ["README.md"])).toEqual(["mock:README.md:v1"]);
+
+    await expect(
+      mock.writeWorkspaceFile!("/path/to/workspace", "README.md", "# Stale\n", initial.stamp),
+    ).rejects.toMatchObject({ code: "file_conflict" });
   });
 });

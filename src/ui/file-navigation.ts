@@ -2,10 +2,11 @@ import type {
   ExternalDependencyEcosystem,
   ExternalDependencyQuery,
   ResolvedExternalDependency,
+  SymbolCallKind,
   WorkspaceFileEntry,
 } from "../bridge/types";
 
-export type { ExternalDependencyEcosystem, ExternalDependencyQuery, ResolvedExternalDependency };
+export type { ExternalDependencyEcosystem, ExternalDependencyQuery, ResolvedExternalDependency, SymbolCallKind };
 
 export interface ExternalDependencyRef {
   ecosystem: ExternalDependencyEcosystem;
@@ -25,6 +26,14 @@ export interface FileReference {
   methodKind?: "declaration" | "call";
   /** Enclosing or receiver type name used to scope/rank symbol lookups. */
   ownerType?: string;
+  /** Slash-separated JVM package path (e.g. `com/example/service`) of the owner or declaring file. */
+  ownerPackage?: string;
+  /** Argument count at call site or fixed parameter count at declaration. */
+  arity?: number;
+  /** Trimmed receiver expression before `.method(` for chained or complex calls. */
+  receiverExpr?: string;
+  /** Fine-grained call-site classification for backend ranking & resolution. */
+  callKind?: SymbolCallKind;
   /** 1-based line inside the current file when target resolves locally. */
   sameFileLine?: number;
   jdkPath?: string;
@@ -329,13 +338,20 @@ function importIndex(lines: readonly string[], lang: NavLanguage = "other"): Imp
   if (lang === "jvm" || lang === "other") {
     for (const line of lines) {
       if (line.length > 600) continue;
-      if (!javaPackageHeader) {
+      let firstNonWs = 0;
+      while (firstNonWs < line.length && (line.charCodeAt(firstNonWs) === 32 || line.charCodeAt(firstNonWs) === 9)) {
+        firstNonWs += 1;
+      }
+      const lead = line.charCodeAt(firstNonWs);
+      if (lead !== 105 && lead !== 112) continue; // only 'i' (import) or 'p' (package)
+      if (!javaPackageHeader && lead === 112) {
         const pkg = JAVA_PACKAGE.exec(line);
         if (pkg) {
           javaPackageHeader = pkg[1].replace(/\./g, "/");
           continue;
         }
       }
+      if (lead !== 105) continue;
       const java = JAVA_IMPORT.exec(line);
       if (java) {
         if (java[3]) {
@@ -939,6 +955,293 @@ function findMatchingParen(text: string, openPos: number, limit = 2048): number 
   return -1;
 }
 
+function findMatchingParenBackwards(text: string, closePos: number, limit = 2048): number {
+  if (text[closePos] !== ")") return -1;
+  const minStart = Math.max(0, closePos - limit);
+  let depth = 0;
+  for (let i = closePos; i >= minStart; i -= 1) {
+    const ch = text[i];
+    if (ch === ")") depth += 1;
+    else if (ch === "(") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingBracketBackwards(text: string, closePos: number, limit = 512): number {
+  if (text[closePos] !== "]") return -1;
+  const minStart = Math.max(0, closePos - limit);
+  let depth = 0;
+  for (let i = closePos; i >= minStart; i -= 1) {
+    const ch = text[i];
+    if (ch === "]") depth += 1;
+    else if (ch === "[") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function findMatchingAngleBackwards(text: string, closePos: number, limit = 512): number {
+  if (text[closePos] !== ">") return -1;
+  const minStart = Math.max(0, closePos - limit);
+  let depth = 0;
+  for (let i = closePos; i >= minStart; i -= 1) {
+    const ch = text[i];
+    if (ch === ">") depth += 1;
+    else if (ch === "<") {
+      depth -= 1;
+      if (depth === 0) return i;
+    } else if (ch === ";" || ch === "{" || ch === "}" || ch === "=" || ch === "(" || ch === ")") {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+function skipJavaLiteralOrComment(text: string, pos: number): { next: number; isLiteral: boolean } | null {
+  const len = text.length;
+  const ch = text[pos];
+  if (ch === "/") {
+    const next = text[pos + 1];
+    if (next === "/") {
+      const nl = text.indexOf("\n", pos + 2);
+      return { next: nl < 0 ? len : nl, isLiteral: false };
+    }
+    if (next === "*") {
+      let i = pos + 2;
+      while (i < len && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      return { next: i < len ? i + 2 : len, isLiteral: false };
+    }
+    return null;
+  }
+  if (ch === '"') {
+    if (text[pos + 1] === '"' && text[pos + 2] === '"') {
+      let i = pos + 3;
+      while (i < len && !(text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"')) {
+        i += text[i] === "\\" ? 2 : 1;
+      }
+      return { next: i < len ? i + 3 : len, isLiteral: true };
+    }
+    let i = pos + 1;
+    while (i < len && text[i] !== '"' && text[i] !== "\n") {
+      i += text[i] === "\\" ? 2 : 1;
+    }
+    return { next: i < len && text[i] === '"' ? i + 1 : i, isLiteral: true };
+  }
+  if (ch === "'") {
+    let i = pos + 1;
+    while (i < len && text[i] !== "'" && text[i] !== "\n") {
+      i += text[i] === "\\" ? 2 : 1;
+    }
+    return { next: i < len && text[i] === "'" ? i + 1 : i, isLiteral: true };
+  }
+  return null;
+}
+
+function findGenericCloseAngle(text: string, openPos: number): number {
+  if (text[openPos] !== "<") return -1;
+  const isDotPrefix =
+    (openPos > 0 && text[openPos - 1] === ".") ||
+    (openPos > 1 && text[openPos - 1] === ":" && text[openPos - 2] === ":");
+  let isTypePrefix = false;
+  if (!isDotPrefix && openPos > 0 && IDENT_CHAR.test(text[openPos - 1])) {
+    const word = wordEndingAt(text, openPos - 1);
+    isTypePrefix = /^[A-Z]/.test(word);
+  }
+  if (!isDotPrefix && !isTypePrefix) return -1;
+
+  const limit = Math.min(text.length, openPos + 512);
+  let depth = 1;
+  for (let i = openPos + 1; i < limit; i += 1) {
+    const ch = text[i];
+    if (ch === "<") {
+      if (text[i + 1] === "<" || text[i + 1] === "=") return -1;
+      depth += 1;
+    } else if (ch === ">") {
+      depth -= 1;
+      if (depth === 0) {
+        if (isDotPrefix) return i;
+        const nextCh = text[skipWsForward(text, i + 1)] ?? "";
+        if (
+          nextCh === "(" ||
+          nextCh === "." ||
+          nextCh === "[" ||
+          nextCh === ")" ||
+          nextCh === "," ||
+          nextCh === ">" ||
+          nextCh === ":"
+        ) {
+          return i;
+        }
+        return -1;
+      }
+    } else if (!/[\w$.?,\s[\]&]/.test(ch)) {
+      return -1;
+    }
+  }
+  return -1;
+}
+
+/** Count top-level arguments inside a Java/Kotlin call `(...)`, handling nested delimiters, generics, strings, and comments. */
+export function countJavaCallArgs(text: string, openParenPos: number): number | undefined {
+  if (openParenPos < 0 || text[openParenPos] !== "(") return undefined;
+  const limit = Math.min(text.length, openParenPos + 8192);
+  let parenDepth = 1;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let commas = 0;
+  let hasToken = false;
+
+  for (let i = openParenPos + 1; i < limit; ) {
+    const skipped = skipJavaLiteralOrComment(text, i);
+    if (skipped) {
+      if (skipped.isLiteral) hasToken = true;
+      i = skipped.next;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === "(") {
+      parenDepth += 1;
+      hasToken = true;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) return hasToken ? commas + 1 : 0;
+    } else if (ch === "{") {
+      braceDepth += 1;
+      hasToken = true;
+    } else if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+      hasToken = true;
+    } else if (ch === "]") {
+      if (bracketDepth > 0) bracketDepth -= 1;
+    } else if (ch === "<" && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
+      const closeAngle = findGenericCloseAngle(text, i);
+      hasToken = true;
+      if (closeAngle > i) {
+        i = closeAngle + 1;
+        continue;
+      }
+    } else if (ch === "," && parenDepth === 1 && braceDepth === 0 && bracketDepth === 0) {
+      commas += 1;
+    } else if (!/\s/.test(ch)) {
+      hasToken = true;
+    }
+    i += 1;
+  }
+  return undefined;
+}
+
+/** Count declared parameters of a Java/Kotlin method signature `(...)`, returning `{ min, max }` with varargs (`...` / `vararg`) support. */
+export function countJavaDeclParams(
+  text: string,
+  openParenPos: number,
+): { min: number; max: number } | undefined {
+  if (openParenPos < 0 || text[openParenPos] !== "(") return undefined;
+  const limit = Math.min(text.length, openParenPos + 4096);
+  let parenDepth = 1;
+  let angleDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  const params: string[] = [];
+  let current = "";
+  let closed = false;
+
+  for (let i = openParenPos + 1; i < limit; ) {
+    const skipped = skipJavaLiteralOrComment(text, i);
+    if (skipped) {
+      current += " ";
+      i = skipped.next;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === "(") {
+      parenDepth += 1;
+      current += ch;
+    } else if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        params.push(current.trim());
+        closed = true;
+        break;
+      }
+      current += ch;
+    } else if (ch === "<") {
+      angleDepth += 1;
+      current += ch;
+    } else if (ch === ">") {
+      if (angleDepth > 0) angleDepth -= 1;
+      current += ch;
+    } else if (ch === "{") {
+      braceDepth += 1;
+      current += ch;
+    } else if (ch === "}") {
+      if (braceDepth > 0) braceDepth -= 1;
+      current += ch;
+    } else if (ch === "[") {
+      bracketDepth += 1;
+      current += ch;
+    } else if (ch === "]") {
+      if (bracketDepth > 0) bracketDepth -= 1;
+      current += ch;
+    } else if (
+      ch === "," &&
+      parenDepth === 1 &&
+      angleDepth === 0 &&
+      braceDepth === 0 &&
+      bracketDepth === 0
+    ) {
+      params.push(current.trim());
+      current = "";
+    } else {
+      current += ch;
+    }
+    i += 1;
+  }
+
+  if (!closed) return undefined;
+  const filtered = params.filter((p) => p.length > 0);
+  if (filtered.length > 0 && /\bthis$/.test(filtered[0])) {
+    filtered.shift();
+  }
+  if (filtered.length === 0) return { min: 0, max: 0 };
+  const last = filtered[filtered.length - 1];
+  const isVarargs = /\.\.\.|\bvararg\b/.test(last);
+  if (isVarargs) {
+    return { min: filtered.length - 1, max: Infinity };
+  }
+  return { min: filtered.length, max: filtered.length };
+}
+
+function rawCallContext(
+  lines: readonly string[],
+  lineIndex: number,
+  line: string,
+  openCol: number,
+): { text: string; openPos: number } {
+  if (lineIndex < 0 || lineIndex >= lines.length) {
+    return { text: line, openPos: openCol };
+  }
+  if (countJavaCallArgs(line, openCol) !== undefined) {
+    return { text: line, openPos: openCol };
+  }
+  const endLine = Math.min(lines.length, lineIndex + 40);
+  const chunk: string[] = [line];
+  for (let i = lineIndex + 1; i < endLine; i += 1) {
+    chunk.push(lines[i]);
+    const joined = chunk.join("\n");
+    if (countJavaCallArgs(joined, openCol) !== undefined) {
+      return { text: joined, openPos: openCol };
+    }
+  }
+  return { text: chunk.join("\n"), openPos: openCol };
+}
+
 function isJavaMethodDeclarationAt(
   masked: string,
   index: number,
@@ -974,57 +1277,1005 @@ function isJavaMethodDeclarationAt(
   return false;
 }
 
-function enclosingJavaType(doc: MaskedJavaDoc, absOffset: number): string | undefined {
+function isInJavaCommentOrTextBlockFast(
+  lines: readonly string[],
+  lineIndex: number,
+  line: string,
+  spanStart: number,
+  spanEnd: number,
+): boolean {
+  if (!isCodeSpanInCLikeLine(line, spanStart, spanEnd)) return true;
+  if (/^\s*\*(?!\/)/.test(line)) {
+    const closeIdx = line.indexOf("*/");
+    if (closeIdx < 0 || closeIdx >= spanStart) return true;
+  }
+  if (lineIndex <= 0) return false;
+
+  const startLine = Math.max(0, lineIndex - 20);
+  let inBlockComment = false;
+  let inTextBlock = false;
+  for (let ln = startLine; ln < lineIndex; ln += 1) {
+    const row = lines[ln];
+    const len = row.length;
+    for (let i = 0; i < len; ) {
+      if (inBlockComment) {
+        const close = row.indexOf("*/", i);
+        if (close < 0) break;
+        inBlockComment = false;
+        i = close + 2;
+        continue;
+      }
+      if (inTextBlock) {
+        if (row[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (row[i] === '"' && row[i + 1] === '"' && row[i + 2] === '"') {
+          inTextBlock = false;
+          i += 3;
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+      const ch = row[i];
+      if (ch === "/" && row[i + 1] === "/") break;
+      if (ch === "/" && row[i + 1] === "*") {
+        inBlockComment = true;
+        i += 2;
+        continue;
+      }
+      if (ch === "*" && row[i + 1] === "/") {
+        inBlockComment = false;
+        i += 2;
+        continue;
+      }
+      if (ch === '"' && row[i + 1] === '"' && row[i + 2] === '"') {
+        inTextBlock = true;
+        i += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        let j = i + 1;
+        while (j < len && row[j] !== ch) j += row[j] === "\\" ? 2 : 1;
+        i = j < len ? j + 1 : len;
+        continue;
+      }
+      i += 1;
+    }
+  }
+
+  if (inBlockComment) {
+    const closeIdx = line.indexOf("*/");
+    if (closeIdx < 0 || closeIdx >= spanStart) return true;
+    const tail = line.slice(closeIdx + 2);
+    return !isCodeSpanInCLikeLine(tail, spanStart - (closeIdx + 2), spanEnd - (closeIdx + 2));
+  }
+  if (inTextBlock) {
+    const closeIdx = line.indexOf('"""');
+    if (closeIdx < 0 || closeIdx >= spanStart) return true;
+  }
+  return false;
+}
+
+function isJavaMethodDeclarationHoverFast(
+  lines: readonly string[],
+  lineIndex: number,
+  line: string,
+  idStart: number,
+  name: string,
+): boolean {
+  const afterOnLine = skipWsForward(line, idStart + name.length);
+  if (afterOnLine < line.length && line[afterOnLine] !== "(") return false;
+
+  const hasPrev = lineIndex > 0 && line.slice(0, idStart).trim().length === 0;
+  const startLine = hasPrev ? lineIndex - 1 : lineIndex;
+  const closesOnLine =
+    afterOnLine < line.length &&
+    line[afterOnLine] === "(" &&
+    findMatchingParen(line, afterOnLine) >= 0;
+  const endLine =
+    lineIndex >= 0 && !closesOnLine ? Math.min(lines.length - 1, lineIndex + 2) : lineIndex;
+
+  if (lineIndex < 0 || (startLine === lineIndex && endLine === lineIndex)) {
+    return isJavaMethodDeclarationAt(maskJavaSource(line), idStart, name.length, name);
+  }
+  const slice = lines.slice(startLine, endLine + 1);
+  const localOffset = (hasPrev ? lines[startLine].length + 1 : 0) + idStart;
+  return isJavaMethodDeclarationAt(maskJavaSource(slice.join("\n")), localOffset, name.length, name);
+}
+
+function enclosingJavaTypes(doc: MaskedJavaDoc, absOffset: number): TypeDeclInfo[] {
   const { types } = getJavaTypeIndex(doc);
-  for (let i = types.length - 1; i >= 0; i -= 1) {
+  const result: TypeDeclInfo[] = [];
+  for (let i = 0; i < types.length; i += 1) {
     const t = types[i];
     if (t.openBrace >= 0 && t.openBrace <= absOffset && absOffset < t.closeBrace) {
-      return t.name;
+      result.push(t);
+    }
+  }
+  result.sort((a, b) => (a.closeBrace - a.openBrace) - (b.closeBrace - b.openBrace));
+  return result;
+}
+
+function enclosingJavaType(doc: MaskedJavaDoc, absOffset: number): string | undefined {
+  return enclosingJavaTypes(doc, absOffset)[0]?.name;
+}
+
+interface InferredJavaType {
+  typeName: string;
+  outerType?: string;
+  typeArgs?: string[];
+}
+
+const JAVA_DECL_MODIFIERS = new Set([
+  "public", "private", "protected", "static", "final", "volatile", "transient",
+  "abstract", "synchronized", "native", "strictfp", "default", "sealed", "non-sealed",
+  "lateinit", "override", "open", "internal", "const", "vararg", "noinline", "crossinline",
+]);
+
+const JAVA_MAP_CONTAINERS = new Set([
+  "Map", "HashMap", "LinkedHashMap", "TreeMap", "ConcurrentHashMap", "ConcurrentMap",
+  "NavigableMap", "SortedMap", "EnumMap", "WeakHashMap", "IdentityHashMap",
+  "ImmutableMap", "MutableMap",
+]);
+
+const JAVA_MAP_VALUE_METHODS = new Set([
+  "get", "getOrDefault", "remove", "put", "putIfAbsent", "computeIfAbsent",
+  "computeIfPresent", "compute", "merge", "replace",
+]);
+
+const JAVA_SINGLE_CONTAINERS = new Set([
+  "Optional", "List", "ArrayList", "LinkedList", "CopyOnWriteArrayList",
+  "ImmutableList", "MutableList", "Collection", "Iterable", "Set", "HashSet",
+  "LinkedHashSet", "TreeSet", "ImmutableSet", "MutableSet", "Queue", "Deque",
+  "ArrayDeque", "Iterator", "ListIterator", "Stream", "Future", "CompletableFuture",
+  "Supplier", "AtomicReference", "ThreadLocal", "ResponseEntity", "Mono", "Flux",
+  "Provider",
+]);
+
+const JAVA_SINGLE_UNWRAP_METHODS = new Set([
+  "get", "getFirst", "getLast", "first", "last", "orElse", "orElseGet", "orElseThrow",
+  "next", "previous", "peek", "peekFirst", "peekLast", "poll", "pollFirst", "pollLast",
+  "remove", "removeFirst", "removeLast", "findFirst", "findAny", "join", "getBody",
+  "block", "blockFirst", "blockLast", "element",
+]);
+
+function splitTopLevelTypeArgs(genericInside: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < genericInside.length; i += 1) {
+    const ch = genericInside[i];
+    if (ch === "<") depth += 1;
+    else if (ch === ">") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      const piece = genericInside.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = genericInside.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function parseJavaTypeRef(raw: string): InferredJavaType | undefined {
+  let cleaned = raw.trim();
+  if (!cleaned) return undefined;
+  // Strip wildcard bounds (`? extends Foo`, `? super Foo`) and leading type-use annotations (`@NotNull Foo`)
+  const wildcard = /^\?\s+(?:extends|super)\s+(.+)$/.exec(cleaned);
+  if (wildcard) cleaned = wildcard[1].trim();
+  cleaned = cleaned.replace(/^(?:@[A-Za-z_$][\w$.]*(?:\([^)]*\))?\s+)+/, "").trim();
+  // Strip trailing Kotlin nullability, varargs, and array brackets
+  cleaned = cleaned.replace(/(?:\s*\[\s*\]|\s*\.\.\.|\?)+$/, "").trim();
+  if (!cleaned) return undefined;
+
+  let basePart = cleaned;
+  let typeArgs: string[] | undefined;
+  const ltIdx = cleaned.indexOf("<");
+  if (ltIdx > 0) {
+    const gtIdx = cleaned.lastIndexOf(">");
+    if (gtIdx <= ltIdx) return undefined;
+    basePart = cleaned.slice(0, ltIdx).trim();
+    typeArgs = splitTopLevelTypeArgs(cleaned.slice(ltIdx + 1, gtIdx));
+  }
+  basePart = basePart.replace(/\?$/, "").trim();
+  if (!/^[A-Za-z_$][\w$]*(?:\s*\.\s*[A-Za-z_$][\w$]*)*$/.test(basePart)) return undefined;
+
+  const segments = basePart.split(".").map((s) => s.trim()).filter(Boolean);
+  if (segments.length === 0) return undefined;
+  const typeName = segments[segments.length - 1];
+  if (!isJavaTypeName(typeName)) return undefined;
+  const prev = segments.length >= 2 ? segments[segments.length - 2] : undefined;
+  const outerType = prev && isJavaTypeName(prev) ? prev : undefined;
+  return {
+    typeName,
+    ...(outerType ? { outerType } : {}),
+    ...(typeArgs && typeArgs.length > 0 ? { typeArgs } : {}),
+  };
+}
+
+function unwrapGenericContainerReturn(
+  owner: InferredJavaType,
+  methodName: string,
+): InferredJavaType | undefined {
+  const args = owner.typeArgs;
+  if (!args || args.length === 0) return undefined;
+  if (JAVA_MAP_CONTAINERS.has(owner.typeName)) {
+    if (args.length >= 2 && JAVA_MAP_VALUE_METHODS.has(methodName)) {
+      return parseJavaTypeRef(args[1]);
+    }
+    if (args.length >= 2 && methodName === "values") {
+      return { typeName: "Collection", typeArgs: [args[1]] };
+    }
+    if (methodName === "keySet") {
+      return { typeName: "Set", typeArgs: [args[0]] };
+    }
+    return undefined;
+  }
+  if (JAVA_SINGLE_CONTAINERS.has(owner.typeName)) {
+    if (JAVA_SINGLE_UNWRAP_METHODS.has(methodName)) {
+      return parseJavaTypeRef(args[0]);
+    }
+    if (methodName === "stream" || methodName === "parallelStream") {
+      return { typeName: "Stream", typeArgs: [args[0]] };
+    }
+    if (methodName === "iterator" || methodName === "listIterator") {
+      return { typeName: "Iterator", typeArgs: [args[0]] };
     }
   }
   return undefined;
 }
 
-function inferJavaVariableType(
-  masked: string,
-  absOffset: number,
-  varName: string,
-): { typeName: string; outerType?: string } | undefined {
-  const escaped = varName.replace(/\$/g, "\\$");
-  // Match `Type varName`, `Outer.Inner varName`, `Type<A, B> varName`, `Type[] varName`
-  const declRe = new RegExp(
-    `\\b((?:[A-Z][A-Za-z0-9_$]*\\.)?[A-Z][A-Za-z0-9_$]*)(?:\\s*<[^;{}()]*>)?(?:\\s*\\[\\s*\\])*\\s+${escaped}\\b(?=\\s*(?:[=;,):]|$))`,
-    "g",
-  );
-  let beforeMatch: { typeName: string; outerType?: string } | undefined;
-  let afterMatch: { typeName: string; outerType?: string } | undefined;
-  const parseType = (raw: string) => {
-    const dot = raw.lastIndexOf(".");
-    if (dot > 0) return { outerType: raw.slice(0, dot), typeName: raw.slice(dot + 1) };
-    return { typeName: raw };
-  };
-  let m: RegExpExecArray | null;
-  while ((m = declRe.exec(masked)) !== null) {
-    const candidate = parseType(m[1]);
-    if (!isJavaTypeName(candidate.typeName)) continue;
-    if (m.index < absOffset) beforeMatch = candidate;
-    else if (!afterMatch) afterMatch = candidate;
+function skipLeadingAnnotationsAndModifiers(text: string, start: number): number {
+  let i = skipWsForward(text, start);
+  while (i < text.length) {
+    if (text[i] === "@") {
+      i += 1;
+      while (i < text.length && /[A-Za-z0-9_$.]/.test(text[i])) i += 1;
+      const afterName = skipWsForward(text, i);
+      if (text[afterName] === "(") {
+        const closeP = findMatchingParen(text, afterName);
+        if (closeP < 0) return i;
+        i = skipWsForward(text, closeP + 1);
+      } else {
+        i = afterName;
+      }
+      continue;
+    }
+    if (IDENT_CHAR.test(text[i])) {
+      const word = wordStartingAt(text, i);
+      if (JAVA_DECL_MODIFIERS.has(word)) {
+        i = skipWsForward(text, i + word.length);
+        continue;
+      }
+    }
+    break;
   }
-  if (beforeMatch) return beforeMatch;
+  return i;
+}
 
-  // Match `var x = new TypeName(...)`
-  const varNewRe = new RegExp(
-    `\\bvar\\s+${escaped}\\s*=\\s*new\\s+((?:[A-Z][A-Za-z0-9_$]*\\.)?[A-Z][A-Za-z0-9_$]*)\\b`,
-    "g",
-  );
-  let varNewMatch: { typeName: string; outerType?: string } | undefined;
-  while ((m = varNewRe.exec(masked)) !== null) {
-    if (m.index < absOffset) {
-      const candidate = parseType(m[1]);
-      if (isJavaTypeName(candidate.typeName)) varNewMatch = candidate;
+function parseTypeForward(text: string, start: number): { type: InferredJavaType; end: number } | undefined {
+  let i = skipWsForward(text, start);
+  const typeStart = i;
+  while (i < text.length && /[A-Za-z0-9_$.]/.test(text[i])) i += 1;
+  if (i === typeStart) return undefined;
+  let end = i;
+  const afterIdent = skipWsForward(text, i);
+  if (text[afterIdent] === "<") {
+    let depth = 1;
+    let j = afterIdent + 1;
+    while (j < text.length && depth > 0) {
+      if (text[j] === "<") depth += 1;
+      else if (text[j] === ">") depth -= 1;
+      else if (text[j] === ";" || text[j] === "{" || text[j] === "}") return undefined;
+      j += 1;
+    }
+    if (depth !== 0) return undefined;
+    end = j;
+  }
+  while (end < text.length) {
+    const ws = skipWsForward(text, end);
+    if (text[ws] === "[" && text[skipWsForward(text, ws + 1)] === "]") {
+      end = skipWsForward(text, ws + 1) + 1;
+      continue;
+    }
+    if (text[ws] === "?") {
+      end = ws + 1;
+      continue;
+    }
+    if (text.startsWith("...", ws)) {
+      end = ws + 3;
+      continue;
+    }
+    break;
+  }
+  const type = parseJavaTypeRef(text.slice(typeStart, end));
+  return type ? { type, end } : undefined;
+}
+
+function extractTypeBeforePos(seg: string, varPos: number): InferredJavaType | undefined {
+  let p = prevNonWsIndex(seg, varPos);
+  if (p < 0) return undefined;
+
+  // Multi-declarator: `OrderService a = init(), b;`
+  if (seg[p] === ",") {
+    let paren = 0;
+    let bracket = 0;
+    let angle = 0;
+    let stmtStart = 0;
+    for (let i = p - 1; i >= 0; i -= 1) {
+      const ch = seg[i];
+      if (ch === ")") paren += 1;
+      else if (ch === "(") {
+        if (paren === 0) return undefined; // inside call arguments or parameter list, not a multi-declarator
+        paren -= 1;
+      } else if (ch === "]") bracket += 1;
+      else if (ch === "[") {
+        if (bracket > 0) bracket -= 1;
+      } else if (ch === ">") angle += 1;
+      else if (ch === "<") {
+        if (angle > 0) angle -= 1;
+      } else if (paren === 0 && bracket === 0 && angle === 0 && (ch === ";" || ch === "{" || ch === "}")) {
+        stmtStart = i + 1;
+        break;
+      }
+    }
+    const typePos = skipLeadingAnnotationsAndModifiers(seg, stmtStart);
+    const parsed = parseTypeForward(seg, typePos);
+    if (!parsed) return undefined;
+    const afterType = skipWsForward(seg, parsed.end);
+    if (!IDENT_CHAR.test(seg[afterType] ?? "")) return undefined;
+    const firstVar = wordStartingAt(seg, afterType);
+    if (!JAVA_IDENT.test(firstVar) || JAVA_KEYWORDS.has(firstVar)) return undefined;
+    const afterFirst = skipWsForward(seg, afterType + firstVar.length);
+    const ch = seg[afterFirst] ?? "";
+    if (ch === "," || ch === "=" || ch === "[") {
+      return parsed.type;
+    }
+    return undefined;
+  }
+
+  // Direct type before `varName`: `Type<A, B>[] ... varName`
+  if (p >= 2 && seg[p] === "." && seg[p - 1] === "." && seg[p - 2] === ".") {
+    p = prevNonWsIndex(seg, p - 2);
+  }
+  while (p >= 0 && seg[p] === "]") {
+    const openB = findMatchingBracketBackwards(seg, p);
+    if (openB < 0) return undefined;
+    p = prevNonWsIndex(seg, openB);
+  }
+  if (p < 0) return undefined;
+
+  let genericText = "";
+  if (seg[p] === ">") {
+    const openA = findMatchingAngleBackwards(seg, p);
+    if (openA < 0) return undefined;
+    genericText = seg.slice(openA, p + 1);
+    p = prevNonWsIndex(seg, openA);
+  }
+  if (p < 0 || !IDENT_CHAR.test(seg[p])) return undefined;
+
+  let qStart = p;
+  while (qStart > 0 && /[A-Za-z0-9_$.]/.test(seg[qStart - 1])) qStart -= 1;
+  const rawBase = seg.slice(qStart, p + 1).replace(/^\.+|\.+$/g, "");
+  if (!rawBase) return undefined;
+  const baseSegments = rawBase.split(".");
+  const lastSeg = baseSegments[baseSegments.length - 1];
+  if (JAVA_KEYWORDS.has(lastSeg) || JAVA_NON_DECL_PREV_WORDS.has(lastSeg)) return undefined;
+  return parseJavaTypeRef(rawBase + genericText);
+}
+
+function extractKotlinColonType(
+  seg: string,
+  varPos: number,
+  varLen: number,
+  allowParamList: boolean,
+  isKotlin = false,
+): InferredJavaType | undefined {
+  const afterVar = skipWsForward(seg, varPos + varLen);
+  if (seg[afterVar] !== ":" || seg[afterVar + 1] === ":") return undefined;
+  const prev = prevNonWsIndex(seg, varPos);
+  let validKotlinBinding = false;
+  if (prev < 0) {
+    validKotlinBinding = allowParamList;
+  } else if (IDENT_CHAR.test(seg[prev])) {
+    const prevWord = wordEndingAt(seg, prev);
+    validKotlinBinding =
+      prevWord === "val" ||
+      prevWord === "var" ||
+      ((allowParamList || isKotlin) && JAVA_DECL_MODIFIERS.has(prevWord));
+  } else if ((allowParamList || isKotlin) && (seg[prev] === "(" || seg[prev] === ",")) {
+    validKotlinBinding = true;
+  }
+  if (!validKotlinBinding) return undefined;
+  return parseTypeForward(seg, afterVar + 1)?.type;
+}
+
+function findJavaMethodReturnType(
+  masked: string,
+  typeInfo: TypeDeclInfo,
+  methodName: string,
+): InferredJavaType | undefined {
+  if (typeInfo.openBrace < 0) return undefined;
+  const pattern = new RegExp(`(^|[^\\w$.])${methodName.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+  pattern.lastIndex = typeInfo.openBrace;
+  let depth = 0;
+  let scanned = typeInfo.openBrace;
+  for (let m = pattern.exec(masked); m; m = pattern.exec(masked)) {
+    const idx = m.index + m[1].length;
+    for (; scanned < idx; scanned += 1) {
+      const ch = masked.charCodeAt(scanned);
+      if (ch === 123) depth += 1;
+      else if (ch === 125) depth -= 1;
+      if (depth === 0) break;
+    }
+    if (depth === 0) break;
+    if (depth !== 1 || !isJavaMethodDeclarationAt(masked, idx, methodName.length, methodName)) {
+      continue;
+    }
+    const prev = prevNonWsIndex(masked, idx);
+    if (prev >= 0 && IDENT_CHAR.test(masked[prev]) && wordEndingAt(masked, prev) === "fun") {
+      const openP = skipWsForward(masked, idx + methodName.length);
+      const closeP = findMatchingParen(masked, openP);
+      if (closeP >= 0) {
+        const afterP = skipWsForward(masked, closeP + 1);
+        if (masked[afterP] === ":") {
+          const ktRet = parseTypeForward(masked, afterP + 1)?.type;
+          if (ktRet) return ktRet;
+        }
+      }
+      continue;
+    }
+    const headerStart = Math.max(typeInfo.openBrace + 1, idx - 256);
+    const ret = extractTypeBeforePos(masked.slice(headerStart, idx), idx - headerStart);
+    if (ret) return ret;
+  }
+  return undefined;
+}
+
+function collectClassDepthOneSegments(masked: string, typeInfo: TypeDeclInfo): string[] {
+  const segments: string[] = [];
+  if (typeInfo.openBrace < 0) return segments;
+  // Include class/record header (e.g. `record Foo(Bar a)` or Kotlin `class Foo(val a: Bar)`)
+  const headerOpenP = masked.indexOf("(", typeInfo.declOffset);
+  if (headerOpenP >= 0 && headerOpenP < typeInfo.openBrace) {
+    const headerCloseP = findMatchingParen(masked, headerOpenP);
+    if (headerCloseP > headerOpenP && headerCloseP < typeInfo.openBrace) {
+      segments.push(masked.slice(headerOpenP + 1, headerCloseP));
     }
   }
-  return varNewMatch ?? afterMatch;
+
+  let depth = 0;
+  let segStart = typeInfo.openBrace + 1;
+  const end = Math.min(masked.length, typeInfo.closeBrace);
+  for (let i = typeInfo.openBrace + 1; i < end; i += 1) {
+    const ch = masked.charCodeAt(i);
+    if (ch === 123) {
+      if (depth === 0 && i > segStart) {
+        segments.push(masked.slice(segStart, i));
+      }
+      depth += 1;
+    } else if (ch === 125) {
+      if (depth > 0) depth -= 1;
+      if (depth === 0) segStart = i + 1;
+    }
+  }
+  if (depth === 0 && end > segStart) {
+    segments.push(masked.slice(segStart, end));
+  }
+  return segments;
+}
+
+function extractInitializerRhs(seg: string, eqPos: number, isKotlin: boolean): string {
+  const start = skipWsForward(seg, eqPos + 1);
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let end = seg.length;
+  for (let i = start; i < seg.length; i += 1) {
+    const ch = seg[i];
+    if (ch === "(") paren += 1;
+    else if (ch === ")") {
+      if (paren === 0) {
+        end = i;
+        break;
+      }
+      paren -= 1;
+    } else if (ch === "[") bracket += 1;
+    else if (ch === "]") {
+      if (bracket > 0) bracket -= 1;
+    } else if (ch === "{") brace += 1;
+    else if (ch === "}") {
+      if (brace === 0) {
+        end = i;
+        break;
+      }
+      brace -= 1;
+    } else if (paren === 0 && bracket === 0 && brace === 0) {
+      if (ch === ";" || ch === ",") {
+        end = i;
+        break;
+      }
+      if (isKotlin && ch === "\n") {
+        end = i;
+        break;
+      }
+    }
+  }
+  return seg.slice(start, end).trim();
+}
+
+function stripOuterParens(expr: string): string {
+  let cur = expr.trim();
+  while (cur.startsWith("(") && cur.endsWith(")")) {
+    if (findMatchingParen(cur, 0, cur.length + 1) === cur.length - 1) {
+      cur = cur.slice(1, -1).trim();
+    } else {
+      break;
+    }
+  }
+  return cur;
+}
+
+function inferJavaExprType(
+  rawExpr: string,
+  doc: MaskedJavaDoc,
+  absOffset: number,
+  enclosingTypes: TypeDeclInfo[],
+  isKotlin: boolean,
+  visited: Set<string>,
+  depth: number,
+): InferredJavaType | undefined {
+  if (depth > 8) return undefined;
+  const expr = stripOuterParens(rawExpr);
+  if (!expr) return undefined;
+
+  // 1. Cast expression: `(TypeName<...>) expr`
+  if (expr.startsWith("(")) {
+    const closeP = findMatchingParen(expr, 0, expr.length + 1);
+    if (closeP > 1 && closeP < expr.length - 1) {
+      const tail = expr.slice(closeP + 1).trim();
+      if (tail && !tail.startsWith("->")) {
+        const castType = parseJavaTypeRef(expr.slice(1, closeP));
+        if (castType) return castType;
+      }
+    }
+  }
+
+  // 2. Trailing array element access: `arr[idx]`
+  if (expr.endsWith("]")) {
+    const openB = findMatchingBracketBackwards(expr, expr.length - 1, expr.length);
+    if (openB > 0) {
+      return inferJavaExprType(expr.slice(0, openB), doc, absOffset, enclosingTypes, isKotlin, visited, depth + 1);
+    }
+  }
+
+  // 3. Direct constructor `new TypeName<...>(...)` (without trailing `.method()`)
+  if (/^new\s+/.test(expr) && expr.endsWith(")")) {
+    const openP = findMatchingParenBackwards(expr, expr.length - 1, expr.length);
+    if (openP > 4) {
+      const typeChunk = expr.slice(expr.indexOf("new") + 3, openP).trim();
+      const ctorType = parseJavaTypeRef(typeChunk);
+      if (ctorType) return ctorType;
+    }
+  }
+
+  // 4. Trailing method call: `receiver.method(...)` or `localMethod(...)`
+  if (expr.endsWith(")")) {
+    const openP = findMatchingParenBackwards(expr, expr.length - 1, expr.length);
+    if (openP > 0) {
+      const beforeParen = expr.slice(0, openP).trimEnd();
+      const methodMatch = /([A-Za-z_$][\w$]*)$/.exec(beforeParen);
+      if (methodMatch) {
+        const methodName = methodMatch[1];
+        const beforeMethod = beforeParen.slice(0, beforeParen.length - methodName.length).trimEnd();
+        if (beforeMethod.endsWith(".")) {
+          const recv = beforeMethod.slice(0, -1).trim();
+          if (recv === "this") {
+            for (const t of enclosingTypes) {
+              const ret = findJavaMethodReturnType(doc.masked, t, methodName);
+              if (ret) return ret;
+            }
+          } else if (isJavaTypeName(recv)) {
+            const sameFileType = getJavaTypeIndex(doc).typeByName.get(recv);
+            if (sameFileType) {
+              const ret = findJavaMethodReturnType(doc.masked, sameFileType, methodName);
+              if (ret) return ret;
+            }
+          } else if (recv) {
+            const recvType = inferJavaExprType(recv, doc, absOffset, enclosingTypes, isKotlin, visited, depth + 1);
+            if (recvType) {
+              const unwrapped = unwrapGenericContainerReturn(recvType, methodName);
+              if (unwrapped) return unwrapped;
+              const sameFileType = getJavaTypeIndex(doc).typeByName.get(recvType.typeName);
+              if (sameFileType) {
+                const ret = findJavaMethodReturnType(doc.masked, sameFileType, methodName);
+                if (ret) return ret;
+              }
+            }
+          }
+          return undefined;
+        }
+        if (beforeMethod.length === 0) {
+          if (isKotlin && isJavaTypeName(methodName)) {
+            return parseJavaTypeRef(methodName);
+          }
+          for (const t of enclosingTypes) {
+            const ret = findJavaMethodReturnType(doc.masked, t, methodName);
+            if (ret) return ret;
+          }
+          return undefined;
+        }
+      }
+    }
+  }
+
+  // 5. `this.field`
+  const thisField = /^this\s*\.\s*([A-Za-z_$][\w$]*)$/.exec(expr);
+  if (thisField) {
+    return inferJavaVariableTypeScoped(doc, absOffset, thisField[1], isKotlin, true, visited, depth + 1);
+  }
+
+  // 6. Simple variable alias `var x = otherVar`
+  if (JAVA_IDENT.test(expr) && !JAVA_KEYWORDS.has(expr)) {
+    return inferJavaVariableTypeScoped(doc, absOffset, expr, isKotlin, false, visited, depth + 1);
+  }
+
+  return undefined;
+}
+
+function findVarDeclInSegment(
+  seg: string,
+  varName: string,
+  doc: MaskedJavaDoc,
+  absOffset: number,
+  enclosingTypes: TypeDeclInfo[],
+  isKotlin: boolean,
+  allowParamList: boolean,
+  visited: Set<string>,
+  depth: number,
+): InferredJavaType | undefined {
+  const escaped = varName.replace(/\$/g, "\\$");
+  const re = new RegExp(`(^|[^\\w$.:])${escaped}(?![\\w$])`, "g");
+  let lastMatch: InferredJavaType | undefined;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(seg)) !== null) {
+    const pos = m.index + m[1].length;
+    let afterIdx = skipWsForward(seg, pos + varName.length);
+    // Skip C-style array brackets after identifier: `OrderItem items[]`
+    while (seg[afterIdx] === "[" && seg[skipWsForward(seg, afterIdx + 1)] === "]") {
+      afterIdx = skipWsForward(seg, skipWsForward(seg, afterIdx + 1) + 1);
+    }
+    const afterCh = seg[afterIdx] ?? "";
+    if (afterCh === "(") continue;
+    if (afterCh === "=" && seg[afterIdx + 1] === "=") continue;
+    if (
+      afterCh !== "" &&
+      afterCh !== "=" &&
+      afterCh !== ";" &&
+      afterCh !== "," &&
+      afterCh !== ")" &&
+      afterCh !== ":" &&
+      afterCh !== "&" &&
+      afterCh !== "|"
+    ) {
+      continue;
+    }
+
+    // Kotlin `val x: Type` / `var x: Type` / `(x: Type)`
+    if (afterCh === ":") {
+      const ktType = extractKotlinColonType(seg, pos, varName.length, allowParamList, isKotlin);
+      if (ktType) {
+        lastMatch = ktType;
+        continue;
+      }
+      // Enhanced-for `for (var item : list)`
+      const prevFor = prevNonWsIndex(seg, pos);
+      if (prevFor >= 0 && IDENT_CHAR.test(seg[prevFor]) && wordEndingAt(seg, prevFor) === "var") {
+        const rhs = extractInitializerRhs(seg, afterIdx, isKotlin);
+        const iterType = inferJavaExprType(rhs, doc, absOffset, enclosingTypes, isKotlin, visited, depth);
+        if (iterType?.typeArgs && iterType.typeArgs.length > 0 && JAVA_SINGLE_CONTAINERS.has(iterType.typeName)) {
+          const elem = parseJavaTypeRef(iterType.typeArgs[0]);
+          if (elem) lastMatch = elem;
+        }
+        continue;
+      }
+    }
+
+    // `var x = <rhs>` (Java) or `val/var x = <rhs>` (Kotlin)
+    const prev = prevNonWsIndex(seg, pos);
+    if (prev >= 0 && IDENT_CHAR.test(seg[prev])) {
+      const prevWord = wordEndingAt(seg, prev);
+      if ((prevWord === "var" || prevWord === "val") && afterCh === "=") {
+        const rhs = extractInitializerRhs(seg, afterIdx, isKotlin);
+        const inferred = inferJavaExprType(rhs, doc, absOffset, enclosingTypes, isKotlin, visited, depth);
+        if (inferred) lastMatch = inferred;
+        continue;
+      }
+    }
+
+    // Explicit Java type declaration (`Type x`, `Type<A, B> x`, `Type[] x`, `Type... x`, `Type a, x;`)
+    const explicit = extractTypeBeforePos(seg, pos);
+    if (explicit) lastMatch = explicit;
+  }
+  return lastMatch;
+}
+
+function extractBlockHeaderBeforeBrace(masked: string, bracePos: number, minPos: number): [number, number] | null {
+  const p = prevNonWsIndex(masked, bracePos);
+  if (p < minPos) return null;
+  // Lambda `(Type a) -> {`
+  if (masked[p] === ">" && p > minPos && masked[p - 1] === "-") {
+    const beforeArrow = prevNonWsIndex(masked, p - 1);
+    if (beforeArrow >= minPos && masked[beforeArrow] === ")") {
+      const openP = findMatchingParenBackwards(masked, beforeArrow);
+      if (openP >= minPos) return [openP, bracePos];
+    }
+    return null;
+  }
+  // `for (...) {`, `catch (...) {`, `try (...) {`, `if (...) {`, `while (...) {`, `switch (...) {`
+  if (masked[p] === ")") {
+    const openP = findMatchingParenBackwards(masked, p);
+    if (openP >= minPos) {
+      const kwEnd = prevNonWsIndex(masked, openP);
+      if (kwEnd >= minPos && IDENT_CHAR.test(masked[kwEnd])) {
+        const kw = wordEndingAt(masked, kwEnd);
+        if (kw === "for" || kw === "catch" || kw === "try" || kw === "if" || kw === "while" || kw === "switch" || kw === "synchronized") {
+          return [kwEnd - kw.length + 1, bracePos];
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractMethodParamRangeBeforeBrace(masked: string, bracePos: number, minPos: number): [number, number] | null {
+  let p = prevNonWsIndex(masked, bracePos);
+  // Skip optional `throws Ex1, Ex2` or Kotlin `: ReturnType` before `{`
+  while (p >= minPos && masked[p] !== ")") {
+    const ch = masked[p];
+    if (ch === ";" || ch === "{" || ch === "}" || ch === "=") return null;
+    p -= 1;
+  }
+  if (p < minPos || masked[p] !== ")") return null;
+  const openP = findMatchingParenBackwards(masked, p);
+  if (openP < minPos) return null;
+  const beforeParen = prevNonWsIndex(masked, openP);
+  if (beforeParen < minPos || !IDENT_CHAR.test(masked[beforeParen])) return null;
+  const word = wordEndingAt(masked, beforeParen);
+  if (word === "for" || word === "catch" || word === "try" || word === "if" || word === "while" || word === "switch" || word === "synchronized") {
+    return null;
+  }
+  return [openP + 1, p];
+}
+
+function inferJavaVariableTypeScoped(
+  doc: MaskedJavaDoc,
+  absOffset: number,
+  varName: string,
+  isKotlin: boolean,
+  fieldsOnly = false,
+  visited = new Set<string>(),
+  depth = 0,
+): InferredJavaType | undefined {
+  if (depth > 8 || visited.has(varName)) return undefined;
+  visited.add(varName);
+
+  const masked = doc.masked;
+  const enclosingTypes = enclosingJavaTypes(doc, absOffset);
+  const innermostType = enclosingTypes[0];
+
+  if (!fieldsOnly) {
+    interface ScopeFrame {
+      open: number;
+      segStart: number;
+      segments: Array<[number, number]>;
+      headerRange: [number, number] | null;
+    }
+
+    const scanStart = innermostType ? innermostType.openBrace : 0;
+    const frames: ScopeFrame[] = [
+      {
+        open: scanStart,
+        segStart: innermostType ? innermostType.openBrace + 1 : 0,
+        segments: [],
+        headerRange: null,
+      },
+    ];
+
+    const loopStart = innermostType ? innermostType.openBrace + 1 : 0;
+    for (let i = loopStart; i < absOffset; i += 1) {
+      const ch = masked.charCodeAt(i);
+      if (ch === 123) {
+        const parent = frames[frames.length - 1];
+        const headerRange =
+          frames.length >= 2 || !innermostType
+            ? extractBlockHeaderBeforeBrace(masked, i, parent.segStart)
+            : null;
+        const cutPos = headerRange ? headerRange[0] : i;
+        if (cutPos > parent.segStart) {
+          parent.segments.push([parent.segStart, cutPos]);
+        }
+        frames.push({
+          open: i,
+          segStart: i + 1,
+          segments: [],
+          headerRange,
+        });
+      } else if (ch === 125) {
+        if (frames.length > 1) {
+          frames.pop();
+          frames[frames.length - 1].segStart = i + 1;
+        }
+      }
+    }
+
+    const top = frames[frames.length - 1];
+    if (absOffset > top.segStart) {
+      top.segments.push([top.segStart, absOffset]);
+    }
+
+    // 1. Innermost active `{ ... }` blocks (excluding class body frame 0 when inside a class)
+    const minBlockFrame = innermostType ? 1 : 0;
+    for (let f = frames.length - 1; f >= minBlockFrame; f -= 1) {
+      const frame = frames[f];
+      for (let s = frame.segments.length - 1; s >= 0; s -= 1) {
+        const [segFrom, segTo] = frame.segments[s];
+        const hit = findVarDeclInSegment(
+          masked.slice(segFrom, segTo),
+          varName,
+          doc,
+          absOffset,
+          enclosingTypes,
+          isKotlin,
+          false,
+          new Set(visited),
+          depth,
+        );
+        if (hit) return hit;
+      }
+      if (frame.headerRange) {
+        const [hFrom, hTo] = frame.headerRange;
+        const hit = findVarDeclInSegment(
+          masked.slice(hFrom, hTo),
+          varName,
+          doc,
+          absOffset,
+          enclosingTypes,
+          isKotlin,
+          true,
+          new Set(visited),
+          depth,
+        );
+        if (hit) return hit;
+      }
+    }
+
+    // 2. Enclosing method / function parameter list(s) (innermost first)
+    for (let f = frames.length - 1; f >= minBlockFrame; f -= 1) {
+      const frame = frames[f];
+      if (frame.open <= scanStart && innermostType) continue;
+      const minHeader = f > 0 ? frames[f - 1].open + 1 : 0;
+      const paramRange = extractMethodParamRangeBeforeBrace(masked, frame.open, minHeader);
+      if (!paramRange) continue;
+      const hit = findVarDeclInSegment(
+        masked.slice(paramRange[0], paramRange[1]),
+        varName,
+        doc,
+        absOffset,
+        enclosingTypes,
+        isKotlin,
+        true,
+        new Set(visited),
+        depth,
+      );
+      if (hit) return hit;
+    }
+  }
+
+  // 3 & 4. Enclosing class fields, then outer class fields (innermost -> outermost)
+  for (let i = 0; i < enclosingTypes.length; i += 1) {
+    const classSegs = collectClassDepthOneSegments(masked, enclosingTypes[i]);
+    for (let s = 0; s < classSegs.length; s += 1) {
+      const allowParam = s === 0 && enclosingTypes[i].openBrace > enclosingTypes[i].declOffset;
+      const hit = findVarDeclInSegment(
+        classSegs[s],
+        varName,
+        doc,
+        absOffset,
+        enclosingTypes.slice(i),
+        isKotlin,
+        allowParam,
+        new Set(visited),
+        depth,
+      );
+      if (hit) return hit;
+    }
+  }
+
+  return undefined;
+}
+
+function extractJavaReceiverExpr(
+  doc: MaskedJavaDoc,
+  line: string,
+  lineStart: number,
+  dotAbsPos: number,
+): string | undefined {
+  const masked = doc.masked;
+  const end = prevNonWsIndex(masked, dotAbsPos);
+  if (end < 0) return undefined;
+
+  let cur = end;
+  while (cur >= 0) {
+    const ch = masked[cur];
+    if (ch === ")") {
+      const openP = findMatchingParenBackwards(masked, cur);
+      if (openP < 0) break;
+      const beforeP = prevNonWsIndex(masked, openP);
+      if (
+        beforeP >= 0 &&
+        (masked[beforeP] === ">" ||
+          (IDENT_CHAR.test(masked[beforeP]) && !JAVA_KEYWORDS.has(wordEndingAt(masked, beforeP))))
+      ) {
+        cur = beforeP;
+        continue;
+      }
+      cur = openP;
+      break;
+    }
+    if (ch === "]") {
+      const openB = findMatchingBracketBackwards(masked, cur);
+      if (openB < 0) break;
+      const beforeB = prevNonWsIndex(masked, openB);
+      if (beforeB >= 0 && (IDENT_CHAR.test(masked[beforeB]) || masked[beforeB] === ")" || masked[beforeB] === "]")) {
+        cur = beforeB;
+        continue;
+      }
+      cur = openB;
+      break;
+    }
+    if (ch === ">") {
+      const openA = findMatchingAngleBackwards(masked, cur);
+      if (openA < 0) break;
+      const beforeA = prevNonWsIndex(masked, openA);
+      if (beforeA >= 0 && IDENT_CHAR.test(masked[beforeA])) {
+        cur = beforeA;
+        continue;
+      }
+      cur = openA;
+      break;
+    }
+    if (IDENT_CHAR.test(ch)) {
+      let idStart = cur;
+      while (idStart > 0 && IDENT_CHAR.test(masked[idStart - 1])) idStart -= 1;
+      const beforeId = prevNonWsIndex(masked, idStart);
+      if (beforeId >= 0 && masked[beforeId] === ".") {
+        const beforeDot = prevNonWsIndex(masked, beforeId);
+        if (beforeDot >= 0 && (IDENT_CHAR.test(masked[beforeDot]) || masked[beforeDot] === ")" || masked[beforeDot] === "]" || masked[beforeDot] === ">")) {
+          cur = beforeDot;
+          continue;
+        }
+      }
+      if (beforeId >= 0 && IDENT_CHAR.test(masked[beforeId]) && wordEndingAt(masked, beforeId) === "new") {
+        cur = beforeId - 2;
+        break;
+      }
+      cur = idStart;
+      break;
+    }
+    break;
+  }
+
+  const start = Math.max(0, cur);
+  const raw =
+    lineStart >= 0 && start >= lineStart && end + 1 - lineStart <= line.length
+      ? line.slice(start - lineStart, end + 1 - lineStart)
+      : masked.slice(start, end + 1);
+  const trimmed = raw.replace(/\s+/g, " ").trim();
+  return trimmed || undefined;
 }
 
 function jvmExtraPackages(imports: ImportIndex): string[] | undefined {
@@ -1042,7 +2293,12 @@ function buildJavaReference(
   span: { start: number; end: number },
   sourcePath: string,
   member?: string,
-  extra?: Partial<Pick<FileReference, "methodKind" | "ownerType" | "sameFileLine">>,
+  extra?: Partial<
+    Pick<
+      FileReference,
+      "methodKind" | "ownerType" | "ownerPackage" | "arity" | "receiverExpr" | "callKind" | "sameFileLine"
+    >
+  >,
   extraPackages?: string[],
 ): FileReference {
   const exts = JVM_EXTS[extname(sourcePath)] ?? ["java"];
@@ -1094,20 +2350,26 @@ function javaReference(
   hoverOnly = false,
 ): FileReference | null {
   const name = id.text;
-  const exts = JVM_EXTS[extname(sourcePath)] ?? ["java"];
+  const ext = extname(sourcePath);
+  const isKotlin = ext === "kt" || ext === "kts";
+  const exts = JVM_EXTS[ext] ?? ["java"];
   const sourceDir = dirname(sourcePath);
 
-  const doc = getMaskedJavaDoc(lines);
   const effectiveLineIdx =
     lineIndex !== undefined && lineIndex >= 0 && lineIndex < lines.length
       ? lineIndex
       : lines.indexOf(line);
-  const lineStart = effectiveLineIdx >= 0 ? doc.lineStarts[effectiveLineIdx] : -1;
+
+  // In hoverOnly mode, NEVER construct a full-file MaskedJavaDoc unless already cached.
+  const doc = hoverOnly ? maskedJavaCache.get(lines) : getMaskedJavaDoc(lines);
+  const lineStart = doc && effectiveLineIdx >= 0 ? doc.lineStarts[effectiveLineIdx] : -1;
   const absStart = lineStart >= 0 ? lineStart + id.start : -1;
 
   // Reject tokens inside comments or string literals.
-  if (absStart >= 0) {
+  if (doc && absStart >= 0) {
     if (doc.masked.slice(absStart, absStart + name.length) !== name) return null;
+  } else if (hoverOnly) {
+    if (isInJavaCommentOrTextBlockFast(lines, effectiveLineIdx, line, id.start, id.end)) return null;
   } else {
     const maskedLine = maskJavaSource(line);
     if (maskedLine.slice(id.start, id.end) !== name) return null;
@@ -1131,11 +2393,36 @@ function javaReference(
 
   // 1. Method / constructor declaration -> Find Usages
   const isDecl =
-    absStart >= 0
+    doc && absStart >= 0
       ? isJavaMethodDeclarationAt(doc.masked, absStart, name.length, name)
-      : isJavaMethodDeclarationAt(maskJavaSource(line), id.start, name.length, name);
+      : hoverOnly
+        ? isJavaMethodDeclarationHoverFast(lines, effectiveLineIdx, line, id.start, name)
+        : isJavaMethodDeclarationAt(maskJavaSource(line), id.start, name.length, name);
   if (isDecl) {
-    const ownerType = !hoverOnly && absStart >= 0 ? enclosingJavaType(doc, absStart) : undefined;
+    if (hoverOnly) {
+      return {
+        start: id.start,
+        end: id.end,
+        query: name,
+        member: name,
+        methodKind: "declaration",
+        ownerType: isJavaTypeName(name) ? name : undefined,
+        exts,
+        sourceDir,
+      };
+    }
+    const fullDoc = doc!;
+    const imports = importIndex(lines, "jvm");
+    const ownerType = absStart >= 0 ? enclosingJavaType(fullDoc, absStart) : undefined;
+    const openParenPos =
+      absStart >= 0
+        ? skipWsForward(fullDoc.masked, absStart + name.length)
+        : skipWsForward(line, id.end);
+    const paramBounds =
+      absStart >= 0
+        ? countJavaDeclParams(fullDoc.masked, openParenPos)
+        : countJavaDeclParams(line, openParenPos);
+    const arity = paramBounds && paramBounds.min === paramBounds.max ? paramBounds.min : undefined;
     return {
       start: id.start,
       end: id.end,
@@ -1143,6 +2430,8 @@ function javaReference(
       member: name,
       methodKind: "declaration",
       ownerType: ownerType ?? (isJavaTypeName(name) ? name : undefined),
+      ...(imports.javaPackageHeader ? { ownerPackage: imports.javaPackageHeader } : {}),
+      ...(arity !== undefined ? { arity } : {}),
       exts,
       sourceDir,
     };
@@ -1157,11 +2446,12 @@ function javaReference(
       if (hoverOnly) {
         return buildJavaReference(qualifier[1], undefined, id, sourcePath, name);
       }
+      const fullDoc = doc!;
       const imports = importIndex(lines, "jvm");
       const extraPkgs = jvmExtraPackages(imports);
-      const typeInfo = getJavaTypeIndex(doc).typeByName.get(qualifier[1]);
+      const typeInfo = getJavaTypeIndex(fullDoc).typeByName.get(qualifier[1]);
       const localLine = typeInfo
-        ? javaDeclarationLineMasked(doc.masked, doc.lineStarts, qualifier[1], name, typeInfo)
+        ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, qualifier[1], name, undefined, typeInfo).memberLine
         : undefined;
       if (localLine && localLine !== currentLineNum) {
         return buildJavaReference(
@@ -1205,11 +2495,12 @@ function javaReference(
   const suffixText = line.slice(id.end);
   const isCall = /^\s*\(/.test(suffixText);
   const methodRefMatch = /([A-Za-z_$][\w$]*)\s*::\s*$/.exec(prefix);
+  const chainedMethodRef = !methodRefMatch && /[)\]]\s*::\s*$/.test(prefix);
   const dotQualMatch = /([A-Za-z_$][\w$]*)\s*\.\s*$/.exec(prefix);
-  const chainedDot = !dotQualMatch && /\)\s*\.\s*$/.test(prefix);
+  const chainedDot = !dotQualMatch && /[)\]]\s*\.\s*$/.test(prefix);
   const afterNew = /\bnew\s+$/.test(prefix);
 
-  if ((isCall || methodRefMatch) && !afterNew && !isJavaTypeName(name)) {
+  if ((isCall || methodRefMatch || chainedMethodRef) && !afterNew && !isJavaTypeName(name)) {
     if (hoverOnly) {
       return {
         start: id.start,
@@ -1222,16 +2513,35 @@ function javaReference(
       };
     }
 
+    const fullDoc = doc!;
     const imports = importIndex(lines, "jvm");
     const extraPkgs = jvmExtraPackages(imports);
-    const typeIndex = getJavaTypeIndex(doc);
-    const ownerType = absStart >= 0 ? enclosingJavaType(doc, absStart) : undefined;
+    const filePkg = imports.javaPackageHeader;
+    const typeIndex = getJavaTypeIndex(fullDoc);
+    const ownerType = absStart >= 0 ? enclosingJavaType(fullDoc, absStart) : undefined;
+    const isMethodRef = Boolean(methodRefMatch || chainedMethodRef);
+    const arity = isCall
+      ? (() => {
+          const openCol = skipWsForward(line, id.end);
+          const ctx = rawCallContext(lines, effectiveLineIdx, line, openCol);
+          return countJavaCallArgs(ctx.text, ctx.openPos);
+        })()
+      : undefined;
+
     const qualifierName = dotQualMatch?.[1] ?? methodRefMatch?.[1];
     if (qualifierName) {
       if (qualifierName === "this" || qualifierName === "super") {
+        const callKind: SymbolCallKind = isMethodRef ? "method_ref" : qualifierName;
         if (qualifierName === "this") {
           const ownerInfo = ownerType ? typeIndex.typeByName.get(ownerType) : undefined;
-          const localLine = javaMethodDeclarationLineMasked(doc.masked, doc.lineStarts, name, ownerType, ownerInfo);
+          const localLine = javaMethodDeclarationLineMasked(
+            fullDoc.masked,
+            fullDoc.lineStarts,
+            name,
+            ownerType,
+            ownerInfo,
+            arity,
+          );
           if (localLine && localLine !== currentLineNum) {
             return {
               start: id.start,
@@ -1240,6 +2550,9 @@ function javaReference(
               member: name,
               methodKind: "call",
               ownerType,
+              ...(filePkg ? { ownerPackage: filePkg } : {}),
+              ...(arity !== undefined ? { arity } : {}),
+              callKind,
               sameFileLine: localLine,
               exts,
               sourceDir,
@@ -1253,6 +2566,9 @@ function javaReference(
           member: name,
           methodKind: "call",
           ownerType,
+          ...(filePkg ? { ownerPackage: filePkg } : {}),
+          ...(arity !== undefined ? { arity } : {}),
+          callKind,
           exts,
           sourceDir,
         };
@@ -1260,20 +2576,25 @@ function javaReference(
 
       // Static call / method reference on a TypeName (e.g. `SearchDimension.fromName(...)`, `StringUtils.isBlank(...)`)
       if (isJavaTypeName(qualifierName)) {
+        const callKind: SymbolCallKind = isMethodRef ? "method_ref" : "static";
+        const pkg = imports.entries.get(qualifierName)?.javaPackage;
         const qualInfo = typeIndex.typeByName.get(qualifierName);
         const localLine = qualInfo
-          ? javaDeclarationLineMasked(doc.masked, doc.lineStarts, qualifierName, name, qualInfo)
+          ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, qualifierName, name, arity, qualInfo).memberLine
           : undefined;
         if (localLine && localLine !== currentLineNum) {
           return buildJavaReference(
             qualifierName,
-            imports.entries.get(qualifierName)?.javaPackage,
+            pkg,
             id,
             sourcePath,
             name,
             {
               methodKind: "call",
               ownerType: qualifierName,
+              ...((pkg ?? filePkg) ? { ownerPackage: pkg ?? filePkg } : {}),
+              ...(arity !== undefined ? { arity } : {}),
+              callKind,
               sameFileLine: localLine,
             },
             extraPkgs,
@@ -1281,36 +2602,72 @@ function javaReference(
         }
         return buildJavaReference(
           qualifierName,
-          imports.entries.get(qualifierName)?.javaPackage,
+          pkg,
           id,
           sourcePath,
           name,
           {
             methodKind: "call",
             ownerType: qualifierName,
+            ...((pkg ?? filePkg) ? { ownerPackage: pkg ?? filePkg } : {}),
+            ...(arity !== undefined ? { arity } : {}),
+            callKind,
           },
           extraPkgs,
         );
       }
 
-      // Instance call on a variable/field/param (e.g. `dimension.getDefaultMatchMode()`, `service.resolve(...)`)
+      // Check whether the variable qualifier is preceded by `this.` or another object's `.` (`a.field.method()`)
+      const qualStartInPrefix = prefix.lastIndexOf(qualifierName);
+      const beforeQual = qualStartInPrefix >= 0 ? prefix.slice(0, qualStartInPrefix) : "";
+      const isThisField = /\bthis\s*\.\s*$/.test(beforeQual);
+      const isChainedField = !isThisField && /\.\s*$/.test(beforeQual);
+
+      if (isChainedField) {
+        const dotPosInLine = prefix.lastIndexOf(isMethodRef ? "::" : ".");
+        const dotAbsPos = lineStart >= 0 && dotPosInLine >= 0 ? lineStart + dotPosInLine : -1;
+        const receiverExpr =
+          dotAbsPos >= 0 ? extractJavaReceiverExpr(fullDoc, line, lineStart, dotAbsPos) : undefined;
+        return {
+          start: id.start,
+          end: id.end,
+          query: name,
+          member: name,
+          methodKind: "call",
+          ...(filePkg ? { ownerPackage: filePkg } : {}),
+          ...(arity !== undefined ? { arity } : {}),
+          ...(receiverExpr ? { receiverExpr } : {}),
+          callKind: isMethodRef ? "method_ref" : "chained",
+          exts,
+          sourceDir,
+        };
+      }
+
+      // Instance call / method reference on a variable/field/param (e.g. `dimension.getDefaultMatchMode()`, `this.service.resolve(...)`)
+      const callKind: SymbolCallKind = isMethodRef ? "method_ref" : "instance";
       const inferred =
-        absStart >= 0 ? inferJavaVariableType(doc.masked, absStart, qualifierName) : undefined;
+        absStart >= 0
+          ? inferJavaVariableTypeScoped(fullDoc, absStart, qualifierName, isKotlin, isThisField)
+          : undefined;
       if (inferred) {
         const inferredInfo = typeIndex.typeByName.get(inferred.typeName);
         const localLine = inferredInfo
-          ? javaDeclarationLineMasked(doc.masked, doc.lineStarts, inferred.typeName, name, inferredInfo)
+          ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, inferred.typeName, name, arity, inferredInfo).memberLine
           : undefined;
         if (localLine && localLine !== currentLineNum) {
+          const pkg = imports.entries.get(inferred.typeName)?.javaPackage;
           return buildJavaReference(
             inferred.typeName,
-            imports.entries.get(inferred.typeName)?.javaPackage,
+            pkg,
             id,
             sourcePath,
             name,
             {
               methodKind: "call",
               ownerType: inferred.typeName,
+              ...((pkg ?? filePkg) ? { ownerPackage: pkg ?? filePkg } : {}),
+              ...(arity !== undefined ? { arity } : {}),
+              callKind,
               sameFileLine: localLine,
             },
             extraPkgs,
@@ -1328,6 +2685,9 @@ function javaReference(
           {
             methodKind: "call",
             ownerType: inferred.typeName,
+            ...((pkg ?? filePkg) ? { ownerPackage: pkg ?? filePkg } : {}),
+            ...(arity !== undefined ? { arity } : {}),
+            callKind,
           },
           extraPkgs,
         );
@@ -1340,18 +2700,87 @@ function javaReference(
         query: name,
         member: name,
         methodKind: "call",
+        ...(filePkg ? { ownerPackage: filePkg } : {}),
+        ...(arity !== undefined ? { arity } : {}),
+        callKind,
         exts,
         sourceDir,
       };
     }
 
-    if (chainedDot) {
+    if (chainedDot || chainedMethodRef) {
+      const callKind: SymbolCallKind = chainedMethodRef ? "method_ref" : "chained";
+      const sepPos = prefix.lastIndexOf(chainedMethodRef ? "::" : ".");
+      const sepAbsPos = lineStart >= 0 && sepPos >= 0 ? lineStart + sepPos : -1;
+      const receiverExpr =
+        sepAbsPos >= 0 ? extractJavaReceiverExpr(fullDoc, line, lineStart, sepAbsPos) : undefined;
+      const inferred =
+        receiverExpr && absStart >= 0
+          ? inferJavaExprType(
+              receiverExpr,
+              fullDoc,
+              absStart,
+              enclosingJavaTypes(fullDoc, absStart),
+              isKotlin,
+              new Set(),
+              0,
+            )
+          : undefined;
+      if (inferred) {
+        const inferredInfo = typeIndex.typeByName.get(inferred.typeName);
+        const localLine = inferredInfo
+          ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, inferred.typeName, name, arity, inferredInfo).memberLine
+          : undefined;
+        if (localLine && localLine !== currentLineNum) {
+          const pkg = imports.entries.get(inferred.typeName)?.javaPackage;
+          return buildJavaReference(
+            inferred.typeName,
+            pkg,
+            id,
+            sourcePath,
+            name,
+            {
+              methodKind: "call",
+              ownerType: inferred.typeName,
+              ...((pkg ?? filePkg) ? { ownerPackage: pkg ?? filePkg } : {}),
+              ...(arity !== undefined ? { arity } : {}),
+              ...(receiverExpr ? { receiverExpr } : {}),
+              callKind,
+              sameFileLine: localLine,
+            },
+            extraPkgs,
+          );
+        }
+        const targetType =
+          inferred.outerType && !imports.entries.has(inferred.typeName) ? inferred.outerType : inferred.typeName;
+        const pkg = imports.entries.get(targetType)?.javaPackage;
+        return buildJavaReference(
+          targetType,
+          pkg,
+          id,
+          sourcePath,
+          name,
+          {
+            methodKind: "call",
+            ownerType: inferred.typeName,
+            ...((pkg ?? filePkg) ? { ownerPackage: pkg ?? filePkg } : {}),
+            ...(arity !== undefined ? { arity } : {}),
+            ...(receiverExpr ? { receiverExpr } : {}),
+            callKind,
+          },
+          extraPkgs,
+        );
+      }
       return {
         start: id.start,
         end: id.end,
         query: name,
         member: name,
         methodKind: "call",
+        ...(filePkg ? { ownerPackage: filePkg } : {}),
+        ...(arity !== undefined ? { arity } : {}),
+        ...(receiverExpr ? { receiverExpr } : {}),
+        callKind,
         exts,
         sourceDir,
       };
@@ -1359,7 +2788,14 @@ function javaReference(
 
     // Unqualified call `resolveActiveRules(...)` -> current file, static import, or workspace fallback
     const ownerInfo = ownerType ? typeIndex.typeByName.get(ownerType) : undefined;
-    const localLine = javaMethodDeclarationLineMasked(doc.masked, doc.lineStarts, name, ownerType, ownerInfo);
+    const localLine = javaMethodDeclarationLineMasked(
+      fullDoc.masked,
+      fullDoc.lineStarts,
+      name,
+      ownerType,
+      ownerInfo,
+      arity,
+    );
     if (localLine && localLine !== currentLineNum) {
       return {
         start: id.start,
@@ -1368,6 +2804,9 @@ function javaReference(
         member: name,
         methodKind: "call",
         ownerType,
+        ...(filePkg ? { ownerPackage: filePkg } : {}),
+        ...(arity !== undefined ? { arity } : {}),
+        callKind: "unqualified",
         sameFileLine: localLine,
         exts,
         sourceDir,
@@ -1375,15 +2814,19 @@ function javaReference(
     }
     const staticOwner = imports.entries.get(name)?.staticOwner;
     if (staticOwner) {
+      const staticPkg = staticOwner.pkg || undefined;
       return buildJavaReference(
         staticOwner.type,
-        staticOwner.pkg || undefined,
+        staticPkg,
         id,
         sourcePath,
         name,
         {
           methodKind: "call",
           ownerType: staticOwner.type,
+          ...((staticPkg ?? filePkg) ? { ownerPackage: staticPkg ?? filePkg } : {}),
+          ...(arity !== undefined ? { arity } : {}),
+          callKind: "unqualified",
         },
         extraPkgs,
       );
@@ -1395,6 +2838,9 @@ function javaReference(
       member: name,
       methodKind: "call",
       ownerType,
+      ...(filePkg ? { ownerPackage: filePkg } : {}),
+      ...(arity !== undefined ? { arity } : {}),
+      callKind: "unqualified",
       exts,
       sourceDir,
     };
@@ -1405,9 +2851,10 @@ function javaReference(
   if (hoverOnly) {
     return buildJavaReference(name, undefined, id, sourcePath);
   }
+  const fullDoc = doc!;
   const imports = importIndex(lines, "jvm");
   const extraPkgs = jvmExtraPackages(imports);
-  const localTypeLine = getJavaTypeIndex(doc).typeByName.get(name)?.line;
+  const localTypeLine = getJavaTypeIndex(fullDoc).typeByName.get(name)?.line;
   if (localTypeLine && localTypeLine !== currentLineNum) {
     return buildJavaReference(
       name,
@@ -2376,13 +3823,14 @@ export function maskJavaSource(text: string): string {
   return out.join("");
 }
 
-function javaDeclarationLineMasked(
+function javaMemberLineInTypeMasked(
   masked: string,
   lineStarts: Int32Array,
   typeName: string,
-  member?: string,
+  member: string,
+  arity?: number,
   typeInfo?: TypeDeclInfo,
-): number | undefined {
+): { typeLine: number | undefined; memberLine: number | undefined } {
   let typeIndex = -1;
   let kind = "";
   let open = -1;
@@ -2397,21 +3845,24 @@ function javaDeclarationLineMasked(
     const escaped = typeName.replace(/\$/g, "\\$");
     const declaration = new RegExp(`(^|[^\\w$.@])(class|interface|enum|record|@interface)\\s+${escaped}(?![\\w$])`, "g");
     const match = declaration.exec(masked);
-    if (!match) return undefined;
+    if (!match) return { typeLine: undefined, memberLine: undefined };
     typeIndex = match.index + match[1].length;
     kind = match[2];
     typeLine = lineOfIndexWithStarts(lineStarts, typeIndex);
-    if (member) open = masked.indexOf("{", typeIndex);
+    open = masked.indexOf("{", typeIndex);
   }
 
-  if (typeIndex < 0) return undefined;
-  if (!member) return typeLine;
-  if (open < 0) return typeLine;
+  if (typeIndex < 0) return { typeLine: undefined, memberLine: undefined };
+  if (open < 0) return { typeLine, memberLine: undefined };
 
   const memberPattern = new RegExp(`(^|[^\\w$.])${member.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
   memberPattern.lastIndex = open;
   let depth = 0;
   let scanned = open;
+  let varargsMethodLine: number | undefined;
+  let firstMethodLine: number | undefined;
+  let firstFieldLine: number | undefined;
+
   for (let match = memberPattern.exec(masked); match; match = memberPattern.exec(masked)) {
     const index = match.index + match[1].length;
     for (; scanned < index; scanned += 1) {
@@ -2427,28 +3878,88 @@ function javaDeclarationLineMasked(
     let nextAt = index + member.length;
     while (nextAt < masked.length && /\s/.test(masked[nextAt])) nextAt += 1;
     const next = masked[nextAt] ?? "";
+    const line = lineOfIndexWithStarts(lineStarts, index);
     if (kind === "enum" && (masked[prev] === "{" || masked[prev] === ",") && /[,;({}]/.test(next)) {
-      return lineOfIndexWithStarts(lineStarts, index);
+      return { typeLine, memberLine: line };
     }
     if (next === "(" && isJavaMethodDeclarationAt(masked, index, member.length, member)) {
-      return lineOfIndexWithStarts(lineStarts, index);
+      if (firstMethodLine === undefined) firstMethodLine = line;
+      if (arity === undefined) {
+        return { typeLine, memberLine: line };
+      }
+      const params = countJavaDeclParams(masked, nextAt);
+      if (params) {
+        if (params.min === arity && params.max === arity) {
+          return { typeLine, memberLine: line };
+        }
+        if (varargsMethodLine === undefined && arity >= params.min && arity <= params.max) {
+          varargsMethodLine = line;
+        }
+      }
+      continue;
     }
     if (prev >= 0 && /[\w>\]]/.test(masked[prev]) && /[=;,]/.test(next) && !(next === "=" && masked[nextAt + 1] === "=")) {
       let start = prev;
       while (start > 0 && /[\w$]/.test(masked[start - 1])) start -= 1;
       const token = masked.slice(start, prev + 1);
       if (!/^(return|new|else|case|throw|yield|assert)$/.test(token)) {
-        return lineOfIndexWithStarts(lineStarts, index);
+        if (arity === undefined) return { typeLine, memberLine: line };
+        if (firstFieldLine === undefined) firstFieldLine = line;
       }
     }
   }
-  return typeLine;
+
+  return {
+    typeLine,
+    memberLine: varargsMethodLine ?? firstMethodLine ?? firstFieldLine,
+  };
 }
 
-export function javaDeclarationLine(text: string, typeName: string, member?: string): number | undefined {
+function javaDeclarationLineMasked(
+  masked: string,
+  lineStarts: Int32Array,
+  typeName: string,
+  member?: string,
+  typeInfo?: TypeDeclInfo,
+  arity?: number,
+): number | undefined {
+  if (!member) {
+    if (typeInfo) return typeInfo.line;
+    const escaped = typeName.replace(/\$/g, "\\$");
+    const declaration = new RegExp(`(^|[^\\w$.@])(class|interface|enum|record|@interface)\\s+${escaped}(?![\\w$])`, "g");
+    const match = declaration.exec(masked);
+    if (!match) return undefined;
+    return lineOfIndexWithStarts(lineStarts, match.index + match[1].length);
+  }
+  const { typeLine, memberLine } = javaMemberLineInTypeMasked(masked, lineStarts, typeName, member, arity, typeInfo);
+  return memberLine ?? typeLine;
+}
+
+/**
+ * Returns the 1-based line of `member` (method/enum/field) declared directly inside `typeName`,
+ * preferring an overload matching `arity` (exact match -> varargs match -> first match).
+ * Returns `undefined` (NOT the type's own line) if `typeName` does not declare `member`.
+ */
+export function javaMethodLineInType(
+  text: string,
+  typeName: string,
+  member: string,
+  arity?: number,
+): number | undefined {
   const masked = maskJavaSource(text);
   const lineStarts = buildLineStarts(text);
-  return javaDeclarationLineMasked(masked, lineStarts, typeName, member);
+  return javaMemberLineInTypeMasked(masked, lineStarts, typeName, member, arity).memberLine;
+}
+
+export function javaDeclarationLine(
+  text: string,
+  typeName: string,
+  member?: string,
+  arity?: number,
+): number | undefined {
+  const masked = maskJavaSource(text);
+  const lineStarts = buildLineStarts(text);
+  return javaDeclarationLineMasked(masked, lineStarts, typeName, member, undefined, arity);
 }
 
 function javaMethodDeclarationLineMasked(
@@ -2457,6 +3968,7 @@ function javaMethodDeclarationLineMasked(
   methodName: string,
   ownerType?: string,
   ownerInfo?: TypeDeclInfo,
+  arity?: number,
 ): number | undefined {
   if (ownerType) {
     let open = -1;
@@ -2475,6 +3987,8 @@ function javaMethodDeclarationLineMasked(
       pattern.lastIndex = open;
       let depth = 0;
       let scanned = open;
+      let varargsLine: number | undefined;
+      let firstLine: number | undefined;
       for (let m = pattern.exec(masked); m; m = pattern.exec(masked)) {
         const idx = m.index + m[1].length;
         for (; scanned < idx; scanned += 1) {
@@ -2485,31 +3999,56 @@ function javaMethodDeclarationLineMasked(
         }
         if (depth === 0) break;
         if (depth === 1 && isJavaMethodDeclarationAt(masked, idx, methodName.length, methodName)) {
-          return lineOfIndexWithStarts(lineStarts, idx);
+          const line = lineOfIndexWithStarts(lineStarts, idx);
+          if (firstLine === undefined) firstLine = line;
+          if (arity === undefined) return line;
+          const openParen = skipWsForward(masked, idx + methodName.length);
+          const params = countJavaDeclParams(masked, openParen);
+          if (params) {
+            if (params.min === arity && params.max === arity) return line;
+            if (varargsLine === undefined && arity >= params.min && arity <= params.max) {
+              varargsLine = line;
+            }
+          }
         }
       }
+      if (varargsLine !== undefined) return varargsLine;
+      if (firstLine !== undefined) return firstLine;
     }
   }
 
   const pattern = new RegExp(`(^|[^\\w$.])${methodName.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
+  let varargsLine: number | undefined;
+  let firstLine: number | undefined;
   for (let m = pattern.exec(masked); m; m = pattern.exec(masked)) {
     const idx = m.index + m[1].length;
     if (isJavaMethodDeclarationAt(masked, idx, methodName.length, methodName)) {
-      return lineOfIndexWithStarts(lineStarts, idx);
+      const line = lineOfIndexWithStarts(lineStarts, idx);
+      if (firstLine === undefined) firstLine = line;
+      if (arity === undefined) return line;
+      const openParen = skipWsForward(masked, idx + methodName.length);
+      const params = countJavaDeclParams(masked, openParen);
+      if (params) {
+        if (params.min === arity && params.max === arity) return line;
+        if (varargsLine === undefined && arity >= params.min && arity <= params.max) {
+          varargsLine = line;
+        }
+      }
     }
   }
-  return undefined;
+  return varargsLine ?? firstLine;
 }
 
-/** Find a method declaration line in Java/Kotlin source, preferring `ownerType` if specified. */
+/** Find a method declaration line in Java/Kotlin source, preferring `ownerType` and overload `arity` if specified. */
 export function javaMethodDeclarationLine(
   text: string,
   methodName: string,
   ownerType?: string,
+  arity?: number,
 ): number | undefined {
   const masked = maskJavaSource(text);
   const lineStarts = buildLineStarts(text);
-  return javaMethodDeclarationLineMasked(masked, lineStarts, methodName, ownerType);
+  return javaMethodDeclarationLineMasked(masked, lineStarts, methodName, ownerType, undefined, arity);
 }
 
 function escapeRegExp(text: string): string {
@@ -2529,17 +4068,21 @@ export function declarationLineForLanguage(
   language: string | null | undefined,
   symbol: string,
   ownerType?: string,
+  arity?: number,
 ): number | undefined {
   if (!content || !symbol) return undefined;
   const lang = (language ?? "").toLowerCase();
   if (lang === "java" || lang === "kotlin" || lang === "kt" || lang === "kts") {
     if (ownerType && ownerType !== symbol) {
-      return javaDeclarationLine(content, ownerType, symbol) ?? javaMethodDeclarationLine(content, symbol, ownerType);
+      return (
+        javaDeclarationLine(content, ownerType, symbol, arity) ??
+        javaMethodDeclarationLine(content, symbol, ownerType, arity)
+      );
     }
     if (TYPE_NAME.test(symbol)) {
-      return javaDeclarationLine(content, symbol) ?? javaMethodDeclarationLine(content, symbol);
+      return javaDeclarationLine(content, symbol) ?? javaMethodDeclarationLine(content, symbol, undefined, arity);
     }
-    return javaMethodDeclarationLine(content, symbol, ownerType);
+    return javaMethodDeclarationLine(content, symbol, ownerType, arity);
   }
 
   const sym = escapeRegExp(symbol);

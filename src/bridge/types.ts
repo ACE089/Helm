@@ -450,6 +450,16 @@ export interface WorkspaceFileEntry {
   isHidden: boolean;
 }
 
+export type SymbolCallKind =
+  | "instance"
+  | "static"
+  | "unqualified"
+  | "this"
+  | "super"
+  | "method_ref"
+  | "chained"
+  | "inherited";
+
 export interface WorkspaceSymbolMatch {
   path: string;
   name: string;
@@ -458,6 +468,8 @@ export interface WorkspaceSymbolMatch {
   matchStart: number;
   matchEnd: number;
   isDeclaration: boolean;
+  ownerType?: string;
+  confidence?: "exact" | "possible";
 }
 
 export interface SearchWorkspaceSymbolOpts {
@@ -465,6 +477,16 @@ export interface SearchWorkspaceSymbolOpts {
   sourcePath?: string;
   sourceLine?: number;
   ownerType?: string;
+  ownerPackage?: string;
+  arity?: number;
+  receiverExpr?: string;
+  callKind?: SymbolCallKind;
+}
+
+export interface WorkspaceFileWriteResult {
+  path: string;
+  size: number;
+  stamp: string | null;
 }
 
 export interface CodexGenerateCommitMessageParams {
@@ -1130,6 +1152,12 @@ export interface Bridge {
     opts?: SearchWorkspaceSymbolOpts,
   ): Promise<WorkspaceSymbolMatch[]>;
   readWorkspaceFile(cwd: string, relPath: string): Promise<WorkspaceFileContent>;
+  writeWorkspaceFile?(
+    cwd: string,
+    relPath: string,
+    content: string,
+    expectedStamp?: string | null,
+  ): Promise<WorkspaceFileWriteResult>;
   workspaceFileStamps?(cwd: string, relPaths: string[]): Promise<(string | null)[]>;
   resolveExternalDependency?(
     cwd: string,

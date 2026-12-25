@@ -69,6 +69,7 @@ import type {
   WorktreeRepoStatus,
   WorkspaceFileContent,
   WorkspaceFileEntry,
+  WorkspaceFileWriteResult,
   WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceTreeCapture,
@@ -1612,6 +1613,18 @@ function createInitialMockRepos(): MockGitRepo[] {
 
 export function createMockBridge(scenario: string): Bridge {
   const installedSkills = new Set<string>();
+  const mockFileOverrides = new Map<string, { content: string; version: number }>();
+  const mockFileStampFor = (relPath: string): string => {
+    if (relPath.startsWith("jar:") || relPath.startsWith("jdk:/")) return "virtual";
+    if (relPath.startsWith("external:")) return `mock:${relPath}`;
+    try {
+      const cleanPath = normalizeMockRelPath(relPath, false);
+      const override = mockFileOverrides.get(cleanPath);
+      return override ? `mock:${cleanPath}:v${override.version}` : `mock:${cleanPath}`;
+    } catch {
+      return `mock:${relPath}`;
+    }
+  };
   const demoPlugin = {
     id: "plugin.demo" as const, name: "示例助手", version: "1.0.0", apiVersion: "1.3.0", source: "demo", root: "/demo",
     enabled: true, status: "ready" as const, message: "", runtime: null, capabilities: ["chat.usage", "usage.history"], settings: [], values: {},
@@ -3922,9 +3935,66 @@ export function createMockBridge(scenario: string): Bridge {
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
     searchWorkspaceSymbol: async () => [],
-    readWorkspaceFile: async (_cwd, relPath) => mockReadWorkspaceFile(relPath),
-    workspaceFileStamps: async (_cwd, relPaths) =>
-      relPaths.map((rel) => (rel.startsWith("jar:") || rel.startsWith("jdk:/") ? "virtual" : `mock:${rel}`)),
+    readWorkspaceFile: async (_cwd, relPath) => {
+      const result = mockReadWorkspaceFile(relPath);
+      if (
+        !result.isBinary &&
+        !result.isImage &&
+        !relPath.startsWith("jar:") &&
+        !relPath.startsWith("jdk:/") &&
+        !relPath.startsWith("external:")
+      ) {
+        const override = mockFileOverrides.get(result.path);
+        if (override) {
+          return {
+            ...result,
+            content: override.content,
+            size: utf8ByteLength(override.content),
+            stamp: `mock:${result.path}:v${override.version}`,
+          };
+        }
+        return {
+          ...result,
+          stamp: result.stamp ?? `mock:${result.path}`,
+        };
+      }
+      return result;
+    },
+    writeWorkspaceFile: async (
+      _cwd,
+      relPath,
+      content,
+      expectedStamp,
+    ): Promise<WorkspaceFileWriteResult> => {
+      if (relPath.startsWith("jar:") || relPath.startsWith("jdk:/") || relPath.startsWith("external:")) {
+        throw { code: "bad_request", message: `只读路径不支持写入: ${relPath}` };
+      }
+      const cleanPath = normalizeMockRelPath(relPath, false);
+      const existing = MOCK_WORKSPACE_FILES.find((f) => f.path === cleanPath);
+      const override = mockFileOverrides.get(cleanPath);
+      if (!existing && !override) {
+        const isDir = MOCK_WORKSPACE_FILES.some((f) => f.path.startsWith(`${cleanPath}/`));
+        if (isDir) {
+          throw { code: "bad_request", message: `目标路径不是有效文件: ${relPath}` };
+        }
+        throw { code: "not_found", message: `路径不存在: ${relPath}` };
+      }
+      if (existing && (existing.isBinary || existing.isImage)) {
+        throw { code: "bad_request", message: "二进制或图片文件不支持直接写入" };
+      }
+      const currentStamp = override ? `mock:${cleanPath}:v${override.version}` : `mock:${cleanPath}`;
+      if (expectedStamp != null && expectedStamp !== currentStamp) {
+        throw { code: "file_conflict", message: "文件已在外部修改，请重新加载或覆盖保存" };
+      }
+      const nextVersion = (override?.version ?? 0) + 1;
+      mockFileOverrides.set(cleanPath, { content, version: nextVersion });
+      return {
+        path: cleanPath,
+        size: utf8ByteLength(content),
+        stamp: `mock:${cleanPath}:v${nextVersion}`,
+      };
+    },
+    workspaceFileStamps: async (_cwd, relPaths) => relPaths.map(mockFileStampFor),
     resolveExternalDependency: async (_cwd, query) => mockResolveExternalDependency(query),
     revealInFinder: async (_cwd, relPath) => {
       console.info("reveal in finder (mock):", relPath);

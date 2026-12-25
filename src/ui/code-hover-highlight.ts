@@ -149,6 +149,7 @@ export function applyCodeRefHover(
   lineEl: HTMLElement,
   start: number,
   end: number,
+  precomputedRects?: DOMRect[],
 ): CodeRefHoverHandle | null {
   if (start < 0 || end <= start) return null;
   const slices = collectTextSlices(lineEl, start, end);
@@ -169,7 +170,7 @@ export function applyCodeRefHover(
     ) {
       const parentEl = parent as HTMLElement;
       parentEl.classList.add(CODE_REF_HOVER_CLASS);
-      const rects = collectElementRects(parentEl);
+      const rects = precomputedRects !== undefined ? precomputedRects : collectElementRects(parentEl);
       let cleared = false;
       return {
         el: lineEl,
@@ -190,8 +191,13 @@ export function applyCodeRefHover(
 
   // Do not mutate text nodes while a non-collapsed user selection intersects them.
   if (selectionIntersectsNodes(doc, slices.map((s) => s.node))) {
-    const range = textRangeInElement(lineEl, start, end);
-    const rects = range && typeof range.getClientRects === "function" ? Array.from(range.getClientRects()) : [];
+    let rects: DOMRect[];
+    if (precomputedRects !== undefined) {
+      rects = precomputedRects;
+    } else {
+      const range = textRangeInElement(lineEl, start, end);
+      rects = range && typeof range.getClientRects === "function" ? Array.from(range.getClientRects()) : [];
+    }
     return {
       el: lineEl,
       start,
@@ -225,9 +231,14 @@ export function applyCodeRefHover(
 
   if (wrappers.length === 0) return null;
 
-  const rects: DOMRect[] = [];
-  for (const wrapper of wrappers) {
-    rects.push(...collectElementRects(wrapper));
+  let rects: DOMRect[];
+  if (precomputedRects !== undefined) {
+    rects = precomputedRects;
+  } else {
+    rects = [];
+    for (const wrapper of wrappers) {
+      rects.push(...collectElementRects(wrapper));
+    }
   }
 
   let cleared = false;

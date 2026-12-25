@@ -1,15 +1,24 @@
 import type { MouseEvent, RefObject } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { WorkspaceFileEntry } from "../bridge/types";
+import type { WorkspaceFileContent, WorkspaceFileEntry, WorkspaceSymbolMatch } from "../bridge/types";
+import type { FileReference } from "./file-navigation";
 
 const harness = vi.hoisted(() => ({
   slots: [] as Array<{ value?: unknown; deps?: unknown[]; cleanup?: () => void }>,
   effects: [] as Array<() => void>,
   cursor: 0,
   search: vi.fn(),
+  searchSymbol: vi.fn(),
+  readFile: vi.fn(),
   open: vi.fn(),
   clearHover: vi.fn(),
+  applyHover: vi.fn(),
   toast: vi.fn(),
+  referenceAt: vi.fn<(...args: unknown[]) => FileReference | null>(),
+  plainOffset: vi.fn<(...args: unknown[]) => number | null>(),
+  textRange: vi.fn(),
+  javaMethodLineInType: vi.fn<(...args: unknown[]) => number | undefined>(),
+  javaDeclarationLine: vi.fn<(...args: unknown[]) => number | undefined>(),
 }));
 
 vi.mock("react", () => ({
@@ -46,27 +55,56 @@ vi.mock("../app-store", () => ({ useApp: { getState: () => ({
 }) } }));
 vi.mock("../bridge", () => ({ bridge: {
   searchWorkspaceFiles: harness.search,
-  readWorkspaceFile: vi.fn(),
+  searchWorkspaceSymbol: harness.searchSymbol,
+  readWorkspaceFile: harness.readFile,
 } }));
 vi.mock("../locale", () => ({ msg: (value: string) => value }));
 vi.mock("./file-navigation", () => ({
-  referenceAt: () => ({ start: 0, end: 4, query: "Type", typeName: "Type" }),
+  referenceAt: (...args: unknown[]) => harness.referenceAt(...args),
   caretOffsetAt: () => ({ node: {}, offset: 1 }),
-  plainOffsetInElement: () => 1,
-  textRangeInElement: () => ({ getClientRects: () => [{ left: 0, top: 0, right: 100, bottom: 30 }] }),
+  plainOffsetInElement: (...args: unknown[]) => harness.plainOffset(...args),
+  textRangeInElement: (...args: unknown[]) => harness.textRange(...args),
   lookupJavaFiles: (_cwd: string, _query: string, load: () => unknown) => load(),
   matchingFiles: (_ref: unknown, entries: unknown) => entries,
+  javaMethodLineInType: (...args: unknown[]) => harness.javaMethodLineInType(...args),
+  javaDeclarationLine: (...args: unknown[]) => harness.javaDeclarationLine(...args),
+  declarationLineForLanguage: () => undefined,
+  lookupExternalDependency: () => Promise.resolve(null),
+  readRelativeFileReference: () => Promise.resolve(null),
 }));
 vi.mock("./code-hover-highlight", () => ({
   clearStaleCodeRefHovers: vi.fn(),
-  applyCodeRefHover: (el: HTMLElement, start: number, end: number) => ({
-    el, start, end, rects: [{ left: 0, top: 0, right: 100, bottom: 30 }], clear: harness.clearHover,
-  }),
+  applyCodeRefHover: (el: HTMLElement, start: number, end: number, precomputedRects?: DOMRect[]) => {
+    harness.applyHover(el, start, end, precomputedRects);
+    return {
+      el,
+      start,
+      end,
+      rects: precomputedRects ?? [{ left: 0, top: 0, right: 100, bottom: 30 }],
+      clear: harness.clearHover,
+    };
+  },
 }));
 
 class Surface extends EventTarget {
-  style = { cursor: "" };
+  cursorWrites = 0;
+  private _cursor = "";
+  style = {
+    get cursor() {
+      return this._owner._cursor;
+    },
+    set cursor(val: string) {
+      this._owner.cursorWrites += 1;
+      this._owner._cursor = val;
+    },
+    _owner: null as unknown as Surface,
+  };
+  dataset: Record<string, string | undefined> = {};
   isConnected = true;
+  constructor() {
+    super();
+    this.style._owner = this;
+  }
   contains(target: unknown) { return target === this; }
   closest() { return this; }
 }
@@ -82,9 +120,20 @@ beforeEach(() => {
   harness.effects = [];
   harness.cursor = 0;
   harness.search.mockReset();
+  harness.searchSymbol.mockReset();
+  harness.readFile.mockReset();
   harness.open.mockReset();
   harness.clearHover.mockReset();
+  harness.applyHover.mockReset();
   harness.toast.mockReset();
+  harness.referenceAt.mockReset();
+  harness.referenceAt.mockReturnValue({ start: 0, end: 4, query: "Type", typeName: "Type" });
+  harness.plainOffset.mockReset();
+  harness.plainOffset.mockReturnValue(1);
+  harness.textRange.mockReset();
+  harness.textRange.mockReturnValue({ getClientRects: () => [{ left: 0, top: 0, right: 100, bottom: 30 }] });
+  harness.javaMethodLineInType.mockReset();
+  harness.javaDeclarationLine.mockReset();
   container = new Surface();
   win = new EventTarget();
   frames = new Map();
@@ -172,5 +221,251 @@ describe("code navigation lifecycle", () => {
     expect(harness.clearHover).toHaveBeenCalledTimes(2);
     expect(container.style.cursor).toBe("");
     expect(frames.size).toBe(0);
+  });
+
+  it("syncs data-nav-mod attribute on container without React re-renders and clears on release/blur/visibility/inactive", async () => {
+    const render = await mount();
+    const nav = render();
+    expect(container.dataset.navMod).toBeUndefined();
+
+    win.dispatchEvent(Object.assign(new Event("keydown"), { key: "Meta", repeat: false }));
+    expect(container.dataset.navMod).toBe("true");
+
+    win.dispatchEvent(Object.assign(new Event("keyup"), { key: "Meta" }));
+    expect(container.dataset.navMod).toBeUndefined();
+
+    nav.handleCodeMouseMove(pointer(20, true));
+    expect(container.dataset.navMod).toBe("true");
+    // Precomputed rects passed straight to applyCodeRefHover to avoid post-write reflow
+    expect(harness.applyHover).toHaveBeenCalledWith(
+      container,
+      0,
+      4,
+      [{ left: 0, top: 0, right: 100, bottom: 30 }],
+    );
+
+    win.dispatchEvent(new Event("blur"));
+    expect(container.dataset.navMod).toBeUndefined();
+
+    nav.handleCodeMouseMove(pointer(20, true));
+    expect(container.dataset.navMod).toBe("true");
+    (document as unknown as { hidden: boolean }).hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    expect(container.dataset.navMod).toBeUndefined();
+    (document as unknown as { hidden: boolean }).hidden = false;
+
+    nav.handleCodeMouseMove(pointer(20, true));
+    expect(container.dataset.navMod).toBe("true");
+    render("src/Source.java", false);
+    expect(container.dataset.navMod).toBeUndefined();
+  });
+
+  it("caches hover misses by (lineEl, offset) and <2px jitter, invalidating on scroll", async () => {
+    harness.referenceAt.mockReturnValue(null);
+    const render = await mount();
+    const nav = render();
+
+    nav.handleCodeMouseMove(pointer(20, true));
+    expect(harness.referenceAt).toHaveBeenCalledTimes(1);
+    expect(container.cursorWrites).toBe(0);
+
+    // Flush rAF so next move evaluates immediately
+    for (const cb of Array.from(frames.values())) cb(0);
+    frames.clear();
+
+    // Same offset & <2px jitter -> skipped before referenceAt
+    nav.handleCodeMouseMove(pointer(21, true));
+    expect(harness.referenceAt).toHaveBeenCalledTimes(1);
+    for (const cb of Array.from(frames.values())) cb(0);
+    frames.clear();
+
+    // Larger move at same (lineEl, offset) -> still hits miss-cache and skips referenceAt
+    nav.handleCodeMouseMove(pointer(40, true));
+    expect(harness.referenceAt).toHaveBeenCalledTimes(1);
+    for (const cb of Array.from(frames.values())) cb(0);
+    frames.clear();
+
+    // Scroll clears miss-cache -> next move re-evaluates referenceAt
+    container.dispatchEvent(new Event("scroll"));
+    nav.handleCodeMouseMove(pointer(40, true));
+    expect(harness.referenceAt).toHaveBeenCalledTimes(2);
+  });
+
+  it("forwards rich symbol options (ownerPackage, arity, receiverExpr, callKind) to searchWorkspaceSymbol", async () => {
+    harness.referenceAt.mockReturnValue({
+      start: 0,
+      end: 8,
+      query: "preCheck",
+      member: "preCheck",
+      methodKind: "call",
+      ownerPackage: "com/example/flow",
+      arity: 1,
+      receiverExpr: "selector.select(ds)",
+      callKind: "chained",
+      exts: ["java", "kt"],
+    });
+    harness.searchSymbol.mockResolvedValue([
+      {
+        path: "app/src/main/java/com/example/flow/BaseChecker.java",
+        name: "BaseChecker.java",
+        line: 25,
+        lineText: "public void preCheck(Object x) {}",
+        matchStart: 12,
+        matchEnd: 20,
+        isDeclaration: true,
+      },
+    ] satisfies WorkspaceSymbolMatch[]);
+    harness.readFile.mockResolvedValue({
+      path: "app/src/main/java/com/example/flow/BaseChecker.java",
+      name: "BaseChecker.java",
+      size: 40,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "public class BaseChecker {}",
+      mediaType: null,
+      imageData: null,
+      language: "java",
+    } satisfies WorkspaceFileContent);
+
+    const render = await mount();
+    const nav = render();
+    nav.handleCodeClick(pointer(20, true));
+    for (let i = 0; i < 8; i += 1) await Promise.resolve();
+
+    expect(harness.searchSymbol).toHaveBeenCalledWith(
+      "/workspace",
+      "preCheck",
+      "declarations",
+      expect.objectContaining({
+        exts: ["java", "kt"],
+        sourcePath: "src/Source.java",
+        ownerPackage: "com/example/flow",
+        arity: 1,
+        receiverExpr: "selector.select(ds)",
+        callKind: "chained",
+      }),
+    );
+    expect(harness.open).toHaveBeenCalledWith(
+      "app/src/main/java/com/example/flow/BaseChecker.java",
+      expect.objectContaining({ line: 25 }),
+    );
+  });
+
+  it("resolves inherited methods via searchWorkspaceSymbol when javaMethodLineInType returns undefined", async () => {
+    harness.referenceAt.mockReturnValue({
+      start: 0,
+      end: 5,
+      query: "com/example/ChildService",
+      targetPath: "com/example/ChildService",
+      typeName: "ChildService",
+      member: "reset",
+      methodKind: "call",
+      ownerType: "ChildService",
+      ownerPackage: "com/example",
+      arity: 1,
+      callKind: "instance",
+      exts: ["java", "kt"],
+    });
+    harness.search.mockResolvedValue([
+      { path: "app/src/main/java/com/example/ChildService.java", name: "ChildService.java", isDir: false, isHidden: false, size: 10 },
+    ]);
+    harness.readFile.mockImplementation(async (_cwd: string, path: string) => ({
+      path,
+      name: path.split("/").pop()!,
+      size: 50,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "public class ChildService extends BaseService {}",
+      mediaType: null,
+      imageData: null,
+      language: "java",
+    }));
+    harness.javaMethodLineInType.mockReturnValue(undefined);
+    harness.javaDeclarationLine.mockReturnValue(1);
+
+    // Case 1: single inherited match -> jump straight to BaseService.java
+    harness.searchSymbol.mockResolvedValueOnce([
+      {
+        path: "app/src/main/java/com/example/BaseService.java",
+        name: "BaseService.java",
+        line: 42,
+        lineText: "protected void reset(int id) {}",
+        matchStart: 15,
+        matchEnd: 20,
+        isDeclaration: true,
+        ownerType: "BaseService",
+        confidence: "exact",
+      },
+    ]);
+
+    const render = await mount();
+    const nav = render();
+    nav.handleCodeClick(pointer(20, true));
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+
+    expect(harness.searchSymbol).toHaveBeenCalledWith(
+      "/workspace",
+      "reset",
+      "declarations",
+      expect.objectContaining({
+        ownerType: "ChildService",
+        ownerPackage: "com/example",
+        arity: 1,
+        callKind: "inherited",
+      }),
+    );
+    expect(harness.open).toHaveBeenCalledWith(
+      "app/src/main/java/com/example/BaseService.java",
+      expect.objectContaining({ line: 42 }),
+    );
+
+    // Case 2: multiple matches -> opens symbolPicker with matches
+    harness.open.mockReset();
+    harness.searchSymbol.mockResolvedValueOnce([
+      {
+        path: "app/src/main/java/com/example/BaseService.java",
+        name: "BaseService.java",
+        line: 42,
+        lineText: "protected void reset(int id) {}",
+        matchStart: 15,
+        matchEnd: 20,
+        isDeclaration: true,
+        ownerType: "BaseService",
+        confidence: "exact",
+      },
+      {
+        path: "app/src/main/java/com/example/Resettable.java",
+        name: "Resettable.java",
+        line: 8,
+        lineText: "void reset(int id);",
+        matchStart: 5,
+        matchEnd: 10,
+        isDeclaration: true,
+        ownerType: "Resettable",
+        confidence: "exact",
+      },
+    ]);
+    nav.handleCodeClick(pointer(20, true));
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    const afterMulti = render();
+    expect(afterMulti.symbolPicker).toMatchObject({
+      symbol: "reset",
+      ownerType: "ChildService",
+      mode: "declarations",
+    });
+    expect(afterMulti.symbolPicker?.matches).toHaveLength(2);
+    expect(harness.open).not.toHaveBeenCalled();
+
+    // Case 3: 0 matches -> fall back to ChildService class line
+    harness.open.mockReset();
+    harness.searchSymbol.mockResolvedValueOnce([]);
+    afterMulti.handleCodeClick(pointer(20, true));
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    expect(harness.open).toHaveBeenCalledWith(
+      "app/src/main/java/com/example/ChildService.java",
+      expect.objectContaining({ line: 1 }),
+    );
   });
 });

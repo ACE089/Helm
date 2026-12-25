@@ -21,6 +21,7 @@ pub mod worktree;
 
 mod atomic_file;
 mod app_update;
+mod code_nav;
 mod commands;
 mod external_deps;
 mod external_links;
@@ -335,6 +336,7 @@ pub fn run() {
         commands::search_workspace_files,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
+        commands::write_workspace_file,
         commands::workspace_file_stamps,
         commands::resolve_external_dependency,
         commands::reveal_in_finder,
@@ -479,6 +481,7 @@ pub fn run() {
         commands::search_workspace_files,
         commands::search_workspace_symbol,
         commands::read_workspace_file,
+        commands::write_workspace_file,
         commands::workspace_file_stamps,
         commands::resolve_external_dependency,
         commands::reveal_in_finder,

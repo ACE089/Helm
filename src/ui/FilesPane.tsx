@@ -1,4 +1,4 @@
-import { Fragment, memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import {
   useApp,
@@ -32,10 +32,29 @@ import {
   IconPlus,
   IconRefresh,
   IconSearch,
+  IconUndo,
   IconVideo,
   IconWrapText,
   IconX,
 } from "./Icons";
+import {
+  CODE_VIRTUAL_OVERSCAN,
+  CODE_VIRTUAL_SSR_COUNT,
+  CODE_VIRTUAL_STEP,
+  CODE_VIRTUAL_THRESHOLD,
+  CodeEditorSurface,
+  type CodeEditorSurfaceHandle,
+  type CursorStatus,
+} from "./CodeEditorSurface";
+import { buildLineStarts, lineColToOffset } from "./code-editor-decorations";
+import {
+  applyLineEnding,
+  applyReplaceAll,
+  applyReplaceMatch,
+  detectIndentStyle,
+  detectLineEnding,
+  normalizeToLf,
+} from "./code-editor-engine";
 import { TabStrip, type StripTab } from "./TabStrip";
 import {
   blameCellBackground,
@@ -143,13 +162,9 @@ const TREE_VIRTUAL_OVERSCAN = 24;
 const TREE_VIRTUAL_STEP = 12;
 const TREE_VIRTUAL_SSR_COUNT = 120;
 const DEFAULT_CODE_LINE_HEIGHT = 22;
-const CODE_VIRTUAL_THRESHOLD = 200;
-const CODE_VIRTUAL_OVERSCAN = 40;
-const CODE_VIRTUAL_STEP = 16;
-const CODE_VIRTUAL_SSR_COUNT = 120;
 const CODE_PADDING_TOP = 8;
-const WRAP_CHUNK_SIZE = 50;
-const SCROLL_NOTIFY_THROTTLE_MS = 250;
+const SCROLL_NOTIFY_IDLE_MS = 600;
+const EDIT_HIGHLIGHT_DEBOUNCE_MS = 180;
 const SEARCH_DEBOUNCE_MS = 180;
 const FILE_POLL_INTERVAL_MS = 1000;
 const MAX_PAINTED_FIND_RANGES = 800;
@@ -160,6 +175,55 @@ const CONTEXT_MENU_WIDTH = 176;
 const CONTEXT_MENU_ITEM_HEIGHT = 32;
 const CONTEXT_MENU_MARGIN = 8;
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+
+interface FileDraft {
+  text: string;
+  baseText: string;
+  eol: "\r\n" | "\n";
+  hadTrailingNewline: boolean;
+  baseStamp: string | null;
+  dirty: boolean;
+  externalConflict: boolean;
+}
+
+function prepareEditableText(raw: string): {
+  text: string;
+  eol: "\r\n" | "\n";
+  hadTrailingNewline: boolean;
+} {
+  const eol = detectLineEnding(raw);
+  const lf = normalizeToLf(raw);
+  const hadTrailingNewline = lf.endsWith("\n");
+  const text = hadTrailingNewline ? lf.slice(0, -1) : lf;
+  return { text, eol, hadTrailingNewline };
+}
+
+function serializeEditableText(
+  text: string,
+  eol: "\r\n" | "\n",
+  hadTrailingNewline: boolean,
+): string {
+  const withNl = hadTrailingNewline && text.length > 0 ? `${text}\n` : text;
+  return applyLineEnding(withNl, eol);
+}
+
+function treeIndentGuideStyle(depth: number, paddingLeft: number): CSSProperties {
+  if (depth <= 0) return { paddingLeft: `${paddingLeft}px` };
+  return {
+    paddingLeft: `${paddingLeft}px`,
+    backgroundImage:
+      "repeating-linear-gradient(to right, transparent 0px, transparent 13px, color-mix(in srgb, var(--line) 70%, transparent) 13px, color-mix(in srgb, var(--line) 70%, transparent) 14px)",
+    backgroundPosition: "2px 0",
+    backgroundSize: `${depth * 14}px 100%`,
+    backgroundRepeat: "no-repeat",
+  };
+}
+
+function isFileConflictError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const code = "code" in err ? (err as { code?: unknown }).code : undefined;
+  return code === "file_conflict" || code === "conflict";
+}
 
 /** Return true if a workspace file or directory belongs to a test scope (IDEA Tests color). */
 export function isTestEntryPath(entryPath: string, isDir: boolean): boolean {
@@ -655,20 +719,11 @@ const FileTreeRow = memo(function FileTreeRow({
     const isTest = isTestEntryPath(node.parentPath, true);
     return (
       <div
-        style={{ paddingLeft: `${8 + node.depth * 14 + 20}px` }}
+        style={treeIndentGuideStyle(node.depth, 8 + node.depth * 14 + 20)}
         className={`relative flex h-[26px] items-center text-[11.5px] italic text-subtle ${
           isTest ? "file-tree-row-test rounded-md" : ""
         }`}
       >
-        {node.depth > 0 &&
-          Array.from({ length: node.depth }, (_, level) => (
-            <span
-              key={level}
-              aria-hidden="true"
-              style={{ left: `${15 + level * 14}px` }}
-              className="pointer-events-none absolute inset-y-0 w-px bg-line/70"
-            />
-          ))}
         <span className="truncate">{msg("空文件夹")}</span>
       </div>
     );
@@ -717,7 +772,7 @@ const FileTreeRow = memo(function FileTreeRow({
         }
       }}
       onContextMenu={(event) => onOpenContextMenu(event, entry)}
-      style={{ paddingLeft: `${8 + depth * 14}px` }}
+      style={treeIndentGuideStyle(depth, 8 + depth * 14)}
       className={`relative flex h-[26px] w-full items-center gap-1.5 rounded-md pr-2 text-left transition-colors ${
         isTest ? "file-tree-row-test " : ""
       }${
@@ -734,15 +789,6 @@ const FileTreeRow = memo(function FileTreeRow({
               : "text-ink hover:bg-hover"
       } ${entry.isHidden ? "opacity-75" : ""}`}
     >
-      {depth > 0 &&
-        Array.from({ length: depth }, (_, level) => (
-          <span
-            key={level}
-            aria-hidden="true"
-            style={{ left: `${15 + level * 14}px` }}
-            className="pointer-events-none absolute inset-y-0 w-px bg-line/70"
-          />
-        ))}
       <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center text-muted">
         {entry.isDir ? (
           isLoading ? (
@@ -810,6 +856,7 @@ export interface FileTreePanelProps {
   onCopyEntryPath?: (entry: WorkspaceFileEntry, kind: "relative" | "absolute") => void;
   onStartResize?: (event: { clientX: number; preventDefault(): void }) => void;
   onResetTreeWidth?: () => void;
+  onCollapseTree?: () => void;
 }
 
 export const FileTreePanel = memo(function FileTreePanel({
@@ -849,6 +896,7 @@ export const FileTreePanel = memo(function FileTreePanel({
   onCopyEntryPath,
   onStartResize,
   onResetTreeWidth,
+  onCollapseTree,
 }: FileTreePanelProps) {
   const sortedSearchResults = useMemo(
     () => sortSearchEntries(searchResults, sortOrder),
@@ -1111,6 +1159,17 @@ export const FileTreePanel = memo(function FileTreePanel({
             >
               <IconRefresh size={13} className={refreshing ? "animate-spin" : ""} />
             </button>
+            {onCollapseTree && (
+              <button
+                type="button"
+                onClick={onCollapseTree}
+                title={msg("收起文件树")}
+                aria-label={msg("收起文件树")}
+                className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconFolderTree size={13.5} />
+              </button>
+            )}
           </div>
         </div>
 
@@ -1166,7 +1225,7 @@ export const FileTreePanel = memo(function FileTreePanel({
       <div
         ref={treeContainerRef}
         onScroll={isSearching ? undefined : handleTreeScroll}
-        className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5"
+        className="file-tree-scroller min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5"
       >
         {!cwd ? (
           <div className="flex h-40 flex-col items-center justify-center gap-1.5 px-4 text-center">
@@ -1477,6 +1536,15 @@ export interface FileViewerPanelProps {
   canBlame?: boolean;
   onToggleBlame?: () => void;
   onRefreshBlame?: () => void;
+  draftText?: string;
+  draftEol?: "\r\n" | "\n";
+  dirty?: boolean;
+  saving?: boolean;
+  externalConflict?: boolean;
+  onDraftChange?: (nextText: string, editedLineIndex?: number) => void;
+  onSave?: (force?: boolean) => void;
+  onDiscardDraft?: () => void;
+  onReloadFromDisk?: () => void;
 }
 
 export const FileViewerPanel = memo(function FileViewerPanel({
@@ -1513,20 +1581,35 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   canBlame = false,
   onToggleBlame,
   onRefreshBlame,
+  draftText,
+  draftEol,
+  dirty = false,
+  saving = false,
+  externalConflict = false,
+  onDraftChange,
+  onSave,
+  onDiscardDraft,
+  onReloadFromDisk,
 }: FileViewerPanelProps) {
   const effectivePreviewMode = previewMode ?? markdownPreview;
   const handleTogglePreview = onTogglePreview ?? onToggleMarkdownPreview;
   const uiLang = useUiLanguage();
   const codeContainerRef = useRef<HTMLDivElement>(null);
   const codeSelectionRef = useRef<HTMLDivElement | HTMLPreElement | null>(null);
+  const editorSurfaceRef = useRef<CodeEditorSurfaceHandle>(null);
   const viewerRef = useRef<HTMLDivElement>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
+  const replaceInputRef = useRef<HTMLInputElement>(null);
   const codeContextMenuRef = useRef<HTMLDivElement>(null);
   const blamePopoverRef = useRef<HTMLDivElement>(null);
   const findImeGuard = useImeGuard();
   const [findOpen, setFindOpen] = useState(false);
+  const [replaceOpen, setReplaceOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const [replaceQuery, setReplaceQuery] = useState("");
   const [findIndex, setFindIndex] = useState(0);
+  const [cursorStatus, setCursorStatus] = useState<CursorStatus | null>(null);
+  const lastEditedLineRef = useRef<number | undefined>(undefined);
   const [hoveredBlameHash, setHoveredBlameHash] = useState<string | null>(null);
   const [blamePopover, setBlamePopover] = useState<{
     entry: BlameLineEntry;
@@ -1706,17 +1789,43 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     return entry;
   }, [cwd, fileContent]);
 
+  const isEditable = Boolean(
+    onDraftChange &&
+      bridge.writeWorkspaceFile &&
+      fileContent &&
+      !isExternal &&
+      !isVirtualDep &&
+      !originLabel &&
+      !isDecompiled &&
+      !fileContent.isBinary &&
+      !fileContent.isImage &&
+      !fileContent.truncated &&
+      fileContent.content !== null &&
+      !isTextPreviewActive,
+  );
+
+  const preparedBase = useMemo(() => {
+    if (!fileContent || fileContent.content === null) return null;
+    return prepareEditableText(fileContent.content);
+  }, [fileContent]);
+
+  const activeEditorText = draftText !== undefined ? draftText : (preparedBase?.text ?? "");
+  const activeEol = draftEol ?? preparedBase?.eol ?? "\n";
+  const isUsingDraft = draftText !== undefined;
+
   const codeLines = useMemo(() => {
     if (!fileContent || fileContent.content === null) return [];
+    if (isUsingDraft) return activeEditorText.split("\n");
+    if (fileContent.content.length === 0) return isEditable ? [""] : [];
     if (cachedEntry) return cachedEntry.lines;
     return splitCodeLines(fileContent.content);
-  }, [cachedEntry, fileContent]);
+  }, [activeEditorText, cachedEntry, fileContent, isEditable, isUsingDraft]);
 
   const maxLineChars = useMemo(() => {
     if (codeLines.length === 0) return 0;
-    if (cachedEntry) return cachedEntry.maxLineChars;
+    if (!isUsingDraft && cachedEntry) return cachedEntry.maxLineChars;
     return computeMaxLineChars(codeLines);
-  }, [cachedEntry, codeLines]);
+  }, [cachedEntry, codeLines, isUsingDraft]);
 
   const [codeScrollTop, setCodeScrollTop] = useState(0);
   const [codeViewportHeight, setCodeViewportHeight] = useState(0);
@@ -1731,7 +1840,6 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   wrapLinesRef.current = wrapLines;
   const scrollRafRef = useRef<number | null>(null);
   const scrollNotifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const lastScrollNotifyAtRef = useRef(0);
   const virtualSelectAllRef = useRef(false);
   const suppressSelectionClearRef = useRef(false);
   const pendingSelectionRestoreRef = useRef<{
@@ -1775,7 +1883,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       !fileContent.isBinary &&
       fileContent.content !== null &&
       !isTextPreviewActive &&
-      codeLines.length > 0,
+      (codeLines.length > 0 || isEditable),
   );
 
   useLayoutEffect(() => {
@@ -1843,28 +1951,38 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   }, [fileContent?.path, pendingHistoryRestore]);
 
   const useProgressive = Boolean(
-    active && !isTextPreviewActive &&
+    active &&
+      !isTextPreviewActive &&
       fileContent &&
       codeLines.length > 0 &&
-      shouldUseProgressiveHighlight(codeLines, fileContent.content?.length),
+      shouldUseProgressiveHighlight(codeLines, activeEditorText.length),
   );
   const cachedCompleteHighlights =
-    cachedEntry?.highlightedComplete && cachedEntry.highlightedLines
+    !isUsingDraft && cachedEntry?.highlightedComplete && cachedEntry.highlightedLines
       ? cachedEntry.highlightedLines
       : null;
 
   const syncHighlightedLines = useMemo(() => {
     if (!active || isTextPreviewActive || !fileContent || codeLines.length === 0) return null;
+    if (isUsingDraft) return null;
     if (cachedCompleteHighlights) return cachedCompleteHighlights;
     if (useProgressive) return null;
     return highlightCodeLines(codeLines, {
       language: fileContent.language,
       filePath: fileContent.path,
     });
-  }, [active, cachedCompleteHighlights, codeLines, fileContent, isTextPreviewActive, useProgressive]);
+  }, [
+    active,
+    cachedCompleteHighlights,
+    codeLines,
+    fileContent,
+    isTextPreviewActive,
+    isUsingDraft,
+    useProgressive,
+  ]);
 
   useEffect(() => {
-    if (!cwd || !fileContent || !syncHighlightedLines || cachedCompleteHighlights) return;
+    if (!cwd || !fileContent || !syncHighlightedLines || cachedCompleteHighlights || isUsingDraft) return;
     fileViewerCache.updateHighlightedLines(
       cwd,
       fileContent.path,
@@ -1872,7 +1990,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       syncHighlightedLines,
       true,
     );
-  }, [cachedCompleteHighlights, cwd, fileContent, syncHighlightedLines]);
+  }, [cachedCompleteHighlights, cwd, fileContent, isUsingDraft, syncHighlightedLines]);
 
   const [asyncHighlight, setAsyncHighlight] = useState<{
     file: WorkspaceFileContent;
@@ -1880,7 +1998,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   } | null>(null);
 
   useEffect(() => {
-    if (!useProgressive || !fileContent || codeLines.length === 0 || cachedCompleteHighlights) {
+    if (!useProgressive || isUsingDraft || !fileContent || codeLines.length === 0 || cachedCompleteHighlights) {
       setAsyncHighlight((prev) => (prev ? null : prev));
       return;
     }
@@ -1903,18 +2021,96 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     return () => {
       controller.abort();
     };
-  }, [cachedCompleteHighlights, codeLines, cwd, fileContent, useProgressive]);
+  }, [cachedCompleteHighlights, codeLines, cwd, fileContent, isUsingDraft, useProgressive]);
 
-  const fullHighlightedLines =
+  const baseHighlightedLines =
     syncHighlightedLines ?? (asyncHighlight?.file === fileContent ? asyncHighlight?.lines ?? null : null);
+
+  // Incremental 1-line syntax highlighting while typing (< 0.3ms/keystroke) + debounced full reconciliation.
+  const [draftHighlighted, setDraftHighlighted] = useState<{
+    path: string;
+    lines: string[] | null;
+  } | null>(null);
+  const latestCleanHighlightsRef = useRef<{ path: string; lines: string[] } | null>(null);
+  if (!isUsingDraft && fileContent && baseHighlightedLines) {
+    latestCleanHighlightsRef.current = { path: fileContent.path, lines: baseHighlightedLines };
+  }
+
+  useEffect(() => {
+    if (!isUsingDraft || !active || isTextPreviewActive || !fileContent || codeLines.length === 0) {
+      setDraftHighlighted((prev) => (prev ? null : prev));
+      return;
+    }
+    const targetPath = fileContent.path;
+    const targetLang = fileContent.language;
+    const editedIdx = lastEditedLineRef.current;
+
+    // Immediate O(1) single-line patch when line count matches previous highlighted buffer.
+    setDraftHighlighted((prev) => {
+      const base =
+        prev?.path === targetPath && prev.lines
+          ? prev.lines
+          : latestCleanHighlightsRef.current?.path === targetPath
+            ? latestCleanHighlightsRef.current.lines
+            : null;
+      if (base && base.length === codeLines.length && editedIdx !== undefined && editedIdx >= 0 && editedIdx < codeLines.length) {
+        const patched = highlightCodeSlice([codeLines[editedIdx]], 0, 1, {
+          language: targetLang,
+          filePath: targetPath,
+        });
+        const nextLine = patched?.get(0);
+        if (nextLine !== undefined) {
+          const cloned = base.slice();
+          cloned[editedIdx] = nextLine;
+          return { path: targetPath, lines: cloned };
+        }
+      }
+      return prev?.path === targetPath ? prev : base ? { path: targetPath, lines: base } : null;
+    });
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      if (controller.signal.aborted) return;
+      if (shouldUseProgressiveHighlight(codeLines, activeEditorText.length)) {
+        void highlightCodeLinesAsync(codeLines, {
+          language: targetLang,
+          filePath: targetPath,
+          signal: controller.signal,
+        }).then((result) => {
+          if (!controller.signal.aborted) {
+            setDraftHighlighted({ path: targetPath, lines: result });
+          }
+        });
+      } else {
+        const result = highlightCodeLines(codeLines, {
+          language: targetLang,
+          filePath: targetPath,
+        });
+        if (!controller.signal.aborted) {
+          setDraftHighlighted({ path: targetPath, lines: result });
+        }
+      }
+    }, EDIT_HIGHLIGHT_DEBOUNCE_MS);
+
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [active, activeEditorText.length, codeLines, fileContent, isTextPreviewActive, isUsingDraft]);
+
+  const fullHighlightedLines = isUsingDraft
+    ? draftHighlighted?.path === fileContent?.path && draftHighlighted?.lines?.length === codeLines.length
+      ? draftHighlighted.lines
+      : null
+    : baseHighlightedLines;
 
   const viewportHighlightSlice = useMemo(() => {
     if (
       isTextPreviewActive ||
-      !useProgressive ||
       fullHighlightedLines ||
       !fileContent ||
-      codeLines.length === 0
+      codeLines.length === 0 ||
+      (!useProgressive && !isUsingDraft)
     ) {
       return null;
     }
@@ -1931,11 +2127,20 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     fileContent,
     fullHighlightedLines,
     isTextPreviewActive,
+    isUsingDraft,
     useProgressive,
     virtualRange.endIndex,
     virtualRange.startIndex,
     wrapLines,
   ]);
+
+  const handleEditorTextChange = useCallback(
+    (nextText: string, editedLineIndex?: number) => {
+      lastEditedLineRef.current = editedLineIndex;
+      onDraftChange?.(nextText, editedLineIndex);
+    },
+    [onDraftChange],
+  );
 
   const applySelectionRestore = useCallback(
     (container: HTMLElement, startLine: number, endLine: number, selectionText: string): boolean => {
@@ -2170,14 +2375,22 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     if (findPath.current === textPath) return;
     findPath.current = textPath;
     setFindOpen(false);
+    setReplaceOpen(false);
     setFindIndex(0);
+    setCursorStatus(null);
   }, [textPath]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (isImeComposing(event) || !active || !canFind) return;
       const state = useApp.getState();
-      if (matchShortcut(event, IS_MAC, state.settings.shortcuts)?.id !== "file-find") return;
+      const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      const isFind = matchShortcut(event, IS_MAC, state.settings.shortcuts)?.id === "file-find";
+      const isReplace =
+        isEditable &&
+        ((IS_MAC && mod && event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") ||
+          (!IS_MAC && mod && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "h"));
+      if (!isFind && !isReplace) return;
       const hasModal = Boolean(document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]'));
       const flags = activeRightPaneFlags(tabId ?? state.activeTabId ?? undefined);
       const target = resolveFindTarget({
@@ -2196,14 +2409,69 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       event.preventDefault();
       if (isTextPreviewActive) handleTogglePreview(false);
       setFindOpen(true);
+      if (isReplace) setReplaceOpen(true);
       requestAnimationFrame(() => {
-        findInputRef.current?.focus();
-        findInputRef.current?.select();
+        if (isReplace && findQuery) {
+          replaceInputRef.current?.focus();
+          replaceInputRef.current?.select();
+        } else {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        }
       });
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [active, canFind, handleTogglePreview, isTextPreviewActive, tabId]);
+  }, [active, canFind, findQuery, handleTogglePreview, isEditable, isTextPreviewActive, tabId]);
+
+  useEffect(() => {
+    if (!active || !isEditable || !onSave) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (isImeComposing(event)) return;
+      const mod = IS_MAC ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (!mod || event.altKey || event.shiftKey || event.key.toLowerCase() !== "s") return;
+      const root = viewerRef.current;
+      if (!root || root.getClientRects().length === 0 || root.closest("[inert]")) return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"], dialog[open]')) return;
+      const target = event.target as Node | null;
+      const insideViewer =
+        root.contains(document.activeElement) || (target ? root.contains(target) : false);
+      if (!insideViewer) return;
+      event.preventDefault();
+      event.stopPropagation();
+      onSave(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [active, isEditable, onSave]);
+
+  const handleReplaceCurrent = useCallback(() => {
+    if (!isEditable || !findQuery || matches.count === 0) return;
+    const idx = activeFindIndex;
+    const lineNum = matches.lines[idx] + 1;
+    const col = matches.columns[idx];
+    const starts = buildLineStarts(activeEditorText);
+    const startOff = lineColToOffset(starts, activeEditorText.length, lineNum, col);
+    const endOff = startOff + matches.length;
+    const res = applyReplaceMatch(activeEditorText, startOff, endOff, replaceQuery);
+    if (editorSurfaceRef.current) {
+      editorSurfaceRef.current.applyExternalEdit(res.text, res.selectionStart, res.selectionEnd, true);
+    } else {
+      handleEditorTextChange(res.text, lineNum - 1);
+    }
+  }, [activeEditorText, activeFindIndex, findQuery, handleEditorTextChange, isEditable, matches, replaceQuery]);
+
+  const handleReplaceAll = useCallback(() => {
+    if (!isEditable || !findQuery || matches.count === 0) return;
+    const { text: nextText, count } = applyReplaceAll(activeEditorText, findQuery, replaceQuery, false);
+    if (count === 0) return;
+    if (editorSurfaceRef.current) {
+      editorSurfaceRef.current.applyExternalEdit(nextText, 0, 0, true);
+    } else {
+      handleEditorTextChange(nextText);
+    }
+    useApp.getState().showToast(msg("已替换 {count} 处", { count }), "info");
+  }, [activeEditorText, findQuery, handleEditorTextChange, isEditable, matches.count, replaceQuery]);
 
   useEffect(() => {
     const onSelectionChange = () => {
@@ -2555,206 +2823,16 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     [blameLoading, blamePopover, hoveredBlameHash, openBlamePopover, uiLang],
   );
 
-  const wrappedCodeRows = useMemo(() => {
-    if (!wrapLines) return null;
-    const renderRow = (line: string, idx: number) => {
-      const lineNumber = idx + 1;
-      const isHighlighted =
-        highlightLines !== null &&
-        highlightLines !== undefined &&
-        lineNumber >= highlightLines.start &&
-        lineNumber <= highlightLines.end;
-      const htmlLine = fullHighlightedLines
-        ? fullHighlightedLines[idx]
-        : viewportHighlightSlice?.get(idx);
-      const blameEntry = blameEntries?.[idx] ?? null;
-
-      return (
-        <div
-          key={idx}
-          data-line-number={lineNumber}
-          className={`flex min-h-[19px] items-stretch transition-colors ${
-            isHighlighted
-              ? `bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${highlightLines?.flash ? " jump-flash" : ""}`
-              : "hover:bg-hover/40"
-          }`}
-        >
-          {showBlameColumn && renderBlameCell(lineNumber, blameEntry, true)}
-          <button
-            type="button"
-            onClick={() => onSelectLine?.(lineNumber)}
-            title={msg("第 {line} 行", { line: lineNumber })}
-            className={`${gutterWidthClass} shrink-0 select-none border-r border-line/40 px-2 text-right text-code-sm transition-colors hover:text-ink ${
-              isHighlighted
-                ? "bg-blue-soft/40 font-medium text-blue"
-                : "bg-canvas text-subtle"
-            }`}
-          >
-            {lineNumber}
-          </button>
-          {htmlLine !== undefined ? (
-            <span
-              data-code-line={lineNumber}
-              className="min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
-              dangerouslySetInnerHTML={{
-                __html: htmlLine.length > 0 ? htmlLine : "\u200B",
-              }}
-            />
-          ) : (
-            <span
-              data-code-line={lineNumber}
-              className="min-w-0 flex-1 select-text whitespace-pre-wrap pl-3 pr-4 text-ink [overflow-wrap:anywhere]"
-            >
-              {line.length > 0 ? line : "\u200B"}
-            </span>
-          )}
-        </div>
-      );
-    };
-
-    if (codeLines.length <= CODE_VIRTUAL_THRESHOLD) {
-      return codeLines.map((line, idx) => renderRow(line, idx));
-    }
-
-    const chunks = [];
-    for (let start = 0; start < codeLines.length; start += WRAP_CHUNK_SIZE) {
-      const end = Math.min(codeLines.length, start + WRAP_CHUNK_SIZE);
-      const rows = [];
-      for (let idx = start; idx < end; idx += 1) {
-        rows.push(renderRow(codeLines[idx], idx));
-      }
-      chunks.push(
-        <div key={start} className="code-wrap-chunk">
-          {rows}
-        </div>,
-      );
-    }
-    return chunks;
-  }, [
-    blameEntries,
-    codeLines,
-    fullHighlightedLines,
-    gutterWidthClass,
-    highlightLines,
-    onSelectLine,
-    renderBlameCell,
-    showBlameColumn,
-    uiLang,
-    viewportHighlightSlice,
-    wrapLines,
-  ]);
-
-  const blameColumn = useMemo(() => {
-    if (wrapLines || !showBlameColumn) return null;
-    const rows = [];
-    for (let idx = virtualRange.startIndex; idx < virtualRange.endIndex; idx += 1) {
-      rows.push(renderBlameCell(idx + 1, blameEntries?.[idx] ?? null, false));
-    }
-    return rows;
-  }, [
-    blameEntries,
-    renderBlameCell,
-    showBlameColumn,
-    virtualRange.endIndex,
-    virtualRange.startIndex,
-    wrapLines,
-  ]);
-
-  const gutterColumn = useMemo(() => {
-    if (wrapLines) return null;
-    const rows = [];
-    for (let idx = virtualRange.startIndex; idx < virtualRange.endIndex; idx += 1) {
-      const lineNumber = idx + 1;
-      const isHighlighted =
-        highlightLines !== null &&
-        highlightLines !== undefined &&
-        lineNumber >= highlightLines.start &&
-        lineNumber <= highlightLines.end;
-
-      rows.push(
-        <button
-          key={idx}
-          type="button"
-          data-line-number={lineNumber}
-          onClick={() => onSelectLine?.(lineNumber)}
-          title={msg("第 {line} 行", { line: lineNumber })}
-          className={`code-viewer-gutter-row block w-full select-none px-2 text-right text-code-sm transition-colors hover:text-ink ${
-            isHighlighted
-              ? "bg-blue-soft/40 font-medium text-blue"
-              : "bg-canvas text-subtle"
-          }`}
-        >
-          {lineNumber}
-        </button>,
-      );
-    }
-    return rows;
-  }, [
-    highlightLines,
-    onSelectLine,
-    uiLang,
-    virtualRange.endIndex,
-    virtualRange.startIndex,
-    wrapLines,
-  ]);
-
-  const continuousCodeSpans = useMemo(() => {
-    if (wrapLines) return null;
-    const sliceStart = virtualRange.startIndex;
-    const sliceEnd = virtualRange.endIndex;
-    const spans = [];
-    for (let idx = sliceStart; idx < sliceEnd; idx += 1) {
-      const line = codeLines[idx];
-      const lineNumber = idx + 1;
-      const htmlLine = fullHighlightedLines
-        ? fullHighlightedLines[idx]
-        : viewportHighlightSlice?.get(idx);
-      const isLastInSlice = idx === sliceEnd - 1;
-      const trailingNewline = !isLastInSlice ? "\n" : line.length === 0 ? "\n" : null;
-
-      spans.push(
-        <Fragment key={idx}>
-          {htmlLine !== undefined ? (
-            <span
-              data-code-line={lineNumber}
-              dangerouslySetInnerHTML={{ __html: htmlLine }}
-            />
-          ) : (
-            <span data-code-line={lineNumber}>{line}</span>
-          )}
-          {trailingNewline}
-        </Fragment>,
-      );
-    }
-    return spans;
-  }, [
-    codeLines,
-    fullHighlightedLines,
-    viewportHighlightSlice,
-    virtualRange.endIndex,
-    virtualRange.startIndex,
-    wrapLines,
-  ]);
-
   const handleCodeScroll = useCallback(() => {
     clearReferenceHover();
     if (tabId) {
-      const now = Date.now();
-      const elapsed = now - lastScrollNotifyAtRef.current;
-      if (elapsed >= SCROLL_NOTIFY_THROTTLE_MS) {
-        lastScrollNotifyAtRef.current = now;
-        if (scrollNotifyTimerRef.current !== null) {
-          clearTimeout(scrollNotifyTimerRef.current);
-          scrollNotifyTimerRef.current = null;
-        }
-        notifyWorkspaceFileScrollChanged(tabId);
-      } else if (scrollNotifyTimerRef.current === null) {
-        scrollNotifyTimerRef.current = setTimeout(() => {
-          scrollNotifyTimerRef.current = null;
-          lastScrollNotifyAtRef.current = Date.now();
-          notifyWorkspaceFileScrollChanged(tabId);
-        }, SCROLL_NOTIFY_THROTTLE_MS - elapsed);
+      if (scrollNotifyTimerRef.current !== null) {
+        clearTimeout(scrollNotifyTimerRef.current);
       }
+      scrollNotifyTimerRef.current = setTimeout(() => {
+        scrollNotifyTimerRef.current = null;
+        notifyWorkspaceFileScrollChanged(tabId);
+      }, SCROLL_NOTIFY_IDLE_MS);
     }
     if (wrapLinesRef.current) return;
     if (scrollRafRef.current !== null) return;
@@ -2784,21 +2862,56 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     });
   }, [clearReferenceHover, tabId]);
 
-  const highlightBandStyle = useMemo(() => {
-    if (wrapLines || !highlightLines || codeLines.length === 0) return null;
-    const start = Math.max(1, Math.min(highlightLines.start, codeLines.length));
-    const end = Math.max(start, Math.min(highlightLines.end, codeLines.length));
-    return {
-      top: `calc(${start - 1} * var(--code-line-height))`,
-      height: `calc(${end - start + 1} * var(--code-line-height))`,
-    };
-  }, [codeLines.length, highlightLines, wrapLines]);
+  const handleCodeCopy = useCallback(
+    (event: React.ClipboardEvent) => {
+      if (virtualSelectAllRef.current && !wrapLines && virtualRange.virtualized) {
+        event.preventDefault();
+        event.clipboardData?.setData("text/plain", codeLines.join("\n"));
+      }
+    },
+    [codeLines, virtualRange.virtualized, wrapLines],
+  );
+
+  const handleClearSelectAll = useCallback(() => {
+    virtualSelectAllRef.current = false;
+  }, []);
+
+  const fallbackIndent = useMemo(
+    () => (hasCodeSurface ? detectIndentStyle(activeEditorText, language) : null),
+    [activeEditorText, hasCodeSurface, language],
+  );
 
   if (!selectedPath) {
     return (
-      <div className="flex min-h-0 min-w-0 flex-1 flex-col items-center justify-center gap-2 bg-canvas px-6 text-center">
-        <IconFile size={24} className="text-subtle" />
-        <p className="text-[12.5px] text-muted">{msg("双击左侧文件打开标签页")}</p>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+        {onToggleTree && treeVisible === false && (
+          <div className="flex shrink-0 items-center border-b border-line bg-canvas px-3 py-2">
+            <button
+              type="button"
+              onClick={onToggleTree}
+              title={msg("展开左侧文件树")}
+              aria-label={msg("展开文件树")}
+              aria-expanded={false}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconFolderTree size={14} />
+            </button>
+          </div>
+        )}
+        <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+          <IconFile size={24} className="text-subtle" />
+          <p className="text-[12.5px] text-muted">{msg("双击左侧文件打开标签页")}</p>
+          {onToggleTree && treeVisible === false && (
+            <button
+              type="button"
+              onClick={onToggleTree}
+              className="mt-1 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconFolderTree size={13.5} />
+              <span>{msg("展开左侧文件树")}</span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -2868,6 +2981,34 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {dirty && isEditable && (
+            <div className="flex items-center gap-1">
+              {onDiscardDraft && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={onDiscardDraft}
+                  title={msg("放弃修改")}
+                  aria-label={msg("放弃修改")}
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <IconUndo size={13} />
+                </button>
+              )}
+              {onSave && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => onSave(false)}
+                  title={IS_MAC ? msg("保存 (⌘S)") : msg("保存 (Ctrl+S)")}
+                  className="inline-flex h-6 items-center gap-1 rounded-md bg-accent px-2 text-ui-xs font-medium text-accent-ink transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {saving ? msg("保存中…") : msg("保存")}
+                </button>
+              )}
+            </div>
+          )}
+
           {fileContent && (
             <span className="hidden text-code-sm text-subtle sm:inline">
               {formatFileSize(fileContent.size)}
@@ -2973,7 +3114,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       {findOpen && canFind && (
         <div
           role="search"
-          className="popover-panel mx-3 my-1.5 flex h-9 max-w-[calc(100%-1.5rem)] shrink-0 items-center gap-1 self-end px-2"
+          className="popover-panel mx-3 my-1.5 flex max-w-[calc(100%-1.5rem)] shrink-0 flex-col gap-1 self-end px-2 py-1.5"
           onKeyDown={(event) => {
             if (event.key === "Escape" && !findImeGuard.isImeEvent(event)) {
               event.preventDefault();
@@ -2982,60 +3123,114 @@ export const FileViewerPanel = memo(function FileViewerPanel({
             }
           }}
         >
-          <input
-            autoCorrect="off"
-            autoCapitalize="off"
-            ref={findInputRef}
-            value={findQuery}
-            onChange={(event) => {
-              setFindQuery(event.target.value);
-              setFindIndex(0);
-            }}
-            onCompositionStart={findImeGuard.onCompositionStart}
-            onCompositionEnd={findImeGuard.onCompositionEnd}
-            onKeyDown={(event) => {
-              if (event.key !== "Enter" || findImeGuard.isImeEvent(event)) return;
-              event.preventDefault();
-              stepFind(event.shiftKey ? -1 : 1);
-            }}
-            placeholder={msg("在文件中查找")}
-            aria-label={msg("在文件中查找")}
-            spellCheck={false}
-            autoComplete="off"
-            className="h-6 w-44 min-w-0 bg-transparent px-1 text-ui-sm text-ink outline-none placeholder:text-muted"
-          />
-          <span className="min-w-[44px] text-center text-code-sm text-muted">
-            {findQuery === "" ? "" : matches.count === 0 ? msg("无结果") : `${activeFindIndex + 1}/${matches.count}`}
-          </span>
-          <button
-            type="button"
-            onClick={() => stepFind(-1)}
-            disabled={matches.count === 0}
-            title={msg("上一个 (Shift+Enter)")}
-            aria-label={msg("上一个匹配")}
-            className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
-          >
-            <IconChevronDown size={13} className="rotate-180" />
-          </button>
-          <button
-            type="button"
-            onClick={() => stepFind(1)}
-            disabled={matches.count === 0}
-            title={msg("下一个 (Enter)")}
-            aria-label={msg("下一个匹配")}
-            className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
-          >
-            <IconChevronDown size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={closeFind}
-            title={msg("关闭 (Esc)")}
-            aria-label={msg("关闭查找")}
-            className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
-          >
-            <IconX size={12} />
-          </button>
+          <div className="flex items-center gap-1">
+            {isEditable && (
+              <button
+                type="button"
+                onClick={() => setReplaceOpen((v) => !v)}
+                aria-expanded={replaceOpen}
+                title={msg("切换替换")}
+                aria-label={msg("切换替换")}
+                className="flex h-6 w-5 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                {replaceOpen ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
+              </button>
+            )}
+            <input
+              autoCorrect="off"
+              autoCapitalize="off"
+              ref={findInputRef}
+              value={findQuery}
+              onChange={(event) => {
+                setFindQuery(event.target.value);
+                setFindIndex(0);
+              }}
+              onCompositionStart={findImeGuard.onCompositionStart}
+              onCompositionEnd={findImeGuard.onCompositionEnd}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" || findImeGuard.isImeEvent(event)) return;
+                event.preventDefault();
+                stepFind(event.shiftKey ? -1 : 1);
+              }}
+              placeholder={msg("在文件中查找")}
+              aria-label={msg("在文件中查找")}
+              spellCheck={false}
+              autoComplete="off"
+              className="h-6 w-44 min-w-0 bg-transparent px-1 text-ui-sm text-ink outline-none placeholder:text-muted"
+            />
+            <span className="min-w-[44px] text-center text-code-sm text-muted">
+              {findQuery === "" ? "" : matches.count === 0 ? msg("无结果") : `${activeFindIndex + 1}/${matches.count}`}
+            </span>
+            <button
+              type="button"
+              onClick={() => stepFind(-1)}
+              disabled={matches.count === 0}
+              title={msg("上一个 (Shift+Enter)")}
+              aria-label={msg("上一个匹配")}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+            >
+              <IconChevronDown size={13} className="rotate-180" />
+            </button>
+            <button
+              type="button"
+              onClick={() => stepFind(1)}
+              disabled={matches.count === 0}
+              title={msg("下一个 (Enter)")}
+              aria-label={msg("下一个匹配")}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink disabled:opacity-40 disabled:hover:bg-transparent"
+            >
+              <IconChevronDown size={13} />
+            </button>
+            <button
+              type="button"
+              onClick={closeFind}
+              title={msg("关闭 (Esc)")}
+              aria-label={msg("关闭查找")}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+            >
+              <IconX size={12} />
+            </button>
+          </div>
+          {replaceOpen && isEditable && (
+            <div className="flex items-center gap-1 pl-6">
+              <input
+                ref={replaceInputRef}
+                autoCorrect="off"
+                autoCapitalize="off"
+                value={replaceQuery}
+                onChange={(event) => setReplaceQuery(event.target.value)}
+                onCompositionStart={findImeGuard.onCompositionStart}
+                onCompositionEnd={findImeGuard.onCompositionEnd}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter" || findImeGuard.isImeEvent(event)) return;
+                  event.preventDefault();
+                  if (event.metaKey || event.ctrlKey) handleReplaceAll();
+                  else handleReplaceCurrent();
+                }}
+                placeholder={msg("替换为")}
+                aria-label={msg("替换为")}
+                spellCheck={false}
+                autoComplete="off"
+                className="h-6 w-44 min-w-0 rounded border border-line bg-surface-2 px-1.5 text-ui-sm text-ink outline-none placeholder:text-muted focus:border-line-strong"
+              />
+              <button
+                type="button"
+                disabled={!findQuery || matches.count === 0}
+                onClick={handleReplaceCurrent}
+                className="h-6 rounded-md px-2 text-ui-xs text-ink transition-colors hover:bg-hover disabled:opacity-40"
+              >
+                {msg("替换")}
+              </button>
+              <button
+                type="button"
+                disabled={!findQuery || matches.count === 0}
+                onClick={handleReplaceAll}
+                className="h-6 rounded-md px-2 text-ui-xs text-ink transition-colors hover:bg-hover disabled:opacity-40"
+              >
+                {msg("全部替换")}
+              </button>
+            </div>
+          )}
         </div>
       )}
       {filePicker && cwd && tabId && (
@@ -3470,6 +3665,33 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               </div>
             )}
 
+            {externalConflict && isEditable && (
+              <div className="flex shrink-0 items-center justify-between gap-2 border-b border-warn/30 bg-warn/10 px-3 py-1.5 text-[11.5px] text-warn">
+                <span>{msg("文件已在外部修改")}</span>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {onReloadFromDisk && (
+                    <button
+                      type="button"
+                      onClick={onReloadFromDisk}
+                      className="rounded-md px-2 py-0.5 font-medium text-warn transition-colors hover:bg-warn/15"
+                    >
+                      {msg("重新加载")}
+                    </button>
+                  )}
+                  {onSave && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => onSave(true)}
+                      className="rounded-md bg-warn px-2 py-0.5 font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+                    >
+                      {msg("覆盖保存")}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
             {(isDecompiled || originLabel) && !isTextPreviewActive && (
               <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface/65 px-3 py-1 text-[11.5px] text-muted">
                 <span className="min-w-0 truncate">
@@ -3625,106 +3847,78 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   </div>
                 </div>
               )
-            ) : codeLines.length === 0 ? (
+            ) : codeLines.length === 0 && !isEditable ? (
               <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
                 {msg("（空文件）")}
               </div>
             ) : (
-              <div
-                ref={codeContainerRef}
-                tabIndex={-1}
-                onMouseMove={handleCodeMouseMove}
-                onMouseDown={(event) => {
-                  virtualSelectAllRef.current = false;
-                  handleCodeMouseDown(event);
-                }}
-                onClick={handleCodeClick}
-                onCopy={(event) => {
-                  if (virtualSelectAllRef.current && !wrapLines && virtualRange.virtualized) {
-                    event.preventDefault();
-                    event.clipboardData?.setData("text/plain", codeLines.join("\n"));
-                  }
-                }}
-                onContextMenu={handleCodeContextMenu}
-                onMouseLeave={clearReferenceHover}
-                onScroll={handleCodeScroll}
-                className={`code-viewer ${highlightContainerClass({ language })} min-h-0 flex-1 outline-none ${
-                  wrapLines ? "overflow-y-auto" : "overflow-auto"
-                } bg-canvas py-2 font-mono text-code`}
-              >
-                {wrapLines ? (
-                  <div
-                    ref={(el) => {
-                      codeSelectionRef.current = el;
-                    }}
-                    className="min-w-0 leading-[1.6]"
-                  >
-                    {wrappedCodeRows}
-                  </div>
-                ) : (
-                  <div className="flex min-w-full w-max items-stretch">
-                    <div className="sticky left-0 z-10 flex shrink-0 select-none bg-canvas">
-                      {showBlameColumn && (
-                        <div
-                          data-blame-gutter="true"
-                          className="w-[168px] shrink-0 bg-canvas"
-                        >
-                          {virtualRange.topSpacerPx > 0 && (
-                            <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
-                          )}
-                          {blameColumn}
-                          {virtualRange.bottomSpacerPx > 0 && (
-                            <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
-                          )}
-                        </div>
+              <>
+                <CodeEditorSurface
+                  ref={editorSurfaceRef}
+                  fileKey={`${fileContent.path}:${fileContent.stamp ?? ""}`}
+                  rawText={activeEditorText}
+                  codeLines={codeLines}
+                  fullHighlightedLines={fullHighlightedLines}
+                  viewportHighlightSlice={viewportHighlightSlice}
+                  language={language}
+                  highlightContainerClassName={highlightContainerClass({ language })}
+                  editable={isEditable}
+                  active={active}
+                  wrapLines={wrapLines}
+                  maxLineChars={maxLineChars}
+                  rowHeight={rowHeight}
+                  gutterWidthClass={gutterWidthClass}
+                  highlightLines={highlightLines}
+                  virtualRange={virtualRange}
+                  showBlameColumn={showBlameColumn}
+                  blameEntries={blameEntries}
+                  renderBlameCell={renderBlameCell}
+                  codeContainerRef={codeContainerRef}
+                  codeSelectionRef={codeSelectionRef}
+                  onSelectLine={onSelectLine}
+                  onTextChange={isEditable ? handleEditorTextChange : undefined}
+                  onSave={isEditable && onSave ? () => onSave(false) : undefined}
+                  onCursorStatusChange={setCursorStatus}
+                  onCodeMouseMove={handleCodeMouseMove}
+                  onCodeMouseDown={handleCodeMouseDown}
+                  onCodeClick={handleCodeClick}
+                  onCodeCopy={handleCodeCopy}
+                  onCodeContextMenu={handleCodeContextMenu}
+                  onCodeMouseLeave={clearReferenceHover}
+                  onCodeScroll={handleCodeScroll}
+                  onSelectAllClear={handleClearSelectAll}
+                />
+                {hasCodeSurface && (
+                  <div className="flex h-[22px] shrink-0 select-none items-center justify-between gap-3 border-t border-line bg-canvas px-3 font-mono text-[11px] tabular-nums text-subtle">
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      {cursorStatus ? (
+                        <span>
+                          {msg("行 {line}, 列 {col}", { line: cursorStatus.line, col: cursorStatus.col })}
+                          {cursorStatus.selectionChars > 0
+                            ? ` · ${msg("{count} 选中", { count: cursorStatus.selectionChars })}`
+                            : ""}
+                        </span>
+                      ) : (
+                        <span>{msg("第 {line} 行", { line: codeLines.length })}</span>
                       )}
-                      <div
-                        data-gutter="true"
-                        className={`${gutterWidthClass} shrink-0 border-r border-line/40 bg-canvas`}
-                      >
-                        {virtualRange.topSpacerPx > 0 && (
-                          <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
-                        )}
-                        {gutterColumn}
-                        {virtualRange.bottomSpacerPx > 0 && (
-                          <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
-                        )}
-                      </div>
+                      {dirty && <span className="text-blue">{msg("未保存")}</span>}
                     </div>
-                    <div className="relative min-w-0 flex-1">
-                      {highlightBandStyle && (
-                        <div
-                          key={highlightLines?.seq}
-                          aria-hidden="true"
-                          style={highlightBandStyle}
-                          className={`pointer-events-none absolute inset-x-0 bg-blue-soft/65 shadow-[inset_2px_0_0_var(--blue)]${
-                            highlightLines?.flash ? " jump-flash" : ""
-                          }`}
-                        />
+                    <div className="flex shrink-0 items-center gap-3">
+                      {(cursorStatus?.indentStyle ?? fallbackIndent) && (
+                        <span>
+                          {(cursorStatus?.indentStyle ?? fallbackIndent)!.useTabs
+                            ? msg("Tab 缩进")
+                            : msg("{size} 空格", {
+                                size: (cursorStatus?.indentStyle ?? fallbackIndent)!.size,
+                              })}
+                        </span>
                       )}
-                      {virtualRange.topSpacerPx > 0 && (
-                        <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
-                      )}
-                      <pre
-                        ref={(el) => {
-                          codeSelectionRef.current = el;
-                        }}
-                        style={
-                          virtualRange.virtualized && maxLineChars > 0
-                            ? { minWidth: `calc(${maxLineChars}ch + 48px)` }
-                            : undefined
-                        }
-                        className="code-viewer-pre relative z-[1] m-0 select-text whitespace-pre pl-3 pr-4 font-mono text-code text-ink"
-                      >
-                        {continuousCodeSpans}
-                      </pre>
-                      {virtualRange.bottomSpacerPx > 0 && (
-                        <div aria-hidden="true" style={{ height: virtualRange.bottomSpacerPx }} />
-                      )}
+                      <span>{activeEol === "\r\n" ? "CRLF" : "LF"}</span>
+                      {!isEditable && <span>{msg("只读")}</span>}
                     </div>
                   </div>
                 )}
-              </div>
+              </>
             )}
           </div>
         )}
@@ -3926,15 +4120,24 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   );
 });
 
-export function FilesPane({
-  tab,
-  workbenchTabId,
-  fileTabs,
-  fileRevealRequest,
-  active,
-  fullscreen,
-  onRequestFullscreen,
-}: FilesPaneProps) {
+function countTurnEnds(items: readonly { kind: string }[]): number {
+  let count = 0;
+  for (let i = 0; i < items.length; i += 1) {
+    if (items[i].kind === "turn_end") count += 1;
+  }
+  return count;
+}
+
+export const FilesPane = memo(
+  function FilesPane({
+    tab,
+    workbenchTabId,
+    fileTabs,
+    fileRevealRequest,
+    active,
+    fullscreen,
+    onRequestFullscreen,
+  }: FilesPaneProps) {
   const { showToast } = useApp.getState();
   const {
     fileStatuses: gitFileStatuses,
@@ -3969,7 +4172,13 @@ export function FilesPane({
   const [fileContent, setFileContent] = useState<WorkspaceFileContent | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
   const [fileError, setFileError] = useState<string | null>(null);
-  const [compactTreeHidden, setCompactTreeHidden] = useState(false);
+  const [treeHidden, setTreeHidden] = useState(false);
+  const [draftsByPath, setDraftsByPath] = useState<Record<string, FileDraft>>({});
+  const draftsRef = useRef<Record<string, FileDraft>>({});
+  draftsRef.current = draftsByPath;
+  const [savingPath, setSavingPath] = useState<string | null>(null);
+  const savingPathRef = useRef<string | null>(null);
+  savingPathRef.current = savingPath;
   const [wrapLines, setWrapLines] = useState(false);
   const [previewMode, setPreviewMode] = useState(true);
   const previewModeByPathRef = useRef<Map<string, boolean>>(new Map());
@@ -4305,8 +4514,9 @@ export function FilesPane({
       );
 
       const tasks: Promise<unknown>[] = [rootEntriesPromise, ...subPromises];
-      if (opts?.includeSelectedFile && selectedPathRef.current) {
-        tasks.push(loadFile(selectedPathRef.current, { preserveExisting: true }));
+      const currentSelected = selectedPathRef.current;
+      if (opts?.includeSelectedFile && currentSelected && !draftsRef.current[currentSelected]?.dirty) {
+        tasks.push(loadFile(currentSelected, { preserveExisting: true }));
       }
 
       await Promise.all(tasks);
@@ -4347,7 +4557,11 @@ export function FilesPane({
     setFileContent(null);
     setFileLoading(false);
     setFileError(null);
-    setCompactTreeHidden(false);
+    setTreeHidden(false);
+    setDraftsByPath({});
+    draftsRef.current = {};
+    setSavingPath(null);
+    savingPathRef.current = null;
     previewModeByPathRef.current.clear();
     setPreviewMode(true);
     setHighlightLines(null);
@@ -4441,7 +4655,15 @@ export function FilesPane({
         } else if (prev.stamp !== nextFileStamp) {
           detectedWorkspaceChange = true;
           fileStampRef.current = { path: watchFile, stamp: nextFileStamp };
-          void loadFile(watchFile, { preserveExisting: true, silent: true });
+          if (draftsRef.current[watchFile]?.dirty) {
+            setDraftsByPath((cur) => {
+              const existing = cur[watchFile];
+              if (!existing || existing.externalConflict) return cur;
+              return { ...cur, [watchFile]: { ...existing, externalConflict: true } };
+            });
+          } else {
+            void loadFile(watchFile, { preserveExisting: true, silent: true });
+          }
         }
       }
 
@@ -5041,12 +5263,20 @@ export function FilesPane({
       const status = isVirtual
         ? undefined
         : gitFileStatuses[normalizeWorkspaceRelPath(file.path)];
+      const isDirty = Boolean(draftsByPath[file.path]?.dirty);
       return {
         id: file.path,
         label: info.label,
         labelClassName: status ? gitStatusFileNameClass(status) : undefined,
         secondaryLabel: info.secondaryLabel,
         title: status ? `${fullPath} · ${gitStatusLabel(status)}` : fullPath,
+        status: isDirty ? (
+          <span
+            title={msg("未保存")}
+            aria-label={msg("未保存")}
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue"
+          />
+        ) : undefined,
         icon: (
           <FileEntryIcon
             entry={{
@@ -5059,10 +5289,23 @@ export function FilesPane({
           />
         ),
         onSelect: () => useApp.getState().selectFileTab(tab.id, file.path),
-        onClose: () => useApp.getState().closeFileTab(tab.id, file.path),
+        onClose: () => {
+          if (draftsRef.current[file.path]?.dirty) {
+            if (typeof window !== "undefined" && !window.confirm(msg("此文件有未保存的修改，确定关闭并丢弃更改吗？"))) {
+              return;
+            }
+            setDraftsByPath((prev) => {
+              if (!(file.path in prev)) return prev;
+              const next = { ...prev };
+              delete next[file.path];
+              return next;
+            });
+          }
+          useApp.getState().closeFileTab(tab.id, file.path);
+        },
       };
     });
-  }, [gitFileStatuses, openFileTabs, tab.id]);
+  }, [draftsByPath, gitFileStatuses, openFileTabs, tab.id]);
 
   const activeFileGitStatus = useMemo<GitFileStatus | null>(() => {
     const path = fileContent?.path ?? selectedPath;
@@ -5070,7 +5313,127 @@ export function FilesPane({
     return gitFileStatuses[normalizeWorkspaceRelPath(path)] ?? null;
   }, [fileContent?.path, gitFileStatuses, selectedPath]);
 
-  const showCompactTree = !compactTreeHidden || selectedPath === null;
+  const activeDraft = selectedPath ? draftsByPath[selectedPath] : undefined;
+
+  const handleDraftChange = useCallback((nextText: string) => {
+    const path = selectedPathRef.current;
+    const current = fileContentRef.current;
+    if (!path || !current || current.path !== path || current.content === null) return;
+    setDraftsByPath((prev) => {
+      const existing = prev[path];
+      const base = existing ?? (() => {
+        const prep = prepareEditableText(current.content!);
+        return {
+          text: prep.text,
+          baseText: prep.text,
+          eol: prep.eol,
+          hadTrailingNewline: prep.hadTrailingNewline,
+          baseStamp: current.stamp ?? null,
+          dirty: false,
+          externalConflict: false,
+        };
+      })();
+      const dirty = nextText !== base.baseText;
+      if (!dirty && !base.externalConflict) {
+        if (!(path in prev)) return prev;
+        const next = { ...prev };
+        delete next[path];
+        return next;
+      }
+      return {
+        ...prev,
+        [path]: {
+          ...base,
+          text: nextText,
+          dirty,
+        },
+      };
+    });
+  }, []);
+
+  const handleSaveFile = useCallback(
+    async (force = false) => {
+      const targetCwd = activeCwdRef.current;
+      const path = selectedPathRef.current;
+      const current = fileContentRef.current;
+      if (!targetCwd || !path || !current || current.path !== path || !bridge.writeWorkspaceFile) return;
+      if (savingPathRef.current === path) return;
+      const draft = draftsRef.current[path];
+      if (!draft || (!draft.dirty && !force)) return;
+
+      const diskContent = serializeEditableText(draft.text, draft.eol, draft.hadTrailingNewline);
+      setSavingPath(path);
+      try {
+        const result = await bridge.writeWorkspaceFile(
+          targetCwd,
+          path,
+          diskContent,
+          force ? null : draft.baseStamp,
+        );
+        if (activeCwdRef.current !== targetCwd) return;
+        const updated: WorkspaceFileContent = {
+          ...current,
+          content: diskContent,
+          size: result.size,
+          stamp: result.stamp ?? null,
+        };
+        cacheLoadedFile(targetCwd, updated);
+        fileStampRef.current = { path: updated.path, stamp: updated.stamp ?? null };
+        if (selectedPathRef.current === path) {
+          setFileContent(updated);
+        }
+        setDraftsByPath((prev) => {
+          if (!(path in prev)) return prev;
+          const next = { ...prev };
+          delete next[path];
+          return next;
+        });
+        clearJavaLookups();
+        refreshGitStatuses();
+        showToast(msg("已保存"), "info");
+      } catch (err) {
+        if (activeCwdRef.current !== targetCwd) return;
+        if (isFileConflictError(err)) {
+          setDraftsByPath((prev) => {
+            const existing = prev[path];
+            if (!existing) return prev;
+            return { ...prev, [path]: { ...existing, externalConflict: true } };
+          });
+          showToast(msg("文件已在外部修改"), "warn");
+        } else {
+          showToast(msg("保存失败：{error}", { error: formatError(err) }), "error");
+        }
+      } finally {
+        setSavingPath((prev) => (prev === path ? null : prev));
+      }
+    },
+    [cacheLoadedFile, refreshGitStatuses, showToast],
+  );
+
+  const handleDiscardDraft = useCallback(() => {
+    const path = selectedPathRef.current;
+    if (!path) return;
+    setDraftsByPath((prev) => {
+      if (!(path in prev)) return prev;
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+  }, []);
+
+  const handleReloadFromDisk = useCallback(() => {
+    const path = selectedPathRef.current;
+    if (!path) return;
+    setDraftsByPath((prev) => {
+      if (!(path in prev)) return prev;
+      const next = { ...prev };
+      delete next[path];
+      return next;
+    });
+    void loadFile(path, { preserveExisting: true });
+  }, [loadFile]);
+
+  const isTreeVisible = isWide ? !treeHidden : !treeHidden || selectedPath === null;
 
   const handleToggleSort = useCallback(
     () => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc")),
@@ -5127,7 +5490,7 @@ export function FilesPane({
   const handleHistoryRestoreApplied = useCallback((seq: number) => {
     setPendingHistoryRestore((prev) => (prev?.seq === seq ? null : prev));
   }, []);
-  const handleToggleCompactTree = useCallback(() => setCompactTreeHidden((prev) => !prev), []);
+  const handleToggleTree = useCallback(() => setTreeHidden((prev) => !prev), []);
   const handleToggleWrap = useCallback(() => setWrapLines((prev) => !prev), []);
   const handleViewerCopyPath = useCallback(() => {
     void handleCopyPath();
@@ -5138,6 +5501,12 @@ export function FilesPane({
   const handleViewerRetry = useCallback(() => {
     if (selectedPathRef.current) void loadFile(selectedPathRef.current);
   }, [loadFile]);
+  const handleViewerSave = useCallback(
+    (force?: boolean) => {
+      void handleSaveFile(Boolean(force));
+    },
+    [handleSaveFile],
+  );
 
   const treePanel = (
     <FileTreePanel
@@ -5177,6 +5546,7 @@ export function FilesPane({
       onCopyEntryPath={handleTreeCopyEntryPath}
       onStartResize={isWide ? handleStartTreeResize : undefined}
       onResetTreeWidth={handleResetTreeWidth}
+      onCollapseTree={handleToggleTree}
     />
   );
 
@@ -5192,14 +5562,14 @@ export function FilesPane({
       previewMode={previewMode}
       copiedPath={copiedPath}
       highlightLines={highlightLines}
-      treeVisible={showCompactTree}
+      treeVisible={isTreeVisible}
       cwd={tab.cwd}
       tabId={tab.id}
       rightTabId={workbenchTabId}
       pendingHistoryRestore={pendingHistoryRestore}
       onHistoryRestoreApplied={handleHistoryRestoreApplied}
       active={active}
-      onToggleTree={!isWide ? handleToggleCompactTree : undefined}
+      onToggleTree={handleToggleTree}
       onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
       onToggleWrap={handleToggleWrap}
       onToggleMarkdownPreview={handleTogglePreviewMode}
@@ -5215,16 +5585,33 @@ export function FilesPane({
       canBlame={canBlame}
       onToggleBlame={handleToggleBlame}
       onRefreshBlame={handleRefreshBlame}
+      draftText={activeDraft?.text}
+      draftEol={activeDraft?.eol}
+      dirty={Boolean(activeDraft?.dirty)}
+      saving={Boolean(selectedPath && savingPath === selectedPath)}
+      externalConflict={Boolean(activeDraft?.externalConflict)}
+      onDraftChange={handleDraftChange}
+      onSave={handleViewerSave}
+      onDiscardDraft={handleDiscardDraft}
+      onReloadFromDisk={handleReloadFromDisk}
     />
   );
 
   return (
     <div ref={rootRef} data-find-scope="files" className={`flex h-full min-h-0 min-w-0 flex-1 bg-canvas ${isWide ? "" : "flex-col"}`}>
-      <div className={isWide ? "contents" : showCompactTree
-        ? "flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line"
-        : "hidden"}>
-        {treePanel}
-      </div>
+      {isWide ? (
+        isTreeVisible && treePanel
+      ) : (
+        <div
+          className={
+            isTreeVisible
+              ? "flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line"
+              : "hidden"
+          }
+        >
+          {treePanel}
+        </div>
+      )}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
         {fileStripTabs.length > 0 && (
           <div className="flex h-10 shrink-0 items-center border-b border-line bg-canvas px-2">
@@ -5241,4 +5628,26 @@ export function FilesPane({
       </div>
     </div>
   );
-}
+}, (prev, next) => {
+  if (
+    prev.workbenchTabId !== next.workbenchTabId ||
+    prev.fileTabs !== next.fileTabs ||
+    prev.fileRevealRequest !== next.fileRevealRequest ||
+    prev.active !== next.active ||
+    prev.fullscreen !== next.fullscreen ||
+    prev.onRequestFullscreen !== next.onRequestFullscreen
+  ) {
+    return false;
+  }
+  if (prev.tab === next.tab) return true;
+  if (
+    prev.tab.id !== next.tab.id ||
+    prev.tab.cwd !== next.tab.cwd ||
+    prev.tab.chat.status !== next.tab.chat.status
+  ) {
+    return false;
+  }
+  if (prev.tab.chat.items === next.tab.chat.items) return true;
+  if (prev.tab.chat.items.length === next.tab.chat.items.length) return true;
+  return countTurnEnds(prev.tab.chat.items) === countTurnEnds(next.tab.chat.items);
+});

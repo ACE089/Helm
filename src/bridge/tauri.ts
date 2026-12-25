@@ -74,6 +74,7 @@ import type {
   WorktreeRepoStatus,
   WorkspaceFileContent,
   WorkspaceFileEntry,
+  WorkspaceFileWriteResult,
   WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceSymbolMatch,
@@ -307,9 +308,20 @@ export function createTauriBridge(): Bridge {
         sourcePath: opts?.sourcePath ?? null,
         sourceLine: opts?.sourceLine ?? null,
         ownerType: opts?.ownerType ?? null,
+        ownerPackage: opts?.ownerPackage ?? null,
+        arity: opts?.arity ?? null,
+        receiverExpr: opts?.receiverExpr ?? null,
+        callKind: opts?.callKind ?? null,
       }),
     readWorkspaceFile: (cwd, relPath) =>
       invoke<WorkspaceFileContent>("read_workspace_file", { cwd, relPath }),
+    writeWorkspaceFile: (cwd, relPath, content, expectedStamp) =>
+      invoke<WorkspaceFileWriteResult>("write_workspace_file", {
+        cwd,
+        relPath,
+        content,
+        expectedStamp: expectedStamp ?? null,
+      }),
     workspaceFileStamps: (cwd, relPaths) =>
       invoke<(string | null)[]>("workspace_file_stamps", { cwd, relPaths }),
     resolveExternalDependency: (cwd, query: ExternalDependencyQuery) =>

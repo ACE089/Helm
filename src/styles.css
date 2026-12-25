@@ -189,6 +189,12 @@
     --blue-soft: rgb(37 99 235 / 0.10);
     --code-selection: rgb(37 99 235 / 0.18);
     --code-nav-hover: #2563eb;
+    --code-active-line: #f3f7fd;
+    --code-bracket-match-bg: rgb(141 214 214 / 0.62);
+    --code-bracket-mismatch-bg: rgb(220 38 38 / 0.22);
+    --code-scope-guide: #4ea5a5;
+    --code-word-match-bg: rgb(147 197 253 / 0.28);
+    --code-word-match-active-bg: rgb(96 165 250 / 0.40);
     --ok: #15803d;
     --ok-soft: rgb(21 128 61 / 0.10);
     --warn: #d97706;
@@ -261,6 +267,12 @@
     --blue-soft: rgb(59 130 246 / 0.15);
     --code-selection: rgb(59 130 246 / 0.30);
     --code-nav-hover: #589df6;
+    --code-active-line: rgb(255 255 255 / 0.042);
+    --code-bracket-match-bg: rgb(59 166 162 / 0.38);
+    --code-bracket-mismatch-bg: rgb(248 113 113 / 0.30);
+    --code-scope-guide: #499e9e;
+    --code-word-match-bg: rgb(59 130 246 / 0.20);
+    --code-word-match-active-bg: rgb(59 130 246 / 0.34);
     --ok: #34d399;
     --ok-soft: rgb(52 211 153 / 0.14);
     --warn: #f59e0b;
@@ -1211,10 +1223,45 @@
     color: var(--ink);
   }
 
+  ::highlight(helm-bracket-match) {
+    background-color: var(--code-bracket-match-bg);
+  }
+
+  ::highlight(helm-bracket-mismatch) {
+    background-color: var(--code-bracket-mismatch-bg);
+  }
+
+  ::highlight(helm-word-match) {
+    background-color: var(--code-word-match-bg);
+  }
+
+  ::highlight(helm-word-match-active) {
+    background-color: var(--code-word-match-active-bg);
+  }
+
+  .code-viewer {
+    overscroll-behavior: contain;
+    overflow-anchor: none;
+  }
+
   .code-viewer ::selection,
   .code-viewer::selection {
     background: var(--code-selection);
     color: inherit;
+  }
+
+  .code-viewer-sticky-gutter {
+    transform: translateZ(0);
+    contain: layout style;
+  }
+
+  .code-gutter-chunk {
+    contain: layout style;
+  }
+
+  .code-scope-guide {
+    background-color: var(--code-scope-guide);
+    will-change: transform;
   }
 
   .code-viewer-pre {
@@ -1222,9 +1269,31 @@
     tab-size: 4;
   }
 
+  .code-editor-textarea {
+    line-height: var(--code-line-height);
+    tab-size: 4;
+    letter-spacing: 0;
+    font-variant-ligatures: var(--code-ligatures, normal);
+    font-feature-settings: var(--code-font-features, normal);
+  }
+
+  .code-editor-textarea::selection {
+    background: var(--code-selection);
+    color: transparent;
+  }
+
+  .code-viewer[data-nav-mod="true"] .code-editor-textarea {
+    pointer-events: none;
+  }
+
   .code-viewer-gutter-row {
     height: var(--code-line-height);
     line-height: var(--code-line-height);
+  }
+
+  .file-tree-scroller {
+    overscroll-behavior: contain;
+    contain: layout style;
   }
 
   .settings-sections > div + div,

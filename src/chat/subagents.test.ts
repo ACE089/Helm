@@ -1228,4 +1228,96 @@ describe("turn-groups and UI SSR rendering", () => {
     expect(listHtml).toContain("Preview &amp; Files Auditor");
     expect(listHtml).toContain("Terminal Links Auditor");
   });
+
+  it("keeps retrying Antigravity subagents in the active section and recovers from stale failed state", () => {
+    const staleFailed = createChatState({
+      harness: "antigravity",
+      sessionId: "main-1",
+      subagents: {
+        "call-retry": {
+          id: "call-retry",
+          sessionId: "child-retry-1",
+          toolUseId: "call-retry",
+          name: "Rust Backend Engineer",
+          model: "gemini-4-neon-xhigh",
+          status: "failed",
+          updatedAtMs: 1000,
+          inspectable: true,
+          events: [{ id: "call-retry:started", kind: "started", timestampMs: 500 }],
+        },
+      },
+    });
+
+    const recovered = reduceChat(
+      staleFailed,
+      {
+        kind: "local_subagents_sync",
+        summaries: [
+          {
+            id: "child-retry-1",
+            sessionId: "child-retry-1",
+            name: "Rust Backend Engineer",
+            role: "self",
+            model: "gemini-4-neon-xhigh",
+            status: "running",
+            updatedAtMs: 900,
+            latestActivity: "重试中…",
+            inspectable: true,
+          },
+        ],
+      },
+      1200,
+    );
+
+    expect(recovered.subagents?.["call-retry"]).toMatchObject({
+      status: "running",
+      latestActivity: "重试中…",
+    });
+
+    const tab = {
+      id: "tab-retry",
+      harness: "antigravity",
+      acpConfig: {},
+      cwd: "/example/repo",
+      projectName: "repo",
+      title: "Retry",
+      mode: "default",
+      model: null,
+      effort: null,
+      queuedPrompts: [],
+      injectedPrompts: [],
+      startingPrompt: null,
+      live: true,
+      lastActiveAt: 1200,
+      draft: "",
+      segments: [],
+      attachments: [],
+      images: [],
+      unread: false,
+      lastError: false,
+      chat: recovered,
+    } as unknown as TabState;
+
+    const listHtml = renderToStaticMarkup(
+      createElement(SubagentsPane, {
+        tab,
+        selectedSubagentId: null,
+        onSelectSubagent: () => {},
+      }),
+    );
+    expect(listHtml).toContain("活跃 · 1");
+    expect(listHtml).not.toContain("已结束 ·");
+    expect(listHtml).toContain("重试中…");
+
+    const cardHtml = renderToStaticMarkup(
+      createElement(SubagentActivityCard, {
+        subagentId: "call-retry",
+        record: recovered.subagents?.["call-retry"],
+        tabId: "tab-retry",
+      }),
+    );
+    expect(cardHtml).toContain("工作中…");
+    expect(cardHtml).toContain("↳ 重试中…");
+    expect(cardHtml).not.toContain("执行失败");
+  });
 });
