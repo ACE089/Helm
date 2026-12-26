@@ -3104,15 +3104,17 @@ pub async fn git_revert_commit(
 }
 
 #[cfg(target_os = "macos")]
-fn macos_glass_effect(dark: bool) -> tauri::window::Effect {
-    // Behind-window NSVisualEffectView vibrancy registers a WindowServer blur
-    // backdrop (windowServerAware = 1), whereas NSGlassEffectView only samples
-    // layers inside the window and leaves transparent sidebars unblurred.
-    // Light mode uses Menu vibrancy to avoid Sidebar's darker grey darken clamp.
+fn macos_glass_effects(dark: bool) -> &'static [tauri::window::Effect] {
+    use tauri::window::Effect;
+    // Dark mode uses native Liquid Glass on macOS 26+ (falling back to HeaderView
+    // on macOS 13–15), avoiding Sidebar vibrancy's 2.4x saturation boost and
+    // desktop-wallpaper Chameleon blue tint.
+    // Light mode uses HeaderView vibrancy (80% pure 1.0 white over r=30 behind-window
+    // Gaussian blur, with zero Chameleon wallpaper tint and zero grey darken clamp).
     if dark {
-        tauri::window::Effect::Sidebar
+        &[Effect::LiquidGlassRegular, Effect::HeaderView]
     } else {
-        tauri::window::Effect::Menu
+        &[Effect::HeaderView]
     }
 }
 
@@ -3132,7 +3134,7 @@ pub fn set_window_material(
         use tauri::window::{EffectState, EffectsBuilder};
         if glass {
             let config = EffectsBuilder::new()
-                .effect(macos_glass_effect(dark))
+                .effects(macos_glass_effects(dark).iter().copied())
                 .state(EffectState::Active)
                 .build();
             window.set_effects(Some(config)).map_err(|error| CommandError {
@@ -3182,8 +3184,15 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn macos_glass_uses_behind_window_vibrancy_for_light_and_dark_palettes() {
-        assert!(matches!(macos_glass_effect(false), tauri::window::Effect::Menu));
-        assert!(matches!(macos_glass_effect(true), tauri::window::Effect::Sidebar));
+    fn macos_glass_avoids_wallpaper_color_cast_in_dark_and_grey_clamp_in_light() {
+        use tauri::window::Effect;
+        assert!(matches!(
+            macos_glass_effects(false),
+            [Effect::HeaderView]
+        ));
+        assert!(matches!(
+            macos_glass_effects(true),
+            [Effect::LiquidGlassRegular, Effect::HeaderView]
+        ));
     }
 }

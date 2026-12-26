@@ -79,10 +79,10 @@ void main() {
 
   vec3 col;
   if (u_dark > 0.5) {
-    // Deep, calm, soft-diffused atmospheric dark glass — matte depth, zero chrome sheen.
-    vec3 cBase = vec3(14.0, 15.0, 17.0) / 255.0;     // #0E0F11 deep matte charcoal
-    vec3 cMid  = vec3(25.0, 27.0, 30.0) / 255.0;     // #191B1E soft smoked slate
-    vec3 cAir  = vec3(38.0, 41.0, 44.0) / 255.0;     // #26292C calm frosted mist
+    // Deep, calm, neutral matte charcoal dark glass — zero blue cast or chrome sheen.
+    vec3 cBase = vec3(15.0, 15.0, 15.0) / 255.0;     // #0F0F0F deep matte obsidian
+    vec3 cMid  = vec3(26.0, 26.0, 27.0) / 255.0;     // #1A1A1B neutral smoked graphite
+    vec3 cAir  = vec3(40.0, 40.0, 41.0) / 255.0;     // #282829 calm frosted mist
     vec3 cWarm = vec3(52.0, 50.0, 46.0) / 255.0;     // #34322E whisper of warm room light
 
     col = mix(cBase, cMid, smoothstep(0.15, 0.62, ambient));
@@ -93,15 +93,15 @@ void main() {
     float vig = 1.0 - smoothstep(0.45, 1.15, dist) * 0.18;
     col *= vig;
   } else {
-    // Airy, sunlit cloud-glass daylight mist — soft & weightless, zero aluminum grey.
-    vec3 cBase = vec3(247.0, 248.0, 251.0) / 255.0;  // #F7F8FB airy daylight mist
-    vec3 cMid  = vec3(240.0, 243.0, 248.0) / 255.0;  // #F0F3F8 soft cloud frost
-    vec3 cAir  = vec3(233.0, 238.0, 246.0) / 255.0;  // #E9EEF6 whisper sky refraction
+    // Airy, sunlit cloud-glass daylight mist — soft & weightless, zero cool blue/aluminum grey.
+    vec3 cBase = vec3(248.0, 248.0, 249.0) / 255.0;  // #F8F8F9 airy daylight mist
+    vec3 cMid  = vec3(242.0, 242.0, 244.0) / 255.0;  // #F2F2F4 soft pearl frost
+    vec3 cAir  = vec3(236.0, 237.0, 240.0) / 255.0;  // #ECEEF0 gentle cloud diffusion
     vec3 cWarm = vec3(255.0, 254.0, 251.0) / 255.0;  // #FFFEFB gentle daylight glow
 
     col = mix(cBase, cMid, smoothstep(0.18, 0.66, ambient));
-    col = mix(col, cAir, smoothstep(0.50, 0.96, ambient) * 0.50);
-    col = mix(col, cWarm, warmBreath * 0.80);
+    col = mix(col, cAir, smoothstep(0.50, 0.96, ambient) * 0.48);
+    col = mix(col, cWarm, warmBreath * 0.82);
   }
 
   float grain = (hash21(gl_FragCoord.xy + fract(u_time)) - 0.5) * (u_dark > 0.5 ? 0.008 : 0.004);
@@ -124,7 +124,7 @@ function compileShader(gl: WebGLRenderingContext, type: number, source: string):
 
 function drawFallback2d(ctx: CanvasRenderingContext2D, width: number, height: number, dark: boolean, t: number) {
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = dark ? "#111214" : "#f6f7fa";
+  ctx.fillStyle = dark ? "#121212" : "#f7f7f8";
   ctx.fillRect(0, 0, width, height);
 
   const dx = Math.sin(t * 0.18) * width * 0.04;
@@ -132,13 +132,13 @@ function drawFallback2d(ctx: CanvasRenderingContext2D, width: number, height: nu
 
   const orbs = dark
     ? [
-        { x: width * 0.16 + dx, y: height * 0.24 + dy, r: width * 0.56, c0: "rgba(42, 45, 49, 0.60)", c1: "rgba(42, 45, 49, 0)" },
-        { x: width * 0.76 - dx, y: height * 0.20 + dy * 0.6, r: width * 0.52, c0: "rgba(34, 36, 40, 0.52)", c1: "rgba(34, 36, 40, 0)" },
-        { x: width * 0.24 + dx * 0.6, y: height * 0.82 - dy * 0.5, r: width * 0.48, c0: "rgba(54, 52, 48, 0.36)", c1: "rgba(54, 52, 48, 0)" },
+        { x: width * 0.16 + dx, y: height * 0.24 + dy, r: width * 0.56, c0: "rgba(42, 42, 43, 0.58)", c1: "rgba(42, 42, 43, 0)" },
+        { x: width * 0.76 - dx, y: height * 0.20 + dy * 0.6, r: width * 0.52, c0: "rgba(35, 35, 36, 0.50)", c1: "rgba(35, 35, 36, 0)" },
+        { x: width * 0.24 + dx * 0.6, y: height * 0.82 - dy * 0.5, r: width * 0.48, c0: "rgba(52, 50, 46, 0.36)", c1: "rgba(52, 50, 46, 0)" },
       ]
     : [
-        { x: width * 0.16 + dx, y: height * 0.24 + dy, r: width * 0.58, c0: "rgba(233, 238, 246, 0.56)", c1: "rgba(233, 238, 246, 0)" },
-        { x: width * 0.76 - dx, y: height * 0.20 + dy * 0.6, r: width * 0.54, c0: "rgba(239, 242, 248, 0.50)", c1: "rgba(239, 242, 248, 0)" },
+        { x: width * 0.16 + dx, y: height * 0.24 + dy, r: width * 0.58, c0: "rgba(236, 237, 240, 0.55)", c1: "rgba(236, 237, 240, 0)" },
+        { x: width * 0.76 - dx, y: height * 0.20 + dy * 0.6, r: width * 0.54, c0: "rgba(242, 242, 244, 0.50)", c1: "rgba(242, 242, 244, 0)" },
         { x: width * 0.36 + dx * 0.6, y: height * 0.36 - dy * 0.5, r: width * 0.44, c0: "rgba(255, 254, 251, 0.88)", c1: "rgba(255, 254, 251, 0)" },
       ];
 

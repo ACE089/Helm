@@ -49,9 +49,18 @@ describe("appearance preferences", () => {
 
   it("keeps a translucent white frost veil on the window plane in light native liquid glass", async () => {
     const css = await readMaterialsCss();
-    expect(css).toMatch(/--glass-window-bg:\s*rgb\(255 255 255 \/\s*0\.\d+\)/);
+    expect(css).toMatch(/--glass-window-bg:\s*linear-gradient\(180deg,\s*rgb\(255 255 255 \/\s*0\.\d+\)/);
     expect(css).toMatch(
       /:root\[data-material="glass"\]\[data-native-glass="true"\]\s+\.helm-window\s*\{\s*background:\s*var\(--glass-window-bg\);/,
     );
+  });
+
+  it("keeps dark liquid glass surfaces neutral without a cool blue channel bias", async () => {
+    const css = await readMaterialsCss();
+    const darkBlock = css.split(':root[data-material="glass"][data-theme="dark"]')[1]?.split("\n}")[0] ?? "";
+    expect(darkBlock).toContain("--desk: #121212;");
+    expect(darkBlock).toContain("--glass-sheet-bg: rgb(18 18 18 / 0.78);");
+    expect(darkBlock).toContain("--glass-composer-bg: rgb(29 29 29 / 0.58);");
+    expect(darkBlock).toContain("--glass-float: rgb(31 31 31 / 0.66);");
   });
 });
