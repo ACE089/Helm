@@ -72,7 +72,10 @@ export default function App() {
   useLayoutEffect(() => applyTheme(settings.theme, settings.liquidGlass), [settings.theme, settings.liquidGlass]);
   useLayoutEffect(() => applyTypography(settings), [settings]);
   useEffect(() => {
+    let disposed = false;
+    let requestSeq = 0;
     const syncNativeMaterial = () => {
+      const seq = ++requestSeq;
       const dark = document.documentElement.dataset.theme === "dark";
       const apply = bridge.setWindowMaterial;
       if (!apply) {
@@ -81,6 +84,7 @@ export default function App() {
       }
       void apply(settings.liquidGlass, dark).then(
         (nativeActive) => {
+          if (disposed || seq !== requestSeq) return;
           if (nativeActive && settings.liquidGlass) {
             document.documentElement.dataset.nativeGlass = "true";
           } else {
@@ -88,6 +92,7 @@ export default function App() {
           }
         },
         () => {
+          if (disposed || seq !== requestSeq) return;
           delete document.documentElement.dataset.nativeGlass;
         },
       );
@@ -98,7 +103,10 @@ export default function App() {
       attributes: true,
       attributeFilter: ["data-theme", "data-material"],
     });
-    return () => observer.disconnect();
+    return () => {
+      disposed = true;
+      observer.disconnect();
+    };
   }, [settings.theme, settings.liquidGlass]);
 
   const tasksOpen = useApp(s=>s.tasksOpen);

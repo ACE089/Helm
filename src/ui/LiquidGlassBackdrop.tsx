@@ -94,14 +94,14 @@ void main() {
     col *= vig;
   } else {
     // Airy, sunlit cloud-glass daylight mist — soft & weightless, zero aluminum grey.
-    vec3 cBase = vec3(244.0, 245.0, 247.0) / 255.0;  // #F4F5F7 airy mist
-    vec3 cMid  = vec3(234.0, 237.0, 241.0) / 255.0;  // #EAEDF1 whisper cool shade
-    vec3 cAir  = vec3(226.0, 230.0, 236.0) / 255.0;  // #E2E6EC soft ambient cloud
+    vec3 cBase = vec3(247.0, 248.0, 251.0) / 255.0;  // #F7F8FB airy daylight mist
+    vec3 cMid  = vec3(240.0, 243.0, 248.0) / 255.0;  // #F0F3F8 soft cloud frost
+    vec3 cAir  = vec3(233.0, 238.0, 246.0) / 255.0;  // #E9EEF6 whisper sky refraction
     vec3 cWarm = vec3(255.0, 254.0, 251.0) / 255.0;  // #FFFEFB gentle daylight glow
 
     col = mix(cBase, cMid, smoothstep(0.18, 0.66, ambient));
-    col = mix(col, cAir, smoothstep(0.50, 0.96, ambient) * 0.55);
-    col = mix(col, cWarm, warmBreath * 0.78);
+    col = mix(col, cAir, smoothstep(0.50, 0.96, ambient) * 0.50);
+    col = mix(col, cWarm, warmBreath * 0.80);
   }
 
   float grain = (hash21(gl_FragCoord.xy + fract(u_time)) - 0.5) * (u_dark > 0.5 ? 0.008 : 0.004);
@@ -124,7 +124,7 @@ function compileShader(gl: WebGLRenderingContext, type: number, source: string):
 
 function drawFallback2d(ctx: CanvasRenderingContext2D, width: number, height: number, dark: boolean, t: number) {
   ctx.clearRect(0, 0, width, height);
-  ctx.fillStyle = dark ? "#111214" : "#f3f4f6";
+  ctx.fillStyle = dark ? "#111214" : "#f6f7fa";
   ctx.fillRect(0, 0, width, height);
 
   const dx = Math.sin(t * 0.18) * width * 0.04;
@@ -137,9 +137,9 @@ function drawFallback2d(ctx: CanvasRenderingContext2D, width: number, height: nu
         { x: width * 0.24 + dx * 0.6, y: height * 0.82 - dy * 0.5, r: width * 0.48, c0: "rgba(54, 52, 48, 0.36)", c1: "rgba(54, 52, 48, 0)" },
       ]
     : [
-        { x: width * 0.16 + dx, y: height * 0.24 + dy, r: width * 0.58, c0: "rgba(226, 230, 236, 0.58)", c1: "rgba(226, 230, 236, 0)" },
-        { x: width * 0.76 - dx, y: height * 0.20 + dy * 0.6, r: width * 0.54, c0: "rgba(232, 235, 240, 0.50)", c1: "rgba(232, 235, 240, 0)" },
-        { x: width * 0.36 + dx * 0.6, y: height * 0.36 - dy * 0.5, r: width * 0.44, c0: "rgba(255, 254, 250, 0.85)", c1: "rgba(255, 254, 250, 0)" },
+        { x: width * 0.16 + dx, y: height * 0.24 + dy, r: width * 0.58, c0: "rgba(233, 238, 246, 0.56)", c1: "rgba(233, 238, 246, 0)" },
+        { x: width * 0.76 - dx, y: height * 0.20 + dy * 0.6, r: width * 0.54, c0: "rgba(239, 242, 248, 0.50)", c1: "rgba(239, 242, 248, 0)" },
+        { x: width * 0.36 + dx * 0.6, y: height * 0.36 - dy * 0.5, r: width * 0.44, c0: "rgba(255, 254, 251, 0.88)", c1: "rgba(255, 254, 251, 0)" },
       ];
 
   for (const orb of orbs) {

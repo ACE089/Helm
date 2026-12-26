@@ -83,7 +83,7 @@
    glass edges — zero color cast and zero harsh metallic/chrome gradients.
    ============================================================================ */
 :root[data-material="glass"] {
-  --desk: #f1f2f5;
+  --desk: #f3f5f8;
   --canvas: rgb(255 255 255 / 0.78);
   --surface: rgb(250 250 252 / 0.62);
   --surface-2: rgb(255 255 255 / 0.72);
@@ -97,6 +97,9 @@
   --line: rgb(15 18 24 / 0.065);
   --line-default: rgb(15 18 24 / 0.105);
   --line-strong: rgb(15 18 24 / 0.17);
+
+  /* Airy white frost veil above native behind-window vibrancy (Light) */
+  --glass-window-bg: rgb(255 255 255 / 0.48);
 
   /* Uniform, airy translucent frosted glass fills — Light (no metallic gradient bands) */
   --glass-sheet-bg: rgb(255 255 255 / 0.76);
@@ -119,10 +122,18 @@
   --glass-blur-hero: blur(28px) saturate(160%);
   --glass-blur-float: blur(34px) saturate(175%);
 
-  --nav-hover: rgb(255 255 255 / 0.44);
-  --nav-active: rgb(255 255 255 / 0.72);
-  --seg-track: rgb(15 18 24 / 0.048);
-  --seg-thumb: rgb(255 255 255 / 0.88);
+  --nav-hover: rgb(255 255 255 / 0.56);
+  --nav-hover-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.78),
+    0 0 0 0.5px rgb(15 18 24 / 0.04);
+  --nav-active: rgb(255 255 255 / 0.78);
+  --nav-active-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 0.5px var(--glass-edge),
+    0 0 0 0.5px rgb(15 18 24 / 0.055),
+    0 2px 8px -3px var(--glass-depth);
+  --seg-track: rgb(15 18 24 / 0.045);
+  --seg-thumb: rgb(255 255 255 / 0.90);
   --seg-thumb-shadow:
     inset 0 1px 0 rgb(255 255 255 / 0.95),
     0 0 0 0.5px rgb(15 18 24 / 0.06),
@@ -147,6 +158,8 @@
   --hover: rgb(255 255 255 / 0.062);
   --active: rgb(255 255 255 / 0.105);
 
+  --glass-window-bg: transparent;
+
   /* Uniform, airy translucent dark frosted glass fills — zero metallic chrome sheen */
   --glass-sheet-bg: rgb(17 18 21 / 0.78);
   --glass-card-bg: rgb(255 255 255 / 0.046);
@@ -169,7 +182,12 @@
   --glass-blur-float: blur(34px) saturate(170%);
 
   --nav-hover: rgb(255 255 255 / 0.068);
+  --nav-hover-shadow: none;
   --nav-active: rgb(255 255 255 / 0.115);
+  --nav-active-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 0.5px var(--glass-edge),
+    0 2px 8px -4px var(--glass-depth);
   --seg-track: rgb(255 255 255 / 0.06);
   --seg-thumb: rgb(255 255 255 / 0.145);
   --seg-thumb-shadow:
@@ -207,13 +225,18 @@
     0 4px 14px -2px var(--glass-depth);
 }
 
-/* Native macOS Liquid Glass / behind-window vibrancy mode:
-   hide the browser fallback canvas completely so real behind-window macOS
-   glass, desktop wallpaper, and underlying windows shine through cleanly. */
+/* Native macOS behind-window vibrancy mode:
+   hide the browser fallback canvas so real behind-window macOS frosted blur,
+   desktop wallpaper, and underlying windows diffuse through cleanly.
+   In Light mode, .helm-window paints an airy white frost veil (--glass-window-bg)
+   above AppKit's behind-window blur so the sidebar stays bright and luminous
+   even over dark underlying windows while preserving frosted translucency. */
 :root[data-material="glass"][data-native-glass="true"],
-:root[data-material="glass"][data-native-glass="true"] body,
-:root[data-material="glass"][data-native-glass="true"] .helm-window {
+:root[data-material="glass"][data-native-glass="true"] body {
   background: transparent;
+}
+:root[data-material="glass"][data-native-glass="true"] .helm-window {
+  background: var(--glass-window-bg);
 }
 :root[data-material="glass"][data-native-glass="true"] .liquid-glass-backdrop {
   display: none;
@@ -246,23 +269,30 @@
   .sidebar-row[data-active="true"]
 ) {
   background-color: var(--nav-active);
-  box-shadow:
-    inset 0 1px 0 var(--glass-top-kiss),
-    inset 0 0 0 0.5px var(--glass-edge),
-    0 2px 8px -4px var(--glass-depth);
+  box-shadow: var(--nav-active-shadow);
   -webkit-backdrop-filter: blur(16px) saturate(140%);
   backdrop-filter: blur(16px) saturate(140%);
 }
 
 [data-material="glass"] .hover-highlight {
+  box-shadow: var(--nav-hover-shadow);
   -webkit-backdrop-filter: blur(12px) saturate(130%);
   backdrop-filter: blur(12px) saturate(130%);
 }
+[data-material="glass"] .helm-sheet .hover-highlight {
+  background: var(--hover);
+  box-shadow: none;
+}
 
 [data-material="glass"] :is(.seg-track, .settings-search) {
-  box-shadow: inset 0 0 0 0.5px var(--line-default);
+  box-shadow:
+    inset 0 0 0 0.5px var(--line-default),
+    inset 0 1px 0 rgb(255 255 255 / 0.35);
   -webkit-backdrop-filter: blur(14px) saturate(135%);
   backdrop-filter: blur(14px) saturate(135%);
+}
+[data-material="glass"][data-theme="dark"] :is(.seg-track, .settings-search) {
+  box-shadow: inset 0 0 0 0.5px var(--line-default);
 }
 [data-material="glass"] .selection-thumb {
   background: var(--seg-thumb);
@@ -427,6 +457,7 @@
 }
 [data-material="glass"] .popover-panel .hover-highlight {
   background: var(--hover);
+  box-shadow: none;
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
@@ -452,6 +483,7 @@
     --surface: #f7f7f8;
     --surface-2: #ffffff;
     --surface-elevated: #ffffff;
+    --glass-window-bg: var(--desk);
     --glass-sheet-bg: var(--canvas);
     --glass-card-bg: var(--surface-2);
     --glass-composer-bg: var(--surface-2);
@@ -461,7 +493,9 @@
     --glass-blur-hero: none;
     --glass-blur-float: none;
     --nav-active: var(--active);
+    --nav-active-shadow: none;
     --nav-hover: var(--hover);
+    --nav-hover-shadow: none;
   }
   :root[data-material="glass"][data-theme="dark"] {
     --desk: #111114;

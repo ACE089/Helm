@@ -3103,6 +3103,19 @@ pub async fn git_revert_commit(
     .map_err(CommandError::from)
 }
 
+#[cfg(target_os = "macos")]
+fn macos_glass_effect(dark: bool) -> tauri::window::Effect {
+    // Behind-window NSVisualEffectView vibrancy registers a WindowServer blur
+    // backdrop (windowServerAware = 1), whereas NSGlassEffectView only samples
+    // layers inside the window and leaves transparent sidebars unblurred.
+    // Light mode uses Menu vibrancy to avoid Sidebar's darker grey darken clamp.
+    if dark {
+        tauri::window::Effect::Sidebar
+    } else {
+        tauri::window::Effect::Menu
+    }
+}
+
 #[tauri::command]
 pub fn set_window_material(
     window: tauri::WebviewWindow,
@@ -3116,12 +3129,10 @@ pub fn set_window_material(
     }));
     #[cfg(target_os = "macos")]
     {
-        use tauri::window::{Effect, EffectState, EffectsBuilder};
+        use tauri::window::{EffectState, EffectsBuilder};
         if glass {
-            // macOS 26+ applies native NSGlassEffectView (Liquid Glass);
-            // macOS 13–15 automatically falls back to Sidebar vibrancy.
             let config = EffectsBuilder::new()
-                .effects([Effect::LiquidGlassRegular, Effect::Sidebar])
+                .effect(macos_glass_effect(dark))
                 .state(EffectState::Active)
                 .build();
             window.set_effects(Some(config)).map_err(|error| CommandError {
@@ -3167,5 +3178,12 @@ mod tests {
         assert!(!session_visible("antigravity", "DELEGATED-CHILD", &history));
         assert!(session_visible("claude", "delegated-child", &history));
         assert!(session_visible("codex", "delegated-child", &history));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_glass_uses_behind_window_vibrancy_for_light_and_dark_palettes() {
+        assert!(matches!(macos_glass_effect(false), tauri::window::Effect::Menu));
+        assert!(matches!(macos_glass_effect(true), tauri::window::Effect::Sidebar));
     }
 }

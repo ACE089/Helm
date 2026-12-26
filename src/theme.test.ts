@@ -1,6 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyTheme, DEFAULT_SETTINGS, loadSettings, saveSettings } from "./settings";
 
+async function readMaterialsCss(): Promise<string> {
+  const fsModule = "node:fs";
+  const fs = (await import(/* @vite-ignore */ fsModule)) as {
+    readFileSync: (path: URL, encoding: "utf8") => string;
+  };
+  return fs.readFileSync(new URL("./ui/materials.css", import.meta.url), "utf8");
+}
+
 afterEach(() => vi.unstubAllGlobals());
 
 describe("appearance preferences", () => {
@@ -37,5 +45,13 @@ describe("appearance preferences", () => {
     expect(root.dataset).toEqual({ theme: "light", material: "glass" });
     applyTheme("dark", false);
     expect(root.dataset).toEqual({ theme: "dark" });
+  });
+
+  it("keeps a translucent white frost veil on the window plane in light native liquid glass", async () => {
+    const css = await readMaterialsCss();
+    expect(css).toMatch(/--glass-window-bg:\s*rgb\(255 255 255 \/\s*0\.\d+\)/);
+    expect(css).toMatch(
+      /:root\[data-material="glass"\]\[data-native-glass="true"\]\s+\.helm-window\s*\{\s*background:\s*var\(--glass-window-bg\);/,
+    );
   });
 });
