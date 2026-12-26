@@ -1221,6 +1221,7 @@ pub async fn acp_list_sessions(state: State<'_, AppState>, harness: String) -> R
     let mut sessions = acp::list_sessions(&launch, &cwd).await?;
     sessions.retain(|session| {
         session_visible(&harness, &session.session_id, &state.external_subagent_history)
+            && !(harness == "antigravity" && state.acp.is_commit_session(&session.session_id))
             && !state.router.workspaces.is_router(Path::new(&session.cwd), &harness, Some(&session.session_id))
     });
     Ok(sessions)
@@ -1232,63 +1233,55 @@ pub async fn codex_revert(state: State<'_, AppState>, tab_id: String, session_id
 }
 
 #[tauri::command]
-pub async fn codex_generate_commit_message(
+pub async fn acp_generate_commit_message(
     state: State<'_, AppState>,
     request_id: String,
+    harness: String,
     tab_id: Option<String>,
     cwd: String,
     prompt: String,
     model: Option<String>,
+    effort: Option<String>,
 ) -> Result<String, CommandError> {
-    if request_id.trim().is_empty() {
-        return Err(CommandError::new("bad_request", "提交信息请求 ID 不能为空"));
-    }
     if prompt.trim().is_empty() {
         return Err(CommandError::new("bad_request", "提交信息提示词为空"));
     }
     if !Path::new(&cwd).is_dir() {
         return Err(CommandError::new("bad_request", format!("工作目录不存在：{cwd}")));
     }
-    // Resolve via acp_launch so standalone fallback shares cached login PATH/env.
-    let launch = match acp_launch(&state, "codex").await {
-        Ok(launch) => Some(launch),
-        Err(err) => {
-            let has_live_codex = tab_id
-                .as_deref()
-                .is_some_and(|tid| state.acp.tab_harness(tid).as_deref() == Some("codex"));
-            if has_live_codex {
-                None
-            } else {
-                return Err(err);
-            }
+    let job = state.acp.commit_job(request_id)
+        .map_err(|err| CommandError::new("bad_request", err.message))?;
+    let result = match harness.as_str() {
+        "codex" => {
+            let launch = match acp_launch(&state, "codex").await {
+                Ok(launch) => Some(launch),
+                Err(_) if tab_id.as_deref().is_some_and(|tid| state.acp.tab_harness(tid).as_deref() == Some("codex")) => None,
+                Err(err) => return Err(err),
+            };
+            job.generate_codex(tab_id, cwd, prompt, model, effort, launch.as_ref()).await
         }
+        "antigravity" => {
+            let launch = acp_launch(&state, "antigravity").await?;
+            job.generate_antigravity(&launch, Path::new(&cwd), &prompt, model.as_deref(), effort.as_deref()).await
+        }
+        _ => return Err(CommandError::new("bad_request", "未知的运行环境")),
     };
-    state
-        .acp
-        .generate_codex_commit_message_with_launch(
-            request_id,
-            tab_id,
-            cwd,
-            prompt,
-            model,
-            launch.as_ref(),
-        )
-        .await
+    result
         .map_err(|err| {
             if err.is_cancelled() {
                 CommandError::new("cancelled", err.message)
             } else {
-                CommandError::new("codex_commit_error", err.message)
+                CommandError::new("commit_error", err.message)
             }
         })
 }
 
 #[tauri::command]
-pub async fn codex_cancel_commit_message(
+pub async fn acp_cancel_commit_message(
     state: State<'_, AppState>,
     request_id: String,
 ) -> Result<(), CommandError> {
-    state.acp.cancel_codex_commit_message(&request_id).await;
+    state.acp.cancel_commit_message(&request_id).await;
     Ok(())
 }
 
@@ -1326,7 +1319,7 @@ fn first_output_line(stdout: &str, stderr: &str) -> String {
         .unwrap_or("无法读取额度").to_string()
 }
 
-async fn run_harness_command(launch: &AcpLaunch, args: &[&str]) -> (bool, String, String) {
+pub(crate) async fn run_harness_command(launch: &AcpLaunch, args: &[&str]) -> (bool, String, String) {
     let cwd = dirs::home_dir().filter(|path| path.is_dir()).unwrap_or_else(|| PathBuf::from("/tmp"));
     let Ok(mut child) = tokio::process::Command::new(&launch.bin)
         .args(args).current_dir(cwd).env_clear().envs(&launch.env)

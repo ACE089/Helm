@@ -6,7 +6,7 @@ import { localizeBackendError, localizeBackendMessage } from "./localize";
 import type {
   AuthStatus,
   Bridge,
-  CodexGenerateCommitMessageParams,
+  AcpGenerateCommitMessageParams,
   ExtensionsSnapshot,
   ExternalDependencyQuery,
   SkillInstallation,
@@ -153,16 +153,18 @@ export function createTauriBridge(): Bridge {
     codexHistory: (query) => invoke("codex_history", { ...query }),
     acpListSessions: (harness) => invoke("acp_list_sessions", { harness }),
     codexRevert: (tabId, sessionId, turnId) => invoke("codex_revert", { tabId, sessionId, turnId }),
-    codexGenerateCommitMessage: (params: CodexGenerateCommitMessageParams) =>
-      invoke<string>("codex_generate_commit_message", {
+    acpGenerateCommitMessage: (params: AcpGenerateCommitMessageParams) =>
+      invoke<string>("acp_generate_commit_message", {
+        harness: params.harness,
+        effort: params.effort ?? null,
         requestId: params.requestId,
         tabId: params.tabId ?? null,
         cwd: params.cwd,
         prompt: params.prompt,
         model: params.model ?? null,
       }),
-    codexCancelCommitMessage: (requestId: string) =>
-      invoke<void>("codex_cancel_commit_message", { requestId }),
+    acpCancelCommitMessage: (requestId: string) =>
+      invoke<void>("acp_cancel_commit_message", { requestId }),
     acpForkSession: (harness, sessionId, cwd, messageId) =>
       invoke("acp_fork_session", { harness, sessionId, cwd, messageId: messageId ?? null }),
     listSlashCommands: (harness, cwd) => invoke("list_slash_commands", { harness, cwd }),
@@ -533,8 +535,11 @@ export function createTauriBridge(): Bridge {
       }),
     onFileDragState: (handler) =>
       getCurrentWebview().onDragDropEvent((event) => {
-        if (event.payload.type === "enter" || event.payload.type === "over") handler(true);
-        else if (event.payload.type === "leave" || event.payload.type === "drop") handler(false);
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          handler(true, event.payload.position);
+        } else if (event.payload.type === "leave" || event.payload.type === "drop") {
+          handler(false);
+        }
       }),
   };
 }

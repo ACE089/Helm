@@ -1621,9 +1621,6 @@
   .chat-file-link:hover {
     color: var(--blue);
     background: var(--blue-soft);
-    text-decoration: underline;
-    text-underline-offset: 3px;
-    text-decoration-color: color-mix(in srgb, var(--blue) 60%, transparent);
   }
 
   [data-theme="dark"] .prose-chat a.chat-file-link:hover,

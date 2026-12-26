@@ -605,7 +605,14 @@ function markdownUrlTransform(url: string): string {
   if (/^(?:helm-file|file):\/\//i.test(trimmed)) {
     return trimmed;
   }
-  return defaultUrlTransform(url);
+  const safeUrl = defaultUrlTransform(url);
+  if (safeUrl) return safeUrl;
+
+  // Markdown treats a bare filename followed by a colon as a URL scheme.
+  const ref = parseFileReference(trimmed, { allowBareFilename: true });
+  return ref?.line && !ref.rawPath.includes(":")
+    ? `helm-file://${encodeURIComponent(trimmed)}`
+    : "";
 }
 
 export function hasNonCollapsedSelection(): boolean {
@@ -1366,6 +1373,13 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
     const badgeFileName =
       fileRef.rawPath.split("/").filter(Boolean).pop() ?? fileRef.rawPath;
     const isImage = isImageFileRef(fileRef);
+    let showLineLabel = false;
+    if (lineLabel && !isImage) {
+      const label = extractText(children).trim();
+      const labelRef = parseFileReference(label, { allowBareFilename: true });
+      const labelHasLocation = labelRef?.line === fileRef.line && labelRef?.endLine === fileRef.endLine;
+      showLineLabel = !labelHasLocation && !label.endsWith(lineLabel);
+    }
     return (
       <>
         <a
@@ -1387,6 +1401,7 @@ function MarkdownLink({ href, children }: ComponentPropsWithoutRef<"a">) {
         >
           <InsideLinkContext.Provider value={true}>
             {renderFileLinkChildren(badgeFileName, children)}
+            {showLineLabel && <span className="whitespace-nowrap tabular-nums">{lineLabel}</span>}
           </InsideLinkContext.Provider>
         </a>
         {pickerNode}

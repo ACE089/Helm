@@ -610,7 +610,9 @@ fn classify_tail_record(record: &Value, kind: &str) -> &'static str {
 }
 
 fn record_error_text(record: &Value) -> Option<&str> {
-    record_text(record).or_else(|| record.get("error").and_then(Value::as_str))
+    record_text(record)
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| record.get("error").and_then(Value::as_str))
 }
 
 fn activity_from_record(record: &Value, kind: &str) -> Option<String> {
@@ -909,65 +911,33 @@ fn classify_summary_row(
     }
 }
 
-fn is_sql_error(err: &rusqlite::Error) -> bool {
-    match err {
-        rusqlite::Error::SqlInputError { error, .. } => {
-            error.extended_code == rusqlite::ffi::SQLITE_ERROR
-        }
-        rusqlite::Error::SqliteFailure(error, _) => {
-            error.extended_code == rusqlite::ffi::SQLITE_ERROR
-        }
-        _ => false,
-    }
-}
-
 fn query_summary_states_chunk(
     conn: &Connection,
     chunk: &[String],
     out: &mut HashMap<String, SummaryRunState>,
 ) -> rusqlite::Result<()> {
     let placeholders = vec!["?"; chunk.len()].join(", ");
-    let full_sql = format!(
-        "SELECT conversation_id, status, not_fully_idle, killed \
-         FROM conversation_summaries WHERE conversation_id IN ({placeholders})"
+    // Older databases can have either optional flag independently.
+    let columns = conn.prepare("SELECT * FROM conversation_summaries LIMIT 0")?;
+    let flag = |name: &'static str| if columns.column_index(name).is_ok() { name } else { "0" };
+    let sql = format!(
+        "SELECT conversation_id, status, {}, {} FROM conversation_summaries WHERE conversation_id IN ({placeholders})",
+        flag("not_fully_idle"), flag("killed")
     );
-    match conn.prepare(&full_sql) {
-        Ok(mut stmt) => {
-            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
-            while let Some(row) = rows.next()? {
-                let Some(cid) = row.get::<_, Option<String>>(0)? else {
-                    continue;
-                };
-                let status = row.get::<_, Option<String>>(1)?;
-                let not_fully_idle = row.get_ref(2).map(sqlite_bool).unwrap_or(false);
-                let killed = row.get_ref(3).map(sqlite_bool).unwrap_or(false);
-                if let Some(state) = classify_summary_row(status.as_deref(), not_fully_idle, killed)
-                {
-                    out.insert(cid.to_ascii_lowercase(), state);
-                }
-            }
-            Ok(())
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
+    while let Some(row) = rows.next()? {
+        let Some(cid) = row.get::<_, Option<String>>(0)? else {
+            continue;
+        };
+        let status = row.get::<_, Option<String>>(1)?;
+        let not_fully_idle = sqlite_bool(row.get_ref(2)?);
+        let killed = sqlite_bool(row.get_ref(3)?);
+        if let Some(state) = classify_summary_row(status.as_deref(), not_fully_idle, killed) {
+            out.insert(cid.to_ascii_lowercase(), state);
         }
-        Err(ref err) if is_sql_error(err) => {
-            let fallback_sql = format!(
-                "SELECT conversation_id, status \
-                 FROM conversation_summaries WHERE conversation_id IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&fallback_sql)?;
-            let mut rows = stmt.query(params_from_iter(chunk.iter()))?;
-            while let Some(row) = rows.next()? {
-                let Some(cid) = row.get::<_, Option<String>>(0)? else {
-                    continue;
-                };
-                let status = row.get::<_, Option<String>>(1)?;
-                if let Some(state) = classify_summary_row(status.as_deref(), false, false) {
-                    out.insert(cid.to_ascii_lowercase(), state);
-                }
-            }
-            Ok(())
-        }
-        Err(err) => Err(err),
     }
+    Ok(())
 }
 
 fn read_summary_run_states<'a>(
@@ -1721,7 +1691,7 @@ impl TranscriptParserState {
             }
             "ERROR_MESSAGE" => {
                 self.pending.clear();
-                if let Some(text) = record_text(record).filter(|text| !text.trim().is_empty()) {
+                if let Some(text) = record_error_text(record).filter(|text| !text.trim().is_empty()) {
                     push_update(
                         &mut self.updates,
                         json!({
@@ -2711,6 +2681,23 @@ mod tests {
     }
 
     #[test]
+    fn partial_summary_schemas_keep_each_available_flag() {
+        for (flag, status, expected) in [
+            ("not_fully_idle", "IDLE", SummaryRunState::Running),
+            ("killed", "RUNNING", SummaryRunState::Killed),
+        ] {
+            let conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(&format!(
+                "CREATE TABLE conversation_summaries (conversation_id TEXT, status TEXT, {flag} INTEGER);
+                 INSERT INTO conversation_summaries VALUES ('{WORKER}', '{status}', 1);"
+            )).unwrap();
+            let mut states = HashMap::new();
+            query_summary_states_chunk(&conn, &[WORKER.to_owned()], &mut states).unwrap();
+            assert_eq!(states.get(WORKER), Some(&expected));
+        }
+    }
+
+    #[test]
     fn retrying_subagent_stays_running_when_summary_db_is_running_and_handles_wal() {
         let suffix = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir()
@@ -2895,6 +2882,9 @@ mod tests {
             // Revision invalidates when DB status transitions even though transcript.jsonl is unchanged.
             let reloaded = load_with_revision(&brain, PARENT, WORKER, Some(&running_rev)).unwrap();
             assert!(reloaded.unchanged.is_none());
+            assert!(reloaded.updates.iter().any(|update| {
+                update["content"]["text"] == "API error (attempt 1): stream reading error: unexpected EOF"
+            }));
             assert_eq!(reloaded.status.as_deref(), Some("failed"));
             assert!(reloaded.duration_ms.is_some());
         }

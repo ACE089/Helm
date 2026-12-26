@@ -1,4 +1,5 @@
 import type { TabState } from "./app-store";
+import type { AttachmentItem } from "./chat/composer-model";
 import type { ChatState, Item, UserImage } from "./chat/types";
 import { toolSummary } from "./chat/tool-summary";
 import { isHarnessId, type HarnessId } from "./harness";
@@ -38,6 +39,7 @@ export interface TaskInfo {
   draft?: string;
   draftImages?: UserImage[];
   queuedImages?: UserImage[][];
+  queuedAttachments?: AttachmentItem[][];
   started?: number;
   retry?: string;
   finished?: number;
@@ -290,6 +292,37 @@ interface SavedTask {
   unread: boolean;
 }
 
+function sanitizePersistedAttachments(items: AttachmentItem[] | undefined): AttachmentItem[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const out: AttachmentItem[] = [];
+  for (const item of items) {
+    if (!item || item.kind === "image" || !item.path) continue;
+    out.push({
+      id: item.id,
+      kind: item.kind,
+      index: item.index,
+      name: item.name,
+      path: item.path,
+      ...(item.size !== undefined ? { size: item.size } : {}),
+      ...(item.mediaType ? { mediaType: item.mediaType } : {}),
+    });
+  }
+  return out;
+}
+
+function isValidPersistedAttachment(value: unknown): value is AttachmentItem {
+  if (!value || typeof value !== "object") return false;
+  const item = value as Partial<AttachmentItem>;
+  return (
+    typeof item.id === "string" &&
+    typeof item.name === "string" &&
+    typeof item.index === "number" &&
+    (item.kind === "video" || item.kind === "code" || item.kind === "doc" || item.kind === "file") &&
+    typeof item.path === "string" &&
+    item.path.length > 0
+  );
+}
+
 // Keep only unfinished work and small summaries. Never serialize live requests or chat history.
 export function snapshot(tab: TabState): SavedTask | undefined {
   const group = groupOf(tab);
@@ -297,17 +330,21 @@ export function snapshot(tab: TabState): SavedTask | undefined {
   const { id, harness, cwd, unread, lastActiveAt, queuedPrompts } = tab;
   const { queuedAt, error, failedAt, progress } = tab.task ?? {};
   // Image-only queued prompts carry in-memory image payloads that aren't persisted in localStorage.
+  // Lightweight path-based file attachments stay persisted without binary payloads.
   const kept = queuedPrompts
     .map((prompt, index) => ({
       prompt,
       at: queuedAt?.[index],
       op: tab.task?.routerQueue?.[index],
+      attachments: sanitizePersistedAttachments(tab.task?.queuedAttachments?.[index]),
     }))
-    .filter((entry) => entry.prompt.trim().length > 0);
+    .filter((entry) => entry.prompt.trim().length > 0 || entry.attachments.length > 0);
   const savedPrompts = kept.map((entry) => entry.prompt);
+  const hasSavedAttachments = kept.some((entry) => entry.attachments.length > 0);
   const task: TaskInfo = {
     ...(tab.task?.routerQueue ? { routerQueue: kept.map((entry) => entry.op ?? null) } : {}),
     ...(queuedAt ? { queuedAt: kept.map((entry) => entry.at ?? lastActiveAt) } : {}),
+    ...(hasSavedAttachments ? { queuedAttachments: kept.map((entry) => entry.attachments) } : {}),
     error,
     failedAt,
     progress,
@@ -335,19 +372,33 @@ export function snapshot(tab: TabState): SavedTask | undefined {
 export function readTasks(): SavedTask[] {
   try {
     const data = JSON.parse(localStorage.getItem(TASK_STORAGE) || "[]");
-    return data.filter(
-      (r: SavedTask) =>
-        r &&
-        typeof r.id === "string" &&
-        typeof r.cwd === "string" &&
-        isHarnessId(r.harness) &&
-        typeof r.title === "string" &&
-        (!r.sessionId || typeof r.sessionId === "string") &&
-        r.task &&
-        Array.isArray(r.queuedPrompts) &&
-        r.queuedPrompts.every((q) => typeof q === "string") &&
-        (!r.task.completed || Array.isArray(r.task.completed)),
-    );
+    return data
+      .filter(
+        (r: SavedTask) =>
+          r &&
+          typeof r.id === "string" &&
+          typeof r.cwd === "string" &&
+          isHarnessId(r.harness) &&
+          typeof r.title === "string" &&
+          (!r.sessionId || typeof r.sessionId === "string") &&
+          r.task &&
+          Array.isArray(r.queuedPrompts) &&
+          r.queuedPrompts.every((q) => typeof q === "string") &&
+          (!r.task.completed || Array.isArray(r.task.completed)),
+      )
+      .map((r: SavedTask) => {
+        if (!Array.isArray(r.task.queuedAttachments)) return r;
+        const cleaned = r.task.queuedAttachments.map((list) =>
+          Array.isArray(list) ? list.filter(isValidPersistedAttachment) : [],
+        );
+        return {
+          ...r,
+          task: {
+            ...r.task,
+            queuedAttachments: cleaned.some((list) => list.length > 0) ? cleaned : undefined,
+          },
+        };
+      });
   } catch {
     return [];
   }

@@ -17,11 +17,9 @@ import {
 import {
   buildCommitMessagePrompt,
   DEFAULT_MAX_DIFF_FILES,
-  DEFAULT_MAX_TOTAL_DIFF_CHARS,
-  truncateDiffSnippet,
   formatGitFileDiffSnippet,
+  isTestOrDocPath,
   summaryOnly,
-  DEFAULT_MAX_FILE_DIFF_CHARS,
   type CommitFileContext,
 } from "./commit-message";
 
@@ -49,7 +47,7 @@ export interface CommitGenRequest {
   cwd: string;
   repo: { relPath: string; name: string; absPath: string; branch: string; detached?: boolean };
   files: CommitGenFile[];
-  settings?: Pick<Settings, "commitLanguage" | "commitCustomLanguage" | "commitInstructions">;
+  settings?: Pick<Settings, "commitLanguage" | "commitCustomLanguage" | "commitInstructions" | "commitHarness" | "commitModel" | "commitEffort">;
   uiLanguage?: string;
 }
 
@@ -88,6 +86,7 @@ export interface CommitGenDeps {
     prompt: string;
     tabId: string;
     signal: AbortSignal;
+    settings?: CommitGenRequest["settings"];
     onRetry?: (attempt: number) => void;
   }) => Promise<string>;
   /** Current workspace of the tab; null once the tab is closed. */
@@ -328,6 +327,7 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
 
     const prompt = buildCommitMessagePrompt({
       repoName: request.repo.name,
+      repoPath: request.repo.absPath || request.repo.name,
       branch: request.repo.branch,
       files,
       context,
@@ -342,6 +342,7 @@ async function runCommitGeneration(task: RunningTask, deps: CommitGenDeps): Prom
       cwd: request.repo.absPath || request.cwd,
       prompt,
       tabId,
+      settings: request.settings,
       signal: controller.signal,
       onRetry: (attempt) => setTask({ retries: attempt }),
     });
@@ -392,12 +393,15 @@ async function collectDiffSnippets(
   const stagedByPath = new Map(files.filter((f) => f.hasStaged).map((f) => [f.path, f]));
   const unstagedByPath = new Map(files.filter((f) => f.hasUnstaged).map((f) => [f.path, f]));
 
-  const candidates = files.filter((file) => !summaryOnly(file))
-    .sort((a, b) => diffPriority(a.path) - diffPriority(b.path))
+  const candidates = files
+    .filter((file) => !summaryOnly(file))
+    .sort((a, b) => {
+      const docDiff = Number(isTestOrDocPath(a.path)) - Number(isTestOrDocPath(b.path));
+      if (docDiff !== 0) return docDiff;
+      return ((b.additions ?? 0) + (b.deletions ?? 0)) - ((a.additions ?? 0) + (a.deletions ?? 0));
+    })
     .slice(0, DEFAULT_MAX_DIFF_FILES);
   const batchSize = 6;
-  let remaining = DEFAULT_MAX_TOTAL_DIFF_CHARS;
-  let filesLeft = candidates.length;
 
   for (let start = 0; start < candidates.length; start += batchSize) {
     if (!isCurrent()) return;
@@ -449,23 +453,11 @@ async function collectDiffSnippets(
     );
 
     for (const res of results) {
-      const allowance = Math.min(DEFAULT_MAX_FILE_DIFF_CHARS, Math.floor(remaining / filesLeft));
-      filesLeft -= 1;
-      if (res.diffSnippet) {
-        const snippet = truncateDiffSnippet(res.diffSnippet, allowance);
-        res.ctx.diffSnippet = snippet.text;
-        remaining -= snippet.text.length;
-      }
+      if (res.diffSnippet) res.ctx.diffSnippet = res.diffSnippet;
       if (res.isBinary) res.ctx.isBinary = true;
       if (res.isTruncated) res.ctx.isTruncated = true;
     }
   }
-}
-
-function diffPriority(path: string): number {
-  if (/\.(?:md|txt|ya?ml|json|toml)$/i.test(path)) return 2;
-  if (/(?:^|\/)(?:tests?|__tests__)\/|\.(?:spec|test)\./i.test(path)) return 1;
-  return 0;
 }
 
 function errorText(error: unknown): string {

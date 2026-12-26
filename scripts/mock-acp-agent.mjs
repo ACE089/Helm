@@ -1,12 +1,25 @@
 #!/usr/bin/env node
 import readline from "node:readline";
 import { spawn } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { agyPolicy, connectRouter } from "./mock-router-tool.mjs";
 
 if (process.argv.includes("--version")) {
   process.stdout.write("mock agy 1.5.21\n");
+  process.exit(0);
+}
+if (process.argv[2] === "conversations" && process.argv[3] === "clean") {
+  const ids = process.argv.slice(4).filter((arg) => !arg.startsWith("-"));
+  if (process.env.MOCK_ACP_DELETE_FILE) {
+    appendFileSync(process.env.MOCK_ACP_DELETE_FILE, `${ids.join(",")}\n`);
+  }
+  if (process.env.MOCK_ACP_DELETE_FAIL === "1") {
+    process.stderr.write("Error: mock delete failed\n");
+    process.exit(1);
+  }
+  const count = process.env.MOCK_ACP_DELETE_ZERO === "1" ? 0 : ids.length;
+  process.stdout.write(`Deleted ${count} conversation(s)\n`);
   process.exit(0);
 }
 process.stderr.write(`env:${Object.keys(process.env).sort().join(",")}\n`);
@@ -27,7 +40,7 @@ const startDelay = Number(process.env.MOCK_ACP_START_DELAY_MS || 0);
 const write = (message) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
 const result = (id, value) => write({ id, result: value });
 const error = (id, code, message, data) => write({ id, error: { code, message, ...(data === undefined ? {} : { data }) } });
-let sessionId = router ? "a67d3854-f15a-46be-880e-3c040e44a512" : "mock-session";
+let sessionId = process.env.MOCK_ACP_SESSION_ID || (router ? "a67d3854-f15a-46be-880e-3c040e44a512" : "mock-session");
 let forkSource = null;
 let slowPrompt = null;
 let supportsForms = false;
@@ -42,6 +55,8 @@ const config = (id) => configs.find((option) => option.id === id);
 if (kimi) {
   config("mode").options.push({ value: "yolo", name: "Ask When Needed" }, { value: "auto", name: "Never Ask" });
   config("mode").currentValue = process.env.MOCK_ACP_DEFAULT_MODE || "default";
+} else if (process.env.MOCK_ACP_DEFAULT_MODE) {
+  config("mode").currentValue = process.env.MOCK_ACP_DEFAULT_MODE;
 }
 const sessionShape = () => ({
   sessionId,
@@ -156,6 +171,49 @@ function prompt(id, params) {
       assert.deepEqual(params.prompt[1], { type: "image", mimeType: "image/png", data: "YQ==" });
       finish(id);
     }
+  } else if (text === "commit-tools") {
+    waiting.set("perm-exec", (execReply) => {
+      assert.equal(execReply.result?.outcome?.outcome, "selected");
+      assert.equal(execReply.result?.outcome?.optionId, "allow");
+      waiting.set("perm-edit", (editReply) => {
+        assert.equal(editReply.result?.outcome?.outcome, "selected");
+        assert.equal(editReply.result?.outcome?.optionId, "deny");
+        chunk("agent_thought_chunk", "Checking diff");
+        chunk("agent_message_chunk", "Checked history.\n<commit_message>\n");
+        chunk(
+          "agent_message_chunk",
+          `feat(acp): model=${config("model").currentValue} effort=${config("thought_level").currentValue} mode=${config("mode").currentValue}\n</commit_message>`,
+        );
+        finish(id);
+      });
+      write({
+        id: "perm-edit",
+        method: "session/request_permission",
+        params: {
+          sessionId,
+          toolCall: { toolCallId: "t2", name: "edit", title: "Edit file", kind: "edit" },
+          options: [
+            { optionId: "allow", name: "Allow", kind: "allow_once" },
+            { optionId: "deny", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      });
+    });
+    write({
+      id: "perm-exec",
+      method: "session/request_permission",
+      params: {
+        sessionId,
+        toolCall: { toolCallId: "t1", name: "run_command", title: "git log", kind: "execute" },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      },
+    });
+  } else if (text === "commit-hang") {
+    slowPrompt = id;
+    if (process.env.MOCK_ACP_READY_FILE) writeFileSync(process.env.MOCK_ACP_READY_FILE, sessionId);
   } else if (text.includes("slow")) {
     chunk("agent_message_chunk", "waiting");
     slowPrompt = id;
@@ -267,7 +325,7 @@ input.on("line", (line) => {
     result(id, sessionShape());
   } else if (method === "session/close") {
     if (commandsOnly || kimi) assert.equal(params.sessionId, sessionId);
-    if (kimi && process.env.MOCK_ACP_CLOSE_FILE) writeFileSync(process.env.MOCK_ACP_CLOSE_FILE, sessionId);
+    if (process.env.MOCK_ACP_CLOSE_FILE) writeFileSync(process.env.MOCK_ACP_CLOSE_FILE, sessionId);
     if (process.env.MOCK_ACP_CLOSE_NO_RESPONSE !== "1") result(id, {});
   } else if (method === "session/new" || method === "session/load" || method === "session/resume") {
     if (process.env.MOCK_ACP_NEW_ERROR === "1") {

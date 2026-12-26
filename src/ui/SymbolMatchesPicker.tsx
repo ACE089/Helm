@@ -13,6 +13,7 @@ function stripExt(name: string): string {
 
 export interface SymbolMatchesPickerProps {
   symbol: string;
+  constant?: boolean;
   ownerType?: string;
   mode: "usages" | "declarations";
   matches: WorkspaceSymbolMatch[];
@@ -22,6 +23,7 @@ export interface SymbolMatchesPickerProps {
 
 export function SymbolMatchesPicker({
   symbol,
+  constant,
   ownerType,
   mode,
   matches,
@@ -85,14 +87,15 @@ export function SymbolMatchesPicker({
       <div
         role="dialog"
         aria-modal="true"
-        aria-label={mode === "usages" ? msg("方法 {symbol} 的用法", { symbol }) : msg("选择 {symbol} 的定义", { symbol })}
+        aria-label={mode === "declarations" ? msg("选择 {symbol} 的定义", { symbol })
+          : constant ? msg("常量 {symbol} 的用法", { symbol }) : msg("方法 {symbol} 的用法", { symbol })}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={onKeyDown}
         className="popover-panel flex max-h-[min(460px,72vh)] w-[min(720px,94vw)] flex-col overflow-hidden"
       >
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2">
           <div className="flex min-w-0 items-center gap-1.5 text-ui-sm">
-            <span className="shrink-0 text-muted">{msg("方法")}</span>
+            <span className="shrink-0 text-muted">{constant ? msg("常量") : msg("方法")}</span>
             <span className="truncate font-mono font-medium text-ink-strong">{symbol}</span>
             {ownerType && (
               <span className="min-w-0 truncate font-mono text-ui-xs text-subtle">

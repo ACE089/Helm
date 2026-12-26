@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::project_files::{
@@ -88,12 +88,20 @@ impl MethodSummary {
 }
 
 #[derive(Debug, Clone)]
+struct FieldSummary {
+    ty: TypeRef,
+    line: usize,
+    offset: usize,
+    visibility: Visibility,
+}
+
+#[derive(Debug, Clone)]
 struct TypeSummary {
     name: String,
     open_brace: Option<usize>,
     close_brace: Option<usize>,
     supertypes: Vec<String>,
-    fields: HashMap<String, TypeRef>,
+    fields: HashMap<String, FieldSummary>,
     methods: Vec<MethodSummary>,
 }
 
@@ -924,7 +932,21 @@ fn parse_visibility_and_static(prefix: &str, type_kind: &str) -> (Visibility, bo
     (vis, is_static)
 }
 
-fn parse_field_statement(stmt: &str, out: &mut HashMap<String, TypeRef>) {
+fn parse_field_statement(
+    stmt: &str,
+    stmt_start: usize,
+    line_starts: &[usize],
+    type_kind: &str,
+    out: &mut HashMap<String, FieldSummary>,
+) {
+    let visibility = parse_visibility_and_static(stmt.split('=').next().unwrap_or(stmt), type_kind).0;
+    // Each name is a subslice of stmt, including subsequent comma-separated declarators.
+    let mut insert = |name: &str, ty: TypeRef| {
+        let offset = stmt_start + (name.as_ptr() as usize - stmt.as_ptr() as usize);
+        out.insert(name.to_owned(), FieldSummary {
+            ty, offset, visibility, line: line_number_at(line_starts, offset),
+        });
+    };
     let s = strip_annotations_and_modifiers(stmt).trim();
     if s.is_empty() || s.starts_with("class ") || s.starts_with("interface ") || s.starts_with("enum ") {
         return;
@@ -935,7 +957,7 @@ fn parse_field_statement(stmt: &str, out: &mut HashMap<String, TypeRef>) {
         if is_java_identifier(lhs_trim) && !lhs_trim.contains(' ') {
             let rhs_type = rhs.split('=').next().unwrap_or(rhs).trim();
             if let Some(tr) = parse_type_ref(rhs_type) {
-                out.insert(lhs_trim.to_string(), tr);
+                insert(lhs_trim, tr);
                 return;
             }
         }
@@ -969,12 +991,12 @@ fn parse_field_statement(stmt: &str, out: &mut HashMap<String, TypeRef>) {
     let Some(type_ref) = parse_type_ref(type_part) else {
         return;
     };
-    out.insert(first_name.to_string(), type_ref.clone());
+    insert(first_name, type_ref.clone());
 
     for extra in declarators.iter().skip(1) {
         let var_lhs = extra.split('=').next().unwrap_or("").trim();
         if is_java_identifier(var_lhs) {
-            out.insert(var_lhs.to_string(), type_ref.clone());
+            insert(var_lhs, type_ref.clone());
         }
     }
 }
@@ -987,7 +1009,7 @@ fn parse_type_members(
     close_brace: usize,
     type_name: &str,
     type_kind: &str,
-) -> (HashMap<String, TypeRef>, Vec<MethodSummary>) {
+) -> (HashMap<String, FieldSummary>, Vec<MethodSummary>) {
     let mut fields = HashMap::new();
     let mut methods = Vec::new();
     if open_brace + 1 >= close_brace {
@@ -1039,7 +1061,7 @@ fn parse_type_members(
                 type_kind,
                 &mut methods,
             ) {
-                parse_field_statement(stmt, &mut fields);
+                parse_field_statement(stmt, stmt_start, line_starts, type_kind, &mut fields);
             }
             stmt_start = i + 1;
             i += 1;
@@ -1286,7 +1308,7 @@ struct IndexedType {
     id: TypeId,
     rel_path: String,
     supertypes: Vec<TypeId>,
-    fields: HashMap<String, TypeRef>,
+    fields: HashMap<String, FieldSummary>,
     methods: Vec<IndexedMethod>,
 }
 
@@ -1418,27 +1440,38 @@ impl JvmTypeIndex {
         Vec::new()
     }
 
-    /// Resolve a field's type on `type_name` or any of its transitive supertypes.
-    fn lookup_field(&self, type_name: &str, package: Option<&str>, field_name: &str) -> Option<(TypeRef, Option<String>)> {
+    /// Look up the nearest declaration. Fields hide inherited names instead of overriding them.
+    fn field_declarations(&self, name: &str, package: Option<&str>, field: &str)
+        -> Vec<(&IndexedType, &FieldSummary)>
+    {
         let mut visited = HashSet::new();
-        let mut queue = VecDeque::new();
-        for ty in self.find_types(type_name, package) {
-            queue.push_back(ty);
-        }
-        while let Some(ty) = queue.pop_front() {
-            if !visited.insert(ty.id.clone()) {
-                continue;
-            }
-            if let Some(tr) = ty.fields.get(field_name) {
-                return Some((tr.clone(), ty.id.package.clone()));
-            }
-            for sup in &ty.supertypes {
-                for next in self.find_types(&sup.name, sup.package.as_deref()) {
-                    queue.push_back(next);
+        let mut level = self.find_types(name, package);
+        while !level.is_empty() {
+            let mut found = Vec::new();
+            let mut next = Vec::new();
+            for ty in level {
+                if !visited.insert((&ty.rel_path, &ty.id)) {
+                    continue;
+                }
+                if let Some(decl) = ty.fields.get(field) {
+                    found.push((ty, decl));
+                } else {
+                    for sup in &ty.supertypes {
+                        next.extend(self.find_types(&sup.name, sup.package.as_deref()));
+                    }
                 }
             }
+            if !found.is_empty() {
+                return found;
+            }
+            level = next;
         }
-        None
+        Vec::new()
+    }
+
+    fn lookup_field(&self, type_name: &str, package: Option<&str>, field_name: &str) -> Option<(TypeRef, Option<String>)> {
+        self.field_declarations(type_name, package, field_name).first()
+            .map(|(ty, field)| (field.ty.clone(), ty.id.package.clone()))
     }
 
     /// Resolve a method's return type on `type_name` or any of its transitive supertypes.
@@ -1700,7 +1733,7 @@ impl CompatibleFamily {
 struct CachedWorkspaceIndex {
     canon_cwd: PathBuf,
     built_at: Instant,
-    index: JvmTypeIndex,
+    index: Arc<JvmTypeIndex>,
 }
 
 static WORKSPACE_INDEX_CACHE: OnceLock<Mutex<Vec<CachedWorkspaceIndex>>> = OnceLock::new();
@@ -1715,7 +1748,7 @@ pub(crate) fn invalidate_workspace_file(canon_cwd: &Path, _rel_path: &str) {
     }
 }
 
-fn get_or_build_jvm_index(canon_cwd: &Path) -> JvmTypeIndex {
+fn get_or_build_jvm_index(canon_cwd: &Path) -> Arc<JvmTypeIndex> {
     if let Ok(mut guard) = index_cache().lock() {
         if let Some(pos) = guard.iter().position(|e| e.canon_cwd == canon_cwd) {
             if guard[pos].built_at.elapsed() < INDEX_TTL {
@@ -1802,7 +1835,7 @@ fn get_or_build_jvm_index(canon_cwd: &Path) -> JvmTypeIndex {
     let files = parsed_files
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let index = JvmTypeIndex::from_files(files);
+    let index = Arc::new(JvmTypeIndex::from_files(files));
 
     if let Ok(mut guard) = index_cache().lock() {
         guard.retain(|e| e.canon_cwd != canon_cwd);
@@ -2140,7 +2173,8 @@ fn resolve_variable_in_scope(
 
     // 3. Enclosing class fields, then inherited fields from superclasses, then outer class fields
     for ty in &enclosing_types {
-        if let Some(tr) = ty.fields.get(var_name) {
+        if let Some(field) = ty.fields.get(var_name) {
+            let tr = &field.ty;
             let pkg = resolve_type_ref_package(tr, &parsed.imports, index);
             return Some(ResolvedType {
                 type_ref: tr.clone(),
@@ -2641,6 +2675,15 @@ fn resolve_target_decl_meta(
             let parsed = parse_jvm_file(src_rel.to_string(), &masked);
             let pkg = parsed.imports.package.clone().or_else(|| passed_pkg.clone());
 
+            if opts.call_kind == Some("constant") {
+                let owner = passed_owner?;
+                let ty = parsed.types.iter().find(|ty| ty.name == owner)?;
+                let field = ty.fields.get(opts.symbol)?;
+                return Some(TargetDeclMeta {
+                    owner_type: owner.to_owned(), owner_package: pkg, visibility: field.visibility,
+                    min_arity: None, max_arity: None,
+                });
+            }
             if let Some(src_line) = opts.source_line {
                 // Find the method declaration matching symbol & line (exact or ±1 line tolerance).
                 for ty in &parsed.types {
@@ -2710,6 +2753,63 @@ struct RankedMatch {
     item: WorkspaceSymbolMatch,
 }
 
+fn imported_fields<'a>(
+    index: &'a JvmTypeIndex, imports: &FileImports, symbol: &str,
+) -> Vec<(&'a IndexedType, &'a FieldSummary)> {
+    if let Some((ty, pkg)) = imports.static_members.get(symbol) {
+        return index.field_declarations(ty, Some(pkg), symbol);
+    }
+    imports.static_wildcards.iter().flat_map(|(ty, pkg)| {
+        index.field_declarations(ty, Some(pkg), symbol)
+    }).collect()
+}
+
+fn constant_usage_matches(
+    parsed: &ParsedJvmFile, masked: &[u8], text: &str, pos: usize,
+    symbol: &str, target: &TargetDeclMeta, index: &JvmTypeIndex,
+) -> bool {
+    let matches = |fields: Vec<(&IndexedType, &FieldSummary)>| {
+        fields.iter().any(|(ty, _)| ty.id.name == target.owner_type
+            && ty.id.package == target.owner_package)
+    };
+    if let Some(dot) = prev_non_ws(masked, pos).filter(|&p| masked[p] == b'.') {
+        let Some(expr) = extract_receiver_before(masked, text, dot) else { return false };
+        if let Some((pkg, name)) = expr.rsplit_once('.') {
+            if is_type_name(name) && pkg.split('.').all(is_java_identifier) {
+                return matches(index.field_declarations(name, Some(&pkg.replace('.', "/")), symbol));
+            }
+        }
+        let Some(resolved) = resolve_expression_type(&expr, parsed, masked, text, pos, index, 0)
+            else { return false };
+        return matches(index.field_declarations(&resolved.type_ref.name, resolved.package.as_deref(), symbol));
+    }
+    // Exclude declarations, parameters, and local variables shadowing an imported field.
+    if let Some(prev) = prev_non_ws(masked, pos) {
+        if is_ident_byte(masked[prev]) && !matches!(word_ending_at(masked, prev), b"return" | b"case" | b"yield" | b"throw") {
+            return false;
+        }
+    }
+    if let Some((_, method)) = parsed.enclosing_method_at(pos) {
+        if method.params.iter().any(|(name, _)| name == symbol)
+            || method.body_open_brace.is_some_and(|open| {
+                collect_scoped_locals(masked, text, open, pos).iter().any(|(name, _, _)| name == symbol)
+            })
+        {
+            return false;
+        }
+    }
+    for ty in parsed.enclosing_types_at(pos) {
+        if ty.fields.get(symbol).is_some_and(|f| f.offset == pos) {
+            return false;
+        }
+        let fields = index.field_declarations(&ty.name, parsed.imports.package.as_deref(), symbol);
+        if !fields.is_empty() {
+            return matches(fields);
+        }
+    }
+    matches(imported_fields(index, &parsed.imports, symbol))
+}
+
 fn scan_file_for_usages(
     rel_str: &str,
     file_name: &str,
@@ -2720,6 +2820,7 @@ fn scan_file_for_usages(
     norm_source_path: Option<&str>,
     source_line: Option<usize>,
     target: Option<&TargetDeclMeta>,
+    constant: bool,
     family: Option<&CompatibleFamily>,
     index: &JvmTypeIndex,
 ) -> Vec<RankedMatch> {
@@ -2814,7 +2915,7 @@ fn scan_file_for_usages(
         if is_java_method_declaration_at(&masked, idx, end_idx, sym_bytes) {
             continue;
         }
-        if is_same_file && source_line == Some(line_num) {
+        if !constant && is_same_file && source_line == Some(line_num) {
             continue;
         }
 
@@ -2823,7 +2924,13 @@ fn scan_file_for_usages(
         let prev_pos = prev_non_ws(&masked, idx);
         let is_method_ref =
             prev_pos.is_some_and(|p| p > 0 && masked[p] == b':' && masked[p - 1] == b':');
-        if !has_paren && !is_method_ref {
+        if constant {
+            if has_paren || is_method_ref || !target.is_some_and(|target| {
+                constant_usage_matches(&parsed, &masked, masked_str, idx, symbol, target, index)
+            }) {
+                continue;
+            }
+        } else if !has_paren && !is_method_ref {
             continue;
         }
 
@@ -2972,7 +3079,7 @@ fn build_decl_match_from_file(
     canon_cwd: &Path,
     rel_path: &str,
     symbol: &str,
-    method: &IndexedMethod,
+    (line, offset): (usize, usize),
     owner_type: &str,
     tier: u8,
     distance: usize,
@@ -2981,7 +3088,7 @@ fn build_decl_match_from_file(
     let bytes = read_source_file_on_disk(canon_cwd, rel_path)?;
     let content = std::str::from_utf8(&bytes).ok()?;
     let line_starts = build_line_starts(&bytes);
-    let line_idx = method.line.checked_sub(1)?;
+    let line_idx = line.checked_sub(1)?;
     let line_start = *line_starts.get(line_idx)?;
     let line_end_raw = line_starts
         .get(line_idx + 1)
@@ -2993,11 +3100,9 @@ fn build_decl_match_from_file(
         line_end_raw
     };
     let raw_line = &content[line_start..line_end];
-    let rel_off = method
-        .offset
+    let rel_off = offset
         .checked_sub(line_start)
-        .filter(|&o| o + symbol.len() <= raw_line.len())
-        .or_else(|| raw_line.find(symbol))?;
+        .filter(|&o| raw_line.get(o..o + symbol.len()) == Some(symbol))?;
     let (line_text, match_start, match_end) = build_line_preview(raw_line, rel_off, symbol.len());
     let file_name = Path::new(rel_path)
         .file_name()
@@ -3015,7 +3120,7 @@ fn build_decl_match_from_file(
         item: WorkspaceSymbolMatch {
             path: rel_path.to_string(),
             name: file_name,
-            line: method.line,
+            line,
             line_text,
             match_start,
             match_end,
@@ -3036,6 +3141,26 @@ fn search_declarations(
     let symbol = opts.symbol;
     let arity = opts.arity;
     let call_kind = opts.call_kind;
+
+    if opts.call_kind == Some("constant") {
+        let imports = norm_source_path
+            .and_then(|path| read_source_file_on_disk(canon_cwd, path))
+            .map(|bytes| parse_imports(&String::from_utf8_lossy(&mask_java_like_source(&bytes))))
+            .unwrap_or_default();
+        let mut fields = opts.owner_type.map(|owner| {
+            index.field_declarations(owner, opts.owner_package, symbol)
+        }).unwrap_or_default();
+        if fields.is_empty() && opts.receiver_expr.is_none() {
+            fields = imported_fields(index, &imports, symbol);
+        }
+        let mut seen = HashSet::new();
+        return fields.into_iter()
+            .filter(|(ty, f)| seen.insert((&ty.rel_path, f.offset)))
+            .filter_map(|(ty, f)| {
+                build_decl_match_from_file(canon_cwd, &ty.rel_path, symbol,
+                    (f.line, f.offset), &ty.id.name, 0, 0, norm_source_path).map(|m| m.item)
+            }).collect();
+    }
 
     // 1. Try resolving target type from `receiver_expr` (e.g., chained call `selector.select(ds)` or `this.field`)
     let mut target_type: Option<(String, Option<String>)> = opts
@@ -3117,16 +3242,17 @@ fn search_declarations(
                     if m.name != symbol {
                         continue;
                     }
-                    let arity_ok = arity.is_none_or(|a| a >= m.min_arity && a <= m.max_arity);
-                    let tier = if arity_ok { 0 } else { 1 };
+                    if arity.is_some_and(|a| a < m.min_arity || a > m.max_arity) {
+                        continue;
+                    }
                     if seen_locs.insert((ty.rel_path.clone(), m.line)) {
                         if let Some(rm) = build_decl_match_from_file(
                             canon_cwd,
                             &ty.rel_path,
                             symbol,
-                            m,
+                            (m.line, m.offset),
                             &ty.id.name,
-                            tier,
+                            0,
                             dist,
                             norm_source_path,
                         ) {
@@ -3140,11 +3266,6 @@ fn search_declarations(
                     }
                 }
             }
-        }
-
-        // If exact-arity hierarchy matches exist, filter out mismatched overloads.
-        if hierarchy_matches.iter().any(|m| m.tier == 0) {
-            hierarchy_matches.retain(|m| m.tier == 0);
         }
 
         if !hierarchy_matches.is_empty() {
@@ -3178,7 +3299,7 @@ fn search_declarations(
                                 canon_cwd,
                                 &ty.rel_path,
                                 symbol,
-                                m,
+                                (m.line, m.offset),
                                 &ty.id.name,
                                 0,
                                 1,
@@ -3202,6 +3323,8 @@ fn search_declarations(
                 return sub_matches.into_iter().map(|r| r.item).collect();
             }
         }
+        // A known receiver must never jump to an unrelated same-name method.
+        return Vec::new();
     }
 
     // 3. Fallback when receiver type couldn't be resolved: search workspace declarations, filtered by arity if known.
@@ -3222,7 +3345,7 @@ fn search_declarations(
                         canon_cwd,
                         &ty.rel_path,
                         symbol,
-                        m,
+                        (m.line, m.offset),
                         &ty.id.name,
                         tier,
                         0,
@@ -3311,7 +3434,8 @@ pub fn search_workspace_symbol_with_options(
     normalized_opts.symbol = symbol;
     let target_meta =
         resolve_target_decl_meta(&canon_cwd, &normalized_opts, norm_source_path.as_deref());
-    let family = target_meta.as_ref().map(|meta| {
+    let constant = opts.call_kind == Some("constant");
+    let family = target_meta.as_ref().filter(|_| !constant).map(|meta| {
         index.compatible_family(
             &meta.owner_type,
             meta.owner_package.as_deref(),
@@ -3340,6 +3464,7 @@ pub fn search_workspace_symbol_with_options(
                         Some(src_rel),
                         opts.source_line,
                         Some(meta),
+                        constant,
                         family.as_ref(),
                         &index,
                     );
@@ -3440,6 +3565,7 @@ pub fn search_workspace_symbol_with_options(
                 norm_source_path,
                 opts.source_line,
                 target_meta,
+                constant,
                 family,
                 index,
             );
@@ -3492,6 +3618,94 @@ mod tests {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, body).unwrap();
         }
+    }
+
+    #[test]
+    fn constant_navigation_respects_imports_inheritance_packages_and_shadowing() {
+        let dir = temp_workspace("constant-navigation");
+        write_files(&dir, &[
+            ("Errors.java", r#"package example;
+public interface Errors {
+    String INVALID_INPUT = "invalid";
+    String ALIAS = INVALID_INPUT;
+}"#),
+            ("Other.java", r#"package other;
+public class Errors { public static final String INVALID_INPUT = "other"; }"#),
+            ("Use.java", r#"package example;
+class Use {
+    String a = Errors.INVALID_INPUT;
+    String b = other.Errors.INVALID_INPUT;
+    String c = "Errors.INVALID_INPUT";
+    // Errors.INVALID_INPUT
+    String d = example.Errors.INVALID_INPUT;
+}"#),
+            ("Child.java", r#"package example;
+class Child implements Errors {
+    String read() { return INVALID_INPUT; }
+    String local(String INVALID_INPUT) { return INVALID_INPUT; }
+}"#),
+            ("Explicit.java", r#"package client;
+import static example.Errors.INVALID_INPUT;
+class Explicit { String a = INVALID_INPUT; }"#),
+            ("Star.java", r#"package client;
+import static example.Errors.*;
+class Star { String a = INVALID_INPUT; }"#),
+            ("Hidden.java", r#"package example;
+class Hidden implements Errors {
+    static final String INVALID_INPUT = "local";
+    String a = INVALID_INPUT;
+}"#),
+        ]);
+        let opts = SearchSymbolOptions {
+            symbol: "INVALID_INPUT", mode: "usages", source_path: Some("Errors.java"),
+            source_line: Some(3), owner_type: Some("Errors"), owner_package: Some("example"),
+            call_kind: Some("constant"), ..Default::default()
+        };
+        let hits = search_workspace_symbol_with_options(&dir, &opts).unwrap();
+        let defs: Vec<_> = [("Star.java", "Star", "client"), ("Child.java", "Child", "example")]
+            .into_iter().map(|(path, owner, pkg)| {
+                search_workspace_symbol_with_options(&dir, &SearchSymbolOptions {
+                    mode: "declarations", source_path: Some(path), owner_type: Some(owner),
+                    owner_package: Some(pkg), ..opts.clone()
+                }).unwrap()
+            }).collect();
+        fs::remove_dir_all(&dir).unwrap();
+        let locations: Vec<_> = hits.iter().map(|m| (m.path.as_str(), m.line)).collect();
+        assert_eq!(locations, [("Child.java", 3), ("Errors.java", 4), ("Explicit.java", 3),
+            ("Star.java", 3), ("Use.java", 3), ("Use.java", 7)]);
+        for matches in defs {
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].path, "Errors.java");
+            assert_eq!(matches[0].line, 3);
+        }
+    }
+
+    #[test]
+    fn known_owner_never_falls_back_to_unrelated_or_incompatible_declarations() {
+        let dir = temp_workspace("known-owner");
+        write_files(&dir, &[
+            ("Archive.java", "class Archive extends Base { void check(int n) {} }"),
+            ("Base.java", "class Base { void check() {} }"),
+            ("Import.java", "class Import { void preCheck() {} }"),
+        ]);
+        let search = |symbol, arity, call_kind| {
+            search_workspace_symbol_with_options(&dir, &SearchSymbolOptions {
+                symbol,
+                mode: "declarations",
+                owner_type: Some("Archive"),
+                arity: Some(arity),
+                call_kind,
+                ..Default::default()
+            }).unwrap()
+        };
+        let inherited = search("check", 0, None);
+        let missing = search("preCheck", 0, Some("inherited"));
+        let mismatch = search("check", 2, None);
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(inherited.len(), 1);
+        assert_eq!(inherited[0].name, "Base.java");
+        assert!(missing.is_empty(), "{missing:?}");
+        assert!(mismatch.is_empty(), "{mismatch:?}");
     }
 
     #[test]

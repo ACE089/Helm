@@ -256,10 +256,24 @@ describe("Settings UX & accessibility regressions", () => {
     expect(evaluateMaxLiveProcessesDraft(" 6 ")).toEqual({ kind: "valid", value: 6 });
   });
 
-  it("labels Claude, Codex, and ACP SettingSelect triggers with accessible aria-label attributes", () => {
+  it("labels Claude, Codex, ACP, and Experimental AI commit SettingSelect triggers with accessible aria-label attributes", () => {
     const claudeHtml = renderSection("claude");
     expect(claudeHtml).toContain('aria-label="默认模型"');
-    expect(claudeHtml).toContain('aria-label="输出语言"');
+    expect(claudeHtml).not.toContain('aria-label="输出语言"');
+
+    const experimentsAutoHtml = renderSection("experiments");
+    expect(experimentsAutoHtml).toContain("AI 提交信息");
+    expect(experimentsAutoHtml).toContain('aria-label="提交信息运行环境"');
+    expect(experimentsAutoHtml).toContain('aria-label="输出语言"');
+    expect(experimentsAutoHtml).not.toContain('aria-label="提交信息模型"');
+
+    const experimentsClaudeHtml = renderSection("experiments", {
+      commitHarness: "claude",
+      commitModel: "sonnet",
+      commitEffort: "low",
+    });
+    expect(experimentsClaudeHtml).toContain('aria-label="提交信息模型"');
+    expect(experimentsClaudeHtml).toContain('aria-label="提交信息推理强度"');
 
     stateRef.harnessCatalog = {
       codex: {
@@ -273,12 +287,60 @@ describe("Settings UX & accessibility regressions", () => {
             currentValue: "m1",
             options: [{ value: "m1", name: "Example Model" }],
           },
+          {
+            id: "thought_level",
+            name: "Reasoning",
+            category: "thought_level",
+            type: "select",
+            currentValue: "low",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+          },
+        ],
+      },
+      antigravity: {
+        updatedAtMs: 1_700_000_000_000,
+        configOptions: [
+          {
+            id: "model",
+            name: "Model",
+            category: "model",
+            type: "select",
+            currentValue: "agy-pro",
+            options: [{ value: "agy-pro", name: "Antigravity Pro" }],
+          },
+          {
+            id: "thought_level",
+            name: "Thinking",
+            category: "thought_level",
+            type: "select",
+            currentValue: "high",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+          },
         ],
       },
     };
+    const experimentsAgyHtml = renderSection("experiments", {
+      commitHarness: "antigravity",
+      commitModel: "agy-pro",
+      commitEffort: "high",
+    });
+    expect(experimentsAgyHtml).toContain('aria-label="提交信息模型"');
+    expect(experimentsAgyHtml).toContain('aria-label="提交信息推理强度"');
+    expect(experimentsAgyHtml).toContain("Antigravity Pro");
+
     const codexHtml = renderSection("codex");
     expect(codexHtml).toContain('aria-label="权限"');
     expect(codexHtml).toContain('aria-label="模型"');
+    expect(codexHtml).not.toContain("不使用 Claude 的模型来源和提交信息生成");
+
+    const agyHtml = renderSection("antigravity");
+    expect(agyHtml).not.toContain("不提供 AI 生成提交信息");
   });
 
   it("shows Kimi's local permission default without a global mode selector", () => {

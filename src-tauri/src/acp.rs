@@ -1,4 +1,6 @@
 pub mod codex;
+mod commit;
+pub use commit::CommitJob;
 mod elicitation;
 
 use std::collections::HashMap;
@@ -290,7 +292,7 @@ impl Shared {
 pub struct AcpManager {
     tabs: Mutex<HashMap<String, Arc<Shared>>>,
     stopping: Mutex<HashMap<String, (u32, Arc<AtomicBool>)>>,
-    commit_jobs: codex::commit::CommitRegistry,
+    commit_jobs: commit::CommitRegistry,
     sink: EventSink,
 }
 
@@ -299,7 +301,7 @@ impl AcpManager {
         Self {
             tabs: Mutex::new(HashMap::new()),
             stopping: Mutex::new(HashMap::new()),
-            commit_jobs: codex::commit::CommitRegistry::default(),
+            commit_jobs: commit::CommitRegistry::default(),
             sink,
         }
     }
@@ -430,32 +432,7 @@ impl AcpManager {
         .then_some(shared)
     }
 
-    pub async fn generate_codex_commit_message(
-        &self,
-        request_id: String,
-        tab_id: Option<String>,
-        cwd: String,
-        prompt: String,
-        model: Option<String>,
-    ) -> Result<String, RpcError> {
-        self.generate_codex_commit_message_with_launch(request_id, tab_id, cwd, prompt, model, None)
-            .await
-    }
-
-    pub async fn generate_codex_commit_message_with_launch(
-        &self,
-        request_id: String,
-        tab_id: Option<String>,
-        cwd: String,
-        prompt: String,
-        model: Option<String>,
-        launch: Option<&AcpLaunch>,
-    ) -> Result<String, RpcError> {
-        let live = tab_id.as_deref().and_then(|id| self.live_codex(id));
-        codex::commit::generate(&self.commit_jobs, request_id, live, launch, cwd, prompt, model).await
-    }
-
-    pub async fn cancel_codex_commit_message(&self, request_id: &str) {
+    pub async fn cancel_commit_message(&self, request_id: &str) {
         self.commit_jobs.cancel(request_id).await;
     }
 
@@ -2293,7 +2270,12 @@ impl UtilityAcp {
             if message.get("method").is_some() {
                 if let Some(request_id) = message.get("id") {
                     let response = if message["method"] == "session/request_permission" {
-                        json!({"jsonrpc":"2.0","id":request_id,"result":{"outcome":{"outcome":"cancelled"}}})
+                        let outcome = if method == "session/prompt" && !self.external {
+                            commit::permission_outcome(&params["sessionId"], &message["params"])
+                        } else {
+                            json!({"outcome":"cancelled"})
+                        };
+                        json!({"jsonrpc":"2.0","id":request_id,"result":{"outcome":outcome}})
                     } else if message["method"] == "elicitation/create" {
                         json!({"jsonrpc":"2.0","id":request_id,"error":{"code":-32602,"message":"Invalid form request"}})
                     } else {
@@ -2333,6 +2315,10 @@ impl UtilityAcp {
         let mut bytes = serde_json::to_vec(&value).map_err(|e| SessionError::Io(e.to_string()))?;
         bytes.push(b'\n');
         self.stdin.write_all(&bytes).await.map_err(|e| SessionError::Io(e.to_string()))
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.child.id()
     }
 
     async fn stop(&mut self) {

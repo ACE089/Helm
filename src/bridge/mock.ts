@@ -70,6 +70,7 @@ import type {
   WorkspaceFileContent,
   WorkspaceFileEntry,
   WorkspaceFileWriteResult,
+  WorkspaceSymbolMatch,
   WorkspaceGitFileStatuses,
   WorkspaceGitSnapshot,
   WorkspaceTreeCapture,
@@ -431,6 +432,14 @@ const MOCK_PREVIEW_PNG_BASE64 =
   "iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC";
 
 const MOCK_WORKSPACE_FILES: MockWorkspaceFileSpec[] = [
+  {
+    path: "src/example/Limits.java",
+    content: "package example;\n\npublic interface Limits {\n    int MAX_SIZE = 100;\n}\n",
+  },
+  {
+    path: "src/example/Batch.java",
+    content: "package example;\n\nclass Batch {\n    int size = Limits.MAX_SIZE;\n}\n",
+  },
   {
     path: ".claude/settings.json",
     content: JSON.stringify(
@@ -1614,12 +1623,13 @@ function createInitialMockRepos(): MockGitRepo[] {
 export function createMockBridge(scenario: string): Bridge {
   const installedSkills = new Set<string>();
   const mockFileOverrides = new Map<string, { content: string; version: number }>();
-  const mockFileStampFor = (relPath: string): string => {
+  const mockFileKey = (cwd: string, path: string) => `${cwd}\0${path}`;
+  const mockFileStampFor = (cwd: string, relPath: string): string => {
     if (relPath.startsWith("jar:") || relPath.startsWith("jdk:/")) return "virtual";
     if (relPath.startsWith("external:")) return `mock:${relPath}`;
     try {
       const cleanPath = normalizeMockRelPath(relPath, false);
-      const override = mockFileOverrides.get(cleanPath);
+      const override = mockFileOverrides.get(mockFileKey(cwd, cleanPath));
       return override ? `mock:${cleanPath}:v${override.version}` : `mock:${cleanPath}`;
     } catch {
       return `mock:${relPath}`;
@@ -1706,7 +1716,7 @@ export function createMockBridge(scenario: string): Bridge {
     ["agy-demo-2", structuredClone(initialAcpHistory)],
   ]);
   const mockReposByCwd = new Map<string, MockGitRepo[]>();
-  const pendingCodexCommits = new Map<string, () => void>();
+  const pendingAcpCommits = new Map<string, () => void>();
 
   const getMockRepos = (cwd: string): MockGitRepo[] => {
     let repos = mockReposByCwd.get(cwd);
@@ -2601,9 +2611,15 @@ export function createMockBridge(scenario: string): Bridge {
   }
 
   function synthesizeMockCommitMessage(prompt: string): string {
-    const repoMatch = prompt.match(/^Repository:\s*(.+)$/m);
-    const repoName = repoMatch ? repoMatch[1].trim() : "";
-    const filePaths = [...prompt.matchAll(/^- \[[A-Z!]\]\s+([^\s(]+)/gm)].map((m) => m[1]);
+    const repoMatch =
+      prompt.match(/^Repository:\s*(.+)$/m) ??
+      prompt.match(/relative to the repository root,\s*([^\n]+?)\.?\s*$/m);
+    const rawRepo = repoMatch ? repoMatch[1].trim().replace(/\/+$/, "") : "";
+    const repoName = rawRepo.includes("/") ? (rawRepo.split("/").pop() ?? rawRepo) : rawRepo;
+    const summaryBlock = /<change_summary>\s*([\s\S]*?)\s*<\/change_summary>/.exec(prompt)?.[1];
+    const filePaths = summaryBlock
+      ? [...summaryBlock.matchAll(/^[AMDRCU!]\s+(?:.+?\s+->\s+)?([^\s([]+)/gm)].map((m) => m[1])
+      : [...prompt.matchAll(/^- \[[A-Z!]\]\s+(?:.+?\s+->\s+)?([^\s(]+)/gm)].map((m) => m[1]);
     const has = (suffix: string) => filePaths.some((p) => p.endsWith(suffix));
 
     if (repoName === "order-core") {
@@ -2702,7 +2718,7 @@ export function createMockBridge(scenario: string): Bridge {
     }
 
     const messageId = `btw-commit-${Date.now().toString(36)}`;
-    const commitMsg = synthesizeMockCommitMessage(prompt);
+    const commitMsg = `<commit_message>\n${synthesizeMockCommitMessage(prompt)}\n</commit_message>`;
     const chunks = commitMsg.match(/[\s\S]{1,18}/g) ?? [commitMsg];
 
     emit(tabId, {
@@ -3179,31 +3195,26 @@ export function createMockBridge(scenario: string): Bridge {
       while (start && history[start - 1].sessionUpdate !== "codex_turn") start--;
       history.splice(start);
     },
-    codexGenerateCommitMessage: async ({ requestId, prompt }) => {
+    acpGenerateCommitMessage: async ({ requestId, prompt }) => {
       if (!requestId.trim()) throw { code: "bad_request", message: "提交信息请求 ID 不能为空" };
       if (!prompt.trim()) throw { code: "bad_request", message: "提交信息提示词为空" };
-      if (pendingCodexCommits.has(requestId)) {
-        throw { code: "codex_commit_error", message: "提交信息生成请求已在进行中" };
+      if (pendingAcpCommits.has(requestId)) {
+        throw { code: "commit_error", message: "提交信息生成请求已在进行中" };
       }
       return await new Promise<string>((resolve, reject) => {
         const timer = setTimeout(() => {
-          pendingCodexCommits.delete(requestId);
-          const firstFile = /^-\s+\[[A-Z!]\]\s+([^\s(]+)/m.exec(prompt)?.[1];
-          resolve(
-            firstFile
-              ? `chore: update ${firstFile.split("/").pop()}\n\nGenerated in browser preview.`
-              : "chore: update workspace changes",
-          );
+          pendingAcpCommits.delete(requestId);
+          resolve(`<commit_message>\n${synthesizeMockCommitMessage(prompt)}\n</commit_message>`);
         }, 350);
-        pendingCodexCommits.set(requestId, () => {
+        pendingAcpCommits.set(requestId, () => {
           clearTimeout(timer);
-          pendingCodexCommits.delete(requestId);
+          pendingAcpCommits.delete(requestId);
           reject({ code: "cancelled", message: "已取消生成提交信息" });
         });
       });
     },
-    codexCancelCommitMessage: async (requestId) => {
-      pendingCodexCommits.get(requestId)?.();
+    acpCancelCommitMessage: async (requestId) => {
+      pendingAcpCommits.get(requestId)?.();
     },
     acpForkSession: async (harness, sessionId, cwd, messageId) => {
       const source = acpSessions.find((session) => session.sessionId === sessionId);
@@ -3934,8 +3945,30 @@ export function createMockBridge(scenario: string): Bridge {
     listProjectFiles: async (_cwd, query) => sampleFiles.filter((file) => file.toLowerCase().includes(query.toLowerCase())),
     listWorkspaceDir: async (_cwd, relDir, showHidden) => mockListWorkspaceDir(relDir, showHidden),
     searchWorkspaceFiles: async (_cwd, query, showHidden) => mockSearchWorkspaceFiles(query, showHidden),
-    searchWorkspaceSymbol: async () => [],
-    readWorkspaceFile: async (_cwd, relPath) => {
+    searchWorkspaceSymbol: async (cwd, symbol, mode, opts) => {
+      if (opts?.callKind !== "constant" || !symbol) return [];
+      const { referenceAt } = await import("../ui/file-navigation");
+      const matches: WorkspaceSymbolMatch[] = [];
+      for (const file of MOCK_WORKSPACE_FILES) {
+        if (!file.path.endsWith(".java")) continue;
+        const content = mockFileOverrides.get(mockFileKey(cwd, file.path))?.content ?? file.content;
+        const lines = content?.split("\n") ?? [];
+        lines.forEach((lineText, i) => {
+          for (let start = lineText.indexOf(symbol); start >= 0; start = lineText.indexOf(symbol, start + symbol.length)) {
+            const ref = referenceAt(lineText, start, file.path, lines, i);
+            if (!ref || ref.member !== symbol || (ref.typeName ?? ref.ownerType) !== opts.ownerType) continue;
+            const isDeclaration = ref.constantKind === "declaration";
+            if (isDeclaration !== (mode === "declarations")) continue;
+            matches.push({
+              path: file.path, name: file.path.split("/").pop()!, line: i + 1, lineText,
+              matchStart: ref.start, matchEnd: ref.end, isDeclaration, ownerType: opts.ownerType,
+            });
+          }
+        });
+      }
+      return matches;
+    },
+    readWorkspaceFile: async (cwd, relPath) => {
       const result = mockReadWorkspaceFile(relPath);
       if (
         !result.isBinary &&
@@ -3944,7 +3977,7 @@ export function createMockBridge(scenario: string): Bridge {
         !relPath.startsWith("jdk:/") &&
         !relPath.startsWith("external:")
       ) {
-        const override = mockFileOverrides.get(result.path);
+        const override = mockFileOverrides.get(mockFileKey(cwd, result.path));
         if (override) {
           return {
             ...result,
@@ -3961,7 +3994,7 @@ export function createMockBridge(scenario: string): Bridge {
       return result;
     },
     writeWorkspaceFile: async (
-      _cwd,
+      cwd,
       relPath,
       content,
       expectedStamp,
@@ -3971,7 +4004,7 @@ export function createMockBridge(scenario: string): Bridge {
       }
       const cleanPath = normalizeMockRelPath(relPath, false);
       const existing = MOCK_WORKSPACE_FILES.find((f) => f.path === cleanPath);
-      const override = mockFileOverrides.get(cleanPath);
+      const override = mockFileOverrides.get(mockFileKey(cwd, cleanPath));
       if (!existing && !override) {
         const isDir = MOCK_WORKSPACE_FILES.some((f) => f.path.startsWith(`${cleanPath}/`));
         if (isDir) {
@@ -3987,14 +4020,14 @@ export function createMockBridge(scenario: string): Bridge {
         throw { code: "file_conflict", message: "文件已在外部修改，请重新加载或覆盖保存" };
       }
       const nextVersion = (override?.version ?? 0) + 1;
-      mockFileOverrides.set(cleanPath, { content, version: nextVersion });
+      mockFileOverrides.set(mockFileKey(cwd, cleanPath), { content, version: nextVersion });
       return {
         path: cleanPath,
         size: utf8ByteLength(content),
         stamp: `mock:${cleanPath}:v${nextVersion}`,
       };
     },
-    workspaceFileStamps: async (_cwd, relPaths) => relPaths.map(mockFileStampFor),
+    workspaceFileStamps: async (cwd, relPaths) => relPaths.map((path) => mockFileStampFor(cwd, path)),
     resolveExternalDependency: async (_cwd, query) => mockResolveExternalDependency(query),
     revealInFinder: async (_cwd, relPath) => {
       console.info("reveal in finder (mock):", relPath);

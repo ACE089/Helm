@@ -319,6 +319,7 @@ export function RightWorkbenchPane({
   maxWidth = RIGHT_PANEL_MIN,
   paneWidth,
   autoFullscreen = false,
+  draggingSideThreadId = null,
 }: {
   tab: TabState;
   fullscreen?: boolean;
@@ -327,6 +328,7 @@ export function RightWorkbenchPane({
   maxWidth?: number;
   paneWidth?: number;
   autoFullscreen?: boolean;
+  draggingSideThreadId?: string | null;
 }) {
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const guard = useApp((state) => state.guard);
@@ -638,6 +640,7 @@ export function RightWorkbenchPane({
                   threadId={rt.threadId}
                   fullscreen={fullscreen}
                   autoFullscreen={autoFullscreen}
+                  draggingOver={Boolean(draggingSideThreadId && draggingSideThreadId === rt.threadId)}
                 />
               </Activity>
             );

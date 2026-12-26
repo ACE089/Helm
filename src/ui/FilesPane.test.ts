@@ -30,6 +30,8 @@ vi.mock("../app-store", async (importOriginal) => {
 import {
   FileTreePanel,
   FileViewerPanel,
+  editFileDraft,
+  finishFileSave,
   ancestorDirPaths,
   beginDirLoad,
   buildVisibleTreeNodes,
@@ -44,6 +46,8 @@ import {
   isTestEntryPath,
   joinAbsoluteWorkspacePath,
   resetDirLoadingTracker,
+  resolveFileTreeVisibility,
+  resolveTreeScrollAction,
   sortSearchEntries,
   sortWorkspaceEntries,
   splitBreadcrumbs,
@@ -76,6 +80,31 @@ function makeEntry(
 function noop() {
   // no-op test callback
 }
+
+describe("saving editor drafts", () => {
+  it("retains edits and undo during a save using the new revision for the next write", () => {
+    const raw = "original\r\n";
+    const submitted = editFileDraft(undefined, raw, "v1", "first\n")!;
+    expect(submitted).toMatchObject({ baseText: "original\n", eol: "\r\n" });
+    const pending = { ...submitted, saving: true };
+    for (const text of ["first and second\n", "original\n", ""]) {
+      const changed = editFileDraft(pending, raw, "v1", text);
+      const remaining = finishFileSave(changed, submitted.text, "v2");
+      expect(remaining).toMatchObject({
+        text, dirty: true, saving: false, baseStamp: "v2", baseText: "first\n", eol: "\r\n",
+      });
+      expect(editFileDraft(remaining, raw, "v2", "first\n")).toBeUndefined();
+    }
+    expect(finishFileSave(pending, submitted.text, "v2")).toBeUndefined();
+    expect(finishFileSave(undefined, submitted.text, "v2")).toBeUndefined();
+  });
+
+  it("preserves explicit changes to the final newline", () => {
+    expect(editFileDraft(undefined, "line\n", "v1", "line")?.dirty).toBe(true);
+    expect(editFileDraft(undefined, "line", "v1", "line\n")?.dirty).toBe(true);
+    expect(editFileDraft(undefined, "\n", "v1", "")?.dirty).toBe(true);
+  });
+});
 
 describe("FilesPane pure helpers", () => {
   it("sorts directories before files and respects asc/desc name order", () => {
@@ -1725,48 +1754,172 @@ describe("Editable FileViewerPanel and collapsible FileTreePanel", () => {
     expect(html).toContain("只读");
   });
 
-  it("renders tree collapse button in FileTreePanel and restore toggle in FileViewerPanel empty state", () => {
+  it("resolves tree visibility and collapse availability across wide and narrow modes", () => {
+    const cases: Array<[Parameters<typeof resolveFileTreeVisibility>[0], ReturnType<typeof resolveFileTreeVisibility>]> = [
+      [{ isWide: true, treeHidden: false, hasSelectedFile: false }, { isTreeVisible: true, canCollapseTree: true }],
+      [{ isWide: true, treeHidden: true, hasSelectedFile: false }, { isTreeVisible: false, canCollapseTree: true }],
+      [{ isWide: false, treeHidden: true, hasSelectedFile: false }, { isTreeVisible: true, canCollapseTree: false }],
+      [{ isWide: false, treeHidden: false, hasSelectedFile: true }, { isTreeVisible: true, canCollapseTree: true }],
+      [{ isWide: false, treeHidden: true, hasSelectedFile: true }, { isTreeVisible: false, canCollapseTree: true }],
+    ];
+    for (const [input, expected] of cases) {
+      expect(resolveFileTreeVisibility(input)).toEqual(expected);
+    }
+  });
+
+  it("defers tree locate while hidden and restores saved scroll only when no locate is pending", () => {
+    const base = {
+      visible: true,
+      viewportHeight: 420,
+      isSearching: false,
+      wasVisible: false,
+      savedScrollTop: 260,
+      treeScrollSeq: 2,
+      lastConsumedSeq: 1,
+      selectedPath: "src/target.ts" as string | null,
+      targetNodeIndex: 18,
+    };
+
+    // Hidden, zero-size, or searching defers locate without consuming treeScrollSeq.
+    expect(resolveTreeScrollAction({ ...base, visible: false })).toEqual({ kind: "defer" });
+    expect(resolveTreeScrollAction({ ...base, viewportHeight: 0 })).toEqual({ kind: "defer" });
+    expect(resolveTreeScrollAction({ ...base, isSearching: true })).toEqual({ kind: "defer" });
+
+    // Once visible again with the target node ready, locate wins over stale savedScrollTop.
+    expect(resolveTreeScrollAction(base)).toEqual({ kind: "locate", seq: 2, nodeIndex: 18 });
+
+    // If re-opened before directory loading finishes, restore prior scroll without consuming seq,
+    // then locate once the node appears.
+    expect(resolveTreeScrollAction({ ...base, targetNodeIndex: -1 })).toEqual({
+      kind: "restore",
+      scrollTop: 260,
+    });
+    expect(resolveTreeScrollAction({ ...base, wasVisible: true, targetNodeIndex: -1 })).toEqual({
+      kind: "defer",
+    });
+    expect(resolveTreeScrollAction({ ...base, wasVisible: true, targetNodeIndex: 18 })).toEqual({
+      kind: "locate",
+      seq: 2,
+      nodeIndex: 18,
+    });
+
+    // Without a pending locate request, re-expanding restores saved scroll position.
+    expect(resolveTreeScrollAction({ ...base, lastConsumedSeq: 2 })).toEqual({
+      kind: "restore",
+      scrollTop: 260,
+    });
+    expect(resolveTreeScrollAction({ ...base, lastConsumedSeq: 2, wasVisible: true })).toEqual({
+      kind: "noop",
+    });
+    expect(resolveTreeScrollAction({ ...base, lastConsumedSeq: 2, savedScrollTop: 0 })).toEqual({
+      kind: "noop",
+    });
+  });
+
+  it("renders a single borderless tree collapse/restore toggle with aria-controls and no duplicates", () => {
+    const controlsId = "files-tree-test";
+    const expectBorderlessButton = (html: string, label: string) => {
+      const btn = html.match(new RegExp(`<button[^>]*aria-label="${label}"[^>]*>`))?.[0] ?? "";
+      expect(btn).not.toBe("");
+      expect(btn).not.toContain("border-line");
+      expect(btn).not.toContain("bg-surface-2");
+    };
+    const treeBaseProps = {
+      cwd: "/path/to/workspace",
+      isWide: true,
+      treeWidth: 180,
+      sortOrder: "asc" as const,
+      showHidden: false,
+      searchQuery: "",
+      isSearching: false,
+      searchLoading: false,
+      searchError: null,
+      searchResults: [] as WorkspaceFileEntry[],
+      rootLoading: false,
+      treeError: null,
+      nodes: [],
+      expandedCount: 0,
+      selectedPath: null,
+      refreshing: false,
+      onToggleSort: noop,
+      onToggleHidden: noop,
+      onCollapseAll: noop,
+      onRefresh: noop,
+      onSearchChange: noop,
+      onSearchClear: noop,
+      onCompositionStart: noop,
+      onCompositionEnd: noop,
+      onSelectEntry: noop,
+    };
+
     const treeHtml = renderToStaticMarkup(
       createElement(FileTreePanel, {
-        cwd: "/path/to/workspace",
-        isWide: true,
-        treeWidth: 260,
-        sortOrder: "asc",
-        showHidden: false,
-        searchQuery: "",
-        isSearching: false,
-        searchLoading: false,
-        searchError: null,
-        searchResults: [],
-        rootLoading: false,
-        treeError: null,
-        nodes: [],
-        expandedCount: 0,
-        selectedPath: null,
-        refreshing: false,
-        onToggleSort: noop,
-        onToggleHidden: noop,
-        onCollapseAll: noop,
-        onRefresh: noop,
-        onSearchChange: noop,
-        onSearchClear: noop,
-        onCompositionStart: noop,
-        onCompositionEnd: noop,
-        onSelectEntry: noop,
+        ...treeBaseProps,
+        visible: true,
+        treeControlsId: controlsId,
         onCollapseTree: noop,
       }),
     );
-    expect(treeHtml).toContain('aria-label="收起文件树"');
+    expectBorderlessButton(treeHtml, "收起文件树");
+    expect(treeHtml).toContain('aria-expanded="true"');
+    expect(treeHtml).toContain(`aria-controls="${controlsId}"`);
+    expect(treeHtml).toContain("truncate");
 
-    const emptyViewerHtml = renderToStaticMarkup(
-      createElement(FileViewerPanel, {
-        ...viewerBase,
-        selectedPath: null,
-        treeVisible: false,
-        onToggleTree: noop,
+    // Narrow empty state omits onCollapseTree so no dead button renders.
+    const narrowEmptyTreeHtml = renderToStaticMarkup(
+      createElement(FileTreePanel, {
+        ...treeBaseProps,
+        isWide: false,
+        onCollapseTree: undefined,
       }),
     );
-    expect(emptyViewerHtml).toContain('aria-label="展开文件树"');
-    expect(emptyViewerHtml).toContain("展开左侧文件树");
+    expect(narrowEmptyTreeHtml).not.toContain('aria-label="收起文件树"');
+
+    const openFile: WorkspaceFileContent = {
+      path: "src/app.ts",
+      name: "app.ts",
+      size: 20,
+      isBinary: false,
+      isImage: false,
+      truncated: false,
+      content: "export const ok = 1;\n",
+      mediaType: null,
+      imageData: null,
+      language: "typescript",
+    };
+
+    for (const target of [
+      { selectedPath: null, fileContent: null },
+      { selectedPath: openFile.path, fileContent: openFile },
+    ]) {
+      const visibleHtml = renderToStaticMarkup(
+        createElement(FileViewerPanel, {
+          ...viewerBase,
+          ...target,
+          treeVisible: true,
+          treeControlsId: controlsId,
+          onToggleTree: noop,
+        }),
+      );
+      expect(visibleHtml).not.toContain('aria-label="收起文件树"');
+      expect(visibleHtml).not.toContain('aria-label="展开文件树"');
+
+      const hiddenHtml = renderToStaticMarkup(
+        createElement(FileViewerPanel, {
+          ...viewerBase,
+          ...target,
+          treeVisible: false,
+          treeControlsId: controlsId,
+          onToggleTree: noop,
+        }),
+      );
+      expect((hiddenHtml.match(/aria-label="展开文件树"/g) ?? []).length).toBe(1);
+      expect(hiddenHtml).toContain('aria-expanded="false"');
+      expect(hiddenHtml).toContain(`aria-controls="${controlsId}"`);
+      expectBorderlessButton(hiddenHtml, "展开文件树");
+      if (!target.selectedPath) {
+        expect(hiddenHtml).toContain("展开左侧文件树");
+      }
+    }
   });
 });

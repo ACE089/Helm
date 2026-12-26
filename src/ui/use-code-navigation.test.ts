@@ -291,6 +291,30 @@ describe("code navigation lifecycle", () => {
     expect(harness.referenceAt).toHaveBeenCalledTimes(2);
   });
 
+  it("routes Cmd-click on a constant to usages and opens a unique match directly", async () => {
+    harness.referenceAt.mockReturnValue({
+      start: 0, end: 4, query: "LIMIT", member: "LIMIT", constantKind: "declaration",
+      callKind: "constant", ownerType: "Limits", ownerPackage: "example",
+    });
+    const match = {
+      path: "Use.java", name: "Use.java", line: 5, lineText: "return Limits.LIMIT;",
+      matchStart: 14, matchEnd: 19, isDeclaration: false,
+    };
+    harness.searchSymbol.mockResolvedValueOnce([match]).mockResolvedValueOnce([match, { ...match, line: 8 }]);
+    harness.readFile.mockResolvedValue({ path: match.path });
+    const render = await mount();
+    const nav = render();
+    nav.handleCodeClick(pointer());
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(harness.searchSymbol).toHaveBeenCalledWith("/workspace", "LIMIT", "usages",
+      expect.objectContaining({ callKind: "constant", ownerType: "Limits", ownerPackage: "example" }));
+    expect(harness.open).toHaveBeenCalledWith("Use.java", expect.objectContaining({ line: 5 }));
+    nav.handleCodeClick(pointer());
+    for (let i = 0; i < 8; i++) await Promise.resolve();
+    expect(render().symbolPicker).toMatchObject({ symbol: "LIMIT", constant: true, mode: "usages" });
+    expect(harness.open).toHaveBeenCalledTimes(1);
+  });
+
   it("forwards rich symbol options (ownerPackage, arity, receiverExpr, callKind) to searchWorkspaceSymbol", async () => {
     harness.referenceAt.mockReturnValue({
       start: 0,

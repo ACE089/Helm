@@ -15,20 +15,20 @@ import {
   IconAlertCircle,
   IconChevronDown,
   IconChevronRight,
-  IconFile,
   IconImage,
   IconMaximize,
   IconMinimize,
   IconPanelRight,
+  IconPaperclip,
   IconPlus,
   IconSend,
   IconSideChat,
   IconStop,
   IconTrash,
-  IconVideo,
   IconX,
 } from "./Icons";
 import { extractClipboardImageFiles } from "./image-files";
+import { FileTypeBadge } from "./FileTypeBadge";
 import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
@@ -50,12 +50,7 @@ import {
   computeQuotePopoverAnchor,
   type QuotePopoverAnchor,
 } from "./QuoteChip";
-import {
-  attachSideChatBrowserFiles,
-  attachSideChatImagePaths,
-  buildSideChatDraftMediaItems,
-  hasSideChatSendContent,
-} from "./side-chat-images";
+import { attachSideChatFiles, buildSideChatDraftMediaItems, hasSideChatSendContent } from "./side-chat-attachments";
 import {
   hasVisibleAssistantOutput,
   resolveSideChatLiveStatus,
@@ -228,11 +223,13 @@ export function SideChatView({
   threadId,
   fullscreen = false,
   autoFullscreen = false,
+  draggingOver = false,
 }: {
   tab: TabState;
   threadId?: string;
   fullscreen?: boolean;
   autoFullscreen?: boolean;
+  draggingOver?: boolean;
 }) {
   const sideChat = useApp((state) => state.sideChats[tab.id]);
   const canLaunch = useApp(state => canLaunchTab(state, tab) && hasCapability(tab.harness, "chat.side"));
@@ -240,8 +237,8 @@ export function SideChatView({
   const {
     setSideChatDraft,
     removeSideChatQuote,
-    addSideChatImages,
-    removeSideChatImage,
+    addSideChatAttachments,
+    removeSideChatAttachment,
     sendSideChat,
     stopSideChat,
     showToast,
@@ -264,9 +261,21 @@ export function SideChatView({
   const status = activeThread?.chat.status ?? "idle";
   const running = status === "running" || status === "starting";
   const supportsImages = !rejectsSideChatImages(tab, activeThread);
-  const imagesUnsupported = !supportsImages && attachments.length > 0;
+  const supportsFiles = hasCapability(tab.harness, "chat.files");
+  const supportsAttachments = supportsFiles || supportsImages;
+  const uploadLabel = supportsFiles
+    ? (supportsImages ? msg("上传文件或图片") : msg("上传文件"))
+    : msg("上传图片");
+  const dropLabel = supportsFiles
+    ? (supportsImages ? msg("松开以上传文件或图片") : msg("松开以上传文件"))
+    : msg("松开以上传图片");
+  const attachmentIssue = !supportsImages && attachments.some((att) => att.kind === "image")
+    ? msg("此运行环境不支持图片")
+    : !supportsFiles && attachments.some((att) => att.kind !== "image")
+      ? msg("此运行环境不支持文件引用")
+      : null;
   const hasSendContent = hasSideChatSendContent(draft, quotes.length, attachments.length);
-  const canSend = Boolean(hasSendContent && !running && !activeThread?.switchingPermission && canLaunch && !imagesUnsupported);
+  const canSend = Boolean(hasSendContent && !running && !activeThread?.switchingPermission && canLaunch && !attachmentIssue);
   const liveStatus = resolveSideChatLiveStatus(activeThread?.chat);
 
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -289,6 +298,7 @@ export function SideChatView({
   const [copiedQuote, setCopiedQuote] = useState(false);
   const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
   const [localDragOver, setLocalDragOver] = useState(false);
+  const isDragging = Boolean(draggingOver || localDragOver);
   const draftPreviewItems = useMemo(
     () => buildSideChatDraftMediaItems(attachments),
     [attachments],
@@ -436,8 +446,8 @@ export function SideChatView({
   }, [draft, tab.id, activeThreadId]);
 
   const handleSend = () => {
-    if (imagesUnsupported) {
-      showToast(msg("此运行环境不支持图片"), "warn");
+    if (attachmentIssue) {
+      showToast(attachmentIssue, "warn");
       return;
     }
     if (!canSend) return;
@@ -447,15 +457,13 @@ export function SideChatView({
     void sendSideChat(undefined, tab.id, activeThreadId);
   };
 
-  const attachFilesToThread = (
-    files: FileList | File[],
-    targetTabId = tab.id,
-    targetThreadId = activeThreadId,
-  ) => {
-    void attachSideChatBrowserFiles({
+  const attachFilesToThread = (files: Iterable<string | File>) => {
+    if (!activeThreadId) return;
+    return attachSideChatFiles({
       files,
       supportsImages,
-      onAdd: (images) => addSideChatImages(images, targetTabId, targetThreadId),
+      supportsFiles,
+      onAdd: (items) => addSideChatAttachments(items, tab.id, activeThreadId),
       onToast: showToast,
     });
   };
@@ -464,47 +472,21 @@ export function SideChatView({
     const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length === 0) return;
     event.preventDefault();
-    attachFilesToThread(imageFiles);
+    void attachFilesToThread(imageFiles);
   };
 
-  const handlePickImages = async () => {
-    if (!supportsImages) {
-      showToast(msg("此运行环境不支持图片"), "warn");
+  const handlePickAttachments = async () => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      fileInputRef.current?.click();
       return;
     }
-    const targetTabId = tab.id;
-    const targetThreadId = activeThreadId;
-    const inTauri = "__TAURI_INTERNALS__" in window;
     try {
-      const paths = await bridge.pickFiles();
-      if (paths.length > 0) {
-        await attachSideChatImagePaths({
-          paths,
-          supportsImages,
-          onAdd: (images) => addSideChatImages(images, targetTabId, targetThreadId),
-          onToast: showToast,
-        });
-        textareaRef.current?.focus();
-        return;
-      }
-      if (inTauri) {
-        textareaRef.current?.focus();
-        return;
-      }
+      await attachFilesToThread(await bridge.pickFiles());
     } catch (error: unknown) {
-      if (inTauri) {
-        const message =
-          error && typeof error === "object" && "message" in error
-            ? String((error as { message: unknown }).message)
-            : String(error);
-        showToast(msg("无法添加附件：{message}", { message }), "error");
-        textareaRef.current?.focus();
-        return;
-      }
-      // fall through in browser preview
-    }
-    if (!inTauri) {
-      fileInputRef.current?.click();
+      const message = error && typeof error === "object" && "message" in error ? error.message : error;
+      showToast(msg("无法添加附件：{message}", { message: String(message) }), "error");
+    } finally {
+      textareaRef.current?.focus();
     }
   };
 
@@ -530,11 +512,10 @@ export function SideChatView({
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
-    event.stopPropagation();
     dragDepthRef.current = 0;
     setLocalDragOver(false);
     if (event.dataTransfer?.files?.length) {
-      attachFilesToThread(event.dataTransfer.files);
+      void attachFilesToThread(event.dataTransfer.files);
     }
   };
 
@@ -668,24 +649,24 @@ export function SideChatView({
           />
         )}
         {activeThread && <BackgroundTasks key={activeThread.id} chat={activeThread.chat} tabId={tab.id} threadId={activeThread.id} />}
-        {imagesUnsupported && (
+        {attachmentIssue && (
           <div className="mb-2 flex items-center gap-1.5 rounded-[9px] border border-warn/30 bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">
             <IconAlertCircle size={13} />
-            <span>{msg("此运行环境不支持图片")}</span>
+            <span>{attachmentIssue}</span>
           </div>
         )}
         <div
           className={`composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5 ${
-            localDragOver
+            isDragging
               ? "!border-dashed !border-blue bg-blue-soft/30 shadow-[0_0_0_3px_var(--blue-soft)]"
               : ""
           }`}
         >
           <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || attachments.length > 0 || !canLaunch || running} />
-          {localDragOver && (
+          {isDragging && (
             <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
               <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">
-                {supportsImages ? msg("松开以上传图片") : msg("此运行环境不支持图片")}
+                {supportsAttachments ? dropLabel : msg("此运行环境不支持附件")}
               </div>
             </div>
           )}
@@ -693,7 +674,59 @@ export function SideChatView({
             <div className="mb-2.5 flex flex-wrap items-center gap-2">
               {attachments.map((att) => {
                 const displayLabel = attachmentDisplayLabel(att);
-                const canPreviewImage = att.kind === "image" && Boolean(att.data && att.mediaType);
+                if (att.kind === "video") {
+                  const previewTitle =
+                    att.name && att.name !== displayLabel
+                      ? msg("{label} · {name}（点击预览）", { label: displayLabel, name: att.name })
+                      : msg("{label}（点击预览）", { label: displayLabel });
+                  return (
+                    <div key={att.id} className="group relative">
+                      <VideoThumbnail
+                        src={att.previewUrl}
+                        path={att.path}
+                        alt={displayLabel}
+                        title={previewTitle}
+                        playIconSize={18}
+                        onClick={() => setPreviewMediaId(att.id)}
+                        className="h-16 w-16 cursor-pointer rounded-[12px] border border-line transition-opacity hover:opacity-95"
+                        badge={
+                          <span className="pointer-events-none absolute bottom-1 right-1 rounded-full bg-black/75 px-1.5 font-mono text-[10px] leading-[15px] text-white">
+                            {att.index}
+                          </span>
+                        }
+                      />
+                      <button
+                        type="button"
+                        aria-label={msg("移除附件")}
+                        title={msg("移除附件")}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => removeSideChatAttachment(att.id, tab.id, activeThreadId)}
+                        className="absolute -right-1.5 -top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface-elevated text-muted opacity-0 shadow-sm transition-[color,background-color,border-color,opacity] hover:border-danger hover:bg-danger hover:text-white focus:opacity-100 group-hover:opacity-100"
+                      >
+                        <IconTrash size={11} />
+                      </button>
+                    </div>
+                  );
+                }
+                if (att.kind !== "image") {
+                  return (
+                    <div key={att.id} className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-[10px] border border-line bg-surface py-1 pl-2.5 pr-1.5 text-ui-sm text-muted">
+                      <FileTypeBadge fileName={att.name} inline className="shrink-0 !mr-0" />
+                      <span title={att.path ?? att.name} className="min-w-0 max-w-[200px] truncate">{att.name}</span>
+                      <button
+                        type="button"
+                        aria-label={msg("移除附件")}
+                        title={msg("移除附件")}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => removeSideChatAttachment(att.id, tab.id, activeThreadId)}
+                        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+                      >
+                        <IconX size={12} />
+                      </button>
+                    </div>
+                  );
+                }
+                const canPreviewImage = Boolean(att.data && att.mediaType);
                 const previewTitle =
                   att.name && att.name !== displayLabel && att.name !== "图片"
                     ? msg("{label} · {name}（点击预览）", { label: displayLabel, name: att.name })
@@ -730,7 +763,7 @@ export function SideChatView({
                       aria-label={msg("移除图片")}
                       title={msg("移除图片")}
                       onMouseDown={(e) => e.preventDefault()}
-                      onClick={() => removeSideChatImage(att.id, tab.id, activeThreadId)}
+                      onClick={() => removeSideChatAttachment(att.id, tab.id, activeThreadId)}
                       className="absolute -right-1.5 -top-1.5 z-10 flex h-5 w-5 items-center justify-center rounded-full border border-line-strong bg-surface-elevated text-muted opacity-0 shadow-sm transition-[color,background-color,border-color,opacity] hover:border-danger hover:bg-danger hover:text-white focus:opacity-100 group-hover:opacity-100"
                     >
                       <IconTrash size={11} />
@@ -856,12 +889,12 @@ export function SideChatView({
           <input
             ref={fileInputRef}
             type="file"
-            accept="image/*"
+            accept={supportsFiles ? undefined : "image/*"}
             multiple
             hidden
             onChange={(event) => {
               if (event.target.files?.length) {
-                attachFilesToThread(event.target.files);
+                void attachFilesToThread(event.target.files);
               }
               event.target.value = "";
               textareaRef.current?.focus();
@@ -871,13 +904,13 @@ export function SideChatView({
             <div className="-ml-1.5 flex min-w-0 flex-1 items-center gap-0.5">
               <button
                 type="button"
-                disabled={!supportsImages}
-                onClick={() => void handlePickImages()}
-                title={supportsImages ? msg("上传图片") : msg("此运行环境不支持图片")}
-                aria-label={msg("上传图片")}
+                disabled={!supportsAttachments || !activeThreadId}
+                onClick={() => void handlePickAttachments()}
+                title={supportsAttachments ? uploadLabel : msg("此运行环境不支持附件")}
+                aria-label={uploadLabel}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-muted transition-colors hover:bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-45 disabled:hover:bg-transparent disabled:hover:text-muted"
               >
-                <IconImage size={15} />
+                <IconPaperclip size={15} />
               </button>
               {activeThread && <SideChatPermissionPill tab={tab} thread={activeThread} />}
               {activeThread && <SideChoices tab={tab} thread={activeThread} busy={running || Boolean(activeThread.switchingPermission)} />}
@@ -1100,12 +1133,6 @@ export function SideChatPane({
   );
 }
 
-function SideChatAttachmentIcon({ kind }: { kind: AttachmentItem["kind"] }) {
-  if (kind === "video") return <IconVideo size={13} className="text-muted" />;
-  if (kind === "image") return <IconImage size={13} className="text-muted" />;
-  return <IconFile size={13} className="text-muted" />;
-}
-
 export function buildSideChatMediaItems(item: Extract<Item, { kind: "user" }>): MediaPreviewItem[] {
   const imageAttachmentById = new Map<string, AttachmentItem>();
   for (const att of item.attachments ?? []) {
@@ -1175,7 +1202,7 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
   return (
     <div data-sidechat-interactive className="flex flex-col items-end gap-1.5">
       {hasMedia && (
-        <div className="flex max-w-[86%] flex-wrap justify-end gap-1.5">
+        <div className="flex max-w-[86%] flex-wrap items-end justify-end gap-1.5">
           {item.images.map((image, idx) => (
             <img
               key={image.id}
@@ -1219,7 +1246,11 @@ export function SideChatUserItem({ item, cwd }: { item: Extract<Item, { kind: "u
               title={att.path ?? att.name}
               className="inline-flex max-w-full items-center gap-1.5 rounded-[10px] border border-line bg-surface px-2.5 py-1 text-ui-sm text-muted"
             >
-              <SideChatAttachmentIcon kind={att.kind} />
+              {att.kind === "image" ? (
+                <IconImage size={13} className="shrink-0 text-muted" />
+              ) : (
+                <FileTypeBadge fileName={att.name} inline className="shrink-0 !mr-0" />
+              )}
               <span className="max-w-[200px] truncate">{attachmentDisplayLabel(att)}</span>
             </span>
           ))}

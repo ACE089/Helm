@@ -23,7 +23,7 @@ import {
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
-import { COMPOSER_WEATHER, getHarnessCatalogEntry, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
+import { COMPOSER_WEATHER, getHarnessCatalogEntry, type CommitHarness, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
 import { UI_FONTS, CODE_FONTS, FONT_SIZES, DEFAULT_TYPOGRAPHY, type Typography } from "../typography";
 import { ComposerWeather } from "./ComposerWeather";
 import { ComposerMascot } from "./ComposerMascot";
@@ -702,7 +702,7 @@ export function SettingsPage() {
       id: "experiments",
       label: msg("实验性功能"),
       subtitle: msg("体验开发中的功能，使用方式可能随版本调整"),
-      keywords: "思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
+      keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
       icon: (active) => <IconFlask size={15} className={active ? "text-ink" : "text-muted"} />,
     },
     {
@@ -723,7 +723,7 @@ export function SettingsPage() {
       id: "claude",
       label: "Claude",
       subtitle: msg("Claude Code CLI、模型来源与接入方式"),
-      keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
+      keywords: "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
       icon: (active) => <IconHarnessClaude size={15} className={active ? "text-ink" : "text-muted"} />,
     },
     {
@@ -758,7 +758,7 @@ export function SettingsPage() {
       id: "antigravity",
       label: "Antigravity",
       subtitle: msg("Antigravity 使用自带的运行环境，网络设置沿用你的终端环境"),
-      keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 AI 生成提交信息 install version login model mode",
+      keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 install version login model mode",
       icon: (active) => <IconHarnessAntigravity size={15} className={active ? "text-ink" : "text-muted"} />,
     },
   ];
@@ -786,6 +786,12 @@ export function SettingsPage() {
   const status = useApp((state) => state.harnessStatuses[agent]);
   const cwd = useApp((state) => (state.activeTabId ? state.tabs[state.activeTabId] : state.welcomeTab)?.cwd);
   const catalog = useApp((state) => getHarnessCatalogEntry(state.harnessCatalog, agent, cwd));
+  const commitHarness = settings.commitHarness;
+  const commitCatalog = useApp((state) =>
+    commitHarness === "codex" || commitHarness === "antigravity"
+      ? getHarnessCatalogEntry(state.harnessCatalog, commitHarness, cwd)
+      : undefined,
+  );
   const antigravityCatalog = useApp((state) => getHarnessCatalogEntry(state.harnessCatalog, "antigravity", cwd));
   const defaults = useApp((state) => state.acpDefaults[agent]);
   const antigravityDefaults = useApp((state) => state.acpDefaults.antigravity);
@@ -821,7 +827,10 @@ export function SettingsPage() {
     if (section === "antigravity" || section === "codex" || isExternalAcp(section)) {
       void state.refreshHarnessModels(section, false, cwd);
     }
-  }, [section, cwd]);
+    if (section === "experiments" && (commitHarness === "codex" || commitHarness === "antigravity")) {
+      void state.refreshHarnessModels(commitHarness, false, cwd);
+    }
+  }, [section, cwd, commitHarness]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -841,6 +850,25 @@ export function SettingsPage() {
     () => resolveCatalogModels({ lastInit, initModelCache, provider, guardEnabled }),
     [lastInit, initModelCache, provider, guardEnabled],
   );
+
+  const commitModelOption = findAcpConfigOption(commitCatalog?.configOptions, "model");
+  const commitModels = commitHarness === "claude"
+    ? catalogModels.map((model) => ({ value: model.value, name: model.displayName, description: model.value }))
+    : commitModelOption?.options ?? [];
+  const chosenModel = settings.commitModel || (commitHarness === "claude"
+    ? catalogModels.find((model) => model.value === "sonnet")?.value ?? catalogModels[0]?.value
+    : commitModelOption?.currentValue);
+  const chosenModelChoice = commitModels.find((model) => model.value === chosenModel);
+  const commitEfforts = commitHarness === "claude"
+    ? catalogModels.find((model) => model.value === chosenModel)?.supportedEffortLevels ?? []
+    : resolveAcpThoughtChoices({
+        modelValue: chosenModel,
+        modelName: chosenModelChoice?.name,
+        rawThoughtOption: findAcpConfigOption(commitCatalog?.configOptions, "thought_level"),
+        modelCapabilities: commitCatalog?.modelCapabilities,
+        thoughtLevelsByModel: commitCatalog?.thoughtLevelsByModel,
+        allowRawForUnknownModel: chosenModel === commitModelOption?.currentValue,
+      }).map((choice) => choice.value);
 
   const modelOptions = useMemo(
     () => [
@@ -1064,7 +1092,129 @@ export function SettingsPage() {
           <div className="settings-sections">
             {section === "skills" && <BuiltinSkills />}
             {section === "harness-plugins" && <HarnessPlugins onBuiltin={id => { setSearch(""); setSection(id); }} />}
-            {section === "experiments" && <TranslationSettingsCard />}
+            {section === "experiments" && (
+              <div>
+                <h3 className="text-ink">{msg("AI 提交信息")}</h3>
+                <SettingCard>
+                  <SettingRow
+                    title={msg("运行环境")}
+                    description={msg("从任意 Git 面板手动生成，仅使用勾选的变更。生成结束后清理临时会话。")}
+                    control={
+                      <SettingSelect
+                        ariaLabel={msg("提交信息运行环境")}
+                        value={commitHarness}
+                        options={[
+                          { value: "auto", label: msg("跟随当前会话") },
+                          { value: "claude", label: "Claude" },
+                          { value: "codex", label: "Codex" },
+                          { value: "antigravity", label: "Antigravity" },
+                        ]}
+                        onChange={(value) =>
+                          updateSettings({
+                            commitHarness: value as CommitHarness,
+                            commitModel: "",
+                            commitEffort: "",
+                          })
+                        }
+                      />
+                    }
+                  />
+                  {commitHarness !== "auto" && (
+                    <>
+                      <SettingRow
+                        title={msg("模型")}
+                        description={!commitModels.length ? msg("当前未获取到可选设置") : undefined}
+                        control={
+                          <SettingSelect
+                            ariaLabel={msg("提交信息模型")}
+                            value={settings.commitModel}
+                            options={[
+                              { value: "", label: msg("自动") },
+                              ...(settings.commitModel && !commitModels.some((model) => model.value === settings.commitModel)
+                                ? [{ value: settings.commitModel, label: settings.commitModel }]
+                                : []),
+                              ...commitModels.map((model) => ({
+                                value: model.value,
+                                label: model.name,
+                                hint: model.description ?? undefined,
+                              })),
+                            ]}
+                            onChange={(value) => updateSettings({ commitModel: value, commitEffort: "" })}
+                          />
+                        }
+                      />
+                      <SettingRow
+                        title={msg("推理强度")}
+                        control={
+                          <SettingSelect
+                            ariaLabel={msg("提交信息推理强度")}
+                            disabled={!commitEfforts.length}
+                            value={commitEfforts.includes(settings.commitEffort) ? settings.commitEffort : ""}
+                            options={[
+                              { value: "", label: msg("自动") },
+                              ...commitEfforts.map((value) => ({
+                                value,
+                                label: EFFORT_LABELS[value] ?? value,
+                              })),
+                            ]}
+                            onChange={(value) => updateSettings({ commitEffort: value })}
+                          />
+                        }
+                      />
+                    </>
+                  )}
+                  <SettingRow
+                    title={msg("输出语言")}
+                    description={msg("自动模式参考最近提交的标题，无历史时使用 Helm 界面语言")}
+                    control={
+                      <SettingSelect
+                        ariaLabel={msg("输出语言")}
+                        value={settings.commitLanguage}
+                        options={[
+                          { value: "auto", label: msg("自动") },
+                          { value: "zh", label: msg("简体中文") },
+                          { value: "en", label: msg("英文") },
+                          { value: "custom", label: msg("自定义") },
+                        ]}
+                        onChange={(value) => updateSettings({ commitLanguage: value as CommitLanguage })}
+                      />
+                    }
+                  />
+                  {settings.commitLanguage === "custom" && (
+                    <SettingRow
+                      title={msg("自定义语言")}
+                      description={msg("留空时使用自动模式")}
+                      control={
+                        <input
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          spellCheck={false}
+                          aria-label={msg("自定义语言")}
+                          placeholder={msg("例如：繁體中文")}
+                          value={settings.commitCustomLanguage}
+                          className="rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink"
+                          onChange={(event) => updateSettings({ commitCustomLanguage: event.target.value })}
+                        />
+                      }
+                    />
+                  )}
+                  <label className="setting-label block py-3 text-ink">
+                    {msg("补充要求")}
+                    <textarea
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      value={settings.commitInstructions}
+                      rows={2}
+                      placeholder={msg("例如：正文说明用户可见的影响")}
+                      className="mt-2 block w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm font-normal"
+                      onChange={(event) => updateSettings({ commitInstructions: event.target.value })}
+                    />
+                  </label>
+                </SettingCard>
+                <TranslationSettingsCard />
+              </div>
+            )}
             {section === "general" && (
               <div>
                 <SettingCard>
@@ -1264,22 +1414,6 @@ export function SettingsPage() {
                       />
                     }
                   />
-                </SettingCard>
-                <h3 className="text-ink">{msg("AI 提交信息")}</h3>
-                <SettingCard>
-                  <SettingRow title={msg("输出语言")} description={msg("自动模式参考最近提交的标题，无历史时使用 Helm 界面语言")}
-                    control={<SettingSelect ariaLabel={msg("输出语言")} value={settings.commitLanguage}
-                      options={[{ value: "auto", label: msg("自动") }, { value: "zh", label: msg("简体中文") }, { value: "en", label: msg("英文") }, { value: "custom", label: msg("自定义") }]}
-                      onChange={(value) => updateSettings({ commitLanguage: value as CommitLanguage })} />} />
-                  {settings.commitLanguage === "custom" && <SettingRow title={msg("自定义语言")} description={msg("留空时使用自动模式")}
-                    control={<input autoCorrect="off" autoCapitalize="off" spellCheck={false} aria-label={msg("自定义语言")} placeholder={msg("例如：繁體中文")} value={settings.commitCustomLanguage}
-                      className="rounded-lg border border-line bg-canvas px-3 py-2 text-sm text-ink"
-                      onChange={(event) => updateSettings({ commitCustomLanguage: event.target.value })} />} />}
-                  <label className="setting-label block py-3 text-ink">{msg("补充要求")}
-                    <textarea autoCorrect="off" autoCapitalize="off" spellCheck={false} value={settings.commitInstructions} rows={2} placeholder={msg("例如：正文说明用户可见的影响")}
-                      className="mt-2 block w-full rounded-lg border border-line bg-canvas px-3 py-2 text-sm font-normal"
-                      onChange={(event) => updateSettings({ commitInstructions: event.target.value })} />
-                  </label>
                 </SettingCard>
               </div>
             )}
@@ -1939,13 +2073,12 @@ export function SettingsPage() {
                     msg("侧边聊天是临时分叉，关闭后不保留"),
                     msg("需要你批准的工具请求会显示在侧边聊天中"),
                     msg("支持按已结束的轮次分叉，撤回仅适用于持久化分页会话，不回滚文件"),
-                    msg("不使用 Claude 的模型来源和提交信息生成"),
+                    msg("不使用模型来源配置"),
                   ] : [
                     msg("会话回退：Antigravity 只在自己的终端界面提供 /rewind，没有可供外部界面调用的接口"),
                     msg("按轮次分叉需要 1.5.28 或更高版本并返回消息 ID"),
                     msg("需要你批准的工具请求会显示在侧边聊天中"),
                     msg("不使用模型来源配置"),
-                    msg("不提供 AI 生成提交信息"),
                   ]).map((item) => <li key={item}>{item}</li>)}
                 </ul>
               </div>

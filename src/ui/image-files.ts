@@ -42,6 +42,27 @@ export function extractClipboardImageFiles(data: DataTransfer | null | undefined
   return fromItems;
 }
 
+function isAttachableClipboardFile(file: File): boolean {
+  return isImageFile(file) || Boolean((file as File & { path?: string }).path);
+}
+
+/**
+ * Extract clipboard File instances usable as attachments: any image File
+ * (screenshots / copied images) or any File carrying a native filesystem path.
+ */
+export function extractClipboardAttachmentFiles(data: DataTransfer | null | undefined): File[] {
+  if (!data) return [];
+  const fromFiles = Array.from(data.files ?? []).filter(isAttachableClipboardFile);
+  if (fromFiles.length > 0) return fromFiles;
+  const fromItems: File[] = [];
+  for (const item of Array.from(data.items ?? [])) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file && isAttachableClipboardFile(file)) fromItems.push(file);
+  }
+  return fromItems;
+}
+
 function readDataUrlImage(
   file: File,
 ): Promise<{ id: string; name: string; size: number; mediaType: string; data: string }> {

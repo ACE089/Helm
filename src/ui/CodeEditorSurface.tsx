@@ -108,7 +108,7 @@ export interface CodeEditorSurfaceProps {
   codeContainerRef: RefObject<HTMLDivElement | null>;
   codeSelectionRef: RefObject<HTMLDivElement | HTMLPreElement | null>;
   onSelectLine?: (line: number) => void;
-  onTextChange?: (nextText: string, editedLineIndex?: number) => void;
+  onTextChange?: (nextText: string) => void;
   onSave?: () => void;
   onCursorStatusChange?: (status: CursorStatus | null) => void;
   onCodeMouseMove: (event: ReactMouseEvent) => void;
@@ -431,7 +431,6 @@ export const CodeEditorSurface = memo(
 
     const commitEdit = useCallback(
       (result: EditResult, opts?: { forceBreak?: boolean; scroll?: boolean }) => {
-        const editedLine = offsetToLineCol(buildLineStarts(result.text), result.selectionStart).line - 1;
         historyRef.current.push(
           {
             text: result.text,
@@ -450,7 +449,7 @@ export const CodeEditorSurface = memo(
           end: result.selectionEnd,
           active: true,
         });
-        onTextChange?.(result.text, editedLine);
+        onTextChange?.(result.text);
       },
       [onTextChange],
     );
@@ -726,8 +725,7 @@ export const CodeEditorSurface = memo(
               scroll: true,
             };
             setCaretState({ start: snap.selectionStart, end: snap.selectionEnd, active: true });
-            const editedLine = offsetToLineCol(buildLineStarts(snap.text), snap.selectionStart).line - 1;
-            onTextChange?.(snap.text, editedLine);
+            onTextChange?.(snap.text);
           }
           return;
         }
@@ -742,8 +740,7 @@ export const CodeEditorSurface = memo(
               scroll: true,
             };
             setCaretState({ start: snap.selectionStart, end: snap.selectionEnd, active: true });
-            const editedLine = offsetToLineCol(buildLineStarts(snap.text), snap.selectionStart).line - 1;
-            onTextChange?.(snap.text, editedLine);
+            onTextChange?.(snap.text);
           }
           return;
         }
@@ -850,10 +847,9 @@ export const CodeEditorSurface = memo(
         const selStart = ta.selectionStart;
         const selEnd = ta.selectionEnd;
         const nextStarts = buildLineStarts(nextText);
-        const editedLine = offsetToLineCol(nextStarts, selStart).line - 1;
         historyRef.current.push({ text: nextText, selectionStart: selStart, selectionEnd: selEnd });
         setCaretState({ start: selStart, end: selEnd, active: true });
-        onTextChange?.(nextText, editedLine);
+        onTextChange?.(nextText);
         scrollOffsetIntoView(selEnd, nextStarts);
       },
       [onTextChange, scrollOffsetIntoView],

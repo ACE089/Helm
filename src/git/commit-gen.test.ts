@@ -123,14 +123,23 @@ describe("commit generation task", () => {
 
   it("builds the prompt from the selected files' diffs, read relative to the workspace", async () => {
     const h = parkedDiffs();
-    startCommitGeneration(request(), h.deps);
+    const settings = {
+      commitHarness: "antigravity" as const,
+      commitModel: "agy-pro",
+      commitEffort: "low",
+      commitLanguage: "en" as const,
+      commitCustomLanguage: "",
+      commitInstructions: "Keep it concise.",
+    };
+    startCommitGeneration(request({ settings }), h.deps);
     await h.settle();
 
     expect(h.fetched).toEqual([["/ws", "app", "src/app.ts", false, false]]);
-    expect(h.generateCalls[0].prompt).toContain("Repository: app");
-    expect(h.generateCalls[0].prompt).toContain("Branch: main");
-    expect(h.generateCalls[0].prompt).toContain("- [M] src/app.ts (+3 -1)");
-    expect(h.generateCalls[0].prompt).toContain("### src/app.ts\n-old\n+new");
+    expect(h.generateCalls[0].prompt).toContain("relative to the repository root, /ws/app.");
+    expect(h.generateCalls[0].prompt).toContain("<branch>main</branch>");
+    expect(h.generateCalls[0].prompt).toContain("M  src/app.ts (+3 -1)");
+    expect(h.generateCalls[0].prompt).toContain("diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n-old\n+new");
+    expect(h.generateCalls[0].settings).toEqual(settings);
     expect(h.generateCalls[0].tabId).toBe("tab-1");
   });
 
@@ -155,8 +164,8 @@ describe("commit generation task", () => {
     expect(h.fetched).toContainEqual(["/ws", "app", "src/app.ts", false, false]);
     expect(h.fetched).toContainEqual(["/ws", "app", "notes.txt", false, true]);
     const prompt = h.generateCalls[0].prompt;
-    expect(prompt).toContain("### src/app.ts\n[staged]\n+staged\n\n[unstaged]\n+unstaged");
-    expect(prompt).toContain("- [U] notes.txt (+2)");
+    expect(prompt).toContain("diff --git a/src/app.ts b/src/app.ts\n--- a/src/app.ts\n+++ b/src/app.ts\n[staged]\n+staged\n\n[unstaged]\n+unstaged");
+    expect(prompt).toContain("U  notes.txt (+2)");
   });
 
   it("keeps a file as a summary line when its diff cannot be read", async () => {
@@ -165,8 +174,8 @@ describe("commit generation task", () => {
     startCommitGeneration(request(), h.deps);
     await h.settle();
 
-    expect(h.generateCalls[0].prompt).toContain("- [M] src/app.ts (+3 -1)");
-    expect(h.generateCalls[0].prompt).not.toContain("### src/app.ts");
+    expect(h.generateCalls[0].prompt).toContain("M  src/app.ts (+3 -1)");
+    expect(h.generateCalls[0].prompt).not.toContain("<diff>\n");
     expect(h.notify).not.toHaveBeenCalled();
   });
 

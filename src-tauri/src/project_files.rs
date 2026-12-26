@@ -1326,6 +1326,9 @@ pub fn write_workspace_file(
     if content.len() > MAX_WRITE_BYTES {
         return Err(ProjectFileError::bad_request("保存内容超过大小限制（2 MB）"));
     }
+    // Serialize the stamp check and atomic replacement across editor panes.
+    static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _save = SAVE_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let (canon_cwd, clean_rel, canon_file) = resolve_inside_cwd(cwd, rel_path, false)?;
     let meta = fs::metadata(&canon_file)
         .map_err(|err| ProjectFileError::io(format!("读取文件元数据失败: {err}")))?;
@@ -2039,6 +2042,26 @@ public class SessionSearchFilterTest {
         assert!(svg.abs_path.is_some());
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn simultaneous_saves_from_one_revision_have_only_one_winner() {
+        let root = temp_workspace("parallel-save");
+        fs::write(root.join("note.txt"), "initial").unwrap();
+        let stamp = read_workspace_file(&root, "note.txt").unwrap().stamp.unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let save = |content| {
+            barrier.wait();
+            write_workspace_file(&root, "note.txt", content, Some(&stamp))
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| save("first"));
+            let second = save("second");
+            (first.join().unwrap(), second)
+        });
+        fs::remove_dir_all(&root).unwrap();
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(a.err().or(b.err()).unwrap().code, "file_conflict");
     }
 
     #[test]

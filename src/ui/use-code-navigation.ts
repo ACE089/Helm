@@ -73,6 +73,7 @@ export interface FilePickerState {
 }
 
 export interface SymbolPickerState {
+  constant?: boolean;
   symbol: string;
   ownerType?: string;
   mode: "usages" | "declarations";
@@ -372,7 +373,7 @@ export function useCodeNavigation({
       clearStaleCodeRefHovers(containerRef.current);
     };
     const onScroll = () => {
-      lastMissRef.current = null;
+      clearReferenceHover();
     };
     const onMouseLeave = () => {
       pointerRef.current.inside = false;
@@ -726,8 +727,8 @@ export function useCodeNavigation({
           return;
         }
 
-        // 2. Method declaration -> Find Usages
-        if (ref.methodKind === "declaration") {
+        // 2. Declarations -> Find Usages
+        if (ref.methodKind === "declaration" || ref.constantKind === "declaration") {
           const symbol = ref.member ?? ref.query;
           const matches = await searchSymbol(symbol, "usages", ref.ownerType);
           if (!isNavigationCurrent(seq, expectedSourcePath)) return;
@@ -735,7 +736,7 @@ export function useCodeNavigation({
             await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
           } else if (matches.length > 1) {
             pickerSourceLineRef.current = hit.lineNumber;
-            setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "usages", matches, sourceLine: hit.lineNumber });
+            setSymbolPicker({ symbol, ...(ref.constantKind ? { constant: true } : {}), ownerType: ref.ownerType, mode: "usages", matches, sourceLine: hit.lineNumber });
           } else {
             useApp.getState().showToast(msg("未找到「{symbol}」的用法", { symbol }), "info");
           }
@@ -743,7 +744,7 @@ export function useCodeNavigation({
         }
 
         // 3. Method call without a resolved type -> workspace declaration search
-        if (ref.methodKind === "call" && !ref.typeName) {
+        if ((ref.methodKind === "call" && !ref.typeName) || ref.constantKind === "reference") {
           const symbol = ref.member ?? ref.query;
           const matches = await searchSymbol(symbol, "declarations", ref.ownerType);
           if (!isNavigationCurrent(seq, expectedSourcePath)) return;
@@ -751,9 +752,11 @@ export function useCodeNavigation({
             await openFileAtLine(matches[0].path, matches[0].line, seq, expectedSourcePath, hit.lineNumber);
           } else if (matches.length > 1) {
             pickerSourceLineRef.current = hit.lineNumber;
-            setSymbolPicker({ symbol, ownerType: ref.ownerType, mode: "declarations", matches, sourceLine: hit.lineNumber });
+            setSymbolPicker({ symbol, ...(ref.constantKind ? { constant: true } : {}), ownerType: ref.ownerType, mode: "declarations", matches, sourceLine: hit.lineNumber });
           } else {
-            useApp.getState().showToast(msg("工作区中未找到方法：{symbol}", { symbol }), "warn");
+            useApp.getState().showToast(ref.constantKind
+              ? msg("工作区中未找到常量：{symbol}", { symbol })
+              : msg("工作区中未找到方法：{symbol}", { symbol }), "warn");
           }
           return;
         }

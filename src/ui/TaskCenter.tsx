@@ -2,10 +2,18 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEv
 import type { CompletedTask } from "../completed-tasks";
 import { canRunWorker, rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
 import { bridge } from "../bridge";
-import type { UserImage } from "../chat/types";
+import {
+  attachmentDisplayLabel,
+  formatQueuedAttachmentSummary,
+  imagesToAttachments,
+  normalizeAttachments,
+  resolveQueuedItemAttachments,
+  type AttachmentItem,
+  type AttachmentKind,
+} from "../chat/composer-model";
 import { formatDisplayPath } from "../git/path-format";
 import { relativeTime } from "../format";
-import { BUILTINS, harnessLabel } from "../harness";
+import { BUILTINS, harnessLabel, hasCapability } from "../harness";
 import { msg, uiLanguage } from "../locale";
 import type { TurnFile } from "../review/types";
 import { groupOf, groups, recentSteps, sanitizeTruncatedMarkdown, summaryHeadline, sortTasks, taskKey, taskTime, taskTitle, type Group } from "../tasks";
@@ -19,14 +27,26 @@ import { StopTaskButton } from "./BackgroundTasks";
 import { useTaskOutput } from "./task-output";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { useImeGuard } from "./ime";
-import { extractClipboardImageFiles, readUserImagesFromFiles } from "./image-files";
+import {
+  extractClipboardAttachmentFiles,
+  extractClipboardImageFiles,
+  readUserImagesFromFiles,
+} from "./image-files";
 import { Markdown, MarkdownNavigationProvider } from "./Markdown";
-import { UserImageLightbox } from "./MediaPreview";
+import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
+import {
+  QUEUED_EDIT_DRAG_EVENT,
+  QUEUED_EDIT_DROP_EVENT,
+  attachQueuedFiles,
+  buildQueuedMediaPreviewItems,
+  clearQueuedEditDragTarget,
+} from "./queued-attachments";
 import { PermissionDock } from "./PermissionDock";
 import { SettingSelect } from "./SettingSelect";
 import { ReviewPane } from "./ReviewPane";
 import {
   HarnessIcon,
+  IconFile,
   IconFolder,
   IconImage,
   IconJumpToSource,
@@ -37,10 +57,12 @@ import {
   IconChevronRight,
   IconMaximize,
   IconMinimize,
+  IconPaperclip,
   IconSearch,
   IconRouter,
   IconClock,
   IconTerminal,
+  IconVideo,
   IconX,
 } from "./Icons";
 
@@ -558,12 +580,8 @@ function TaskRow({
       : req.toolName === "ExitPlanMode"
         ? msg("等待计划审批")
         : [req.toolName, req.input.command || req.input.file_path || req.description].filter(Boolean).join(" · "));
-  const firstQueuedImages = tab.task?.queuedImages?.[0]?.length ?? 0;
-  const queuedSummary = firstQueuedImages
-    ? tab.queuedPrompts[0]
-      ? msg("[{count} 张图片] {text}", { count: firstQueuedImages, text: tab.queuedPrompts[0] })
-      : msg("[{count} 张图片]", { count: firstQueuedImages })
-    : tab.queuedPrompts[0];
+  const firstQueuedAttachments = resolveQueuedItemAttachments(tab.task, 0);
+  const queuedSummary = formatQueuedAttachmentSummary(firstQueuedAttachments, tab.queuedPrompts[0]);
   const text =
     group === "pending"
       ? requestText
@@ -733,40 +751,113 @@ function TaskRow({
   );
 }
 
-function QueueImageStrip({
-  images,
+function QueueAttachmentKindIcon({ kind, size = 13 }: { kind: AttachmentKind; size?: number }) {
+  if (kind === "image") return <IconImage size={size} />;
+  if (kind === "video") return <IconVideo size={size} />;
+  return <IconFile size={size} />;
+}
+
+function QueueAttachmentStrip({
+  attachments,
   onPreview,
   onRemove,
 }: {
-  images: UserImage[];
-  onPreview: (index: number) => void;
+  attachments: AttachmentItem[];
+  onPreview: (items: MediaPreviewItem[], index: number) => void;
   onRemove?: (id: string) => void;
 }) {
-  if (images.length === 0) return null;
+  if (attachments.length === 0) return null;
+  const mediaItems = buildQueuedMediaPreviewItems(attachments);
   return (
-    <div className="flex flex-wrap gap-1.5">
-      {images.map((image, idx) => (
-        <div key={image.id} className="group relative">
-          <img
-            src={`data:${image.mediaType};base64,${image.data}`}
-            alt={msg("图片 {index}", { index: idx + 1 })}
-            title={msg("双击查看大图")}
-            onDoubleClick={() => onPreview(idx)}
-            className="h-12 w-12 cursor-zoom-in rounded-lg border border-line bg-canvas object-cover transition-opacity hover:opacity-90"
-          />
-          {onRemove && (
-            <button
-              type="button"
-              aria-label={msg("移除图片")}
-              title={msg("移除图片")}
-              onClick={() => onRemove(image.id)}
-              className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line bg-surface-elevated text-muted shadow-sm transition-colors hover:bg-hover hover:text-ink"
-            >
-              <IconX size={10} />
-            </button>
-          )}
-        </div>
-      ))}
+    <div className="flex flex-wrap items-center gap-1.5">
+      {attachments.map((att) => {
+        const canPreviewImage = att.kind === "image" && Boolean(att.data && att.mediaType);
+        if (canPreviewImage) {
+          const mediaIdx = mediaItems.findIndex((item) => item.id === att.id);
+          return (
+            <div key={att.id} className="group relative">
+              <img
+                src={`data:${att.mediaType};base64,${att.data}`}
+                alt={attachmentDisplayLabel(att)}
+                title={msg("双击查看大图")}
+                onDoubleClick={() => {
+                  if (mediaIdx >= 0) onPreview(mediaItems, mediaIdx);
+                }}
+                className="h-12 w-12 cursor-zoom-in rounded-lg border border-line bg-canvas object-cover transition-opacity hover:opacity-90"
+              />
+              {onRemove && (
+                <button
+                  type="button"
+                  aria-label={msg("移除图片")}
+                  title={msg("移除图片")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onRemove(att.id)}
+                  className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line bg-surface-elevated text-muted shadow-sm transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <IconX size={10} />
+                </button>
+              )}
+            </div>
+          );
+        }
+        if (att.kind === "video") {
+          const mediaIdx = mediaItems.findIndex((item) => item.id === att.id);
+          const label = attachmentDisplayLabel(att);
+          return (
+            <div key={att.id} className="group relative">
+              <VideoThumbnail
+                src={att.previewUrl}
+                path={att.path}
+                alt={label}
+                playIconSize={15}
+                onDoubleClick={() => {
+                  if (mediaIdx >= 0) onPreview(mediaItems, mediaIdx);
+                }}
+                title={
+                  att.name && att.name !== label
+                    ? msg("{label} · {name}（双击预览）", { label, name: att.name })
+                    : msg("{label}（双击预览）", { label })
+                }
+                className="h-12 w-12 cursor-zoom-in rounded-lg border border-line"
+              />
+              {onRemove && (
+                <button
+                  type="button"
+                  aria-label={msg("移除附件")}
+                  title={msg("移除附件")}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => onRemove(att.id)}
+                  className="absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full border border-line bg-surface-elevated text-muted shadow-sm transition-colors hover:bg-hover hover:text-ink"
+                >
+                  <IconX size={10} />
+                </button>
+              )}
+            </div>
+          );
+        }
+        return (
+          <div
+            key={att.id}
+            title={att.path ?? att.name}
+            className="inline-flex max-w-[220px] min-w-0 items-center gap-1.5 rounded-md border border-line bg-canvas px-2 py-1 text-ui-xs text-muted"
+          >
+            <QueueAttachmentKindIcon kind={att.kind} size={13} />
+            <span className="min-w-0 truncate text-ink/90">{att.name}</span>
+            {onRemove && (
+              <button
+                type="button"
+                aria-label={msg("移除附件")}
+                title={msg("移除附件")}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => onRemove(att.id)}
+                className="-mr-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded text-muted transition-colors hover:bg-hover hover:text-ink"
+              >
+                <IconX size={10} />
+              </button>
+            )}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -787,15 +878,36 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const { onCompositionStart, onCompositionEnd, isImeEvent } = useImeGuard();
   const draft = tab.task?.draft ?? "";
   const draftImages = tab.task?.draftImages ?? [];
-  const queuedImages = tab.task?.queuedImages ?? [];
   const supportsImages = !rejectsImages(tab);
+  const supportsFiles = hasCapability(tab.harness, "chat.files");
+  const supportsEditUploads = supportsImages || supportsFiles;
+  const editUploadLabel = supportsFiles && supportsImages
+    ? msg("上传文件或图片")
+    : supportsFiles
+      ? msg("上传文件")
+      : supportsImages
+        ? msg("上传图片")
+        : msg("此运行环境不支持附件");
   const setDraft = (text: string) => setTaskDraft(tab.id, text);
-  const [editing, setEditing] = useState<{ index: number; original: string; value: string; images: UserImage[] }>();
+  const [editing, setEditing] = useState<{
+    index: number;
+    original: string;
+    value: string;
+    attachments: AttachmentItem[];
+    token: number;
+  }>();
   const [sending, setSending] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [preview, setPreview] = useState<{ images: UserImage[]; index: number } | null>(null);
+  const [editDragOver, setEditDragOver] = useState(false);
+  const [preview, setPreview] = useState<{ items: MediaPreviewItem[]; index: number } | null>(null);
   const dragDepthRef = useRef(0);
+  const editDragDepthRef = useRef(0);
+  const editTokenRef = useRef(0);
+  const editDropRef = useRef<HTMLDivElement>(null);
+  const editAreaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const editFileInputRef = useRef<HTMLInputElement>(null);
+  const attachEditFilesRef = useRef<(files: Iterable<string | File>) => Promise<void>>(async () => undefined);
 
   useEffect(() => {
     if (!editing || tab.queuedPrompts[editing.index] === editing.original) return;
@@ -803,10 +915,16 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
       editing.index > 0 && tab.queuedPrompts[editing.index - 1] === editing.original
         ? editing.index - 1
         : tab.queuedPrompts.indexOf(editing.original);
-    setEditing(shifted < 0 ? undefined : { ...editing, index: shifted });
+    if (shifted < 0) {
+      editTokenRef.current += 1;
+      setEditing(undefined);
+      setEditDragOver(false);
+    } else {
+      setEditing({ ...editing, index: shifted });
+    }
   }, [tab.queuedPrompts, editing]);
 
-  const attachFiles = async (fileList: FileList | File[], target: "draft" | "edit" = "draft") => {
+  const attachDraftFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
     if (files.length === 0) return;
     if (!supportsImages) {
@@ -820,7 +938,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
       if (path) nativePaths.push(path);
       else browserFiles.push(file);
     }
-    if (nativePaths.length > 0 && target === "draft") {
+    if (nativePaths.length > 0) {
       await addTaskImagePaths(tab.id, nativePaths);
     }
     if (browserFiles.length > 0) {
@@ -829,19 +947,97 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
         showToast(msg("追加消息仅支持添加图片文件"), "warn");
         return;
       }
-      if (target === "edit") {
-        setEditing((prev) => (prev ? { ...prev, images: [...prev.images, ...images] } : prev));
-      } else {
-        addTaskDraftImages(tab.id, images);
-      }
+      addTaskDraftImages(tab.id, images);
     }
   };
 
-  const handlePasteImages = (event: ClipboardEvent<HTMLTextAreaElement>, target: "draft" | "edit") => {
+  const attachEditFiles = async (files: Iterable<string | File>) => {
+    const token = editing?.token;
+    if (!token) return;
+    await attachQueuedFiles({
+      files,
+      supportsImages,
+      supportsFiles,
+      onAdd: (items) => {
+        if (editTokenRef.current !== token) return;
+        setEditing((prev) =>
+          prev && prev.token === token
+            ? { ...prev, attachments: normalizeAttachments(prev.attachments, items) }
+            : prev,
+        );
+      },
+      onToast: showToast,
+    });
+  };
+  attachEditFilesRef.current = attachEditFiles;
+
+  const isEditingAny = Boolean(editing);
+  useEffect(() => {
+    if (!isEditingAny) {
+      editDragDepthRef.current = 0;
+      setEditDragOver(false);
+      return;
+    }
+    const el = editDropRef.current;
+    if (!el) return;
+    const onNativeDrop = (event: Event) => {
+      const paths = (event as CustomEvent<{ paths?: string[] }>).detail?.paths;
+      editDragDepthRef.current = 0;
+      setEditDragOver(false);
+      if (paths?.length) {
+        void attachEditFilesRef.current(paths);
+      }
+    };
+    const onNativeDrag = (event: Event) => {
+      const dragging = Boolean((event as CustomEvent<{ dragging?: boolean }>).detail?.dragging);
+      setEditDragOver(dragging);
+    };
+    el.addEventListener(QUEUED_EDIT_DROP_EVENT, onNativeDrop);
+    el.addEventListener(QUEUED_EDIT_DRAG_EVENT, onNativeDrag);
+    return () => {
+      el.removeEventListener(QUEUED_EDIT_DROP_EVENT, onNativeDrop);
+      el.removeEventListener(QUEUED_EDIT_DRAG_EVENT, onNativeDrag);
+      clearQueuedEditDragTarget(el);
+    };
+  }, [isEditingAny, editing?.index]);
+
+  const handlePasteDraft = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const imageFiles = extractClipboardImageFiles(event.clipboardData);
     if (imageFiles.length === 0) return;
     event.preventDefault();
-    void attachFiles(imageFiles, target);
+    void attachDraftFiles(imageFiles);
+  };
+
+  const handlePasteEdit = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = extractClipboardAttachmentFiles(event.clipboardData);
+    if (files.length === 0) return;
+    event.preventDefault();
+    void attachEditFiles(files);
+  };
+
+  const handlePickEditFiles = async () => {
+    if (!supportsEditUploads || !editing) {
+      if (!supportsEditUploads) showToast(msg("此运行环境不支持附件"), "warn");
+      return;
+    }
+    if (!("__TAURI_INTERNALS__" in window)) {
+      editFileInputRef.current?.click();
+      return;
+    }
+    try {
+      const paths = await bridge.pickFiles();
+      if (paths.length > 0) {
+        await attachEditFiles(paths);
+      }
+    } catch (error: unknown) {
+      const message =
+        error && typeof error === "object" && "message" in error
+          ? String((error as { message: unknown }).message)
+          : String(error);
+      showToast(msg("无法添加附件：{message}", { message }), "error");
+    } finally {
+      editAreaRef.current?.focus();
+    }
   };
 
   const handlePickImages = async () => {
@@ -872,27 +1068,63 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
 
   const onDragEnter = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer?.types?.includes("Files")) return;
+    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
+      setDragOver(false);
+      return;
+    }
     event.preventDefault();
     dragDepthRef.current += 1;
     setDragOver(true);
   };
   const onDragOver = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer?.types?.includes("Files")) return;
+    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
+      if (dragOver) setDragOver(false);
+      return;
+    }
     event.preventDefault();
     if (!dragOver) setDragOver(true);
   };
   const onDragLeave = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer?.types?.includes("Files")) return;
+    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) return;
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
     if (dragDepthRef.current === 0) setDragOver(false);
   };
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) return;
     if (!event.dataTransfer?.files?.length) return;
     event.preventDefault();
     event.stopPropagation();
-    dragDepthRef.current = 0;
-    setDragOver(false);
-    void attachFiles(event.dataTransfer.files);
+    void attachDraftFiles(event.dataTransfer.files);
+  };
+
+  const onEditDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    editDragDepthRef.current += 1;
+    setEditDragOver(true);
+  };
+  const onEditDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    if (!editDragOver) setEditDragOver(true);
+  };
+  const onEditDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    editDragDepthRef.current = Math.max(0, editDragDepthRef.current - 1);
+    if (editDragDepthRef.current === 0) setEditDragOver(false);
+  };
+  const onEditDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    editDragDepthRef.current = 0;
+    setEditDragOver(false);
+    if (event.dataTransfer?.files?.length) {
+      void attachEditFiles(event.dataTransfer.files);
+    }
   };
 
   return (
@@ -906,34 +1138,79 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
         dragOver ? "ring-1 ring-blue bg-blue-soft/30" : ""
       }`}
     >
+      <input
+        ref={editFileInputRef}
+        type="file"
+        accept={supportsFiles ? undefined : "image/*"}
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          if (e.target.files?.length) void attachEditFiles(e.target.files);
+          e.target.value = "";
+          editAreaRef.current?.focus();
+        }}
+      />
       {tab.queuedPrompts.map((prompt, i) => {
-        const itemImages = queuedImages[i] ?? [];
+        const itemAttachments = resolveQueuedItemAttachments(tab.task, i);
         const isEditing = editing?.index === i && editing.original === prompt;
+        const displayedAttachments = isEditing ? editing.attachments : itemAttachments;
         return (
-          <div className="space-y-1.5" key={i}>
+          <div
+            key={i}
+            ref={isEditing ? editDropRef : undefined}
+            data-queued-edit-drop={isEditing ? tab.id : undefined}
+            onDragEnter={isEditing ? onEditDragEnter : undefined}
+            onDragOver={isEditing ? onEditDragOver : undefined}
+            onDragLeave={isEditing ? onEditDragLeave : undefined}
+            onDrop={isEditing ? onEditDrop : undefined}
+            className={`space-y-1.5 rounded-lg transition-colors ${
+              isEditing && editDragOver ? "p-1.5 ring-1 ring-blue bg-blue-soft/30" : ""
+            }`}
+          >
             <div className="flex items-center gap-1">
               <span className="mr-1 text-xs text-muted">{i + 1}.</span>
               {isEditing ? (
                 <>
                   <textarea
+                    ref={editAreaRef}
                     autoCorrect="off"
                     autoCapitalize="off"
                     spellCheck={false}
                     aria-label={msg("编辑排队消息")}
                     className={field + " flex-1"}
                     value={editing.value}
-                    onPaste={(e) => handlePasteImages(e, "edit")}
+                    onPaste={handlePasteEdit}
                     onChange={(e) => setEditing({ ...editing, value: e.target.value })}
                   />
-                  <button className={action} onClick={() => setEditing(undefined)}>
+                  <button
+                    type="button"
+                    disabled={!supportsEditUploads}
+                    title={editUploadLabel}
+                    aria-label={editUploadLabel}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => void handlePickEditFiles()}
+                    className={action + " h-[30px] w-[30px] !p-0"}
+                  >
+                    <IconPaperclip size={14} />
+                  </button>
+                  <button
+                    className={action}
+                    onClick={() => {
+                      editTokenRef.current += 1;
+                      setEditing(undefined);
+                      setEditDragOver(false);
+                    }}
+                  >
                     {msg("取消")}
                   </button>
                   <button
                     className={action}
-                    disabled={!editing.value.trim() && editing.images.length === 0}
+                    disabled={!editing.value.trim() && editing.attachments.length === 0}
                     onClick={() => {
-                      updateQueuedPrompt(i, editing.value, tab.id, editing.images);
+                      editTokenRef.current += 1;
+                      updateQueuedPrompt(i, editing.value, tab.id, undefined, editing.attachments);
                       setEditing(undefined);
+                      setEditDragOver(false);
                     }}
                   >
                     {msg("保存")}
@@ -942,11 +1219,20 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               ) : (
                 <>
                   <span className="min-w-0 flex-1 whitespace-pre-wrap break-all">
-                    {prompt || (itemImages.length > 0 ? msg("[{count} 张图片]", { count: itemImages.length }) : "")}
+                    {prompt || formatQueuedAttachmentSummary(itemAttachments)}
                   </span>
                   <button
                     className={action}
-                    onClick={() => setEditing({ index: i, original: prompt, value: prompt, images: itemImages })}
+                    onClick={() => {
+                      editTokenRef.current += 1;
+                      setEditing({
+                        index: i,
+                        original: prompt,
+                        value: prompt,
+                        attachments: itemAttachments.slice(),
+                        token: editTokenRef.current,
+                      });
+                    }}
                   >
                     {msg("编辑")}
                   </button>
@@ -954,7 +1240,9 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                     className={action}
                     onClick={() => {
                       removeQueuedPrompt(i, tab.id);
+                      editTokenRef.current += 1;
                       setEditing(undefined);
+                      setEditDragOver(false);
                     }}
                   >
                     {msg("删除")}
@@ -962,16 +1250,18 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                 </>
               )}
             </div>
-            {(isEditing ? editing.images : itemImages).length > 0 && (
+            {displayedAttachments.length > 0 && (
               <div className="ml-4">
-                <QueueImageStrip
-                  images={isEditing ? editing.images : itemImages}
-                  onPreview={(idx) => setPreview({ images: isEditing ? editing.images : itemImages, index: idx })}
+                <QueueAttachmentStrip
+                  attachments={displayedAttachments}
+                  onPreview={(items, idx) => setPreview({ items, index: idx })}
                   onRemove={
                     isEditing
                       ? (id) =>
                           setEditing((prev) =>
-                            prev ? { ...prev, images: prev.images.filter((img) => img.id !== id) } : prev,
+                            prev
+                              ? { ...prev, attachments: prev.attachments.filter((att) => att.id !== id) }
+                              : prev,
                           )
                       : undefined
                   }
@@ -983,9 +1273,9 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
       })}
       {(busy || !!draft || draftImages.length > 0) && append && (
         <div className="space-y-2">
-          <QueueImageStrip
-            images={draftImages}
-            onPreview={(idx) => setPreview({ images: draftImages, index: idx })}
+          <QueueAttachmentStrip
+            attachments={imagesToAttachments(draftImages)}
+            onPreview={(items, idx) => setPreview({ items, index: idx })}
             onRemove={(id) => removeTaskDraftImage(tab.id, id)}
           />
           <div className="flex items-end gap-2">
@@ -997,7 +1287,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               placeholder={supportsImages ? msg("输入后续指令，支持粘贴、拖拽或添加图片…") : msg("输入后续指令…")}
               className={field + " flex-1"}
               value={draft}
-              onPaste={(e) => handlePasteImages(e, "draft")}
+              onPaste={handlePasteDraft}
               onCompositionStart={onCompositionStart}
               onCompositionEnd={onCompositionEnd}
               onKeyDown={(e) => {
@@ -1016,7 +1306,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
               multiple
               className="hidden"
               onChange={(e) => {
-                if (e.target.files?.length) void attachFiles(e.target.files);
+                if (e.target.files?.length) void attachDraftFiles(e.target.files);
                 e.target.value = "";
               }}
             />
@@ -1055,9 +1345,10 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
         </div>
       )}
       {preview && (
-        <UserImageLightbox
-          images={preview.images}
+        <MediaLightbox
+          items={preview.items}
           index={preview.index}
+          cwd={tab.cwd}
           onChangeIndex={(index) => setPreview((prev) => (prev ? { ...prev, index } : null))}
           onClose={() => setPreview(null)}
         />

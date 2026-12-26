@@ -6,6 +6,7 @@ import {
   countTextLines,
   editQueuedPrompt,
   expandPasteSegment,
+  formatQueuedAttachmentSummary,
   formatQuoteMarkdown,
   hasBtwPrefixInSegments,
   hasDraftSegmentsContent,
@@ -17,6 +18,7 @@ import {
   normalizeQuotedText,
   parseMarkdownQuotesToSegments,
   pasteChipLabel,
+  prepareDraftForQueue,
   reconcileEditingQueueIndex,
   removeMentionSegments,
   removePasteSegment,
@@ -27,6 +29,7 @@ import {
   segmentsStructurallyEqual,
   segmentsToPlainText,
   serializeDraftForSend,
+  serializeQueuedPrompt,
   shouldCollapsePastedText,
   splitQuotePreview,
   stripBtwPrefixFromSegments,
@@ -181,6 +184,47 @@ describe("composer-model", () => {
     // Target item disappeared completely -> cancels editing safely
     expect(reconcileEditingQueueIndex(editing, ["第三条"])).toBeNull();
     expect(reconcileEditingQueueIndex(null, ["第一条"])).toBeNull();
+  });
+
+  it("prepares composer drafts for queueing without duplicating inline mentions or leaking raw headers", () => {
+    const attachments: AttachmentItem[] = [
+      { id: "m1", kind: "code", index: 1, name: "app.ts", path: "/path/to/workspace/src/app.ts" },
+      { id: "f1", kind: "doc", index: 1, name: "design spec.pdf", path: "/path/to/workspace/docs/design spec.pdf" },
+      { id: "i1", kind: "image", index: 1, name: "shot.png", mediaType: "image/png", data: "IMG==" },
+    ];
+    const segments: DraftSegment[] = [
+      { type: "text", text: "对比 " },
+      { type: "mention", attachmentId: "m1", label: "app.ts", path: "/path/to/workspace/src/app.ts", kind: "code" },
+      { type: "text", text: " 和新方案" },
+    ];
+
+    const prepared = prepareDraftForQueue(segments, attachments, "/path/to/workspace");
+    expect(prepared.hasContent).toBe(true);
+    expect(prepared.promptText).toBe("对比 @src/app.ts 和新方案");
+    expect(prepared.attachments.map((a) => a.id)).toEqual(["f1", "i1"]);
+    expect(prepared.images).toEqual([{ id: "i1", mediaType: "image/png", data: "IMG==" }]);
+
+    const serialized = serializeQueuedPrompt(
+      prepared.promptText,
+      prepared.attachments,
+      prepared.images,
+      "/path/to/workspace",
+    );
+    expect(serialized.text).toBe('@"docs/design spec.pdf"\n\n对比 @src/app.ts 和新方案');
+    expect(serialized.displayText).toBe("对比 @src/app.ts 和新方案");
+    expect(serialized.localImages).toEqual([{ id: "i1", mediaType: "image/png", data: "IMG==" }]);
+    expect(serialized.attachments.map((a) => a.id)).toEqual(["f1", "i1"]);
+  });
+
+  it("formats queued attachment summaries for images, files, and mixed attachments", () => {
+    const img: AttachmentItem = { id: "i1", kind: "image", index: 1, name: "a.png", mediaType: "image/png", data: "AAA=" };
+    const doc: AttachmentItem = { id: "f1", kind: "doc", index: 1, name: "spec.pdf", path: "/path/to/spec.pdf" };
+    expect(formatQueuedAttachmentSummary([img])).toBe("[1 张图片]");
+    expect(formatQueuedAttachmentSummary([img], "看截图")).toBe("[1 张图片] 看截图");
+    expect(formatQueuedAttachmentSummary([doc])).toBe("[1 个文件]");
+    expect(formatQueuedAttachmentSummary([doc], "看文档")).toBe("[1 个文件] 看文档");
+    expect(formatQueuedAttachmentSummary([img, doc])).toBe("[2 个附件]");
+    expect(formatQueuedAttachmentSummary([img, doc], "一起看")).toBe("[2 个附件] 一起看");
   });
 
   it("resolves composer submit mode cleanly for idle, running, blocked, btw, and image states", () => {

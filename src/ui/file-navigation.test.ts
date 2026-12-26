@@ -166,6 +166,41 @@ describe("java member references", () => {
   });
 });
 
+describe("Java constant navigation", () => {
+  it.each(["interface Errors", "class Errors"])("finds declarations and local uses in %s", (owner) => {
+    const lines = [
+      "package example;",
+      "public " + owner + " {",
+      '  String INVALID_INPUT = "invalid";',
+      "  public static final int MAX_SIZE = 10;",
+      "  String MESSAGE = INVALID_INPUT;",
+      '  String OTHER = "INVALID_INPUT";',
+      "  // MAX_SIZE",
+      "}",
+    ];
+    for (const [i, symbol] of [[2, "INVALID_INPUT"], [3, "MAX_SIZE"]] as const) {
+      for (const hoverOnly of [true, false]) {
+        const ref = referenceAt(lines[i], lines[i].indexOf(symbol) + 1, JAVA_SOURCE, lines, i, { hoverOnly });
+        expect(ref).toMatchObject({ member: symbol, constantKind: "declaration", callKind: "constant" });
+        if (!hoverOnly) expect(ref).toMatchObject({ ownerType: "Errors", ownerPackage: "example" });
+      }
+    }
+    expect(at(lines[4], "INVALID_INPUT", JAVA_SOURCE, lines)).toMatchObject({ sameFileLine: 3 });
+    expect(at(lines[5], "INVALID_INPUT", JAVA_SOURCE, lines)).toBeNull();
+    expect(at(lines[6], "MAX_SIZE", JAVA_SOURCE, lines)).toBeNull();
+  });
+
+  it.each(["import static example.Errors.*;", "class Use implements Errors {"])(
+    "resolves unqualified uses through %s", (header) => {
+      const lines = ["package client;", header, "  String a = INVALID_INPUT;", "}"];
+      if (header.startsWith("import")) lines.splice(2, 0, "class Use {");
+      expect(at(lines.at(-2)!, "INVALID_INPUT", JAVA_SOURCE, lines)).toMatchObject({
+        ownerType: "Use", ownerPackage: "client", constantKind: "reference", callKind: "constant",
+      });
+    },
+  );
+});
+
 describe("javaDeclarationLine", () => {
   const jdk = [
     "/**",
@@ -1566,6 +1601,25 @@ describe("Java arity counting & overload resolution", () => {
     check("fun run(a: Int, vararg rest: String)", { min: 1, max: Infinity });
   });
 
+  it("keeps calls scoped to the owner when only another class or overload matches locally", () => {
+    const lines = [
+      "class Import { void preCheck() {} }",
+      "class Archive extends Base {",
+      "  void check(int task) {}",
+      "  void run() {",
+      "    this.preCheck();",
+      "    check();",
+      "  }",
+      "}",
+    ];
+    for (const i of [4, 5]) {
+      const ref = referenceAt(lines[i], lines[i].indexOf("(") - 1, "Archive.java", lines, i);
+      expect(ref).toMatchObject({ ownerType: "Archive", arity: 0 });
+      expect(ref?.sameFileLine).toBeUndefined();
+    }
+    expect(javaMethodLineInType(lines.join("\n"), "Archive", "check", 0)).toBeUndefined();
+  });
+
   it("resolves overloaded methods by arity (exact -> varargs -> fallback) and detects missing inherited methods", () => {
     const text = [
       "package com.example;",
@@ -1654,6 +1708,18 @@ describe("SymbolMatchesPicker ownerType and confidence rendering", () => {
 });
 
 describe("mock bridge writeWorkspaceFile", () => {
+  it("finds mock Java constant usages and isolates edits between workspaces", async () => {
+    const mock = createMockBridge("default");
+    const lookup = (cwd: string) => mock.searchWorkspaceSymbol!(cwd, "MAX_SIZE", "usages", {
+      ownerType: "Limits", callKind: "constant",
+    });
+    const hits = await lookup("project-a");
+    expect(hits).toMatchObject([{ path: "src/example/Batch.java", line: 4 }]);
+    await mock.writeWorkspaceFile!("project-a", hits[0].path, "class Batch {}");
+    expect(await lookup("project-a")).toEqual([]);
+    expect(await lookup("project-b")).toEqual(hits);
+  });
+
   it("persists content in memory, bumps stamps, and rejects stale expectedStamp conflicts", async () => {
     const mock = createMockBridge("default");
     const initial = await mock.readWorkspaceFile("/path/to/workspace", "README.md");

@@ -19,6 +19,7 @@ export type ComposerWeatherMode = (typeof COMPOSER_WEATHER)[number]["value"];
 export type ReviewViewMode = "repo" | "files";
 export type ProcessOpenPosition = "start" | "end";
 
+export type CommitHarness = "auto" | "claude" | "codex" | "antigravity";
 export type CommitLanguage = "auto" | "zh" | "en" | "custom";
 
 export interface Settings extends Typography {
@@ -29,6 +30,9 @@ export interface Settings extends Typography {
   taskDone: boolean;
   taskBackground: boolean;
   taskBadge: boolean;
+  commitHarness: CommitHarness;
+  commitModel: string;
+  commitEffort: string;
   commitLanguage: CommitLanguage;
   commitCustomLanguage: string;
   commitInstructions: string;
@@ -348,6 +352,9 @@ export const DEFAULT_SETTINGS: Settings = {
   taskDone:true,
   taskBackground:true,
   taskBadge:true,
+  commitHarness: "auto",
+  commitModel: "",
+  commitEffort: "",
   commitLanguage: "auto",
   commitCustomLanguage: "",
   commitInstructions: "",
@@ -380,6 +387,10 @@ export function loadSettings(): Settings {
       composerWeather: COMPOSER_WEATHER.find(({ value }) => value === parsed.composerWeather)?.value
         ?? DEFAULT_SETTINGS.composerWeather,
       composerMascot: parsed.composerMascot !== false,
+      commitHarness: parsed.commitHarness === "claude" || parsed.commitHarness === "codex" || parsed.commitHarness === "antigravity"
+        ? parsed.commitHarness : "auto",
+      commitModel: typeof parsed.commitModel === "string" ? parsed.commitModel.trim() : "",
+      commitEffort: typeof parsed.commitEffort === "string" ? parsed.commitEffort.trim() : "",
       commitLanguage: ["en", "zh", "custom"].includes(parsed.commitLanguage ?? "") ? parsed.commitLanguage! : "auto",
       commitCustomLanguage: typeof parsed.commitCustomLanguage === "string" ? parsed.commitCustomLanguage : "",
       commitInstructions: typeof parsed.commitInstructions === "string" ? parsed.commitInstructions : "",

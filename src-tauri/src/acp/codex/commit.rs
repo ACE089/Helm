@@ -1,9 +1,8 @@
-//! Generate a Git commit message once on an isolated, ephemeral read-only Codex thread.
+//! Generate a Git commit message once on an isolated, ephemeral Codex thread.
 use super::*;
 use crate::harness;
-use tokio::sync::Notify;
+use crate::acp::commit::CancelState;
 
-const READ_ONLY: &str = ":read-only";
 const THREAD_SOURCE: &str = "commit_message";
 const COMMIT_TIMEOUT: Duration = Duration::from_secs(90);
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
@@ -11,120 +10,7 @@ const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const STANDALONE_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const STANDALONE_CLEANUP_TIMEOUT: Duration = Duration::from_millis(600);
 const STANDALONE_WAIT_TIMEOUT: Duration = Duration::from_millis(400);
-const CANCEL_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
-pub(super) const MAX_COMMIT_BYTES: usize = 16 * 1024;
-
-#[derive(Default)]
-pub(crate) struct CommitRegistry {
-    jobs: Mutex<HashMap<String, Arc<CancelState>>>,
-}
-
-impl CommitRegistry {
-    fn register(&self, request_id: &str) -> Result<Arc<CancelState>, RpcError> {
-        let mut jobs = self.jobs.lock().unwrap();
-        if jobs.contains_key(request_id) {
-            return Err(RpcError::io("提交信息生成请求已在进行中"));
-        }
-        let state = Arc::new(CancelState::default());
-        jobs.insert(request_id.to_owned(), state.clone());
-        Ok(state)
-    }
-
-    fn finish(&self, request_id: &str, state: &Arc<CancelState>) {
-        let mut jobs = self.jobs.lock().unwrap();
-        if jobs.get(request_id).is_some_and(|current| Arc::ptr_eq(current, state)) {
-            jobs.remove(request_id);
-        }
-        state.mark_done();
-    }
-
-    pub(crate) async fn cancel(&self, request_id: &str) {
-        let state = self.jobs.lock().unwrap().get(request_id).cloned();
-        let Some(state) = state else { return };
-        state.trigger();
-        if tokio::time::timeout(CANCEL_WAIT_TIMEOUT, state.wait_done()).await.is_err() {
-            state.kill_standalone();
-        }
-    }
-
-    pub(crate) fn cancel_all(&self) {
-        let states: Vec<_> = self.jobs.lock().unwrap().values().cloned().collect();
-        for state in states {
-            state.trigger();
-            state.kill_standalone();
-        }
-    }
-}
-
-struct RegistryGuard<'a> {
-    registry: &'a CommitRegistry,
-    request_id: String,
-    state: Arc<CancelState>,
-}
-
-impl Drop for RegistryGuard<'_> {
-    fn drop(&mut self) {
-        self.registry.finish(&self.request_id, &self.state);
-    }
-}
-
-#[derive(Default)]
-struct CancelState {
-    cancelled: AtomicBool,
-    done: AtomicBool,
-    notify: Notify,
-    done_notify: Notify,
-    standalone_pid: Mutex<Option<u32>>,
-}
-
-impl CancelState {
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
-    }
-
-    fn trigger(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
-        self.notify.notify_waiters();
-    }
-
-    fn mark_done(&self) {
-        self.done.store(true, Ordering::SeqCst);
-        self.done_notify.notify_waiters();
-    }
-
-    fn set_standalone_pid(&self, pid: Option<u32>) {
-        *self.standalone_pid.lock().unwrap() = pid;
-        if self.is_cancelled() {
-            self.kill_standalone();
-        }
-    }
-
-    fn kill_standalone(&self) {
-        if let Some(pid) = self.standalone_pid.lock().unwrap().take() {
-            terminate_pid(pid);
-        }
-    }
-
-    async fn cancelled(&self) {
-        loop {
-            let notified = self.notify.notified();
-            if self.is_cancelled() {
-                return;
-            }
-            notified.await;
-        }
-    }
-
-    async fn wait_done(&self) {
-        loop {
-            let notified = self.done_notify.notified();
-            if self.done.load(Ordering::SeqCst) {
-                return;
-            }
-            notified.await;
-        }
-    }
-}
+pub(in crate::acp) const MAX_COMMIT_BYTES: usize = 64 * 1024;
 
 #[derive(Default)]
 pub(crate) struct LiveCommitState {
@@ -399,9 +285,7 @@ fn build_thread_start_params(
         "threadSource": THREAD_SOURCE,
         "ephemeral": true,
         "approvalPolicy": "never",
-        "permissions": READ_ONLY,
-        "runtimeWorkspaceRoots": [],
-        "environments": [],
+        "sandbox": "workspace-write",
         "dynamicTools": [],
         "selectedCapabilityRoots": [],
         "config": {
@@ -416,9 +300,8 @@ fn build_thread_start_params(
                 "memories": false,
                 "code_mode": false,
                 "code_mode_only": false,
-                "shell_tool": false,
+                "shell_tool": true,
                 "shell_snapshot": false,
-                "unified_exec": false,
                 "view_image": false,
                 "image_generation": false,
                 "multi_agent": false,
@@ -467,13 +350,13 @@ fn validate_thread_start(
     }
     if started["thread"]["ephemeral"] != true
         || started["approvalPolicy"] != "never"
-        || started["sandbox"]["type"] != "readOnly"
+        || started["sandbox"]["type"] != "workspaceWrite"
         || started["sandbox"]["networkAccess"] != false
     {
         return Err((
             Some(thread_id),
             ThreadValidationError::Security(RpcError::io(
-                "Codex 未应用临时只读且禁网的沙箱策略，已拒绝发送提交信息请求",
+                "Codex 未应用临时会话或工作区权限，已拒绝发送提交信息请求",
             )),
         ));
     }
@@ -498,8 +381,6 @@ fn build_turn_start_params(
 ) -> Value {
     let mut params = json!({
         "threadId": thread_id,
-        "permissions": READ_ONLY,
-        "runtimeWorkspaceRoots": [],
         "input": [{"type": "text", "text": prompt}],
     });
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
@@ -511,14 +392,16 @@ fn build_turn_start_params(
     params
 }
 
-fn choose_models(models: &[Value], requested: Option<&str>) -> Vec<Option<ModelChoice>> {
+fn choose_models(models: &[Value], requested: Option<&str>, requested_effort: Option<&str>) -> Vec<Option<ModelChoice>> {
     let make_choice = |m: &Value| {
         let id = string(&m["model"]).trim();
         if id.is_empty() {
             return None;
         }
         let supported = levels(m);
-        let effort = if supported.iter().any(|e| e == "low") {
+        let effort = if let Some(level) = requested_effort.filter(|level| supported.iter().any(|e| e == level)) {
+            Some(level.to_owned())
+        } else if supported.iter().any(|e| e == "low") {
             Some("low".to_owned())
         } else {
             m["defaultReasoningEffort"]
@@ -573,7 +456,7 @@ pub(super) fn deny_server_request(method: &str, id: &Value) -> Value {
                 "id": id,
                 "result": {
                     "success": false,
-                    "contentItems": [{"type": "inputText", "text": "Tools are disabled for commit message generation"}]
+                    "contentItems": [{"type": "inputText", "text": "No client-side tools are registered for this temporary thread"}]
                 }
             })
         }
@@ -672,6 +555,7 @@ async fn run_live(
     cwd: &str,
     prompt: &str,
     requested_model: Option<&str>,
+    requested_effort: Option<&str>,
     cancel: &CancelState,
 ) -> Result<String, RpcError> {
     let state = shared.codex.as_ref().ok_or_else(|| RpcError::io("Codex 未就绪"))?;
@@ -685,7 +569,7 @@ async fn run_live(
             models = model_list(&result);
         }
     }
-    let choices = choose_models(&models, requested_model);
+    let choices = choose_models(&models, requested_model, requested_effort);
     let mut last_err: Option<RpcError> = None;
 
     for choice in choices {
@@ -1018,6 +902,7 @@ async fn run_standalone(
     cwd: &str,
     prompt: &str,
     requested_model: Option<&str>,
+    requested_effort: Option<&str>,
     cancel: Arc<CancelState>,
 ) -> Result<String, RpcError> {
     let cwd_path = Path::new(cwd);
@@ -1025,7 +910,7 @@ async fn run_standalone(
         return Err(RpcError::io("工作目录不存在或不可访问"));
     }
     let mut client = StandaloneClient::connect(launch, cwd_path, cancel.clone()).await?;
-    let result = run_standalone_inner(&mut client, cwd, prompt, requested_model, &cancel).await;
+    let result = run_standalone_inner(&mut client, cwd, prompt, requested_model, requested_effort, &cancel).await;
     client.close().await;
     result
 }
@@ -1035,6 +920,7 @@ async fn run_standalone_inner(
     cwd: &str,
     prompt: &str,
     requested_model: Option<&str>,
+    requested_effort: Option<&str>,
     cancel: &CancelState,
 ) -> Result<String, RpcError> {
     let loaded = tokio::time::timeout(
@@ -1054,7 +940,7 @@ async fn run_standalone_inner(
         Ok(Ok(value)) => model_list(&value),
         _ => Vec::new(),
     };
-    let choices = choose_models(&models, requested_model);
+    let choices = choose_models(&models, requested_model, requested_effort);
     let mut last_err: Option<RpcError> = None;
 
     for choice in choices {
@@ -1152,30 +1038,21 @@ async fn run_standalone_inner(
     Err(last_err.unwrap_or_else(|| RpcError::io("无法启动 Codex 提交信息线程")))
 }
 
-pub(crate) async fn generate(
-    registry: &CommitRegistry,
-    request_id: String,
+pub(in crate::acp) async fn generate(
+    cancel: Arc<CancelState>,
     live: Option<Arc<Shared>>,
     launch: Option<&AcpLaunch>,
     cwd: String,
     prompt: String,
     model: Option<String>,
+    effort: Option<String>,
 ) -> Result<String, RpcError> {
-    if request_id.trim().is_empty() {
-        return Err(RpcError::io("提交信息请求 ID 不能为空"));
+    if cancel.is_cancelled() {
+        return Err(RpcError::cancelled());
     }
-    if prompt.trim().is_empty() {
-        return Err(RpcError::io("提交信息提示词为空"));
-    }
-    let cancel = registry.register(&request_id)?;
-    let _guard = RegistryGuard {
-        registry,
-        request_id,
-        state: cancel.clone(),
-    };
     let future = async {
         if let Some(shared) = live {
-            run_live(&shared, &cwd, &prompt, model.as_deref(), &cancel).await
+            run_live(&shared, &cwd, &prompt, model.as_deref(), effort.as_deref(), &cancel).await
         } else {
             let resolved;
             let launch = match launch {
@@ -1189,7 +1066,7 @@ pub(crate) async fn generate(
                     &resolved
                 }
             };
-            run_standalone(launch, &cwd, &prompt, model.as_deref(), cancel.clone()).await
+            run_standalone(launch, &cwd, &prompt, model.as_deref(), effort.as_deref(), cancel.clone()).await
         }
     };
     let deadline = tokio::time::Instant::now() + COMMIT_TIMEOUT;
@@ -1245,18 +1122,23 @@ mod tests {
     }
 
     #[test]
-    fn thread_start_params_enforces_ephemeral_read_only_sandbox() {
+    fn commit_threads_enable_native_commands_without_elevation_or_persistence() {
         let mut servers = serde_json::Map::new();
         servers.insert("srv".into(), json!({"enabled": false}));
         let params = build_thread_start_params("/path/to/repo", Some("model-a"), servers, serde_json::Map::new());
         assert_eq!(params["ephemeral"], true);
         assert_eq!(params["approvalPolicy"], "never");
-        assert_eq!(params["permissions"], ":read-only");
+        assert_eq!(params["sandbox"], "workspace-write");
+        assert!(params.get("permissions").is_none());
+        assert!(params.get("environments").is_none());
+        let turn = build_turn_start_params("temporary", None, Some("high"), "prompt");
+        assert_eq!(turn["effort"], "high");
+        assert!(turn.get("permissions").is_none());
         assert_eq!(params["allowProviderModelFallback"], false);
         assert_eq!(params["model"], "model-a");
         assert_eq!(params["config"]["web_search"], "disabled");
         assert_eq!(params["config"]["mcp_servers"]["srv"]["enabled"], false);
-        assert_eq!(params["config"]["features"]["shell_tool"], false);
+        assert_eq!(params["config"]["features"]["shell_tool"], true);
         assert_eq!(params["config"]["features"]["apps"], false);
         assert_eq!(params["config"]["features"]["plugins"], false);
         assert_eq!(params["config"]["features"]["hooks"], false);
@@ -1272,7 +1154,7 @@ mod tests {
             "thread": {"id": "ephemeral-1", "ephemeral": true},
             "model": "demo",
             "approvalPolicy": "never",
-            "sandbox": {"type": "readOnly", "networkAccess": false}
+            "sandbox": {"type": "workspaceWrite", "networkAccess": false}
         });
         assert_eq!(validate_thread_start(&ok, Some("main"), Some("demo")).unwrap(), "ephemeral-1");
         assert_eq!(validate_thread_start(&ok, None, None).unwrap(), "ephemeral-1");
@@ -1287,7 +1169,7 @@ mod tests {
         for mutate in [
             |v: &mut Value| v["thread"]["ephemeral"] = json!(false),
             |v: &mut Value| v["approvalPolicy"] = json!("on-request"),
-            |v: &mut Value| v["sandbox"]["type"] = json!("workspace-write"),
+            |v: &mut Value| v["sandbox"]["type"] = json!("dangerFullAccess"),
             |v: &mut Value| v["sandbox"]["networkAccess"] = json!(true),
         ] {
             let mut bad = ok.clone();
@@ -1321,7 +1203,9 @@ mod tests {
                 "supportedReasoningEfforts": [{"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]
             }),
         ];
-        let picked = choose_models(&models, Some("selected-model"));
+        let explicit = choose_models(&models, Some("selected-model"), Some("medium"));
+        assert_eq!(explicit[0].as_ref().unwrap().effort.as_deref(), Some("medium"));
+        let picked = choose_models(&models, Some("selected-model"), None);
         assert_eq!(
             picked,
             vec![
@@ -1329,12 +1213,12 @@ mod tests {
                 Some(ModelChoice { id: "default-model".into(), effort: Some("low".into()) }),
             ]
         );
-        let fallback = choose_models(&models, Some("missing-model"));
+        let fallback = choose_models(&models, Some("missing-model"), None);
         assert_eq!(
             fallback,
             vec![Some(ModelChoice { id: "default-model".into(), effort: Some("low".into()) })]
         );
-        assert_eq!(choose_models(&[], Some("x")), vec![None]);
+        assert_eq!(choose_models(&[], Some("x"), None), vec![None]);
     }
 
     #[test]
@@ -1439,15 +1323,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registry_rejects_duplicates_and_closes_pending_live_turns() {
-        let registry = CommitRegistry::default();
-        let state = registry.register("req-1").unwrap();
-        assert!(registry.register("req-1").is_err());
-        registry.cancel("req-1").await;
-        assert!(state.is_cancelled());
-        registry.finish("req-1", &state);
-        assert!(registry.register("req-1").is_ok());
-
+    async fn closes_pending_live_turns() {
         let live = LiveCommitState::default();
         let (tx, mut rx) = oneshot::channel();
         live.track_thread("ephemeral-2");

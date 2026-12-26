@@ -12,10 +12,8 @@ import {
 import { createPortal } from "react-dom";
 import { isImeComposing } from "./ime";
 import {
-  canLaunchClaude,
-  canLaunchTab,
-  claudeUnavailableReason,
-  tabUnavailableReason,
+  commitRuntime,
+  commitUnavailableReason,
   useApp,
   type TabState,
 } from "../app-store";
@@ -1819,24 +1817,12 @@ function FileChangeRow({
 
 export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }: ReviewPaneProps) {
   const language = useUiLanguage();
-  const supportsCommitGen = tab.harness === "claude" || tab.harness === "codex";
-  const unavailableReason = useApp((s) =>
-    tab.harness === "claude"
-      ? claudeUnavailableReason(s)
-      : tab.harness === "codex"
-        ? tabUnavailableReason(s, tab)
-        : "",
-  );
+  const commitHarness = useApp((s) => commitRuntime(s.settings.commitHarness, tab.harness));
+  const unavailableReason = useApp((s) => commitUnavailableReason(s, commitHarness));
+  const canLaunch = !unavailableReason;
   const reviewListWidth = useApp((s) => s.workspace.reviewListWidth);
   const reviewViewMode = useApp((s) => s.settings.reviewViewMode);
   const reviewRevealRequest = useApp((s) => taskReveal ?? s.rightPanels[tab.id]?.reviewRevealRequest ?? null);
-  const canLaunch = useApp((s) =>
-    tab.harness === "claude"
-      ? canLaunchClaude(s)
-      : tab.harness === "codex"
-        ? canLaunchTab(s, tab)
-        : false,
-  );
   const {
     showToast,
     setReviewListWidth,
@@ -3074,19 +3060,14 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     checkedFiles: UnifiedRepoFile[],
   ) => {
     const requestCwd = tab.cwd;
-    if (!supportsCommitGen || !requestCwd || checkedFiles.length === 0 || busyRepo === repo.relPath) {
+    if (!requestCwd || checkedFiles.length === 0 || busyRepo === repo.relPath) {
       return;
     }
 
     const latest = useApp.getState();
-    const ready = tab.harness === "claude" ? canLaunchClaude(latest) : canLaunchTab(latest, tab);
-    if (!ready) {
-      showToast(
-        tab.harness === "claude"
-          ? claudeUnavailableReason(latest)
-          : tabUnavailableReason(latest, tab),
-        "warn",
-      );
+    const reason = commitUnavailableReason(latest, commitRuntime(latest.settings.commitHarness, tab.harness));
+    if (reason) {
+      showToast(reason, "warn");
       return;
     }
 
@@ -4235,44 +4216,40 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             }}
             aria-label={msg("{name} 提交信息", { name: repo.name })}
             placeholder={placeholder}
-            className={`block w-full resize-none bg-transparent px-2.5 py-2 text-ui text-ink placeholder:text-subtle focus:outline-none ${
-              supportsCommitGen ? "pr-9" : ""
-            }`}
+            className="block w-full resize-none bg-transparent px-2.5 py-2 pr-9 text-ui text-ink placeholder:text-subtle focus:outline-none"
           />
-          {supportsCommitGen && (
-            <button
-              type="button"
-              disabled={generateDisabled}
-              onClick={() => {
-                if (isGeneratingRepo) {
-                  cancelCommitGeneration(tab.id, repo.relPath);
-                  showToast(msg("已取消生成提交信息"), "info");
-                } else {
-                  handleGenerateCommitMessage(repo, checkedFiles);
-                }
-              }}
-              title={generateTitle}
-              aria-label={
-                isGeneratingRepo
-                  ? msg("取消生成 {name} 提交信息", { name: repo.name })
-                  : msg("AI 生成 {name} 提交信息", { name: repo.name })
+          <button
+            type="button"
+            disabled={generateDisabled}
+            onClick={() => {
+              if (isGeneratingRepo) {
+                cancelCommitGeneration(tab.id, repo.relPath);
+                showToast(msg("已取消生成提交信息"), "info");
+              } else {
+                handleGenerateCommitMessage(repo, checkedFiles);
               }
-              className={`group/gen absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-md transition-colors disabled:opacity-40 ${
-                isGeneratingRepo
-                  ? "text-ink hover:bg-hover"
-                  : "text-muted hover:bg-hover hover:text-ink"
-              }`}
-            >
-              {isGeneratingRepo ? (
-                <>
-                  <span className="spinner !h-3 !w-3 group-hover/gen:hidden" aria-hidden="true" />
-                  <IconX size={12} className="hidden group-hover/gen:block" />
-                </>
-              ) : (
-                <IconSparkles size={13} />
-              )}
-            </button>
-          )}
+            }}
+            title={generateTitle}
+            aria-label={
+              isGeneratingRepo
+                ? msg("取消生成 {name} 提交信息", { name: repo.name })
+                : msg("AI 生成 {name} 提交信息", { name: repo.name })
+            }
+            className={`group/gen absolute right-1.5 top-1.5 flex h-6 w-6 items-center justify-center rounded-md transition-colors disabled:opacity-40 ${
+              isGeneratingRepo
+                ? "text-ink hover:bg-hover"
+                : "text-muted hover:bg-hover hover:text-ink"
+            }`}
+          >
+            {isGeneratingRepo ? (
+              <>
+                <span className="spinner !h-3 !w-3 group-hover/gen:hidden" aria-hidden="true" />
+                <IconX size={12} className="hidden group-hover/gen:block" />
+              </>
+            ) : (
+              <IconSparkles size={13} />
+            )}
+          </button>
         </div>
 
         {commitStaleness?.stale && (
@@ -4285,7 +4262,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   : msg("已选文件内容在生成提交信息后有更新")}
               </span>
             </span>
-            {supportsCommitGen && canLaunch && checkedCount > 0 && !isRepoBusy && (
+            {canLaunch && checkedCount > 0 && !isRepoBusy && (
               <button
                 type="button"
                 onClick={() => handleGenerateCommitMessage(repo, checkedFiles)}

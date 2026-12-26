@@ -147,6 +147,47 @@ export function segmentsStructurallyEqual(
   return true;
 }
 
+export function inferAttachmentKind(name: string, mime?: string): AttachmentKind {
+  if (mime?.startsWith("image/")) return "image";
+  if (mime?.startsWith("video/")) return "video";
+  const dot = name.lastIndexOf(".");
+  const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : "";
+  if (["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "ico"].includes(ext)) return "image";
+  if (["mp4", "mov", "webm", "mkv", "avi", "m4v"].includes(ext)) return "video";
+  if (
+    [
+      "rs",
+      "ts",
+      "tsx",
+      "js",
+      "jsx",
+      "mjs",
+      "cjs",
+      "py",
+      "go",
+      "java",
+      "c",
+      "cpp",
+      "h",
+      "hpp",
+      "css",
+      "scss",
+      "html",
+      "json",
+      "toml",
+      "yaml",
+      "yml",
+      "sh",
+      "zsh",
+      "sql",
+    ].includes(ext)
+  ) {
+    return "code";
+  }
+  if (["md", "mdx", "txt", "pdf", "doc", "docx", "csv", "log"].includes(ext)) return "doc";
+  return "file";
+}
+
 export function attachmentDisplayLabel(item: AttachmentItem): string {
   if (item.kind === "image") return msg("图片 {index}", { index: item.index });
   if (item.kind === "video") return msg("视频 {index}", { index: item.index });
@@ -827,6 +868,128 @@ export function serializeDraftForSend(
   const text = headerText ? (bodyText ? `${headerText}\n\n${bodyText}` : headerText) : bodyText;
 
   return { text, images, displayText };
+}
+
+/**
+ * Split a rich composer draft into queued prompt text (keeping inline `@mention`
+ * paths intact) plus structured unreferenced attachments so queued items can be
+ * displayed and edited without raw `@path` headers leaking into the textarea.
+ */
+export function prepareDraftForQueue(
+  segments: DraftSegment[],
+  attachments: AttachmentItem[],
+  cwd: string,
+): {
+  promptText: string;
+  attachments: AttachmentItem[];
+  images: UserImage[];
+  hasContent: boolean;
+} {
+  const byId = new Map<string, AttachmentItem>();
+  for (const attachment of attachments) {
+    byId.set(attachment.id, attachment);
+  }
+
+  const mentionedIds = new Set<string>();
+  const promptText = joinSerializedSegments(segments, (segment) => {
+    mentionedIds.add(segment.attachmentId);
+    const attachment = byId.get(segment.attachmentId);
+    return formatMentionForPrompt(segment, attachment, cwd);
+  }).trim();
+
+  const kept: AttachmentItem[] = [];
+  const seen = new Set<string>();
+  for (const attachment of attachments) {
+    if (seen.has(attachment.id)) continue;
+    if (attachment.kind === "image") {
+      if ((attachment.mediaType && attachment.data) || (!mentionedIds.has(attachment.id) && attachment.path)) {
+        seen.add(attachment.id);
+        kept.push(attachment);
+      }
+      continue;
+    }
+    if (!mentionedIds.has(attachment.id)) {
+      seen.add(attachment.id);
+      kept.push(attachment);
+    }
+  }
+
+  const normalized = normalizeAttachments([], kept);
+  const images = attachmentsToUserImages(normalized);
+  return {
+    promptText,
+    attachments: normalized,
+    images,
+    hasContent: Boolean(promptText || normalized.length > 0),
+  };
+}
+
+export function resolveQueuedItemAttachments(
+  task: { queuedImages?: UserImage[][]; queuedAttachments?: AttachmentItem[][] } | undefined,
+  index: number,
+): AttachmentItem[] {
+  const structured = task?.queuedAttachments?.[index];
+  if (structured !== undefined) return structured;
+  const legacyImages = task?.queuedImages?.[index];
+  if (legacyImages && legacyImages.length > 0) return imagesToAttachments(legacyImages);
+  return [];
+}
+
+export function serializeQueuedPrompt(
+  prompt: string,
+  attachments: readonly AttachmentItem[] | undefined,
+  fallbackImages: readonly UserImage[] | undefined,
+  cwd: string,
+): {
+  text: string;
+  displayText: string;
+  images: ImagePayload[];
+  localImages: UserImage[];
+  attachments: AttachmentItem[];
+} {
+  const resolvedAttachments =
+    attachments && attachments.length > 0
+      ? normalizeAttachments([], [...attachments])
+      : fallbackImages && fallbackImages.length > 0
+        ? imagesToAttachments([...fallbackImages])
+        : [];
+  const trimmed = prompt.trim();
+  const serialized = serializeDraftForSend(textToSegments(trimmed), resolvedAttachments, cwd);
+  return {
+    text: serialized.text,
+    displayText: trimmed,
+    images: serialized.images,
+    localImages: attachmentsToUserImages(resolvedAttachments),
+    attachments: resolvedAttachments,
+  };
+}
+
+export function formatQueuedAttachmentSummary(
+  attachments: readonly AttachmentItem[],
+  prompt?: string,
+): string {
+  const trimmed = (prompt ?? "").trim();
+  if (attachments.length === 0) return trimmed;
+  let imageCount = 0;
+  for (const item of attachments) {
+    if (item.kind === "image" && item.data && item.mediaType) {
+      imageCount += 1;
+    }
+  }
+  const otherCount = attachments.length - imageCount;
+  if (imageCount > 0 && otherCount === 0) {
+    return trimmed
+      ? msg("[{count} 张图片] {prompt}", { count: imageCount, prompt: trimmed })
+      : msg("[{count} 张图片]", { count: imageCount });
+  }
+  if (imageCount === 0 && otherCount > 0) {
+    return trimmed
+      ? msg("[{count} 个文件] {prompt}", { count: otherCount, prompt: trimmed })
+      : msg("[{count} 个文件]", { count: otherCount });
+  }
+  return trimmed
+    ? msg("[{count} 个附件] {prompt}", { count: attachments.length, prompt: trimmed })
+    : msg("[{count} 个附件]", { count: attachments.length });
 }
 
 export function attachmentsToUserImages(attachments: AttachmentItem[]): UserImage[] {

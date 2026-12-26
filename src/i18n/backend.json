@@ -776,5 +776,15 @@
   "调用 {tool}": ["Calling {tool}","{tool} を呼び出し中","{tool} 호출 중"],
   "思考中…": ["Thinking…","思考中…","생각 중…"],
   "重试中…": ["Retrying…","再試行中…","재시도 중…"],
-  "执行出错": ["Execution failed","実行エラー","실행 오류"]
+  "执行出错": ["Execution failed","実行エラー","실행 오류"],
+  "提交信息生成请求已在进行中": ["A commit message generation request is already in progress","コミットメッセージの生成リクエストはすでに進行中です","커밋 메시지 생성 요청이 이미 진행 중입니다"],
+  "提交信息请求 ID 不能为空": ["Commit message request ID cannot be empty","コミットメッセージのリクエスト ID は空にできません","커밋 메시지 요청 ID는 비워 둘 수 없습니다"],
+  "提交信息提示词为空": ["Commit message prompt is empty","コミットメッセージのプロンプトが空です","커밋 메시지 프롬프트가 비어 있습니다"],
+  "Antigravity 创建临时会话超时": ["Timed out creating a temporary Antigravity session","Antigravity の一時セッション作成がタイムアウトしました","Antigravity 임시 세션 생성 시간이 초과되었습니다"],
+  "Antigravity 未返回有效的临时会话 ID": ["Antigravity did not return a valid temporary session ID","Antigravity から有効な一時セッション ID が返りませんでした","Antigravity가 유효한 임시 세션 ID를 반환하지 않았습니다"],
+  "Antigravity 返回了已有会话 ID，已停止生成": ["Antigravity returned an existing session ID; generation was stopped","Antigravity が既存のセッション ID を返したため、生成を停止しました","Antigravity가 기존 세션 ID를 반환해 생성을 중지했습니다"],
+  "生成提交信息超时，请重试": ["Commit message generation timed out. Try again","コミットメッセージの生成がタイムアウトしました。再試行してください","커밋 메시지 생성 시간이 초과되었습니다. 다시 시도하세요"],
+  "Antigravity 临时会话清理失败，请检查会话历史": ["Failed to clean up the temporary Antigravity session. Check session history","Antigravity の一時セッションの削除に失敗しました。セッション履歴を確認してください","Antigravity 임시 세션 정리에 실패했습니다. 세션 기록을 확인하세요"],
+  "未能提取到有效的提交信息": ["Could not extract a valid commit message","有効なコミットメッセージを抽出できませんでした","유효한 커밋 메시지를 추출하지 못했습니다"],
+  "Codex 未应用临时会话或工作区权限，已拒绝发送提交信息请求": ["Codex did not apply the ephemeral session or workspace sandbox policy; commit message request was refused","Codex が一時セッションまたはワークスペース権限を適用しなかったため、コミットメッセージ生成リクエストを拒否しました","Codex가 임시 세션 또는 작업 공간 권한 정책을 적용하지 않아 커밋 메시지 요청을 거부했습니다"]
 }

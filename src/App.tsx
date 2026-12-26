@@ -6,8 +6,9 @@ import { UsageDashboard } from "./ui/UsageDashboard";
 import { bridge } from "./bridge";
 import { useAppUpdate } from "./app-update";
 import { canLaunchClaude, rejectsSideChatImages, useApp, type TabState } from "./app-store";
-import { attachSideChatImagePaths } from "./ui/side-chat-images";
-import { isAcp } from "./harness";
+import { attachSideChatFiles } from "./ui/side-chat-attachments";
+import { dispatchQueuedEditDragState, dispatchQueuedEditDrop } from "./ui/queued-attachments";
+import { hasCapability, isAcp } from "./harness";
 import { AuthCard } from "./ui/AuthCard";
 import { BackgroundTasks } from "./ui/BackgroundTasks";
 import { Composer } from "./ui/Composer";
@@ -34,6 +35,34 @@ import { matchShortcut } from "./ui/shortcuts";
 import { isImeComposing } from "./ui/ime";
 import { bindPersistenceFlushListeners } from "./persistence";
 
+type FileDragTarget =
+  | { kind: "main" }
+  | { kind: "queued-edit"; tabId: string }
+  | { kind: "side"; tabId: string; threadId: string }
+  | null;
+
+function sameDragTarget(a: FileDragTarget, b: FileDragTarget): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.kind !== b.kind) return false;
+  if (a.kind === "main") return true;
+  if (a.kind === "queued-edit") return b.kind === "queued-edit" && a.tabId === b.tabId;
+  return b.kind === "side" && a.tabId === b.tabId && a.threadId === b.threadId;
+}
+
+function resolveDragTargetFromElement(el: Element | null | undefined): FileDragTarget {
+  const queuedTarget = el?.closest<HTMLElement>("[data-queued-edit-drop]");
+  if (queuedTarget) {
+    const tabId = queuedTarget.dataset.queuedEditDrop;
+    return tabId ? { kind: "queued-edit", tabId } : null;
+  }
+  const sideTarget = el?.closest<HTMLElement>("[data-side-chat-drop-tab]");
+  if (sideTarget) {
+    const { sideChatDropTab: tabId, sideChatDropThread: threadId } = sideTarget.dataset;
+    return tabId && threadId ? { kind: "side", tabId, threadId } : null;
+  }
+  return { kind: "main" };
+}
+
 export default function App() {
   useUiLanguage();
   const settings = useApp(state => state.settings);
@@ -51,7 +80,7 @@ export default function App() {
   const providerOpen = useApp((state) => state.providerOpen);
   const toast = useApp((state) => state.toast);
   const { dismissToast } = useApp.getState();
-  const [draggingFiles, setDraggingFiles] = useState(false);
+  const [dragTarget, setDragTarget] = useState<FileDragTarget>(null);
   const [quickOpen, setQuickOpen] = useState(false);
   const [codexWelcomeSettled, setCodexWelcomeSettled] = useState(false);
   const hasActiveAntigravitySubagents = Boolean(
@@ -205,34 +234,70 @@ export default function App() {
     let unlistenDrag: (() => void) | undefined;
     let cancelled = false;
 
+    const updateDragTarget = (next: FileDragTarget) => {
+      setDragTarget((prev) => (sameDragTarget(prev, next) ? prev : next));
+    };
+
+    const resolveDragTarget = (
+      position?: { x: number; y: number },
+      eventTarget?: EventTarget | null,
+      scaleByDpr = false,
+    ): FileDragTarget => {
+      const state = useApp.getState();
+      if (state.settingsOpen) {
+        dispatchQueuedEditDragState(null);
+        return null;
+      }
+      let hitEl: Element | null = eventTarget instanceof Element ? eventTarget : null;
+      if (position && (!hitEl || !hitEl.closest("[data-queued-edit-drop], [data-side-chat-drop-tab]"))) {
+        const dpr = scaleByDpr ? (window.devicePixelRatio || 1) : 1;
+        hitEl = document.elementFromPoint(position.x / dpr, position.y / dpr);
+      }
+      const queuedTarget = hitEl?.closest<HTMLElement>("[data-queued-edit-drop]") ?? null;
+      dispatchQueuedEditDragState(queuedTarget);
+      if (queuedTarget) {
+        const tabId = queuedTarget.dataset.queuedEditDrop;
+        return tabId ? { kind: "queued-edit", tabId } : null;
+      }
+      if (state.tasksOpen) return null;
+      if (hitEl) return resolveDragTargetFromElement(hitEl);
+      return { kind: "main" };
+    };
+
     void bridge
       .onFileDrop((paths, position) => {
-        setDraggingFiles(false);
+        dispatchQueuedEditDragState(null);
+        updateDragTarget(null);
         const state = useApp.getState();
         if (state.settingsOpen) return;
         if (position) {
           const dpr = window.devicePixelRatio || 1;
           const hit = document.elementFromPoint(position.x / dpr, position.y / dpr);
+          const queuedEditTarget = hit?.closest<HTMLElement>("[data-queued-edit-drop]");
+          if (queuedEditTarget) {
+            dispatchQueuedEditDrop(queuedEditTarget, paths);
+            return;
+          }
           if (state.tasksOpen) {
             const tabId = hit?.closest<HTMLElement>("[data-task-queue-drop]")?.dataset.taskQueueDrop;
             if (tabId) void state.addTaskImagePaths(tabId, paths);
             return;
           }
           const sideTarget = hit?.closest<HTMLElement>("[data-side-chat-drop-tab]");
-          const sideTabId = sideTarget?.dataset.sideChatDropTab;
-          const sideThreadId = sideTarget?.dataset.sideChatDropThread;
-          if (sideTabId && sideThreadId) {
+          if (sideTarget) {
+            const { sideChatDropTab: sideTabId, sideChatDropThread: sideThreadId } = sideTarget.dataset;
+            if (!sideTabId || !sideThreadId) return;
             const mainTab = state.tabs[sideTabId];
             const thread = state.sideChats[sideTabId]?.threads.find((t) => t.id === sideThreadId);
-            if (mainTab && thread) {
-              void attachSideChatImagePaths({
-                paths,
-                supportsImages: !rejectsSideChatImages(mainTab, thread),
-                onAdd: (images) => state.addSideChatImages(images, sideTabId, sideThreadId),
-                onToast: state.showToast,
-              });
-              return;
-            }
+            if (!mainTab || !thread) return;
+            void attachSideChatFiles({
+              files: paths,
+              supportsImages: !rejectsSideChatImages(mainTab, thread),
+              supportsFiles: hasCapability(mainTab.harness, "chat.files"),
+              onAdd: (items) => state.addSideChatAttachments(items, sideTabId, sideThreadId),
+              onToast: state.showToast,
+            });
+            return;
           }
         }
         if (!state.tasksOpen) {
@@ -244,10 +309,19 @@ export default function App() {
         else unlistenDrop = off;
       });
 
-    void bridge.onFileDragState(setDraggingFiles).then((off) => {
-      if (cancelled) off();
-      else unlistenDrag = off;
-    });
+    void bridge
+      .onFileDragState((dragging, position) => {
+        if (!dragging) {
+          dispatchQueuedEditDragState(null);
+          updateDragTarget(null);
+          return;
+        }
+        updateDragTarget(resolveDragTarget(position, null, true));
+      })
+      .then((off) => {
+        if (cancelled) off();
+        else unlistenDrag = off;
+      });
 
     let dragDepth = 0;
     const hasFiles = (event: DragEvent) =>
@@ -257,21 +331,26 @@ export default function App() {
       if (!hasFiles(event)) return;
       event.preventDefault();
       dragDepth += 1;
-      setDraggingFiles(true);
+      updateDragTarget(resolveDragTarget({ x: event.clientX, y: event.clientY }, event.target, false));
     };
     const onDragOver = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
+      updateDragTarget(resolveDragTarget({ x: event.clientX, y: event.clientY }, event.target, false));
     };
     const onDragLeave = (event: DragEvent) => {
       if (!hasFiles(event)) return;
       dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) setDraggingFiles(false);
+      if (dragDepth === 0) {
+        dispatchQueuedEditDragState(null);
+        updateDragTarget(null);
+      }
     };
     const onDrop = (event: DragEvent) => {
       event.preventDefault();
       dragDepth = 0;
-      setDraggingFiles(false);
+      dispatchQueuedEditDragState(null);
+      updateDragTarget(null);
     };
 
     window.addEventListener("dragenter", onDragEnter);
@@ -304,7 +383,7 @@ export default function App() {
                 : "flex min-h-0 flex-1 flex-col"
             }
           >
-            <WorkspacePane tab={activeTab ?? null} draggingFiles={draggingFiles} />
+            <WorkspacePane tab={activeTab ?? null} dragTarget={dragTarget} />
           </div>
           <RetainedView visible={tasksOpen && globalPage !== "usage"}>
             <div className="helm-sheet flex min-h-0 flex-1 flex-col overflow-hidden">
@@ -363,11 +442,12 @@ function RetainedView({ visible, children }: { visible: boolean; children: React
 
 function WorkspacePane({
   tab,
-  draggingFiles,
+  dragTarget,
 }: {
   tab: TabState | null;
-  draggingFiles: boolean;
+  dragTarget: FileDragTarget;
 }) {
+  const draggingMain = dragTarget?.kind === "main";
   const panels = useApp((state) => state.rightPanels);
   const covered = useApp((state) => state.tasksOpen || state.settingsOpen);
   const rightPanel = tab ? panels[tab.id] : undefined;
@@ -398,19 +478,24 @@ function WorkspacePane({
       {tab ? (
         <ChatPaneMain
           tab={tab}
-          draggingFiles={draggingFiles}
+          draggingFiles={draggingMain}
           rightPanelFullscreen={rightPanelFullscreen}
           fullscreenMainActive={fullscreenMainActive}
           hideMainChat={hideMainChat}
         />
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <EmptyState draggingFiles={draggingFiles} />
+          <EmptyState draggingFiles={draggingMain} />
         </div>
       )}
       {Object.entries(panels).map(([id, panel]) => panel.tabs.length > 0 && (
         <RetainedView key={id} visible={!covered && tab?.id === id && panel.open}>
-          <SessionWorkbench tabId={id} paneWidth={paneWidth} autoFullscreen={autoFullscreen} />
+          <SessionWorkbench
+            tabId={id}
+            paneWidth={paneWidth}
+            autoFullscreen={autoFullscreen}
+            draggingSideThreadId={dragTarget?.kind === "side" && dragTarget.tabId === id ? dragTarget.threadId : null}
+          />
         </RetainedView>
       ))}
     </div>
@@ -474,11 +559,12 @@ function ChatPaneMain({
 
 // Keep only workbenches with open tabs, never a copy of every chat transcript.
 const SessionWorkbench = memo(function SessionWorkbench({
-  tabId, paneWidth, autoFullscreen,
+  tabId, paneWidth, autoFullscreen, draggingSideThreadId,
 }: {
   tabId: string;
   paneWidth: number | null;
   autoFullscreen: boolean;
+  draggingSideThreadId: string | null;
 }) {
   const tab = useApp((state) => state.tabs[tabId]);
   const fullscreen = useApp((state) => state.rightPanels[tabId]?.fullscreen);
@@ -495,6 +581,7 @@ const SessionWorkbench = memo(function SessionWorkbench({
       width={expanded ? undefined : Math.max(RIGHT_PANEL_MIN, Math.min(storedWidth, maxWidth))}
       maxWidth={maxWidth}
       paneWidth={paneWidth ?? undefined}
+      draggingSideThreadId={draggingSideThreadId}
     />
   );
 });

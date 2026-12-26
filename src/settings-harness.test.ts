@@ -79,4 +79,22 @@ describe("harness persistence", () => {
       manualProjectOrder: ["/p/a"],
     });
   });
+
+  it("persists and sanitizes commit message runtime, model, and effort preferences", () => {
+    expect(loadSettings()).toMatchObject({ commitHarness: "auto", commitModel: "", commitEffort: "" });
+    localStorage.setItem(
+      "claude-helm.settings",
+      JSON.stringify({ commitHarness: "antigravity", commitModel: " gemini-3-pro ", commitEffort: " high " }),
+    );
+    expect(loadSettings()).toMatchObject({
+      commitHarness: "antigravity",
+      commitModel: "gemini-3-pro",
+      commitEffort: "high",
+    });
+    localStorage.setItem(
+      "claude-helm.settings",
+      JSON.stringify({ commitHarness: "kimi", commitModel: 123, commitEffort: null }),
+    );
+    expect(loadSettings()).toMatchObject({ commitHarness: "auto", commitModel: "", commitEffort: "" });
+  });
 });

@@ -451,6 +451,7 @@ export interface WorkspaceFileEntry {
 }
 
 export type SymbolCallKind =
+  | "constant"
   | "instance"
   | "static"
   | "unqualified"
@@ -489,7 +490,9 @@ export interface WorkspaceFileWriteResult {
   stamp: string | null;
 }
 
-export interface CodexGenerateCommitMessageParams {
+export interface AcpGenerateCommitMessageParams {
+  harness: "codex" | "antigravity";
+  effort?: string | null;
   requestId: string;
   tabId?: string;
   cwd: string;
@@ -1077,8 +1080,8 @@ export interface Bridge {
   codexHistory(query: { ids?: string[]; cursor?: string; search?: string; recent: boolean }): Promise<{ data: CodexThread[]; nextCursor: string | null }>;
   acpListSessions(harness: string): Promise<AcpSessionInfo[]>;
   codexRevert(tabId: string, sessionId: string, turnId: string): Promise<void>;
-  codexGenerateCommitMessage?(params: CodexGenerateCommitMessageParams): Promise<string>;
-  codexCancelCommitMessage?(requestId: string): Promise<void>;
+  acpGenerateCommitMessage(params: AcpGenerateCommitMessageParams): Promise<string>;
+  acpCancelCommitMessage(requestId: string): Promise<void>;
   acpForkSession(harness: string, sessionId: string, cwd: string, messageId?: string): Promise<string>;
   listSlashCommands(harness: string, cwd: string): Promise<CommandInfo[]>;
   harnessModels(harness: string): Promise<HarnessModelCapability[]>;
@@ -1282,5 +1285,5 @@ export interface Bridge {
   onSessionEvent(handler: (payload: SessionEventPayload) => void): Promise<() => void>;
   onGuardStatus(handler: (status: GuardStatus) => void): Promise<() => void>;
   onFileDrop(handler: (paths: string[], position?: { x: number; y: number }) => void): Promise<() => void>;
-  onFileDragState(handler: (dragging: boolean) => void): Promise<() => void>;
+  onFileDragState(handler: (dragging: boolean, position?: { x: number; y: number }) => void): Promise<() => void>;
 }

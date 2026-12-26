@@ -296,6 +296,119 @@ it("queues and delivers follow-up images from Task Center and preserves them acr
   expect(target().queuedPrompts).toEqual(["第三条"]);
   expect(target().task?.queuedImages).toEqual([[]]);
 });
+it("edits queued messages with images and files, persists file refs, and delivers serialized payloads", async () => {
+  const img = {
+    id: "att-img",
+    kind: "image" as const,
+    index: 1,
+    name: "ui.png",
+    mediaType: "image/png",
+    data: "UklGRg==",
+  };
+  const doc = {
+    id: "att-doc",
+    kind: "doc" as const,
+    index: 1,
+    name: "spec.pdf",
+    path: "/demo/docs/spec.pdf",
+    size: 512,
+  };
+
+  // Start with a plain queued message and edit it to attach both an image and a file.
+  state().enqueuePrompt("支持这些运行环境", "b");
+  state().updateQueuedPrompt(0, "支持这些运行环境（附截图和文档）", "b", undefined, [img, doc]);
+  expect(target().queuedPrompts).toEqual(["支持这些运行环境（附截图和文档）"]);
+  expect(target().task?.queuedAttachments?.[0]).toMatchObject([
+    { id: "att-img", kind: "image", data: "UklGRg==" },
+    { id: "att-doc", kind: "doc", path: "/demo/docs/spec.pdf" },
+  ]);
+  expect(target().task?.queuedImages?.[0]).toEqual([
+    { id: "att-img", mediaType: "image/png", data: "UklGRg==" },
+  ]);
+
+  // Add a file-only queued item (empty text) and ensure both persist file metadata without base64 images.
+  state().enqueuePrompt("待清空", "b");
+  state().updateQueuedPrompt(1, "", "b", undefined, [doc]);
+  expect(target().queuedPrompts).toEqual(["支持这些运行环境（附截图和文档）", ""]);
+  const savedB = readTasks().find((t) => t.id === "b");
+  expect(savedB?.queuedPrompts).toEqual(["支持这些运行环境（附截图和文档）", ""]);
+  expect(savedB?.task.queuedAttachments).toEqual([
+    [{ id: "att-doc", kind: "doc", index: 1, name: "spec.pdf", path: "/demo/docs/spec.pdf", size: 512 }],
+    [{ id: "att-doc", kind: "doc", index: 1, name: "spec.pdf", path: "/demo/docs/spec.pdf", size: 512 }],
+  ]);
+
+  // Auto-drain delivers serialized @path + text and image payload, keeping the local bubble clean.
+  emit(result);
+  await flush();
+  await vi.waitFor(() =>
+    expect(mock.sendUserMessage).toHaveBeenCalledWith(
+      "b",
+      "@docs/spec.pdf\n\n支持这些运行环境（附截图和文档）",
+      [{ id: "att-img", mediaType: "image/png", data: "UklGRg==" }],
+    ),
+  );
+  const lastUser = [...target().chat.items].reverse().find((item) => item.kind === "user");
+  expect(lastUser).toMatchObject({
+    kind: "user",
+    text: "支持这些运行环境（附截图和文档）",
+    images: [{ id: "att-img", mediaType: "image/png", data: "UklGRg==" }],
+    attachments: [
+      expect.objectContaining({ id: "att-img", kind: "image" }),
+      expect.objectContaining({ id: "att-doc", kind: "doc", path: "/demo/docs/spec.pdf" }),
+    ],
+  });
+
+  // Next item is the file-only queued prompt; draining sends `@docs/spec.pdf` with empty displayText.
+  expect(target().queuedPrompts).toEqual([""]);
+  expect(target().task?.queuedAttachments).toEqual([[expect.objectContaining({ id: "att-doc" })]]);
+  emit(result);
+  await flush();
+  await vi.waitFor(() =>
+    expect(mock.sendUserMessage).toHaveBeenLastCalledWith("b", "@docs/spec.pdf", []),
+  );
+  expect(target().queuedPrompts).toEqual([]);
+});
+it("queues composer file and image attachments cleanly while busy and supports immediate steer", async () => {
+  state().selectTab("b");
+  state().setDraft("顺便看一下这个文件");
+  state().addAttachments([
+    { id: "c-doc", kind: "code", index: 1, name: "main.ts", path: "/demo/src/main.ts" },
+    { id: "c-img", kind: "image", index: 1, name: "err.png", mediaType: "image/png", data: "ERR==" },
+  ]);
+  await state().send();
+
+  expect(target().queuedPrompts).toEqual(["顺便看一下这个文件"]);
+  expect(target().task?.queuedAttachments?.[0]).toMatchObject([
+    { id: "c-doc", kind: "code", path: "/demo/src/main.ts" },
+    { id: "c-img", kind: "image", data: "ERR==" },
+  ]);
+
+  // Steer immediately while Claude is running -> sends wire @src/main.ts + text + image and tracks injectedAttachments.
+  await state().sendQueuedNow(0, "b");
+  expect(mock.sendUserMessage).toHaveBeenLastCalledWith(
+    "b",
+    "@src/main.ts\n\n顺便看一下这个文件",
+    [{ id: "c-img", mediaType: "image/png", data: "ERR==" }],
+  );
+  expect(target().queuedPrompts).toEqual([]);
+  expect(target().injectedPrompts).toEqual(["顺便看一下这个文件"]);
+  expect(target().injectedAttachments?.[0]).toHaveLength(2);
+
+  // Echoed user message with serialized wire text clears injectedPrompts & injectedAttachments cleanly.
+  emit({
+    kind: "cli",
+    value: {
+      type: "user",
+      message: {
+        role: "user",
+        content: "@src/main.ts\n\n顺便看一下这个文件",
+      },
+    },
+  });
+  await flush();
+  expect(target().injectedPrompts).toEqual([]);
+  expect(target().injectedAttachments).toBeUndefined();
+});
 it("retains archived completions and removes only the session that was deleted", async () => {
   emit(result, "a");
   emit(result);

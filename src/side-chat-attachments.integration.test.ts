@@ -4,6 +4,7 @@ import type { Bridge, PluginInfo, SessionEventPayload } from "./bridge/types";
 import type { AttachmentItem } from "./chat/composer-model";
 import { registerPlugins, type HarnessId } from "./harness";
 import { rejectsSideChatImages, useApp } from "./app-store";
+import { attachSideChatFiles } from "./ui/side-chat-attachments";
 
 const mock = createMockBridge("claude");
 const listeners: Array<(payload: SessionEventPayload) => void> = [];
@@ -114,6 +115,109 @@ function getThread(mainId: string, threadId: string) {
   return useApp.getState().sideChats[mainId]?.threads.find((t) => t.id === threadId);
 }
 
+describe("sending side chat files", () => {
+  it("sends in-workspace and external file references without a text draft or image support", async () => {
+    const cwd = nextCwd();
+    const mainId = makeTab("codex", cwd);
+    const threadId = useApp.getState().createSideChatThread(mainId)!;
+    useApp.setState((state) => ({
+      tabs: {
+        ...state.tabs,
+        [mainId]: {
+          ...state.tabs[mainId],
+          chat: {
+            ...state.tabs[mainId].chat,
+            acp: { configOptions: [], commands: [], supportsImages: false },
+          },
+        },
+      },
+    }));
+    const paths = [`${cwd}/docs/draft notes.md`, "/path/to/shared/reference.csv"];
+    await attachSideChatFiles({
+      files: paths,
+      supportsImages: false,
+      supportsFiles: true,
+      onAdd: (items) => useApp.getState().addSideChatAttachments(items, mainId, threadId),
+      onToast: vi.fn(),
+    });
+
+    vi.spyOn(mock, "acpStart").mockResolvedValueOnce(undefined);
+    const promptSpy = vi.spyOn(mock, "acpPrompt").mockResolvedValueOnce(undefined);
+    await useApp.getState().sendSideChat(undefined, mainId, threadId);
+
+    expect(promptSpy).toHaveBeenCalledWith(
+      `btw:${mainId}:${threadId}`, '@"docs/draft notes.md" @/path/to/shared/reference.csv', [],
+    );
+    const thread = getThread(mainId, threadId)!;
+    expect(thread.title).toBe("draft notes.md");
+    expect(thread.attachments).toEqual([]);
+    expect(thread.chat.items.find((item) => item.kind === "user")).toMatchObject({
+      text: "",
+      images: [],
+      attachments: [
+        { name: "draft notes.md", path: paths[0] },
+        { name: "reference.csv", path: paths[1] },
+      ],
+    });
+  });
+
+  it("sends a file, image, and quote together in the selected side thread", async () => {
+    const cwd = nextCwd();
+    const mainId = makeTab("claude", cwd);
+    useApp.getState().askInSideChat("Quoted text", mainId);
+    const threadId = useApp.getState().sideChats[mainId].activeId;
+    const otherThreadId = useApp.getState().createSideChatThread(mainId)!;
+    const file: AttachmentItem = { id: "source", kind: "code", index: 1, name: "app.ts", path: `${cwd}/app.ts` };
+    const img = makeImageAttachment();
+    useApp.getState().addSideChatAttachments([file, img], mainId, threadId);
+    useApp.getState().setSideChatDraft("Compare with the attachment", mainId, threadId);
+
+    vi.spyOn(mock, "startSession").mockImplementationOnce(async ({ tabId }) => {
+      queueMicrotask(() => emitEvent(tabId, { kind: "init", response: { models: [] } }));
+    });
+    const sendSpy = vi.spyOn(mock, "sendUserMessage").mockResolvedValueOnce(undefined);
+    await useApp.getState().sendSideChat(undefined, mainId, threadId);
+
+    expect(sendSpy).toHaveBeenCalledWith(
+      `btw:${mainId}:${threadId}`,
+      "@app.ts\n\n> Quoted text\n\nCompare with the attachment",
+      [{ mediaType: img.mediaType, data: img.data }],
+    );
+    expect(useApp.getState().tabs[mainId].attachments).toEqual([]);
+    expect(getThread(mainId, otherThreadId)?.chat.items).toEqual([]);
+    expect(getThread(mainId, threadId)?.chat.items.find((item) => item.kind === "user")).toMatchObject({
+      attachments: [file, img],
+      text: "> Quoted text\n\nCompare with the attachment",
+    });
+  });
+
+  it("restores the message and keeps both file attachments if another file is added while a send fails", async () => {
+    const cwd = nextCwd();
+    const mainId = makeTab("codex", cwd);
+    const threadId = useApp.getState().createSideChatThread(mainId)!;
+    const first: AttachmentItem = { id: "first", kind: "doc", index: 1, name: "first.md", path: `${cwd}/first.md` };
+    const second: AttachmentItem = { id: "second", kind: "doc", index: 1, name: "second.md", path: `${cwd}/second.md` };
+    useApp.getState().setSideChatDraft("Review this document", mainId, threadId);
+    useApp.getState().addSideChatAttachments([first], mainId, threadId);
+
+    vi.spyOn(mock, "acpStart").mockResolvedValueOnce(undefined);
+    let rejectPrompt!: (error: Error) => void;
+    const promptSpy = vi.spyOn(mock, "acpPrompt").mockImplementationOnce(
+      () => new Promise((_, reject) => { rejectPrompt = reject; }),
+    );
+    const sending = useApp.getState().sendSideChat(undefined, mainId, threadId);
+    await vi.waitFor(() => expect(promptSpy).toHaveBeenCalledTimes(1));
+    useApp.getState().addSideChatAttachments([second], mainId, threadId);
+    rejectPrompt(new Error("Prompt delivery failed"));
+    await sending;
+
+    expect(getThread(mainId, threadId)).toMatchObject({
+      draft: "Review this document",
+      attachments: [first, { ...second, index: 2 }],
+    });
+  });
+});
+
 describe("1) Pure-image send through sendSideChat across supported harnesses", () => {
   it("sends pure image on Claude via sendUserMessage and records matching user item", async () => {
     const mainId = makeTab("claude");
@@ -121,7 +225,7 @@ describe("1) Pure-image send through sendSideChat across supported harnesses", (
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("claude-img", "Q0xBVURF", "claude.png");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
 
     const startSpy = vi.spyOn(mock, "startSession").mockImplementationOnce(async (args) => {
       queueMicrotask(() => emitEvent(args.tabId, { kind: "init", response: { models: [] } }));
@@ -157,7 +261,7 @@ describe("1) Pure-image send through sendSideChat across supported harnesses", (
       const threadId = useApp.getState().sideChats[mainId].activeId;
       const img = makeImageAttachment(`${harness}-img`, `DATA_${harness}`, `${harness}.png`);
 
-      useApp.getState().addSideChatImages([img], mainId, threadId);
+      useApp.getState().addSideChatAttachments([img], mainId, threadId);
 
       const startSpy = vi.spyOn(mock, "acpStart").mockResolvedValueOnce(undefined);
       const promptSpy = vi.spyOn(mock, "acpPrompt").mockResolvedValueOnce(undefined);
@@ -199,7 +303,7 @@ describe("1) Pure-image send through sendSideChat across supported harnesses", (
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("plugin-img", "UExVR0lO", "plugin.png");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
 
     const startSpy = vi.spyOn(mock, "acpStart").mockResolvedValueOnce(undefined);
     const promptSpy = vi.spyOn(mock, "acpPrompt").mockResolvedValueOnce(undefined);
@@ -228,8 +332,8 @@ describe("2) Per-thread image draft isolation, removal, and clearing", () => {
     const imgB1 = makeImageAttachment("b1", "QkIx", "b1.png");
 
     // threadB is currently active; explicitly adding to threadA must land only in threadA.
-    useApp.getState().addSideChatImages([imgA1, imgA2], mainId, threadA);
-    useApp.getState().addSideChatImages([imgB1], mainId, threadB);
+    useApp.getState().addSideChatAttachments([imgA1, imgA2], mainId, threadA);
+    useApp.getState().addSideChatAttachments([imgB1], mainId, threadB);
 
     expect(getThread(mainId, threadA)?.attachments?.map((a) => ({ id: a.id, index: a.index }))).toEqual([
       { id: "a1", index: 1 },
@@ -240,7 +344,7 @@ describe("2) Per-thread image draft isolation, removal, and clearing", () => {
     ]);
 
     // Removing one image from threadA does not affect threadB.
-    useApp.getState().removeSideChatImage("a1", mainId, threadA);
+    useApp.getState().removeSideChatAttachment("a1", mainId, threadA);
     expect(getThread(mainId, threadA)?.attachments?.map((a) => a.id)).toEqual(["a2"]);
     expect(getThread(mainId, threadB)?.attachments?.map((a) => a.id)).toEqual(["b1"]);
 
@@ -288,7 +392,7 @@ describe("3) Real store capability checks block unsupported runtimes and plugins
 
     expect(rejectsSideChatImages(useApp.getState().tabs[mainId], getThread(mainId, threadId))).toBe(true);
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     expect(getThread(mainId, threadId)?.attachments ?? []).toEqual([]);
     expect(useApp.getState().toast).toMatchObject({
       text: "此运行环境不支持图片",
@@ -360,7 +464,7 @@ describe("3) Real store capability checks block unsupported runtimes and plugins
 
     expect(rejectsSideChatImages(useApp.getState().tabs[mainId], getThread(mainId, threadId))).toBe(true);
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     expect(getThread(mainId, threadId)?.attachments ?? []).toEqual([]);
     expect(useApp.getState().toast).toMatchObject({
       text: "此运行环境不支持图片",
@@ -403,7 +507,7 @@ describe("3) Real store capability checks block unsupported runtimes and plugins
 
     expect(rejectsSideChatImages(useApp.getState().tabs[mainId], getThread(mainId, threadId))).toBe(true);
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     expect(getThread(mainId, threadId)?.attachments ?? []).toEqual([]);
     expect(useApp.getState().toast).toMatchObject({
       text: "此运行环境不支持图片",
@@ -435,6 +539,52 @@ describe("3) Real store capability checks block unsupported runtimes and plugins
       level: "warn",
     });
   });
+
+  it("blocks adding and sending file attachments for plugins lacking chat.files while still allowing images", async () => {
+    const plugin = makePlugin("plugin.images-only", ["session.resume", "session.fork", "chat.side", "chat.images"]);
+    registerPlugins([plugin]);
+    useApp.setState({ plugins: [plugin] });
+
+    const cwd = nextCwd();
+    const mainId = makeTab(plugin.id, cwd);
+    useApp.getState().openSideChat(mainId);
+    const threadId = useApp.getState().sideChats[mainId].activeId;
+    const file: AttachmentItem = { id: "blocked-file", kind: "doc", index: 1, name: "spec.md", path: `${cwd}/spec.md` };
+    const img = makeImageAttachment("allowed-img", "QUxMT1dFRA==");
+
+    useApp.getState().addSideChatAttachments([file, img], mainId, threadId);
+    expect(getThread(mainId, threadId)?.attachments?.map((a) => a.id)).toEqual(["allowed-img"]);
+    expect(useApp.getState().toast).toMatchObject({
+      text: "此运行环境不支持文件引用",
+      level: "warn",
+    });
+
+    // Even if a file attachment is present in state, sendSideChat must refuse it.
+    useApp.setState((s) => ({
+      toast: null,
+      sideChats: {
+        ...s.sideChats,
+        [mainId]: {
+          ...s.sideChats[mainId],
+          threads: s.sideChats[mainId].threads.map((t) =>
+            t.id === threadId ? { ...t, attachments: [file] } : t,
+          ),
+        },
+      },
+    }));
+
+    const startSpy = vi.spyOn(mock, "acpStart");
+    const promptSpy = vi.spyOn(mock, "acpPrompt");
+    await useApp.getState().sendSideChat(undefined, mainId, threadId);
+
+    expect(startSpy).not.toHaveBeenCalled();
+    expect(promptSpy).not.toHaveBeenCalled();
+    expect(getThread(mainId, threadId)?.attachments).toEqual([file]);
+    expect(useApp.getState().toast).toMatchObject({
+      text: "此运行环境不支持文件引用",
+      level: "warn",
+    });
+  });
 });
 
 describe("4) Startup failure and prompt send failure restore images", () => {
@@ -444,7 +594,7 @@ describe("4) Startup failure and prompt send failure restore images", () => {
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("fail-start", "RkFJTF9TVEFSVA==");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     vi.spyOn(mock, "startSession").mockRejectedValueOnce(new Error("launch failed"));
 
     await useApp.getState().sendSideChat(undefined, mainId, threadId);
@@ -460,7 +610,7 @@ describe("4) Startup failure and prompt send failure restore images", () => {
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("fail-exit", "RVhJVA==");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     vi.spyOn(mock, "startSession").mockImplementationOnce(async (args) => {
       queueMicrotask(() => emitEvent(args.tabId, { kind: "exit", code: 1 }));
     });
@@ -478,7 +628,7 @@ describe("4) Startup failure and prompt send failure restore images", () => {
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("fail-acp-start", "QUNQX1NUQVJU");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     vi.spyOn(mock, "acpStart").mockRejectedValueOnce(new Error("acp boot failed"));
 
     await useApp.getState().sendSideChat(undefined, mainId, threadId);
@@ -494,7 +644,7 @@ describe("4) Startup failure and prompt send failure restore images", () => {
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("fail-send-claude", "U0VORF9GQUlM");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     vi.spyOn(mock, "startSession").mockImplementationOnce(async (args) => {
       queueMicrotask(() => emitEvent(args.tabId, { kind: "init", response: { models: [] } }));
     });
@@ -514,7 +664,7 @@ describe("4) Startup failure and prompt send failure restore images", () => {
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("fail-send-codex", "QUNQX1BST01QVA==");
 
-    useApp.getState().addSideChatImages([img], mainId, threadId);
+    useApp.getState().addSideChatAttachments([img], mainId, threadId);
     vi.spyOn(mock, "acpStart").mockResolvedValueOnce(undefined);
     vi.spyOn(mock, "acpPrompt").mockRejectedValueOnce(new Error("prompt failed"));
 
@@ -534,7 +684,7 @@ describe("5) Failure merges old failed images while preserving new user input", 
     const threadId = useApp.getState().sideChats[mainId].activeId;
     const oldImg = makeImageAttachment("old-img", "T0xEX0lNRw==", "old.png");
 
-    useApp.getState().addSideChatImages([oldImg], mainId, threadId);
+    useApp.getState().addSideChatAttachments([oldImg], mainId, threadId);
 
     let rejectStart!: (err: Error) => void;
     const startSpy = vi.spyOn(mock, "startSession").mockImplementationOnce(
@@ -562,7 +712,7 @@ describe("5) Failure merges old failed images while preserving new user input", 
     const newImg = makeImageAttachment("new-merge", "TkVXX01FUkdF", "new.png");
 
     useApp.getState().setSideChatDraft("old text", mainId, threadId);
-    useApp.getState().addSideChatImages([oldImg], mainId, threadId);
+    useApp.getState().addSideChatAttachments([oldImg], mainId, threadId);
 
     let rejectStart!: (err: Error) => void;
     const startSpy = vi.spyOn(mock, "startSession").mockImplementationOnce(
@@ -573,7 +723,7 @@ describe("5) Failure merges old failed images while preserving new user input", 
     await vi.waitFor(() => expect(startSpy).toHaveBeenCalledTimes(1));
 
     useApp.getState().setSideChatDraft("new text", mainId, threadId);
-    useApp.getState().addSideChatImages([newImg], mainId, threadId);
+    useApp.getState().addSideChatAttachments([newImg], mainId, threadId);
     rejectStart(new Error("startup boom 2"));
     await pending;
 
@@ -592,7 +742,7 @@ describe("5) Failure merges old failed images while preserving new user input", 
     const oldImg = makeImageAttachment("prompt-old", "UFJPTVBUX09MRA==", "old.png");
     const newImg = makeImageAttachment("prompt-new", "UFJPTVBUX05FVw==", "new.png");
 
-    useApp.getState().addSideChatImages([oldImg], mainId, threadId);
+    useApp.getState().addSideChatAttachments([oldImg], mainId, threadId);
 
     vi.spyOn(mock, "acpStart").mockResolvedValueOnce(undefined);
     let rejectPrompt!: (err: Error) => void;
@@ -604,7 +754,7 @@ describe("5) Failure merges old failed images while preserving new user input", 
     await vi.waitFor(() => expect(promptSpy).toHaveBeenCalledTimes(1));
 
     useApp.getState().setSideChatDraft("follow-up draft", mainId, threadId);
-    useApp.getState().addSideChatImages([newImg], mainId, threadId);
+    useApp.getState().addSideChatAttachments([newImg], mainId, threadId);
     rejectPrompt(new Error("prompt write failed"));
     await pending;
 
@@ -622,7 +772,7 @@ describe("6) Existing pure-image side chat draft is not occupied by /btw handoff
     const existingThreadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("keep-me", "S0VFUF9NRQ==", "keep.png");
 
-    useApp.getState().addSideChatImages([img], mainId, existingThreadId);
+    useApp.getState().addSideChatAttachments([img], mainId, existingThreadId);
     expect(getThread(mainId, existingThreadId)?.draft).toBe("");
     expect(getThread(mainId, existingThreadId)?.attachments).toHaveLength(1);
 
@@ -649,7 +799,7 @@ describe("6) Existing pure-image side chat draft is not occupied by /btw handoff
     const existingThreadId = useApp.getState().sideChats[mainId].activeId;
     const img = makeImageAttachment("keep-launch", "S0VFUF9MQVVOQ0g=", "keep2.png");
 
-    useApp.getState().addSideChatImages([img], mainId, existingThreadId);
+    useApp.getState().addSideChatAttachments([img], mainId, existingThreadId);
 
     const startSpy = vi.spyOn(mock, "startSession").mockImplementationOnce(async (args) => {
       queueMicrotask(() => emitEvent(args.tabId, { kind: "init", response: { models: [] } }));

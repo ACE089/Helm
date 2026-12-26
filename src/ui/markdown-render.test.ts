@@ -103,6 +103,30 @@ describe("Markdown & CodeBlock rendering safeguards", () => {
     expect(block).toContain("mask-image: linear-gradient(to bottom, black 0, black 3.1em, transparent 3.6em);");
   });
 
+  it.each([
+    ["[Main.java](src/Main.java#L42)", ":42"],
+    ["[`Main.java`](file:///path/to/workspace/src/Main.java#L42-L48)", ":42-48"],
+    ["[解析逻辑](Main.java:42:3)", ":42"],
+    ["[解析逻辑](src/Main.java:42-48)", ":42-48"],
+  ])("shows the destination line in %s", (text, suffix) => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html).toContain('class="chat-file-link"');
+    expect(html).toContain(`<span class="whitespace-nowrap tabular-nums">${suffix}</span>`);
+  });
+
+  it.each([
+    "[Main.java:42](src/Main.java#L42)",
+    "[`Main.java#L42-L48`](src/Main.java:42-48)",
+    "[Main.java (line 42)](src/Main.java:42)",
+    "`src/Main.java:42`",
+    "src/Main.java:42",
+    "[Main.java](src/Main.java)",
+    "[Main.java](https://example.com/src/Main.java#L42)",
+  ])("leaves the visible label of %s as written", (text) => {
+    const html = renderToStaticMarkup(createElement(Markdown, { text }));
+    expect(html).not.toContain('class="whitespace-nowrap tabular-nums"');
+  });
+
   it("renders Antigravity collapsible details blocks with clickable file links and subtle styles", async () => {
     const md = [
       "分析结果。",

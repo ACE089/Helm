@@ -1323,6 +1323,7 @@ export function GitDiffViewer({
       )}
       {codeNav.symbolPicker && (
         <SymbolMatchesPicker
+          constant={codeNav.symbolPicker.constant}
           symbol={codeNav.symbolPicker.symbol}
           ownerType={codeNav.symbolPicker.ownerType}
           mode={codeNav.symbolPicker.mode}

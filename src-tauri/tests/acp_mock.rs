@@ -837,3 +837,97 @@ async fn antigravity_usage_fast_path_respects_advertised_command_and_errors() {
     assert!(unrecognized.manager.query_antigravity_usage().await.is_none());
     unrecognized.manager.stop_all();
 }
+
+#[tokio::test]
+async fn antigravity_commit_message_applies_options_handles_tools_and_deletes_session() {
+    let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let close_file = std::env::temp_dir().join(format!("helm-agy-commit-close-{tag}"));
+    let delete_file = std::env::temp_dir().join(format!("helm-agy-commit-del-{tag}"));
+    let sid = "deadbeef-1234-5678-9abc-def012345678";
+    let h = Harness::new(&[
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DEFAULT_MODE", "plan"),
+        ("MOCK_ACP_CLOSE_FILE", close_file.to_str().unwrap()),
+        ("MOCK_ACP_DELETE_FILE", delete_file.to_str().unwrap()),
+    ]);
+
+    let out = h.manager.commit_job("agy-req-1".into()).unwrap()
+        .generate_antigravity(
+            &h.launch,
+            &std::env::temp_dir(),
+            "commit-tools",
+            Some("mock-deep"),
+            Some("low"),
+        )
+        .await
+        .unwrap();
+
+    assert!(out.contains("feat(acp): model=mock-deep effort=low mode=default"), "unexpected output: {out}");
+    assert_eq!(std::fs::read_to_string(&close_file).unwrap().trim(), sid);
+    assert_eq!(std::fs::read_to_string(&delete_file).unwrap().trim(), sid);
+    let _ = std::fs::remove_file(&close_file);
+    let _ = std::fs::remove_file(&delete_file);
+}
+
+#[tokio::test]
+async fn antigravity_commit_message_deletes_session_on_cancel_and_error() {
+    let tag = format!("{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let ready_file = std::env::temp_dir().join(format!("helm-agy-commit-ready-{tag}"));
+    let delete_file = std::env::temp_dir().join(format!("helm-agy-commit-cancel-del-{tag}"));
+    let sid = "cafebabe-1234-5678-9abc-def012345678";
+    let h = Harness::new(&[
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_READY_FILE", ready_file.to_str().unwrap()),
+        ("MOCK_ACP_DELETE_FILE", delete_file.to_str().unwrap()),
+    ]);
+    let manager = Arc::new(AcpManager::new(Arc::new(|_, _| {})));
+    let launch = AcpLaunch {
+        bin: h.launch.bin.clone(),
+        args: h.launch.args.clone(),
+        env: h.launch.env.clone(),
+    };
+    let task_mgr = manager.clone();
+    let task = tokio::spawn(async move {
+        task_mgr.commit_job("agy-cancel-1".into()).unwrap()
+            .generate_antigravity(&launch, &std::env::temp_dir(), "commit-hang", None, None)
+            .await
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !ready_file.exists() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out waiting for commit-hang ready");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    manager.cancel_commit_message("agy-cancel-1").await;
+    let err = task.await.unwrap().unwrap_err();
+    assert!(err.is_cancelled(), "expected cancelled error, got {err:?}");
+    assert_eq!(std::fs::read_to_string(&delete_file).unwrap().trim(), sid);
+    let _ = std::fs::remove_file(&ready_file);
+    let _ = std::fs::remove_file(&delete_file);
+
+    // Unsupported model still cleans up the created session and surfaces the config error (not masked by delete=0).
+    let err_del_file = std::env::temp_dir().join(format!("helm-agy-commit-err-del-{tag}"));
+    let h2 = Harness::new(&[
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DELETE_FILE", err_del_file.to_str().unwrap()),
+        ("MOCK_ACP_DELETE_ZERO", "1"),
+    ]);
+    let err = h2.manager.commit_job("agy-err-1".into()).unwrap()
+        .generate_antigravity(&h2.launch, &std::env::temp_dir(), "commit-tools", Some("missing-model"), None)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("未能应用所选设置"), "unexpected error: {err:?}");
+    assert_eq!(std::fs::read_to_string(&err_del_file).unwrap().trim(), sid);
+    let _ = std::fs::remove_file(&err_del_file);
+
+    // Cleanup failure on a completed turn surfaces an error so orphaned history is never silent.
+    let h3 = Harness::new(&[
+        ("MOCK_ACP_SESSION_ID", sid),
+        ("MOCK_ACP_DELETE_FAIL", "1"),
+    ]);
+    let err = h3.manager.commit_job("agy-del-fail".into()).unwrap()
+        .generate_antigravity(&h3.launch, &std::env::temp_dir(), "commit-tools", None, None)
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("清理失败"), "unexpected error: {err:?}");
+}

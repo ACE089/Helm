@@ -99,7 +99,6 @@
   "排队 {count} 条": ["{count} queued","{count}件待機中","{count}개 대기 중"],
   "{count} 轮未读": ["{count} unread turns","未読{count}件","읽지 않은 작업 {count}개"],
   "追加消息仅支持添加图片文件": ["Only image files can be added to follow-up messages","追加メッセージには画像ファイルのみ追加できます","추가 메시지에는 이미지 파일만 추가할 수 있습니다"],
-  "侧边聊天仅支持添加图片文件": ["Only image files can be added to side chat","サイドチャットには画像ファイルのみ追加できます","사이드 채팅에는 이미지 파일만 추가할 수 있습니다"],
   "松开以上传图片": ["Drop to upload images","ドロップして画像をアップロード","놓아서 이미지 업로드"],
   "编辑排队消息": ["Edit queued message","待機中のメッセージを編集","대기 중인 메시지 편집"],
   "输入后续指令，支持粘贴、拖拽或添加图片…": ["Enter follow-up instructions; paste, drag, or add images…","追加指示を入力。画像の貼り付け、ドラッグ、追加に対応…","후속 지시를 입력하세요. 이미지를 붙여넣거나 끌어다 놓거나 추가할 수 있습니다…"],

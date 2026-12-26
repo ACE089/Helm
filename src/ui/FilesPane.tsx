@@ -1,4 +1,4 @@
-import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from "react";
+import { memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import {
   useApp,
@@ -180,31 +180,37 @@ interface FileDraft {
   text: string;
   baseText: string;
   eol: "\r\n" | "\n";
-  hadTrailingNewline: boolean;
   baseStamp: string | null;
   dirty: boolean;
   externalConflict: boolean;
+  saving?: boolean;
 }
 
-function prepareEditableText(raw: string): {
-  text: string;
-  eol: "\r\n" | "\n";
-  hadTrailingNewline: boolean;
-} {
-  const eol = detectLineEnding(raw);
-  const lf = normalizeToLf(raw);
-  const hadTrailingNewline = lf.endsWith("\n");
-  const text = hadTrailingNewline ? lf.slice(0, -1) : lf;
-  return { text, eol, hadTrailingNewline };
+function prepareEditableText(raw: string) {
+  return { text: normalizeToLf(raw), eol: detectLineEnding(raw) };
 }
 
-function serializeEditableText(
-  text: string,
-  eol: "\r\n" | "\n",
-  hadTrailingNewline: boolean,
-): string {
-  const withNl = hadTrailingNewline && text.length > 0 ? `${text}\n` : text;
-  return applyLineEnding(withNl, eol);
+export function editFileDraft(
+  existing: FileDraft | undefined, raw: string, stamp: string | null, text: string,
+): FileDraft | undefined {
+  const base = existing ?? {
+    baseText: normalizeToLf(raw), eol: detectLineEnding(raw), baseStamp: stamp,
+    externalConflict: false, saving: false,
+  };
+  const dirty = text !== base.baseText;
+  // An undo during a write can become dirty again once that write succeeds.
+  if (!dirty && !base.externalConflict && !base.saving) return undefined;
+  return { ...base, text, dirty };
+}
+
+export function finishFileSave(
+  current: FileDraft | undefined, savedText: string, stamp: string | null,
+): FileDraft | undefined {
+  if (!current || current.text === savedText) return undefined;
+  return {
+    ...current, baseText: savedText, baseStamp: stamp, dirty: true,
+    externalConflict: false, saving: false,
+  };
 }
 
 function treeIndentGuideStyle(depth: number, paddingLeft: number): CSSProperties {
@@ -442,6 +448,57 @@ export function isMarkdownFile(
 ): boolean {
   if (file.language?.toLowerCase() === "markdown") return true;
   return /\.(md|mdx|markdown)$/i.test(file.name || file.path);
+}
+
+/** Determine whether the file tree is visible and whether collapsing it is available. */
+export function resolveFileTreeVisibility(opts: {
+  isWide: boolean;
+  treeHidden: boolean;
+  hasSelectedFile: boolean;
+}): { isTreeVisible: boolean; canCollapseTree: boolean } {
+  const canCollapseTree = opts.isWide || opts.hasSelectedFile;
+  return {
+    isTreeVisible: !canCollapseTree || !opts.treeHidden,
+    canCollapseTree,
+  };
+}
+
+export type TreeScrollAction =
+  | { kind: "defer" }
+  | { kind: "locate"; seq: number; nodeIndex: number }
+  | { kind: "restore"; scrollTop: number }
+  | { kind: "noop" };
+
+/** Decide how the file tree scroller should respond to visibility changes and locate requests. */
+export function resolveTreeScrollAction(opts: {
+  visible: boolean;
+  viewportHeight: number;
+  isSearching: boolean;
+  wasVisible: boolean;
+  savedScrollTop: number;
+  treeScrollSeq: number;
+  lastConsumedSeq: number;
+  selectedPath: string | null;
+  targetNodeIndex: number;
+}): TreeScrollAction {
+  if (!opts.visible || opts.viewportHeight <= 0 || opts.isSearching) {
+    return { kind: "defer" };
+  }
+  const hasPendingLocate =
+    opts.treeScrollSeq > 0 && opts.lastConsumedSeq !== opts.treeScrollSeq;
+  if (hasPendingLocate && opts.selectedPath) {
+    if (opts.targetNodeIndex >= 0) {
+      return { kind: "locate", seq: opts.treeScrollSeq, nodeIndex: opts.targetNodeIndex };
+    }
+    if (!opts.wasVisible && opts.savedScrollTop > 0) {
+      return { kind: "restore", scrollTop: opts.savedScrollTop };
+    }
+    return { kind: "defer" };
+  }
+  if (!opts.wasVisible && opts.savedScrollTop > 0) {
+    return { kind: "restore", scrollTop: opts.savedScrollTop };
+  }
+  return { kind: "noop" };
 }
 
 /** Determine whether opening a previewable file should default to preview mode (source mode on line jumps). */
@@ -857,6 +914,9 @@ export interface FileTreePanelProps {
   onStartResize?: (event: { clientX: number; preventDefault(): void }) => void;
   onResetTreeWidth?: () => void;
   onCollapseTree?: () => void;
+  visible?: boolean;
+  treeControlsId?: string;
+  collapseButtonRef?: RefObject<HTMLButtonElement | null>;
 }
 
 export const FileTreePanel = memo(function FileTreePanel({
@@ -897,6 +957,9 @@ export const FileTreePanel = memo(function FileTreePanel({
   onStartResize,
   onResetTreeWidth,
   onCollapseTree,
+  visible = true,
+  treeControlsId,
+  collapseButtonRef,
 }: FileTreePanelProps) {
   const sortedSearchResults = useMemo(
     () => sortSearchEntries(searchResults, sortOrder),
@@ -916,6 +979,10 @@ export const FileTreePanel = memo(function FileTreePanel({
   const nodesLengthRef = useRef(nodes.length);
   nodesLengthRef.current = nodes.length;
   const treeScrollRafRef = useRef<number | null>(null);
+  const savedScrollTopRef = useRef(0);
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const prevVisibleRef = useRef(visible);
 
   const treeVirtualRange = useMemo(
     () =>
@@ -935,24 +1002,36 @@ export const FileTreePanel = memo(function FileTreePanel({
   treeRangeRef.current = treeVirtualRange;
 
   useLayoutEffect(() => {
+    savedScrollTopRef.current = 0;
     const el = treeContainerRef.current;
     if (el) el.scrollTop = 0;
     setTreeScrollTop(0);
   }, [cwd]);
 
   useLayoutEffect(() => {
+    if (!visible) {
+      if (treeScrollRafRef.current !== null) {
+        cancelAnimationFrame(treeScrollRafRef.current);
+        treeScrollRafRef.current = null;
+      }
+      return;
+    }
     const el = treeContainerRef.current;
     if (!el) return;
     const measure = () => {
+      if (!visibleRef.current) return;
       const h = Math.round(el.clientHeight);
-      if (h > 0) setTreeViewportHeight((prev) => (prev === h ? prev : h));
+      if (h > 0) {
+        treeViewportHeightRef.current = h;
+        setTreeViewportHeight((prev) => (prev === h ? prev : h));
+      }
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
     observer.observe(el);
     return () => observer.disconnect();
-  }, [cwd, isSearching]);
+  }, [cwd, isSearching, visible]);
 
   useEffect(() => {
     return () => {
@@ -964,12 +1043,18 @@ export const FileTreePanel = memo(function FileTreePanel({
   }, []);
 
   const handleTreeScroll = useCallback(() => {
+    if (!visibleRef.current) return;
+    const currentEl = treeContainerRef.current;
+    if (!currentEl || currentEl.clientHeight <= 0) return;
+    savedScrollTopRef.current = currentEl.scrollTop;
     if (treeScrollRafRef.current !== null) return;
     treeScrollRafRef.current = requestAnimationFrame(() => {
       treeScrollRafRef.current = null;
+      if (!visibleRef.current) return;
       const el = treeContainerRef.current;
-      if (!el) return;
+      if (!el || el.clientHeight <= 0) return;
       const nextScrollTop = el.scrollTop;
+      savedScrollTopRef.current = nextScrollTop;
       const next = computeVirtualRange({
         scrollTop: nextScrollTop,
         viewportHeight: el.clientHeight || treeViewportHeightRef.current,
@@ -1046,33 +1131,73 @@ export const FileTreePanel = memo(function FileTreePanel({
 
   const lastTreeScroll = useRef(0);
   useLayoutEffect(() => {
-    if (!treeScrollSeq || lastTreeScroll.current === treeScrollSeq || !selectedPath || isSearching) return;
-    const container = treeContainerRef.current;
-    if (!container) return;
-    const nodeIndex = nodes.findIndex(
-      (n) => n.kind === "entry" && n.entry.path === selectedPath,
-    );
-    if (nodeIndex === -1) return;
-    lastTreeScroll.current = treeScrollSeq;
-    const vh = container.clientHeight || treeViewportHeightRef.current;
-    if (treeVirtualRange.virtualized && vh > 0) {
-      const targetTop = computeScrollTopForIndex({
-        index: nodeIndex,
-        itemHeight: TREE_ROW_HEIGHT,
-        viewportHeight: vh,
-        totalCount: nodes.length,
-        align: "center",
-        paddingTop: 6,
-      });
-      container.scrollTop = targetTop;
-      setTreeScrollTop(targetTop);
+    if (!visible) {
+      prevVisibleRef.current = false;
       return;
     }
-    const target = Array.from(container.querySelectorAll<HTMLElement>("[data-tree-path]")).find(
-      (el) => el.dataset.treePath === selectedPath,
-    );
-    target?.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
-  }, [treeScrollSeq, selectedPath, isSearching, nodes, treeVirtualRange.virtualized]);
+    const container = treeContainerRef.current;
+    if (!container) return;
+    const viewportHeight = Math.round(container.clientHeight);
+    const targetNodeIndex =
+      selectedPath && !isSearching
+        ? nodes.findIndex((n) => n.kind === "entry" && n.entry.path === selectedPath)
+        : -1;
+    const action = resolveTreeScrollAction({
+      visible,
+      viewportHeight,
+      isSearching,
+      wasVisible: prevVisibleRef.current,
+      savedScrollTop: savedScrollTopRef.current,
+      treeScrollSeq: treeScrollSeq ?? 0,
+      lastConsumedSeq: lastTreeScroll.current,
+      selectedPath,
+      targetNodeIndex,
+    });
+    if (viewportHeight > 0 && !isSearching) {
+      prevVisibleRef.current = true;
+    }
+    if (action.kind === "locate") {
+      if (treeVirtualRange.virtualized) {
+        const targetTop = computeScrollTopForIndex({
+          index: action.nodeIndex,
+          itemHeight: TREE_ROW_HEIGHT,
+          viewportHeight,
+          totalCount: nodes.length,
+          align: "center",
+          paddingTop: 6,
+        });
+        lastTreeScroll.current = action.seq;
+        container.scrollTop = targetTop;
+        savedScrollTopRef.current = targetTop;
+        setTreeScrollTop(targetTop);
+        return;
+      }
+      const target = Array.from(container.querySelectorAll<HTMLElement>("[data-tree-path]")).find(
+        (el) => el.dataset.treePath === selectedPath,
+      );
+      if (!target) return;
+      lastTreeScroll.current = action.seq;
+      target.scrollIntoView({ block: "center", behavior: "instant", inline: "nearest" });
+      savedScrollTopRef.current = container.scrollTop;
+      return;
+    }
+    if (action.kind === "restore") {
+      if (container.scrollTop !== action.scrollTop) {
+        container.scrollTop = action.scrollTop;
+      }
+      if (treeVirtualRange.virtualized) {
+        setTreeScrollTop((prev) => (prev === action.scrollTop ? prev : action.scrollTop));
+      }
+    }
+  }, [
+    visible,
+    treeScrollSeq,
+    selectedPath,
+    isSearching,
+    nodes,
+    treeVirtualRange.virtualized,
+    treeViewportHeight,
+  ]);
 
   return (
     <div
@@ -1096,7 +1221,7 @@ export const FileTreePanel = memo(function FileTreePanel({
 
       {/* Header + Toolbar */}
       <div className="shrink-0 border-b border-line bg-canvas px-2.5 py-2">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-1">
           <button
             type="button"
             onClick={onToggleSort}
@@ -1106,12 +1231,12 @@ export const FileTreePanel = memo(function FileTreePanel({
                 : msg("按名称降序（Z-A），点击切换升序")
             }
             aria-label={msg("切换文件排序")}
-            className="inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-ui-sm font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="inline-flex h-6 min-w-0 items-center gap-1 rounded-md px-1.5 text-ui-sm font-medium text-muted transition-colors hover:bg-hover hover:text-ink"
           >
-            <span>{msg("名称")}</span>
+            <span className="truncate">{msg("名称")}</span>
             <IconChevronDown
               size={12}
-              className={`transition-transform ${sortOrder === "desc" ? "rotate-180" : ""}`}
+              className={`shrink-0 transition-transform ${sortOrder === "desc" ? "rotate-180" : ""}`}
             />
           </button>
 
@@ -1161,10 +1286,13 @@ export const FileTreePanel = memo(function FileTreePanel({
             </button>
             {onCollapseTree && (
               <button
+                ref={collapseButtonRef}
                 type="button"
                 onClick={onCollapseTree}
                 title={msg("收起文件树")}
                 aria-label={msg("收起文件树")}
+                aria-expanded={visible}
+                aria-controls={treeControlsId}
                 className="flex h-6 w-6 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
               >
                 <IconFolderTree size={13.5} />
@@ -1521,6 +1649,8 @@ export interface FileViewerPanelProps {
   onHistoryRestoreApplied?: (seq: number) => void;
   active?: boolean;
   onToggleTree?: () => void;
+  treeControlsId?: string;
+  restoreTreeButtonRef?: RefObject<HTMLButtonElement | null>;
   onOpenFullscreen?: () => void;
   onToggleWrap: () => void;
   onToggleMarkdownPreview: (preview: boolean) => void;
@@ -1541,7 +1671,7 @@ export interface FileViewerPanelProps {
   dirty?: boolean;
   saving?: boolean;
   externalConflict?: boolean;
-  onDraftChange?: (nextText: string, editedLineIndex?: number) => void;
+  onDraftChange?: (nextText: string) => void;
   onSave?: (force?: boolean) => void;
   onDiscardDraft?: () => void;
   onReloadFromDisk?: () => void;
@@ -1566,6 +1696,8 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   onHistoryRestoreApplied,
   active = true,
   onToggleTree,
+  treeControlsId,
+  restoreTreeButtonRef,
   onOpenFullscreen,
   onToggleWrap,
   onToggleMarkdownPreview,
@@ -1609,7 +1741,6 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const [replaceQuery, setReplaceQuery] = useState("");
   const [findIndex, setFindIndex] = useState(0);
   const [cursorStatus, setCursorStatus] = useState<CursorStatus | null>(null);
-  const lastEditedLineRef = useRef<number | undefined>(undefined);
   const [hoveredBlameHash, setHoveredBlameHash] = useState<string | null>(null);
   const [blamePopover, setBlamePopover] = useState<{
     entry: BlameLineEntry;
@@ -1815,7 +1946,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
   const codeLines = useMemo(() => {
     if (!fileContent || fileContent.content === null) return [];
-    if (isUsingDraft) return activeEditorText.split("\n");
+    if (isUsingDraft || (isEditable && activeEditorText.endsWith("\n"))) return activeEditorText.split("\n");
     if (fileContent.content.length === 0) return isEditable ? [""] : [];
     if (cachedEntry) return cachedEntry.lines;
     return splitCodeLines(fileContent.content);
@@ -1958,7 +2089,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       shouldUseProgressiveHighlight(codeLines, activeEditorText.length),
   );
   const cachedCompleteHighlights =
-    !isUsingDraft && cachedEntry?.highlightedComplete && cachedEntry.highlightedLines
+    !isUsingDraft && cachedEntry?.highlightedComplete && cachedEntry.highlightedLines?.length === codeLines.length
       ? cachedEntry.highlightedLines
       : null;
 
@@ -2026,15 +2157,12 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const baseHighlightedLines =
     syncHighlightedLines ?? (asyncHighlight?.file === fileContent ? asyncHighlight?.lines ?? null : null);
 
-  // Incremental 1-line syntax highlighting while typing (< 0.3ms/keystroke) + debounced full reconciliation.
+  // Keep rendered text synchronized even when a paste, replace or undo changes many rows.
   const [draftHighlighted, setDraftHighlighted] = useState<{
-    path: string;
+    source: string[];
     lines: string[] | null;
   } | null>(null);
-  const latestCleanHighlightsRef = useRef<{ path: string; lines: string[] } | null>(null);
-  if (!isUsingDraft && fileContent && baseHighlightedLines) {
-    latestCleanHighlightsRef.current = { path: fileContent.path, lines: baseHighlightedLines };
-  }
+  const previousHighlight = useRef<{ source: string[]; lines: string[]; path: string } | null>(null);
 
   useEffect(() => {
     if (!isUsingDraft || !active || isTextPreviewActive || !fileContent || codeLines.length === 0) {
@@ -2043,31 +2171,6 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     }
     const targetPath = fileContent.path;
     const targetLang = fileContent.language;
-    const editedIdx = lastEditedLineRef.current;
-
-    // Immediate O(1) single-line patch when line count matches previous highlighted buffer.
-    setDraftHighlighted((prev) => {
-      const base =
-        prev?.path === targetPath && prev.lines
-          ? prev.lines
-          : latestCleanHighlightsRef.current?.path === targetPath
-            ? latestCleanHighlightsRef.current.lines
-            : null;
-      if (base && base.length === codeLines.length && editedIdx !== undefined && editedIdx >= 0 && editedIdx < codeLines.length) {
-        const patched = highlightCodeSlice([codeLines[editedIdx]], 0, 1, {
-          language: targetLang,
-          filePath: targetPath,
-        });
-        const nextLine = patched?.get(0);
-        if (nextLine !== undefined) {
-          const cloned = base.slice();
-          cloned[editedIdx] = nextLine;
-          return { path: targetPath, lines: cloned };
-        }
-      }
-      return prev?.path === targetPath ? prev : base ? { path: targetPath, lines: base } : null;
-    });
-
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       if (controller.signal.aborted) return;
@@ -2078,7 +2181,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
           signal: controller.signal,
         }).then((result) => {
           if (!controller.signal.aborted) {
-            setDraftHighlighted({ path: targetPath, lines: result });
+            setDraftHighlighted({ source: codeLines, lines: result });
           }
         });
       } else {
@@ -2087,7 +2190,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
           filePath: targetPath,
         });
         if (!controller.signal.aborted) {
-          setDraftHighlighted({ path: targetPath, lines: result });
+          setDraftHighlighted({ source: codeLines, lines: result });
         }
       }
     }, EDIT_HIGHLIGHT_DEBOUNCE_MS);
@@ -2098,11 +2201,32 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     };
   }, [active, activeEditorText.length, codeLines, fileContent, isTextPreviewActive, isUsingDraft]);
 
-  const fullHighlightedLines = isUsingDraft
-    ? draftHighlighted?.path === fileContent?.path && draftHighlighted?.lines?.length === codeLines.length
-      ? draftHighlighted.lines
-      : null
-    : baseHighlightedLines;
+  const fullHighlightedLines = useMemo(() => {
+    if (!isUsingDraft) return baseHighlightedLines;
+    if (draftHighlighted?.source === codeLines) return draftHighlighted.lines;
+    const prev = previousHighlight.current;
+    if (!prev || prev.path !== fileContent?.path || prev.source.length !== codeLines.length) return null;
+    let first = 0;
+    while (first < codeLines.length && prev.source[first] === codeLines[first]) first++;
+    if (first === codeLines.length) return prev.lines;
+    let end = codeLines.length;
+    while (end > first && prev.source[end - 1] === codeLines[end - 1]) end--;
+    // Large changes fall back to viewport highlighting until the full pass finishes.
+    if (end - first > 32) return null;
+    const patch = highlightCodeSlice(codeLines, first, end, {
+      language: fileContent.language, filePath: fileContent.path,
+    });
+    if (!patch) return null;
+    const lines = prev.lines.slice();
+    for (const [i, html] of patch) lines[i] = html;
+    return lines;
+  }, [baseHighlightedLines, codeLines, draftHighlighted, fileContent, isUsingDraft]);
+
+  useLayoutEffect(() => {
+    previousHighlight.current = fileContent && fullHighlightedLines
+      ? { path: fileContent.path, source: codeLines, lines: fullHighlightedLines }
+      : null;
+  }, [codeLines, fileContent, fullHighlightedLines]);
 
   const viewportHighlightSlice = useMemo(() => {
     if (
@@ -2135,9 +2259,8 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   ]);
 
   const handleEditorTextChange = useCallback(
-    (nextText: string, editedLineIndex?: number) => {
-      lastEditedLineRef.current = editedLineIndex;
-      onDraftChange?.(nextText, editedLineIndex);
+    (nextText: string) => {
+      onDraftChange?.(nextText);
     },
     [onDraftChange],
   );
@@ -2457,7 +2580,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     if (editorSurfaceRef.current) {
       editorSurfaceRef.current.applyExternalEdit(res.text, res.selectionStart, res.selectionEnd, true);
     } else {
-      handleEditorTextChange(res.text, lineNum - 1);
+      handleEditorTextChange(res.text);
     }
   }, [activeEditorText, activeFindIndex, findQuery, handleEditorTextChange, isEditable, matches, replaceQuery]);
 
@@ -2887,30 +3010,23 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         {onToggleTree && treeVisible === false && (
           <div className="flex shrink-0 items-center border-b border-line bg-canvas px-3 py-2">
             <button
+              ref={restoreTreeButtonRef}
               type="button"
               onClick={onToggleTree}
               title={msg("展开左侧文件树")}
               aria-label={msg("展开文件树")}
               aria-expanded={false}
-              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
+              aria-controls={treeControlsId}
+              className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-ui-sm text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderTree size={14} />
+              <span>{msg("展开左侧文件树")}</span>
             </button>
           </div>
         )}
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
           <IconFile size={24} className="text-subtle" />
           <p className="text-[12.5px] text-muted">{msg("双击左侧文件打开标签页")}</p>
-          {onToggleTree && treeVisible === false && (
-            <button
-              type="button"
-              onClick={onToggleTree}
-              className="mt-1 inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[12px] text-muted transition-colors hover:bg-hover hover:text-ink"
-            >
-              <IconFolderTree size={13.5} />
-              <span>{msg("展开左侧文件树")}</span>
-            </button>
-          )}
         </div>
       </div>
     );
@@ -2921,13 +3037,15 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       {/* Sticky File Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-canvas px-3 py-2">
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          {onToggleTree && (
+          {onToggleTree && treeVisible === false && (
             <button
+              ref={restoreTreeButtonRef}
               type="button"
               onClick={onToggleTree}
-              title={treeVisible ? msg("收起文件树") : msg("展开文件树")}
-              aria-label={treeVisible ? msg("收起文件树") : msg("展开文件树")}
-              aria-expanded={treeVisible}
+              title={msg("展开左侧文件树")}
+              aria-label={msg("展开文件树")}
+              aria-expanded={false}
+              aria-controls={treeControlsId}
               className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
             >
               <IconFolderTree size={14} />
@@ -3244,6 +3362,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       )}
       {symbolPicker && (
         <SymbolMatchesPicker
+          constant={symbolPicker.constant}
           symbol={symbolPicker.symbol}
           ownerType={symbolPicker.ownerType}
           mode={symbolPicker.mode}
@@ -3672,6 +3791,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   {onReloadFromDisk && (
                     <button
                       type="button"
+                      disabled={saving}
                       onClick={onReloadFromDisk}
                       className="rounded-md px-2 py-0.5 font-medium text-warn transition-colors hover:bg-warn/15"
                     >
@@ -4146,6 +4266,10 @@ export const FilesPane = memo(
   } = useWorkspaceGitFileStatuses(tab.cwd, { active });
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const treeContainerId = useId();
+  const collapseTreeBtnRef = useRef<HTMLButtonElement>(null);
+  const restoreTreeBtnRef = useRef<HTMLButtonElement>(null);
+  const pendingTreeFocusRef = useRef<"collapse" | "expand" | null>(null);
   const [panelWidth, setPanelWidth] = useState(0);
   const [storedTreeWidth, setStoredTreeWidth] = useState(DEFAULT_TREE_WIDTH);
   const [dragTreeWidth, setDragTreeWidth] = useState<number | null>(null);
@@ -4176,9 +4300,7 @@ export const FilesPane = memo(
   const [draftsByPath, setDraftsByPath] = useState<Record<string, FileDraft>>({});
   const draftsRef = useRef<Record<string, FileDraft>>({});
   draftsRef.current = draftsByPath;
-  const [savingPath, setSavingPath] = useState<string | null>(null);
-  const savingPathRef = useRef<string | null>(null);
-  savingPathRef.current = savingPath;
+  const pendingSaves = useRef(new Map<string, FileDraft>());
   const [wrapLines, setWrapLines] = useState(false);
   const [previewMode, setPreviewMode] = useState(true);
   const previewModeByPathRef = useRef<Map<string, boolean>>(new Map());
@@ -4560,8 +4682,7 @@ export const FilesPane = memo(
     setTreeHidden(false);
     setDraftsByPath({});
     draftsRef.current = {};
-    setSavingPath(null);
-    savingPathRef.current = null;
+    pendingSaves.current.clear();
     previewModeByPathRef.current.clear();
     setPreviewMode(true);
     setHighlightLines(null);
@@ -4643,11 +4764,13 @@ export const FilesPane = memo(
         ),
       ];
       const relPaths = watchFile ? [watchFile, ...watchedDirs] : watchedDirs;
+      const observedFile = fileStampRef.current;
       const stamps = await bridge.workspaceFileStamps(targetCwd, relPaths);
       if (activeCwdRef.current !== targetCwd) return;
 
       let detectedWorkspaceChange = false;
-      if (watchFile && selectedPathRef.current === watchFile && !fileLoadingRef.current) {
+      if (watchFile && selectedPathRef.current === watchFile && !fileLoadingRef.current &&
+          fileStampRef.current === observedFile && !pendingSaves.current.has(watchFile)) {
         const nextFileStamp = stamps[0] ?? null;
         const prev = fileStampRef.current;
         if (!prev || prev.path !== watchFile) {
@@ -5320,34 +5443,12 @@ export const FilesPane = memo(
     const current = fileContentRef.current;
     if (!path || !current || current.path !== path || current.content === null) return;
     setDraftsByPath((prev) => {
-      const existing = prev[path];
-      const base = existing ?? (() => {
-        const prep = prepareEditableText(current.content!);
-        return {
-          text: prep.text,
-          baseText: prep.text,
-          eol: prep.eol,
-          hadTrailingNewline: prep.hadTrailingNewline,
-          baseStamp: current.stamp ?? null,
-          dirty: false,
-          externalConflict: false,
-        };
-      })();
-      const dirty = nextText !== base.baseText;
-      if (!dirty && !base.externalConflict) {
-        if (!(path in prev)) return prev;
-        const next = { ...prev };
-        delete next[path];
-        return next;
-      }
-      return {
-        ...prev,
-        [path]: {
-          ...base,
-          text: nextText,
-          dirty,
-        },
-      };
+      const draft = editFileDraft(prev[path], current.content!, current.stamp ?? null, nextText);
+      if (draft) return { ...prev, [path]: draft };
+      if (!(path in prev)) return prev;
+      const next = { ...prev };
+      delete next[path];
+      return next;
     });
   }, []);
 
@@ -5357,12 +5458,13 @@ export const FilesPane = memo(
       const path = selectedPathRef.current;
       const current = fileContentRef.current;
       if (!targetCwd || !path || !current || current.path !== path || !bridge.writeWorkspaceFile) return;
-      if (savingPathRef.current === path) return;
+      if (pendingSaves.current.has(path)) return;
       const draft = draftsRef.current[path];
       if (!draft || (!draft.dirty && !force)) return;
 
-      const diskContent = serializeEditableText(draft.text, draft.eol, draft.hadTrailingNewline);
-      setSavingPath(path);
+      const diskContent = applyLineEnding(draft.text, draft.eol);
+      pendingSaves.current.set(path, draft);
+      setDraftsByPath((prev) => ({ ...prev, [path]: { ...prev[path], saving: true } }));
       try {
         const result = await bridge.writeWorkspaceFile(
           targetCwd,
@@ -5370,7 +5472,7 @@ export const FilesPane = memo(
           diskContent,
           force ? null : draft.baseStamp,
         );
-        if (activeCwdRef.current !== targetCwd) return;
+        if (pendingSaves.current.get(path) !== draft || activeCwdRef.current !== targetCwd) return;
         const updated: WorkspaceFileContent = {
           ...current,
           content: diskContent,
@@ -5378,12 +5480,19 @@ export const FilesPane = memo(
           stamp: result.stamp ?? null,
         };
         cacheLoadedFile(targetCwd, updated);
-        fileStampRef.current = { path: updated.path, stamp: updated.stamp ?? null };
         if (selectedPathRef.current === path) {
+          // Discard any reads started against the previous version.
+          fileSeqRef.current += 1;
+          fileLoadingRef.current = false;
+          setFileLoading(false);
+          setFileError(null);
+          fileStampRef.current = { path, stamp: updated.stamp ?? null };
           setFileContent(updated);
         }
         setDraftsByPath((prev) => {
           if (!(path in prev)) return prev;
+          const remaining = finishFileSave(prev[path], draft.text, result.stamp);
+          if (remaining) return { ...prev, [path]: remaining };
           const next = { ...prev };
           delete next[path];
           return next;
@@ -5392,19 +5501,23 @@ export const FilesPane = memo(
         refreshGitStatuses();
         showToast(msg("已保存"), "info");
       } catch (err) {
-        if (activeCwdRef.current !== targetCwd) return;
-        if (isFileConflictError(err)) {
-          setDraftsByPath((prev) => {
-            const existing = prev[path];
-            if (!existing) return prev;
-            return { ...prev, [path]: { ...existing, externalConflict: true } };
-          });
+        if (pendingSaves.current.get(path) !== draft || activeCwdRef.current !== targetCwd) return;
+        const conflict = isFileConflictError(err);
+        setDraftsByPath((prev) => {
+          const existing = prev[path];
+          if (!existing) return prev;
+          const next = { ...prev };
+          if (!existing.dirty && !existing.externalConflict && !conflict) delete next[path];
+          else next[path] = { ...existing, saving: false, externalConflict: existing.externalConflict || conflict };
+          return next;
+        });
+        if (conflict) {
           showToast(msg("文件已在外部修改"), "warn");
         } else {
           showToast(msg("保存失败：{error}", { error: formatError(err) }), "error");
         }
       } finally {
-        setSavingPath((prev) => (prev === path ? null : prev));
+        if (pendingSaves.current.get(path) === draft) pendingSaves.current.delete(path);
       }
     },
     [cacheLoadedFile, refreshGitStatuses, showToast],
@@ -5433,7 +5546,29 @@ export const FilesPane = memo(
     void loadFile(path, { preserveExisting: true });
   }, [loadFile]);
 
-  const isTreeVisible = isWide ? !treeHidden : !treeHidden || selectedPath === null;
+  const { isTreeVisible, canCollapseTree } = resolveFileTreeVisibility({
+    isWide,
+    treeHidden,
+    hasSelectedFile: selectedPath !== null,
+  });
+
+  useEffect(() => {
+    if (panelWidth > 0 && !isWide && selectedPath === null && treeHidden) {
+      setTreeHidden(false);
+    }
+  }, [panelWidth, isWide, selectedPath, treeHidden]);
+
+  useLayoutEffect(() => {
+    const target = pendingTreeFocusRef.current;
+    if (!target) return;
+    if (target === "expand" && !isTreeVisible) {
+      pendingTreeFocusRef.current = null;
+      restoreTreeBtnRef.current?.focus();
+    } else if (target === "collapse" && isTreeVisible) {
+      pendingTreeFocusRef.current = null;
+      collapseTreeBtnRef.current?.focus();
+    }
+  }, [isTreeVisible]);
 
   const handleToggleSort = useCallback(
     () => setSortOrder((prev) => (prev === "asc" ? "desc" : "asc")),
@@ -5490,7 +5625,18 @@ export const FilesPane = memo(
   const handleHistoryRestoreApplied = useCallback((seq: number) => {
     setPendingHistoryRestore((prev) => (prev?.seq === seq ? null : prev));
   }, []);
-  const handleToggleTree = useCallback(() => setTreeHidden((prev) => !prev), []);
+  const handleCollapseTree = useCallback(() => {
+    if (typeof document !== "undefined" && document.activeElement === collapseTreeBtnRef.current) {
+      pendingTreeFocusRef.current = "expand";
+    }
+    setTreeHidden(true);
+  }, []);
+  const handleExpandTree = useCallback(() => {
+    if (typeof document !== "undefined" && document.activeElement === restoreTreeBtnRef.current) {
+      pendingTreeFocusRef.current = "collapse";
+    }
+    setTreeHidden(false);
+  }, []);
   const handleToggleWrap = useCallback(() => setWrapLines((prev) => !prev), []);
   const handleViewerCopyPath = useCallback(() => {
     void handleCopyPath();
@@ -5546,7 +5692,10 @@ export const FilesPane = memo(
       onCopyEntryPath={handleTreeCopyEntryPath}
       onStartResize={isWide ? handleStartTreeResize : undefined}
       onResetTreeWidth={handleResetTreeWidth}
-      onCollapseTree={handleToggleTree}
+      onCollapseTree={canCollapseTree ? handleCollapseTree : undefined}
+      visible={active && isTreeVisible}
+      treeControlsId={treeContainerId}
+      collapseButtonRef={collapseTreeBtnRef}
     />
   );
 
@@ -5569,7 +5718,9 @@ export const FilesPane = memo(
       pendingHistoryRestore={pendingHistoryRestore}
       onHistoryRestoreApplied={handleHistoryRestoreApplied}
       active={active}
-      onToggleTree={handleToggleTree}
+      onToggleTree={handleExpandTree}
+      treeControlsId={treeContainerId}
+      restoreTreeButtonRef={restoreTreeBtnRef}
       onOpenFullscreen={!isWide && !fullscreen ? onRequestFullscreen : undefined}
       onToggleWrap={handleToggleWrap}
       onToggleMarkdownPreview={handleTogglePreviewMode}
@@ -5588,7 +5739,7 @@ export const FilesPane = memo(
       draftText={activeDraft?.text}
       draftEol={activeDraft?.eol}
       dirty={Boolean(activeDraft?.dirty)}
-      saving={Boolean(selectedPath && savingPath === selectedPath)}
+      saving={activeDraft?.saving}
       externalConflict={Boolean(activeDraft?.externalConflict)}
       onDraftChange={handleDraftChange}
       onSave={handleViewerSave}
@@ -5599,19 +5750,19 @@ export const FilesPane = memo(
 
   return (
     <div ref={rootRef} data-find-scope="files" className={`flex h-full min-h-0 min-w-0 flex-1 bg-canvas ${isWide ? "" : "flex-col"}`}>
-      {isWide ? (
-        isTreeVisible && treePanel
-      ) : (
-        <div
-          className={
-            isTreeVisible
-              ? "flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line"
-              : "hidden"
-          }
-        >
-          {treePanel}
-        </div>
-      )}
+      <div
+        id={treeContainerId}
+        hidden={!isTreeVisible}
+        className={
+          !isTreeVisible
+            ? "hidden"
+            : isWide
+              ? "flex min-h-0 shrink-0"
+              : "flex h-[40%] min-h-36 max-h-64 shrink-0 flex-col border-b border-line"
+        }
+      >
+        {treePanel}
+      </div>
       <div className="flex min-h-0 min-w-0 flex-1 flex-col bg-canvas">
         {fileStripTabs.length > 0 && (
           <div className="flex h-10 shrink-0 items-center border-b border-line bg-canvas px-2">

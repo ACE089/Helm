@@ -949,12 +949,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (p.threadSource === "commit_message") {
       assert.equal(p.ephemeral, true);
       assert.equal(p.approvalPolicy, "never");
-      assert.equal(p.permissions, ":read-only");
+      assert.equal(p.sandbox, "workspace-write");
+      assert.equal(p.permissions, undefined);
+      assert.equal(p.environments, undefined);
       assert.equal(p.allowProviderModelFallback, false);
       assert.equal(p.config.web_search, "disabled");
       assert.equal(p.config.mcp_servers.unrelated.enabled, false);
       assert.equal(p.config.plugins.extra.enabled, false);
-      assert.equal(p.config.features.shell_tool, false);
+      assert.equal(p.config.features.shell_tool, true);
       assert.equal(p.config.features.apps, false);
       assert.equal(p.config.features.plugins, false);
       assert.equal(p.config.features.hooks, false);
@@ -971,11 +973,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         thread: { id: tid, ephemeral: true },
         model: p.model ?? "demo",
         approvalPolicy: "never",
-        sandbox: { type: "readOnly", networkAccess: false },
+        sandbox: { type: "workspaceWrite", networkAccess: false },
       };
       if (mode === "insecure_ephemeral") resp.thread.ephemeral = false;
       if (mode === "insecure_approval") resp.approvalPolicy = "on-request";
-      if (mode === "insecure_sandbox") resp.sandbox.type = "workspace-write";
+      if (mode === "insecure_sandbox") resp.sandbox.type = "dangerFullAccess";
       if (mode === "insecure_network") resp.sandbox.networkAccess = true;
       reply(resp);
     } else {
@@ -984,6 +986,8 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
   } else if (method === "turn/start") {
     if (commitThreads.has(p.threadId)) {
+      assert.equal(p.permissions, undefined);
+      notify("item/completed", { threadId: p.threadId, item: { type: "commandExecution", command: "git log", aggregatedOutput: "tool output" } });
       record({ event: "commit_turn_start", threadId: p.threadId, model: p.model, effort: p.effort, text: p.input[0].text });
       const turnId = `commit-turn-${p.threadId}`;
       commitTurns.set(p.threadId, turnId);
@@ -1008,7 +1012,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       send({ method: "item/tool/requestUserInput", id: 802, params: { threadId: p.threadId, turnId, itemId: "q1", questions: [{ id: "k", question: "q?" }] } });
       notify("item/completed", { threadId: p.threadId, turnId, item: { type: "reasoning", id: "r1", text: "secret thinking" } });
       notify("item/agentMessage/delta", { threadId: p.threadId, turnId, itemId: "m1", delta: "partial draft" });
-      notify("item/completed", { threadId: p.threadId, turnId, item: { type: "agentMessage", id: "m1", text: "feat(codex): add commit message generation\n\nReuse live Codex sessions via ephemeral read-only threads." } });
+      notify("item/completed", { threadId: p.threadId, turnId, item: { type: "agentMessage", id: "m1", text: "feat(codex): add commit message generation\n\nReuse live Codex sessions via ephemeral threads." } });
       notify("turn/completed", { threadId: p.threadId, turnId, turn: { id: turnId, status: "completed" } });
     } else {
       mainTurnId = p.input[0].text;
@@ -1126,18 +1130,19 @@ async fn commit_message_reuses_live_codex_without_polluting_main_chat() {
     ));
 
     let msg = manager
-        .generate_codex_commit_message(
-            "req-live-1".into(),
+        .commit_job("req-live-1".into()).unwrap().generate_codex(
             Some("main".into()),
             fixture.dir.to_string_lossy().into_owned(),
             "Write a conventional commit message".into(),
             Some("demo".into()),
+            Some("medium".into()),
+            None,
         )
         .await
         .unwrap();
     assert_eq!(
         msg,
-        "feat(codex): add commit message generation\n\nReuse live Codex sessions via ephemeral read-only threads."
+        "feat(codex): add commit message generation\n\nReuse live Codex sessions via ephemeral threads."
     );
 
     // Cancel the held main turn and confirm NO commit-thread events, permissions, questions, or subagents leaked.
@@ -1154,7 +1159,7 @@ async fn commit_message_reuses_live_codex_without_polluting_main_chat() {
     }
 
     let entries = fixture.entries();
-    assert!(entries.iter().any(|e| e["event"] == "commit_turn_start" && e["effort"] == "low" && e["model"] == "demo"));
+    assert!(entries.iter().any(|e| e["event"] == "commit_turn_start" && e["effort"] == "medium" && e["model"] == "demo"));
     assert!(entries.iter().any(|e| e["event"] == "thread_unsubscribe" && e["threadId"] == "commit-thread-1"));
     assert!(entries.iter().any(|e| e["event"] == "client_reply" && e["id"] == 801 && e["result"]["decision"] == "decline"));
     assert!(entries.iter().any(|e| e["event"] == "client_reply" && e["id"] == 802 && e["result"]["answers"] == serde_json::json!({})));
@@ -1168,12 +1173,12 @@ async fn commit_message_spawns_and_cleans_up_standalone_process_with_model_fallb
     let cli = fixture.launch("delta_only", true);
 
     let msg = manager
-        .generate_codex_commit_message_with_launch(
-            "req-standalone-1".into(),
+        .commit_job("req-standalone-1".into()).unwrap().generate_codex(
             Some("no-live-tab".into()),
             fixture.dir.to_string_lossy().into_owned(),
             "Summarize diff".into(),
             Some("unavailable-model".into()),
+            None,
             Some(&cli),
         )
         .await
@@ -1209,11 +1214,12 @@ async fn commit_message_cancel_cleans_up_live_and_standalone_jobs() {
     let cwd = live_fixture.dir.to_string_lossy().into_owned();
     let live_task = tokio::spawn(async move {
         task_mgr
-            .generate_codex_commit_message("req-cancel-live".into(), Some("main".into()), cwd, "Hang".into(), Some("alt".into()))
+            .commit_job("req-cancel-live".into()).unwrap()
+            .generate_codex(Some("main".into()), cwd, "Hang".into(), Some("alt".into()), None, None)
             .await
     });
     let thread_id = wait_for_file(&live_fixture.ready_file).await;
-    mgr_arc.cancel_codex_commit_message("req-cancel-live").await;
+    mgr_arc.cancel_commit_message("req-cancel-live").await;
     let err = live_task.await.unwrap().unwrap_err();
     assert!(err.is_cancelled(), "expected cancelled error, got {err:?}");
 
@@ -1235,12 +1241,13 @@ async fn commit_message_cancel_cleans_up_live_and_standalone_jobs() {
     let solo_cwd = solo_fixture.dir.to_string_lossy().into_owned();
     let solo_task = tokio::spawn(async move {
         solo_task_mgr
-            .generate_codex_commit_message_with_launch("req-cancel-solo".into(), None, solo_cwd, "Hang".into(), None, Some(&solo_cli))
+            .commit_job("req-cancel-solo".into()).unwrap()
+            .generate_codex(None, solo_cwd, "Hang".into(), None, None, Some(&solo_cli))
             .await
     });
     let solo_thread_id = wait_for_file(&solo_fixture.ready_file).await;
     let solo_pid: u32 = wait_for_file(&solo_fixture.pid_file).await.trim().parse().unwrap();
-    solo_mgr.cancel_codex_commit_message("req-cancel-solo").await;
+    solo_mgr.cancel_commit_message("req-cancel-solo").await;
     let solo_err = solo_task.await.unwrap().unwrap_err();
     assert!(solo_err.is_cancelled(), "expected cancelled error, got {solo_err:?}");
     wait_for_pid_exit(solo_pid).await;
@@ -1257,11 +1264,11 @@ async fn commit_message_rejects_insecure_thread_start_without_sending_prompt() {
         let (manager, _rx) = client();
         let cli = fixture.launch(mode, true);
         let err = manager
-            .generate_codex_commit_message_with_launch(
-                format!("req-{mode}"),
+            .commit_job(format!("req-{mode}")).unwrap().generate_codex(
                 None,
                 fixture.dir.to_string_lossy().into_owned(),
                 "Never send this prompt".into(),
+                None,
                 None,
                 Some(&cli),
             )
@@ -1287,11 +1294,12 @@ async fn commit_message_rejects_insecure_thread_start_without_sending_prompt() {
         .unwrap();
     assert!(matches!(event(&mut rx).await, SessionEvent::AcpReady { .. }));
     let err = manager
-        .generate_codex_commit_message(
-            "req-same-parent".into(),
+        .commit_job("req-same-parent".into()).unwrap().generate_codex(
             Some("main".into()),
             fixture.dir.to_string_lossy().into_owned(),
             "Never send".into(),
+            None,
+            None,
             None,
         )
         .await

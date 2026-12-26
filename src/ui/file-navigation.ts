@@ -24,6 +24,7 @@ export interface FileReference {
   member?: string;
   /** Method navigation kind: call site jumps to declaration; declaration finds usages. */
   methodKind?: "declaration" | "call";
+  constantKind?: "declaration" | "reference";
   /** Enclosing or receiver type name used to scope/rank symbol lookups. */
   ownerType?: string;
   /** Slash-separated JVM package path (e.g. `com/example/service`) of the owner or declaring file. */
@@ -151,6 +152,9 @@ interface ImportIndex {
   entries: Map<string, ImportEntry>;
   javaPackageHeader?: string;
   javaWildcards: string[];
+  javaStaticWildcard: boolean;
+  javaHasParents: boolean;
+  javaFieldNames: Set<string>;
   pythonModules: Set<string>;
   goImportLines: Set<number>;
 }
@@ -332,11 +336,18 @@ function importIndex(lines: readonly string[], lang: NavLanguage = "other"): Imp
   const entries = new Map<string, ImportEntry>();
   let javaPackageHeader: string | undefined;
   const javaWildcards: string[] = [];
+  let javaStaticWildcard = false;
+  let javaHasParents = false;
+  const javaFieldNames = new Set<string>();
   const pythonModules = new Set<string>();
   const goImportLines = new Set<number>();
 
   if (lang === "jvm" || lang === "other") {
     for (const line of lines) {
+      if (!javaHasParents && /\b(?:implements|extends)\b/.test(line)) javaHasParents = true;
+      if (line.includes("=")) {
+        for (const match of line.matchAll(/\b([A-Z][A-Z0-9_]*)\s*=(?!=)/g)) javaFieldNames.add(match[1]);
+      }
       if (line.length > 600) continue;
       let firstNonWs = 0;
       while (firstNonWs < line.length && (line.charCodeAt(firstNonWs) === 32 || line.charCodeAt(firstNonWs) === 9)) {
@@ -355,6 +366,10 @@ function importIndex(lines: readonly string[], lang: NavLanguage = "other"): Imp
       const java = JAVA_IMPORT.exec(line);
       if (java) {
         if (java[3]) {
+          if (java[1]) {
+            javaStaticWildcard = true;
+            continue;
+          }
           const wildcardPkg = java[2].replace(/\./g, "/");
           if (!javaWildcards.includes(wildcardPkg)) javaWildcards.push(wildcardPkg);
           continue;
@@ -549,7 +564,7 @@ function importIndex(lines: readonly string[], lang: NavLanguage = "other"): Imp
     }
   }
 
-  const index: ImportIndex = { entries, javaPackageHeader, javaWildcards, pythonModules, goImportLines };
+  const index: ImportIndex = { entries, javaPackageHeader, javaWildcards, javaStaticWildcard, javaHasParents, javaFieldNames, pythonModules, goImportLines };
   importIndexCache.set(lines, index);
   while (importIndexCache.size > MAX_IMPORT_INDEX_CACHE) {
     const oldest = importIndexCache.keys().next().value;
@@ -2439,7 +2454,7 @@ function javaReference(
 
   const currentLineNum = effectiveLineIdx >= 0 ? effectiveLineIdx + 1 : -1;
 
-  // 2. Qualified / statically-imported ALL_CAPS constants (existing behavior + same-file nested type support)
+  // 2. Constants: declarations find usages, references resolve the nearest visible field.
   if (CONSTANT_NAME.test(name)) {
     const qualifier = /([A-Za-z_$][\w$]*)\s*\.\s*$/.exec(line.slice(0, id.start));
     if (qualifier && isJavaTypeName(qualifier[1])) {
@@ -2474,18 +2489,39 @@ function javaReference(
         extraPkgs,
       );
     }
+    if (qualifier && qualifier[1] !== "this") return null;
     const imports = importIndex(lines, "jvm");
     const staticOwner = imports.entries.get(name)?.staticOwner;
+    const constantRef = (kind: "declaration" | "reference", ownerType?: string): FileReference => ({
+      start: id.start, end: id.end, query: name, member: name, constantKind: kind,
+      callKind: "constant", ownerType, ownerPackage: imports.javaPackageHeader, exts, sourceDir,
+    });
+    if (hoverOnly) {
+      if (staticOwner || imports.javaStaticWildcard || imports.javaHasParents || imports.javaFieldNames.has(name)) {
+        return constantRef(/^\s*=(?!=)/.test(line.slice(id.end)) ? "declaration" : "reference");
+      }
+      return null;
+    }
+    const owners = doc && absStart >= 0 ? enclosingJavaTypes(doc, absStart) : [];
+    for (const owner of owners) {
+      const { memberLine, memberOffset } = javaMemberLineInTypeMasked(
+        doc!.masked, doc!.lineStarts, owner.name, name, undefined, owner,
+      );
+      if (memberOffset === absStart) return constantRef("declaration", owner.name);
+      if (memberLine && memberOffset !== undefined) {
+        return { ...constantRef("reference", owner.name), sameFileLine: memberLine };
+      }
+    }
     if (!qualifier && staticOwner) {
       return buildJavaReference(
-        staticOwner.type,
-        staticOwner.pkg || undefined,
-        id,
-        sourcePath,
-        name,
-        undefined,
-        jvmExtraPackages(imports),
+        staticOwner.type, staticOwner.pkg || undefined, id, sourcePath, name, undefined, jvmExtraPackages(imports),
       );
+    }
+    const owner = owners[0];
+    if (imports.javaStaticWildcard || (owner && /\b(?:implements|extends)\b/.test(
+      doc!.masked.slice(owner.declOffset, owner.openBrace),
+    ))) {
+      return constantRef("reference", owner?.name);
     }
     return null;
   }
@@ -2531,7 +2567,7 @@ function javaReference(
     const qualifierName = dotQualMatch?.[1] ?? methodRefMatch?.[1];
     if (qualifierName) {
       if (qualifierName === "this" || qualifierName === "super") {
-        const callKind: SymbolCallKind = isMethodRef ? "method_ref" : qualifierName;
+        const callKind: SymbolCallKind = qualifierName === "super" ? "super" : isMethodRef ? "method_ref" : "this";
         if (qualifierName === "this") {
           const ownerInfo = ownerType ? typeIndex.typeByName.get(ownerType) : undefined;
           const localLine = javaMethodDeclarationLineMasked(
@@ -2580,7 +2616,7 @@ function javaReference(
         const pkg = imports.entries.get(qualifierName)?.javaPackage;
         const qualInfo = typeIndex.typeByName.get(qualifierName);
         const localLine = qualInfo
-          ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, qualifierName, name, arity, qualInfo).memberLine
+          ? javaMethodDeclarationLineMasked(fullDoc.masked, fullDoc.lineStarts, name, qualifierName, qualInfo, arity)
           : undefined;
         if (localLine && localLine !== currentLineNum) {
           return buildJavaReference(
@@ -2652,7 +2688,7 @@ function javaReference(
       if (inferred) {
         const inferredInfo = typeIndex.typeByName.get(inferred.typeName);
         const localLine = inferredInfo
-          ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, inferred.typeName, name, arity, inferredInfo).memberLine
+          ? javaMethodDeclarationLineMasked(fullDoc.masked, fullDoc.lineStarts, name, inferred.typeName, inferredInfo, arity)
           : undefined;
         if (localLine && localLine !== currentLineNum) {
           const pkg = imports.entries.get(inferred.typeName)?.javaPackage;
@@ -2729,7 +2765,7 @@ function javaReference(
       if (inferred) {
         const inferredInfo = typeIndex.typeByName.get(inferred.typeName);
         const localLine = inferredInfo
-          ? javaMemberLineInTypeMasked(fullDoc.masked, fullDoc.lineStarts, inferred.typeName, name, arity, inferredInfo).memberLine
+          ? javaMethodDeclarationLineMasked(fullDoc.masked, fullDoc.lineStarts, name, inferred.typeName, inferredInfo, arity)
           : undefined;
         if (localLine && localLine !== currentLineNum) {
           const pkg = imports.entries.get(inferred.typeName)?.javaPackage;
@@ -3830,7 +3866,7 @@ function javaMemberLineInTypeMasked(
   member: string,
   arity?: number,
   typeInfo?: TypeDeclInfo,
-): { typeLine: number | undefined; memberLine: number | undefined } {
+): { typeLine: number | undefined; memberLine: number | undefined; memberOffset?: number } {
   let typeIndex = -1;
   let kind = "";
   let open = -1;
@@ -3903,7 +3939,7 @@ function javaMemberLineInTypeMasked(
       while (start > 0 && /[\w$]/.test(masked[start - 1])) start -= 1;
       const token = masked.slice(start, prev + 1);
       if (!/^(return|new|else|case|throw|yield|assert)$/.test(token)) {
-        if (arity === undefined) return { typeLine, memberLine: line };
+        if (arity === undefined) return { typeLine, memberLine: line, memberOffset: index };
         if (firstFieldLine === undefined) firstFieldLine = line;
       }
     }
@@ -3936,9 +3972,8 @@ function javaDeclarationLineMasked(
 }
 
 /**
- * Returns the 1-based line of `member` (method/enum/field) declared directly inside `typeName`,
- * preferring an overload matching `arity` (exact match -> varargs match -> first match).
- * Returns `undefined` (NOT the type's own line) if `typeName` does not declare `member`.
+ * Returns the line of a compatible method declared directly in the requested type.
+ * A miss lets the caller continue searching inherited methods.
  */
 export function javaMethodLineInType(
   text: string,
@@ -3948,7 +3983,7 @@ export function javaMethodLineInType(
 ): number | undefined {
   const masked = maskJavaSource(text);
   const lineStarts = buildLineStarts(text);
-  return javaMemberLineInTypeMasked(masked, lineStarts, typeName, member, arity).memberLine;
+  return javaMethodDeclarationLineMasked(masked, lineStarts, member, typeName, undefined, arity);
 }
 
 export function javaDeclarationLine(
@@ -3988,7 +4023,6 @@ function javaMethodDeclarationLineMasked(
       let depth = 0;
       let scanned = open;
       let varargsLine: number | undefined;
-      let firstLine: number | undefined;
       for (let m = pattern.exec(masked); m; m = pattern.exec(masked)) {
         const idx = m.index + m[1].length;
         for (; scanned < idx; scanned += 1) {
@@ -4000,7 +4034,6 @@ function javaMethodDeclarationLineMasked(
         if (depth === 0) break;
         if (depth === 1 && isJavaMethodDeclarationAt(masked, idx, methodName.length, methodName)) {
           const line = lineOfIndexWithStarts(lineStarts, idx);
-          if (firstLine === undefined) firstLine = line;
           if (arity === undefined) return line;
           const openParen = skipWsForward(masked, idx + methodName.length);
           const params = countJavaDeclParams(masked, openParen);
@@ -4012,9 +4045,9 @@ function javaMethodDeclarationLineMasked(
           }
         }
       }
-      if (varargsLine !== undefined) return varargsLine;
-      if (firstLine !== undefined) return firstLine;
+      return varargsLine;
     }
+    return undefined;
   }
 
   const pattern = new RegExp(`(^|[^\\w$.])${methodName.replace(/\$/g, "\\$")}(?![\\w$])`, "g");
