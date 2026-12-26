@@ -114,6 +114,7 @@ import {
 } from "./ReviewVisuals";
 import { startColumnDrag } from "./column-drag";
 import { useRepoReorder } from "./use-repo-reorder";
+import { useWorkbenchLayout } from "./use-workbench-layout";
 import {
   IconAlertCircle,
   IconAlertTriangle,
@@ -271,7 +272,7 @@ function makeFallbackRepo(cwd: string, repoRelPath: string): RepoSummary {
   };
 }
 
-const WIDE_BREAKPOINT = 680;
+const MIN_DIFF_WIDTH = 360;
 const SESSION_DIFF_PREVIEW_LINES = 80;
 
 function formatError(err: unknown): string {
@@ -1870,9 +1871,11 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const [flatReveal, setFlatReveal] = useState<{ key: string; seq: number } | null>(null);
   const [sessionReveal, setSessionReveal] = useState<{ path: string; seq: number } | null>(null);
   const lastHandledRevealSeqRef = useRef(0);
-  const [panelWidth, setPanelWidth] = useState(0);
   const [dragListWidth, setDragListWidth] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  const layout = useWorkbenchLayout(rootRef);
+  const isWide = layout === "wide";
+  const listWidth = dragListWidth ?? reviewListWidth;
 
   const [snapshot, setSnapshot] = useState<WorkspaceGitSnapshot | null>(null);
   const [refreshing, setRefreshing] = useState(false);
@@ -2132,31 +2135,6 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     },
     [jumpToChatTurn, tab.id],
   );
-
-  // Measure pane width for responsive split vs stacked view.
-  useEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-
-    const update = (width: number) => {
-      const next = Math.round(width);
-      if (next > 0) setPanelWidth(next);
-    };
-
-    update(el.getBoundingClientRect().width);
-
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) {
-        update(entry.contentRect.width);
-      }
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  const isWide = panelWidth >= WIDE_BREAKPOINT;
-  const listWidth = Math.min(dragListWidth ?? reviewListWidth, Math.max(220, panelWidth - 360));
 
   const refreshGit = useCallback(async () => {
     const targetCwd = activeCwdRef.current;
@@ -2878,7 +2856,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const inGitTreeView = !showSessionEdits && reviewViewMode === "repo";
   useLayoutEffect(() => {
-    if (panelWidth <= 0) return;
+    if (!layout) return;
     const prevIsWide = prevIsWideRef.current;
     if (prevIsWide === null) {
       prevIsWideRef.current = isWide;
@@ -2907,7 +2885,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
       setWidthReveal((prev) => ({ key: next.revealKey!, seq: (prev?.seq ?? 0) + 1 }));
     }
   }, [
-    panelWidth,
+    layout,
     isWide,
     inGitTreeView,
     repoEntries,
@@ -4361,7 +4339,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
   const renderGitTree = (hidden = false) => (
     <div
       hidden={hidden}
-      style={showSplitDiff ? { width: listWidth } : undefined}
+      style={showSplitDiff ? { width: listWidth, maxWidth: `calc(100% - ${MIN_DIFF_WIDTH}px)` } : undefined}
       className={
         hidden
           ? "hidden"
@@ -4375,17 +4353,21 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
           role="separator"
           aria-orientation="vertical"
           aria-label={msg("调整文件列表宽度")}
-          onMouseDown={(event) => startColumnDrag(event, {
-            startWidth: listWidth,
-            direction: 1,
-            min: 220,
-            max: Math.max(220, Math.min(640, panelWidth - 360)),
-            onChange: (width) => setDragListWidth(width),
-            onEnd: (width, _overshoot, moved) => {
-              setDragListWidth(null);
-              if (moved) setReviewListWidth(width);
-            },
-          })}
+          onMouseDown={(event) => {
+            if (!rootRef.current) return;
+            const max = Math.max(220, Math.min(640, rootRef.current.clientWidth - MIN_DIFF_WIDTH));
+            startColumnDrag(event, {
+              startWidth: Math.min(listWidth, max),
+              direction: 1,
+              min: 220,
+              max,
+              onChange: (width) => setDragListWidth(width),
+              onEnd: (width, _overshoot, moved) => {
+                setDragListWidth(null);
+                if (moved) setReviewListWidth(width);
+              },
+            });
+          }}
           onDoubleClick={() => setReviewListWidth(300)}
           className="group absolute inset-y-0 -right-1 z-20 w-2 cursor-col-resize"
         >

@@ -78,7 +78,7 @@ function SplitCell({
         wrap ? "min-w-0" : "min-h-[1.6em] min-w-full"
       } ${rowTint} ${className}`}
     >
-      <div className={`shrink-0 ${wrap ? "" : `sticky left-0 z-10 ${gutterBgClass}`}`}>
+      <div className={`shrink-0 ${wrap ? "" : `helm-diff-sticky-gutter sticky left-0 z-10 ${gutterBgClass}`}`}>
         <div className={`flex h-full items-start ${wrap ? "" : rowTint}`}>
           <DiffCommentButton line={commentLine} />
           <DiffBlameCell side={navSide === "left" ? "old" : "new"} line={cell.lineNum} />
@@ -358,7 +358,7 @@ export function UnifiedDiffRows({
               data-diff-new-line={line.newLine ?? undefined}
               className={`group/diff-line flex min-h-[1.6em] min-w-full items-stretch ${rowTint}`}
             >
-              <div className={`shrink-0 ${wrap ? "" : `sticky left-0 ${stickyZ} ${gutterBgClass}`}`}>
+              <div className={`shrink-0 ${wrap ? "" : `helm-diff-sticky-gutter sticky left-0 ${stickyZ} ${gutterBgClass}`}`}>
                 <div className={`flex h-full items-start ${wrap ? "" : rowTint}`}>
                   <DiffCommentButton line={commentLine} />
                   <DiffBlameCell side={isDel ? "old" : "new"} line={isDel ? line.oldLine : line.newLine} />

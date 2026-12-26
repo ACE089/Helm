@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { applyTheme, DEFAULT_SETTINGS, loadSettings, saveSettings } from "./settings";
+import { defaultUsageTheme, usageThemeVars } from "./usage-theme";
 
 async function readMaterialsCss(): Promise<string> {
   const fsModule = "node:fs";
@@ -62,5 +63,44 @@ describe("appearance preferences", () => {
     expect(darkBlock).toContain("--glass-sheet-bg: rgb(18 18 18 / 0.78);");
     expect(darkBlock).toContain("--glass-composer-bg: rgb(29 29 29 / 0.58);");
     expect(darkBlock).toContain("--glass-float: rgb(31 31 31 / 0.66);");
+    expect(darkBlock).toContain("--diff-separator-bg: rgb(255 255 255 / 0.045);");
+    expect(darkBlock).toContain("--diff-context-bg: rgb(255 255 255 / 0.025);");
+  });
+
+  it("lets usage dashboard cards inherit liquid glass surfaces unless explicitly overridden", () => {
+    const base = defaultUsageTheme();
+    const opaqueVars = usageThemeVars(base, "light");
+    expect(opaqueVars["--u-page"]).toBe("#f7f8fa");
+    expect(opaqueVars["--u-card"]).toBe("#ffffff");
+
+    const glassVars = usageThemeVars(base, "light", { glass: true });
+    expect(glassVars["--u-page"]).toBeUndefined();
+    expect(glassVars["--u-card"]).toBeUndefined();
+    expect(glassVars["--u-border"]).toBeUndefined();
+    expect(glassVars["--u-seg-bg"]).toBeUndefined();
+    expect(glassVars["--u-seg-active"]).toBeUndefined();
+    expect(glassVars["--u-t0"]).toBe("rgb(15 16 18 / 0.055)");
+
+    const darkGlassVars = usageThemeVars(base, "dark", { glass: true });
+    expect(darkGlassVars["--u-card"]).toBeUndefined();
+    expect(darkGlassVars["--u-t0"]).toBe("rgb(255 255 255 / 0.065)");
+
+    const customized = {
+      ...base,
+      overrides: { light: { page: "#fafafa", card: "#fefefe" }, dark: {} },
+    };
+    const customGlassVars = usageThemeVars(customized, "light", { glass: true });
+    expect(customGlassVars["--u-page"]).toBe("#fafafa");
+    expect(customGlassVars["--u-card"]).toBe("#fefefe");
+  });
+
+  it("harmonizes modals, merge editor, sticky gutters, and WebKit squircle cards in liquid glass", async () => {
+    const css = await readMaterialsCss();
+    expect(css).toContain(":is(.helm-modal-panel, .git-modal, .merge-confirm)");
+    expect(css).toContain('[data-material="glass"] .merge-ui.merge-screen');
+    expect(css).toContain('[data-material="glass"] :is(.code-viewer-sticky-gutter, .helm-sticky-bar)');
+    expect(css).toContain('[data-material="glass"] .helm-diff-sticky-gutter');
+    expect(css).toContain('[data-material="glass"] :is(.context-meter-pill, .context-meter-well)');
+    expect(css).toContain('[data-material="glass"] :is(.u-card, .task-card, .router-batch-card)');
   });
 });

@@ -97,6 +97,15 @@ function readColorMode(): UsageColorMode {
   return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
 }
 
+function readGlassMode(): boolean {
+  if (typeof document === "undefined") return false;
+  const reduced =
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-transparency: reduce)").matches;
+  return !reduced && document.documentElement.getAttribute("data-material") === "glass";
+}
+
 function KpiSpark({ values }: { values: number[] }) {
   const max = Math.max(1, ...values);
   const lastActive = values.reduce((idx, v, i) => (v > 0 ? i : idx), values.length - 1);
@@ -142,6 +151,7 @@ export function UsageDashboard() {
   const [demo, setDemo] = useState<UsageBucket[] | null>(null);
   const [themeConfig, setThemeConfig] = useState<UsageThemeConfig>(loadUsageTheme);
   const [colorMode, setColorMode] = useState<UsageColorMode>(readColorMode);
+  const [glassMode, setGlassMode] = useState<boolean>(readGlassMode);
   const clock = useNow(60_000);
   const [loadedAt, setLoadedAt] = useState(0);
   const now = Math.max(clock, loadedAt);
@@ -158,10 +168,25 @@ export function UsageDashboard() {
 
   useEffect(() => {
     if (typeof document === "undefined" || typeof MutationObserver === "undefined") return;
-    setColorMode(readColorMode());
-    const obs = new MutationObserver(() => setColorMode(readColorMode()));
-    obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
-    return () => obs.disconnect();
+    const sync = () => {
+      setColorMode(readColorMode());
+      setGlassMode(readGlassMode());
+    };
+    sync();
+    const obs = new MutationObserver(sync);
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-material"],
+    });
+    const reduced =
+      typeof window !== "undefined" && typeof window.matchMedia === "function"
+        ? window.matchMedia("(prefers-reduced-transparency: reduce)")
+        : null;
+    reduced?.addEventListener?.("change", sync);
+    return () => {
+      obs.disconnect();
+      reduced?.removeEventListener?.("change", sync);
+    };
   }, []);
 
   const updateTheme = useCallback((updater: (prev: UsageThemeConfig) => UsageThemeConfig) => {
@@ -196,7 +221,10 @@ export function UsageDashboard() {
     }));
   };
 
-  const themeVars = useMemo(() => usageThemeVars(themeConfig, colorMode), [themeConfig, colorMode]);
+  const themeVars = useMemo(
+    () => usageThemeVars(themeConfig, colorMode, { glass: glassMode }),
+    [themeConfig, colorMode, glassMode],
+  );
   const resolvedPalette = useMemo(
     () => resolveUsagePalette(themeConfig, colorMode),
     [themeConfig, colorMode],

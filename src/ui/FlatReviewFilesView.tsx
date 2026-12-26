@@ -1000,7 +1000,7 @@ export function FlatReviewFilesView({
                     className={`group/frow flex items-center gap-1 pr-2 transition-colors ${
                       isOpen
                         ? isTestFile
-                          ? "sticky top-0 z-10 review-row-test"
+                          ? "sticky top-0 z-10 review-row-test backdrop-blur-xs"
                           : "sticky top-0 z-10 bg-canvas/95 backdrop-blur-xs"
                         : isTestFile
                           ? "rounded-lg review-row-test"

@@ -130,7 +130,7 @@ function DialogShell({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      className="helm-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
       onMouseDown={busy ? undefined : onClose}
     >
       <div
@@ -138,7 +138,7 @@ function DialogShell({
         aria-modal="true"
         aria-label={label}
         onMouseDown={(event) => event.stopPropagation()}
-        className="flex max-h-[min(820px,92vh)] w-[min(640px,92vw)] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl"
+        className="helm-modal-panel flex max-h-[min(820px,92vh)] w-[min(640px,92vw)] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl"
       >
         {children}
         {footer}

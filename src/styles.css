@@ -2049,13 +2049,18 @@
   height: 100%;
 }
 
+.helm-terminal .xterm .xterm-viewport {
+  background-color: transparent !important;
+  overflow: hidden;
+}
+
 .helm-terminal .xterm-cursor-blink {
   animation: none !important;
 }
 
 .helm-terminal .composition-view {
   background: var(--ink) !important;
-  color: var(--canvas) !important;
+  color: var(--accent-ink) !important;
 }
 
 .helm-terminal .xterm.helm-terminal-link-pointer,

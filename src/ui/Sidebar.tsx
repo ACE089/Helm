@@ -420,7 +420,7 @@ function SessionRow({
             </span>
           )}
 
-          <div className="sidebar-row-meta flex shrink-0 items-center gap-1 transition-opacity">
+          <div className="sidebar-row-meta flex shrink-0 items-center gap-1">
             {entry.pinned && <IconPin size={11} className="shrink-0 text-muted/80" />}
             {entry.status === "pending" ? (
               <span className="shrink-0 whitespace-nowrap rounded-md bg-warn-soft px-1.5 py-px text-ui-xs font-medium text-warn">
@@ -433,7 +433,7 @@ function SessionRow({
             ) : null}
           </div>
 
-          <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1 transition-opacity">
+          <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1">
             <button
               type="button"
               title={entry.archived ? msg("取消归档") : msg("归档会话")}
@@ -541,7 +541,7 @@ export function ProjectGroupHeader({
       </div>
       {(statusSummary || count !== undefined) && (
         <div
-          className={`flex shrink-0 items-center gap-1 pr-0.5 transition-opacity ${
+          className={`flex shrink-0 items-center gap-1 pr-0.5 ${
             extraActions ? "sidebar-row-meta" : ""
           }`}
         >
@@ -552,7 +552,7 @@ export function ProjectGroupHeader({
         </div>
       )}
       {extraActions && (
-        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-3 pr-1 transition-opacity">
+        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-3 pr-1">
           {extraActions}
         </div>
       )}
@@ -1806,7 +1806,7 @@ export function Sidebar() {
                           {cwd}
                         </div>
                       </div>
-                      <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1 transition-opacity">
+                      <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[8px] pl-3 pr-1">
                         <button
                           type="button"
                           onClick={(event) => {
@@ -2158,13 +2158,13 @@ export function Sidebar() {
                                           <IconGitBranch size={11} className="shrink-0 text-muted/80" />
                                           <span className="min-w-0 flex-1 truncate">{space.name}</span>
                                         </button>
-                                        <div className="sidebar-row-meta flex shrink-0 items-center gap-1 pr-0.5 transition-opacity">
+                                        <div className="sidebar-row-meta flex shrink-0 items-center gap-1 pr-0.5">
                                           {spaceStatusSummary && <GroupStatusBadge summary={spaceStatusSummary} />}
                                           <span className="sidebar-caption shrink-0 tabular-nums text-subtle">
                                             {spaceGroup.entries.length}
                                           </span>
                                         </div>
-                                        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-3 pr-0.5 transition-opacity">
+                                        <div className="sidebar-row-actions absolute inset-y-0 right-0 flex items-center gap-0.5 rounded-r-[7px] pl-3 pr-0.5">
                                           <button
                                             type="button"
                                             onClick={() => newChat(space.path)}

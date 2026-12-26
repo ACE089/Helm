@@ -7,6 +7,7 @@ export function startColumnDrag(
     max: number;
     onChange: (width: number, overshoot: number, rawWidth: number) => boolean | void;
     onEnd: (width: number, overshoot: number, moved: boolean, rawWidth: number) => void;
+    onCleanup?: () => void;
   },
 ): () => void {
   event.preventDefault();
@@ -26,27 +27,38 @@ export function startColumnDrag(
     active = false;
     window.removeEventListener("mousemove", onMove);
     window.removeEventListener("mouseup", onUp);
+    window.removeEventListener("blur", onBlur);
     document.body.style.cursor = previousCursor;
     document.body.style.userSelect = previousUserSelect;
+    opts.onCleanup?.();
   };
 
-  const onMove = (moveEvent: MouseEvent) => {
-    if (!active) return;
-    const delta = (moveEvent.clientX - startX) * opts.direction;
+  const measure = (clientX: number) => {
+    const delta = (clientX - startX) * opts.direction;
     if (delta !== 0) moved = true;
     rawWidth = opts.startWidth + delta;
     width = Math.round(Math.max(opts.min, Math.min(opts.max, rawWidth)));
     overshoot = Math.max(0, rawWidth - opts.max);
+  };
+  const onMove = (moveEvent: MouseEvent) => {
+    if (!active) return;
+    measure(moveEvent.clientX);
     if (opts.onChange(width, overshoot, rawWidth) === false) {
       cleanup();
     }
   };
-  const onUp = () => {
+  const onUp = (upEvent: MouseEvent) => {
     if (!active) return;
+    measure(upEvent.clientX);
     cleanup();
     opts.onEnd(width, overshoot, moved, rawWidth);
   };
+  const onBlur = () => {
+    cleanup();
+    opts.onEnd(opts.startWidth, 0, false, opts.startWidth);
+  };
   window.addEventListener("mousemove", onMove);
   window.addEventListener("mouseup", onUp);
+  window.addEventListener("blur", onBlur);
   return cleanup;
 }

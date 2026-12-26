@@ -139,7 +139,7 @@ export function KimiImport({ recent, close }: { recent?: AcpSessionInfo[]; close
       aria-modal="true"
       onCancel={close}
       onKeyDown={(e) => e.stopPropagation()}
-      className="m-auto w-[540px] max-w-[92vw] rounded-2xl border border-line bg-surface text-ink shadow-2xl backdrop:bg-black/25"
+      className="helm-modal-panel m-auto w-[540px] max-w-[92vw] rounded-2xl border border-line bg-surface text-ink shadow-2xl backdrop:bg-black/25"
     >
       <div className="flex max-h-[80vh] flex-col">
         <header className="px-5 pt-5 pb-4">

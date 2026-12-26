@@ -16,21 +16,101 @@ interface TerminalProps {
   cwd: string;
 }
 
-function terminalTheme() {
-  const styles = getComputedStyle(document.documentElement);
-  const background = styles.getPropertyValue("--canvas").trim();
-  const foreground = styles.getPropertyValue("--ink").trim();
+interface RgbaColor {
+  r: number;
+  g: number;
+  b: number;
+  a: number;
+}
+
+function clampByte(value: number): number {
+  return Math.max(0, Math.min(255, Math.round(value)));
+}
+
+function rgbHex(r: number, g: number, b: number): string {
+  const hex = (channel: number) => clampByte(channel).toString(16).padStart(2, "0");
+  return `#${hex(r)}${hex(g)}${hex(b)}`;
+}
+
+export function parseCssColor(raw: string): RgbaColor | null {
+  const value = raw.trim();
+  if (/^#[\da-f]{3,4}$/i.test(value)) {
+    const r = parseInt(value[1] + value[1], 16);
+    const g = parseInt(value[2] + value[2], 16);
+    const b = parseInt(value[3] + value[3], 16);
+    const a = value.length === 5 ? parseInt(value[4] + value[4], 16) / 255 : 1;
+    return { r, g, b, a };
+  }
+  if (/^#[\da-f]{6}(?:[\da-f]{2})?$/i.test(value)) {
+    const r = parseInt(value.slice(1, 3), 16);
+    const g = parseInt(value.slice(3, 5), 16);
+    const b = parseInt(value.slice(5, 7), 16);
+    const a = value.length === 9 ? parseInt(value.slice(7, 9), 16) / 255 : 1;
+    return { r, g, b, a };
+  }
+  const rgbMatch = value.match(
+    /^rgba?\(\s*([^\s,/]+)\s*(?:,\s*|\s+)([^\s,/]+)\s*(?:,\s*|\s+)([^\s,/)]+)\s*(?:(?:,\s*|\/\s*)([^\s)]+)\s*)?\)$/i,
+  );
+  if (!rgbMatch) return null;
+  const numericToken = /^[+-]?(?:\d+\.?\d*|\.\d+)%?$/;
+  const parseChannel = (token: string): number => {
+    if (!numericToken.test(token)) return Number.NaN;
+    if (token.endsWith("%")) {
+      const pct = Number(token.slice(0, -1));
+      return clampByte(Math.max(0, Math.min(100, pct)) * 2.55);
+    }
+    return clampByte(Number(token));
+  };
+  const parseAlpha = (token: string | undefined): number => {
+    if (token === undefined) return 1;
+    if (!numericToken.test(token)) return Number.NaN;
+    const rawAlpha = token.endsWith("%") ? Number(token.slice(0, -1)) / 100 : Number(token);
+    return Math.max(0, Math.min(1, rawAlpha));
+  };
+  const r = parseChannel(rgbMatch[1]);
+  const g = parseChannel(rgbMatch[2]);
+  const b = parseChannel(rgbMatch[3]);
+  const a = parseAlpha(rgbMatch[4]);
+  if ([r, g, b, a].some(Number.isNaN)) return null;
+  return { r, g, b, a };
+}
+
+export function terminalTheme() {
+  const root = document.documentElement;
+  const styles = getComputedStyle(root);
+  const dark = root.dataset?.theme === "dark";
+  const glass = root.dataset?.material === "glass";
+  const rawBackground = styles.getPropertyValue("--canvas").trim();
+  const rawForeground = styles.getPropertyValue("--ink").trim();
+
+  const parsedBg = parseCssColor(rawBackground);
+  const opaqueBackground = parsedBg
+    ? rgbHex(parsedBg.r, parsedBg.g, parsedBg.b)
+    : rawBackground || (dark ? "#151518" : "#ffffff");
+  const transparentSurface = parsedBg ? parsedBg.a < 1 : glass;
+  const background = transparentSurface && /^#[\da-f]{6}$/i.test(opaqueBackground)
+    ? `${opaqueBackground}00`
+    : opaqueBackground;
+
+  const parsedFg = parseCssColor(rawForeground);
+  const foreground = parsedFg
+    ? rgbHex(parsedFg.r, parsedFg.g, parsedFg.b)
+    : rawForeground || (dark ? "#ececef" : "#14161a");
+
   return {
     background,
     foreground,
     cursor: foreground,
-    cursorAccent: background,
+    cursorAccent: opaqueBackground,
     selectionBackground: "#528bff55",
   };
 }
 
+export const TERMINAL_THEME_ATTRS = ["data-theme", "data-material", "data-native-glass"] as const;
+
 export function terminalOptions(linkHandler: ILinkHandler): ITerminalOptions {
   return {
+    allowTransparency: true,
     theme: terminalTheme(),
     fontFamily: codeFamily("system"),
     fontSize: useApp.getState().settings.codeFontSize,
@@ -214,7 +294,10 @@ export default function TerminalPane({ mainId, tabId, cwd }: TerminalProps) {
     window.addEventListener("focus", onWindowFocusChange);
     window.addEventListener("blur", onWindowFocusChange);
     const theme = new MutationObserver(refreshTheme);
-    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+    theme.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: [...TERMINAL_THEME_ATTRS],
+    });
     const resize = new ResizeObserver(() => {
       if (host.clientWidth && host.clientHeight) fitTerminal(term, fit);
     });

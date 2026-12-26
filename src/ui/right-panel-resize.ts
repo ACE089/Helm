@@ -1,3 +1,5 @@
+import { startColumnDrag } from "./column-drag";
+
 export const RIGHT_PANEL_MIN = 340;
 export const SPLIT_MAIN_MIN = 260;
 export const FULLSCREEN_HINT_MAIN = 240;
@@ -43,4 +45,53 @@ export function resolveRightPanelDragEnd(
     enterFullscreen: false,
     width: Math.min(splitMax, clampedRaw),
   };
+}
+
+export function startRightPanelResize(
+  event: { clientX: number; preventDefault(): void },
+  panel: HTMLElement,
+  paneWidth: number,
+  commitWidth: (width: number) => void,
+  enterFullscreen: () => void,
+): () => void {
+  // Grab the visible edge, even if the previous resize is still settling.
+  const startWidth = panel.getBoundingClientRect().width;
+  let next = evaluateRightPanelDrag(startWidth, paneWidth);
+  let frame: number | null = null;
+
+  // Only the temporary inline width changes while dragging. The tab contents
+  // keep rendering independently, and React owns the resting width.
+  const paint = () => {
+    frame = null;
+    const mode = next.approachingFullscreen ? "fullscreen" : "split";
+    if (panel.dataset.resizing !== mode) panel.dataset.resizing = mode;
+    panel.style.width = `${next.width}px`;
+  };
+
+  return startColumnDrag(event, {
+    startWidth,
+    direction: -1,
+    min: RIGHT_PANEL_MIN,
+    max: paneWidth,
+    onChange: (width) => {
+      if (next.width === width) return;
+      next = evaluateRightPanelDrag(width, paneWidth);
+      if (next.triggerFullscreen) {
+        enterFullscreen();
+        return false;
+      }
+      if (frame === null) frame = requestAnimationFrame(paint);
+    },
+    onEnd: (_width, _overshoot, moved, rawWidth) => {
+      if (!moved) return;
+      const result = resolveRightPanelDragEnd(rawWidth, paneWidth);
+      if (result.enterFullscreen) enterFullscreen();
+      else commitWidth(result.width);
+    },
+    onCleanup: () => {
+      if (frame !== null) cancelAnimationFrame(frame);
+      panel.style.removeProperty("width");
+      delete panel.dataset.resizing;
+    },
+  });
 }

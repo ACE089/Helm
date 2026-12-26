@@ -649,7 +649,7 @@
   border-radius: 10px;
   background: var(--ink);
   padding: 6px 10px;
-  color: var(--canvas);
+  color: var(--accent-ink);
   transform: translateX(-50%);
   pointer-events: none;
   animation: u-fade 0.12s ease-out;

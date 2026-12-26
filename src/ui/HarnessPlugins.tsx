@@ -224,7 +224,7 @@ export function HarnessPlugins({ onBuiltin }: { onBuiltin: (id: BuiltinHarnessId
         <button className={button} type="submit">{msg("导入")}</button>
       </form>}
     </section>
-    {(busy || error) && <div role="status" className="sticky top-1 z-10 break-all rounded-lg border border-line bg-canvas p-3 text-ui-sm text-ink">{busy ? msg("正在处理…") : error}</div>}
+    {(busy || error) && <div role="status" className="helm-sticky-bar sticky top-1 z-10 break-all rounded-lg border border-line bg-canvas p-3 text-ui-sm text-ink">{busy ? msg("正在处理…") : error}</div>}
     <div className="flex items-center justify-between">
       <h3 className="text-ink">{msg("外部插件 · {count}", { count: plugins.length })}</h3>
       <button className={button + " inline-flex items-center gap-1.5"} onClick={() => void run({ action: "list" })}>

@@ -272,20 +272,22 @@ export function resolveUsagePalette(
 export function usageThemeVars(
   config: UsageThemeConfig,
   mode: UsageColorMode,
+  opts?: { glass?: boolean },
 ): Record<string, string> {
   const { colors, customHot } = resolveUsagePalette(config, mode);
-  const t0 = colors.heat[0];
+  const ov = config.overrides[mode] ?? {};
+  const glass = Boolean(opts?.glass);
+  const t0 = glass
+    ? mode === "dark"
+      ? "rgb(255 255 255 / 0.065)"
+      : "rgb(15 16 18 / 0.055)"
+    : colors.heat[0];
   const t1 = customHot ? `color-mix(in srgb, ${colors.barHot} 22%, ${colors.card})` : colors.heat[1];
   const t2 = customHot ? `color-mix(in srgb, ${colors.barHot} 46%, ${colors.card})` : colors.heat[2];
   const t3 = customHot ? `color-mix(in srgb, ${colors.barHot} 74%, ${colors.card})` : colors.heat[3];
   const t4 = customHot ? colors.barHot : colors.heat[4];
 
-  return {
-    "--u-page": colors.page,
-    "--u-card": colors.card,
-    "--u-border": colors.border,
-    "--u-seg-bg": colors.segBg,
-    "--u-seg-active": colors.segActive,
+  const vars: Record<string, string> = {
     "--u-bar": colors.bar,
     "--u-bar-hot": colors.barHot,
     "--u-line": colors.line,
@@ -310,4 +312,14 @@ export function usageThemeVars(
     "--u-hour-strong": `color-mix(in srgb, ${colors.barHot} 65%, ${colors.bar})`,
     "--u-hour-peak": colors.barHot,
   };
+  if (!glass || ov.page) {
+    vars["--u-page"] = colors.page;
+  }
+  if (!glass || ov.card) {
+    vars["--u-card"] = colors.card;
+    vars["--u-border"] = colors.border;
+    vars["--u-seg-bg"] = colors.segBg;
+    vars["--u-seg-active"] = colors.segActive;
+  }
+  return vars;
 }

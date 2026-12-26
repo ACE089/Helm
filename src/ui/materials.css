@@ -38,7 +38,7 @@
     .u-card { --corner-size: 20px; --plate-paint: var(--u-card); }
     .task-card, .router-batch-card { --corner-size: 18px; --plate-paint: var(--canvas); }
     .merge-card { --corner-size: 17px; --plate-paint: var(--surface); }
-    .git-modal { --corner-size: 22px; --plate-paint: var(--glass-float, var(--surface-elevated)); }
+    .git-modal { --corner-size: 22px; --plate-paint: var(--glass-modal-bg, var(--surface-elevated)); }
     .bg-user-bubble { --corner-size: 17px; --plate-paint: var(--user-bubble); }
 
     :root :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card,
@@ -97,6 +97,13 @@
   --line: rgb(15 16 18 / 0.065);
   --line-default: rgb(15 16 18 / 0.105);
   --line-strong: rgb(15 16 18 / 0.17);
+  --code-active-line: rgb(37 99 235 / 0.065);
+  --diff-separator-bg: rgb(15 16 18 / 0.038);
+  --diff-separator-hover: rgb(37 99 235 / 0.09);
+  --diff-context-bg: rgb(255 255 255 / 0.42);
+  --test-file-bg: rgb(21 128 61 / 0.065);
+  --test-file-bg-hover: rgb(21 128 61 / 0.11);
+  --test-file-bg-active: rgb(21 128 61 / 0.15);
 
   /* Top-lit pearlescent frost veil over native behind-window HeaderView blur (Light) */
   --glass-window-bg: linear-gradient(180deg, rgb(255 255 255 / 0.30) 0%, rgb(250 250 251 / 0.18) 100%);
@@ -106,6 +113,10 @@
   --glass-card-bg: rgb(255 255 255 / 0.60);
   --glass-composer-bg: rgb(255 255 255 / 0.68);
   --glass-float: rgb(255 255 255 / 0.74);
+  --glass-modal-bg: rgb(255 255 255 / 0.86);
+  --glass-sticky-bg: rgb(252 252 253 / 0.86);
+  --glass-code-gutter-bg: rgb(248 248 249 / 0.96);
+  --glass-context-gutter-bg: rgb(252 252 253 / 0.96);
   --glass-soft: rgb(255 255 255 / 0.48);
   --glass-pill-bg: rgb(255 255 255 / 0.66);
 
@@ -157,6 +168,12 @@
   --line-strong: rgb(255 255 255 / 0.18);
   --hover: rgb(255 255 255 / 0.062);
   --active: rgb(255 255 255 / 0.105);
+  --diff-separator-bg: rgb(255 255 255 / 0.045);
+  --diff-separator-hover: rgb(255 255 255 / 0.085);
+  --diff-context-bg: rgb(255 255 255 / 0.025);
+  --test-file-bg: rgb(52 211 153 / 0.075);
+  --test-file-bg-hover: rgb(52 211 153 / 0.12);
+  --test-file-bg-active: rgb(52 211 153 / 0.165);
 
   --glass-window-bg: rgb(16 16 16 / 0.22);
 
@@ -165,6 +182,10 @@
   --glass-card-bg: rgb(255 255 255 / 0.046);
   --glass-composer-bg: rgb(29 29 29 / 0.58);
   --glass-float: rgb(31 31 31 / 0.66);
+  --glass-modal-bg: rgb(26 26 26 / 0.84);
+  --glass-sticky-bg: rgb(20 20 20 / 0.86);
+  --glass-code-gutter-bg: rgb(18 18 18 / 0.96);
+  --glass-context-gutter-bg: rgb(22 22 22 / 0.96);
   --glass-soft: rgb(255 255 255 / 0.055);
   --glass-pill-bg: rgb(255 255 255 / 0.095);
 
@@ -455,13 +476,62 @@
 }
 
 /* Floating popovers, menus, dialogs, context menus, and toasts — Clear Frosted Glass */
-[data-material="glass"] :is(.popover-panel, .mention-deck__menu, .git-modal, .git-menu,
-  .git-history-action-menu, .merge-confirm, .merge-picker-menu, .reorder-preview,
-  .u-menu, .u-palette-pop) {
+[data-material="glass"] :is(.popover-panel, .mention-deck__menu, .git-menu,
+  .git-history-action-menu, .merge-picker-menu, .reorder-preview,
+  .u-menu, .u-palette-pop, .helm-terminal .xterm-hover) {
   background: var(--glass-float);
   -webkit-backdrop-filter: var(--glass-blur-float);
   backdrop-filter: var(--glass-blur-float);
   box-shadow: var(--popover-shadow);
+}
+[data-material="glass"] :is(.helm-modal-panel, .git-modal, .merge-confirm) {
+  background: var(--glass-modal-bg);
+  border-color: transparent;
+  -webkit-backdrop-filter: var(--glass-blur-float);
+  backdrop-filter: var(--glass-blur-float);
+  box-shadow: var(--popover-shadow);
+}
+[data-material="glass"]:not([data-theme="dark"]) :is(.git-modal-backdrop, .helm-modal-backdrop),
+[data-material="glass"]:not([data-theme="dark"]) .helm-modal-panel::backdrop {
+  background: rgb(15 16 18 / 0.18);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+[data-material="glass"][data-theme="dark"] .helm-modal-panel::backdrop {
+  background: rgb(0 0 0 / 0.48);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+[data-material="glass"] :is(.provider-modal-sidebar, .git-history-left, .git-history-confirm-bar) {
+  background: var(--glass-soft);
+}
+[data-material="glass"] :is(.git-history-modal .git-modal-head, .git-history-right, .git-history-diff-view) {
+  background: transparent;
+}
+[data-material="glass"] .merge-ui.merge-screen {
+  background: color-mix(in srgb, var(--desk) 80%, transparent);
+  -webkit-backdrop-filter: var(--glass-blur-float);
+  backdrop-filter: var(--glass-blur-float);
+}
+[data-material="glass"] :is(.merge-shell, .merge-header, .merge-doc) {
+  background: transparent;
+}
+[data-material="glass"] .merge-aside {
+  background: var(--glass-card-bg);
+}
+[data-material="glass"] :is(.code-viewer-sticky-gutter, .helm-sticky-bar) {
+  background: var(--glass-sticky-bg);
+  -webkit-backdrop-filter: blur(18px) saturate(135%);
+  backdrop-filter: blur(18px) saturate(135%);
+}
+[data-material="glass"] .helm-diff-sticky-gutter {
+  background: var(--glass-code-gutter-bg);
+}
+[data-material="glass"] .helm-diff-sticky-gutter.diff-context-gutter {
+  background: var(--glass-context-gutter-bg);
+}
+[data-material="glass"] :is(.context-meter-pill, .context-meter-well) {
+  background-color: var(--glass-soft);
 }
 [data-material="glass"] .popover-panel .hover-highlight {
   background: var(--hover);
@@ -476,7 +546,31 @@
     [data-material="glass"] .helm-sheet { --corner-size: 22px; }
     [data-material="glass"] .composer-card { --corner-size: 29px; }
     [data-material="glass"] .settings-page .helm-card { --corner-size: 20px; }
-    [data-material="glass"] :is(.git-modal, .settings-content) { background: transparent; }
+    [data-material="glass"] :is(.u-card, .task-card, .router-batch-card) {
+      --plate-paint: var(--glass-card-bg);
+      background: transparent;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+    [data-material="glass"] .repo-card {
+      --plate-paint: color-mix(in srgb, var(--surface) 54%, transparent);
+      background: transparent;
+    }
+    [data-material="glass"] .git-modal {
+      background: transparent;
+      -webkit-backdrop-filter: none;
+      backdrop-filter: none;
+    }
+    [data-material="glass"] .settings-content { background: transparent; }
+    [data-material="glass"] .git-modal::before {
+      -webkit-backdrop-filter: var(--glass-blur-float);
+      backdrop-filter: var(--glass-blur-float);
+    }
+    [data-material="glass"] :is(.u-card, .router-batch-card)::before,
+    [data-material="glass"] .task-card::after {
+      -webkit-backdrop-filter: var(--glass-blur-card);
+      backdrop-filter: var(--glass-blur-card);
+    }
     [data-material="glass"] :is(.helm-sheet, .settings-page .helm-card, .composer-card)::before {
       -webkit-mask-box-image: url("./continuous.svg") 22 fill / var(--corner-size) / 0 stretch;
     }
@@ -491,11 +585,22 @@
     --surface: #f7f7f8;
     --surface-2: #ffffff;
     --surface-elevated: #ffffff;
+    --code-active-line: #f3f7fd;
+    --diff-separator-bg: #f4f5f7;
+    --diff-separator-hover: #eaeef5;
+    --diff-context-bg: #fafbfc;
+    --test-file-bg: #f1f6f3;
+    --test-file-bg-hover: #e8f0eb;
+    --test-file-bg-active: #dfeae3;
     --glass-window-bg: var(--desk);
     --glass-sheet-bg: var(--canvas);
     --glass-card-bg: var(--surface-2);
     --glass-composer-bg: var(--surface-2);
     --glass-float: var(--surface-elevated);
+    --glass-modal-bg: var(--surface-elevated);
+    --glass-sticky-bg: var(--canvas);
+    --glass-code-gutter-bg: var(--code-block);
+    --glass-context-gutter-bg: var(--diff-context-bg);
     --glass-blur-sheet: none;
     --glass-blur-card: none;
     --glass-blur-hero: none;
@@ -511,6 +616,22 @@
     --surface: #1c1c20;
     --surface-2: #212126;
     --surface-elevated: #26262c;
+    --code-active-line: rgb(255 255 255 / 0.042);
+    --diff-separator-bg: #1e1f24;
+    --diff-separator-hover: #242730;
+    --diff-context-bg: #17181c;
+    --test-file-bg: #19201c;
+    --test-file-bg-hover: #1f2823;
+    --test-file-bg-active: #26322b;
+  }
+  [data-material="glass"] .merge-ui.merge-screen {
+    background: var(--canvas);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+  [data-material="glass"] :is(.code-viewer-sticky-gutter, .helm-sticky-bar) {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
   [data-material="glass"] .liquid-glass-backdrop {
     display: none;

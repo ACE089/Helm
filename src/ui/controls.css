@@ -54,18 +54,24 @@
   opacity: 0;
   pointer-events: none;
 }
-.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) .sidebar-row-meta {
-  opacity: 0;
-}
-.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) .sidebar-row-actions {
-  opacity: 1;
-  pointer-events: auto;
-}
-/* Reuse the timestamp's space instead of clipping the title twice. */
+/* The timestamp and buttons share the same space. Hide the outgoing content
+   immediately and keep the timestamp's layout box while actions are visible. */
 .sidebar-row:has(.sidebar-row-actions > :nth-child(3)) { --action-width: 68px; }
 .sidebar-row:has(.sidebar-row-actions > :only-child) { --action-width: 24px; }
-.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) > .sidebar-row-meta {
-  min-width: var(--action-width, 44px);
+.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) {
+  > .sidebar-row-meta {
+    visibility: hidden;
+    opacity: 0;
+    transition: none;
+    min-width: var(--action-width, 44px);
+  }
+  > .sidebar-row-actions {
+    opacity: 1;
+    pointer-events: auto;
+    @media (prefers-reduced-motion: no-preference) {
+      transition: opacity 100ms var(--ease-out);
+    }
+  }
 }
 .sidebar-row:has(.sidebar-row-actions):not(:has(.sidebar-row-meta)):is(:hover, :focus-visible, :has(:focus-visible))
   > .flex-1 {
@@ -132,8 +138,9 @@ body[data-helm-dragging="true"] .hover-highlight { opacity: 0; }
 }
 
 @media (prefers-reduced-motion: no-preference) {
+  .sidebar-row-meta { transition: opacity 100ms var(--ease-out); }
   :where(.workspace-sidebar, .workspace-sidebar-rail, .settings-page, .helm-sheet, .popover-panel)
-    :is(button.transition-colors, [role="tab"], .sidebar-row, .sidebar-row-actions, .sidebar-row-meta) {
+    :is(button.transition-colors, [role="tab"], .sidebar-row) {
     transition-duration: 135ms;
     transition-timing-function: var(--ease-out);
   }

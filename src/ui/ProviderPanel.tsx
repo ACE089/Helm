@@ -750,7 +750,7 @@ export function ProviderPanel() {
 
   return (
     <div
-      className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
+      className="helm-modal-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]"
       onMouseDown={closeProvider}
     >
       <div
@@ -760,9 +760,9 @@ export function ProviderPanel() {
         aria-modal="true"
         aria-label={msg("模型来源管理")}
         onMouseDown={(event) => event.stopPropagation()}
-        className="flex h-[min(600px,84vh)] w-[min(800px,92vw)] overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl outline-none"
+        className="helm-modal-panel flex h-[min(600px,84vh)] w-[min(800px,92vw)] overflow-hidden rounded-[16px] border border-line-strong bg-canvas shadow-2xl outline-none"
       >
-        <div className="flex w-[220px] shrink-0 flex-col gap-0.5 border-r border-line/70 bg-surface p-3">
+        <div className="provider-modal-sidebar flex w-[220px] shrink-0 flex-col gap-0.5 border-r border-line/70 bg-surface p-3">
           <div className="px-2 pb-1.5 pt-1 text-[11px] font-medium text-subtle">{msg("模型来源")}</div>
           <button
             type="button"

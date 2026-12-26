@@ -17,6 +17,7 @@ import {
 import { formatDisplayPath } from "../git/path-format";
 import type { PersistedOpenFileTab } from "../persistence";
 import { startColumnDrag } from "./column-drag";
+import { useWorkbenchLayout } from "./use-workbench-layout";
 import { isImeComposing, useImeGuard, type ImeKeyEventLike } from "./ime";
 import {
   IconAlertCircle,
@@ -154,7 +155,7 @@ export type VisibleTreeNode =
       depth: number;
     };
 
-const WIDE_BREAKPOINT = 680;
+const MIN_VIEWER_WIDTH = 280;
 const DEFAULT_TREE_WIDTH = 260;
 const MIN_TREE_WIDTH = 180;
 const TREE_ROW_HEIGHT = 26;
@@ -1204,7 +1205,7 @@ export const FileTreePanel = memo(function FileTreePanel({
     <div
       style={isWide ? { width: treeWidth } : undefined}
       className={`relative flex min-h-0 flex-col bg-canvas ${
-        isWide ? "shrink-0 border-r border-line" : "flex-1"
+        isWide ? "max-w-full shrink-0 border-r border-line" : "flex-1"
       }`}
     >
       {isWide && onStartResize && (
@@ -3930,7 +3931,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   )}
                   <div className="min-h-0 flex-1 overflow-auto">
                     <table className="w-full border-collapse text-left text-[12px] text-ink">
-                      <thead className="sticky top-0 z-10 bg-surface">
+                      <thead className="helm-sticky-bar sticky top-0 z-10 bg-surface">
                         <tr className="border-b border-line">
                           <th className="w-10 select-none border-r border-line/60 px-2.5 py-1.5 text-right font-mono text-[11px] font-normal text-subtle">
                             #
@@ -4272,9 +4273,11 @@ export const FilesPane = memo(
   const collapseTreeBtnRef = useRef<HTMLButtonElement>(null);
   const restoreTreeBtnRef = useRef<HTMLButtonElement>(null);
   const pendingTreeFocusRef = useRef<"collapse" | "expand" | null>(null);
-  const [panelWidth, setPanelWidth] = useState(0);
+  const layout = useWorkbenchLayout(rootRef);
+  const isWide = layout === "wide";
   const [storedTreeWidth, setStoredTreeWidth] = useState(DEFAULT_TREE_WIDTH);
   const [dragTreeWidth, setDragTreeWidth] = useState<number | null>(null);
+  const treeWidth = dragTreeWidth ?? storedTreeWidth;
 
   const [sortOrder, setSortOrder] = useState<FileSortOrder>("asc");
   const [showHidden, setShowHidden] = useState(false);
@@ -4355,29 +4358,6 @@ export const FilesPane = memo(
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, []);
-
-  // Measure pane width for responsive split vs master-detail layout.
-  useLayoutEffect(() => {
-    const el = rootRef.current;
-    if (!el) return;
-
-    const update = (w: number) => {
-      const next = Math.round(w);
-      if (next > 0) setPanelWidth(next);
-    };
-
-    update(el.getBoundingClientRect().width);
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      for (const entry of entries) update(entry.contentRect.width);
-    });
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, []);
-
-  const isWide = panelWidth >= WIDE_BREAKPOINT;
-  const maxTreeWidth = Math.max(MIN_TREE_WIDTH, Math.min(520, panelWidth - 280));
-  const effectiveTreeWidth = Math.min(dragTreeWidth ?? storedTreeWidth, maxTreeWidth);
 
   const loadDirectory = useCallback(
     async (relDir: string, gen: number, targetCwd: string, hidden: boolean) => {
@@ -5555,10 +5535,10 @@ export const FilesPane = memo(
   });
 
   useEffect(() => {
-    if (panelWidth > 0 && !isWide && selectedPath === null && treeHidden) {
+    if (layout === "narrow" && selectedPath === null && treeHidden) {
       setTreeHidden(false);
     }
-  }, [panelWidth, isWide, selectedPath, treeHidden]);
+  }, [layout, selectedPath, treeHidden]);
 
   useLayoutEffect(() => {
     const target = pendingTreeFocusRef.current;
@@ -5609,8 +5589,10 @@ export const FilesPane = memo(
   );
   const handleStartTreeResize = useCallback(
     (event: { clientX: number; preventDefault(): void }) => {
+      if (!rootRef.current) return;
+      const maxTreeWidth = Math.max(MIN_TREE_WIDTH, Math.min(520, rootRef.current.clientWidth - MIN_VIEWER_WIDTH));
       startColumnDrag(event, {
-        startWidth: effectiveTreeWidth,
+        startWidth: Math.min(treeWidth, maxTreeWidth),
         direction: 1,
         min: MIN_TREE_WIDTH,
         max: maxTreeWidth,
@@ -5621,7 +5603,7 @@ export const FilesPane = memo(
         },
       });
     },
-    [effectiveTreeWidth, maxTreeWidth],
+    [treeWidth],
   );
   const handleResetTreeWidth = useCallback(() => setStoredTreeWidth(DEFAULT_TREE_WIDTH), []);
   const handleHistoryRestoreApplied = useCallback((seq: number) => {
@@ -5660,7 +5642,7 @@ export const FilesPane = memo(
     <FileTreePanel
       cwd={tab.cwd}
       isWide={isWide}
-      treeWidth={effectiveTreeWidth}
+      treeWidth={treeWidth}
       sortOrder={sortOrder}
       showHidden={showHidden}
       searchQuery={searchQuery}
@@ -5755,6 +5737,7 @@ export const FilesPane = memo(
       <div
         id={treeContainerId}
         hidden={!isTreeVisible}
+        style={isWide ? { maxWidth: `calc(100% - ${MIN_VIEWER_WIDTH}px)` } : undefined}
         className={
           !isTreeVisible
             ? "hidden"

@@ -1,5 +1,5 @@
 import { hasCapability } from "../harness";
-import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
+import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { TabStrip, type StripTab } from "./TabStrip";
 import { HoverHighlight } from "./SelectionMotion";
@@ -29,12 +29,10 @@ import { SideChatView } from "./SideChatPane";
 import { SubagentsPane } from "./SubagentsPane";
 import { SwarmPanel } from "./SwarmPanel";
 import { shortcutLabel } from "./shortcuts";
-import { startColumnDrag } from "./column-drag";
 import {
-  evaluateRightPanelDrag,
-  resolveRightPanelDragEnd,
   RIGHT_PANEL_MIN,
   SPLIT_MAIN_MIN,
+  startRightPanelResize,
 } from "./right-panel-resize";
 import { clampPopoverPosition } from "./quote-menu-position";
 import { msg, useUiLanguage } from "../locale";
@@ -358,8 +356,12 @@ export function RightWorkbenchPane({
     hasCapability(tab.harness, "chat.subagents") ||
     Object.keys(tab.chat.subagents ?? {}).length > 0;
 
-  const [dragWidth, setDragWidth] = useState<number | null>(null);
-  const [approachingFullscreen, setApproachingFullscreen] = useState(false);
+  const panelRef = useRef<HTMLElement>(null);
+  const cancelResize = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => {
+    cancelResize.current?.();
+    cancelResize.current = null;
+  }, [tab.id, fullscreen, paneWidth]);
 
   const tabs = rightPanel?.tabs ?? [];
   const activeTab =
@@ -413,66 +415,35 @@ export function RightWorkbenchPane({
   };
 
   const handleResizeMouseDown = (event: MouseEvent<HTMLDivElement>) => {
-    if (fullscreen) return;
-    const totalPaneWidth = Math.max(
-      RIGHT_PANEL_MIN,
-      paneWidth ?? maxWidth + SPLIT_MAIN_MIN,
+    if (fullscreen || event.button !== 0 || !panelRef.current) return;
+    cancelResize.current?.();
+    cancelResize.current = startRightPanelResize(
+      event,
+      panelRef.current,
+      Math.max(RIGHT_PANEL_MIN, paneWidth ?? maxWidth + SPLIT_MAIN_MIN),
+      setRightPanelWidth,
+      () => setRightPanelFullscreen(true, tab.id),
     );
-    const startWidth = Math.max(
-      RIGHT_PANEL_MIN,
-      Math.min(width ?? rightPanelWidth, maxWidth),
-    );
-    startColumnDrag(event, {
-      startWidth,
-      direction: -1,
-      min: RIGHT_PANEL_MIN,
-      max: totalPaneWidth,
-      onChange: (_clamped, _overshoot, rawWidth) => {
-        const snap = evaluateRightPanelDrag(rawWidth, totalPaneWidth);
-        if (snap.triggerFullscreen) {
-          setDragWidth(null);
-          setApproachingFullscreen(false);
-          setRightPanelFullscreen(true, tab.id);
-          return false;
-        }
-        setDragWidth(snap.width);
-        setApproachingFullscreen(snap.approachingFullscreen);
-      },
-      onEnd: (_clamped, _overshoot, moved, rawWidth) => {
-        setDragWidth(null);
-        setApproachingFullscreen(false);
-        if (!moved) return;
-        const resolved = resolveRightPanelDragEnd(rawWidth, totalPaneWidth);
-        if (resolved.enterFullscreen) {
-          setRightPanelFullscreen(true, tab.id);
-        } else {
-          setRightPanelWidth(resolved.width);
-        }
-      },
-    });
   };
 
-  const isDragging = dragWidth !== null;
   const restingWidth = Math.max(RIGHT_PANEL_MIN, Math.min(maxWidth, width ?? rightPanelWidth));
-  const effectiveWidth = dragWidth ?? restingWidth;
 
   return (
     <aside
+      ref={panelRef}
       aria-label={msg("右侧工作台")}
       style={
         fullscreen
           ? undefined
           : {
-              width: `${effectiveWidth}px`,
-              minWidth: `${RIGHT_PANEL_MIN}px`,
-            }
+              "--workbench-width": `${restingWidth}px`,
+              minWidth: RIGHT_PANEL_MIN,
+            } as CSSProperties
       }
       className={
         fullscreen
           ? "helm-sheet relative flex h-full min-h-0 min-w-0 flex-1 flex-col"
-          : `helm-sheet relative flex h-full min-h-0 shrink-0 flex-col ${
-              isDragging ? "transition-none" : "transition-[width] duration-150 ease-out"
-            }`
+          : "helm-sheet group/workbench relative flex h-full min-h-0 w-(--workbench-width) shrink-0 flex-col transition-[width] duration-150 ease-out data-resizing:transition-none motion-reduce:transition-none"
       }
     >
       {!fullscreen && (
@@ -485,15 +456,7 @@ export function RightWorkbenchPane({
           onDoubleClick={() => toggleRightPanelFullscreen(tab.id)}
           className="group absolute inset-y-2 -left-[10px] z-20 flex w-3 cursor-col-resize items-center justify-center"
         >
-          <div
-            className={`h-full rounded-full transition-colors ${
-              approachingFullscreen
-                ? "w-0.5 bg-blue"
-                : isDragging
-                  ? "w-0.5 bg-blue/70"
-                  : "w-px bg-transparent group-hover:bg-line-strong"
-            }`}
-          />
+          <div className="h-full w-px rounded-full bg-transparent transition-colors group-hover:bg-line-strong group-data-resizing/workbench:w-0.5 group-data-[resizing=split]/workbench:bg-blue/70 group-data-[resizing=fullscreen]/workbench:bg-blue" />
         </div>
       )}
 

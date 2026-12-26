@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   computeSplitMaxWidth,
   evaluateRightPanelDrag,
@@ -8,6 +8,7 @@ import {
   resolveRightPanelDragEnd,
   RIGHT_PANEL_MIN,
   SPLIT_MAIN_MIN,
+  startRightPanelResize,
 } from "./right-panel-resize";
 
 describe("right-panel-resize", () => {
@@ -59,5 +60,96 @@ describe("right-panel-resize", () => {
     expect(computeSplitMaxWidth(1200, 460)).toBe(1200 - SPLIT_MAIN_MIN);
     expect(computeSplitMaxWidth(400, 460)).toBe(RIGHT_PANEL_MIN);
     expect(computeSplitMaxWidth(null, 500)).toBe(500);
+  });
+});
+
+describe("right workbench divider", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  function beginDrag() {
+    const events = new EventTarget();
+    const body = { style: { cursor: "default", userSelect: "text" } };
+    const frames = new Map<number, FrameRequestCallback>();
+    let seq = 0;
+    vi.stubGlobal("window", events);
+    vi.stubGlobal("document", { body });
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      frames.set(++seq, callback);
+      return seq;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => frames.delete(id));
+    const panel = {
+      getBoundingClientRect: () => ({ width: 460 }),
+      style: { width: "", removeProperty() { this.width = ""; } },
+      dataset: {} as Record<string, string>,
+    };
+    const commit = vi.fn();
+    const fullscreen = vi.fn();
+    const cancel = startRightPanelResize(
+      { clientX: 740, preventDefault: vi.fn() },
+      panel as unknown as HTMLElement,
+      1200,
+      commit,
+      fullscreen,
+    );
+    const send = (type: string, clientX = 0) =>
+      events.dispatchEvent(Object.assign(new Event(type), { clientX }));
+    const paint = () => {
+      for (const [id, frame] of frames) {
+        frames.delete(id);
+        frame(0);
+      }
+    };
+    return { panel, body, frames, send, paint, commit, fullscreen, cancel };
+  }
+
+  it("paints only the latest width per frame and commits the release position even before the next frame", () => {
+    const { panel, frames, send, paint, commit } = beginDrag();
+    send("mousemove", 700);
+    send("mousemove", 540);
+    send("mousemove", 580);
+    expect(frames.size).toBe(1);
+    expect(panel.style.width).toBe("");
+    paint();
+    expect(panel.style.width).toBe("620px");
+    expect(panel.dataset.resizing).toBe("split");
+    send("mousemove", 550);
+    expect(commit).not.toHaveBeenCalled();
+    send("mouseup", 520);
+    expect(commit).toHaveBeenCalledExactlyOnceWith(680);
+    expect(frames.size).toBe(0);
+    expect(panel.style.width).toBe("");
+    expect(panel.dataset.resizing).toBeUndefined();
+  });
+
+  it("enters fullscreen immediately even with a pending frame and ignores the subsequent release", () => {
+    const { panel, frames, send, paint, commit, fullscreen } = beginDrag();
+    send("mousemove", 235);
+    paint();
+    expect(panel.dataset.resizing).toBe("fullscreen");
+    send("mousemove", 200);
+    send("mousemove", 140);
+    expect(fullscreen).toHaveBeenCalledOnce();
+    expect(frames.size).toBe(0);
+    expect(panel.style.width).toBe("");
+    send("mouseup", 300);
+    expect(commit).not.toHaveBeenCalled();
+  });
+
+  it.each(["blur", "hide"])("cancels a drag on %s without persisting a partial width", (reason) => {
+    const { panel, body, frames, send, paint, cancel, commit, fullscreen } = beginDrag();
+    send("mousemove", 560);
+    paint();
+    send("mousemove", 470);
+    if (reason === "blur") send("blur");
+    else cancel();
+    send("mousemove", 100);
+    send("mouseup", 100);
+    expect(frames.size).toBe(0);
+    expect(panel.style.width).toBe("");
+    expect(panel.dataset.resizing).toBeUndefined();
+    expect(body.style).toEqual({ cursor: "default", userSelect: "text" });
+    expect(commit).not.toHaveBeenCalled();
+    expect(fullscreen).not.toHaveBeenCalled();
   });
 });

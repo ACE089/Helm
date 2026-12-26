@@ -1236,7 +1236,7 @@ export const CodeEditorSurface = memo(
           <div className="flex min-w-full w-max items-stretch">
             <div className="code-viewer-sticky-gutter sticky left-0 z-10 flex shrink-0 select-none bg-canvas">
               {showBlameColumn && (
-                <div data-blame-gutter="true" className="w-[168px] shrink-0 bg-canvas">
+                <div data-blame-gutter="true" className="w-[168px] shrink-0">
                   {virtualRange.topSpacerPx > 0 && (
                     <div aria-hidden="true" style={{ height: virtualRange.topSpacerPx }} />
                   )}
@@ -1248,7 +1248,7 @@ export const CodeEditorSurface = memo(
               )}
               <div
                 data-gutter="true"
-                className={`${gutterWidthClass} relative shrink-0 border-r border-line/40 bg-canvas`}
+                className={`${gutterWidthClass} relative shrink-0 border-r border-line/40`}
               >
                 {activeLineBandStyle && (
                   <div

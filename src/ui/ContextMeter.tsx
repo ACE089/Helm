@@ -340,7 +340,7 @@ export function TokenSpeedPill({ speed }: { speed: TokenSpeedStats }) {
       title={tip}
       aria-label={tip.replace(/\n/g, " · ")}
       data-testid="context-token-speed"
-      className="inline-flex w-fit max-w-full cursor-default items-center gap-1 rounded-full bg-surface px-2 py-[2px] text-[11px] leading-[16px] tracking-[-0.01em] tabular-nums [[data-theme='dark']_&]:bg-[#101012]"
+      className="context-meter-pill inline-flex w-fit max-w-full cursor-default items-center gap-1 rounded-full bg-surface px-2 py-[2px] text-[11px] leading-[16px] tracking-[-0.01em] tabular-nums [[data-theme='dark']_&]:bg-[#101012]"
     >
       <svg
         width="10"
@@ -549,7 +549,7 @@ export function ContextMeter({
 
       {/* Nested rounded card (6px outer inset, 16px radius, 15px visual horizontal padding, no divider) */}
       <div
-        className={`mx-[6px] mb-[6px] rounded-[16px] bg-surface [[data-theme="dark"]_&]:bg-[#101012] ${
+        className={`context-meter-well mx-[6px] mb-[6px] rounded-[16px] bg-surface [[data-theme="dark"]_&]:bg-[#101012] ${
           compact ? "px-1 pt-1 pb-1.5" : "px-[5px] pt-[5px] pb-[7px]"
         }`}
       >

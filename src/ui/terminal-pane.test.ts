@@ -16,10 +16,21 @@ import {
   detachTerminalScreen,
   fitTerminal,
   initializeCursor,
+  parseCssColor,
   refreshCursorRow,
   shouldFocusTerminalFromPadding,
+  TERMINAL_THEME_ATTRS,
   terminalOptions,
+  terminalTheme,
 } from "./TerminalPane";
+
+async function readStylesCss(): Promise<string> {
+  const fsModule = "node:fs";
+  const fs = (await import(/* @vite-ignore */ fsModule)) as {
+    readFileSync: (path: URL, encoding: "utf8") => string;
+  };
+  return fs.readFileSync(new URL("../styles.css", import.meta.url), "utf8");
+}
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -34,6 +45,7 @@ describe("terminalOptions", () => {
     const linkHandler: ILinkHandler = { activate: vi.fn() };
     const options = terminalOptions(linkHandler);
     expect(options).toMatchObject({
+      allowTransparency: true,
       cursorBlink: false,
       cursorStyle: "block",
       cursorInactiveStyle: "outline",
@@ -49,6 +61,74 @@ describe("terminalOptions", () => {
         cursorAccent: "#151518",
       },
     });
+  });
+
+  it("converts translucent liquid glass canvas tokens into transparent xterm hex with opaque cursor accent", () => {
+    for (const canvas of [
+      "rgb(255 255 255 / 0.78)",
+      "rgb(255 255 255 / 0.58)",
+      "rgba(255, 255, 255, 0.78)",
+      "#ffffff94",
+    ]) {
+      vi.stubGlobal("document", {
+        documentElement: { dataset: { theme: "light", material: "glass", nativeGlass: "true" } },
+      });
+      vi.stubGlobal("getComputedStyle", () => ({
+        getPropertyValue: (name: string) => (name === "--canvas" ? canvas : "#141517"),
+      }));
+      expect(terminalTheme()).toEqual({
+        background: "#ffffff00",
+        foreground: "#141517",
+        cursor: "#141517",
+        cursorAccent: "#ffffff",
+        selectionBackground: "#528bff55",
+      });
+    }
+
+    for (const canvas of ["rgb(20 20 20 / 0.78)", "#141414c7"]) {
+      vi.stubGlobal("document", {
+        documentElement: { dataset: { theme: "dark", material: "glass" } },
+      });
+      vi.stubGlobal("getComputedStyle", () => ({
+        getPropertyValue: (name: string) => (name === "--canvas" ? canvas : "#ededed"),
+      }));
+      expect(terminalTheme()).toEqual({
+        background: "#14141400",
+        foreground: "#ededed",
+        cursor: "#ededed",
+        cursorAccent: "#141414",
+        selectionBackground: "#528bff55",
+      });
+    }
+  });
+
+  it("preserves opaque canvas colors under reduced transparency and observes material attributes", () => {
+    vi.stubGlobal("document", {
+      documentElement: { dataset: { theme: "light", material: "glass" } },
+    });
+    vi.stubGlobal("getComputedStyle", () => ({
+      getPropertyValue: (name: string) => (name === "--canvas" ? "#fff" : "#141517"),
+    }));
+    expect(terminalTheme()).toMatchObject({
+      background: "#ffffff",
+      cursorAccent: "#ffffff",
+    });
+    expect(TERMINAL_THEME_ATTRS).toEqual(["data-theme", "data-material", "data-native-glass"]);
+  });
+
+  it("parses hex, modern CSS Color 4 rgb(), and comma rgba() tokens safely", () => {
+    expect(parseCssColor("#fff")).toEqual({ r: 255, g: 255, b: 255, a: 1 });
+    expect(parseCssColor("#ffffff80")).toEqual({ r: 255, g: 255, b: 255, a: 0x80 / 255 });
+    expect(parseCssColor("rgb(255 255 255 / 50%)")).toEqual({ r: 255, g: 255, b: 255, a: 0.5 });
+    expect(parseCssColor("rgba(20, 20, 20, 0.78)")).toEqual({ r: 20, g: 20, b: 20, a: 0.78 });
+    expect(parseCssColor("var(--unresolved)")).toBeNull();
+  });
+
+  it("clears xterm-viewport's default black fill so fractional bottom rows and glass sheets stay clean", async () => {
+    const css = await readStylesCss();
+    expect(css).toMatch(
+      /\.helm-terminal\s+\.xterm\s+\.xterm-viewport\s*\{[^}]*background-color:\s*transparent\s*!important;/,
+    );
   });
 });
 
