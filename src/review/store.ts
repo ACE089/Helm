@@ -205,6 +205,41 @@ export interface ReviewStoreState {
 const sessionKeyAliases = new Map<string, string>();
 const inFlightStartCaptures = new Map<string, Promise<TurnRecord | null>>();
 const turnDiffMemoryCache = new Map<string, GitFileDiff>();
+const turnDiffCacheSizes = new Map<string, number>();
+let turnDiffCacheBytes = 0;
+const MAX_TURN_DIFF_CACHE_ENTRIES = 80;
+const MAX_TURN_DIFF_CACHE_BYTES = 32 * 1024 * 1024;
+
+function estimateTurnDiffBytes(diff: GitFileDiff): number {
+  let chars = diff.rawSnippet?.length ?? 0;
+  for (const hunk of diff.hunks) {
+    chars += hunk.header.length + hunk.sectionHeading.length;
+    for (const line of hunk.lines) chars += line.text.length + 8;
+  }
+  return chars * 2 + 256;
+}
+
+function rememberTurnDiff(key: string, diff: GitFileDiff): void {
+  const size = estimateTurnDiffBytes(diff);
+  if (size > MAX_TURN_DIFF_CACHE_BYTES) return;
+  if (turnDiffMemoryCache.has(key)) {
+    turnDiffMemoryCache.delete(key);
+    turnDiffCacheBytes -= turnDiffCacheSizes.get(key) ?? 0;
+  }
+  turnDiffMemoryCache.set(key, diff);
+  turnDiffCacheSizes.set(key, size);
+  turnDiffCacheBytes += size;
+  while (
+    turnDiffMemoryCache.size > MAX_TURN_DIFF_CACHE_ENTRIES ||
+    turnDiffCacheBytes > MAX_TURN_DIFF_CACHE_BYTES
+  ) {
+    const oldest = turnDiffMemoryCache.keys().next().value;
+    if (oldest === undefined) break;
+    turnDiffMemoryCache.delete(oldest);
+    turnDiffCacheBytes -= turnDiffCacheSizes.get(oldest) ?? 0;
+    turnDiffCacheSizes.delete(oldest);
+  }
+}
 
 function resolveMigratedKey(key: string): string {
   let current = key;
@@ -552,7 +587,12 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
 
     const cacheKey = `${turn.cwd}::${file.repoRelPath}::${startRepo.tree}::${endRepo?.tree ?? "now"}::${file.path}`;
     const cached = turnDiffMemoryCache.get(cacheKey);
-    if (cached) return cached;
+    if (cached) {
+      // Refresh recency order for LRU eviction.
+      turnDiffMemoryCache.delete(cacheKey);
+      turnDiffMemoryCache.set(cacheKey, cached);
+      return cached;
+    }
 
     try {
       const fetched = await bridge.reviewTreeFileDiff(
@@ -563,7 +603,7 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
         file.path,
         file.oldPath,
       );
-      turnDiffMemoryCache.set(cacheKey, fetched);
+      rememberTurnDiff(cacheKey, fetched);
       return fetched;
     } catch {
       return null;
@@ -791,6 +831,8 @@ export const useReviewStore = create<ReviewStoreState>((set, get) => ({
     sessionKeyAliases.clear();
     inFlightStartCaptures.clear();
     turnDiffMemoryCache.clear();
+    turnDiffCacheSizes.clear();
+    turnDiffCacheBytes = 0;
     try {
       if (typeof localStorage !== "undefined") {
         localStorage.removeItem(TURNS_STORAGE_KEY);

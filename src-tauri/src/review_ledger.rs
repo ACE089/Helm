@@ -12,7 +12,7 @@ use crate::git_ops::{
     contains_nul_prefix, discover_repositories, join_workspace_rel_path, non_empty_error,
     parse_diff_old_blob_meta, parse_unified_diff, resolve_file_inside_repo, resolve_repo_path,
     take_snippet, to_posix_path, validate_clean_rel_path, validate_tree_oid_ref,
-    DiffOldBlobMeta, GitDiffHunk, GitError, GitOutput, GIT_OP_TIMEOUT, MAX_DIFF_BYTES,
+    run_git_bounded, DiffOldBlobMeta, GitDiffHunk, GitError, GitOutput, GIT_OP_TIMEOUT, MAX_DIFF_BYTES,
 };
 
 const CAPTURE_OP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -897,7 +897,14 @@ pub async fn diff_tree_file(
     ];
     diff_args.extend(pathspecs.iter().map(String::as_str));
 
-    let diff_res = run_git_env(git_bin, &repo_abs_path, &diff_args, &[], GIT_OP_TIMEOUT).await;
+    let diff_res = run_git_bounded(
+        git_bin,
+        &repo_abs_path,
+        &diff_args,
+        GIT_OP_TIMEOUT,
+        MAX_DIFF_BYTES + 1,
+    )
+    .await;
     if diff_res.exit_code != 0 {
         return Err(GitError::io(non_empty_error(
             &diff_res,

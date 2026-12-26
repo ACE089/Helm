@@ -48,7 +48,7 @@ import {
   type CodeEditorSurfaceHandle,
   type CursorStatus,
 } from "./CodeEditorSurface";
-import { buildLineStarts, lineColToOffset } from "./code-editor-decorations";
+import { buildLineStarts, lineColToOffset, offsetToLineCol } from "./code-editor-decorations";
 import {
   applyLineEnding,
   applyReplaceAll,
@@ -59,6 +59,7 @@ import {
 } from "./code-editor-engine";
 import { TabStrip, type StripTab } from "./TabStrip";
 import {
+  alignBlameLineMap,
   blameCellBackground,
   buildBlameLineMap,
   buildFileTabLabels,
@@ -95,6 +96,8 @@ import {
   textRangeInElement,
 } from "./file-navigation";
 import { takeFile } from "./file-preload";
+import { registerFileDraftGuard, syncDirtyPathsForRightTab } from "./file-draft-registry";
+import { reloadDiskThenClearDraft } from "./file-draft-reload";
 import {
   displayVirtualFilePath,
   isExternalFilePath,
@@ -288,12 +291,38 @@ async function writeClipboardText(text: string): Promise<boolean> {
   }
 }
 
+const NAME_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: "base" });
+const dirSortCache = new WeakMap<WorkspaceFileEntry[], Map<FileSortOrder, WorkspaceFileEntry[]>>();
+const searchSortCache = new WeakMap<WorkspaceFileEntry[], Map<FileSortOrder, WorkspaceFileEntry[]>>();
+
 function compareNames(a: string, b: string, sortOrder: FileSortOrder): number {
   const dir = sortOrder === "asc" ? 1 : -1;
-  const cmp = a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  const cmp = NAME_COLLATOR.compare(a, b);
   if (cmp !== 0) return cmp * dir;
   if (a === b) return 0;
   return (a < b ? -1 : 1) * dir;
+}
+
+function cachedSortedEntries(
+  entries: WorkspaceFileEntry[],
+  sortOrder: FileSortOrder,
+  cache: WeakMap<WorkspaceFileEntry[], Map<FileSortOrder, WorkspaceFileEntry[]>>,
+  pickName: (entry: WorkspaceFileEntry) => string,
+): WorkspaceFileEntry[] {
+  if (entries.length <= 1) return entries;
+  const existing = cache.get(entries)?.get(sortOrder);
+  if (existing) return existing;
+  const sorted = [...entries].sort((a, b) => {
+    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+    return compareNames(pickName(a), pickName(b), sortOrder);
+  });
+  let byOrder = cache.get(entries);
+  if (!byOrder) {
+    byOrder = new Map();
+    cache.set(entries, byOrder);
+  }
+  byOrder.set(sortOrder, sorted);
+  return sorted;
 }
 
 /** Sort directory entries with directories grouped first and names ordered by `sortOrder`. */
@@ -301,10 +330,7 @@ export function sortWorkspaceEntries(
   entries: WorkspaceFileEntry[],
   sortOrder: FileSortOrder,
 ): WorkspaceFileEntry[] {
-  return [...entries].sort((a, b) => {
-    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-    return compareNames(a.name, b.name, sortOrder);
-  });
+  return cachedSortedEntries(entries, sortOrder, dirSortCache, (entry) => entry.name);
 }
 
 /** Sort flat search results with directories first and relative paths ordered by `sortOrder`. */
@@ -312,10 +338,7 @@ export function sortSearchEntries(
   entries: WorkspaceFileEntry[],
   sortOrder: FileSortOrder,
 ): WorkspaceFileEntry[] {
-  return [...entries].sort((a, b) => {
-    if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-    return compareNames(a.path, b.path, sortOrder);
-  });
+  return cachedSortedEntries(entries, sortOrder, searchSortCache, (entry) => entry.path);
 }
 
 /** Flatten cached directory listings into visible tree rows according to expanded folders and sort order. */
@@ -437,6 +460,35 @@ export function formatFileSize(bytes: number | null | undefined): string {
 }
 
 /** Split file text into display lines, ignoring a single trailing newline. */
+/** Compute exact selection offsets plus line/text fields from a textarea selection. */
+export function computeEditorSelectionSnapshot(text: string, start: number, end: number) {
+  const selStart = Math.max(0, Math.min(text.length, Math.min(start, end)));
+  const selEnd = Math.max(selStart, Math.min(text.length, Math.max(start, end)));
+  if (selStart === selEnd) return null;
+  const starts = buildLineStarts(text);
+  const s = offsetToLineCol(starts, selStart);
+  const e = offsetToLineCol(starts, selEnd);
+  return {
+    selectionStartLine: s.line,
+    selectionEndLine: e.line,
+    selectionText: text.slice(selStart, selEnd),
+    selectionStartOffset: selStart,
+    selectionEndOffset: selEnd,
+  };
+}
+
+/** Return only reveal ancestor directories not already cached (and root only when not already loading). */
+export function uncachedRevealDirs(
+  ancestors: readonly string[],
+  dirEntries: Record<string, WorkspaceFileEntry[]>,
+  rootLoading: boolean,
+): string[] {
+  return ["", ...ancestors].filter((dir) => {
+    if (dir === "" && rootLoading) return false;
+    return !(dir in dirEntries);
+  });
+}
+
 export function splitCodeLines(text: string): string[] {
   if (text.length === 0) return [];
   const normalized = text.replace(/\r\n?/g, "\n");
@@ -1646,6 +1698,8 @@ export interface FileViewerPanelProps {
     selectionStartLine?: number;
     selectionEndLine?: number;
     selectionText?: string;
+    selectionStartOffset?: number;
+    selectionEndOffset?: number;
     seq: number;
   } | null;
   onHistoryRestoreApplied?: (seq: number) => void;
@@ -1672,6 +1726,7 @@ export interface FileViewerPanelProps {
   draftEol?: "\r\n" | "\n";
   dirty?: boolean;
   saving?: boolean;
+  resolvingConflict?: boolean;
   externalConflict?: boolean;
   onDraftChange?: (nextText: string) => void;
   onSave?: (force?: boolean) => void;
@@ -1719,6 +1774,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   draftEol,
   dirty = false,
   saving = false,
+  resolvingConflict = false,
   externalConflict = false,
   onDraftChange,
   onSave,
@@ -1769,6 +1825,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const breadcrumbs = useMemo(() => splitBreadcrumbs(displayPath), [displayPath]);
   const previewKind = fileContent ? getTextPreviewKind(fileContent) : null;
   const isTextPreviewActive = Boolean(previewKind && effectivePreviewMode);
+  const activePreviewText = draftText ?? fileContent?.content ?? "";
   const binaryMediaKind = fileContent ? getBinaryMediaKind(fileContent) : null;
   const stampedMediaUrl = useMemo(
     () => withCacheStamp(fileContent?.mediaUrl, fileContent?.stamp),
@@ -1797,20 +1854,21 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   );
   const svgPreviewSrc = useMemo(() => {
     if (!fileContent || previewKind !== "svg") return null;
+    if (draftText !== undefined) return buildSvgDataUrl(draftText);
     if (fileContent.truncated && stampedMediaUrl) return stampedMediaUrl;
-    return buildSvgDataUrl(fileContent.content) ?? stampedMediaUrl;
-  }, [fileContent, previewKind, stampedMediaUrl]);
+    return buildSvgDataUrl(activePreviewText) ?? stampedMediaUrl;
+  }, [activePreviewText, draftText, fileContent, previewKind, stampedMediaUrl]);
   const parsedCsv = useMemo(() => {
     if (!fileContent || previewKind !== "csv" || !isTextPreviewActive || fileContent.content === null) {
       return null;
     }
     return parseDelimitedTable(
-      fileContent.content,
+      activePreviewText,
       isTsvFile(fileContent) ? "\t" : ",",
       undefined,
-      fileContent.truncated,
+      draftText === undefined && fileContent.truncated,
     );
-  }, [fileContent, isTextPreviewActive, previewKind]);
+  }, [activePreviewText, draftText, fileContent, isTextPreviewActive, previewKind]);
   const [useFallbackDataUrl, setUseFallbackDataUrl] = useState(false);
   const activeImageSrc =
     useFallbackDataUrl && fallbackImageDataUrl ? fallbackImageDataUrl : resolvedImageUrl;
@@ -1953,6 +2011,14 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     if (cachedEntry) return cachedEntry.lines;
     return splitCodeLines(fileContent.content);
   }, [activeEditorText, cachedEntry, fileContent, isEditable, isUsingDraft]);
+
+  const baseEditorLines = useMemo(() => {
+    if (!fileContent || fileContent.content === null || !preparedBase) return [];
+    if (!isUsingDraft) return codeLines;
+    if (isEditable && preparedBase.text.endsWith("\n")) return preparedBase.text.split("\n");
+    if (preparedBase.text.length === 0) return isEditable ? [""] : [];
+    return splitCodeLines(preparedBase.text);
+  }, [codeLines, fileContent, isEditable, isUsingDraft, preparedBase]);
 
   const maxLineChars = useMemo(() => {
     if (codeLines.length === 0) return 0;
@@ -2357,11 +2423,17 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     const container = codeContainerRef.current;
     if (!container) return;
     lastHistoryRestoreSeqRef.current = pendingHistoryRestore.seq;
+    const selStartOff = pendingHistoryRestore.selectionStartOffset;
+    const selEndOff = pendingHistoryRestore.selectionEndOffset;
+    const hasOffsetSelection = selStartOff !== undefined && selEndOff !== undefined;
+    if (selStartOff !== undefined && selEndOff !== undefined) {
+      editorSurfaceRef.current?.setSelectionRange(selStartOff, selEndOff, false);
+    }
     if (pendingHistoryRestore.scrollTop !== undefined) {
       container.scrollTop = pendingHistoryRestore.scrollTop;
       setCodeScrollTop(pendingHistoryRestore.scrollTop);
     }
-    if (pendingHistoryRestore.selectionText && pendingHistoryRestore.selectionStartLine) {
+    if (!hasOffsetSelection && pendingHistoryRestore.selectionText && pendingHistoryRestore.selectionStartLine) {
       const startLine = pendingHistoryRestore.selectionStartLine;
       const endLine = pendingHistoryRestore.selectionEndLine ?? startLine;
       const applied = applySelectionRestore(
@@ -2411,6 +2483,16 @@ export const FileViewerPanel = memo(function FileViewerPanel({
       const path = fileContent?.path ?? selectedPath;
       if (!path) return null;
       const container = codeContainerRef.current;
+      if (isEditable && editorSurfaceRef.current) {
+        const range = editorSurfaceRef.current.getSelectionRange();
+        const snap = computeEditorSelectionSnapshot(activeEditorText, range.start, range.end);
+        return {
+          path,
+          ...(highlightLines ? { line: highlightLines.start, endLine: highlightLines.end } : {}),
+          ...(container ? { scrollTop: container.scrollTop } : {}),
+          ...(snap ?? {}),
+        };
+      }
       let selectionStartLine: number | undefined;
       let selectionEndLine: number | undefined;
       let selectionText: string | undefined;
@@ -2447,7 +2529,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
         ...(selectionText !== undefined ? { selectionText } : {}),
       };
     });
-  }, [fileContent?.path, highlightLines, rightTabId, selectedPath]);
+  }, [activeEditorText, fileContent?.path, highlightLines, isEditable, rightTabId, selectedPath]);
 
   const textPath = fileContent?.path ?? null;
   const language = fileContent ? resolveHighlightLanguage(fileContent.language, fileContent.path) : null;
@@ -2770,9 +2852,13 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   const showBlameColumn = Boolean(
     blameOpen && !isTextPreviewActive && codeLines.length > 0,
   );
+  const blameBaseMap = useMemo(
+    () => (showBlameColumn && blameRanges ? buildBlameLineMap(blameRanges, baseEditorLines.length) : null),
+    [baseEditorLines.length, blameRanges, showBlameColumn],
+  );
   const blameEntries = useMemo(
-    () => (showBlameColumn && blameRanges ? buildBlameLineMap(blameRanges, codeLines.length) : null),
-    [blameRanges, codeLines.length, showBlameColumn],
+    () => (blameBaseMap ? alignBlameLineMap(baseEditorLines, codeLines, blameBaseMap) : null),
+    [baseEditorLines, blameBaseMap, codeLines],
   );
 
   useEffect(() => {
@@ -3106,7 +3192,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               {onDiscardDraft && (
                 <button
                   type="button"
-                  disabled={saving}
+                  disabled={saving || resolvingConflict}
                   onClick={onDiscardDraft}
                   title={msg("放弃修改")}
                   aria-label={msg("放弃修改")}
@@ -3794,7 +3880,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   {onReloadFromDisk && (
                     <button
                       type="button"
-                      disabled={saving}
+                      disabled={saving || resolvingConflict}
                       onClick={onReloadFromDisk}
                       className="rounded-md px-2 py-0.5 font-medium text-warn transition-colors hover:bg-warn/15"
                     >
@@ -3804,7 +3890,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   {onSave && (
                     <button
                       type="button"
-                      disabled={saving}
+                      disabled={saving || resolvingConflict}
                       onClick={() => onSave(true)}
                       className="rounded-md bg-warn px-2 py-0.5 font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
                     >
@@ -3829,14 +3915,14 @@ export const FileViewerPanel = memo(function FileViewerPanel({
 
             {previewKind === "markdown" && isTextPreviewActive ? (
               <div className="min-h-0 flex-1 overflow-y-auto px-5 py-4">
-                {fileContent.content.length === 0 ? (
+                {activePreviewText.length === 0 ? (
                   <p className="text-[12.5px] italic text-subtle">{msg("（空文件）")}</p>
                 ) : (
-                  <Markdown text={fileContent.content} />
+                  <Markdown text={activePreviewText} />
                 )}
               </div>
             ) : previewKind === "html" && isTextPreviewActive ? (
-              stampedPreviewUrl ? (
+              draftText === undefined && stampedPreviewUrl ? (
                 <iframe
                   key={stampedPreviewUrl}
                   src={stampedPreviewUrl}
@@ -3844,14 +3930,14 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   sandbox="allow-scripts allow-forms allow-popups"
                   className="min-h-0 w-full flex-1 border-0 bg-white"
                 />
-              ) : fileContent.content.length === 0 ? (
+              ) : activePreviewText.length === 0 ? (
                 <div className="flex flex-1 items-center justify-center text-[12.5px] italic text-subtle">
                   {msg("（空文件）")}
                 </div>
               ) : (
                 <iframe
                   key={`${fileContent.path}:${fileContent.stamp ?? fileContent.size}`}
-                  srcDoc={fileContent.content}
+                  srcDoc={activePreviewText}
                   title={fileContent.name}
                   sandbox="allow-forms allow-popups"
                   className="min-h-0 w-full flex-1 border-0 bg-white"
@@ -3922,11 +4008,27 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               ) : (
                 <div className="flex min-h-0 flex-1 flex-col">
                   {parsedCsv.truncated && !fileContent.truncated && (
-                    <div className="shrink-0 border-b border-line bg-surface/70 px-3 py-1.5 text-[11.5px] text-muted">
-                      {msg("仅展示前 {shown} 行（共 {total} 行）", {
-                        shown: parsedCsv.rows.length,
-                        total: parsedCsv.totalRows,
-                      })}
+                    <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-surface/70 px-3 py-1.5 text-[11.5px] text-muted">
+                      <span>
+                        {parsedCsv.columnsTruncated
+                          ? msg("仅展示部分表格（{shown}/{total} 行，{cols}/{totalCols} 列），完整内容请查看源码", {
+                              shown: parsedCsv.rows.length,
+                              total: parsedCsv.totalRows,
+                              cols: parsedCsv.columnCount,
+                              totalCols: parsedCsv.totalColumns,
+                            })
+                          : msg("仅展示前 {shown} 行（共 {total} 行）", {
+                              shown: parsedCsv.rows.length,
+                              total: parsedCsv.totalRows,
+                            })}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleTogglePreview(false)}
+                        className="shrink-0 text-muted transition-colors hover:text-ink"
+                      >
+                        {msg("查看源码")}
+                      </button>
                     </div>
                   )}
                   <div className="min-h-0 flex-1 overflow-auto">
@@ -3978,7 +4080,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               <>
                 <CodeEditorSurface
                   ref={editorSurfaceRef}
-                  fileKey={`${fileContent.path}:${fileContent.stamp ?? ""}`}
+                  fileKey={`${tabId ?? ""}:${rightTabId ?? ""}:${cwd ?? ""}:${fileContent.path}`}
                   rawText={activeEditorText}
                   codeLines={codeLines}
                   fullHighlightedLines={fullHighlightedLines}
@@ -4283,6 +4385,8 @@ export const FilesPane = memo(
   const [showHidden, setShowHidden] = useState(false);
 
   const [dirEntries, setDirEntries] = useState<Record<string, WorkspaceFileEntry[]>>({});
+  const dirEntriesRef = useRef(dirEntries);
+  dirEntriesRef.current = dirEntries;
   const [expandedDirs, setExpandedDirs] = useState<Record<string, boolean>>({});
   const [loadingDirs, setLoadingDirs] = useState<Record<string, boolean>>({});
   const [rootLoading, setRootLoading] = useState(false);
@@ -4306,6 +4410,9 @@ export const FilesPane = memo(
   const draftsRef = useRef<Record<string, FileDraft>>({});
   draftsRef.current = draftsByPath;
   const pendingSaves = useRef(new Map<string, FileDraft>());
+  const [resolvingConflict, setResolvingConflict] = useState(false);
+  const resolvingConflictRef = useRef(false);
+  const resolvingSeqRef = useRef(0);
   const [wrapLines, setWrapLines] = useState(false);
   const [previewMode, setPreviewMode] = useState(true);
   const previewModeByPathRef = useRef<Map<string, boolean>>(new Map());
@@ -4322,6 +4429,8 @@ export const FilesPane = memo(
     selectionStartLine?: number;
     selectionEndLine?: number;
     selectionText?: string;
+    selectionStartOffset?: number;
+    selectionEndOffset?: number;
     seq: number;
   } | null>(null);
   const [treeScrollSeq, setTreeScrollSeq] = useState(0);
@@ -4341,6 +4450,38 @@ export const FilesPane = memo(
   const lastHandledRevealSeqRef = useRef(0);
   const lineHighlightSeqRef = useRef(0);
   const blameSeqRef = useRef(0);
+  const blamePathSeqRef = useRef<Map<string, number>>(new Map());
+  const blameInFlightRef = useRef<Map<string, { versionKey: string; token: symbol; promise: Promise<void> }>>(new Map());
+
+  useLayoutEffect(() => {
+    const dirtyPaths = Object.entries(draftsByPath)
+      .filter(([, draft]) => draft.dirty)
+      .map(([path]) => path);
+    syncDirtyPathsForRightTab(workbenchTabId, dirtyPaths);
+  }, [draftsByPath, workbenchTabId]);
+
+  useLayoutEffect(() => {
+    return registerFileDraftGuard(workbenchTabId, {
+      getDirtyPaths: () =>
+        Object.entries(draftsRef.current)
+          .filter(([, draft]) => draft.dirty)
+          .map(([path]) => path),
+      discardDrafts: (paths) => {
+        const removeSet = new Set(paths);
+        setDraftsByPath((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          for (const path of removeSet) {
+            if (path in next) {
+              delete next[path];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+    });
+  }, [workbenchTabId]);
 
   const treeGenRef = useRef(0);
   const dirLoadTrackerRef = useRef<DirLoadingTracker>(createDirLoadingTracker(0));
@@ -4665,6 +4806,9 @@ export const FilesPane = memo(
     setDraftsByPath({});
     draftsRef.current = {};
     pendingSaves.current.clear();
+    resolvingSeqRef.current += 1;
+    resolvingConflictRef.current = false;
+    setResolvingConflict(false);
     previewModeByPathRef.current.clear();
     setPreviewMode(true);
     setHighlightLines(null);
@@ -4672,6 +4816,8 @@ export const FilesPane = memo(
     setBlameCacheByPath({});
     setBlameLoadingPath(null);
     blameSeqRef.current += 1;
+    blamePathSeqRef.current.clear();
+    blameInFlightRef.current.clear();
 
     if (tab.cwd) {
       void refreshTree();
@@ -5039,10 +5185,16 @@ export const FilesPane = memo(
 
       if (virtual) return;
       const gen = treeGenRef.current;
-      const dirsToLoad = rootLoadingRef.current && opts?.openFile !== false ? ancestors : ["", ...ancestors];
-      await Promise.all(
-        dirsToLoad.map((dir) => loadDirectory(dir, gen, targetCwd, effectiveHidden)),
+      const dirsToLoad = uncachedRevealDirs(
+        ancestors,
+        dirEntriesRef.current,
+        rootLoadingRef.current,
       );
+      if (dirsToLoad.length > 0) {
+        await Promise.all(
+          dirsToLoad.map((dir) => loadDirectory(dir, gen, targetCwd, effectiveHidden)),
+        );
+      }
       if (activeCwdRef.current === targetCwd) {
         setTreeScrollSeq((prev) => prev + 1);
       }
@@ -5088,6 +5240,12 @@ export const FilesPane = memo(
           ...(fileRevealRequest.restoreSelectionText !== undefined
             ? { selectionText: fileRevealRequest.restoreSelectionText }
             : {}),
+          ...(fileRevealRequest.restoreSelectionStartOffset !== undefined
+            ? { selectionStartOffset: fileRevealRequest.restoreSelectionStartOffset }
+            : {}),
+          ...(fileRevealRequest.restoreSelectionEndOffset !== undefined
+            ? { selectionEndOffset: fileRevealRequest.restoreSelectionEndOffset }
+            : {}),
           seq: fileRevealRequest.seq,
         }
       : null;
@@ -5130,47 +5288,78 @@ export const FilesPane = memo(
   }, [fileRevealRequest, tab.cwd, revealFileInTree, loadFile]);
 
   const loadBlame = useCallback(
-    async (relPath: string, opts?: { silentError?: boolean }) => {
+    (relPath: string, opts?: { silentError?: boolean }): Promise<void> => {
       const targetCwd = activeCwdRef.current;
-      if (!targetCwd || !bridge.gitFileBlame) return;
-      const seq = ++blameSeqRef.current;
-      setBlameLoadingPath(relPath);
-      try {
-        const ranges = await bridge.gitFileBlame(targetCwd, relPath);
-        if (blameSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
-        const current = fileContentRef.current;
-        const stamp = current?.path === relPath ? (current.stamp ?? null) : null;
-        const contentKey =
-          current?.path === relPath && current.content !== null
-            ? `${current.size}:${current.content.length}`
-            : "";
-        setBlameCacheByPath((prev) => {
-          const next: Record<
-            string,
-            { stamp: string | null; contentKey: string; ranges: GitBlameRange[] }
-          > = {};
-          for (const [k, v] of Object.entries(prev)) {
-            if (k !== relPath) next[k] = v;
+      const blameFn = bridge.gitFileBlame;
+      if (!targetCwd || !blameFn) return Promise.resolve();
+      const currentAtStart = fileContentRef.current;
+      const versionKey =
+        currentAtStart?.path === relPath
+          ? `${currentAtStart.stamp ?? ""}:${currentAtStart.size}:${currentAtStart.content?.length ?? 0}`
+          : "unknown";
+      const inFlight = blameInFlightRef.current.get(relPath);
+      if (inFlight && inFlight.versionKey === versionKey) return inFlight.promise;
+
+      const epoch = blameSeqRef.current;
+      const pathSeq = (blamePathSeqRef.current.get(relPath) ?? 0) + 1;
+      blamePathSeqRef.current.set(relPath, pathSeq);
+      if (selectedPathRef.current === relPath) setBlameLoadingPath(relPath);
+
+      const token = Symbol("blame-load");
+      const promise = (async () => {
+        try {
+          const ranges = await blameFn(targetCwd, relPath);
+          if (
+            blameSeqRef.current !== epoch ||
+            blamePathSeqRef.current.get(relPath) !== pathSeq ||
+            activeCwdRef.current !== targetCwd
+          ) {
+            return;
           }
-          next[relPath] = { stamp, contentKey, ranges };
-          const keys = Object.keys(next);
-          while (keys.length > MAX_BLAME_CACHE_ENTRIES) {
-            const oldest = keys.shift();
-            if (oldest !== undefined) delete next[oldest];
+          const current = fileContentRef.current;
+          const stamp = current?.path === relPath ? (current.stamp ?? null) : null;
+          const contentKey =
+            current?.path === relPath && current.content !== null
+              ? `${current.size}:${current.content.length}`
+              : "";
+          setBlameCacheByPath((prev) => {
+            const next: Record<
+              string,
+              { stamp: string | null; contentKey: string; ranges: GitBlameRange[] }
+            > = {};
+            for (const [k, v] of Object.entries(prev)) {
+              if (k !== relPath) next[k] = v;
+            }
+            next[relPath] = { stamp, contentKey, ranges };
+            const keys = Object.keys(next);
+            while (keys.length > MAX_BLAME_CACHE_ENTRIES) {
+              const oldest = keys.shift();
+              if (oldest !== undefined) delete next[oldest];
+            }
+            return next;
+          });
+        } catch (err) {
+          if (
+            blameSeqRef.current !== epoch ||
+            blamePathSeqRef.current.get(relPath) !== pathSeq ||
+            activeCwdRef.current !== targetCwd
+          ) {
+            return;
           }
-          return next;
-        });
-      } catch (err) {
-        if (blameSeqRef.current !== seq || activeCwdRef.current !== targetCwd) return;
-        setBlameEnabledByPath((prev) => ({ ...prev, [relPath]: false }));
-        if (!opts?.silentError) {
-          showToast(formatError(err), "warn");
+          setBlameEnabledByPath((prev) => ({ ...prev, [relPath]: false }));
+          if (!opts?.silentError) {
+            showToast(formatError(err), "warn");
+          }
+        } finally {
+          if (blamePathSeqRef.current.get(relPath) === pathSeq) {
+            setBlameLoadingPath((prev) => (prev === relPath ? null : prev));
+          }
+          const entry = blameInFlightRef.current.get(relPath);
+          if (entry?.token === token) blameInFlightRef.current.delete(relPath);
         }
-      } finally {
-        if (blameSeqRef.current === seq && activeCwdRef.current === targetCwd) {
-          setBlameLoadingPath((prev) => (prev === relPath ? null : prev));
-        }
-      }
+      })();
+      blameInFlightRef.current.set(relPath, { versionKey, token, promise });
+      return promise;
     },
     [showToast],
   );
@@ -5395,17 +5584,6 @@ export const FilesPane = memo(
         ),
         onSelect: () => useApp.getState().selectFileTab(tab.id, file.path),
         onClose: () => {
-          if (draftsRef.current[file.path]?.dirty) {
-            if (typeof window !== "undefined" && !window.confirm(msg("此文件有未保存的修改，确定关闭并丢弃更改吗？"))) {
-              return;
-            }
-            setDraftsByPath((prev) => {
-              if (!(file.path in prev)) return prev;
-              const next = { ...prev };
-              delete next[file.path];
-              return next;
-            });
-          }
           useApp.getState().closeFileTab(tab.id, file.path);
         },
       };
@@ -5505,28 +5683,65 @@ export const FilesPane = memo(
     [cacheLoadedFile, refreshGitStatuses, showToast],
   );
 
+  const reloadDiskAndClearDraft = useCallback(
+    async (mode: "discard" | "reload") => {
+      const targetCwd = activeCwdRef.current;
+      const path = selectedPathRef.current;
+      if (!targetCwd || !path || resolvingConflictRef.current) return;
+      const token = ++resolvingSeqRef.current;
+      resolvingConflictRef.current = true;
+      setResolvingConflict(true);
+      // Invalidate background file reads started before this reload.
+      fileSeqRef.current += 1;
+      try {
+        await reloadDiskThenClearDraft({
+          readDisk: () => bridge.readWorkspaceFile(targetCwd, path),
+          applyLoadedContent: (data) => {
+            if (resolvingSeqRef.current !== token || activeCwdRef.current !== targetCwd) return;
+            cacheLoadedFile(targetCwd, data);
+            if (selectedPathRef.current !== path) return;
+            fileStampRef.current = { path, stamp: data.stamp ?? null };
+            fileLoadingRef.current = false;
+            setFileLoading(false);
+            setFileError(null);
+            setFileContent(data);
+          },
+          clearDraft: () => {
+            if (resolvingSeqRef.current !== token || activeCwdRef.current !== targetCwd) return;
+            setDraftsByPath((prev) => {
+              if (!(path in prev)) return prev;
+              const next = { ...prev };
+              delete next[path];
+              return next;
+            });
+          },
+          onError: (err) => {
+            if (resolvingSeqRef.current !== token || activeCwdRef.current !== targetCwd) return;
+            showToast(
+              mode === "reload"
+                ? msg("重新加载失败：{error}", { error: formatError(err) })
+                : msg("放弃修改失败：{error}", { error: formatError(err) }),
+              "error",
+            );
+          },
+        });
+      } finally {
+        if (resolvingSeqRef.current === token) {
+          resolvingConflictRef.current = false;
+          setResolvingConflict(false);
+        }
+      }
+    },
+    [cacheLoadedFile, showToast],
+  );
+
   const handleDiscardDraft = useCallback(() => {
-    const path = selectedPathRef.current;
-    if (!path) return;
-    setDraftsByPath((prev) => {
-      if (!(path in prev)) return prev;
-      const next = { ...prev };
-      delete next[path];
-      return next;
-    });
-  }, []);
+    void reloadDiskAndClearDraft("discard");
+  }, [reloadDiskAndClearDraft]);
 
   const handleReloadFromDisk = useCallback(() => {
-    const path = selectedPathRef.current;
-    if (!path) return;
-    setDraftsByPath((prev) => {
-      if (!(path in prev)) return prev;
-      const next = { ...prev };
-      delete next[path];
-      return next;
-    });
-    void loadFile(path, { preserveExisting: true });
-  }, [loadFile]);
+    void reloadDiskAndClearDraft("reload");
+  }, [reloadDiskAndClearDraft]);
 
   const { isTreeVisible, canCollapseTree } = resolveFileTreeVisibility({
     isWide,
@@ -5724,6 +5939,7 @@ export const FilesPane = memo(
       draftEol={activeDraft?.eol}
       dirty={Boolean(activeDraft?.dirty)}
       saving={activeDraft?.saving}
+      resolvingConflict={resolvingConflict}
       externalConflict={Boolean(activeDraft?.externalConflict)}
       onDraftChange={handleDraftChange}
       onSave={handleViewerSave}

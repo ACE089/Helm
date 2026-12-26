@@ -86,6 +86,11 @@ export interface PersistedOpenFileTab {
   line?: number;
   endLine?: number;
   scrollTop?: number;
+  selectionStartLine?: number;
+  selectionEndLine?: number;
+  selectionText?: string;
+  selectionStartOffset?: number;
+  selectionEndOffset?: number;
 }
 
 export interface PersistedSessionWorkspace {
@@ -912,6 +917,22 @@ function sanitizeOpenFileTab(raw: unknown): PersistedOpenFileTab | null {
   if (line !== undefined) clean.line = line;
   if (endLine !== undefined && (line === undefined || endLine >= line)) clean.endLine = endLine;
   if (scrollTop !== undefined) clean.scrollTop = scrollTop;
+  const selStartLine = positiveInt(raw.selectionStartLine);
+  const selEndLine = positiveInt(raw.selectionEndLine);
+  const selStartOffset = finiteNonNegative(raw.selectionStartOffset);
+  const selEndOffset = finiteNonNegative(raw.selectionEndOffset);
+  if (selStartLine !== undefined) clean.selectionStartLine = selStartLine;
+  if (selEndLine !== undefined && selStartLine !== undefined && selEndLine >= selStartLine) {
+    clean.selectionEndLine = selEndLine;
+  }
+  if (typeof raw.selectionText === "string" && raw.selectionText) {
+    const text = clampString(raw.selectionText, 64_000);
+    if (text) clean.selectionText = text;
+  }
+  if (selStartOffset !== undefined && selEndOffset !== undefined && selEndOffset >= selStartOffset) {
+    clean.selectionStartOffset = Math.floor(selStartOffset);
+    clean.selectionEndOffset = Math.floor(selEndOffset);
+  }
   return clean;
 }
 

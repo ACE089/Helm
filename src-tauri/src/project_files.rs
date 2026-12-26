@@ -12,6 +12,8 @@ const MAX_SCANNED_ENTRIES: usize = 20_000;
 const MAX_IMAGE_BYTES: u64 = 5 * 1024 * 1024;
 pub(crate) const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
+// Match the write limit so files saved by Helm remain editable after reopening.
+const MAX_READ_TEXT_BYTES: usize = MAX_WRITE_BYTES;
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
 pub(crate) const EXTERNAL_FILE_PREFIX: &str = "external:";
 
@@ -1165,8 +1167,8 @@ fn read_file_content(
     let size = meta.len();
     let stamp = Some(metadata_stamp(&meta));
 
-    let mut buf = Vec::with_capacity(size.min(MAX_TEXT_BYTES as u64) as usize);
-    file.take(MAX_TEXT_BYTES as u64)
+    let mut buf = Vec::with_capacity(size.min(MAX_READ_TEXT_BYTES as u64) as usize);
+    file.take(MAX_READ_TEXT_BYTES as u64)
         .read_to_end(&mut buf)
         .map_err(|err| ProjectFileError::io(format!("读取文件失败: {err}")))?;
 
@@ -1193,7 +1195,7 @@ fn read_file_content(
         });
     }
 
-    let exceeds_limit = size > MAX_TEXT_BYTES as u64;
+    let exceeds_limit = size > MAX_READ_TEXT_BYTES as u64;
     let (content, truncated) = match std::str::from_utf8(&buf) {
         Ok(text) => (Some(text.to_string()), exceeds_limit),
         Err(err) => {
@@ -1553,17 +1555,33 @@ mod tests {
         assert_eq!(rust_file.language.as_deref(), Some("rust"));
         assert_eq!(rust_file.content.as_deref(), Some("fn main() {}\n"));
 
-        // Truncate multi-byte UTF-8 safely at <= 512 KB boundary without falsely marking binary.
-        let large_utf8 = "中".repeat(200_000); // 600,000 bytes
+        // 600 KB fits within the 2 MB editable round-trip limit and must stay untruncated.
+        let large_utf8 = "中".repeat(200_000);
         fs::write(root.join("large.md"), large_utf8.as_bytes()).unwrap();
         let large_file = read_workspace_file(&root, "large.md").unwrap();
         assert!(!large_file.is_binary);
-        assert!(large_file.truncated);
+        assert!(!large_file.truncated);
         assert_eq!(large_file.language.as_deref(), Some("markdown"));
         assert_eq!(large_file.size, 600_000);
+        let stamp = large_file.stamp.clone();
         let content = large_file.content.unwrap();
-        assert!(content.len() <= MAX_TEXT_BYTES);
+        assert_eq!(content.len(), 600_000);
         assert!(content.chars().all(|c| c == '中'));
+        let written = write_workspace_file(&root, "large.md", &content, stamp.as_deref()).unwrap();
+        let reloaded = read_workspace_file(&root, "large.md").unwrap();
+        assert!(!reloaded.truncated);
+        assert_eq!(reloaded.stamp, written.stamp);
+        assert_eq!(reloaded.content.as_deref(), Some(content.as_str()));
+
+        // Files above 2 MB truncate safely at a UTF-8 boundary and stay read-only.
+        let oversized_utf8 = "中".repeat(750_000); // 2,250,000 bytes
+        fs::write(root.join("oversized.md"), oversized_utf8.as_bytes()).unwrap();
+        let oversized = read_workspace_file(&root, "oversized.md").unwrap();
+        assert!(!oversized.is_binary);
+        assert!(oversized.truncated);
+        let oversized_content = oversized.content.unwrap();
+        assert!(oversized_content.len() <= MAX_READ_TEXT_BYTES);
+        assert!(oversized_content.chars().all(|c| c == '中'));
 
         // Binary with NUL byte and binary with invalid UTF-8
         fs::write(root.join("bin.dat"), b"abc\0def").unwrap();

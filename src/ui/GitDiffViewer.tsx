@@ -625,6 +625,7 @@ export function GitDiffViewer({
         "discard",
         activeFile.path,
         isUntracked,
+        activeFile.worktreeHash ?? null,
       );
       setConfirmDiscard(false);
       if (res.ok) {
@@ -632,6 +633,8 @@ export function GitDiffViewer({
         onAfterMutate();
       } else {
         showToast(res.message, "error");
+        // Refresh in case the file changed externally since the diff was loaded.
+        onAfterMutate();
       }
     } catch (err) {
       setConfirmDiscard(false);

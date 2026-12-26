@@ -1,4 +1,5 @@
 import { textToSegments, type AttachmentItem, type DraftSegment } from "./composer-model";
+import { isInterruptedUserText } from "./reducer";
 import type { Item, UserImage } from "./types";
 
 export interface HistoryStepResult {
@@ -30,12 +31,34 @@ export interface ComposerHistoryStepResult {
   history: ComposerHistoryState | null;
 }
 
+export interface SideChatQuoteSnapshot {
+  id: string;
+  text: string;
+}
+
+export interface SideChatDraftSnapshot {
+  draft: string;
+  attachments: AttachmentItem[];
+  quotes: SideChatQuoteSnapshot[];
+}
+
+export interface SideChatHistoryState {
+  index: number;
+  savedDraft: SideChatDraftSnapshot;
+}
+
+export interface SideChatHistoryStepResult {
+  draft: SideChatDraftSnapshot;
+  history: SideChatHistoryState | null;
+}
+
 export function collectPromptHistory(items: Item[]): string[] {
   const out: string[] = [];
   for (const item of items) {
     if (item.kind !== "user") continue;
     const trimmed = item.text.trim();
     if (!trimmed) continue;
+    if (item.images.length === 0 && isInterruptedUserText(trimmed)) continue;
     if (out[out.length - 1] === trimmed) continue;
     out.push(trimmed);
   }
@@ -191,6 +214,68 @@ export function stepComposerHistory(
   }
   return {
     draft: cloneComposerDraft(currentState.savedDraft),
+    history: null,
+  };
+}
+
+export function cloneSideChatDraft(snapshot: SideChatDraftSnapshot): SideChatDraftSnapshot {
+  return {
+    draft: snapshot.draft,
+    attachments: snapshot.attachments.map((att) => ({ ...att })),
+    quotes: snapshot.quotes.map((q) => ({ ...q })),
+  };
+}
+
+export function textSideChatDraft(text: string): SideChatDraftSnapshot {
+  return {
+    draft: text,
+    attachments: [],
+    quotes: [],
+  };
+}
+
+export function stepSideChatHistory(
+  history: readonly string[],
+  currentState: SideChatHistoryState | null | undefined,
+  currentDraft: SideChatDraftSnapshot,
+  direction: "up" | "down",
+): SideChatHistoryStepResult | null {
+  if (direction === "up") {
+    if (history.length === 0) return null;
+    if (!currentState) {
+      return {
+        draft: textSideChatDraft(history[history.length - 1]),
+        history: {
+          index: history.length - 1,
+          savedDraft: cloneSideChatDraft(currentDraft),
+        },
+      };
+    }
+    const clampedIndex = Math.min(currentState.index, history.length);
+    if (clampedIndex <= 0) return null;
+    const nextIndex = clampedIndex - 1;
+    return {
+      draft: textSideChatDraft(history[nextIndex]),
+      history: {
+        ...currentState,
+        index: nextIndex,
+      },
+    };
+  }
+
+  if (!currentState) return null;
+  if (currentState.index < history.length - 1) {
+    const nextIndex = currentState.index + 1;
+    return {
+      draft: textSideChatDraft(history[nextIndex]),
+      history: {
+        ...currentState,
+        index: nextIndex,
+      },
+    };
+  }
+  return {
+    draft: cloneSideChatDraft(currentState.savedDraft),
     history: null,
   };
 }

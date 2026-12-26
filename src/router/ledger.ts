@@ -341,7 +341,7 @@ export function forgetSession(harness:HarnessId, tabId?:string, nativeId?:string
     const next = scrub(row, matches, removed);
     if (next) updateRequest(row.id, () => next);
   }
-  if (database) void forgetArchived(matches, removed, new Set(entries.map(e => e.id)));
+  return database ? forgetArchived(matches, removed, new Set(entries.map(e => e.id))) : Promise.resolve();
 }
 
 function scrubLoadedSummaries(removed: Set<string>) {

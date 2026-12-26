@@ -5,6 +5,7 @@ import {
   type AttachmentKind,
   type DraftSegment,
 } from "../chat/composer-model";
+import type { ComposerCaretPosition } from "../chat/composer-undo";
 
 export const COMPOSER_DRAFT_CLIPBOARD_MIME = "application/x-helm-draft";
 
@@ -172,6 +173,7 @@ function isTrailingSentinelBr(
 
   const prev = index > 0 ? children[index - 1] : null;
   if (prev && prev.nodeName === "BR") return true;
+  if (prev && prev.nodeType === TEXT_NODE) return true;
   if (isInlineChipNode(prev)) return true;
   if (precedingEndedWithNewline) return true;
   return false;
@@ -1631,4 +1633,181 @@ export function findAdjacentQuoteForDeletion(
 ): string | null {
   const hit = findAdjacentRemovableChipForDeletion(editor, direction, win);
   return hit?.kind === "quote" ? hit.id : null;
+}
+
+/**
+ * Capture the active caret position in terms of normalized `DraftSegment[]` coordinates
+ * so smart undo/redo restores the exact cursor offset across DOM re-renders.
+ */
+export function readComposerCaretPosition(
+  editor: HTMLElement,
+  segments: readonly DraftSegment[],
+  win: Window = window,
+): ComposerCaretPosition {
+  if (segments.length === 0) return { kind: "end" };
+  const sel = win.getSelection?.();
+  if (!sel || sel.rangeCount === 0) return { kind: "end" };
+  const range = sel.getRangeAt(0);
+  const rawContainer = range.endContainer ?? range.startContainer;
+  const rawOffset = range.endContainer ? range.endOffset : range.startOffset;
+  if (!rawContainer || !editor.contains(rawContainer)) return { kind: "end" };
+
+  let caretContainer: Node = rawContainer;
+  let caretOffset = rawOffset;
+  const enclosingChip = findEnclosingChip(editor, caretContainer);
+  if (enclosingChip && enclosingChip.parentNode) {
+    const siblings = enclosingChip.parentNode.childNodes;
+    let chipIdx = 0;
+    for (let i = 0; i < siblings.length; i += 1) {
+      if (siblings[i] === enclosingChip) {
+        chipIdx = i + 1;
+        break;
+      }
+    }
+    caretContainer = enclosingChip.parentNode;
+    caretOffset = chipIdx;
+  }
+
+  const validPasteIds = new Set<string>();
+  const chipSegIndices: number[] = [];
+  for (let i = 0; i < segments.length; i += 1) {
+    const seg = segments[i];
+    if (seg.type !== "text") {
+      chipSegIndices.push(i);
+      if (seg.type === "paste" && seg.id) {
+        validPasteIds.add(seg.id);
+      }
+    }
+  }
+
+  let reached = false;
+  let chipCount = 0;
+  let textCharsSinceLastChip = 0;
+  let emittedAnyOutput = false;
+  let lastEndedWithNewline = false;
+
+  const emitText = (raw: string) => {
+    const clean = raw.includes("\u200B") ? raw.replace(/\u200B/g, "") : raw;
+    if (!clean) return;
+    textCharsSinceLastChip += clean.length;
+    emittedAnyOutput = true;
+    lastEndedWithNewline = clean.endsWith("\n");
+  };
+
+  const emitChip = () => {
+    chipCount += 1;
+    textCharsSinceLastChip = 0;
+    emittedAnyOutput = true;
+    lastEndedWithNewline = false;
+  };
+
+  const walk = (container: Node, isRoot: boolean, hasFollowingAncestor: boolean) => {
+    if (reached) return;
+    if (container === caretContainer && container.nodeType === TEXT_NODE) {
+      emitText((container.textContent ?? "").slice(0, caretOffset));
+      reached = true;
+      return;
+    }
+
+    const children = container.childNodes;
+    const len = children.length;
+    if (container === caretContainer && caretOffset <= 0) {
+      reached = true;
+      return;
+    }
+
+    let lastMeaningfulIdx = -1;
+    if (!hasFollowingAncestor) {
+      for (let j = len - 1; j >= 0; j -= 1) {
+        if (isMeaningfulNode(children[j])) {
+          lastMeaningfulIdx = j;
+          break;
+        }
+      }
+    }
+
+    for (let i = 0; i < len; i += 1) {
+      if (container === caretContainer && i === caretOffset) {
+        reached = true;
+        return;
+      }
+      const node = children[i];
+      if (node.nodeType === TEXT_NODE) {
+        if (node === caretContainer) {
+          walk(node, false, hasFollowingAncestor);
+          return;
+        }
+        emitText(node.textContent ?? "");
+        continue;
+      }
+      if (node.nodeType !== ELEMENT_NODE) continue;
+      const el = node as HTMLElement;
+
+      if (isMentionChipNode(el) || isQuoteChipNode(el)) {
+        emitChip();
+        continue;
+      }
+
+      if (isPasteChipNode(el)) {
+        const id = el.dataset.pasteId || "";
+        const hasText = Boolean(
+          (id && (validPasteIds.has(id) || resolvePasteText(id))) || el.dataset.pasteText,
+        );
+        if (hasText) {
+          emitChip();
+        }
+        continue;
+      }
+
+      const hasFollowing = hasFollowingAncestor || i < lastMeaningfulIdx;
+
+      if (el.nodeName === "BR") {
+        if (isTrailingSentinelBr(editor, container, i, lastEndedWithNewline, hasFollowing)) {
+          continue;
+        }
+        if (!isRoot && len === 1) {
+          continue;
+        }
+        emitText("\n");
+        continue;
+      }
+
+      if (isBlockElement(el)) {
+        if (i > 0 || emittedAnyOutput) {
+          emitText("\n");
+        }
+        walk(el, false, hasFollowing);
+        if (reached) return;
+        continue;
+      }
+
+      walk(el, false, hasFollowing);
+      if (reached) return;
+    }
+
+    if (container === caretContainer && caretOffset >= len) {
+      reached = true;
+    }
+  };
+
+  walk(editor, true, false);
+
+  const prevChipSegIdx =
+    chipCount > 0 ? (chipSegIndices[Math.min(chipCount, chipSegIndices.length) - 1] ?? -1) : -1;
+  const candidateSegIdx = prevChipSegIdx + 1;
+  const candidateSeg = segments[candidateSegIdx];
+  if (candidateSeg && candidateSeg.type === "text") {
+    return {
+      kind: "text",
+      segmentIndex: candidateSegIdx,
+      charOffset: Math.max(0, Math.min(textCharsSinceLastChip, candidateSeg.text.length)),
+    };
+  }
+  if (prevChipSegIdx >= 0) {
+    return { kind: "afterSegment", segmentIndex: prevChipSegIdx };
+  }
+  if (segments.length > 0) {
+    return { kind: "beforeSegment", segmentIndex: 0 };
+  }
+  return { kind: "end" };
 }

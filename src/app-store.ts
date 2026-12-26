@@ -38,6 +38,13 @@ import type {
 import { stageFile } from "./ui/file-preload";
 import { isBusyTab } from "./ui/sidebar-entries";
 import {
+  clearRightTabDraftTracking,
+  confirmDiscardFileDrafts,
+  discardDraftsForRightTab,
+  getDirtyPathsForRightTab,
+} from "./ui/file-draft-registry";
+import {
+  alignedQueueIds,
   appendQueuedPrompt,
   appendQuoteSegment,
   attachmentsToUserImages,
@@ -54,6 +61,7 @@ import {
   removeQueuedPromptAt,
   resolveComposerPermissionMode,
   resolveQueuedItemAttachments,
+  resolveQueuedItemIndex,
   segmentsToPlainText,
   serializeDraftForSend,
   serializeQueuedPrompt,
@@ -69,7 +77,16 @@ import {
   preserveDisplacedDraftOnRecall,
   type ComposerDraftSnapshot,
   type ComposerHistoryState,
+  type SideChatDraftSnapshot,
+  type SideChatHistoryState,
 } from "./chat/input-history";
+import {
+  mainComposerUndoRegistry,
+  mergeHydratedAttachments,
+  rememberHydratedAttachments,
+  sideChatUndoKey,
+  sideChatUndoRegistry,
+} from "./chat/composer-undo";
 import { collectUsage, recordUsage, type UsageBucket } from "./usage";
 import { createChatState, isInterruptedUserText, parseRateLimitEvent, reduceChat } from "./chat/reducer";
 import {
@@ -273,6 +290,7 @@ export interface SideChatThread {
   draft: string;
   quotes?: SideChatQuote[];
   attachments?: AttachmentItem[];
+  sideChatHistory?: SideChatHistoryState | null;
   focusSeq?: number;
   chat: ChatState;
   model?: string;
@@ -322,6 +340,8 @@ export interface FileRevealRequest {
   restoreSelectionStartLine?: number;
   restoreSelectionEndLine?: number;
   restoreSelectionText?: string;
+  restoreSelectionStartOffset?: number;
+  restoreSelectionEndOffset?: number;
   seq: number;
 }
 
@@ -334,6 +354,8 @@ export interface FileNavLocation {
   selectionStartLine?: number;
   selectionEndLine?: number;
   selectionText?: string;
+  selectionStartOffset?: number;
+  selectionEndOffset?: number;
 }
 
 export interface FileNavHistory {
@@ -369,6 +391,8 @@ export function pushFileNavLocation(
       ...(loc.selectionStartLine !== undefined ? { selectionStartLine: loc.selectionStartLine } : {}),
       ...(loc.selectionEndLine !== undefined ? { selectionEndLine: loc.selectionEndLine } : {}),
       ...(loc.selectionText !== undefined ? { selectionText: loc.selectionText } : {}),
+      ...(loc.selectionStartOffset !== undefined ? { selectionStartOffset: loc.selectionStartOffset } : {}),
+      ...(loc.selectionEndOffset !== undefined ? { selectionEndOffset: loc.selectionEndOffset } : {}),
     };
     return { entries: base, index: base.length - 1 };
   }
@@ -481,6 +505,8 @@ function captureFileViewerSnapshot(
       ? { selectionEndLine: live.selectionEndLine }
       : {}),
     ...(live?.selectionText !== undefined ? { selectionText: live.selectionText } : {}),
+    ...(live?.selectionStartOffset !== undefined ? { selectionStartOffset: live.selectionStartOffset } : {}),
+    ...(live?.selectionEndOffset !== undefined ? { selectionEndOffset: live.selectionEndOffset } : {}),
   };
 }
 
@@ -647,6 +673,11 @@ export interface AppState {
     draft: ComposerDraftSnapshot,
     history: ComposerHistoryState | null,
   ) => void;
+  applyComposerUndoSnapshot: (
+    tabId: string,
+    segments: DraftSegment[],
+    attachments: AttachmentItem[],
+  ) => void;
   addImages: (images: UserImage[]) => void;
   removeImage: (id: string) => void;
   addAttachments: (items: AttachmentItem[]) => void;
@@ -660,8 +691,9 @@ export interface AppState {
     tabId?: string,
     images?: UserImage[],
     attachments?: AttachmentItem[],
+    expectedQueueId?: string,
   ) => void;
-  removeQueuedPrompt: (index: number, tabId?: string) => void;
+  removeQueuedPrompt: (index: number, tabId?: string, expectedQueueId?: string) => void;
   clearQueuedPrompts: (tabId?: string) => void;
   steerPrompt: (
     text: string,
@@ -669,7 +701,7 @@ export interface AppState {
     images?: UserImage[],
     attachments?: AttachmentItem[],
   ) => Promise<void>;
-  sendQueuedNow: (index: number, tabId?: string) => Promise<void>;
+  sendQueuedNow: (index: number, tabId?: string, expectedQueueId?: string) => Promise<void>;
   compactContext: (tabId: string) => Promise<void>;
   send: () => Promise<void>;
   stop: (target?:string) => Promise<void>;
@@ -695,6 +727,17 @@ export interface AppState {
   setSideChoice: (mainId: string, threadId: string, key: "model" | "effort", value: string) => void;
   setSidePermission: (mainId: string, threadId: string, value: string) => Promise<void>;
   setSideChatDraft: (text: string, tabId?: string, threadId?: string) => void;
+  applySideChatHistory: (
+    draft: SideChatDraftSnapshot,
+    history: SideChatHistoryState | null,
+    tabId?: string,
+    threadId?: string,
+  ) => void;
+  applySideChatUndoSnapshot: (
+    snapshot: { draft: string; attachments: AttachmentItem[]; quotes: SideChatQuote[] },
+    tabId?: string,
+    threadId?: string,
+  ) => void;
   askInSideChat: (text: string, tabId?: string) => void;
   removeSideChatQuote: (quoteId: string, tabId?: string, threadId?: string) => void;
   addSideChatAttachments: (attachments: AttachmentItem[], tabId?: string, threadId?: string) => void;
@@ -1409,6 +1452,38 @@ async function closeSideProcess(mainId: string, thread: SideChatThread, harness:
   }
 }
 
+let queuedPromptIdCounter = 0;
+
+function nextQueuedPromptId(): string {
+  queuedPromptIdCounter += 1;
+  return `q-${Date.now().toString(36)}-${queuedPromptIdCounter.toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function ensureAlignedQueueIds(prompts: readonly string[], existing?: readonly string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < prompts.length; i += 1) {
+    const candidate = existing?.[i];
+    const id =
+      typeof candidate === "string" && candidate.length > 0 && !seen.has(candidate)
+        ? candidate
+        : nextQueuedPromptId();
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
+function normalizeTabQueuedIds(tab: TabState): TabState {
+  const len = tab.queuedPrompts.length;
+  const cur = tab.task?.queuedIds;
+  if (len === 0) {
+    return cur && cur.length > 0 ? { ...tab, task: { ...tab.task, queuedIds: [] } } : tab;
+  }
+  if (alignedQueueIds(cur, len) && new Set(cur).size === len) return tab;
+  return { ...tab, task: { ...tab.task, queuedIds: ensureAlignedQueueIds(tab.queuedPrompts, cur) } };
+}
+
 function normalizePromptMatch(text: string): string {
   return text.replace(/\r\n/g, "\n").trim();
 }
@@ -1902,6 +1977,14 @@ function flushEvents() {
                 tab.queuedPrompts.map((_, i) => resolveQueuedItemAttachments(task, i))),
             ]
           : task?.queuedAttachments;
+      const nextQueuedIds = poppedQueue
+        ? ensureAlignedQueueIds(tab.queuedPrompts, task?.queuedIds).slice(1)
+        : prependedQueue
+          ? [
+              ...tab.injectedPrompts.map(() => nextQueuedPromptId()),
+              ...ensureAlignedQueueIds(tab.queuedPrompts, task?.queuedIds),
+            ]
+          : undefined;
       const recycleStaleTab =
         (cliTurnFinished || isAcpEnd) &&
         Boolean(tab.authStale) &&
@@ -1928,13 +2011,19 @@ function flushEvents() {
               ...task,
               queuedAt: task?.queuedAt?.slice(1),
               routerQueue: task?.routerQueue?.slice(1),
+              ...(nextQueuedIds ? { queuedIds: nextQueuedIds } : {}),
               ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
               ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
             }
-          : prependedQueue && (task?.routerQueue || nextQueuedImages || nextQueuedAttachments)
+          : prependedQueue
             ? {
                 ...task,
+                queuedAt: [
+                  ...tab.injectedPrompts.map(() => Date.now()),
+                  ...(task?.queuedAt ?? tab.queuedPrompts.map(() => Date.now())),
+                ],
                 ...(task?.routerQueue ? { routerQueue: [...tab.injectedPrompts.map(() => null), ...task.routerQueue] } : {}),
+                ...(nextQueuedIds ? { queuedIds: nextQueuedIds } : {}),
                 ...(nextQueuedImages ? { queuedImages: nextQueuedImages } : {}),
                 ...(nextQueuedAttachments ? { queuedAttachments: nextQueuedAttachments } : {}),
               }
@@ -2165,7 +2254,7 @@ function makeTab(
   const mode = overrides.mode ?? settings.defaultMode;
   const harness = overrides.harness ?? (settings.defaultHarness === "recent" ? recentHarness : settings.defaultHarness);
   const now = Date.now();
-  return {
+  return normalizeTabQueuedIds({
     harness,
     acpConfig: freshAcpConfig(loadAcpDefaults(), harness),
     projectName: projectNameOf(overrides.cwd),
@@ -2193,7 +2282,7 @@ function makeTab(
       cliMode: mode === "bypass" ? "default" : mode,
     }),
     ...overrides,
-  };
+  });
 }
 
 function newCommitGenProcessId(): string {
@@ -2405,25 +2494,30 @@ function ensurePanelHasThread(panel: SideChatPanelState, cwd?: string, harness: 
 function withTab(state: AppState, tabId: string, patch: (tab: TabState) => TabState, queueIndex?:number): Partial<AppState> {
   const tab = state.tabs[tabId];
   if (!tab) return {};
-  const next = patch(tab);
+  let next = patch(tab);
   if (next.queuedPrompts !== tab.queuedPrompts && next.queuedPrompts.length !== tab.queuedPrompts.length) {
     const now = Date.now();
     const times = tab.task?.queuedAt ?? tab.queuedPrompts.map(()=>now);
     const diff = next.queuedPrompts.length - tab.queuedPrompts.length;
-    const at = queueIndex ?? (diff > 0 ? 0 : tab.queuedPrompts.findIndex((p,i)=>next.queuedPrompts[i] !== p));
+    const rawAt = queueIndex ?? (diff > 0 ? 0 : tab.queuedPrompts.findIndex((p,i)=>next.queuedPrompts[i] !== p));
+    const at = rawAt < 0 ? 0 : Math.max(0, Math.min(rawAt, tab.queuedPrompts.length));
     const adjust = <T,>(values:T[], value:T) => {
       const result = values.slice();
       result.splice(at, Math.max(0,-diff), ...Array(Math.max(diff,0)).fill(value));
       return result;
     };
+    const prevQIds = ensureAlignedQueueIds(tab.queuedPrompts, tab.task?.queuedIds);
+    const nextQIds = prevQIds.slice();
+    nextQIds.splice(at, Math.max(0, -diff), ...Array.from({ length: Math.max(diff, 0) }, () => nextQueuedPromptId()));
     const ids = tab.task?.routerQueue;
     const imgs = tab.task?.queuedImages;
     const atts = tab.task?.queuedAttachments;
-    next.task = {...next.task,queuedAt:adjust(times,now),
+    next = {...next,task:{...next.task,queuedAt:adjust(times,now),queuedIds:nextQIds,
       ...(ids && next.task?.routerQueue === ids ? {routerQueue:adjust(ids,null)} : {}),
       ...(imgs && next.task?.queuedImages === imgs ? {queuedImages:adjust(imgs,[])} : {}),
-      ...(atts && next.task?.queuedAttachments === atts ? {queuedAttachments:adjust(atts,[])} : {})};
+      ...(atts && next.task?.queuedAttachments === atts ? {queuedAttachments:adjust(atts,[])} : {})}};
   }
+  next = normalizeTabQueuedIds(next);
   return { tabs: { ...state.tabs, [tabId]: next } };
 }
 
@@ -2512,11 +2606,16 @@ function snapshotFiles(rt: RightWorkbenchTab): PersistedOpenFileTab[] {
   if (!req) return files.slice();
   const snapshot = fileViewerSnapshots.get(rt.id)?.();
   const live = snapshot?.path === req.path ? snapshot : undefined;
-  const current = {
+  const current: PersistedOpenFileTab = {
     path: req.path,
     line: live ? live.line : req.line,
     endLine: live ? live.endLine : req.endLine,
     scrollTop: live?.scrollTop ?? req.restoreScrollTop,
+    ...(live?.selectionStartLine !== undefined ? { selectionStartLine: live.selectionStartLine } : {}),
+    ...(live?.selectionEndLine !== undefined ? { selectionEndLine: live.selectionEndLine } : {}),
+    ...(live?.selectionText !== undefined ? { selectionText: live.selectionText } : {}),
+    ...(live?.selectionStartOffset !== undefined ? { selectionStartOffset: live.selectionStartOffset } : {}),
+    ...(live?.selectionEndOffset !== undefined ? { selectionEndOffset: live.selectionEndOffset } : {}),
   };
   if (!files.length) return [current];
   return files.some((f) => f.path === req.path)
@@ -2528,6 +2627,11 @@ function restoreFile(file: PersistedOpenFileTab, fromTree = false): FileRevealRe
   return {
     path: file.path, line: file.line, endLine: file.endLine,
     fromHistory: true, fromTree, restoreScrollTop: file.scrollTop, seq: ++fileRevealSeq,
+    ...(file.selectionStartLine !== undefined ? { restoreSelectionStartLine: file.selectionStartLine } : {}),
+    ...(file.selectionEndLine !== undefined ? { restoreSelectionEndLine: file.selectionEndLine } : {}),
+    ...(file.selectionText !== undefined ? { restoreSelectionText: file.selectionText } : {}),
+    ...(file.selectionStartOffset !== undefined ? { restoreSelectionStartOffset: file.selectionStartOffset } : {}),
+    ...(file.selectionEndOffset !== undefined ? { restoreSelectionEndOffset: file.selectionEndOffset } : {}),
   };
 }
 
@@ -2681,7 +2785,12 @@ function isSideChatThreadBusy(thread: SideChatThread): boolean {
 }
 
 function hasSideChatThreadDraft(thread: SideChatThread): boolean {
-  return thread.draft.length > 0 || (thread.quotes?.length ?? 0) > 0 || (thread.attachments?.length ?? 0) > 0;
+  return (
+    thread.draft.length > 0 ||
+    (thread.quotes?.length ?? 0) > 0 ||
+    (thread.attachments?.length ?? 0) > 0 ||
+    Boolean(thread.sideChatHistory)
+  );
 }
 
 function isReusableBtwThread(
@@ -3017,6 +3126,31 @@ export const useApp = create<AppState>((set, get) => {
     }
   };
 
+  const confirmAndDiscardTabFileDrafts = (tabIds: readonly string[]): boolean => {
+    const dirtyByRightTab: { rightTabId: string; paths: string[] }[] = [];
+    const allDirtyPaths: string[] = [];
+    const panels = get().rightPanels;
+    for (const tid of tabIds) {
+      const panel = panels[tid];
+      if (!panel) continue;
+      for (const rt of panel.tabs) {
+        if (rt.kind !== "files") continue;
+        const paths = getDirtyPathsForRightTab(rt.id);
+        if (paths.length > 0) {
+          dirtyByRightTab.push({ rightTabId: rt.id, paths });
+          allDirtyPaths.push(...paths);
+        }
+      }
+    }
+    if (allDirtyPaths.length === 0) return true;
+    if (!confirmDiscardFileDrafts(allDirtyPaths)) return false;
+    for (const entry of dirtyByRightTab) {
+      discardDraftsForRightTab(entry.rightTabId, entry.paths);
+      clearRightTabDraftTracking(entry.rightTabId);
+    }
+    return true;
+  };
+
   const deleteArchivedOne = async (key: string, silentSuccess: boolean): Promise<boolean> => {
     const initial = get();
 
@@ -3025,6 +3159,7 @@ export const useApp = create<AppState>((set, get) => {
       (s) => s.id === key || (matchingTab?.chat.sessionId !== undefined && s.id === matchingTab.chat.sessionId),
     );
     if (!initial.workspace.archivedIds.includes(key) && !isAcp(matchingTab?.harness ?? matchingSession?.harness ?? "claude")) return false;
+    if (matchingTab && !confirmAndDiscardTabFileDrafts([matchingTab.id])) return false;
     const harness = matchingTab?.harness ?? matchingSession?.harness ?? "claude";
 
     const hasLiveSideChat = matchingTab
@@ -5026,6 +5161,10 @@ export const useApp = create<AppState>((set, get) => {
 
     removeWorktreeSpace: async (space, opts) => {
       const state = get();
+      const spaceTabIds = Object.values(state.tabs)
+        .filter((tab) => tab.cwd === space.path)
+        .map((tab) => tab.id);
+      if (spaceTabIds.length > 0 && !confirmAndDiscardTabFileDrafts(spaceTabIds)) return;
       for (const tab of Object.values(state.tabs)) {
         if (tab.cwd !== space.path) continue;
         const hasLiveSide = state.sideChats[tab.id]?.threads.some((t) => t.live) ?? false;
@@ -5063,6 +5202,8 @@ export const useApp = create<AppState>((set, get) => {
         const droppedTabIds = new Set<string>();
         for (const [id, tab] of Object.entries(nextTabs)) {
           if (tab.cwd === space.path) {
+            mainComposerUndoRegistry.delete(id);
+            sideChatUndoRegistry.deleteByPrefix(`${id}::`);
             delete nextTabs[id];
             delete nextSideChats[id];
             delete nextRightPanels[id];
@@ -5258,6 +5399,33 @@ export const useApp = create<AppState>((set, get) => {
           images: draft.images,
           composerHistory: history,
         });
+        if (state.tabs[tabId]) {
+          return { tabs: { ...state.tabs, [tabId]: patch(state.tabs[tabId]) } };
+        }
+        if (state.welcomeTab.id === tabId) {
+          return { welcomeTab: patch(state.welcomeTab) };
+        }
+        return {};
+      });
+    },
+
+    applyComposerUndoSnapshot: (tabId, segments, attachments) => {
+      set((state) => {
+        const patch = (tab: TabState): TabState => {
+          const merged = mergeHydratedAttachments(attachments, [
+            tab.attachments,
+            tab.composerHistory?.savedDraft.attachments ?? [],
+            tab.composerHistory?.recalledDraft?.attachments ?? [],
+          ]);
+          return {
+            ...tab,
+            segments,
+            draft: segmentsToPlainText(segments),
+            attachments: merged.attachments,
+            images: merged.images,
+            composerHistory: null,
+          };
+        };
         if (state.tabs[tabId]) {
           return { tabs: { ...state.tabs, [tabId]: patch(state.tabs[tabId]) } };
         }
@@ -5550,12 +5718,19 @@ export const useApp = create<AppState>((set, get) => {
       );
     },
 
-    updateQueuedPrompt: (index, text, tabId, images, attachments) => {
+    updateQueuedPrompt: (index, text, tabId, images, attachments, expectedQueueId) => {
       const targetId = tabId ?? get().activeTabId;
       if (!targetId) return;
       const current = get().tabs[targetId];
-      if (!current || index < 0 || index >= current.queuedPrompts.length) return;
-      const existingAttachments = resolveQueuedItemAttachments(current.task, index);
+      if (!current) return;
+      const targetIndex = resolveQueuedItemIndex(
+        current.queuedPrompts.length,
+        current.task?.queuedIds,
+        index,
+        expectedQueueId,
+      );
+      if (targetIndex < 0) return;
+      const existingAttachments = resolveQueuedItemAttachments(current.task, targetIndex);
       const nextAttachments =
         attachments !== undefined
           ? normalizeAttachments([], attachments)
@@ -5570,9 +5745,9 @@ export const useApp = create<AppState>((set, get) => {
           ? attachmentsToUserImages(nextAttachments)
           : images !== undefined
             ? images
-            : (current.task?.queuedImages?.[index] ?? attachmentsToUserImages(nextAttachments));
+            : (current.task?.queuedImages?.[targetIndex] ?? attachmentsToUserImages(nextAttachments));
       const allowEmpty = nextImages.length > 0 || nextAttachments.length > 0;
-      const op = current.task?.routerQueue?.[index];
+      const op = current.task?.routerQueue?.[targetIndex];
       const keep = Boolean(text.trim() || allowEmpty);
       const jobSummary =
         text.trim() ||
@@ -5582,7 +5757,14 @@ export const useApp = create<AppState>((set, get) => {
       updateJob(op, keep ? { message: jobSummary } : { status: "cancelled", endedAt: Date.now() });
       set((state) =>
         withTab(state, targetId, (tab) => {
-          const nextQueue = editQueuedPrompt(tab.queuedPrompts, index, text, allowEmpty);
+          const resolvedIndex = resolveQueuedItemIndex(
+            tab.queuedPrompts.length,
+            tab.task?.queuedIds,
+            targetIndex,
+            expectedQueueId,
+          );
+          if (resolvedIndex < 0) return tab;
+          const nextQueue = editQueuedPrompt(tab.queuedPrompts, resolvedIndex, text, allowEmpty);
           if (nextQueue.length < tab.queuedPrompts.length || (images === undefined && attachments === undefined)) {
             return { ...tab, queuedPrompts: nextQueue };
           }
@@ -5590,7 +5772,7 @@ export const useApp = create<AppState>((set, get) => {
           const nextQueuedImages = shouldTrackImages
             ? (tab.task?.queuedImages ?? tab.queuedPrompts.map(() => [])).slice()
             : undefined;
-          if (nextQueuedImages) nextQueuedImages[index] = nextImages;
+          if (nextQueuedImages) nextQueuedImages[resolvedIndex] = nextImages;
 
           const shouldTrackAttachments =
             attachments !== undefined
@@ -5602,7 +5784,7 @@ export const useApp = create<AppState>((set, get) => {
                 tab.queuedPrompts.map((_, i) => resolveQueuedItemAttachments(tab.task, i))
               ).slice()
             : undefined;
-          if (nextQueuedAttachments) nextQueuedAttachments[index] = nextAttachments;
+          if (nextQueuedAttachments) nextQueuedAttachments[resolvedIndex] = nextAttachments;
 
           return {
             ...tab,
@@ -5617,19 +5799,37 @@ export const useApp = create<AppState>((set, get) => {
                 }
               : {}),
           };
-        }, index),
+        }, targetIndex),
       );
     },
 
-    removeQueuedPrompt: (index, tabId) => {
+    removeQueuedPrompt: (index, tabId, expectedQueueId) => {
       const targetId = tabId ?? get().activeTabId;
       if (!targetId) return;
-      updateJob(get().tabs[targetId]?.task?.routerQueue?.[index],{status:"cancelled",endedAt:Date.now()});
+      const current = get().tabs[targetId];
+      if (!current) return;
+      const targetIndex = resolveQueuedItemIndex(
+        current.queuedPrompts.length,
+        current.task?.queuedIds,
+        index,
+        expectedQueueId,
+      );
+      if (targetIndex < 0) return;
+      updateJob(current.task?.routerQueue?.[targetIndex],{status:"cancelled",endedAt:Date.now()});
       set((state) =>
-        withTab(state, targetId, (tab) => ({
-          ...tab,
-          queuedPrompts: removeQueuedPromptAt(tab.queuedPrompts, index),
-        }),index),
+        withTab(state, targetId, (tab) => {
+          const resolved = resolveQueuedItemIndex(
+            tab.queuedPrompts.length,
+            tab.task?.queuedIds,
+            targetIndex,
+            expectedQueueId,
+          );
+          if (resolved < 0) return tab;
+          return {
+            ...tab,
+            queuedPrompts: removeQueuedPromptAt(tab.queuedPrompts, resolved),
+          };
+        }, targetIndex),
       );
     },
 
@@ -5823,15 +6023,28 @@ export const useApp = create<AppState>((set, get) => {
       }
     },
 
-    sendQueuedNow: async (index, tabId) => {
+    sendQueuedNow: async (index, tabId, expectedQueueId) => {
       const targetId = tabId ?? get().activeTabId;
       if (!targetId) return;
-      const beforeFlush = get().tabs[targetId];
+      let beforeFlush = get().tabs[targetId];
       if (!beforeFlush || !canLaunchTab(get(), beforeFlush)) return;
-      if (beforeFlush.task?.restored && !await restoreHistory(targetId)) return;
-      const desiredPrompt = beforeFlush.queuedPrompts[index];
-      const desiredImages = beforeFlush.task?.queuedImages?.[index] ?? [];
-      const desiredAttachments = resolveQueuedItemAttachments(beforeFlush.task, index);
+      if (beforeFlush.task?.restored) {
+        if (!await restoreHistory(targetId)) return;
+        beforeFlush = get().tabs[targetId];
+        if (!beforeFlush || !canLaunchTab(get(), beforeFlush)) return;
+      }
+      const initialIndex = resolveQueuedItemIndex(
+        beforeFlush.queuedPrompts.length,
+        beforeFlush.task?.queuedIds,
+        index,
+        expectedQueueId,
+      );
+      if (initialIndex < 0) return;
+      const targetQueueId =
+        expectedQueueId ?? alignedQueueIds(beforeFlush.task?.queuedIds, beforeFlush.queuedPrompts.length)?.[initialIndex];
+      const desiredPrompt = beforeFlush.queuedPrompts[initialIndex];
+      const desiredImages = beforeFlush.task?.queuedImages?.[initialIndex] ?? [];
+      const desiredAttachments = resolveQueuedItemAttachments(beforeFlush.task, initialIndex);
       if (
         desiredPrompt === undefined ||
         (!desiredPrompt && desiredImages.length === 0 && desiredAttachments.length === 0)
@@ -5843,9 +6056,11 @@ export const useApp = create<AppState>((set, get) => {
 
       const tab = get().tabs[targetId];
       if (!tab) return;
-      const currentIndex =
-        tab.queuedPrompts[index] === desiredPrompt
-          ? index
+      const alignedIds = alignedQueueIds(tab.task?.queuedIds, tab.queuedPrompts.length);
+      const currentIndex = targetQueueId
+        ? (alignedIds ? alignedIds.indexOf(targetQueueId) : -1)
+        : tab.queuedPrompts[initialIndex] === desiredPrompt
+          ? initialIndex
           : tab.queuedPrompts.indexOf(desiredPrompt);
       if (currentIndex < 0) return;
 
@@ -5924,6 +6139,7 @@ export const useApp = create<AppState>((set, get) => {
         }
         const promotedId = promoteWelcomeTab(targetCwd);
         if (!promotedId) return;
+        mainComposerUndoRegistry.delete(state.welcomeTab.id);
         state = get();
         tabId = promotedId;
       }
@@ -5948,6 +6164,7 @@ export const useApp = create<AppState>((set, get) => {
       if (trimmedDraft === "/compact" && isAcp(tab.harness)) {
         if (!tab.attachments.length && tab.chat.sessionId && supportsCompact(tab.harness, tab.chat.acp?.commands)
             && tab.chat.status === "idle" && !tab.chat.pending.length && !tab.injectedPrompts.length && canLaunchTab(get(), tab)) {
+          mainComposerUndoRegistry.delete(tabId);
           set(s => withTab(s, tabId, t => ({ ...t, draft: "", segments: [], composerHistory: null })));
           await get().compactContext(tabId);
         } else get().showToast(msg("请在支持压缩的空闲会话中单独执行 /compact"), "warn");
@@ -5992,6 +6209,7 @@ export const useApp = create<AppState>((set, get) => {
           hasDraftSegmentsContent(btwSegments);
 
         if (!hasBtwPayload) {
+          mainComposerUndoRegistry.delete(tabId);
           set((current) =>
             withTab(current, tabId, (t) => ({
               ...t,
@@ -6027,6 +6245,7 @@ export const useApp = create<AppState>((set, get) => {
             return;
           }
           const draftHandoff = splitBtwSegmentsForDraft(btwSegments);
+          mainComposerUndoRegistry.delete(tabId);
           set((current) => {
             const cleared = withTab(current, tabId, (t) => ({
               ...t,
@@ -6062,6 +6281,7 @@ export const useApp = create<AppState>((set, get) => {
             }
           : undefined;
         let targetThreadId = "";
+        mainComposerUndoRegistry.delete(tabId);
         set((current) => {
           const cleared = withTab(current, tabId, (t) => ({
             ...t,
@@ -6123,6 +6343,7 @@ export const useApp = create<AppState>((set, get) => {
       ) {
         const prepared = prepareDraftForQueue(tab.segments, tab.attachments, tab.cwd);
         if (prepared.hasContent) {
+          mainComposerUndoRegistry.delete(tabId);
           set((current) =>
             withTab(current, tabId, (t) => {
               const nextQueuedImages =
@@ -6207,6 +6428,7 @@ export const useApp = create<AppState>((set, get) => {
       };
       preparingMainPrompts.set(tabId, preparation);
       try {
+        mainComposerUndoRegistry.delete(tabId);
         set((current) =>
           withTab(current, tabId, (t) => ({
             ...t,
@@ -6775,6 +6997,7 @@ export const useApp = create<AppState>((set, get) => {
       const idx = panel.threads.findIndex((t) => t.id === threadId);
       if (idx < 0) return;
       const target = panel.threads[idx];
+      sideChatUndoRegistry.delete(sideChatUndoKey(mainId, threadId));
       if (target.live || target.acpSessionId) void closeSideProcess(mainId, target, get().tabs[mainId]?.harness ?? "claude");
       set((state) =>
         withSideChatPanel(state, mainId, (current) => {
@@ -6797,7 +7020,55 @@ export const useApp = create<AppState>((set, get) => {
     setSideChatDraft: (text, tabId, threadId) => {
       const mainId = tabId ?? get().activeTabId;
       if (!mainId || !get().tabs[mainId]) return;
-      set((state) => withSideChatThread(state, mainId, threadId, (t) => ({ ...t, draft: text })));
+      set((state) =>
+        withSideChatThread(state, mainId, threadId, (t) => ({
+          ...t,
+          draft: text,
+          sideChatHistory: null,
+        })),
+      );
+    },
+
+    applySideChatHistory: (draft, history, tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withSideChatThread(state, mainId, threadId, (t) => {
+          rememberHydratedAttachments(t.attachments ?? []);
+          rememberHydratedAttachments(t.sideChatHistory?.savedDraft.attachments ?? []);
+          const merged = mergeHydratedAttachments(draft.attachments, [
+            t.attachments ?? [],
+            t.sideChatHistory?.savedDraft.attachments ?? [],
+          ]);
+          return {
+            ...t,
+            draft: draft.draft,
+            attachments: merged.attachments,
+            quotes: draft.quotes.map((q) => ({ ...q })),
+            sideChatHistory: history,
+          };
+        }),
+      );
+    },
+
+    applySideChatUndoSnapshot: (snapshot, tabId, threadId) => {
+      const mainId = tabId ?? get().activeTabId;
+      if (!mainId || !get().tabs[mainId]) return;
+      set((state) =>
+        withSideChatThread(state, mainId, threadId, (t) => {
+          const merged = mergeHydratedAttachments(snapshot.attachments, [
+            t.attachments ?? [],
+            t.sideChatHistory?.savedDraft.attachments ?? [],
+          ]);
+          return {
+            ...t,
+            draft: snapshot.draft,
+            attachments: merged.attachments,
+            quotes: snapshot.quotes.map((q) => ({ ...q })),
+            sideChatHistory: null,
+          };
+        }),
+      );
     },
 
     askInSideChat: (rawText, tabId) => {
@@ -6848,6 +7119,7 @@ export const useApp = create<AppState>((set, get) => {
                     ? {
                         ...t,
                         quotes: [...(t.quotes ?? []), quote],
+                        sideChatHistory: null,
                         focusSeq: (t.focusSeq ?? 0) + 1,
                       }
                     : t,
@@ -6896,6 +7168,7 @@ export const useApp = create<AppState>((set, get) => {
         withSideChatThread(state, mainId, threadId, (t) => ({
           ...t,
           quotes: (t.quotes ?? []).filter((quote) => quote.id !== quoteId),
+          sideChatHistory: null,
         })),
       );
     },
@@ -6925,6 +7198,7 @@ export const useApp = create<AppState>((set, get) => {
         withSideChatThread(state, mainId, targetId, (t) => ({
           ...t,
           attachments: normalizeAttachments(t.attachments ?? [], valid),
+          sideChatHistory: null,
         })),
       );
     },
@@ -6936,6 +7210,7 @@ export const useApp = create<AppState>((set, get) => {
         withSideChatThread(state, mainId, threadId, (t) => ({
           ...t,
           attachments: (t.attachments ?? []).filter((item) => item.id !== attachmentId),
+          sideChatHistory: null,
         })),
       );
     },
@@ -7086,6 +7361,7 @@ export const useApp = create<AppState>((set, get) => {
       const permission = sideChatPermissionOptions(state, mainTab, targetThread);
       const claudeModel = selection.model === "default" ? null : selection.model ?? null;
       const prevDraft = targetThread.draft;
+      const prevSideChatHistory = targetThread.sideChatHistory ?? null;
       const prevTitle = targetThread.title;
       const fallbackRestoreDraft = useComposerPayload
         ? prevDraft
@@ -7099,6 +7375,7 @@ export const useApp = create<AppState>((set, get) => {
           return {
             draft: prevDraft,
             ...(prevQuotes.length > 0 ? { quotes: prevQuotes } : {}),
+            ...(prevSideChatHistory ? { sideChatHistory: prevSideChatHistory } : {}),
             ...restoredAttachments,
           };
         }
@@ -7170,6 +7447,9 @@ export const useApp = create<AppState>((set, get) => {
       const snippet = titleSource.replace(/\s+/g, " ").trim().slice(0, 18);
       const nextTitle = isDefaultSideChatTitle(targetThread.title) && snippet ? snippet : targetThread.title;
 
+      if (promptOverride === undefined) {
+        sideChatUndoRegistry.delete(sideChatUndoKey(mainId, resolvedThreadId));
+      }
       set((current) =>
         withPanels(current, mainId, (sp, rp) => {
           const nextThreads = sp.threads.map((t) =>
@@ -7178,7 +7458,9 @@ export const useApp = create<AppState>((set, get) => {
                   ...t,
                   title: nextTitle,
                   draft: promptOverride !== undefined ? t.draft : "",
-                  ...(promptOverride !== undefined ? {} : { quotes: [], attachments: [] }),
+                  ...(promptOverride !== undefined
+                    ? {}
+                    : { quotes: [], attachments: [], sideChatHistory: null }),
                 }
               : t,
           );
@@ -7965,6 +8247,8 @@ export const useApp = create<AppState>((set, get) => {
                   selectionStartLine: prevSource.selectionStartLine,
                   selectionEndLine: prevSource.selectionEndLine,
                   selectionText: prevSource.selectionText,
+                  selectionStartOffset: prevSource.selectionStartOffset,
+                  selectionEndOffset: prevSource.selectionEndOffset,
                   ...(prevSource.line !== undefined && nextHistory.entries[nextHistory.index]?.line === undefined
                     ? { line: prevSource.line }
                     : {}),
@@ -8052,6 +8336,8 @@ export const useApp = create<AppState>((set, get) => {
           selectionStartLine: liveSnapshot.selectionStartLine,
           selectionEndLine: liveSnapshot.selectionEndLine,
           selectionText: liveSnapshot.selectionText,
+          selectionStartOffset: liveSnapshot.selectionStartOffset,
+          selectionEndOffset: liveSnapshot.selectionEndOffset,
         });
       }
 
@@ -8074,6 +8360,12 @@ export const useApp = create<AppState>((set, get) => {
           : {}),
         ...(target.selectionText !== undefined
           ? { restoreSelectionText: target.selectionText }
+          : {}),
+        ...(target.selectionStartOffset !== undefined
+          ? { restoreSelectionStartOffset: target.selectionStartOffset }
+          : {}),
+        ...(target.selectionEndOffset !== undefined
+          ? { restoreSelectionEndOffset: target.selectionEndOffset }
           : {}),
         seq,
       };
@@ -8141,6 +8433,8 @@ export const useApp = create<AppState>((set, get) => {
               selectionStartLine: prevSource.selectionStartLine,
               selectionEndLine: prevSource.selectionEndLine,
               selectionText: prevSource.selectionText,
+              selectionStartOffset: prevSource.selectionStartOffset,
+              selectionEndOffset: prevSource.selectionEndOffset,
             });
           }
         }
@@ -8175,6 +8469,15 @@ export const useApp = create<AppState>((set, get) => {
     },
 
     closeFileTab: (tabId, path) => {
+      const panel = get().rightPanels[tabId];
+      if (panel) {
+        for (const rt of panel.tabs) {
+          if (rt.kind !== "files") continue;
+          if (!getDirtyPathsForRightTab(rt.id).includes(path)) continue;
+          if (!confirmDiscardFileDrafts([path])) return;
+          discardDraftsForRightTab(rt.id, [path]);
+        }
+      }
       set((state) => {
         const panel = state.rightPanels[tabId];
         if (!panel) return {};
@@ -8220,7 +8523,17 @@ export const useApp = create<AppState>((set, get) => {
       const targetTab = current.rightPanel.tabs.find((t) => t.id === rightTabId);
       if (!targetTab) return;
 
+      if (targetTab.kind === "files") {
+        const dirtyPaths = getDirtyPathsForRightTab(rightTabId);
+        if (dirtyPaths.length > 0) {
+          if (!confirmDiscardFileDrafts(dirtyPaths)) return;
+          discardDraftsForRightTab(rightTabId, dirtyPaths);
+        }
+        clearRightTabDraftTracking(rightTabId);
+      }
+
       if (targetTab.kind === "side_chat" && targetTab.threadId) {
+        sideChatUndoRegistry.delete(sideChatUndoKey(mainId, targetTab.threadId));
         const thread = current.sidePanel.threads.find((t) => t.id === targetTab.threadId);
         if (thread && (thread.live || thread.acpSessionId)) void closeSideProcess(mainId, thread, get().tabs[mainId].harness);
       }
@@ -8871,7 +9184,9 @@ export const useApp = create<AppState>((set, get) => {
       recallInFlight.add(tabId);
       set((state) => ({ recallingTabs: { ...state.recallingTabs, [tabId]: itemId } }));
       try {
-        const userTurnIndex = tab.chat.items.slice(0, itemIndex).filter((entry) => entry.kind === "user").length;
+        const visibleUserItems = tab.chat.items.filter((entry) => entry.kind === "user");
+        const userTurnIndex = visibleUserItems.findIndex((entry) => entry.id === itemId);
+        const userTurnsFromEnd = userTurnIndex >= 0 ? visibleUserItems.length - 1 - userTurnIndex : undefined;
         const hasLiveSideChat = Boolean(get().sideChats[tabId]?.threads.some((t) => t.live));
         if (tab.harness !== "codex" && (tab.live || hasLiveSideChat)) {
           await get().stopProcess(tabId);
@@ -8889,10 +9204,16 @@ export const useApp = create<AppState>((set, get) => {
           if (get().tabs[tabId]?.chat.sessionId !== tab.chat.sessionId) return;
         } else if (tab.chat.sessionId) {
           try {
-            const rewound = await bridge.rewindSession(tab.chat.sessionId, item.uuid ?? null, userTurnIndex);
+            const rewound = await bridge.rewindSession(
+              tab.chat.sessionId,
+              item.uuid ?? null,
+              userTurnIndex,
+              userTurnsFromEnd,
+            );
             nextSessionId = rewound.sessionId ?? undefined;
-          } catch {
-            nextSessionId = userTurnIndex === 0 ? undefined : tab.chat.sessionId;
+          } catch (error) {
+            get().showToast(msg("撤回失败：") + errorText(error), "error");
+            return;
           }
         }
 
@@ -8923,6 +9244,16 @@ export const useApp = create<AppState>((set, get) => {
               t.composerHistory ?? null,
               currentSnapshot,
               recalledSnapshot,
+            );
+            mainComposerUndoRegistry.onHistoryStep(
+              tabId,
+              {
+                segments: restoredSegments,
+                attachments: restoredAttachments,
+                caret: { kind: "end" },
+              },
+              nextHistory !== null,
+              Boolean(t.composerHistory),
             );
             return {
               ...t,

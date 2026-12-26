@@ -1044,6 +1044,7 @@ export function normalizeAttachments(
 export interface EditingQueueTarget {
   index: number;
   original: string;
+  id?: string;
 }
 
 export type ComposerSubmitMode = "send" | "queue" | "images_unsupported" | "disabled";
@@ -1081,11 +1082,44 @@ export function takeQueuedPromptAt(
   };
 }
 
+export function alignedQueueIds(
+  queueIds: readonly string[] | undefined,
+  length: number,
+): readonly string[] | undefined {
+  if (!queueIds || queueIds.length !== length) return undefined;
+  for (const id of queueIds) {
+    if (typeof id !== "string" || !id) return undefined;
+  }
+  return queueIds;
+}
+
+export function resolveQueuedItemIndex(
+  queueLength: number,
+  queueIds: readonly string[] | undefined,
+  fallbackIndex: number,
+  expectedId?: string,
+): number {
+  if (expectedId !== undefined) {
+    const ids = alignedQueueIds(queueIds, queueLength);
+    if (!ids) return -1;
+    return ids.indexOf(expectedId);
+  }
+  return fallbackIndex >= 0 && fallbackIndex < queueLength ? fallbackIndex : -1;
+}
+
 export function reconcileEditingQueueIndex(
   editing: EditingQueueTarget | null,
   queue: string[],
+  queueIds?: readonly string[],
 ): EditingQueueTarget | null {
   if (!editing) return null;
+  if (editing.id !== undefined) {
+    const ids = alignedQueueIds(queueIds, queue.length);
+    if (!ids) return null;
+    const idx = ids.indexOf(editing.id);
+    if (idx < 0) return null;
+    return idx === editing.index ? editing : { ...editing, index: idx };
+  }
   if (editing.index >= 0 && editing.index < queue.length && queue[editing.index] === editing.original) {
     return editing;
   }

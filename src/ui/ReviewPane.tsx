@@ -2173,9 +2173,8 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     }
   }, []);
 
-  // The index and MERGE_HEAD belong to the worktree, not the chat that started the pull.
-  // Probe metadata only while this view is visible. External git add/commit/abort and
-  // other agents all invalidate the same snapshot.
+  // Probe .git metadata plus a bounded worktree status/stat stamp while this view is visible.
+  // External git add/commit/abort and plain worktree file edits all invalidate the snapshot.
   useEffect(() => {
     const repos = snapshot?.repos.filter(repo => repo.indexStamp !== undefined);
     if (!repos?.length || !tab.cwd) return;
@@ -3537,6 +3536,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             kind,
             item.path,
             kind === "delete" ? item.status === "untracked" : false,
+            kind === "discard" || kind === "delete" ? (item.file.worktreeHash ?? null) : null,
           );
           if (res.ok) {
             succeeded.push(item);

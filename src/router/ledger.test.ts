@@ -70,8 +70,9 @@ describe("Router ledger archive", () => {
     const [loaded] = ledger.useRouter.getState().entries;
     expect(loaded).toMatchObject({ id: stuck.id, finished: true, error: "上次对话已中断" });
     expect(loaded.jobs[0].status).toBe("stopped");
-    await new Promise(r => setTimeout(r, 20));
-    expect(idb.rows().find(r => r.id === stuck.id).pending).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(idb.rows().find(r => r.id === stuck.id).pending).toBeUndefined();
+    }, { timeout: 2000, interval: 10 });
   });
 
   it("forgets sessions in rows that were never loaded and clears their summaries", async () => {
@@ -82,12 +83,13 @@ describe("Router ledger archive", () => {
     const { ledger, idb } = await boot(rows);
     await ledger.loadLedger({});
     expect(ledger.useRouter.getState().entries.some(e => e.id === source.id)).toBe(false);
-    ledger.forgetSession("claude", undefined, "gone");
-    await new Promise(r => setTimeout(r, 50));
+    await ledger.forgetSession("claude", undefined, "gone");
     const stored = (id: string) => idb.rows().find(r => r.id === id);
-    expect(stored(source.id)).toMatchObject({ answer: "" });
-    expect(stored(source.id).jobs[0]).toMatchObject({ status: "removed", message: "", title: "原会话已移除" });
-    expect(stored(summary.id).answer).toBe("");
+    await vi.waitFor(() => {
+      expect(stored(source.id)).toMatchObject({ answer: "" });
+      expect(stored(source.id).jobs[0]).toMatchObject({ status: "removed", message: "", title: "原会话已移除" });
+      expect(stored(summary.id).answer).toBe("");
+    }, { timeout: 2000, interval: 10 });
     expect(stored(rows[5].id).answer).toBe("回答5");
   });
 
@@ -98,8 +100,7 @@ describe("Router ledger archive", () => {
     const { ledger } = await boot(rows);
     await ledger.loadLedger({});
     expect(ledger.useRouter.getState().entries.find(e => e.id === rows[12].id)?.answer).toBe("总结");
-    ledger.forgetSession("claude", undefined, "gone");
-    await new Promise(r => setTimeout(r, 50));
+    await ledger.forgetSession("claude", undefined, "gone");
     expect(ledger.useRouter.getState().entries.find(e => e.id === rows[12].id)?.answer).toBe("");
   });
 

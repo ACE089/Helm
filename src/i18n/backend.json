@@ -786,5 +786,12 @@
   "生成提交信息超时，请重试": ["Commit message generation timed out. Try again","コミットメッセージの生成がタイムアウトしました。再試行してください","커밋 메시지 생성 시간이 초과되었습니다. 다시 시도하세요"],
   "Antigravity 临时会话清理失败，请检查会话历史": ["Failed to clean up the temporary Antigravity session. Check session history","Antigravity の一時セッションの削除に失敗しました。セッション履歴を確認してください","Antigravity 임시 세션 정리에 실패했습니다. 세션 기록을 확인하세요"],
   "未能提取到有效的提交信息": ["Could not extract a valid commit message","有効なコミットメッセージを抽出できませんでした","유효한 커밋 메시지를 추출하지 못했습니다"],
-  "Codex 未应用临时会话或工作区权限，已拒绝发送提交信息请求": ["Codex did not apply the ephemeral session or workspace sandbox policy; commit message request was refused","Codex が一時セッションまたはワークスペース権限を適用しなかったため、コミットメッセージ生成リクエストを拒否しました","Codex가 임시 세션 또는 작업 공간 권한 정책을 적용하지 않아 커밋 메시지 요청을 거부했습니다"]
+  "Codex 未应用临时会话或工作区权限，已拒绝发送提交信息请求": ["Codex did not apply the ephemeral session or workspace sandbox policy; commit message request was refused","Codex が一時セッションまたはワークスペース権限を適用しなかったため、コミットメッセージ生成リクエストを拒否しました","Codex가 임시 세션 또는 작업 공간 권한 정책을 적용하지 않아 커밋 메시지 요청을 거부했습니다"],
+  "读取文件差异失败": ["Failed to read file diff","ファイルの差分を読み取れませんでした","파일 차이를 읽을 수 없습니다"],
+  "读取 git 输出失败": ["Failed to read git output","git の出力を読み取れませんでした","git 출력을 읽지 못했습니다"],
+  "读取文件内容失败: {error}": ["Failed to read file content: {error}","ファイルの内容を読み取れませんでした: {error}","파일 내용을 읽지 못했습니다: {error}"],
+  "无法访问文件 {path}: {error}": ["Failed to access file {path}: {error}","ファイル {path} にアクセスできません: {error}","파일 {path}에 접근할 수 없습니다: {error}"],
+  "校验文件版本失败": ["Failed to verify file version","ファイルのバージョンを確認できませんでした","파일 버전을 확인하지 못했습니다"],
+  "文件在查看期间已被修改，已取消还原以保护新改动": ["The file changed while you were viewing it. Restore was cancelled to protect the new edits","表示中にファイルが変更されたため、新しい変更を守るために復元をキャンセルしました","보는 동안 파일이 변경되어 새 변경 사항을 보호하기 위해 되돌리기를 취소했습니다"],
+  "文件在查看期间已被修改，已取消删除以保护新改动": ["The file changed while you were viewing it. Deletion was cancelled to protect the new edits","表示中にファイルが変更されたため、新しい変更を守るために削除をキャンセルしました","보는 동안 파일이 변경되어 새 변경 사항을 보호하기 위해 삭제를 취소했습니다"]
 }

@@ -5,7 +5,9 @@ import {
   preserveDisplacedDraftOnRecall,
   stepComposerHistory,
   stepPromptHistory,
+  stepSideChatHistory,
   type ComposerDraftSnapshot,
+  type SideChatDraftSnapshot,
 } from "./input-history";
 import type { AttachmentItem, DraftSegment } from "./composer-model";
 import type { Item, UserImage } from "./types";
@@ -29,6 +31,15 @@ describe("collectPromptHistory", () => {
 
   it("returns empty array when there are no user prompts", () => {
     expect(collectPromptHistory([])).toEqual([]);
+  });
+
+  it("skips synthetic interrupted user markers so ArrowUp never recalls [Request interrupted by user]", () => {
+    const items: Item[] = [
+      { kind: "user", id: "u1", text: "帮我检查构建", images: [] },
+      { kind: "user", id: "u-int", text: "[Request interrupted by user]", images: [] },
+      { kind: "user", id: "u2", text: "继续排查", images: [] },
+    ];
+    expect(collectPromptHistory(items)).toEqual(["帮我检查构建", "继续排查"]);
   });
 });
 
@@ -229,5 +240,49 @@ describe("preserveDisplacedDraftOnRecall", () => {
     expect(afterSecondRecall!.savedDraft).toEqual(original);
     expect(afterSecondRecall!.recalledDraft).toEqual(earlierRecalled);
     expect(afterSecondRecall!.index).toBe(1);
+  });
+});
+
+describe("stepSideChatHistory", () => {
+  const history = ["side prompt 1", "side prompt 2"];
+
+  it("switches Up/Down even when a half-typed sentence with quotes and attachments is in Side Chat, and restores it cleanly", () => {
+    const partialDraft: SideChatDraftSnapshot = {
+      draft: "我打了一半的句子",
+      attachments: [
+        {
+          id: "side-att-1",
+          kind: "code",
+          index: 1,
+          name: "util.ts",
+          path: "/path/to/workspace/src/util.ts",
+        },
+      ],
+      quotes: [{ id: "sq-1", text: "引用的上下文" }],
+    };
+
+    const u1 = stepSideChatHistory(history, null, partialDraft, "up");
+    expect(u1).not.toBeNull();
+    expect(u1!.draft).toEqual({
+      draft: "side prompt 2",
+      attachments: [],
+      quotes: [],
+    });
+    expect(u1!.history?.index).toBe(1);
+
+    const u2 = stepSideChatHistory(history, u1!.history, u1!.draft, "up");
+    expect(u2!.draft.draft).toBe("side prompt 1");
+    expect(u2!.history?.index).toBe(0);
+    expect(stepSideChatHistory(history, u2!.history, u2!.draft, "up")).toBeNull();
+
+    const d1 = stepSideChatHistory(history, u2!.history, u2!.draft, "down");
+    expect(d1!.draft.draft).toBe("side prompt 2");
+    expect(d1!.draft.attachments).toEqual([]);
+    expect(d1!.draft.quotes).toEqual([]);
+
+    const d2 = stepSideChatHistory(history, d1!.history, d1!.draft, "down");
+    expect(d2).toEqual({ draft: partialDraft, history: null });
+    expect(d2!.draft.attachments).not.toBe(partialDraft.attachments);
+    expect(d2!.draft.quotes).not.toBe(partialDraft.quotes);
   });
 });

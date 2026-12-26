@@ -278,8 +278,13 @@ export function createTauriBridge(): Bridge {
         hintPath: hintPath ?? null,
       }),
     forkSession: (sessionId, targetUuid) => invoke<LoadedSession>("fork_session", { sessionId, targetUuid }),
-    rewindSession: (sessionId, targetUuid, userTurnIndex) =>
-      invoke<RewoundSession>("rewind_session", { sessionId, targetUuid, userTurnIndex }),
+    rewindSession: (sessionId, targetUuid, userTurnIndex, userTurnsFromEnd) =>
+      invoke<RewoundSession>("rewind_session", {
+        sessionId,
+        targetUuid,
+        userTurnIndex,
+        userTurnsFromEnd: userTurnsFromEnd ?? null,
+      }),
     renameSession: (sessionId, title) => invoke("rename_session", { sessionId, title }),
     deleteSession: (sessionId) => invoke<boolean>("delete_session", { sessionId }),
     antigravitySkill: (harness, action) => invoke<SkillInstallation>(`antigravity_skill_${action}`, { harness }),
@@ -394,6 +399,7 @@ export function createTauriBridge(): Bridge {
       action: "stage" | "unstage" | "discard" | "delete" | "stageAll" | "unstageAll",
       filePath?: string,
       untracked?: boolean,
+      expectedWorktreeHash?: string | null,
     ) =>
       invoke<GitActionResult>("git_file_action", {
         cwd,
@@ -401,6 +407,7 @@ export function createTauriBridge(): Bridge {
         action,
         filePath: filePath ?? null,
         untracked: untracked ?? null,
+        expectedWorktreeHash: expectedWorktreeHash ?? null,
       }).then(result => ({ ...result, message: localizeBackendMessage(result.message) })),
     gitCommit: (
       cwd: string,

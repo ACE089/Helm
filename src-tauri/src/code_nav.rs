@@ -19,7 +19,7 @@ use crate::project_files::{
 const MAX_SYMBOL_MATCHES: usize = 150;
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
 const MAX_CACHED_WORKSPACES: usize = 4;
-const INDEX_TTL: Duration = Duration::from_secs(4);
+const INDEX_TTL: Duration = Duration::from_secs(15);
 const MAX_INDEXED_FILES: usize = 30_000;
 
 #[derive(Debug, Clone, Default)]
@@ -1742,24 +1742,65 @@ fn index_cache() -> &'static Mutex<Vec<CachedWorkspaceIndex>> {
     WORKSPACE_INDEX_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-pub(crate) fn invalidate_workspace_file(canon_cwd: &Path, _rel_path: &str) {
+fn affects_jvm_index(rel_path: &str) -> bool {
+    let normalized = rel_path.replace('\\', "/");
+    let name = normalized.rsplit('/').next().unwrap_or(&normalized);
+    if matches!(
+        name,
+        "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "gradle.properties"
+            | "libs.versions.toml"
+    ) {
+        return true;
+    }
+    name.rsplit_once('.')
+        .map(|(_, ext)| {
+            ext.eq_ignore_ascii_case("java")
+                || ext.eq_ignore_ascii_case("kt")
+                || ext.eq_ignore_ascii_case("kts")
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn invalidate_workspace_file(canon_cwd: &Path, rel_path: &str) {
+    if !affects_jvm_index(rel_path) {
+        return;
+    }
     if let Ok(mut guard) = index_cache().lock() {
         guard.retain(|entry| entry.canon_cwd != canon_cwd);
     }
 }
 
-fn get_or_build_jvm_index(canon_cwd: &Path) -> Arc<JvmTypeIndex> {
+fn lookup_cached_jvm_index(canon_cwd: &Path) -> Option<Arc<JvmTypeIndex>> {
     if let Ok(mut guard) = index_cache().lock() {
         if let Some(pos) = guard.iter().position(|e| e.canon_cwd == canon_cwd) {
             if guard[pos].built_at.elapsed() < INDEX_TTL {
                 let entry = guard.remove(pos);
                 let cloned = entry.index.clone();
                 guard.push(entry);
-                return cloned;
+                return Some(cloned);
             } else {
                 guard.remove(pos);
             }
         }
+    }
+    None
+}
+
+fn get_or_build_jvm_index(canon_cwd: &Path) -> Arc<JvmTypeIndex> {
+    if let Some(cached) = lookup_cached_jvm_index(canon_cwd) {
+        return cached;
+    }
+    // Coalesce concurrent cold/stale builds so only one full walk runs per miss.
+    static BUILD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    let build_lock = BUILD_LOCK.get_or_init(|| Mutex::new(()));
+    let _build_guard = build_lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(cached) = lookup_cached_jvm_index(canon_cwd) {
+        return cached;
     }
 
     let parsed_files: Mutex<Vec<ParsedJvmFile>> = Mutex::new(Vec::new());
@@ -3596,6 +3637,18 @@ pub fn search_workspace_symbol_with_options(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jvm_index_invalidation_ignores_non_jvm_files() {
+        assert!(affects_jvm_index("src/main/java/com/example/App.java"));
+        assert!(affects_jvm_index("src/Main.kt"));
+        assert!(affects_jvm_index("build.gradle.kts"));
+        assert!(affects_jvm_index("pom.xml"));
+        assert!(!affects_jvm_index("README.md"));
+        assert!(!affects_jvm_index("docs/notes.txt"));
+        assert!(!affects_jvm_index("src/lib.rs"));
+        assert!(!affects_jvm_index("src/App.tsx"));
+    }
+
     use super::*;
 
     fn temp_workspace(label: &str) -> PathBuf {

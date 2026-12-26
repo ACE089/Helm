@@ -894,6 +894,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const [editing, setEditing] = useState<{
     index: number;
     original: string;
+    id?: string;
     value: string;
     attachments: AttachmentItem[];
     token: number;
@@ -911,7 +912,21 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const attachEditFilesRef = useRef<(files: Iterable<string | File>) => Promise<void>>(async () => undefined);
 
   useEffect(() => {
-    if (!editing || tab.queuedPrompts[editing.index] === editing.original) return;
+    if (!editing) return;
+    if (editing.id !== undefined) {
+      const ids = tab.task?.queuedIds;
+      if (!ids || ids.length !== tab.queuedPrompts.length) return;
+      const idx = ids.indexOf(editing.id);
+      if (idx < 0) {
+        editTokenRef.current += 1;
+        setEditing(undefined);
+        setEditDragOver(false);
+      } else if (idx !== editing.index) {
+        setEditing({ ...editing, index: idx });
+      }
+      return;
+    }
+    if (tab.queuedPrompts[editing.index] === editing.original) return;
     const shifted =
       editing.index > 0 && tab.queuedPrompts[editing.index - 1] === editing.original
         ? editing.index - 1
@@ -923,7 +938,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
     } else {
       setEditing({ ...editing, index: shifted });
     }
-  }, [tab.queuedPrompts, editing]);
+  }, [tab.queuedPrompts, tab.task?.queuedIds, editing]);
 
   const attachDraftFiles = async (fileList: FileList | File[]) => {
     const files = Array.from(fileList);
@@ -1097,12 +1112,17 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
         }}
       />
       {tab.queuedPrompts.map((prompt, i) => {
+        const rowId = tab.task?.queuedIds?.[i];
         const itemAttachments = resolveQueuedItemAttachments(tab.task, i);
-        const isEditing = editing?.index === i && editing.original === prompt;
-        const displayedAttachments = isEditing ? editing.attachments : itemAttachments;
+        const isEditing = editing
+          ? editing.id && rowId
+            ? editing.id === rowId
+            : editing.index === i && editing.original === prompt
+          : false;
+        const displayedAttachments = isEditing && editing ? editing.attachments : itemAttachments;
         return (
           <div
-            key={i}
+            key={rowId ?? i}
             ref={isEditing ? editDropRef : undefined}
             data-queued-edit-drop={isEditing ? tab.id : undefined}
             data-file-drop={fileDropZoneTone(isEditing && editDragOver, supportsImages || supportsFiles)}
@@ -1111,7 +1131,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
           >
             <div className="flex items-center gap-1">
               <span className="mr-1 text-xs text-muted">{i + 1}.</span>
-              {isEditing ? (
+              {isEditing && editing ? (
                 <>
                   <textarea
                     ref={editAreaRef}
@@ -1150,7 +1170,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                     disabled={!editing.value.trim() && editing.attachments.length === 0}
                     onClick={() => {
                       editTokenRef.current += 1;
-                      updateQueuedPrompt(i, editing.value, tab.id, undefined, editing.attachments);
+                      updateQueuedPrompt(i, editing.value, tab.id, undefined, editing.attachments, editing.id ?? rowId);
                       setEditing(undefined);
                       setEditDragOver(false);
                     }}
@@ -1170,6 +1190,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                       setEditing({
                         index: i,
                         original: prompt,
+                        id: rowId,
                         value: prompt,
                         attachments: itemAttachments.slice(),
                         token: editTokenRef.current,
@@ -1181,10 +1202,17 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
                   <button
                     className={action}
                     onClick={() => {
-                      removeQueuedPrompt(i, tab.id);
-                      editTokenRef.current += 1;
-                      setEditing(undefined);
-                      setEditDragOver(false);
+                      removeQueuedPrompt(i, tab.id, rowId);
+                      const removingEditedRow = editing
+                        ? editing.id && rowId
+                          ? editing.id === rowId
+                          : editing.index === i
+                        : false;
+                      if (removingEditedRow) {
+                        editTokenRef.current += 1;
+                        setEditing(undefined);
+                        setEditDragOver(false);
+                      }
                     }}
                   >
                     {msg("删除")}

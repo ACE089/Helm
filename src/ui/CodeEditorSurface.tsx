@@ -53,6 +53,75 @@ export const CODE_VIRTUAL_OVERSCAN = 64;
 export const CODE_VIRTUAL_STEP = 32;
 export const CODE_VIRTUAL_SSR_COUNT = 120;
 const WRAP_CHUNK_SIZE = 50;
+const MAX_CACHED_EDITOR_HISTORIES = 24;
+const sharedEditorHistories = new Map<string, EditorHistory>();
+
+export interface EditorHistorySyncResult {
+  history: EditorHistory;
+  switchedFile: boolean;
+  selection: { start: number; end: number } | null;
+}
+
+function takeEditorHistory(fileKey: string, initial: { text: string; selectionStart: number; selectionEnd: number }): EditorHistory {
+  const existing = sharedEditorHistories.get(fileKey);
+  if (existing) {
+    sharedEditorHistories.delete(fileKey);
+    sharedEditorHistories.set(fileKey, existing);
+    return existing;
+  }
+  const created = new EditorHistory(initial);
+  sharedEditorHistories.set(fileKey, created);
+  while (sharedEditorHistories.size > MAX_CACHED_EDITOR_HISTORIES) {
+    const oldest = sharedEditorHistories.keys().next().value;
+    if (oldest === undefined) break;
+    sharedEditorHistories.delete(oldest);
+  }
+  return created;
+}
+
+export function syncEditorHistoryForFile(
+  currentHistory: EditorHistory,
+  prevFileKey: string | null,
+  nextFileKey: string,
+  rawText: string,
+  caret: { start: number; end: number },
+): EditorHistorySyncResult {
+  if (prevFileKey !== nextFileKey) {
+    const nextHistory = takeEditorHistory(nextFileKey, {
+      text: rawText,
+      selectionStart: 0,
+      selectionEnd: 0,
+    });
+    if (nextHistory.current()?.text !== rawText) {
+      // File content changed externally or draft was discarded while inactive/unmounted; reset
+      // the cached undo stack so Ctrl/Cmd+Z cannot overwrite fresh content with stale snapshots.
+      nextHistory.reset({
+        text: rawText,
+        selectionStart: 0,
+        selectionEnd: 0,
+      });
+      return { history: nextHistory, switchedFile: true, selection: null };
+    }
+    const snap = nextHistory.current();
+    let selection: { start: number; end: number } | null = null;
+    if (snap && (snap.selectionStart > 0 || snap.selectionEnd > 0)) {
+      const s = Math.max(0, Math.min(rawText.length, snap.selectionStart));
+      const e = Math.max(s, Math.min(rawText.length, snap.selectionEnd));
+      selection = { start: s, end: e };
+    }
+    return { history: nextHistory, switchedFile: true, selection };
+  }
+  if (currentHistory.current()?.text !== rawText) {
+    const clampedStart = Math.max(0, Math.min(rawText.length, caret.start));
+    const clampedEnd = Math.max(clampedStart, Math.min(rawText.length, caret.end));
+    currentHistory.reset({
+      text: rawText,
+      selectionStart: clampedStart,
+      selectionEnd: clampedEnd,
+    });
+  }
+  return { history: currentHistory, switchedFile: false, selection: null };
+}
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
 
 export interface CursorStatus {
@@ -364,23 +433,26 @@ export const CodeEditorSurface = memo(
       active: boolean;
     } | null>(null);
 
-    // Reset history and caret when switching files.
-    useEffect(() => {
-      if (lastHistoryKeyRef.current !== fileKey) {
-        lastHistoryKeyRef.current = fileKey;
-        historyRef.current.reset({ text: rawText, selectionStart: 0, selectionEnd: 0 });
+    // Per-file history survives saves, tab switches, and preview unmount/remount; only an external
+    // content replacement (disk reload/discard) resets the undo baseline.
+    useLayoutEffect(() => {
+      const result = syncEditorHistoryForFile(
+        historyRef.current,
+        lastHistoryKeyRef.current || null,
+        fileKey,
+        rawText,
+        {
+          start: textareaRef.current?.selectionStart ?? 0,
+          end: textareaRef.current?.selectionEnd ?? 0,
+        },
+      );
+      lastHistoryKeyRef.current = fileKey;
+      if (!result.switchedFile) return;
+      historyRef.current = result.history;
+      if (result.selection) {
+        pendingSelectionRef.current = { ...result.selection, scroll: false };
+      } else {
         setCaretState(null);
-      } else if (historyRef.current.current()?.text !== rawText) {
-        // External reload synced a new baseline.
-        const curStart = textareaRef.current?.selectionStart ?? 0;
-        const curEnd = textareaRef.current?.selectionEnd ?? 0;
-        const clampedStart = Math.min(curStart, rawText.length);
-        const clampedEnd = Math.min(curEnd, rawText.length);
-        historyRef.current.reset({
-          text: rawText,
-          selectionStart: clampedStart,
-          selectionEnd: clampedEnd,
-        });
       }
     }, [fileKey, rawText]);
 
@@ -461,6 +533,7 @@ export const CodeEditorSurface = memo(
           textareaRef.current?.focus({ preventScroll: true });
         },
         setSelectionRange: (start: number, end: number, scroll = true) => {
+          pendingSelectionRef.current = null;
           const ta = textareaRef.current;
           if (ta) {
             const clampedStart = Math.max(0, Math.min(ta.value.length, start));

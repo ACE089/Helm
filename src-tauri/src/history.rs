@@ -847,6 +847,7 @@ pub fn rewind_session(
     session_id: &str,
     target_uuid: Option<&str>,
     user_turn_index: Option<usize>,
+    user_turns_from_end: Option<usize>,
 ) -> Result<RewoundSession, String> {
     let source_path = find_session_file(projects_root, session_id)?;
     let project_dir = source_path
@@ -862,16 +863,26 @@ pub fn rewind_session(
     let cut_idx = match by_uuid {
         Some(idx) => idx,
         None => {
-            let Some(turn_idx) = user_turn_index else {
-                return Err("未找到目标消息记录".to_string());
-            };
-            records
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| is_visible_user_message(r))
-                .nth(turn_idx)
-                .map(|(i, _)| i)
-                .ok_or_else(|| "未找到目标消息记录".to_string())?
+            if let Some(from_end) = user_turns_from_end {
+                records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| is_visible_user_message(r))
+                    .nth_back(from_end)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| "未找到目标消息记录".to_string())?
+            } else {
+                let Some(turn_idx) = user_turn_index else {
+                    return Err("未找到目标消息记录".to_string());
+                };
+                records
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| is_visible_user_message(r))
+                    .nth(turn_idx)
+                    .map(|(i, _)| i)
+                    .ok_or_else(|| "未找到目标消息记录".to_string())?
+            }
         }
     };
 
@@ -1491,7 +1502,7 @@ mod tests {
         assert_eq!(real_user_prompt(&summary_without_flags), None);
         assert!(!is_visible_user_message(&summary_without_flags));
 
-        let rewound = rewind_session(&dir, "compact-summary", None, Some(1)).unwrap();
+        let rewound = rewind_session(&dir, "compact-summary", None, Some(1), None).unwrap();
         let rewound_loaded = load_session(&dir, Path::new(rewound.path.as_deref().unwrap())).unwrap();
         assert_eq!(rewound_loaded.lines.len(), 2);
         assert_eq!(rewound_loaded.lines[0]["uuid"], "u1");
@@ -1573,12 +1584,50 @@ mod tests {
     }
 
     #[test]
+    fn rewind_session_turns_from_end_survives_truncated_head_and_missing_uuid() {
+        let dir = temp_projects_dir("rewind-from-end");
+        let file_path = dir.join("-Users-demo-app").join("long-sess.jsonl");
+        let mut lines = Vec::new();
+        for i in 0..10 {
+            lines.push(json!({
+                "type": "user",
+                "message": { "role": "user", "content": format!("q{i}") },
+                "sessionId": "long-sess",
+                "cwd": "/path/to/app"
+            }));
+            lines.push(json!({
+                "type": "assistant",
+                "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("a{i}") }] },
+                "uuid": format!("a{i}"),
+                "sessionId": "long-sess",
+                "cwd": "/path/to/app"
+            }));
+        }
+        let body = lines.iter().map(|v| serde_json::to_string(v).unwrap()).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(&file_path, body).unwrap();
+
+        let rewound = rewind_session(&dir, "long-sess", None, Some(1), Some(2)).unwrap();
+        let new_path = PathBuf::from(rewound.path.unwrap());
+        let raw = read_jsonl_records(&new_path).unwrap();
+        let prompts: Vec<&str> = raw
+            .iter()
+            .filter(|r| is_visible_user_message(r))
+            .filter_map(|r| r["message"]["content"].as_str())
+            .collect();
+        assert_eq!(prompts, vec!["q0", "q1", "q2", "q3", "q4", "q5", "q6"]);
+
+        assert!(rewind_session(&dir, "long-sess", None, Some(0), Some(99)).is_err());
+        assert!(file_path.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn rewind_session_handles_first_turn_later_turn_and_turn_index_fallback() {
         let dir = temp_projects_dir("rewind");
         write_sample_session(&dir, "orig");
 
         // Rewinding to the first visible user turn yields None (nothing visible remains before it)
-        let first = rewind_session(&dir, "orig", Some("u1"), Some(0)).unwrap();
+        let first = rewind_session(&dir, "orig", Some("u1"), Some(0), None).unwrap();
         assert_eq!(
             first,
             RewoundSession {
@@ -1588,7 +1637,7 @@ mod tests {
         );
 
         // Rewinding via user_turn_index fallback (turn 1 == u2, skipping tool_result tr1)
-        let second = rewind_session(&dir, "orig", Some("missing-uuid"), Some(1)).unwrap();
+        let second = rewind_session(&dir, "orig", Some("missing-uuid"), Some(1), None).unwrap();
         let new_id = second.session_id.expect("new session id");
         let new_path = PathBuf::from(second.path.expect("new path"));
         let loaded = load_session(&dir, &new_path).unwrap();
@@ -1604,7 +1653,7 @@ mod tests {
         assert_eq!(raw.last().unwrap()["leafUuid"], "tr1");
 
         // Path traversal rejected
-        assert!(rewind_session(&dir, "../orig", None, Some(0)).is_err());
+        assert!(rewind_session(&dir, "../orig", None, Some(0), None).is_err());
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1766,7 +1815,7 @@ mod tests {
         assert_eq!(loaded.lines.len(), 5);
 
         // rewind_session by user_turn_index=1 skips synthetic interrupt markers and cuts before u2
-        let rewound = rewind_session(&dir, "interrupted-sess", Some("missing-uuid"), Some(1)).unwrap();
+        let rewound = rewind_session(&dir, "interrupted-sess", Some("missing-uuid"), Some(1), None).unwrap();
         let rewound_path = PathBuf::from(rewound.path.expect("rewound path"));
         let rewound_loaded = load_session(&dir, &rewound_path).unwrap();
         let uuids: Vec<&str> = rewound_loaded

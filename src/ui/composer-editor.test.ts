@@ -23,6 +23,7 @@ import {
   normalizePastedText,
   parseClipboardDraftSegments,
   parseDomToSegments,
+  readComposerCaretPosition,
   reconcilePastedSegments,
   registerPasteText,
   resolvePasteText,
@@ -719,6 +720,17 @@ describe("isCaretOnVisualEdgeLine", () => {
     emptyDivEditor.append(d1, d2);
     expect(check(emptyDivEditor, d1, 0)).toEqual({ first: true, last: false });
     expect(check(emptyDivEditor, d2, 0)).toEqual({ first: false, last: true });
+
+    // 5. Single WebKit trailing sentinel <br> after inline text (`<div>半句话<br></div>`)
+    // must NOT add a phantom newline or block ArrowDown on the single line.
+    const sentinelEditor = new FakeElement("div");
+    const halfSentence = new FakeText("我打了一半的句子");
+    sentinelEditor.append(halfSentence, new FakeElement("br"));
+    expect(parseDomToSegments(sentinelEditor as unknown as HTMLElement)).toEqual([
+      { type: "text", text: "我打了一半的句子" },
+    ]);
+    expect(check(sentinelEditor, halfSentence, 8)).toEqual({ first: true, last: true });
+    expect(check(sentinelEditor, halfSentence, 3)).toEqual({ first: true, last: true });
   });
 
   it("detects soft-wrapped visual lines without hard line breaks", () => {
@@ -1473,5 +1485,54 @@ describe("isCaretOnVisualEdgeLine", () => {
         lineStartEnv.win as unknown as Window,
       ),
     ).toBeNull();
+  });
+
+  it("reads exact normalized segment caret positions across plain text, chips, and WebKit blocks", () => {
+    const editor = new FakeElement("div");
+    const chip = new FakeElement("span", {
+      classes: ["mention-chip"],
+      dataset: { attachmentId: "att-1", label: "App.tsx", kind: "code" },
+    });
+    const textAfter = new FakeText(" 帮我看看");
+    const line2Block = new FakeElement("div");
+    const line2Text = new FakeText("第二行");
+    line2Block.append(line2Text);
+    editor.append(chip, textAfter, line2Block);
+
+    const segments = parseDomToSegments(editor as unknown as HTMLElement);
+    expect(segments).toEqual([
+      { type: "mention", attachmentId: "att-1", label: "App.tsx", kind: "code" },
+      { type: "text", text: " 帮我看看\n第二行" },
+    ]);
+
+    // Caret before leading chip
+    const envBeforeChip = makeSelectionEnv(new FakeRange(editor, 0));
+    expect(
+      readComposerCaretPosition(
+        editor as unknown as HTMLElement,
+        segments,
+        envBeforeChip.win as unknown as Window,
+      ),
+    ).toEqual({ kind: "beforeSegment", segmentIndex: 0 });
+
+    // Caret inside text after chip on line 1
+    const envLine1 = makeSelectionEnv(new FakeRange(textAfter, 3));
+    expect(
+      readComposerCaretPosition(
+        editor as unknown as HTMLElement,
+        segments,
+        envLine1.win as unknown as Window,
+      ),
+    ).toEqual({ kind: "text", segmentIndex: 1, charOffset: 3 });
+
+    // Caret inside WebKit <div> block on line 2 (" 帮我看看" = 5 + "\n" = 1 + "第" = 1 -> offset 7)
+    const envLine2 = makeSelectionEnv(new FakeRange(line2Text, 1));
+    expect(
+      readComposerCaretPosition(
+        editor as unknown as HTMLElement,
+        segments,
+        envLine2.win as unknown as Window,
+      ),
+    ).toEqual({ kind: "text", segmentIndex: 1, charOffset: 7 });
   });
 });

@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::task::JoinSet;
 
@@ -363,6 +364,221 @@ async fn run_git_impl(
             exit_code: 124,
         },
     }
+}
+
+async fn read_stream_bounded<R>(mut reader: R, max_keep: usize) -> std::io::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut kept = Vec::with_capacity(max_keep.min(64 * 1024));
+    let mut buf = [0u8; 16 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if kept.len() < max_keep {
+            let take = (max_keep - kept.len()).min(n);
+            kept.extend_from_slice(&buf[..take]);
+        }
+    }
+    Ok(kept)
+}
+
+/// Runs `git` with bounded retained stdout/stderr while still draining both pipes to EOF so the
+/// child never blocks on a full pipe buffer. Timeout and spawn failures return non-zero exit codes.
+pub(crate) async fn run_git_bounded(
+    git_bin: &Path,
+    cwd: &Path,
+    args: &[&str],
+    timeout: Duration,
+    max_keep_stdout: usize,
+) -> GitOutput {
+    const MAX_STDERR_BYTES: usize = 64 * 1024;
+    let mut cmd = Command::new(git_bin);
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("PATH", effective_git_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return GitOutput {
+                stdout: Vec::new(),
+                stderr: err.to_string(),
+                exit_code: 1,
+            }
+        }
+    };
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let run = async {
+        let out_fut = async {
+            match stdout_pipe {
+                Some(pipe) => read_stream_bounded(pipe, max_keep_stdout).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let err_fut = async {
+            match stderr_pipe {
+                Some(pipe) => read_stream_bounded(pipe, MAX_STDERR_BYTES).await,
+                None => Ok(Vec::new()),
+            }
+        };
+        let (out_res, err_res) = tokio::join!(out_fut, err_fut);
+        let status_res = child.wait().await;
+        (out_res, err_res, status_res)
+    };
+
+    match tokio::time::timeout(timeout, run).await {
+        Ok((out_res, err_res, status_res)) => match (out_res, err_res, status_res) {
+            (Ok(stdout), Ok(stderr), Ok(status)) => GitOutput {
+                exit_code: status.code().unwrap_or(if status.success() { 0 } else { 1 }),
+                stdout,
+                stderr: String::from_utf8_lossy(&stderr).into_owned(),
+            },
+            _ => GitOutput {
+                stdout: Vec::new(),
+                stderr: "读取 git 输出失败".to_string(),
+                exit_code: 1,
+            },
+        },
+        Err(_) => {
+            let _ = child.kill().await;
+            GitOutput {
+                stdout: Vec::new(),
+                stderr: format!("git 命令超时（{}s）", timeout.as_secs()),
+                exit_code: 124,
+            }
+        }
+    }
+}
+
+fn fnv1a_mix(state: &mut u64, bytes: &[u8]) {
+    for byte in bytes {
+        *state ^= u64::from(*byte);
+        *state = state.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn extract_porcelain_v2_path_bytes(record: &[u8]) -> Option<&[u8]> {
+    if record.starts_with(b"? ") {
+        return Some(&record[2..]);
+    }
+    let spaces_needed = if record.starts_with(b"1 ") {
+        8
+    } else if record.starts_with(b"2 ") {
+        9
+    } else if record.starts_with(b"u ") {
+        10
+    } else {
+        return None;
+    };
+    let mut seen = 0usize;
+    for (idx, byte) in record.iter().enumerate() {
+        if *byte == b' ' {
+            seen += 1;
+            if seen == spaces_needed {
+                return Some(&record[idx + 1..]);
+            }
+        }
+    }
+    None
+}
+
+fn compute_repo_state_stamp_blocking(repo: &Path, porcelain_v2_z: &[u8]) -> String {
+    let base = crate::git_merge::stamp(repo);
+    let mut hash: u64 = 0xcbf29ce484222325;
+    let tokens: Vec<&[u8]> = porcelain_v2_z.split(|b| *b == 0).collect();
+    let mut index = 0usize;
+
+    while index < tokens.len() {
+        let record = tokens[index];
+        index += 1;
+        if record.is_empty() || record.starts_with(b"# ") || record.starts_with(b"! ") {
+            continue;
+        }
+        let Some(rel_bytes) = extract_porcelain_v2_path_bytes(record) else {
+            continue;
+        };
+        fnv1a_mix(&mut hash, record);
+        fnv1a_mix(&mut hash, &[0]);
+        if record.starts_with(b"2 ") {
+            if let Some(orig) = tokens.get(index) {
+                fnv1a_mix(&mut hash, orig);
+                fnv1a_mix(&mut hash, &[0]);
+            }
+            index += 1;
+        }
+        #[cfg(unix)]
+        let file_path = {
+            use std::os::unix::ffi::OsStrExt;
+            repo.join(std::ffi::OsStr::from_bytes(rel_bytes))
+        };
+        #[cfg(not(unix))]
+        let file_path = repo.join(String::from_utf8_lossy(rel_bytes).as_ref());
+        if let Ok(meta) = std::fs::symlink_metadata(&file_path) {
+            let mtime_ns = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            fnv1a_mix(&mut hash, &meta.len().to_le_bytes());
+            fnv1a_mix(&mut hash, &mtime_ns.to_le_bytes());
+            let kind = if meta.file_type().is_symlink() {
+                2u8
+            } else if meta.is_dir() {
+                1u8
+            } else {
+                0u8
+            };
+            fnv1a_mix(&mut hash, &[kind]);
+        } else {
+            fnv1a_mix(&mut hash, u64::MAX.to_le_bytes().as_slice());
+        }
+    }
+    format!("{base}:{hash:016x}")
+}
+
+async fn compute_repo_state_stamp_from_porcelain_v2(repo: &Path, porcelain_v2_z: Vec<u8>) -> String {
+    let repo_owned = repo.to_path_buf();
+    tokio::task::spawn_blocking(move || compute_repo_state_stamp_blocking(&repo_owned, &porcelain_v2_z))
+        .await
+        .unwrap_or_else(|_| crate::git_merge::stamp(repo))
+}
+
+/// Metadata stamp for `.git` entries plus a worktree status/stat digest so Review probes also
+/// notice external worktree edits (including files inside newly created untracked directories)
+/// that leave `.git/index` untouched.
+pub(crate) async fn compute_repo_state_stamp(git_bin: &Path, repo: &Path) -> String {
+    const MAX_STATUS_BYTES: usize = 8 * 1024 * 1024;
+    let res = run_git_bounded(
+        git_bin,
+        repo,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-uall",
+            "-z",
+        ],
+        GIT_OP_TIMEOUT,
+        MAX_STATUS_BYTES + 1,
+    )
+    .await;
+    if res.exit_code != 0 {
+        let repo_owned = repo.to_path_buf();
+        return tokio::task::spawn_blocking(move || crate::git_merge::stamp(&repo_owned))
+            .await
+            .unwrap_or_else(|_| crate::git_merge::stamp(repo));
+    }
+    compute_repo_state_stamp_from_porcelain_v2(repo, res.stdout).await
 }
 
 // Picks the remote git itself would use for this branch. Never guesses: an unconfigured,
@@ -1011,7 +1227,6 @@ async fn compute_worktree_hashes(
 }
 
 async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary {
-    let index_stamp = crate::git_merge::stamp(&repo.abs_path);
     let merge_head = crate::git_merge::head(&repo.abs_path);
     let (status_res, unstaged_stat_res, staged_stat_res, unpushed_res) = tokio::join!(
         run_git(
@@ -1039,6 +1254,14 @@ async fn read_repo_summary(git_bin: &Path, repo: DiscoveredRepo) -> RepoSummary 
             GIT_OP_TIMEOUT,
         ),
     );
+    let index_stamp = if status_res.exit_code == 0 {
+        compute_repo_state_stamp_from_porcelain_v2(&repo.abs_path, status_res.stdout.clone()).await
+    } else {
+        let repo_owned = repo.abs_path.clone();
+        tokio::task::spawn_blocking(move || crate::git_merge::stamp(&repo_owned))
+            .await
+            .unwrap_or_else(|_| crate::git_merge::stamp(&repo.abs_path))
+    };
 
     let abs_path_str = repo.abs_path.to_string_lossy().into_owned();
     if status_res.exit_code != 0 {
@@ -1739,22 +1962,19 @@ pub async fn read_file_diff_with_context(
             }
         }
 
-        let Ok(buffer) = tokio::fs::read(&file_abs_path).await else {
-            return Ok(GitFileDiff {
-                repo_rel_path: repo_rel_path.to_string(),
-                file_path: file_path.to_string(),
-                workspace_rel_path,
-                staged: false,
-                hunks: Vec::new(),
-                additions: 0,
-                deletions: 0,
-                first_changed_line: 1,
-                is_binary: false,
-                is_truncated: false,
-                raw_snippet: String::new(),
-                old_blob_oid: None,
-                old_path: None,
-            });
+        let read_result = async {
+            let file = tokio::fs::File::open(&file_abs_path).await?;
+            let mut limited = file.take((MAX_DIFF_BYTES + 1) as u64);
+            let mut buf = Vec::new();
+            limited.read_to_end(&mut buf).await?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        }
+        .await;
+        let buffer = match read_result {
+            Ok(buffer) => buffer,
+            Err(err) => {
+                return Err(GitError::io(format!("读取文件内容失败: {err}")));
+            }
         };
 
         if contains_nul_prefix(&buffer) {
@@ -1821,9 +2041,10 @@ pub async fn read_file_diff_with_context(
 
     let unified = if commit_context { "--unified=12" } else { "--unified=3" };
     let args: Vec<&str> = match (staged, commit_context) {
-        (true, true) => vec!["diff", "--cached", "--no-color", unified, "--", file_path],
-        (false, true) => vec!["diff", "--no-color", unified, "--", file_path],
+        (true, true) => vec!["--literal-pathspecs", "diff", "--cached", "--no-color", unified, "--", file_path],
+        (false, true) => vec!["--literal-pathspecs", "diff", "--no-color", unified, "--", file_path],
         (true, false) => vec![
+            "--literal-pathspecs",
             "diff",
             "--cached",
             "--full-index",
@@ -1835,6 +2056,7 @@ pub async fn read_file_diff_with_context(
             file_path,
         ],
         (false, false) => vec![
+            "--literal-pathspecs",
             "diff",
             "--full-index",
             "--no-ext-diff",
@@ -1846,7 +2068,17 @@ pub async fn read_file_diff_with_context(
         ],
     };
 
-    let diff_res = run_git(git_bin, &repo_abs_path, &args, GIT_OP_TIMEOUT).await;
+    let diff_res = run_git_bounded(
+        git_bin,
+        &repo_abs_path,
+        &args,
+        GIT_OP_TIMEOUT,
+        MAX_DIFF_BYTES + 1,
+    )
+    .await;
+    if diff_res.exit_code != 0 {
+        return Err(GitError::io(non_empty_error(&diff_res, "读取文件差异失败")));
+    }
     let raw_bytes = &diff_res.stdout;
     let has_nul = contains_nul_prefix(raw_bytes);
     let is_truncated = raw_bytes.len() > MAX_DIFF_BYTES;
@@ -1912,6 +2144,36 @@ async fn ensure_not_merging(git_bin: &Path, repo: &Path) -> Result<(), GitError>
     Ok(())
 }
 
+async fn current_worktree_blob_oid(
+    git_bin: &Path,
+    repo_abs_path: &Path,
+    file_path: &str,
+    target_abs_path: &Path,
+) -> Result<Option<String>, GitError> {
+    match std::fs::symlink_metadata(target_abs_path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(GitError::io(format!("无法访问文件 {file_path}: {err}"))),
+    }
+    let res = run_git(
+        git_bin,
+        repo_abs_path,
+        &["--literal-pathspecs", "hash-object", "--no-filters", "--", file_path],
+        GIT_OP_TIMEOUT,
+    )
+    .await;
+    if res.exit_code != 0 {
+        return Err(GitError::io(non_empty_error(&res, "校验文件版本失败")));
+    }
+    let oid = res.stdout_lossy().trim().to_string();
+    if oid.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(oid))
+    }
+}
+
 pub async fn perform_git_file_action(
     git_bin: &Path,
     cwd: &Path,
@@ -1919,6 +2181,27 @@ pub async fn perform_git_file_action(
     action: &str,
     file_path: Option<&str>,
     untracked: Option<bool>,
+) -> Result<GitActionResult, GitError> {
+    perform_git_file_action_with_options(
+        git_bin,
+        cwd,
+        repo_rel_path,
+        action,
+        file_path,
+        untracked,
+        None,
+    )
+    .await
+}
+
+pub async fn perform_git_file_action_with_options(
+    git_bin: &Path,
+    cwd: &Path,
+    repo_rel_path: &str,
+    action: &str,
+    file_path: Option<&str>,
+    untracked: Option<bool>,
+    expected_worktree_hash: Option<&str>,
 ) -> Result<GitActionResult, GitError> {
     let repo_abs_path = resolve_repo_path(cwd, repo_rel_path)?;
     ensure_not_merging(git_bin, &repo_abs_path).await?;
@@ -2034,6 +2317,21 @@ pub async fn perform_git_file_action(
             })
         }
         "discard" => {
+            if let Some(expected) = expected_worktree_hash.map(str::trim).filter(|s| !s.is_empty()) {
+                let current = current_worktree_blob_oid(
+                    git_bin,
+                    &repo_abs_path,
+                    file_path,
+                    &target_abs_path,
+                )
+                .await?;
+                if current.as_deref() != Some(expected) {
+                    return Ok(GitActionResult {
+                        ok: false,
+                        message: "文件在查看期间已被修改，已取消还原以保护新改动".to_string(),
+                    });
+                }
+            }
             if untracked.unwrap_or(false) {
                 let res = run_git(
                     git_bin,
@@ -2099,6 +2397,21 @@ pub async fn perform_git_file_action(
                 return Err(GitError::bad_request(format!(
                     "不支持删除目录: {file_path}"
                 )));
+            }
+            if let Some(expected) = expected_worktree_hash.map(str::trim).filter(|s| !s.is_empty()) {
+                let current = current_worktree_blob_oid(
+                    git_bin,
+                    &repo_abs_path,
+                    file_path,
+                    &target_abs_path,
+                )
+                .await?;
+                if current.as_deref() != Some(expected) {
+                    return Ok(GitActionResult {
+                        ok: false,
+                        message: "文件在查看期间已被修改，已取消删除以保护新改动".to_string(),
+                    });
+                }
             }
             match std::fs::remove_file(&target_abs_path) {
                 Ok(()) => Ok(GitActionResult {
@@ -3155,6 +3468,251 @@ index 111..222 100644
         let depth3 = discover_repositories(&multi.path, Some(3)).unwrap();
         let rels3: Vec<&str> = depth3.iter().map(|r| r.rel_path.as_str()).collect();
         assert_eq!(rels3, vec!["a/b/deep-repo", "order-core", "services/payment-gateway"]);
+    }
+
+    #[tokio::test]
+    async fn single_file_diff_treats_bracket_paths_literally_across_shapes() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("literal-diff-ws");
+        let repo_a = ws.path.join("repo-a");
+        let repo_b = ws.path.join("repo-b");
+        for repo in [&repo_a, &repo_b] {
+            init_repo(repo);
+            fs::write(repo.join("[id].ts"), "export const id = 1;\n").unwrap();
+            fs::write(repo.join("i.ts"), "export const i = 1;\n").unwrap();
+            git_sync_cmd(repo, &["--literal-pathspecs", "add", "--", "[id].ts", "i.ts"]);
+            git_sync_cmd(repo, &["commit", "-m", "init"]);
+            fs::write(repo.join("[id].ts"), "export const id = 2;\n").unwrap();
+            fs::write(repo.join("i.ts"), "export const i = 2;\n").unwrap();
+        }
+        for (cwd, rel_repo) in [(ws.path.clone(), "repo-a"), (repo_a.clone(), ".")] {
+            let unstaged = read_file_diff(&git_bin, &cwd, rel_repo, "[id].ts", false, false)
+                .await
+                .unwrap();
+            assert_eq!(unstaged.file_path, "[id].ts");
+            assert_eq!(unstaged.additions, 1);
+            assert_eq!(unstaged.deletions, 1);
+            assert!(unstaged
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|l| l.kind == "add" && l.text.contains("id = 2")));
+            assert!(!unstaged
+                .hunks
+                .iter()
+                .flat_map(|h| &h.lines)
+                .any(|l| l.text.contains("export const i = ")));
+
+            let commit_ctx = read_file_diff_with_context(
+                &git_bin, &cwd, rel_repo, "[id].ts", false, false, true,
+            )
+            .await
+            .unwrap();
+            assert_eq!(commit_ctx.additions, 1);
+            assert_eq!(commit_ctx.deletions, 1);
+        }
+
+        git_sync_cmd(&repo_a, &["--literal-pathspecs", "add", "--", "[id].ts"]);
+        let staged = read_file_diff(&git_bin, &ws.path, "repo-a", "[id].ts", true, false)
+            .await
+            .unwrap();
+        assert_eq!(staged.additions, 1);
+        assert_eq!(staged.deletions, 1);
+        assert!(staged
+            .hunks
+            .iter()
+            .flat_map(|h| &h.lines)
+            .any(|l| l.kind == "add" && l.text.contains("id = 2")));
+    }
+
+    #[tokio::test]
+    async fn read_file_diff_reports_errors_and_bounds_large_outputs() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("diff-errors-bounds");
+        init_repo(&ws.path);
+        fs::write(ws.path.join("a.txt"), "base\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "a.txt"]);
+        git_sync_cmd(&ws.path, &["commit", "-m", "init"]);
+        fs::write(ws.path.join("a.txt"), "changed\n").unwrap();
+
+        assert!(read_file_diff(&git_bin, &ws.path, ".", "missing.txt", false, true)
+            .await
+            .is_err());
+        let bad_bin = ws.path.join("nonexistent-git-binary");
+        assert!(read_file_diff(&bad_bin, &ws.path, ".", "a.txt", false, false)
+            .await
+            .is_err());
+
+        let tiny = run_git_bounded(&git_bin, &ws.path, &["--version"], GIT_OP_TIMEOUT, 4).await;
+        assert_eq!(tiny.exit_code, 0);
+        assert_eq!(tiny.stdout.len(), 4);
+
+        let big_untracked = "u".repeat(MAX_DIFF_BYTES * 2);
+        fs::write(ws.path.join("big-new.txt"), big_untracked.as_bytes()).unwrap();
+        let untracked = read_file_diff(&git_bin, &ws.path, ".", "big-new.txt", false, true)
+            .await
+            .unwrap();
+        assert!(untracked.is_truncated);
+        let rendered_chars: usize = untracked.hunks.iter().map(|h| h.lines.iter().map(|l| l.text.len()).sum::<usize>()).sum();
+        assert!(rendered_chars <= MAX_DIFF_BYTES);
+
+        let big_tracked = format!("{}{}", "base\n", "z\n".repeat(MAX_DIFF_BYTES));
+        fs::write(ws.path.join("a.txt"), big_tracked.as_bytes()).unwrap();
+        let tracked = read_file_diff(&git_bin, &ws.path, ".", "a.txt", false, false)
+            .await
+            .unwrap();
+        assert!(tracked.is_truncated);
+        let diff_line_bytes: usize = tracked.hunks.iter().map(|h| h.lines.iter().map(|l| l.text.len()).sum::<usize>()).sum();
+        assert!(diff_line_bytes <= MAX_DIFF_BYTES + 64);
+    }
+
+    #[tokio::test]
+    async fn discard_with_expected_hash_protects_new_external_edits() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("discard-hash-guard");
+        init_repo(&ws.path);
+        fs::write(ws.path.join("a.txt"), "v1\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "a.txt"]);
+        git_sync_cmd(&ws.path, &["commit", "-m", "init"]);
+        fs::write(ws.path.join("a.txt"), "user-v2\n").unwrap();
+        fs::write(ws.path.join("new.txt"), "u1\n").unwrap();
+
+        let hashes = compute_worktree_hashes(
+            &git_bin,
+            &ws.path,
+            &["a.txt".to_string(), "new.txt".to_string()],
+        )
+        .await;
+        let hash_a = hashes.get("a.txt").unwrap().clone();
+        let hash_new = hashes.get("new.txt").unwrap().clone();
+
+        let ok = perform_git_file_action_with_options(
+            &git_bin,
+            &ws.path,
+            ".",
+            "discard",
+            Some("a.txt"),
+            Some(false),
+            Some(&hash_a),
+        )
+        .await
+        .unwrap();
+        assert!(ok.ok, "{}", ok.message);
+        assert_eq!(fs::read_to_string(ws.path.join("a.txt")).unwrap(), "v1\n");
+
+        fs::write(ws.path.join("a.txt"), "ai-edited-later\n").unwrap();
+        let blocked = perform_git_file_action_with_options(
+            &git_bin,
+            &ws.path,
+            ".",
+            "discard",
+            Some("a.txt"),
+            Some(false),
+            Some(&hash_a),
+        )
+        .await
+        .unwrap();
+        assert!(!blocked.ok);
+        assert_eq!(fs::read_to_string(ws.path.join("a.txt")).unwrap(), "ai-edited-later\n");
+
+        fs::write(ws.path.join("new.txt"), "u2-external\n").unwrap();
+        let blocked_untracked = perform_git_file_action_with_options(
+            &git_bin,
+            &ws.path,
+            ".",
+            "discard",
+            Some("new.txt"),
+            Some(true),
+            Some(&hash_new),
+        )
+        .await
+        .unwrap();
+        assert!(!blocked_untracked.ok);
+        assert_eq!(fs::read_to_string(ws.path.join("new.txt")).unwrap(), "u2-external\n");
+
+        // Delete action with stale expected hash must also refuse deleting externally edited file.
+        let blocked_delete = perform_git_file_action_with_options(
+            &git_bin,
+            &ws.path,
+            ".",
+            "delete",
+            Some("new.txt"),
+            Some(true),
+            Some(&hash_new),
+        )
+        .await
+        .unwrap();
+        assert!(!blocked_delete.ok);
+        assert!(ws.path.join("new.txt").exists());
+
+        let updated_hashes = compute_worktree_hashes(
+            &git_bin,
+            &ws.path,
+            &["new.txt".to_string()],
+        )
+        .await;
+        let hash_new_v2 = updated_hashes.get("new.txt").unwrap().clone();
+        let ok_delete = perform_git_file_action_with_options(
+            &git_bin,
+            &ws.path,
+            ".",
+            "delete",
+            Some("new.txt"),
+            Some(true),
+            Some(&hash_new_v2),
+        )
+        .await
+        .unwrap();
+        assert!(ok_delete.ok, "{}", ok_delete.message);
+        assert!(!ws.path.join("new.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn repo_state_stamp_detects_worktree_edits_and_matches_snapshot() {
+        let git_bin = resolve_git_bin(None);
+        let ws = TempDir::new("repo-state-stamp");
+        init_repo(&ws.path);
+        fs::write(ws.path.join("a.txt"), "v1\n").unwrap();
+        git_sync_cmd(&ws.path, &["add", "a.txt"]);
+        git_sync_cmd(&ws.path, &["commit", "-m", "init"]);
+
+        let snap1 = read_workspace_git_snapshot(&git_bin, &ws.path, None).await.unwrap();
+        let direct1 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_eq!(snap1.repos[0].index_stamp, direct1);
+
+        fs::write(ws.path.join("a.txt"), "v2-longer\n").unwrap();
+        let stamp2 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_ne!(stamp2, direct1);
+        let snap2 = read_workspace_git_snapshot(&git_bin, &ws.path, None).await.unwrap();
+        assert_eq!(snap2.repos[0].index_stamp, stamp2);
+
+        // Already-modified file edited again (porcelain XY unchanged) still changes the stamp.
+        fs::write(ws.path.join("a.txt"), "v3-even-longer\n").unwrap();
+        let stamp3 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_ne!(stamp3, stamp2);
+
+        fs::write(ws.path.join("untracked.txt"), "hello\n").unwrap();
+        let stamp4 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_ne!(stamp4, stamp3);
+
+        // Files created and subsequently edited inside a brand-new untracked directory must also
+        // advance the stamp and still match read_workspace_git_snapshot.
+        fs::create_dir_all(ws.path.join("new-dir/sub")).unwrap();
+        fs::write(ws.path.join("new-dir/a.ts"), "export const a = 1;\n").unwrap();
+        let stamp5 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_ne!(stamp5, stamp4);
+        let snap5 = read_workspace_git_snapshot(&git_bin, &ws.path, None).await.unwrap();
+        assert_eq!(snap5.repos[0].index_stamp, stamp5);
+
+        fs::write(ws.path.join("new-dir/a.ts"), "export const a = 123456;\n").unwrap();
+        let stamp6 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_ne!(stamp6, stamp5);
+
+        fs::write(ws.path.join("new-dir/sub/b.ts"), "export const b = 2;\n").unwrap();
+        let stamp7 = compute_repo_state_stamp(&git_bin, &ws.path).await;
+        assert_ne!(stamp7, stamp6);
+        let snap7 = read_workspace_git_snapshot(&git_bin, &ws.path, None).await.unwrap();
+        assert_eq!(snap7.repos[0].index_stamp, stamp7);
     }
 
     #[tokio::test]

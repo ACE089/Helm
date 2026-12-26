@@ -39,6 +39,19 @@ import { msg, useUiLanguage } from "../locale";
 
 const TerminalPane = lazy(() => import("./TerminalPane"));
 
+const filesFullscreenCallbacks = new Map<string, () => void>();
+
+function getFilesRequestFullscreen(tabId: string): () => void {
+  let callback = filesFullscreenCallbacks.get(tabId);
+  if (!callback) {
+    callback = () => {
+      useApp.getState().setRightPanelFullscreen(true, tabId);
+    };
+    filesFullscreenCallbacks.set(tabId, callback);
+  }
+  return callback;
+}
+
 interface LauncherEntry {
   kind: LauncherKind;
   title: string;
@@ -408,6 +421,8 @@ export function RightWorkbenchPane({
     });
   }
 
+  const requestFilesFullscreen = getFilesRequestFullscreen(tab.id);
+
   const handleHeaderDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     const target = event.target as HTMLElement | null;
     if (autoFullscreen || target?.closest("button")) return;
@@ -623,7 +638,7 @@ export function RightWorkbenchPane({
                   fileRevealRequest={rt.fileRevealRequest}
                   active={visible}
                   fullscreen={fullscreen}
-                  onRequestFullscreen={() => setRightPanelFullscreen(true, tab.id)}
+                  onRequestFullscreen={requestFilesFullscreen}
                 />
               </div>
             );

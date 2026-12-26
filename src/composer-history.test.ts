@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { createMockBridge } from "./bridge/mock";
 import type { Bridge } from "./bridge/types";
-import { collectPromptHistory, stepComposerHistory, type ComposerDraftSnapshot } from "./chat/input-history";
+import {
+  collectPromptHistory,
+  stepComposerHistory,
+  stepSideChatHistory,
+  type ComposerDraftSnapshot,
+  type SideChatDraftSnapshot,
+} from "./chat/input-history";
 import type { AttachmentItem, DraftSegment } from "./chat/composer-model";
 import type { Item, UserImage } from "./chat/types";
 
@@ -466,5 +472,117 @@ describe("main composer history, recall, and hidden-attachment safety", () => {
       previewUrl: "helm-media://localhost/video-token",
       mediaType: "video/mp4",
     });
+  });
+
+  it("supports Up/Down prompt history with half-typed drafts, quotes, and attachments in Side Chat and restores undo snapshots", async () => {
+    useApp.getState().newChat("/path/to/workspace/proj-side-hist");
+    const tabId = useApp.getState().activeTabId!;
+    useApp.setState((state) => ({
+      tabs: {
+        ...state.tabs,
+        [tabId]: {
+          ...state.tabs[tabId],
+          harness: "claude",
+          live: true,
+        },
+      },
+    }));
+
+    const threadId = useApp.getState().createSideChatThread(tabId)!;
+    expect(threadId).toBeTruthy();
+
+    const sideImg: AttachmentItem = {
+      id: "side-img-1",
+      kind: "image",
+      index: 1,
+      name: "ui.png",
+      mediaType: "image/png",
+      data: "SIDE_IMG_DATA",
+    };
+
+    useApp.setState((state) => ({
+      sideChats: {
+        ...state.sideChats,
+        [tabId]: {
+          ...state.sideChats[tabId],
+          threads: state.sideChats[tabId].threads.map((t) =>
+            t.id === threadId
+              ? {
+                  ...t,
+                  draft: "侧边栏打了一半的句子",
+                  quotes: [{ id: "sq-1", text: "选中代码片段" }],
+                  attachments: [sideImg],
+                  chat: {
+                    ...t.chat,
+                    items: [
+                      { kind: "user", id: "su-1", text: "第一条侧边提问", images: [] },
+                      { kind: "user", id: "su-2", text: "第二条侧边提问", images: [] },
+                    ],
+                  },
+                }
+              : t,
+          ),
+        },
+      },
+    }));
+
+    const stepSide = (direction: "up" | "down"): boolean => {
+      const thread = useApp
+        .getState()
+        .sideChats[tabId].threads.find((t) => t.id === threadId)!;
+      const history = collectPromptHistory(thread.chat.items);
+      const current: SideChatDraftSnapshot = {
+        draft: thread.draft,
+        attachments: thread.attachments ?? [],
+        quotes: thread.quotes ?? [],
+      };
+      const next = stepSideChatHistory(history, thread.sideChatHistory ?? null, current, direction);
+      if (!next) return false;
+      useApp.getState().applySideChatHistory(next.draft, next.history, tabId, threadId);
+      return true;
+    };
+
+    // Up enters history from half-typed Side Chat sentence and hides unsent quotes & attachments
+    expect(stepSide("up")).toBe(true);
+    let thread = useApp.getState().sideChats[tabId].threads.find((t) => t.id === threadId)!;
+    expect(thread.draft).toBe("第二条侧边提问");
+    expect(thread.quotes).toEqual([]);
+    expect(thread.attachments).toEqual([]);
+
+    expect(stepSide("up")).toBe(true);
+    thread = useApp.getState().sideChats[tabId].threads.find((t) => t.id === threadId)!;
+    expect(thread.draft).toBe("第一条侧边提问");
+
+    // Down twice restores the exact half-typed sentence, quotes, and hydrated image attachment
+    expect(stepSide("down")).toBe(true);
+    expect(stepSide("down")).toBe(true);
+    thread = useApp.getState().sideChats[tabId].threads.find((t) => t.id === threadId)!;
+    expect(thread.draft).toBe("侧边栏打了一半的句子");
+    expect(thread.quotes).toEqual([{ id: "sq-1", text: "选中代码片段" }]);
+    expect(thread.attachments).toEqual([sideImg]);
+    expect(thread.sideChatHistory).toBeNull();
+
+    // Undo snapshot application restores main & side composer attachments with hydrated data intact
+    useApp.getState().applySideChatUndoSnapshot(
+      { draft: "撤回半句", attachments: [], quotes: [] },
+      tabId,
+      threadId,
+    );
+    expect(
+      useApp.getState().sideChats[tabId].threads.find((t) => t.id === threadId)?.draft,
+    ).toBe("撤回半句");
+
+    useApp.getState().applySideChatUndoSnapshot(
+      {
+        draft: "侧边栏打了一半的句子",
+        attachments: [{ id: "side-img-1", kind: "image", index: 1, name: "ui.png" }],
+        quotes: [{ id: "sq-1", text: "选中代码片段" }],
+      },
+      tabId,
+      threadId,
+    );
+    thread = useApp.getState().sideChats[tabId].threads.find((t) => t.id === threadId)!;
+    expect(thread.draft).toBe("侧边栏打了一半的句子");
+    expect(thread.attachments?.[0].data).toBe("SIDE_IMG_DATA");
   });
 });

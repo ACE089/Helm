@@ -1134,7 +1134,7 @@ export interface Bridge {
   loadSession(path: string): Promise<LoadedSession>;
   resolveSessionPath?(harness: HarnessId, sessionId: string, hintPath?: string | null): Promise<string | null>;
   forkSession(sessionId: string, targetUuid: string | null): Promise<LoadedSession>;
-  rewindSession(sessionId: string, targetUuid: string | null, userTurnIndex: number): Promise<RewoundSession>;
+  rewindSession(sessionId: string, targetUuid: string | null, userTurnIndex: number, userTurnsFromEnd?: number | null): Promise<RewoundSession>;
   renameSession(sessionId: string, title: string): Promise<void>;
   deleteSession(sessionId: string): Promise<boolean>;
   antigravitySkill(harness: SkillHost, action: "status" | "install" | "uninstall"): Promise<SkillInstallation>;
@@ -1207,6 +1207,7 @@ export interface Bridge {
     action: "stage" | "unstage" | "discard" | "delete" | "stageAll" | "unstageAll",
     filePath?: string,
     untracked?: boolean,
+    expectedWorktreeHash?: string | null,
   ): Promise<GitActionResult>;
   gitCommit(
     cwd: string,

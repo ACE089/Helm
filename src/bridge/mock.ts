@@ -1748,7 +1748,7 @@ export function createMockBridge(scenario: string): Bridge {
   };
 
   const mockRepoStamp = (repo: MockGitRepo): string => {
-    const sig = repo.entries.map((e) => `${e.staged ? "S" : "U"}:${e.status}:${e.path}`).join("|");
+    const sig = repo.entries.map((e) => `${e.staged ? "S" : "U"}:${e.status}:${e.path}:${e.additions}:${e.deletions}`).join("|");
     return `${repo.branch}:${repo.mergeHead ?? ""}:${repo.commits.length}:${sig}`;
   };
 
@@ -3868,7 +3868,7 @@ export function createMockBridge(scenario: string): Bridge {
         lines,
       };
     },
-    rewindSession: async (sessionId, targetUuid, userTurnIndex) => {
+    rewindSession: async (sessionId, targetUuid, userTurnIndex, userTurnsFromEnd) => {
       const existing = recordedSessions.get(sessionId);
       if (!existing) {
         return {
@@ -3879,6 +3879,20 @@ export function createMockBridge(scenario: string): Bridge {
       let cut = -1;
       if (targetUuid) {
         cut = existing.lines.findIndex((line) => line.uuid === targetUuid);
+      }
+      if (cut < 0 && typeof userTurnsFromEnd === "number") {
+        const userIndices: number[] = [];
+        for (let i = 0; i < existing.lines.length; i += 1) {
+          const line = existing.lines[i] as Record<string, unknown>;
+          if (line.type !== "user" || line.isMeta === true || line.isCompactSummary === true ||
+              line.isVisibleInTranscriptOnly === true || line.isSidechain === true) continue;
+          const content = (line.message as { content?: unknown } | undefined)?.content;
+          const isVisible = typeof content === "string" ||
+            (Array.isArray(content) && content.some((b: Record<string, unknown>) => b.type === "text" || b.type === "image"));
+          if (isVisible) userIndices.push(i);
+        }
+        const idx = userIndices.length - 1 - userTurnsFromEnd;
+        cut = idx >= 0 ? (userIndices[idx] ?? -1) : -1;
       }
       if (cut < 0) {
         let seen = 0;
@@ -4271,6 +4285,7 @@ export function createMockBridge(scenario: string): Bridge {
       action: "stage" | "unstage" | "discard" | "delete" | "stageAll" | "unstageAll",
       filePath?: string,
       untracked?: boolean,
+      _expectedWorktreeHash?: string | null,
     ): Promise<GitActionResult> => {
       const repos = getMockRepos(cwd.replace(/\/+$/, "") || "/Users/demo/workspace");
       const repo = repos.find((r) => r.relPath === repoRelPath);

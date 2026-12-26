@@ -46,6 +46,12 @@ import { SCOPE_LABELS, slashSuggestionsFor, type SlashSuggestion } from "../chat
 import { useSlashCommands } from "./use-slash-commands";
 import { collectPromptHistory, stepComposerHistory, type ComposerDraftSnapshot } from "../chat/input-history";
 import {
+  mainComposerUndoRegistry,
+  rememberHydratedAttachments,
+  type ComposerCaretPosition,
+  type ComposerEditSource,
+} from "../chat/composer-undo";
+import {
   COMPOSER_DRAFT_CLIPBOARD_MIME,
   clearEditorContentsNative,
   clearRangeNative,
@@ -65,6 +71,7 @@ import {
   normalizePastedText,
   parseClipboardDraftSegments,
   parseDomToSegments,
+  readComposerCaretPosition,
   reconcilePastedSegments,
   registerPasteText,
   resolvePasteText,
@@ -217,7 +224,6 @@ interface ComposerDragState {
 
 const LARGE_DRAFT_SYNC_THRESHOLD = 2000;
 const LARGE_DRAFT_SYNC_DEBOUNCE_MS = 80;
-const MAX_COMPOSER_UNDO_SNAPSHOTS = 30;
 
 function makeLocalId(prefix = "att"): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -414,6 +420,7 @@ function QueuedPromptsDock({
   allowImages,
   allowFiles,
   queuedPrompts,
+  queuedIds,
   queuedImages,
   queuedAttachments,
   injectedPrompts,
@@ -431,14 +438,15 @@ function QueuedPromptsDock({
   allowImages: boolean;
   allowFiles: boolean;
   queuedPrompts: string[];
+  queuedIds?: string[];
   queuedImages?: UserImage[][];
   queuedAttachments?: AttachmentItem[][];
   injectedPrompts: string[];
   injectedImages?: UserImage[][];
   injectedAttachments?: AttachmentItem[][];
-  onSteerNow: (index: number) => void;
-  onUpdate: (index: number, text: string, attachments: AttachmentItem[]) => void;
-  onRemove: (index: number) => void;
+  onSteerNow: (index: number, queueId?: string) => void;
+  onUpdate: (index: number, text: string, attachments: AttachmentItem[], queueId?: string) => void;
+  onRemove: (index: number, queueId?: string) => void;
   onToast: (text: string, level?: "info" | "warn" | "error") => void;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -481,7 +489,7 @@ function QueuedPromptsDock({
       setCollapsed(false);
     }
     setEditing((prev) => {
-      const next = reconcileEditingQueueIndex(prev, queuedPrompts);
+      const next = reconcileEditingQueueIndex(prev, queuedPrompts, queuedIds);
       if (prev && !next) {
         editTokenRef.current += 1;
         setEditText("");
@@ -489,7 +497,7 @@ function QueuedPromptsDock({
       }
       return next && prev ? { ...next, attachments: prev.attachments, token: prev.token } : null;
     });
-  }, [queuedPrompts]);
+  }, [queuedPrompts, queuedIds]);
 
   useEffect(() => {
     if (editing === null) return;
@@ -593,7 +601,13 @@ function QueuedPromptsDock({
   const startEdit = (index: number, prompt: string, attachments: AttachmentItem[]) => {
     setCollapsed(false);
     editTokenRef.current += 1;
-    setEditing({ index, original: prompt, attachments: attachments.slice(), token: editTokenRef.current });
+    setEditing({
+      index,
+      original: prompt,
+      id: queuedIds?.[index],
+      attachments: attachments.slice(),
+      token: editTokenRef.current,
+    });
     setEditText(prompt);
   };
 
@@ -607,23 +621,26 @@ function QueuedPromptsDock({
   const commitEdit = () => {
     if (editing === null) return;
     editTokenRef.current += 1;
-    onUpdate(editing.index, editText, editing.attachments);
+    onUpdate(editing.index, editText, editing.attachments, editing.id);
     setEditing(null);
     setEditText("");
     setEditDragOver(false);
   };
 
   const handleRemove = (index: number) => {
+    const rowId = queuedIds?.[index];
     if (editing !== null) {
-      if (editing.index === index) {
+      const removingEditedRow = editing.id && rowId ? editing.id === rowId : editing.index === index;
+      if (removingEditedRow) {
         editTokenRef.current += 1;
         setEditing(null);
         setEditText("");
-      } else if (index < editing.index) {
+        setEditDragOver(false);
+      } else if (!editing.id && index < editing.index) {
         setEditing({ ...editing, index: editing.index - 1 });
       }
     }
-    onRemove(index);
+    onRemove(index, rowId);
   };
 
   if (queuedPrompts.length === 0 && injectedPrompts.length === 0) return null;
@@ -717,13 +734,18 @@ function QueuedPromptsDock({
           {!collapsed && (
             <div className="max-h-[240px] divide-y divide-line/50 overflow-y-auto pb-2">
               {queuedPrompts.map((prompt, index) => {
-                const isEditing = editing?.index === index;
-                const attachments = isEditing ? editing.attachments : itemAttachmentsFor(index);
+                const rowId = queuedIds?.[index];
+                const isEditing = editing
+                  ? editing.id && rowId
+                    ? editing.id === rowId
+                    : editing.index === index
+                  : false;
+                const attachments = isEditing && editing ? editing.attachments : itemAttachmentsFor(index);
                 const mediaItems = buildQueuedMediaPreviewItems(attachments);
                 const emptyFallback = formatQueuedAttachmentSummary(attachments);
                 return (
                   <div
-                    key={`${index}-${prompt.slice(0, 24)}`}
+                    key={rowId ?? `${index}-${prompt.slice(0, 24)}`}
                     className="space-y-1.5 px-3.5 py-1.5 transition-colors"
                   >
                     <div className="flex items-start gap-2.5">
@@ -799,7 +821,7 @@ function QueuedPromptsDock({
                             <button
                               type="button"
                               disabled={!canLaunch}
-                              onClick={() => onSteerNow(index)}
+                              onClick={() => onSteerNow(index, rowId)}
                               title={running ? msg("立即发送到当前会话（将在工具边界或本轮结束后生效）") : msg("立即发送")}
                               aria-label={running ? msg("立即注入当前会话") : msg("立即发送")}
                               className="flex h-[26px] w-[26px] items-center justify-center rounded-md text-muted transition-colors hover:bg-hover hover:text-ink"
@@ -990,6 +1012,7 @@ export function Composer({
     sendQueuedNow,
     setDraftSegments,
     applyComposerHistory,
+    applyComposerUndoSnapshot,
     addAttachments,
     addFilePaths,
     hydrateAttachment,
@@ -1024,15 +1047,14 @@ export function Composer({
   } | null>(null);
   const lastSyncedTabIdRef = useRef<string>("");
   const lastSegmentsRef = useRef<DraftSegment[]>(tab.segments);
-  const epochInitialSegmentsRef = useRef<DraftSegment[]>(tab.segments);
-  const undoSnapshotsRef = useRef<DraftSegment[][]>([]);
-  const redoSnapshotsRef = useRef<DraftSegment[][]>([]);
-  const pendingUndoRestoreRef = useRef(false);
+  const lastAttachmentsRef = useRef<AttachmentItem[]>(tab.attachments);
+  const pendingInputSourceRef = useRef<ComposerEditSource>("input");
+  const skipNextExternalUndoRecordRef = useRef(false);
+  const historyBrowsePassRef = useRef(false);
   const suppressInputSyncRef = useRef(false);
   const pendingSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingSyncDirtyRef = useRef(false);
   const syncedEditorRef = useRef<HTMLDivElement | null>(null);
-  const hasEditedInEpochRef = useRef(false);
   const editorFocusedRef = useRef(false);
   const focusAfterMountRef = useRef(false);
   const lastFocusSeqRef = useRef<{ tabId: string; seq: number }>({
@@ -1043,6 +1065,7 @@ export function Composer({
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerDragCleanupRef = useRef<(() => void) | null>(null);
   const composerDragActiveRef = useRef(false);
+  const pendingCaretPositionRef = useRef<ComposerCaretPosition | null>(null);
   const pendingCaretAfterSegmentRef = useRef<number | null>(null);
   const pendingTextCaretRef = useRef<{ segmentIndex: number; charOffset: number } | null>(null);
 
@@ -1289,15 +1312,70 @@ export function Composer({
     [placeCaretAtEnd],
   );
 
-  const pushUndoSnapshot = useCallback((snapshot: DraftSegment[]) => {
-    const cloned = snapshot.map((seg) => ({ ...seg }));
-    const stack = undoSnapshotsRef.current;
-    stack.push(cloned);
-    if (stack.length > MAX_COMPOSER_UNDO_SNAPSHOTS) {
-      stack.splice(0, stack.length - MAX_COMPOSER_UNDO_SNAPSHOTS);
-    }
-    redoSnapshotsRef.current = [];
-  }, []);
+  const placeCaretBeforeSegmentIndex = useCallback(
+    (editor: HTMLElement, segments: readonly DraftSegment[], segIndex: number) => {
+      let domIndex = 0;
+      for (let i = 0; i < segIndex && i < segments.length; i += 1) {
+        const cur = segments[i];
+        if (cur.type !== "text" || cur.text.length > 0) {
+          domIndex += 1;
+        }
+      }
+      const child = editor.childNodes[domIndex];
+      const sel = window.getSelection();
+      if (!child || !sel) {
+        placeCaretAtEnd(editor);
+        return;
+      }
+      const range = document.createRange();
+      range.setStartBefore(child);
+      range.collapse(true);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      savedRangeRef.current = range.cloneRange();
+    },
+    [placeCaretAtEnd],
+  );
+
+  const placeCaretAtPosition = useCallback(
+    (
+      editor: HTMLElement,
+      segments: readonly DraftSegment[],
+      caret: ComposerCaretPosition,
+    ) => {
+      if (caret.kind === "text") {
+        placeCaretAtTextOffset(editor, segments, caret.segmentIndex, caret.charOffset);
+        return;
+      }
+      if (caret.kind === "afterSegment") {
+        placeCaretAfterSegmentIndex(editor, segments, caret.segmentIndex);
+        return;
+      }
+      if (caret.kind === "beforeSegment") {
+        placeCaretBeforeSegmentIndex(editor, segments, caret.segmentIndex);
+        return;
+      }
+      placeCaretAtEnd(editor);
+    },
+    [
+      placeCaretAfterSegmentIndex,
+      placeCaretAtEnd,
+      placeCaretAtTextOffset,
+      placeCaretBeforeSegmentIndex,
+    ],
+  );
+
+  const getTabUndoHistory = useCallback(() => {
+    const state = useApp.getState();
+    const liveTab =
+      state.tabs[tab.id] ?? (state.welcomeTab.id === tab.id ? state.welcomeTab : tab);
+    rememberHydratedAttachments(liveTab.attachments);
+    return mainComposerUndoRegistry.get(tab.id, {
+      segments: liveTab.segments,
+      attachments: liveTab.attachments,
+      caret: { kind: "end" },
+    });
+  }, [tab]);
 
   const unregisterPendingFlushRef = useRef<(() => void) | null>(null);
 
@@ -1332,6 +1410,22 @@ export function Composer({
       );
       const parsed = normalizeAfterEditorInput(lastSegmentsRef.current, orphanCheck.segments);
       if (!segmentsStructurallyEqual(parsed, liveTab.segments)) {
+        rememberHydratedAttachments(liveTab.attachments);
+        mainComposerUndoRegistry
+          .get(targetTabId, {
+            segments: liveTab.segments,
+            attachments: liveTab.attachments,
+            caret: { kind: "end" },
+          })
+          .record(
+            {
+              segments: parsed,
+              attachments: liveTab.attachments,
+              caret: readComposerCaretPosition(editor, parsed),
+            },
+            { source: pendingInputSourceRef.current },
+          );
+        pendingInputSourceRef.current = "input";
         state.setDraftSegments(parsed, targetTabId);
       }
     },
@@ -1361,6 +1455,8 @@ export function Composer({
       focusAfterMountRef.current = true;
     }
 
+    rememberHydratedAttachments(tab.attachments);
+
     if (isFreshMount) {
       if (lastSyncedTabIdRef.current && lastSyncedTabIdRef.current !== tab.id) {
         flushPendingDomForTab(lastSyncedTabIdRef.current);
@@ -1369,26 +1465,25 @@ export function Composer({
       }
       isComposingRef.current = false;
       syncedEditorRef.current = editor;
-      hasEditedInEpochRef.current = false;
-      if (!pendingUndoRestoreRef.current) {
-        undoSnapshotsRef.current = [];
-        redoSnapshotsRef.current = [];
-      }
-      pendingUndoRestoreRef.current = false;
       renderSegmentsToDom(editor, tab.segments);
       lastSegmentsRef.current = tab.segments;
-      epochInitialSegmentsRef.current = tab.segments;
+      lastAttachmentsRef.current = tab.attachments;
       lastSyncedTabIdRef.current = tab.id;
+      getTabUndoHistory();
       setShowPlaceholder(tab.segments.length === 0);
       const shouldFocus = visible && (focusAfterMountRef.current || editorFocusedRef.current);
+      const pendingCaretPos = pendingCaretPositionRef.current;
       const pendingCaretIdx = pendingCaretAfterSegmentRef.current;
       const pendingTextCaret = pendingTextCaretRef.current;
+      pendingCaretPositionRef.current = null;
       pendingCaretAfterSegmentRef.current = null;
       pendingTextCaretRef.current = null;
       focusAfterMountRef.current = false;
       if (shouldFocus) {
         editor.focus();
-        if (pendingTextCaret !== null) {
+        if (pendingCaretPos !== null) {
+          placeCaretAtPosition(editor, tab.segments, pendingCaretPos);
+        } else if (pendingTextCaret !== null) {
           placeCaretAtTextOffset(
             editor,
             tab.segments,
@@ -1409,26 +1504,64 @@ export function Composer({
       return;
     }
 
-    if (
-      lastSyncedTabIdRef.current !== tab.id ||
-      (tab.segments !== lastSegmentsRef.current &&
-        !segmentsStructurallyEqual(tab.segments, lastSegmentsRef.current))
-    ) {
+    const tabSwitched = lastSyncedTabIdRef.current !== tab.id;
+    const segmentsChanged =
+      tab.segments !== lastSegmentsRef.current &&
+      !segmentsStructurallyEqual(tab.segments, lastSegmentsRef.current);
+    const attachmentsIdentityChanged =
+      !tabSwitched &&
+      (tab.attachments.length !== lastAttachmentsRef.current.length ||
+        tab.attachments.some((att, i) => att.id !== lastAttachmentsRef.current[i]?.id));
+
+    if (tabSwitched || segmentsChanged) {
       if (lastSyncedTabIdRef.current && lastSyncedTabIdRef.current !== tab.id) {
         flushPendingDomForTab(lastSyncedTabIdRef.current);
       } else {
         clearPendingStoreSync();
       }
+      if (!tabSwitched) {
+        historyBrowsePassRef.current = false;
+        if (skipNextExternalUndoRecordRef.current) {
+          skipNextExternalUndoRecordRef.current = false;
+        } else {
+          getTabUndoHistory().record(
+            {
+              segments: tab.segments,
+              attachments: tab.attachments,
+              caret: pendingCaretPositionRef.current ?? { kind: "end" },
+            },
+            { source: "structural", forceBreak: true },
+          );
+        }
+      } else {
+        historyBrowsePassRef.current = false;
+        skipNextExternalUndoRecordRef.current = false;
+      }
       focusAfterMountRef.current = focusAfterMountRef.current || document.activeElement === editor;
       lastSegmentsRef.current = tab.segments;
+      lastAttachmentsRef.current = tab.attachments;
       lastSyncedTabIdRef.current = "";
-      undoSnapshotsRef.current = [];
-      redoSnapshotsRef.current = [];
-      pendingUndoRestoreRef.current = false;
       setEditorEpoch((n) => n + 1);
       return;
     }
+
+    if (attachmentsIdentityChanged) {
+      historyBrowsePassRef.current = false;
+      if (skipNextExternalUndoRecordRef.current) {
+        skipNextExternalUndoRecordRef.current = false;
+      } else {
+        getTabUndoHistory().record(
+          {
+            segments: tab.segments,
+            attachments: tab.attachments,
+            caret: readComposerCaretPosition(editor, tab.segments),
+          },
+          { source: "structural", forceBreak: true },
+        );
+      }
+    }
     lastSegmentsRef.current = tab.segments;
+    lastAttachmentsRef.current = tab.attachments;
 
     if (focusRequested && visible) {
       focusAfterMountRef.current = false;
@@ -1438,13 +1571,17 @@ export function Composer({
   }, [
     tab.id,
     tab.segments,
+    tab.attachments,
     tab.composerFocusSeq,
     editorEpoch,
     visible,
     isComposingRef,
     clearPendingStoreSync,
+    flushPendingDomForTab,
+    getTabUndoHistory,
     placeCaretAtEnd,
     placeCaretAfterSegmentIndex,
+    placeCaretAtPosition,
     placeCaretAtTextOffset,
   ]);
 
@@ -1733,66 +1870,111 @@ export function Composer({
     }
   }, []);
 
-  const syncDomToStore = useCallback((): boolean => {
-    clearPendingStoreSync();
-    const editor = editorRef.current;
-    if (!editor || isComposingRef.current) return false;
-    const state = useApp.getState();
-    const liveTab =
-      state.tabs[tab.id] ?? (state.welcomeTab.id === tab.id ? state.welcomeTab : null);
-    const validAttachmentIds = new Set((liveTab?.attachments ?? []).map((att) => att.id));
+  const syncDomToStore = useCallback(
+    (sourceOverride?: ComposerEditSource): boolean => {
+      clearPendingStoreSync();
+      const editor = editorRef.current;
+      if (!editor || isComposingRef.current) return false;
+      const state = useApp.getState();
+      const liveTab =
+        state.tabs[tab.id] ?? (state.welcomeTab.id === tab.id ? state.welcomeTab : null);
+      const liveAttachments = liveTab?.attachments ?? [];
+      rememberHydratedAttachments(liveAttachments);
+      const validAttachmentIds = new Set(liveAttachments.map((att) => att.id));
 
-    const rawParsed = parseDomToSegments(editor, lastSegmentsRef.current);
-    const orphanCheck = stripOrphanMentions(
-      rawParsed,
-      validAttachmentIds,
-      lastSegmentsRef.current,
-    );
-    const parsed = normalizeAfterEditorInput(lastSegmentsRef.current, orphanCheck.segments);
-    const isEffectivelyEmpty = parsed.length === 0;
+      const rawParsed = parseDomToSegments(editor, lastSegmentsRef.current);
+      const orphanCheck = stripOrphanMentions(
+        rawParsed,
+        validAttachmentIds,
+        lastSegmentsRef.current,
+      );
+      const parsed = normalizeAfterEditorInput(lastSegmentsRef.current, orphanCheck.segments);
+      const isEffectivelyEmpty = parsed.length === 0;
+      const source = sourceOverride ?? pendingInputSourceRef.current;
+      pendingInputSourceRef.current = "input";
 
-    if (orphanCheck.stripped) {
-      focusAfterMountRef.current = document.activeElement === editor;
-      lastSegmentsRef.current = parsed;
-      lastSyncedTabIdRef.current = "";
-      setShowPlaceholder(isEffectivelyEmpty);
-      setDraftSegments(parsed);
-      setEditorEpoch((n) => n + 1);
-      return true;
-    }
-
-    if (isEffectivelyEmpty && rawParsed.length > 0) {
-      suppressInputSyncRef.current = true;
-      try {
-        clearEditorContentsNative(editor);
-      } finally {
-        suppressInputSyncRef.current = false;
+      if (orphanCheck.stripped) {
+        historyBrowsePassRef.current = false;
+        getTabUndoHistory().record(
+          {
+            segments: parsed,
+            attachments: liveAttachments,
+            caret: readComposerCaretPosition(editor, parsed),
+          },
+          {
+            source,
+            forceBreak: source === "paste" || source === "cut" || source === "structural",
+          },
+        );
+        skipNextExternalUndoRecordRef.current = true;
+        focusAfterMountRef.current = document.activeElement === editor;
+        lastSegmentsRef.current = parsed;
+        lastAttachmentsRef.current = liveAttachments;
+        lastSyncedTabIdRef.current = "";
+        setShowPlaceholder(isEffectivelyEmpty);
+        setDraftSegments(parsed);
+        setEditorEpoch((n) => n + 1);
+        return true;
       }
-      if (document.activeElement === editor) {
-        const sel = window.getSelection();
-        if (
-          !sel ||
-          sel.rangeCount === 0 ||
-          !sel.anchorNode ||
-          !editor.contains(sel.anchorNode)
-        ) {
-          placeCaretAtEnd(editor);
+
+      if (isEffectivelyEmpty && rawParsed.length > 0) {
+        suppressInputSyncRef.current = true;
+        try {
+          clearEditorContentsNative(editor);
+        } finally {
+          suppressInputSyncRef.current = false;
+        }
+        if (document.activeElement === editor) {
+          const sel = window.getSelection();
+          if (
+            !sel ||
+            sel.rangeCount === 0 ||
+            !sel.anchorNode ||
+            !editor.contains(sel.anchorNode)
+          ) {
+            placeCaretAtEnd(editor);
+          }
         }
       }
-    }
 
-    const changed =
-      lastSyncedTabIdRef.current !== tab.id ||
-      !segmentsStructurallyEqual(parsed, lastSegmentsRef.current);
-    setShowPlaceholder(isEffectivelyEmpty);
-    if (!changed) {
-      return false;
-    }
-    lastSegmentsRef.current = parsed;
-    lastSyncedTabIdRef.current = tab.id;
-    setDraftSegments(parsed);
-    return true;
-  }, [tab.id, isComposingRef, clearPendingStoreSync, setDraftSegments, placeCaretAtEnd]);
+      const attachmentsChanged =
+        liveAttachments.length !== lastAttachmentsRef.current.length ||
+        liveAttachments.some((att, i) => att.id !== lastAttachmentsRef.current[i]?.id);
+      const changed =
+        lastSyncedTabIdRef.current !== tab.id ||
+        !segmentsStructurallyEqual(parsed, lastSegmentsRef.current) ||
+        attachmentsChanged;
+      setShowPlaceholder(isEffectivelyEmpty);
+      if (!changed) {
+        return false;
+      }
+      historyBrowsePassRef.current = false;
+      getTabUndoHistory().record(
+        {
+          segments: parsed,
+          attachments: liveAttachments,
+          caret: readComposerCaretPosition(editor, parsed),
+        },
+        {
+          source,
+          forceBreak: source === "paste" || source === "cut" || source === "structural",
+        },
+      );
+      lastSegmentsRef.current = parsed;
+      lastAttachmentsRef.current = liveAttachments;
+      lastSyncedTabIdRef.current = tab.id;
+      setDraftSegments(parsed);
+      return true;
+    },
+    [
+      tab.id,
+      isComposingRef,
+      clearPendingStoreSync,
+      getTabUndoHistory,
+      setDraftSegments,
+      placeCaretAtEnd,
+    ],
+  );
 
   const flushPendingStoreSync = useCallback(() => {
     if (pendingSyncDirtyRef.current || pendingSyncTimerRef.current !== null) {
@@ -1803,6 +1985,7 @@ export function Composer({
   const scheduleOrSyncInput = useCallback(() => {
     const editor = editorRef.current;
     if (!editor || isComposingRef.current) return;
+    historyBrowsePassRef.current = false;
     const textLen = (editor.textContent ?? "").length;
     const hadContent = hasDraftSegmentsContent(lastSegmentsRef.current);
     const hasNow = textLen > 0 || Boolean(editor.querySelector(".mention-chip, .quote-chip, .paste-chip"));
@@ -1812,8 +1995,7 @@ export function Composer({
       textLen >= LARGE_DRAFT_SYNC_THRESHOLD &&
       !hasBtwPrefixInSegments(lastSegmentsRef.current)
     ) {
-      hasEditedInEpochRef.current = true;
-      redoSnapshotsRef.current = [];
+      getTabUndoHistory().disarmArrowDownRedo();
       setShowPlaceholder(false);
       pendingSyncDirtyRef.current = true;
       if (!unregisterPendingFlushRef.current) {
@@ -1832,71 +2014,69 @@ export function Composer({
       }, LARGE_DRAFT_SYNC_DEBOUNCE_MS);
       return;
     }
-    if (syncDomToStore()) {
-      hasEditedInEpochRef.current = true;
-    }
-  }, [isComposingRef, syncDomToStore]);
+    syncDomToStore();
+  }, [getTabUndoHistory, isComposingRef, syncDomToStore]);
 
-  const tryCustomHistory = useCallback(
-    (direction: "undo" | "redo"): boolean => {
+  const performComposerUndo = useCallback(
+    (mode: "undo" | "redo" | "arrowDownRedo"): boolean => {
       flushPendingStoreSync();
+      const history = getTabUndoHistory();
       const editor = editorRef.current;
-      const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
-      const atEpochBaseline =
-        !hasEditedInEpochRef.current ||
-        segmentsStructurallyEqual(current, epochInitialSegmentsRef.current);
-      if (!atEpochBaseline) return false;
-
-      if (direction === "undo") {
-        const prev = undoSnapshotsRef.current.pop();
-        if (!prev) return false;
-        redoSnapshotsRef.current.push(current.map((seg) => ({ ...seg })));
-        pendingUndoRestoreRef.current = true;
-        focusAfterMountRef.current = true;
-        setHoveredChip(null);
-        lastSegmentsRef.current = prev;
-        lastSyncedTabIdRef.current = "";
-        setDraftSegments(prev);
-        setEditorEpoch((n) => n + 1);
-        return true;
+      if (editor && !history.canUndo() && !history.canRedo()) {
+        const liveSegments = parseDomToSegments(editor, lastSegmentsRef.current);
+        history.syncCaret({
+          segments: liveSegments,
+          attachments: tab.attachments,
+          caret: readComposerCaretPosition(editor, liveSegments),
+        });
       }
+      const target =
+        mode === "undo"
+          ? history.undo()
+          : mode === "arrowDownRedo"
+            ? history.redoFromArrowDown()
+            : history.redo();
+      if (!target) return false;
 
-      const next = redoSnapshotsRef.current.pop();
-      if (!next) return false;
-      undoSnapshotsRef.current.push(current.map((seg) => ({ ...seg })));
-      pendingUndoRestoreRef.current = true;
+      historyBrowsePassRef.current = false;
+      skipNextExternalUndoRecordRef.current = true;
+      pendingCaretPositionRef.current = target.caret;
       focusAfterMountRef.current = true;
       setHoveredChip(null);
-      lastSegmentsRef.current = next;
+      setTrigger(null);
+      dismissedTriggerRef.current = null;
+      lastSegmentsRef.current = target.segments;
+      lastAttachmentsRef.current = target.attachments;
       lastSyncedTabIdRef.current = "";
-      setDraftSegments(next);
+      applyComposerUndoSnapshot(tab.id, target.segments, target.attachments);
       setEditorEpoch((n) => n + 1);
       return true;
     },
-    [flushPendingStoreSync, setDraftSegments],
+    [
+      applyComposerUndoSnapshot,
+      flushPendingStoreSync,
+      getTabUndoHistory,
+      tab.attachments,
+      tab.id,
+    ],
   );
 
-  // Guard against stale native undo/redo across tab switches, sends, history steps, or recalls,
-  // and handle 1-step custom undo/redo for expanded paste chips.
+  // Route all native undo/redo input events through SmartUndoHistory so browser
+  // historyUndo/historyRedo never leaks across tab boundaries or fights smart checkpoints.
   useEffect(() => {
     const editor = editorRef.current;
     if (!editor) return;
     const handleBeforeInput = (event: InputEvent) => {
       if (!isHistoryInputType(event.inputType)) return;
+      event.preventDefault();
       const dir = event.inputType === "historyUndo" ? "undo" : "redo";
-      if (tryCustomHistory(dir)) {
-        event.preventDefault();
-        return;
-      }
-      if (!hasEditedInEpochRef.current) {
-        event.preventDefault();
-      }
+      performComposerUndo(dir);
     };
     editor.addEventListener("beforeinput", handleBeforeInput);
     return () => {
       editor.removeEventListener("beforeinput", handleBeforeInput);
     };
-  }, [tab.id, editorEpoch, tryCustomHistory]);
+  }, [tab.id, editorEpoch, performComposerUndo]);
 
   // Flush any pending debounced large-draft sync on unmount.
   useEffect(() => {
@@ -1991,14 +2171,12 @@ export function Composer({
       } finally {
         suppressInputSyncRef.current = false;
       }
-      hasEditedInEpochRef.current = true;
-      redoSnapshotsRef.current = [];
       if (!result.usedNative && result.fallbackSpace) {
         placeCaretAfterNode(result.fallbackSpace);
       } else {
         saveCaretPosition();
       }
-      syncDomToStore();
+      syncDomToStore("structural");
       setTrigger(null);
     },
     [flushPendingStoreSync, getInsertionRange, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
@@ -2009,7 +2187,6 @@ export function Composer({
       flushPendingStoreSync();
       const editor = editorRef.current;
       if (!editor || !plainText) return;
-      const prevSegments = parseDomToSegments(editor);
       const range = getInsertionRange(editor);
       const chip = createPasteChipElement({
         type: "paste",
@@ -2024,37 +2201,29 @@ export function Composer({
         suppressInputSyncRef.current = false;
       }
       if (!result.usedNative) {
-        pushUndoSnapshot(prevSegments);
         if (result.fallbackSpace) {
           placeCaretAfterNode(result.fallbackSpace);
         }
-        syncDomToStore();
-        epochInitialSegmentsRef.current = lastSegmentsRef.current;
-        hasEditedInEpochRef.current = false;
       } else {
-        hasEditedInEpochRef.current = true;
-        redoSnapshotsRef.current = [];
         saveCaretPosition();
-        syncDomToStore();
       }
+      syncDomToStore("paste");
       setTrigger(null);
     },
     [
       flushPendingStoreSync,
       getInsertionRange,
       placeCaretAfterNode,
-      pushUndoSnapshot,
       saveCaretPosition,
       syncDomToStore,
     ],
   );
 
   const insertTextAtCaret = useCallback(
-    (text: string) => {
+    (text: string, source: ComposerEditSource = "structural") => {
       flushPendingStoreSync();
       const editor = editorRef.current;
       if (!editor || !text) return;
-      const prevSegments = parseDomToSegments(editor);
       const range = getInsertionRange(editor);
       suppressInputSyncRef.current = true;
       let result: ReturnType<typeof insertPlainTextAtRange>;
@@ -2064,26 +2233,19 @@ export function Composer({
         suppressInputSyncRef.current = false;
       }
       if (!result.usedNative) {
-        pushUndoSnapshot(prevSegments);
         if (result.fallbackNode) {
           placeCaretAfterNode(result.fallbackNode);
         }
-        syncDomToStore();
-        epochInitialSegmentsRef.current = lastSegmentsRef.current;
-        hasEditedInEpochRef.current = false;
       } else {
-        hasEditedInEpochRef.current = true;
-        redoSnapshotsRef.current = [];
         saveCaretPosition();
-        syncDomToStore();
       }
+      syncDomToStore(source);
       setTrigger(null);
     },
     [
       flushPendingStoreSync,
       getInsertionRange,
       placeCaretAfterNode,
-      pushUndoSnapshot,
       saveCaretPosition,
       syncDomToStore,
     ],
@@ -2117,14 +2279,12 @@ export function Composer({
       } finally {
         suppressInputSyncRef.current = false;
       }
-      hasEditedInEpochRef.current = true;
-      redoSnapshotsRef.current = [];
       if (!result.usedNative && result.fallbackSpace) {
         placeCaretAfterNode(result.fallbackSpace);
       } else {
         saveCaretPosition();
       }
-      syncDomToStore();
+      syncDomToStore("structural");
       setTrigger(null);
     },
     [flushPendingStoreSync, insertMentionAtCaret, isComposingRef, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
@@ -2151,14 +2311,12 @@ export function Composer({
       } finally {
         suppressInputSyncRef.current = false;
       }
-      hasEditedInEpochRef.current = true;
-      redoSnapshotsRef.current = [];
       if (!result.usedNative && result.fallbackNode) {
         placeCaretAfterNode(result.fallbackNode);
       } else {
         saveCaretPosition();
       }
-      syncDomToStore();
+      syncDomToStore("structural");
       setTrigger(null);
     },
     [flushPendingStoreSync, insertTextAtCaret, isComposingRef, placeCaretAfterNode, saveCaretPosition, syncDomToStore],
@@ -2175,8 +2333,7 @@ export function Composer({
         range.setEnd(active.textNode, Math.min(active.endOffset, maxLen));
         clearRangeNative(editor, range);
         saveCaretPosition();
-        hasEditedInEpochRef.current = true;
-        syncDomToStore();
+        syncDomToStore("structural");
       }
       dismissedTriggerRef.current = null;
       setTrigger(null);
@@ -2507,28 +2664,30 @@ export function Composer({
           suppressInputSyncRef.current = false;
         }
         if (deleted) {
-          hasEditedInEpochRef.current = true;
-          redoSnapshotsRef.current = [];
           setHoveredChip(null);
           saveCaretPosition();
-          syncDomToStore();
+          syncDomToStore("structural");
           return;
         }
       }
       const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
       const next = removeQuoteSegment(current, quoteId);
       if (next === current) return;
-      pushUndoSnapshot(current);
-      pendingUndoRestoreRef.current = true;
+      historyBrowsePassRef.current = false;
+      getTabUndoHistory().record(
+        { segments: next, attachments: tab.attachments, caret: { kind: "end" } },
+        { source: "structural", forceBreak: true },
+      );
+      skipNextExternalUndoRecordRef.current = true;
       focusAfterMountRef.current = true;
-      hasEditedInEpochRef.current = true;
       setHoveredChip(null);
       lastSegmentsRef.current = next;
+      lastAttachmentsRef.current = tab.attachments;
       lastSyncedTabIdRef.current = "";
       setDraftSegments(next);
       setEditorEpoch((n) => n + 1);
     },
-    [flushPendingStoreSync, pushUndoSnapshot, saveCaretPosition, setDraftSegments, syncDomToStore],
+    [flushPendingStoreSync, getTabUndoHistory, saveCaretPosition, setDraftSegments, syncDomToStore, tab.attachments],
   );
 
   const removePasteFromDraft = useCallback(
@@ -2544,28 +2703,30 @@ export function Composer({
           suppressInputSyncRef.current = false;
         }
         if (deleted) {
-          hasEditedInEpochRef.current = true;
-          redoSnapshotsRef.current = [];
           setHoveredChip(null);
           saveCaretPosition();
-          syncDomToStore();
+          syncDomToStore("structural");
           return;
         }
       }
       const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
       const next = removePasteSegment(current, pasteId);
       if (next === current) return;
-      pushUndoSnapshot(current);
-      pendingUndoRestoreRef.current = true;
+      historyBrowsePassRef.current = false;
+      getTabUndoHistory().record(
+        { segments: next, attachments: tab.attachments, caret: { kind: "end" } },
+        { source: "structural", forceBreak: true },
+      );
+      skipNextExternalUndoRecordRef.current = true;
       focusAfterMountRef.current = true;
-      hasEditedInEpochRef.current = true;
       setHoveredChip(null);
       lastSegmentsRef.current = next;
+      lastAttachmentsRef.current = tab.attachments;
       lastSyncedTabIdRef.current = "";
       setDraftSegments(next);
       setEditorEpoch((n) => n + 1);
     },
-    [flushPendingStoreSync, pushUndoSnapshot, saveCaretPosition, setDraftSegments, syncDomToStore],
+    [flushPendingStoreSync, getTabUndoHistory, saveCaretPosition, setDraftSegments, syncDomToStore, tab.attachments],
   );
 
   const expandPasteInDraft = useCallback(
@@ -2575,45 +2736,44 @@ export function Composer({
       const current = editor ? parseDomToSegments(editor) : lastSegmentsRef.current;
       const expanded = expandPasteSegment(current, pasteId);
       if (!expanded) return;
-      pushUndoSnapshot(current);
-      pendingUndoRestoreRef.current = true;
-      pendingTextCaretRef.current = {
+      const caret: ComposerCaretPosition = {
+        kind: "text",
         segmentIndex: expanded.expandedSegmentIndex,
         charOffset: expanded.expandedStartOffset,
       };
+      historyBrowsePassRef.current = false;
+      getTabUndoHistory().record(
+        { segments: expanded.segments, attachments: tab.attachments, caret },
+        { source: "structural", forceBreak: true },
+      );
+      skipNextExternalUndoRecordRef.current = true;
+      pendingCaretPositionRef.current = caret;
       focusAfterMountRef.current = true;
       setHoveredChip(null);
       setTrigger(null);
       lastSegmentsRef.current = expanded.segments;
+      lastAttachmentsRef.current = tab.attachments;
       lastSyncedTabIdRef.current = "";
       setDraftSegments(expanded.segments);
       setEditorEpoch((n) => n + 1);
     },
-    [flushPendingStoreSync, pushUndoSnapshot, setDraftSegments],
+    [flushPendingStoreSync, getTabUndoHistory, setDraftSegments, tab.attachments],
   );
 
   const onKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (ime.isImeEvent(event)) return;
 
     if (isUndoShortcut(event)) {
-      if (tryCustomHistory("undo")) {
-        event.preventDefault();
-        return;
-      }
-      if (!hasEditedInEpochRef.current) {
-        event.preventDefault();
-        return;
-      }
-    } else if (isRedoShortcut(event)) {
-      if (tryCustomHistory("redo")) {
-        event.preventDefault();
-        return;
-      }
-      if (!hasEditedInEpochRef.current) {
-        event.preventDefault();
-        return;
-      }
-    } else if (!hasEditedInEpochRef.current && isUndoRedoShortcut(event)) {
+      event.preventDefault();
+      performComposerUndo("undo");
+      return;
+    }
+    if (isRedoShortcut(event)) {
+      event.preventDefault();
+      performComposerUndo("redo");
+      return;
+    }
+    if (isUndoRedoShortcut(event)) {
       event.preventDefault();
       return;
     }
@@ -2693,6 +2853,18 @@ export function Composer({
     }
 
     if (
+      event.key === "ArrowLeft" ||
+      event.key === "ArrowRight" ||
+      event.key === "Home" ||
+      event.key === "End" ||
+      event.key === "PageUp" ||
+      event.key === "PageDown"
+    ) {
+      historyBrowsePassRef.current = false;
+      getTabUndoHistory().disarmArrowDownRedo();
+    }
+
+    if (
       (event.key === "ArrowUp" || event.key === "ArrowDown") &&
       !event.shiftKey &&
       !event.metaKey &&
@@ -2700,6 +2872,19 @@ export function Composer({
       !event.altKey
     ) {
       flushPendingStoreSync();
+      const direction = event.key === "ArrowUp" ? "up" : "down";
+      const undoHistory = getTabUndoHistory();
+
+      if (direction === "down" && undoHistory.canRedoOnArrowDown()) {
+        if (performComposerUndo("arrowDownRedo")) {
+          event.preventDefault();
+          return;
+        }
+      }
+      if (direction === "up") {
+        undoHistory.disarmArrowDownRedo();
+      }
+
       const editor = editorRef.current;
       const state = useApp.getState();
       const liveTab =
@@ -2711,9 +2896,14 @@ export function Composer({
         images: liveTab.images,
       };
       const liveHistory = liveTab.composerHistory ?? null;
-      const direction = event.key === "ArrowUp" ? "up" : "down";
+      const canFastPassHistory =
+        liveHistory !== null &&
+        historyBrowsePassRef.current &&
+        (!editor || (window.getSelection()?.isCollapsed ?? true));
       const onEdgeLine =
-        !editor || isCaretOnVisualEdgeLine(editor, direction === "up" ? "first" : "last");
+        canFastPassHistory ||
+        !editor ||
+        isCaretOnVisualEdgeLine(editor, direction === "up" ? "first" : "last");
 
       if (onEdgeLine && (direction === "up" || liveHistory !== null)) {
         const next = stepComposerHistory(
@@ -2724,16 +2914,29 @@ export function Composer({
         );
         if (next) {
           event.preventDefault();
+          historyBrowsePassRef.current = next.history !== null;
+          skipNextExternalUndoRecordRef.current = true;
+          mainComposerUndoRegistry.onHistoryStep(
+            tab.id,
+            {
+              segments: next.draft.segments,
+              attachments: next.draft.attachments,
+              caret: { kind: "end" },
+            },
+            next.history !== null,
+            liveHistory !== null,
+          );
           focusAfterMountRef.current = true;
+          lastSegmentsRef.current = next.draft.segments;
+          lastAttachmentsRef.current = next.draft.attachments;
           lastSyncedTabIdRef.current = "";
-          undoSnapshotsRef.current = [];
-          redoSnapshotsRef.current = [];
           applyComposerHistory(tab.id, next.draft, next.history);
           setEditorEpoch((n) => n + 1);
           setTrigger(null);
           return;
         }
       }
+      historyBrowsePassRef.current = false;
     }
 
     if (event.key === "Enter" && !event.shiftKey) {
@@ -2766,10 +2969,8 @@ export function Composer({
       } finally {
         suppressInputSyncRef.current = false;
       }
-      hasEditedInEpochRef.current = true;
-      redoSnapshotsRef.current = [];
       saveCaretPosition();
-      syncDomToStore();
+      syncDomToStore("cut");
       refreshTrigger();
     }
   };
@@ -2831,19 +3032,13 @@ export function Composer({
           suppressInputSyncRef.current = false;
         }
         if (!result.usedNative) {
-          pushUndoSnapshot(currentSegments);
           if (result.lastInsertedNode) {
             placeCaretAfterNode(result.lastInsertedNode);
           }
-          syncDomToStore();
-          epochInitialSegmentsRef.current = lastSegmentsRef.current;
-          hasEditedInEpochRef.current = false;
         } else {
-          hasEditedInEpochRef.current = true;
-          redoSnapshotsRef.current = [];
           saveCaretPosition();
-          syncDomToStore();
         }
+        syncDomToStore("paste");
         setTrigger(null);
         return;
       }
@@ -2854,7 +3049,7 @@ export function Composer({
       if (shouldCollapsePastedText(plain)) {
         insertPasteChipAtCaret(plain);
       } else {
-        insertTextAtCaret(plain);
+        insertTextAtCaret(plain, "paste");
       }
     }
   };
@@ -2917,6 +3112,7 @@ export function Composer({
         const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
         setComposerDrag(null);
         if (!drop) return;
+        flushPendingStoreSync();
         const currentSegments = parseDomToSegments(editor);
         const result = insertMentionAtSegmentCursor(currentSegments, drop.cursor, {
           type: "mention",
@@ -2925,9 +3121,12 @@ export function Composer({
           ...(att.path ? { path: att.path } : {}),
           kind: att.kind,
         });
-        pendingCaretAfterSegmentRef.current = result.insertedSegmentIndex;
+        const caret: ComposerCaretPosition = {
+          kind: "afterSegment",
+          segmentIndex: result.insertedSegmentIndex,
+        };
+        pendingCaretPositionRef.current = caret;
         focusAfterMountRef.current = true;
-        hasEditedInEpochRef.current = true;
         setDraftSegments(result.segments);
       },
       onCancel: () => {
@@ -2939,6 +3138,8 @@ export function Composer({
   };
 
   const handleEditorMouseDown = (event: React.MouseEvent<HTMLDivElement>) => {
+    historyBrowsePassRef.current = false;
+    getTabUndoHistory().disarmArrowDownRedo();
     const target = event.target as HTMLElement | null;
     if (!target || event.button !== 0) return;
     const editor = editorRef.current;
@@ -2997,6 +3198,7 @@ export function Composer({
           const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
           setComposerDrag(null);
           if (!drop) return;
+          flushPendingStoreSync();
           const currentSegments = parseDomToSegments(editor);
           const moved = moveMentionToSegmentCursor(currentSegments, sourceSegmentIndex, drop.cursor);
           if (!moved) {
@@ -3004,9 +3206,11 @@ export function Composer({
             placeCaretAfterNode(mentionChip);
             return;
           }
-          pendingCaretAfterSegmentRef.current = moved.insertedSegmentIndex;
+          pendingCaretPositionRef.current = {
+            kind: "afterSegment",
+            segmentIndex: moved.insertedSegmentIndex,
+          };
           focusAfterMountRef.current = true;
-          hasEditedInEpochRef.current = true;
           setDraftSegments(moved.segments);
         },
         onCancel: () => {
@@ -3069,6 +3273,7 @@ export function Composer({
           const drop = resolveInlineDropTarget(editor, editorWrap, pt.x, pt.y) ?? latestDrop;
           setComposerDrag(null);
           if (!drop) return;
+          flushPendingStoreSync();
           const currentSegments = parseDomToSegments(editor);
           const moved = moveQuoteToSegmentCursor(currentSegments, quoteId, drop.cursor);
           if (!moved) {
@@ -3076,9 +3281,11 @@ export function Composer({
             placeCaretAfterNode(quoteChip);
             return;
           }
-          pendingCaretAfterSegmentRef.current = moved.insertedSegmentIndex;
+          pendingCaretPositionRef.current = {
+            kind: "afterSegment",
+            segmentIndex: moved.insertedSegmentIndex,
+          };
           focusAfterMountRef.current = true;
-          hasEditedInEpochRef.current = true;
           setDraftSegments(moved.segments);
         },
         onCancel: () => {
@@ -3156,11 +3363,20 @@ export function Composer({
             placeCaretAfterNode(pasteChip);
             return;
           }
-          pushUndoSnapshot(currentSegments);
-          pendingUndoRestoreRef.current = true;
-          pendingCaretAfterSegmentRef.current = moved.insertedSegmentIndex;
+          const caret: ComposerCaretPosition = {
+            kind: "afterSegment",
+            segmentIndex: moved.insertedSegmentIndex,
+          };
+          historyBrowsePassRef.current = false;
+          getTabUndoHistory().record(
+            { segments: moved.segments, attachments: tab.attachments, caret },
+            { source: "structural", forceBreak: true },
+          );
+          skipNextExternalUndoRecordRef.current = true;
+          pendingCaretPositionRef.current = caret;
           focusAfterMountRef.current = true;
           lastSegmentsRef.current = moved.segments;
+          lastAttachmentsRef.current = tab.attachments;
           lastSyncedTabIdRef.current = "";
           setDraftSegments(moved.segments);
           setEditorEpoch((n) => n + 1);
@@ -3758,14 +3974,17 @@ export function Composer({
         allowImages={!rejectsImages(tab)}
         allowFiles={allowFiles}
         queuedPrompts={tab.queuedPrompts}
+        queuedIds={tab.task?.queuedIds}
         queuedImages={tab.task?.queuedImages}
         queuedAttachments={tab.task?.queuedAttachments}
         injectedPrompts={tab.injectedPrompts}
         injectedImages={tab.injectedImages}
         injectedAttachments={tab.injectedAttachments}
-        onSteerNow={(index) => void sendQueuedNow(index, tab.id)}
-        onUpdate={(index, text, attachments) => updateQueuedPrompt(index, text, tab.id, undefined, attachments)}
-        onRemove={(index) => removeQueuedPrompt(index, tab.id)}
+        onSteerNow={(index, queueId) => void sendQueuedNow(index, tab.id, queueId)}
+        onUpdate={(index, text, attachments, queueId) =>
+          updateQueuedPrompt(index, text, tab.id, undefined, attachments, queueId)
+        }
+        onRemove={(index, queueId) => removeQueuedPrompt(index, tab.id, queueId)}
         onToast={showToast}
       />
 
@@ -4073,22 +4292,24 @@ export function Composer({
             onInput={(event) => {
               if (isComposingRef.current || suppressInputSyncRef.current) return;
               const nativeInputType = (event.nativeEvent as InputEvent | undefined)?.inputType;
-              if (!isHistoryInputType(nativeInputType)) {
-                redoSnapshotsRef.current = [];
+              if (nativeInputType === "insertFromPaste" || nativeInputType === "insertFromDrop") {
+                pendingInputSourceRef.current = "paste";
+              } else if (nativeInputType === "deleteByCut") {
+                pendingInputSourceRef.current = "cut";
+              } else {
+                pendingInputSourceRef.current = "input";
               }
               scheduleOrSyncInput();
               refreshTrigger();
             }}
             onCompositionStart={() => {
               ime.onCompositionStart();
+              historyBrowsePassRef.current = false;
               setShowPlaceholder(false);
             }}
             onCompositionEnd={() => {
               ime.onCompositionEnd();
-              redoSnapshotsRef.current = [];
-              if (syncDomToStore()) {
-                hasEditedInEpochRef.current = true;
-              }
+              syncDomToStore("ime");
               refreshTrigger();
             }}
             onKeyDown={onKeyDown}

@@ -1,11 +1,23 @@
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from "react";
 import { canLaunchTab, rejectsSideChatImages, tabUnavailableReason, sideChatOptions, sideChatPermissionOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import { harnessLabel, hasCapability, isAcp } from "../harness";
 import { confirmCodexFullAccess } from "../codex";
 import { findAcpConfigOption } from "../chat/acp-thought";
 import { attachmentDisplayLabel, type AttachmentItem } from "../chat/composer-model";
-import { collectPromptHistory, stepPromptHistory } from "../chat/input-history";
+import { collectPromptHistory, stepSideChatHistory } from "../chat/input-history";
+import {
+  rememberHydratedAttachments,
+  sideChatUndoKey,
+  sideChatUndoRegistry,
+  type ComposerEditSource,
+} from "../chat/composer-undo";
+import {
+  isHistoryInputType,
+  isRedoShortcut,
+  isUndoRedoShortcut,
+  isUndoShortcut,
+} from "./composer-editor";
 import { isInterruptedUserText } from "../chat/reducer";
 import type { Block, Item } from "../chat/types";
 import { formatSeconds } from "../format";
@@ -238,6 +250,8 @@ export function SideChatView({
   const unavailableReason = useApp(state => tabUnavailableReason(state, tab)) || msg("不支持侧边会话");
   const {
     setSideChatDraft,
+    applySideChatHistory,
+    applySideChatUndoSnapshot,
     removeSideChatQuote,
     addSideChatAttachments,
     removeSideChatAttachment,
@@ -303,12 +317,85 @@ export function SideChatView({
     ? draftPreviewItems.findIndex((item) => item.id === previewMediaId)
     : -1;
   const ime = useImeGuard();
-  const historyIndexRef = useRef(-1);
-  const savedDraftRef = useRef("");
+  const sideChatHistory = activeThread?.sideChatHistory ?? null;
+  const historyBrowsePassRef = useRef(false);
+  const pendingSideInputSourceRef = useRef<ComposerEditSource>("input");
+  const skipSideExternalUndoRef = useRef(false);
+  const pendingSideSelectionRef = useRef<{ start: number; end: number } | null>(null);
+  const lastTrackedSideStateRef = useRef<{
+    key: string;
+    draft: string;
+    attachmentIds: string;
+    quoteIds: string;
+  }>({ key: "", draft: "", attachmentIds: "", quoteIds: "" });
   const followOutput = useRef(true);
   const previousThread = useRef(activeThreadId);
   const handledFocusSeqRef = useRef(0);
   const promptHistory = useMemo(() => collectPromptHistory(items), [items]);
+
+  const activeUndoKey = activeThreadId ? sideChatUndoKey(tab.id, activeThreadId) : "";
+
+  const getSideUndoHistory = useCallback(() => {
+    rememberHydratedAttachments(attachments);
+    const el = textareaRef.current;
+    return sideChatUndoRegistry.get(activeUndoKey || `${tab.id}::default`, {
+      draft,
+      attachments,
+      quotes,
+      selectionStart: el?.selectionStart ?? draft.length,
+      selectionEnd: el?.selectionEnd ?? draft.length,
+    });
+  }, [activeUndoKey, attachments, draft, quotes, tab.id]);
+
+  const performSideChatUndo = useCallback(
+    (mode: "undo" | "redo" | "arrowDownRedo"): boolean => {
+      if (!activeThreadId) return false;
+      const history = getSideUndoHistory();
+      const el = textareaRef.current;
+      if (el && !history.canUndo() && !history.canRedo()) {
+        history.syncCaret({
+          draft,
+          attachments,
+          quotes,
+          selectionStart: el.selectionStart ?? draft.length,
+          selectionEnd: el.selectionEnd ?? draft.length,
+        });
+      }
+      const target =
+        mode === "undo"
+          ? history.undo()
+          : mode === "arrowDownRedo"
+            ? history.redoFromArrowDown()
+            : history.redo();
+      if (!target) return false;
+
+      historyBrowsePassRef.current = false;
+      skipSideExternalUndoRef.current = true;
+      pendingSideSelectionRef.current = {
+        start: target.selectionStart,
+        end: target.selectionEnd,
+      };
+      applySideChatUndoSnapshot(
+        {
+          draft: target.draft,
+          attachments: target.attachments,
+          quotes: target.quotes,
+        },
+        tab.id,
+        activeThreadId,
+      );
+      return true;
+    },
+    [
+      activeThreadId,
+      applySideChatUndoSnapshot,
+      attachments,
+      draft,
+      getSideUndoHistory,
+      quotes,
+      tab.id,
+    ],
+  );
 
   const clearQuoteHover = () => {
     if (quoteHoverCloseTimerRef.current) {
@@ -392,10 +479,75 @@ export function SideChatView({
     if (previousThread.current === activeThreadId) return;
     previousThread.current = activeThreadId;
     followOutput.current = true;
-    historyIndexRef.current = -1;
-    savedDraftRef.current = "";
+    historyBrowsePassRef.current = false;
+    skipSideExternalUndoRef.current = false;
+    pendingSideSelectionRef.current = null;
     handledFocusSeqRef.current = 0;
   }, [tab.id, activeThreadId]);
+
+  useEffect(() => {
+    rememberHydratedAttachments(attachments);
+    if (!activeUndoKey) return;
+    const attachmentIds = attachments.map((a) => a.id).join(",");
+    const quoteIds = quotes.map((q) => `${q.id}:${q.text.length}`).join(",");
+    const prev = lastTrackedSideStateRef.current;
+    lastTrackedSideStateRef.current = {
+      key: activeUndoKey,
+      draft,
+      attachmentIds,
+      quoteIds,
+    };
+    if (prev.key !== activeUndoKey) {
+      getSideUndoHistory();
+      return;
+    }
+    if (skipSideExternalUndoRef.current) {
+      skipSideExternalUndoRef.current = false;
+      return;
+    }
+    if (prev.attachmentIds !== attachmentIds || prev.quoteIds !== quoteIds) {
+      historyBrowsePassRef.current = false;
+      const el = textareaRef.current;
+      getSideUndoHistory().record(
+        {
+          draft,
+          attachments,
+          quotes,
+          selectionStart: el?.selectionStart ?? draft.length,
+          selectionEnd: el?.selectionEnd ?? draft.length,
+        },
+        { source: "structural", forceBreak: true },
+      );
+    }
+  }, [activeUndoKey, attachments, draft, getSideUndoHistory, quotes]);
+
+  useEffect(() => {
+    const pendingSel = pendingSideSelectionRef.current;
+    if (!pendingSel) return;
+    pendingSideSelectionRef.current = null;
+    const el = textareaRef.current;
+    if (!el) return;
+    el.focus();
+    const maxLen = el.value.length;
+    el.setSelectionRange(
+      Math.max(0, Math.min(pendingSel.start, maxLen)),
+      Math.max(0, Math.min(pendingSel.end, maxLen)),
+    );
+  }, [draft, attachments, quotes]);
+
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    const onBeforeInput = (event: InputEvent) => {
+      if (!isHistoryInputType(event.inputType)) return;
+      event.preventDefault();
+      performSideChatUndo(event.inputType === "historyUndo" ? "undo" : "redo");
+    };
+    el.addEventListener("beforeinput", onBeforeInput);
+    return () => {
+      el.removeEventListener("beforeinput", onBeforeInput);
+    };
+  }, [activeUndoKey, performSideChatUndo]);
 
   useEffect(() => {
     if (!focusSeq || handledFocusSeqRef.current === focusSeq) return;
@@ -446,8 +598,7 @@ export function SideChatView({
     }
     if (!canSend) return;
     followOutput.current = true;
-    historyIndexRef.current = -1;
-    savedDraftRef.current = "";
+    historyBrowsePassRef.current = false;
     void sendSideChat(undefined, tab.id, activeThreadId);
   };
 
@@ -464,7 +615,10 @@ export function SideChatView({
 
   const handlePaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
     const imageFiles = extractClipboardImageFiles(event.clipboardData);
-    if (imageFiles.length === 0) return;
+    if (imageFiles.length === 0) {
+      pendingSideInputSourceRef.current = "paste";
+      return;
+    }
     event.preventDefault();
     void attachFilesToThread(imageFiles);
   };
@@ -772,15 +926,73 @@ export function SideChatView({
             rows={1}
             value={draft}
             onChange={(event) => {
-              historyIndexRef.current = -1;
-              savedDraftRef.current = "";
-              setSideChatDraft(event.target.value, tab.id, activeThreadId);
+              const nextText = event.target.value;
+              const selStart = event.target.selectionStart ?? nextText.length;
+              const selEnd = event.target.selectionEnd ?? nextText.length;
+              historyBrowsePassRef.current = false;
+              const source = pendingSideInputSourceRef.current;
+              pendingSideInputSourceRef.current = "input";
+              if (!ime.isComposingRef.current && activeUndoKey) {
+                getSideUndoHistory().record(
+                  {
+                    draft: nextText,
+                    attachments,
+                    quotes,
+                    selectionStart: selStart,
+                    selectionEnd: selEnd,
+                  },
+                  {
+                    source,
+                    forceBreak: source === "paste" || source === "cut" || source === "structural",
+                  },
+                );
+              }
+              setSideChatDraft(nextText, tab.id, activeThreadId);
+            }}
+            onCut={() => {
+              pendingSideInputSourceRef.current = "cut";
             }}
             onPaste={handlePaste}
-            onCompositionStart={ime.onCompositionStart}
-            onCompositionEnd={ime.onCompositionEnd}
+            onMouseDown={() => {
+              historyBrowsePassRef.current = false;
+              if (activeUndoKey) getSideUndoHistory().disarmArrowDownRedo();
+            }}
+            onCompositionStart={() => {
+              ime.onCompositionStart();
+              historyBrowsePassRef.current = false;
+            }}
+            onCompositionEnd={(event) => {
+              ime.onCompositionEnd();
+              const nextText = event.currentTarget.value;
+              if (activeUndoKey) {
+                getSideUndoHistory().record(
+                  {
+                    draft: nextText,
+                    attachments,
+                    quotes,
+                    selectionStart: event.currentTarget.selectionStart ?? nextText.length,
+                    selectionEnd: event.currentTarget.selectionEnd ?? nextText.length,
+                  },
+                  { source: "ime" },
+                );
+              }
+            }}
             onKeyDown={(event) => {
               if (ime.isImeEvent(event)) return;
+              if (isUndoShortcut(event)) {
+                event.preventDefault();
+                performSideChatUndo("undo");
+                return;
+              }
+              if (isRedoShortcut(event)) {
+                event.preventDefault();
+                performSideChatUndo("redo");
+                return;
+              }
+              if (isUndoRedoShortcut(event)) {
+                event.preventDefault();
+                return;
+              }
               if (event.key === "Enter" && !event.shiftKey) {
                 event.preventDefault();
                 handleSend();
@@ -791,55 +1003,80 @@ export function SideChatView({
                 removeSideChatQuote(quotes[quotes.length - 1].id, tab.id, activeThreadId);
                 return;
               }
+              if (
+                event.key === "ArrowLeft" ||
+                event.key === "ArrowRight" ||
+                event.key === "Home" ||
+                event.key === "End" ||
+                event.key === "PageUp" ||
+                event.key === "PageDown"
+              ) {
+                historyBrowsePassRef.current = false;
+                if (activeUndoKey) getSideUndoHistory().disarmArrowDownRedo();
+              }
               if (event.shiftKey || event.metaKey || event.ctrlKey || event.altKey) return;
-              if (event.key === "ArrowUp") {
+              if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                const direction = event.key === "ArrowUp" ? "up" : "down";
+                const undoHistory = activeUndoKey ? getSideUndoHistory() : null;
+                if (direction === "down" && undoHistory?.canRedoOnArrowDown()) {
+                  if (performSideChatUndo("arrowDownRedo")) {
+                    event.preventDefault();
+                    return;
+                  }
+                }
+                if (direction === "up") {
+                  undoHistory?.disarmArrowDownRedo();
+                }
+
                 const el = event.currentTarget;
                 const selStart = el.selectionStart ?? 0;
-                const onFirstLine = !el.value.slice(0, selStart).includes("\n");
-                const canEnter = historyIndexRef.current === -1 && !draft.trim();
-                const canStep = historyIndexRef.current >= 0 && onFirstLine;
-                if (canEnter || canStep) {
-                  const next = stepPromptHistory(
-                    promptHistory,
-                    historyIndexRef.current,
-                    draft,
-                    savedDraftRef.current,
-                    "up",
-                  );
-                  if (next) {
-                    event.preventDefault();
-                    historyIndexRef.current = next.index;
-                    savedDraftRef.current = next.savedDraft;
-                    setSideChatDraft(next.text, tab.id, activeThreadId);
-                    requestAnimationFrame(() => {
-                      const ta = textareaRef.current;
-                      if (ta) ta.selectionStart = ta.selectionEnd = next.text.length;
-                    });
-                  }
-                }
-              } else if (event.key === "ArrowDown" && historyIndexRef.current >= 0) {
-                const el = event.currentTarget;
                 const selEnd = el.selectionEnd ?? el.value.length;
-                const onLastLine = !el.value.slice(selEnd).includes("\n");
-                if (onLastLine) {
-                  const next = stepPromptHistory(
+                if (selStart !== selEnd) {
+                  historyBrowsePassRef.current = false;
+                  return;
+                }
+                const canFastPass =
+                  sideChatHistory !== null && historyBrowsePassRef.current;
+                const onEdgeLine =
+                  canFastPass ||
+                  (direction === "up"
+                    ? !el.value.slice(0, selStart).includes("\n")
+                    : !el.value.slice(selEnd).includes("\n"));
+
+                if (onEdgeLine && (direction === "up" || sideChatHistory !== null)) {
+                  const next = stepSideChatHistory(
                     promptHistory,
-                    historyIndexRef.current,
-                    draft,
-                    savedDraftRef.current,
-                    "down",
+                    sideChatHistory,
+                    { draft, attachments, quotes },
+                    direction,
                   );
                   if (next) {
                     event.preventDefault();
-                    historyIndexRef.current = next.index;
-                    savedDraftRef.current = next.savedDraft;
-                    setSideChatDraft(next.text, tab.id, activeThreadId);
-                    requestAnimationFrame(() => {
-                      const ta = textareaRef.current;
-                      if (ta) ta.selectionStart = ta.selectionEnd = next.text.length;
-                    });
+                    historyBrowsePassRef.current = next.history !== null;
+                    skipSideExternalUndoRef.current = true;
+                    if (activeUndoKey) {
+                      sideChatUndoRegistry.onHistoryStep(
+                        activeUndoKey,
+                        {
+                          draft: next.draft.draft,
+                          attachments: next.draft.attachments,
+                          quotes: next.draft.quotes,
+                          selectionStart: next.draft.draft.length,
+                          selectionEnd: next.draft.draft.length,
+                        },
+                        next.history !== null,
+                        sideChatHistory !== null,
+                      );
+                    }
+                    pendingSideSelectionRef.current = {
+                      start: next.draft.draft.length,
+                      end: next.draft.draft.length,
+                    };
+                    applySideChatHistory(next.draft, next.history, tab.id, activeThreadId);
+                    return;
                   }
                 }
+                historyBrowsePassRef.current = false;
               }
             }}
             placeholder={quotes.length > 0 ? msg("针对引用内容提问…") : msg("随时提问…")}

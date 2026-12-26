@@ -1878,10 +1878,11 @@ pub async fn rewind_session(
     session_id: String,
     target_uuid: Option<String>,
     user_turn_index: Option<usize>,
+    user_turns_from_end: Option<usize>,
 ) -> Result<RewoundSession, CommandError> {
     let root = state.projects_root.clone();
     tokio::task::spawn_blocking(move || {
-        history::rewind_session(&root, &session_id, target_uuid.as_deref(), user_turn_index)
+        history::rewind_session(&root, &session_id, target_uuid.as_deref(), user_turn_index, user_turns_from_end)
     })
     .await
     .map_err(io_error)?
@@ -2708,15 +2709,17 @@ pub async fn git_file_action(
     action: String,
     file_path: Option<String>,
     untracked: Option<bool>,
+    expected_worktree_hash: Option<String>,
 ) -> Result<GitActionResult, CommandError> {
     let git_bin = cached_git_bin(&state).await;
-    git_ops::perform_git_file_action(
+    git_ops::perform_git_file_action_with_options(
         &git_bin,
         Path::new(&cwd),
         &repo_rel_path,
         &action,
         file_path.as_deref(),
         untracked,
+        expected_worktree_hash.as_deref(),
     )
     .await
     .map_err(CommandError::from)
@@ -2748,13 +2751,29 @@ pub async fn git_commit(
 
 #[tauri::command]
 pub async fn git_index_stamps(
+    state: State<'_, AppState>,
     cwd: String,
     repos: Vec<String>,
 ) -> Result<Vec<String>, CommandError> {
-    repos.iter().map(|rel| {
-        let path = git_ops::resolve_repo_path(Path::new(&cwd), rel)?;
-        Ok(crate::git_merge::stamp(&path))
-    }).collect()
+    let git_bin = cached_git_bin(&state).await;
+    let cwd_path = Path::new(&cwd);
+    let mut paths = Vec::with_capacity(repos.len());
+    for rel in &repos {
+        paths.push(git_ops::resolve_repo_path(cwd_path, rel)?);
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, path) in paths.into_iter().enumerate() {
+        let bin = git_bin.clone();
+        set.spawn(async move { (idx, git_ops::compute_repo_state_stamp(&bin, &path).await) });
+    }
+    let mut out = vec![String::new(); repos.len()];
+    while let Some(joined) = set.join_next().await {
+        let (idx, stamp) = joined.map_err(io_error)?;
+        if let Some(slot) = out.get_mut(idx) {
+            *slot = stamp;
+        }
+    }
+    Ok(out)
 }
 
 #[tauri::command]

@@ -221,5 +221,9 @@
   "Tab 缩进": ["Tab Size: 4","タブ: 4","탭: 4"],
   "只读": ["Read-only","読み取り専用","읽기 전용"],
   "展开左侧文件树": ["Show file tree","ファイルツリーを表示","파일 트리 표시"],
-  "此文件有未保存的修改，确定关闭并丢弃更改吗？": ["This file has unsaved changes. Close and discard them?","このファイルには未保存の変更があります。破棄して閉じますか？","이 파일에 저장되지 않은 변경 사항이 있습니다. 변경 사항을 버리고 닫으시겠습니까?"]
+  "此文件有未保存的修改，确定关闭并丢弃更改吗？": ["This file has unsaved changes. Close and discard them?","このファイルには未保存の変更があります。破棄して閉じますか？","이 파일에 저장되지 않은 변경 사항이 있습니다. 변경 사항을 버리고 닫으시겠습니까?"],
+  "有 {count} 个文件包含未保存的修改，确定关闭并丢弃这些更改吗？": ["{count} files have unsaved changes. Close and discard these changes?","{count} 個のファイルに未保存の変更があります。破棄して閉じますか？","{count}개 파일에 저장되지 않은 변경 사항이 있습니다. 변경 사항을 버리고 닫으시겠습니까?"],
+  "重新加载失败：{error}": ["Reload failed: {error}","再読み込みに失敗しました：{error}","다시 불러오기에 실패했습니다: {error}"],
+  "放弃修改失败：{error}": ["Discard failed: {error}","変更の破棄に失敗しました：{error}","변경 사항 버리기에 실패했습니다: {error}"],
+  "仅展示部分表格（{shown}/{total} 行，{cols}/{totalCols} 列），完整内容请查看源码": ["Showing part of table ({shown}/{total} rows, {cols}/{totalCols} cols). View source for full content","表の一部のみ表示中（{shown}/{total} 行、{cols}/{totalCols} 列）。全文はソースで確認してください","표의 일부만 표시 중({shown}/{total}행, {cols}/{totalCols}열). 전체 내용은 소스에서 확인하세요"]
 }

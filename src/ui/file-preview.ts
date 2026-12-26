@@ -8,10 +8,14 @@ export interface ParsedDelimitedTable {
   rows: string[][];
   totalRows: number;
   columnCount: number;
+  totalColumns: number;
+  columnsTruncated: boolean;
   truncated: boolean;
 }
 
 const DEFAULT_MAX_TABLE_ROWS = 1000;
+export const DEFAULT_MAX_TABLE_COLUMNS = 100;
+export const DEFAULT_MAX_TABLE_CELLS = 20_000;
 
 function fileExt(nameOrPath: string): string {
   const clean = nameOrPath.split(/[?#]/, 1)[0];
@@ -96,44 +100,65 @@ export function parseDelimitedTable(
   delimiter: "," | "\t" = ",",
   maxRows = DEFAULT_MAX_TABLE_ROWS,
   sourceTruncated = false,
+  maxColumns = DEFAULT_MAX_TABLE_COLUMNS,
+  maxCells = DEFAULT_MAX_TABLE_CELLS,
 ): ParsedDelimitedTable {
+  const effectiveMaxColumns = Math.max(1, Math.floor(Math.min(maxColumns, maxCells)));
+  const effectiveMaxCells = Math.max(1, Math.floor(maxCells));
   const withoutBom = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   const text = sourceTruncated ? stripIncompleteLastLine(withoutBom) : withoutBom;
   if (text.length === 0) {
-    return { headers: [], rows: [], totalRows: 0, columnCount: 0, truncated: false };
+    return {
+      headers: [],
+      rows: [],
+      totalRows: 0,
+      columnCount: 0,
+      totalColumns: 0,
+      columnsTruncated: false,
+      truncated: false,
+    };
   }
 
   const parsedRows: string[][] = [];
   let row: string[] = [];
+  let rowFieldCount = 1;
   let field = "";
   let inQuotes = false;
   let totalDataRows = 0;
   let capturedHeader = false;
   let columnCount = 0;
+  let capturedMaxColumns = 0;
   let truncated = false;
 
+  const updateColumnCount = () => {
+    capturedMaxColumns = Math.max(capturedMaxColumns, rowFieldCount);
+    columnCount = Math.min(effectiveMaxColumns, Math.max(columnCount, rowFieldCount));
+  };
+
   const commitRow = () => {
-    row.push(field);
+    if (row.length < effectiveMaxColumns) row.push(field);
     field = "";
     // Skip a single trailing empty line caused by final newline.
-    if (row.length === 1 && row[0] === "" && !capturedHeader && parsedRows.length === 0) {
+    if (row.length === 1 && row[0] === "" && !capturedHeader && parsedRows.length === 0 && rowFieldCount === 1) {
       row = [];
+      rowFieldCount = 1;
       return;
     }
     if (!capturedHeader) {
       capturedHeader = true;
-      columnCount = Math.max(columnCount, row.length);
+      updateColumnCount();
       parsedRows.push(row);
     } else {
       totalDataRows += 1;
       if (parsedRows.length - 1 < maxRows) {
-        columnCount = Math.max(columnCount, row.length);
+        updateColumnCount();
         parsedRows.push(row);
       } else {
         truncated = true;
       }
     }
     row = [];
+    rowFieldCount = 1;
   };
 
   if (delimiter === "\t") {
@@ -150,22 +175,27 @@ export function parseDelimitedTable(
       lines.pop();
     }
     for (const line of lines) {
-      row = line.split("\t").map(unquoteTsvCell);
+      let tabs = 0;
+      for (let pos = line.indexOf("\t"); pos !== -1; pos = line.indexOf("\t", pos + 1)) tabs += 1;
+      row = line.split("\t", effectiveMaxColumns).map(unquoteTsvCell);
+      rowFieldCount = tabs + 1;
       field = "";
       if (!capturedHeader) {
-        if (row.length === 1 && row[0] === "") continue;
+        if (row.length === 1 && row[0] === "" && tabs === 0) continue;
         capturedHeader = true;
-        columnCount = Math.max(columnCount, row.length);
+        updateColumnCount();
         parsedRows.push(row);
       } else {
         totalDataRows += 1;
         if (parsedRows.length - 1 < maxRows) {
-          columnCount = Math.max(columnCount, row.length);
+          updateColumnCount();
           parsedRows.push(row);
         } else {
           truncated = true;
         }
       }
+      row = [];
+      rowFieldCount = 1;
     }
   } else {
     for (let i = 0; i < text.length; i += 1) {
@@ -187,8 +217,9 @@ export function parseDelimitedTable(
       if (ch === '"' && field.length === 0) {
         inQuotes = true;
       } else if (ch === delimiter) {
-        row.push(field);
+        if (row.length < effectiveMaxColumns) row.push(field);
         field = "";
+        rowFieldCount += 1;
       } else if (ch === "\r") {
         if (text[i + 1] === "\n") i += 1;
         commitRow();
@@ -205,15 +236,30 @@ export function parseDelimitedTable(
   }
 
   if (parsedRows.length === 0) {
-    return { headers: [], rows: [], totalRows: 0, columnCount: 0, truncated: false };
+    return {
+      headers: [],
+      rows: [],
+      totalRows: 0,
+      columnCount: 0,
+      totalColumns: 0,
+      columnsTruncated: false,
+      truncated: false,
+    };
   }
 
-  const [headers, ...rows] = parsedRows;
+  const [headers, ...allRows] = parsedRows;
+  const cellsPerRow = Math.max(1, columnCount);
+  const maxDataRowsByCells = Math.max(0, Math.floor((effectiveMaxCells - columnCount) / cellsPerRow));
+  const rows = allRows.length > maxDataRowsByCells ? allRows.slice(0, maxDataRowsByCells) : allRows;
+  const columnsTruncated = capturedMaxColumns > columnCount;
+  const finalTruncated = truncated || rows.length < allRows.length || columnsTruncated;
   return {
     headers,
     rows,
     totalRows: totalDataRows,
     columnCount,
-    truncated,
+    totalColumns: capturedMaxColumns,
+    columnsTruncated,
+    truncated: finalTruncated,
   };
 }

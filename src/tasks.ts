@@ -40,6 +40,7 @@ export interface TaskInfo {
   draftImages?: UserImage[];
   queuedImages?: UserImage[][];
   queuedAttachments?: AttachmentItem[][];
+  queuedIds?: string[];
   started?: number;
   retry?: string;
   finished?: number;
@@ -336,6 +337,7 @@ export function snapshot(tab: TabState): SavedTask | undefined {
       prompt,
       at: queuedAt?.[index],
       op: tab.task?.routerQueue?.[index],
+      id: tab.task?.queuedIds?.[index],
       attachments: sanitizePersistedAttachments(tab.task?.queuedAttachments?.[index]),
     }))
     .filter((entry) => entry.prompt.trim().length > 0 || entry.attachments.length > 0);
@@ -345,6 +347,9 @@ export function snapshot(tab: TabState): SavedTask | undefined {
     ...(tab.task?.routerQueue ? { routerQueue: kept.map((entry) => entry.op ?? null) } : {}),
     ...(queuedAt ? { queuedAt: kept.map((entry) => entry.at ?? lastActiveAt) } : {}),
     ...(hasSavedAttachments ? { queuedAttachments: kept.map((entry) => entry.attachments) } : {}),
+    ...(kept.length > 0 && kept.every((entry) => typeof entry.id === "string" && entry.id)
+      ? { queuedIds: kept.map((entry) => entry.id!) }
+      : {}),
     error,
     failedAt,
     progress,
