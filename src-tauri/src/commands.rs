@@ -3103,6 +3103,46 @@ pub async fn git_revert_commit(
     .map_err(CommandError::from)
 }
 
+#[tauri::command]
+pub fn set_window_material(
+    window: tauri::WebviewWindow,
+    glass: bool,
+    dark: bool,
+) -> Result<bool, CommandError> {
+    let _ = window.set_theme(Some(if dark {
+        tauri::Theme::Dark
+    } else {
+        tauri::Theme::Light
+    }));
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::window::{Effect, EffectState, EffectsBuilder};
+        if glass {
+            // macOS 26+ applies native NSGlassEffectView (Liquid Glass);
+            // macOS 13–15 automatically falls back to Sidebar vibrancy.
+            let config = EffectsBuilder::new()
+                .effects([Effect::LiquidGlassRegular, Effect::Sidebar])
+                .state(EffectState::Active)
+                .build();
+            window.set_effects(Some(config)).map_err(|error| CommandError {
+                code: "window_material_error".to_string(),
+                message: error.to_string(),
+            })?;
+            return Ok(true);
+        }
+        window.set_effects(None).map_err(|error| CommandError {
+            code: "window_material_error".to_string(),
+            message: error.to_string(),
+        })?;
+        Ok(false)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = glass;
+        Ok(false)
+    }
+}
+
 #[cfg(test)]
 #[path = "claude_mode_tests.rs"]
 mod claude_mode_tests;

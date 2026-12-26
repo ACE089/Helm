@@ -1,5 +1,6 @@
 import { memo, useCallback, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type RefObject } from "react";
 import { createPortal } from "react-dom";
+import { SelectionThumb } from "./SelectionMotion";
 import {
   useApp,
   notifyWorkspaceFileScrollChanged,
@@ -3142,6 +3143,7 @@ export const FileViewerPanel = memo(function FileViewerPanel({
               aria-label={msg("文件显示模式")}
               className="seg-track inline-flex h-6 items-center p-0.5"
             >
+              <SelectionThumb value={String(effectivePreviewMode)} />
               <button
                 type="button"
                 onClick={() => handleTogglePreview(false)}

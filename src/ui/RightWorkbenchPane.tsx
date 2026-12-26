@@ -2,6 +2,7 @@ import { hasCapability } from "../harness";
 import { Activity, lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { TabStrip, type StripTab } from "./TabStrip";
+import { HoverHighlight } from "./SelectionMotion";
 import { MAIN_CHAT_TAB, useApp, type LauncherKind, type RightWorkbenchTab, type TabState } from "../app-store";
 import { harnessLabel, isAcp } from "../harness";
 import { GuardPill, LeaseLine, useLeaseRemaining } from "./GuardPill";
@@ -246,8 +247,9 @@ function WorkbenchAddMenu({
             aria-label={msg("新建工作台标签选项")}
             style={{ top: pos.top, left: pos.left }}
             onContextMenu={(event) => event.preventDefault()}
-            className="popover-panel fixed z-50 flex min-w-[176px] w-max max-w-[calc(100vw-16px)] flex-col gap-0.5 p-1"
+            className="popover-panel fixed z-50 flex min-w-[176px] w-max max-w-[calc(100vw-16px)] flex-col gap-0.5 p-1 isolate"
           >
+            <HoverHighlight />
             {entries.map((entry, idx) => {
               const active = idx === activeIndex;
               return (
@@ -260,8 +262,8 @@ function WorkbenchAddMenu({
                     setOpen(false);
                     onChoose(entry.kind);
                   }}
-                  className={`flex w-full items-center gap-2.5 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors ${
-                    active ? "bg-hover" : "hover:bg-hover"
+                  className={`menu-option flex w-full items-center gap-2.5 whitespace-nowrap rounded-[8px] px-2.5 py-1.5 text-left text-[12.5px] text-ink transition-colors ${
+                    active ? "bg-hover/60" : ""
                   }`}
                 >
                   {menuIcon(entry.kind)}
@@ -495,7 +497,7 @@ export function RightWorkbenchPane({
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[12px]">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[inherit] [corner-shape:inherit]">
       {/* Top Bar */}
       <div
         onDoubleClick={handleHeaderDoubleClick}
@@ -777,7 +779,8 @@ function LauncherView({
           />
         </div>
 
-        <div className="mt-3 flex flex-col gap-0.5" role="listbox" aria-label={msg("新建工作台标签选项")}>
+        <div className="relative isolate mt-3 flex flex-col gap-0.5" role="listbox" aria-label={msg("新建工作台标签选项")}>
+          <HoverHighlight />
           {filtered.length === 0 ? (
             <div className="surface-meta px-3 py-4 text-center text-muted">
               {msg("未找到匹配的工作台功能")}
@@ -793,8 +796,8 @@ function LauncherView({
                   aria-selected={active}
                   onMouseEnter={() => setSelectedIndex(idx)}
                   onClick={() => onChoose(entry.kind)}
-                  className={`flex w-full items-center gap-3.5 rounded-[10px] px-3.5 py-3 text-left transition-colors ${
-                    active ? "bg-hover text-ink" : "text-ink hover:bg-hover/60"
+                  className={`menu-option flex w-full items-center gap-3.5 rounded-[10px] px-3.5 py-3 text-left transition-colors ${
+                    active ? "bg-hover/65 text-ink" : "text-ink"
                   }`}
                 >
                   <span className="flex h-7 w-7 shrink-0 items-center justify-center text-muted">

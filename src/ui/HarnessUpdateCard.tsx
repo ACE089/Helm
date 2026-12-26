@@ -936,7 +936,7 @@ export function HarnessUpdateCard() {
     <>
       <div
         ref={cardRef}
-        className="mb-1 rounded-[12px] border border-line bg-surface-elevated p-2.5 shadow-[var(--raised-shadow)]"
+        className="sidebar-update mb-1 rounded-[12px] border border-line bg-surface-elevated p-2.5 shadow-[var(--raised-shadow)]"
       >
         <div className="flex items-center gap-2">
           <button

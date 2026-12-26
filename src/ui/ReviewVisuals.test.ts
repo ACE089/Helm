@@ -9,9 +9,23 @@ import {
   gitStatusFileNameClass,
   gitStatusLabel,
   isTestFilePath,
+  LineBar,
+  LineCounts,
 } from "./ReviewVisuals";
 
 describe("ReviewVisuals helpers", () => {
+  it("shows exact counts and keeps a small deletion visible in the five-part change bar", () => {
+    const changes = { additions: 37, deletions: 1 };
+    const counts = renderToStaticMarkup(createElement(LineCounts, changes));
+    expect(counts).toContain("+37");
+    expect(counts).toContain("−1");
+    const bar = renderToStaticMarkup(createElement(LineBar, changes));
+    expect(bar.match(/change-add/g)).toHaveLength(4);
+    expect(bar.match(/change-del/g)).toHaveLength(1);
+    expect(bar).toContain('aria-hidden="true"');
+    expect(renderToStaticMarkup(createElement(LineBar, { additions: null, deletions: 0 }))).toBe("");
+  });
+
   it("detects test files by directory scope and language naming conventions", () => {
     // Java/Maven/Gradle test directories (code and resources alike)
     expect(isTestFilePath("demo-console/src/test/resources/sample-fixtures/a.json")).toBe(true);

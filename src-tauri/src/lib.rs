@@ -388,6 +388,7 @@ pub fn run() {
         commands::git_commit_detail,
         commands::git_reset_commit,
         commands::git_revert_commit,
+        commands::set_window_material,
         selftest::selftest_plan,
         selftest::selftest_report,
     ]);
@@ -533,6 +534,7 @@ pub fn run() {
         commands::git_commit_detail,
         commands::git_reset_commit,
         commands::git_revert_commit,
+        commands::set_window_material,
     ]);
     let app = builder
         .build(tauri::generate_context!())

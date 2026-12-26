@@ -7,7 +7,12 @@ import { msg } from "./locale";
 import { readShortcuts, type ShortcutOverrides } from "./ui/shortcuts";
 import { defaultTranslation, readTranslation, type TranslationSettings } from "./translation/config";
 
-export type ThemeMode = "system" | "light" | "dark";
+export const THEMES = [
+  { value: "system", get label() { return msg("跟随系统"); } },
+  { value: "light", get label() { return msg("浅色"); } },
+  { value: "dark", get label() { return msg("深色"); } },
+] as const;
+export type ThemeMode = (typeof THEMES)[number]["value"];
 export const COMPOSER_WEATHER = [
   { value: "off", get label() { return msg("关闭"); } },
   { value: "snow", get label() { return msg("下雪"); } },
@@ -41,6 +46,7 @@ export interface Settings extends Typography {
   defaultModel: string | null;
   defaultEffort: string | null;
   theme: ThemeMode;
+  liquidGlass: boolean;
   composerWeather: ComposerWeatherMode;
   composerMascot: boolean;
   translation: TranslationSettings;
@@ -363,6 +369,7 @@ export const DEFAULT_SETTINGS: Settings = {
   defaultModel: null,
   defaultEffort: null,
   theme: "system",
+  liquidGlass: false,
   composerWeather: "snow",
   composerMascot: true,
   translation: defaultTranslation,
@@ -376,11 +383,13 @@ export function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    const parsed = JSON.parse(raw) as Partial<Settings>;
+    const parsed = JSON.parse(raw) as Partial<Omit<Settings, "theme">> & { theme?: unknown };
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
       ...readTypography(parsed),
+      theme: THEMES.find(({ value }) => value === parsed.theme)?.value ?? DEFAULT_SETTINGS.theme,
+      liquidGlass: parsed.liquidGlass === true || parsed.theme === "glass",
       translation: readTranslation(parsed.translation),
       maxLiveProcesses: Number.isSafeInteger(parsed.maxLiveProcesses) && parsed.maxLiveProcesses! > 0
         ? parsed.maxLiveProcesses! : DEFAULT_SETTINGS.maxLiveProcesses,
@@ -421,9 +430,19 @@ export function saveRecentProjects(projects: string[]): void {
   try { localStorage.setItem(RECENT_KEY, JSON.stringify(projects.slice(0, 8))); } catch { return; }
 }
 
-export function applyTheme(theme: ThemeMode): void {
-  const dark = theme === "dark" || (theme === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-  document.documentElement.dataset.theme = dark ? "dark" : "light";
+export function applyTheme(theme: ThemeMode, liquidGlass: boolean): () => void {
+  const root = document.documentElement;
+  const system = theme === "system"
+    ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+  // Canvas renderers, syntax colours and the terminal still need a concrete palette.
+  const sync = () => {
+    root.dataset.theme = theme === "dark" || system?.matches ? "dark" : "light";
+  };
+  if (liquidGlass) root.dataset.material = "glass";
+  else delete root.dataset.material;
+  sync();
+  system?.addEventListener("change", sync);
+  return () => system?.removeEventListener("change", sync);
 }
 
 function sanitizeWorktreeSpaces(raw: unknown): WorktreeSpace[] {

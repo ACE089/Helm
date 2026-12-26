@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { IconCheck, IconChevronDown } from "./Icons";
+import { HoverHighlight } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 
 export function SettingSelect({
@@ -92,7 +93,7 @@ export function SettingSelect({
           setIndex(Math.max(0, selected));
           setOpen((current) => !current);
         }}
-        className={`inline-flex h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 aria-expanded:border-line-strong aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-55`}
+        className={`setting-field inline-flex h-8 ${width} items-center justify-between gap-2 rounded-lg ${up ? "px-1.5 text-muted" : "border border-line bg-canvas px-2.5 text-ink"} text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 aria-expanded:border-line-strong aria-expanded:bg-hover disabled:cursor-not-allowed disabled:opacity-55`}
       >
         {options[selected]?.icon}
         <span className="min-w-0 flex-1 truncate text-left" style={{ fontFamily: options[selected]?.fontFamily }}>{label}</span>
@@ -125,6 +126,7 @@ export function SettingSelect({
             }
           }}
         >
+          <HoverHighlight />
           {options.map((option, i) => (
             <button
               key={option.value}
@@ -143,9 +145,9 @@ export function SettingSelect({
                 setOpen(false);
                 root.current?.querySelector("button")?.focus();
               }}
-              className={`flex w-full items-center ${
+              className={`menu-option flex w-full items-center ${
                 up ? "gap-6 py-[7px] text-[13px]" : "gap-3 py-1.5 text-[12.5px]"
-              } rounded-lg px-2.5 text-left text-ink transition-colors hover:bg-hover focus-visible:bg-hover focus:outline-none disabled:opacity-50 disabled:hover:bg-transparent`}
+              } rounded-lg px-2.5 text-left text-ink transition-colors focus-visible:bg-hover focus:outline-none disabled:opacity-50 disabled:hover:bg-transparent`}
             >
               {option.icon}
               <span className="min-w-0 flex-1 truncate" style={{ fontFamily: option.fontFamily }}>{option.label}</span>

@@ -1286,4 +1286,5 @@ export interface Bridge {
   onGuardStatus(handler: (status: GuardStatus) => void): Promise<() => void>;
   onFileDrop(handler: (paths: string[], position?: { x: number; y: number }) => void): Promise<() => void>;
   onFileDragState(handler: (dragging: boolean, position?: { x: number; y: number }) => void): Promise<() => void>;
+  setWindowMaterial?(glass: boolean, dark: boolean): Promise<boolean>;
 }

@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { SelectionThumb } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 import {
   commitRuntime,
@@ -356,15 +357,15 @@ function ReviewCheckbox({
 }) {
   const ref = useRef<HTMLInputElement>(null);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (ref.current) {
       ref.current.indeterminate = indeterminate;
     }
   }, [indeterminate]);
 
   return (
-    <span
-      className="relative inline-flex shrink-0"
+    <label
+      className="-m-1 inline-flex shrink-0 cursor-pointer p-1"
       onClick={(event) => event.stopPropagation()}
       onDoubleClick={(event) => event.stopPropagation()}
     >
@@ -374,12 +375,9 @@ function ReviewCheckbox({
         checked={checked}
         onChange={onChange}
         aria-label={label}
-        className="h-3.5 w-3.5 shrink-0 cursor-pointer appearance-none rounded-[4px] border border-line-strong bg-surface-2 transition-colors hover:border-muted checked:border-blue checked:bg-blue indeterminate:border-blue indeterminate:bg-blue focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue"
+        aria-checked={indeterminate ? "mixed" : checked}
       />
-      <span aria-hidden="true" className="pointer-events-none absolute inset-0 flex items-center justify-center text-white">
-        {indeterminate ? <span className="h-0.5 w-2 rounded-full bg-current" /> : checked ? <IconCheck size={11} /> : null}
-      </span>
-    </span>
+    </label>
   );
 }
 
@@ -914,10 +912,11 @@ function CheckpointsPopover({
 
                 {preview.outsideTurnFiles.length > 0 && preview.aiTurnFiles.length > 0 && (
                   <label className="flex cursor-pointer items-center gap-2 rounded-md bg-surface px-2 py-1.5 text-ui-sm text-ink">
-                    <ReviewCheckbox
+                    <input
+                      type="checkbox"
                       checked={onlyAiFiles}
                       onChange={() => setOnlyAiFiles((v) => !v)}
-                      label={msg("仅恢复后续 AI 修改")}
+                      aria-label={msg("仅恢复后续 AI 修改")}
                     />
                     <span>{msg("仅恢复后续 AI 修改（保留轮次外编辑）")}</span>
                   </label>
@@ -4525,7 +4524,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
                   } : undefined}
                   className={repoReorder.draggingPath === repo.relPath
                     ? "reorder-slot rounded-[10px] [&>*:first-child]:invisible [&>*:not(:first-child)]:hidden"
-                    : isMultiRepo ? "rounded-[10px] border border-line bg-surface/50" : ""}
+                    : isMultiRepo ? "repo-card rounded-[13px] border border-line bg-surface/50" : ""}
                 >
                   {renderRepoHeader(repo, allFiles, index, isCollapsed)}
 
@@ -4638,6 +4637,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
 
   const isSessionTabSelected =
     !isCommitDiffView && !isHistoricalTurn && liveScope === "session" && !editGroupId;
+  const isAllTabSelected = !isCommitDiffView && !isHistoricalTurn && liveScope === "all";
   const showRepoSearch = !showSessionEdits && reviewViewMode === "repo";
   const showReadProgress =
     !isCommitDiffView &&
@@ -4647,7 +4647,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
     readSummary.totalCount > 0;
 
   return (
-    <div ref={rootRef} className="@container relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
+    <div ref={rootRef} className="review-page @container relative flex h-full min-h-0 min-w-0 flex-1 flex-col bg-canvas">
       {/* Unified context bar: turn chip + scope + read progress | search, view mode, checkpoints, refresh */}
       <div className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-line px-3">
         <div className="flex min-w-0 items-center gap-2">
@@ -4818,6 +4818,7 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             aria-label={msg("审查范围切换")}
             className="seg-track inline-flex h-7 shrink-0 items-center p-0.5"
           >
+            <SelectionThumb value={isSessionTabSelected ? "session" : isAllTabSelected ? "all" : ""} />
             <button
               type="button"
               role="tab"
@@ -4838,10 +4839,10 @@ export function ReviewPane({ tab, fullscreen, onRequestFullscreen, taskReveal }:
             <button
               type="button"
               role="tab"
-              aria-selected={!isCommitDiffView && !isHistoricalTurn && liveScope === "all"}
+              aria-selected={isAllTabSelected}
               onClick={() => handleSelectLiveScope("all")}
               title={msg("查看当前工作区全部未提交 Git 改动")}
-              className={segTabClass(!isCommitDiffView && !isHistoricalTurn && liveScope === "all")}
+              className={segTabClass(isAllTabSelected)}
             >
               <span className="whitespace-nowrap">{msg("全部")}</span>
               {allScopeCount > 0 && (

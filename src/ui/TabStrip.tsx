@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent, type R
 import { createPortal } from "react-dom";
 import { msg } from "../locale";
 import { IconChevronDown, IconX } from "./Icons";
+import { HoverHighlight } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 
 export interface StripTab {
@@ -67,7 +68,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
   useLayoutEffect(() => {
     const track = trackRef.current;
     if (!track) return;
-    const nodes = Array.from(track.children) as HTMLElement[];
+    const nodes = Array.from(track.querySelectorAll<HTMLElement>(":scope > [role='tab']"));
     const measure = () => {
       if (!track.clientWidth) return;
       const start = track.scrollLeft;
@@ -163,7 +164,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
     const node = event.currentTarget;
     const track = trackRef.current;
     if (!track) return;
-    const peers = Array.from(track.children) as HTMLElement[];
+    const peers = Array.from(track.querySelectorAll<HTMLElement>(":scope > [role='tab']"));
     const startX = event.clientX;
     const scroll = track.scrollLeft;
     const bounds = track.getBoundingClientRect();
@@ -294,7 +295,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
         ref={trackRef}
         role="tablist"
         aria-label={label}
-        className={`tab-track ${fadeClass} relative flex min-w-0 items-center gap-1 overflow-x-auto ${
+        className={`tab-track ${fadeClass} relative isolate flex min-w-0 items-center gap-1 overflow-x-auto ${
           files ? "flex-1 py-1.5" : "py-1"
         }`}
         onClickCapture={(e) => {
@@ -304,6 +305,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
           }
         }}
       >
+        <HoverHighlight selector=".tab-strip-item" />
         {tabs.map((tab, i) => {
           const active = tab.id === activeId;
           return (
@@ -335,16 +337,16 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
                 if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
                   e.preventDefault();
                   const next = (i + (e.key === "ArrowLeft" ? -1 : 1) + tabs.length) % tabs.length;
-                  (trackRef.current?.children[next] as HTMLElement | undefined)?.focus();
+                  trackRef.current?.querySelectorAll<HTMLElement>(":scope > [role='tab']")[next]?.focus();
                   tabs[next].onSelect();
                 }
               }}
-              className={`group flex shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[7px] px-2.5 py-1 text-ui-sm ${
+              className={`tab-strip-item group flex shrink-0 cursor-pointer select-none items-center gap-1.5 rounded-[8px] px-2.5 py-1 text-ui-sm ${
                 active
                   ? files
                     ? "bg-blue-soft/80 font-medium text-ink-strong shadow-[inset_0_0_0_1px_color-mix(in_srgb,var(--blue)_65%,transparent)]"
                     : "bg-active font-medium text-ink-strong"
-                  : "text-muted hover:bg-hover hover:text-ink"
+                  : "text-muted hover:text-ink"
               }`}
             >
               {tab.icon}
@@ -409,7 +411,7 @@ export function TabStrip({ label, tabs, activeId, onMove, files, pinFirstTab = f
                     title={tab.title ?? tab.label}
                     onClick={() => {
                       setAnchor(null);
-                      const el = trackRef.current?.children[tabs.indexOf(tab)] as HTMLElement | undefined;
+                      const el = trackRef.current?.querySelectorAll<HTMLElement>(":scope > [role='tab']")[tabs.indexOf(tab)];
                       if (el) reveal(el, true);
                       tab.onSelect();
                     }}

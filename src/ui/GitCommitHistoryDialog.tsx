@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
@@ -754,6 +755,7 @@ export function GitCommitHistoryDialog({
                   aria-label={msg("提交范围筛选")}
                   className="seg-track git-history-scope-seg"
                 >
+                  <SelectionThumb value={filterScope} />
                   <button
                     type="button"
                     aria-pressed={filterScope === "all"}

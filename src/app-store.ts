@@ -113,7 +113,6 @@ import { msg } from "./locale";
 import { pluginController, pluginMessage } from "./plugins";
 import { ACP_TURBO_MODE, BUILTINS, HARNESSES, hasCapability, isHarnessId, isPluginId, nativeSessionId, registerPlugins, sessionKeyFor, harnessLabel, isAcp, isExternalAcp, removesLocally, supportsCompact, supportsUsage, type HarnessId } from "./harness";
 import {
-  applyTheme,
   hasExistingHelmPreferences,
   getHarnessCatalogEntry,
   harnessCatalogCwd,
@@ -3360,8 +3359,6 @@ export const useApp = create<AppState>((set, get) => {
       const savedWorkspace = loadWorkspaceState();
       suppressWorkspaceSave = true;
       try {
-        const { settings } = get();
-        applyTheme(settings.theme);
         try {
           const saved = await loadCompleted();
           const completedTasks = Object.fromEntries(saved.map(row => [row.key, row]));
@@ -6549,7 +6546,6 @@ export const useApp = create<AppState>((set, get) => {
       const next = { ...get().settings, ...patch };
       saveSettings(next);
       set({ settings: next });
-      if (patch.theme) applyTheme(patch.theme);
     },
 
     setSettingsOpen: (open, section) => {

@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
   type PointerEvent,
 } from "react";
+import { SelectionThumb } from "./SelectionMotion";
 import { msg } from "../locale";
 import { isImeComposing } from "./ime";
 import { IconChevronRight, IconList, IconSliders } from "./Icons";
@@ -683,6 +684,7 @@ export function EffortParticleSlider({
           </button>
         )}
         <div role="group" aria-label={msg("档位选择方式")} className="seg-track shrink-0">
+          <SelectionThumb value={currentView} />
           {modes.map(({ value: view, Icon }) => {
             const title = view === "slider" ? msg("滑档选择") : msg("列表选择");
             return (

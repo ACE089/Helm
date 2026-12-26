@@ -4055,6 +4055,7 @@ export function createMockBridge(scenario: string): Bridge {
     },
     onFileDrop: async () => () => undefined,
     onFileDragState: async () => () => undefined,
+    setWindowMaterial: async () => false,
     translationCapabilities: async () => ({ appleAvailable: true }),
     translateThinking: async ({ text, targetLanguage }) => {
       await delay(180);

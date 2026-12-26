@@ -153,6 +153,14 @@ function renderSection(section: SettingsSection, settingsPatch?: Partial<typeof 
 }
 
 describe("Settings UX & accessibility regressions", () => {
+  it("keeps glass separate from the three appearance modes", () => {
+    const html = renderSection("appearance", { theme: "dark", liquidGlass: true });
+    expect(html.match(/data-preview="(system|light|dark)"/g)).toHaveLength(3);
+    expect(html).toContain('aria-pressed="true" data-preview="dark"');
+    expect(html).toContain('role="switch" aria-label="液态玻璃" aria-checked="true"');
+    expect(html).not.toContain('data-preview="glass"');
+  });
+
   it("marks active navigation with aria-current and segmented controls with aria-pressed", () => {
     const html = renderSection("general");
 

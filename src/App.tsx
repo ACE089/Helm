@@ -1,6 +1,8 @@
 import { msg, useUiLanguage } from "./locale";
 import { Activity, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { applyTypography } from "./typography";
+import { applyTheme } from "./settings";
+import { bindFileDrag } from "./ui/file-drag";
 import { TaskCenter } from "./ui/TaskCenter";
 import { UsageDashboard } from "./ui/UsageDashboard";
 import { bridge } from "./bridge";
@@ -30,6 +32,7 @@ import { RouterSetup } from "./router/Setup";
 import { WorktreeDialogHost } from "./ui/WorktreeDialog";
 import { Sidebar } from "./ui/Sidebar";
 import { SidebarRail, expandAndFocusSessionSearch } from "./ui/SidebarRail";
+import { LiquidGlassBackdrop } from "./ui/LiquidGlassBackdrop";
 import { startPrimaryNewChat } from "./ui/sidebar-new-chat";
 import { matchShortcut } from "./ui/shortcuts";
 import { isImeComposing } from "./ui/ime";
@@ -66,7 +69,37 @@ function resolveDragTargetFromElement(el: Element | null | undefined): FileDragT
 export default function App() {
   useUiLanguage();
   const settings = useApp(state => state.settings);
+  useLayoutEffect(() => applyTheme(settings.theme, settings.liquidGlass), [settings.theme, settings.liquidGlass]);
   useLayoutEffect(() => applyTypography(settings), [settings]);
+  useEffect(() => {
+    const syncNativeMaterial = () => {
+      const dark = document.documentElement.dataset.theme === "dark";
+      const apply = bridge.setWindowMaterial;
+      if (!apply) {
+        delete document.documentElement.dataset.nativeGlass;
+        return;
+      }
+      void apply(settings.liquidGlass, dark).then(
+        (nativeActive) => {
+          if (nativeActive && settings.liquidGlass) {
+            document.documentElement.dataset.nativeGlass = "true";
+          } else {
+            delete document.documentElement.dataset.nativeGlass;
+          }
+        },
+        () => {
+          delete document.documentElement.dataset.nativeGlass;
+        },
+      );
+    };
+    syncNativeMaterial();
+    const observer = new MutationObserver(syncNativeMaterial);
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme", "data-material"],
+    });
+    return () => observer.disconnect();
+  }, [settings.theme, settings.liquidGlass]);
 
   const tasksOpen = useApp(s=>s.tasksOpen);
   const globalPage = useApp(s=>s.globalPage);
@@ -238,30 +271,17 @@ export default function App() {
       setDragTarget((prev) => (sameDragTarget(prev, next) ? prev : next));
     };
 
-    const resolveDragTarget = (
-      position?: { x: number; y: number },
-      eventTarget?: EventTarget | null,
-      scaleByDpr = false,
-    ): FileDragTarget => {
+    const showTarget = (hit: Element | null, native = false) => {
       const state = useApp.getState();
-      if (state.settingsOpen) {
-        dispatchQueuedEditDragState(null);
-        return null;
-      }
-      let hitEl: Element | null = eventTarget instanceof Element ? eventTarget : null;
-      if (position && (!hitEl || !hitEl.closest("[data-queued-edit-drop], [data-side-chat-drop-tab]"))) {
-        const dpr = scaleByDpr ? (window.devicePixelRatio || 1) : 1;
-        hitEl = document.elementFromPoint(position.x / dpr, position.y / dpr);
-      }
-      const queuedTarget = hitEl?.closest<HTMLElement>("[data-queued-edit-drop]") ?? null;
-      dispatchQueuedEditDragState(queuedTarget);
-      if (queuedTarget) {
-        const tabId = queuedTarget.dataset.queuedEditDrop;
-        return tabId ? { kind: "queued-edit", tabId } : null;
-      }
-      if (state.tasksOpen) return null;
-      if (hitEl) return resolveDragTargetFromElement(hitEl);
-      return { kind: "main" };
+      const zone = state.settingsOpen ? null : hit?.closest<HTMLElement>(
+        "[data-queued-edit-drop], [data-task-queue-drop]",
+      ) ?? null;
+      dispatchQueuedEditDragState(zone);
+      const inComposer = native || hit?.closest("[data-main-file-drop], [data-side-chat-drop-tab]");
+      const target = !state.settingsOpen && !state.tasksOpen && inComposer
+        ? resolveDragTargetFromElement(hit) : null;
+      updateDragTarget(target);
+      return Boolean(zone || target);
     };
 
     void bridge
@@ -316,62 +336,28 @@ export default function App() {
           updateDragTarget(null);
           return;
         }
-        updateDragTarget(resolveDragTarget(position, null, true));
+        const dpr = window.devicePixelRatio || 1;
+        showTarget(position ? document.elementFromPoint(position.x / dpr, position.y / dpr) : null, true);
       })
       .then((off) => {
         if (cancelled) off();
         else unlistenDrag = off;
       });
 
-    let dragDepth = 0;
-    const hasFiles = (event: DragEvent) =>
-      Boolean(event.dataTransfer?.types?.includes("Files"));
-
-    const onDragEnter = (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      dragDepth += 1;
-      updateDragTarget(resolveDragTarget({ x: event.clientX, y: event.clientY }, event.target, false));
-    };
-    const onDragOver = (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      event.preventDefault();
-      updateDragTarget(resolveDragTarget({ x: event.clientX, y: event.clientY }, event.target, false));
-    };
-    const onDragLeave = (event: DragEvent) => {
-      if (!hasFiles(event)) return;
-      dragDepth = Math.max(0, dragDepth - 1);
-      if (dragDepth === 0) {
-        dispatchQueuedEditDragState(null);
-        updateDragTarget(null);
-      }
-    };
-    const onDrop = (event: DragEvent) => {
-      event.preventDefault();
-      dragDepth = 0;
-      dispatchQueuedEditDragState(null);
-      updateDragTarget(null);
-    };
-
-    window.addEventListener("dragenter", onDragEnter);
-    window.addEventListener("dragover", onDragOver);
-    window.addEventListener("dragleave", onDragLeave);
-    window.addEventListener("drop", onDrop);
-
+    const unbind = bindFileDrag((target) => showTarget(target instanceof Element ? target : null));
     return () => {
       cancelled = true;
       unlistenDrop?.();
       unlistenDrag?.();
-      window.removeEventListener("dragenter", onDragEnter);
-      window.removeEventListener("dragover", onDragOver);
-      window.removeEventListener("dragleave", onDragLeave);
-      window.removeEventListener("drop", onDrop);
+      unbind();
+      dispatchQueuedEditDragState(null);
     };
   }, []);
 
   return (
-    <div className="flex h-full bg-desk text-ink">
-      <div inert={settingsOpen} className={settingsOpen ? "invisible absolute inset-0 flex" : "flex min-w-0 flex-1"}>
+    <div className="helm-window relative isolate flex h-full bg-desk text-ink">
+      <LiquidGlassBackdrop enabled={settings.liquidGlass} />
+      <div inert={settingsOpen} className={settingsOpen ? "invisible absolute inset-0 z-10 flex" : "relative z-10 flex min-w-0 flex-1"}>
         {sidebarCollapsed && <SidebarRail />}
         <RetainedView visible={!sidebarCollapsed}><Sidebar /></RetainedView>
         <main className="relative flex min-w-0 flex-1 flex-col p-2 pl-0">

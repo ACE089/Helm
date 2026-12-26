@@ -12,7 +12,7 @@ import {
 } from "../provider/model-catalog";
 import { relativeTime } from "../format";
 import { formatTokenSetting } from "../provider/context-window";
-import { HarnessIcon } from "./Icons";
+import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
 import { BuiltinSkills } from "./BuiltinSkills";
 import { HarnessPlugins } from "./HarnessPlugins";
 import { pluginProblem } from "../plugins";
@@ -23,13 +23,17 @@ import {
   resolveAcpThoughtChoices,
   resolveEffectiveAcpOptions,
 } from "../chat/acp-thought";
-import { COMPOSER_WEATHER, getHarnessCatalogEntry, type CommitHarness, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
+import { COMPOSER_WEATHER, THEMES, getHarnessCatalogEntry, type CommitHarness, type CommitLanguage, type ProcessOpenPosition, type ReviewViewMode, type SettingsSection, type ThemeMode } from "../settings";
 import { UI_FONTS, CODE_FONTS, FONT_SIZES, DEFAULT_TYPOGRAPHY, type Typography } from "../typography";
 import { ComposerWeather } from "./ComposerWeather";
 import { ComposerMascot } from "./ComposerMascot";
 import type { MascotCover } from "../mascot/stage";
 import {
+  HarnessIcon,
   IconAlertCircle,
+  IconAppearance,
+  IconKeyboard,
+  IconGlass,
   IconArrowLeft,
   IconCheck,
   IconCheckCircle,
@@ -43,7 +47,7 @@ import {
   IconMinus,
   IconUndo,
   IconSearch,
-  IconList,
+  IconTasks,
   IconSettings,
   IconSparkles,
   IconX,
@@ -89,22 +93,16 @@ function SettingSwitch({
       disabled={disabled}
       title={title}
       onClick={onToggle}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-45 ${
-        checked ? "border-blue bg-blue" : "border-line-strong bg-hover"
-      }`}
+      className={`setting-switch ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-45`}
     >
-      <span
-        className={`inline-block h-3.5 w-3.5 rounded-full bg-white shadow-xs transition-transform ${
-          checked ? "translate-x-[18px]" : "translate-x-[2px]"
-        }`}
-      />
+      <span aria-hidden="true" />
     </button>
   );
 }
 
 function SettingCard({ children }: { children: ReactNode }) {
   return (
-    <div className="helm-card divide-y divide-line/70 px-4">
+    <div className="helm-card setting-card divide-y divide-line">
       {children}
     </div>
   );
@@ -120,11 +118,11 @@ function SettingRow({
   control: ReactNode;
 }) {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-4">
-      <div className="min-w-[min(100%,12rem)] flex-1">
+    <div className="setting-row flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+      <div className="min-w-[min(100%,10rem)] flex-1">
         <div className="setting-label text-ink">{title}</div>
         {description && (
-          <div className="setting-note mt-0.5 break-words [overflow-wrap:anywhere]">{description}</div>
+          <div className="setting-note mt-1 break-words [overflow-wrap:anywhere]">{description}</div>
         )}
       </div>
       <div className="max-w-full shrink-0">{control}</div>
@@ -517,7 +515,7 @@ function FontSettings({ settings, update }: {
     const { min, max } = FONT_SIZES[key];
     const button = `grid h-full w-9 place-items-center rounded-lg text-muted transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING} disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-muted`;
     return row(key, title, example,
-      <div role="group" aria-label={title} className="flex h-8 w-[220px] max-w-full items-center justify-between rounded-lg border border-line-default bg-canvas">
+      <div role="group" aria-label={title} className="setting-field flex h-8 w-[220px] max-w-full items-center justify-between rounded-lg border border-line-default bg-canvas">
         <button type="button" title={value <= min ? msg("已达最小字号") : msg("减小{title}", { title })} aria-label={msg("减小{title}", { title })} disabled={value <= min}
           className={button} onClick={() => update({ [key]: value - 1 })}>
           <IconMinus size={14} />
@@ -568,55 +566,19 @@ function ThemePreviewCard({
       type="button"
       onClick={onSelect}
       aria-pressed={selected}
-      className={`group flex flex-col gap-2 rounded-[10px] text-left ${FOCUS_RING}`}
+      data-preview={mode}
+      className={`theme-choice ${FOCUS_RING}`}
     >
-      {/* Mini UI wireframe preview */}
-      <div className={`relative h-20 w-full overflow-hidden rounded-[10px] border p-2.5 transition-colors ${
-        selected ? "border-ink/60" : "border-line group-hover:border-line-strong"
-      }`}>
-        {mode === "light" && (
-          <div className="flex h-full w-full overflow-hidden rounded-[7px] border border-black/10 bg-white">
-            <div className="w-1/3 border-r border-black/8 bg-[#f5f5f7] p-1.5">
-              <div className="h-1.5 w-8 rounded-full bg-black/20" />
-              <div className="mt-1.5 h-1.5 w-10 rounded-full bg-black/10" />
-              <div className="mt-1 h-1.5 w-7 rounded-full bg-black/10" />
-            </div>
-            <div className="flex flex-1 flex-col justify-between p-2">
-              <div className="ml-auto h-2.5 w-12 rounded-md bg-[#eef0f3]" />
-              <div className="h-3 w-full rounded-md border border-black/10 bg-white" />
-            </div>
-          </div>
-        )}
-        {mode === "dark" && (
-          <div className="flex h-full w-full overflow-hidden rounded-[7px] border border-white/10 bg-[#141416]">
-            <div className="w-1/3 border-r border-white/8 bg-[#1b1b1e] p-1.5">
-              <div className="h-1.5 w-8 rounded-full bg-white/25" />
-              <div className="mt-1.5 h-1.5 w-10 rounded-full bg-white/12" />
-              <div className="mt-1 h-1.5 w-7 rounded-full bg-white/12" />
-            </div>
-            <div className="flex flex-1 flex-col justify-between p-2">
-              <div className="ml-auto h-2.5 w-12 rounded-md bg-[#26262a]" />
-              <div className="h-3 w-full rounded-md border border-white/12 bg-[#222226]" />
-            </div>
-          </div>
-        )}
-        {mode === "system" && (
-          <div className="relative flex h-full w-full overflow-hidden rounded-[7px] border border-line-strong">
-            <div className="flex w-1/2 flex-col justify-between bg-white p-2">
-              <div className="h-1.5 w-7 rounded-full bg-black/20" />
-              <div className="h-2.5 w-full rounded bg-[#f0f1f4]" />
-            </div>
-            <div className="flex w-1/2 flex-col justify-between bg-[#141416] p-2">
-              <div className="ml-auto h-1.5 w-7 rounded-full bg-white/25" />
-              <div className="h-2.5 w-full rounded bg-[#26262a]" />
-            </div>
-          </div>
-        )}
-      </div>
-      <div className="setting-label flex items-center gap-1.5 text-ink">
-        <span>{title}</span>
-        {selected && <IconCheck size={13} className="text-muted" />}
-      </div>
+      <span className="theme-scene" aria-hidden="true">
+        <span className="theme-window">
+          <span className="theme-sidebar"><i /><i /><i /></span>
+          <span className="theme-chat"><i /><i /><i /></span>
+        </span>
+      </span>
+      <span className="theme-label flex min-w-0 items-center justify-center gap-1.5">
+        {title}
+        {selected && <IconCheck size={14} />}
+      </span>
     </button>
   );
 }
@@ -675,91 +637,91 @@ export function SettingsPage() {
     label: string;
     subtitle: string;
     keywords: string;
-    icon: (active: boolean) => ReactNode;
+    icon: ReactNode;
   }[] = [
     {
       id: "general",
       label: msg("通用"),
       subtitle: msg("配置运行环境、改动审查视图与快捷键"),
       keywords: "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 process collapse start end general harness keyboard shortcut",
-      icon: (active) => <IconSettings size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconSettings size={17} />,
     },
     {
       id: "tasks",
       label: msg("全局任务"),
       subtitle: msg("管理 Router 工作区、会话上限与 macOS 提醒"),
       keywords: "全局任务 记忆 memory Router 主会话 进程 并发 上限 调度 工作区 密度 紧凑 标准 详细 通知 角标 Dock",
-      icon: (active) => <IconList size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconTasks size={17} />,
     },
     {
       id: "appearance",
       label: msg("外观"),
       subtitle: msg("设置主题、字体和输入框天气，更改立即生效"),
-      keywords: "界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
-      icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
+      keywords: "界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
+      icon: <IconAppearance size={18} />,
     },
     {
       id: "experiments",
       label: msg("实验性功能"),
       subtitle: msg("体验开发中的功能，使用方式可能随版本调整"),
       keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
-      icon: (active) => <IconFlask size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconFlask size={17} />,
     },
     {
       id: "skills",
       label: msg("技能"),
       subtitle: msg("按运行环境安装内置技能，安装后在 Helm 和终端中均可使用"),
       keywords: "技能 skill skills 子代理 子智能体 Antigravity agy Claude Codex 安装 卸载",
-      icon: (active) => <IconSparkles size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconSparkles size={17} />,
     },
     {
       id: "harness-plugins",
       label: msg("运行环境插件"),
       subtitle: msg("接入其他 CLI，管理来源、配置和接口兼容性"),
       keywords: "插件 导入 本地 文件夹 Git 更新 CLI ACP adapter plugins harness",
-      icon: () => <HarnessIcon id="plugin.settings" size={15} />,
+      icon: <HarnessIcon id="plugin.settings" size={17} />,
     },
     {
       id: "claude",
       label: "Claude",
       subtitle: msg("Claude Code CLI、模型来源与接入方式"),
       keywords: "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
-      icon: (active) => <IconHarnessClaude size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconHarnessClaude size={17} />,
     },
     {
       id: "codex",
       label: "Codex",
       subtitle: msg("使用本机 Codex CLI 的登录和网络配置"),
       keywords: "历史 导入 会话 额度 登录 模型 权限 自动审批 推理强度 CLI config.toml",
-      icon: (active) => <IconHarnessCodex size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconHarnessCodex size={17} />,
     },
     {
       id: "pi",
       label: "Pi",
       subtitle: msg("通过 pi-acp 使用本机 Pi CLI 和已有登录配置"),
       keywords: "pi-acp 模型 思考强度 登录 ACP",
-      icon: () => <HarnessIcon id="pi" size={15} />,
+      icon: <HarnessIcon id="pi" size={17} />,
     },
     {
       id: "kimi",
       label: "Kimi Code",
       subtitle: msg("使用本机 kimi acp 和已有登录配置"),
       keywords: "kimi code 模型 思考强度 登录 权限 计划 历史会话 导入 ACP",
-      icon: () => <HarnessIcon id="kimi" size={15} />,
+      icon: <HarnessIcon id="kimi" size={17} />,
     },
     {
       id: "opencode",
       label: "OpenCode",
       subtitle: msg("使用本机 opencode acp 和已有登录配置"),
       keywords: "opencode 模型 思考强度 登录 ACP",
-      icon: () => <HarnessIcon id="opencode" size={15} />,
+      icon: <HarnessIcon id="opencode" size={17} />,
     },
     {
       id: "antigravity",
       label: "Antigravity",
       subtitle: msg("Antigravity 使用自带的运行环境，网络设置沿用你的终端环境"),
       keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 install version login model mode",
-      icon: (active) => <IconHarnessAntigravity size={15} className={active ? "text-ink" : "text-muted"} />,
+      icon: <IconHarnessAntigravity size={17} />,
     },
   ];
 
@@ -992,21 +954,21 @@ export function SettingsPage() {
   };
 
   return (
-    <main aria-label={msg("设置")} className="settings-page flex min-w-0 flex-1 overflow-hidden bg-canvas">
+    <main aria-label={msg("设置")} className="settings-page relative z-10 flex min-w-0 flex-1 overflow-hidden">
         {/* Left Navigation Sidebar */}
-        <div className="flex w-[clamp(210px,23vw,280px)] shrink-0 flex-col border-r border-line bg-desk px-3 pb-3">
+        <div className="settings-sidebar flex w-[clamp(194px,21vw,262px)] shrink-0 flex-col px-3 pb-3">
           <div data-tauri-drag-region className="h-10 shrink-0" />
           <button
             type="button"
             onClick={() => setSettingsOpen(false)}
             title={msg("返回工作区 (Esc)")}
-            className={`settings-nav-item mb-2 flex h-9 items-center gap-2.5 rounded-[8px] px-2.5 text-left text-muted transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING}`}
+            className={`settings-nav-item mb-2 flex h-9 items-center gap-2.5 rounded-[9px] px-2.5 text-left text-ink/80 transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING}`}
           >
-            <IconArrowLeft size={15} className="shrink-0" />
+            <IconArrowLeft size={17} className="shrink-0" />
             <span>{msg("返回工作区")}</span>
           </button>
-          <div className="mb-2.5 flex h-9 items-center rounded-[8px] border border-line-default bg-canvas/70 px-2.5 text-muted focus-within:border-line-strong focus-within:bg-canvas">
-            <IconSearch size={13.5} className="shrink-0 text-muted" />
+          <div className="settings-search mb-2.5 flex h-8 items-center rounded-[9px] px-2.5 text-muted">
+            <IconSearch size={15} className="shrink-0 text-muted" />
             <input
               autoCorrect="off"
               autoCapitalize="off"
@@ -1037,7 +999,8 @@ export function SettingsPage() {
             )}
           </div>
 
-          <nav aria-label={msg("设置分类")} className="flex flex-1 flex-col gap-0.5 overflow-y-auto">
+          <nav aria-label={msg("设置分类")} className="relative isolate flex flex-1 flex-col gap-0.5 overflow-y-auto">
+            <HoverHighlight />
             {!visibleSections.length && <p className="setting-note px-3">{msg("没有匹配的设置")}</p>}
             {visibleSections.map((item, index) => {
               const active = item.id === section;
@@ -1055,13 +1018,9 @@ export function SettingsPage() {
                     type="button"
                     aria-current={active ? "page" : undefined}
                     onClick={() => setSection(item.id)}
-                    className={`settings-nav-item flex h-9 w-full items-center gap-2.5 rounded-[8px] px-2.5 text-left transition-colors ${FOCUS_RING} ${
-                      active
-                        ? "bg-active text-ink"
-                        : "text-muted hover:bg-hover hover:text-ink"
-                    }`}
+                    className={`nav-row settings-nav-item flex min-h-[35px] w-full items-center gap-2.5 px-2.5 text-left ${FOCUS_RING}`}
                   >
-                    {item.icon(active)}
+                    {item.icon}
                     <span className="truncate">{item.label}</span>
                     {item.id === "harness-plugins" && plugins.some(pluginProblem) &&
                       <IconAlertCircle className="ml-auto text-warn" size={14} />}
@@ -1071,25 +1030,24 @@ export function SettingsPage() {
             })}
           </nav>
 
-          <div className="flex items-center gap-2 px-2.5 pt-2 text-ui-xs text-subtle">
-            <IconSettings size={13} />
+          <div className="flex items-center gap-2 px-2.5 pt-2 text-ui-xs text-muted">
             <span>Helm · v{appVersion}</span>
           </div>
         </div>
 
         {/* Right Content Area */}
-        <div className="flex min-w-0 flex-1 flex-col bg-canvas">
+        <div className="settings-content helm-sheet my-2 mr-2 flex min-w-0 flex-1 flex-col overflow-hidden">
           <div data-tauri-drag-region className="h-10 shrink-0" />
           <div ref={contentRef} className="min-h-0 flex-1 overflow-y-auto">
-          <div className="mx-auto w-full max-w-[800px] px-6 pb-12 pt-7 min-[900px]:px-10">
-          <div className="pb-9">
+          <div key={section} className="settings-detail mx-auto w-full max-w-[860px] px-6 pb-12 pt-4 min-[900px]:px-10">
+          <div className="pb-7">
             <h2 className="settings-title text-ink">
               {activeMeta.label}
             </h2>
             <p className="setting-note mt-1.5">{activeMeta.subtitle}</p>
           </div>
 
-          <div className="settings-sections">
+          <div className="settings-sections" data-section={section}>
             {section === "skills" && <BuiltinSkills />}
             {section === "harness-plugins" && <HarnessPlugins onBuiltin={id => { setSearch(""); setSection(id); }} />}
             {section === "experiments" && (
@@ -1219,7 +1177,7 @@ export function SettingsPage() {
               <div>
                 <SettingCard>
                   <SettingRow title={msg("界面语言")} control={
-                    <SettingSelect ariaLabel={msg("界面语言")} value={languagePreference()}
+                    <SettingSelect ariaLabel={msg("界面语言")} value={languagePreference()} menuWidth="w-full"
                       onChange={value => setLanguagePreference(value as LanguagePreference)}
                       options={[
                         { value: "system", label: msg("跟随系统") },
@@ -1233,7 +1191,8 @@ export function SettingsPage() {
                     title={msg("默认运行环境")}
                     description={msg("新建会话时使用的运行环境")}
                     control={
-                      <div role="group" aria-label={msg("默认运行环境")} className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("默认运行环境")} className="seg-track harness-options flex flex-wrap">
+                        <SelectionThumb value={settings.defaultHarness} />
                         {[{ value: "recent" as const, label: msg("跟随最近") }, ...HARNESSES.map(h => ({ value: h.id, label: h.label }))].map((option) => (
                           <button
                             key={option.value}
@@ -1252,7 +1211,8 @@ export function SettingsPage() {
                     title={msg("Git 改动展示模式")}
                     description={msg("按 Git 仓库分组并支持提交操作，或切换为纯文件手风琴 Diff 列表")}
                     control={
-                      <div role="group" aria-label={msg("Git 改动展示模式")} className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("Git 改动展示模式")} className="seg-track paired-options flex flex-wrap">
+                        <SelectionThumb value={settings.reviewViewMode} />
                         {([
                           { value: "repo", label: msg("Git 仓库") },
                           { value: "files", label: msg("简洁文件") },
@@ -1278,7 +1238,8 @@ export function SettingsPage() {
                     title={msg("过程展开位置")}
                     description={msg("再次展开时，优先恢复上次查看的位置。")}
                     control={
-                      <div role="group" aria-label={msg("过程展开位置")} className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("过程展开位置")} className="seg-track paired-options flex flex-wrap">
+                        <SelectionThumb value={settings.processOpenPosition} />
                         {([
                           { value: "start", label: msg("开头") },
                           { value: "end", label: msg("结尾") },
@@ -1302,7 +1263,7 @@ export function SettingsPage() {
                   />
                 </SettingCard>
                 <h3 className="flex items-center justify-between text-ink">
-                  <span>{msg("快捷键")}</span>
+                  <span className="inline-flex items-center gap-2"><IconKeyboard size={17} />{msg("快捷键")}</span>
                   {Object.keys(settings.shortcuts).length > 0 && (
                     <button
                       type="button"
@@ -1350,7 +1311,7 @@ export function SettingsPage() {
                         warn={settings.defaultMode === "bypass"}
                         align="right"
                         placement="bottom"
-                        triggerClassName={`inline-flex h-8 w-[220px] max-w-full items-center justify-between gap-2 rounded-lg border border-line bg-canvas px-2.5 text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover ${FOCUS_RING} [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left ${
+                        triggerClassName={`setting-field inline-flex h-8 w-[220px] max-w-full items-center justify-between gap-2 rounded-lg border border-line bg-canvas px-2.5 text-[12.5px] transition-colors hover:border-line-strong hover:bg-hover ${FOCUS_RING} [&>span:nth-child(2)]:flex-1 [&>span:nth-child(2)]:text-left ${
                           settings.defaultMode === "bypass" ? "text-warn" : "text-ink"
                         }`}
                         onChange={(value) => updateSettings({ defaultMode: value as UiMode })}
@@ -1380,7 +1341,8 @@ export function SettingsPage() {
                     <div className="setting-note mt-0.5">
                       {msg("控制新会话默认启用多深度的推理链（需所选模型支持）")}
                     </div>
-                    <div role="group" aria-label={msg("默认思考强度")} className="mt-3 flex flex-wrap gap-1.5">
+                    <div role="group" aria-label={msg("默认思考强度")} className="seg-track mt-3 flex flex-wrap">
+                      <SelectionThumb value={settings.defaultEffort ?? ""} />
                       {EFFORT_OPTIONS.map((opt) => {
                         const active = (settings.defaultEffort ?? "") === opt.value;
                         return (
@@ -1389,10 +1351,10 @@ export function SettingsPage() {
                             type="button"
                             aria-pressed={active}
                             onClick={() => updateSettings({ defaultEffort: opt.value || null })}
-                            className={`rounded-[8px] border px-3 py-1.5 text-[12.5px] transition-colors ${FOCUS_RING} ${
+                            className={`rounded-[6px] px-2.5 py-1 text-ui transition-colors ${FOCUS_RING} ${
                               active
-                                ? "border-blue bg-blue-soft font-medium text-blue"
-                                : "border-line bg-canvas text-muted hover:bg-hover hover:text-ink"
+                                ? "seg-thumb text-ink"
+                                : "text-muted hover:text-ink"
                             }`}
                           >
                             {opt.label}
@@ -1505,32 +1467,37 @@ export function SettingsPage() {
 
             {section === "appearance" && (
               <div>
-                <div className="grid grid-cols-3 gap-3">
-                  <ThemePreviewCard
-                    mode="system"
-                    title={msg("跟随系统")}
-                    selected={settings.theme === "system"}
-                    onSelect={() => updateSettings({ theme: "system" })}
-                  />
-                  <ThemePreviewCard
-                    mode="light"
-                    title={msg("浅色")}
-                    selected={settings.theme === "light"}
-                    onSelect={() => updateSettings({ theme: "light" })}
-                  />
-                  <ThemePreviewCard
-                    mode="dark"
-                    title={msg("深色")}
-                    selected={settings.theme === "dark"}
-                    onSelect={() => updateSettings({ theme: "dark" })}
-                  />
+                <div role="group" aria-label={msg("外观主题")} className="theme-choices">
+                  {THEMES.map(({ value, label }) => (
+                    <ThemePreviewCard
+                      key={value}
+                      mode={value}
+                      title={label}
+                      selected={settings.theme === value}
+                      onSelect={() => updateSettings({ theme: value })}
+                    />
+                  ))}
                 </div>
+                <SettingCard>
+                  <SettingRow
+                    title={<span className="flex items-center gap-1.5">{msg("液态玻璃")}<IconGlass className="text-muted" size={16} /></span>}
+                    description={msg("让侧栏、卡片和输入框透出背景，随主题切换深浅。")}
+                    control={
+                      <SettingSwitch
+                        ariaLabel={msg("液态玻璃")}
+                        checked={settings.liquidGlass}
+                        onToggle={() => updateSettings({ liquidGlass: !settings.liquidGlass })}
+                      />
+                    }
+                  />
+                </SettingCard>
                 <FontSettings settings={settings} update={updateSettings} />
                 <SettingCard>
                   <SettingRow
                     title={msg("输入框天气")}
                     control={
-                      <div role="group" aria-label={msg("输入框天气")} className="seg-track flex flex-wrap p-0.5">
+                      <div role="group" aria-label={msg("输入框天气")} className="seg-track flex flex-wrap">
+                        <SelectionThumb value={settings.composerWeather} />
                         {COMPOSER_WEATHER.map(({ value, label }) => (
                           <button
                             key={value}
@@ -1560,7 +1527,7 @@ export function SettingsPage() {
                       />
                     }
                   />
-                  <div aria-hidden="true" className="overflow-hidden rounded-b-[12px] bg-canvas px-8 pb-5 pt-24">
+                  <div aria-hidden="true" className="weather-preview overflow-hidden px-6 pb-6 pt-24">
                     <div className="composer-card relative isolate flex h-14 items-center justify-between px-4">
                       <ComposerWeather preview cover={mascotCover} />
                       <ComposerMascot preview cover={mascotCover} />

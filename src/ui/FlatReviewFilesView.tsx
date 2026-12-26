@@ -1,4 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
+import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 
 const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
@@ -395,6 +396,7 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
         aria-label={msg("切换暂存状态对比")}
         className="seg-track inline-flex h-6 items-center p-0.5"
       >
+        <SelectionThumb value={stageView} />
         <button
           type="button"
           aria-pressed={stageView === "unstaged"}

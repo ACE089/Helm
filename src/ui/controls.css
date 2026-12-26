@@ -1,0 +1,208 @@
+:root {
+  --ease-out: cubic-bezier(0.2, 0.85, 0.25, 1);
+  --ease-glide: cubic-bezier(0.2, 0.9, 0.2, 1);
+  --nav-active: var(--active);
+  --nav-ink: color-mix(in srgb, var(--ink) 86%, var(--muted));
+  --nav-hover: var(--hover);
+}
+
+/* Unified low-contrast active pill across the rail, expanded sidebar, and Settings. */
+.nav-row {
+  color: var(--nav-ink);
+  border-radius: 9px;
+  transition: color 120ms var(--ease-out), background-color 150ms var(--ease-out), box-shadow 160ms var(--ease-out);
+}
+.nav-row:hover { color: var(--ink-strong); }
+.nav-row:is([aria-current="page"], [aria-pressed="true"], [data-active="true"]),
+.sidebar-row[data-active="true"] {
+  color: var(--ink-strong);
+  background-color: var(--nav-active);
+}
+.nav-row:is([aria-current="page"], [aria-pressed="true"], [data-active="true"]),
+.nav-row [aria-current="page"],
+.sidebar-row[data-active="true"] .sidebar-label {
+  font-weight: 600;
+}
+.nav-row:focus-visible,
+.nav-row button:focus-visible,
+.seg-track > button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--blue) 65%, transparent);
+  outline-offset: -2px;
+}
+.sidebar-footer::before {
+  content: "";
+  height: 1px;
+  background-color: var(--line);
+  margin: 0 5px 5px;
+}
+.sidebar-row {
+  border-radius: 9px;
+}
+.sidebar-row:not([data-active]):is(:focus-visible, :has(:focus-visible), [data-menu-open="true"]) {
+  background-color: var(--nav-hover);
+}
+.sidebar-row-actions {
+  opacity: 0;
+  pointer-events: none;
+}
+.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) .sidebar-row-meta {
+  opacity: 0;
+}
+.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) .sidebar-row-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* Reuse the timestamp's space instead of clipping the title twice. */
+.sidebar-row:has(.sidebar-row-actions > :nth-child(3)) { --action-width: 68px; }
+.sidebar-row:has(.sidebar-row-actions > :only-child) { --action-width: 24px; }
+.sidebar-row:is(:hover, :focus-visible, :has(:focus-visible), [data-menu-open="true"]) > .sidebar-row-meta {
+  min-width: var(--action-width, 44px);
+}
+.sidebar-row:has(.sidebar-row-actions):not(:has(.sidebar-row-meta)):is(:hover, :focus-visible, :has(:focus-visible))
+  > .flex-1 {
+  margin-inline-end: var(--action-width, 54px);
+}
+
+.hover-highlight,
+.selection-thumb {
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  top: 0;
+  left: 0;
+  border-radius: 9px;
+  background: var(--nav-hover);
+}
+.hover-highlight {
+  opacity: 0;
+  transition: opacity 115ms var(--ease-out);
+  will-change: transform, width, height, opacity;
+}
+.hover-highlight[data-visible] { opacity: 1; }
+/* Keep hovering the already-selected row calm instead of stacking heavy alpha. */
+.hover-highlight[data-visible][data-on-active="true"] { opacity: 0.35; }
+body[data-helm-dragging="true"] .hover-highlight { opacity: 0; }
+.hover-highlight[data-slide="true"] {
+  transition:
+    transform 152ms var(--ease-glide),
+    width 140ms var(--ease-glide),
+    height 140ms var(--ease-glide),
+    opacity 110ms var(--ease-out);
+}
+
+.seg-track:has(> .selection-thumb) {
+  position: relative;
+  isolation: isolate;
+}
+:is(.settings-page, .workspace-sidebar) .seg-track:has(> .selection-thumb) {
+  border-radius: 10px;
+  padding: 3px;
+}
+.workspace-sidebar .seg-track .sidebar-caption { font-size: var(--ui-size); }
+.seg-track:has(> .selection-thumb) > .seg-thumb {
+  background: none;
+  box-shadow: none;
+}
+.selection-thumb {
+  border-radius: 7px;
+  background: var(--seg-thumb);
+  box-shadow: var(--seg-thumb-shadow);
+  will-change: transform, width, height;
+}
+.selection-thumb[hidden] { display: none; }
+.selection-thumb[data-slide="true"] {
+  transition:
+    transform 205ms var(--ease-glide),
+    width 190ms var(--ease-glide),
+    height 190ms var(--ease-glide);
+}
+.seg-track > button:not(.seg-thumb):enabled:hover { background-color: var(--hover); }
+
+.tab-strip-item {
+  transition: color 120ms var(--ease-out), background-color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :where(.workspace-sidebar, .workspace-sidebar-rail, .settings-page, .helm-sheet, .popover-panel)
+    :is(button.transition-colors, [role="tab"], .sidebar-row, .sidebar-row-actions, .sidebar-row-meta) {
+    transition-duration: 135ms;
+    transition-timing-function: var(--ease-out);
+  }
+  :where(.workspace-sidebar, .settings-page, .helm-sheet, .popover-panel)
+    :is(button.transition-colors, .sidebar-row):hover {
+    transition-duration: 90ms;
+  }
+  :where(.workspace-sidebar, .workspace-sidebar-rail, .helm-sheet, .settings-page, .popover-panel)
+    button:enabled:has(> svg:only-child):not(.nav-row) {
+    transition-property: color, background-color, border-color, opacity, scale;
+    transition-duration: 135ms;
+    transition-timing-function: var(--ease-out);
+  }
+  :where(.workspace-sidebar, .workspace-sidebar-rail, .helm-sheet, .settings-page, .popover-panel)
+    button:enabled:has(> svg:only-child):not(.nav-row):active {
+    scale: 0.92;
+    transition-duration: 65ms;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .hover-highlight[data-slide], .selection-thumb[data-slide], .nav-row,
+  .sidebar-row, .sidebar-row-actions, .sidebar-row-meta, .composer-card,
+  .settings-page button, .seg-track > button, .menu-option, .tab-strip-item {
+    transition: none;
+  }
+}
+
+/* Refined Git & workbench checkboxes — crisp squircle geometry, clear unchecked/mixed/checked states. */
+@media not (forced-colors: active) {
+  input[type="checkbox"]:not(.prose-chat *) {
+    appearance: none;
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--ink) 21%, transparent);
+    background: color-mix(in srgb, var(--surface-2) 72%, transparent) center / 0 0 no-repeat;
+    box-shadow:
+      0 1px 2px rgb(0 0 0 / 0.04),
+      inset 0 1px 1px rgb(255 255 255 / 0.14);
+    cursor: pointer;
+    transition: background-color 125ms var(--ease-out), border-color 125ms var(--ease-out), box-shadow 145ms var(--ease-out);
+  }
+  input[type="checkbox"]:not(.prose-chat *):enabled:hover {
+    border-color: color-mix(in srgb, var(--blue) 70%, var(--ink));
+    box-shadow: 0 0 0 3px var(--blue-soft);
+  }
+  input[type="checkbox"]:not(.prose-chat *):is(:checked, :indeterminate) {
+    background-color: var(--blue);
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='m3.6 8.2 2.95 2.95L12.4 5.1' stroke='white' stroke-width='1.95' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E");
+    background-size: 100% 100%;
+    border-color: color-mix(in srgb, var(--blue) 88%, black);
+    box-shadow:
+      inset 0 1px 0.5px rgb(255 255 255 / 0.28),
+      0 1.5px 4px color-mix(in srgb, var(--blue) 30%, transparent);
+  }
+  input[type="checkbox"]:not(.prose-chat *):indeterminate {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4.25 8h7.5' stroke='white' stroke-width='2.1' stroke-linecap='round'/%3E%3C/svg%3E");
+  }
+  input[type="checkbox"]:focus-visible { outline: 2px solid var(--blue); outline-offset: 2px; }
+  input[type="checkbox"]:not(.prose-chat *):disabled { opacity: 0.48; cursor: not-allowed; }
+  @media (prefers-reduced-motion: no-preference) {
+    input[type="checkbox"]:not(.prose-chat *) {
+      transition-property: background-color, background-size, border-color, box-shadow, scale;
+      transition-duration: 150ms;
+      transition-timing-function: var(--ease-out);
+    }
+    input[type="checkbox"]:not(.prose-chat *):enabled:active { scale: 0.89; }
+  }
+}
+
+/* Softly blended Git diff additions/deletions & 5-tick proportional ratio bars. */
+.change-add { color: color-mix(in srgb, var(--ok) 76%, var(--muted)); }
+.change-del { color: color-mix(in srgb, var(--danger) 76%, var(--muted)); }
+.change-ratio > span {
+  width: 2.5px;
+  height: 9px;
+  border-radius: 99px;
+  background: currentColor;
+  opacity: 0.54;
+}

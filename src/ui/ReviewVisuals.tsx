@@ -104,8 +104,8 @@ export function LineCounts({
     <span
       className={`inline-flex shrink-0 items-center gap-1 font-mono text-code-sm tabular-nums ${className}`}
     >
-      {showAdd && <span className="text-ok">+{additions}</span>}
-      {showDel && <span className="text-danger">−{deletions}</span>}
+      {showAdd && <span className="change-add">+{additions}</span>}
+      {showDel && <span className="change-del">−{deletions}</span>}
     </span>
   );
 }
@@ -137,13 +137,13 @@ export function LineBar({
   return (
     <span
       aria-hidden="true"
-      className={`inline-flex shrink-0 items-center gap-[1.5px] ${className}`}
+      className={`change-ratio inline-flex shrink-0 items-center gap-[1.5px] ${className}`}
     >
       {Array.from({ length: addSquares }, (_, idx) => (
-        <span key={`a-${idx}`} className="h-[9px] w-[3.5px] rounded-[1.5px] bg-ok" />
+        <span key={`a-${idx}`} className="change-add" />
       ))}
       {Array.from({ length: delSquares }, (_, idx) => (
-        <span key={`d-${idx}`} className="h-[9px] w-[3.5px] rounded-[1.5px] bg-danger" />
+        <span key={`d-${idx}`} className="change-del" />
       ))}
     </span>
   );

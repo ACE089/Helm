@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { HoverHighlight } from "./SelectionMotion";
 import { isImeComposing } from "./ime";
 import { IconCheck, IconChevronDown } from "./Icons";
 
@@ -105,6 +106,7 @@ export function PillMenu({
             align === "right" ? "right-0" : "left-0"
           } z-30 ${menuWidthClass} p-1`}
         >
+          <HoverHighlight />
           {options.map((option) => {
             const active = option.value === value;
             const color = option.color ?? (option.warn ? "text-warn" : undefined);
@@ -119,11 +121,11 @@ export function PillMenu({
                   onChange(option.value);
                   setOpen(false);
                 }}
-                className={`flex w-full ${
+                className={`menu-option flex w-full ${
                   hasIcons
                     ? "items-center gap-2.5 px-2.5 py-2"
                     : "items-start justify-between gap-2.5 px-2.5 py-1.5"
-                } rounded-lg text-left transition-colors hover:bg-hover ${
+                } rounded-lg text-left transition-colors ${
                   active ? "bg-hover/70" : ""
                 } ${color ?? "text-ink"} disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent`}
               >

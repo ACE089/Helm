@@ -1,6 +1,7 @@
 import { useApp } from "../app-store";
 import { msg } from "../locale";
-import { IconPlus, IconSearch, IconSettings, IconSidebar } from "./Icons";
+import { IconCompose, IconSearch, IconSettings, IconSidebar } from "./Icons";
+import { HoverHighlight } from "./SelectionMotion";
 import { shortcutLabel } from "./shortcuts";
 import { startPrimaryNewChat } from "./sidebar-new-chat";
 import { TaskEntry, UsageEntry } from "./TaskEntry";
@@ -27,6 +28,7 @@ export function expandAndFocusSessionSearch(): void {
 }
 
 export function SidebarRail() {
+  const welcome = useApp((state) => !state.tasksOpen && !state.activeTabId);
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const { toggleSidebarCollapsed, setSettingsOpen } = useApp.getState();
 
@@ -35,7 +37,8 @@ export function SidebarRail() {
       {/* macOS traffic-light clearance & top drag area */}
       <div data-tauri-drag-region className="h-12 w-full shrink-0" />
 
-      <div className="flex flex-col items-center gap-1.5">
+      <div className="relative isolate flex flex-col items-center gap-1.5">
+        <HoverHighlight />
         <button
           type="button"
           onClick={() => toggleSidebarCollapsed()}
@@ -53,9 +56,10 @@ export function SidebarRail() {
           onClick={() => void startPrimaryNewChat()}
           title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
           aria-label={msg("新建会话")}
-          className={railButton}
+          aria-current={welcome ? "page" : undefined}
+          className="nav-row flex size-10 items-center justify-center"
         >
-          <IconPlus size={18} />
+          <IconCompose size={18} />
         </button>
 
         <button
@@ -63,7 +67,7 @@ export function SidebarRail() {
           onClick={expandAndFocusSessionSearch}
           title={msg("搜索会话 ({shortcut})", { shortcut: shortcutLabel("search", shortcuts) })}
           aria-label={msg("搜索")}
-          className={railButton}
+          className="nav-row flex size-10 items-center justify-center"
         >
           <IconSearch size={18} />
         </button>

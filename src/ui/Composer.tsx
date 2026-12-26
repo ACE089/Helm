@@ -7,7 +7,6 @@ import {
   useRef,
   useState,
   type ClipboardEvent,
-  type DragEvent,
   type KeyboardEvent,
   type ReactNode,
 } from "react";
@@ -114,6 +113,8 @@ import { ComposerWeather } from "./ComposerWeather";
 import { ComposerMascot } from "./ComposerMascot";
 import type { MascotCover } from "../mascot/stage";
 import { FileTypeBadge } from "./FileTypeBadge";
+import { FileDropHint, fileDropZoneTone } from "./FileDropHint";
+import { fileDropHandler } from "./file-drag";
 import { EFFORT_LABELS, UnifiedModelEffortPill } from "./ModelEffortPill";
 import {
   extractClipboardAttachmentFiles,
@@ -449,7 +450,6 @@ function QueuedPromptsDock({
   const editRef = useRef<HTMLTextAreaElement>(null);
   const editFileInputRef = useRef<HTMLInputElement>(null);
   const editTokenRef = useRef(0);
-  const editDragDepthRef = useRef(0);
   const attachFilesToEditRef = useRef<(files: Iterable<string | File>) => Promise<void>>(async () => undefined);
   const editIme = useImeGuard();
   const allowUploads = allowImages || allowFiles;
@@ -472,7 +472,6 @@ function QueuedPromptsDock({
     editTokenRef.current += 1;
     setEditing(null);
     setEditText("");
-    editDragDepthRef.current = 0;
     setEditDragOver(false);
     setPreview(null);
   }, [tabId]);
@@ -486,7 +485,6 @@ function QueuedPromptsDock({
       if (prev && !next) {
         editTokenRef.current += 1;
         setEditText("");
-        editDragDepthRef.current = 0;
         setEditDragOver(false);
       }
       return next && prev ? { ...next, attachments: prev.attachments, token: prev.token } : null;
@@ -533,7 +531,6 @@ function QueuedPromptsDock({
   const isEditingAny = editing !== null;
   useEffect(() => {
     if (!isEditingAny) {
-      editDragDepthRef.current = 0;
       setEditDragOver(false);
       return;
     }
@@ -541,7 +538,6 @@ function QueuedPromptsDock({
     if (!el) return;
     const onNativeDrop = (event: Event) => {
       const paths = (event as CustomEvent<{ paths?: string[] }>).detail?.paths;
-      editDragDepthRef.current = 0;
       setEditDragOver(false);
       if (paths?.length) {
         void attachFilesToEditRef.current(paths);
@@ -557,6 +553,7 @@ function QueuedPromptsDock({
       el.removeEventListener(QUEUED_EDIT_DROP_EVENT, onNativeDrop);
       el.removeEventListener(QUEUED_EDIT_DRAG_EVENT, onNativeDrag);
       clearQueuedEditDragTarget(el);
+      setEditDragOver(false);
     };
   }, [isEditingAny]);
 
@@ -593,36 +590,6 @@ function QueuedPromptsDock({
     void attachFilesToEdit(files);
   };
 
-  const handleDockDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (!isEditingAny || !event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    editDragDepthRef.current += 1;
-    setEditDragOver(true);
-  };
-
-  const handleDockDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!isEditingAny || !event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    if (!editDragOver) setEditDragOver(true);
-  };
-
-  const handleDockDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (!isEditingAny || !event.dataTransfer?.types?.includes("Files")) return;
-    editDragDepthRef.current = Math.max(0, editDragDepthRef.current - 1);
-    if (editDragDepthRef.current === 0) setEditDragOver(false);
-  };
-
-  const handleDockDrop = (event: DragEvent<HTMLDivElement>) => {
-    if (!isEditingAny) return;
-    if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    editDragDepthRef.current = 0;
-    setEditDragOver(false);
-    if (event.dataTransfer?.files?.length) {
-      void attachFilesToEdit(event.dataTransfer.files);
-    }
-  };
-
   const startEdit = (index: number, prompt: string, attachments: AttachmentItem[]) => {
     setCollapsed(false);
     editTokenRef.current += 1;
@@ -634,7 +601,6 @@ function QueuedPromptsDock({
     editTokenRef.current += 1;
     setEditing(null);
     setEditText("");
-    editDragDepthRef.current = 0;
     setEditDragOver(false);
   };
 
@@ -644,7 +610,6 @@ function QueuedPromptsDock({
     onUpdate(editing.index, editText, editing.attachments);
     setEditing(null);
     setEditText("");
-    editDragDepthRef.current = 0;
     setEditDragOver(false);
   };
 
@@ -669,15 +634,9 @@ function QueuedPromptsDock({
     <div
       ref={dockRef}
       data-queued-edit-drop={isEditingAny ? tabId : undefined}
-      onDragEnter={handleDockDragEnter}
-      onDragOver={handleDockDragOver}
-      onDragLeave={handleDockDragLeave}
-      onDrop={handleDockDrop}
-      className={`overflow-hidden rounded-[16px] border bg-surface-2 transition-colors ${
-        editDragOver
-          ? "border-dashed border-blue bg-blue-soft/20 shadow-[0_0_0_2px_var(--blue-soft)]"
-          : "border-line"
-      }`}
+      data-file-drop={fileDropZoneTone(editDragOver, allowUploads)}
+      onDrop={isEditingAny ? fileDropHandler(attachFilesToEdit) : undefined}
+      className="file-drop-zone file-drop-bordered relative overflow-hidden rounded-[16px] border border-line bg-surface-2 transition-colors"
     >
       <input
         ref={editFileInputRef}
@@ -721,14 +680,20 @@ function QueuedPromptsDock({
       )}
 
       {queuedPrompts.length > 0 && (
-        <>
+        <div className="relative">
+          <FileDropHint
+            active={editDragOver}
+            supportsFiles={allowFiles}
+            supportsImages={allowImages}
+            placement="top"
+          />
           <button
             type="button"
             onClick={() => setCollapsed((prev) => !prev)}
             aria-expanded={!collapsed}
             aria-label={collapsed ? msg("展开排队消息") : msg("收起排队消息")}
             title={collapsed ? msg("展开排队消息") : msg("收起排队消息")}
-            className={`group flex w-full items-center justify-between gap-2 px-3.5 text-left transition-colors ${
+            className={`file-drop-yield group flex w-full items-center justify-between gap-2 px-3.5 text-left transition-colors ${
               collapsed ? "py-2.5" : "pb-1.5 pt-2.5"
             }`}
           >
@@ -759,9 +724,7 @@ function QueuedPromptsDock({
                 return (
                   <div
                     key={`${index}-${prompt.slice(0, 24)}`}
-                    className={`space-y-1.5 px-3.5 py-1.5 transition-colors ${
-                      isEditing && editDragOver ? "bg-blue-soft/20" : ""
-                    }`}
+                    className="space-y-1.5 px-3.5 py-1.5 transition-colors"
                   >
                     <div className="flex items-start gap-2.5">
                       {isEditing ? (
@@ -980,7 +943,7 @@ function QueuedPromptsDock({
               })}
             </div>
           )}
-        </>
+        </div>
       )}
       {preview && (
         <MediaLightbox
@@ -1076,7 +1039,6 @@ export function Composer({
     tabId: tab.id,
     seq: tab.composerFocusSeq ?? 0,
   });
-  const dragDepthRef = useRef(0);
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerDragCleanupRef = useRef<(() => void) | null>(null);
@@ -1086,7 +1048,6 @@ export function Composer({
 
   const [editorEpoch, setEditorEpoch] = useState(0);
   const [showPlaceholder, setShowPlaceholder] = useState(tab.segments.length === 0);
-  const [localDragOver, setLocalDragOver] = useState(false);
   const [trigger, setTrigger] = useState<ActiveTrigger | null>(null);
   const [projectFiles, setProjectFiles] = useState<string[]>([]);
   const [gitChangedFiles, setGitChangedFiles] = useState<GitChangedContextFile[]>([]);
@@ -1150,7 +1111,8 @@ export function Composer({
   const acpTab = isAcp(tab.harness);
   const allowSide = hasCapability(tab.harness, "chat.side");
   const allowFiles = hasCapability(tab.harness, "chat.files");
-  const allowUploads = allowFiles || !rejectsImages(tab);
+  const allowImages = !rejectsImages(tab);
+  const allowUploads = allowFiles || allowImages;
   const allowCompact = supportsCompact(tab.harness, tab.chat.acp?.commands);
   const acpCatalogEntry = getHarnessCatalogEntry(harnessCatalog, tab.harness, tab.cwd);
   const hasAcpSession = tab.live || Boolean(tab.chat.sessionId);
@@ -1197,7 +1159,6 @@ export function Composer({
   const commands = useSlashCommands(tab, visible && canLaunch, guardEnabled, provider?.appliedAtMs);
   const lockReason = acpTab ? acpMissing ?? "" : claudeLockReason;
   const blocked = tab.chat.pending.length > 0;
-  const isDragging = draggingOver || localDragOver;
 
   const modeValue: UiMode = resolveComposerPermissionMode({
     mode: tab.mode,
@@ -2898,48 +2859,7 @@ export function Composer({
     }
   };
 
-  const onDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
-      setLocalDragOver(false);
-      return;
-    }
-    event.preventDefault();
-    dragDepthRef.current += 1;
-    setLocalDragOver(true);
-  };
-
-  const onDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
-      if (localDragOver) setLocalDragOver(false);
-      return;
-    }
-    event.preventDefault();
-    if (!localDragOver) setLocalDragOver(true);
-  };
-
-  const onDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
-      return;
-    }
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setLocalDragOver(false);
-  };
-
-  const onDrop = (event: DragEvent<HTMLDivElement>) => {
-    dragDepthRef.current = 0;
-    setLocalDragOver(false);
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
-      return;
-    }
-    event.preventDefault();
-    event.stopPropagation();
-    if (event.dataTransfer?.files?.length) {
-      void attachBrowserFiles(event.dataTransfer.files);
-    }
-  };
+  const isDragging = visible && draggingOver;
 
   const attachmentThumbSrc = (att: AttachmentItem | undefined): string | undefined =>
     att?.kind === "image" && att.data && att.mediaType
@@ -3788,10 +3708,8 @@ export function Composer({
   return (
     <div
       className="relative flex flex-col gap-2"
-      onDragEnter={onDragEnter}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
+      data-main-file-drop={visible ? "" : undefined}
+      onDrop={visible ? fileDropHandler(attachBrowserFiles) : undefined}
     >
       {/* Guard locked strip */}
       {!canLaunch && (
@@ -3917,21 +3835,16 @@ export function Composer({
 
       {/* Main Kimi Code Composer Card */}
       <div
-        className={`composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5 ${
-          isDragging
-            ? "!border-dashed !border-blue bg-blue-soft/30 shadow-[0_0_0_3px_var(--blue-soft)]"
-            : ""
-        }`}
+        data-file-drop={fileDropZoneTone(isDragging, allowUploads)}
+        className="composer-card file-drop-zone relative isolate rounded-[20px] px-4 pb-2 pt-3.5"
       >
         {visible && <ComposerWeather quiet={tab.chat.items.length > 0 || !canLaunch || running} cover={mascotCover} />}
         {visible && <ComposerMascot tab={tab} running={running} cover={mascotCover} />}
-        {isDragging && (
-          <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
-            <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">
-              {msg("松开以上传文件或图片")}
-            </div>
-          </div>
-        )}
+        <FileDropHint
+          active={isDragging}
+          supportsFiles={allowFiles}
+          supportsImages={allowImages}
+        />
 
         {/* Top Attachment Tray */}
         {tab.attachments.length > 0 && (
@@ -4237,7 +4150,7 @@ export function Composer({
         />
 
         {/* Bottom Toolbar (exact Kimi Code layout) */}
-        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
+        <div className="file-drop-yield mt-3.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
           {/* Left Controls */}
           <div className="-ml-1.5 flex min-w-0 items-center gap-0.5">
             {/* Single circular + button */}

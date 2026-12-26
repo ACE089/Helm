@@ -1,4 +1,7 @@
 @import "tailwindcss";
+@import "./ui/controls.css";
+@import "./ui/appearance.css";
+@import "./ui/materials.css";
 
 @font-face {
   font-family: "Platform Chinese";
@@ -166,7 +169,8 @@
 
   :root,
   [data-theme="light"] {
-    --desk: #fafafa;
+    color-scheme: light;
+    --desk: #f7f7f7;
     --canvas: #ffffff;
     --surface: #f7f7f8;
     --surface-2: #ffffff;
@@ -181,8 +185,8 @@
     --line: rgb(0 0 0 / 0.065);
     --line-default: rgb(0 0 0 / 0.10);
     --line-strong: rgb(0 0 0 / 0.16);
-    --hover: rgb(0 0 0 / 0.04);
-    --active: rgb(0 0 0 / 0.065);
+    --hover: rgb(28 28 32 / 0.045);
+    --active: rgb(28 28 32 / 0.069);
     --accent: #18181b;
     --accent-ink: #ffffff;
     --blue: #2563eb;
@@ -210,8 +214,8 @@
     --diff-separator-bg: #f4f5f7;
     --diff-separator-hover: #eaeef5;
     --diff-context-bg: #fafbfc;
-    --sheet-shadow: 0 0 0 1px rgb(17 24 39 / 0.06), 0 1px 3px rgb(17 24 39 / 0.04), 0 4px 12px rgb(17 24 39 / 0.025);
-    --card-shadow: 0 0 0 1px rgb(0 0 0 / 0.075), 0 1px 2px rgb(0 0 0 / 0.04), 0 6px 18px rgb(0 0 0 / 0.045);
+    --sheet-shadow: 0 0 0 1px rgb(17 24 39 / 0.045), 0 2px 8px rgb(17 24 39 / 0.028);
+    --card-shadow: 0 0 0 1px var(--line), 0 1px 2px rgb(0 0 0 / 0.025), 0 4px 12px rgb(0 0 0 / 0.025);
     --raised-shadow: 0 0 0 1px rgb(0 0 0 / 0.055), 0 1px 2px rgb(0 0 0 / 0.05);
     --seg-track: rgb(0 0 0 / 0.045);
     --seg-thumb: #ffffff;
@@ -244,7 +248,8 @@
   }
 
   [data-theme="dark"] {
-    --desk: #0d0d0f;
+    color-scheme: dark;
+    --desk: #111114;
     --canvas: #151518;
     --surface: #1c1c20;
     --surface-2: #212126;
@@ -408,13 +413,13 @@
 @layer components {
   .helm-sheet {
     background: var(--canvas);
-    border-radius: 12px;
+    border-radius: 15px;
     box-shadow: var(--sheet-shadow);
   }
 
   .helm-card {
     background: var(--surface-2);
-    border-radius: 10px;
+    border-radius: 14px;
     box-shadow: var(--card-shadow);
   }
 
@@ -600,7 +605,7 @@
   .composer-card {
     background: var(--surface-2);
     border: none;
-    border-radius: 16px;
+    border-radius: 20px;
     box-shadow: var(--composer-shadow);
     transition: box-shadow 150ms ease;
   }
@@ -639,6 +644,7 @@
   }
 
   .weather-glass {
+    corner-shape: inherit;
     transition: opacity 200ms ease;
   }
 
@@ -654,7 +660,7 @@
   .popover-panel {
     background: var(--surface-elevated);
     border: none;
-    border-radius: 12px;
+    border-radius: 14px;
     box-shadow: var(--popover-shadow);
     animation: popover-enter 110ms cubic-bezier(0.16, 1, 0.3, 1);
   }
@@ -1341,13 +1347,13 @@
   }
 
   .workspace-sidebar .sidebar-label {
-    font-size: var(--ui-size);
+    font-size: calc(var(--ui-size) + 1px);
     font-weight: 400;
     line-height: 1.45;
   }
 
   .workspace-sidebar .sidebar-time {
-    font-size: calc(var(--ui-size) - 2px);
+    font-size: calc(var(--ui-size) - 1.5px);
     font-weight: 400;
     line-height: 1.35;
     font-variant-numeric: tabular-nums;
@@ -1359,90 +1365,16 @@
     line-height: 1.4;
   }
 
-  .workspace-sidebar .sidebar-row {
-    --sidebar-row-bg: var(--desk);
-    background-color: transparent;
-  }
-
-  .workspace-sidebar .sidebar-row:hover,
-  .workspace-sidebar .sidebar-row:focus-visible,
-  .workspace-sidebar .sidebar-row:has(:focus-visible),
-  .workspace-sidebar .sidebar-row[data-menu-open="true"] {
-    --sidebar-row-bg: color-mix(in srgb, var(--desk) 96%, black);
-    background-color: var(--sidebar-row-bg);
-  }
-
-  [data-theme="dark"] .workspace-sidebar .sidebar-row:hover,
-  [data-theme="dark"] .workspace-sidebar .sidebar-row:focus-visible,
-  [data-theme="dark"] .workspace-sidebar .sidebar-row:has(:focus-visible),
-  [data-theme="dark"] .workspace-sidebar .sidebar-row[data-menu-open="true"] {
-    --sidebar-row-bg: color-mix(in srgb, var(--desk) 94.5%, white);
-  }
-
-  .workspace-sidebar .sidebar-row[data-active="true"],
-  .workspace-sidebar .sidebar-row[data-active="true"]:hover {
-    --sidebar-row-bg: color-mix(in srgb, var(--desk) 91.5%, black);
-    background-color: var(--sidebar-row-bg);
-  }
-
-  [data-theme="dark"] .workspace-sidebar .sidebar-row[data-active="true"],
-  [data-theme="dark"] .workspace-sidebar .sidebar-row[data-active="true"]:hover {
-    --sidebar-row-bg: color-mix(in srgb, var(--desk) 88%, white);
-  }
-
-  .workspace-sidebar .sidebar-row[data-active="true"] .sidebar-label {
-    font-weight: 500;
-  }
-
-  .workspace-sidebar .sidebar-row[data-active="true"]::before {
-    content: "";
-    position: absolute;
-    left: 1px;
-    top: 6px;
-    bottom: 6px;
-    width: 2px;
-    border-radius: 999px;
-    background: var(--blue);
-    pointer-events: none;
-  }
-
-  .workspace-sidebar .sidebar-row-actions {
-    opacity: 0;
-    pointer-events: none;
-    background: linear-gradient(
-      to right,
-      transparent 0%,
-      var(--sidebar-row-bg) 12px,
-      var(--sidebar-row-bg) 100%
-    );
-  }
-
-  .workspace-sidebar .sidebar-row:hover .sidebar-row-meta,
-  .workspace-sidebar .sidebar-row:focus-visible .sidebar-row-meta,
-  .workspace-sidebar .sidebar-row:has(:focus-visible) .sidebar-row-meta,
-  .workspace-sidebar .sidebar-row[data-menu-open="true"] .sidebar-row-meta {
-    opacity: 0;
-  }
-
-  .workspace-sidebar .sidebar-row:hover .sidebar-row-actions,
-  .workspace-sidebar .sidebar-row:focus-visible .sidebar-row-actions,
-  .workspace-sidebar .sidebar-row:has(:focus-visible) .sidebar-row-actions,
-  .workspace-sidebar .sidebar-row[data-menu-open="true"] .sidebar-row-actions {
-    opacity: 1;
-    pointer-events: auto;
-  }
-
   .reorder-slot {
-    border: 1px dashed color-mix(in srgb, var(--blue) 50%, transparent);
-    background: var(--blue-soft);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--blue) 20%, transparent);
+    background: color-mix(in srgb, var(--blue) 6%, transparent);
   }
 
   .reorder-preview {
     pointer-events: none;
     will-change: translate;
-    border: 1px solid color-mix(in srgb, var(--blue) 32%, var(--line));
     background: var(--surface-elevated);
-    box-shadow: 0 2px 4px rgb(0 0 0 / 0.06), 0 8px 24px rgb(0 0 0 / 0.14);
+    box-shadow: var(--popover-shadow);
   }
 
   @media (prefers-reduced-motion: no-preference) {
@@ -1475,11 +1407,11 @@
   }
 
   .settings-page {
-    --settings-caption: calc(var(--ui-size) - 1px);
+    --settings-caption: var(--ui-size);
   }
 
   .settings-page .setting-label {
-    font-size: var(--ui-size);
+    font-size: calc(var(--ui-size) + 2px);
     font-weight: 400;
     line-height: 1.45;
   }
@@ -1492,24 +1424,24 @@
   }
 
   .settings-page .settings-title {
-    font-size: calc(var(--ui-size) + 9px);
-    font-weight: 500;
+    font-size: calc(var(--ui-size) + 11px);
+    font-weight: 600;
     line-height: 1.3;
     letter-spacing: -0.015em;
     color: var(--ink-strong);
   }
 
   .settings-page .settings-nav-item {
-    font-size: var(--ui-size);
+    font-size: calc(var(--ui-size) + 1px);
     font-weight: 400;
     line-height: 1.4;
   }
 
   .settings-page .settings-nav-group {
-    font-size: calc(var(--ui-size) - 2px);
+    font-size: calc(var(--ui-size) - 1.5px);
     font-weight: 500;
-    line-height: 1.35;
-    color: var(--subtle);
+    line-height: 1.5;
+    color: var(--muted);
   }
 
   .settings-page .settings-control {
@@ -1518,8 +1450,8 @@
   }
 
   .settings-sections h3 {
-    font-size: var(--ui-size);
-    font-weight: 500;
+    font-size: calc(var(--ui-size) + 2px);
+    font-weight: 600;
     line-height: 1.45;
     color: var(--ink-strong);
   }

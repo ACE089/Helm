@@ -1,0 +1,479 @@
+/* ============================================================================
+   1. iOS-Style Continuous Corners (Squircle Geometry)
+   Smooth G2-like transition from straight edges into rounded shoulders,
+   keeping circular buttons, pills, and status dots perfectly round.
+   ============================================================================ */
+@supports (corner-shape: superellipse(1.85)) {
+  :where(.helm-sheet, .helm-card, .composer-card, .popover-panel, .mention-deck__menu,
+    .task-card, .repo-card, .u-card, .git-modal, .git-menu, .git-history-files-card,
+    .git-history-body-card, .git-history-action-menu, .merge-card, .merge-confirm,
+    .merge-choice-card, .merge-picker-menu, .merge-stale-card, .router-batch-card,
+    .router-proposal-card, .bg-user-bubble, .theme-scene, .theme-window, .theme-choice,
+    .reorder-slot, .reorder-preview, .file-drop-overlay, .seg-track, .seg-thumb, .selection-thumb,
+    .nav-row, .sidebar-row, .hover-highlight, .setting-field, .settings-search, .sidebar-update,
+    .rounded-lg, .rounded-xl, .rounded-2xl, .rounded-3xl, [class*="rounded-["],
+    [role="dialog"], input[type="checkbox"]):not(.rounded-full) {
+    corner-shape: superellipse(1.85);
+  }
+  .helm-sheet { border-radius: 22px; }
+  .helm-card, .repo-card, .task-card, .u-card { border-radius: 20px; }
+  .popover-panel, .mention-deck__menu, .git-modal { border-radius: 19px; }
+  .composer-card { border-radius: 28px; }
+  .nav-row, .sidebar-row, .hover-highlight { border-radius: 12px; }
+  .seg-track { border-radius: 12px; }
+  .selection-thumb { border-radius: 9px; }
+  .theme-scene { border-radius: 18px; }
+  .sidebar-update { border-radius: 15px; }
+}
+
+/* Fallback for WebKit engines without CSS corner-shape support (macOS WKWebView):
+   mask only the painted backing layer via a 9-slice G2-continuous SVG so menus,
+   focus outlines, resize handles, weather canvases, and shadows stay unclipped. */
+@supports not (corner-shape: superellipse(1.85)) {
+  @supports (-webkit-mask-box-image: none) {
+    .helm-sheet { --corner-size: 22px; --plate-paint: var(--canvas); }
+    .composer-card { --corner-size: 29px; --plate-paint: var(--surface-2); }
+    .helm-card { --corner-size: 20px; --plate-paint: var(--surface-2); }
+    .repo-card { --corner-size: 19px; --plate-paint: color-mix(in srgb, var(--surface) 50%, transparent); }
+    .u-card { --corner-size: 20px; --plate-paint: var(--u-card); }
+    .task-card, .router-batch-card { --corner-size: 18px; --plate-paint: var(--canvas); }
+    .merge-card { --corner-size: 17px; --plate-paint: var(--surface); }
+    .git-modal { --corner-size: 22px; --plate-paint: var(--glass-float, var(--surface-elevated)); }
+    .bg-user-bubble { --corner-size: 17px; --plate-paint: var(--user-bubble); }
+
+    :root :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card,
+      .task-card, .router-batch-card, .merge-card, .git-modal, .bg-user-bubble) {
+      position: relative;
+      isolation: isolate;
+      background: transparent;
+    }
+    .helm-card.bg-code-block { --plate-paint: var(--code-block); }
+    .helm-card.bg-surface-elevated { --plate-paint: var(--surface-elevated); }
+    /* The task status stripe already occupies .task-card::before. */
+    :is(.helm-sheet, .helm-card, .composer-card, .repo-card, .u-card,
+      .router-batch-card, .merge-card, .git-modal, .bg-user-bubble)::before,
+    .task-card::after {
+      content: "";
+      position: absolute;
+      pointer-events: none;
+      z-index: -1;
+      inset: 0;
+      background: var(--plate-paint);
+      -webkit-mask-box-image: url("./continuous.svg") 22 fill / var(--corner-size) / 0 stretch;
+    }
+    :is(.helm-card, .repo-card, .u-card, .task-card):has(.popover-panel) { z-index: 10; }
+    .hover-highlight, .selection-thumb {
+      -webkit-mask-box-image: url("./continuous.svg") 22 fill / 10px / 0 stretch;
+    }
+  }
+}
+
+/* ============================================================================
+   2. Unified Window Desktop Plane (All Themes, All Sidebar States)
+   Sidebars never paint a separate slab or divider seam — floating rounded sheets
+   always hover cleanly over one continuous desktop canvas.
+   ============================================================================ */
+:is(.workspace-sidebar, .workspace-sidebar-rail, .settings-sidebar) {
+  background: transparent;
+}
+
+/* ============================================================================
+   3. Soft, Airy Liquid Glass Material System (Light & Dark)
+   Weightless optical translucency with soft frosted diffusion and delicate
+   glass edges — zero color cast and zero harsh metallic/chrome gradients.
+   ============================================================================ */
+:root[data-material="glass"] {
+  --desk: #f1f2f5;
+  --canvas: rgb(255 255 255 / 0.78);
+  --surface: rgb(250 250 252 / 0.62);
+  --surface-2: rgb(255 255 255 / 0.72);
+  --surface-elevated: rgb(255 255 255 / 0.78);
+  --code-block: rgb(246 247 249 / 0.76);
+  --user-bubble: rgb(238 240 244 / 0.74);
+  --ink: #14161a;
+  --ink-strong: #09090b;
+  --muted: #5a5f6a;
+  --subtle: #7a808d;
+  --line: rgb(15 18 24 / 0.065);
+  --line-default: rgb(15 18 24 / 0.105);
+  --line-strong: rgb(15 18 24 / 0.17);
+
+  /* Uniform, airy translucent frosted glass fills — Light (no metallic gradient bands) */
+  --glass-sheet-bg: rgb(255 255 255 / 0.76);
+  --glass-card-bg: rgb(255 255 255 / 0.60);
+  --glass-composer-bg: rgb(255 255 255 / 0.68);
+  --glass-float: rgb(255 255 255 / 0.74);
+  --glass-soft: rgb(255 255 255 / 0.46);
+  --glass-pill-bg: rgb(255 255 255 / 0.64);
+
+  /* Whisper-soft optical glass hairlines & airy depth */
+  --glass-edge: rgb(255 255 255 / 0.86);
+  --glass-edge-outer: rgb(15 18 24 / 0.065);
+  --glass-top-kiss: rgb(255 255 255 / 0.96);
+  --glass-focus-ring: rgb(37 99 235 / 0.34);
+  --glass-depth: rgb(15 18 24 / 0.08);
+  --glass-depth-float: rgb(15 18 24 / 0.13);
+
+  --glass-blur-sheet: blur(28px) saturate(145%);
+  --glass-blur-card: blur(22px) saturate(145%);
+  --glass-blur-hero: blur(28px) saturate(160%);
+  --glass-blur-float: blur(34px) saturate(175%);
+
+  --nav-hover: rgb(255 255 255 / 0.44);
+  --nav-active: rgb(255 255 255 / 0.72);
+  --seg-track: rgb(15 18 24 / 0.048);
+  --seg-thumb: rgb(255 255 255 / 0.88);
+  --seg-thumb-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.95),
+    0 0 0 0.5px rgb(15 18 24 / 0.06),
+    0 2px 6px -2px rgb(15 18 24 / 0.09);
+}
+
+:root[data-material="glass"][data-theme="dark"] {
+  --desk: #111214;
+  --canvas: rgb(20 21 24 / 0.78);
+  --surface: rgb(26 27 31 / 0.64);
+  --surface-2: rgb(32 33 38 / 0.64);
+  --surface-elevated: rgb(34 36 41 / 0.68);
+  --code-block: rgb(15 16 19 / 0.70);
+  --user-bubble: rgb(42 44 50 / 0.54);
+  --ink: #eceef2;
+  --ink-strong: #f7f8fa;
+  --muted: #9b9fa9;
+  --subtle: #737782;
+  --line: rgb(255 255 255 / 0.072);
+  --line-default: rgb(255 255 255 / 0.11);
+  --line-strong: rgb(255 255 255 / 0.18);
+  --hover: rgb(255 255 255 / 0.062);
+  --active: rgb(255 255 255 / 0.105);
+
+  /* Uniform, airy translucent dark frosted glass fills — zero metallic chrome sheen */
+  --glass-sheet-bg: rgb(17 18 21 / 0.78);
+  --glass-card-bg: rgb(255 255 255 / 0.046);
+  --glass-composer-bg: rgb(28 30 35 / 0.58);
+  --glass-float: rgb(30 32 37 / 0.64);
+  --glass-soft: rgb(255 255 255 / 0.055);
+  --glass-pill-bg: rgb(255 255 255 / 0.095);
+
+  /* Delicate frosted glass borders — soft, never chrome */
+  --glass-edge: rgb(255 255 255 / 0.10);
+  --glass-edge-outer: rgb(0 0 0 / 0.34);
+  --glass-top-kiss: rgb(255 255 255 / 0.14);
+  --glass-focus-ring: rgb(255 255 255 / 0.24);
+  --glass-depth: rgb(0 0 0 / 0.34);
+  --glass-depth-float: rgb(0 0 0 / 0.48);
+
+  --glass-blur-sheet: blur(28px) saturate(140%);
+  --glass-blur-card: blur(22px) saturate(140%);
+  --glass-blur-hero: blur(28px) saturate(155%);
+  --glass-blur-float: blur(34px) saturate(170%);
+
+  --nav-hover: rgb(255 255 255 / 0.068);
+  --nav-active: rgb(255 255 255 / 0.115);
+  --seg-track: rgb(255 255 255 / 0.06);
+  --seg-thumb: rgb(255 255 255 / 0.145);
+  --seg-thumb-shadow:
+    inset 0 1px 0 rgb(255 255 255 / 0.16),
+    inset 0 0 0 0.5px rgb(255 255 255 / 0.09),
+    0 2px 8px -2px rgb(0 0 0 / 0.28);
+}
+
+:root[data-material="glass"] {
+  --sheet-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 1px var(--glass-edge),
+    0 0 0 0.5px var(--glass-edge-outer),
+    0 12px 36px -14px var(--glass-depth);
+  --card-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 1px var(--glass-edge),
+    0 0 0 0.5px var(--glass-edge-outer),
+    0 8px 24px -14px var(--glass-depth);
+  --composer-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 1px var(--glass-edge),
+    0 0 0 0.5px var(--glass-edge-outer),
+    0 12px 34px -10px var(--glass-depth-float);
+  --composer-shadow-focus:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 1px var(--glass-focus-ring),
+    0 0 0 0.5px var(--glass-edge-outer),
+    0 14px 38px -10px var(--glass-depth-float);
+  --popover-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 1px var(--glass-edge),
+    0 0 0 0.5px var(--glass-edge-outer),
+    0 20px 56px -12px var(--glass-depth-float),
+    0 4px 14px -2px var(--glass-depth);
+}
+
+/* Native macOS Liquid Glass / behind-window vibrancy mode:
+   hide the browser fallback canvas completely so real behind-window macOS
+   glass, desktop wallpaper, and underlying windows shine through cleanly. */
+:root[data-material="glass"][data-native-glass="true"],
+:root[data-material="glass"][data-native-glass="true"] body,
+:root[data-material="glass"][data-native-glass="true"] .helm-window {
+  background: transparent;
+}
+:root[data-material="glass"][data-native-glass="true"] .liquid-glass-backdrop {
+  display: none;
+}
+
+/* Browser / non-native quiet diffused backdrop behind shader canvas */
+[data-material="glass"]:not([data-native-glass="true"]) .helm-window {
+  background: var(--desk);
+}
+
+/* ============================================================================
+   Tier 0 — Sidebar & Navigation Plane (Transparent over Unified Canvas)
+   ============================================================================ */
+[data-material="glass"] :is(.workspace-sidebar, .workspace-sidebar-rail, .settings-sidebar) {
+  --ink: #14161b;
+  --ink-strong: #090a0d;
+  --muted: #525763;
+  --subtle: #757b88;
+}
+[data-material="glass"][data-theme="dark"] :is(.workspace-sidebar, .workspace-sidebar-rail, .settings-sidebar) {
+  --ink: #eceef3;
+  --ink-strong: #ffffff;
+  --muted: #a6aab5;
+  --subtle: #7d818e;
+}
+
+/* Soft translucent pill for active navigation & sidebar items */
+[data-material="glass"] :is(
+  .nav-row:is([aria-current="page"], [aria-pressed="true"], [data-active="true"]),
+  .sidebar-row[data-active="true"]
+) {
+  background-color: var(--nav-active);
+  box-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 0.5px var(--glass-edge),
+    0 2px 8px -4px var(--glass-depth);
+  -webkit-backdrop-filter: blur(16px) saturate(140%);
+  backdrop-filter: blur(16px) saturate(140%);
+}
+
+[data-material="glass"] .hover-highlight {
+  -webkit-backdrop-filter: blur(12px) saturate(130%);
+  backdrop-filter: blur(12px) saturate(130%);
+}
+
+[data-material="glass"] :is(.seg-track, .settings-search) {
+  box-shadow: inset 0 0 0 0.5px var(--line-default);
+  -webkit-backdrop-filter: blur(14px) saturate(135%);
+  backdrop-filter: blur(14px) saturate(135%);
+}
+[data-material="glass"] .selection-thumb {
+  background: var(--seg-thumb);
+  box-shadow: var(--seg-thumb-shadow);
+  -webkit-backdrop-filter: blur(18px) saturate(145%);
+  backdrop-filter: blur(18px) saturate(145%);
+}
+
+[data-material="glass"] .sidebar-update {
+  background: var(--glass-soft);
+  border-color: transparent;
+  box-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 1px var(--glass-edge),
+    0 6px 18px -8px var(--glass-depth);
+  -webkit-backdrop-filter: var(--glass-blur-card);
+  backdrop-filter: var(--glass-blur-card);
+}
+
+[data-material="glass"] .workbench-tabs .tab-strip-item[aria-selected="true"] {
+  background-color: var(--nav-active);
+  box-shadow:
+    inset 0 1px 0 var(--glass-top-kiss),
+    inset 0 0 0 0.5px var(--glass-edge);
+}
+
+/* Rail notification badges float cleanly without opaque desk halo */
+[data-material="glass"] .workspace-sidebar-rail .bg-desk {
+  background-color: var(--surface-elevated);
+  --tw-ring-color: transparent;
+  box-shadow: 0 0 0 0.5px var(--glass-edge), 0 2px 6px var(--glass-depth);
+}
+
+/* ============================================================================
+   Tier 1 — Floating Workspace Sheets (Calm, Airy Architectural Frosted Glass)
+   ============================================================================ */
+[data-material="glass"] .helm-sheet {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+  box-shadow: var(--sheet-shadow);
+}
+
+[data-material="glass"] .helm-sheet::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  border-radius: inherit;
+  corner-shape: inherit;
+  background: var(--glass-sheet-bg);
+  -webkit-backdrop-filter: var(--glass-blur-sheet);
+  backdrop-filter: var(--glass-blur-sheet);
+}
+
+/* Harmonize sheet headers, task center, usage dashboard, and Git cards */
+[data-material="glass"] .settings-content {
+  background-color: transparent;
+}
+[data-material="glass"] .task-pane {
+  background-color: transparent;
+}
+[data-material="glass"] .usage {
+  --u-page: transparent;
+  --u-card: rgb(255 255 255 / 0.58);
+  --u-border: var(--line);
+  --u-seg-bg: var(--seg-track);
+  --u-seg-active: var(--seg-thumb);
+  background: transparent;
+}
+[data-material="glass"][data-theme="dark"] .usage {
+  --u-page: transparent;
+  --u-card: rgb(255 255 255 / 0.045);
+  --u-border: rgb(255 255 255 / 0.08);
+  --u-seg-bg: var(--seg-track);
+  --u-seg-active: var(--seg-thumb);
+}
+[data-material="glass"] .u-bar-top {
+  background: transparent;
+  border-bottom-color: var(--line);
+}
+[data-material="glass"] .u-card {
+  background: var(--glass-card-bg);
+  border-color: transparent;
+  box-shadow: var(--card-shadow);
+  -webkit-backdrop-filter: var(--glass-blur-card);
+  backdrop-filter: var(--glass-blur-card);
+}
+[data-material="glass"] :is(.task-card, .router-batch-card) {
+  background: var(--glass-card-bg);
+  box-shadow: var(--card-shadow);
+  -webkit-backdrop-filter: var(--glass-blur-card);
+  backdrop-filter: var(--glass-blur-card);
+}
+[data-material="glass"] .repo-card {
+  background: color-mix(in srgb, var(--surface) 54%, transparent);
+  border-color: var(--line);
+}
+[data-material="glass"] .router-panel[data-expanded="true"] {
+  background: color-mix(in srgb, var(--surface) 62%, transparent);
+  -webkit-backdrop-filter: var(--glass-blur-card);
+  backdrop-filter: var(--glass-blur-card);
+}
+
+/* ============================================================================
+   Tier 2 — Optical Glass Controls (Composer, Settings Cards, Popovers, Modals)
+   Clean, even translucent frost with gentle top-light kiss & pillowy shadow.
+   ============================================================================ */
+[data-material="glass"] :is(.settings-page .helm-card, .composer-card) {
+  position: relative;
+  isolation: isolate;
+  background: transparent;
+}
+[data-material="glass"] .settings-page .helm-card {
+  box-shadow: var(--card-shadow);
+}
+[data-material="glass"] .settings-page .helm-card:has(.popover-panel) {
+  z-index: 20;
+}
+
+/* Frosted optical paint layer on ::before (z-index: -20 keeps ComposerWeather visible) */
+[data-material="glass"] .settings-page .helm-card::before,
+[data-material="glass"] .composer-card::before {
+  content: "";
+  pointer-events: none;
+  position: absolute;
+  z-index: -20;
+  inset: 0;
+  border-radius: inherit;
+  corner-shape: inherit;
+}
+[data-material="glass"] .settings-page .helm-card::before {
+  background: var(--glass-card-bg);
+  -webkit-backdrop-filter: var(--glass-blur-card);
+  backdrop-filter: var(--glass-blur-card);
+}
+[data-material="glass"] .composer-card::before {
+  background: var(--glass-composer-bg);
+  -webkit-backdrop-filter: var(--glass-blur-hero);
+  backdrop-filter: var(--glass-blur-hero);
+}
+
+/* Settings inputs & dropdown triggers in Liquid Glass */
+[data-material="glass"] .settings-page .setting-field {
+  background-color: var(--glass-soft);
+  border-color: var(--line-default);
+}
+[data-material="glass"] .settings-page .setting-field:is(button:enabled:hover, [aria-expanded="true"]) {
+  background-color: var(--glass-pill-bg);
+  border-color: var(--line-strong);
+}
+
+/* Floating popovers, menus, dialogs, context menus, and toasts — Clear Frosted Glass */
+[data-material="glass"] :is(.popover-panel, .mention-deck__menu, .git-modal, .git-menu,
+  .git-history-action-menu, .merge-confirm, .merge-picker-menu, .reorder-preview,
+  .u-menu, .u-palette-pop) {
+  background: var(--glass-float);
+  -webkit-backdrop-filter: var(--glass-blur-float);
+  backdrop-filter: var(--glass-blur-float);
+  box-shadow: var(--popover-shadow);
+}
+[data-material="glass"] .popover-panel .hover-highlight {
+  background: var(--hover);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+/* WebKit continuous-mask harmonization for Liquid Glass */
+@supports not (corner-shape: superellipse(1.85)) {
+  @supports (-webkit-mask-box-image: none) {
+    [data-material="glass"] .helm-sheet { --corner-size: 22px; }
+    [data-material="glass"] .composer-card { --corner-size: 29px; }
+    [data-material="glass"] .settings-page .helm-card { --corner-size: 20px; }
+    [data-material="glass"] :is(.git-modal, .settings-content) { background: transparent; }
+    [data-material="glass"] :is(.helm-sheet, .settings-page .helm-card, .composer-card)::before {
+      -webkit-mask-box-image: url("./continuous.svg") 22 fill / var(--corner-size) / 0 stretch;
+    }
+  }
+}
+
+/* Accessibility: honor Reduced Transparency & High Contrast gracefully */
+@media (prefers-reduced-transparency: reduce), (forced-colors: active) {
+  :root[data-material="glass"][data-theme] {
+    --desk: #f1f2f5;
+    --canvas: #ffffff;
+    --surface: #f7f7f8;
+    --surface-2: #ffffff;
+    --surface-elevated: #ffffff;
+    --glass-sheet-bg: var(--canvas);
+    --glass-card-bg: var(--surface-2);
+    --glass-composer-bg: var(--surface-2);
+    --glass-float: var(--surface-elevated);
+    --glass-blur-sheet: none;
+    --glass-blur-card: none;
+    --glass-blur-hero: none;
+    --glass-blur-float: none;
+    --nav-active: var(--active);
+    --nav-hover: var(--hover);
+  }
+  :root[data-material="glass"][data-theme="dark"] {
+    --desk: #111114;
+    --canvas: #151518;
+    --surface: #1c1c20;
+    --surface-2: #212126;
+    --surface-elevated: #26262c;
+  }
+  [data-material="glass"] .liquid-glass-backdrop {
+    display: none;
+  }
+  [data-material="glass"] .helm-window {
+    background: var(--desk);
+  }
+}

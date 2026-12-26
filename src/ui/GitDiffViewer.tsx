@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { SelectionThumb } from "./SelectionMotion";
 import { useApp } from "../app-store";
 import { bridge } from "../bridge";
 import type {
@@ -304,6 +305,7 @@ export function InlineGitDiffPreview({
         aria-label={msg("切换暂存状态对比")}
         className="seg-track inline-flex h-6 items-center p-0.5"
       >
+        <SelectionThumb value={stageView} />
         <button
           type="button"
           aria-pressed={stageView === "unstaged"}
@@ -901,6 +903,7 @@ export function GitDiffViewer({
                 aria-label={msg("切换暂存状态对比")}
                 className="seg-track inline-flex h-6 shrink-0 items-center p-0.5"
               >
+                <SelectionThumb value={stageView} />
                 <button
                   type="button"
                   aria-pressed={stageView === "unstaged"}
@@ -1011,6 +1014,7 @@ export function GitDiffViewer({
                   aria-label={msg("Diff 视图模式")}
                   className="seg-track inline-flex h-6 items-center p-0.5"
                 >
+                  <SelectionThumb value={diffMode} />
                   <button
                     type="button"
                     onClick={() => setReviewDiffMode("unified")}

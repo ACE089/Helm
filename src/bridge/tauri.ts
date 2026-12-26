@@ -541,5 +541,6 @@ export function createTauriBridge(): Bridge {
           handler(false);
         }
       }),
+    setWindowMaterial: (glass, dark) => invoke<boolean>("set_window_material", { glass, dark }),
   };
 }

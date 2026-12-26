@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type MouseEvent } from "react";
 import { canLaunchTab, rejectsSideChatImages, tabUnavailableReason, sideChatOptions, sideChatPermissionOptions, useApp, type SideChatQuote, type SideChatThread, type TabState } from "../app-store";
 import { bridge } from "../bridge";
 import { harnessLabel, hasCapability, isAcp } from "../harness";
@@ -29,6 +29,8 @@ import {
 } from "./Icons";
 import { extractClipboardImageFiles } from "./image-files";
 import { FileTypeBadge } from "./FileTypeBadge";
+import { FileDropHint, fileDropZoneTone } from "./FileDropHint";
+import { fileDropHandler } from "./file-drag";
 import { MediaLightbox, VideoThumbnail, type MediaPreviewItem } from "./MediaPreview";
 import { ThinkingContent } from "./ThinkingContent";
 import { Markdown } from "./Markdown";
@@ -266,9 +268,6 @@ export function SideChatView({
   const uploadLabel = supportsFiles
     ? (supportsImages ? msg("上传文件或图片") : msg("上传文件"))
     : msg("上传图片");
-  const dropLabel = supportsFiles
-    ? (supportsImages ? msg("松开以上传文件或图片") : msg("松开以上传文件"))
-    : msg("松开以上传图片");
   const attachmentIssue = !supportsImages && attachments.some((att) => att.kind === "image")
     ? msg("此运行环境不支持图片")
     : !supportsFiles && attachments.some((att) => att.kind !== "image")
@@ -281,7 +280,6 @@ export function SideChatView({
   const scrollRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const dragDepthRef = useRef(0);
   const lastMeasuredRef = useRef<{ tabId: string; threadId: string; draft: string }>({
     tabId: "",
     threadId: "",
@@ -297,8 +295,6 @@ export function SideChatView({
   } | null>(null);
   const [copiedQuote, setCopiedQuote] = useState(false);
   const [previewMediaId, setPreviewMediaId] = useState<string | null>(null);
-  const [localDragOver, setLocalDragOver] = useState(false);
-  const isDragging = Boolean(draggingOver || localDragOver);
   const draftPreviewItems = useMemo(
     () => buildSideChatDraftMediaItems(attachments),
     [attachments],
@@ -377,8 +373,6 @@ export function SideChatView({
   useEffect(() => {
     clearQuoteHover();
     setPreviewMediaId(null);
-    dragDepthRef.current = 0;
-    setLocalDragOver(false);
   }, [tab.id, activeThreadId]);
 
   useEffect(() => {
@@ -490,34 +484,7 @@ export function SideChatView({
     }
   };
 
-  const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    dragDepthRef.current += 1;
-    setLocalDragOver(true);
-  };
-
-  const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    if (!localDragOver) setLocalDragOver(true);
-  };
-
-  const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setLocalDragOver(false);
-  };
-
-  const handleDrop = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    dragDepthRef.current = 0;
-    setLocalDragOver(false);
-    if (event.dataTransfer?.files?.length) {
-      void attachFilesToThread(event.dataTransfer.files);
-    }
-  };
+  const isDragging = Boolean(activeThreadId && draggingOver);
 
   const handleBodyDoubleClick = (event: MouseEvent<HTMLDivElement>) => {
     if (autoFullscreen) return;
@@ -547,10 +514,7 @@ export function SideChatView({
       data-find-scope="side_chat"
       data-side-chat-drop-tab={tab.id}
       data-side-chat-drop-thread={activeThreadId ?? ""}
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
+      onDrop={activeThreadId ? fileDropHandler(attachFilesToThread) : undefined}
       className="relative flex min-h-0 flex-1 flex-col"
     >
       {chatFind.open && (
@@ -656,20 +620,15 @@ export function SideChatView({
           </div>
         )}
         <div
-          className={`composer-card relative isolate rounded-[20px] px-4 pb-2 pt-3.5 ${
-            isDragging
-              ? "!border-dashed !border-blue bg-blue-soft/30 shadow-[0_0_0_3px_var(--blue-soft)]"
-              : ""
-          }`}
+          data-file-drop={fileDropZoneTone(isDragging, supportsAttachments)}
+          className="composer-card file-drop-zone relative isolate rounded-[20px] px-4 pb-2 pt-3.5"
         >
           <ComposerWeather quiet={items.length > 0 || quotes.length > 0 || attachments.length > 0 || !canLaunch || running} />
-          {isDragging && (
-            <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center rounded-[20px] bg-blue-soft/30 backdrop-blur-[1px]">
-              <div className="rounded-full border border-blue/40 bg-surface-elevated px-4 py-1.5 text-[13px] font-medium text-blue shadow-sm">
-                {supportsAttachments ? dropLabel : msg("此运行环境不支持附件")}
-              </div>
-            </div>
-          )}
+          <FileDropHint
+            active={isDragging}
+            supportsFiles={supportsFiles}
+            supportsImages={supportsImages}
+          />
           {attachments.length > 0 && (
             <div className="mb-2.5 flex flex-wrap items-center gap-2">
               {attachments.map((att) => {
@@ -900,7 +859,7 @@ export function SideChatView({
               textareaRef.current?.focus();
             }}
           />
-          <div className="mt-3.5 flex items-center justify-between gap-x-2">
+          <div className="file-drop-yield mt-3.5 flex items-center justify-between gap-x-2">
             <div className="-ml-1.5 flex min-w-0 flex-1 items-center gap-0.5">
               <button
                 type="button"

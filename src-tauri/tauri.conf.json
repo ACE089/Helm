@@ -20,6 +20,7 @@
         "minHeight": 560,
         "titleBarStyle": "Overlay",
         "hiddenTitle": true,
+        "transparent": true,
         "dragDropEnabled": true
       }
     ],

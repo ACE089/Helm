@@ -1,21 +1,12 @@
 import { useApp } from "../app-store";
 import { groupOf } from "../tasks";
 import { msg } from "../locale";
-import { IconList, IconBarChart } from "./Icons";
+import { IconTasks, IconUsage } from "./Icons";
 
-function entryClass(rail: boolean, open: boolean): string {
-  if (rail) {
-    return `relative flex h-10 w-10 shrink-0 items-center justify-center rounded-[10px] transition-colors ${
-      open
-        ? "bg-surface-2 text-ink-strong shadow-[var(--raised-shadow)]"
-        : "text-muted hover:bg-hover hover:text-ink"
-    }`;
-  }
-  return `flex h-9 items-center gap-2.5 sidebar-label rounded-[8px] px-2.5 transition-colors ${
-    open
-      ? "bg-surface-2 text-ink-strong shadow-[var(--raised-shadow)]"
-      : "text-ink hover:bg-hover hover:text-ink-strong"
-  }`;
+function entryClass(rail: boolean): string {
+  return rail
+    ? "nav-row relative flex size-10 shrink-0 items-center justify-center"
+    : "nav-row sidebar-label flex min-h-[34px] items-center gap-2.5 px-2";
 }
 
 function RailBadge({ count, position, tone }: { count: number; position: string; tone: string }) {
@@ -45,9 +36,9 @@ export function TaskEntry({ rail = false }: { rail?: boolean }) {
       aria-label={label}
       aria-pressed={open}
       onClick={() => useApp.getState().showTasks()}
-      className={entryClass(rail, open)}
+      className={entryClass(rail)}
     >
-      <IconList size={rail ? 18 : 15} className={open ? "text-ink-strong" : rail ? undefined : "text-muted"} />
+      <IconTasks size={rail ? 19 : 18} />
       {rail ? (
         <>
           {pending > 0 && <RailBadge count={pending} position="-top-0.5" tone="bg-warn-soft text-warn" />}
@@ -84,9 +75,9 @@ export function UsageEntry({ rail = false }: { rail?: boolean }) {
       aria-label={label}
       aria-pressed={open}
       onClick={() => useApp.getState().showUsage()}
-      className={entryClass(rail, open)}
+      className={entryClass(rail)}
     >
-      <IconBarChart size={rail ? 18 : 15} className={open ? "text-ink-strong" : rail ? undefined : "text-muted"} />
+      <IconUsage size={rail ? 19 : 18} />
       {!rail && <span className="flex-1 truncate text-left">{label}</span>}
     </button>
   );

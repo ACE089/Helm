@@ -1,3 +1,4 @@
+import { HoverHighlight, SelectionThumb } from "./SelectionMotion";
 import { TaskEntry, UsageEntry } from "./TaskEntry";
 import {
   useEffect,
@@ -37,6 +38,7 @@ import {
   IconChevronRight,
   IconChevronsDownUp,
   IconChevronsUpDown,
+  IconCompose,
   IconCopy,
   IconEdit,
   IconFolder,
@@ -341,6 +343,7 @@ function SessionRow({
         role="button"
         tabIndex={0}
         title={editing ? undefined : (tooltip ?? displayTitle)}
+        aria-current={active ? "page" : undefined}
         data-session-key={entry.key}
         data-active={active ? "true" : undefined}
         data-menu-open={menuOpen ? "true" : undefined}
@@ -598,6 +601,7 @@ export function Sidebar() {
   const shortcuts = useApp((state) => state.settings.shortcuts);
   const sessions = useApp((state) => state.sessions);
   const tabs = useApp((state) => state.tabs);
+  const welcome = useApp((state) => !state.tasksOpen && !state.activeTabId);
   const activeTabId = useApp((state) => state.tasksOpen ? null : state.activeTabId);
   const forkingTabs = useApp((state) => state.forkingTabs);
   const plugins = useApp(state => state.plugins);
@@ -1434,25 +1438,26 @@ export function Sidebar() {
           aria-label={msg("收起侧边栏")}
           className="flex h-7 w-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
         >
-          <IconSidebar size={15} />
+          <IconSidebar size={17} />
         </button>
       </div>
 
-      {/* Top controls: borderless flat rows matching Codex / Antigravity / Kimi Code */}
-      <div className="flex flex-col gap-0.5 px-2 pb-2">
+      <div className="relative z-10 flex flex-col gap-0.5 px-2.5 pb-2">
+        <HoverHighlight />
         <div ref={newMenuRef} className="relative">
-          <div className="group/new flex items-center rounded-[8px] transition-colors hover:bg-hover">
+          <div className="nav-row group/new flex items-center" data-active={welcome || undefined}>
             <button
               type="button"
+              aria-current={welcome ? "page" : undefined}
               onClick={() => void startPrimaryNewChat()}
               title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
-              className="sidebar-label flex h-9 min-w-0 flex-1 items-center gap-2.5 pl-2.5 pr-1 text-left text-ink transition-colors"
+              className="sidebar-label flex min-h-[34px] min-w-0 flex-1 items-center gap-2.5 rounded-[8px] pl-2 pr-1 text-left"
             >
-              <IconPlus size={15} className="shrink-0 text-muted transition-colors group-hover/new:text-ink" />
+              <IconCompose size={18} />
               <span className="min-w-0 flex-1 truncate">{msg("新建会话")}</span>
               <kbd
                 aria-hidden="true"
-                className="pointer-events-none shrink-0 font-mono text-ui-xs leading-none tabular-nums text-subtle select-none"
+                className="pointer-events-none shrink-0 text-ui-sm font-normal leading-none tabular-nums text-muted/80 select-none"
               >
                 {shortcutLabel("new-chat", shortcuts)}
               </kbd>
@@ -1462,7 +1467,7 @@ export function Sidebar() {
               onClick={() => setNewMenuOpen((open) => !open)}
               title={msg("选择项目新建会话")}
               aria-label={msg("选择项目新建会话")}
-              className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-all hover:bg-active hover:text-ink ${
+              className={`mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-active hover:text-ink ${
                 newMenuOpen ? "bg-active text-ink opacity-100" : "opacity-60 group-hover/new:opacity-100"
               }`}
             >
@@ -1524,8 +1529,8 @@ export function Sidebar() {
         <TaskEntry />
         <UsageEntry />
         {/* Seamless search row */}
-        <div className="group/search flex h-9 items-center rounded-[8px] px-2.5 text-muted transition-colors hover:bg-hover focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
-          <IconSearch size={15} className="shrink-0 text-muted transition-colors group-hover/search:text-ink group-focus-within/search:text-ink" />
+        <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
+          <IconSearch size={18} />
           <input
             autoCorrect="off"
             autoCapitalize="off"
@@ -1552,7 +1557,7 @@ export function Sidebar() {
               }
             }}
             placeholder={msg("搜索")}
-            className="sidebar-label min-w-0 flex-1 bg-transparent pl-2.5 text-ink outline-none placeholder:text-muted"
+            className="sidebar-label min-w-0 flex-1 bg-transparent pl-2.5 text-ink outline-none placeholder:text-inherit"
           />
           {query ? (
             <button
@@ -1570,27 +1575,28 @@ export function Sidebar() {
           ) : (
             <kbd
               aria-hidden="true"
-              className="pointer-events-none ml-1.5 shrink-0 font-mono text-ui-xs leading-none tabular-nums text-subtle select-none"
+              className="pointer-events-none ml-1.5 shrink-0 text-ui-sm font-normal leading-none tabular-nums text-muted/80 select-none"
             >
               {shortcutLabel("search", shortcuts)}
             </kbd>
           )}
         </div>
 
-        {/* Soft 3-Segment Control */}
-        <div className="seg-track mt-1 grid grid-cols-3">
+        <div className="seg-track mt-2 grid grid-cols-3">
+          <SelectionThumb value={workspace.sidebarTab} />
           {getSidebarTabs().map((tab) => {
             const active = workspace.sidebarTab === tab.id;
             return (
               <button
                 key={tab.id}
+                aria-pressed={active}
                 type="button"
                 onClick={() => {
                   setSidebarTab(tab.id);
                   setRowMenu(null);
                   setViewMenuOpen(false);
                 }}
-                className={`sidebar-caption rounded-[6px] py-1 text-center whitespace-nowrap transition-all ${
+                className={`sidebar-caption rounded-[6px] py-1 text-center whitespace-nowrap transition-colors ${
                   active
                     ? "seg-thumb font-medium text-ink-strong"
                     : "text-muted hover:text-ink"
@@ -1732,7 +1738,8 @@ export function Sidebar() {
           </span>
         </div>}
         {filter && <div className="sidebar-caption px-2 pb-1 text-muted">{msg("会话标题和项目")}</div>}
-        <div className={filter ? "max-h-[35vh] overflow-y-auto" : undefined}>
+        <div className={`relative isolate ${filter ? "max-h-[35vh] overflow-y-auto" : ""}`}>
+          <HoverHighlight />
         {workspace.sidebarTab === "projects" ? (
           <div className="flex flex-col gap-0.5">
             <button
@@ -2585,7 +2592,7 @@ export function Sidebar() {
       )}
 
       {/* Bottom footer */}
-      <div className="flex flex-col gap-0.5 border-t border-line px-2 py-2">
+      <div className="sidebar-footer flex flex-col gap-0.5 px-2.5 py-2">
         <AppUpdateCard />
         <HarnessUpdateCard />
         <SidebarQuota />
@@ -2595,10 +2602,10 @@ export function Sidebar() {
             onClick={() => setSettingsOpen(true)}
             title={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
             aria-label={msg("设置")}
-            className="sidebar-caption flex h-7 min-w-0 flex-1 items-center gap-2 rounded-[7px] pl-2 pr-2 text-left text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
+            className="sidebar-label flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-[8px] px-2 text-left text-ink/85 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
           >
             <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-              <IconSettings size={14} />
+              <IconSettings size={17} />
             </span>
             <span className="min-w-0 truncate">{msg("设置")}</span>
           </button>
@@ -2613,7 +2620,7 @@ export function Sidebar() {
                 : "flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
             }
           >
-            <HarnessIcon id="plugin.settings" size={14} className="shrink-0" />
+            <HarnessIcon id="plugin.settings" size={16} className="shrink-0" />
             {problems.length > 0 && (
               <span className="truncate">
                 {problems.some(p => p.status === "incompatible") ? msg("插件需更新") : msg("插件异常")}

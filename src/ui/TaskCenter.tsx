@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import type { CompletedTask } from "../completed-tasks";
 import { canRunWorker, rejectsImages, completedReviewTab, useApp, type TabState, type ReviewRevealRequest } from "../app-store";
 import { bridge } from "../bridge";
@@ -25,6 +25,8 @@ import { RouterPanel } from "../router/Panel";
 import { findShellCommand, findToolResult, type ShellTask } from "../chat/shell-tasks";
 import { StopTaskButton } from "./BackgroundTasks";
 import { useTaskOutput } from "./task-output";
+import { fileDropZoneTone } from "./FileDropHint";
+import { fileDropHandler } from "./file-drag";
 import { FileTypeBadge } from "./FileTypeBadge";
 import { useImeGuard } from "./ime";
 import {
@@ -900,8 +902,7 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const [dragOver, setDragOver] = useState(false);
   const [editDragOver, setEditDragOver] = useState(false);
   const [preview, setPreview] = useState<{ items: MediaPreviewItem[]; index: number } | null>(null);
-  const dragDepthRef = useRef(0);
-  const editDragDepthRef = useRef(0);
+  const draftDropRef = useRef<HTMLDivElement>(null);
   const editTokenRef = useRef(0);
   const editDropRef = useRef<HTMLDivElement>(null);
   const editAreaRef = useRef<HTMLTextAreaElement>(null);
@@ -974,7 +975,6 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
   const isEditingAny = Boolean(editing);
   useEffect(() => {
     if (!isEditingAny) {
-      editDragDepthRef.current = 0;
       setEditDragOver(false);
       return;
     }
@@ -982,7 +982,6 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
     if (!el) return;
     const onNativeDrop = (event: Event) => {
       const paths = (event as CustomEvent<{ paths?: string[] }>).detail?.paths;
-      editDragDepthRef.current = 0;
       setEditDragOver(false);
       if (paths?.length) {
         void attachEditFilesRef.current(paths);
@@ -1066,77 +1065,24 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
     setTaskDraftImages(tab.id, []);
   };
 
-  const onDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
-      setDragOver(false);
-      return;
-    }
-    event.preventDefault();
-    dragDepthRef.current += 1;
-    setDragOver(true);
-  };
-  const onDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) {
-      if (dragOver) setDragOver(false);
-      return;
-    }
-    event.preventDefault();
-    if (!dragOver) setDragOver(true);
-  };
-  const onDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) return;
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setDragOver(false);
-  };
-  const onDrop = (event: DragEvent<HTMLDivElement>) => {
-    dragDepthRef.current = 0;
-    setDragOver(false);
-    if ((event.target as Element | null)?.closest("[data-queued-edit-drop]")) return;
-    if (!event.dataTransfer?.files?.length) return;
-    event.preventDefault();
-    event.stopPropagation();
-    void attachDraftFiles(event.dataTransfer.files);
-  };
-
-  const onEditDragEnter = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    editDragDepthRef.current += 1;
-    setEditDragOver(true);
-  };
-  const onEditDragOver = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    if (!editDragOver) setEditDragOver(true);
-  };
-  const onEditDragLeave = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.types?.includes("Files")) return;
-    editDragDepthRef.current = Math.max(0, editDragDepthRef.current - 1);
-    if (editDragDepthRef.current === 0) setEditDragOver(false);
-  };
-  const onEditDrop = (event: DragEvent<HTMLDivElement>) => {
-    if (!event.dataTransfer?.files?.length && !event.dataTransfer?.types?.includes("Files")) return;
-    event.preventDefault();
-    editDragDepthRef.current = 0;
-    setEditDragOver(false);
-    if (event.dataTransfer?.files?.length) {
-      void attachEditFiles(event.dataTransfer.files);
-    }
-  };
+  useEffect(() => {
+    const el = draftDropRef.current;
+    if (!el) return;
+    const onDrag = (event: Event) => setDragOver((event as CustomEvent<{ dragging: boolean }>).detail.dragging);
+    el.addEventListener(QUEUED_EDIT_DRAG_EVENT, onDrag);
+    return () => {
+      el.removeEventListener(QUEUED_EDIT_DRAG_EVENT, onDrag);
+      clearQueuedEditDragTarget(el);
+    };
+  }, []);
 
   return (
     <div
+      ref={draftDropRef}
       data-task-queue-drop={tab.id}
-      onDragEnter={onDragEnter}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
-      className={`mt-2.5 w-full space-y-2 rounded-xl border border-line bg-surface/75 p-2.5 transition-colors ${
-        dragOver ? "ring-1 ring-blue bg-blue-soft/30" : ""
-      }`}
+      data-file-drop={fileDropZoneTone(dragOver, supportsImages)}
+      onDrop={fileDropHandler(attachDraftFiles)}
+      className="file-drop-zone file-drop-bordered mt-2.5 w-full space-y-2 rounded-xl border border-line bg-surface/75 p-2.5 transition-colors"
     >
       <input
         ref={editFileInputRef}
@@ -1159,13 +1105,9 @@ function Queue({ tab, busy, append }: { tab: TabState; busy: boolean; append: bo
             key={i}
             ref={isEditing ? editDropRef : undefined}
             data-queued-edit-drop={isEditing ? tab.id : undefined}
-            onDragEnter={isEditing ? onEditDragEnter : undefined}
-            onDragOver={isEditing ? onEditDragOver : undefined}
-            onDragLeave={isEditing ? onEditDragLeave : undefined}
-            onDrop={isEditing ? onEditDrop : undefined}
-            className={`space-y-1.5 rounded-lg transition-colors ${
-              isEditing && editDragOver ? "p-1.5 ring-1 ring-blue bg-blue-soft/30" : ""
-            }`}
+            data-file-drop={fileDropZoneTone(isEditing && editDragOver, supportsImages || supportsFiles)}
+            onDrop={isEditing ? fileDropHandler(attachEditFiles) : undefined}
+            className="file-drop-zone file-drop-bordered space-y-1.5 rounded-lg transition-colors"
           >
             <div className="flex items-center gap-1">
               <span className="mr-1 text-xs text-muted">{i + 1}.</span>
