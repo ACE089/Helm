@@ -21,6 +21,7 @@ import {
   IconChevronsDownUp,
   IconChevronsUpDown,
   IconChevronUp,
+  IconUndo,
 } from "./Icons";
 import { highlightContainerClass, highlightDiffHunkLines } from "./syntax-highlight";
 
@@ -101,9 +102,36 @@ export function useDiffContextExpansion({
     [gaps],
   );
 
+  const resolveExpandedLine = useCallback(
+    (gapKey: string, rowIdx: number, hunks: readonly GitDiffHunk[]) => {
+      const state = gaps[gapKey];
+      if (!state?.expanded || state.lines.length === 0) return null;
+      for (let i = 0; i < hunks.length; i += 1) {
+        const gap = computeDiffContextGap(hunks[i], i > 0 ? hunks[i - 1] : null, i);
+        if (gap && gap.key === gapKey) {
+          const built = buildExpandedContextLines(gap, state.lines);
+          return built[rowIdx] ?? null;
+        }
+      }
+      return null;
+    },
+    [gaps],
+  );
+
+  const expandedVersion = useMemo(
+    () =>
+      Object.entries(gaps)
+        .filter(([, g]) => g.expanded)
+        .map(([k, g]) => `${k}:${g.lines.length}`)
+        .join("|"),
+    [gaps],
+  );
+
   return {
     canExpand: Boolean(resolved),
     getGapState,
+    resolveExpandedLine,
+    expandedVersion,
     expandGap: controller.expandGap,
     collapseGap: controller.collapseGap,
   };
@@ -251,6 +279,8 @@ export function DiffContextBlock({
   gapState,
   onExpand,
   onCollapse,
+  onRevertHunk,
+  revertingHunk = false,
 }: {
   hunk: GitDiffHunk;
   prevHunk: GitDiffHunk | null;
@@ -267,6 +297,8 @@ export function DiffContextBlock({
   gapState: GapExpansionState;
   onExpand: (gap: DiffContextGap) => void;
   onCollapse: (gapKey: string) => void;
+  onRevertHunk?: () => void;
+  revertingHunk?: boolean;
 }) {
   const gap = useMemo(
     () => computeDiffContextGap(hunk, prevHunk, hunkIdx),
@@ -304,10 +336,28 @@ export function DiffContextBlock({
     fallbackHidden > 0 ||
     Boolean(prevHunk) ||
     Boolean(sectionLabel) ||
-    attributions.length > 0;
+    attributions.length > 0 ||
+    Boolean(onRevertHunk);
   if (!shouldShow) return null;
 
   const isHeader = !prevHunk;
+
+  const revertButton = onRevertHunk ? (
+    <button
+      type="button"
+      disabled={revertingHunk}
+      onClick={(event) => {
+        event.stopPropagation();
+        onRevertHunk();
+      }}
+      title={msg("还原此改动块")}
+      aria-label={msg("还原此改动块")}
+      className="mr-1.5 inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-ui-xs text-muted transition-colors hover:bg-hover hover:text-danger focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60 disabled:opacity-40"
+    >
+      <IconUndo size={11.5} />
+      <span>{msg("还原此块")}</span>
+    </button>
+  ) : null;
 
   // Expanded view
   if (gap && expandedLines) {
@@ -341,6 +391,7 @@ export function DiffContextBlock({
           rows={splitRows}
           highlighted={highlighted ? { left: highlighted, right: highlighted } : null}
           wrap={wrap}
+          navContextKey={gap.key}
           hlClassName={hlClassName}
           bgClass="diff-context-expanded"
           gutterBgClass="diff-context-gutter"
@@ -354,6 +405,7 @@ export function DiffContextBlock({
           highlighted={highlighted}
           wrap={wrap}
           gutterMode={gutterMode}
+          navContextKey={gap.key}
           hlClassName={hlClassName}
           bgClass="diff-context-expanded"
           gutterBgClass="diff-context-gutter"
@@ -374,6 +426,7 @@ export function DiffContextBlock({
             expanded
             onClick={() => onCollapse(gap.key)}
             title={msg("收起 {count} 行未改动代码", { count: expandedLines.length })}
+            trailing={revertButton}
             borderTop={!isHeader}
             attributions={attributions}
             onJumpToTurn={onJumpToTurn}
@@ -403,7 +456,12 @@ export function DiffContextBlock({
             title={msg("展开 {count} 行未改动代码", {
               count: Math.min(remaining, DIFF_CONTEXT_EXPAND_STEP),
             })}
-            trailing={collapseButton}
+            trailing={
+              <span className="inline-flex shrink-0 items-center">
+                {collapseButton}
+                {revertButton}
+              </span>
+            }
             borderTop={!isHeader}
             attributions={attributions}
             onJumpToTurn={onJumpToTurn}
@@ -444,7 +502,12 @@ export function DiffContextBlock({
           title={msg("展开 {count} 行未改动代码", {
             count: Math.min(remaining, DIFF_CONTEXT_EXPAND_STEP),
           })}
-          trailing={collapseButton}
+          trailing={
+            <span className="inline-flex shrink-0 items-center">
+              {collapseButton}
+              {revertButton}
+            </span>
+          }
         />
         {errorBanner}
       </div>
@@ -480,6 +543,7 @@ export function DiffContextBlock({
         expanded={isExpandable ? false : undefined}
         onClick={isExpandable && gap ? () => onExpand(gap) : undefined}
         title={title}
+        trailing={revertButton}
         borderTop={!isHeader}
         attributions={attributions}
         onJumpToTurn={onJumpToTurn}

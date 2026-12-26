@@ -35,6 +35,8 @@ export interface ActiveScopeGuide {
   col: number;
 }
 
+export type SymbolOccurrenceKind = "read" | "write";
+
 export interface WordOccurrence {
   /** 1-based line number */
   line: number;
@@ -43,6 +45,33 @@ export interface WordOccurrence {
   /** 0-based UTF-16 exclusive end column */
   end: number;
   isActive: boolean;
+  /** Read vs Write (declaration / assignment) classification */
+  kind?: SymbolOccurrenceKind;
+}
+
+export interface SymbolOccurrence extends WordOccurrence {
+  /** 0-based UTF-16 start offset in full document text */
+  offset: number;
+  /** 0-based UTF-16 exclusive end offset in full document text */
+  endOffset: number;
+  kind: SymbolOccurrenceKind;
+}
+
+export interface DocumentSymbolAnalysis {
+  symbol: string;
+  isIdentifier: boolean;
+  canRename: boolean;
+  scopeKind: "local" | "member" | "method" | "file" | "selection";
+  occurrences: SymbolOccurrence[];
+}
+
+export interface StickyScopeHeader {
+  /** 1-based line number of the enclosing declaration */
+  line: number;
+  /** Trimmed display text of the header line */
+  text: string;
+  /** Visual indentation depth in columns */
+  indent: number;
 }
 
 export interface SelectionRange {
@@ -898,14 +927,17 @@ export function computeVisibleIndentGuides(
   return result;
 }
 
-function isIdentCharCode(code: number): boolean {
+function isIdentStartCharCode(code: number): boolean {
   return (
     (code >= 65 && code <= 90) ||
     (code >= 97 && code <= 122) ||
-    (code >= 48 && code <= 57) ||
     code === 95 ||
     code === 36
   );
+}
+
+function isIdentCharCode(code: number): boolean {
+  return isIdentStartCharCode(code) || (code >= 48 && code <= 57);
 }
 
 function isAsciiDigitOnly(text: string): boolean {
@@ -916,6 +948,763 @@ function isAsciiDigitOnly(text: string): boolean {
   return true;
 }
 
+const COMMON_CODE_KEYWORDS = new Set([
+  "abstract", "as", "assert", "async", "await", "boolean", "break", "byte", "case", "catch",
+  "char", "class", "const", "continue", "crate", "debugger", "default", "def", "defer", "del",
+  "delete", "do", "double", "dyn", "elif", "else", "enum", "except", "export", "extends",
+  "extern", "fallthrough", "false", "False", "final", "finally", "float", "fn", "for", "from",
+  "fun", "func", "function", "global", "go", "goto", "if", "impl", "implements", "import",
+  "in", "inline", "instanceof", "int", "interface", "internal", "is", "lambda", "lateinit",
+  "let", "long", "loop", "match", "mod", "move", "mut", "native", "new", "nil", "None",
+  "nonlocal", "not", "null", "object", "of", "open", "or", "override", "package", "pass",
+  "private", "protected", "pub", "public", "raise", "range", "readonly", "record", "ref",
+  "return", "sealed", "select", "self", "Self", "short", "static", "strictfp", "struct",
+  "super", "suspend", "switch", "synchronized", "this", "throw", "throws", "trait",
+  "transient", "true", "True", "try", "type", "typeof", "undefined", "unsafe", "use", "using",
+  "val", "var", "vararg", "void", "volatile", "when", "where", "while", "with", "yield",
+]);
+
+const DECL_KEYWORDS = new Set([
+  "const", "let", "var", "val", "mut", "auto", "final", "static", "private", "protected",
+  "public", "readonly", "volatile", "transient", "lateinit", "vararg",
+]);
+
+const NON_DECL_PREV_WORDS = new Set([
+  "return", "new", "else", "case", "throw", "yield", "assert", "instanceof", "extends",
+  "implements", "throws", "if", "for", "while", "switch", "catch", "synchronized", "typeof",
+  "await", "delete", "void", "in", "of", "and", "or", "not", "is", "as", "import", "export",
+  "from", "package", "goto", "break", "continue", "do", "try", "finally", "raise", "del",
+]);
+
+const PRIMITIVE_TYPES = new Set([
+  "int", "long", "short", "byte", "char", "float", "double", "boolean", "bool", "void",
+  "string", "number", "any", "unknown", "never", "u8", "u16", "u32", "u64", "u128", "usize",
+  "i8", "i16", "i32", "i64", "i128", "isize", "f32", "f64", "str", "int8", "int16", "int32",
+  "int64", "uint", "uint8", "uint16", "uint32", "uint64", "float32", "float64", "rune",
+]);
+
+const SELF_RECEIVERS = new Set(["this", "self", "super", "cls"]);
+
+const FIRST_CLASS_FN_LANGUAGES = new Set([
+  "javascript", "js", "jsx", "typescript", "ts", "tsx", "python", "py", "rust", "rs",
+  "go", "golang", "kotlin", "kt", "kts", "scala", "swift",
+]);
+
+function isCodeKeyword(word: string, language?: string | null): boolean {
+  if (maskGroupForLanguage(language) === "plain") return false;
+  return COMMON_CODE_KEYWORDS.has(word);
+}
+
+function isPascalTypeName(word: string): boolean {
+  if (word.length === 0) return false;
+  const first = word.charCodeAt(0);
+  if (first < 65 || first > 90) return false;
+  if (word.length === 1) return true;
+  for (let i = 1; i < word.length; i += 1) {
+    const c = word.charCodeAt(i);
+    if (c >= 97 && c <= 122) return true;
+  }
+  return false;
+}
+
+interface BraceBlock {
+  id: number;
+  parentId: number;
+  depth: number;
+  open: number;
+  close: number;
+  openLine: number;
+  closeLine: number;
+  headerStart: number;
+  paramOpen: number;
+  paramClose: number;
+  isClassLike: boolean;
+  children: number[];
+}
+
+const braceTreeCache: Array<{ text: string; group: MaskGroup; blocks: BraceBlock[] }> = [];
+
+function skipWsBack(text: string, mask: Uint8Array, pos: number): number {
+  let i = pos;
+  while (i >= 0) {
+    if (mask[i] !== 0) {
+      i -= 1;
+      continue;
+    }
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      i -= 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function skipWsFwd(text: string, mask: Uint8Array, pos: number): number {
+  let i = pos;
+  const len = text.length;
+  while (i < len) {
+    if (mask[i] !== 0) {
+      i += 1;
+      continue;
+    }
+    const c = text.charCodeAt(i);
+    if (c === 32 || c === 9 || c === 10 || c === 13) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readWordEndingAt(text: string, endInclusive: number): string {
+  let s = endInclusive;
+  while (s > 0 && isIdentCharCode(text.charCodeAt(s - 1))) s -= 1;
+  return text.slice(s, endInclusive + 1);
+}
+
+function buildBraceTree(
+  text: string,
+  mask: Uint8Array,
+  lineStarts: Int32Array,
+  language?: string | null,
+): BraceBlock[] {
+  const group = maskGroupForLanguage(language);
+  for (let i = 0; i < braceTreeCache.length; i += 1) {
+    const entry = braceTreeCache[i];
+    if (entry.text === text && entry.group === group) {
+      if (i > 0) {
+        braceTreeCache.splice(i, 1);
+        braceTreeCache.unshift(entry);
+      }
+      return entry.blocks;
+    }
+  }
+
+  const blocks: BraceBlock[] = [];
+  if (group === "plain" || text.length > 300_000) {
+    return blocks;
+  }
+
+  const stack: number[] = [];
+  for (let i = 0; i < text.length; i += 1) {
+    if (mask[i] !== 0) continue;
+    const c = text.charCodeAt(i);
+    if (c === 123) {
+      const parentId = stack.length > 0 ? stack[stack.length - 1] : -1;
+      const id = blocks.length;
+      // Walk backward across header tokens (including parameter list `(...)`) up to previous `;`, `{`, or `}`.
+      let headerStart = i;
+      let paramOpen = -1;
+      let paramClose = -1;
+      let parenDepth = 0;
+      let angleDepth = 0;
+      const scanFloor = Math.max(0, i - 600);
+      for (let j = i - 1; j >= scanFloor; j -= 1) {
+        if (mask[j] !== 0) continue;
+        const ch = text.charCodeAt(j);
+        if (ch === 41) {
+          if (parenDepth === 0 && paramClose < 0) paramClose = j;
+          parenDepth += 1;
+        } else if (ch === 40) {
+          if (parenDepth > 0) {
+            parenDepth -= 1;
+            if (parenDepth === 0 && paramOpen < 0 && paramClose >= 0) paramOpen = j;
+          } else {
+            headerStart = j + 1;
+            break;
+          }
+        } else if (ch === 62 && parenDepth === 0) {
+          angleDepth += 1;
+        } else if (ch === 60 && parenDepth === 0 && angleDepth > 0) {
+          angleDepth -= 1;
+        } else if (parenDepth === 0 && angleDepth === 0 && (ch === 59 || ch === 123 || ch === 125)) {
+          headerStart = j + 1;
+          break;
+        }
+        headerStart = j;
+      }
+      while (
+        headerStart < i &&
+        (text.charCodeAt(headerStart) === 32 ||
+          text.charCodeAt(headerStart) === 9 ||
+          text.charCodeAt(headerStart) === 10 ||
+          text.charCodeAt(headerStart) === 13)
+      ) {
+        headerStart += 1;
+      }
+      const headerSlice = text.slice(headerStart, i);
+      const isClassLike = /\b(?:class|interface|enum|record|struct|trait|impl|object|namespace|module|mod)\b/.test(
+        headerSlice,
+      );
+      const openLine = offsetToLineCol(lineStarts, i).line;
+      blocks.push({
+        id,
+        parentId,
+        depth: stack.length + 1,
+        open: i,
+        close: text.length,
+        openLine,
+        closeLine: lineStarts.length,
+        headerStart,
+        paramOpen,
+        paramClose,
+        isClassLike,
+        children: [],
+      });
+      if (parentId >= 0) blocks[parentId].children.push(id);
+      stack.push(id);
+    } else if (c === 125 && stack.length > 0) {
+      const id = stack.pop()!;
+      blocks[id].close = i;
+      blocks[id].closeLine = offsetToLineCol(lineStarts, i).line;
+    }
+  }
+
+  braceTreeCache.unshift({ text, group, blocks });
+  if (braceTreeCache.length > 2) braceTreeCache.pop();
+  return blocks;
+}
+
+function enclosingBlockForOffset(blocks: readonly BraceBlock[], offset: number): number {
+  let best = -1;
+  let bestSpan = Infinity;
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i];
+    if (offset >= b.headerStart && offset <= b.close) {
+      const span = b.close - b.headerStart;
+      if (span < bestSpan) {
+        best = b.id;
+        bestSpan = span;
+      }
+    }
+  }
+  return best;
+}
+
+function isBlockAncestorOrSame(blocks: readonly BraceBlock[], ancestorId: number, blockId: number): boolean {
+  let cur = blockId;
+  while (cur >= 0) {
+    if (cur === ancestorId) return true;
+    cur = blocks[cur].parentId;
+  }
+  return false;
+}
+
+interface TokenContext {
+  offset: number;
+  endOffset: number;
+  line: number;
+  col: number;
+  dotAccess: boolean;
+  receiverWord: string;
+  isSelfReceiver: boolean;
+  isColonColon: boolean;
+  isCall: boolean;
+  isMethodLike: boolean;
+  isDeclaration: boolean;
+  isAssignmentWrite: boolean;
+  isObjectKey: boolean;
+  blockId: number;
+  inParamHeaderOf: number;
+}
+
+function classifyToken(
+  text: string,
+  mask: Uint8Array,
+  lineStarts: Int32Array,
+  blocks: readonly BraceBlock[],
+  offset: number,
+  endOffset: number,
+  language?: string | null,
+): TokenContext {
+  const { line, col } = offsetToLineCol(lineStarts, offset);
+  const prevIdx = skipWsBack(text, mask, offset - 1);
+  const nextIdx = skipWsFwd(text, mask, endOffset);
+  const prevChar = prevIdx >= 0 ? text[prevIdx] : "";
+  const nextChar = nextIdx < text.length ? text[nextIdx] : "";
+
+  let dotAccess = false;
+  let receiverWord = "";
+  let isSelfReceiver = false;
+  let isColonColon = false;
+
+  if (prevChar === "." || (prevChar === ">" && prevIdx > 0 && text[prevIdx - 1] === "-")) {
+    dotAccess = true;
+    let recEnd = prevChar === ">" ? prevIdx - 2 : prevIdx - 1;
+    if (recEnd >= 0 && text[recEnd] === "?") recEnd -= 1;
+    recEnd = skipWsBack(text, mask, recEnd);
+    if (recEnd >= 0 && isIdentCharCode(text.charCodeAt(recEnd))) {
+      receiverWord = readWordEndingAt(text, recEnd);
+      isSelfReceiver = SELF_RECEIVERS.has(receiverWord);
+    }
+  } else if (prevChar === ":" && prevIdx > 0 && text[prevIdx - 1] === ":") {
+    isColonColon = true;
+    const recEnd = skipWsBack(text, mask, prevIdx - 2);
+    if (recEnd >= 0 && isIdentCharCode(text.charCodeAt(recEnd))) {
+      receiverWord = readWordEndingAt(text, recEnd);
+      isSelfReceiver = SELF_RECEIVERS.has(receiverWord);
+    }
+  }
+
+  const isCall = nextChar === "(";
+  const prevWord =
+    !dotAccess && !isColonColon && prevIdx >= 0 && isIdentCharCode(text.charCodeAt(prevIdx))
+      ? readWordEndingAt(text, prevIdx)
+      : "";
+
+  const isMethodDeclKeyword =
+    prevWord === "function" || prevWord === "fn" || prevWord === "def" || prevWord === "func" || prevWord === "fun";
+  const isTypeDeclKeyword =
+    prevWord === "class" ||
+    prevWord === "interface" ||
+    prevWord === "enum" ||
+    prevWord === "record" ||
+    prevWord === "struct" ||
+    prevWord === "trait" ||
+    prevWord === "type";
+
+  const isMethodLike = isCall || isMethodDeclKeyword || isColonColon;
+
+  const blockId = enclosingBlockForOffset(blocks, offset);
+  let inParamHeaderOf = -1;
+  if (blockId >= 0) {
+    const blk = blocks[blockId];
+    if (blk.paramOpen >= 0 && blk.paramClose >= 0 && offset > blk.paramOpen && offset < blk.paramClose) {
+      inParamHeaderOf = blockId;
+    }
+  }
+
+  // Object literal key `{ foo: 1 }` (not inside parameter list or after `let`/`const`/`var`).
+  const isSingleColon = nextChar === ":" && text[nextIdx + 1] !== ":" && text[nextIdx + 1] !== "=";
+  const isObjectKey =
+    !dotAccess &&
+    !isColonColon &&
+    !isCall &&
+    isSingleColon &&
+    inParamHeaderOf < 0 &&
+    (prevChar === "{" || prevChar === "," || prevIdx < 0) &&
+    !DECL_KEYWORDS.has(prevWord);
+
+  // Assignment / mutation write detection
+  let isAssignmentWrite = false;
+  if (nextChar === "=") {
+    const afterEq = text[nextIdx + 1] ?? "";
+    if (afterEq !== "=" && afterEq !== ">") {
+      isAssignmentWrite = true;
+    }
+  } else if (
+    (nextChar === "+" ||
+      nextChar === "-" ||
+      nextChar === "*" ||
+      nextChar === "/" ||
+      nextChar === "%" ||
+      nextChar === "&" ||
+      nextChar === "|" ||
+      nextChar === "^" ||
+      nextChar === ":") &&
+    text[nextIdx + 1] === "="
+  ) {
+    isAssignmentWrite = true;
+  } else if (
+    (nextChar === "<" && text[nextIdx + 1] === "<" && text[nextIdx + 2] === "=") ||
+    (nextChar === ">" && text[nextIdx + 1] === ">" && (text[nextIdx + 2] === "=" || (text[nextIdx + 2] === ">" && text[nextIdx + 3] === "="))) ||
+    (nextChar === "?" && text[nextIdx + 1] === "?" && text[nextIdx + 2] === "=") ||
+    (nextChar === "&" && text[nextIdx + 1] === "&" && text[nextIdx + 2] === "=") ||
+    (nextChar === "|" && text[nextIdx + 1] === "|" && text[nextIdx + 2] === "=")
+  ) {
+    isAssignmentWrite = true;
+  } else if (
+    (nextChar === "+" && text[nextIdx + 1] === "+") ||
+    (nextChar === "-" && text[nextIdx + 1] === "-") ||
+    (prevChar === "+" && prevIdx > 0 && text[prevIdx - 1] === "+") ||
+    (prevChar === "-" && prevIdx > 0 && text[prevIdx - 1] === "-")
+  ) {
+    isAssignmentWrite = true;
+  }
+
+  // Declaration detection
+  let isDeclaration = false;
+  if (!dotAccess && !isColonColon) {
+    if (isMethodDeclKeyword || isTypeDeclKeyword) {
+      isDeclaration = true;
+    } else if (!isCall && DECL_KEYWORDS.has(prevWord)) {
+      isDeclaration = true;
+    } else if (!isCall && inParamHeaderOf >= 0 && isSingleColon) {
+      // TypeScript / Rust / Kotlin / Python parameter `name: Type`
+      isDeclaration = true;
+    } else if (!isCall && inParamHeaderOf >= 0 && prevChar === "(" && (nextChar === "," || nextChar === ")" || nextChar === "=")) {
+      // Untyped JS/TS/Python parameter `(x, y)` inside function/arrow/def header
+      const blk = blocks[inParamHeaderOf];
+      const beforeParam = skipWsBack(text, mask, blk.paramOpen - 1);
+      const beforeWord =
+        beforeParam >= 0 && isIdentCharCode(text.charCodeAt(beforeParam))
+          ? readWordEndingAt(text, beforeParam)
+          : "";
+      if (beforeWord !== "if" && beforeWord !== "while" && beforeWord !== "switch" && beforeWord !== "return") {
+        // Check if block header looks like a function/lambda/catch
+        const headerPrefix = text.slice(blk.headerStart, blk.open);
+        if (/(?:\bfunction\b|\bfn\b|\bdef\b|\bfunc\b|\bfun\b|\bcatch\b|=>)/.test(headerPrefix)) {
+          isDeclaration = true;
+        }
+      }
+    } else if (!isCall && (nextChar === "=" || nextChar === ";" || nextChar === "," || nextChar === ")" || nextChar === ":")) {
+      // Java / Kotlin / C / C++ / C# typed declaration: `Type name`, `List<T> name`, `T[] name`, `T... name`
+      if (prevChar === ">" || prevChar === "]" || (prevChar === "." && prevIdx >= 2 && text[prevIdx - 1] === "." && text[prevIdx - 2] === ".")) {
+        isDeclaration = true;
+      } else if (prevWord && !NON_DECL_PREV_WORDS.has(prevWord)) {
+        if (PRIMITIVE_TYPES.has(prevWord) || isPascalTypeName(prevWord)) {
+          isDeclaration = true;
+        }
+      }
+    } else if (isCall && !NON_DECL_PREV_WORDS.has(prevWord) && (prevChar === ">" || prevChar === "]" || PRIMITIVE_TYPES.has(prevWord) || isPascalTypeName(prevWord) || DECL_KEYWORDS.has(prevWord))) {
+      // Java / C# / C++ method declaration `public ReturnType foo(...) {`
+      const closeParen = findMatchingBracket(text, nextIdx, language);
+      if (closeParen?.matched && closeParen.close) {
+        const afterParen = skipWsFwd(text, mask, closeParen.close.offset + 1);
+        const afterChar = afterParen < text.length ? text[afterParen] : "";
+        if (afterChar === "{" || afterChar === ";") {
+          isDeclaration = true;
+        } else if (afterParen < text.length && isIdentCharCode(text.charCodeAt(afterParen))) {
+          let wEnd = afterParen;
+          while (wEnd < text.length && isIdentCharCode(text.charCodeAt(wEnd))) wEnd += 1;
+          const kw = text.slice(afterParen, wEnd);
+          if (kw === "throws" || kw === "default" || kw === "where") isDeclaration = true;
+        }
+      }
+    }
+  }
+
+  return {
+    offset,
+    endOffset,
+    line,
+    col,
+    dotAccess,
+    receiverWord,
+    isSelfReceiver,
+    isColonColon,
+    isCall,
+    isMethodLike,
+    isDeclaration,
+    isAssignmentWrite,
+    isObjectKey,
+    blockId,
+    inParamHeaderOf,
+  };
+}
+
+/**
+ * Compute IDEA-style logical symbol occurrences across the full document, including:
+ * - Comment / string / keyword filtering
+ * - Lexical block scope + shadowing isolation for local variables & parameters
+ * - Field / `this.field` / method / member-property role separation
+ * - Read vs Write (declaration / assignment) classification
+ * - Full-document occurrence list for Overview Ruler ticks & F2 scoped rename
+ */
+export function findDocumentSymbolOccurrences(
+  text: string,
+  lines: readonly string[],
+  cursorLine: number,
+  cursorCol: number,
+  selection: SelectionRange | null,
+  language?: string | null,
+  maxMatches = 600,
+): DocumentSymbolAnalysis | null {
+  if (!text || lines.length === 0) return null;
+  const lineStarts = buildLineStarts(text);
+  const group = maskGroupForLanguage(language);
+  const isPlain = group === "plain";
+  const mask = maskCodeForBrackets(text, language);
+
+  let needle = "";
+  let isWholeIdentifier = false;
+  let activeOffset = -1;
+  let activeEndOffset = -1;
+
+  if (selection && selection.startLine === selection.endLine && selection.endCol > selection.startCol) {
+    const lineText = lines[selection.startLine - 1] ?? "";
+    const selected = lineText.slice(selection.startCol, selection.endCol);
+    if (selected.length === 0 || selected.length > 80 || selected.trim().length === 0) {
+      return null;
+    }
+    const lineBase = lineStarts[selection.startLine - 1] ?? 0;
+    activeOffset = lineBase + selection.startCol;
+    activeEndOffset = lineBase + selection.endCol;
+    needle = selected;
+
+    // Check if the user selected a single exact identifier (e.g. double-click or drag over a variable name).
+    let validIdent = isIdentStartCharCode(selected.charCodeAt(0));
+    for (let i = 1; validIdent && i < selected.length; i += 1) {
+      if (!isIdentCharCode(selected.charCodeAt(i))) validIdent = false;
+    }
+    const leftBoundary =
+      selection.startCol === 0 || !isIdentCharCode(lineText.charCodeAt(selection.startCol - 1));
+    const rightBoundary =
+      selection.endCol >= lineText.length || !isIdentCharCode(lineText.charCodeAt(selection.endCol));
+    if (validIdent && leftBoundary && rightBoundary && !isAsciiDigitOnly(selected)) {
+      isWholeIdentifier = true;
+    } else {
+      // Deliberate non-identifier substring selection (require >= 2 chars so selecting 1 space/char isn't noisy).
+      if (selected.length < 2) return null;
+      const results: SymbolOccurrence[] = [];
+      let from = text.indexOf(needle, 0);
+      while (from !== -1 && results.length < maxMatches) {
+        const endOff = from + needle.length;
+        const pos = offsetToLineCol(lineStarts, from);
+        results.push({
+          line: pos.line,
+          start: pos.col,
+          end: pos.col + needle.length,
+          offset: from,
+          endOffset: endOff,
+          isActive: from === activeOffset && endOff === activeEndOffset,
+          kind: "read",
+        });
+        from = text.indexOf(needle, endOff);
+      }
+      return {
+        symbol: needle,
+        isIdentifier: false,
+        canRename: false,
+        scopeKind: "selection",
+        occurrences: results,
+      };
+    }
+  } else {
+    const lineText = lines[cursorLine - 1];
+    if (!lineText) return null;
+    let probe = Math.max(0, Math.min(lineText.length, cursorCol));
+    if (probe === lineText.length || !isIdentCharCode(lineText.charCodeAt(probe))) {
+      if (probe > 0 && isIdentCharCode(lineText.charCodeAt(probe - 1))) {
+        probe -= 1;
+      } else {
+        return null;
+      }
+    }
+    let s = probe;
+    let e = probe + 1;
+    while (s > 0 && isIdentCharCode(lineText.charCodeAt(s - 1))) s -= 1;
+    while (e < lineText.length && isIdentCharCode(lineText.charCodeAt(e))) e += 1;
+    const word = lineText.slice(s, e);
+    if (word.length === 0 || word.length > 80 || isAsciiDigitOnly(word)) return null;
+    if (!isIdentStartCharCode(word.charCodeAt(0))) return null;
+    if (isPlain && word.length < 2) return null;
+    const lineBase = lineStarts[cursorLine - 1] ?? 0;
+    needle = word;
+    isWholeIdentifier = true;
+    activeOffset = lineBase + s;
+    activeEndOffset = lineBase + e;
+  }
+
+  if (!isWholeIdentifier || activeOffset < 0) return null;
+
+  // Comment / string or plain text fallback
+  const activeInMasked = !isPlain && mask[activeOffset] === 1;
+  if (isPlain || activeInMasked) {
+    if (needle.length < 2) return null;
+    const results: SymbolOccurrence[] = [];
+    const nLen = needle.length;
+    let from = text.indexOf(needle, 0);
+    while (from !== -1 && results.length < maxMatches) {
+      const endOff = from + nLen;
+      const leftOk = from === 0 || !isIdentCharCode(text.charCodeAt(from - 1));
+      const rightOk = endOff >= text.length || !isIdentCharCode(text.charCodeAt(endOff));
+      if (leftOk && rightOk && (isPlain || mask[from] === 1)) {
+        const pos = offsetToLineCol(lineStarts, from);
+        results.push({
+          line: pos.line,
+          start: pos.col,
+          end: pos.col + nLen,
+          offset: from,
+          endOffset: endOff,
+          isActive: from === activeOffset && endOff === activeEndOffset,
+          kind: "read",
+        });
+      }
+      from = text.indexOf(needle, endOff);
+    }
+    return {
+      symbol: needle,
+      isIdentifier: false,
+      canRename: false,
+      scopeKind: "file",
+      occurrences: results,
+    };
+  }
+
+  // Skip language keywords in code!
+  if (isCodeKeyword(needle, language)) return null;
+
+  // Collect all unmasked whole-word occurrences of `needle` in the document.
+  const blocks = buildBraceTree(text, mask, lineStarts, language);
+  const allTokens: TokenContext[] = [];
+  const nLen = needle.length;
+  let from = text.indexOf(needle, 0);
+  while (from !== -1 && allTokens.length < maxMatches * 2) {
+    const endOff = from + nLen;
+    if (mask[from] === 0) {
+      const leftOk = from === 0 || !isIdentCharCode(text.charCodeAt(from - 1));
+      const rightOk = endOff >= text.length || !isIdentCharCode(text.charCodeAt(endOff));
+      if (leftOk && rightOk) {
+        allTokens.push(classifyToken(text, mask, lineStarts, blocks, from, endOff, language));
+      }
+    }
+    from = text.indexOf(needle, endOff);
+  }
+
+  const activeTok = allTokens.find((t) => t.offset === activeOffset && t.endOffset === activeEndOffset);
+  if (!activeTok) return null;
+
+  const langLower = (language ?? "").trim().toLowerCase();
+  const allowCallableVars = FIRST_CLASS_FN_LANGUAGES.has(langLower);
+
+  // Map each blockId -> whether it declares `needle` as a non-method local/field/param.
+  const declBlockIds = new Set<number>();
+  const localDeclBlocks: number[] = [];
+  const classFieldDeclBlocks: number[] = [];
+  for (const tok of allTokens) {
+    if (tok.isDeclaration && !tok.isMethodLike && !tok.dotAccess) {
+      declBlockIds.add(tok.blockId);
+      if (tok.blockId >= 0 && !blocks[tok.blockId].isClassLike) {
+        localDeclBlocks.push(tok.blockId);
+      } else {
+        classFieldDeclBlocks.push(tok.blockId);
+      }
+    }
+  }
+
+  // Find innermost enclosing local declaration block for any token.
+  const findNearestLocalDeclBlock = (tok: TokenContext): number => {
+    let cur = tok.blockId;
+    while (cur >= 0) {
+      if (!blocks[cur].isClassLike && declBlockIds.has(cur)) {
+        return cur;
+      }
+      cur = blocks[cur].parentId;
+    }
+    return -1;
+  };
+
+  let filtered: TokenContext[] = [];
+  let scopeKind: DocumentSymbolAnalysis["scopeKind"] = "file";
+
+  if (activeTok.isMethodLike && !allowCallableVars) {
+    // Method / function (Java/C#/C++): match method calls, declarations, and `::method` refs only.
+    scopeKind = "method";
+    if (activeTok.dotAccess && !activeTok.isSelfReceiver && activeTok.receiverWord && !isPascalTypeName(activeTok.receiverWord)) {
+      filtered = allTokens.filter(
+        (t) =>
+          t.isMethodLike &&
+          (t.isDeclaration ||
+            t.isColonColon ||
+            !t.dotAccess ||
+            t.isSelfReceiver ||
+            t.receiverWord === activeTok.receiverWord ||
+            !t.receiverWord),
+      );
+    } else {
+      filtered = allTokens.filter((t) => t.isMethodLike);
+    }
+  } else if (activeTok.isMethodLike && allowCallableVars && findNearestLocalDeclBlock(activeTok) < 0) {
+    // Function declaration / call in JS/TS/Rust/Go/Python when not a local variable callback
+    scopeKind = "method";
+    filtered = allTokens.filter((t) => {
+      if (t.isObjectKey) return false;
+      if (t.dotAccess && !t.isSelfReceiver && !activeTok.dotAccess) return false;
+      return true;
+    });
+  } else if (activeTok.dotAccess && !activeTok.isSelfReceiver && !isPascalTypeName(activeTok.receiverWord)) {
+    // Non-self member property access `obj.prop`
+    scopeKind = "member";
+    filtered = allTokens.filter(
+      (t) =>
+        (t.dotAccess && !t.isMethodLike) ||
+        t.isObjectKey ||
+        (t.isDeclaration && (t.blockId < 0 || blocks[t.blockId].isClassLike)),
+    );
+  } else {
+    // Local variable/parameter vs Class field/constant vs top-level identifier
+    const activeLocalDeclBlock = activeTok.isSelfReceiver ? -1 : findNearestLocalDeclBlock(activeTok);
+    if (activeLocalDeclBlock >= 0 && !activeTok.dotAccess) {
+      // Strictly scoped to `activeLocalDeclBlock`, excluding shadowing inner blocks and `.name` properties!
+      scopeKind = "local";
+      const shadowingInnerBlocks = localDeclBlocks.filter(
+        (bid) => bid !== activeLocalDeclBlock && isBlockAncestorOrSame(blocks, activeLocalDeclBlock, bid),
+      );
+      filtered = allTokens.filter((t) => {
+        if (t.dotAccess || t.isColonColon || t.isObjectKey) return false;
+        if (!allowCallableVars && t.isMethodLike) return false;
+        if (!isBlockAncestorOrSame(blocks, activeLocalDeclBlock, t.blockId)) return false;
+        for (const shadowId of shadowingInnerBlocks) {
+          if (isBlockAncestorOrSame(blocks, shadowId, t.blockId)) return false;
+        }
+        return true;
+      });
+    } else if (activeTok.isSelfReceiver || classFieldDeclBlocks.length > 0) {
+      // Class field / constant (e.g. `private final Config config;` + `this.config` + unshadowed `config`)
+      scopeKind = "member";
+      const ownerClassBlock = (() => {
+        if (activeTok.blockId >= 0 && blocks[activeTok.blockId].isClassLike) return activeTok.blockId;
+        let cur = activeTok.blockId;
+        while (cur >= 0) {
+          if (blocks[cur].isClassLike) return cur;
+          cur = blocks[cur].parentId;
+        }
+        return classFieldDeclBlocks[0] ?? -1;
+      })();
+      filtered = allTokens.filter((t) => {
+        if (ownerClassBlock >= 0 && !isBlockAncestorOrSame(blocks, ownerClassBlock, t.blockId)) {
+          // Allow top-level imports/static references if outside class
+          return t.dotAccess && isPascalTypeName(t.receiverWord);
+        }
+        if (!allowCallableVars && t.isMethodLike) return false;
+        if (t.isSelfReceiver) return true;
+        if (t.dotAccess && isPascalTypeName(t.receiverWord)) return true;
+        if (t.dotAccess) return false;
+        // Exclude bare references inside any inner block that shadows this field with a local/param!
+        if (findNearestLocalDeclBlock(t) >= 0) return false;
+        return true;
+      });
+    } else {
+      // Top-level / imported / type / fallback code identifier
+      scopeKind = "file";
+      filtered = allTokens.filter((t) => {
+        if (!allowCallableVars && t.isMethodLike && !activeTok.isMethodLike) return false;
+        if (t.dotAccess && !t.isSelfReceiver && !isPascalTypeName(t.receiverWord)) return false;
+        if (findNearestLocalDeclBlock(t) >= 0) return false;
+        return true;
+      });
+    }
+  }
+
+  // Always guarantee the active token is included if filtering somehow missed an edge case.
+  if (!filtered.includes(activeTok)) {
+    filtered.push(activeTok);
+    filtered.sort((a, b) => a.offset - b.offset);
+  }
+
+  const occurrences: SymbolOccurrence[] = filtered.slice(0, maxMatches).map((t) => ({
+    line: t.line,
+    start: t.col,
+    end: t.col + nLen,
+    offset: t.offset,
+    endOffset: t.endOffset,
+    isActive: t.offset === activeOffset && t.endOffset === activeEndOffset,
+    kind: t.isDeclaration || t.isAssignmentWrite ? "write" : "read",
+  }));
+
+  return {
+    symbol: needle,
+    isIdentifier: true,
+    canRename: occurrences.length >= 1,
+    scopeKind,
+    occurrences,
+  };
+}
+
 export function findVisibleWordOccurrences(
   lines: readonly string[],
   cursorLine: number,
@@ -924,11 +1713,33 @@ export function findVisibleWordOccurrences(
   visibleStartLine: number,
   visibleEndLine: number,
   maxMatches = 200,
+  opts?: { text?: string; language?: string | null },
 ): WordOccurrence[] {
   if (lines.length === 0) return [];
   const startLine = Math.max(1, visibleStartLine);
   const endLine = Math.min(lines.length, visibleEndLine);
   if (startLine > endLine) return [];
+
+  if (opts?.text !== undefined) {
+    const analysis = findDocumentSymbolOccurrences(
+      opts.text,
+      lines,
+      cursorLine,
+      cursorCol,
+      selection,
+      opts.language,
+      Math.max(maxMatches, 600),
+    );
+    if (!analysis || analysis.occurrences.length < 2) return [];
+    const visible: WordOccurrence[] = [];
+    for (let i = 0; i < analysis.occurrences.length && visible.length < maxMatches; i += 1) {
+      const occ = analysis.occurrences[i];
+      if (occ.line >= startLine && occ.line <= endLine) {
+        visible.push(occ);
+      }
+    }
+    return visible;
+  }
 
   let needle = "";
   let wholeWord = true;
@@ -998,4 +1809,94 @@ export function findVisibleWordOccurrences(
   // Only show word occurrence highlights when at least 2 occurrences exist (matching IDEA/VSCode).
   if (results.length < 2) return [];
   return results;
+}
+
+const STICKY_CONTROL_HEAD = /^(?:if|else|for|while|do|switch|try|catch|finally|synchronized|match|loop|with|unsafe)\b/;
+const STICKY_DECL_HEAD =
+  /(?:^(?:export\s+)?(?:default\s+)?(?:public|private|protected|internal|open|abstract|sealed|static|final|async|override|inline|suspend|pub(?:\([^)]*\))?|\s)*(?:class|interface|enum|record|struct|trait|impl|object|namespace|module|mod|function|fn|fun|func|def)\b|=>\s*\{?\s*$|\)\s*(?:throws\s+[\w.,\s<>]+)?(?::\s*[\w.<>,\s|?&[\]]+)?\s*\{?\s*$)/;
+
+function pickStickyHeaderLine(lines: readonly string[], openLine: number): { line: number; text: string } | null {
+  let idx = openLine - 1;
+  if (idx < 0 || idx >= lines.length) return null;
+  let trimmed = lines[idx].trim();
+  // Allman brace `{` on its own line: look up 1-3 lines for signature
+  if (trimmed === "{" || trimmed.startsWith("throws ") || trimmed.startsWith("where ")) {
+    for (let k = idx - 1; k >= Math.max(0, idx - 4); k -= 1) {
+      const cand = lines[k].trim();
+      if (!cand || cand.startsWith("//") || cand.startsWith("*") || cand.startsWith("@")) continue;
+      idx = k;
+      trimmed = cand;
+      break;
+    }
+  }
+  if (!trimmed || STICKY_CONTROL_HEAD.test(trimmed)) return null;
+  if (!STICKY_DECL_HEAD.test(trimmed)) return null;
+  return { line: idx + 1, text: trimmed };
+}
+
+/**
+ * Compute VSCode / IDEA Sticky Scroll headers for the top visible line in the editor.
+ */
+export function computeStickyScopes(
+  text: string,
+  lines: readonly string[],
+  topVisibleLine: number,
+  language?: string | null,
+  maxDepth = 3,
+  tabSize = 4,
+): StickyScopeHeader[] {
+  if (!text || lines.length < 12 || topVisibleLine <= 1) return [];
+  const group = maskGroupForLanguage(language);
+  if (group === "plain") return [];
+
+  if (isIndentScopedLanguage(language)) {
+    const langLower = (language ?? "").trim().toLowerCase();
+    const isPy = langLower === "python" || langLower === "py";
+    const startIdx = Math.min(lines.length - 1, topVisibleLine - 1);
+    let refIdx = startIdx;
+    while (refIdx < lines.length && lines[refIdx].trim().length === 0) refIdx += 1;
+    if (refIdx >= lines.length) return [];
+    let currentIndent = leadingIndentWidth(lines[refIdx], tabSize);
+    const headers: StickyScopeHeader[] = [];
+    for (let i = startIdx - 1; i >= 0 && currentIndent > 0; i -= 1) {
+      const trimmed = lines[i].trim();
+      if (!trimmed || trimmed.startsWith("#")) continue;
+      const ind = leadingIndentWidth(lines[i], tabSize);
+      if (ind < currentIndent) {
+        currentIndent = ind;
+        const ok = isPy
+          ? /^(?:async\s+def|def|class)\s+/.test(trimmed)
+          : trimmed.endsWith(":") && !trimmed.startsWith("-");
+        if (ok) {
+          headers.push({ line: i + 1, text: trimmed, indent: ind });
+        }
+      }
+    }
+    headers.reverse();
+    return headers.slice(0, maxDepth);
+  }
+
+  const lineStarts = buildLineStarts(text);
+  const mask = maskCodeForBrackets(text, language);
+  const blocks = buildBraceTree(text, mask, lineStarts, language);
+  if (blocks.length === 0) return [];
+
+  const headers: StickyScopeHeader[] = [];
+  const seenLines = new Set<number>();
+  for (let i = 0; i < blocks.length; i += 1) {
+    const b = blocks[i];
+    if (b.openLine < topVisibleLine && b.closeLine >= topVisibleLine && b.closeLine - b.openLine >= 4) {
+      const picked = pickStickyHeaderLine(lines, b.openLine);
+      if (picked && picked.line < topVisibleLine && !seenLines.has(picked.line)) {
+        seenLines.add(picked.line);
+        headers.push({
+          line: picked.line,
+          text: picked.text,
+          indent: leadingIndentWidth(lines[picked.line - 1] ?? "", tabSize),
+        });
+      }
+    }
+  }
+  headers.sort((a, b) => a.line - b.line);
+  return headers.slice(-maxDepth);
 }

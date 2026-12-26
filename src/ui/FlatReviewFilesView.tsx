@@ -43,9 +43,13 @@ import {
   IconSearch,
   IconX,
 } from "./Icons";
+import { bridge } from "../bridge";
+import { normalizeToLf } from "./code-editor-engine";
+import { CodeHighlightLayer } from "./CodeHighlightLayer";
 import { DiffContextBlock, useDiffContextExpansion, type GapExpansionState } from "./DiffContextBlock";
 import { DiffCommentProvider } from "./DiffComments";
 import { UnifiedDiffRows } from "./DiffRows";
+import { FilePicker } from "./FilePicker";
 import { FileTypeBadge } from "./FileTypeBadge";
 import {
   gitStatusFileNameClass,
@@ -54,7 +58,10 @@ import {
   LineBar,
   LineCounts,
 } from "./ReviewVisuals";
-import { highlightContainerClass, highlightDiffHunkLines } from "./syntax-highlight";
+import { SymbolMatchesPicker } from "./SymbolMatchesPicker";
+import { highlightContainerClass, highlightDiffHunkLines, resolveHighlightLanguage } from "./syntax-highlight";
+import { useCodeNavigation } from "./use-code-navigation";
+import { useDiffSymbolHighlights } from "./use-diff-symbol-highlights";
 import { reviewReadProgressKey } from "./GitDiffViewer";
 
 const EMPTY_TURNS: TurnRecord[] = [];
@@ -291,6 +298,7 @@ const FlatDiffHunkBlock = memo(function FlatDiffHunkBlock({
       <div className={hunkRead ? "opacity-60 transition-opacity hover:opacity-95" : ""}>
         <UnifiedDiffRows
           lines={hunk.lines}
+          navHunkIdx={hunkIdx}
           highlighted={highlighted}
           wordDiffs={wordDiffs}
           wrap={false}
@@ -339,12 +347,52 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     cwd, entry.repo, activeFile, entry.loadDiff, entry.loadDiffKey,
   );
   const endRef = useRef<HTMLDivElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const wasAtEndRef = useRef(false);
 
   const normWsPath = useMemo(
     () => normalizeReviewPath(activeFile.workspaceRelPath || activeFile.path),
     [activeFile.workspaceRelPath, activeFile.path],
   );
+  const wsSourcePath = useMemo(
+    () =>
+      activeFile.workspaceRelPath ||
+      (entry.repo.relPath && entry.repo.relPath !== "." ? `${entry.repo.relPath}/${activeFile.path}` : activeFile.path),
+    [activeFile.workspaceRelPath, entry.repo.relPath, activeFile.path],
+  );
+  const language = useMemo(
+    () => resolveHighlightLanguage(null, activeFile.path),
+    [activeFile.path],
+  );
+  const [fullFileLines, setFullFileLines] = useState<string[] | null>(null);
+  const fullFileLoadedKeyRef = useRef<string | null>(null);
+  const fullFileKey = `${cwd}::${wsSourcePath}::${activeFile.worktreeHash ?? ""}::${activeFile.additions ?? ""}::${activeFile.deletions ?? ""}`;
+
+  useEffect(() => {
+    setFullFileLines(null);
+    fullFileLoadedKeyRef.current = null;
+  }, [fullFileKey]);
+
+  const ensureFullFileLoaded = useCallback(() => {
+    if (!cwd || !wsSourcePath || activeFile.status === "deleted" || readOnlySnapshot || diff?.isBinary || !bridge?.readWorkspaceFile) return;
+    if (fullFileLoadedKeyRef.current === fullFileKey) return;
+    fullFileLoadedKeyRef.current = fullFileKey;
+    const targetKey = fullFileKey;
+    void bridge
+      .readWorkspaceFile(cwd, wsSourcePath)
+      .then((res) => {
+        if (fullFileLoadedKeyRef.current !== targetKey || res.content == null || res.isBinary) return;
+        const lf = normalizeToLf(res.content);
+        const trimmed = lf.endsWith("\n") ? lf.slice(0, -1) : lf;
+        setFullFileLines(trimmed.split("\n"));
+      })
+      .catch(() => {});
+  }, [cwd, wsSourcePath, activeFile.status, readOnlySnapshot, diff?.isBinary, fullFileKey]);
+
+  useEffect(() => {
+    ensureFullFileLoaded();
+  }, [ensureFullFileLoaded]);
   const readProgressKey = useMemo(
     () => reviewReadProgressKey(normWsPath, hasBothStages, Boolean(activeFile.staged)),
     [normWsPath, hasBothStages, activeFile.staged],
@@ -377,6 +425,87 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     isUntracked: activeFile.status === "untracked",
     fileOldPath: activeFile.oldPath,
     fallbackSource: entry.fallbackContextSource,
+  });
+
+  const resolveLineMeta = useCallback(
+    (lineEl: HTMLElement) => {
+      const gapKey = lineEl.dataset.diffContextGap;
+      const rowIdx = Number(lineEl.dataset.diffLine);
+      if (gapKey && diff) {
+        const ctxLine = diffContext.resolveExpandedLine(gapKey, rowIdx, diff.hunks);
+        if (!ctxLine) return null;
+        return {
+          text: ctxLine.text,
+          lineNumber: ctxLine.newLine ?? ctxLine.oldLine,
+          side: "unified" as const,
+          isDel: false,
+        };
+      }
+      const hunkIdx = Number(lineEl.dataset.diffHunk);
+      const line = diff?.hunks[hunkIdx]?.lines[rowIdx];
+      if (!line) return null;
+      return {
+        text: line.text,
+        lineNumber: line.newLine ?? line.oldLine,
+        side: "unified" as const,
+        isDel: line.type === "del",
+      };
+    },
+    [diff, diffContext],
+  );
+
+  const resolveDiffLineContext = useCallback(
+    (lineEl: HTMLElement) => {
+      const meta = resolveLineMeta(lineEl);
+      if (!meta) return null;
+      const lineNumber = meta.lineNumber ?? undefined;
+      if (
+        !meta.isDel &&
+        fullFileLines &&
+        lineNumber !== undefined &&
+        lineNumber >= 1 &&
+        lineNumber <= fullFileLines.length &&
+        fullFileLines[lineNumber - 1] === meta.text
+      ) {
+        return {
+          line: meta.text,
+          lines: fullFileLines,
+          lineIndex: lineNumber - 1,
+          lineNumber,
+        };
+      }
+      const hunkIdx = Number(lineEl.dataset.diffHunk);
+      const hunk = diff?.hunks[hunkIdx];
+      const hunkLines = hunk
+        ? hunk.lines.filter((l) => (!meta.isDel ? l.type !== "del" : l.type !== "add")).map((l) => l.text)
+        : [meta.text];
+      return {
+        line: meta.text,
+        lines: fullFileLines ?? hunkLines,
+        lineIndex: fullFileLines ? undefined : hunkLines.indexOf(meta.text),
+        lineNumber,
+      };
+    },
+    [diff?.hunks, fullFileLines, resolveLineMeta],
+  );
+
+  const codeNav = useCodeNavigation({
+    cwd,
+    tabId,
+    sourcePath: wsSourcePath,
+    containerRef: bodyRef,
+    lineSelector: "[data-diff-code-line]",
+    resolveLineContext: resolveDiffLineContext,
+    onJumpSameFileLine: (line) => onJumpToLine(line),
+    onModifierHoverStart: ensureFullFileLoaded,
+  });
+
+  const symbolHl = useDiffSymbolHighlights({
+    stageRef,
+    language,
+    fullFileLines,
+    contentKey: `${contextSessionKey}::${diff?.hunks.length ?? 0}::${diffContext.expandedVersion}`,
+    resolveLineMeta,
   });
   const fileReadStatus = useMemo(
     () =>
@@ -538,7 +667,19 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
     <DiffCommentProvider key={`${cwd}:${entry.repo.relPath}:${activeFile.path}:${activeFile.staged}:${entry.loadDiffKey ?? ""}`}
       cwd={cwd} tabId={tabId} repoRelPath={entry.repo.relPath} filePath={activeFile.path} oldPath={diff.oldPath ?? activeFile.oldPath}
       snapshot={readOnlySnapshot} staged={activeFile.staged}>
-    <div className="border-t border-line bg-code-block">
+    <div
+      ref={bodyRef}
+      onMouseMove={codeNav.handleCodeMouseMove}
+      onMouseDown={(e) => {
+        codeNav.handleCodeMouseDown(e);
+        symbolHl.handleMouseDown(e);
+      }}
+      onMouseUp={symbolHl.handleMouseUp}
+      onDoubleClick={symbolHl.handleDoubleClick}
+      onClick={codeNav.handleCodeClick}
+      onMouseLeave={codeNav.clearReferenceHover}
+      className="diff-viewer border-t border-line bg-code-block"
+    >
       {stageSwitcher}
       {error && (
         <div role="alert" className="flex items-center justify-between gap-2 border-b border-danger/25 bg-danger-soft/60 px-3 py-1.5 text-ui-xs text-danger">
@@ -552,7 +693,9 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
           </button>
         </div>
       )}
-      {diff.hunks.map((hunk, idx) => {
+      <div ref={stageRef} className="relative">
+        <CodeHighlightLayer rects={symbolHl.overlayRects} zIndexClass="z-[1]" />
+        {diff.hunks.map((hunk, idx) => {
         const fp = hunkFingerprints[idx] ?? `flat-hunk-${idx}`;
         const prevHunk = idx > 0 ? diff.hunks[idx - 1] : null;
         const gap = computeDiffContextGap(hunk, prevHunk, idx);
@@ -585,12 +728,33 @@ const FlatFileDiffBody = memo(function FlatFileDiffBody({
           />
         );
       })}
+      </div>
       {diff.isTruncated && (
         <div className="border-t border-line bg-warn-soft/50 px-4 py-1.5 text-ui-xs text-warn">
           {msg("内容较长，已截断部分 Diff")}
         </div>
       )}
       {endMarker}
+      {codeNav.filePicker && tabId && (
+        <FilePicker
+          cwd={cwd}
+          tabId={tabId}
+          choices={codeNav.filePicker.entries}
+          onClose={() => codeNav.setFilePicker(null)}
+          onChoose={(choice) => codeNav.chooseFileEntry(choice, codeNav.filePicker!.ref)}
+        />
+      )}
+      {codeNav.symbolPicker && (
+        <SymbolMatchesPicker
+          constant={codeNav.symbolPicker.constant}
+          symbol={codeNav.symbolPicker.symbol}
+          ownerType={codeNav.symbolPicker.ownerType}
+          mode={codeNav.symbolPicker.mode}
+          matches={codeNav.symbolPicker.matches}
+          onClose={() => codeNav.setSymbolPicker(null)}
+          onChoose={codeNav.openSymbolMatch}
+        />
+      )}
     </div>
     </DiffCommentProvider>
   );

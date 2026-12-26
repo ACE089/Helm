@@ -34,11 +34,15 @@ const EMPTY_STATUSES: Readonly<Record<string, GitFileStatus>> = Object.freeze({}
 interface StatusSnapshot {
   fileStatuses: Readonly<Record<string, GitFileStatus>>;
   dirStatuses: Readonly<Record<string, GitFileStatus>>;
+  repoRelPaths: readonly string[];
 }
+
+const EMPTY_REPO_REL_PATHS: readonly string[] = Object.freeze([]);
 
 const EMPTY_SNAPSHOT: StatusSnapshot = Object.freeze({
   fileStatuses: EMPTY_STATUSES,
   dirStatuses: EMPTY_STATUSES,
+  repoRelPaths: EMPTY_REPO_REL_PATHS,
 });
 
 type Listener = (snapshot: StatusSnapshot) => void;
@@ -163,12 +167,17 @@ function applyResult(
   if (hasStamps) {
     entry.repoStamps = repoStamps;
   }
-  if (isSameStatusMap(entry.snapshot.fileStatuses, files)) {
+  const nextRepoRelPaths = Object.keys(entry.repoStamps);
+  const sameRepos =
+    nextRepoRelPaths.length === entry.snapshot.repoRelPaths.length &&
+    nextRepoRelPaths.every((r, i) => r === entry.snapshot.repoRelPaths[i]);
+  if (isSameStatusMap(entry.snapshot.fileStatuses, files) && sameRepos) {
     return;
   }
   entry.snapshot = {
     fileStatuses: files,
     dirStatuses: computeDirGitStatuses(files),
+    repoRelPaths: nextRepoRelPaths,
   };
   for (const listener of entry.listeners) {
     listener(entry.snapshot);
@@ -353,6 +362,7 @@ export function useWorkspaceGitFileStatuses(
 ): {
   fileStatuses: Readonly<Record<string, GitFileStatus>>;
   dirStatuses: Readonly<Record<string, GitFileStatus>>;
+  repoRelPaths: readonly string[];
   refresh: () => void;
 } {
   const active = opts?.active ?? true;
@@ -384,6 +394,7 @@ export function useWorkspaceGitFileStatuses(
   return {
     fileStatuses: snapshot.fileStatuses,
     dirStatuses: snapshot.dirStatuses,
+    repoRelPaths: snapshot.repoRelPaths,
     refresh,
   };
 }

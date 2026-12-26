@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
   buildLineStarts,
+  computeStickyScopes,
   computeVisibleIndentGuides,
   findActiveScopeGuide,
+  findDocumentSymbolOccurrences,
   findMatchingBracket,
   findVisibleWordOccurrences,
   jumpToMatchingBracket,
@@ -194,5 +196,120 @@ describe("code-editor-decorations", () => {
   it("computes visual column width for tabs and CJK characters", () => {
     expect(leadingIndentWidth("\t  code", 4)).toBe(6);
     expect(visualColumnOf("a「b」", 4, 4)).toBe(6);
+  });
+
+  it("isolates logical local scopes, skips comments/strings/keywords, and classifies read vs write", () => {
+    const lines = [
+      "class Service {",
+      "    private final Config config;",
+      "    public Service(Config config) {",
+      "        this.config = config;",
+      "    }",
+      "    void first(int item) {",
+      '        // item in comment and "item" in string',
+      "        int total = item + 1;",
+      "        item = total;",
+      "    }",
+      "    void second() {",
+      "        int item = 99;",
+      "        System.out.println(item);",
+      "        System.out.println(config);",
+      "    }",
+      "}",
+    ];
+    const text = lines.join("\n");
+
+    // 1. Clicking `item` in `first()` only highlights occurrences in `first()`, NOT comments, strings, or `second()`
+    const firstItem = findDocumentSymbolOccurrences(text, lines, 8, 22, null, "java");
+    expect(firstItem?.scopeKind).toBe("local");
+    expect(firstItem?.occurrences.map((o) => [o.line, o.kind, o.isActive])).toEqual([
+      [6, "write", false], // parameter declaration
+      [8, "read", true],   // read expression
+      [9, "write", false], // assignment write
+    ]);
+
+    // 2. Clicking `config` field declaration matches `this.config` and unshadowed `config` in `second()`,
+    //    NOT the shadowing constructor parameter `config`!
+    const fieldCol = lines[1].indexOf("config");
+    const fieldOcc = findDocumentSymbolOccurrences(text, lines, 2, fieldCol + 1, null, "java");
+    expect(fieldOcc?.scopeKind).toBe("member");
+    expect(fieldOcc?.occurrences.map((o) => [o.line, o.start, o.kind])).toEqual([
+      [2, lines[1].indexOf("config"), "write"],
+      [4, lines[3].indexOf("config"), "write"], // `this.config =`
+      [14, lines[13].indexOf("config"), "read"], // unshadowed read in `second()`
+    ]);
+
+    // 3. Clicking shadowing parameter `config` in constructor matches param + RHS, NOT `this.config` or field decl!
+    const paramCol = lines[2].indexOf("config");
+    const paramOcc = findDocumentSymbolOccurrences(text, lines, 3, paramCol + 1, null, "java");
+    expect(paramOcc?.scopeKind).toBe("local");
+    expect(paramOcc?.occurrences.map((o) => [o.line, o.start, o.kind])).toEqual([
+      [3, paramCol, "write"],
+      [4, lines[3].lastIndexOf("config"), "read"],
+    ]);
+
+    // 4. Language keywords like `private`, `void`, `public` are skipped
+    expect(findDocumentSymbolOccurrences(text, lines, 2, 6, null, "java")).toBeNull();
+    expect(findDocumentSymbolOccurrences(text, lines, 6, 5, null, "java")).toBeNull();
+  });
+
+  it("supports single-char code identifiers and skips non-matching method/variable roles", () => {
+    const lines = [
+      "void run() {",
+      "    try {",
+      "        work();",
+      "    } catch (Exception e) {",
+      "        log(e.getMessage());",
+      "    }",
+      "}",
+    ];
+    const text = lines.join("\n");
+    const eCol = lines[3].lastIndexOf("e");
+    const occ = findDocumentSymbolOccurrences(text, lines, 4, eCol, null, "java");
+    expect(occ?.occurrences.map((o) => [o.line, o.kind])).toEqual([
+      [4, "write"],
+      [5, "read"],
+    ]);
+  });
+
+  it("computes sticky scroll enclosing headers for brace and Python files", () => {
+    const javaLines = [
+      "package demo;",
+      "",
+      "public class Runner {",
+      "    public void execute(int count) {",
+      "        int sum = 0;",
+      "        for (int i = 0; i < count; i++) {",
+      "            sum += i;",
+      "            sum += 1;",
+      "            sum += 2;",
+      "            sum += 3;",
+      "            sum += 4;",
+      "            sum += 5;",
+      "        }",
+      "    }",
+      "}",
+    ];
+    const scopes = computeStickyScopes(javaLines.join("\n"), javaLines, 10, "java", 3);
+    expect(scopes.map((s) => s.line)).toEqual([3, 4]);
+    expect(scopes[0].text).toContain("class Runner");
+    expect(scopes[1].text).toContain("execute");
+
+    const pyLines = [
+      "class Worker:",
+      "    def process(self, items):",
+      "        total = 0",
+      "        for x in items:",
+      "            total += x",
+      "            total += 1",
+      "            total += 2",
+      "            total += 3",
+      "            total += 4",
+      "            total += 5",
+      "            total += 6",
+      "        return total",
+    ];
+    const pyScopes = computeStickyScopes(pyLines.join("\n"), pyLines, 8, "python", 3);
+    expect(pyScopes.map((s) => s.line)).toEqual([1, 2]);
   });
 });

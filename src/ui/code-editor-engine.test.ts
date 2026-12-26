@@ -9,11 +9,13 @@ import {
   applyPairBackspace,
   applyReplaceAll,
   applyReplaceMatch,
+  applyScopedRename,
   applySmartEnter,
   applyTabIndent,
   applyToggleLineComment,
   detectIndentStyle,
   detectLineEnding,
+  isValidIdentifierName,
   lineCommentPrefix,
   normalizeToLf,
 } from "./code-editor-engine";
@@ -215,5 +217,26 @@ describe("code-editor-engine", () => {
     expect(history.redo()?.text).toBe("abc");
     expect(history.redo()?.text).toBe("abc ");
     expect(history.redo()?.text).toBe("abc def");
+  });
+
+  it("validates identifiers and performs atomic scoped rename", () => {
+    expect(isValidIdentifierName("nextCount")).toBe(true);
+    expect(isValidIdentifierName("_tmp$1")).toBe(true);
+    expect(isValidIdentifierName("123bad")).toBe(false);
+    expect(isValidIdentifierName("has space")).toBe(false);
+
+    const src = "const foo = 1;\nreturn foo + other.foo;";
+    const res = applyScopedRename(
+      src,
+      [
+        { offset: 6, endOffset: 9, isActive: false },
+        { offset: 22, endOffset: 25, isActive: true },
+      ],
+      "barValue",
+    );
+    expect(res).not.toBeNull();
+    expect(res!.text).toBe("const barValue = 1;\nreturn barValue + other.foo;");
+    expect(res!.text.slice(res!.selectionStart, res!.selectionEnd)).toBe("barValue");
+    expect(applyScopedRename(src, [{ offset: 6, endOffset: 9 }], "bad name")).toBeNull();
   });
 });

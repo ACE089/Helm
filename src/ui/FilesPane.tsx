@@ -9,11 +9,17 @@ import {
   type TabState,
 } from "../app-store";
 import { bridge } from "../bridge";
-import type { GitBlameRange, GitFileStatus, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
+import type { GitBlameRange, GitDiffHunk, GitFileStatus, WorkspaceFileContent, WorkspaceFileEntry } from "../bridge/types";
 import {
   normalizeWorkspaceRelPath,
   useWorkspaceGitFileStatuses,
 } from "../git/file-statuses";
+import {
+  applyRevertHunk,
+  computeFileGutterMarkers,
+  resolveRepoForWorkspaceFile,
+  type FileGutterDiffModel,
+} from "../git/hunk-revert";
 import { formatDisplayPath } from "../git/path-format";
 import type { PersistedOpenFileTab } from "../persistence";
 import { startColumnDrag } from "./column-drag";
@@ -46,6 +52,7 @@ import {
   CODE_VIRTUAL_THRESHOLD,
   CodeEditorSurface,
   type CodeEditorSurfaceHandle,
+  type CodeFindHighlights,
   type CursorStatus,
 } from "./CodeEditorSurface";
 import { buildLineStarts, lineColToOffset, offsetToLineCol } from "./code-editor-decorations";
@@ -69,9 +76,7 @@ import {
 import { Markdown } from "./Markdown";
 import {
   activeRightPaneFlags,
-  clearOwnedFindHighlights,
   getLastPointerFindScope,
-  paintOwnedFindHighlights,
   resolveFindTarget,
 } from "./MessageList";
 import {
@@ -172,7 +177,6 @@ const SCROLL_NOTIFY_IDLE_MS = 600;
 const EDIT_HIGHLIGHT_DEBOUNCE_MS = 180;
 const SEARCH_DEBOUNCE_MS = 180;
 const FILE_POLL_INTERVAL_MS = 1000;
-const MAX_PAINTED_FIND_RANGES = 800;
 const MAX_BLAME_CACHE_ENTRIES = 6;
 const MAX_CACHED_COLLAPSED_DIRS = 120;
 const MAX_PREVIEW_MODE_ENTRIES = 64;
@@ -1732,6 +1736,8 @@ export interface FileViewerPanelProps {
   onSave?: (force?: boolean) => void;
   onDiscardDraft?: () => void;
   onReloadFromDisk?: () => void;
+  gutterDiffModel?: FileGutterDiffModel | null;
+  onOpenFileDiff?: () => void;
 }
 
 export const FileViewerPanel = memo(function FileViewerPanel({
@@ -1780,6 +1786,8 @@ export const FileViewerPanel = memo(function FileViewerPanel({
   onSave,
   onDiscardDraft,
   onReloadFromDisk,
+  gutterDiffModel = null,
+  onOpenFileDiff,
 }: FileViewerPanelProps) {
   const effectivePreviewMode = previewMode ?? markdownPreview;
   const handleTogglePreview = onTogglePreview ?? onToggleMarkdownPreview;
@@ -2727,55 +2735,50 @@ export const FileViewerPanel = memo(function FileViewerPanel({
     };
   }, [active, canFind, isTextPreviewActive]);
 
+  const findHighlights = useMemo<CodeFindHighlights | null>(() => {
+    if (!active || !findOpen || matches.count === 0 || isTextPreviewActive) return null;
+    return {
+      lines: matches.lines,
+      columns: matches.columns,
+      length: matches.length,
+      activeIndex: activeFindIndex,
+    };
+  }, [active, activeFindIndex, findOpen, isTextPreviewActive, matches]);
+
+  const handleRevertGutterHunk = useCallback(
+    (hunkIndex: number) => {
+      if (!isEditable || !gutterDiffModel) return;
+      const hunk = gutterDiffModel.hunks[hunkIndex];
+      if (!hunk) return;
+      const res = applyRevertHunk(activeEditorText, hunk);
+      if (!res.ok) {
+        useApp.getState().showToast(res.reason, "warn");
+        return;
+      }
+      if (editorSurfaceRef.current) {
+        const startOffset = lineColToOffset(
+          buildLineStarts(res.text),
+          res.text.length,
+          Math.max(1, hunk.newStart),
+          0,
+        );
+        editorSurfaceRef.current.applyExternalEdit(res.text, startOffset, startOffset, true);
+      } else {
+        handleEditorTextChange(res.text);
+      }
+      useApp.getState().showToast(msg("已还原此改动块（按 ⌘S 保存）"), "info");
+    },
+    [activeEditorText, gutterDiffModel, handleEditorTextChange, isEditable],
+  );
+
   const lastFind = useRef<{ query: string; index: number; scrolledHorizontally: boolean } | null>(null);
-  const findHighlightOwnerRef = useRef<symbol>(Symbol("files-find"));
   useEffect(() => {
-    const owner = findHighlightOwnerRef.current;
     if (!active || !findOpen || matches.count === 0 || isTextPreviewActive) {
       if (!findOpen || !matches.count) lastFind.current = null;
-      clearOwnedFindHighlights(owner);
       return;
     }
     const container = codeContainerRef.current;
     if (!container) return;
-
-    const mountedLines = new Map<number, HTMLElement>();
-    const lineNodes = container.querySelectorAll<HTMLElement>("[data-code-line]");
-    for (let i = 0; i < lineNodes.length; i += 1) {
-      const el = lineNodes[i];
-      const lineNo = Number(el.dataset.codeLine);
-      if (lineNo > 0) mountedLines.set(lineNo - 1, el);
-    }
-
-    const rangeFor = (index: number) => {
-      const lineEl = mountedLines.get(matches.lines[index]);
-      if (!lineEl) return null;
-      return textRangeInElement(lineEl, matches.columns[index], matches.columns[index] + matches.length);
-    };
-
-    const ranges: Range[] = [];
-    if (!wrapLines && virtualRange.virtualized) {
-      for (let index = 0; index < matches.count && ranges.length < MAX_PAINTED_FIND_RANGES; index += 1) {
-        if (index === activeFindIndex) continue;
-        const lineIdx = matches.lines[index];
-        if (lineIdx < virtualRange.startIndex || lineIdx >= virtualRange.endIndex) continue;
-        const range = rangeFor(index);
-        if (range) ranges.push(range);
-      }
-    } else {
-      const from = Math.max(0, Math.min(activeFindIndex - MAX_PAINTED_FIND_RANGES / 2, matches.count - MAX_PAINTED_FIND_RANGES));
-      const to = Math.min(matches.count, from + MAX_PAINTED_FIND_RANGES);
-      for (let index = from; index < to; index += 1) {
-        if (index === activeFindIndex) continue;
-        const range = rangeFor(index);
-        if (range) ranges.push(range);
-      }
-    }
-    const activeRange = rangeFor(activeFindIndex);
-    paintOwnedFindHighlights(owner, ranges, activeRange ? [activeRange] : []);
-    const cleanup = () => {
-      clearOwnedFindHighlights(owner);
-    };
 
     const isNewTarget =
       lastFind.current?.query !== deferredFindQuery ||
@@ -2806,19 +2809,25 @@ export const FileViewerPanel = memo(function FileViewerPanel({
           setCodeScrollTop(targetScrollTop);
         }
       } else {
-        const lineEl = mountedLines.get(targetLineIdx);
+        const lineEl = container.querySelector<HTMLElement>(`[data-code-line="${targetLineIdx + 1}"]`);
         lineEl?.scrollIntoView({ block: "nearest" });
       }
     }
 
-    if (activeRange && lastFind.current && !lastFind.current.scrolledHorizontally) {
-      lastFind.current.scrolledHorizontally = true;
-      const rect = activeRange.getBoundingClientRect();
-      const box = container.getBoundingClientRect();
-      if (rect.right > box.right - 8) container.scrollLeft += rect.right - box.right + 48;
-      else if (rect.left < box.left + 64) container.scrollLeft -= box.left + 64 - rect.left + 48;
+    if (lastFind.current && !lastFind.current.scrolledHorizontally) {
+      const targetLineIdx = matches.lines[activeFindIndex];
+      const lineEl = container.querySelector<HTMLElement>(`[data-code-line="${targetLineIdx + 1}"]`);
+      const activeRange = lineEl
+        ? textRangeInElement(lineEl, matches.columns[activeFindIndex], matches.columns[activeFindIndex] + matches.length)
+        : null;
+      if (activeRange) {
+        lastFind.current.scrolledHorizontally = true;
+        const rect = activeRange.getBoundingClientRect();
+        const box = container.getBoundingClientRect();
+        if (rect.right > box.right - 8) container.scrollLeft += rect.right - box.right + 48;
+        else if (rect.left < box.left + 64) container.scrollLeft -= box.left + 64 - rect.left + 48;
+      }
     }
-    return cleanup;
   }, [
     active,
     activeFindIndex,
@@ -4100,6 +4109,10 @@ export const FileViewerPanel = memo(function FileViewerPanel({
                   renderBlameCell={renderBlameCell}
                   codeContainerRef={codeContainerRef}
                   codeSelectionRef={codeSelectionRef}
+                  findHighlights={findHighlights}
+                  gutterDiffModel={gutterDiffModel}
+                  onRevertGutterHunk={isEditable && gutterDiffModel ? handleRevertGutterHunk : undefined}
+                  onOpenFileDiff={onOpenFileDiff}
                   onSelectLine={onSelectLine}
                   onTextChange={isEditable ? handleEditorTextChange : undefined}
                   onSave={isEditable && onSave ? () => onSave(false) : undefined}
@@ -4367,6 +4380,7 @@ export const FilesPane = memo(
   const {
     fileStatuses: gitFileStatuses,
     dirStatuses: gitDirStatuses,
+    repoRelPaths: gitRepoRelPaths,
     refresh: refreshGitStatuses,
   } = useWorkspaceGitFileStatuses(tab.cwd, { active });
 
@@ -5898,11 +5912,78 @@ export const FilesPane = memo(
     />
   );
 
+  const [gutterHunks, setGutterHunks] = useState<{ key: string; hunks: GitDiffHunk[] } | null>(null);
+  const activeGutterDiffKey =
+    active &&
+    tab.cwd &&
+    selectedPath &&
+    fileContent &&
+    fileContent.path === selectedPath &&
+    !fileContent.isBinary &&
+    !fileContent.isImage &&
+    !fileContent.truncated &&
+    !isExternalFilePath(selectedPath) &&
+    !isVirtualDependencyPath(selectedPath) &&
+    activeFileGitStatus &&
+    activeFileGitStatus !== "deleted"
+      ? `${tab.cwd}::${selectedPath}::${activeFileGitStatus}::${fileContent.stamp ?? ""}::${gitRepoRelPaths.join(",")}`
+      : null;
+
+  useEffect(() => {
+    if (!activeGutterDiffKey || !tab.cwd || !selectedPath || !activeFileGitStatus) {
+      setGutterHunks(null);
+      return;
+    }
+    const repoInfo = resolveRepoForWorkspaceFile(selectedPath, gitRepoRelPaths.length > 0 ? gitRepoRelPaths : ["."]);
+    if (!repoInfo) {
+      setGutterHunks(null);
+      return;
+    }
+    let cancelled = false;
+    const isUntracked = activeFileGitStatus === "untracked";
+    const loadGutterDiff = async () => {
+      try {
+        let diff = await bridge.gitFileDiff(tab.cwd!, repoInfo.repoRelPath, repoInfo.filePath, false, isUntracked);
+        if (!cancelled && diff.hunks.length === 0 && !isUntracked) {
+          // Fall back to staged diff when all changes for this file are staged.
+          diff = await bridge.gitFileDiff(tab.cwd!, repoInfo.repoRelPath, repoInfo.filePath, true, false);
+        }
+        if (!cancelled) {
+          setGutterHunks({ key: activeGutterDiffKey, hunks: diff.hunks });
+        }
+      } catch {
+        if (!cancelled) setGutterHunks(null);
+      }
+    };
+    void loadGutterDiff();
+    return () => {
+      cancelled = true;
+    };
+  }, [activeFileGitStatus, activeGutterDiffKey, gitRepoRelPaths, selectedPath, tab.cwd]);
+
+  const activeGutterDiffModel = useMemo<FileGutterDiffModel | null>(() => {
+    if (!activeGutterDiffKey || !gutterHunks || gutterHunks.key !== activeGutterDiffKey || gutterHunks.hunks.length === 0) {
+      return null;
+    }
+    return computeFileGutterMarkers(gutterHunks.hunks);
+  }, [activeGutterDiffKey, gutterHunks]);
+
+  const handleOpenFileInReview = useCallback(() => {
+    if (!selectedPath) return;
+    useApp.getState().openReviewInWorkbench({
+      tabId: tab.id,
+      filePath: selectedPath,
+      scopeHint: "all",
+    });
+  }, [selectedPath, tab.id]);
+
   const viewerPanel = (
     <FileViewerPanel
       selectedPath={selectedPath}
       fileContent={fileContent}
       fileGitStatus={activeFileGitStatus}
+      gutterDiffModel={activeGutterDiffModel}
+      onOpenFileDiff={activeGutterDiffModel ? handleOpenFileInReview : undefined}
       loading={fileLoading}
       error={fileError}
       wrapLines={wrapLines}

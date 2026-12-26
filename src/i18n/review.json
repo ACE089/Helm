@@ -258,5 +258,14 @@
   "目标仓库在当前工作区中已不可用，请刷新后重试。": ["The target repository is no longer available in this workspace. Refresh and try again.","対象リポジトリは現在のワークスペースで利用できません。更新して再試行してください。","대상 저장소를 현재 작업 공간에서 사용할 수 없습니다. 새로 고침 후 다시 시도하세요."],
   "取消并查看最新改动": ["Cancel and review latest","キャンセルして最新を確認","취소하고 최신 변경 보기"],
   "仍按最新内容提交": ["Commit latest changes","最新の内容でコミット","최신 내용으로 커밋"],
-  "当前无法启动 Codex": ["Codex is currently unavailable","現在 Codex を起動できません","현재 Codex를 시작할 수 없습니다"]
+  "当前无法启动 Codex": ["Codex is currently unavailable","現在 Codex を起動できません","현재 Codex를 시작할 수 없습니다"],
+  "在 Diff 中编辑代码": ["Edit code in diff","Diff 内でコードを編集","Diff에서 코드 편집"],
+  "在 Diff 中查找": ["Find in diff","Diff 内を検索","Diff에서 찾기"],
+  "在 Diff 中查找 (⌘F)": ["Find in diff (⌘F)","Diff 内を検索 (⌘F)","Diff에서 찾기 (⌘F)"],
+  "在 Diff 中查找 (Ctrl+F)": ["Find in diff (Ctrl+F)","Diff 内を検索 (Ctrl+F)","Diff에서 찾기 (Ctrl+F)"],
+  "放弃未保存修改": ["Discard unsaved changes","未保存の変更を破棄","저장되지 않은 변경 사항 버리기"],
+  "放弃": ["Discard","破棄","버리기"],
+  "文件已在外部修改，请选择重新加载或覆盖保存。": ["The file changed externally. Reload or overwrite to continue.","ファイルが外部で変更されました。再読み込みか上書き保存を選択してください。","파일이 외부에서 변경되었습니다. 다시 불러오거나 덮어쓰기 저장을 선택하세요."],
+  "放弃并重新加载": ["Discard and reload","破棄して再読み込み","버리고 다시 불러오기"],
+  "还原失败：{error}": ["Revert failed: {error}","元に戻せませんでした：{error}","되돌리기 실패: {error}"]
 }

@@ -592,6 +592,56 @@ export function applyReplaceMatch(
   return { text: nextText, selectionStart: caret, selectionEnd: caret };
 }
 
+export function isValidIdentifierName(name: string): boolean {
+  return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(name);
+}
+
+/**
+ * Atomically rename a set of non-overlapping symbol occurrences (e.g. from logical scope analysis)
+ * in a single EditResult while mapping the active occurrence's selection accurately.
+ */
+export function applyScopedRename(
+  text: string,
+  occurrences: readonly { offset: number; endOffset: number; isActive?: boolean }[],
+  newName: string,
+): EditResult | null {
+  if (!isValidIdentifierName(newName) || occurrences.length === 0) return null;
+  const sorted = [...occurrences].sort((a, b) => a.offset - b.offset);
+  for (let i = 0; i < sorted.length; i += 1) {
+    const occ = sorted[i];
+    if (occ.offset < 0 || occ.endOffset <= occ.offset || occ.endOffset > text.length) return null;
+    if (i > 0 && occ.offset < sorted[i - 1].endOffset) return null;
+  }
+
+  let nextText = "";
+  let cursor = 0;
+  let selStart = 0;
+  let selEnd = 0;
+  let matchedActive = false;
+
+  for (const occ of sorted) {
+    nextText += text.slice(cursor, occ.offset);
+    const insertedStart = nextText.length;
+    nextText += newName;
+    const insertedEnd = nextText.length;
+    if (occ.isActive) {
+      selStart = insertedStart;
+      selEnd = insertedEnd;
+      matchedActive = true;
+    }
+    cursor = occ.endOffset;
+  }
+  nextText += text.slice(cursor);
+
+  if (!matchedActive) {
+    const first = sorted[0];
+    selStart = first.offset;
+    selEnd = first.offset + newName.length;
+  }
+  if (nextText === text) return null;
+  return { text: nextText, selectionStart: selStart, selectionEnd: selEnd };
+}
+
 export function applyReplaceAll(
   text: string,
   query: string,
