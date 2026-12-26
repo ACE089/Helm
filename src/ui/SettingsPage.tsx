@@ -644,84 +644,84 @@ export function SettingsPage() {
       label: msg("通用"),
       subtitle: msg("配置运行环境、改动审查视图与快捷键"),
       keywords: "界面语言 language 日本語 한국어 English 简体中文 通用 默认运行环境 跟随最近 快捷键 改动 review 仓库 简洁 文件列表 diff 过程展开位置 思考 折叠 开头 结尾 process collapse start end general harness keyboard shortcut",
-      icon: <IconSettings size={17} />,
+      icon: <IconSettings size={15} />,
     },
     {
       id: "tasks",
       label: msg("全局任务"),
       subtitle: msg("管理 Router 工作区、会话上限与 macOS 提醒"),
       keywords: "全局任务 记忆 memory Router 主会话 进程 并发 上限 调度 工作区 密度 紧凑 标准 详细 通知 角标 Dock",
-      icon: <IconTasks size={17} />,
+      icon: <IconTasks size={15} />,
     },
     {
       id: "appearance",
       label: msg("外观"),
       subtitle: msg("设置主题、字体和输入框天气，更改立即生效"),
       keywords: "界面字体 界面字号 代码字体 代码字号 字体大小 系统等宽 font size 外观 主题 液态玻璃 毛玻璃 liquid glass リキッドグラス 리퀴드 글래스 深色 浅色 跟随系统 对话框 输入框 天气 特效 粒子 动画 下雪 雪花 下雨 阳光 晴天 阴天 云 theme appearance dark light system weather snow rain sunny cloudy " + [...UI_FONTS, ...CODE_FONTS].map(f => f.label).join(" "),
-      icon: <IconAppearance size={18} />,
+      icon: <IconAppearance size={15} />,
     },
     {
       id: "experiments",
       label: msg("实验性功能"),
       subtitle: msg("体验开发中的功能，使用方式可能随版本调整"),
       keywords: "AI 提交信息 输出语言 自定义语言 补充要求 commit message 运行环境 模型 推理强度 Claude Codex Antigravity harness model effort 思考过程翻译 翻译服务 目标语言 模型来源 bing google 谷歌 apple 本机 translation experimental",
-      icon: <IconFlask size={17} />,
+      icon: <IconFlask size={15} />,
     },
     {
       id: "skills",
       label: msg("技能"),
       subtitle: msg("按运行环境安装内置技能，安装后在 Helm 和终端中均可使用"),
       keywords: "技能 skill skills 子代理 子智能体 Antigravity agy Claude Codex 安装 卸载",
-      icon: <IconSparkles size={17} />,
+      icon: <IconSparkles size={15} />,
     },
     {
       id: "harness-plugins",
       label: msg("运行环境插件"),
       subtitle: msg("接入其他 CLI，管理来源、配置和接口兼容性"),
       keywords: "插件 导入 本地 文件夹 Git 更新 CLI ACP adapter plugins harness",
-      icon: <HarnessIcon id="plugin.settings" size={17} />,
+      icon: <HarnessIcon id="plugin.settings" size={15} />,
     },
     {
       id: "claude",
       label: "Claude",
       subtitle: msg("Claude Code CLI、模型来源与接入方式"),
       keywords: "新会话默认值 默认权限模式 默认模型 默认思考强度 回合后提示建议 模型来源 当前模型来源 映射模型 管理模型来源配置 接入 ClaudeGuard Claude CLI 路径与版本 权限 模式 思考 强度 建议 官方 自配置 provider base url api key settings guard default mode model effort prompt suggestion",
-      icon: <IconHarnessClaude size={17} />,
+      icon: <IconHarnessClaude size={15} />,
     },
     {
       id: "codex",
       label: "Codex",
       subtitle: msg("使用本机 Codex CLI 的登录和网络配置"),
       keywords: "历史 导入 会话 额度 登录 模型 权限 自动审批 推理强度 CLI config.toml",
-      icon: <IconHarnessCodex size={17} />,
+      icon: <IconHarnessCodex size={15} />,
     },
     {
       id: "pi",
       label: "Pi",
       subtitle: msg("通过 pi-acp 使用本机 Pi CLI 和已有登录配置"),
       keywords: "pi-acp 模型 思考强度 登录 ACP",
-      icon: <HarnessIcon id="pi" size={17} />,
+      icon: <HarnessIcon id="pi" size={15} />,
     },
     {
       id: "kimi",
       label: "Kimi Code",
       subtitle: msg("使用本机 kimi acp 和已有登录配置"),
       keywords: "kimi code 模型 思考强度 登录 权限 计划 历史会话 导入 ACP",
-      icon: <HarnessIcon id="kimi" size={17} />,
+      icon: <HarnessIcon id="kimi" size={15} />,
     },
     {
       id: "opencode",
       label: "OpenCode",
       subtitle: msg("使用本机 opencode acp 和已有登录配置"),
       keywords: "opencode 模型 思考强度 登录 ACP",
-      icon: <HarnessIcon id="opencode" size={17} />,
+      icon: <HarnessIcon id="opencode" size={15} />,
     },
     {
       id: "antigravity",
       label: "Antigravity",
       subtitle: msg("Antigravity 使用自带的运行环境，网络设置沿用你的终端环境"),
       keywords: "状态 安装状态 安装 版本 二进制路径 路径 登录 新会话默认值 模型 模式 思考强度 模型列表更新于 限制 会话回退 分叉 侧边聊天 模型来源配置 额度 install version login model mode",
-      icon: <IconHarnessAntigravity size={17} />,
+      icon: <IconHarnessAntigravity size={15} />,
     },
   ];
 
@@ -962,13 +962,13 @@ export function SettingsPage() {
             type="button"
             onClick={() => setSettingsOpen(false)}
             title={msg("返回工作区 (Esc)")}
-            className={`settings-nav-item mb-2 flex h-9 items-center gap-2.5 rounded-[9px] px-2.5 text-left text-ink/80 transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING}`}
+            className={`group/back settings-nav-item mb-2 flex h-9 items-center gap-2.5 rounded-[9px] px-2.5 text-left text-ink/80 transition-colors hover:bg-hover hover:text-ink ${FOCUS_RING}`}
           >
-            <IconArrowLeft size={17} className="shrink-0" />
+            <IconArrowLeft size={15} className="shrink-0 text-muted transition-colors group-hover/back:text-ink" />
             <span>{msg("返回工作区")}</span>
           </button>
           <div className="settings-search mb-2.5 flex h-8 items-center rounded-[9px] px-2.5 text-muted">
-            <IconSearch size={15} className="shrink-0 text-muted" />
+            <IconSearch size={14} className="shrink-0 text-muted" />
             <input
               autoCorrect="off"
               autoCapitalize="off"
@@ -1156,7 +1156,7 @@ export function SettingsPage() {
                       }
                     />
                   )}
-                  <label className="setting-label block py-3 text-ink">
+                  <label className="setting-label block py-4 text-ink">
                     {msg("补充要求")}
                     <textarea
                       autoCorrect="off"
@@ -1263,7 +1263,7 @@ export function SettingsPage() {
                   />
                 </SettingCard>
                 <h3 className="flex items-center justify-between text-ink">
-                  <span className="inline-flex items-center gap-2"><IconKeyboard size={17} />{msg("快捷键")}</span>
+                  <span className="inline-flex items-center gap-2"><IconKeyboard size={15} className="text-muted" />{msg("快捷键")}</span>
                   {Object.keys(settings.shortcuts).length > 0 && (
                     <button
                       type="button"
@@ -1336,9 +1336,9 @@ export function SettingsPage() {
                       />
                     }
                   />
-                  <div className="py-3">
+                  <div className="py-4">
                     <div className="setting-label text-ink">{msg("默认思考强度")}</div>
-                    <div className="setting-note mt-0.5">
+                    <div className="setting-note mt-1">
                       {msg("控制新会话默认启用多深度的推理链（需所选模型支持）")}
                     </div>
                     <div role="group" aria-label={msg("默认思考强度")} className="seg-track mt-3 flex flex-wrap">
@@ -1480,7 +1480,7 @@ export function SettingsPage() {
                 </div>
                 <SettingCard>
                   <SettingRow
-                    title={<span className="flex items-center gap-1.5">{msg("液态玻璃")}<IconGlass className="text-muted" size={16} /></span>}
+                    title={<span className="flex items-center gap-1.5">{msg("液态玻璃")}<IconGlass className="text-muted" size={14.5} /></span>}
                     description={msg("让侧栏、卡片和输入框透出背景，随主题切换深浅。")}
                     control={
                       <SettingSwitch

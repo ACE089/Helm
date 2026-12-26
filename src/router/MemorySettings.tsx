@@ -111,10 +111,10 @@ export function MemorySettings() {
 
   return (
     <>
-      <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2 py-4">
-        <div className="min-w-[min(100%,12rem)] flex-1">
+      <div className="setting-row flex flex-wrap items-center justify-between gap-x-5 gap-y-3">
+        <div className="min-w-[min(100%,10rem)] flex-1">
           <div className="setting-label text-ink">{msg("Router 记忆")}</div>
-          <div className="setting-note mt-0.5">
+          <div className="setting-note mt-1">
             {msg("保存在本机 Router 工作区。启用后，相关记忆会随消息发送给所选 Agent；关闭不会删除文件。")}
           </div>
         </div>
@@ -139,11 +139,9 @@ export function MemorySettings() {
             disabled={busy}
             title={busy ? msg("Router 正在回复，稍后再切换") : undefined}
             onClick={() => setMemoryEnabled(!enabled)}
-            className={`flex h-5 w-9 items-center rounded-full transition-colors disabled:opacity-50 ${enabled ? "bg-accent" : "bg-subtle"}`}
+            className="setting-switch focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue/60 disabled:cursor-not-allowed disabled:opacity-45"
           >
-            <span
-              className={`h-4 w-4 rounded-full bg-canvas shadow transition-transform ${enabled ? "translate-x-[18px]" : "translate-x-[2px]"}`}
-            />
+            <span aria-hidden="true" />
           </button>
         </div>
       </div>

@@ -10,6 +10,7 @@ describe("navigation and settings icons", () => {
       expect(svg).toContain('width="18" height="18" viewBox="0 0 24 24"');
       expect(svg).toContain('class="shrink-0 text-muted"');
       expect(svg).toContain('stroke="currentColor"');
+      expect(svg).toContain('stroke-width="1.5"');
       expect(svg).toContain('stroke-linejoin="round"');
       expect(svg).toContain('aria-hidden="true"');
       expect(svg).toMatch(/<(path|rect|circle|ellipse|polygon|polyline|line)\b/);

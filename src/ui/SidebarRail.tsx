@@ -46,7 +46,7 @@ export function SidebarRail() {
           aria-label={msg("展开侧边栏")}
           className={railButton}
         >
-          <IconSidebar size={18} />
+          <IconSidebar size={16} />
         </button>
 
         <div className="my-1 h-px w-6 shrink-0 bg-line" aria-hidden="true" />
@@ -59,7 +59,7 @@ export function SidebarRail() {
           aria-current={welcome ? "page" : undefined}
           className="nav-row flex size-10 items-center justify-center"
         >
-          <IconCompose size={18} />
+          <IconCompose size={16} />
         </button>
 
         <button
@@ -69,7 +69,7 @@ export function SidebarRail() {
           aria-label={msg("搜索")}
           className="nav-row flex size-10 items-center justify-center"
         >
-          <IconSearch size={18} />
+          <IconSearch size={16} />
         </button>
 
         <TaskEntry rail />
@@ -88,7 +88,7 @@ export function SidebarRail() {
           aria-label={msg("设置")}
           className={railButton}
         >
-          <IconSettings size={18} />
+          <IconSettings size={16} />
         </button>
       </div>
     </aside>

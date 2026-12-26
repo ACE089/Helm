@@ -24,7 +24,7 @@ function Svg({
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"
-      strokeWidth={1.75}
+      strokeWidth={1.5}
       strokeLinecap="round"
       strokeLinejoin="round"
       aria-hidden="true"
@@ -172,8 +172,8 @@ export function IconHarnessAntigravity(props: IconProps) {
 export function IconCompose(props: IconProps) {
   return (
     <Svg {...props}>
-      <path d="M12.75 3.75h-5a4 4 0 0 0-4 4v8.5a4 4 0 0 0 4 4h8.5a4 4 0 0 0 4-4v-5" />
-      <path d="M17.25 4.25a1.77 1.77 0 0 1 2.5 2.5l-7.4 7.4-3.35.85.85-3.35 7.4-7.4Z" />
+      <path d="M12 4.25H7.75A3.5 3.5 0 0 0 4.25 7.75v8.5a3.5 3.5 0 0 0 3.5 3.5h8.5a3.5 3.5 0 0 0 3.5-3.5V12" />
+      <path d="M17.5 3.85a1.5 1.5 0 0 1 2.12 2.12l-7.5 7.5-2.87.75.75-2.87 7.5-7.5Z" />
     </Svg>
   );
 }
@@ -181,11 +181,10 @@ export function IconCompose(props: IconProps) {
 export function IconTasks(props: IconProps) {
   return (
     <Svg {...props}>
-      <rect x="3.5" y="4.25" width="6.25" height="6.25" rx="2" />
-      <path d="m5.35 7.45 1.15 1.15 2.05-2.2" />
-      <path d="M13 7.35h7.5" />
-      <rect x="3.5" y="13.5" width="6.25" height="6.25" rx="2" />
-      <path d="M13 16.65h7.5" />
+      <path d="m4.25 7.35 1.75 1.75 3.25-3.5" />
+      <path d="M12.5 7.5h7.25" />
+      <rect x="4.25" y="13.75" width="4.75" height="4.75" rx="1.35" />
+      <path d="M12.5 16.15h7.25" />
     </Svg>
   );
 }
@@ -193,8 +192,8 @@ export function IconTasks(props: IconProps) {
 export function IconUsage(props: IconProps) {
   return (
     <Svg {...props}>
-      <path d="M20.22 15A8.75 8.75 0 1 1 9 3.78" />
-      <path d="M12.75 3.25a8 8 0 0 1 8 8h-8v-8Z" />
+      <path d="M19.65 14.75A8.25 8.25 0 1 1 9.25 4.35" />
+      <path d="M13.25 3.5a7.25 7.25 0 0 1 7.25 7.25h-7.25V3.5Z" />
     </Svg>
   );
 }
@@ -202,11 +201,11 @@ export function IconUsage(props: IconProps) {
 export function IconAppearance(props: IconProps) {
   return (
     <Svg {...props}>
-      <path d="M12 3.25a8.75 8.75 0 1 0 0 17.5h1.15a2.1 2.1 0 0 0 1.48-3.58 1.9 1.9 0 0 1 1.34-3.25h1.58a3.2 3.2 0 0 0 3.2-3.2A7.72 7.72 0 0 0 12 3.25Z" />
-      <circle cx="8.35" cy="9.6" r="1.15" fill="currentColor" stroke="none" />
-      <circle cx="12.2" cy="7.55" r="1.15" fill="currentColor" stroke="none" />
-      <circle cx="15.85" cy="9.8" r="1.15" fill="currentColor" stroke="none" />
-      <circle cx="8.65" cy="14.2" r="1.15" fill="currentColor" stroke="none" />
+      <path d="M12 3.5a8.5 8.5 0 1 0 0 17h1.1a2.05 2.05 0 0 0 1.45-3.5 1.85 1.85 0 0 1 1.3-3.15h1.55a3.1 3.1 0 0 0 3.1-3.1A7.5 7.5 0 0 0 12 3.5Z" />
+      <circle cx="8.4" cy="9.65" r="0.85" fill="currentColor" stroke="none" />
+      <circle cx="12.15" cy="7.65" r="0.85" fill="currentColor" stroke="none" />
+      <circle cx="15.75" cy="9.85" r="0.85" fill="currentColor" stroke="none" />
+      <circle cx="8.75" cy="14.1" r="0.85" fill="currentColor" stroke="none" />
     </Svg>
   );
 }
@@ -214,14 +213,14 @@ export function IconAppearance(props: IconProps) {
 export function IconKeyboard(props: IconProps) {
   return (
     <Svg {...props}>
-      <rect x="2.75" y="5" width="18.5" height="14" rx="3.25" />
-      <circle cx="6.5" cy="9.75" r="0.95" fill="currentColor" stroke="none" />
-      <circle cx="10.15" cy="9.75" r="0.95" fill="currentColor" stroke="none" />
-      <circle cx="13.85" cy="9.75" r="0.95" fill="currentColor" stroke="none" />
-      <circle cx="17.5" cy="9.75" r="0.95" fill="currentColor" stroke="none" />
-      <circle cx="6.5" cy="14.5" r="0.95" fill="currentColor" stroke="none" />
-      <path d="M10 14.5h4" />
-      <circle cx="17.5" cy="14.5" r="0.95" fill="currentColor" stroke="none" />
+      <rect x="3" y="5.5" width="18" height="13" rx="2.75" />
+      <circle cx="6.75" cy="9.85" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="10.25" cy="9.85" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="13.75" cy="9.85" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="17.25" cy="9.85" r="0.72" fill="currentColor" stroke="none" />
+      <circle cx="6.75" cy="14.35" r="0.72" fill="currentColor" stroke="none" />
+      <path d="M9.75 14.35h4.5" />
+      <circle cx="17.25" cy="14.35" r="0.72" fill="currentColor" stroke="none" />
     </Svg>
   );
 }
@@ -229,9 +228,8 @@ export function IconKeyboard(props: IconProps) {
 export function IconGlass(props: IconProps) {
   return (
     <Svg {...props}>
-      <path d="M12 3.1c2.15 2.55 6.75 7.15 6.75 11.15a6.75 6.75 0 1 1-13.5 0C5.25 10.25 9.85 5.65 12 3.1Z" />
-      <path d="M8.85 14.35a3.35 3.35 0 0 0 3.15 3.15" />
-      <path d="M14.3 9.7c.7.95 1.2 1.95 1.45 2.9" />
+      <path d="M12 3.35c2.05 2.45 6.4 6.85 6.4 10.65a6.4 6.4 0 1 1-12.8 0c0-3.8 4.35-8.2 6.4-10.65Z" />
+      <path d="M9 14.15a3.1 3.1 0 0 0 2.95 2.95" />
     </Svg>
   );
 }
@@ -543,7 +541,7 @@ export function IconShieldQuestion(props: IconProps) {
     <Svg {...props}>
       <path d="M12 3.25 5 6.1a1.5 1.5 0 0 0-.95 1.4v4.4c0 4.55 3.1 7.5 7.4 8.9a1.75 1.75 0 0 0 1.1 0c4.3-1.4 7.4-4.35 7.4-8.9V7.5a1.5 1.5 0 0 0-.95-1.4L12 3.25Z" />
       <path d="M9.6 9.5a2.4 2.4 0 0 1 4.65.8c0 1.5-2.25 2-2.25 3.1" />
-      <circle cx="12" cy="16.5" r="1" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="16.5" r="0.85" fill="currentColor" stroke="none" />
     </Svg>
   );
 }
@@ -551,7 +549,7 @@ export function IconShieldQuestion(props: IconProps) {
 export function IconSettings(props: IconProps) {
   return (
     <Svg {...props}>
-      <circle cx="12" cy="12" r="3.1" />
+      <circle cx="12" cy="12" r="2.85" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a1.9 1.9 0 0 1-2.68 2.68l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V20.8a1.9 1.9 0 0 1-3.8 0v-.09a1.65 1.65 0 0 0-1.08-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a1.9 1.9 0 0 1-2.68-2.68l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3.2a1.9 1.9 0 0 1 0-3.8h.09a1.65 1.65 0 0 0 1.51-1.08 1.65 1.65 0 0 0-.33-1.82l-.06-.06a1.9 1.9 0 0 1 2.68-2.68l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3.2a1.9 1.9 0 0 1 3.8 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a1.9 1.9 0 0 1 2.68 2.68l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1h.31a1.9 1.9 0 0 1 0 3.8h-.09a1.65 1.65 0 0 0-1.51 1Z" />
     </Svg>
   );
@@ -569,9 +567,9 @@ export function IconX(props: IconProps) {
 export function IconMoreHorizontal(props: IconProps) {
   return (
     <Svg {...props}>
-      <circle cx="5.5" cy="12" r="1.45" fill="currentColor" stroke="none" />
-      <circle cx="12" cy="12" r="1.45" fill="currentColor" stroke="none" />
-      <circle cx="18.5" cy="12" r="1.45" fill="currentColor" stroke="none" />
+      <circle cx="5.5" cy="12" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.15" fill="currentColor" stroke="none" />
+      <circle cx="18.5" cy="12" r="1.15" fill="currentColor" stroke="none" />
     </Svg>
   );
 }
@@ -610,9 +608,9 @@ export function IconBarChart(props: IconProps) {
 export function IconList(props: IconProps) {
   return (
     <Svg {...props}>
-      <circle cx="4.5" cy="6.5" r="1.1" fill="currentColor" stroke="none" />
-      <circle cx="4.5" cy="12" r="1.1" fill="currentColor" stroke="none" />
-      <circle cx="4.5" cy="17.5" r="1.1" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="6.5" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="12" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="4.5" cy="17.5" r="0.9" fill="currentColor" stroke="none" />
       <path d="M9 6.5h11.25" />
       <path d="M9 12h11.25" />
       <path d="M9 17.5h11.25" />
@@ -675,7 +673,7 @@ export function IconAlertCircle(props: IconProps) {
     <Svg {...props}>
       <circle cx="12" cy="12" r="8.75" />
       <path d="M12 8.25v4.25" />
-      <circle cx="12" cy="15.75" r="1" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="15.75" r="0.85" fill="currentColor" stroke="none" />
     </Svg>
   );
 }
@@ -910,7 +908,7 @@ export function IconAlertTriangle(props: IconProps) {
     <Svg {...props}>
       <path d="M10.22 4.55a2.05 2.05 0 0 1 3.56 0l6.65 11.75a2.05 2.05 0 0 1-1.78 3.05H5.35a2.05 2.05 0 0 1-1.78-3.05l6.65-11.75Z" />
       <path d="M12 9.5v3.75" />
-      <circle cx="12" cy="16.25" r="1" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="16.25" r="0.85" fill="currentColor" stroke="none" />
     </Svg>
   );
 }

@@ -18,7 +18,6 @@
 }
 .settings-page .setting-field > svg:last-child { transition: transform 150ms var(--ease-glide); }
 .settings-page .setting-field[aria-expanded="true"] > svg:last-child { transform: rotate(180deg); }
-.settings-page .setting-row .setting-label { font-weight: 500; }
 .settings-page .setting-note { text-wrap: pretty; }
 
 .setting-switch {
@@ -91,7 +90,7 @@
   opacity: .4;
 }
 .theme-choice:hover, .theme-choice[aria-pressed="true"] { color: var(--ink-strong); }
-.theme-choice[aria-pressed="true"] > span:last-child { font-weight: 600; }
+.theme-choice[aria-pressed="true"] > span:last-child { font-weight: 500; }
 .theme-choice[aria-pressed="true"] > span:last-child svg { color: var(--blue); }
 .theme-scene {
   display: grid;
@@ -187,7 +186,7 @@
 }
 
 .settings-content { container: settings / inline-size; }
-.settings-page .settings-detail { --setting-text: calc(var(--ui-size) + 1px); }
+.settings-page .settings-detail { --setting-text: var(--ui-size); }
 .setting-card { padding-inline: clamp(16px, 2.4cqw, 24px); }
 .setting-row { min-height: 74px; padding-block: 17px; }
 .settings-page .setting-row .setting-note { line-height: 1.55; }

@@ -38,7 +38,7 @@ export function TaskEntry({ rail = false }: { rail?: boolean }) {
       onClick={() => useApp.getState().showTasks()}
       className={entryClass(rail)}
     >
-      <IconTasks size={rail ? 19 : 18} />
+      <IconTasks size={rail ? 16 : 15} />
       {rail ? (
         <>
           {pending > 0 && <RailBadge count={pending} position="-top-0.5" tone="bg-warn-soft text-warn" />}
@@ -77,7 +77,7 @@ export function UsageEntry({ rail = false }: { rail?: boolean }) {
       onClick={() => useApp.getState().showUsage()}
       className={entryClass(rail)}
     >
-      <IconUsage size={rail ? 19 : 18} />
+      <IconUsage size={rail ? 16 : 15} />
       {!rail && <span className="flex-1 truncate text-left">{label}</span>}
     </button>
   );

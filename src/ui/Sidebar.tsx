@@ -1438,7 +1438,7 @@ export function Sidebar() {
           aria-label={msg("收起侧边栏")}
           className="flex h-7 w-7 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink"
         >
-          <IconSidebar size={17} />
+          <IconSidebar size={15} />
         </button>
       </div>
 
@@ -1453,7 +1453,7 @@ export function Sidebar() {
               title={msg("新建会话 ({shortcut})", { shortcut: shortcutLabel("new-chat", shortcuts) })}
               className="sidebar-label flex min-h-[34px] min-w-0 flex-1 items-center gap-2.5 rounded-[8px] pl-2 pr-1 text-left"
             >
-              <IconCompose size={18} />
+              <IconCompose size={15} />
               <span className="min-w-0 flex-1 truncate">{msg("新建会话")}</span>
               <kbd
                 aria-hidden="true"
@@ -1530,7 +1530,7 @@ export function Sidebar() {
         <UsageEntry />
         {/* Seamless search row */}
         <div className="nav-row group/search flex min-h-[34px] items-center px-2 focus-within:bg-hover focus-within:ring-1 focus-within:ring-inset focus-within:ring-blue/50">
-          <IconSearch size={18} />
+          <IconSearch size={15} />
           <input
             autoCorrect="off"
             autoCapitalize="off"
@@ -2602,10 +2602,10 @@ export function Sidebar() {
             onClick={() => setSettingsOpen(true)}
             title={msg("设置 ({shortcut})", { shortcut: shortcutLabel("settings", shortcuts) })}
             aria-label={msg("设置")}
-            className="sidebar-label flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-[8px] px-2 text-left text-ink/85 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
+            className="group/settings sidebar-label flex h-8 min-w-0 flex-1 items-center gap-2.5 rounded-[8px] px-2 text-left text-ink/85 transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
           >
-            <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-              <IconSettings size={17} />
+            <span className="flex h-4 w-4 shrink-0 items-center justify-center text-muted transition-colors group-hover/settings:text-ink">
+              <IconSettings size={15} />
             </span>
             <span className="min-w-0 truncate">{msg("设置")}</span>
           </button>
@@ -2620,7 +2620,7 @@ export function Sidebar() {
                 : "flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] text-muted transition-colors hover:bg-hover hover:text-ink focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-blue/60"
             }
           >
-            <HarnessIcon id="plugin.settings" size={16} className="shrink-0" />
+            <HarnessIcon id="plugin.settings" size={14.5} className="shrink-0" />
             {problems.length > 0 && (
               <span className="truncate">
                 {problems.some(p => p.status === "incompatible") ? msg("插件需更新") : msg("插件异常")}
