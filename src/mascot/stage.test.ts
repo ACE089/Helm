@@ -203,6 +203,16 @@ describe("mascot stage", () => {
     expect(item.lift).toBe(0);
   });
 
+  it("snaps lift before an entering mascot becomes visible so it rises directly from the perch", () => {
+    const item = stage();
+    item.setPack("claude", pack);
+    item.setLift(36);
+    expect(item.lift).toBe(36);
+    item.tick();
+    expect(item.views()).toHaveLength(1);
+    expect(item.lift).toBe(36);
+  });
+
   it("strolls along the rim within its bounds, facing the way it walks", () => {
     const rolls = [0, 0, 0, 0.5];
     const item = stage(() => rolls.shift() ?? 0.99);

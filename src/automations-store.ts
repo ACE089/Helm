@@ -9,10 +9,12 @@ import {
   type SkillTargetHost,
 } from "./bridge";
 import { useApp } from "./app-store";
+import { notifyAutomationRun } from "./task-notifications";
 
 const ORDER_STORAGE_KEY = "helm.automations.order";
 const PARAMS_STORAGE_KEY = "helm.automations.params";
 const SKILL_BANNER_DISMISSED_KEY = "helm.automations.skill-banner-dismissed";
+const HIGHLIGHT_DURATION_MS = 6000;
 
 export const AUTOMATION_SKILL_HOSTS: readonly { id: SkillTargetHost; label: string }[] = [
   { id: "claude", label: "Claude Code" },
@@ -25,6 +27,52 @@ export const AUTOMATION_SKILL_HOSTS: readonly { id: SkillTargetHost; label: stri
 
 type GroupOrderMap = Record<string, string[]>;
 type StoredParamValues = Record<string, Record<string, string>>;
+
+const highlightTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const notifiedRunIds = new Set<string>();
+const terminalRunsById = new Map<string, AutomationRun>();
+let refreshSeq = 0;
+
+function isTerminalRunStatus(status: AutomationRun["status"]): boolean {
+  return status !== "running";
+}
+
+function rememberTerminalRun(run: AutomationRun): void {
+  if (!isTerminalRunStatus(run.status)) return;
+  terminalRunsById.set(run.runId, run);
+  if (terminalRunsById.size > 200) {
+    const oldest = terminalRunsById.keys().next().value;
+    if (oldest) terminalRunsById.delete(oldest);
+  }
+}
+
+function preferRun(existing: AutomationRun | undefined, incoming: AutomationRun): AutomationRun {
+  const knownTerminal = terminalRunsById.get(incoming.runId);
+  if (knownTerminal && !isTerminalRunStatus(incoming.status)) {
+    return knownTerminal;
+  }
+  if (!existing || existing.runId !== incoming.runId) return incoming;
+  // Never downgrade a completed/failed/stopped run back to "running" from a late IPC response or throttled event.
+  if (isTerminalRunStatus(existing.status) && !isTerminalRunStatus(incoming.status)) {
+    return existing;
+  }
+  return incoming;
+}
+
+function scheduleHighlightExpiry(id: string): void {
+  const prev = highlightTimers.get(id);
+  if (prev !== undefined) clearTimeout(prev);
+  const timer = setTimeout(() => {
+    highlightTimers.delete(id);
+    useAutomations.setState((state) => {
+      if (!Object.hasOwn(state.highlightedIds, id)) return state;
+      const next = { ...state.highlightedIds };
+      delete next[id];
+      return { highlightedIds: next };
+    });
+  }, HIGHLIGHT_DURATION_MS);
+  highlightTimers.set(id, timer);
+}
 
 function readJsonStorage<T>(key: string, fallback: T): T {
   try {
@@ -110,16 +158,41 @@ export function sortGroupItems(items: Automation[], orderedIds: readonly string[
 export function defaultParamValues(item: Automation, remembered?: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const param of item.params) {
-    if (remembered && Object.hasOwn(remembered, param.key)) {
-      out[param.key] = remembered[param.key];
+    const hasRemembered = Boolean(remembered && Object.hasOwn(remembered, param.key));
+    const rememberedVal = hasRemembered ? remembered![param.key] : undefined;
+
+    if (param.type === "boolean") {
+      if (rememberedVal === "1" || rememberedVal === "") {
+        out[param.key] = rememberedVal;
+      } else {
+        out[param.key] = param.default === true ? "1" : "";
+      }
       continue;
     }
-    if (param.type === "boolean") {
-      out[param.key] = param.default === true ? "1" : "";
+
+    if (param.type === "select") {
+      const opts = param.options ?? [];
+      if (
+        rememberedVal !== undefined &&
+        (opts.includes(rememberedVal) || (rememberedVal === "" && param.required))
+      ) {
+        out[param.key] = rememberedVal;
+        continue;
+      }
+      if (typeof param.default === "string" && opts.includes(param.default)) {
+        out[param.key] = param.default;
+      } else if (!param.required && opts.length > 0) {
+        out[param.key] = opts[0];
+      } else {
+        out[param.key] = "";
+      }
+      continue;
+    }
+
+    if (rememberedVal !== undefined) {
+      out[param.key] = rememberedVal;
     } else if (typeof param.default === "string") {
       out[param.key] = param.default;
-    } else if (param.type === "select" && !param.required && param.options?.length) {
-      out[param.key] = param.options[0];
     } else {
       out[param.key] = "";
     }
@@ -143,6 +216,8 @@ export interface AutomationsState {
 
   refresh: (opts?: { highlightNew?: boolean }) => Promise<Automation[]>;
   refreshSkills: () => Promise<void>;
+  refreshSkillHost: (host: SkillTargetHost) => Promise<SkillInstallation | undefined>;
+  setSkillStatus: (host: SkillTargetHost, status: SkillInstallation) => void;
   loadProjectTargets: (cwd: string) => Promise<AutomationProjectTarget[]>;
   select: (id: string | null) => void;
   loadRuns: (automationId: string) => Promise<AutomationRun[]>;
@@ -173,15 +248,26 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
   projectTargetsByCwd: {},
 
   refresh: async (opts) => {
+    const seq = ++refreshSeq;
     set({ loading: true });
     try {
       const projectPaths = collectKnownProjectPaths();
       const prevIds = new Set(get().items.map((a) => a.id));
       const wasLoaded = get().loaded;
       const list = await bridge.automationsList(projectPaths);
+      if (seq !== refreshSeq) {
+        return get().items;
+      }
+
+      const reconciledList = list.map((item) => {
+        if (!item.lastRun) return item;
+        rememberTerminalRun(item.lastRun);
+        const preferred = preferRun(undefined, item.lastRun);
+        return preferred === item.lastRun ? item : { ...item, lastRun: preferred };
+      });
 
       const liveRuns: Record<string, AutomationRun> = {};
-      for (const item of list) {
+      for (const item of reconciledList) {
         if (item.lastRun?.status === "running") {
           liveRuns[item.id] = item.lastRun;
         }
@@ -190,30 +276,66 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
       const now = Date.now();
       const nextHighlights = { ...get().highlightedIds };
       for (const [k, ts] of Object.entries(nextHighlights)) {
-        if (now - ts > 6000) delete nextHighlights[k];
+        if (now - ts >= HIGHLIGHT_DURATION_MS) delete nextHighlights[k];
       }
+      const newlyHighlighted: string[] = [];
       if (wasLoaded && opts?.highlightNew) {
-        for (const item of list) {
+        for (const item of reconciledList) {
           if (!prevIds.has(item.id)) {
             nextHighlights[item.id] = now;
+            newlyHighlighted.push(item.id);
           }
         }
       }
 
       set((state) => {
-        const selectedStillExists = state.selectedId && list.some((a) => a.id === state.selectedId);
+        const selectedStillExists = state.selectedId && reconciledList.some((a) => a.id === state.selectedId);
+        // Reconcile cached run histories so terminal runs from disk are never left stuck in "running".
+        let nextRunsByAutomation = state.runsByAutomation;
+        let runsChanged = false;
+        for (const item of reconciledList) {
+          const cachedRuns = state.runsByAutomation[item.id];
+          const last = item.lastRun;
+          if (!cachedRuns || !last) continue;
+          const idx = cachedRuns.findIndex((r) => r.runId === last.runId);
+          if (idx >= 0) {
+            const preferred = preferRun(cachedRuns[idx], last);
+            if (preferred !== cachedRuns[idx]) {
+              if (!runsChanged) {
+                nextRunsByAutomation = { ...state.runsByAutomation };
+                runsChanged = true;
+              }
+              const copy = [...cachedRuns];
+              copy[idx] = preferred;
+              nextRunsByAutomation[item.id] = copy;
+            }
+          } else if (cachedRuns.some((r) => r.status === "running")) {
+            if (!runsChanged) {
+              nextRunsByAutomation = { ...state.runsByAutomation };
+              runsChanged = true;
+            }
+            nextRunsByAutomation[item.id] = [last, ...cachedRuns].slice(0, 20);
+          }
+        }
         return {
-          items: list,
+          items: reconciledList,
           loaded: true,
           loading: false,
           liveRuns,
           highlightedIds: nextHighlights,
-          selectedId: selectedStillExists ? state.selectedId : (list[0]?.id ?? null),
+          selectedId: selectedStillExists ? state.selectedId : (reconciledList[0]?.id ?? null),
+          ...(runsChanged ? { runsByAutomation: nextRunsByAutomation } : {}),
         };
       });
-      return list;
+
+      for (const id of newlyHighlighted) {
+        scheduleHighlightExpiry(id);
+      }
+      return reconciledList;
     } catch {
-      set({ loading: false, loaded: true });
+      if (seq === refreshSeq) {
+        set({ loading: false, loaded: true });
+      }
       return get().items;
     }
   },
@@ -234,6 +356,24 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
       if (status) next[id] = status;
     }
     set({ skillStatuses: next });
+  },
+
+  refreshSkillHost: async (host) => {
+    try {
+      const status = await bridge.builtinSkill("helm-automation", host, "status");
+      set((s) => ({
+        skillStatuses: { ...s.skillStatuses, [host]: status },
+      }));
+      return status;
+    } catch {
+      return get().skillStatuses[host];
+    }
+  },
+
+  setSkillStatus: (host, status) => {
+    set((s) => ({
+      skillStatuses: { ...s.skillStatuses, [host]: status },
+    }));
   },
 
   loadProjectTargets: async (cwd) => {
@@ -293,7 +433,24 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
   },
 
   save: async (input) => {
+    const prevId = input.id;
     const saved = await bridge.automationSave(input, collectKnownProjectPaths());
+    if (prevId && prevId !== saved.id) {
+      set((state) => {
+        const nextParams = { ...state.savedParams };
+        if (Object.hasOwn(nextParams, prevId)) {
+          nextParams[saved.id] = nextParams[prevId];
+          delete nextParams[prevId];
+          writeJsonStorage(PARAMS_STORAGE_KEY, nextParams);
+        }
+        const nextRuns = { ...state.runsByAutomation };
+        if (nextRuns[prevId]) {
+          nextRuns[saved.id] = nextRuns[prevId].map((r) => ({ ...r, automationId: saved.id }));
+          delete nextRuns[prevId];
+        }
+        return { savedParams: nextParams, runsByAutomation: nextRuns };
+      });
+    }
     await get().refresh();
     set({ selectedId: saved.id });
     return saved;
@@ -317,25 +474,101 @@ export const useAutomations = create<AutomationsState>((set, get) => ({
     const target = state.items.find((a) => a.id === id);
     const params = explicitParams ?? (target ? defaultParamValues(target, state.savedParams[id]) : {});
     const started = await bridge.automationRun(id, params, collectKnownProjectPaths());
+    let effective = started;
     set((s) => {
       const prevRuns = s.runsByAutomation[id] ?? [];
+      const existingInHistory = prevRuns.find((r) => r.runId === started.runId);
+      const existingLast = s.items.find((a) => a.id === id)?.lastRun;
+      effective = preferRun(existingInHistory, started);
+      effective = preferRun(existingLast, effective);
+
+      const nextLive = { ...s.liveRuns };
+      if (effective.status === "running") {
+        nextLive[id] = effective;
+      } else {
+        delete nextLive[id];
+      }
+
       return {
         selectedId: id,
-        liveRuns: { ...s.liveRuns, [id]: started },
-        items: s.items.map((item) => (item.id === id ? { ...item, lastRun: started } : item)),
+        liveRuns: nextLive,
+        items: s.items.map((item) =>
+          item.id === id ? { ...item, lastRun: preferRun(item.lastRun, effective) } : item,
+        ),
         runsByAutomation: {
           ...s.runsByAutomation,
-          [id]: [started, ...prevRuns.filter((r) => r.runId !== started.runId)].slice(0, 20),
+          [id]: [effective, ...prevRuns.filter((r) => r.runId !== effective.runId)].slice(0, 20),
         },
       };
     });
-    return started;
+    return effective;
   },
 
   stop: async (runId) => {
     await bridge.automationStop(runId);
   },
 }));
+
+export function applyAutomationRunUpdate(run: AutomationRun): void {
+  rememberTerminalRun(run);
+  let notifiedName: string | null = null;
+  useAutomations.setState((state) => {
+    const item = state.items.find((a) => a.id === run.automationId);
+    const existingRuns = state.runsByAutomation[run.automationId];
+    const existingInHistory = existingRuns?.find((r) => r.runId === run.runId);
+    const effective = preferRun(existingInHistory, preferRun(item?.lastRun, run));
+
+    if (
+      isTerminalRunStatus(effective.status) &&
+      !notifiedRunIds.has(effective.runId)
+    ) {
+      notifiedRunIds.add(effective.runId);
+      if (notifiedRunIds.size > 200) {
+        const oldest = notifiedRunIds.values().next().value;
+        if (oldest) notifiedRunIds.delete(oldest);
+      }
+      notifiedName = item?.name ?? null;
+    }
+
+    const nextLive = { ...state.liveRuns };
+    if (effective.status === "running") {
+      nextLive[effective.automationId] = effective;
+    } else if (nextLive[effective.automationId]?.runId === effective.runId || !nextLive[effective.automationId]) {
+      delete nextLive[effective.automationId];
+    }
+
+    const updatedRuns = existingRuns
+      ? [
+          ...(existingRuns.some((r) => r.runId === effective.runId)
+            ? existingRuns.map((r) => (r.runId === effective.runId ? effective : r))
+            : [effective, ...existingRuns]),
+        ].slice(0, 20)
+      : undefined;
+
+    return {
+      liveRuns: nextLive,
+      items: state.items.map((a) =>
+        a.id === effective.automationId ? { ...a, lastRun: preferRun(a.lastRun, effective) } : a,
+      ),
+      ...(updatedRuns
+        ? {
+            runsByAutomation: {
+              ...state.runsByAutomation,
+              [effective.automationId]: updatedRuns,
+            },
+          }
+        : {}),
+    };
+  });
+
+  if (notifiedName) {
+    notifyAutomationRun(run, notifiedName);
+  }
+  if (isTerminalRunStatus(run.status)) {
+    // Refresh resolvedArtifacts existence flags and run state when a run finishes.
+    void useAutomations.getState().refresh();
+  }
+}
 
 export function installAutomationListeners(): void {
   if (listenersInstalled) return;
@@ -349,39 +582,6 @@ export function installAutomationListeners(): void {
   });
 
   void bridge.onAutomationRunUpdated((run) => {
-    useAutomations.setState((state) => {
-      const nextLive = { ...state.liveRuns };
-      if (run.status === "running") {
-        nextLive[run.automationId] = run;
-      } else {
-        delete nextLive[run.automationId];
-      }
-      const existingRuns = state.runsByAutomation[run.automationId];
-      const updatedRuns = existingRuns
-        ? [
-            ...(existingRuns.some((r) => r.runId === run.runId)
-              ? existingRuns.map((r) => (r.runId === run.runId ? run : r))
-              : [run, ...existingRuns]),
-          ].slice(0, 20)
-        : undefined;
-      return {
-        liveRuns: nextLive,
-        items: state.items.map((item) =>
-          item.id === run.automationId ? { ...item, lastRun: run } : item,
-        ),
-        ...(updatedRuns
-          ? {
-              runsByAutomation: {
-                ...state.runsByAutomation,
-                [run.automationId]: updatedRuns,
-              },
-            }
-          : {}),
-      };
-    });
-    if (run.status !== "running") {
-      // Refresh resolvedArtifacts existence flags when a run finishes.
-      void useAutomations.getState().refresh();
-    }
+    applyAutomationRunUpdate(run);
   });
 }

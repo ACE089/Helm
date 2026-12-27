@@ -4141,16 +4141,29 @@ export function createMockBridge(scenario: string): Bridge {
         }
       }
       const existing = input.id ? mockAutomations.find((a) => a.id === input.id) : undefined;
+      const projectPath = input.location === "global" ? undefined : input.projectPath || "/Users/demo/app";
+      const sameBucket =
+        existing && existing.location === input.location && existing.projectPath === projectPath;
       const slug =
         input.slug?.trim() ||
-        existing?.slug ||
+        (sameBucket ? existing?.slug : undefined) ||
         name
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, "-")
           .replace(/^-+|-+$/g, "") ||
         `auto-${Math.random().toString(36).slice(2, 8)}`;
-      const id = existing?.id ?? `mock-${input.location}-${slug}`;
-      const projectPath = input.location === "global" ? undefined : input.projectPath || "/Users/demo/app";
+      const id = sameBucket && existing ? existing.id : `mock-${input.location}-${projectPath ?? "global"}-${slug}`;
+      if (existing && existing.id !== id) {
+        const oldRuns = mockRunsByAutomation.get(existing.id);
+        if (oldRuns) {
+          mockRunsByAutomation.set(
+            id,
+            oldRuns.map((r) => ({ ...r, automationId: id })),
+          );
+          mockRunsByAutomation.delete(existing.id);
+        }
+        mockAutomations = mockAutomations.filter((a) => a.id !== existing.id);
+      }
       const artifacts = Array.isArray(raw.artifacts)
         ? raw.artifacts.map((item) => String(item).trim()).filter(Boolean)
         : [];

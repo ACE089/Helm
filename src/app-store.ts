@@ -3315,6 +3315,14 @@ export const useApp = create<AppState>((set, get) => {
     return id;
   };
 
+  const blurActiveElementOnPageSwitch = (): void => {
+    if (typeof document === "undefined") return;
+    const active = document.activeElement as { blur?: () => void } | null;
+    if (active && active !== document.body && typeof active.blur === "function") {
+      active.blur();
+    }
+  };
+
   const initialSettings = previewAgy ? { ...loadSettings(), defaultHarness: "recent" as const } : loadSettings();
   const initialWorkspace = loadWorkspaceMeta();
   const restoredTabs: Record<string, TabState> = {};
@@ -3403,13 +3411,25 @@ export const useApp = create<AppState>((set, get) => {
     tasksOpen:false,
     globalPage:'tasks',
     automationTarget: undefined,
-    showTasks: (taskTarget) => set({tasksOpen:true,globalPage:'tasks',taskTarget,automationTarget:undefined}),
-    showUsage: () => set({tasksOpen:true,globalPage:'usage',taskTarget:undefined,automationTarget:undefined}),
-    showAutomations: (automationTarget) => set({tasksOpen:true,globalPage:'automations',taskTarget:undefined,automationTarget}),
-    leaveTasks: () => set(state => ({
-      tasksOpen:false, taskTarget:undefined, automationTarget:undefined,
-      ...(state.activeTabId ? withTab(state,state.activeTabId,t=>({...t,unread:false})) : {}),
-    })),
+    showTasks: (taskTarget) => {
+      blurActiveElementOnPageSwitch();
+      set({tasksOpen:true,globalPage:'tasks',taskTarget,automationTarget:undefined});
+    },
+    showUsage: () => {
+      blurActiveElementOnPageSwitch();
+      set({tasksOpen:true,globalPage:'usage',taskTarget:undefined,automationTarget:undefined});
+    },
+    showAutomations: (automationTarget) => {
+      blurActiveElementOnPageSwitch();
+      set({tasksOpen:true,globalPage:'automations',taskTarget:undefined,automationTarget});
+    },
+    leaveTasks: () => {
+      blurActiveElementOnPageSwitch();
+      set(state => ({
+        tasksOpen:false, taskTarget:undefined, automationTarget:undefined,
+        ...(state.activeTabId ? withTab(state,state.activeTabId,t=>({...t,unread:false})) : {}),
+      }));
+    },
     setTaskDraft: (id,draft) => set(s=>withTab(s,id,t=>({...t,task:{...t.task,draft}}))),
     setTaskDraftImages: (id, draftImages) =>
       set((s) =>
@@ -5060,7 +5080,8 @@ export const useApp = create<AppState>((set, get) => {
 
     newChat: (cwd, initialDraft) => {
       if (routerPath(cwd)) return get().showToast(msg("Router 工作区仅供全局任务使用"), "warn");
-      set({tasksOpen:false});
+      if (get().tasksOpen) blurActiveElementOnPageSwitch();
+      set({tasksOpen:false, taskTarget:undefined, automationTarget:undefined});
       freezeManualProjectOrder([cwd]);
       const state = get();
       const isReusable = (tab: TabState): boolean =>
@@ -5117,6 +5138,7 @@ export const useApp = create<AppState>((set, get) => {
       if (initialDraft) {
         tab.draft = initialDraft;
         tab.segments = textToSegments(initialDraft);
+        tab.composerFocusSeq = 1;
       }
       set((prev) => ({
         tabs: { ...prev.tabs, [id]: tab },

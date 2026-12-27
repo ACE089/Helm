@@ -12,6 +12,98 @@ const TRICK_CLICKS = 3;
 const TRICK_WINDOW = 1400;
 const TYPE_PAUSE = 2500;
 const MAX_LIFT = 48;
+const SIDE_GAP = 8;
+const PERCH_INSET = 6;
+const DEFAULT_HALF = 24;
+
+export interface MascotRect {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+export interface MascotObstacle {
+  rect: MascotRect;
+  perchable: boolean;
+}
+
+export interface MascotSurroundings {
+  lift: number;
+  duck: boolean;
+  min: number;
+  max: number;
+  home: number;
+}
+
+export function baseMascotBounds(width: number): { min: number; max: number; home: number } {
+  const max = width - 48;
+  const min = Math.min(max, Math.max(width * 0.56, 48));
+  return { min, max, home: Math.max(min, width - 96) };
+}
+
+export function resolveMascotSurroundings({
+  width,
+  half,
+  innerLift,
+  outerObstacles,
+  popovers = [],
+}: {
+  width: number;
+  half: number;
+  innerLift: number;
+  outerObstacles: readonly MascotObstacle[];
+  popovers?: readonly MascotRect[];
+}): MascotSurroundings {
+  const base = baseMascotBounds(width);
+  if (innerLift > MAX_LIFT) return { lift: 0, duck: true, ...base };
+
+  let lift = Math.max(0, innerLift);
+  let min = base.min;
+  let max = base.max;
+  let groundY = -lift;
+
+  for (const { rect, perchable } of outerObstacles) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) continue;
+    if (rect.bottom <= groundY - 28 || rect.top >= groundY) continue;
+    if (rect.right <= min - half - SIDE_GAP || rect.left >= max + half + SIDE_GAP) continue;
+
+    // Prefer keeping clear to the right of a left-aligned bar on the current ground.
+    const clearMin = Math.max(min, rect.right + half + SIDE_GAP);
+    if (clearMin <= max) {
+      min = clearMin;
+      continue;
+    }
+
+    // Otherwise, perch on top of a low perchable bar (e.g. BackgroundTasks) if footing fits.
+    const perchLift = -rect.top;
+    if (perchable && perchLift >= 0 && perchLift <= MAX_LIFT) {
+      const onMin = Math.max(base.min, rect.left + half + PERCH_INSET);
+      const onMax = Math.min(base.max, rect.right - half - PERCH_INSET);
+      if (onMin <= onMax) {
+        lift = perchLift;
+        groundY = -lift;
+        min = onMin;
+        max = onMax;
+        continue;
+      }
+    }
+
+    if (rect.right > min - half - PERCH_INSET && rect.left < max + half + PERCH_INSET) {
+      return { lift: 0, duck: true, ...base };
+    }
+  }
+
+  for (const rect of popovers) {
+    if (rect.right <= rect.left || rect.bottom <= rect.top) continue;
+    if (rect.bottom <= groundY - 28 || rect.top >= groundY) continue;
+    const clearMin = Math.max(min, rect.right + half + SIDE_GAP);
+    if (clearMin <= max) min = clearMin;
+  }
+
+  const home = Math.min(max, Math.max(min, base.home));
+  return { lift, duck: false, min, max, home };
+}
 
 function lastTurnEnd(items: readonly Item[]) {
   for (let i = items.length - 1; i >= Math.max(0, items.length - 3); i--) {
@@ -20,32 +112,58 @@ function lastTurnEnd(items: readonly Item[]) {
   }
 }
 
-function surroundings(card: HTMLElement, body: MascotCover | null) {
-  if (!body) return { lift: 0, duck: false };
+function surroundings(card: HTMLElement, width: number, half: number): MascotSurroundings {
   const rim = card.getBoundingClientRect();
-  const scale = rim.width / card.offsetWidth || 1;
+  const scale = rim.width / width || 1;
+  const toLocal = (box: DOMRect): MascotRect => ({
+    top: (box.top - rim.top) / scale,
+    bottom: (box.bottom - rim.top) / scale,
+    left: (box.left - rim.left) / scale,
+    right: (box.right - rim.left) / scale,
+  });
   const solid = (node: Element) => {
     const box = node.getBoundingClientRect();
     const { position } = getComputedStyle(node);
     return box.width > 0 && box.height > 0 && position !== "absolute" && position !== "fixed";
   };
+  const painted = (node: Element) => {
+    const style = getComputedStyle(node);
+    return style.backgroundColor !== "rgba(0, 0, 0, 0)" || parseFloat(style.borderTopWidth) > 0;
+  };
+
   let ground = rim.top;
   for (let node = card.previousElementSibling; node; node = node.previousElementSibling) {
     if (solid(node)) ground = Math.min(ground, node.getBoundingClientRect().top);
   }
-  const hits = (node: Element) => {
-    const box = node.getBoundingClientRect();
-    return box.width > 0 && box.height > 0 && box.bottom > ground - 28 * scale && box.top < ground
-      && box.right > rim.left + (body.left - 6) * scale && box.left < rim.left + (body.right + 6) * scale;
-  };
-  const lift = (rim.top - ground) / scale;
-  let duck = lift > MAX_LIFT;
-  for (let node = card.parentElement?.previousElementSibling; node && !duck; node = node.previousElementSibling) {
-    if (!solid(node) || !hits(node)) continue;
-    const style = getComputedStyle(node);
-    duck = style.backgroundColor !== "rgba(0, 0, 0, 0)" || parseFloat(style.borderTopWidth) > 0 || [...node.children].some(hits);
+  const innerLift = (rim.top - ground) / scale;
+
+  const outerObstacles: MascotObstacle[] = [];
+  const popovers: MascotRect[] = [];
+  for (let node = card.parentElement?.previousElementSibling; node; node = node.previousElementSibling) {
+    if (!solid(node)) continue;
+    for (const popup of node.querySelectorAll('[role="dialog"], .popover-panel')) {
+      const { position } = getComputedStyle(popup);
+      if (position !== "absolute" && position !== "fixed") continue;
+      const box = popup.getBoundingClientRect();
+      if (box.width > 0 && box.height > 0) popovers.push(toLocal(box));
+    }
+    if (painted(node) || node.hasAttribute("data-mascot-perch")) {
+      outerObstacles.push({
+        rect: toLocal(node.getBoundingClientRect()),
+        perchable: node.hasAttribute("data-mascot-perch"),
+      });
+    } else {
+      for (const child of node.children) {
+        if (!solid(child)) continue;
+        outerObstacles.push({
+          rect: toLocal(child.getBoundingClientRect()),
+          perchable: child.hasAttribute("data-mascot-perch"),
+        });
+      }
+    }
   }
-  return { lift: duck ? 0 : lift, duck };
+
+  return resolveMascotSurroundings({ width, half, innerLift, outerObstacles, popovers });
 }
 
 export function ComposerMascot({ tab, running = false, cover, preview = false }: {
@@ -66,6 +184,8 @@ export function ComposerMascot({ tab, running = false, cover, preview = false }:
   const harness = tab?.harness ?? current;
   const pack = enabled ? mascotFor(harness, plugins) : null;
   const end = tab && lastTurnEnd(tab.chat.items);
+  const halfRef = useRef(DEFAULT_HALF);
+  halfRef.current = pack ? (pack.width * pack.cell) / 2 : DEFAULT_HALF;
 
   useEffect(() => {
     if (enabled) stage.setPack(pack ? harness : null, pack);
@@ -100,12 +220,24 @@ export function ComposerMascot({ tab, running = false, cover, preview = false }:
       drawMascots(ctx, stage.views(), width, height, dark, stage.lift);
       if (cover) cover.current = stage.cover();
     };
-    const tick = () => {
-      if (card && beat++ % 5 === 0) {
-        const { lift, duck } = surroundings(card, stage.body());
-        stage.setLift(lift);
-        stage.setDucking(duck);
+    const syncSurroundings = () => {
+      if (!width) return;
+      if (!card || preview) {
+        const base = baseMascotBounds(width);
+        stage.setBounds(base.min, base.max, base.home);
+        stage.setLift(0);
+        stage.setDucking(false);
+        return;
       }
+      const body = stage.body();
+      const half = body ? (body.right - body.left) / 2 : halfRef.current;
+      const layout = surroundings(card, width, half);
+      stage.setBounds(layout.min, layout.max, layout.home);
+      stage.setLift(layout.lift);
+      stage.setDucking(layout.duck);
+    };
+    const tick = () => {
+      if (beat++ % 2 === 0) syncSurroundings();
       if (reduced.matches) stage.settle();
       if (stage.tick() || reduced.matches) paint();
     };
@@ -115,9 +247,7 @@ export function ComposerMascot({ tab, running = false, cover, preview = false }:
       dark = document.documentElement.dataset.theme === "dark";
       ({ width, height } = fitCanvas(canvas, ctx));
       if (!width || !height) return;
-      const max = width - 48;
-      const min = Math.min(max, Math.max(width * 0.56, 48));
-      stage.setBounds(min, max, Math.max(min, width - 96));
+      syncSurroundings();
       if (reduced.matches) stage.settle();
       paint();
       if (!paused) timer = window.setInterval(tick, reduced.matches ? TICK * 10 : TICK);
@@ -142,8 +272,20 @@ export function ComposerMascot({ tab, running = false, cover, preview = false }:
       stage.notify("type");
     };
 
+    const syncOnLayout = () => {
+      syncSurroundings();
+      if (reduced.matches && width && height) {
+        stage.settle();
+        paint();
+      }
+    };
     const resize = new ResizeObserver(refresh);
     resize.observe(canvas);
+    const layoutResize = new ResizeObserver(syncOnLayout);
+    if (card?.parentElement) layoutResize.observe(card.parentElement);
+    if (card?.parentElement?.parentElement) layoutResize.observe(card.parentElement.parentElement);
+    const footerChildren = new MutationObserver(syncOnLayout);
+    if (card?.parentElement?.parentElement) footerChildren.observe(card.parentElement.parentElement, { childList: true });
     const theme = new MutationObserver(refresh);
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     reduced.addEventListener("change", refresh);
@@ -153,6 +295,8 @@ export function ComposerMascot({ tab, running = false, cover, preview = false }:
     return () => {
       window.clearInterval(timer);
       resize.disconnect();
+      layoutResize.disconnect();
+      footerChildren.disconnect();
       theme.disconnect();
       reduced.removeEventListener("change", refresh);
       document.removeEventListener("visibilitychange", refresh);
@@ -160,7 +304,7 @@ export function ComposerMascot({ tab, running = false, cover, preview = false }:
       card?.removeEventListener("input", type);
       if (cover) cover.current = null;
     };
-  }, [stage, enabled, paused, cover]);
+  }, [stage, enabled, paused, cover, preview]);
 
   if (!enabled) return null;
   return (

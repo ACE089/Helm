@@ -10,7 +10,13 @@ import { IconRefresh } from "./Icons";
 import { WorkspacePicker, collectKnownProjects } from "./WorkspacePicker";
 import { WelcomeGreeting } from "./WelcomeGreeting";
 
-export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean }) {
+export function EmptyState({
+  draggingFiles = false,
+  covered = false,
+}: {
+  draggingFiles?: boolean;
+  covered?: boolean;
+}) {
   const needsLogin = useApp((state) => canLaunchClaude(state) && state.authLoggedIn === false && !state.provider?.activeProfileId);
   const guard = useApp((state) => state.guard);
   const guardEnabled = useApp((state) => state.guardEnabled === true);
@@ -109,7 +115,7 @@ export function EmptyState({ draggingFiles = false }: { draggingFiles?: boolean 
           )}
 
           {needsLogin && !isAcp(welcomeTab.harness) && <AuthCard tab={welcomeTab} />}
-          <Composer tab={welcomeTab} draggingOver={draggingFiles} />
+          <Composer tab={welcomeTab} draggingOver={draggingFiles} visible={!covered} />
         </div>
       </div>
     </div>

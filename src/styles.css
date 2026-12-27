@@ -250,6 +250,39 @@
     --test-file-bg: #f1f6f3;
     --test-file-bg-hover: #e8f0eb;
     --test-file-bg-active: #dfeae3;
+    /* High-contrast ANSI 16 palette for light surfaces */
+    --ansi-fg-30: #57606a;
+    --ansi-fg-31: #cf222e;
+    --ansi-fg-32: #1a7f37;
+    --ansi-fg-33: #9a6700;
+    --ansi-fg-34: #0969da;
+    --ansi-fg-35: #8250df;
+    --ansi-fg-36: #0e7490;
+    --ansi-fg-37: #4b5563;
+    --ansi-fg-90: #6e7781;
+    --ansi-fg-91: #d1242f;
+    --ansi-fg-92: #116329;
+    --ansi-fg-93: #7d4e00;
+    --ansi-fg-94: #218bff;
+    --ansi-fg-95: #a475f9;
+    --ansi-fg-96: #0891b2;
+    --ansi-fg-97: #374151;
+    --ansi-bg-40: rgb(87 96 106 / 0.14);
+    --ansi-bg-41: rgb(207 34 46 / 0.14);
+    --ansi-bg-42: rgb(26 127 55 / 0.14);
+    --ansi-bg-43: rgb(154 103 0 / 0.14);
+    --ansi-bg-44: rgb(9 105 218 / 0.14);
+    --ansi-bg-45: rgb(130 80 223 / 0.14);
+    --ansi-bg-46: rgb(14 116 144 / 0.14);
+    --ansi-bg-47: rgb(75 85 99 / 0.12);
+    --ansi-bg-100: rgb(110 119 129 / 0.16);
+    --ansi-bg-101: rgb(209 36 47 / 0.16);
+    --ansi-bg-102: rgb(17 99 41 / 0.16);
+    --ansi-bg-103: rgb(125 78 0 / 0.16);
+    --ansi-bg-104: rgb(33 139 255 / 0.16);
+    --ansi-bg-105: rgb(164 117 249 / 0.16);
+    --ansi-bg-106: rgb(8 145 178 / 0.16);
+    --ansi-bg-107: rgb(55 65 81 / 0.14);
   }
 
   [data-theme="dark"] {
@@ -334,6 +367,39 @@
     --test-file-bg: #19201c;
     --test-file-bg-hover: #1f2823;
     --test-file-bg-active: #26322b;
+    /* ANSI 16 palette for dark surfaces */
+    --ansi-fg-30: #8b949e;
+    --ansi-fg-31: #f87171;
+    --ansi-fg-32: #3fb950;
+    --ansi-fg-33: #e3b341;
+    --ansi-fg-34: #58a6ff;
+    --ansi-fg-35: #bc8cff;
+    --ansi-fg-36: #39c5cf;
+    --ansi-fg-37: #b1bac4;
+    --ansi-fg-90: #9ca3af;
+    --ansi-fg-91: #ff7b72;
+    --ansi-fg-92: #56d364;
+    --ansi-fg-93: #f2cc60;
+    --ansi-fg-94: #79c0ff;
+    --ansi-fg-95: #d2a8ff;
+    --ansi-fg-96: #56d4dd;
+    --ansi-fg-97: #f0f6fc;
+    --ansi-bg-40: rgb(110 118 129 / 0.22);
+    --ansi-bg-41: rgb(229 83 75 / 0.22);
+    --ansi-bg-42: rgb(63 185 80 / 0.22);
+    --ansi-bg-43: rgb(210 153 34 / 0.22);
+    --ansi-bg-44: rgb(88 166 255 / 0.22);
+    --ansi-bg-45: rgb(188 140 255 / 0.22);
+    --ansi-bg-46: rgb(57 197 207 / 0.22);
+    --ansi-bg-47: rgb(177 186 196 / 0.22);
+    --ansi-bg-100: rgb(139 148 158 / 0.25);
+    --ansi-bg-101: rgb(255 123 114 / 0.25);
+    --ansi-bg-102: rgb(86 211 100 / 0.25);
+    --ansi-bg-103: rgb(227 179 65 / 0.25);
+    --ansi-bg-104: rgb(121 192 255 / 0.25);
+    --ansi-bg-105: rgb(210 168 255 / 0.25);
+    --ansi-bg-106: rgb(86 212 221 / 0.25);
+    --ansi-bg-107: rgb(240 246 252 / 0.25);
   }
 
   html,
@@ -2339,6 +2405,109 @@
   height: var(--code-line-height);
   line-height: var(--code-line-height);
 }
+
+/* ============================================================================
+   Automations Workbench & Slide-Over Inspector Drawer
+   ============================================================================ */
+@keyframes drawer-slide-in {
+  from {
+    opacity: 0.72;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.helm-drawer-panel {
+  background: var(--canvas);
+  border-left: 1px solid var(--line-default);
+  box-shadow:
+    -1px 0 0 rgb(0 0 0 / 0.03),
+    -14px 0 40px rgb(0 0 0 / 0.10);
+  animation: drawer-slide-in 165ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+[data-theme="dark"] .helm-drawer-panel {
+  background: var(--surface);
+  border-left-color: var(--line-default);
+  box-shadow:
+    -1px 0 0 rgb(255 255 255 / 0.04),
+    -20px 0 52px rgb(0 0 0 / 0.54);
+}
+
+.drawer-field {
+  background: var(--canvas);
+  border: 1px solid var(--line-default);
+  border-radius: 9px;
+  color: var(--ink);
+  transition:
+    border-color 125ms ease,
+    box-shadow 140ms ease,
+    background-color 125ms ease;
+}
+
+.drawer-field:hover:not(:disabled) {
+  border-color: var(--line-strong);
+}
+
+.drawer-field:focus,
+.drawer-field:focus-within {
+  border-color: var(--line-strong);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--ink) 7%, transparent);
+}
+
+.drawer-group {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+[data-theme="dark"] .drawer-group {
+  background: var(--surface-2);
+  border-color: var(--line);
+}
+
+.automation-panel-card {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.automation-console {
+  background: var(--code-block);
+  border: 1px solid var(--line-default);
+  border-radius: 12px;
+}
+
+.automation-list-item {
+  border-radius: 10px;
+  border: 1px solid transparent;
+  background: transparent;
+  transition:
+    background-color 130ms ease,
+    border-color 130ms ease,
+    box-shadow 140ms ease;
+}
+
+.automation-list-item:hover {
+  background: var(--hover);
+}
+
+.automation-list-item[data-selected="true"] {
+  background: var(--surface-2);
+  border-color: var(--line-default);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.03);
+}
+
+[data-theme="dark"] .automation-list-item[data-selected="true"] {
+  background: var(--surface-2);
+  border-color: var(--line-default);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 0.24);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tab-track > [role="tab"] { transition: none; }
+  .helm-drawer-panel { animation: none; }
 }

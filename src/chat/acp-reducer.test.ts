@@ -91,6 +91,10 @@ describe("ACP reducer", () => {
     }), 4200);
     expect(state.items[1]).toMatchObject({ blocks: [{}, { id: "ok", status: "done" }, {}] });
     expect(state.shellTasks).toEqual([]);
+    expect(state.finishedShellTasks).toMatchObject([
+      { id: "fail", outcome: "failed", startedAt: 1200, endedAt: 2300 },
+      { id: "ok", outcome: "completed", startedAt: 1300, endedAt: 4200 },
+    ]);
   });
 
   it("removes a cancelled daemon on the terminal tool update and clears tasks on process exit", () => {
@@ -105,10 +109,16 @@ describe("ACP reducer", () => {
     }));
     state = reduce(state, { kind: "acp_turn_end", stopReason: "cancelled", usage: null });
     expect(state.shellTasks).toEqual([]);
+    expect(state.finishedShellTasks).toMatchObject([{ id: "cancel", outcome: "stopped" }]);
     expect(state.items.at(-1)).toMatchObject({ kind: "turn_end", interrupted: true });
 
     state = reduce(state, update(daemon("new", "sleep 30")));
-    expect(reduce(state, { kind: "exit", code: 0 }).shellTasks).toEqual([]);
+    const exited = reduce(state, { kind: "exit", code: 0 });
+    expect(exited.shellTasks).toEqual([]);
+    expect(exited.finishedShellTasks).toMatchObject([
+      { id: "cancel", outcome: "stopped" },
+      { id: "new", outcome: "stopped" },
+    ]);
   });
 
   it("excludes historical daemon calls and commands awaiting or denied permission", () => {

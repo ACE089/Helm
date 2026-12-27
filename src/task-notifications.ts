@@ -1,9 +1,53 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useApp, type AppState } from "./app-store";
+import type { Settings } from "./settings";
 import { taskKey } from "./tasks";
 import { harnessLabel } from "./harness";
 import { msg } from "./locale";
+
+export function automationRunNotification(
+  run: { automationId: string; status: string },
+  automationName: string,
+  settings: Pick<Settings, "taskDone" | "taskErrors">,
+): { key: string; title: string } | null {
+  if (run.status === "succeeded") {
+    if (!settings.taskDone) return null;
+    return {
+      key: `automation:${run.automationId}`,
+      title: msg("{name} 已完成", { name: automationName }),
+    };
+  }
+  if (run.status === "failed") {
+    if (!settings.taskErrors) return null;
+    return {
+      key: `automation:${run.automationId}`,
+      title: msg("{name} 运行失败", { name: automationName }),
+    };
+  }
+  if (run.status === "timeout") {
+    if (!settings.taskErrors) return null;
+    return {
+      key: `automation:${run.automationId}`,
+      title: msg("{name} 运行超时", { name: automationName }),
+    };
+  }
+  return null;
+}
+
+export function notifyAutomationRun(
+  run: { automationId: string; status: string },
+  automationName: string,
+): void {
+  if (!isTauri()) return;
+  const { settings } = useApp.getState();
+  const notice = automationRunNotification(run, automationName, settings);
+  if (!notice) return;
+  void invoke("task_notification", {
+    ...notice,
+    backgroundOnly: settings.taskBackground,
+  }).catch(() => {});
+}
 
 export function taskNotifications(state: AppState, previous: AppState) {
   const notices: { key: string; title: string }[] = [];

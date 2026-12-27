@@ -224,6 +224,7 @@ interface ComposerDragState {
 
 const LARGE_DRAFT_SYNC_THRESHOLD = 2000;
 const LARGE_DRAFT_SYNC_DEBOUNCE_MS = 80;
+const consumedComposerFocusSeqByTab = new Map<string, number>();
 
 function makeLocalId(prefix = "att"): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -1057,10 +1058,6 @@ export function Composer({
   const syncedEditorRef = useRef<HTMLDivElement | null>(null);
   const editorFocusedRef = useRef(false);
   const focusAfterMountRef = useRef(false);
-  const lastFocusSeqRef = useRef<{ tabId: string; seq: number }>({
-    tabId: tab.id,
-    seq: tab.composerFocusSeq ?? 0,
-  });
   const hoverCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const copyResetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const composerDragCleanupRef = useRef<(() => void) | null>(null);
@@ -1446,14 +1443,39 @@ export function Composer({
     if (!isFreshMount && isComposingRef.current) return;
 
     const focusSeq = tab.composerFocusSeq ?? 0;
+    const prevConsumedSeq = consumedComposerFocusSeqByTab.get(tab.id) ?? 0;
+    if (focusSeq < prevConsumedSeq) {
+      consumedComposerFocusSeqByTab.set(tab.id, focusSeq);
+    }
+    const effectiveConsumedSeq = focusSeq < prevConsumedSeq ? focusSeq : prevConsumedSeq;
+    const canFocusNow = visible && !editor.closest("[inert]");
     let focusRequested = false;
-    if (lastFocusSeqRef.current.tabId !== tab.id) {
-      lastFocusSeqRef.current = { tabId: tab.id, seq: focusSeq };
-    } else if (lastFocusSeqRef.current.seq !== focusSeq) {
-      lastFocusSeqRef.current.seq = focusSeq;
+    if (focusSeq > effectiveConsumedSeq && canFocusNow) {
+      consumedComposerFocusSeqByTab.set(tab.id, focusSeq);
+      if (consumedComposerFocusSeqByTab.size > 256) {
+        const oldest = consumedComposerFocusSeqByTab.keys().next().value;
+        if (oldest) consumedComposerFocusSeqByTab.delete(oldest);
+      }
       focusRequested = true;
       focusAfterMountRef.current = true;
     }
+
+    let focusVerifyRaf: number | null = null;
+    const scheduleFocusVerify = () => {
+      if (!focusRequested || typeof requestAnimationFrame !== "function") return;
+      focusVerifyRaf = requestAnimationFrame(() => {
+        if (
+          editorRef.current === editor &&
+          visible &&
+          !editor.closest("[inert]") &&
+          document.activeElement !== editor
+        ) {
+          window.focus?.();
+          editor.focus({ preventScroll: true });
+          placeCaretAtEnd(editor);
+        }
+      });
+    };
 
     rememberHydratedAttachments(tab.attachments);
 
@@ -1471,7 +1493,7 @@ export function Composer({
       lastSyncedTabIdRef.current = tab.id;
       getTabUndoHistory();
       setShowPlaceholder(tab.segments.length === 0);
-      const shouldFocus = visible && (focusAfterMountRef.current || editorFocusedRef.current);
+      const shouldFocus = canFocusNow && (focusAfterMountRef.current || editorFocusedRef.current);
       const pendingCaretPos = pendingCaretPositionRef.current;
       const pendingCaretIdx = pendingCaretAfterSegmentRef.current;
       const pendingTextCaret = pendingTextCaretRef.current;
@@ -1480,6 +1502,7 @@ export function Composer({
       pendingTextCaretRef.current = null;
       focusAfterMountRef.current = false;
       if (shouldFocus) {
+        if (focusRequested) window.focus?.();
         editor.focus();
         if (pendingCaretPos !== null) {
           placeCaretAtPosition(editor, tab.segments, pendingCaretPos);
@@ -1495,13 +1518,16 @@ export function Composer({
         } else {
           placeCaretAtEnd(editor);
         }
+        scheduleFocusVerify();
       } else {
         savedRangeRef.current = null;
       }
       dismissedTriggerRef.current = null;
       setTrigger(null);
       setHoveredChip(null);
-      return;
+      return () => {
+        if (focusVerifyRaf !== null) cancelAnimationFrame(focusVerifyRaf);
+      };
     }
 
     const tabSwitched = lastSyncedTabIdRef.current !== tab.id;
@@ -1563,11 +1589,16 @@ export function Composer({
     lastSegmentsRef.current = tab.segments;
     lastAttachmentsRef.current = tab.attachments;
 
-    if (focusRequested && visible) {
+    if (focusRequested && canFocusNow) {
       focusAfterMountRef.current = false;
+      window.focus?.();
       editor.focus();
       placeCaretAtEnd(editor);
+      scheduleFocusVerify();
     }
+    return () => {
+      if (focusVerifyRaf !== null) cancelAnimationFrame(focusVerifyRaf);
+    };
   }, [
     tab.id,
     tab.segments,

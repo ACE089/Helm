@@ -8,6 +8,15 @@ export interface AnsiSpan {
   underline?: boolean;
 }
 
+interface AnsiStyle {
+  fg?: string;
+  bg?: string;
+  bold: boolean;
+  dim: boolean;
+  italic: boolean;
+  underline: boolean;
+}
+
 const ANSI_16_FG: Record<number, string> = {
   30: "#6e7681",
   31: "#e5534b",
@@ -46,6 +55,30 @@ const ANSI_16_BG: Record<number, string> = {
   107: "rgba(240,246,252,0.25)",
 };
 
+const ANSI_FG_VAR_MAP: Record<string, string> = Object.fromEntries(
+  Object.entries(ANSI_16_FG).map(([code, hex]) => [hex, `var(--ansi-fg-${code}, ${hex})`]),
+);
+
+const ANSI_BG_VAR_MAP: Record<string, string> = Object.fromEntries(
+  Object.entries(ANSI_16_BG).map(([code, rgba]) => [rgba, `var(--ansi-bg-${code}, ${rgba})`]),
+);
+
+export function ansiCssColor(color: string | undefined, kind: "fg" | "bg"): string | undefined {
+  if (!color) return undefined;
+  return kind === "fg" ? (ANSI_FG_VAR_MAP[color] ?? color) : (ANSI_BG_VAR_MAP[color] ?? color);
+}
+
+function emptyStyle(): AnsiStyle {
+  return {
+    fg: undefined,
+    bg: undefined,
+    bold: false,
+    dim: false,
+    italic: false,
+    underline: false,
+  };
+}
+
 function color256(n: number): string | undefined {
   if (n < 0 || n > 255) return undefined;
   if (n < 8) return ANSI_16_FG[30 + n];
@@ -62,132 +95,240 @@ function color256(n: number): string | undefined {
   return `rgb(${gray},${gray},${gray})`;
 }
 
+function applySgr(style: AnsiStyle, paramsStr: string | undefined): void {
+  const codes = !paramsStr ? [0] : paramsStr.split(";").map((part) => (part === "" ? 0 : Number(part)));
+  for (let i = 0; i < codes.length; i += 1) {
+    const code = codes[i];
+    if (!Number.isFinite(code)) continue;
+    if (code === 0) {
+      style.fg = undefined;
+      style.bg = undefined;
+      style.bold = false;
+      style.dim = false;
+      style.italic = false;
+      style.underline = false;
+    } else if (code === 1) style.bold = true;
+    else if (code === 2) style.dim = true;
+    else if (code === 3) style.italic = true;
+    else if (code === 4) style.underline = true;
+    else if (code === 22) {
+      style.bold = false;
+      style.dim = false;
+    } else if (code === 23) style.italic = false;
+    else if (code === 24) style.underline = false;
+    else if (code === 39) style.fg = undefined;
+    else if (code === 49) style.bg = undefined;
+    else if (ANSI_16_FG[code]) style.fg = ANSI_16_FG[code];
+    else if (ANSI_16_BG[code]) style.bg = ANSI_16_BG[code];
+    else if (code === 38 || code === 48) {
+      const isFg = code === 38;
+      const mode = codes[i + 1];
+      if (mode === 5 && i + 2 < codes.length) {
+        const c = color256(codes[i + 2]);
+        if (isFg) style.fg = c;
+        else style.bg = c;
+        i += 2;
+      } else if (mode === 2 && i + 4 < codes.length) {
+        const r = Math.max(0, Math.min(255, codes[i + 2] || 0));
+        const g = Math.max(0, Math.min(255, codes[i + 3] || 0));
+        const b = Math.max(0, Math.min(255, codes[i + 4] || 0));
+        const rgb = `rgb(${r},${g},${b})`;
+        if (isFg) style.fg = rgb;
+        else style.bg = rgb;
+        i += 4;
+      }
+    }
+  }
+}
+
+// Matches OSC sequences or CSI sequences.
+const ESC_RE = /\u001b(?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[([0-?]*)([ -/]*)([@-~]))/g;
+// Matches carriage returns, OSC sequences, or CSI sequences within a single line.
+const LINE_TOKEN_RE = /\r|\u001b(?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[([0-?]*)([ -/]*)([@-~]))/g;
+const ERASE_LINE_RE = /\u001b\[[0-2]?K/;
+
+function pushStyledText(spans: AnsiSpan[], text: string, style: AnsiStyle): void {
+  if (!text) return;
+  const prev = spans.at(-1);
+  if (
+    prev &&
+    prev.fg === style.fg &&
+    prev.bg === style.bg &&
+    Boolean(prev.bold) === style.bold &&
+    Boolean(prev.dim) === style.dim &&
+    Boolean(prev.italic) === style.italic &&
+    Boolean(prev.underline) === style.underline
+  ) {
+    prev.text += text;
+    return;
+  }
+  const span: AnsiSpan = { text };
+  if (style.fg) span.fg = style.fg;
+  if (style.bg) span.bg = style.bg;
+  if (style.bold) span.bold = true;
+  if (style.dim) span.dim = true;
+  if (style.italic) span.italic = true;
+  if (style.underline) span.underline = true;
+  spans.push(span);
+}
+
 /**
- * Collapses standalone `\r` carriage-return line overwrites (used by cargo/pnpm progress bars)
- * while preserving `\r\n` newlines.
+ * Collapses standalone `\r` carriage-return line overwrites and CSI `K` line-erase
+ * commands (used by cargo/pnpm/vitest progress bars) without splitting ANSI escape
+ * sequences or eating `\r\n` newlines.
  */
 export function normalizeCarriageReturns(input: string): string {
-  if (!input.includes("\r")) return input;
+  if (!input.includes("\r") && !ERASE_LINE_RE.test(input)) return input;
   const normalized = input.replace(/\r\n/g, "\n");
-  if (!normalized.includes("\r")) return normalized;
+  if (!normalized.includes("\r") && !ERASE_LINE_RE.test(normalized)) return normalized;
   return normalized
     .split("\n")
     .map((line) => {
-      if (!line.includes("\r")) return line;
-      const segments = line.split("\r");
-      let current = "";
-      for (const seg of segments) {
-        if (!seg) continue;
-        current = seg + current.slice(seg.length);
+      if (!line.includes("\r") && !ERASE_LINE_RE.test(line)) return line;
+      const cells: { ch: string; prefix: string }[] = [];
+      let pendingPrefix = "";
+      let trailingEscapes = "";
+      let cursor = 0;
+
+      const writePlain = (plain: string) => {
+        for (const ch of plain) {
+          while (cells.length < cursor) cells.push({ ch: " ", prefix: "" });
+          const cell = { ch, prefix: pendingPrefix };
+          pendingPrefix = "";
+          if (cursor < cells.length) cells[cursor] = cell;
+          else cells.push(cell);
+          cursor += 1;
+        }
+      };
+
+      let lastIndex = 0;
+      LINE_TOKEN_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = LINE_TOKEN_RE.exec(line)) !== null) {
+        if (match.index > lastIndex) {
+          writePlain(line.slice(lastIndex, match.index));
+        }
+        lastIndex = LINE_TOKEN_RE.lastIndex;
+        const token = match[0];
+        if (token === "\r") {
+          cursor = 0;
+          continue;
+        }
+        const finalByte = match[3];
+        if (finalByte === "K") {
+          const paramsStr = match[1];
+          const mode = paramsStr ? Number(paramsStr.split(";")[0]) : 0;
+          if (mode === 2) {
+            cells.length = 0;
+          } else if (mode === 1) {
+            const end = Math.min(cursor + 1, cells.length);
+            for (let k = 0; k < end; k += 1) cells[k] = { ch: " ", prefix: "" };
+          } else {
+            if (cursor < cells.length) cells.length = cursor;
+          }
+          continue;
+        }
+        // Preserve SGR/escape sequences as zero-width prefixes without splitting them.
+        pendingPrefix += token;
       }
-      return current;
+      if (lastIndex < line.length) {
+        writePlain(line.slice(lastIndex));
+      }
+      trailingEscapes = pendingPrefix;
+      return cells.map((c) => c.prefix + c.ch).join("") + trailingEscapes;
     })
     .join("\n");
 }
 
 export function stripAnsi(input: string): string {
-  return normalizeCarriageReturns(input)
-    .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "");
+  return parseAnsi(input)
+    .map((span) => span.text)
+    .join("");
 }
 
-// Matches OSC sequences or CSI sequences.
-const ESC_RE = /\u001b(?:\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\[([0-?]*)([ -/]*)([@-~]))/g;
-
 export function parseAnsi(raw: string): AnsiSpan[] {
-  const input = normalizeCarriageReturns(raw);
-  if (!input) return [];
+  if (!raw) return [];
+  const normalized = raw.replace(/\r\n/g, "\n");
   const spans: AnsiSpan[] = [];
-  let fg: string | undefined;
-  let bg: string | undefined;
-  let bold = false;
-  let dim = false;
-  let italic = false;
-  let underline = false;
+  const style = emptyStyle();
+  const lines = normalized.split("\n");
 
-  const pushText = (text: string) => {
-    if (!text) return;
-    const prev = spans.at(-1);
-    if (
-      prev &&
-      prev.fg === fg &&
-      prev.bg === bg &&
-      Boolean(prev.bold) === bold &&
-      Boolean(prev.dim) === dim &&
-      Boolean(prev.italic) === italic &&
-      Boolean(prev.underline) === underline
-    ) {
-      prev.text += text;
-      return;
-    }
-    const span: AnsiSpan = { text };
-    if (fg) span.fg = fg;
-    if (bg) span.bg = bg;
-    if (bold) span.bold = true;
-    if (dim) span.dim = true;
-    if (italic) span.italic = true;
-    if (underline) span.underline = true;
-    spans.push(span);
-  };
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx += 1) {
+    const line = lines[lineIdx];
+    const hasLineControl = line.includes("\r") || ERASE_LINE_RE.test(line);
 
-  let lastIndex = 0;
-  ESC_RE.lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = ESC_RE.exec(input)) !== null) {
-    if (match.index > lastIndex) {
-      pushText(input.slice(lastIndex, match.index));
-    }
-    lastIndex = ESC_RE.lastIndex;
-    const paramsStr = match[1];
-    const finalByte = match[3];
-    if (finalByte !== "m") continue;
-
-    const codes = !paramsStr ? [0] : paramsStr.split(";").map((part) => (part === "" ? 0 : Number(part)));
-    for (let i = 0; i < codes.length; i += 1) {
-      const code = codes[i];
-      if (!Number.isFinite(code)) continue;
-      if (code === 0) {
-        fg = undefined;
-        bg = undefined;
-        bold = false;
-        dim = false;
-        italic = false;
-        underline = false;
-      } else if (code === 1) bold = true;
-      else if (code === 2) dim = true;
-      else if (code === 3) italic = true;
-      else if (code === 4) underline = true;
-      else if (code === 22) {
-        bold = false;
-        dim = false;
-      } else if (code === 23) italic = false;
-      else if (code === 24) underline = false;
-      else if (code === 39) fg = undefined;
-      else if (code === 49) bg = undefined;
-      else if (ANSI_16_FG[code]) fg = ANSI_16_FG[code];
-      else if (ANSI_16_BG[code]) bg = ANSI_16_BG[code];
-      else if (code === 38 || code === 48) {
-        const isFg = code === 38;
-        const mode = codes[i + 1];
-        if (mode === 5 && i + 2 < codes.length) {
-          const c = color256(codes[i + 2]);
-          if (isFg) fg = c;
-          else bg = c;
-          i += 2;
-        } else if (mode === 2 && i + 4 < codes.length) {
-          const r = Math.max(0, Math.min(255, codes[i + 2] || 0));
-          const g = Math.max(0, Math.min(255, codes[i + 3] || 0));
-          const b = Math.max(0, Math.min(255, codes[i + 4] || 0));
-          const rgb = `rgb(${r},${g},${b})`;
-          if (isFg) fg = rgb;
-          else bg = rgb;
-          i += 4;
+    if (!hasLineControl) {
+      let lastIndex = 0;
+      ESC_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = ESC_RE.exec(line)) !== null) {
+        if (match.index > lastIndex) {
+          pushStyledText(spans, line.slice(lastIndex, match.index), style);
+        }
+        lastIndex = ESC_RE.lastIndex;
+        if (match[3] === "m") {
+          applySgr(style, match[1]);
         }
       }
+      if (lastIndex < line.length) {
+        pushStyledText(spans, line.slice(lastIndex), style);
+      }
+    } else {
+      const cells: { ch: string; style: AnsiStyle }[] = [];
+      let cursor = 0;
+
+      const writePlain = (plain: string) => {
+        for (const ch of plain) {
+          while (cells.length < cursor) cells.push({ ch: " ", style: emptyStyle() });
+          const snap: AnsiStyle = { ...style };
+          if (cursor < cells.length) cells[cursor] = { ch, style: snap };
+          else cells.push({ ch, style: snap });
+          cursor += 1;
+        }
+      };
+
+      let lastIndex = 0;
+      LINE_TOKEN_RE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = LINE_TOKEN_RE.exec(line)) !== null) {
+        if (match.index > lastIndex) {
+          writePlain(line.slice(lastIndex, match.index));
+        }
+        lastIndex = LINE_TOKEN_RE.lastIndex;
+        const token = match[0];
+        if (token === "\r") {
+          cursor = 0;
+          continue;
+        }
+        const finalByte = match[3];
+        if (finalByte === "m") {
+          applySgr(style, match[1]);
+        } else if (finalByte === "K") {
+          const paramsStr = match[1];
+          const mode = paramsStr ? Number(paramsStr.split(";")[0]) : 0;
+          if (mode === 2) {
+            cells.length = 0;
+          } else if (mode === 1) {
+            const end = Math.min(cursor + 1, cells.length);
+            for (let k = 0; k < end; k += 1) cells[k] = { ch: " ", style: emptyStyle() };
+          } else {
+            if (cursor < cells.length) cells.length = cursor;
+          }
+        }
+      }
+      if (lastIndex < line.length) {
+        writePlain(line.slice(lastIndex));
+      }
+
+      for (const cell of cells) {
+        pushStyledText(spans, cell.ch, cell.style);
+      }
+    }
+
+    if (lineIdx < lines.length - 1) {
+      pushStyledText(spans, "\n", style);
     }
   }
-  if (lastIndex < input.length) {
-    pushText(input.slice(lastIndex));
-  }
+
   return spans;
 }

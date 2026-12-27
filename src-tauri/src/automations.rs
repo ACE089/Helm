@@ -121,6 +121,8 @@ pub struct AutomationRun {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     pub params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_start_offset: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -935,10 +937,10 @@ impl LiveBuffer {
         (text, next, truncated)
     }
 
-    fn persisted_bytes(&self) -> Vec<u8> {
+    fn persisted_snapshot(&self) -> (Vec<u8>, u64) {
         let buf_start = self.start_offset();
         if buf_start == 0 {
-            return self.bytes.clone();
+            return (self.bytes.clone(), 0);
         }
         let mut start = 0usize;
         while start < self.bytes.len() && (self.bytes[start] & 0b1100_0000) == 0b1000_0000 {
@@ -947,8 +949,43 @@ impl LiveBuffer {
         if let Some(nl) = self.bytes[start..].iter().take(256).position(|&b| b == b'\n') {
             start += nl + 1;
         }
-        self.bytes[start..].to_vec()
+        (self.bytes[start..].to_vec(), buf_start + start as u64)
     }
+}
+
+fn should_notify_watch_path(
+    path: &Path,
+    automations_roots: &[PathBuf],
+    runs_dirs: &[PathBuf],
+    trust_paths: &[PathBuf],
+) -> bool {
+    if trust_paths.iter().any(|t| path == t)
+        || runs_dirs.iter().any(|r| path == r || path.starts_with(r))
+    {
+        return false;
+    }
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if automations_roots.iter().any(|root| path.starts_with(root)) {
+        // Inside `<app-data>/automations`: ignore hidden/temp files such as `.project` and `.tmp-*`.
+        return !file_name.starts_with('.');
+    }
+    // Inside watched project directories: react to `.helm` itself (for first-time creation)
+    // and non-hidden definition files under `.helm/`.
+    if file_name == ".helm" {
+        return true;
+    }
+    let under_helm = path.components().any(|c| c.as_os_str() == ".helm");
+    under_helm && !file_name.starts_with('.')
+}
+
+fn path_variants(path: PathBuf) -> Vec<PathBuf> {
+    let mut out = vec![path.clone()];
+    if let Ok(canon) = fs::canonicalize(&path) {
+        if canon != path {
+            out.push(canon);
+        }
+    }
+    out
 }
 
 fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
@@ -988,7 +1025,6 @@ fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
 
 struct ActiveRun {
     automation_id: String,
-    automation_name: String,
     run: Mutex<AutomationRun>,
     buffer: Mutex<LiveBuffer>,
     pgid: i32,
@@ -1054,19 +1090,19 @@ impl Automations {
 
     fn init_watcher(&self, app: AppHandle) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let automations_roots = path_variants(self.automations_root());
+        let runs_dirs = path_variants(self.runs_dir());
+        let trust_paths = path_variants(self.trust_path());
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res {
                 if matches!(
                     event.kind,
                     EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
                 ) {
-                    let touches_runs_or_trust = event.paths.iter().all(|p| {
-                        p.file_name().is_some_and(|n| {
-                            let s = n.to_string_lossy();
-                            s.starts_with('.') || s == "trust.json"
-                        }) || p.components().any(|c| c.as_os_str() == "runs")
+                    let relevant = event.paths.iter().any(|p| {
+                        should_notify_watch_path(p, &automations_roots, &runs_dirs, &trust_paths)
                     });
-                    if !touches_runs_or_trust {
+                    if relevant {
                         let _ = tx.send(());
                     }
                 }
@@ -1109,13 +1145,16 @@ impl Automations {
             {
                 state.watched_dirs.insert(helm_dir);
             }
-        } else if !state.watched_dirs.contains(canonical_project)
-            && state
-                ._watcher
-                .watch(canonical_project, RecursiveMode::NonRecursive)
-                .is_ok()
-        {
-            state.watched_dirs.insert(canonical_project.to_path_buf());
+        } else {
+            state.watched_dirs.remove(&helm_dir);
+            if !state.watched_dirs.contains(canonical_project)
+                && state
+                    ._watcher
+                    .watch(canonical_project, RecursiveMode::NonRecursive)
+                    .is_ok()
+            {
+                state.watched_dirs.insert(canonical_project.to_path_buf());
+            }
         }
     }
 
@@ -1219,10 +1258,11 @@ impl Automations {
                     libc::killpg(item.pgid, libc::SIGKILL);
                 }
             }
+            let (output_bytes, base_offset) = item.buffer.lock().unwrap().persisted_snapshot();
             let mut run = item.run.lock().unwrap().clone();
             run.status = RunStatus::Interrupted;
             run.ended_at = Some(ended);
-            let output_bytes = item.buffer.lock().unwrap().persisted_bytes();
+            run.output_start_offset = (base_offset > 0).then_some(base_offset);
             self.persist_finished_run(&run, &output_bytes);
         }
     }
@@ -1238,10 +1278,13 @@ impl Automations {
 
     fn active_run_for_automation(&self, automation_id: &str) -> Option<AutomationRun> {
         let active = self.active_runs.lock().unwrap();
-        active
-            .values()
-            .find(|r| r.automation_id == automation_id)
-            .map(|r| r.run.lock().unwrap().clone())
+        active.values().find_map(|r| {
+            if r.automation_id != automation_id {
+                return None;
+            }
+            let snap = r.run.lock().unwrap().clone();
+            (snap.status == RunStatus::Running).then_some(snap)
+        })
     }
 
     fn last_run_for(&self, automation_id: &str) -> Option<AutomationRun> {
@@ -1297,6 +1340,54 @@ impl Automations {
         if let Ok(bytes) = serde_json::to_vec_pretty(&runs) {
             let _ = write_file_atomic(&index_path, &bytes, None);
         }
+    }
+
+    fn migrate_runs(&self, from_id: &str, to_id: &str) {
+        if from_id == to_id {
+            return;
+        }
+        let _lock = self.runs_lock.lock().unwrap();
+        let from_dir = self.runs_dir().join(from_id);
+        if !from_dir.is_dir() {
+            return;
+        }
+        let to_dir = self.runs_dir().join(to_id);
+        let _ = fs::create_dir_all(&to_dir);
+
+        let from_index = from_dir.join("index.json");
+        let mut migrated: Vec<AutomationRun> = fs::read(&from_index)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        for run in &mut migrated {
+            run.automation_id = to_id.to_string();
+            let src_log = from_dir.join(format!("{}.log", run.run_id));
+            let dst_log = to_dir.join(format!("{}.log", run.run_id));
+            if src_log.is_file() && !dst_log.exists() && fs::rename(&src_log, &dst_log).is_err() {
+                let _ = fs::copy(&src_log, &dst_log);
+            }
+        }
+
+        let to_index = to_dir.join("index.json");
+        let mut existing: Vec<AutomationRun> = fs::read(&to_index)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default();
+        for run in migrated {
+            if !existing.iter().any(|r| r.run_id == run.run_id) {
+                existing.push(run);
+            }
+        }
+        existing.sort_by(|a, b| b.started_at.cmp(&a.started_at));
+        while existing.len() > MAX_RUNS_PER_AUTOMATION {
+            if let Some(evicted) = existing.pop() {
+                let _ = fs::remove_file(to_dir.join(format!("{}.log", evicted.run_id)));
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&existing) {
+            let _ = write_file_atomic(&to_index, &bytes, None);
+        }
+        let _ = fs::remove_dir_all(&from_dir);
     }
 
     pub fn discover_project_targets(&self, cwd: &str) -> Vec<AutomationProjectTarget> {
@@ -1741,8 +1832,13 @@ impl Automations {
             }
         }
 
-        // If the user moved the automation to another location/project/slug, remove the old file cleanly.
+        // If the user moved the automation to another location/project/slug, remove the old file
+        // and migrate its run history to the new automation ID so history is preserved without orphans.
         if let Some(prev) = existing {
+            let new_id = automation_id(input.location, canonical_project.as_deref(), &slug);
+            if prev.id != new_id {
+                self.migrate_runs(&prev.id, &new_id);
+            }
             let new_canon = fs::canonicalize(&target_file).unwrap_or_else(|_| target_file.clone());
             if Path::new(&prev.file) != new_canon {
                 let _ = fs::remove_file(&prev.file);
@@ -1881,20 +1977,27 @@ impl Automations {
             return Err(CommandError::new("run_not_found", "未找到对应的运行记录"));
         };
         let bytes = fs::read(&log_path).unwrap_or_default();
-        let total = bytes.len() as u64;
-        if offset >= total {
+        let base_offset = run.output_start_offset.unwrap_or(0);
+        let end_offset = base_offset.saturating_add(bytes.len() as u64);
+        let truncated = base_offset > 0 && offset < base_offset;
+        if offset >= end_offset {
             return Ok(AutomationRunOutputChunk {
                 data: String::new(),
-                next_offset: total,
+                next_offset: end_offset,
                 truncated: false,
                 run,
             });
         }
-        let data = String::from_utf8_lossy(&bytes[offset as usize..]).into_owned();
+        let rel_start = if offset < base_offset {
+            0usize
+        } else {
+            (offset - base_offset) as usize
+        };
+        let data = String::from_utf8_lossy(&bytes[rel_start..]).into_owned();
         Ok(AutomationRunOutputChunk {
             data,
-            next_offset: total,
-            truncated: false,
+            next_offset: end_offset,
+            truncated,
             run,
         })
     }
@@ -2051,8 +2154,14 @@ impl Automations {
             .unwrap_or_else(|| "/bin/zsh".to_string());
 
         let mut cmd = Command::new(&shell);
-        cmd.args(["-l", "-c", &item.command])
-            .current_dir(&exec_cwd)
+        if login_env.is_some() {
+            // `child_env` already holds the interactive login shell environment (including `~/.zshrc` PATH order).
+            // Passing `-l` on macOS runs `/etc/zprofile` (`path_helper -s`) without `~/.zshrc`, pushing custom PATH entries behind `/usr/bin`.
+            cmd.args(["-c", &item.command]);
+        } else {
+            cmd.args(["-l", "-c", &item.command]);
+        }
+        cmd.current_dir(&exec_cwd)
             .env_clear()
             .envs(&child_env)
             .stdin(Stdio::null())
@@ -2085,12 +2194,12 @@ impl Automations {
             ended_at: None,
             exit_code: None,
             params: resolved_params,
+            output_start_offset: None,
         };
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let active = Arc::new(ActiveRun {
             automation_id: item.id.clone(),
-            automation_name: item.name.clone(),
             run: Mutex::new(run.clone()),
             buffer: Mutex::new(LiveBuffer::new()),
             pgid: pid,
@@ -2201,12 +2310,25 @@ impl Automations {
                 }
             }
 
-            let _ = tokio::time::timeout(Duration::from_millis(250), async {
+            let out_abort = out_task.abort_handle();
+            let err_abort = err_task.abort_handle();
+            let drain_abort = drain_task.abort_handle();
+            if tokio::time::timeout(Duration::from_millis(250), async {
                 let _ = out_task.await;
                 let _ = err_task.await;
             })
-            .await;
-            let _ = tokio::time::timeout(Duration::from_millis(250), drain_task).await;
+            .await
+            .is_err()
+            {
+                out_abort.abort();
+                err_abort.abort();
+            }
+            if tokio::time::timeout(Duration::from_millis(250), drain_task)
+                .await
+                .is_err()
+            {
+                drain_abort.abort();
+            }
 
             let code = exit_status.and_then(|s| s.code());
             let final_status = match reason {
@@ -2221,36 +2343,23 @@ impl Automations {
                 }
             };
 
+            let (persisted_bytes, base_offset) =
+                active.buffer.lock().unwrap().persisted_snapshot();
             let final_run = {
-                let mut guard = active.run.lock().unwrap();
-                guard.status = final_status;
-                guard.ended_at = Some(now_ms());
-                guard.exit_code = code;
-                guard.clone()
+                let mut snap = active.run.lock().unwrap().clone();
+                snap.status = final_status;
+                snap.ended_at = Some(now_ms());
+                snap.exit_code = code;
+                snap.output_start_offset = (base_offset > 0).then_some(base_offset);
+                snap
             };
-            let persisted_bytes = active.buffer.lock().unwrap().persisted_bytes();
+            // Persist finished state and log BEFORE removing from active_runs or exposing terminal status
+            // so callers observing completion can immediately read persisted logs, edit, delete, or re-run.
             manager.persist_finished_run(&final_run, &persisted_bytes);
             manager.active_runs.lock().unwrap().remove(&run_id);
+            *active.run.lock().unwrap() = final_run.clone();
             manager.emit_run_updated(&final_run);
             manager.emit_automations_changed();
-
-            // Send background macOS notification when completed, failed, or timed out (design Section 3).
-            if matches!(
-                final_status,
-                RunStatus::Succeeded | RunStatus::Failed | RunStatus::Timeout
-            ) {
-                let title = match final_status {
-                    RunStatus::Succeeded => format!("{} 已完成", active.automation_name),
-                    RunStatus::Failed => format!("{} 运行失败", active.automation_name),
-                    RunStatus::Timeout => format!("{} 运行超时", active.automation_name),
-                    _ => active.automation_name.clone(),
-                };
-                crate::task_notifications::task_notification(
-                    format!("automation:{}", active.automation_id),
-                    title,
-                    true,
-                );
-            }
         });
 
         Ok(run)
@@ -2759,5 +2868,213 @@ mod tests {
         assert_eq!(listed[0].id, cli_res["id"].as_str().unwrap());
         assert_eq!(listed[0].origin, AutomationOrigin::Agent);
         assert_eq!(listed[0].trust, AutomationTrust::Untrusted);
+    }
+
+    #[test]
+    fn watch_filter_allows_first_helm_dir_and_projects_under_runs_ancestor() {
+        let app_root = PathBuf::from("/tmp/app/automations");
+        let runs_dir = app_root.join("runs");
+        let trust_path = app_root.join("trust.json");
+        let roots = vec![app_root.clone()];
+        let runs = vec![runs_dir.clone()];
+        let trusts = vec![trust_path.clone()];
+
+        // First-time `.helm` creation in a repo (even under an ancestor named `runs`) must notify.
+        assert!(should_notify_watch_path(
+            Path::new("/tmp/runs/my-repo/.helm"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+        assert!(should_notify_watch_path(
+            Path::new("/tmp/runs/my-repo/.helm/automations/build.json"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+        // Unrelated repo root edits and temp dotfiles are ignored.
+        assert!(!should_notify_watch_path(
+            Path::new("/tmp/runs/my-repo/README.md"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+        assert!(!should_notify_watch_path(
+            Path::new("/tmp/runs/my-repo/.helm/automations/.build.json.tmp-1"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+        // Internal trust/runs/dotfile writes under app-data are ignored, definition JSON notifies.
+        assert!(!should_notify_watch_path(&trust_path, &roots, &runs, &trusts));
+        assert!(!should_notify_watch_path(
+            &runs_dir.join("abc/index.json"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+        assert!(!should_notify_watch_path(
+            &app_root.join("projects/0123/.project"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+        assert!(should_notify_watch_path(
+            &app_root.join("projects/0123/pack.json"),
+            &roots,
+            &runs,
+            &trusts
+        ));
+    }
+
+    #[tokio::test]
+    async fn preserves_login_env_path_order_and_migrates_runs_on_move() {
+        let (root, mgr) = test_manager();
+        let project = root.path.join("repo");
+        init_repo(&project);
+        let proj_str = fs::canonicalize(&project).unwrap().to_string_lossy().into_owned();
+        let custom_bin = root.path.join("custom-nvm-bin");
+        fs::create_dir_all(&custom_bin).unwrap();
+        let custom_bin_str = custom_bin.to_string_lossy().into_owned();
+
+        let saved = mgr
+            .save(
+                AutomationSaveInput {
+                    id: None,
+                    slug: Some("path-check".into()),
+                    location: AutomationLocation::ProjectLocal,
+                    project_path: Some(proj_str.clone()),
+                    definition: json!({
+                        "name": "Path Check",
+                        "command": "printf '%s' \"$PATH\""
+                    }),
+                },
+                &[],
+            )
+            .unwrap();
+
+        let base_env = HashMap::from([
+            ("SHELL".to_string(), "/bin/zsh".to_string()),
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("HOME".to_string(), root.path.join("home").to_string_lossy().into_owned()),
+        ]);
+        let login_env = HashMap::from([
+            ("SHELL".to_string(), "/bin/zsh".to_string()),
+            ("PATH".to_string(), format!("{custom_bin_str}:/usr/bin:/bin")),
+        ]);
+
+        let run = mgr
+            .start_run(
+                &saved.id,
+                HashMap::new(),
+                std::slice::from_ref(&proj_str),
+                &base_env,
+                Some(&login_env),
+            )
+            .await
+            .unwrap();
+
+        let final_chunk = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let chunk = mgr.run_output(&run.run_id, 0).unwrap();
+                if chunk.run.status != RunStatus::Running {
+                    return chunk;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(final_chunk.run.status, RunStatus::Succeeded);
+        let path_entries: Vec<&str> = final_chunk.data.split(':').collect();
+        let custom_pos = path_entries
+            .iter()
+            .position(|entry| *entry == custom_bin_str)
+            .unwrap_or_else(|| panic!("custom bin missing from PATH={}", final_chunk.data));
+        let usr_bin_pos = path_entries
+            .iter()
+            .position(|entry| *entry == "/usr/bin")
+            .unwrap_or_else(|| panic!("/usr/bin missing from PATH={}", final_chunk.data));
+        assert!(
+            custom_pos < usr_bin_pos,
+            "expected login_env custom PATH entry ahead of /usr/bin, got PATH={}",
+            final_chunk.data
+        );
+
+        // Move automation from project-local -> project-shared and verify run history migrates cleanly.
+        let moved = mgr
+            .save(
+                AutomationSaveInput {
+                    id: Some(saved.id.clone()),
+                    slug: None,
+                    location: AutomationLocation::ProjectShared,
+                    project_path: Some(proj_str.clone()),
+                    definition: json!({
+                        "name": "Path Check",
+                        "command": "printf '%s' \"$PATH\""
+                    }),
+                },
+                std::slice::from_ref(&proj_str),
+            )
+            .unwrap();
+        assert_ne!(moved.id, saved.id);
+        assert!(!mgr.runs_dir().join(&saved.id).exists());
+        let migrated_runs = mgr.runs(&moved.id);
+        assert_eq!(migrated_runs.len(), 1);
+        assert_eq!(migrated_runs[0].run_id, run.run_id);
+        assert_eq!(migrated_runs[0].automation_id, moved.id);
+        let moved_output = mgr.run_output(&run.run_id, 0).unwrap();
+        assert_eq!(moved_output.data, final_chunk.data);
+    }
+
+    #[test]
+    fn preserves_output_offset_continuity_and_truncated_flag_over_2mb() {
+        let (_root, mgr) = test_manager();
+        let mut buf = LiveBuffer::new();
+        let line = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n"; // 64 bytes
+        let repeat = (MAX_OUTPUT_BYTES / line.len()) + 2048;
+        let bulk = line.repeat(repeat);
+        buf.append(bulk.as_bytes());
+        let offset_before_tail = buf.total_written;
+        assert!(offset_before_tail > MAX_OUTPUT_BYTES as u64);
+
+        let tail = "FINAL_TAIL_SUMMARY_OK\n";
+        buf.append(tail.as_bytes());
+        let (persisted_bytes, base_offset) = buf.persisted_snapshot();
+        assert!(base_offset > 0);
+        assert_eq!(
+            base_offset + persisted_bytes.len() as u64,
+            offset_before_tail + tail.len() as u64
+        );
+
+        let run = AutomationRun {
+            run_id: "run-large-1".into(),
+            automation_id: "auto-large".into(),
+            status: RunStatus::Succeeded,
+            started_at: 1000,
+            ended_at: Some(2000),
+            exit_code: Some(0),
+            params: BTreeMap::new(),
+            output_start_offset: Some(base_offset),
+        };
+        mgr.persist_finished_run(&run, &persisted_bytes);
+
+        // Polling from the live offset right before the final tail must return the exact tail.
+        let tail_chunk = mgr.run_output("run-large-1", offset_before_tail).unwrap();
+        assert_eq!(tail_chunk.data, tail);
+        assert!(!tail_chunk.truncated);
+        assert_eq!(tail_chunk.next_offset, offset_before_tail + tail.len() as u64);
+
+        // Re-opening historical run from offset 0 must report truncated = true and end with the tail.
+        let hist_chunk = mgr.run_output("run-large-1", 0).unwrap();
+        assert!(hist_chunk.truncated);
+        assert!(hist_chunk.data.ends_with(tail));
+        assert_eq!(hist_chunk.next_offset, offset_before_tail + tail.len() as u64);
+
+        // Polling from a stale offset behind base_offset must signal truncated = true and resync.
+        let stale_chunk = mgr.run_output("run-large-1", 1024).unwrap();
+        assert!(stale_chunk.truncated);
+        assert!(stale_chunk.data.ends_with(tail));
     }
 }

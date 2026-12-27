@@ -486,10 +486,11 @@ function WorkspacePane({
           rightPanelFullscreen={rightPanelFullscreen}
           fullscreenMainActive={fullscreenMainActive}
           hideMainChat={hideMainChat}
+          covered={covered}
         />
       ) : (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-          <EmptyState draggingFiles={draggingMain} />
+          <EmptyState draggingFiles={draggingMain} covered={covered} />
         </div>
       )}
       {Object.entries(panels).map(([id, panel]) => panel.tabs.length > 0 && (
@@ -512,12 +513,14 @@ function ChatPaneMain({
   rightPanelFullscreen,
   fullscreenMainActive,
   hideMainChat,
+  covered,
 }: {
   tab: TabState;
   draggingFiles: boolean;
   rightPanelFullscreen: boolean;
   fullscreenMainActive: boolean;
   hideMainChat: boolean;
+  covered: boolean;
 }) {
   const authLoggedIn = useApp((state) => state.authLoggedIn);
   const canLaunch = useApp(canLaunchClaude);
@@ -530,14 +533,15 @@ function ChatPaneMain({
       ? tab.chat.authRequired
       : tab.chat.authRequired || authLoggedIn === false);
 
+  const mainVisible = !covered && !hideMainChat;
   const mainChatBody = (
     <div data-find-scope="main_chat" className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <MessageList key={tab.id} tab={tab} visible={!hideMainChat} />
+      <MessageList key={tab.id} tab={tab} visible={mainVisible} />
       <div className="mx-auto w-full max-w-[760px] px-6 pb-5">
         {showAuth && <AuthCard tab={tab} custom={providerApplied} />}
         <PermissionDock tab={tab} />
         <BackgroundTasks key={tab.id} chat={tab.chat} tabId={tab.id} />
-        <Composer tab={tab} draggingOver={draggingFiles} visible={!hideMainChat} />
+        <Composer tab={tab} draggingOver={draggingFiles} visible={mainVisible} />
       </div>
     </div>
   );

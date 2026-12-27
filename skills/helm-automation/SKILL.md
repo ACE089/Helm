@@ -58,7 +58,7 @@ Use this skill when the user wants to turn a repeatable workflow (such as buildi
 Field constraints:
 - `schema`: must be `1`.
 - `name`: required non-empty string (up to 120 chars).
-- `command`: required non-empty shell script executed with `$SHELL -l -c <command>` in the user's login environment with stdin closed.
+- `command`: required non-empty shell script executed in the user's login shell environment with stdin closed.
 - `cwd`: relative to `--project` (cannot escape the project root with `..`). Only `global` automations may use an absolute `cwd` (defaulting to `.` in the user's home directory).
 - `params`: optional array of `{ key, label, type: "text" | "select" | "boolean", default?, options?, required? }`. `key` must match `^[A-Z][A-Z0-9_]{0,63}$`. `select` requires non-empty `options`.
 - `env`: optional object of non-secret string environment variables (keys cannot start with `HELM_PARAM_` or contain `KEY`, `TOKEN`, `SECRET`, or `PASSWORD`).

@@ -116,6 +116,7 @@ export class MascotStage {
 
   setLift(lift: number) {
     this.perch = Math.max(0, Math.round(lift));
+    if (this.actors.every(actor => actor.wait > 0)) this.raised = this.perch;
   }
 
   get lift() {

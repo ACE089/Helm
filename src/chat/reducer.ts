@@ -122,10 +122,30 @@ function keepFinishedTasks(previous: ChatState, next: ChatState, event: ChatEven
     if (!task.backgrounded || next.shellTasks.some((entry) => entry.id === task.id)) continue;
     if (finished?.some((entry) => entry.id === task.id)) continue;
     const status = event.kind === "cli" ? (event.value.patch as { status?: unknown } | undefined)?.status
-      : event.kind === "acp_update" ? (event.update as { status?: unknown }).status : "stopped";
+      : event.kind === "acp_update" ? acpFinishedStatus(event.update) : "stopped";
     finished = recordFinishedTask(finished, { ...task, outcome: shellTaskOutcome(status), endedAt: now });
   }
   return finished === next.finishedShellTasks ? next : { ...next, finishedShellTasks: finished };
+}
+
+function acpFinishedStatus(rawUpdate: unknown): unknown {
+  if (!rawUpdate || typeof rawUpdate !== "object" || Array.isArray(rawUpdate)) return undefined;
+  const update = rawUpdate as Record<string, unknown>;
+  const status = update.status;
+  const rawOutput = update.rawOutput && typeof update.rawOutput === "object" && !Array.isArray(update.rawOutput)
+    ? (update.rawOutput as Record<string, unknown>)
+    : undefined;
+  const exitCode = typeof rawOutput?.exit_code === "number" ? rawOutput.exit_code : undefined;
+  if (status === "completed" && exitCode !== undefined && exitCode !== 0) return "failed";
+  if (status === "failed") {
+    const output = typeof update.rawOutput === "string"
+      ? update.rawOutput
+      : typeof rawOutput?.output === "string"
+        ? rawOutput.output
+        : "";
+    if (exitCode === -1 && /terminated by signal|cancel(?:ed|led)/i.test(output)) return "stopped";
+  }
+  return status;
 }
 
 function reduceEvent(state: ChatState, event: ChatEvent, now: number): ChatState {

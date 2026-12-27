@@ -212,6 +212,7 @@ export interface AutomationRun {
   endedAt?: number;
   exitCode?: number;
   params: Record<string, string>;
+  outputStartOffset?: number;
 }
 
 export interface Automation {

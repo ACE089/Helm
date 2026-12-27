@@ -43,7 +43,9 @@ export function BackgroundTasksPane({ tab, taskId, threadId }: { tab: TabState; 
                   task === selected ? "bg-active text-ink-strong" : "text-muted hover:bg-hover hover:text-ink"}`}>
                 <TaskStatusIcon task={task} />
                 <span className="min-w-0 flex-1 truncate">{shellTaskName(task)}</span>
-                <span className="shrink-0 text-ui-xs tabular-nums text-subtle">{taskDuration(task, now)}</span>
+                <span className="shrink-0 text-ui-xs tabular-nums text-subtle">
+                  {taskDuration(task, now) || ("outcome" in task ? OUTCOME_LABELS[task.outcome] : "")}
+                </span>
               </button>
             ))}
           </nav>

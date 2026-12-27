@@ -8,7 +8,7 @@ import {
 import { useApp } from "../app-store";
 import { AUTOMATION_SKILL_HOSTS, useAutomations } from "../automations-store";
 import { msg } from "../locale";
-import { HarnessIcon, IconSparkles } from "./Icons";
+import { HarnessIcon, IconTerminal } from "./Icons";
 
 function statusLabel(state: SkillInstallation["state"]): string {
   switch (state) {
@@ -47,7 +47,11 @@ function SkillTarget({
         : bridge.builtinSkill(skill, host, "status");
     void req.then(
       (result) => {
-        if (active) setInfo(result);
+        if (!active) return;
+        setInfo(result);
+        if (skill === "helm-automation") {
+          useAutomations.getState().setSkillStatus(host, result);
+        }
       },
       (err) => {
         if (active) setError(skillError(err));
@@ -67,6 +71,9 @@ function SkillTarget({
           ? await bridge.antigravitySkill(host, action)
           : await bridge.builtinSkill(skill, host, action);
       setInfo(next);
+      if (skill === "helm-automation") {
+        useAutomations.getState().setSkillStatus(host, next);
+      }
       if (action !== "status") {
         void useApp.getState().refreshExtensions();
         if (skill === "helm-automation") {
@@ -83,28 +90,43 @@ function SkillTarget({
   const installed = info?.state === "installed" || info?.state === "updateAvailable";
   return (
     <div
-      className={`flex flex-wrap items-center gap-x-4 gap-y-2 py-3.5 ${
-        highlighted ? "-mx-2 rounded-lg bg-blue-soft/30 px-2" : ""
+      className={`flex flex-wrap items-center gap-x-4 gap-y-2 py-3 ${
+        highlighted ? "-mx-2 rounded-lg bg-active/70 px-2" : ""
       }`}
     >
       <div className="min-w-[min(100%,12rem)] flex-1">
         <div className="flex flex-wrap items-center gap-2 text-ui-sm text-ink">
-          <HarnessIcon id={host} size={16} /> {label}
-          <span role="status" className="text-ui-xs text-muted">
+          <HarnessIcon id={host} size={15} />
+          <span className="font-medium">{label}</span>
+          <span
+            role="status"
+            className={`inline-flex items-center gap-1.5 text-ui-xs ${
+              installed ? "text-ok" : "text-muted"
+            }`}
+          >
+            {installed && <span className="h-1.5 w-1.5 rounded-full bg-ok" aria-hidden="true" />}
             {busy ? msg("处理中…") : info ? statusLabel(info.state) : !error && msg("检测中…")}
           </span>
         </div>
-        {info && <div className="setting-note mt-1 select-text break-all">{info.path}</div>}
-        {error && <div role="alert" className="mt-1 break-all text-ui-sm text-danger">{error}</div>}
+        {info && (
+          <div className="mt-0.5 select-text break-all font-mono text-code-sm text-subtle">
+            {info.path}
+          </div>
+        )}
+        {error && (
+          <div role="alert" className="mt-1 break-all text-ui-xs text-danger">
+            {error}
+          </div>
+        )}
       </div>
-      <div className="flex items-center gap-2 text-ui-sm">
+      <div className="flex items-center gap-1.5 text-ui-xs">
         {installed && (
           <button
             type="button"
             disabled={busy}
             aria-label={msg("卸载 {label} 技能", { label })}
             onClick={() => void apply("uninstall")}
-            className="rounded-lg px-3 py-1.5 text-muted transition-colors hover:bg-hover hover:text-danger"
+            className="rounded-lg px-2.5 py-1.5 text-muted transition-colors hover:bg-hover hover:text-danger"
           >
             {msg("卸载")}
           </button>
@@ -114,8 +136,16 @@ function SkillTarget({
             type="button"
             disabled={busy}
             onClick={() => void apply("install")}
-            aria-label={installed ? msg("更新 {label} 技能", { label }) : msg("安装 {label} 技能", { label })}
-            className="rounded-lg bg-blue px-3 py-1.5 text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+            aria-label={
+              installed
+                ? msg("更新 {label} 技能", { label })
+                : msg("安装 {label} 技能", { label })
+            }
+            className={`rounded-lg px-3 py-1.5 font-medium transition-colors disabled:opacity-50 ${
+              highlighted
+                ? "bg-accent text-accent-ink hover:opacity-90"
+                : "border border-line-default bg-canvas text-ink hover:border-line-strong hover:bg-hover"
+            }`}
           >
             {installed ? msg("更新") : msg("安装")}
           </button>
@@ -125,7 +155,7 @@ function SkillTarget({
             type="button"
             disabled={busy}
             onClick={() => void apply("status")}
-            className="rounded-lg px-3 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink"
+            className="rounded-lg px-2.5 py-1.5 text-muted transition-colors hover:bg-hover hover:text-ink"
           >
             {msg("重新检测")}
           </button>
@@ -166,8 +196,10 @@ function SkillSource({
         }
       }}
     >
-      <summary className="cursor-pointer text-ui-xs text-muted hover:text-ink">{file}</summary>
-      <pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-canvas p-3 text-ui-xs text-ink">
+      <summary className="cursor-pointer font-mono text-ui-xs text-muted hover:text-ink">
+        {file}
+      </summary>
+      <pre className="my-2 max-h-72 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-line bg-code-block p-3 font-mono text-ui-xs text-ink">
         {failed ? msg("无法读取内置文件") : source}
       </pre>
     </details>
@@ -176,22 +208,32 @@ function SkillSource({
 
 export function AutomationSkillCard({
   highlightHost,
+  embedded = false,
 }: {
   highlightHost?: SkillTargetHost | null;
+  embedded?: boolean;
 }) {
   return (
-    <section className="helm-card divide-y divide-line/70 px-4">
-      <div className="space-y-2 py-4">
+    <section
+      className={
+        embedded
+          ? "divide-y divide-line/70"
+          : "helm-card divide-y divide-line/70 px-4"
+      }
+    >
+      <div className={embedded ? "space-y-2 pb-3.5" : "space-y-2 py-4"}>
         <h3 className="setting-label flex items-center gap-2 text-ink">
-          <IconSparkles size={17} className="text-blue" />
+          <IconTerminal size={16} className="text-muted" />
           Helm Automation
         </h3>
         <p className="setting-note">
           {msg("在对话里让 AI 帮你创建或修改自动化脚本。创建后会出现在 Helm「自动化」页，由你确认信任后点击运行，AI 不会自行执行脚本。")}
         </p>
         <details className="text-ui-sm text-ink">
-          <summary className="cursor-pointer text-muted hover:text-ink">{msg("使用说明与源码")}</summary>
-          <div className="mt-3 space-y-2">
+          <summary className="cursor-pointer text-ui-xs text-muted hover:text-ink">
+            {msg("使用说明与源码")}
+          </summary>
+          <div className="mt-3 space-y-2 text-ui-xs text-muted">
             <p>
               {msg("勾选下方需要使用的运行环境并安装后，在任意会话里描述要沉淀的流程。例如：「帮我把项目的打包流程做成自动化：先运行类型检查和测试，再执行 tauri build，产物是 .app 包」。")}
             </p>

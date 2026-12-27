@@ -8,7 +8,6 @@ import { displayPath } from "../format";
 import { msg, useUiLanguage } from "../locale";
 import {
   IconAlertCircle,
-  IconAutomation,
   IconChevronDown,
   IconChevronRight,
   IconClock,
@@ -32,6 +31,29 @@ type ToolBlock = Extract<Block, { kind: "tool" }>;
 const RESULT_PREVIEW_LINES = 40;
 const SUBAGENT_TOOLS = new Set(["Task", "Agent"]);
 const FILE_TARGET_TOOLS = new Set(["Read", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
+const AUTOMATION_WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit"]);
+const NON_SAVE_INSPECT_TOOLS = new Set(["Read", "Grep", "Glob", "NotebookEdit"]);
+
+function isAutomationDefinitionPath(target: string): boolean {
+  return (
+    /(?:^|[/\\])\.helm[/\\]automations[/\\][a-z0-9][a-z0-9_-]*\.json$/.test(target) ||
+    /(?:^|[/\\])automations[/\\](?:global|projects[/\\][0-9a-f]+)[/\\][a-z0-9][a-z0-9_-]*\.json$/.test(target)
+  );
+}
+
+function extractAutomationNameFromContent(content: unknown, fallbackSlug: string): string {
+  if (typeof content === "string") {
+    try {
+      const parsed = JSON.parse(content) as Record<string, unknown>;
+      if (typeof parsed.name === "string" && parsed.name.trim()) {
+        return parsed.name.trim();
+      }
+    } catch {
+      // Fallback to slug.
+    }
+  }
+  return fallbackSlug;
+}
 
 function getToolFileTarget(tool: ToolBlock): string | null {
   if (!FILE_TARGET_TOOLS.has(tool.name)) return null;
@@ -61,51 +83,62 @@ export function detectAutomationToolChange(tool: ToolBlock): DetectedAutomationC
   if (tool.result?.isError) return null;
 
   // 1. Detect structured output from `node helm-automation.mjs save`
-  const out = tool.result?.text ?? "";
-  if (out.includes('"helmAutomation":true') || out.includes('"helmAutomation": true')) {
-    for (const line of out.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("{") || !trimmed.includes("helmAutomation")) continue;
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        if (parsed.helmAutomation === true && typeof parsed.name === "string") {
-          return {
-            id: typeof parsed.id === "string" ? parsed.id : undefined,
-            name: parsed.name,
-            action: parsed.action === "updated" ? "updated" : "created",
-            file: typeof parsed.file === "string" ? parsed.file : undefined,
-          };
+  if (!NON_SAVE_INSPECT_TOOLS.has(tool.name)) {
+    const out = tool.result?.text ?? "";
+    if (out.includes('"helmAutomation":true') || out.includes('"helmAutomation": true')) {
+      for (const line of out.split("\n")) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("{") || !trimmed.includes("helmAutomation")) continue;
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          if (parsed.helmAutomation === true && typeof parsed.name === "string") {
+            return {
+              id: typeof parsed.id === "string" ? parsed.id : undefined,
+              name: parsed.name,
+              action: parsed.action === "updated" ? "updated" : "created",
+              file: typeof parsed.file === "string" ? parsed.file : undefined,
+            };
+          }
+        } catch {
+          // Ignore non-JSON lines.
         }
-      } catch {
-        // Ignore non-JSON lines.
       }
     }
   }
 
   // 2. Detect direct Write/Edit to `.helm/automations/<slug>.json` or `.../automations/(global|projects/...)/<slug>.json`
-  const target = getToolFileTarget(tool);
-  if (
-    target &&
-    (/[/\\]\.helm[/\\]automations[/\\][a-z0-9][a-z0-9_-]*\.json$/.test(target) ||
-      /[/\\]automations[/\\](?:global|projects[/\\][0-9a-f]+)[/\\][a-z0-9][a-z0-9_-]*\.json$/.test(target))
-  ) {
-    const slug = target.split(/[/\\]/).pop()?.replace(/\.json$/, "") ?? "";
-    let name = slug;
-    if (typeof tool.input.content === "string") {
-      try {
-        const parsed = JSON.parse(tool.input.content) as Record<string, unknown>;
-        if (typeof parsed.name === "string" && parsed.name.trim()) {
-          name = parsed.name.trim();
-        }
-      } catch {
-        // Fallback to slug.
-      }
+  if (AUTOMATION_WRITE_TOOLS.has(tool.name)) {
+    const target = getToolFileTarget(tool);
+    if (target && isAutomationDefinitionPath(target)) {
+      const slug = target.split(/[/\\]/).pop()?.replace(/\.json$/, "") ?? "";
+      return {
+        name: extractAutomationNameFromContent(tool.input.content, slug),
+        action: tool.name === "Edit" || tool.name === "MultiEdit" ? "updated" : "created",
+        file: target,
+      };
     }
-    return {
-      name,
-      action: tool.name === "Edit" || tool.name === "MultiEdit" ? "updated" : "created",
-      file: target,
-    };
+  }
+
+  // 3. Detect Codex-style fileChanges writes/edits to automation definition files
+  if (Array.isArray(tool.input.fileChanges)) {
+    for (const rawChange of tool.input.fileChanges) {
+      if (!rawChange || typeof rawChange !== "object") continue;
+      const change = rawChange as Record<string, unknown>;
+      const kind = change.kind as { type?: string; move_path?: string; movePath?: string } | undefined;
+      if (kind?.type === "delete") continue;
+      const rawPath =
+        (typeof kind?.move_path === "string" && kind.move_path) ||
+        (typeof kind?.movePath === "string" && kind.movePath) ||
+        (typeof change.path === "string" ? change.path : "");
+      const target = rawPath.trim();
+      if (!target || !isAutomationDefinitionPath(target)) continue;
+      const slug = target.split(/[/\\]/).pop()?.replace(/\.json$/, "") ?? "";
+      return {
+        name: extractAutomationNameFromContent(change.newText, slug),
+        action: kind?.type === "add" ? "created" : "updated",
+        file: target,
+      };
+    }
   }
 
   return null;
@@ -475,9 +508,9 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
       )}
 
       {automationChange && (
-        <div className="my-1.5 ml-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue/25 bg-blue-soft/30 px-3 py-2 text-ui-xs">
+        <div className="helm-card my-1.5 ml-4 flex flex-wrap items-center justify-between gap-2.5 px-3 py-2 text-ui-xs">
           <div className="flex min-w-0 items-center gap-2 text-ink">
-            <IconAutomation size={14} className="shrink-0 text-blue" />
+            <IconTerminal size={13.5} className="shrink-0 text-muted" />
             <span className="truncate font-medium">
               {automationChange.action === "updated"
                 ? msg("已更新自动化「{name}」", { name: automationChange.name })
@@ -487,18 +520,32 @@ export const ToolRow = memo(function ToolRow({ tool, tabId }: { tool: ToolBlock;
           <button
             type="button"
             onClick={() => {
-              const targetId =
-                automationChange.id ??
-                useAutomations
-                  .getState()
-                  .items.find(
-                    (a) =>
-                      (automationChange.file && a.file === automationChange.file) ||
-                      a.name === automationChange.name,
-                  )?.id;
-              useApp.getState().showAutomations(targetId);
+              const findMatch = (list: ReturnType<typeof useAutomations.getState>["items"]) => {
+                if (automationChange.id) {
+                  const byId = list.find((a) => a.id === automationChange.id);
+                  if (byId) return byId;
+                }
+                const relFile = automationChange.file?.replace(/^\.\/+/, "");
+                return list.find(
+                  (a) =>
+                    (automationChange.file && a.file === automationChange.file) ||
+                    (relFile && a.file.endsWith(`/${relFile}`)) ||
+                    a.name === automationChange.name,
+                );
+              };
+              const state = useAutomations.getState();
+              const matched = findMatch(state.items);
+              if (matched) {
+                useApp.getState().showAutomations(matched.id);
+                return;
+              }
+              useApp.getState().showAutomations(automationChange.id);
+              void state.refresh({ highlightNew: true }).then((list) => {
+                const found = findMatch(list);
+                if (found) useAutomations.getState().select(found.id);
+              });
             }}
-            className="shrink-0 rounded-lg bg-blue px-2.5 py-1 font-medium text-white transition-opacity hover:opacity-90"
+            className="shrink-0 rounded-lg bg-accent px-2.5 py-1 font-medium text-accent-ink transition-opacity hover:opacity-90"
           >
             {msg("审阅并运行")}
           </button>
